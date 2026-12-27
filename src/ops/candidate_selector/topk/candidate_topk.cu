@@ -203,19 +203,26 @@ void candidate_topk(const Tensor& logits, std::int32_t valid_rows, Tensor& candi
 void candidate_topk_shard(const Tensor& logits, std::int32_t first_id, std::int32_t valid_rows,
                           Tensor& list, WorkspaceArena& workspace, cudaStream_t stream) {
     const int columns = logits.ne[1];
-    require(logits.data && logits.is_contiguous() && logits.dtype == DType::BF16 &&
+    require(logits.data && logits.is_contiguous() &&
+                (logits.dtype == DType::BF16 || logits.dtype == DType::FP32) &&
                 logits.ne[0] > 0 && columns > 0 && columns <= 65535 && logits.ne[2] == 1 &&
                 logits.ne[3] == 1 && valid_rows >= 0 && valid_rows <= logits.ne[0] &&
                 first_id >= 0 && first_id <= INT_MAX - valid_rows,
-            "invalid BF16 shard, global interval or column count");
+            "invalid BF16 or FP32 shard, global interval or column count");
     require(list.data && list.is_contiguous() && list.dtype == DType::I64 && list.ne[0] == kTop &&
                 list.ne[1] == columns && list.ne[2] == 1 && list.ne[3] == 1,
             "shard list must be I64 [16,U]");
     auto scope     = workspace.scope();
     Tensor tmp     = workspace.alloc(DType::I64, {kTop, kSplit, columns});
     auto* partials = static_cast<Candidate*>(tmp.data);
-    candidate_topk_partials<<<dim3(kSplit, columns), kBlock, 0, stream>>>(
-        static_cast<const __nv_bfloat16*>(logits.data), logits.ne[0], valid_rows, partials);
+    const dim3 grid(kSplit, columns);
+    if (logits.dtype == DType::FP32) {
+        candidate_topk_partials<<<grid, kBlock, 0, stream>>>(
+            static_cast<const float*>(logits.data), logits.ne[0], valid_rows, partials);
+    } else {
+        candidate_topk_partials<<<grid, kBlock, 0, stream>>>(
+            static_cast<const __nv_bfloat16*>(logits.data), logits.ne[0], valid_rows, partials);
+    }
     CUDA_CHECK(cudaGetLastError());
     pack_shard<<<columns, 32, 0, stream>>>(partials, first_id, static_cast<Candidate*>(list.data));
     CUDA_CHECK(cudaGetLastError());

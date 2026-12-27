@@ -142,12 +142,21 @@ constexpr std::int32_t cooperative_split_k(Bf16GdnGatingScheduleId schedule) noe
 }
 
 std::int32_t resident_ctas_27(Bf16GdnGatingScheduleId schedule, std::int32_t sm_count) noexcept {
-    return bf16_gdn_gating_proj_mma_resident_ctas_per_sm(false, cooperative_split_k(schedule)) *
+    return bf16_gdn_gating_proj_mma_resident_ctas_per_sm(Bf16GdnGatingGeometry::Dense27,
+                                                         cooperative_split_k(schedule)) *
            sm_count;
 }
 
 std::int32_t resident_ctas_35(Bf16GdnGatingScheduleId schedule, std::int32_t sm_count) noexcept {
-    return bf16_gdn_gating_proj_mma_resident_ctas_per_sm(true, cooperative_split_k(schedule)) *
+    return bf16_gdn_gating_proj_mma_resident_ctas_per_sm(Bf16GdnGatingGeometry::Moe35,
+                                                         cooperative_split_k(schedule)) *
+           sm_count;
+}
+
+std::int32_t resident_ctas_runtime(Bf16GdnGatingScheduleId schedule,
+                                   std::int32_t sm_count) noexcept {
+    return bf16_gdn_gating_proj_mma_resident_ctas_per_sm(Bf16GdnGatingGeometry::Runtime,
+                                                         cooperative_split_k(schedule)) *
            sm_count;
 }
 
@@ -189,6 +198,13 @@ bool is_35(const Bf16GdnGatingProblem& problem) noexcept {
     return problem.heads == 32 && problem.input_rows == 2048;
 }
 
+// Every other shape the kernels that read their geometry at run time take: Qwen3.5's 16 heads over
+// 1024 and 2048 rows and its 32 over 2560 and 4096.
+bool is_runtime(const Bf16GdnGatingProblem& problem) noexcept {
+    return !is_27(problem) && !is_35(problem) && problem.heads > 0 && problem.heads % 16 == 0 &&
+           problem.input_rows > 0 && problem.input_rows % 128 == 0;
+}
+
 bool schedule_uses_mma(Bf16GdnGatingScheduleId schedule) noexcept {
     switch (schedule) {
     case Bf16GdnGatingScheduleId::MmaCooperativeSplit32:
@@ -208,7 +224,7 @@ bool schedule_uses_mma(Bf16GdnGatingScheduleId schedule) noexcept {
 }
 
 std::int32_t mma_tile_cols(const Bf16GdnGatingProblem& problem) noexcept {
-    return is_35(problem) ? 64 : 128;
+    return is_27(problem) ? 128 : 64;
 }
 
 std::int32_t schedule_split_k(Bf16GdnGatingScheduleId schedule) {
@@ -266,6 +282,13 @@ bool cooperative_35_grid_is_resident(Bf16GdnGatingScheduleId schedule, std::int3
 bool candidate_is_legal(Bf16GdnGatingScheduleId schedule, const Bf16GdnGatingProblem& problem,
                         std::int32_t sm_count) noexcept {
     if (!bf16_gdn_gating_admits(problem)) { return false; }
+    if (is_runtime(problem)) {
+        const std::int32_t split_k = cooperative_split_k(schedule);
+        if (split_k == 0) { return schedule == Bf16GdnGatingScheduleId::MmaUnsplit; }
+        return split_k <= 8 && (problem.input_rows / 64) % split_k == 0 &&
+               cooperative_grid_is_resident(schedule, problem.cols, 64, problem.heads / 16,
+                                            resident_ctas_runtime(schedule, sm_count));
+    }
     if (is_27(problem)) {
         switch (schedule) {
         case Bf16GdnGatingScheduleId::GemvPairedRows:
@@ -328,6 +351,15 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
     auto scratch_scope = ws.scope();
     DeviceSpan scratch{};
     if (plan.workspace_bytes != 0) { scratch = ws.alloc_bytes(plan.workspace_bytes); }
+    if (is_runtime(problem)) {
+        const auto launch = [&](std::int32_t split_k) {
+            return bf16_gdn_gating_proj_runtime_mma_launch(
+                split_k, plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g,
+                beta, execution.multiprocessor_count, execution.stream);
+        };
+        if (!launch(schedule_split_k(plan.schedule))) { (void)launch(1); }
+        return;
+    }
     const auto launch_unsplit = [&] {
         if (is_35(problem)) {
             bf16_gdn_gating_proj_35_mma_unsplit_launch(plan.token_variant, x, a_weight, b_weight,
@@ -461,6 +493,8 @@ const char* bf16_gdn_norm_gating_schedule_name(Bf16GdnNormGatingScheduleId sched
         return "gdn_norm_gating_proj.bf16.fused_simt_27";
     case Bf16GdnNormGatingScheduleId::FusedSimt35:
         return "gdn_norm_gating_proj.bf16.fused_simt_35";
+    case Bf16GdnNormGatingScheduleId::FusedSimtRuntime:
+        return "gdn_norm_gating_proj.bf16.fused_simt_runtime";
     case Bf16GdnNormGatingScheduleId::Composed:
         return "gdn_norm_gating_proj.bf16.composed";
     }
@@ -469,7 +503,7 @@ const char* bf16_gdn_norm_gating_schedule_name(Bf16GdnNormGatingScheduleId sched
 
 bool bf16_gdn_gating_admits(const Bf16GdnGatingProblem& problem) noexcept {
     if (problem.cols < 1) { return false; }
-    return is_27(problem) || is_35(problem);
+    return is_27(problem) || is_35(problem) || is_runtime(problem);
 }
 
 Bf16GdnGatingPlan bf16_gdn_gating_resolve_candidate(Bf16GdnGatingScheduleId schedule,
@@ -526,6 +560,19 @@ Bf16GdnGatingPlan bf16_gdn_gating_resolve_plan(const Bf16GdnGatingProblem& probl
         throw std::invalid_argument(
             "BF16 GDN gating: exact problem or column count is not admitted");
     }
+    if (is_runtime(problem)) {
+        // The most splits of K whose whole grid is resident, as the 35B-A3B's routes past 128
+        // columns.
+        for (const auto schedule : {Bf16GdnGatingScheduleId::MmaCooperativeSplit8,
+                                    Bf16GdnGatingScheduleId::MmaCooperativeSplit4,
+                                    Bf16GdnGatingScheduleId::MmaCooperativeSplit2}) {
+            if (candidate_is_legal(schedule, problem, sm_count)) {
+                return bf16_gdn_gating_resolve_candidate(schedule, problem, sm_count);
+            }
+        }
+        return bf16_gdn_gating_resolve_candidate(Bf16GdnGatingScheduleId::MmaUnsplit, problem,
+                                                 sm_count);
+    }
     return is_27(problem) ? resolve_from_routes(k27Routes, problem, sm_count)
                           : resolve_from_routes(k35Routes, problem, sm_count);
 }
@@ -538,6 +585,15 @@ std::size_t bf16_gdn_gating_capacity_workspace_bytes(std::int32_t heads, std::in
     const Bf16GdnGatingProblem base{heads, input_rows, 1};
     return plan_capacity(base, min_cols, max_cols, device_sm_count());
 }
+
+namespace {
+
+// The fused SIMT kernel gives each head at most 64 pairs of h.
+bool fused_runtime(const Bf16GdnGatingProblem& problem) noexcept {
+    return is_runtime(problem) && problem.input_rows <= 128 * problem.heads;
+}
+
+} // namespace
 
 Bf16GdnNormGatingPlan bf16_gdn_norm_gating_resolve_plan(const Bf16GdnGatingProblem& problem) {
     return bf16_gdn_norm_gating_resolve_plan(problem, device_sm_count());
@@ -553,6 +609,8 @@ Bf16GdnNormGatingPlan bf16_gdn_norm_gating_resolve_plan(const Bf16GdnGatingProbl
     // group-wise, RTX A5000 +1.7% group-wise).
     if (is_35(problem) && problem.cols <= kFusedSimt35Columns)
         return {Bf16GdnNormGatingScheduleId::FusedSimt35, control, 0};
+    if (fused_runtime(problem) && problem.cols <= kFusedSimt35Columns)
+        return {Bf16GdnNormGatingScheduleId::FusedSimtRuntime, control, 0};
     return {Bf16GdnNormGatingScheduleId::Composed, control, control.workspace_bytes};
 }
 
@@ -565,7 +623,7 @@ std::size_t bf16_gdn_norm_gating_capacity_workspace_bytes(std::int32_t heads,
         return bf16_gdn_gating_capacity_workspace_bytes(heads, input_rows, std::max(min_cols, 43),
                                                         max_cols);
     }
-    if (heads == 32 && input_rows == 2048) {
+    if ((heads == 32 && input_rows == 2048) || fused_runtime({heads, input_rows, 1})) {
         // The fused SIMT columns use no workspace.
         if (max_cols <= kFusedSimt35Columns) return 0;
         return bf16_gdn_gating_capacity_workspace_bytes(
@@ -609,38 +667,47 @@ void bf16_gdn_norm_gating_dispatch(const Tensor& x, const Tensor& norm_weight, f
                                    const Weight& a_weight, const Weight& b_weight,
                                    const Tensor& A_log, const Tensor& dt_bias, WorkspaceArena& ws,
                                    Tensor& g, Tensor& beta, DeviceExecutionView execution,
-                                   const Tensor* signs, void* vector_input, bool transposed) {
+                                   const HadamardSigns* signs, void* vector_input,
+                                   bool transposed) {
     const Bf16GdnGatingProblem problem{g.ne[0], x.ne[0], x.ne[1]};
     const Bf16GdnNormGatingPlan plan = bf16_gdn_norm_gating_resolve_plan(problem);
-    if (plan.schedule == Bf16GdnNormGatingScheduleId::FusedSimt27) {
-        bf16_gdn_norm_gating_proj_27_launch(x, norm_weight, eps, h, a_weight, b_weight, A_log,
-                                            dt_bias, g, beta, signs, execution.stream,
-                                            vector_input, transposed);
-        return;
-    }
-    if (plan.schedule == Bf16GdnNormGatingScheduleId::FusedSimt35) {
-        bf16_gdn_norm_gating_proj_35_launch(x, norm_weight, eps, h, a_weight, b_weight, A_log,
-                                            dt_bias, g, beta, signs, execution.stream,
-                                            vector_input, transposed);
-        return;
-    }
-    // The other routes quantize the h they wrote, in its final basis.
-    const auto quantize = [&] {
-        if (vector_input != nullptr) {
+    // The other routes rotate the h they wrote and quantize it in its final basis.
+    const auto rotate_quantize = [&] {
+        if (signs != nullptr) {
+            hadamard_transform(h, *signs, false, h, execution.stream, vector_input, transposed);
+        } else if (vector_input != nullptr) {
             gguf::quantize_vector_activation(static_cast<const __nv_bfloat16*>(h.data), h.ne[0],
                                              h.ne[1], nullptr, vector_input, execution.stream,
                                              transposed);
         }
     };
-    // The other routes finish the control projection from the primal h first.
-    const auto rotate = [&] {
-        if (signs != nullptr) { hadamard_transform(h, *signs, false, h, execution.stream); }
-    };
+    if (plan.schedule != Bf16GdnNormGatingScheduleId::Composed) {
+        const bool runtime = plan.schedule == Bf16GdnNormGatingScheduleId::FusedSimtRuntime;
+        // The 27B's and the 35B-A3B's kernels turn h themselves in blocks of 1,024. Other rotations
+        // follow the kernel, which then writes the primal h alone.
+        const bool turns  = signs != nullptr && signs->block == 1024 && !runtime;
+        const bool behind = signs != nullptr && !turns;
+        const auto* inner = turns ? signs : nullptr;
+        void* const q8    = behind ? nullptr : vector_input;
+        if (runtime) {
+            bf16_gdn_norm_gating_proj_runtime_launch(x, norm_weight, eps, h, a_weight, b_weight,
+                                                     A_log, dt_bias, g, beta, execution.stream, q8,
+                                                     transposed);
+        } else {
+            const auto launch = plan.schedule == Bf16GdnNormGatingScheduleId::FusedSimt27
+                                    ? bf16_gdn_norm_gating_proj_27_launch
+                                    : bf16_gdn_norm_gating_proj_35_launch;
+            launch(x, norm_weight, eps, h, a_weight, b_weight, A_log, dt_bias, g, beta, inner,
+                   execution.stream, q8, transposed);
+        }
+        if (behind) { rotate_quantize(); }
+        return;
+    }
+    // The composed route finishes the control projection from the primal h first.
     rmsnorm(x, norm_weight, eps, true, h, execution.stream);
     execute_resolved(plan.control, problem, h, a_weight, b_weight, A_log, dt_bias, ws, g, beta,
                      execution);
-    rotate();
-    quantize();
+    rotate_quantize();
 }
 
 } // namespace ninfer::ops::detail

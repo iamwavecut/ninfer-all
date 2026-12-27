@@ -128,7 +128,6 @@ class Example:
     gb: int
     config: str = ''  # Empty selects the model catalog's default.
     tokens: int = 0  # Command-line override from docs/recipes.md.
-    estimated: bool = False
 
     def context(self, model, placement='device'):
         if self.tokens:
@@ -150,8 +149,8 @@ class Experts:
     disk: Example | str
 
 
-# docs/recipes.md#qwen4-35b-a3b gives the estimate and the two launch commands.
-QWEN4_SMALL = Example(8, tokens=8192, estimated=True)
+# docs/recipes.md#qwen4-35b-a3b gives the two launch commands and their speeds.
+QWEN4_SMALL = Example(8, tokens=32768)
 MOE = {
     'qwen4-35b-a3b-iq3_xxs-uncensored': Experts(Example(24), QWEN4_SMALL, QWEN4_SMALL),
     'inkling2-mini-ud-iq4_xs': Experts(
@@ -159,7 +158,8 @@ MOE = {
     'flash-next-q2_0': Experts(
         Example(48, 'qwen3.8-flash-next-device.ini'), Example(8),
         Example(8, 'qwen3.8-flash-next-disk.ini')),
-    'gemma4-26b-a4b': Experts(Example(16, 'gemma4-26b-a4b-16gb.ini'), '12 GB GPU', '12 GB GPU'),
+    'gemma4-26b-a4b': Experts(
+        Example(16, 'gemma4-26b-a4b-16gb.ini'), Example(8, 'gemma4-26b-a4b-host.ini'), '12 GB GPU'),
     'flint': Experts(Example(32, 'flint-device.ini'), Example(16), 'Supported'),
     'edge0-120b-q3k': Experts(Example(48), 'Supported', 'Supported'),
     'deepseek-v41-flash-1214-gsq-rco-iq2_xxs': Experts(
@@ -221,14 +221,14 @@ def memory(artifacts):
                 description.append(f'{name}: {case}.')
             else:
                 tokens = case.context(model, flag)
-                size = f'{"≈" if case.estimated else ""}{case.gb} GB GPU'
+                size = f'{case.gb} GB GPU'
                 body += [rect(x + 4, y, width / 3 - 8, 58, fill, 7),
                          text(center, y + 25, size, 22, color, True, 'middle'),
                          text(center, y + 48, f'{tokens:,} tokens', 19, color, False, 'middle')]
                 description.append(f'{name}: {size}, {tokens:,} tokens.')
         y += 66
 
-    note = '≈ Qwen4 estimate · One chat, 512 MiB cache, no drafting. Experts in RAM use 11.3 GiB.'
+    note = 'Qwen4 on 8 GB serves one chat. Its experts use 11.3 GiB of RAM or stay on disk.'
     description.append(note)
     body += [text(MARGIN, y + 31, note, 22, INK, True),
              rect(MARGIN, y + 60, RIGHT - MARGIN, 2, RULE),

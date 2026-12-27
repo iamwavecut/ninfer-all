@@ -1154,6 +1154,16 @@ struct ggml_cuda_type_traits<GGML_TYPE_TQP7> {
     static constexpr int bs = sizeof(block_tqp7);
 };
 
+// NInfer: a table of T3_2 experts (ternary.cuh), some of them P5_1. The matrix kernel counts it in halves of a
+// T3_2 block, one 256-value step.
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_T3_2> {
+    static constexpr int qk = QK_T3_2/2;
+    static constexpr int qr = 4;
+    static constexpr int qi = 64;
+    static constexpr int bs = sizeof(block_t3_2)/2;
+};
+
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_IQ2_XXS> {
     static constexpr int qk = QK_K;

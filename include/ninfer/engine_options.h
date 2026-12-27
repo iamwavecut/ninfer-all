@@ -49,6 +49,19 @@ struct KvHostTier {
     [[nodiscard]] constexpr bool enabled() const noexcept { return automatic || bytes != 0; }
 };
 
+// Qwen3.5 family, one device (`--kv-recall`): a decode or verification step's full attention reads
+// the newest kKvRecallRecentTokens tokens of its cache and, of the older ones, the pages of 64 that
+// an index of the stored keys finds nearest to the step's queries, instead of the whole cache.
+// Prompts read everything. Lossy; off by default.
+inline constexpr std::uint32_t kKvRecallRecentTokens = 4096;
+
+struct KvRecallOptions {
+    // Older tokens each layer reads in a step, rounded up to pages of 64; zero reads them all.
+    std::uint32_t tokens = 0;
+
+    [[nodiscard]] constexpr bool enabled() const noexcept { return tokens != 0; }
+};
+
 struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
     // Startup-fixed K: MTP, DFlash and DFlash2 1..15 (query width K+1).
@@ -105,10 +118,16 @@ struct SpeculativeOptions {
     bool lookup_rows_only = false;
     // MTP and, on Mistral 5 PP2, context proposals. Adaptive verifies 1..draft_tokens drafts per
     // round (Qwen3.8-Flash-Next: a lone request's round; a round of several drafts up to
-    // kAutomaticDraftTokens). Inkling 2's DSpark
-    // drafter adapts a lone request's round the same way. Mistral 5 PP2 also adapts lookup,
-    // n-gram and periodic-suffix context widths when one of those proposers is enabled.
+    // kAutomaticDraftTokens). Inkling 2's DSpark drafter and Muse Glimmer's DFlash2 drafter adapt a
+    // lone request's round the same way. Mistral 5 PP2 also adapts lookup, n-gram and
+    // periodic-suffix context widths when one of those proposers is enabled.
     MtpDraftPolicy mtp_policy = MtpDraftPolicy::Fixed;
+    // Muse DFlash2: the most drafts a request may take in a round of two requests, of three and so
+    // on, the last for every larger round (0: plain steps); empty: as many as draft_tokens. Within
+    // it, and 64 verified tokens in all, the Engine plans each request's drafts by what the drafter
+    // expects of them and the round times it measures, and runs rounds only while they commit tokens
+    // faster than plain steps. Rounds of more than 8 requests take no drafts.
+    std::vector<std::uint32_t> batch_draft_tokens;
     // A single Muse DFlash2 request may opt out of timed plain-step and mask-cost probes.
     bool draft_probes = true;
     // Keep the one-row NVFP4 projection arithmetic for Muse DFlash2 target verification.
@@ -137,48 +156,53 @@ struct SpeculativeOptions {
     // kAutomaticDraftMinP, at max_concurrency 1 on one device beside a lookup for the rows of
     // tables alone (lookup_rows_only), a round of several requests with a CPU share verifying at
     // most the tokens of the widest call the CPU shares (64 with GGUF host experts), with device
-    // experts at max_concurrency 1 with either drafter on one device and with DFlash2 over tensor
-    // parallelism, Edge0's form with device experts at max_concurrency 1 and with disk experts at
-    // max_concurrency 1 on one device with at least kAutomaticLatentDiskDraftMemory bytes,
-    // Qwen4-35B-A3B also with device experts at
-    // max_concurrency up to kMaximumMtpRows on one device, with device or host experts
-    // kAutomaticLongDraftTokens a round ending at the first draft at or below
-    // kAutomaticLongDraftMinP, with its MTP block also where the artifact carries a DFlash2
-    // drafter, its MTP rounds at max_concurrency 1 on one device, device or host experts, with a
-    // context lookup of kAutomaticLookupNgram tokens beside them unless lookup_ngram is set; Flint
-    // at max_concurrency 1 by a context lookup of kAutomaticLookupNgram tokens unless lookup_ngram
-    // is set; the Gemma 4 26B-A4B with its assistant, kAutomaticLongDraftTokens and
-    // kAutomaticLongDraftMinP, with host or disk experts and, beside the context lookup, with
-    // device experts at max_concurrency 1 on one device; the dense Gemma 4 31B at max_concurrency 1
-    // on one device with its assistant, or with its DSpark drafter without one,
-    // kAutomaticDenseGemmaDraftTokens and kAutomaticDenseGemmaDraftMinP, or kAutomaticDraftTokens
-    // without a floor on Volta and Turing; Inkling 2 at
-    // max_concurrency 1, also over tensor parallelism, with its DSpark drafter,
-    // kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the first draft at or below
-    // kAutomaticDSparkMinP, a lookup of kAutomaticLookupNgram tokens beside it for the rows of
-    // tables alone (lookup_rows_only) unless lookup_ngram is set; Mistral 5 Nano at max_concurrency 1 with its MTP block,
-    // kAutomaticNanoDraftTokens a round, with device experts, with host experts on Volta and
-    // newer (also at max_concurrency up to kAutomaticHostDraftConcurrency) and with disk
-    // experts on those with at least kAutomaticDiskDraftMemory bytes,
-    // ending at the first draft at or below kAutomaticNanoDraftMinP with host or disk experts
-    // (kAutomaticNanoTuringDraftMinP on Turing), with a context lookup of kAutomaticLookupNgram
-    // tokens beside them unless lookup_ngram is set; a Qwen3.5-core artifact at max_concurrency 1
-    // on one Volta or newer device, the dense model with its DFlash2 drafter where the
-    // artifact keeps the official vocabulary (kAutomaticDenseDFlash2Tokens a round on Ampere and
-    // newer, kAutomaticVoltaDenseDFlash2Tokens on Volta except for a GGUF's blocks; not on
-    // Turing),
-    // else with its MTP block (kAutomaticDraftTokens a round), with copy proposals of
-    // kDefaultNgramDraftTokens tokens beside them; DeepSeek-V4.1 on Volta and newer with its DSpark
-    // drafter, at max_concurrency 1 with device experts and up to kAutomaticHostDraftConcurrency
-    // with host experts that the CPU shares (dma_share below 1) or, on a head device with at least
-    // kAutomaticDiskDraftMemory bytes, with disk experts; Muse Glimmer with its DFlash2 drafter at
-    // max_concurrency up to kMaximumSpeculativeRows. One request on a single Volta or newer GPU uses up to
-    // kAutomaticMuseDFlash2Tokens drafts, one over a GGUF's text blocks on Ampere and newer an
-    // adaptive width of up to kAutomaticGgufAdaptiveDFlash2Tokens and on an older card
-    // kAutomaticGgufDFlash2Tokens, other cases up to kAutomaticDFlash2Tokens. A lookup of
+    // experts at max_concurrency 1 with either drafter on one device, with DFlash2 over tensor
+    // parallelism and with its MTP block over pipeline stages, Edge0's form with device experts at
+    // max_concurrency 1 and with disk experts at max_concurrency 1 on one device with at least
+    // kAutomaticLatentDiskDraftMemory bytes, Qwen4-35B-A3B also with device experts at
+    // max_concurrency up to kMaximumMtpRows, with device or host experts kAutomaticLongDraftTokens
+    // a round ending at the first draft at or below kAutomaticLongDraftMinP, with its MTP block
+    // also where the artifact carries a DFlash2 drafter, its MTP rounds with device experts, or
+    // with host experts at max_concurrency 1 on one device, with a context lookup of
+    // kAutomaticLookupNgram tokens beside them unless lookup_ngram is set; Flint at max_concurrency
+    // up to kMaximumSpeculativeRows by a context lookup of kAutomaticLookupNgram tokens unless
+    // lookup_ngram is set, and Hy4-Flash the same with device or host experts; the Gemma 4 26B-A4B
+    // with its assistant, kAutomaticLongDraftTokens and kAutomaticLongDraftMinP, with host or disk
+    // experts and, beside the context lookup, with device experts at max_concurrency up to
+    // kMaximumSpeculativeRows; the dense Gemma 4 31B at max_concurrency 1 on one device with its
+    // assistant, or with its DSpark drafter without one, kAutomaticDenseGemmaDraftTokens and
+    // kAutomaticDenseGemmaDraftMinP, or kAutomaticDraftTokens without a floor on Volta and Turing;
+    // Inkling 2 at max_concurrency 1 and with device experts up to kMaximumSpeculativeRows, also
+    // over tensor parallelism, with its DSpark drafter, kAutomaticDSparkTokens a round adapting
+    // (Adaptive) and ending at the first draft at or below kAutomaticDSparkMinP, a lookup of
+    // kAutomaticLookupNgram tokens beside it for the rows of tables alone (lookup_rows_only) unless
+    // lookup_ngram is set; Mistral 5 Nano at max_concurrency 1 with its MTP block,
+    // kAutomaticNanoDraftTokens a round, with device experts (also at max_concurrency up to
+    // kAutomaticNanoDraftConcurrency), with host experts on Volta and newer (also at
+    // max_concurrency up to kAutomaticHostDraftConcurrency) and with disk experts on those with at
+    // least kAutomaticDiskDraftMemory bytes, ending at the first draft at or below
+    // kAutomaticNanoDraftMinP with host or disk experts (kAutomaticNanoTuringDraftMinP on Turing),
+    // with a context lookup of kAutomaticLookupNgram tokens beside them unless lookup_ngram is set;
+    // a Qwen3.5-core artifact with every device a Volta or newer, with copy proposals of
+    // kDefaultNgramDraftTokens tokens beside its drafts: at max_concurrency 1 the dense model with
+    // its DFlash2 drafter where the artifact keeps the official vocabulary
+    // (kAutomaticDenseDFlash2Tokens a round on Ampere and newer, kAutomaticVoltaDenseDFlash2Tokens
+    // on Volta except for a GGUF's blocks; not on Turing), else with its MTP block
+    // (kAutomaticDraftTokens a round); at max_concurrency 2 to kMaximumSpeculativeRows with its MTP
+    // block, up to kAutomaticDraftTokens a round adapting (Adaptive), unless the drafts leave the
+    // KV pool too small (runtime::drafts_leave_kv); DeepSeek-V4.1 on Volta and newer with its
+    // DSpark drafter, at max_concurrency 1 with device experts and up to
+    // kAutomaticHostDraftConcurrency with host experts that the CPU shares (dma_share below 1) or,
+    // on a head device with at least kAutomaticDiskDraftMemory bytes, with disk experts; Muse
+    // Glimmer with its DFlash2 drafter at max_concurrency up to kMaximumSpeculativeRows: with up to
+    // kAutomaticMuseDFlash2Tokens drafts where every device is a Volta or newer, over a GGUF's text
+    // blocks on a single Ampere or newer GPU with an adaptive width of up to
+    // kAutomaticGgufAdaptiveDFlash2Tokens and on a single older card with
+    // kAutomaticGgufDFlash2Tokens, in other cases with up to kAutomaticDFlash2Tokens. A lookup of
     // kAutomaticLookupNgram tokens runs beside the drafter unless lookup_ngram is set, or alone
-    // without the drafter. Others run without drafts.
-    // options() report the backend.
+    // without the drafter. Others run without drafts, and so does Inkling 2 with host or disk
+    // experts when the cache beside the drafter would hold less than one in
+    // kAutomaticDraftCacheShare of them (expert_cache_bytes unset). options() report the backend.
     bool automatic = false;
     static constexpr std::uint32_t kAutomaticDraftTokens       = 3;
     static constexpr std::uint32_t kAutomaticLongDraftTokens   = 6;
@@ -192,6 +216,8 @@ struct SpeculativeOptions {
     static constexpr std::size_t kAutomaticDiskDraftMemory     = std::size_t{30} << 30;
     static constexpr std::size_t kAutomaticLatentDiskDraftMemory   = std::size_t{40} << 30;
     static constexpr std::uint32_t kAutomaticHostDraftConcurrency     = 2;
+    static constexpr std::uint32_t kAutomaticDraftCacheShare           = 10;
+    static constexpr std::uint32_t kAutomaticNanoDraftConcurrency      = 8;
     static constexpr std::uint32_t kAutomaticDFlash2Tokens            = 4;
     static constexpr std::uint32_t kAutomaticMuseDFlash2Tokens        = 7;
     static constexpr std::uint32_t kAutomaticGgufDFlash2Tokens        = 3;
@@ -560,7 +586,7 @@ struct HybridExpertOptions {
     // GPU's bit for bit (GGUF and Qwen3.5/3.6 MoE experts), each call splits its misses by
     // measured CPU and bus times; Flash-Next native experts copy every miss.
     std::optional<float> dma_share;
-    std::uint32_t cpu_threads = 0; // automatic (pool_cpu_count), or 1..256 within Windows affinity
+    std::uint32_t cpu_threads = 0; // automatic (cpu_spin_pool.h), or 1..256 within Windows affinity
     // GGUF banks: copy missing experts into device staging while the cached ones run (staged), or
     // let the expert kernels read host experts across the bus (mapped; host experts only).
     bool mapped_misses = false;
@@ -707,6 +733,10 @@ struct EngineOptions {
     // entry of `devices` ({3, 2}: the first takes three fifths). Empty sizes the shares from each
     // card's measured copy bandwidth, capped by its free memory.
     std::vector<double> tensor_split;
+    // With an empty tensor_split over Gemma 4, Flint, Hy4-Flash, Inkling 2 or Mistral 5 experts:
+    // the bytes the first device keeps for the requests' state, KV and workspace. The Engine sets
+    // it when a start with its fixed reservation does not fit or narrows the prompt chunk.
+    std::optional<std::uint64_t> first_device_reserve_bytes;
     // With expert parallelism over Gemma 4, Flint or Inkling 2, which routed experts each device
     // holds (ExpertPlacement).
     ExpertPlacement expert_placement = ExpertPlacement::Contiguous;
@@ -807,6 +837,7 @@ struct EngineOptions {
     ModelSuspendOptions suspend;
     KvCapacityPolicy kv_capacity       = KvCapacityPolicy::explicit_capacity(2048);
     KvHostTier kv_host_tier;
+    KvRecallOptions kv_recall;
     std::uint32_t max_concurrency      = 1;
     // --max-concurrency auto (Qwen3.5-core generation): max_concurrency is the most requests, and
     // startup lowers it to the most whose recurrent states and one --max-context KV window each
@@ -814,12 +845,13 @@ struct EngineOptions {
     bool max_concurrency_auto          = false;
     std::uint32_t max_pending_requests = 16;
     std::uint32_t pending_timeout_ms   = 30000;
-    // Prompt tokens per prefill chunk; 0 is automatic: 1024, or 4096 for a native Qwen3.5-family MoE
-    // whose routed experts live in host memory or files (each chunk carries the whole expert bank
-    // across the bus once). Gemma 4 and Flint choose their own chunk; Mistral 5 Nano takes 8192
-    // wherever its experts are; DeepSeek-V4.1-Flash takes
-    // 2048 by default and at most 4096, and the widest of 2048, 1024 and 512 below that where the
-    // device lacks room for its workspace.
+    // Prompt tokens per prefill chunk; 0 is automatic: 1024, or 4096 for a native Qwen3.5-family
+    // MoE whose routed experts live in host memory or files (each chunk carries the whole expert
+    // bank across the bus once), and 16384 for one request of it on one device where the context
+    // asked for still fits (its layers take 4096 tokens at a time). Gemma 4 and Flint choose their
+    // own chunk; Mistral 5 Nano takes 8192 wherever its experts are; DeepSeek-V4.1-Flash takes 2048
+    // by default and at most 4096, and the widest of 2048, 1024 and 512 below that where the device
+    // lacks room for its workspace.
     std::uint32_t prefill_chunk        = 0;
     // DeepSeek-V4.1-Flash: the prompt rows its decoder blocks (those after the last key-value source
     // block) run (PrefillTail). Exact leaves out only rows that decide nothing the Engine keeps or
@@ -836,6 +868,10 @@ struct EngineOptions {
     // activations; their sums differ in rounding. Gemma 4 and Flint run every call wider than
     // eight tokens on the matrix kernel.
     bool iq1m_expert_matrix = true;
+    // DeepSeek-V4.1-Flash-1214 (lossy): 22 routed experts of blocks 15 to 37 amplify the first
+    // token of a text, and in short prompts the model also routes other tokens to them, which
+    // breaks its answer. On, only the first token may select them. Another checkpoint is refused.
+    bool first_token_expert_guard = false;
     // Decode rounds that run before a prefill chunk while other requests generate, proportionally
     // fewer (at least one) before a shorter prefill unit and more before a longer one. A decode
     // round takes tens of milliseconds and a chunk hundreds, so strict alternation (1) leaves
@@ -922,9 +958,11 @@ struct EngineOptions {
     // runs about twice as fast (ops/linear_swiglu/q4cublas/w4_cublas_prefill.h) and is a further
     // quality trade on top of prefill_a8 -- hence off by default. Its dequantise pass is
     // weight-sized, so it wants a large prefill_chunk to amortise; the two belong together.
+    // The Qwen3.5 core's Q4 and Q5 weights and Muse Glimmer's NVFP4 blocks have this route.
     bool prefill_cublas                    = false;
     // Lossy prompt routes a family offers past its defaults, off by default (--fast-prefill).
-    // Qwen3.5 core: prefill_cublas. Mistral 5: a prompt's dense products of its text layers (not
+    // Qwen3.5 core and Muse Glimmer: prefill_cublas (Muse on Turing and Ampere; on Ada its int8
+    // tensor cores, which cost less). Mistral 5: a prompt's dense products of its text layers (not
     // the router's) run on the MMQ integer kernels, the weights rounded to Q8_0 and the inputs to
     // Q8_1, on every card but Volta. Decode and the other families are unchanged.
     // docs/maintainer/quality-trade-experiments.md has the costs.
@@ -971,6 +1009,9 @@ struct EngineOptions {
     // Largest merged-token count one media item may occupy; larger media is downscaled at
     // preprocessing. Also bounds the overlay window.
     std::uint32_t vision_max_merged_tokens = 16384;
+    // Nonzero: an image of fewer merged tokens is enlarged to about this many before the tower, so
+    // that small text and small marks span more of it. Zero keeps the release's own minimum.
+    std::uint32_t vision_min_merged_tokens = 0;
     bool vision_adaptive_video             = false;
     // The tower's rows of an image or a video unit stay in the prepared-media cache
     // (media_cache_bytes) for later requests, under any prompt.

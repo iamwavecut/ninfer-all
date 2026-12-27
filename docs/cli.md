@@ -79,7 +79,7 @@ at most 64 characters, or the last 2,048 do so with their numbers masked while e
 keeps its own step and one of them moves (a loop that counts, `'time1','time2',...`; a counter
 beside values that change otherwise is an enumeration and does not fire). `conclude` stops
 instead when the output left cannot hold the control span and one more token (Inkling 2 closes its
-thinking block with the guidance and `<|end_message|>`, Flint its `<think>` block with the guidance
+thinking block with the guidance, `<|end_message|>` and `<|message_model|>`, Flint its `<think>` block with the guidance
 and `</think>`, Gemma 4 its thought channel with the guidance and `<channel|>`, Mistral 5 Nano its `[THINK]` block
 with the guidance and `[/THINK]`, Muse Glimmer its `self` message with the guidance, `<|eom|>`
 and `<|start|>assistant`). The run summary

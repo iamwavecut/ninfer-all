@@ -239,6 +239,9 @@ struct ExecutorMemory {
     // Device memory of the positions that no sequence had reached when startup ended, available to
     // the expert cache until one does: in neither state_bytes nor workspace_bytes.
     std::uint64_t growing_bytes = 0;
+    // A buffer for a layer's experts that prompts take from that memory while they run, where the
+    // device had no room for one beside every context.
+    std::uint64_t borrowed_pool_bytes = 0;
     // With ExecutorOptions::context_capacity: the pages of 64 positions the shared store holds;
     // 0 without one.
     std::uint32_t context_pages = 0;

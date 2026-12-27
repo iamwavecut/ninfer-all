@@ -654,14 +654,20 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
         logger_->info("embedding | pinned host memory, read in place");
     }
     if (memory.kv_host_tier_pages != 0) {
-        logger_->info("KV host tier | last {} pages ({} tokens) in {} of pinned host memory, read "
-                      "in place",
+        logger_->info("KV host tier | last {} pages ({} tokens) in {} of pinned host memory",
                       memory.kv_host_tier_pages,
                       memory.kv_capacity_page_groups == 0
                           ? std::uint64_t{0}
                           : std::uint64_t(memory.kv_host_tier_pages) * memory.kv_capacity /
                                 memory.kv_capacity_page_groups,
                       product::format_pretty_bytes(memory.kv_host_tier_bytes));
+    }
+    if (engine.kv_recall.enabled()) {
+        logger_->info("KV recall | a decode step reads the last {} tokens and the {} older ones "
+                      "its queries weigh most, by an index of {}",
+                      product::format_pretty_count(ninfer::kKvRecallRecentTokens),
+                      product::format_pretty_count(engine.kv_recall.tokens),
+                      product::format_pretty_bytes(memory.kv_recall_index_bytes));
     }
 
     const std::string& architecture = service.load_summary().architecture;

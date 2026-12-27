@@ -20,7 +20,7 @@ model=''; memory=''; ask=1; start=1
 while (( $# )); do
   case "$1" in
     -h|--help) sed -n '4,16s/^# \{0,1\}//p' "${BASH_SOURCE[0]}"; exit 0 ;;
-    --gpu-memory-gib) memory="${2:?--gpu-memory-gib needs a number}"; shift ;;
+    --gpu-memory-gib) memory="${2:?--gpu-memory-gib needs a number}"; memory="${memory/,/.}"; shift ;;
     --yes) ask=0 ;;
     --no-start) start=0 ;;
     -*) printf 'Unknown option: %s\n' "$1" >&2; exit 2 ;;

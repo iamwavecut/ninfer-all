@@ -1,7 +1,9 @@
 #include "text/exact_json.h"
 
+#include <cstddef>
 #include <iostream>
 #include <string>
+#include <vector>
 
 // The numbers that a 64-bit integer or a double cannot hold keep their digits; everything else is
 // what Json::parse gives.
@@ -36,6 +38,28 @@ int main() {
         if (!parse_exact_json(text).is_discarded()) {
             ++failures;
             std::cerr << text << " was accepted\n";
+        }
+    }
+    const auto nested = [](std::size_t levels, const std::string& inside) {
+        return std::string(levels, '[') + inside + std::string(levels, ']');
+    };
+    // Brackets in strings nest nothing, behind any number of backslashes and quotes.
+    for (const std::string& text :
+         {nested(kMaxJsonNesting, "1"), Json(std::string(1000, '[')).dump(),
+          nested(kMaxJsonNesting - 1, Json("\\\"[{" + std::string(500, '{')).dump() + ",[]"),
+          Json(std::vector<int>(1000)).dump()}) {
+        if (nests_too_deep(text) || parse_exact_json(text) != Json::parse(text)) {
+            ++failures;
+            std::cerr << "refused as too deep: " << text.substr(0, 200) << '\n';
+        }
+    }
+    for (const std::string& text :
+         {nested(kMaxJsonNesting + 1, "1"), nested(100000, ""),
+          "[" + Json("\\").dump() + "," + nested(kMaxJsonNesting, "") + "]",
+          "[" + Json("\"").dump() + "," + nested(kMaxJsonNesting, "{}") + "]"}) {
+        if (!nests_too_deep(text) || !parse_exact_json(text).is_discarded()) {
+            ++failures;
+            std::cerr << "accepted at " << text.size() << " bytes: " << text.substr(0, 200) << '\n';
         }
     }
     if (exact_number(Json(7)) || exact_number(parse_exact_json("7")) ||

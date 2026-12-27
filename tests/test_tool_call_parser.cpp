@@ -19,6 +19,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -586,6 +587,19 @@ int test_composed_schema_types() {
     failures += check_parameter_schema_mismatch(
         contract, "count", "7.5", "7.5",
         "fractional anyOf integer/null mismatch was not structured");
+
+    // OpenAPI 3.0's nullable.
+    const auto nullable =
+        contract_for("configure", Json{{"text", Json{{"type", "string"}, {"nullable", true}}},
+                                       {"count", Json{{"type", "integer"}, {"nullable", true}}},
+                                       {"word", Json{{"type", "string"}, {"nullable", false}}}});
+    const auto nulls = fi::parse_qwen_tool_call_output(
+        tool_call("configure", {{"text", "null"}, {"count", "null"}, {"word", "null"}}), 64,
+        nullable);
+    failures += check(nulls.tool_calls.size() == 1 &&
+                          Json::parse(nulls.tool_calls.front().arguments_json) ==
+                              Json{{"text", nullptr}, {"count", nullptr}, {"word", "null"}},
+                      "a nullable parameter was not read as null");
     return failures;
 }
 
@@ -614,6 +628,11 @@ int test_types_through_references_and_lists() {
               {"mode_or_count", Json{{"anyOf", Json::array({mode, Json{{"type", "integer"}}})}}},
               {"text_or_count",
                Json{{"anyOf", Json::array({mode, ref, Json{{"type", "integer"}}})}}},
+              {"paths", Json{{"anyOf", Json::array({ref, Json{{"type", "array"}}})}}},
+              {"body", Json{{"type", Json::array({"string", "object", "null"})}}},
+              {"flag", Json{{"type", Json::array({"boolean", "string"})}}},
+              {"any",
+               Json{{"type", Json::array({"string", "number", "boolean", "array", "object"})}}},
               {"loop", Json{{"$ref", "#/$defs/Loop"}}},
               {"tree", Json{{"$ref", "#/$defs/Tree"}}},
               {"missing", Json{{"$ref", "#/$defs/None"}}}}}};
@@ -631,25 +650,44 @@ int test_types_through_references_and_lists() {
     };
 
     int failures = 0;
-    for (const Case& item : std::vector<Case>{{"id", "2026", "2026"},
-                                              {"id", " a ", " a "},
-                                              {"optional_id", "2026", "2026"},
-                                              {"optional_id", "null", nullptr},
-                                              {"wrapped_id", "true", "true"},
-                                              {"listed", "2026", "2026"},
-                                              {"fixed", "7", "7"},
-                                              {"count", "2", 2},
-                                              {"mode_or_count", "auto", "auto"},
-                                              {"mode_or_count", "2", "2"},
-                                              {"mode_or_count", "3", 3},
-                                              {"mode_or_count", "other", "other"},
-                                              {"text_or_count", "3", "3"},
-                                              {"loop", "7", 7},
-                                              {"tree", "7", 7},
-                                              {"missing", "7", 7},
-                                              {"base", "7", "7"},
-                                              {"left", "7", "7"},
-                                              {"right", "7", 7}}) {
+    for (const Case& item :
+         std::vector<Case>{{"id", "2026", "2026"},
+                           {"id", " a ", " a "},
+                           {"optional_id", "2026", "2026"},
+                           {"optional_id", "null", nullptr},
+                           {"wrapped_id", "true", "true"},
+                           {"listed", "2026", "2026"},
+                           {"fixed", "7", "7"},
+                           {"count", "2", 2},
+                           {"mode_or_count", "auto", "auto"},
+                           {"mode_or_count", "2", "2"},
+                           {"mode_or_count", "3", 3},
+                           {"mode_or_count", "other", "other"},
+                           {"text_or_count", "3", "3"},
+                           {"paths", "a.txt", "a.txt"},
+                           {"paths", "[\"a\", \"b\"]", {"a", "b"}},
+                           {"paths", " [1]\n", {1}},
+                           {"paths", "[a, b]", "[a, b]"},
+                           {"paths", "[1] and [2]", "[1] and [2]"},
+                           {"paths", "{\"a\":1}", "{\"a\":1}"},
+                           {"paths", "true", "true"},
+                           {"body", "{\"a\":[1]}", Json{{"a", {1}}}},
+                           {"body", "[1]", "[1]"},
+                           {"body", "{\"a\":", "{\"a\":"},
+                           {"body", "null", nullptr},
+                           {"flag", "false", false},
+                           {"flag", "False", "False"},
+                           {"flag", "\"false\"", "\"false\""},
+                           {"any", "[]", Json::array()},
+                           {"any", "true", true},
+                           {"any", "1.10", "1.10"},
+                           {"any", "123456789012345678901", "123456789012345678901"},
+                           {"loop", "7", 7},
+                           {"tree", "7", 7},
+                           {"missing", "7", 7},
+                           {"base", "7", "7"},
+                           {"left", "7", "7"},
+                           {"right", "7", 7}}) {
         const auto parsed = fi::parse_qwen_tool_call_output(
             tool_call("f", {{item.name, item.text}}), 64, *contract);
         const Json value = parsed.tool_calls.size() == 1
@@ -777,6 +815,17 @@ int test_schema_mismatches_remain_structured() {
     failures += check_parameter_schema_mismatch(
         contract, "array_value", "['a', None]", "\"['a', None]\"",
         "Python array mismatch was not preserved for client validation");
+    // The arguments nest 128 levels at most, as a request's JSON does.
+    const std::string deep = std::string(128, '[') + std::string(128, ']');
+    failures += check_parameter_schema_mismatch(contract, "array_value", deep, '"' + deep + '"',
+                                                "an array of 128 levels was not kept as text");
+    const std::string whole = deep.substr(1, 254);
+    const auto parsed       = fi::parse_qwen_tool_call_output(
+        tool_call("configure", {{"array_value", whole}}), 64, contract);
+    failures +=
+        check(parsed.tool_calls.size() == 1 && Json::parse(parsed.tool_calls[0].arguments_json) ==
+                                                   Json{{"array_value", Json::parse(whole)}},
+              "an array of 127 levels was not read");
     return failures;
 }
 
@@ -2018,6 +2067,41 @@ int test_strict_tool_arguments() {
     failures += check(!accepts(final_format, "plan</think>" + call("Paris", "0")),
                       "strict call beside a final format escaped its bound");
 
+    // The forms of schemas that generators write, here a nullable enumeration and bound.
+    const std::vector<std::string> forms{
+        R"({"type":"function","function":{"name":"weather","strict":true,"parameters":{"type":"object","properties":{"city":{"type":["string","null"],"enum":["Oslo",null]},"days":{"type":["integer","null"],"minimum":1}},"required":["city","days"],"additionalProperties":false}}})"};
+    const auto formed         = contract_from_definitions(forms);
+    const auto formed_grammar = compiler.compile_format(fi::tool_call_text_format(*formed));
+    failures += check(accepts(formed_grammar, call("Oslo", "3")) &&
+                          accepts(formed_grammar, call("null", "null")) &&
+                          !accepts(formed_grammar, call("Rome", "3")) &&
+                          !accepts(formed_grammar, call("Oslo", "0")),
+                      "a strict nullable parameter escaped its schema");
+    const auto nulls = fi::parse_qwen_tool_call_output(call("null", "null"), 64, *formed);
+    failures += check(nulls.tool_calls.size() == 1 &&
+                          nulls.tool_calls.front().arguments_json == R"({"city":null,"days":null})",
+                      "strict nulls did not parse back");
+
+    // Text of a strict parameter that is no string of its schema is the value the grammar meant.
+    const std::vector<std::string> mixed{
+        R"({"type":"function","function":{"name":"weather","strict":true,"parameters":{"type":["object","null"],"properties":{"city":{"type":["integer","string"],"pattern":"^[a-z]+$"},"days":{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"string"}},{"$ref":"#/$defs/range"}]}},"required":["city","days"],"$defs":{"range":{"type":"object","properties":{"to":{"type":"integer"}},"required":["to"]}}}}})"};
+    const auto mixed_contract = contract_from_definitions(mixed);
+    const auto mixed_grammar  = compiler.compile_format(fi::tool_call_text_format(*mixed_contract));
+    for (const auto& [city, days, expected] :
+         std::vector<std::tuple<std::string, std::string, std::string>>{
+             {"5", R"(["mon"])", R"({"city":5,"days":["mon"]})"},
+             {"oslo", "[1]", R"({"city":"oslo","days":"[1]"})"},
+             {"oslo", R"({"to":3})", R"({"city":"oslo","days":{"to":3}})"},
+             {"oslo", R"({"to":"3"})", R"({"city":"oslo","days":"{\"to\":\"3\"}"})"},
+             {"oslo", "5", R"({"city":"oslo","days":"5"})"}}) {
+        failures += check(accepts(mixed_grammar, call(city, days)),
+                          "a strict parameter of several types was refused");
+        const auto read = fi::parse_qwen_tool_call_output(call(city, days), 64, *mixed_contract);
+        failures +=
+            check(read.tool_calls.size() == 1 && read.tool_calls.front().arguments_json == expected,
+                  "a strict parameter was read against its schema");
+    }
+
     const std::vector<std::string> unique{
         R"({"type":"function","function":{"name":"tags","strict":true,"parameters":{"type":"object","properties":{"tags":{"type":"array","items":{"type":"string"},"uniqueItems":true}}}}})"};
     bool refused = false;
@@ -2309,6 +2393,49 @@ int check_quoted_values(const TaggedSyntax& syntax) {
     return failures;
 }
 
+// A turn of two calls, cut at every byte: a call runs once its closing tag stands, and the text of
+// the one that the cut fell into joins the content.
+template <typename Decoder>
+int check_cut_turns(const TaggedSyntax& syntax) {
+    const auto contract = output_contract_for(
+        "write", Json{{"path", {{"type", "string"}}}, {"text", {{"type", "string"}}}});
+    const bool blocks       = !syntax.block_open.empty();
+    const std::string whole = syntax.call({{"path", "p"}, {"text", "t"}});
+    const std::string call =
+        blocks ? whole.substr(syntax.block_open.size(),
+                              whole.size() - syntax.block_open.size() - syntax.block_close.size())
+               : whole;
+    const std::string turn = syntax.block_open + call + call + (blocks ? syntax.block_close : "");
+    // Where the closing tags of the two calls end; white space behind one is no part of it.
+    const std::size_t tail  = call.size() - 1 - call.find_last_not_of('\n');
+    const std::size_t first = syntax.block_open.size() + call.size() - tail;
+    int failures            = 0;
+    for (std::size_t size = 0; size <= turn.size(); ++size) {
+        const std::size_t calls = size < first ? 0 : size < first + call.size() ? 1 : 2;
+        const std::string text  = turn.substr(0, size);
+        Decoder decoder(contract);
+        std::string content = decoder.feed(text);
+        const auto terminal = decoder.finish(false);
+        content += terminal.content;
+        const std::size_t begin = syntax.block_open.size() + calls * call.size();
+        std::string left        = size > begin ? text.substr(begin) : "";
+        if (blocks && (calls == 2 || syntax.block_close.starts_with(left))) { left.clear(); }
+        const std::string expected = calls == 0     ? text
+                                     : left.empty() ? ""
+                                                    : syntax.block_open + left;
+        // The opener of a block takes the white space behind it along.
+        const auto bare = [](std::string value) {
+            std::erase(value, '\n');
+            return value;
+        };
+        failures += check(terminal.tool_calls.size() == calls && bare(content) == bare(expected),
+                          syntax.name + ", a turn cut to \"" + text +
+                              "\": " + std::to_string(terminal.tool_calls.size()) +
+                              " calls and \"" + content + "\"");
+    }
+    return failures;
+}
+
 // A number that a 64-bit integer or a double cannot hold keeps its digits in every family's calls.
 template <class Decoder>
 int check_wide_numbers(const char* name, const std::string& call, const std::string& arguments) {
@@ -2464,8 +2591,13 @@ int test_foreign_calls() {
     return failures;
 }
 
-int test_quoted_values_of_tagged_syntaxes() {
-    return check_quoted_values<fi::FlintToolCallDecoder>(
+template <typename Decoder>
+int check_tagged_syntax(const TaggedSyntax& syntax) {
+    return check_quoted_values<Decoder>(syntax) + check_cut_turns<Decoder>(syntax);
+}
+
+int test_tagged_syntaxes() {
+    return check_tagged_syntax<fi::FlintToolCallDecoder>(
                {.name        = "Flint",
                 .call_open   = std::string(fi::kFlintCallOpen),
                 .key_open    = std::string(fi::kFlintKeyOpen),
@@ -2473,7 +2605,7 @@ int test_quoted_values_of_tagged_syntaxes() {
                 .value_open  = std::string(fi::kFlintValueOpen),
                 .value_close = std::string(fi::kFlintValueClose),
                 .block_close = std::string(fi::kFlintCallClose)}) +
-           check_quoted_values<fi::Hy4ToolCallDecoder>(
+           check_tagged_syntax<fi::Hy4ToolCallDecoder>(
                {.name        = "Hy4",
                 .block_open  = std::string(fi::kHy4CallsOpen),
                 .call_open   = std::string(fi::kHy4CallOpen),
@@ -2483,7 +2615,7 @@ int test_quoted_values_of_tagged_syntaxes() {
                 .value_close = std::string(fi::kHy4ValueClose),
                 .call_close  = std::string(fi::kHy4CallClose),
                 .block_close = std::string(fi::kHy4CallsClose)}) +
-           check_quoted_values<fi::DeepSeekToolCallDecoder>(
+           check_tagged_syntax<fi::DeepSeekToolCallDecoder>(
                {.name        = "DeepSeek",
                 .block_open  = std::string(fi::kDeepSeekCallsOpen) + "\n",
                 .call_open   = std::string(fi::kDeepSeekInvokeOpen),
@@ -2494,7 +2626,7 @@ int test_quoted_values_of_tagged_syntaxes() {
                 .value_close = std::string(fi::kDeepSeekParameterClose),
                 .call_close  = "\n" + std::string(fi::kDeepSeekInvokeClose) + "\n",
                 .block_close = std::string(fi::kDeepSeekCallsClose)}) +
-           check_quoted_values<fi::MuseToolCallDecoder>(
+           check_tagged_syntax<fi::MuseToolCallDecoder>(
                {.name        = "Muse",
                 .block_open  = std::string(fi::kMuseCallsOpen) + "\n",
                 .call_open   = std::string(fi::kMuseInvokeOpen),
@@ -2728,7 +2860,7 @@ int main() {
     int failures = 0;
     failures += test_code_quotes_of_every_dialect();
     failures += test_open_example_before_a_call();
-    failures += test_quoted_values_of_tagged_syntaxes();
+    failures += test_tagged_syntaxes();
     failures += test_duplicate_parameter_keeps_last_value();
     failures += test_constrained_tool_envelope();
     failures += test_strict_tool_arguments();

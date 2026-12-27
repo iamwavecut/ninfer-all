@@ -137,7 +137,7 @@ InputBasis gdn_norm_control(const Tensor& residual, const Tensor& norm, float ep
                             const GdnParameters& parameters, Tensor& hidden, Tensor& g,
                             Tensor& beta, WorkspaceArena& workspace,
                             DeviceExecutionView execution, void* vector_input, bool transposed) {
-    const Tensor& signs = projection_signs(parameters.projection);
+    const HadamardSigns& signs = projection_signs(parameters.projection);
     if (const auto* pair = std::get_if<ops::PairedProjectionWeights>(&parameters.control)) {
         if (rotated(signs)) {
             ops::gdn_norm_gating_proj_rotated(residual, norm, epsilon, pair->first, pair->second,

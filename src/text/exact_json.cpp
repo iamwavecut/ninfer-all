@@ -104,7 +104,30 @@ void write(const Json& value, Json::error_handler_t errors, std::string& out) {
 
 } // namespace
 
+bool nests_too_deep(std::string_view json, std::size_t levels) noexcept {
+    std::size_t depth = 0;
+    for (std::size_t i = 0; i < json.size(); ++i) {
+        const char c = json[i];
+        if (c == '[' || c == '{') {
+            if (++depth > levels) { return true; }
+        } else if (c == ']' || c == '}') {
+            if (depth > 0) { --depth; }
+        } else if (c == '"') {
+            // To the string's end: a quote behind an even number of backslashes
+            for (++i;; ++i) {
+                i = json.find('"', i);
+                if (i == std::string_view::npos) { return false; }
+                std::size_t escapes = 0;
+                while (json[i - 1 - escapes] == '\\') { ++escapes; }
+                if (escapes % 2 == 0) { break; }
+            }
+        }
+    }
+    return false;
+}
+
 Json parse_exact_json(std::string_view text) {
+    if (nests_too_deep(text)) { return Json(Json::value_t::discarded); }
     Builder builder;
     if (!Json::sax_parse(text.begin(), text.end(), &builder)) {
         return Json(Json::value_t::discarded);

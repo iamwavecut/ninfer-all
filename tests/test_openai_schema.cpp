@@ -1095,6 +1095,37 @@ int test_messages_and_media() {
     return failures;
 }
 
+// JSON inside a string of the request, which the body's own limit does not see.
+int test_deep_json_in_strings() {
+    const auto nested = [](std::size_t levels) {
+        std::string text = "1";
+        for (std::size_t i = 0; i < levels; ++i) { text = "{\"a\":" + text + "}"; }
+        return text;
+    };
+    const auto history = [&](std::size_t levels) {
+        Json body        = base_request();
+        body["messages"] = Json::array(
+            {Json{{"role", "user"}, {"content", "go"}},
+             Json{{"role", "assistant"},
+                  {"content", nullptr},
+                  {"tool_calls",
+                   Json::array({Json{
+                       {"id", "a"},
+                       {"type", "function"},
+                       {"function", Json{{"name", "probe"}, {"arguments", nested(levels)}}}}})}},
+             Json{{"role", "tool"}, {"tool_call_id", "a"}, {"content", "ok"}}});
+        return api_error([&] { (void)parse(std::move(body)); });
+    };
+    int failures = check(history(128).message == "no exception", "128 levels of arguments");
+    for (const std::size_t levels : {std::size_t{129}, std::size_t{100000}}) {
+        const ApiError error = history(levels);
+        failures +=
+            check(error.status == 400 && error.message.find("128 levels") != std::string::npos,
+                  "arguments nested " + std::to_string(levels) + " deep: " + error.message);
+    }
+    return failures;
+}
+
 // The results after an assistant message take the order of its calls; results that do not each name
 // a different call of that message keep the order they arrived in.
 int test_tool_result_order() {
@@ -1995,7 +2026,7 @@ int main() {
     failures += test_tools();
     failures += test_tool_name_diagnostics();
     failures += test_messages_and_media();
-    failures += test_tool_result_order();
+    failures += test_deep_json_in_strings() + test_tool_result_order();
     failures += test_reasoning_and_extensions();
     failures += test_stops_and_ranges();
     failures += test_bad_words();

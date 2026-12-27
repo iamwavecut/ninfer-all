@@ -262,6 +262,7 @@ private:
 [[nodiscard]] std::vector<double> default_expert_split(const artifact::Reader& reader,
                                                        const LoadOptions& options,
                                                        std::span<const std::uint64_t> free_bytes,
-                                                       std::span<const double> speed);
+                                                       std::span<const double> speed,
+                                                       std::optional<std::uint64_t> reserve = {});
 
 } // namespace ninfer::models::gemma4

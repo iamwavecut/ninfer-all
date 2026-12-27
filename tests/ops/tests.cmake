@@ -17,6 +17,8 @@ set(ninfer_op_tests
   moe_experts
   moe_experts_gguf
   moe_latent_gguf
+  moe_stq_rows
+  code_rows
   moe_experts_native
   moe_expert_prefetch
   rmsnorm
@@ -43,6 +45,7 @@ set(ninfer_op_tests
   target_logprobs
   readout_logprobs
   paged_kv_window
+  kv_recall
   logprob_topk
   position)
 foreach(op IN LISTS ninfer_op_tests)
@@ -52,6 +55,11 @@ foreach(op IN LISTS ninfer_op_tests)
 endforeach()
 target_include_directories(ninfer_moe_experts_gguf_test PRIVATE
   "${PROJECT_SOURCE_DIR}/third_party/ggml-quants/src")
+
+# The rotations of the product's own kernels and of the vendored OrbitQuant library, bit for bit.
+ninfer_add_op_test(ninfer_hadamard_rpbh_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_hadamard_rpbh.cpp"
+  LIBRARIES ninfer_ops ninfer_orbitquant_stq)
 
 ninfer_add_op_test(ninfer_cublas_call_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cublas_call.cpp"

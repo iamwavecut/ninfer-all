@@ -31,10 +31,14 @@
 // on every CPU of the quota throttled the process in 208 of 211 scheduling periods while it
 // decoded, and 59 threads decoded Flash-Next 1.7-4.2% slower than 8, 16, 24 or 32. On a Core Ultra
 // 7 270K Plus (24 cores without siblings, a 23-CPU quota) 11 threads decoded Qwen4-35B-A3B at 165
-// tokens per second, 20 at 176 and 24 at 60. A thread that drives the GPU pinned to the first core
-// shares it with the spinning service thread: Flash-Next's wide calls pinned the executor's thread
-// that way, and eight requests on host experts decoded 8 instead of 95 tokens per second on an RTX
-// A6000.
+// tokens per second, 20 at 176 and 24 at 60. A quota counts time, not siblings, so a small one
+// leaves room for more threads than its share of the cores: with 5.76 of a six-core i7-4930K's 12
+// CPUs that model decoded at 65 tokens per second with 2 threads, 71 with 4 and 67 with 5, and with
+// a quota of 30 CPUs Flash-Next decoded 3-8% faster with 22 threads than with 15. A six-core
+// i5-9600K with a quota of 2.88 ran Tess 4.5 fastest with 2 threads and slowest with 3. A thread
+// that drives the GPU pinned to the first core shares it with the spinning service thread:
+// Flash-Next's wide calls pinned the executor's thread that way, and eight requests on host experts
+// decoded 8 instead of 95 tokens per second on an RTX A6000.
 
 #include <atomic>
 #include <chrono>
@@ -59,6 +63,8 @@ namespace ninfer {
 // mask and on Linux by the tightest CPU quota of its cgroup and the cgroups above it (a
 // container's, a systemd unit's).
 [[nodiscard]] unsigned usable_cpus();
+// The same with the fraction of the quota.
+[[nodiscard]] double usable_cpu_time();
 
 // That quota in CPUs (cgroup v2 cpu.max, v1 cpu.cfs_quota_us), from the contents of
 // `/proc/self/cgroup` and the cgroup mount `cgroup_root`; empty where no level sets one.
@@ -80,25 +86,68 @@ struct CpuCore {
 // processor the performance cores first, then the efficiency cores.
 [[nodiscard]] std::vector<int> physical_core_cpus();
 
+// Where a core stands: its processor, and the CPUs under its last-level cache, those the process
+// may not use included. Such a cache serves a die or a core complex of an AMD processor and all of
+// most Intel ones. No CPUs where the system does not tell.
+struct CoreCache {
+    long package = 0;
+    std::vector<int> cpus;
+    bool operator==(const CoreCache&) const = default;
+};
+
+[[nodiscard]] CoreCache core_cache(int cpu);
+
 // The CPU numbers of a kernel list, as in "0-7,16".
 [[nodiscard]] std::vector<int> parse_cpu_list(const std::string& list);
 
 // The default thread count of a CPU expert pool, the calling thread included, at least one: one per
-// physical core, as many of them as the process's share of the CPUs it is allowed covers under a
-// quota, and no more than seven eighths of usable_cpus().
-[[nodiscard]] std::uint32_t pool_cpu_count();
+// physical core, with one usable CPU in eight left free. Under a quota one device's pool takes
+// kQuotaPoolThreads cores, or the process's share of the CPUs it is allowed where that is more, and
+// leaves an eighth of the quota and half a CPU free; pools that serve several devices, each of
+// which has threads of its own to run, take the share.
+inline constexpr std::uint32_t kQuotaPoolThreads = 24;
+[[nodiscard]] std::uint32_t pool_cpu_count(std::uint32_t devices = 1);
 
 // The same for `cores` physical cores of `logical` allowed CPUs, of which the process may keep
-// `usable` busy.
+// `usable` busy: less than `logical` under a quota.
 [[nodiscard]] std::uint32_t pool_cpu_count(std::uint32_t cores, std::uint32_t logical,
-                                           std::uint32_t usable);
+                                           double usable, std::uint32_t devices = 1);
 
 // The threads of each of `pools` CPU pools pinned side by side (several devices' expert
-// deliveries), the first pool's first: together what one pool takes alone, `threads` when the
-// caller sizes it (on Windows at most one per physical core, as a pinned pool takes there), else
-// pool_cpu_count(). They divide as evenly as they go; a pool past them has none.
+// deliveries), the first pool's first: together `threads` when the caller sizes them (on Windows at
+// most one per physical core, as a pinned pool takes there), else pool_cpu_count(pools). They
+// divide as evenly as they go; a pool past them has none.
 [[nodiscard]] std::vector<std::uint32_t> shared_pool_threads(std::uint32_t pools,
                                                              std::uint32_t threads);
+
+// Where the pool of a device's disk experts runs. File reads write what its products then read, so
+// both keep to one last-level cache where the processor has several: what one die wrote reaches
+// another only through the link between them. With the experts in the page cache Qwen4-35B-A3B
+// decoded 67-70 tokens per second with 16 threads on a Ryzen 9 9950X (two dies of 8 cores, an RTX
+// 5080), 87-90 with 8 on one die and 65-68 with 4 on each; on an EPYC 7443P (groups of 6 cores, a
+// quota of 11.5 CPUs, an RTX PRO 4000) 46-49 with 9 threads and 50-55 with 6 in one group. On an
+// EPYC 7502 (groups of 4, a Tesla V100) 4 threads were too few: 32 against 38 with 12 to 24. The
+// sockets of two Xeon E5-2673 v4 made no difference, but for the one farther from the GPU and the
+// file's pages, which decoded 36 instead of 45.
+struct FilePoolPlace {
+    std::uint32_t threads = 1;
+    std::vector<int> readers; // the CPUs for the threads that read the files; empty: any
+};
+
+// The place of `threads` workers on the physical cores from `first` on. 0: by default
+// pool_cpu_count(devices), and where the processor has several caches alike, at most the cores
+// under one, if those are kCacheCores or more. The readers keep to the cache whose cores hold every
+// worker, if it has as many CPUs for them.
+inline constexpr std::uint32_t kCacheCores = 6;
+[[nodiscard]] FilePoolPlace file_pool_place(std::uint32_t threads, std::uint32_t first = 0,
+                                            std::uint32_t devices = 1);
+// The same for the `caches` of physical_core_cpus(), with the CPUs the process may use, and a
+// default of `most` threads.
+[[nodiscard]] FilePoolPlace file_pool_place(std::span<const CoreCache> caches, std::uint32_t most,
+                                            std::uint32_t threads, std::uint32_t first);
+
+// Keeps the calling thread on `cpus`; false where it cannot.
+bool keep_on(std::span<const int> cpus);
 
 // `total` threads divided among `pools` pools as evenly as they go, the first pools' first.
 [[nodiscard]] std::vector<std::uint32_t> divide_pool_threads(std::uint32_t pools,

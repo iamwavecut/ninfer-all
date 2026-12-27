@@ -6,6 +6,8 @@
 // until it goes out of scope. Let one live over the launches it serves and no longer, and open no
 // second one for the same device meanwhile.
 
+#include "../../core/device_buffer.h"
+
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 
@@ -26,7 +28,7 @@ struct CublasModes {
 
 class CublasCall {
 public:
-    // Throws where cuBLAS cannot start.
+    // Throws where cuBLAS cannot start: DeviceMemoryExhausted where its handle lacks memory.
     explicit CublasCall(cudaStream_t stream, CublasModes modes = {})
         : CublasCall(shared(), stream, modes, true) {}
 
@@ -81,7 +83,9 @@ private:
 
     // The first product may come inside a stream capture. The handle allocates its workspace as it
     // is created, which the capture's global mode forbids, so this thread relaxes the mode for the
-    // call; captured products then use that workspace and allocate nothing.
+    // call. Captured products do not use that workspace: cublasSetStream returns the handle to its
+    // default pool, from which each of them takes memory nodes of its own in the graph, at most
+    // 32 MiB a device together.
     static void start(Device& device, bool required) {
         cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
         check(cudaThreadExchangeStreamCaptureMode(&mode), "cudaThreadExchangeStreamCaptureMode");
@@ -89,6 +93,13 @@ private:
         check(cudaThreadExchangeStreamCaptureMode(&mode), "cudaThreadExchangeStreamCaptureMode");
         if (created == CUBLAS_STATUS_SUCCESS) { return; }
         device.handle = nullptr;
+        if (required && created == CUBLAS_STATUS_ALLOC_FAILED) {
+            (void)cudaGetLastError();
+            device.given_up = false; // a caller with less in memory may try again
+            throw DeviceMemoryExhausted(
+                std::string("cuBLAS: no device memory left for its handle (cublasCreate: ") +
+                cublasGetStatusString(created) + "); lower --max-context or --max-concurrency");
+        }
         if (required) { check(created, "cublasCreate"); }
         device.given_up = true;
         std::fprintf(stderr,

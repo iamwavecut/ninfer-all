@@ -24,10 +24,16 @@ and an output head reduction):
 
 `HF_DIR` holds the release's `config.json`, `tokenizer.json`, `tokenizer_config.json`,
 `chat_template.jinja` and `generation_config.json` (no weights are read from it).
+
+`--source experts=FOLDER` takes the routed experts from OrbitQuant's calibration of the same model
+(`sources/orbitquant.py`, `ExpertPack`) in place of the GGUF's: STQ rows of 1.5 to 4 bits, of one
+width or of several in a layer, imported as stored. It needs the `orbitquant` package for the tables
+of the experts' input basis.
 """
 
 from __future__ import annotations
 
+from functools import cache
 import json
 import re
 import struct
@@ -41,10 +47,12 @@ from tools.artifact.formats import GGUF_FORMATS_BY_TYPE
 from .gguf_blocks import (assign_matrix, expert_gate_up, fp32_source, matrix_source, refuse_rotated,
                           table_digest, table_source as gguf_table_source,
                           with_stored_experts)
-from .methods import cast_direct, import_encoded
+from .methods import cast_direct
+from .orbitquant import input_basis
 from .resources import _dump_json, _normalize_added_decoder, token_domain
 from .sources.gguf import GGUFFile
 from .sources.logical import LogicalSource
+from .sources.orbitquant import ExpertPack
 from .ternary import rows
 
 ARCHITECTURES = ("HYV4FlashForConditionalGeneration", "HYV4FlashForCausalLM")
@@ -374,8 +382,10 @@ def table_source(table: GGUFFile, total_rows: int, head_dim: int) -> LogicalSour
 
 
 def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram"),
-                engram: GGUFFile | None = None, resource_overrides=None):
-    """Build Hy4-Flash's logical Model for `text`, `engram`, or `text,engram`."""
+                engram: GGUFFile | None = None, resource_overrides=None,
+                experts: ExpertPack | None = None):
+    """Build Hy4-Flash's logical Model for `text`, `engram`, or `text,engram`. `experts` replaces the
+    GGUF's routed experts with OrbitQuant's STQ rows of the same model's."""
 
     from .model import Model, Parameter
 
@@ -552,9 +562,15 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
                 vector(m + "router_bias", g + "exp_probs_b.bias", (e,))
             matrix(m + "routed_down", g + "ffn_routed_down.weight", (lat, h), (m + "input",))
             matrix(m + "routed_up", g + "ffn_routed_up.weight", (h, lat), (m + "routed_out",))
-            for name, rows, source in expert_banks(gguf, i, e, w, lat):
-                matrix(m + name, None, (e * rows, lat), (m + "routed_in",), source)
-            matrix(m + "down", g + "ffn_down_exps.weight", (e * lat, w), (m + "product",))
+            if experts is not None:
+                matrix(m + "gate_up", None, (e * 2 * w, lat), (m + "routed_in",),
+                       experts.matrix(i, "gate_up", (e * 2 * w, lat)))
+                matrix(m + "down", None, (e * lat, w), (m + "product",),
+                       experts.matrix(i, "down", (e * lat, w)))
+            else:
+                for name, rows, source in expert_banks(gguf, i, e, w, lat):
+                    matrix(m + name, None, (e * rows, lat), (m + "routed_in",), source)
+                matrix(m + "down", g + "ffn_down_exps.weight", (e * lat, w), (m + "product",))
             matrix(m + "shared_gate", g + "ffn_gate_shexp.weight", (s, h), (m + "input",))
             matrix(m + "shared_up", g + "ffn_up_shexp.weight", (s, h), (m + "input",))
             matrix(m + "shared_down", g + "ffn_down_shexp.weight", (h, s), (m + "shared_product",))
@@ -563,15 +579,35 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
 
 
 def hy4_flash_gguf(model, recipe, sources):
-    """Every matrix keeps its GGUF blocks (or BF16 if stored unquantized); vectors are FP32."""
+    """Every matrix keeps its GGUF blocks (or BF16 if stored unquantized); vectors are FP32. With the
+    source `experts` the routed experts are OrbitQuant's STQ rows, as stored, and their Uses carry the
+    tables that take an input into the rows' basis."""
 
     if "text" in model.components:
         if model.components["text"]["config"].get("architectures") != [CANONICAL_ARCHITECTURE]:
             raise ValueError("the hy4_flash_gguf recipe requires a Hy4-Flash model")
+    experts = sources.get("experts") if "text" in model.components else None
+
+    @cache
+    def basis(width):
+        tables = input_basis(experts.basis_config(), width)
+        permutation, signs = tables["rpbh_permutation"], tables["rpbh_signs"]
+        rounds, _, block = signs.shape
+        experts.check_basis(rounds, block, permutation.data, signs.data)
+        return tables
+
     formats = {}
     for name, parameter in model.parameters.items():
         if parameter.direct_format == "fp32" and not parameter.projection:
             recipe.assign(name, format="fp32", method=cast_direct, source=parameter.source)
+            continue
+        if experts is not None and name.endswith(("/moe/gate_up", "/moe/down")):
+            _, _, layer, _, bank = name.split("/")
+            recipe.scatter(name, [(rows.format, rows.source, rows.runs())
+                                  for rows in experts.bank(int(layer), bank, parameter.shape)])
+            recipe.assign(name, activation_policy="AllowA8")
+            for input_name in parameter.inputs:
+                recipe.use(name, input_name, auxiliaries=basis(parameter.shape[1]))
             continue
         formats[name] = assign_matrix(recipe, name, parameter.source,
                                       "AllowA8" if parameter.projection else None)

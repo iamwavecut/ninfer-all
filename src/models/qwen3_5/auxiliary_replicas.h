@@ -1,15 +1,16 @@
 #pragma once
 
-// Per-device copies of the auxiliaries a weight's Uses read: input-column gathers and Hadamard sign
-// vectors. An artifact stores one object for every Use with the same auxiliary value (one gather
-// serves every Gated DeltaNet output projection of a GGUF import), and one object is materialized
-// on one device -- rank 0, since nothing places an auxiliary with a layer. A pipeline stage whose
-// weights read such an auxiliary gets its own copy, so no Use reads another GPU's memory, which a
-// device without peer access cannot address.
+// Per-device copies of the auxiliaries a weight's Uses read: input-column gathers, Hadamard sign
+// vectors and the tables of an STQ matrix's input basis. An artifact stores one object for every
+// Use with the same auxiliary value (one gather serves every Gated DeltaNet output projection of a
+// GGUF import), and one object is materialized on one device -- rank 0, since nothing places an
+// auxiliary with a layer. A pipeline stage whose weights read such an auxiliary gets its own copy,
+// so no Use reads another GPU's memory, which a device without peer access cannot address.
 
 #include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/tensor.h"
+#include "core/weight.h"
 #include "core/weight_view.h"
 #include "models/qwen3_5/weights.h"
 
@@ -26,9 +27,13 @@ public:
     // Copies every auxiliary to each rank whose weights read it from another rank.
     AuxiliaryReplicas(std::span<const BoundWeight> bound, DeviceContext& device);
 
-    // The auxiliary `id` of `bound`, a 1-D tensor in the memory of device `rank`.
+    // The auxiliary `id` of `bound`, as a 1-D tensor in the memory of device `rank`.
     [[nodiscard]] Tensor on_rank(std::span<const BoundWeight> bound, WeightId id,
                                  std::size_t rank) const;
+
+    // The input basis `basis` of an STQ matrix on device `rank`, its tables from the same place.
+    [[nodiscard]] RpbhInput rpbh_input(std::span<const BoundWeight> bound, const RpbhUse& basis,
+                                       std::size_t rank) const;
 
     [[nodiscard]] std::size_t copies() const noexcept { return copies_.size(); }
 

@@ -6,6 +6,7 @@
 #include "serve/generation_service.h"
 #include "serve/request.h"
 #include "serve/text_completion.h"
+#include "serve/translate.h"
 
 #include <nlohmann/json.hpp>
 
@@ -70,6 +71,17 @@ void prompt_forms() {
     const auto listed = parse(R"({"prompt": ["only"]})");
     expect(listed.generation.raw_prompt->front().text == "only",
            "a list of one string prompt is that prompt");
+    // The model's reasoning and calls are text of a raw completion; a grammar follows the family's
+    // markers, so constrained output keeps them.
+    const auto plain = [](const TextCompletionRequest& request) {
+        const ServeOptions server;
+        return to_request_options(request.generation, server,
+                                  resolve_prompt_semantics(request.generation, server), true)
+            .output.plain_text;
+    };
+    expect(plain(text) && plain(tokens) &&
+               !plain(parse(R"({"prompt": "Hello", "json_schema": {"type": "object"}})")),
+           "a raw completion returns the model's whole text");
     expect(refusal(R"({"prompt": ["a", "b"]})") == "multiple_prompts_not_supported",
            "several prompts are refused");
     expect(refusal(R"({"prompt": [[1], [2]]})") == "multiple_prompts_not_supported",

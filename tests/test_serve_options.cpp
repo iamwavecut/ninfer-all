@@ -288,6 +288,10 @@ int main() {
         failures += check(fixed.draft_min_joint_p == 0.2F, "server lost joint floor");
         failures += check(!fixed.draft_probes, "server lost --no-draft-probes");
         failures += check(fixed.draft_gemv_order, "server lost --draft-gemv-order");
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--spec", "dflash2",
+                                 "--batch-draft-tokens", "4,3,0"}).speculative.batch_draft_tokens ==
+                              std::vector<std::uint32_t>{4, 3, 0},
+                          "server lost --batch-draft-tokens");
         // A context lookup's rounds take a width of their own; --draft-tokens is a drafter's.
         const auto lookup = parse({"ninfer-serve", "model.ninfer", "--lookup-ngram", "4",
                                    "--lookup-draft-tokens", "127"}).speculative;
@@ -303,6 +307,10 @@ int main() {
               std::vector<std::string>{"--spec", "mtp", "--draft-gemv-order"},
               std::vector<std::string>{"--spec", "dflash2", "--adaptive-mtp", "--draft-gemv-order"},
               std::vector<std::string>{"--spec", "mtp", "--draft-tree", "15"},
+              std::vector<std::string>{"--spec", "mtp", "--batch-draft-tokens", "3"},
+              std::vector<std::string>{"--spec", "dflash2", "--batch-draft-tokens", "16"},
+              std::vector<std::string>{"--spec", "dflash2", "--batch-draft-tokens", "3,"},
+              std::vector<std::string>{"--spec", "dflash2", "--batch-draft-tokens", "-1"},
               std::vector<std::string>{"--spec", "dflash2", "--draft-tree", "15", "--draft-min-p", "0.5"},
               std::vector<std::string>{"--spec", "dflash2", "--draft-min-p", "0.4",
                                        "--draft-min-joint-p", "0.2"},
@@ -349,6 +357,14 @@ int main() {
             (void)parse({"ninfer-serve", "model.ninfer", "--kv-host-mib", "lots"});
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "server accepted an invalid --kv-host-mib");
+        rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--kv-recall", "-1"});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected && !parse({"ninfer-serve", "model.ninfer"}).kv_recall.enabled() &&
+                              parse({"ninfer-serve", "model.ninfer", "--kv-recall", "2048"})
+                                      .kv_recall.tokens == 2048,
+                          "server did not default --kv-recall off, keep it or refuse a bad one");
     }
     failures += check(!parse({"ninfer-serve", "model.ninfer", "--expert-residency", "host"})
                                .hybrid_experts.dma_share.has_value(),
@@ -393,6 +409,17 @@ int main() {
                           serve_usage_text("ninfer-serve").find("--mistral5-host-numa-kv") !=
                               std::string::npos,
                       "server did not parse and forward the Mistral host-NUMA switch");
+    const ServeOptions fused =
+        parse({"ninfer-serve", "model.ninfer", "--fused-verify-head"});
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).fused_verify_head &&
+                          fused.fused_verify_head &&
+                          make_engine_options(fused).fused_verify_head &&
+                          !parse({"ninfer-serve", "model.ninfer", "--fused-verify-head",
+                                  "--no-fused-verify-head"})
+                               .fused_verify_head &&
+                          serve_usage_text("ninfer-serve").find("--fused-verify-head") !=
+                              std::string::npos,
+                      "server did not parse, help and forward the fused verify-head switch");
     for (const auto* value : {"0", "nan", "auto1"}) {
         bool rejected = false;
         try { (void)parse({"ninfer-serve", "model.ninfer", "--kv-resident", value}); }
@@ -802,23 +829,26 @@ int main() {
                           "serve help omits an accepted prefill or drafting control");
     }
     // The prompt routes and the n-gram reads: lossless ones on by default, each reaching the Engine.
-    failures += check(default_engine.prefill_tail == ninfer::PrefillTail::Exact &&
-                          default_engine.prefill_tail_rows == 0 &&
-                          default_engine.iq1m_expert_matrix && default_engine.ngram_table.dedupe &&
-                          default_engine.ngram_table.read_ahead,
-                      "the exact prefill tail, IQ1_M matrix route or n-gram read savings are off "
-                      "by default in serving");
+    failures +=
+        check(default_engine.prefill_tail == ninfer::PrefillTail::Exact &&
+                  default_engine.prefill_tail_rows == 0 && default_engine.iq1m_expert_matrix &&
+                  !default_engine.first_token_expert_guard && default_engine.ngram_table.dedupe &&
+                  default_engine.ngram_table.read_ahead,
+              "the exact prefill tail, IQ1_M matrix route or n-gram read savings are off "
+              "by default in serving");
     const ninfer::EngineOptions plain = make_engine_options(
         parse({"ninfer-serve", "model.ninfer", "--prefill-tail", "full", "--iq1m-experts", "vector",
-               "--ngram-dedupe", "off", "--ngram-read-ahead", "off"}));
-    failures += check(plain.prefill_tail == ninfer::PrefillTail::Full && !plain.iq1m_expert_matrix &&
+               "--ngram-dedupe", "off", "--ngram-read-ahead", "off", "--bos-expert-guard"}));
+    failures += check(plain.prefill_tail == ninfer::PrefillTail::Full &&
+                          !plain.iq1m_expert_matrix && plain.first_token_expert_guard &&
                           !plain.ngram_table.dedupe && !plain.ngram_table.read_ahead,
                       "the prompt-route or n-gram read flags did not reach the Engine options");
     const ninfer::EngineOptions rows =
         make_engine_options(parse({"ninfer-serve", "model.ninfer", "--prefill-tail", "512"}));
     failures += check(rows.prefill_tail == ninfer::PrefillTail::Rows && rows.prefill_tail_rows == 512,
                       "--prefill-tail N did not reach the Engine options");
-    for (const char* flag : {"--prefill-tail", "--iq1m-experts", "--ngram-dedupe", "--ngram-read-ahead"}) {
+    for (const char* flag : {"--prefill-tail", "--iq1m-experts", "--bos-expert-guard",
+                             "--ngram-dedupe", "--ngram-read-ahead"}) {
         failures += check(kv_help.find(flag) != std::string::npos,
                           "serve help omits a prompt-route or n-gram read flag");
     }
@@ -1917,6 +1947,7 @@ int main() {
                                         "--kv-headroom-mib",
                                         "--kv-host-mib",
                                         "--kv-lease-growth",
+                                        "--kv-recall",
                                         "--lenient-assistant-history",
                                         "--lenient-image-detail",
                                         "--lm-head-draft",
@@ -2010,6 +2041,7 @@ int main() {
                                         "--vision-cpu",
                                         "--vision-adaptive-video",
                                         "--vision-max-merged",
+                                        "--vision-min-merged",
                                         "--vision-offload",
                                         "--vision-residency",
                                         "--vram-headroom-mib",
@@ -2235,6 +2267,11 @@ int main() {
                           "adaptive video must be explicit opt-in");
         failures += check(overlay.vision_max_merged_tokens == 12288U,
                           "--vision-max-merged did not set the merged-token budget");
+        const ServeOptions enlarging =
+            parse({"ninfer-serve", "model.ninfer", "--vision", "--vision-min-merged", "1024"});
+        failures += check(make_engine_options(enlarging).vision_min_merged_tokens == 1024U &&
+                              make_engine_options(overlay).vision_min_merged_tokens == 0U,
+                          "--vision-min-merged did not set the least merged tokens");
         const ServeOptions resident = parse({"ninfer-serve", "model.ninfer", "--vision"});
         failures += check(resident.vision_residency == ninfer::VisionResidency::Auto,
                           "vision residency does not default to auto");

@@ -3,8 +3,10 @@
 #include "ninfer/request.h"
 
 #include <array>
+#include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <memory>
 #include <optional>
 #include <span>
@@ -52,6 +54,7 @@ struct ToolCallOutputContract {
         TypeSet types;
         // The only strings it takes, where its schema lists them (enum, const).
         std::optional<std::vector<std::string>> strings;
+        bool required = false;
     };
 
     struct Tool {
@@ -154,6 +157,12 @@ public:
     // rest of the value.
     [[nodiscard]] bool holds_opener(std::string_view body) const;
 
+    // Whether the call in `body`, read at the first closers of its values (ValueReading::First),
+    // ends inside one: it holds_opener(), or one of `closers`, a value's, stands in `rest`, the
+    // text behind the call, before the next opener.
+    [[nodiscard]] bool cuts_value(std::string_view body, std::string_view rest,
+                                  std::span<const std::string_view> closers) const;
+
     // The call behind that opener, or behind the one that the prompt holds, has closed: `body` is
     // what the model wrote of it up to its closing tag `close`, `read` whether it was read into the
     // calls. One that was not is text; in Markdown code only its opener is, and the rest goes back
@@ -164,9 +173,10 @@ public:
     // back to `pending`.
     void quote_opener(std::string_view body, std::string& pending, Output out);
     // The turn ended inside that call. Returns whether it is one of the turn's calls; its text
-    // joins the content otherwise.
+    // joins the content otherwise. `unread`: the end of `body` that a cut left behind the calls
+    // read from it, which is text.
     [[nodiscard]] bool finish_call(bool read, std::string_view body, bool ended_by_model,
-                                   Output out);
+                                   Output out, std::string_view unread = {});
     // The turn ended outside a call.
     void finish_text(std::string_view pending, bool ended_by_model, Output out);
     // A message ended or another began: Markdown code ends with its message.
@@ -182,7 +192,8 @@ private:
     };
 
     void publish(std::string_view text, Output out);
-    void hold(std::string_view text);
+    // `markdown`: the text of a call counts as the answer's Markdown, not as a word in it.
+    void hold(std::string_view text, bool markdown = false);
     // Makes the held calls that lie in the code text.
     void release(Output out);
     // Forgets the held text: its calls are settled.
@@ -273,9 +284,10 @@ build_tool_call_output_contract(std::span<const std::string> tool_jsons, bool en
 [[nodiscard]] const ToolCallOutputContract::Tool*
 declared_tool(std::string_view name, const ToolCallOutputContract* contract);
 
-// A call whose arguments came as untyped text, (name, value) pairs in order (Qwen's syntax and
-// Flint's), with each value read by its declared parameter's types; a mismatch or an undeclared
-// parameter is counted in `diagnostics` and kept.
+// A call whose arguments came as untyped text between tags, (name, value) pairs in order (Flint's,
+// Hy4's and Muse's), with each value read by its declared parameter's types; a mismatch or an
+// undeclared parameter is counted in `diagnostics` and kept. A string stays as written, its first
+// and last line breaks included.
 [[nodiscard]] GeneratedToolCall normalize_untyped_tool_call(
     std::string_view name, std::span<const std::pair<std::string_view, std::string_view>> arguments,
     const ToolCallOutputContract& contract, ToolCallParseDiagnostics& diagnostics);
@@ -291,19 +303,123 @@ struct ArgumentValueTags {
     std::span<const std::string_view> call_open;  // what opens the next call
 };
 
+// What a value may be, other than a string: then nothing in it quotes a tag, unless a string inside
+// an array or object does.
+struct JsonForms {
+    std::string_view brackets; // `[`, `{` or both, which open the array or object
+    bool scalar = false;       // a number, `true`, `false` or `null`
+};
+
 // How a block of calls reads: `Open` when a value has no end yet, so that the block's closing tag
 // may be a quoted one and the block go on after it.
 enum class CallBlockState : std::uint8_t { Read, Open, Malformed };
 
-// The closer that ends the value at `at`, as its position and size. A value may quote the tags
-// themselves, a whole call included, so the closer of a quoted argument ends nothing, and one that
-// neither the next argument nor the call's end follows is the value's text. An opener that does
-// not stand where a call has one is text as well. Nothing when no closer ends the value: one that
-// quotes an argument without its closer reads with `quotes` off, where the first closer with a
-// fitting successor ends it, or the first one of all.
-[[nodiscard]] std::optional<std::pair<std::size_t, std::size_t>>
+// Which closers a value may quote.
+enum class ValueReading : std::uint8_t {
+    // Those in the strings of a JSON array or object, and those of a whole argument.
+    Json,
+    // Those of a whole argument. An array or object that does not end is read as any other text.
+    Arguments,
+    // None: the first closer with a fitting successor ends its value, or the first one of all. But
+    // where the next call's opener follows a closer, either the call lacks its closing tag or the
+    // value quotes both, and the value is not read.
+    First,
+};
+
+// What ends the text of a call or a block of them.
+enum class CallTextEnd : std::uint8_t {
+    Cut,     // the output limit or a stop string
+    Block,   // the closing tag
+    Message, // the model, without that tag
+};
+
+struct CallReading {
+    ValueReading values = ValueReading::Json;
+    CallTextEnd end     = CallTextEnd::Block;
+};
+
+// The calls of a block's text, appended to `out`. `read_one(at, first, call, diagnostics)` reads
+// the one at `at`, moves `at` past it and returns its state. `out` stays as it was when a call is
+// unreadable, unless `cut_from` is given: then the calls before it are read, and `*cut_from` is
+// where the text of the one that a cut fell into begins, or the end of the text.
+template <typename ReadOne>
+[[nodiscard]] CallBlockState
+read_call_block(std::string_view region, std::vector<GeneratedToolCall>& out,
+                ToolCallParseDiagnostics& diagnostics, std::size_t* cut_from, ReadOne&& read_one) {
+    std::vector<GeneratedToolCall> calls;
+    ToolCallParseDiagnostics counted = diagnostics;
+    std::size_t at                   = 0;
+    for (;;) {
+        while (at < region.size() && std::isspace(static_cast<unsigned char>(region[at])) != 0) {
+            ++at;
+        }
+        if (at == region.size()) { break; }
+        const std::size_t begin               = at;
+        const ToolCallParseDiagnostics before = counted;
+        GeneratedToolCall call;
+        if (const CallBlockState state = read_one(at, calls.empty(), call, counted);
+            state != CallBlockState::Read) {
+            if (cut_from == nullptr || calls.empty()) { return state; }
+            at      = begin;
+            counted = before;
+            break;
+        }
+        calls.push_back(std::move(call));
+    }
+    if (calls.empty()) { return CallBlockState::Malformed; }
+    if (cut_from != nullptr) { *cut_from = at; }
+    diagnostics = counted;
+    diagnostics.structured_call_count += static_cast<std::uint32_t>(calls.size());
+    out.insert(out.end(), std::make_move_iterator(calls.begin()),
+               std::make_move_iterator(calls.end()));
+    return CallBlockState::Read;
+}
+
+struct ArgumentValueEnd {
+    std::size_t at     = 0;
+    std::size_t closer = 0;     // the size of its closer; 0: missing
+    bool json          = false; // a whole JSON value that is no string
+};
+
+// Where the value at `at` ends. A value may quote the tags themselves, a whole call included, so
+// the closer of a quoted argument ends nothing, and one that neither the next argument nor the
+// call's end follows is the value's text. An opener that does not stand where a call has one is
+// text as well. Nothing when no closer ends the value (ValueReading).
+// `forms`: declared_json_forms. An array or object ends with its last bracket, whatever its strings
+// quote. Models leave out the closer behind one: the next argument, the call's end, the next call
+// or the text's end follows instead.
+[[nodiscard]] std::optional<ArgumentValueEnd>
 find_argument_value_end(std::string_view text, std::size_t at, const ArgumentValueTags& tags,
-                        bool quotes);
+                        CallReading reading, const JsonForms& forms);
+
+// Whether a call without its closing tag may end at `at`, behind an argument or its name. `json`:
+// behind an ArgumentValueEnd::json, or without an argument. A string may quote its closer with the
+// next call's opener or the block's end, so behind one only the end of the message ends the call.
+[[nodiscard]] bool ends_without_tag(std::string_view text, std::size_t at,
+                                    const ArgumentValueTags& tags, CallReading reading, bool json);
+
+// A call that lacked some of its closing tags or brackets was read with them supplied.
+void count_repaired_call(ToolCallParseDiagnostics& diagnostics);
+
+// The forms of a value of the parameter: those of its declared types, and none where it may be a
+// string.
+[[nodiscard]] JsonForms declared_json_forms(const ToolCallOutputContract::Tool* tool,
+                                            std::string_view parameter) noexcept;
+
+// Whether a call that the model ended without its closing tag is whole: `given` holds of the name
+// of every parameter that its declared tool requires, and of one at least where the tool has any,
+// since a call broken off behind its name looks the same as one without arguments.
+template <typename Given>
+[[nodiscard]] bool has_required_arguments(const ToolCallOutputContract::Tool* tool, Given given) {
+    if (tool == nullptr || !tool->unambiguous) { return false; }
+    bool any = tool->parameters.empty();
+    for (const auto& parameter : tool->parameters) {
+        const bool present = given(std::string_view(parameter.name));
+        if (parameter.required && !present) { return false; }
+        any = any || present;
+    }
+    return any;
+}
 
 // The tool whose call the prompt opened; std::invalid_argument when the contract does not declare
 // it.

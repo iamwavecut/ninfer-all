@@ -26,17 +26,54 @@ struct WeightUseId {
     std::size_t use_index = std::numeric_limits<std::size_t>::max();
 };
 
+// The input basis of an STQ matrix (Weight::rpbh): its tables, each bound as a device weight of its
+// own, and the values that the host passes along.
+struct RpbhUse {
+    WeightId permutation;             // INT32 [rounds, K / block, block]
+    WeightId signs;                   // INT8, the same shape
+    std::optional<WeightId> codebook; // FP32 [levels + 1]: levels - 1 boundaries, code_scale, eps
+    std::optional<WeightId> codes;    // INT8 [levels]
+    std::int32_t rounds = 0;
+    std::int32_t block  = 0;
+    std::int32_t levels = 0;
+    float code_scale    = 1.0F;
+    float eps           = 0.0F;
+
+    [[nodiscard]] std::vector<WeightId> tables() const {
+        std::vector<WeightId> out{permutation, signs};
+        if (codebook) { out.push_back(*codebook); }
+        if (codes) { out.push_back(*codes); }
+        return out;
+    }
+};
+
+// The values of one transform block of a Hadamard sign vector stored with `shape`: [K] for blocks
+// of 1,024, or [K / block, block].
+[[nodiscard]] inline std::uint64_t hadamard_block(std::span<const std::uint64_t> shape) noexcept {
+    return shape.size() == 2 ? shape[1] : 1024;
+}
+
 struct WeightUse {
     std::string input;
     ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
     std::optional<float> activation_input_divisor;
-    // BF16 sign vector of a Hadamard-rotated matrix, bound as its own device weight. The Use reads
-    // its K elements from `hadamard_begin`: a tensor-parallel piece of a matrix's columns turns its
-    // own whole 1024-column blocks of the input.
+    // BF16 sign vector of a Hadamard-rotated matrix (hadamard_block), bound as its own device
+    // weight. The Use reads its K elements from `hadamard_begin`: a tensor-parallel piece of a
+    // matrix's columns turns its own whole blocks of the input.
     std::optional<WeightId> hadamard_signs;
     std::uint64_t hadamard_begin = 0;
     // INT32 [K] input gather of a GGUF matrix stored over permuted input columns.
     std::optional<WeightId> input_columns;
+    std::optional<RpbhUse> rpbh;
+
+    // The device weights the Use reads beside its matrix.
+    [[nodiscard]] std::vector<WeightId> auxiliaries() const {
+        std::vector<WeightId> out;
+        if (rpbh) { out = rpbh->tables(); }
+        if (hadamard_signs) { out.push_back(*hadamard_signs); }
+        if (input_columns) { out.push_back(*input_columns); }
+        return out;
+    }
 };
 
 struct BoundWeight {

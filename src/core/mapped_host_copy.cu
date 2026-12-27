@@ -13,10 +13,6 @@
 #include <cstdlib>
 #include <stdexcept>
 
-#ifndef _WIN32
-#include <unistd.h>
-#endif
-
 namespace ninfer {
 namespace {
 
@@ -125,14 +121,15 @@ __device__ __forceinline__ std::uint64_t global_nanoseconds() {
 // count and widest segment (request 0 for an empty list): one thread, so that neither its blocks
 // nor its reads of the host's words take from the kernels beside it.
 __global__ void wait_published_kernel(PublishedList* list, const std::uint32_t* request,
-                                      PublishedHeader* header) {
+                                      PublishedHeader* header, std::uint64_t limit_ns) {
     const std::uint32_t wanted = *static_cast<const volatile std::uint32_t*>(request);
     if (wanted == 0) {
         header->request = 0;
         return;
     }
     cuda::atomic_ref<std::uint32_t, cuda::thread_scope_system> published(list->request);
-    while (published.load(cuda::memory_order_acquire) != wanted) { core::device_poll_pause(256); }
+    core::HostAnswerWait wait(limit_ns);
+    while (published.load(cuda::memory_order_acquire) != wanted) { wait.pause(256); }
     const std::uint32_t count = list->count;
     header->request           = count == 0 ? 0 : wanted;
     header->count             = count;
@@ -179,16 +176,6 @@ __global__ void __launch_bounds__(kCopyThreads)
 }
 
 } // namespace
-
-bool serialized_copy_queue() noexcept {
-#ifdef _WIN32
-    return true;
-#else
-    // WSL2 reaches the GPU through the dxgkrnl device; a native Linux driver has no such node.
-    static const bool wsl = ::access("/dev/dxg", F_OK) == 0;
-    return wsl;
-#endif
-}
 
 MappedHostBuffer::MappedHostBuffer(std::size_t bytes) : size_(bytes) {
     if (bytes == 0) { throw std::invalid_argument("MappedHostBuffer size must be nonzero"); }
@@ -314,7 +301,7 @@ void SegmentCopies::publish(std::uint32_t request) noexcept {
 void SegmentCopies::launch_published(cudaStream_t stream, const std::uint32_t* request) const {
     auto* list = static_cast<PublishedList*>(published_->data());
     auto* header = static_cast<PublishedHeader*>(header_->p);
-    wait_published_kernel<<<1, 1, 0, stream>>>(list, request, header);
+    wait_published_kernel<<<1, 1, 0, stream>>>(list, request, header, host_answer_limit_ns());
     copy_published_kernel<<<unsigned(kCopyGridBlocks), kCopyThreads, 0, stream>>>(
         static_cast<const CopySegment*>(segments_->data()), list, header);
     CUDA_CHECK(cudaGetLastError());

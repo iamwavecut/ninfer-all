@@ -94,14 +94,15 @@ ops::WeightInput Model::input(WeightId id) const {
 
 std::vector<double> default_expert_split(const artifact::Reader& reader,
                                          std::span<const std::uint64_t> free_bytes,
-                                         std::span<const double> speed) {
+                                         std::span<const double> speed,
+                                         std::optional<std::uint64_t> reserve) {
     return models::default_expert_split(
         reader, [](std::string_view name) { return name.starts_with("text/"); },
         [](std::string_view name) {
             return name.ends_with("/moe/gate_up") || name.ends_with("/moe/gate") ||
                    name.ends_with("/moe/up") || name.ends_with("/moe/down");
         },
-        free_bytes, speed);
+        free_bytes, speed, reserve);
 }
 
 bool is_hy4_flash(const artifact::Reader& reader) {
@@ -143,11 +144,24 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         if (options.expert_split.size() != device.size() || device.size() < 2) {
             throw std::invalid_argument("expert parallelism needs one share per device rank");
         }
+        // STQ experts may differ in width, so a device's share is of each layer's bytes.
+        std::vector<std::vector<std::uint64_t>> bytes;
+        for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+            if (config.is_dense(i)) { continue; }
+            const std::string m = "text/layers/" + std::to_string(i) + "/moe/";
+            std::vector<std::string> banks{m + "down"};
+            if (split_expert_banks(binder, m)) {
+                banks.insert(banks.end(), {m + "gate", m + "up"});
+            } else {
+                banks.push_back(m + "gate_up");
+            }
+            bytes.push_back(expert_bytes(reader, banks, config.num_experts));
+        }
         owners = place_experts(config.num_experts, config.moe_layer_count(),
                                split_shares(config.num_experts,
                                             unit_positions(config.num_experts, 1),
                                             options.expert_split),
-                               options.expert_counts);
+                               options.expert_counts, bytes);
     } else if (!options.expert_counts.empty()) {
         throw std::invalid_argument("Hy4-Flash: expert placement requires --tensor-parallel");
     } else if (device.size() != 1) {
@@ -273,6 +287,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             tail(b, moe.shared_gate);
             tail(b, moe.shared_up);
             tail(b, moe.shared_down);
+            // STQ banks share one form: joined [gate; up] rows, each bank with its input's basis.
+            if (!split_expert_banks(binder, m)) {
+                moe.gate_up_basis = b.input_basis(m + "gate_up", m + "routed_in", lat);
+            }
+            moe.down_basis = b.input_basis(m + "down", m + "product", w);
             if (offload) {
                 const auto residency = options.experts == ExpertResidency::Host
                                            ? artifact::Residency::PinnedOrFiles
@@ -329,7 +348,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         reader, expert_references,
         {.experts = config.num_experts,
          .width   = config.moe_intermediate,
-         .input   = config.expert_latent_size});
+         .input   = config.expert_latent_size,
+         .stq_rows = true});
     if (options.experts == ExpertResidency::Host) {
         order_pinned_experts(materialization, device, reader, "hy4-flash", stored_experts.pieces(),
                              options.expert_pinning);
@@ -346,6 +366,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     auto model = std::unique_ptr<Model>(new Model(std::move(config), std::move(weights),
                                                   std::move(bound), std::move(resources),
                                                   std::move(info), std::move(backing)));
+    model->replicas_         = qwen3_5::AuxiliaryReplicas(model->bound_, device);
     model->expert_residency_ = options.experts;
     model->expert_owners_    = std::move(owners);
     model->expert_banks_     = std::move(stored_experts).resolve(reader, model->backing_);

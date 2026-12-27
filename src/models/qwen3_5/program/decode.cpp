@@ -50,6 +50,7 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
         card.set_weight_read_ahead(state.execution.weight_ahead);
         card.set_steering(state.execution.steering);
         card.set_rope_yarn(state.execution.rope_yarn);
+        card.set_kv_recall(state.execution.recall);
         if (state.mtp_cache != nullptr) {
             card.set_mtp_attention_window(state.execution.mtp_attention_window);
         }
@@ -232,6 +233,7 @@ void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& requ
             mtp_controller.has_value() || masked_controller.has_value() ? draft_window : 0U, 0),
     };
     request.mtp_signal.reset();
+    request.copy_yield.reset();
     request.serial = ++request_serials;
     if (masked_controller) { request.masked_signal = masked_controller->pooled(); }
     const bool penalties = request.sampling_host.presence_penalty != 0.0F ||
@@ -624,6 +626,156 @@ void ProgramImpl::observe_masks(std::span<const std::uint32_t> lanes) {
     }
 }
 
+bool ProgramImpl::kv_tiers_may_exchange() {
+    if (kv_host_pages == 0) { return false; }
+    // The hybrid cache copies pages to and from Host memory on streams of its own and holds them
+    // through its index alone, so no page changes its place while such a copy is under way.
+    if (!hybrid_) { return true; }
+    hybrid_->poll();
+    return !hybrid_->transfers_pending() && !hybrid_->restore_open();
+}
+
+void ProgramImpl::raise_read_pages(const SequenceState& sequence, std::uint32_t tokens) {
+    if (kv_host_pages == 0) { return; }
+    if (!kv_tiers_may_exchange()) {
+        // A short prompt reads its host pages in place once for every few of its tokens: over
+        // 40,000 cached tokens on an RTX 5070, 150 tokens read them 28 times in 1.4 s. The copies
+        // of the prefix cache cross the same bus once, so the step waits for them unless they are
+        // far larger than what it would read.
+        constexpr std::uint32_t kAwaitedPages = 64;
+        constexpr std::uint64_t kReads        = 16;
+        if (!hybrid_ || hybrid_->restore_open()) { return; }
+        const std::uint32_t pages = text_kv_addresses->host_pages(sequence.kv->text, tokens);
+        if (pages < kAwaitedPages) { return; }
+        const DeviceKVPagePool& pool = decoder->text_kv.page_pool();
+        std::uint64_t page_bytes     = 0;
+        for (std::size_t plane = 0; plane < pool.plane_count(); ++plane) {
+            page_bytes += static_cast<std::uint64_t>(pool.plane(plane).nb[3]);
+        }
+        if (hybrid_->transfer_bytes() > kReads * pages * page_bytes) { return; }
+        hybrid_->drain();
+    }
+    constexpr auto page_size = static_cast<std::uint32_t>(kPagedKVPageSize);
+    const std::uint32_t end  = (tokens + page_size - 1U) / page_size;
+    text_kv_addresses->raise_pages(sequence.kv->text, 0, end, device.stream);
+    if (sequence.kv->backend) {
+        backend_kv_addresses->raise_pages(*sequence.kv->backend, 0, end, device.stream);
+    }
+}
+
+void ProgramImpl::begin_prefill(RequestControl& request) noexcept {
+    request.lifecycle = Lifecycle::Prefilling;
+    request.kv_raised = false;
+    kv_tier_rounds    = 0;
+}
+
+void ProgramImpl::raise_reply_pages(std::span<const std::uint32_t> lanes) {
+    // A prompt reads its cache once for every band of its tokens, a reply once for every token.
+    std::vector<KVAddressSpaceHandle> text;
+    std::vector<KVAddressSpaceHandle> backend;
+    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+        if (requests[lane].lifecycle != Lifecycle::Prefilling) { continue; }
+        const SequenceState& sequence = active_sequence(lane);
+        text.push_back(sequence.kv->text);
+        if (sequence.kv->backend) { backend.push_back(*sequence.kv->backend); }
+    }
+    constexpr auto all_pages = std::numeric_limits<std::uint32_t>::max();
+    for (const std::uint32_t lane : lanes) {
+        const SequenceState& sequence = active_sequence(lane);
+        text_kv_addresses->raise_pages(sequence.kv->text, 0, all_pages, device.stream, text);
+        if (sequence.kv->backend) {
+            backend_kv_addresses->raise_pages(*sequence.kv->backend, 0, all_pages, device.stream,
+                                              backend);
+        }
+        requests[lane].kv_raised = true;
+    }
+}
+
+const KvPromptPages* ProgramImpl::prompt_pages(std::span<const KvPromptWindow::Part> parts) {
+    if (!kv_prompt_window) { return nullptr; }
+    const bool may_move = kv_tiers_may_exchange();
+    if (may_move && hybrid_) {
+        // Cached blocks fill the pool of a server that has run for a while: those with a copy in
+        // the host cache give the window its room.
+        const std::uint32_t missing = kv_prompt_window->missing_pages(*text_kv_addresses, parts);
+        if (missing != 0 && hybrid_->index().device_backed_evictable_blocks() >= missing) {
+            (void)hybrid_->index().evict_backed_device_blocks(missing);
+        }
+    }
+    return kv_prompt_window->pass(*text_kv_addresses, parts, may_move, device.stream);
+}
+
+void ProgramImpl::prepare_kv_reads(std::span<const std::uint32_t> lanes) {
+    constexpr auto page_size = static_cast<std::uint32_t>(kPagedKVPageSize);
+    constexpr auto all_pages = std::numeric_limits<std::uint32_t>::max();
+    // Once no prompt that needs them runs, the pages that carried its host pages serve the replies.
+    if (kv_prompt_window && kv_prompt_window->is_open()) {
+        bool needed = false;
+        for (std::uint32_t lane = 0; lane < max_concurrency && !needed; ++lane) {
+            needed = requests[lane].lifecycle == Lifecycle::Prefilling &&
+                     kv_prompt_window->serves(*text_kv_addresses, active_sequence(lane).kv->text);
+        }
+        if (!needed) {
+            kv_prompt_window->close();
+            kv_tier_rounds = 0;
+        }
+    }
+    // A reply takes device pages as it begins and once a request has left its own (one that comes
+    // in its place starts the count of rounds again, begin_prefill). A look that falls while no
+    // page may move waits for the next round.
+    const bool exchange = kv_tiers_may_exchange();
+    if (exchange) {
+        const auto running = static_cast<std::uint32_t>(
+            std::ranges::count_if(requests, [](const RequestControl& request) {
+                return request.lifecycle != Lifecycle::Empty;
+            }));
+        const bool left    = running < std::exchange(kv_tier_requests, running);
+        const bool arrived = std::ranges::any_of(
+            lanes, [&](std::uint32_t lane) { return !requests[lane].kv_raised; });
+        if (kv_tier_rounds++ % page_size == 0 || left || arrived) { raise_reply_pages(lanes); }
+    }
+    // A windowed MTP draft reads page 0 and the newest keys: over a host tier those keep the
+    // device.
+    if (exchange && speculative_backend == SpeculativeBackend::Mtp &&
+        mtp_attention_window.keys != 0) {
+        for (const std::uint32_t lane : lanes) {
+            const SequenceState& sequence = active_sequence(lane);
+            const std::uint32_t frontier  = sequence.execution_frontier;
+            if (sequence.kv->backend && frontier >= mtp_attention_window.from &&
+                frontier > mtp_attention_window.keys) {
+                backend_kv_addresses->raise_pages(
+                    *sequence.kv->backend,
+                    std::max(1U, (frontier - mtp_attention_window.keys) / page_size), all_pages,
+                    device.stream);
+            }
+        }
+    }
+    if (kv_recall == nullptr) { return; }
+    const KvRecall& pages = kv_recall->view().pages;
+    // The complete pages of each row that chooses among them; a shorter row reads its whole cache.
+    const auto choosing_rows = [&](auto&& visit) {
+        for (const std::uint32_t lane : lanes) {
+            const SequenceState& sequence = active_sequence(lane);
+            const std::uint32_t complete  = sequence.execution_frontier / page_size;
+            if (complete > pages.recent_pages + pages.select_pages) {
+                visit(sequence.kv->text, complete);
+            }
+        }
+    };
+    // A step reads every recent page and few of the older ones: over a host tier the recent ones
+    // keep the device. Every page has its place before the first is named for the index.
+    if (exchange) {
+        choosing_rows([&](KVAddressSpaceHandle address, std::uint32_t complete) {
+            text_kv_addresses->raise_pages(address, complete - pages.recent_pages, all_pages,
+                                           device.stream);
+        });
+    }
+    choosing_rows([&](KVAddressSpaceHandle address, std::uint32_t complete) {
+        kv_recall->require(*text_kv_addresses, address, decoder->text_kv.page_pool(), complete);
+    });
+    kv_recall->build(decoder->text_kv, device.stream);
+}
+
 bool ProgramImpl::license_tokens(std::span<TokenId> tokens) const noexcept {
     const auto limit = dimension(parameters.model.resources().public_token_count);
     bool inside      = true;
@@ -643,8 +795,8 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
     nvtx::ScopedRange round_range(nvtx::Name::DecodeOrdinaryRound, nvtx::Category::Decode,
                                   static_cast<std::uint64_t>(lanes.size()));
     runtime::ExecutionTimingRecorder timing(runtime::ExecutionTimingPhase::Submit, failed_timing);
-    // Under MTP, rounds of more rows than a speculative round holds run here and keep the MTP KV
-    // aligned.
+    // Under MTP, rounds of more rows than a speculative round holds, and those of a row count whose
+    // ordinary rounds the batch gate runs, keep the MTP KV aligned.
     const bool mtp = speculative_backend == SpeculativeBackend::Mtp;
     if ((speculative_backend != SpeculativeBackend::None && !mtp) || !io.ordinary ||
         (mtp && (decoder->mtp_cache() == nullptr || !io.ordinary->mtp_hidden.data))) {
@@ -689,7 +841,7 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
                              static_cast<std::uint64_t>(lanes.size()));
         DecodeGraphExecutable* executable = nullptr;
         ops::CausalAttentionExecutionEnvelope envelope{maximum_frontier + 1, maximum_frontier + 1};
-        if (use_cuda_graph && !mtp && lanes.size() <= kMaximumGraphRows) {
+        if (use_cuda_graph && lanes.size() <= kMaximumGraphRows) {
             DecodeGraphProfile& profile =
                 select_graph_profile(ordinary_graphs, static_cast<std::uint32_t>(lanes.size()),
                                      maximum_frontier, "ordinary batch");
@@ -733,13 +885,14 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
         }
         if (structured_round) { structured_round->publish(); }
         arm_logprobs(logprobs);
+        prepare_kv_reads(lanes);
 
         execution::OrdinaryBatchContext schedule_state{
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
              mtp_attention_window, experts.get(), steering.get(), read_ahead.get(),
-             weight_ahead.get()},
+             weight_ahead.get(), kv_recall_view()},
             decoder->text_kv,
             *io.ordinary,
             *ordinary_host_ingress,
@@ -863,28 +1016,45 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
         signals[row]     = &request.mtp_signal;
         room[row]        = std::min(budgets[row].generated_tokens_remaining,
                                     capacity - sequence.execution_frontier);
-        available[row]   = std::min(sequence.mtp_draft_count, room[row] > 0 ? room[row] - 1U : 0U);
+        available[row]   = std::min(draft_window, room[row] > 0 ? room[row] - 1U : 0U);
         cohort_key ^= static_cast<std::uint64_t>(lane) << 32U | lane_epochs[lane];
         cohort_key *= 1099511628211ULL;
     }
     // A copy proposal for any row makes this a copy round, verified at the ngram window; rows
     // without one verify their neural drafts inside it. Otherwise a fixed policy verifies the
-    // whole draft window, and adaptive MTP the width its controller selects, never below the
-    // narrowest width it captured.
+    // whole draft window, and adaptive MTP the width its controller selects. Several requests under
+    // adaptive MTP run a copy round only where the copies repay every row's columns, and else verify
+    // the copies cut to a narrower width. The round proposes as many drafts for the next one, a copy
+    // round the whole draft window: a row verifies fewer than the width once after the width grew.
     const std::vector<NgramProposer::Match> matches = propose_ngram(lanes, budgets);
-    const bool copy_round =
+    const bool copies =
         std::any_of(matches.begin(), matches.end(),
                     [](const NgramProposer::Match& match) { return !match.tokens.empty(); });
+    bool copy_round             = copies;
     std::uint32_t verify_window = copy_round ? ngram_draft_window : draft_window;
-    if (mtp_controller && !copy_round) {
+    if (mtp_controller && copies && lanes.size() > 1 && ngram_draft_window > draft_window) {
+        std::array<runtime::MtpAdaptiveBatchController::Copy, kMaximumConcurrency> found{};
+        for (std::size_t row = 0; row < lanes.size(); ++row) {
+            found[row] = {.tokens   = static_cast<std::uint32_t>(matches[row].tokens.size()),
+                          .survival = requests[lanes[row]].copy_yield.lookup_survival()};
+        }
+        verify_window = mtp_controller->select_with_copies(
+            std::span<const MtpAdaptiveSignal* const>(signals.data(), lanes.size()),
+            std::span<const std::uint32_t>(available.data(), lanes.size()),
+            std::span<const runtime::MtpAdaptiveBatchController::Copy>(found.data(), lanes.size()),
+            ngram_draft_window);
+        copy_round = verify_window == ngram_draft_window;
+    }
+    if (mtp_controller && !copies) {
         verify_window =
             std::clamp(mtp_controller->select(
                            std::span<const MtpAdaptiveSignal* const>(signals.data(), lanes.size()),
                            std::span<const std::uint32_t>(available.data(), lanes.size()),
                            std::span<const std::uint32_t>(room.data(), lanes.size()), cohort_key),
-                       mtp_minimum_adaptive_window(draft_window), draft_window);
+                       1U, draft_window);
     }
-    const std::uint32_t width = verify_window + 1;
+    const std::uint32_t width     = verify_window + 1;
+    const std::uint32_t proposals = copy_round ? draft_window : verify_window;
 
     const auto started = Clock::now();
     try {
@@ -893,7 +1063,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                              static_cast<std::uint64_t>(lanes.size()));
         DecodeGraphExecutable* executable = nullptr;
         execution::MtpCausalAttentionEnvelopes envelopes =
-            mtp_causal_attention_envelopes(maximum_frontier, verify_window, draft_window, capacity);
+            mtp_causal_attention_envelopes(maximum_frontier, verify_window, proposals, capacity);
         if (use_cuda_graph) {
             DecodeGraphFamily& family = copy_round ? ngram_graphs : mtp_graphs;
             DecodeGraphProfile& profile =
@@ -901,7 +1071,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                                      maximum_frontier, "MTP batch", verify_window);
             executable = &install_graph_profile(family, profile, "MTP batch");
             envelopes  = mtp_causal_attention_envelopes(profile.max_execution_frontier,
-                                                        verify_window, draft_window, capacity);
+                                                        verify_window, proposals, capacity);
         }
 
         bool logprobs = false;
@@ -956,17 +1126,19 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
                 }
             }
             ensure_sequence_kv_mapped(sequence, frontier + extent + 1,
-                                      std::min(capacity, frontier + extent + draft_window));
+                                      std::min(capacity, frontier + extent + proposals));
         }
         if (structured_round) { structured_round->publish(); }
 
         arm_logprobs(logprobs);
+        prepare_kv_reads(lanes);
         qwen3_5::MtpDecodeState frame = io.mtp_decode->verification_view(verify_window);
         execution::MtpBatchContext schedule_state{
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-             mtp_attention_window, experts.get(), steering.get(), nullptr, weight_ahead.get()},
+             mtp_attention_window, experts.get(), steering.get(), nullptr, weight_ahead.get(),
+             kv_recall_view()},
             decoder->text_kv,
             *decoder->mtp_cache(),
             frame,
@@ -977,7 +1149,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
 
         mark_workspace_usage(workspace_plan.mtp_round);
         execution::mtp_decode_batch(schedule_state, static_cast<std::int32_t>(lanes.size()),
-                                    verify_window, draft_window, envelopes, executable);
+                                    verify_window, proposals, envelopes, executable);
         if (logprobs) { fetch_logprobs(static_cast<std::int32_t>(lanes.size() * width)); }
         submit_range.reset();
         timing.begin_wait();
@@ -1000,7 +1172,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             const std::int32_t next_i     = mtp_host_egress->next_extents[row];
             if (count_i <= 0 || count_i > static_cast<std::int32_t>(width) || accepted_i < 0 ||
                 accepted_i + 1 != count_i || next_i < 0 ||
-                next_i > static_cast<std::int32_t>(draft_window) ||
+                next_i > static_cast<std::int32_t>(proposals) ||
                 static_cast<std::uint32_t>(count_i) > budgets[row].generated_tokens_remaining ||
                 static_cast<std::uint64_t>(base_E) + static_cast<std::uint32_t>(count_i) >
                     capacity) {
@@ -1037,6 +1209,7 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             if (!matches[row].tokens.empty()) {
                 record_ngram_round(request, matches[row], pcur,
                                    static_cast<std::uint32_t>(accepted_i));
+                request.copy_yield.observe_lookup(pcur, static_cast<std::uint32_t>(accepted_i));
             } else if (mtp_controller) {
                 request.mtp_signal.observe(pcur, static_cast<std::uint32_t>(accepted_i));
             }
@@ -1051,7 +1224,10 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             request.lifecycle = Lifecycle::Pending;
             request.timings.decode_seconds += seconds;
         }
-        if (mtp_controller && !copy_round) {
+        if (mtp_controller && copy_round) {
+            mtp_controller->observe_copies(static_cast<std::uint32_t>(lanes.size()), verify_window,
+                                           seconds);
+        } else if (mtp_controller) {
             mtp_controller->observe_execution(static_cast<std::uint32_t>(lanes.size()),
                                               verify_window, seconds);
         }
@@ -1241,6 +1417,7 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
                                       backend_kv_cache() ? frontier : 0U);
         }
         arm_logprobs(logprobs);
+        prepare_kv_reads(lanes);
 
         if (structured_round) {
             structured_round->begin();
@@ -1262,7 +1439,8 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             {device, parameters, work, state_images->linear(0),
              replay_records ? &*replay_records : nullptr, io, prefill_hidden, prefill_chunk,
              proposal_head, stage_runtime.get(), rope_yarn, fast_prefill_kernel,
-             mtp_attention_window, experts.get(), steering.get(), nullptr, weight_ahead.get()},
+             mtp_attention_window, experts.get(), steering.get(), nullptr, weight_ahead.get(),
+             kv_recall_view()},
             decoder->text_kv,
             *dflash,
             *io.dflash_decode,
@@ -1395,7 +1573,8 @@ ProgramImpl::decode_raw(std::span<const std::uint32_t> lanes,
         runtime::BatchedGeneratedRound round =
             batch_gate.speculates(lanes.size()) ? decode_mtp_batch(lanes, budgets, failed_timing)
                                                 : decode_ordinary_batch(lanes, budgets, failed_timing);
-        std::uint32_t tokens = 0;
+        // An ordinary round names no counts: it commits one token a row.
+        auto tokens = static_cast<std::uint32_t>(round.row_counts.empty() ? lanes.size() : 0U);
         for (const std::int32_t count : round.row_counts) {
             tokens += static_cast<std::uint32_t>(std::max(count, 0));
         }

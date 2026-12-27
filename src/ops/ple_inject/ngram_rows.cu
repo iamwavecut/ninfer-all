@@ -73,7 +73,7 @@ void decode(const Tensor& rows, QType format, std::int32_t width, std::int32_t c
 bool ngram_row_supported(QType format, std::uint64_t width) noexcept {
     if (width == 0 || width % 32 != 0 || width > kMaxRowWidth) { return false; }
     if (format == QType::BF16 || format == QType::FP8_E4M3FN_ROW_FP16) { return true; }
-    return is_gguf(format) && !is_gguf_trellis(format) &&
+    return is_gguf(format) && !is_gguf_expert_only(format) &&
            width % gguf_block_shape(format).elements == 0;
 }
 

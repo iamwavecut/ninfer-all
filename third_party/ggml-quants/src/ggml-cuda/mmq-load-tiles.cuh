@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ternary.cuh"
 #include "tq.cuh"
 
 #include "vecdotq.cuh"
@@ -100,6 +101,7 @@ template <ggml_type type> static __device__ __forceinline__ const void * ggml_cu
     else if constexpr (type == GGML_TYPE_IQ3_XXS)                     { return iq3xxs_grid; }
     else if constexpr (type == GGML_TYPE_IQ3_S)                       { return iq3s_grid; }
     else if constexpr (ggml_cuda_type_is_tq(type))                    { return tq_lut_i8; }
+    else if constexpr (type == GGML_TYPE_T3_2)                        { return t3_2_grid; }
     else                                                              { return nullptr; }
 }
 
@@ -2272,6 +2274,62 @@ template <ggml_type type, int J, bool fallback, class Reader> static __device__ 
     }
 }
 
+// T3_2 experts, some of them P5_1 (ternary.cuh): a warp unpacks four rows of 256 values, a thread the 32 values
+// of one slice. kbx0 and stride count 256-value steps; x keeps the expert's mark.
+template <ggml_type type, int J, bool fallback, class Reader> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_t3_2(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+
+    int   * x_qs = (int   *)  x_tile;
+#if defined(TURING_MMA_AVAILABLE)
+    float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+#else
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(type, I);
+    float * x_df = (float *) (x_qs + txs.qs);
+#endif // defined(TURING_MMA_AVAILABLE)
+
+    const float * grid = (const float *) ggml_cuda_mmq_grid<type, J, fallback, Reader>(x_tile);
+
+    constexpr int threads_per_row = MMQ_ITER_K / 32;
+    constexpr int nrows = warp_size / threads_per_row;
+    const int kqsx = threadIdx.x % threads_per_row;
+
+    // The rows follow each other in whole blocks, so a slice's number in the expert finds it.
+    const bool      five = ((uintptr_t) x & T3_2_FIVE_LEVELS) != 0;
+    const uint8_t * rows = (const uint8_t *) x - (five ? 1 : 0);
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
+        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        int   q[8];
+        float d;
+        ggml_cuda_t3_2_slice(rows, 8*(kbx0 + i*stride) + kqsx, five, grid, q, d);
+
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+#if defined(TURING_MMA_AVAILABLE)
+            x_qs[i*sram_stride + 8*kqsx + k] = q[k];
+#else
+            x_qs[i*(2*MMQ_TILE_NE_K + 1) + 8*kqsx + k] = q[k];
+#endif // defined(TURING_MMA_AVAILABLE)
+        }
+
+#if defined(TURING_MMA_AVAILABLE)
+        x_df[i*sram_stride             + kqsx] = d;
+#else
+        x_df[i*(MMQ_TILE_NE_K/4) + i/4 + kqsx] = d;
+#endif // defined(TURING_MMA_AVAILABLE)
+    }
+}
+
 template <ggml_type type, int J, bool fallback, class Reader> static __device__ __forceinline__ void ggml_cuda_mmq_read_tiles(
         Reader rd, const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
     if constexpr (type == GGML_TYPE_Q2_K) { ggml_cuda_mmq_load_tiles_q2_K<type, J, fallback>(rd, x, x_tile, kbx0, i_max, stride); }
@@ -2285,6 +2343,7 @@ template <ggml_type type, int J, bool fallback, class Reader> static __device__ 
     else if constexpr (type == GGML_TYPE_IQ3_XXS) { ggml_cuda_mmq_load_tiles_iq3_xxs<type, J, fallback>(rd, x, x_tile, kbx0, i_max, stride); }
     else if constexpr (type == GGML_TYPE_IQ3_S) { ggml_cuda_mmq_load_tiles_iq3_s<type, J, fallback>(rd, x, x_tile, kbx0, i_max, stride); }
     else if constexpr (ggml_cuda_type_is_tq(type)) { ggml_cuda_mmq_load_tiles_tq<type, J, fallback, Reader>(x, x_tile, kbx0, i_max, stride); }
+    else if constexpr (type == GGML_TYPE_T3_2) { ggml_cuda_mmq_load_tiles_t3_2<type, J, fallback, Reader>(x, x_tile, kbx0, i_max, stride); }
 }
 
 template <ggml_type type, int J, bool fallback, class Reader = ggml_cuda_mmq_direct>

@@ -11,12 +11,14 @@ The storage registry contains exactly these identities:
 
 | Identity | Kind | Compatible numeric formats | Logical shape | Object alignment |
 |---|---|---|---|---:|
-| `contiguous_le_v1` | tensor layout | `bf16`, `fp32`, `int32`, `fp16`, `uint16` | rank `0..16` | 256 bytes |
+| `contiguous_le_v1` | tensor layout | `bf16`, `fp32`, `int32`, `fp16`, `uint16`, `int8` | rank `0..16` | 256 bytes |
 | `row_split_k128_v1` | tensor layout | `q2_g64_fp16`, `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16`, `t2_g128_fp16`, `mxfp8` | rank 2 `[N,K]` | 256 bytes |
 | `block_scale_k16_m128x4_v1` | tensor layout | `nvfp4` | rank 2 `[N,K]`, `N % 128 == 0`, `K % 64 == 0` | 256 bytes |
 | `row_scale_v1` | tensor layout | `fp8_e4m3fn_row_bf16` | rank 2 `[N,K]` | 256 bytes |
 | `row_interleaved_v1` | tensor layout | `fp8_e4m3fn_row_fp16` | rank 2 `[N,K]` | 256 bytes |
-| `gguf_blocks_v1` | tensor layout | the thirty `gguf_*` formats | rank 2 `[N,K]`, `K % block_values == 0` | 256 bytes |
+| `trellis_tiles_m16_v1` | tensor layout | `stq1_5_row_bf16`, `stq1_75_row_bf16`, `stq2_row_bf16`, `stq2_5_row_bf16`, `stq3_row_bf16`, `stq4_row_bf16`, `stq5_row_bf16` | rank 2 `[N,K]`, `N % 16 == 0`, `K % 16 == 0` (`K % 32 == 0` in `stq1_75_row_bf16`) | 256 bytes |
+| `code_rows_v1` | tensor layout | `tcq1_row_fp16`, `tcq1_25_row_fp16`, `tcq1_5_row_fp16`, `tcq1_75_row_fp16`, `tcq2_row_fp16`, `nf3_g128_fp16`, `nf4_g128_fp16`, `nf5_g64_fp16` | rank 2 `[N,K]`, `K` whole trellises or scale groups, a row's codes whole 32-bit words | 256 bytes |
+| `gguf_blocks_v1` | tensor layout | the thirty-one `gguf_*` formats | rank 2 `[N,K]`, `K % block_values == 0` | 256 bytes |
 | `row_blocks_v1` | tensor layout | `bf16_c12_g256`, `bf16_c12_g320`, `fractional_q4_g256`, `fractional_q4_g256_mma` | rank 2 `[N,K]`, `K % block_values == 0` | 256 bytes |
 | `column_tiles_m64_v1` | tensor layout | `gguf_mxfp4` | rank 2 `[N,K]`, `N % 64 == 0`, `K % 32 == 0` | 256 bytes |
 | `raw_bytes_v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
@@ -359,6 +361,42 @@ There is no padding between rows. Object alignment remains 256 bytes; an artifac
 may split a row. A row slice or gather copies complete row records without requantization.
 For the Flash-Next table `K=160`, each record is 162 bytes; for Qwen4-35B-A3B's `K=128`, 130.
 
+### 5.2 `trellis_tiles_m16_v1`
+
+This layout stores STQ tiles as an OrbitQuant package does. Tiles are in output-major order
+`[n / 16][k / 16]`, each of `32 * bits` bytes (48 at 1.5 bits, 56 at 1.75, 80 at 2.5), so 16
+consecutive rows are one span:
+
+```text
+row_bytes          = K * bits / 8
+code_plane_bytes   = N * row_bytes
+scale_plane_offset = align_up(code_plane_bytes, 256)
+payload_bytes      = scale_plane_offset + 2 * N
+```
+
+Rows `16 m .. 16 m + 15` start at `16 * m * row_bytes`. Zero bytes fill the interval up to the scale
+plane, which holds one little-endian BF16 norm per row. `row_bytes` is a row's share of its tiles, not
+the place of its weights: a row slice, gather or rank piece takes whole 16-row tiles and their norms,
+and all `K` columns.
+[`stq*_row_bf16`](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles) defines the values.
+
+### 5.3 `code_rows_v1`
+
+The rows' codes one after the other, then their scales. `bits` is the format's code width: 1 to 2 for
+`tcq*_row_fp16`, 3, 4 or 5 for `nf*`; `S` is the number of scales a row: 1 for `tcq*_row_fp16`, `K / 128`
+for `nf3_g128_fp16` and `nf4_g128_fp16`, `K / 64` for `nf5_g64_fp16`.
+
+```text
+row_bytes          = K * bits / 8
+code_plane_bytes   = N * row_bytes
+scale_plane_offset = align_up(code_plane_bytes, 256)
+payload_bytes      = scale_plane_offset + 2 * N * S
+```
+
+Zero bytes fill the interval between the planes. The scales are little-endian binary16 words, `S` a row.
+A row slice, gather or rank piece copies whole rows of both planes.
+[Trellis and centroid rows](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#310-trellis-and-centroid-rows) defines the values.
+
 ## 6. `gguf_blocks_v1`
 
 The payload is the matrix's rows in order, each row its `K / block_values` blocks in order, every
@@ -445,7 +483,7 @@ bytes; the common encoding does not infer that meaning from the name.
 
 Layout decoding yields only persistent logical words:
 
-- `contiguous_le_v1` yields the direct BF16, FP32, or I32 words in logical coordinate order;
+- `contiguous_le_v1` yields the direct words in logical coordinate order;
 - `row_split_k128_v1` yields the grouped signed codes and binary16 scales for logical columns
   `0..K-1`, discarding physical columns `K..K_pad-1`;
 - `block_scale_k16_m128x4_v1` yields the packed E2M1 words, natural E4M3FN group-scale words, and
@@ -453,6 +491,7 @@ Layout decoding yields only persistent logical words:
 - `row_scale_v1` yields the natural row-major E4M3FN code words and one BF16 multiplier per logical
   row;
 - `row_interleaved_v1` yields each row's E4M3FN codes and binary16 multiplier;
+- `trellis_tiles_m16_v1` yields the tiles of each 16 rows and one BF16 norm per row;
 - `gguf_blocks_v1` yields the ggml blocks of each row, unchanged;
 - `column_tiles_m64_v1` yields the same MXFP4 scales and codes as `gguf_blocks_v1`;
 - `row_blocks_v1` yields the BF16 words of each row;

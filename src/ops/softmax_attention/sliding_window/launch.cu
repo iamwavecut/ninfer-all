@@ -12,6 +12,7 @@ namespace ninfer::ops::detail {
 namespace {
 
 using NarrowHeads = ContextQueryHeads<16, 2>;
+using HalfHeads   = ContextQueryHeads<16, 4>;
 
 // One warp holds 16 query rows (Group rows a token); the query rows of a KV head fill at most 64.
 template <class G, int Tokens>
@@ -61,7 +62,7 @@ void dispatch_tokens(std::int32_t tokens, Launch&& launch) {
 
 bool sliding_window_attention_heads_registered(AttentionHeadGeometry geometry) {
     return (geometry.query_heads == 32 && geometry.kv_heads == 8) ||
-           (geometry.query_heads == 16 && geometry.kv_heads == 2);
+           (geometry.query_heads == 16 && (geometry.kv_heads == 2 || geometry.kv_heads == 4));
 }
 
 std::int32_t sliding_window_attention_max_tokens(AttentionHeadGeometry geometry) {
@@ -228,6 +229,8 @@ void sliding_window_attention_launch(const Tensor& q, const Tensor& query_k, con
     };
     if (plan.kv_heads == 2 && plan.query_heads == 16) {
         dispatch_tokens<NarrowHeads>(q.ne[2], launch);
+    } else if (plan.kv_heads == 4 && plan.query_heads == 16) {
+        dispatch_tokens<HalfHeads>(q.ne[2], launch);
     } else if (plan.kv_heads == 8 && plan.query_heads == 32) {
         dispatch_tokens<ContextQueryWide>(q.ne[2], launch);
     } else {

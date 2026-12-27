@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/hadamard_signs.h"
+#include "core/matrix_basis.h"
 #include "core/weight_view.h"
 #include "ninfer/ops/linear_policy.h"
 #include "ninfer/ops/sparse_moe.h"
@@ -16,10 +18,11 @@ struct WeightInput {
     const WeightView& weight;
     LinearPolicy policy = LinearPolicy::A16Only;
     std::optional<float> activation_input_divisor;
-    // BF16 [K] signs of a Hadamard-rotated matrix: the Use multiplies the stored rows with
-    // hadamard_transform(input, signs) instead of the input. Empty for an ordinary matrix. No Op
-    // reads it; the caller rotates the activation (see the model's execution layer).
-    Tensor hadamard_signs{};
+    // The rotation of the matrix's input, if it has one. A prepared weight carries HadamardSigns
+    // beside it for the caller, which rotates the activation (see the model's execution layer), and
+    // RpbhInput in Weight::rpbh for the Op. ScaledHadamard stays beside a single matrix
+    // for the scaled projection Op, which applies the rotation and factors together.
+    MatrixBasis basis{};
     // INT32 [K] input gather of a GGUF matrix stored over permuted input columns (see
     // Weight::input_columns). Empty for every other matrix.
     Tensor input_columns{};
@@ -28,7 +31,8 @@ struct WeightInput {
 struct SingleProjectionWeight {
     Weight weight;
     LinearPolicy policy = LinearPolicy::A16Only;
-    Tensor hadamard_signs{};
+    HadamardSigns hadamard_signs{};
+    ScaledHadamard scaled_hadamard{};
 };
 
 struct PairedProjectionWeights {
@@ -36,14 +40,14 @@ struct PairedProjectionWeights {
     // Split parents reach their Op without a SingleProjectionWeight to carry the decision, so the
     // pair carries it. A16Only unless a registered route exists for these exact shapes.
     LinearPolicy policy = LinearPolicy::A16Only;
-    Tensor hadamard_signs{};
+    HadamardSigns hadamard_signs{};
 };
 
-// An input projection over parts that no single native route reads as one parent: GGUF matrices,
-// which may sit in different parents of different block types, or a tensor-parallel rank's pieces
-// of BF16, row-split, FP8 or NVFP4 projections. Each part is rows of one parent landing at `row` of
-// output `output`: for a GDN projection 0 = q/k/v and 1 = z; for an attention projection 0 = query,
-// 1 = gate, 2 = key and 3 = value. The parts are all GGUF or all of the other formats.
+// An input projection over parts that no single native route reads as one parent: GGUF or STQ
+// matrices, which may sit in different parents of different formats, or a tensor-parallel rank's
+// pieces of BF16, row-split, FP8 or NVFP4 projections. Each part is rows of one parent landing at
+// `row` of output `output`: for a GDN projection 0 = q/k/v and 1 = z; for an attention projection 0
+// = query, 1 = gate, 2 = key and 3 = value. A GGUF model may keep some of its parts in BF16.
 struct ProjectionPart {
     Weight weight;
     std::int32_t output = 0;
@@ -53,7 +57,7 @@ struct ProjectionPart {
 struct PartProjectionWeights {
     std::vector<ProjectionPart> parts;
     LinearPolicy policy = LinearPolicy::A16Only;
-    Tensor hadamard_signs{};
+    HadamardSigns hadamard_signs{};
 };
 
 using ProjectionWeights =

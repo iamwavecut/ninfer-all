@@ -17,6 +17,7 @@
 #define GGML_COMMON_IMPL_CPP
 #include "core/qtype.h"
 #include "ggml-common.h"
+#include "ops/ternary_blocks.h"
 
 #include <algorithm>
 #include <bit>
@@ -119,6 +120,8 @@ void scale_min_k4(int j, const std::uint8_t* q, int& d, int& m) {
 // MIT), with FP64 output, from the stored bytes (ggml-common.h's layouts): one block to its values,
 // and the K-quants' minimum per 32 values.
 void reference_plain_block(QType format, const std::uint8_t* x, double* y, double* minimum) {
+    if (format == QType::GGUF_T3_2) { return ninfer::test::t3_2_values(x, t3_2_grid, y); }
+    if (format == QType::GGUF_P5_1) { return ninfer::test::p5_1_values(x, y); }
     if (is_gguf_trellis(format)) {
         // The format's definition, a step at a time: the stream as bits, step t's 15 of them read
         // circularly (TQ2_T's bytes run forwards, the others' chunks backwards).
@@ -520,7 +523,7 @@ Matrix make(QType format, int rows, int k, std::mt19937& rng) {
     if (format == QType::GGUF_Q4_0 || format == QType::GGUF_Q5_0 || format == QType::GGUF_Q2_K ||
         format == QType::GGUF_Q3_K || format == QType::GGUF_Q4_K || format == QType::GGUF_Q5_K ||
         format == QType::GGUF_Q6_K || format == QType::GGUF_Q1_0 || format == QType::GGUF_Q4_1 ||
-        format == QType::GGUF_Q5_1 || is_gguf_trellis(format)) {
+        format == QType::GGUF_Q5_1 || is_gguf_expert_only(format)) {
         // Random codes and scales; the block multipliers are set to sensible sizes.
         const auto [group, block] = gguf_block_shape(format);
         Matrix m{format, rows, k, std::int64_t(k / group) * block, {}, {}, {}};
@@ -535,11 +538,16 @@ Matrix make(QType format, int rows, int k, std::mt19937& rng) {
                 std::uint8_t* p = m.bytes.data() + std::size_t(r) * m.row_bytes + std::size_t(b) * block;
                 const auto d    = half_bits(scale(rng));
                 const std::uint16_t signed_d = (rng() % 4 == 0) ? std::uint16_t(d | 0x8000) : d;
-                const int d_at = format == QType::GGUF_Q6_K   ? 208
-                                 : format == QType::GGUF_Q3_K ? 108
-                                 : format == QType::GGUF_Q2_K ? 80
-                                                              : 0;
-                std::memcpy(p + d_at, &signed_d, 2);
+                const int d_at               = format == QType::GGUF_Q6_K   ? 208
+                                               : format == QType::GGUF_Q3_K ? 108
+                                               : format == QType::GGUF_Q2_K ? 80
+                                               : format == QType::GGUF_P5_1 ? 38
+                                                                            : 0;
+                if (format == QType::GGUF_T3_2) {
+                    ninfer::test::random_t3_2_scales(p, t3_2_grid, 0.002F, rng);
+                } else {
+                    std::memcpy(p + d_at, &signed_d, 2);
+                }
                 if (k_minimum(format) || format == QType::GGUF_Q2_K) {
                     const auto dmin = half_bits(scale(rng));
                     std::memcpy(p + d_at + 2, &dmin, 2);
@@ -776,7 +784,7 @@ void check(const Matrix& m, int tokens, std::mt19937& rng) {
             const int c = tokens - 1 - t;
             for (int i = 0; i < m.k; ++i) {
                 planar[std::size_t(c) * m.k + i] =
-                    a.codes(t)[m.format == QType::GGUF_Q2_0 ? i / 64 * 64 + gguf_cpu_detail::q2_lane_position(i % 64) : i];
+                    a.codes(t)[gguf_cpu_detail::code_position(gguf_cpu_detail::code_order(m.format), i)];
             }
             for (int g = 0; g < groups; ++g) {
                 ds[(std::size_t(c) * groups + g) * 2]     = exact_half_bits(a.scales(t)[g]);
@@ -877,6 +885,35 @@ void check_extreme_dots() {
             std::cout << gguf_cpu_backend_name(backend) << " format " << int(format)
                       << ": extreme dots equal the scalar products\n";
         }
+    }
+}
+
+// NVFP4 rows whose scale bytes take all 256 values (zero, the subnormals, 0x7F and a set bit 7 among
+// them): every vector backend gives the scalar products' bits.
+void check_nvfp4_scales(std::mt19937& rng) {
+    const int k = 640, rows = 64, tokens = 3;
+    const std::int64_t row_bytes = std::int64_t(k / 64) * 36;
+    std::uniform_int_distribution<int> byte(0, 255);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    std::vector<std::uint8_t> bytes(std::size_t(rows) * std::size_t(row_bytes));
+    int scale = 0;
+    for (std::size_t at = 0; at < bytes.size(); ++at) {
+        bytes[at] = static_cast<std::uint8_t>(at % 36 < 4 ? scale++ : byte(rng));
+    }
+    std::vector<std::uint16_t> x(std::size_t(tokens) * k);
+    for (auto& v : x) { v = bf16(normal(rng)); }
+    GgufCpuActivation a(tokens, k);
+    a.prepare_bf16(QType::GGUF_NVFP4, x.data(), k, tokens);
+    const GgufCpuMatrix w{QType::GGUF_NVFP4, bytes.data(), row_bytes, rows, k};
+    std::vector<float> scalar(std::size_t(tokens) * rows), y(scalar.size());
+    gguf_cpu_rows(w, a, 0, rows, scalar.data(), rows, GgufCpuBackend::Scalar);
+    for (const auto backend : {GgufCpuBackend::Avx, GgufCpuBackend::Avx2, GgufCpuBackend::AvxVnni,
+                               GgufCpuBackend::Avx512Vnni}) {
+        if (!gguf_cpu_backend_available(backend)) { continue; }
+        gguf_cpu_rows(w, a, 0, rows, y.data(), rows, backend);
+        require(std::memcmp(y.data(), scalar.data(), y.size() * sizeof(float)) == 0,
+                std::string(gguf_cpu_backend_name(backend)) + ": an NVFP4 scale byte differs");
+        std::cout << gguf_cpu_backend_name(backend) << ": all NVFP4 scale bytes equal the scalar's\n";
     }
 }
 
@@ -1005,6 +1042,7 @@ int main() {
         std::mt19937 rng(20261009);
         check_silu(rng);
         check_extreme_dots();
+        check_nvfp4_scales(rng);
         check_q8_reduction(1024, 2048);
         check_q8_reduction(2048, 512);
         for (const QType format : {QType::GGUF_Q2_0, QType::GGUF_Q8_0, QType::GGUF_IQ4_NL}) {
@@ -1041,6 +1079,20 @@ int main() {
                 for (const int tokens : {1, 2, 3, 4, 5, 8, 9, 17, 33, 64}) { check(m, tokens, rng); }
             }
             require(gguf_cpu_supported(format), "a trellis type is not supported");
+        }
+        // TernaryNet's two expert blocks at Qwen4-35B-A3B's and Flash-Next's gate widths and A3B's
+        // down width, P5_1 in odd numbers of blocks too.
+        for (const QType format : {QType::GGUF_T3_2, QType::GGUF_P5_1}) {
+            for (const auto& [rows, k] : {std::pair{512, 2048}, {640, 2560}, {2048, 512}}) {
+                const Matrix m = make(format, rows, k, rng);
+                for (const int tokens : {1, 2, 3, 4, 5, 8, 9, 17, 33, 64}) {
+                    check(m, tokens, rng);
+                }
+            }
+            require(gguf_cpu_supported(format), "a ternary expert type is not supported");
+        }
+        for (const int tokens : {1, 3, 8}) {
+            check(make(QType::GGUF_P5_1, 2560, 640, rng), tokens, rng);
         }
         for (const QType format : {QType::GGUF_Q4_1, QType::GGUF_Q5_1}) {
             check(make(format, 2816, 704, rng), 3, rng);
@@ -1097,6 +1149,16 @@ int main() {
         for (const auto& [rows, k] : {std::pair{2048, 512}, {512, 2048}, {640, 2560}, {256, 2304}}) {
             const Matrix m = make(QType::GGUF_Q2_K, rows, k, rng);
             for (const int tokens : {1, 2, 3, 4, 5, 8, 9, 17, 33, 64}) { check(m, tokens, rng); }
+        }
+        // The 512-bit rows take 512 values at a time: a last piece of more than half of them, and
+        // IQ4_XS's odd number of blocks.
+        for (const int tokens : {1, 3, 8, 9}) {
+            for (const QType format :
+                 {QType::GGUF_Q4_0, QType::GGUF_Q4_1, QType::GGUF_IQ4_NL, QType::GGUF_Q5_0,
+                  QType::GGUF_NVFP4}) {
+                check(make(format, 96, 960, rng), tokens, rng);
+            }
+            check(make(QType::GGUF_IQ4_XS, 256, 2304, rng), tokens, rng);
         }
         require(!gguf_cpu_supported(QType::GGUF_MXFP4), "an unimplemented format is supported");
         bool refused = false;

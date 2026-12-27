@@ -15,7 +15,8 @@ class PinnedHostBuffer;
 // streams: WDDM, which is every Windows build and, through /dev/dxg, a Linux build under WSL2.
 // There a copy a stream queued behind a kernel that waits for a host worker also holds back that
 // worker's own copies on another stream, so the two wait for each other. Work that puts a
-// host-to-device copy behind such a wait uses MappedHostBuffer instead where this is true.
+// host-to-device copy behind such a wait uses MappedHostBuffer instead where this is true. The
+// device layer defines it (device_wait.cu): its watch asks too, and that archive links alone.
 [[nodiscard]] bool serialized_copy_queue() noexcept;
 
 // Pinned host memory that every device also maps into its address space, so a kernel reads it in

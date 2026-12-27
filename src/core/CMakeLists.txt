@@ -51,6 +51,7 @@ add_library(ninfer_core STATIC
   cpu_spin_pool.cpp
   expert_split.cpp
   expert_tier.cpp
+  prompt_span.cpp
   gdn_replay_records.cpp
   cyclic_kv_cache.cpp
   host_kv_arena.cpp
@@ -66,6 +67,7 @@ add_library(ninfer_core STATIC
   expert_direct.cpp
   paged_kv_cache.cpp
   kv_expert_loan.cpp
+  workspace_expert_loan.cpp
   linear_attention_state.cpp
   layout.cpp
   tensor.cpp

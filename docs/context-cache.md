@@ -24,15 +24,18 @@ seam and of its three earliest long anchors. The continuations still resident at
 written the same way. Pages are keyed by the prefix digest at their last token and by the execution
 profile, so an identical prefix is stored once, and the files survive restarts. Each artifact (and
 each [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html) drafter beside it) gets its own subdirectory and each KV format,
-stride and YaRN setting its own files, so one model or profile never restores another's KV. `--disk-kv-gib` (default 64) is the total budget, split
-65/25/10 across Main KV, Backend KV and StateImages (85/15 without a backend); the least recently
-used page goes first. The files are sparse until written, and a torn page fails its CRC and reads as
+stride and YaRN setting its own files, so one model or profile never restores another's KV. `--disk-kv-gib` (default 64) is the total budget
+of the running model and profile, split 65/25/10 across Main KV, Backend KV and StateImages (85/15
+without a backend); the least recently used page goes first. The files of other models and profiles
+under `DIR` neither count toward it nor are deleted: remove those you no longer need. The files are sparse until written, and a torn page fails its CRC and reads as
 a miss. Gemma 4, Flint, Mistral 5 Nano, Muse Glimmer, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and
 Qwen3.8-Flash-Next keep a disk tier of their own ([below](#context-cache-of-the-other-families)).
 
-With `--disk-kv-restore`, a request with no resident prefix looks for the longest frontier `E` on
-disk whose StateImage and KV chain match its own prompt, is admitted as reusing `E`, and has `[0, E)`
-copied into its sequence before prefill starts at `E`; under MTP the StateImage's hidden state
+With `--disk-kv-restore`, a request also looks for the longest frontier `E` on disk whose StateImage
+and KV chain match its own prompt. The plan prices it as a restore of that prefix from host memory
+and compares it with the prefixes still in memory, so a short one there does not hide a much longer
+one on disk. A request admitted on `E` has `[0, E)` copied into its sequence before prefill starts
+at `E`; under MTP the StateImage's hidden state
 extends the draft KV to `E`. A restore is abandoned after 8 seconds, and any miss or failure falls
 back to recomputing the prompt, so a result never depends on the disk contents. Restores read with
 eight threads and run on the engine thread, so other lanes pause during one; media prompts are never
@@ -165,8 +168,8 @@ image where the last message ends and its snapshot where the prompt ends. Beyond
   30,464 instead of 11,162 and took 31.9 s instead of 49.3 s; the second, which keeps the image,
   took 48.7 s against 49.0 s.
 - **Disk tier.** With `--disk-kv-path DIR` the lowest priority images go to files, one each,
-  in a directory per artifact, KV format and drafter beneath `DIR`, within `--disk-kv-gib`;
-  without it they are dropped. A clean stop writes the images still only in host memory there too.
+  in a directory per artifact, KV format and drafter beneath `DIR`, within `--disk-kv-gib`, which
+  counts that directory only; without it they are dropped. A clean stop writes the images still only in host memory there too.
   With `--disk-kv-restore` a prompt also resumes from a file, also one a previous run left; without
   it the tier only writes. Inkling 2 with a 400 MiB host budget: the
   different question read its 320 MiB image back from disk, and its prompt took about 690 ms.

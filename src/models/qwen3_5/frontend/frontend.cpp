@@ -423,14 +423,23 @@ fi::CompiledChatTemplate compile_chat_template(const FrontendResources& resource
             throw std::invalid_argument("cannot read chat template: " + name);
         }
     }
-    auto compiled         = fi::CompiledChatTemplate::resolve(source, std::move(name), tokens);
-    const auto maintained = qwen && override_path.empty() ? fi::maintained_template(source)
-                                                          : std::nullopt;
-    if (maintained) {
+    const auto maintained = override_path.empty() ? fi::maintained_template(source) : std::nullopt;
+    const DiagnosticObserver observer = diagnostics ? *diagnostics : DiagnosticObserver{};
+    if (maintained && maintained->replaces) {
+        runtime::publish_diagnostic(
+            observer, DiagnosticLevel::Info,
+            "chat template: the artifact stores an earlier text of NInfer's %.*s template; the "
+            "current one renders in its place",
+            static_cast<int>(maintained->release.size()), maintained->release.data());
+        return fi::CompiledChatTemplate::resolve(maintained->source, std::string(maintained->name),
+                                                 std::move(tokens));
+    }
+    auto compiled = fi::CompiledChatTemplate::resolve(source, std::move(name), tokens);
+    if (maintained && qwen) {
         compiled.set_fallback(fi::CompiledChatTemplate::resolve(
             maintained->source, std::string(maintained->name), std::move(tokens)));
         runtime::publish_diagnostic(
-            diagnostics ? *diagnostics : DiagnosticObserver{}, DiagnosticLevel::Info,
+            observer, DiagnosticLevel::Info,
             "chat template: %.*s's official text; NInfer's %.*s renders the conversations it "
             "refuses (a system or developer message after the first message, tool results without "
             "their user message)",
@@ -1130,7 +1139,8 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
     }
     if (architecture == Architecture::Inkling2) {
         // Inkling 2's generation_config.json (temperature 1.0, no truncation), thinking or not,
-        // with top_k held at the 64 candidates the sampler keeps.
+        // with top_k held at the 64 candidates the sampler keeps. A model of its architecture may
+        // name its own (artifact_sampling).
         sampling.thinking      = {.temperature       = 1.0F,
                                   .top_k             = kSamplingTopKCap,
                                   .top_p             = 1.0F,
@@ -1201,6 +1211,32 @@ ModelSamplingDefaults default_sampling(Architecture architecture) {
     return with_post_thinking(sampling);
 }
 
+namespace {
+
+// `sampling` with the temperature and top-p of the artifact's generation_config.json where it names
+// them: Neutrino-2, an Inkling 2 by its architecture, recommends 0.6 and 0.95.
+ModelSamplingDefaults artifact_sampling(ModelSamplingDefaults sampling,
+                                        const FrontendResources& resources) {
+    const Json config =
+        parse_resource_json(resources.generation_config_json, "generation_config.json");
+    const auto value = [&](const char* name, float fallback, float least, float most) {
+        if (!config.contains(name) || config.at(name).is_null()) { return fallback; }
+        const Json& stated = config.at(name);
+        const float out    = stated.is_number() ? stated.get<float>() : -1.0F;
+        if (!(out >= least && out <= most)) {
+            throw std::invalid_argument(std::string("generation_config.json: ") + name +
+                                        " outside its range");
+        }
+        return out;
+    };
+    sampling.thinking.temperature = value("temperature", sampling.thinking.temperature, 0.0F, 2.0F);
+    sampling.thinking.top_p       = value("top_p", sampling.thinking.top_p, 1e-6F, 1.0F);
+    sampling.non_thinking         = sampling.thinking;
+    return with_post_thinking(sampling);
+}
+
+} // namespace
+
 class Frontend::Impl {
 public:
     Impl(const FrontendResources& resources, FrontendOptions options)
@@ -1263,10 +1299,21 @@ public:
         } else if (gemma_media) {
             fi::GemmaMediaOptions& g = processor.gemma.emplace(gemma_media_options(resources));
             g.max_tokens   = fi::gemma_budget_at_most(options.vision_max_merged_tokens);
+            // At auto detail an image fills its budget: --vision-min-merged takes the next one up.
+            for (const std::uint32_t budget : fi::kGemmaSoftTokenBudgets) {
+                if (g.image_tokens >= options.vision_min_merged_tokens) { break; }
+                g.image_tokens = std::max(g.image_tokens, budget);
+            }
             g.image_tokens = std::min(g.image_tokens, g.max_tokens);
             g.video_tokens = std::min(g.video_tokens, g.max_tokens);
         } else {
             fi::bound_merged_tokens(processor, options.vision_max_merged_tokens);
+        }
+        if (!gemma_media) {
+            processor.image_least_tokens =
+                options.vision_max_merged_tokens == 0
+                    ? options.vision_min_merged_tokens
+                    : std::min(options.vision_min_merged_tokens, options.vision_max_merged_tokens);
         }
         if (options.vision_adaptive_video && vision_enabled &&
             (options.architecture == Architecture::Qwen4Exp ||
@@ -1347,6 +1394,9 @@ public:
             }
         }
         sampling = default_sampling(options.architecture);
+        if (options.architecture == Architecture::Inkling2) {
+            sampling = artifact_sampling(sampling, resources);
+        }
         for (const int token : tokenizer->default_stop_token_ids()) {
             if (!tokenizer->is_valid_token(token)) {
                 throw std::invalid_argument(
@@ -1395,8 +1445,9 @@ public:
         if (options.architecture == Architecture::Inkling2) {
             // Inkling opens its own <|content_thinking|> block and closes it with <|end_message|>.
             // Early-close control (for --reasoning-loop conclude and --default-thinking-budget)
-            // injects concise conclusion guidance followed by <|end_message|> so Inkling exits
-            // reasoning cleanly and immediately emits either a text answer or a tool call.
+            // injects concise conclusion guidance and <|end_message|>, then opens the next
+            // message, <|message_model|>, whose text or call the model writes. Left to choose
+            // after <|end_message|>, it ended some turns there, without an answer.
             inkling = std::make_shared<const fi::InklingMarkers>(fi::InklingMarkers::from(*tokenizer));
             if (!inkling->complete()) {
                 throw std::invalid_argument("Inkling's tokenizer lacks its block markers");
@@ -1419,6 +1470,7 @@ public:
                                                 "terminal token");
                 }
             }
+            encoded.push_back(inkling->header);
             thinking_control_tokens =
                 std::make_shared<const std::vector<TokenId>>(std::move(encoded));
             return;
@@ -2372,8 +2424,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
     if (structured.kind != StructuredOutputKind::None || strict_tools) {
         if (structured.kind != StructuredOutputKind::None &&
             (!caller_stop.token_ids.empty() || !caller_stop.strings.empty() ||
-             !caller_stop.include_model_defaults || output.raw || output.preserve_special_tokens ||
-             caller_stop.publish_stop_token)) {
+             !caller_stop.include_model_defaults || output.raw || output.plain_text ||
+             output.preserve_special_tokens || caller_stop.publish_stop_token)) {
             throw std::invalid_argument(
                 "structured output requires default stops and decoded text output");
         }

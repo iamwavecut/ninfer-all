@@ -26,6 +26,7 @@ namespace {
 
 constexpr std::int32_t kCandidates = 16;
 constexpr std::size_t kSlack       = 256; // per arena allocation
+constexpr std::int32_t kMaxRanks   = 8;   // ops::candidate_topk_merge's
 
 std::int32_t dim(std::uint64_t value) { return static_cast<std::int32_t>(value); }
 
@@ -65,8 +66,10 @@ void require(bool condition, const std::string& message) {
 } // namespace
 
 Drafter::Drafter(const Config& config, Operands operands, Target target,
-                 std::uint32_t max_context, std::int32_t max_batch, std::int32_t max_width)
+                 std::uint32_t max_context, std::int32_t max_batch, std::int32_t max_width,
+                 Share share)
     : config_(config), p_(std::move(operands)), target_(std::move(target)),
+      share_(std::move(share)),
       max_context_(max_context), max_batch_(max_batch), max_width_(max_width) {
     const Config& c = config_;
     require(target_.hidden == c.hidden_size && target_.vocab == c.vocab_size,
@@ -193,6 +196,14 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
         project(projection, normed_flat, flat, work, stream);
         ops::dynamic_grouped_conv(normed, coefficients, base, 0, prepared, stream);
     };
+    // A branch's output projection; of a Share, every rank's partial summed.
+    const auto project_out = [&](const ops::SingleProjectionWeight& weight, const Tensor& x,
+                                 Tensor& out) {
+        if (!share_) { return project(weight, x, out, work, stream); }
+        Tensor partial(share_.partial(), DType::FP32, {h, columns});
+        project(weight, x, partial, work, stream);
+        share_.sum(out, stream);
+    };
     for (std::size_t l = 0; l < p_.layers.size(); ++l) {
         const auto& layer = p_.layers[l];
         nvtx::ScopedRange layer_range(nvtx::Name::DFlashLayer, nvtx::Category::DFlash, l);
@@ -228,7 +239,7 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
                                           envelope, work, attended, stream);
             Tensor output   = work.alloc(DType::BF16, {h, w, b});
             Tensor out_flat = output.view({h, columns});
-            project(layer.output, attended.view({d * hq, columns}), out_flat, work, stream);
+            project_out(layer.output, attended.view({d * hq, columns}), out_flat);
             ops::dynamic_grouped_conv(output, coefficients, layer.attention_base, 1, residual,
                                       stream);
         }
@@ -246,7 +257,7 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
             ops::silu_mul(gate, up, product, stream);
             Tensor down      = work.alloc(DType::BF16, {h, w, b});
             Tensor down_flat = down.view({h, columns});
-            project(layer.down, product, down_flat, work, stream);
+            project_out(layer.down, product, down_flat);
             ops::dynamic_grouped_conv(down, coefficients, layer.mlp_base, 1, residual, stream);
         }
     }
@@ -267,7 +278,11 @@ void Drafter::propose(const ProposalCall& call, std::span<const CyclicKVCacheLay
                                      cudaMemcpyDeviceToDevice, stream));
     }
     Tensor scores = work.alloc(DType::FP32, {kCandidates, k, b});
-    {
+    if (share_) {
+        Tensor candidates = call.candidates;
+        share_.candidates(hidden, candidates, scores, work, stream);
+        if (!share_.selects) { return; }
+    } else {
         auto head_scope   = work.scope();
         Tensor logits     = work.alloc(target_.logits, {dim(c.head_rows()), masks});
         target_.head(hidden, logits, work, stream);
@@ -308,7 +323,8 @@ std::size_t Drafter::context_workspace_bytes(const Config& c, const Operands& p,
 
 std::size_t Drafter::proposal_workspace_bytes(const Config& c, const Operands& p, DType logits,
                                               std::uint32_t max_context, std::int32_t width,
-                                              std::int32_t batch, std::size_t head_bytes) {
+                                              std::int32_t batch, std::size_t head_bytes,
+                                              std::uint32_t share_rows) {
     const std::uint64_t h = c.hidden_size, q = c.query_width(), kv = c.key_width();
     const std::uint64_t inner  = c.intermediate_size;
     const std::uint64_t groups = c.conv_groups();
@@ -341,10 +357,15 @@ std::size_t Drafter::proposal_workspace_bytes(const Config& c, const Operands& p
         selector = std::max(selector, ops::candidate_selector_path_workspace_capacity_bytes(
                                           steps, steps, 1, batch));
     }
+    // A Share's candidates() holds its rows' logits beside a list of 16 pairs a rank.
+    const std::size_t scored =
+        share_rows == 0 ? plane(c.head_rows(), masks, dtype_size(logits))
+                        : plane(share_rows, masks, dtype_size(logits)) +
+                              plane(std::uint64_t(kCandidates) * kMaxRanks, masks, 8);
     const std::size_t tail =
         plane(h, cells, 2) + plane(h, masks, 2) + plane(kCandidates, masks, 4) +
-        std::max(plane(c.head_rows(), masks, dtype_size(logits)) +
-                     std::max(head_bytes, ops::candidate_topk_workspace_capacity_bytes(dim(masks))),
+        std::max(scored + std::max(head_bytes,
+                                   ops::candidate_topk_workspace_capacity_bytes(dim(masks))),
                  plane(rank, masks, 2) +
                      std::max(linear_bytes(p.selector_projection, dim(masks)), selector));
     return base + std::max({attention, mlp, tail}) + kSlack;

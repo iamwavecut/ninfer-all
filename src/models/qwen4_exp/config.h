@@ -121,6 +121,10 @@ struct TextConfig {
     bool expert_output_scales             = false;
     // The text layers' routed experts multiply rotated inputs (ops::GgufMoeWeights::input_signs).
     bool expert_rotation                  = false;
+    // With expert_rotation: the values of one block, 128 or 512, and whether the shared expert
+    // reads the same rotated input and rotates its middle with the same signs.
+    std::uint32_t expert_rotation_block   = 128;
+    bool shared_expert_rotation           = false;
     float rms_norm_eps                    = 0;
     std::int32_t eos_token_id             = 0;
     std::vector<MixerKind> layer_types;

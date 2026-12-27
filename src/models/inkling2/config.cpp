@@ -57,6 +57,28 @@ std::vector<bool> layer_kinds(const Json& value, std::uint32_t count, const char
     return full;
 }
 
+// `name` {"nf4": rows, ...}: the parts of a table of `vocab` rows, those without rows left out.
+std::vector<RowPart> row_parts(const Json& value, const char* name, std::uint32_t vocab) {
+    if (!value.contains(name)) { return {}; }
+    const Json& rows = value.at(name);
+    std::vector<RowPart> out;
+    std::uint64_t total = 0;
+    if (rows.is_object()) {
+        for (const char* part : {"nf4", "nf3", "tcq", "bf16"}) {
+            if (!rows.contains(part)) { continue; }
+            const auto n = artifact::require_u64(rows.at(part), part, false);
+            if (n == 0) { continue; }
+            total += n;
+            if (total <= vocab) { out.push_back({part, static_cast<std::uint32_t>(n)}); }
+        }
+    }
+    if (total != vocab) {
+        throw ArtifactError(std::string("Inkling 2 config: ") + name +
+                            " must divide the vocabulary among nf4, nf3, tcq and bf16 rows");
+    }
+    return out;
+}
+
 } // namespace
 
 std::vector<std::pair<std::uint32_t, std::uint32_t>> TextConfig::visits() const {
@@ -141,6 +163,17 @@ TextConfig parse_text_config(const Json& value) {
         out.moe_intermediate_size % 32 != 0 || out.moe_intermediate_size > 4096 ||
         out.block_size == 0 || blocks + 1 > 8 || (out.num_passes > 1 && out.gate_rank > 256)) {
         throw ArtifactError("Inkling 2 config: geometry outside the implemented kernels");
+    }
+    out.token_embedding_rows = row_parts(value, "token_embedding_rows", out.vocab_size);
+    out.output_head_rows     = row_parts(value, "output_head_rows", out.vocab_size);
+    // The rotations of 9 x 256, 9 x 128 and 3 x 1024 values (ops/rotation/hadamard_mix.h).
+    if (out.token_embedding_rows.empty() != out.output_head_rows.empty() ||
+        (out.rotated() &&
+         (out.hidden_size != 2304 || out.moe_intermediate_size != 1152 ||
+          out.num_attention_heads != 24 || out.unpadded_vocab_size != out.vocab_size))) {
+        throw ArtifactError(
+            "Inkling 2 config: rotated weights need Neutrino-2's geometry, 2304 hidden "
+            "and 1152 expert values and 24 heads, and parts of both tables");
     }
     return out;
 }

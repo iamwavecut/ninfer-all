@@ -101,7 +101,8 @@ counts once in `duplicate_parameters_repaired` for each repeat instead of demoti
 `forced_call_closed` reports a forced call whose closing tag (`</tool_call>`, or `<tool_call|>` for
 Gemma 4) the decoder supplied. When the strict
 pass rejects a region, `recovered` reports that a recovery pass still produced calls from it (with
-`recovered_call_count` the calls only that pass kept), `malformed_call_reported` that an unreadable
+`recovered_call_count` the calls only that pass kept, those read without some of their closing tags
+or brackets included), `malformed_call_reported` that an unreadable
 call became a call to the reserved error tool, and `trailing_content_dropped` that text after the
 last call was dropped. `recovered_from_reasoning` is true when the structured calls came from a
 turn that ended inside its unclosed thinking. Fallback reasons are `none`, `malformed_structure`,

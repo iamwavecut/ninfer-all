@@ -12,8 +12,10 @@
 #include "ops/common/device_tier.h"
 
 #include <map>
+#include <set>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ninfer::models::qwen3_5::loading {
@@ -88,10 +90,11 @@ public:
                                   artifact::Residency residency = artifact::Residency::Device);
 
     // Binds `piece` of a parameter as a device weight of its own on `rank`, named `name@rank`
-    // or `label`. The stored objects behind the parameter get no device demand from this.
+    // or `label`. Without a rank, place() names it later and the weight keeps the parameter's name.
+    // The stored objects behind the parameter get no device demand from this.
     [[nodiscard]] WeightId piece(const std::string& name, const artifact::Shape& shape,
                                  const std::vector<std::string>& inputs,
-                                 std::optional<QType> exact_format, std::size_t rank,
+                                 std::optional<QType> exact_format, std::optional<std::size_t> rank,
                                  const ParameterPiece& piece, const std::string& label = {});
 
     // A parameter that joint_piece binds on a rank.
@@ -131,6 +134,12 @@ public:
 
     [[nodiscard]] WeightUseId use(WeightId id, std::string_view input) const;
 
+    // The input basis that `name`'s Use of `input` brings, `width` values wide; none where it brings
+    // no RPBH tables. For a matrix that no parameter() or piece() binds, such as routed experts
+    // that are streamed.
+    [[nodiscard]] std::optional<RpbhUse> input_basis(const std::string& name,
+                                                     const std::string& input, std::uint64_t width);
+
     // Requests that every stored object behind a parameter be materialized in `target` instead
     // (see artifact/transcode.h). Returns false, leaving the objects alone, when they already
     // store `target`; throws std::invalid_argument when they are not transcodable Q8.
@@ -154,11 +163,18 @@ private:
                   const std::vector<std::string>& inputs, bool whole_gathers = true,
                   bool whole_signs = true);
     // One device weight per distinct sign binding, however many Uses name it.
+    // The transform block of a stored sign vector (hadamard_block).
+    [[nodiscard]] std::uint64_t signs_block(const artifact::Binding& signs) const;
     WeightId hadamard_signs(const artifact::Binding& binding, std::uint64_t width,
                             const std::string& use);
     // One device weight per distinct input-gather binding, the same way.
     WeightId input_columns(const artifact::Binding& binding, std::uint64_t width,
                            const std::string& use);
+    // One device weight per distinct table of STQ input bases, the same way.
+    WeightId rpbh_table(const artifact::Binding& binding, QType format, const std::string& use);
+    // The input basis that the `rpbh_*` and `activation_*` auxiliaries of an STQ matrix's Use hold,
+    // checked against the input's `width`.
+    RpbhUse rpbh(const artifact::Use& stored, std::uint64_t width, const std::string& use);
     // A tensor-parallel piece's gather: the entries of `gather` at the stored `columns`, less
     // `base`, on `rank`.
     WeightId gather_piece(const artifact::Binding& gather,
@@ -168,6 +184,10 @@ private:
     std::map<std::string, WeightId, std::less<>> parameters_;
     std::map<std::string, WeightId, std::less<>> signs_;
     std::map<std::string, WeightId, std::less<>> columns_;
+    // The tables of the RPBH input bases by object and format, and the pairs of permutation and
+    // signs whose values were checked.
+    std::map<std::pair<std::string, QType>, WeightId> tables_;
+    std::set<std::pair<std::size_t, std::size_t>> checked_rotations_;
     std::map<std::string, WeightId, std::less<>> gather_pieces_;
     PolicyTally tally_;
 };

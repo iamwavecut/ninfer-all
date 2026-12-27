@@ -10,6 +10,7 @@
 #include "models/qwen3_5/program/planning/startup.h"
 #include "models/qwen3_5/frontend/graft.h"
 #include "models/qwen3_5/program/prefix/hybrid_host_layout.h"
+#include "models/qwen3_5/program/storage/kv_recall.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/execution/text.h"
 #include "models/qwen3_5/execution/workspace.h"
@@ -21,6 +22,7 @@
 #include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/context_kv_materialize.h"
 #include "ninfer/ops/dynamic_grouped_conv.h"
+#include "ninfer/ops/kv_recall.h"
 #include "ninfer/ops/logprob_topk.h"
 #include "ninfer/ops/loop.h"
 #include "ninfer/ops/readout_logprobs.h"
@@ -52,13 +54,6 @@ using execution::dimension;
 namespace workspace = execution::workspace;
 
 constexpr std::size_t kMiB        = 1024ULL * 1024ULL;
-// The device memory reserved for one MTP or DFlash graph topology class per 64 text layers on the
-// measured capabilities (SequencePlanningInputs::measured_graph_price). Every class is instantiated
-// and uploaded at startup (graphs.cpp), so cuda_graph_measured_bytes over the classes a
-// configuration captures is their whole cost (2026-11-27, one to four requests, MTP 3, adaptive MTP
-// 4 and DFlash2 5): Qwen3.8-27B (64 layers) at most 14.5 MiB a class on sm_86 and 7 MiB on sm_120,
-// Qwen3.6-35B-A3B (40 layers, host experts) 2.5 MiB on sm_120.
-constexpr std::size_t kMeasuredDraftGraphClassBytes = 24ULL * kMiB;
 constexpr std::size_t kArenaAlign = 256ULL;
 
 enum class GdnWorkspacePath : std::uint8_t {
@@ -433,9 +428,11 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                      .loop_columns = (parameters.text.loop && parameters.text.loop->contrasts())
                                          ? static_cast<std::uint32_t>(stage_boundary_columns(plan))
                                          : 0U});
-    out.prefill_hidden =
-        add_tensor(builder, DType::BF16, {dimension(config.hidden_size), effective_prefill_chunk},
-                   "step prefill hidden");
+    if (plan.prompt_piece == 0) {
+        out.prefill_hidden = add_tensor(builder, DType::BF16,
+                                        {dimension(config.hidden_size), effective_prefill_chunk},
+                                        "step prefill hidden");
+    }
     if (plan.causal_scoring) {
         const auto tile = static_cast<std::int32_t>(
             causal_score_tile(execution::target_logits_dtype(parameters.text.output_head)));
@@ -504,6 +501,17 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
             }
         }
     }
+    if (plan.kv_recall.enabled()) {
+        out.kv_recall_index = add_tensor(
+            builder, DType::U8,
+            {static_cast<std::int32_t>(ops::kv_recall_page_bytes(
+                 dimension(config.attention->num_key_value_heads))),
+             checked_i32(physical_pages, "KV recall pages exceed int32"),
+             static_cast<std::int32_t>(config.full_attention_layers)},
+            "KV recall index");
+        out.kv_recall_pages =
+            add_tensor(builder, DType::I32, {kKvRecallBuildPages}, "KV recall build pages");
+    }
     out.bytes = builder.finish(kArenaAlign, "persistent layout");
     for (std::size_t rank = 1; rank < ranks; ++rank) {
         out.extra_rank_bytes.push_back(builders[rank].finish(
@@ -529,19 +537,21 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     return out;
 }
 
-WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
+WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t prefill_chunk) {
     const auto& parameters   = *plan.parameters;
     const auto& config       = parameters.model.config().text;
     const DType logits_dtype = execution::target_logits_dtype(parameters.text.output_head);
 
-    const std::uint32_t chunk_u32 = std::min(plan.prefill_chunk, plan.capacity);
+    const std::uint32_t chunk_u32 = std::min(prefill_chunk, plan.capacity);
     if (chunk_u32 == 0 ||
         chunk_u32 > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max()) ||
         widest_verify_window(plan) >=
             static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
         throw std::invalid_argument("sequence workspace dimensions are invalid");
     }
-    const auto chunk  = static_cast<std::int32_t>(chunk_u32);
+    const auto chunk = static_cast<std::int32_t>(chunk_u32);
+    // What a layer takes of the chunk in one call.
+    const auto piece  = plan.prompt_piece != 0 ? dimension(plan.prompt_piece) : chunk;
     const auto drafts = static_cast<std::int32_t>(plan.draft_window);
     // The masked drafter's widest proposal (a copy round of several rows runs it at its width).
     const auto proposal_drafts = static_cast<std::int32_t>(
@@ -549,8 +559,17 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     // A copy round verifies up to the widest window; the neural drafter still proposes drafts.
     const auto verify_drafts = static_cast<std::int32_t>(widest_verify_window(plan));
     const auto verify        = verify_drafts + 1;
-    // Neural rounds verify the draft window and copy rounds the ngram window.
+    // Neural rounds verify the draft window, adaptive MTP narrower ones too, and copy rounds the
+    // ngram window.
     std::vector<std::int32_t> round_widths{drafts + 1};
+    if (plan.speculative_backend == SpeculativeBackend::Mtp &&
+        plan.mtp_policy == MtpDraftPolicy::Adaptive) {
+        for (const std::uint32_t window : mtp_neural_windows(plan.draft_window, true)) {
+            if (window != plan.draft_window) {
+                round_widths.push_back(static_cast<std::int32_t>(window) + 1);
+            }
+        }
+    }
     if (plan.ngram_draft_window != 0 && plan.ngram_draft_window != plan.draft_window) {
         round_widths.push_back(static_cast<std::int32_t>(plan.ngram_draft_window) + 1);
     }
@@ -591,6 +610,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         (void)workspace::text_prefill_roots(layout, config, tokens, plan.features.vision ? 3 : 0,
                                             plan.features.vision ? tokens : 0,
                                             plan.features.host_staged_vision());
+        // The pieces' own media positions (TextContext::prompt_pieces).
+        if (plan.features.vision && piece < tokens) { matrix(layout, DType::I32, tokens, 3); }
     };
     const auto linear_scratch = [&](WorkspaceLayoutBuilder& layout,
                                     const execution::LinearParameters& p, int first, int last) {
@@ -712,6 +733,13 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                     scratch(layout, execution::attention_projection_workspace_bytes(*attention,
                                                                                     first, last));
                     (void)workspace::text_attention_results(layout, config, last);
+                    if (plan.kv_recall.enabled() && phase == TextPhase::Verify) {
+                        const auto pages = static_cast<std::int32_t>(page_count(plan.capacity));
+                        (void)workspace::paged_kv_window(layout, pages, max_width, batch_size);
+                        scratch(layout, ops::kv_recall_workspace_bytes(
+                                            pages, dimension(share.attention->num_attention_heads),
+                                            max_width, batch_size));
+                    }
                     scratch(layout,
                             ops::causal_softmax_attention_workspace_capacity_bytes(
                                 {dimension(share.attention->head_dim),
@@ -1076,8 +1104,8 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                                                dimension(config.gdn->linear_value_head_dim),
                                                dimension(config.gdn->linear_num_value_heads)});
     }
-    target_body(text_prefill, 1, chunk, qwen3_5::TextPhase::Prefill, GdnWorkspacePath::Prefill, 1,
-                1, chunk, prefill_envelope);
+    target_body(text_prefill, 1, piece, qwen3_5::TextPhase::Prefill, GdnWorkspacePath::Prefill, 1,
+                1, piece, prefill_envelope);
     if (!plan.causal_scoring) {
         // A shared pass reads up to kMaximumPrefillSegments rows: their hidden, logits, sampling
         // records, logprob gather and readout, and samples up to one row per lane.
@@ -1143,14 +1171,14 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
     if (plan.features.mtp()) {
         WorkspaceLayoutBuilder mtp_prefill;
         text_common_root(mtp_prefill, chunk);
-        target_body(mtp_prefill, 1, chunk, qwen3_5::TextPhase::Prefill, GdnWorkspacePath::Prefill,
-                    1, 1, chunk, prefill_envelope);
+        target_body(mtp_prefill, 1, piece, qwen3_5::TextPhase::Prefill, GdnWorkspacePath::Prefill,
+                    1, 1, piece, prefill_envelope);
         matrix(mtp_prefill, DType::I32, 1, chunk);
         if (plan.features.vision) {
             matrix(mtp_prefill, DType::BF16, dimension(config.hidden_size), chunk);
             (void)workspace::visual_scatter_indices(mtp_prefill, chunk);
         }
-        mtp_prefill_chunk(mtp_prefill, 1, chunk, plan.features.vision);
+        mtp_prefill_chunk(mtp_prefill, 1, piece, plan.features.vision);
         for (std::int32_t i = 1; i < drafts; ++i) {
             matrix(mtp_prefill, DType::BF16, dimension(config.hidden_size), 1);
             mtp_full_call(mtp_prefill, 1, text_envelope, true);
@@ -1808,6 +1836,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
         "resolved Paged KV capacity exceeds int32"));
     impl->max_concurrency     = inputs.max_concurrency;
     impl->prefill_chunk       = inputs.prefill_chunk;
+    impl->prompt_piece         = inputs.prompt_piece;
     impl->fast_prefill_kernel = inputs.fast_prefill_kernel;
     impl->invariant_attention = inputs.invariant_attention;
     impl->draft_window        = inputs.draft_window;
@@ -1819,6 +1848,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->proposal_head       = inputs.proposal_head;
     impl->rope_yarn           = inputs.rope_yarn;
     impl->mtp_attention_window = inputs.mtp_attention_window;
+    impl->kv_recall           = inputs.kv_recall;
     impl->features            = inputs.features;
     impl->expert_cache_bytes  = inputs.expert_cache_bytes;
     impl->use_cuda_graph      = inputs.use_cuda_graph;
@@ -1866,7 +1896,25 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                                   impl->persistent.state_images.host.image_bytes,
                                   impl->persistent.host_kv_text_page_stride);
     }
-    impl->workspace           = build_workspace_plan(*impl);
+    impl->workspace = build_workspace_plan(*impl, impl->prefill_chunk);
+    if (impl->prompt_piece != 0) {
+        const WorkspacePlan narrow     = build_workspace_plan(*impl, impl->prompt_piece);
+        impl->workspace.piece_capacity = std::max(
+            narrow.general_capacity, impl->workspace.vision && impl->workspace.vision_resident
+                                         ? impl->workspace.vision->encode_peak_bytes
+                                         : 0U);
+        WorkspacePlan& workspace = impl->workspace;
+        workspace.hidden_columns =
+            static_cast<std::int32_t>(std::min(impl->prefill_chunk, impl->capacity));
+        workspace.hidden_bytes = checked_mul(
+            checked_mul(static_cast<std::size_t>(impl->parameters->model.config().text.hidden_size),
+                        2, "prefill hidden column"),
+            static_cast<std::size_t>(workspace.hidden_columns), "prefill hidden");
+        workspace.hidden_offset =
+            checked_add(workspace.capacity, 255, "prefill hidden offset") & ~std::size_t{255};
+        workspace.capacity =
+            checked_add(workspace.hidden_offset, workspace.hidden_bytes, "prefill hidden extent");
+    }
     if (impl->use_cuda_graph) {
         // Definitions remain per execution profile, but only one executable is instantiated for
         // each reachable node-topology class. These bounds cover the largest profile installed in
@@ -1878,31 +1926,50 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             static_cast<std::int32_t>(text_attention.num_key_value_heads)};
         // On a measured capability every drafting class takes the measured price, scaled by the
         // text layers past 64; elsewhere the earlier per-class allowances stand.
-        const std::size_t measured_draft_class =
-            kMeasuredDraftGraphClassBytes *
-            std::max<std::size_t>(impl->parameters->text.layers.size(), 64) / 64;
+        const auto measured_draft_class = [&](std::uint32_t batch_size) {
+            return inputs.graph_price->draft_class(batch_size) *
+                   std::max<std::size_t>(impl->parameters->text.layers.size(), 64) / 64;
+        };
+        // The sum over the batch sizes that rounds are captured for.
+        const auto every_batch = [&](std::uint32_t batches, auto&& allowance, const char* label) {
+            std::size_t total = 0;
+            for (std::uint32_t batch_size = 1; batch_size <= batches; ++batch_size) {
+                total = checked_add(total, allowance(batch_size), label);
+            }
+            return total;
+        };
+        // The ordinary rounds' captures, which MTP's batch gate runs too where they commit tokens
+        // faster than its rounds.
+        const auto ordinary_allowance = [&] {
+            return every_batch(
+                graph_rows(impl->max_concurrency),
+                [&](std::uint32_t batch_size) {
+                    return graph_topology_allowance(
+                        ordinary_graph_profiles(impl->capacity, attention_geometry,
+                                                impl->kv_storage, batch_size),
+                        [](GraphExecutionProfile) { return 12ULL * kMiB; },
+                        "ordinary graph allowance");
+                },
+                "ordinary exact-b graph allowance");
+        };
         if (impl->speculative_backend == SpeculativeBackend::None) {
-            impl->graph_allowance_bytes = checked_mul(
-                graph_topology_allowance(
-                    ordinary_graph_profiles(impl->capacity, attention_geometry, impl->kv_storage),
-                    [](GraphExecutionProfile) { return 12ULL * kMiB; },
-                    "ordinary graph allowance"),
-                graph_rows(impl->max_concurrency), "ordinary exact-b graph allowance");
+            impl->graph_allowance_bytes = ordinary_allowance();
         } else if (impl->speculative_backend == SpeculativeBackend::Mtp) {
             // Adaptive MTP captures one graph set per verification width it can select, and copy
             // rounds one more at the ngram window, for every batch size of at most
             // kMaximumGraphRows rows: a wider round runs ordinary and uncaptured.
-            const auto family_allowance = [&](std::uint32_t verify_window) {
+            const auto family_allowance = [&](std::uint32_t verify_window, std::uint32_t proposed,
+                                              std::uint32_t batch_size) {
                 const auto profiles =
-                    mtp_graph_profiles(impl->capacity, verify_window, impl->draft_window,
-                                       attention_geometry, impl->kv_storage);
+                    mtp_graph_profiles(impl->capacity, verify_window, proposed, attention_geometry,
+                                       impl->kv_storage, batch_size);
                 return graph_topology_allowance(
                     profiles,
                     [&](GraphExecutionProfile profile) -> std::size_t {
-                        if (inputs.measured_graph_price) { return measured_draft_class; }
+                        if (inputs.graph_price) { return measured_draft_class(batch_size); }
                         const std::uint64_t final_visible = std::min<std::uint64_t>(
-                            impl->capacity, static_cast<std::uint64_t>(profile.max) +
-                                                verify_window + impl->draft_window);
+                            impl->capacity,
+                            static_cast<std::uint64_t>(profile.max) + verify_window + proposed);
 #ifdef NINFER_SM8X_COMPAT
                         if (final_visible <= 4096) {
                             // The reduced-startup graph set still consumes 35.8 MiB at C1/K3 and
@@ -1917,26 +1984,32 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                     },
                     "MTP graph allowance");
             };
-            const std::uint32_t first_window = impl->mtp_policy == MtpDraftPolicy::Adaptive
-                                                   ? mtp_minimum_adaptive_window(impl->draft_window)
-                                                   : impl->draft_window;
-            std::size_t per_batch_allowance  = 0;
-            for (std::uint32_t verify_window = first_window; verify_window <= impl->draft_window;
-                 ++verify_window) {
-                per_batch_allowance = checked_add(
-                    per_batch_allowance, family_allowance(verify_window), "MTP graph allowance");
+            impl->graph_allowance_bytes = ordinary_allowance();
+            for (const std::uint32_t verify_window : mtp_neural_windows(
+                     impl->draft_window, impl->mtp_policy == MtpDraftPolicy::Adaptive)) {
+                impl->graph_allowance_bytes = checked_add(
+                    impl->graph_allowance_bytes,
+                    every_batch(
+                        graph_rows(impl->max_concurrency),
+                        [&](std::uint32_t batch_size) {
+                            return family_allowance(verify_window, verify_window, batch_size);
+                        },
+                        "MTP exact-b graph allowance"),
+                    "MTP exact-b graph allowance");
             }
-            impl->graph_allowance_bytes =
-                checked_mul(per_batch_allowance, graph_rows(impl->max_concurrency),
-                            "MTP exact-b graph allowance");
             if (impl->ngram_draft_window != 0) {
                 const std::uint32_t copy_batches =
                     impl->ngram_draft_window > 15U ? 1U : graph_rows(impl->max_concurrency);
-                impl->graph_allowance_bytes =
-                    checked_add(impl->graph_allowance_bytes,
-                                checked_mul(family_allowance(impl->ngram_draft_window),
-                                            copy_batches, "ngram MTP graph allowance"),
-                                "MTP exact-b graph allowance");
+                impl->graph_allowance_bytes = checked_add(
+                    impl->graph_allowance_bytes,
+                    every_batch(
+                        copy_batches,
+                        [&](std::uint32_t batch_size) {
+                            return family_allowance(impl->ngram_draft_window, impl->draft_window,
+                                                    batch_size);
+                        },
+                        "ngram MTP graph allowance"),
+                    "MTP exact-b graph allowance");
             }
         } else {
             // Each DFlash family's profiles are captured at the family's own window for every
@@ -1948,7 +2021,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                 return graph_topology_allowance(
                     profiles,
                     [&](GraphExecutionProfile profile) -> std::size_t {
-                        if (inputs.measured_graph_price) { return measured_draft_class; }
+                        if (inputs.graph_price) { return measured_draft_class(batch_size); }
                         const std::uint64_t final_visible = std::min<std::uint64_t>(
                             impl->capacity, static_cast<std::uint64_t>(profile.max) + width + 1ULL);
                         return (final_visible <= 4096 ? 64ULL : 96ULL) * kMiB;
@@ -1971,6 +2044,11 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                                     "DFlash exact-b graph allowance");
                 }
             }
+        }
+        if (inputs.graph_price) {
+            impl->graph_allowance_bytes =
+                checked_add(impl->graph_allowance_bytes, inputs.graph_price->first,
+                            "first graph allowance");
         }
         if (inputs.cuda_graph_allowance_bytes != 0) {
             impl->graph_allowance_bytes = inputs.cuda_graph_allowance_bytes;
@@ -2153,45 +2231,86 @@ MtpAttentionWindow planned_mtp_attention_window(const EngineOptions& options) {
                                                                      : MtpAttentionWindow{};
 }
 
-// Whether every device's capability has a measured drafting graph price
-// (kMeasuredDraftGraphClassBytes).
-bool measured_graph_price(const DeviceContext& device) {
-    for (std::size_t rank = 0; rank < device.size(); ++rank) {
-        const int capability = device.rank(rank).compute_capability();
-        if (capability != 86 && capability != 120) { return false; }
+KvRecall planned_kv_recall(const execution::Parameters& parameters, const DeviceContext& device,
+                           const EngineOptions& options) {
+    if (!options.kv_recall.enabled() || options.purpose != EnginePurpose::Generation) { return {}; }
+    const auto& attention = parameters.model.config().text.attention;
+    if (!attention || attention->head_dim != static_cast<std::uint32_t>(ops::kKvRecallWidth) ||
+        !ops::kv_recall_supports(options.kv_cache)) {
+        throw std::invalid_argument(
+            "--kv-recall needs attention heads of 256 values and an unsealed --kv-dtype");
     }
-    return true;
+    if (device.size() > 1) { throw std::invalid_argument("--kv-recall runs on one device"); }
+    constexpr auto page = static_cast<std::uint32_t>(kPagedKVPageSize);
+    // No row has more pages than the context.
+    return {.select_pages =
+                (std::min(options.kv_recall.tokens, options.max_context) - 1U) / page + 1U,
+            .recent_pages = kKvRecallRecentTokens / page};
+}
+
+// The dearest price of the devices, or none where one of them has not been measured.
+std::optional<GraphPrice> graph_price(const DeviceContext& device) {
+    GraphPrice dearest;
+    for (std::size_t rank = 0; rank < device.size(); ++rank) {
+        const auto price = measured_graph_price(device.rank(rank).compute_capability());
+        if (!price) { return std::nullopt; }
+        dearest.first  = std::max(dearest.first, price->first);
+        dearest.narrow = std::max(dearest.narrow, price->narrow);
+        dearest.wide   = std::max(dearest.wide, price->wide);
+    }
+    return dearest;
 }
 
 // Every chunk but a prompt's last one has the effective width, so it is chosen near the request
 // where the prompt-attention grid of this device leaves the least of a last wave idle.
-// NINFER_PREFILL_ALIGN=0 keeps the requested chunk.
-std::uint32_t effective_prefill_chunk(const execution::Parameters& parameters,
-                                      const EngineOptions& options) {
-    const std::uint32_t requested = std::min(options.prefill_chunk, options.max_context);
+// NINFER_PREFILL_ALIGN=0 keeps the requested chunk. Where a layer takes a wider chunk piece by
+// piece (TextParameters::prompt_piece), the piece has that width and the chunk is the nearest whole
+// number of pieces, so steps of any number of them make the same calls.
+struct PromptChunk {
+    std::uint32_t columns = 0;
+    std::uint32_t piece   = 0; // SequencePlanImpl::prompt_piece
+};
+
+PromptChunk effective_prefill_chunk(const execution::Parameters& parameters,
+                                    const EngineOptions& options) {
     static const bool align = [] {
         const char* value = std::getenv("NINFER_PREFILL_ALIGN");
         return value == nullptr || value[0] != '0';
     }();
-    if (!align) { return requested; }
-    const auto& attention         = *parameters.model.config().text.attention;
-    const auto aligned            = static_cast<std::uint32_t>(ops::causal_softmax_attention_prompt_aligned_chunk(
-        {static_cast<std::int32_t>(attention.head_dim),
-         static_cast<std::int32_t>(attention.num_attention_heads),
-         static_cast<std::int32_t>(attention.num_key_value_heads)},
-        options.kv_cache, options.fast_prefill_kernel, static_cast<std::int32_t>(requested)));
-    return std::min(aligned, options.max_context);
+    const auto aligned = [&](std::uint32_t columns) {
+        if (!align) { return columns; }
+        const auto& attention = *parameters.model.config().text.attention;
+        return std::min(
+            static_cast<std::uint32_t>(ops::causal_softmax_attention_prompt_aligned_chunk(
+                {static_cast<std::int32_t>(attention.head_dim),
+                 static_cast<std::int32_t>(attention.num_attention_heads),
+                 static_cast<std::int32_t>(attention.num_key_value_heads)},
+                options.kv_cache, options.fast_prefill_kernel, static_cast<std::int32_t>(columns))),
+            options.max_context);
+    };
+    const std::uint32_t requested = std::min(options.prefill_chunk, options.max_context);
+    const auto nominal            = static_cast<std::uint32_t>(parameters.text.prompt_piece());
+    if (nominal == 0 || requested <= nominal) { return {aligned(requested)}; }
+    const std::uint32_t piece = aligned(nominal);
+    const std::uint32_t pieces =
+        std::min((requested + piece / 2U) / piece, options.max_context / piece);
+    return pieces > 1 ? PromptChunk{pieces * piece, piece} : PromptChunk{piece};
 }
 
 std::unique_ptr<qwen3_5::detail::SequencePlannerImpl>
 make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContext& device,
-                           const EngineOptions& options, std::uint32_t resident_main_pages) {
-    validate_target_options(parameters, device, options);
+                           const EngineOptions& requested, std::uint32_t resident_main_pages,
+                           bool without_drafts) {
+    validate_target_options(parameters, device, requested);
+    EngineOptions options = requested;
+    if (without_drafts) { options.speculative = {}; }
+    const PromptChunk chunk = effective_prefill_chunk(parameters, options);
     SequencePlanningInputs inputs{
         .parameters                 = &parameters,
         .capacity                   = options.max_context,
         .max_concurrency            = options.max_concurrency,
-        .prefill_chunk              = effective_prefill_chunk(parameters, options),
+        .prefill_chunk              = chunk.columns,
+        .prompt_piece               = chunk.piece,
         .fast_prefill_kernel        = options.fast_prefill_kernel,
         .invariant_attention        = options.invariant_attention,
         .draft_window               = options.speculative.draft_tokens,
@@ -2204,11 +2323,12 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .proposal_head = models::planned_proposal_head(options.speculative.proposal_head),
         .rope_yarn                  = planned_rope_yarn(parameters, options),
         .mtp_attention_window       = planned_mtp_attention_window(options),
+        .kv_recall                  = planned_kv_recall(parameters, device, options),
         .features                   = models::load_options(options),
         .expert_cache_bytes         = options.expert_cache_bytes,
         .use_cuda_graph             = options.cuda_graph_mode == CudaGraphMode::On,
         .cuda_graph_allowance_bytes = options.cuda_graph_allowance_bytes,
-        .measured_graph_price       = measured_graph_price(device),
+        .graph_price                = graph_price(device),
         .causal_scoring             = options.purpose == EnginePurpose::CausalScoring,
         .prompt_scoring =
             options.purpose == EnginePurpose::Generation && options.prompt_logprobs,

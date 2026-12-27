@@ -95,9 +95,7 @@ void DividedHead::project(const void* input, std::size_t input_bytes, int column
                                      streams[0]));
     };
     place(0, own.own.p);
-    std::vector<std::size_t> sizes;
-    for (std::size_t r = 1; r < ranks_.size(); ++r) { sizes.push_back(part_bytes(r)); }
-    const auto parts = exchange_->collect(sizes, slot, streams[0]);
+    const auto parts = exchange_->collect(streams[0]);
     for (std::size_t r = 1; r < ranks_.size(); ++r) { place(r, parts[r - 1]); }
 }
 

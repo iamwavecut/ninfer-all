@@ -243,6 +243,8 @@ public:
     struct HostTierShape {
         std::size_t page_bytes = 0;
         std::size_t planes     = 0;
+        // What a page takes on the device wherever its planes lie: its --kv-recall records.
+        std::size_t device_page_bytes = 0;
     };
     [[nodiscard]] HostTierShape host_tier_shape() const;
 
@@ -251,7 +253,7 @@ public:
     std::unique_ptr<detail::SequencePlannerImpl> impl_;
 
     friend SequencePlanner make_sequence_planner(const execution::Parameters&, DeviceContext&,
-                                                 const EngineOptions&, std::uint32_t);
+                                                 const EngineOptions&, std::uint32_t, bool);
 };
 
 // Hybrid prefix cache admission quote (docs/maintainer/hybrid-prefix-cache-spec.md §6). The
@@ -1157,6 +1159,9 @@ public:
     // The most columns and segments one shared pass computes.
     [[nodiscard]] std::uint32_t prefill_batch_capacity() const noexcept;
     [[nodiscard]] std::uint32_t prefill_batch_segments() const noexcept;
+    // Behind the whole pieces of a wide prompt chunk, a tail of fewer columns runs faster in a step
+    // of its own: it routes to a part of a layer's experts only. 0 for a dense model.
+    [[nodiscard]] std::uint32_t prefill_short_tail() const noexcept;
     // Whether a branched read (ResolvedExecutionOptions::branches) can run: its steps need the
     // shared pass, which a staged Program does not have.
     [[nodiscard]] bool runs_branched_reads() const noexcept;
@@ -1501,10 +1506,12 @@ struct RuntimeContractAccess {
 
 } // namespace detail
 
+// `without_drafts` plans the same loaded model as if it drafted nothing: what drafts cost its pool.
 [[nodiscard]] SequencePlanner make_sequence_planner(const execution::Parameters& parameters,
                                                     DeviceContext& device,
                                                     const EngineOptions& options,
-                                                    std::uint32_t resident_main_pages = 0);
+                                                    std::uint32_t resident_main_pages = 0,
+                                                    bool without_drafts               = false);
 
 // Overlay Vision residency: sizes one encode window for these options, checks that the evictable
 // weight tail covers it and captures the weight pool's window mirror. Call once after load and

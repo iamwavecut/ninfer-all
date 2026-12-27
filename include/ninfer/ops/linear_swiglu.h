@@ -50,7 +50,8 @@ linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gate_up_rows,
  *   - Q8_G32_FP16 weight [12288,2048], x [2048,T], out [6144,T];
  *   - Q8_G32_FP16 weight [34816,5120], x [5120,T], out [17408,T];
  *   - NVFP4 BlockScaleK16M128x4 weight [34816,5120], x [5120,T], out [17408,T];
- *   - FP8_E4M3FN_ROW_BF16 RowScale weight [34816,5120], x [5120,T], out [17408,T].
+ *   - FP8_E4M3FN_ROW_BF16 RowScale weight [34816,5120], x [5120,T], out [17408,T];
+ *   - BF16 Contiguous weight [2M,K] of any shape.
  *   Inputs and output are contiguous BF16. Q4/Q8 scales are FP16, NVFP4 scales are E4M3FN, and
  *   row-scaled FP8 has one BF16 multiplier per gate/up parent row. Gate rows `[0,17408)` precede
  *   their matching up rows `[17408,34816)`.
@@ -69,9 +70,9 @@ linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gate_up_rows,
  *
  * Workspace:
  *   Caller-owned transient storage reported by linear_swiglu_workspace_capacity_bytes(),
- *   scoped to the call. Q8, NVFP4 A16, and row-scaled FP8 A16 require zero bytes; A4/A8 routes use
- *   caller-owned activation storage and may use private projection storage. There is no persistent
- *   state side effect.
+ *   scoped to the call. Q8, NVFP4 A16, and row-scaled FP8 A16 require zero bytes; BF16 holds both
+ *   FP32 products; A4/A8 routes use caller-owned activation storage and may use private projection
+ *   storage. There is no persistent state side effect.
  */
 // `vector_input`, when given, is x's GGUF q8_1 vector activation in the form ops::gguf_vector_input
 // names for the weights: GGUF weights that read it take it instead of quantizing x. Other formats
@@ -90,10 +91,10 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, W
 /**
  * Two-parent form: out[:,t] = silu(gate_weight * x[:,t]) * (up_weight * x[:,t]) for gate and up
  * matrices of one shape [N,K] stored as separate parents. Registered for GGUF block matrices, whose
- * two halves may use different block types; their products quantize the activation to q8_1 as
- * llama.cpp does, whatever the policy. BF16, RowSplit, FP8 and NVFP4 parents (a tensor-parallel
- * rank's rows of gate and up, at Linear's runtime shapes) take Linear's FP32 results and SwiGLU
- * rounds once, under Linear's criterion for each product. Size the workspace with
+ * two halves may use different block types, or one of them BF16; the products of blocks quantize the
+ * activation to q8_1 as llama.cpp does, whatever the policy. BF16, RowSplit, FP8 and NVFP4 parents
+ * (a tensor-parallel rank's rows of gate and up, at Linear's runtime shapes) take Linear's FP32
+ * results. SwiGLU rounds once, under Linear's criterion for each product. Size the workspace with
  * linear_swiglu_pair_workspace_capacity_bytes().
  */
 void linear_swiglu(const Tensor& x, const Weight& gate_weight, const Weight& up_weight, Tensor& out,

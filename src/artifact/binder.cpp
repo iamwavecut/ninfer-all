@@ -32,6 +32,18 @@ std::vector<std::int32_t> HostValues::integers() const {
     return out;
 }
 
+std::vector<float> HostValues::floats() const {
+    if (format != QType::FP32 || data.size() != checked_mul(elements, 4, "FP32 values")) {
+        throw ArtifactError("table requires FP32 values");
+    }
+    std::vector<float> out;
+    out.reserve(static_cast<std::size_t>(elements));
+    for (std::size_t i = 0; i < elements; ++i) {
+        out.push_back(std::bit_cast<float>(read_u32_le(data.data() + i * 4)));
+    }
+    return out;
+}
+
 Binder::Binder(const Reader& reader)
     : reader_(reader), demands_(reader.directory().objects.size()) {}
 
@@ -85,7 +97,7 @@ bool Binder::contains(std::string_view parameter) const {
 }
 
 ObjectHandle Binder::select_device(ObjectHandle source, ObjectSelection selection,
-                                   std::size_t rank) {
+                                   std::optional<std::size_t> rank) {
     if (selected(source)) { throw ArtifactError("a selection cannot select from another one"); }
     reader_.validate_object(source);
     const auto& stored = reader_.geometry(source);
@@ -234,9 +246,11 @@ void Binder::evict_device(ObjectHandle object, std::uint32_t rank) {
 
 void Binder::device_rank(ObjectHandle object, std::size_t rank) {
     if (selected(object)) {
-        if (selected_entry(object).rank != rank) {
+        auto& entry = selected_entry(object);
+        if (entry.rank && *entry.rank != rank) {
             throw ArtifactError(object_id(object) + ": conflicting pipeline ranks");
         }
+        entry.rank = rank;
         return;
     }
     const auto& tensor = reader_.directory().tensor(object);
@@ -298,6 +312,8 @@ HostValues Binder::values(const Binding& binding, std::optional<QType> format) {
         word_bytes = 2;
     } else if (out.format == QType::FP32 || out.format == QType::INT32) {
         word_bytes = 4;
+    } else if (out.format == QType::INT8) {
+        word_bytes = 1;
     } else {
         throw ArtifactError("owning Host values require a direct numeric format");
     }
@@ -357,7 +373,9 @@ MaterializationPlan Binder::finish(std::uint64_t evictable_alignment) && {
             rank_count = std::max(rank_count, *demand.device_rank + 1);
         }
     }
-    for (const auto& entry : selected_) { rank_count = std::max(rank_count, entry.rank + 1); }
+    for (const auto& entry : selected_) {
+        rank_count = std::max(rank_count, entry.rank.value_or(0) + 1);
+    }
     plan.device_capacity_by_rank.assign(rank_count, 0);
     const auto place_device = [&](std::size_t index) {
         const auto& demand  = demands_[index];
@@ -408,7 +426,7 @@ MaterializationPlan Binder::finish(std::uint64_t evictable_alignment) && {
     const auto place_selected = [&](std::size_t rank) {
         for (std::size_t i = 0; i < selected_.size(); ++i) {
             const Selected& entry = selected_[i];
-            if (entry.rank != rank) { continue; }
+            if (entry.rank.value_or(0) != rank) { continue; }
             auto& capacity    = plan.device_capacity_by_rank[rank];
             const auto offset = align_up(capacity, entry.alignment, "device offset");
             DevicePlacement placement{ObjectHandle{demands_.size() + i}, offset,

@@ -251,6 +251,10 @@ struct ExecutionOptions {
 struct OutputOptions {
     bool raw                     = false;
     bool preserve_special_tokens = false;
+    // Every generated token is content, as text without special tokens: the family's reasoning and
+    // tool-call markers open and close nothing. For the output of a prompt without a chat template;
+    // refused beside structured output, whose grammar follows those markers.
+    bool plain_text = false;
     // Presentation constraint supplied by the protocol adapter. It bounds only Qwen's emitted
     // function-name grammar; it does not require the name to match a currently declared tool.
     std::uint32_t tool_name_max_length = 128;
@@ -360,7 +364,8 @@ struct ToolCallParseDiagnostics {
     ToolCallParseFallbackReason fallback_reason = ToolCallParseFallbackReason::None;
     bool recovered                              = false;
     // Calls the recovery pass kept although the strict pass would not: an undeclared name, a
-    // parameter closed by its function, a call missing only its outer tag.
+    // parameter closed by its function, a call missing only its outer tag, or closing tags or
+    // brackets behind a whole array or object.
     std::uint32_t recovered_call_count = 0;
     // A call the recovery pass could not read either was replaced by a call to the reserved error
     // tool, so the client answers with an error and the model gets a turn to retry.

@@ -4,8 +4,9 @@
 // rows and then every expert's down rows (Gemma 4, Flint, DeepSeek-V4.1, Inkling 2, Hy4-Flash), as
 // ExpertDelivery copies them for host and disk placements. A layer whose GGUF stores gate and up
 // rows in different formats has a bank of each (Flint, DeepSeek-V4.1, Hy4-Flash). Rows stay as
-// stored: GGUF blocks, BF16, or MXFP8 (codes, and scales apart), or for a family that reads them so
-// the down rows in column tiles, each expert's tiles in its rows' place.
+// stored: GGUF blocks, BF16, MXFP8, OrbitQuant's STQ or Fermion Research's TCQ (these three codes,
+// and scales apart), or for a family that reads them so the down rows in column tiles, each
+// expert's tiles in its rows' place.
 
 #include "artifact/binder.h"
 #include "artifact/materializer.h"
@@ -25,11 +26,14 @@ namespace ninfer::models {
 
 struct ExpertBanks {
     // gate_up: the [gate; up] rows, or the gate rows alone of a layer with `split` banks. up is the
-    // same bank's without `split`.
+    // same bank's without `split`. STQ and TCQ experts may differ in width: these are the first
+    // one's.
     QType gate_up_type{}, up_type{}, down_type{};
     std::uint64_t gate_up_row_bytes = 0, up_row_bytes = 0, down_row_bytes = 0;
     bool split      = false;
     bool down_tiles = false; // the down rows in column tiles (QuantLayout::ColumnTiles)
+    // Every expert's own formats, of STQ and TCQ banks only.
+    std::vector<QType> gate_up_formats, down_formats;
     ExpertDeliveryLayer delivery;
 };
 
@@ -42,7 +46,8 @@ using ExpertBankReferences = std::vector<artifact::ParameterReference>;
 
 // The banks of that layer for a host or disk placement: `experts` experts of `width` rows over
 // `input` values whose gate and up rows read the activation `product_input`, the down rows
-// `down_input`. Throws where a bank's use brings anything but an activation policy.
+// `down_input`. Throws where a bank's use brings anything but an activation policy, and for STQ
+// rows the tables of their input basis (qwen3_5::loading::Bindings::input_basis).
 [[nodiscard]] ExpertBankReferences
 expert_bank_references(artifact::Binder& binder, const std::string& prefix,
                        const std::string& product_input, const std::string& down_input,
@@ -54,6 +59,8 @@ struct ExpertBankShape {
     bool gated = true; // An ungated MLP has only the up rows in the first bank.
     bool mxfp8_rows = false; // the family's products take MXFP8 rows too
     bool down_tiles = false; // the family's down products also take column tiles
+    bool stq_rows   = false; // the family's products take STQ rows too
+    bool tcq_rows   = false; // the family's products take TCQ rows too
 };
 
 // Every layer's banks before they are materialized: their formats, and where each expert lies.
@@ -63,7 +70,7 @@ public:
                       const ExpertBankShape& shape);
 
     // [layer][expert]: the [gate; up] rows (split banks: the gate rows, then the up rows) and the
-    // down rows; for MXFP8 their codes, then the two runs of scales.
+    // down rows; for MXFP8, STQ and TCQ their codes, then the two runs of scales.
     [[nodiscard]] std::span<const std::vector<ExpertPieces>> pieces() const noexcept {
         return pieces_;
     }

@@ -10,7 +10,10 @@
 #include "models/qwen3_5/frontend/resources.h"
 #include "ninfer/model_enums.h"
 
+#include <algorithm>
+#include <deque>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -27,6 +30,7 @@ struct Model {
     ExpertResidency placement{};
     std::vector<std::filesystem::path> files;
     Weight embedding{}, readout{}, norm{};
+    std::optional<ninfer::Weight> table; // the embedding's, where it is in ggml blocks
     Matrix head{};
     // Flash's geometry (weights.h), Nano's otherwise.
     bool flash = false;
@@ -69,6 +73,9 @@ struct Model {
     std::vector<Layer> layers;
     // Contiguous text-layer ranges, one per pipeline rank.
     StagePlan stages{1};
+    // The matrices in ggml blocks (Matrix::blocks), of an artifact converted from a GGUF.
+    std::deque<ninfer::Weight> blocks;
+    bool gguf_experts = false; // some layer's routed experts take the GGUF kernels (Layer::gguf)
     std::vector<ExpertBanks> banks;
     // A rank-local view's bank i comes from global bank bank_sources[i]. Empty for the global
     // model and for device-expert views, whose banks live in the layers instead.
@@ -105,6 +112,35 @@ struct Model {
     [[nodiscard]] Model stage_view(std::size_t rank) const;
 };
 
+// The device ranks of the matrices that need not lie beside the others: a layer's MLP matrices, by
+// its place in the pattern with the MTP block's last, and the output matrix. The first device holds
+// those without a rank here.
+struct MatrixRanks {
+    std::vector<int> mlp;
+    int head = 0;
+
+    [[nodiscard]] int mlp_rank(std::size_t layer) const {
+        return layer < mlp.size() ? mlp[layer] : 0;
+    }
+
+    // Whether another device holds any of them.
+    [[nodiscard]] bool moved() const {
+        return head != 0 || std::ranges::any_of(mlp, [](int rank) { return rank != 0; });
+    }
+};
+
+// Host or disk experts over several devices of `free_bytes`, the first serving `share` of them. The
+// first device keeps every matrix while its weights (`loaded` picks the parameters a load binds to
+// it, no routed expert among them) leave room for `state_bytes` of the sequences' state, the
+// workspace of prompt calls of 2048 tokens and its part of a block's experts. Past that the others
+// take the output matrix, the dense MLPs and the shared experts, in this order, until prompts also
+// have room for spans of eight calls and a second block's experts: the more bytes a matrix has for
+// each trip of its input, the sooner it goes. Each goes to the device with the most room.
+[[nodiscard]] MatrixRanks place_matrices(const artifact::Reader& reader,
+                                         const std::function<bool(std::string_view)>& loaded,
+                                         std::span<const std::uint64_t> free_bytes,
+                                         std::uint64_t state_bytes, double share);
+
 bool is_mistral5(const artifact::Reader& reader);
 
 // The two-rank PP2 partition. One rank is the existing identity plan; two ranks use explicit
@@ -116,7 +152,7 @@ load(const artifact::Reader& reader, const std::filesystem::path& path, ExpertRe
      const artifact::MaterializeOptions& materialize, const ExpertPinning& pinning, bool mtp,
      bool draft_head, bool vision, bool stream_vision, bool host_embedding, DeviceContext& device,
      const StartupObserver* observer, std::span<const double> expert_split = {},
-     const ExpertRouteCounts& expert_counts = {}, std::size_t pipeline_ranks = 1,
-     std::span<const std::uint32_t> stage_layers = {});
+     const ExpertRouteCounts& expert_counts = {}, const MatrixRanks& ranks = {},
+     std::size_t pipeline_ranks = 1, std::span<const std::uint32_t> stage_layers = {});
 
 } // namespace ninfer::models::mistral5

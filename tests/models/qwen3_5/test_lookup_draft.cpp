@@ -9,7 +9,9 @@
 #include "runtime/contract/suffix_draft.h"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <exception>
 #include <stdexcept>
@@ -532,7 +534,8 @@ void indexed_proposals_match_the_scan() {
 
 void verification_fits_one_round() {
     for (unsigned slots = 1; slots <= 64; ++slots) {
-        for (unsigned width = 0; width <= 15; ++width) {
+        // PP2 host n-gram proposals can be wider than the shared planner's 15-draft cap.
+        for (unsigned width = 0; width <= 63; ++width) {
             const auto rows = verification_rows(slots, width);
             const auto peak = width ? std::max(width, std::min(slots, 3U)) : 0U;
             require(rows == peak, "verification storage must follow active requests");
@@ -617,10 +620,41 @@ void context_width_adapts_to_acceptance() {
     require(width.select(0) == 0, "zero context width stays disabled");
 }
 
+// Requests that share a planned round take the least even share that lets the plan spend all of its
+// rows, or the widest that fits for each of them where they verify one width, within the caps of
+// --batch-draft-tokens.
+void shared_rounds_fit_their_rows() {
+    for (const unsigned rows : {8U, 64U}) {
+        for (unsigned n = 2; n <= 8; ++n) {
+            for (unsigned width = 0; width <= 15; ++width) {
+                const auto drafts = shared_round_drafts(n, width, rows);
+                require(drafts <= width && (drafts == width || n * (drafts + 1) >= rows),
+                        "a shared round left rows that no request may take");
+                require(drafts == 0 || n * drafts < rows, "a share could be smaller");
+                const auto even = shared_round_drafts(n, width, rows, {}, true);
+                require(even <= width && n * (even + 1) <= rows, "a uniform round passed its rows");
+                require(even == width || n * (even + 2) > rows, "a uniform round left room unused");
+            }
+        }
+    }
+    require(shared_round_drafts(3, 7, 8) == 2 && shared_round_drafts(5, 7, 8) == 1 &&
+                shared_round_drafts(8, 7, 8) == 0,
+            "eight rows were not shared out");
+    require(shared_round_drafts(1, 15, 8) == 15, "a lone request keeps its own width");
+    require(shared_round_drafts(8, 7, 7) == 0, "rows for fewer than the anchors took drafts");
+    const std::array<std::uint32_t, 3> caps{4, 3, 0}; // two requests, three, four and more
+    require(shared_round_drafts(2, 7, 64, caps) == 4 && shared_round_drafts(3, 7, 64, caps) == 3 &&
+                shared_round_drafts(4, 7, 64, caps) == 0 && shared_round_drafts(8, 7, 64, caps) == 0,
+            "the last cap holds for every larger round");
+    require(shared_round_drafts(2, 2, 64, caps) == 2 && shared_round_drafts(3, 7, 9, caps) == 2,
+            "a cap widened a round past its proposer or its rows");
+}
+
 } // namespace
 
 int main() {
     try {
+        shared_rounds_fit_their_rows();
         verification_fits_one_round();
         latest_match_across_offsets();
         indexed_proposals_match_the_scan();

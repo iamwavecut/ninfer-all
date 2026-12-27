@@ -138,7 +138,8 @@ std::string byte_level_symbol(std::uint8_t byte) {
 constexpr std::string_view kTekkenPattern =
     R"re([^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+)re";
 
-ninfer::models::qwen3_5::Frontend mistral_frontend(bool vision = false) {
+ninfer::models::qwen3_5::Frontend mistral_frontend(bool vision              = false,
+                                                   std::uint32_t min_merged = 0) {
     static const std::string chat = read_source("tools/chat_templates/mistral5.jinja");
     static const auto files       = [] {
         Json vocab = Json::object();
@@ -191,6 +192,7 @@ ninfer::models::qwen3_5::Frontend mistral_frontend(bool vision = false) {
     ninfer::models::qwen3_5::FrontendOptions options;
     options.architecture   = ninfer::models::Architecture::Mistral5;
     options.vision_enabled = vision;
+    options.vision_min_merged_tokens = min_merged;
     options.max_context    = std::numeric_limits<std::uint32_t>::max();
     return ninfer::models::qwen3_5::make_frontend(resources, options);
 }
@@ -1146,14 +1148,67 @@ void test_image_cache_boundary() {
     }
 }
 
+// --vision-min-merged enlarges a small picture; at low detail it keeps the release's size.
+void test_least_image_tokens() {
+    const auto frontend = mistral_frontend(true, 100);
+    for (const auto& [detail, side] :
+         {std::pair{ninfer::ImageDetail::Auto, 20}, std::pair{ninfer::ImageDetail::Low, 4}}) {
+        const std::string header = "P6\n56 56\n255\n";
+        std::vector<std::uint8_t> ppm(header.begin(), header.end());
+        ppm.resize(header.size() + 56 * 56 * 3, 128);
+        ninfer::MessagePart picture;
+        picture.kind               = ninfer::MessagePartKind::Media;
+        picture.media.kind         = ninfer::MediaKind::Image;
+        picture.media.bytes        = std::move(ppm);
+        picture.media.media_type   = "image/x-portable-pixmap";
+        picture.media.source_name  = "small.ppm";
+        picture.media.image_detail = detail;
+        ninfer::PromptInput input;
+        input.messages.push_back({.role = ninfer::ChatRole::User, .parts = {std::move(picture)}});
+        input.options.continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+        const auto counted         = frontend.count_tokens(input);
+        const auto prompt          = frontend.prepare(std::move(input));
+        const auto& data           = ninfer::models::qwen3_5::FrontendTestAccess::inspect(prompt);
+        const auto& grid           = data.vision_items.at(0).grid;
+        expect(grid.width == side && grid.height == side && counted == data.token_ids.size(),
+               "a small picture's grid is " + std::to_string(grid.width) + " x " +
+                   std::to_string(grid.height));
+    }
+}
+
+// The output of a prompt without a chat template: every token is content, the reasoning too, and
+// special tokens have no text.
+void test_plain_text() {
+    const auto frontend = mistral_frontend();
+    auto session        = frontend.make_output_session(frontend.prepare_tokens({'H', 'i'}), {},
+                                                       ninfer::OutputOptions{.plain_text = true});
+    std::string text;
+    for (const ninfer::TokenId token : joined({{kThinkOpen},
+                                               bytes("Plan"),
+                                               {kThinkClose},
+                                               bytes("Sure."),
+                                               {kCallOpen},
+                                               bytes("f"),
+                                               {kArgs},
+                                               bytes("[]")})) {
+        (void)session.preview_model(std::span(&token, 1), 256, ninfer::FinishReason::OutputLimit);
+        for (const ninfer::OutputDelta& delta : session.commit_preview()) {
+            text += delta.channel == ninfer::OutputChannel::Content ? delta.text : "!";
+        }
+    }
+    expect(text == "PlanSure.f[]", "plain text: [" + text + "]");
+}
+
 } // namespace
 
 int main() {
     try {
         test_prompt();
         test_image_cache_boundary();
+        test_least_image_tokens();
         test_decoder();
         test_output_session();
+        test_plain_text();
         test_thinking_control();
         test_call_grammars();
     } catch (const std::exception& error) {

@@ -382,7 +382,8 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
 
             std::uint32_t cursor = base;
             while (cursor < end) {
-                const std::uint32_t count           = std::min(prefill_chunk, end - cursor);
+                // One piece: the memory of wider steps may be with the expert cache.
+                const std::uint32_t count           = std::min(shared_pass_columns, end - cursor);
                 const StateImageSelectors selectors = state_selectors(sequence);
                 execution::PrefillContext schedule_state{
                     {device, parameters, work, state_images->linear(0),
@@ -1224,6 +1225,8 @@ bool ProgramImpl::rebuild_context_stores() noexcept {
             if (++slot.generation == 0) { ++slot.generation; }
         }
     }
+
+    if (kv_recall) { kv_recall->reset(); }
 
     // Addresses hold reservations against the page pools, so they go before the pages.
     backend_kv_addresses = std::move(backend_addresses);

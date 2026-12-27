@@ -5,6 +5,7 @@
 #include "ops/common/fixed_point.cuh"
 #include "ops/common/rope_angle.cuh"
 #include "ops/common/route_order.cuh"
+#include "ops/common/route_rank.cuh"
 #include "ops/common/silu.h"
 #include "ops/linear/gguf/matrix_activation.cuh"
 
@@ -541,8 +542,8 @@ __global__ void indexer_scores_kernel(IndexerScoreArgs a) {
     if (lane == 0) { a.scores[std::int64_t(t) * a.width + g] = total * a.weight_scale; }
 }
 
-// Single-block per token top-k pool selector using bit-accurate FP32 radix threshold on IEEE-754
-// order-preserving uint32 keys, then expanding selected pools + tail into sorted positions.
+// One block a token: the n_top_pool-th largest score (as IEEE-754 bits in an unsigned order) by
+// four bits a pass, then the selected pools' positions and the tail's in ascending order.
 __device__ __forceinline__ std::uint32_t float_to_ordered_u32(float f) {
     std::uint32_t u = __float_as_uint(f);
     return (u & 0x80000000U) ? ~u : (u ^ 0x80000000U);
@@ -563,49 +564,75 @@ __global__ void indexer_select_pools_kernel(const float* __restrict__ scores, in
         return;
     }
     const float* row = scores + std::int64_t(t) * width;
-    __shared__ std::uint32_t s_lo;
-    __shared__ int s_cnt;
-    if (threadIdx.x == 0) { s_lo = 0U; }
-    __syncthreads();
-    // 32-step binary search on ordered uint32 to find exact threshold such that count(> thresh) <= n_top_pool <= count(>= thresh).
-    for (int bit = 31; bit >= 0; --bit) {
-        const std::uint32_t mid = s_lo | (1U << bit);
-        int local               = 0;
-        for (int g = threadIdx.x; g < group; g += blockDim.x) {
-            if (float_to_ordered_u32(row[g]) >= mid) { ++local; }
-        }
-        if (threadIdx.x == 0) { s_cnt = 0; }
-        __syncthreads();
-        if (local > 0) { atomicAdd(&s_cnt, local); }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            if (s_cnt >= n_top_pool) { s_lo = mid; }
-        }
-        __syncthreads();
-    }
-    const std::uint32_t thresh = s_lo;
-    // Count strictly greater elements to know how many equal-to-thresh ties (lowest g first) to take.
-    if (threadIdx.x == 0) { s_cnt = 0; }
-    __syncthreads();
-    int gt = 0;
-    for (int g = threadIdx.x; g < group; g += blockDim.x) {
-        if (float_to_ordered_u32(row[g]) > thresh) { ++gt; }
-    }
-    if (gt > 0) { atomicAdd(&s_cnt, gt); }
-    __syncthreads();
-    const int need_eq = n_top_pool - s_cnt;
-    // Single-warp scan in ascending g order to write sorted positions directly.
-    if (threadIdx.x == 0) {
-        std::int32_t* dst = out_pos + std::int64_t(t) * top_k;
-        int written       = 0;
-        int eq_taken      = 0;
-        for (int g = 0; g < group; ++g) {
-            const std::uint32_t key = float_to_ordered_u32(row[g]);
-            if (key > thresh || (key == thresh && eq_taken < need_eq)) {
-                if (key == thresh) { ++eq_taken; }
-                for (int m = 0; m < kpool; ++m) { dst[written++] = g * kpool + m; }
+    constexpr int kWarps = 8;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    __shared__ std::int32_t counts[kWarps][16];
+    // The digits found so far, and the scores above every value that starts with them.
+    std::uint32_t thresh = 0U;
+    int above            = 0;
+    for (int shift = 28; shift >= 0; shift -= 4) {
+        int count = 0; // lane d: the warp's scores that go on with digit d
+        for (int g = threadIdx.x; (g & ~31) < group; g += blockDim.x) {
+            std::uint32_t key = 0U;
+            bool held         = g < group;
+            if (held) {
+                key  = float_to_ordered_u32(row[g]);
+                held = shift == 28 || (key >> (shift + 4)) == thresh;
             }
+            std::uint32_t mask = __ballot_sync(0xffffffffU, held);
+            for (int bit = 0; bit < 4; ++bit) {
+                const std::uint32_t ones = __ballot_sync(0xffffffffU, (key >> (shift + bit)) & 1U);
+                mask &= (lane >> bit) & 1 ? ones : ~ones;
+            }
+            count += __popc(mask);
         }
+        if (lane < 16) { counts[warp][lane] = count; }
+        __syncthreads();
+        int digit = 0, more = above;
+        for (int d = 15; d >= 0; --d) {
+            int here = 0;
+            for (int w = 0; w < kWarps; ++w) { here += counts[w][d]; }
+            digit = d;
+            if (more + here >= n_top_pool) { break; }
+            more += here;
+        }
+        above  = more;
+        thresh = (thresh << 4) | std::uint32_t(digit);
+        __syncthreads();
+    }
+    // Of the scores equal to the threshold the first ones fill the selection.
+    const int need_eq = n_top_pool - above;
+    std::int32_t* dst = out_pos + std::int64_t(t) * top_k;
+    int taken_gt = 0, taken_eq = 0;
+    for (int first = 0; first < group; first += blockDim.x) {
+        const int g             = first + threadIdx.x;
+        const std::uint32_t key = g < group ? float_to_ordered_u32(row[g]) : 0U;
+        const bool gt = g < group && key > thresh, eq = g < group && key == thresh;
+        const std::uint32_t gts = __ballot_sync(0xffffffffU, gt);
+        const std::uint32_t eqs = __ballot_sync(0xffffffffU, eq);
+        if (lane == 0) {
+            counts[warp][0] = __popc(gts);
+            counts[warp][1] = __popc(eqs);
+        }
+        __syncthreads();
+        const std::uint32_t before = (1U << lane) - 1U;
+        int gt_at = taken_gt + __popc(gts & before), eq_at = taken_eq + __popc(eqs & before);
+        for (int w = 0; w < kWarps; ++w) {
+            if (w < warp) {
+                gt_at += counts[w][0];
+                eq_at += counts[w][1];
+            }
+            taken_gt += counts[w][0];
+            taken_eq += counts[w][1];
+        }
+        __syncthreads();
+        if (gt || (eq && eq_at < need_eq)) {
+            const int at = (gt_at + min(eq_at, need_eq)) * kpool;
+            for (int m = 0; m < kpool; ++m) { dst[at + m] = g * kpool + m; }
+        }
+    }
+    if (threadIdx.x == 0) {
+        int written = n_top_pool * kpool;
         if (select_tail) {
             for (int p = group * kpool; p <= pos; ++p) { dst[written++] = p; }
         }
@@ -613,8 +640,39 @@ __global__ void indexer_select_pools_kernel(const float* __restrict__ scores, in
     }
 }
 
-// Unified absorbed MLA attention kernel: 1 block per (token, head, split), 128 threads (4 warps).
-// Each thread holds 4 elements of V (512 / 128 = 4) and 5 elements of Q (576 = 128 * 4 + 64).
+// A prompt's scores of one tile of pools from the FP32 dot products of its queries' heads with
+// them: scores[t][first_pool + g] = scale * sum_h relu(dots[t][h][g]) * weights[t][h] for the
+// pools completed before token t's own.
+struct IndexerFoldArgs {
+    const float* dots;
+    const float* weights;
+    float scale;
+    int heads, pools, first_pool, first_position, kpool;
+    float* scores;
+    int width;
+};
+
+__global__ void indexer_fold_kernel(IndexerFoldArgs a) {
+    const int t = blockIdx.y, g = blockIdx.x * blockDim.x + threadIdx.x;
+    if (g >= a.pools || a.first_pool + g >= (a.first_position + t) / a.kpool) { return; }
+    const float* dots = a.dots + std::int64_t(t) * a.heads * a.pools + g;
+    const float* w    = a.weights + std::int64_t(t) * a.heads;
+    float total       = 0.0F;
+    for (int h = 0; h < a.heads; ++h) {
+        total += fmaxf(dots[std::int64_t(h) * a.pools], 0.0F) * w[h];
+    }
+    a.scores[std::int64_t(t) * a.width + a.first_pool + g] = total * a.scale;
+}
+
+__global__ void half_to_f32_kernel(const __half* __restrict__ x, float* __restrict__ out,
+                                   std::int64_t n) {
+    const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n) { out[i] = __half2float(x[i]); }
+}
+
+// One block per (token, head, split). Each of its four warps folds every fourth key of the split
+// into running softmax sums of its own: a lane holds 8 consecutive elements of a row per read, two
+// reads of the 512 value elements and one of the rotary ones. The block then joins the warps' sums.
 __global__ void mla_attention_split_kernel(MlaAttentionArgs a) {
     const int th    = blockIdx.x;
     const int split = blockIdx.y;
@@ -633,69 +691,98 @@ __global__ void mla_attention_split_kernel(MlaAttentionArgs a) {
     const bool indexed = !swa && a.vis_count != nullptr && a.vis_count[t] > 0;
     const std::int32_t* vpos = indexed ? (a.vis_pos + std::int64_t(t) * a.top_k) : nullptr;
 
-    const int begin = (vis_n * split) / a.splits;
-    const int end   = (vis_n * (split + 1)) / a.splits;
+    const int begin = int(std::int64_t(vis_n) * split / a.splits);
+    const int end   = int(std::int64_t(vis_n) * (split + 1) / a.splits);
 
-    const __half* qh = a.q + std::int64_t(th) * lat_dim;
-    const __half* kc = a.cache + std::int64_t(seq) * a.cache_seq_stride;
-
-    // Load Q into registers: each of 128 threads handles 4 dims of kv_lora + optional rope dim.
-    const int tid = threadIdx.x;
-    float qv[4];
-    float acc[4] = {0.0F, 0.0F, 0.0F, 0.0F};
-    for (int i = 0; i < 4; ++i) {
-        const int c = tid + i * 128;
-        qv[i]       = c < a.kv_lora ? __half2float(qh[c]) : 0.0F;
-    }
-    const float q_rope = tid < a.qk_rope ? __half2float(qh[a.kv_lora + tid]) : 0.0F;
-
-    float m_val = -1e30F;
-    float l_val = 0.0F;
-    __shared__ float smem[8];
-
-    for (int idx = begin; idx < end; ++idx) {
-        const int kp      = indexed ? vpos[idx] : (lo + idx);
-        const int slot    = a.ring > 0 ? (kp % a.ring) : kp;
-        const __half* row = kc + std::int64_t(slot) * lat_dim;
-        float dot         = 0.0F;
-        float vr[4];
+    constexpr int kWarps = 4, kReads = 3, kValueReads = 2;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int value_words = a.kv_lora / 8, row_words = lat_dim / 8;
+    const uint4* qh = reinterpret_cast<const uint4*>(a.q + std::int64_t(th) * lat_dim);
+    const uint4* kc =
+        reinterpret_cast<const uint4*>(a.cache + std::int64_t(seq) * a.cache_seq_stride);
+    const auto eight = [](const uint4& w, float* out) {
+        const std::uint32_t words[4] = {w.x, w.y, w.z, w.w};
         for (int i = 0; i < 4; ++i) {
-            const int c = tid + i * 128;
-            const float kv = c < a.kv_lora ? __half2float(row[c]) : 0.0F;
-            vr[i]          = kv;
-            dot += qv[i] * kv;
+            __half2 pair;
+            pair.x         = __ushort_as_half(static_cast<unsigned short>(words[i]));
+            pair.y         = __ushort_as_half(static_cast<unsigned short>(words[i] >> 16));
+            out[2 * i]     = __half2float(pair.x);
+            out[2 * i + 1] = __half2float(pair.y);
         }
-        if (tid < a.qk_rope) { dot += q_rope * __half2float(row[a.kv_lora + tid]); }
-        const float score = block_sum(dot, smem) * a.scale;
+    };
+    float qv[kReads][8];
+    for (int i = 0; i < kReads; ++i) {
+        const int c = lane + i * 32;
+        eight(c < row_words ? qh[c] : make_uint4(0U, 0U, 0U, 0U), qv[i]);
+    }
+    float acc[kValueReads][8] = {};
+    float m_val               = -1e30F;
+    float l_val               = 0.0F;
+    for (int idx = begin + warp; idx < end; idx += kWarps) {
+        const int kp     = indexed ? vpos[idx] : (lo + idx);
+        const int slot   = a.ring > 0 ? (kp % a.ring) : kp;
+        const uint4* row = kc + std::int64_t(slot) * row_words;
+        float kv[kReads][8];
+        float dot = 0.0F;
+        for (int i = 0; i < kReads; ++i) {
+            const int c = lane + i * 32;
+            if (c < row_words) {
+                eight(row[c], kv[i]);
+                for (int e = 0; e < 8; ++e) { dot += qv[i][e] * kv[i][e]; }
+            } else {
+                for (int e = 0; e < 8; ++e) { kv[i][e] = 0.0F; }
+            }
+        }
+        for (int off = 16; off > 0; off >>= 1) { dot += __shfl_xor_sync(0xffffffffU, dot, off); }
+        const float score = dot * a.scale;
         const float m_new = fmaxf(m_val, score);
         const float alpha = expf(m_val - m_new);
         const float w     = expf(score - m_new);
         l_val             = l_val * alpha + w;
-        for (int i = 0; i < 4; ++i) { acc[i] = acc[i] * alpha + w * vr[i]; }
+        for (int i = 0; i < kValueReads; ++i) {
+            for (int e = 0; e < 8; ++e) { acc[i][e] = acc[i][e] * alpha + w * kv[i][e]; }
+        }
         m_val = m_new;
     }
 
+    // The warps' sums at the block's largest score.
+    __shared__ float maxima[kWarps], sums[kWarps], parts[kWarps][kValueReads * 32 * 8];
+    if (lane == 0) { maxima[warp] = m_val; }
+    __syncthreads();
+    float m_all = maxima[0];
+    for (int w = 1; w < kWarps; ++w) { m_all = fmaxf(m_all, maxima[w]); }
+    const float mine = expf(m_val - m_all);
+    if (lane == 0) { sums[warp] = l_val * mine; }
+    for (int i = 0; i < kValueReads; ++i) {
+        for (int e = 0; e < 8; ++e) { parts[warp][(lane + i * 32) * 8 + e] = acc[i][e] * mine; }
+    }
+    __syncthreads();
+    float l_all = 0.0F;
+    for (int w = 0; w < kWarps; ++w) { l_all += sums[w]; }
+
     if (a.splits == 1) {
         const float sink  = a.sinks[h];
-        const float m_fin = fmaxf(m_val, sink);
-        const float s_old = expf(m_val - m_fin);
-        const float denom = l_val * s_old + expf(sink - m_fin);
+        const float m_fin = fmaxf(m_all, sink);
+        const float s_old = expf(m_all - m_fin);
+        const float denom = l_all * s_old + expf(sink - m_fin);
         const float inv   = s_old / denom;
         __nv_bfloat16* o  = a.out + std::int64_t(th) * a.kv_lora;
-        for (int i = 0; i < 4; ++i) {
-            const int c = tid + i * 128;
-            if (c < a.kv_lora) { o[c] = __float2bfloat16(acc[i] * inv); }
+        for (int c = threadIdx.x; c < value_words * 8; c += blockDim.x) {
+            float sum = 0.0F;
+            for (int w = 0; w < kWarps; ++w) { sum += parts[w][c]; }
+            o[c] = __float2bfloat16(sum * inv);
         }
     } else {
         const std::size_t stride = std::size_t(a.kv_lora) + 2;
         float* dst = a.partial + (std::size_t(th) * a.splits + split) * stride;
-        if (tid == 0) {
-            dst[0] = m_val;
-            dst[1] = l_val;
+        if (threadIdx.x == 0) {
+            dst[0] = m_all;
+            dst[1] = l_all;
         }
-        for (int i = 0; i < 4; ++i) {
-            const int c = tid + i * 128;
-            if (c < a.kv_lora) { dst[2 + c] = acc[i]; }
+        for (int c = threadIdx.x; c < value_words * 8; c += blockDim.x) {
+            float sum = 0.0F;
+            for (int w = 0; w < kWarps; ++w) { sum += parts[w][c]; }
+            dst[2 + c] = sum;
         }
     }
 }
@@ -723,6 +810,70 @@ __global__ void mla_attention_reduce_kernel(MlaAttentionArgs a) {
             if (ls > 0.0F) { sum += base[s * stride + 2 + c] * expf(ms - m_max); }
         }
         o[c] = __float2bfloat16(sum / denom);
+    }
+}
+
+// The latent rows of each token's selected positions, side by side: rows[t][i] =
+// cache[vis_pos[t][i]] for i < vis_count[t]; the rows past them are zero.
+__global__ void mla_gather_rows_kernel(const __half* __restrict__ cache,
+                                       const std::int32_t* __restrict__ vis_pos,
+                                       const std::int32_t* __restrict__ vis_count, int top_k,
+                                       int row_words, uint2* __restrict__ rows) {
+    const int t = blockIdx.y, i = blockIdx.x * blockDim.y + threadIdx.y;
+    if (i >= top_k) { return; }
+    const bool held   = i < vis_count[t];
+    const uint2* from = reinterpret_cast<const uint2*>(cache) +
+                        (held ? std::int64_t(vis_pos[std::int64_t(t) * top_k + i]) * row_words : 0);
+    uint2* to         = rows + (std::int64_t(t) * top_k + i) * row_words;
+    for (int c = threadIdx.x; c < row_words; c += blockDim.x) {
+        to[c] = held ? from[c] : make_uint2(0U, 0U);
+    }
+}
+
+// The FP16 weights, times kMlaWeightScale, of one query a block over the scores of `keys` keys
+// (FP32, before the scale) with the head's sink. Token t sees keys [lo, hi): with vis_count its
+// first vis_count[t]; else the last window_size ones up to key first_key + t (window_size 0: all
+// of them).
+constexpr float kMlaWeightScale = 32768.0F;
+
+struct MlaWeightArgs {
+    const float* scores;
+    __half* weights;
+    int keys, heads, first_key, window_size;
+    const std::int32_t* vis_count;
+    const float* sinks;
+    float scale;
+};
+
+__global__ void mla_prompt_weights_kernel(MlaWeightArgs a) {
+    const int th = blockIdx.x, t = th / a.heads;
+    int lo = 0, hi = 0;
+    if (a.vis_count != nullptr) {
+        hi = a.vis_count[t];
+    } else {
+        hi = a.first_key + t + 1;
+        lo = a.window_size > 0 ? max(0, hi - a.window_size) : 0;
+    }
+    const float* s   = a.scores + std::int64_t(th) * a.keys;
+    __half* w        = a.weights + std::int64_t(th) * a.keys;
+    const float sink = a.sinks[th % a.heads];
+    __shared__ float smem[8];
+    float best = sink;
+    for (int j = threadIdx.x; j < hi; j += blockDim.x) {
+        if (j >= lo) { best = fmaxf(best, s[j] * a.scale); }
+    }
+    for (int i = 16; i > 0; i >>= 1) { best = fmaxf(best, __shfl_xor_sync(0xffffffffU, best, i)); }
+    if ((threadIdx.x & 31) == 0) { smem[threadIdx.x >> 5] = best; }
+    __syncthreads();
+    for (int i = 0; i < blockDim.x / 32; ++i) { best = fmaxf(best, smem[i]); }
+    __syncthreads();
+    float sum = 0.0F;
+    for (int j = threadIdx.x; j < hi; j += blockDim.x) {
+        if (j >= lo) { sum += expf(s[j] * a.scale - best); }
+    }
+    const float k = kMlaWeightScale / (block_sum(sum, smem) + expf(sink - best));
+    for (int j = threadIdx.x; j < a.keys; j += blockDim.x) {
+        w[j] = __float2half(j >= lo && j < hi ? expf(s[j] * a.scale - best) * k : 0.0F);
     }
 }
 
@@ -804,41 +955,44 @@ __global__ void engram_apply_kernel(EngramApplyArgs a) {
     }
 }
 
+// One block per token, one thread per expert: the experts are ranked by score plus bias (larger
+// first, lower id on ties) among each warp's best top_k (ops/common/route_rank.cuh), and the best
+// top_k's scores are renormalized over their sum times `scale`.
 __global__ void route_sigmoid_bias_kernel(const float* __restrict__ logits,
                                           const float* __restrict__ bias, int tokens, int experts,
                                           int top_k, float scale, std::int32_t* __restrict__ ids,
                                           float* __restrict__ weights, ExpertRouteBias held) {
-    const int t = blockIdx.x;
+    const int t = blockIdx.x, e = threadIdx.x, warp = e >> 5;
     if (t >= tokens) { return; }
-    extern __shared__ float s_scores[];
-    float* s_biased = s_scores + experts;
-    const float* lg = logits + std::int64_t(t) * experts;
-    for (int e = threadIdx.x; e < experts; e += blockDim.x) {
-        const float sc = sigmoid_f(lg[e]);
-        const float b  = sc + (bias != nullptr ? bias[e] : 0.0F) + expert_route_bonus(held, e);
-        s_scores[e] = sc;
-        s_biased[e] = ops::route_order(b);
+    extern __shared__ float s_values[]; // the candidates' values and ids, the chosen scores and ids
+    const int candidates = (blockDim.x >> 5) * top_k;
+    int* s_ids           = reinterpret_cast<int*>(s_values + candidates);
+    float* s_scores      = s_values + 2 * candidates;
+    int* s_chosen        = reinterpret_cast<int*>(s_scores + top_k);
+    const bool real      = e < experts;
+    const float score    = real ? sigmoid_f(logits[std::int64_t(t) * experts + e]) : 0.0F;
+    const float value    = real ? ops::route_order(score + (bias != nullptr ? bias[e] : 0.0F) +
+                                                   expert_route_bonus(held, e))
+                                : -INFINITY;
+    const int place      = ops::warp_route_rank(value);
+    if (place < top_k) {
+        s_values[warp * top_k + place] = value;
+        s_ids[warp * top_k + place]    = e;
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
-        float sum = 0.0F;
-        for (int k = 0; k < top_k; ++k) {
-            int best    = -1;
-            float bestv = -INFINITY;
-            for (int e = 0; e < experts; ++e) {
-                if (s_biased[e] > bestv) {
-                    bestv = s_biased[e];
-                    best  = e;
-                }
-            }
-            s_biased[best]               = -INFINITY;
-            ids[t * top_k + k]           = best;
-            const float w                = s_scores[best];
-            weights[t * top_k + k]       = w;
-            sum += w;
+    if (real && place < top_k) {
+        const int rank = ops::candidate_route_rank(s_values, s_ids, candidates, value, e);
+        if (rank < top_k) {
+            s_scores[rank] = score;
+            s_chosen[rank] = e;
         }
-        const float inv = scale / fmaxf(sum, 1e-20F);
-        for (int k = 0; k < top_k; ++k) { weights[t * top_k + k] *= inv; }
+    }
+    __syncthreads();
+    if (e < top_k) {
+        float sum = 0.0F;
+        for (int k = 0; k < top_k; ++k) { sum += s_scores[k]; }
+        ids[t * top_k + e]     = s_chosen[e];
+        weights[t * top_k + e] = s_scores[e] * (scale / fmaxf(sum, 1e-20F));
     }
 }
 
@@ -1129,6 +1283,49 @@ void indexer_scores(const IndexerScoreArgs& args, cudaStream_t stream) {
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 
+namespace {
+
+// A tile of a prompt's indexer scores.
+constexpr int kIndexerTokens = 64;
+constexpr int kIndexerPools  = 8192;
+
+} // namespace
+
+std::size_t indexer_prompt_scores_bytes(int index_heads, int index_dim) {
+    return (std::size_t(index_dim) + std::size_t(kIndexerTokens) * index_heads) * kIndexerPools *
+           sizeof(float);
+}
+
+void indexer_prompt_scores(const IndexerScoreArgs& args, int first_position, int first_token,
+                           void* workspace, std::size_t workspace_bytes, cudaStream_t stream) {
+    if (args.sequences != nullptr || first_position < 0 || first_token < 0 ||
+        workspace_bytes < indexer_prompt_scores_bytes(args.index_heads, args.index_dim)) {
+        throw std::invalid_argument("hy4_flash indexer_prompt_scores: invalid call");
+    }
+    const __half* pools = args.pool_cache + std::int64_t(args.sequence) * args.pool_seq_stride;
+    auto* keys          = static_cast<float*>(workspace);
+    float* dots         = keys + std::int64_t(kIndexerPools) * args.index_dim;
+    const int complete  = (first_position + args.tokens - 1) / args.kpool;
+    for (int p = 0; p < complete; p += kIndexerPools) {
+        const int count      = std::min(kIndexerPools, complete - p);
+        const std::int64_t n = std::int64_t(count) * args.index_dim;
+        half_to_f32_kernel<<<unsigned((n + 255) / 256), 256, 0, stream>>>(
+            pools + std::int64_t(p) * args.index_dim, keys, n);
+        NINFER_CUDA_CHECK(cudaGetLastError());
+        for (int t = first_token; t < args.tokens; t += kIndexerTokens) {
+            const int rows = std::min(kIndexerTokens, args.tokens - t);
+            gemm_f32(count, rows * args.index_heads, args.index_dim, keys,
+                     args.iq + std::int64_t(t) * args.index_heads * args.index_dim, dots, stream);
+            const dim3 grid((count + 255) / 256, rows);
+            indexer_fold_kernel<<<grid, 256, 0, stream>>>(
+                {dots, args.weights + std::int64_t(t) * args.index_heads, args.weight_scale,
+                 args.index_heads, count, p, first_position + t, args.kpool,
+                 args.scores + std::int64_t(t) * args.width, args.width});
+            NINFER_CUDA_CHECK(cudaGetLastError());
+        }
+    }
+}
+
 void indexer_select_pools(const float* scores, int width, int tokens, const std::int32_t* positions,
                           int kpool, int top_k, bool select_tail, std::int32_t* out_pos,
                           std::int32_t* out_count, cudaStream_t stream) {
@@ -1142,6 +1339,10 @@ std::size_t mla_attention_workspace_floats(int tokens, int heads, int kv_lora, i
 }
 
 void mla_attention(const MlaAttentionArgs& args, cudaStream_t stream) {
+    if (args.kv_lora % 8 != 0 || args.kv_lora > 512 || args.qk_rope % 8 != 0 ||
+        args.kv_lora + args.qk_rope > 768 || args.splits < 1) {
+        throw std::invalid_argument("hy4_flash mla_attention: unsupported latent rows");
+    }
     const int th = args.tokens * args.heads;
     dim3 grid(th, args.splits);
     mla_attention_split_kernel<<<grid, 128, 0, stream>>>(args);
@@ -1149,6 +1350,133 @@ void mla_attention(const MlaAttentionArgs& args, cudaStream_t stream) {
     if (args.splits > 1) {
         mla_attention_reduce_kernel<<<th, 256, 0, stream>>>(args);
         NINFER_CUDA_CHECK(cudaGetLastError());
+    }
+}
+
+namespace {
+
+// Tokens a group: those that share a run of keys, and those that gather keys of their own.
+constexpr int kMlaRunTokens    = 64;
+constexpr int kMlaGatherTokens = 16;
+
+std::size_t mla_aligned(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
+
+// A group's scores, weights and FP32 output behind its keys.
+struct MlaGroup {
+    __half* keys;
+    float* scores;
+    __half* weights;
+    float* out;
+};
+
+std::size_t mla_group_bytes(int tokens, int heads, int kv_lora, int row, int keys, int key_rows) {
+    const std::size_t cells = std::size_t(tokens) * heads;
+    return mla_aligned(std::size_t(key_rows) * row * 2) + mla_aligned(cells * keys * 4) +
+           mla_aligned(cells * keys * 2) + mla_aligned(cells * kv_lora * 4);
+}
+
+MlaGroup mla_group(void* workspace, int tokens, int heads, int row, int keys, int key_rows) {
+    auto* at                = static_cast<std::uint8_t*>(workspace);
+    const std::size_t cells = std::size_t(tokens) * heads;
+    MlaGroup g{};
+    g.keys = reinterpret_cast<__half*>(at);
+    at += mla_aligned(std::size_t(key_rows) * row * 2);
+    g.scores = reinterpret_cast<float*>(at);
+    at += mla_aligned(cells * keys * 4);
+    g.weights = reinterpret_cast<__half*>(at);
+    at += mla_aligned(cells * keys * 2);
+    g.out = reinterpret_cast<float*>(at);
+    return g;
+}
+
+void mla_product(cublasOperation_t left, int m, int n, int k, float alpha, const __half* a, int lda,
+                 std::int64_t stride_a, const __half* b, int ldb, std::int64_t stride_b, float* c,
+                 int ldc, std::int64_t stride_c, int batch, cudaStream_t stream) {
+    const ops::detail::CublasCall blas(stream);
+    const float beta          = 0.0F;
+    const cublasStatus_t done = cublasGemmStridedBatchedEx(
+        blas.handle(), left, CUBLAS_OP_N, m, n, k, &alpha, a, CUDA_R_16F, lda, stride_a, b,
+        CUDA_R_16F, ldb, stride_b, &beta, c, CUDA_R_32F, ldc, stride_c, batch, CUBLAS_COMPUTE_32F,
+        CUBLAS_GEMM_DEFAULT);
+    if (done != CUBLAS_STATUS_SUCCESS) {
+        throw std::runtime_error("hy4_flash: the prompt attention's cuBLAS product failed");
+    }
+}
+
+} // namespace
+
+std::size_t mla_prompt_attention_bytes(int heads, int kv_lora, int qk_rope, int keys) {
+    const int row = kv_lora + qk_rope;
+    return std::max(
+        mla_group_bytes(kMlaRunTokens, heads, kv_lora, row, keys + kMlaRunTokens - 1,
+                        keys + kMlaRunTokens - 1),
+        mla_group_bytes(kMlaGatherTokens, heads, kv_lora, row, keys, keys * kMlaGatherTokens));
+}
+
+void mla_prompt_attention(const MlaPromptArgs& a, void* workspace, std::size_t workspace_bytes,
+                          cudaStream_t stream) {
+    const int row    = a.kv_lora + a.qk_rope;
+    const int widest = a.window_size > 0 ? a.window_size : std::max(a.top_k, a.dense_below);
+    if (a.tokens <= 0 || a.heads <= 0 || row % 4 != 0 || widest <= 0 || a.first_position < 0 ||
+        (a.ring > 0 && a.ring < a.window_size - 1 + a.tokens) ||
+        workspace_bytes < mla_prompt_attention_bytes(a.heads, a.kv_lora, a.qk_rope, widest)) {
+        throw std::invalid_argument("hy4_flash mla_prompt_attention: invalid call");
+    }
+    const auto finish = [&](const MlaWeightArgs& w, const __half* values, std::int64_t stride_v,
+                            const MlaGroup& g, int t0, int count, int batch) {
+        const int cells = count * a.heads;
+        mla_prompt_weights_kernel<<<cells, 256, 0, stream>>>(w);
+        NINFER_CUDA_CHECK(cudaGetLastError());
+        const int queries = cells / batch;
+        mla_product(CUBLAS_OP_N, a.kv_lora, queries, w.keys, 1.0F / kMlaWeightScale, values, row,
+                    stride_v, g.weights, w.keys, std::int64_t(queries) * w.keys, g.out, a.kv_lora,
+                    std::int64_t(queries) * a.kv_lora, batch, stream);
+        f32_to_bf16(g.out, a.out + std::int64_t(t0) * a.heads * a.kv_lora,
+                    std::int64_t(cells) * a.kv_lora, stream);
+    };
+    // The tokens whose keys are one run.
+    const int runs =
+        a.window_size > 0 ? a.tokens : std::clamp(a.dense_below - a.first_position, 0, a.tokens);
+    for (int t0 = 0; t0 < runs; t0 += kMlaRunTokens) {
+        const int count     = std::min(kMlaRunTokens, runs - t0);
+        const int first     = a.first_position + t0;
+        const int lo        = a.window_size > 0 ? std::max(0, first - a.window_size + 1) : 0;
+        const int keys      = first + count - lo;
+        const MlaGroup g    = mla_group(workspace, kMlaRunTokens, a.heads, row,
+                                        widest + kMlaRunTokens - 1, widest + kMlaRunTokens - 1);
+        const int slot      = a.ring > 0 ? lo % a.ring : lo;
+        const __half* where = a.cache + std::int64_t(slot) * row;
+        if (a.ring > 0 && slot + keys > a.ring) {
+            const std::size_t ahead = std::size_t(a.ring - slot) * row;
+            NINFER_CUDA_CHECK(
+                cudaMemcpyAsync(g.keys, where, ahead * 2, cudaMemcpyDeviceToDevice, stream));
+            NINFER_CUDA_CHECK(cudaMemcpyAsync(g.keys + ahead, a.cache,
+                                              std::size_t(slot + keys - a.ring) * row * 2,
+                                              cudaMemcpyDeviceToDevice, stream));
+            where = g.keys;
+        }
+        const int cells = count * a.heads;
+        mla_product(CUBLAS_OP_T, keys, cells, row, 1.0F, where, row, 0,
+                    a.q + std::int64_t(t0) * a.heads * row, row, 0, g.scores, keys, 0, 1, stream);
+        finish({g.scores, g.weights, keys, a.heads, first - lo, a.window_size, nullptr, a.sinks,
+                a.scale},
+               where, 0, g, t0, count, 1);
+    }
+    for (int t0 = runs; t0 < a.tokens; t0 += kMlaGatherTokens) {
+        const int count  = std::min(kMlaGatherTokens, a.tokens - t0);
+        const MlaGroup g = mla_group(workspace, kMlaGatherTokens, a.heads, row, a.top_k,
+                                     a.top_k * kMlaGatherTokens);
+        const dim3 grid((a.top_k + 7) / 8, count), block(32, 8);
+        mla_gather_rows_kernel<<<grid, block, 0, stream>>>(
+            a.cache, a.vis_pos + std::int64_t(t0) * a.top_k, a.vis_count + t0, a.top_k, row / 4,
+            reinterpret_cast<uint2*>(g.keys));
+        NINFER_CUDA_CHECK(cudaGetLastError());
+        const std::int64_t token = std::int64_t(a.top_k) * row;
+        mla_product(CUBLAS_OP_T, a.top_k, a.heads, row, 1.0F, g.keys, row, token,
+                    a.q + std::int64_t(t0) * a.heads * row, row, std::int64_t(a.heads) * row,
+                    g.scores, a.top_k, std::int64_t(a.heads) * a.top_k, count, stream);
+        finish({g.scores, g.weights, a.top_k, a.heads, 0, 0, a.vis_count + t0, a.sinks, a.scale},
+               g.keys, token, g, t0, count, count);
     }
 }
 
@@ -1174,9 +1502,13 @@ void engram_apply(const EngramApplyArgs& args, cudaStream_t stream) {
 void route_sigmoid_bias(const float* logits, const float* bias, int tokens, int experts, int top_k,
                         float scale, std::int32_t* ids, float* weights, cudaStream_t stream,
                         const ExpertRouteBias& held) {
-    const std::size_t shmem = std::size_t(experts) * 2 * sizeof(float);
-    route_sigmoid_bias_kernel<<<tokens, 256, shmem, stream>>>(
-        logits, bias, tokens, experts, top_k, scale, ids, weights, held);
+    const int threads = (experts + 31) / 32 * 32;
+    if (experts > kMaxRoutedExperts || top_k > kMaxExpertsPerToken || top_k > experts) {
+        throw std::invalid_argument("Hy4-Flash router: at most 1024 experts and 32 a token");
+    }
+    const std::size_t shmem = std::size_t(threads / 32 + 1) * top_k * 2 * sizeof(float);
+    route_sigmoid_bias_kernel<<<tokens, threads, shmem, stream>>>(logits, bias, tokens, experts,
+                                                                  top_k, scale, ids, weights, held);
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 

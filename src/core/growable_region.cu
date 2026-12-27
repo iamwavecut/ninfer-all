@@ -1,5 +1,6 @@
 #include "core/growable_region.h"
 
+#include "core/device_buffer.h"
 #include "core/device_launch.h"
 
 #include <algorithm>
@@ -112,6 +113,9 @@ bool GrowableRegion::map_granule(std::size_t index) {
         if (handle == 0) { return false; }
         try {
             vmm::map(base_ + index * granule_, granule_, handle, access_);
+        } catch (const DeviceMemoryExhausted&) {
+            options_.pool->give(handle);
+            return false;
         } catch (...) {
             options_.pool->give(handle);
             throw;
@@ -130,6 +134,9 @@ bool GrowableRegion::map_granule(std::size_t index) {
     NINFER_CU_CHECK(created);
     try {
         vmm::map(base_ + index * granule_, granule_, handle, access_);
+    } catch (const DeviceMemoryExhausted&) {
+        (void)cuMemRelease(handle);
+        return false;
     } catch (...) {
         (void)cuMemRelease(handle);
         throw;

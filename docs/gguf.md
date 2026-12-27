@@ -3,12 +3,14 @@
 NInfer serves GGUF releases that give every tensor its own ggml quantization type, such as
 ISTA-DASLab's [GSQ-RCO models](https://huggingface.co/ISTA-DASLab/Qwen3.8-27B-GSQ-RCO-GGUF),
 without converting their weights to another format. The converter recipe `qwen3_8_27b_gguf` copies
-each quantized tensor's blocks of a Qwen3.8-27B release into the artifact unchanged (see
-[weight conversion](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#a-mixed-precision-qwen38-27b-gguf)), and the runtime
+each quantized tensor's blocks of a dense Qwen3.5, 3.6 or 3.8 release into the artifact unchanged (see
+[weight conversion](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#a-mixed-precision-qwen38-27b-gguf)), from 27B down to
+[0.8B](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#qwen35-9b-4b-2b-and-08b), and the runtime
 multiplies them in place. The Qwen3.8-Flash-Next releases convert the same way with
 `qwen3_8_flash_next_gguf`, their routed experts kept as expert-major banks
-([Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html)), and a Muse Glimmer 1.5 GGUF with
-`muse_glimmer_gguf` ([Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gguf-blocks)).
+([Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html)), a Muse Glimmer 1.5 GGUF with
+`muse_glimmer_gguf` ([Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gguf-blocks)), and a Mistral 5 one with
+`mistral5_gguf` ([Mistral 5](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#from-a-gguf)).
 
 ## Formats
 
@@ -35,18 +37,27 @@ multiplied by the BF16 activation with FP32 sums. An `F16` or `F32` matrix with 
 does not hold stops the conversion. A block with BF16 experts keeps its calls' activations in BF16.
 A token table may have any stored type: its rows are decoded as they are read.
 
-The converter reads three more types as another one that holds the same values, bit for bit:
+The converter reads these types as another one that holds the same values, bit for bit:
 
 | GGUF type | Stored as | Why the values are the same |
 |---|---|---|
 | `TQ1_0`, `TQ2_0` (256 ternary values, one binary16 scale) | `Q2_0` | the codes -1, 0 and 1 exist in Q2_0, and each of its four 64-value blocks repeats the scale |
+| The same in a Hadamard-rotated text tower | `PTQ1_0` | two blocks of 128 values repeat the scale ([rotated ternary releases](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#a-rotated-ternary-gguf)) |
 | `PTQ1_0` in routed-expert banks | `Q2_0` | the same, two blocks for 128 values; dense PTQ1_0 matrices keep their blocks |
+| `U27_1` (TernaryNet: 128 values of 27 levels, -13 to 13, one binary16 scale) | `Q5_0` | its codes hold -16 to 15, and each of the four 32-value blocks repeats the scale |
+| `U81_1` (TernaryNet: 81 levels, -40 to 40) | `Q8_0` | the same, codes of eight bits |
 | `F8_E4M3` | BF16; an n-gram or Engram table as `fp8_e4m3fn_row_fp16` rows | BF16 holds every finite E4M3 value; a table row keeps its codes with a scale of one, about half of BF16's bytes |
 
 Agention's six trellis types, `TQ2_T`, `TQK6`, `TQK7`, `TQP5`, `TQP6` and `TQP7` (1.625 to 3.625 bits a
 value), hold the routed experts of its Gyro releases of Qwen3.8-Flash-Next ([Gyro
 GGUFs](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html#gyro-ggufs)). They are stored as they are and run in routed experts
 only, on the vector and the matrix kernels and the CPU.
+
+TernaryNet's `T3_2` (512 ternary values in four groups of 128, each group times an entry of a fixed grid
+of scales; 1.6875 bits a value) and `P5_1` (128 values from -2 to 2 and a binary16 scale; 2.5 bits)
+hold the routed experts of its `T-*` releases ([T-Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#from-ternarynets-ggufs)). They
+run in routed experts only. One bank mixes the two: an expert's pointer tells which type its blocks have,
+and one kernel launch computes both.
 
 An NVFP4 matrix may have a factor of its own beside it (`<name>.scale`; one an expert for a routed
 bank), as in the NVFP4 GGUFs of [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#converting), Inkling 2 Mini and Muse Glimmer.
@@ -60,7 +71,11 @@ be of a [supported model](https://iamwavecut.github.io/ninfer-all/docs/models.ht
 
 ## Products
 
-Every product quantizes its BF16 activation to ggml's `q8_1` numbers, one scale and one sum per 32
+The [scaled Hadamard path](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#scaled-hadamard-projections)
+takes Muse Glimmer's `TQ1_G` blocks (256 trits, sixteen gains and two logarithmic scales
+in 58 bytes), `Q8_0`, `Q4_0` and `Q4_1`. Its transformed activations and products are FP32.
+
+Each ordinary GGUF product quantizes its BF16 activation to ggml's `q8_1` numbers, one scale and one sum per 32
 values, as llama.cpp does, and accumulates in FP32; the weights' represented values are exactly
 those of `ggml-quants.c`. The vector kernel stores both in binary16, as does the matrix kernel for
 the types whose products read the sum (Q4_K, Q5_K, Q4_1, Q5_1 and IQ1_S among them): a 32-value block whose
@@ -79,7 +94,10 @@ dense products of more than 64 columns.
   sums its lanes. When
   a row's slices are not a whole number of 32, the rows' last slices spread over all lanes and
   each product returns to the lane that adds it, so the sums keep their bits while no lane waits
-  idle (every format but `Q2_K` and `IQ2_XS`, whose slices keep to the lane loop). A `[gate; up]`
+  idle (every format but `Q2_K` and `IQ2_XS`, whose slices keep to the lane loop). The 4-bit codes
+  of `IQ4_NL`, `IQ4_XS`, `NVFP4` and `MXFP4` select their values in the order the codes are stored at
+  the widths where that is faster than putting them back into value order, which depends on the
+  format and on the architecture (`kOrderedRows`); both forms give the same bits. A `[gate; up]`
   pair of one type is one launch that writes `silu(gate) * up`. A layer's separate products of one
   input format (Inkling's query, gate, relative, key and value rows; Gemma 4's and Flint's query, key and value parts; the Qwen3.8-27B's
   5120-wide inputs) share launches of up to four products and 10 blocks per SM by block type, K and
@@ -137,6 +155,9 @@ dense products of more than 64 columns.
   `staged` schedule copies single-column weights into shared memory with `cp.async`. Tensor
   cores use a register ring for one tile and shared memory for two or three. Both schedules
   keep the same reduction order. The RTX 3060 profile uses this schedule through 16 columns.
+- **Routed experts of 9 to 32 tokens.** A verification or decode pass of Flash-Next-family models
+  with device experts runs them in one call with the bits of calls of eight tokens
+  ([measurements](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#experts-of-9-to-32-columns)).
 - **Routed experts of two to eight tokens.** A call of at most 128 pairs runs its down products, and
   its gate and up products but `Q8_0`'s (and `IQ4_NL`'s past four tokens), in one block a
   multiprocessor (`moe_shares_kernel`): the warps of the launch share the call's experts and rows

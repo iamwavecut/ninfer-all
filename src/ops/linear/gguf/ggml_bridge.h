@@ -42,6 +42,7 @@ enum class GgmlType : int {
     NVFP4   = 40,
     Q1_0    = 41,
     Q2_0    = 42,
+    T3_2    = 67,  // TernaryNet's ternary experts, among them P5_1 ones (moe_experts.h)
     PTQ1_0  = 143, // PrismML's ternary blocks (dense products only)
     TQ2_T   = 144, // Agention's trellis types (routed experts only)
     TQK6    = 145,
@@ -61,9 +62,9 @@ struct BlockShape {
 // Streaming multiprocessors of the current device (cached per device).
 [[nodiscard]] int multiprocessor_count();
 
-// Agention's trellis types.
-[[nodiscard]] constexpr bool is_trellis(GgmlType type) {
-    return type >= GgmlType::TQ2_T && type <= GgmlType::TQP7;
+// Agention's trellis types and T3_2, which have products over routed experts only.
+[[nodiscard]] constexpr bool is_expert_only(GgmlType type) {
+    return (type >= GgmlType::TQ2_T && type <= GgmlType::TQP7) || type == GgmlType::T3_2;
 }
 // Whether the integer tensor-core prefill kernel exists for the type's dense products. IQ1_M's and
 // MXFP4's wide dense products dequantize and take a BF16 GEMM; IQ1_M's routed experts do have one
@@ -331,9 +332,16 @@ void moe_vector_swiglu_pair(GgmlType gate_type, GgmlType up_type, const MoeTable
 // the down kernel (and list the second stage's slots, whose ids are final only then). The down
 // kernel of a prepared call runs one block a multiprocessor, whose warps share the experts' rows
 // evenly. Their arguments are in ggml_bridge_args.h.
+//
+// A prepared call of 9 to kMoeDecodeWideTokens tokens is wide: moe_decode_prep groups its pairs by
+// expert (MoeDecodePlace), and one up and one down launch serve them all, the up launch quantizing
+// the middles by place.
 void moe_decode_prep(GgmlType type, const MoeDecodePrepArgs& args, cudaStream_t stream);
 // Whether `type`'s decode kernels read transposed activations (MoeDecodeUpArgs::middle_transposed).
 [[nodiscard]] bool moe_decode_transposed(GgmlType type);
+// Whether a block of this device holds what a wide call's down launches of `down_type` rows over
+// middles of `width` values load.
+[[nodiscard]] bool moe_decode_wide(GgmlType down_type, int width);
 
 void moe_decode_up(GgmlType type, const MoeDecodeUpArgs& args, int chunk, cudaStream_t stream);
 void moe_decode_down(GgmlType type, const MoeDecodeDownArgs& args, int chunk, cudaStream_t stream);

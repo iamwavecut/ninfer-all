@@ -375,7 +375,7 @@ jobs:
       - name: Install CPU PyTorch and the test dependencies
         run: |
           python -m pip install -qq --disable-pip-version-check --index-url https://download.pytorch.org/whl/cpu torch
-          python -m pip install -qq --disable-pip-version-check numpy safetensors pytest jinja2 gguf tokenizers transformers
+          python -m pip install -qq --disable-pip-version-check numpy safetensors pytest jinja2 gguf tokenizers transformers orbitquant
       - name: Run artifact, conversion, reference and pod tooling tests
         run: python -m pytest -q tests/artifact tests/convert tests/reference tests/pods
 

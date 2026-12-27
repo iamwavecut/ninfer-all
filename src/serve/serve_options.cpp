@@ -243,6 +243,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                256 more)\n" +
            std::string(ninfer::product::kPrefillTailHelp) +
            std::string(ninfer::product::kIq1mExpertsHelp) +
+           std::string(ninfer::product::kBosExpertGuardHelp) +
            "  --decode-rounds-per-prefill N decode rounds after each prefill chunk while\n"
            "                                others generate (0: chunk / 64; 1 alternates)\n"
            "  --peer-prefill-span-chunks N  Qwen4Exp: cap a prefill span at N chunks\n"
@@ -324,8 +325,9 @@ std::string serve_usage_text(const char* argv0) {
            "                                prefill speedup for a small perplexity cost;\n"
            "                                wants a larger --prefill-chunk\n"
            "  --no-prefill-cublas-projections\n"
-           "                                with --prefill-cublas, keep the attention and\n"
-           "                                GDN input projections off that route\n"
+           "                                with --prefill-cublas or, on Muse Glimmer,\n"
+           "                                --fast-prefill, keep the attention and GDN\n"
+           "                                input projections off that route\n"
            "  --no-prefill-a8               prefill every projection on the A16 routes\n"
            "                                instead of the integer-activation ones\n"
            "  --fp8-fuse-rmsnorm            fuse attention and MLP norms with FP8 A8 quantization\n"
@@ -342,14 +344,16 @@ std::string serve_usage_text(const char* argv0) {
            "  --int4-w4a8                   packed INT4 weights (Muse Glimmer INT4): INT8\n"
            "                                activations, one scale a token, as the release was\n"
            "                                trained; default BF16\n"
-           "  --fast-prefill                lossy prompt routes past the defaults (Qwen3.5\n"           "  --fused-verify-head           fused PP2 verify head (greedy/top-k shortlist)\n"
-
-           "                                core: --prefill-cublas. Mistral 5: Q8 dense products\n"
+           "  --fast-prefill                lossy prompt routes past the defaults (Qwen3.5\n"
+           "                                core, and Muse Glimmer NVFP4 on Turing and Ampere:\n"
+           "                                --prefill-cublas; Muse on Ada: the int8 tensor\n"
+           "                                cores. Mistral 5: Q8 dense products\n"
            "                                except on Volta, Turing, A100-class and RTX A6000.\n"
            "                                Experts: E4M3 on Ada and Blackwell, int8 on Ampere.\n"
            "                                Muse Glimmer on Ada: int8 for NVFP4 blocks).\n"
            "                                Decode keeps its usual routes. Off by\n"
            "                                default\n"
+           "  --fused-verify-head           fused PP2 verify head (greedy/top-k shortlist)\n"
            "  --gguf-shared-scales          lossy: round the activations of GGUF weights' matrix\n"
            "                                products with one scale per 128 values instead of\n"
            "                                one per 32 (faster prompts on Turing and newer).\n"
@@ -437,6 +441,11 @@ std::string serve_usage_text(const char* argv0) {
            "                                --max-context, within the host's free memory\n"
            "  --mistral5-host-numa-kv       Mistral 5 PP2: K/V rows in pinned NUMA-local host memory,\n"
             "                                indexer rows on the GPU; unsupported modes use device KV\n"
+           "  --kv-recall N                 Qwen3.5 family, one device: in decode steps every\n"
+           "                                full-attention layer reads the newest 4096 tokens\n"
+           "                                of its KV cache and the N older ones nearest to\n"
+           "                                the step's queries; prompts read all of it. Lossy\n"
+           "                                (default 0, off)\n"
             "  --kv-dtype T                  KV storage: bf16 (default), int8, fp8, rk8v4,\n"
            "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
            "                                sk4v4, sk4v2 or sk2v2;\n"
@@ -577,9 +586,10 @@ std::string serve_usage_text(const char* argv0) {
            "  --cache-taps-per-request N    hybrid: new prefill snapshots per request\n"
            "                                (default 8; 2 without a Host tier)\n"
            "  --cache-tap-ladder N          hybrid: ladder base in tokens for history\n"
-           "                                snapshots (default max(4096, 2x prefill chunk))\n"
+           "                                snapshots (default 4096; max(4096, 2x N) with\n"
+           "                                --prefill-chunk N)\n"
            "  --cache-tap-min-gap N         hybrid: minimum tokens between ladder snapshots\n"
-           "                                (default max(1024, prefill chunk))\n"
+           "                                (default 1024; max(1024, N) with --prefill-chunk N)\n"
            "  --prefix-cache-file PATH      hybrid: restore the Host tier from PATH at\n"
            "                                startup when this binary wrote it for the same\n"
            "                                artifact and KV format, and save it there when\n"
@@ -599,14 +609,17 @@ std::string serve_usage_text(const char* argv0) {
            "                                device experts or disk experts on a GPU of 40 GiB\n"
            "                                or more; mtp with 6 for Qwen4-35B-A3B and Gemma 4\n"
            "                                26B-A4B; with one slot mtp or dspark with 7 for\n"
-           "                                Gemma 4 31B (3 on Volta and Turing), mtp\n"
-           "                                with 2 for Mistral 5 Nano, dspark with 3 adapting\n"
-           "                                for Inkling 2; dspark for DeepSeek-V4.1 up to 2\n"
-           "                                slots; dflash2 for Muse Glimmer with its\n"
-           "                                drafter up to 8 slots (7 drafts for one slot\n"
-           "                                on a single Volta or newer GPU, or 1..15\n"
-           "                                adapting with GGUF blocks on Ampere and newer\n"
-           "                                and 3 on an older card; 4 otherwise),\n"
+           "                                Gemma 4 31B (3 on Volta and Turing) and mtp\n"
+           "                                with 2 for Mistral 5 Nano; dspark with 3 adapting\n"
+           "                                for Inkling 2, with device experts up to 8 slots;\n"
+           "                                dspark for DeepSeek-V4.1 up to 2 slots; dflash2\n"
+           "                                for Muse Glimmer with its drafter up to 8 slots\n"
+           "                                (7 drafts on Volta and newer GPUs, 4 where one is\n"
+           "                                older; with GGUF blocks 1..15 adapting on a single\n"
+           "                                Ampere or newer GPU, 3 on a single older one, 4 on\n"
+           "                                several); on Volta and newer GPUs dflash2 or mtp\n"
+           "                                for Qwen3.8-27B and mtp for Qwen3.6-35B-A3B, 1..3\n"
+           "                                adapting with 2 to 8 slots),\n"
            "                                else none; dspark: the release's\n"
            "                                DSpark drafter\n"
            "                                (DeepSeek-V4.1, Inkling 2); dflash2 on Inkling 2:\n"
@@ -625,6 +638,9 @@ std::string serve_usage_text(const char* argv0) {
            "                                Inkling 2; Gemma 4 dflash and dspark: 1..7;\n"
            "                                dspine: up to its block less one, 7 for Gemma 4,\n"
            "                                Flint and DeepSeek-V4.1)\n"
+           "  --batch-draft-tokens A,B,...  Muse DFlash2: the most drafts a request in a round of\n"
+           "                                two requests, of three and so on, the last for more\n"
+           "                                (0..15; --draft-tokens by default)\n"
            "  --draft-tree N                Muse DFlash2: 1..31 nodes (one slot, F16 KV, greedy)\n"
            "  --draft-gemv-order            Muse DFlash2: keep single-token NVFP4 sums during\n"
            "                                verification (one GPU and slot, F16 KV, slower)\n"
@@ -725,6 +741,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                (default off; preserves frame sampling)\n"
            "  --vision-max-merged N         merged tokens of one media item, 64..16384\n"
            "                                (default 16384); larger media is downscaled\n"
+           "  --vision-min-merged N         enlarge an image of fewer merged tokens to about\n"
+           "                                N, 0..16384 (default 0: its own size)\n"
            "  --media-cache-mib N           retained prepared media (default 1024; 0\n"
            "                                disables)\n"
            "  --media-urls SIZE             fetch the HTTP(S) image and video URLs of\n"
@@ -1076,6 +1094,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 throw std::invalid_argument("--kv-host-mib is out of range");
             }
             options.kv_host_tier = KvHostTier{.bytes = static_cast<std::size_t>(mib << 20)};
+            continue;
+        }
+        if (arg == "--kv-recall") {
+            options.kv_recall.tokens = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--kv-recall"), "kv-recall"));
             continue;
         }
         if (arg == "--max-concurrency") {
@@ -1653,6 +1676,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 parse_nonnegative_int(require_value("--draft-tokens"), "draft-tokens"));
             continue;
         }
+        if (arg == "--batch-draft-tokens") {
+            options.speculative.batch_draft_tokens =
+                product::parse_batch_draft_tokens(require_value("--batch-draft-tokens"));
+            continue;
+        }
         if (arg == "--draft-tree") {
             options.speculative.draft_tree = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--draft-tree"), "draft-tree"));
@@ -1816,6 +1844,15 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             }
             options.vision_max_merged_tokens = static_cast<std::uint32_t>(merged);
             vision_max_merged_explicit       = true;
+            continue;
+        }
+        if (arg == "--vision-min-merged") {
+            const std::uint64_t merged =
+                parse_u64(require_value("--vision-min-merged"), "vision-min-merged");
+            if (merged > 16384) {
+                throw std::invalid_argument("--vision-min-merged must be in [0, 16384]");
+            }
+            options.vision_min_merged_tokens = static_cast<std::uint32_t>(merged);
             continue;
         }
         if (product::switch_option(arg, "cuda-graph", [&](bool on) {

@@ -57,6 +57,7 @@ struct ServeOptions {
     KvCapacityPolicy kv_capacity       = KvCapacityPolicy::explicit_capacity(8192);
     std::optional<std::size_t> kv_headroom_mib;
     KvHostTier kv_host_tier;           // --kv-host-mib
+    KvRecallOptions kv_recall;         // --kv-recall
     std::uint32_t max_concurrency      = 1;
     // --max-concurrency auto: max_concurrency is the most requests, and the Engine lowers it to
     // the most that fit (EngineOptions::max_concurrency_auto).
@@ -135,6 +136,7 @@ struct ServeOptions {
     bool enable_vision      = false;
     VisionResidency vision_residency            = VisionResidency::Auto;
     std::uint32_t vision_max_merged_tokens = 16384;
+    std::uint32_t vision_min_merged_tokens = 0;
     bool vision_adaptive_video                  = false;
     bool vision_embedding_cache                 = true;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;

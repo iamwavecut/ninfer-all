@@ -111,5 +111,5 @@ array of `{"index", "score"}`, with `text` when `return_text` is set. The judgem
 run as one branched read ([Typed decisions](https://iamwavecut.github.io/ninfer-all/docs/decisions.html#typed-decisions)): the system turn and the query run
 once, and each document runs as a branch after them. A Qwen3.5-core model split over several
 devices runs no branched reads, and on a Qwen3.5-core model a branch holds at most
-`--prefill-chunk` tokens; there, or when a document is longer, the judgements run a lane's worth
+`--prefill-chunk` tokens (4096 with experts in host memory or files); there, or when a document is longer, the judgements run a lane's worth
 (`--max-concurrency`) at a time, each window submitted as one group.

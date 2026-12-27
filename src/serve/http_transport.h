@@ -91,8 +91,10 @@ void render_and_write(SseTransport& transport, Render&& render) {
 RequestJson parse_json_body(const httplib::Request& request);
 [[nodiscard]] bool client_disconnected(const httplib::Request& request);
 
-// The charset keeps clients that read text/* without one as Latin-1 (Python's requests) to UTF-8.
+// The charset keeps clients to UTF-8 that read a body without one as Latin-1: Python's requests for
+// text/*, Invoke-RestMethod of Windows PowerShell 5.1 for JSON too.
 inline constexpr const char* kEventStreamType = "text/event-stream; charset=utf-8";
+inline constexpr const char* kJsonType        = "application/json; charset=utf-8";
 
 void prepare_sse_response(httplib::Response& response);
 void configure_http_server_socket(socket_t socket) noexcept;

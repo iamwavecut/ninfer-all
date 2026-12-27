@@ -7,20 +7,34 @@ Choose a cache size and divide work between the CPU and GPU.
 ## Slots of the expert stream
 
 Disk experts, and FP8 experts under both placements, stream through one pool of slots per device.
-A read takes an empty slot first, then that of the expert with the smallest share of its layer's
-routes. The share is an average over the layer's calls in which a route weighs 1/256, so a token of
-eight experts counts about 3%, and a call half at most: the end of a prompt counts more than its
-start, and the steps after it soon count more than the prompt.
+A read takes an empty slot first, then that of the coldest expert: the one with the smallest share
+of its layer's routes, divided by one more than the layer's calls since it last had one. The share is
+an average over the layer's calls in which a route weighs 1/1024 and a call half at most, so the end
+of a prompt counts more than its start. The division lets the steps after a prompt soon count more
+than the prompt.
 
 A prompt span runs the layers one after another, and each of them routes to nearly all its experts,
 so an order by recent use alone evicts the experts the next layers are about to need. In a span the
 layers that already ran therefore give their experts first, beginning with what a layer holds beyond
 three quarters of an equal part of the slots, and then the layers still to run, the last one first.
 
+Experts read a decoded token, replayed through this order from recorded routes: 383 tokens of
+Flash-Next over three texts, and ten replies of 700 tokens after prompts of up to 8,083 tokens by a
+Qwen3.6-35B-A3B with 160 experts a layer. The share alone, with a route weighing 1/256, against the
+share and the age. The prompts read the same number of experts within 0.5%.
+
+| Slots, share of the experts | Flash-Next | Qwen3.6-35B-A3B, 160 experts |
+|---|---|---|
+| 16% | 94.8 to 91.3 | 124.9 to 111.5 |
+| 26% | 46.5 to 43.6 | 80.9 to 74.5 |
+| 33% | 28.1 to 26.0 | 59.6 to 56.2 |
+| 42% | 14.2 to 13.3 | 39.1 to 38.1 |
+| 60% | 2.4 to 2.4 | 15.7 to 15.2 |
+
 Experts read on an RTX 3090 (24 GB) with the automatic cache, replayed from the traces of five
 requests (four for Q8_0) or one scored text, by order:
 
-| Experts | CLOCK | this order | least possible |
+| Experts | CLOCK | share alone, 1/256 | least possible |
 |---|---:|---:|---:|
 | Qwen4-35B-A3B Q8_0 from disk, chunks of 1,024 tokens | 46,388 | 28,593 | 23,108 |
 | the same, 2,048 tokens | 37,310 | 24,209 | 18,625 |
@@ -29,7 +43,7 @@ requests (four for Q8_0) or one scored text, by order:
 | the same, scoring | 285,767 | 197,942 | 194,028 |
 
 Flash-Next UD-IQ3_XXS from disk on that card (350 W, files in the page cache, `--spec none`, BF16 KV,
-one run each, equal tokens), CLOCK and this order:
+one run each, equal tokens), CLOCK and the share alone:
 
 | Prompt + output, tokens | Prompt, tok/s | Decode, tok/s |
 |---|---:|---:|
@@ -65,39 +79,87 @@ A smaller cache can increase file traffic. To isolate CPU computation, set
 
 With host experts the device cache's slots follow the expert tier that every MoE family with host or
 disk experts shares (`core/expert_tier.h`), one pool of slots per layer. Each decode or verification
-call adds one to the count of every (token, expert) pair it routes; every four decode passes a round
-swaps up to 64 of the most routed experts the cache lacks into the slots of the least routed ones it
-holds, best gain first, each only when its count reaches 1.5 times the victim's plus 2 (and at least
-2), then multiplies every count by 0.95. Each pass until the next round starts up to 16 of those
-swaps (a quarter of the limit), best gain first: their victims leave the tables at once, and their
-candidates' copies run on a side stream beside the draft, ahead of the next verification, whose
-missing experts would otherwise queue on the bus behind a whole round. The candidates' table entries
-move to their slots once the copies have landed. A miss the GPU copies anyway takes a slot at once
-when one is free, or under the same rule against the coldest cached expert its call does not route
-(a prompt chunk of more than 64 tokens, which copies into a slot pool, only a free one); a miss the
-CPU computes moves no expert bytes and enters only through a round. Prompt chunks feed the
-statistics only. A routing profile (`--expert-profile`, then embedded v4 counts, then the built-in profile for the family)
-fills the slots at startup and, ranking its counts over every layer, gives each text layer the slots
-its most routed experts take; the MTP block keeps an even share. A run without the MTP block (no
-drafts, DFlash2, perplexity) takes the text layers' counts of a profile recorded with it. The slow
-decay and the ratio keep the cache from trading experts whose counts differ by a few routes: against
-the earlier constants (Strata's: up to 96 swaps, decay 0.7, the victim's count plus 1.5), 512-token
-replies after a 2K prompt with host experts decoded 0.9% faster here on an RTX 3060, Flint 4.5%,
-Inkling 2 1.8% and Gemma 4 26B-A4B 0.4% faster on the same card, and Qwen3.6-35B-A3B 14.9% faster
-on an RTX 5090 with a 6 GiB cache, the same texts (November 24, 2026). Mistral 5 Nano multiplies
-its counts by 0.5 instead: with host experts and two drafts a round, 256-token replies after a
-64,000-token prompt decoded 9.5% faster on an RTX 3090 (91.5 to 100.2 tok/s), 512-token replies
-after 4,096 tokens 3.6% faster (101.9 to 105.6), the same texts (December 18, 2026).
+call adds one to the count of every (token, expert) pair it routes, and an expert's score is its
+count divided by one more than the passes since a call last routed to it. A text layer's miss that
+the GPU copies anyway takes a free slot at once, or that of the cached expert with the lowest score
+which its call does not route (a prompt chunk of more than 64 tokens, which copies into a slot pool,
+only a free one). A miss the CPU computes moves no expert bytes and enters only through a round, and
+so does every miss of the MTP block.
 
-The other families' caches (`core/expert_delivery`) also take a prompt's routes: a prompt chunk's
-counts join the tier's, scaled down to the sum the decode's counts settle to (four passes of a
-token's routes over 1 - 0.95), so a long prompt weighs no more than a stretch of decode; the first
-decode call after it swaps in every expert those counts call for, past a round's limit. A routing
-profile seeds the counts at that sum, so the experts it placed keep their slots until the
-conversation's own routes beat them.
+Every four decode passes a round swaps the missing experts with the highest scores (and a count of at
+least 2) into the slots with the lowest ones while the score grows, best gain first. It makes up to
+128 swaps less the misses that entered by themselves since the last round. The MTP block, whose
+misses never do, and free slots keep at least 32. Then every count is multiplied by 0.975 (by 0.5 for
+Mistral 5 Nano). The passes until the next round start an equal share of the swaps each: their victims
+leave the tables at once, and their candidates' copies run on a side stream beside the draft, ahead of
+the next verification, whose missing experts would otherwise queue on the bus behind a whole round. The
+candidates' table entries move to their slots once the copies have landed. Of a call's misses with
+equally many pairs the GPU copies those with the highest counts, whose copies the cache is the
+likeliest to use again, and the CPU computes the rest.
+
+Prompt chunks feed the statistics only. A routing profile (`--expert-profile`, then embedded v4
+counts, then the built-in profile for the family) fills the slots at startup and, ranking its counts
+over every layer, gives each text layer the slots its most routed experts take; the MTP block keeps an
+even share. The counts start at zero: seeded with the profile's, Flash-Next kept its experts too long
+(189.3 tok/s on an RTX 4090 against 198.4, 116.9 on an RTX 3090 against 127.1). A run without the MTP
+block (no drafts, DFlash2, perplexity) takes the text layers' counts of a profile recorded with it.
+
+The score comes from replaying recorded routes through the tier's own code: 383 tokens of
+Flash-Next over three texts with a pool of slots per layer, and ten replies of 700 tokens by a
+Qwen3.6-35B-A3B with 160 experts a layer and one pool. Misses a token when the GPU copies every one
+of them, against a tier without the age, whose misses enter only with 1.5 times the count of an
+expert that leaves:
+
+| Slots, share of the experts | Flash-Next | Qwen3.6-35B-A3B, 160 experts |
+|---|---|---|
+| 16% | 125.1 to 95.2 | 150.2 to 123.3 |
+| 26% | 63.0 to 48.9 | 104.3 to 82.2 |
+| 33% | 38.5 to 30.9 | 80.2 to 62.1 |
+| 42% | 19.0 to 16.6 | 55.8 to 42.3 |
+| 60% | 4.4 to 4.3 | 24.2 to 17.2 |
+
+Decoding gained less, since a miss the GPU copies overlaps the experts it holds. tok/s of `ninfer`
+with host experts, 512 tokens after a prompt of about 4,100, release 2026-12-24.7 without the age
+against this rule, each run (RTX 4090 450 W on PCIe 4.0 x16, RTX 3090 370 W on PCIe 3.0 x16 with
+a lab build of the rule; the answers are the same):
+
+| Model, card | CPU share by measured speeds | `--expert-dma-share 0` |
+|---|---|---|
+| Flash-Next, RTX 4090 | 189.3, 198.6 to 197.8, 196.7 | 170.6, 171.5 to 189.2, 183.9 |
+| Flash-Next, RTX 3090 | 120.8 to 126.2, 126.1 | 72.2 to 91.7, 91.2 |
+| Qwen3.6-35B-A3B, 6 GiB cache, RTX 4090 | 238.6, 235.6 to 249.9, 249.4 | 216.1, 215.8 to 218.5, 218.8 |
+| Mistral 5 Nano, RTX 4090 | 238.5, 238.2 to 237.0, 238.3 | 209.7, 209.9 to 219.2, 216.1 |
+
+256 tokens after a prompt of 64,000 came as fast as before on the RTX 4090 (Flash-Next 158.0 to
+158.1-158.6 tok/s, Nano 147.6 to 146.6-146.9). Flash-Next's disk experts decoded at 45.3-45.9 tok/s
+before and 49.7-50.0 after on the RTX 3090, and at 70.1-81.5 and 73.1-84.7 on the RTX 4090.
+
+With every miss on the CPU nothing enters between rounds, so the round's size counts: at most 32 swaps
+decoded Flash-Next at 149.4 tok/s on the RTX 4090, 64 at 169.5-169.9, 128 at 183.5-188.9 and 256 at
+193.8; Qwen3.6-35B-A3B at 207.1-207.9, 216.1-216.5, 220.1-220.4 and 215.0, and 512 at 151.5, more than
+the calls between two rounds copy into the slots their victims left.
+
+A prompt changes none of these counts and evicts nothing: the experts that earlier replies routed
+serve the next reply better than those its prompt routed. Eight chats in turn (code, prose, a log,
+Russian text and two short questions, 19 to 10,215 tokens), answered by Qwen3.6-35B-A3B with its
+experts in host memory on an RTX 5070 12 GB (drafts off, the same answers, December 26, 2026), tok/s
+of all replies:
+
+| Cache | The prompt changes nothing | Its newest 64 tokens place experts | All of its tokens do |
+|---|---:|---:|---:|
+| automatic | 148.8 | 143.5 | 138.8 |
+| 3 GiB | 123.9 | 121.6 | 117.3 |
+
+A server that has just started gains nothing from its first prompt either. Its first reply, in the
+same three cases: 152.1, 151.3 and 153.1 tok/s after 6,491 tokens of prose, 144.4, 136.6 and 132.5
+after a log of 10,012 tokens, 148.4, 146.1 and 146.8 after 4,377 tokens of Russian text.
+
+The other families' caches (`core/expert_delivery`) also take a routing profile's counts, scaled to
+the sum the decode's counts settle to (four passes of a token's routes over 1 - 0.975).
 
 These caches copy a round's candidates on the side stream after each decode or verification call,
-the oldest first, 4 MiB a call (one expert at least). The copies share the card's copy engine with
+the oldest first, 4 MiB a call (one expert at least), and a round swaps no more than the calls until
+the next one copy. The copies share the card's copy engine with
 the misses of the next layers, which wait behind them. With eight experts a call, 27 MB of Mistral
 5 Nano's, host experts decoded more slowly. One `ninfer-serve` request, 256 tokens after a
 4,096-token and a 64,000-token prompt, drafts off: Nano at 99.4 and 100.0 tok/s on an RTX 4090
@@ -113,9 +175,9 @@ uncached experts into (`--expert-prefill-buffers`), the stack of a prompt span (
 token: 0.63 GiB for sixteen 1,024-token chunks) and the workspace that only the span's expert calls
 reach (1.6 GiB of the 2.3 GiB a 16,384-token call takes) are cache slots between prompts: every layer
 gets the same share of them, free until misses and rounds fill them. A prompt pass takes them
-back: the most routed of the experts they hold move into the slots of colder ones in the cache's
+back: the warmest of the experts they hold move into the slots of colder ones in the cache's
 own memory, the rest leave, and the copies into the buffers wait for the moves. The next decode
-or verification pass returns them zeroed and refills them at once with the most routed experts the
+or verification pass returns them zeroed and refills them at once with the warmest experts the
 cache lacks (those the tier counts at least twice), copied on the side stream as a round's are and
 serving once a layer's copies have landed, so the decode after a prompt does not wait for many
 rounds to fill them again; buffers' slots left over stay free. On an RTX 4090 with the IQ3_S
@@ -150,9 +212,10 @@ hold nothing. Startup allocates everything at the full `--max-context` first, so
 starts always fits, then gives the memory past what each sequence holds to the cache as more slots
 (one granule of CUDA virtual memory, 2 MiB, at a time, the experts the profile ranks next). Before a
 pass runs past what its sequence has reached, the cache returns the memory of the next 4,096
-positions: the most routed experts in those slots move into the slots of colder ones, the rest
+positions: the warmest experts in those slots move into the slots of colder ones, the rest
 leave. A reset sequence's memory goes back to the cache with its next short pass, which fills the
-slots with the most routed experts the cache lacks. Disk experts neither move nor come ahead: the
+slots with the warmest experts the cache lacks, or before a prompt that borrows a
+[prefill buffer](#a-prefill-buffer-from-unused-context-memory). Disk experts neither move nor come ahead: the
 slots the cache returns are emptied, and later calls read what they route to into the slots it gets.
 With several sequences, one that has been idle for ten seconds while another decodes moves to the
 [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families) in host memory, and the next prompt
@@ -201,6 +264,47 @@ prompt, the mean of two rounds, the answers the same:
 | 11,600 MiB | 65,536, four | 63.7 -> 90.6 | 79.8 -> 106.1 | 79.2 -> 97.8 |
 
 Prompts took between 5% more and 22% less time.
+
+## Prompt spans on small cards
+
+A layer of a prompt span copies its missing experts once, so a longer span copies less for each
+token. At `--max-concurrency 1` with host experts the limit is sixteen chunks. A card with little
+free memory at startup takes sixteen only while its [prefill buffers](https://iamwavecut.github.io/ninfer-all/docs/flash-execution.html#execution) stay as many beside
+them, and keeps eight otherwise. A buffer holds a whole layer's experts and may take half of the
+free memory. Without one every chunk brings its own experts, and prompts run three to five times
+slower.
+
+One request on an RTX 5060 Ti 8 GB (PCIe 4.0 x8), Qwen4-35B-A3B with host experts and 65,536 tokens
+of context, prompt tokens per second with eight and with sixteen chunks:
+
+| Artifact | 9,252 tokens | 29,820 tokens |
+|---|---:|---:|
+| NVFP4 | 2,574 -> 3,619 | 3,532 -> 3,943 |
+| UD-IQ4_XS | 2,915 -> 3,879 | 4,134 -> 4,176 |
+
+### A prefill buffer from unused context memory
+
+Startup plans for full contexts, and several request slots or a long BF16 context can leave no room
+for a prefill buffer beside them. A long prompt then takes the buffer from
+[the context memory that no conversation has reached](#experts-in-unused-context-memory). Contexts
+come first: as the prompt fills its own context, the buffer gives way, and the rest of the prompt
+runs without one. The expert cache gets the memory back at the next decode step. INT8 KV
+(`--kv-dtype int8`) takes about half the memory of BF16 KV and leaves more room for the buffer.
+
+The same card with four slots of 32,768 tokens (`--max-concurrency 4`), UD-IQ4_XS and BF16 KV,
+without and with this buffer:
+
+| Load | Without | With |
+|---|---:|---:|
+| one prompt of 9,252 tokens, tokens/s | 850 | 2,828 |
+| one prompt of 29,820 tokens, tokens/s | 869 | 4,132 |
+| four requests of 5,100 tokens and 200 of output each, all done in | 32.1 s | 20.4 s |
+| four requests of 23,400 tokens and 200 of output each, all done in | 126.0 s | 48.7 s |
+
+A card with 6 GB gains less on long prompts. With 2 GiB of this card taken and one slot of 32,768
+tokens, the prompt of 9,252 tokens goes from 775 to 2,478 tokens/s, but the one of 29,820 tokens only
+from 787 to 988, since its own context soon needs the memory. With INT8 KV the buffer fits at startup,
+and that prompt runs at 3,946.
 
 ## Long prompts with disk experts
 
@@ -252,17 +356,21 @@ The engine pins host experts within available RAM. On Windows and WSL2 each phys
 the same pages, and all the mappings share one WDDM budget, the smallest a GPU reports. The engine
 subtracts what every GPU has mapped already, divides the rest by the number of physical GPUs in the
 group, then reserves 4 GiB and the sizes `--host-cache-mib N` and `--kv-host-mib N` ask for.
+Where a KV cache that streams from RAM (`--kv-resident`) needs more than 3.5 GiB, the reserve is
+its size and 512 MiB instead of 4 GiB. Requests that may share one context on one GPU count as one.
 Repeated ranks on one card count once. This allowance can move more experts to ordinary RAM or
 files, which can increase transfer time. The engine checks the allowance again after uploading
 device weights. Required blocks such as streamed Vision weights take priority.
 
 `--expert-host-mib N` replaces the automatic allowance with a ceiling of `N` MiB of expert data.
-Available RAM and registration failures still limit the block. If registration fails, the engine
-releases up to 4 GiB of earlier parts for later allocations. The startup log separates the pinned
+Available RAM and registration failures still limit the block, and on Windows and WSL2 a streamed KV
+cache with 512 MiB beside it. If registration fails, the engine releases earlier parts for later
+allocations, up to the reserve above. The startup log separates the pinned
 expert payload from the total pinned weights, which can also include Vision and mapped embeddings.
 
 The experts the pinned block leaves go, in the same order, to a second block of ordinary host
-memory while the available memory past the pinned block, less 4 GiB, holds them
+memory while the available memory past the pinned block, less 4 GiB (or a larger streamed KV cache
+and 512 MiB), holds them
 (`--expert-locked-mib N` caps it, `0` leaves them all in the files). The engine locks it (`mlock`,
 `VirtualLock`) where the host allows, so it is not paged out; WDDM does not charge it. A miss on
 such an expert is copied from that memory into the staging buffers instead of read from the files,
@@ -299,7 +407,21 @@ cache, decoded 303.8 tok/s from the shared slots against 325.2 from staging with
 146.5 against 140.9 with 4,304 MiB.
 
 With per-layer staging, experts outside the block remain host experts. The cache, its misses, the CPU share and
-the prompt buffers work as above. One of them is copied from the locked block, or read from the
+the prompt buffers work as above, and a miss on such an expert weighs more in the score that keeps
+an expert in the [cache](#the-expert-cache): twice a pinned one's when ordinary host memory holds it, four
+times when only the files do. The disk stream's shared slots weigh theirs the same way, and so do
+the caches of the other families. Replayed on the two models' recorded routes, with the
+cost of a miss in copies from pinned memory:
+
+| Cache, pinned share of the experts | A file read costs | Flash-Next, a token | Qwen3.6-35B-A3B, 160 experts, a token |
+|---|---|---|---|
+| 16%, 30% | 1.5 | 108.6 to 101.1 | 164.7 to 163.9 |
+| 16%, 30% | 8 | 341.2 to 248.4 | 694.5 to 611.2 |
+| 33%, 50% | 1.25 | 28.1 to 25.1 | 69.7 to 71.2 |
+| 33%, 50% | 3 | 48.1 to 37.8 | 118.9 to 103.8 |
+| 33%, 50% | 8 | 105.2 to 73.8 | 259.3 to 196.8 |
+
+An expert outside the block is copied from the locked block, or read from the
 artifact's files through the OS page cache past it, when a call needs it and no cache slot holds it. The expert profile
 (`--expert-profile`, embedded v4 counts or the built-in counts) keeps such reads rare: the block takes first the most
 routed experts past those the device cache will hold, since a miss falls on them, then the cached
@@ -417,13 +539,51 @@ requests decode, so a call's products start without a wake-up; the thread that d
 left unpinned.
 
 The default pool has a thread per physical core, and leaves one usable CPU in eight free where cores
-have no second hardware thread. Qwen4-35B-A3B UD-IQ4_XS with its experts in host memory and a 4 GiB
+have no second hardware thread. With disk experts it stays [under one L3 cache](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#the-cpu-threads-and-the-processors-caches). Qwen4-35B-A3B UD-IQ4_XS with its experts in host memory and a 4 GiB
 device cache, one request without drafting, on an RTX 5090 D and a Core Ultra 7 270K Plus (24 cores
-without hyper-threading, 8 of them performance cores, a container quota of 23 CPUs):
+without hyper-threading, 8 of them performance cores, a container quota of 23 CPUs, where the default
+is 19 threads):
 
-| threads | 4, performance cores | 7, performance cores | 8 | 12 | 16 | 20 (default) | 22 | 24 |
+| threads | 4, performance cores | 7, performance cores | 8 | 12 | 16 | 20 | 22 | 24 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | decode, tok/s | 154.6 | 163.8 | 158.1 | 164.8 | 170.3 | 176.5 | 168.1 | 59.7 |
+
+#### CPU threads under a quota
+
+A container's CPU limit (`docker run --cpus`, most rented hosts) counts processor time and not cores.
+One GPU's pool takes one thread per physical core up to 24 threads, or the quota's share of the cores
+where that is more, and leaves an eighth of the quota and half a CPU to the other threads. Pools of
+several GPUs together take the share, because each GPU has threads of its own to run. A pool that
+needs the whole quota is throttled: it stops until the next scheduling period.
+
+One greedy request of 256 tokens at a time, experts in host memory, tok/s for a chat, code, an edit
+and a table, 2026-12-26. The texts do not depend on the thread count:
+
+| Host, card and model | Drafts | Threads | Chat | Code | Edit | Table |
+|---|---|---|---:|---:|---:|---:|
+| i7-4930K (6 cores, 12 CPUs), quota 5.76, RTX 3060 12 GB, Qwen4-35B-A3B IQ3_XXS Uncensored | none | 2 | 66.4 | 69.5 | 57.6 | 65.5 |
+| | | 3 | 70.8 | 73.1 | 61.2 | 66.3 |
+| | | 4 (default) | 74.2 | 76.6 | 65.0 | 69.8 |
+| | | 5 | 69.0 | 71.1 | 60.6 | 68.1 |
+| | MTP | 2 | 91.5 | 95.0 | 134.8 | 103.2 |
+| | | 4 (default) | 100.5 | 102.9 | 145.7 | 118.0 |
+| | | 5 | 98.9 | 98.9 | 144.8 | 109.8 |
+| Ryzen 9 5900XT (16 cores, 32 CPUs), quota 10.24, RTX 5060 Ti 8 GB, Qwen4-35B-A3B UD-IQ4_XS | none | 5 | 50.6 | 50.8 | 46.4 | 51.6 |
+| | | 8 (default) | 52.2 | 52.4 | 49.1 | 53.5 |
+| | | 10 | 48.1 | 47.3 | 43.5 | 49.6 |
+| | MTP | 5 | 93.3 | 96.7 | 102.4 | 100.6 |
+| | | 8 (default) | 95.3 | 111.4 | 117.9 | 103.2 |
+| | | 10 | 93.8 | 97.0 | 98.1 | 93.8 |
+| i5-9600K (6 cores), quota 2.88, RTX 3060 8 GB, Tess 4.5 | none | 1 | 19.0 | 18.4 | 17.3 | 18.4 |
+| | | 2 (default) | 19.8 | 19.2 | 18.2 | 19.1 |
+| | | 3 | 16.0 | 15.2 | 14.9 | 14.4 |
+
+The Ryzen host's rows are its first round. A second one, with 5 and 8 threads only, was faster and had
+the two level: 54.5 and 55.6 tok/s for the chat without drafts, 109.7 and 109.3 with MTP. On the i5
+host the default of two threads still meets the quota's limit in 680 of 879 scheduling periods, and
+decodes 4 to 5% faster than one thread.
+
+#### Products on the CPU
 
 The CPU computes the GPU's decode products bit for bit, so outputs, log probabilities and context
 images do not depend on the share, on `auto`'s choices or on the thread count. The activations are
@@ -443,36 +603,67 @@ operations only, and the middle is rounded to BF16 before it is quantized for th
 compiler fuses these steps on either side: the GPU kernels spell them with `_rn` intrinsics and the
 CPU sources build without floating-point contraction. Q1_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0,
 Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS, NVFP4
-and the trellis types TQ2_T, TQK6, TQK7, TQP5, TQP6 and TQP7 have CPU products. The CPU selects AVX2 with FMA and F16C when available. On x86 machines with AVX
-and SSE4.1 but without that combination, including Ivy Bridge, it uses 128-bit integer operations.
-Each half of a 32-value slice widens signed bytes to 16 bits before the dot product.
+and the trellis types TQ2_T, TQK6, TQK7, TQP5, TQP6 and TQP7 have CPU products, as have
+TernaryNet's T3_2 and P5_1. The CPU selects AVX2 with FMA and F16C when available. On x86 machines
+with AVX and SSE4.1 but without that combination, including Ivy Bridge, it uses 128-bit integer
+operations. Each half of a 32-value slice widens signed bytes to 16 bits before the dot product.
 This route shares the portable scale arithmetic, explicit fused operations, reduction and
 activations. Other CPUs use portable C++ throughout. All routes produce the same bits.
 
-CPUs with AVX-VNNI (Intel 12th generation and later, AMD Zen 5) or AVX512-VNNI with
-AVX512VL (AMD Zen 4, Intel Xeon since Cascade Lake) run the AVX2 code with one `vpdpbusd` for each
+Processors with AVX-512 (AVX512F, VL, BW, DQ and VNNI, with BMI2: AMD Zen 4 and later, Intel Xeon
+since Cascade Lake, Core of the 10th and 11th generation) multiply 512 values of a row at a time in
+Q4_0, Q4_1, IQ4_NL, Q2_K, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_XS, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S,
+IQ3_XXS, IQ3_S and NVFP4. A 512-bit vector holds 16 values of four slices, so that `vpdpbusd` adds a
+slice's products within one 128-bit lane and four vectors give sixteen slices' exact dots. Signed
+codes are stored with a bias that makes them unsigned, and the bias times the slice's activation sum
+is taken off the dot as an integer. The factors, steps and the order of the sums are those above.
+Q8_0 keeps AVX2's rows. The other formats run the AVX2 code with one 256-bit `vpdpbusd` for each
 integer dot instead of `vpmaddubsw` and `vpmaddwd`: the codes are at most 128 and the activations at
 most 127 in magnitude, so the two instructions' 16-bit sums never saturate and both give the same
-integers. The formats whose `vpdpbusd` rows measured slower keep AVX2's: Q8_0 on both, IQ2_XXS and
-IQ2_S also on AMD's AVX-VNNI, and IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S and IQ3_S on AVX512-VNNI. Rows of 1,
-4 and 8 tokens against AVX2's (`ninfer_gguf_cpu_rows_bench`, 18 formats, without Q2_K, medians of
-three rounds, 2026-11-27):
+integers.
 
-| CPU | Dots | One thread: median (lowest to highest) | One thread a core |
+Rows of 2,560 values with 512-bit vectors against those with 256-bit ones
+(`ninfer_gguf_cpu_rows_bench`, the formats above without NVFP4, best of three rounds, 2026-12-26;
+median, lowest and highest over the formats, one thread a core):
+
+| CPU | One thread, 1 token | One thread, 4 and 8 tokens | All threads, 1 token | All threads, 4 and 8 tokens |
+|---|---|---|---|---|
+| Ryzen 9 9900X, 12 threads | +58% (+24% to +512%) | +112% (+71% to +352%) | +8% (-4% to +75%) | +65% (0% to +185%) |
+| Ryzen 9 7900X, 12 threads | +52% (+4% to +356%) | +68% (+24% to +204%) | +14% (-1% to +93%) | +61% (-2% to +165%) |
+| Core i7-11700K, 8 threads | +46% (+14% to +383%) | +78% (+29% to +222%) | +12% (-1% to +115%) | +64% (+11% to +160%) |
+| Xeon Gold 6252, 10 threads | +36% (+14% to +342%) | +83% (+27% to +239%) | +124% (+38% to +372%) | +147% (+71% to +360%) |
+| Xeon w9-3475X, 10 threads | +28% (+11% to +324%) | +66% (+28% to +209%) | +40% (+22% to +330%) | +72% (+27% to +211%) |
+
+Q3_K gains the most because its sixteen scales are now read with vectors, which AVX2's rows do too.
+With every thread at work and one token, the 4-bit and 6-bit formats of the Ryzen processors read
+their rows as fast as memory delivers them, so they stay level: single formats lost up to 3.8% at
+2,560 values and 5.7% at 512. The Xeon Gold 6252 shared its machine with other tenants, which makes
+its columns for all threads uncertain.
+
+NVFP4's scale bytes are now decoded with vectors, in AVX2's rows too. On the two Ryzen processors its
+rows of 640, 1,792 and 2,560 values ran 3.9 to 5.9 times as fast as in release 2026-12-26.20 with one
+token on one thread (2.0 to 4.1 times with four and eight tokens), and with twelve threads +37% to
++98% with one token and +80% to +139% with several. AVX2's rows gained +145% to +198% and +41% to
++109% on one thread, +38% to +102% on twelve.
+
+Whole models on a Ryzen 7 7700 (8 threads) with an RTX 5060 Ti 16 GB at 180 W, against release
+2026-12-26.19: Qwen4-35B-A3B with host experts, a 3 GiB expert cache and 16,384 tokens of
+context, greedy chat and code answers of 2,400 tokens, two runs each, equal answers from both builds. Decode tok/s, lowest and
+highest of chat and code:
+
+| Artifact | Every miss on the CPU | Measured share, no drafts | Default drafts |
 |---|---|---|---|
-| Ryzen 9 9950X | AVX-VNNI | +3.5% (-1.0% to +20.3%) | 16 threads: +0.4% (-1.4% to +16.4%) |
-| Ryzen 7 7700X | AVX512-VNNI | +4.4% (0.0% to +22.2%) | 8 threads: 0.0% (-0.4% to +24.1%) |
-| Core i5-12600K | AVX-VNNI | +8.4% (-0.6% to +27.2%) | 8 threads: +2.6% (-0.1% to +33.6%) |
-| Xeon Gold 6244 (12 formats) | AVX512-VNNI | +6.1% (-1.1% to +48.6%) | not measured: other tenants' load |
+| NVFP4 HC8 | 84.3-89.0 -> 104.1-105.1 | 97.2-98.2 -> 104.0-105.4 | 108.1-112.7 -> 117.3-118.9 |
+| GSQ-RCO Q3_K | 60.1-62.7 -> 64.9-65.3 | 64.4-64.7 -> 64.8-65.0 | 117.1-124.2 -> 123.1-129.7 |
 
-The gains are largest on one thread and with several tokens; with one thread a core, most rows of
-one token ran at AVX2's speed. Q2_K's rows, measured the same way at K 512 and 2,048 (2026-12-15),
-gained +9.9% (+6.8% to +16.2%) on one thread and +10.3% (+1.6% to +20.7%) on twelve with
-AVX512-VNNI on a Ryzen 9 7900X; with AVX-VNNI, +14.8% (+6.5% to +17.3%) and +7.8% (-1.1% to +14.6%)
-on one and eight threads of a Core i7-13700, +7.1% (+4.6% to +10.0%) and +0.1% (-0.7% to +9.2%) on a
-Ryzen 7 9700X's. Inkling 2 Mini UD-IQ4_XS with its experts in host memory and a 2 GiB device cache
-(RTX 4080 and the 9950X) decoded 62.5 tok/s with AVX2's dots and 62.9 with AVX-VNNI's at the
-measured CPU share, and 48.1 and 48.4 tok/s with the CPU computing every miss, the same text each time.
+UD-IQ4_XS, whose rows memory already limits, stayed level: 106.9-114.7 before, 108.7-117.9 after with
+the default drafts.
+
+CPUs with AVX-VNNI and no AVX-512 (Intel Core since the 12th generation) take the 256-bit `vpdpbusd`
+for every format but Q8_0. On a Core i5-12600K, 18 formats gained +8.4% (-0.6% to +27.2%) over
+AVX2's rows on one thread and +2.6% (-0.1% to +33.6%) on eight (2026-11-27). Q2_K's gained +14.8%
+(+6.5% to +17.3%) and +7.8% (-1.1% to +14.6%) on one and eight threads of a Core i7-13700
+(2026-12-15).
 
 ## Physical expert order in v4
 
@@ -480,9 +671,14 @@ The [repacker](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.ht
 places the gate, up and down projections of each routed expert together when you select
 `--group-experts`. The default layout is linear. Both layouts support parallel reads.
 
-For buffered Flash-Next expert reads, the engine splits each projection into requests of up to
-512 KiB on Linux or 1 MiB on Windows. Workers can read adjacent file ranges at the same time.
-Each request has its own file offset and destination in the staging buffer.
+For buffered Flash-Next expert reads, the engine splits each projection into requests of up to 512
+KiB, or 256 KiB while a drive serves them ([how disk experts are
+read](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html#how-the-experts-are-read)).
+While the page cache holds the experts, the CPU threads that compute also read a decode call's
+missing ones, in equal parts of 64 to 512 KiB (up to 1 MiB on Windows), so that every thread has
+work. From a drive they arrive by the same threads and parts as a prompt's. Workers can read
+adjacent file ranges at the same time. Each request has its own file offset and destination in the
+staging buffer.
 
 The experiment below also used parallel workers for the combined reads. Combining adjacent
 ranges into requests of up to 2 MiB left fewer independent requests for the workers.

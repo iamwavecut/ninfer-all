@@ -43,6 +43,8 @@ add_library(ninfer_ggml_quants ${_ninfer_ggml_library_type}
   "${CMAKE_CURRENT_LIST_DIR}/ggml_vec_tqp6.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_mmq_tqp7.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_vec_tqp7.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/ggml_mmq_t3_2.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/ggml_vec_t3_2.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_vec_q8_0.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_vec_q4_0.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_vec_q5_0.cu"
@@ -94,4 +96,5 @@ if(NOT NINFER_WINDOWS_KERNEL_DLL)
   # objects never reach it still links (a link-only cycle the static archives resolve).
   target_link_libraries(ninfer_ggml_quants PRIVATE $<LINK_ONLY:ninfer_ops>)
 endif()
-target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/gguf_linear.cpp")
+target_sources(ninfer_ops PRIVATE "${CMAKE_CURRENT_LIST_DIR}/gguf_linear.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/scaled_hadamard.cu")

@@ -41,6 +41,7 @@ constexpr std::array kFormats = {
     std::pair{QType::GGUF_Q2_0, std::string_view{"gguf_q2_0"}},
     std::pair{QType::GGUF_MXFP4, std::string_view{"gguf_mxfp4"}},
     std::pair{QType::GGUF_NVFP4, std::string_view{"gguf_nvfp4"}},
+    std::pair{QType::GGUF_TQ1_G, std::string_view{"gguf_tq1_g"}},
     std::pair{QType::GGUF_PTQ1_0, std::string_view{"gguf_ptq1_0"}},
     std::pair{QType::GGUF_Q1_0, std::string_view{"gguf_q1_0"}},
     std::pair{QType::GGUF_Q4_1, std::string_view{"gguf_q4_1"}},
@@ -51,6 +52,8 @@ constexpr std::array kFormats = {
     std::pair{QType::GGUF_TQP5, std::string_view{"gguf_tqp5"}},
     std::pair{QType::GGUF_TQP6, std::string_view{"gguf_tqp6"}},
     std::pair{QType::GGUF_TQP7, std::string_view{"gguf_tqp7"}},
+    std::pair{QType::GGUF_T3_2, std::string_view{"gguf_t3_2"}},
+    std::pair{QType::GGUF_P5_1, std::string_view{"gguf_p5_1"}},
     std::pair{QType::FP16, std::string_view{"fp16"}},
     std::pair{QType::UINT16, std::string_view{"uint16"}},
     std::pair{QType::MXFP8, std::string_view{"mxfp8"}},
@@ -58,6 +61,22 @@ constexpr std::array kFormats = {
     std::pair{QType::FRACTIONAL_Q4_G256_MMA, std::string_view{"fractional_q4_g256_mma"}},
     std::pair{QType::FRACTIONAL_Q4_G256, std::string_view{"fractional_q4_g256"}},
     std::pair{QType::BF16_C12_G320, std::string_view{"bf16_c12_g320"}},
+    std::pair{QType::STQ1_5_ROW_BF16, std::string_view{"stq1_5_row_bf16"}},
+    std::pair{QType::STQ1_75_ROW_BF16, std::string_view{"stq1_75_row_bf16"}},
+    std::pair{QType::STQ2_ROW_BF16, std::string_view{"stq2_row_bf16"}},
+    std::pair{QType::STQ2_5_ROW_BF16, std::string_view{"stq2_5_row_bf16"}},
+    std::pair{QType::STQ3_ROW_BF16, std::string_view{"stq3_row_bf16"}},
+    std::pair{QType::STQ4_ROW_BF16, std::string_view{"stq4_row_bf16"}},
+    std::pair{QType::STQ5_ROW_BF16, std::string_view{"stq5_row_bf16"}},
+    std::pair{QType::TCQ1_ROW_FP16, std::string_view{"tcq1_row_fp16"}},
+    std::pair{QType::TCQ1_25_ROW_FP16, std::string_view{"tcq1_25_row_fp16"}},
+    std::pair{QType::TCQ1_5_ROW_FP16, std::string_view{"tcq1_5_row_fp16"}},
+    std::pair{QType::TCQ1_75_ROW_FP16, std::string_view{"tcq1_75_row_fp16"}},
+    std::pair{QType::TCQ2_ROW_FP16, std::string_view{"tcq2_row_fp16"}},
+    std::pair{QType::NF3_G128_FP16, std::string_view{"nf3_g128_fp16"}},
+    std::pair{QType::NF4_G128_FP16, std::string_view{"nf4_g128_fp16"}},
+    std::pair{QType::NF5_G64_FP16, std::string_view{"nf5_g64_fp16"}},
+    std::pair{QType::INT8, std::string_view{"int8"}},
 };
 constexpr std::array kLayouts = {
     std::pair{QuantLayout::Contiguous, std::string_view{"contiguous_le_v1"}},
@@ -68,6 +87,8 @@ constexpr std::array kLayouts = {
     std::pair{QuantLayout::GgufBlocks, std::string_view{"gguf_blocks_v1"}},
     std::pair{QuantLayout::RowBlocks, std::string_view{"row_blocks_v1"}},
     std::pair{QuantLayout::ColumnTiles, std::string_view{"column_tiles_m64_v1"}},
+    std::pair{QuantLayout::TrellisTiles, std::string_view{"trellis_tiles_m16_v1"}},
+    std::pair{QuantLayout::CodeRows, std::string_view{"code_rows_v1"}},
 };
 
 // Layouts a device may hold but an artifact may never declare. They are produced by a load-time

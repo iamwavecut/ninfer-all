@@ -113,6 +113,8 @@ PrefillChunkResult prefill_text_chunk(PrefillContext& state, std::span<const Tok
                                                    : -1);
     card.set_gdn_taps(state.gdn_taps);
     card.set_last_layer_kv_only(state.last_layer_kv_only);
+    card.set_prompt_pages(state.prompt_pages);
+    if (state.piece_origin) { card.set_piece_origin(*state.piece_origin); }
     if (state.take_layer_ready) { card.set_layer_ready(state.take_layer_ready()); }
     if (state.proceed) { card.set_prompt_proceed(state.proceed); }
     if (state.first_token) { card.set_first_token_hook(state.first_token); }
@@ -150,6 +152,8 @@ PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state, const Prepare
     card.set_prefill_split_frontier(split_frontier ? static_cast<std::int64_t>(*split_frontier)
                                                    : -1);
     card.set_last_layer_kv_only(state.last_layer_kv_only);
+    card.set_prompt_pages(state.prompt_pages);
+    if (state.piece_origin) { card.set_piece_origin(*state.piece_origin); }
     if (state.take_layer_ready) { card.set_layer_ready(state.take_layer_ready()); }
     if (state.proceed) { card.set_prompt_proceed(state.proceed); }
     if (state.dflash != nullptr && state.drafter) {
@@ -785,7 +789,7 @@ void ProgramImpl::start_sequence(std::uint32_t lane, SequenceState& sequence,
         }
 
         staged.elapsed_seconds += std::chrono::duration<double>(Clock::now() - started).count();
-        request.lifecycle = Lifecycle::Prefilling;
+        begin_prefill(request);
     } catch (...) {
         try {
             device.synchronize();
@@ -1484,8 +1488,21 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 nominal = std::min(prefill_chunk, nominal);
             }
             // A cap only shortens the step: the chunk's workspace and reservation stay planned.
-            // A media item's span decides its own step.
-            if (max_tokens != 0 && !staged.vision) { nominal = std::min(nominal, max_tokens); }
+            // A media item's span decides its own step, but for whole pieces of a wide chunk.
+            const bool pieces = shared_pass_columns < prefill_chunk;
+            if (max_tokens != 0 &&
+                (!staged.vision || (pieces && max_tokens % shared_pass_columns == 0))) {
+                nominal = std::min(nominal, max_tokens);
+            }
+            if (pieces && nominal > shared_pass_columns && !take_wide_workspace()) {
+                nominal = shared_pass_columns;
+            }
+            if (pieces) {
+                schedule_state.piece_origin = staged.cursor;
+                hybrid_settle_taps(sequence, staged.cursor, nominal,
+                                   staged.prompt_tokens + (request.branches != nullptr ? 1U : 0U));
+            }
+            raise_read_pages(sequence, staged.cursor + nominal);
             mark_workspace_usage(staged.prepare_mtp ? workspace_plan.mtp_prefill
                                                     : workspace_plan.text_prefill);
             if (is_masked_draft_backend(speculative_backend)) {
@@ -1555,15 +1572,33 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                         if (!reserved) { break; }
                         const std::int32_t slot = state_store->physical_slot(reserved->image);
                         tap_hidden[in_pass_count] = state_images->continuation_hidden_slot(slot);
-                        gdn_taps[in_pass_count]   = execution::GdnTap{
-                              .frontier   = reserved->frontier,
-                              .state_slot = slot,
-                              .hidden     = &tap_hidden[in_pass_count]};
+                        // A settled tap takes the hidden state where the pass computes it anyway:
+                        // else its whole piece would run the last layer for it.
+                        const bool hidden       = !tap->settled || staged.prepare_mtp;
+                        gdn_taps[in_pass_count] = execution::GdnTap{
+                            .frontier   = reserved->frontier,
+                            .state_slot = slot,
+                            .hidden     = hidden ? &tap_hidden[in_pass_count] : nullptr};
                         in_pass[in_pass_count++] = *reserved;
                         tap = next_hybrid_split(tap->position);
                     }
                     if (tap && (!split_frontier || tap->position < *split_frontier)) {
                         split_frontier = tap->position;
+                    }
+                    if (pieces && in_pass_taps && tap && tap->position < chunk_end) {
+                        // A step of several pieces may hold more taps than slots. Steps of one
+                        // piece would have taken this one in its pass: end with the piece before,
+                        // and take it from there once the earlier ones are in Host memory.
+                        const runtime::prefix_cache::PieceGrid grid{
+                            .origin = *schedule_state.piece_origin, .width = shared_pass_columns};
+                        const std::uint32_t whole = grid.end_before(tap->position);
+                        if (whole > staged.cursor) {
+                            split_frontier = whole;
+                            while (in_pass_count != 0 &&
+                                   in_pass[in_pass_count - 1].frontier >= whole) {
+                                hybrid_in_pass_release(in_pass[--in_pass_count], false);
+                            }
+                        }
                     }
                 }
                 schedule_state.gdn_taps =
@@ -1592,9 +1627,8 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                             hybrid_lane->next_tap < hybrid_lane->taps.size()) {
                             const auto& next_tap = hybrid_lane->taps[hybrid_lane->next_tap];
                             next_use = std::min(next_use, next_tap.position);
-                            if (next_tap.placement !=
-                                    runtime::prefix_cache::TapPlacement::Exact &&
-                                staged.prompt_tokens - chunk_end <= prefill_chunk) {
+                            if (next_tap.placement != runtime::prefix_cache::TapPlacement::Exact &&
+                                staged.prompt_tokens - chunk_end <= shared_pass_columns) {
                                 next_use = std::min(next_use, chunk_end);
                             }
                         }
@@ -1614,6 +1648,13 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 // A branched read never samples its prompt: its branches run in shared passes.
                 const bool final_candidate = staged.cursor + remaining == staged.prompt_tokens &&
                                              request.branches == nullptr;
+                const KvPromptWindow::Part added{
+                    .address = sequence.kv->text,
+                    .begin   = staged.cursor,
+                    .end     = staged.cursor + remaining,
+                };
+                schedule_state.prompt_pages =
+                    overlapped ? nullptr : prompt_pages(std::span(&added, 1));
                 execution::PrefillChunkResult result;
                 timing.pause();
                 try {
@@ -1928,10 +1969,9 @@ std::optional<PrefillBatchUnit> ProgramImpl::prefill_batch_unit(std::uint32_t la
     // bridge, drafter work or exact tap ahead of the cursor. A grammar's first mask is already in
     // the lane's sampling record (install_sampling), which the pass samples its row with.
     if (staged.batched || request.prompt_logprobs || staged.pending_capture_offer != 0 ||
-        staged.vision ||
-        staged.prompt.has_media() || sequence.rope_delta != 0 || remaining > prefill_chunk ||
-        (remaining == 0 && !branched) || (captures_left != 0 && !frontier_capture_only) ||
-        staged.initial_mtp_extent != 0) {
+        staged.vision || staged.prompt.has_media() || sequence.rope_delta != 0 ||
+        remaining > shared_pass_columns || (remaining == 0 && !branched) ||
+        (captures_left != 0 && !frontier_capture_only) || staged.initial_mtp_extent != 0) {
         return std::nullopt;
     }
     if (remaining != 0) {
@@ -1971,7 +2011,7 @@ std::optional<PrefillBatchUnit> ProgramImpl::prefill_batch_unit(std::uint32_t la
         for (std::size_t branch = staged.next_branch; branch < request.branches->size(); ++branch) {
             const auto length =
                 static_cast<std::uint32_t>((*request.branches)[branch].tokens.size());
-            if (length > prefill_chunk - unit.tokens ||
+            if (length > shared_pass_columns - unit.tokens ||
                 unit.segments == execution::kMaximumPrefillSegments) {
                 break;
             }
@@ -2005,8 +2045,8 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
         columns += unit->tokens;
         segments += unit->segments;
     }
-    if (columns > prefill_chunk || segments > execution::kMaximumPrefillSegments) {
-        throw std::logic_error("batched prefill exceeds one prefill chunk");
+    if (columns > shared_pass_columns || segments > execution::kMaximumPrefillSegments) {
+        throw std::logic_error("batched prefill exceeds one shared pass");
     }
     const auto started = Clock::now();
     try {
@@ -2024,6 +2064,8 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
         std::array<LanePass, kMaximumConcurrency> passes{};
         std::vector<execution::PrefillSegment> pass_segments;
         pass_segments.reserve(segments);
+        std::vector<KvPromptWindow::Part> added; // by lane
+        added.reserve(lanes.size());
         std::int32_t column = 0;
         std::size_t outputs = 0;
         bool logprobs       = false;
@@ -2034,9 +2076,13 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
             const RequestControl::Prefill& staged = *request.prefill;
             LanePass& pass                        = passes[row];
             bind_sequence_kv(sequence);
+            raise_read_pages(sequence, staged.prompt_tokens);
             pass.selectors = state_selectors(sequence);
             pass.prompt    = staged.prompt_tokens - staged.cursor;
             pass.first_row = outputs;
+            added.push_back({.address = sequence.kv->text,
+                             .begin   = staged.cursor,
+                             .end     = staged.prompt_tokens});
             const auto kv_row =
                 static_cast<std::int32_t>(text_kv_addresses->bound_row(sequence.kv->text));
             const auto* sampling = static_cast<const ops::SamplingConfig*>(
@@ -2093,6 +2139,7 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
                 }
                 // The blocks' K/V rows past the frontier are scratch within the lane's lease.
                 ensure_sequence_kv_mapped(sequence, staged.prompt_tokens + widest, 0);
+                added.back().end = staged.prompt_tokens + widest;
             }
             logprobs = logprobs || request.logprobs;
             // A Host restore still landing: the shared pass waits for all of its layers.
@@ -2127,6 +2174,7 @@ ProgramImpl::advance_prefill_batch(std::span<const std::uint32_t> lanes,
         card.set_rope_yarn(rope_yarn);
         card.set_fast_prefill_kernel(fast_prefill_kernel);
         card.set_gdn_state_action(execution::GdnStateAction::UpdateInPlace, nullptr);
+        card.set_prompt_pages(prompt_pages(added));
         timing.pause();
         const execution::PrefillChunkResult result =
             card.prefill_final_batch(std::span<const execution::PrefillSegment>(pass_segments),

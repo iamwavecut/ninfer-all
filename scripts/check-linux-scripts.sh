@@ -692,10 +692,14 @@ expect_eq 'setup for 24 GiB' "$(setup_calls --gpu-memory-gib 23.99 --yes)" \
   'download-model.sh qwen38-27b;chat.sh qwen38-27b;'
 expect_eq 'setup for 16 GiB' "$(setup_calls --gpu-memory-gib 15.9 --yes)" \
   'download-model.sh gemma4-26b-a4b;chat.sh gemma4-26b-a4b gemma4-26b-a4b-16gb;'
+expect_eq 'setup for 16 GiB with a decimal comma' "$(setup_calls --gpu-memory-gib 15,9 --yes)" \
+  'download-model.sh gemma4-26b-a4b;chat.sh gemma4-26b-a4b gemma4-26b-a4b-16gb;'
 expect_eq 'setup for 8 GiB' "$(setup_calls --gpu-memory-gib 7.99 --yes)" \
   'download-model.sh bonsai2-27b;chat.sh bonsai2-27b bonsai2-27b-8gb;'
 expect_eq 'setup with a model' "$(setup_calls inkling2-mini-ud-iq4_xs --gpu-memory-gib 8)" \
   'download-model.sh inkling2-mini-ud-iq4_xs;chat.sh inkling2-mini-ud-iq4_xs inkling2-mini-host;'
+expect_eq 'setup with a model of a larger card' "$(setup_calls gemma4-26b-a4b --gpu-memory-gib 12)" \
+  'download-model.sh gemma4-26b-a4b;chat.sh gemma4-26b-a4b gemma4-26b-a4b-host;'
 expect_eq 'setup without starting' "$(setup_calls --gpu-memory-gib 16 --yes --no-start)" \
   'download-model.sh gemma4-26b-a4b;'
 expect_exit 2 'setup with an unknown model' "$chat/setup-chat.sh" nope --gpu-memory-gib 8

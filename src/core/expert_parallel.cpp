@@ -47,9 +47,9 @@ void destroy_ev(cudaEvent_t& ev) noexcept {
 
 ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
                                                std::size_t input_bytes, std::size_t part_bytes,
-                                               bool force_staged)
+                                               bool force_staged, bool graph_waits)
     : root_device_(context.size() > 0 ? context.rank(0).device : 0), input_bytes_(input_bytes),
-      part_bytes_(part_bytes) {
+      part_bytes_(part_bytes), graph_waits_(graph_waits) {
     if (context.size() < 2) {
         throw std::invalid_argument("expert parallelism needs at least two ranks");
     }
@@ -83,9 +83,11 @@ ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
         RankBinding bind(context, 0);
         peer.received = DeviceBuffer(part_bytes);
     }
-    if (!shared_) { return; }
     try {
         DeviceBinding root(root_device_);
+        CUDA_CHECK(cudaStreamCreateWithFlags(&receipt_, cudaStreamNonBlocking));
+        create_fence(parts_ready_);
+        if (!shared_) { return; }
         for (DownSlot& slot : down_slots_) {
             const auto error = cudaHostAlloc(&slot.host, input_bytes, cudaHostAllocPortable);
             if (error != cudaSuccess) {
@@ -103,12 +105,23 @@ ExpertParallelExchange::ExpertParallelExchange(const DeviceContext& context,
         }
     } catch (...) {
         release_download();
+        release_receipt();
         throw;
     }
 }
 
 ExpertParallelExchange::~ExpertParallelExchange() {
     if (shared_) { release_download(); }
+    release_receipt();
+}
+
+void ExpertParallelExchange::release_receipt() noexcept {
+    DeviceBinding bind(root_device_);
+    destroy_ev(parts_ready_);
+    if (receipt_ != nullptr) {
+        (void)cudaStreamDestroy(receipt_);
+        receipt_ = nullptr;
+    }
 }
 
 void ExpertParallelExchange::release_download() noexcept {
@@ -206,27 +219,33 @@ void ExpertParallelExchange::reply(std::size_t rank, std::size_t bytes, std::siz
     }
     Peer& peer = peers_.at(rank);
     peer.up->send(peer.part.p, bytes, slot, stream);
+    if (graph_waits_) {
+        DeviceBinding bind(peer.device);
+        peer.reply_waits = stream_capture_id(stream) != 0;
+    }
+    if (peer.reply_waits) {
+        peer.reply_bytes = bytes;
+        peer.reply_slot  = slot;
+    } else {
+        peer.up->recv(peer.received.p, bytes, slot, receipt_);
+    }
 }
 
-std::vector<void*> ExpertParallelExchange::collect(std::size_t bytes, std::size_t slot,
-                                                   cudaStream_t stream) {
-    const std::vector<std::size_t> each(peers_.size() - 1, bytes);
-    return collect(each, slot, stream);
-}
-
-std::vector<void*> ExpertParallelExchange::collect(std::span<const std::size_t> bytes,
-                                                   std::size_t slot, cudaStream_t stream) {
-    if (bytes.size() + 1 != peers_.size()) {
-        throw std::invalid_argument("expert-parallel collect needs a size per peer");
+std::vector<void*> ExpertParallelExchange::collect(cudaStream_t stream) {
+    DeviceBinding bind(root_device_);
+    // The replies of a call are alike: the ranks' streams share its capture.
+    if (peers_[1].reply_waits) {
+        for (std::size_t r = 1; r < peers_.size(); ++r) {
+            const Peer& peer = peers_[r];
+            peer.up->recv(peer.received.p, peer.reply_bytes, peer.reply_slot, stream);
+        }
+    } else {
+        CUDA_CHECK(cudaEventRecord(parts_ready_, receipt_));
+        CUDA_CHECK(cudaStreamWaitEvent(stream, parts_ready_, 0));
     }
     std::vector<void*> out;
-    for (std::size_t r = 1; r < peers_.size(); ++r) {
-        if (bytes[r - 1] > part_bytes_) {
-            throw std::invalid_argument("expert-parallel part exceeds its slot");
-        }
-        peers_[r].up->recv(peers_[r].received.p, bytes[r - 1], slot, stream);
-        out.push_back(peers_[r].received.p);
-    }
+    out.reserve(peers_.size() - 1);
+    for (std::size_t r = 1; r < peers_.size(); ++r) { out.push_back(peers_[r].received.p); }
     return out;
 }
 

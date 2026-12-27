@@ -16,15 +16,17 @@
 
 namespace ninfer::models::qwen3_5::execution {
 
-// A Hadamard-rotated checkpoint stores W * diag(s) * H per 1024-block (H normalized), so a Use of
+// A Hadamard-rotated checkpoint stores W * diag(s) * H per block (H normalized), so a Use of
 // such a matrix multiplies FWHT(s * x) instead of x. The residual stream stays in the primal
 // basis; only the inputs of rotated projections are transformed. The sign vector travels with the
 // prepared weight, and an empty tensor marks an ordinary matrix.
 [[nodiscard]] inline bool rotated(const Tensor& signs) noexcept { return signs.data != nullptr; }
 
-[[nodiscard]] inline const Tensor& projection_signs(const ops::ProjectionWeights& projection) {
-    return std::visit([](const auto& weights) -> const Tensor& { return weights.hadamard_signs; },
-                      projection);
+[[nodiscard]] inline const HadamardSigns&
+projection_signs(const ops::ProjectionWeights& projection) {
+    return std::visit(
+        [](const auto& weights) -> const HadamardSigns& { return weights.hadamard_signs; },
+        projection);
 }
 
 // Whether a projection input still needs its rotation, or arrives rotated from the op that produced
@@ -32,7 +34,7 @@ namespace ninfer::models::qwen3_5::execution {
 enum class InputBasis : std::uint8_t { Primal, Rotated };
 
 // x itself, or its rotation in a workspace allocation that lives in the caller's scope.
-[[nodiscard]] inline Tensor rotated_input(const Tensor& x, const Tensor& signs,
+[[nodiscard]] inline Tensor rotated_input(const Tensor& x, const HadamardSigns& signs,
                                           WorkspaceArena& workspace, cudaStream_t stream,
                                           InputBasis basis = InputBasis::Primal) {
     if (!rotated(signs) || basis == InputBasis::Rotated) { return x; }
@@ -42,8 +44,8 @@ enum class InputBasis : std::uint8_t { Primal, Rotated };
 }
 
 // The token rows of `ids`, restored to the primal basis when the table is stored rotated.
-inline void embed_tokens(const Tensor& ids, const Weight& table, const Tensor& signs, Tensor& out,
-                         cudaStream_t stream) {
+inline void embed_tokens(const Tensor& ids, const Weight& table, const HadamardSigns& signs,
+                         Tensor& out, cudaStream_t stream) {
     if (rotated(signs)) {
         ops::embedding_rotated(ids, table, signs, out, stream);
     } else {

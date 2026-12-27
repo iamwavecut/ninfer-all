@@ -2,6 +2,7 @@
 //   NINFER_MUSE_ARTIFACT     a .ninfer of the family with its DFlash2 drafter
 //   NINFER_MUSE_KV           the --kv-dtype names to run, comma separated (bf16,fp16,int8,rk8v4,
 //                            rk4v4,sk4v4 by default); the first is the reference
+//   NINFER_MUSE_DEVICES      optional, the devices of tensor parallelism, comma separated (0,1)
 //   NINFER_MUSE_IMAGE        optional, an image file: the image checks run with it
 //   NINFER_MUSE_VIDEO        optional, a video file: the video check runs with it
 //   NINFER_MUSE_UNCENSORED   optional, the Uncensored artifact (the ablation component)
@@ -97,8 +98,19 @@ RequestOptions greedy(std::uint32_t tokens, bool raw) {
     return request;
 }
 
+// The devices of tensor parallelism; one device without NINFER_MUSE_DEVICES.
+std::vector<int> team() {
+    std::vector<int> devices;
+    const char* list = std::getenv("NINFER_MUSE_DEVICES");
+    std::stringstream in(list ? list : "");
+    for (std::string item; std::getline(in, item, ',');) { devices.push_back(std::stoi(item)); }
+    return devices;
+}
+
 EngineOptions base(const char* artifact, std::uint32_t concurrency) {
     EngineOptions options;
+    options.devices               = team();
+    options.tensor_parallel       = options.devices.size() > 1;
     options.artifact_path         = artifact;
     options.max_context           = 8192;
     options.max_concurrency       = concurrency;
@@ -253,26 +265,32 @@ void check_drafting(const char* artifact) {
                "greedy DFlash2 runs drafted rounds");
         expect(result.speculative.accepted_tokens > 0, "greedy DFlash2 accepts drafts");
     }
+    // One to eight requests at once draft with DFlash2 without a floor, a context lookup beside it.
+    const auto expect_automatic = [&](const EngineOptions& options, const SpeculativeOptions& chosen) {
+        int major = 0, minor = 0;
+        expect(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, options.device) ==
+                       cudaSuccess &&
+                   cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor,
+                                          options.device) == cudaSuccess,
+               "read the device compute capability");
+        const int capability = 10 * major + minor;
+        const bool gguf      = models::muse_glimmer::has_gguf_text(artifact::Reader(artifact));
+        const bool divided   = options.tensor_parallel || options.devices.size() > 1;
+        const bool adapts    = gguf && !divided && capability >= 80;
+        const std::uint32_t width =
+            divided ? 4U : gguf ? (adapts ? 15U : 3U) : capability >= 70 ? 7U : 4U;
+        expect(chosen.backend == SpeculativeBackend::DFlash2 && chosen.draft_tokens == width &&
+                   chosen.mtp_policy == (adapts ? MtpDraftPolicy::Adaptive : MtpDraftPolicy::Fixed) &&
+                   !chosen.draft_min_p &&
+                   chosen.lookup_ngram == SpeculativeOptions::kAutomaticLookupNgram,
+               "automatic drafting chooses DFlash2 without a floor, a context lookup beside it");
+    };
     {
         EngineOptions automatic         = base(artifact, 1);
         automatic.speculative.automatic = true;
         Engine engine(automatic);
         const SpeculativeOptions& chosen = engine.options().speculative;
-        int major = 0, minor = 0;
-        expect(cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor,
-                                      automatic.device) == cudaSuccess &&
-                   cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor,
-                                          automatic.device) == cudaSuccess,
-               "read the device compute capability");
-        const int capability = 10 * major + minor;
-        const bool gguf      = models::muse_glimmer::has_gguf_text(artifact::Reader(artifact));
-        const std::uint32_t width =
-            gguf ? (capability >= 80 ? 15U : 3U) : (capability >= 70 ? 7U : 4U);
-        const auto policy = gguf && capability >= 80 ? MtpDraftPolicy::Adaptive : MtpDraftPolicy::Fixed;
-        expect(chosen.backend == SpeculativeBackend::DFlash2 && chosen.draft_tokens == width &&
-                   chosen.mtp_policy == policy && !chosen.draft_min_p &&
-                   chosen.lookup_ngram == SpeculativeOptions::kAutomaticLookupNgram,
-               "automatic drafting chooses DFlash2 without a floor, a context lookup beside it");
+        expect_automatic(automatic, chosen);
         const auto result = engine.generate(engine.prepare(prompt), greedy(128, false));
         std::cout << nlohmann::json{{"kind", "automatic"},
                                     {"draft_tokens", chosen.draft_tokens},
@@ -286,19 +304,18 @@ void check_drafting(const char* artifact) {
         expect(result.speculative.enabled && result.speculative.rounds > 0,
                "automatic drafting runs drafted rounds");
     }
-    for (const std::uint32_t concurrency : {2U, 3U}) {
-        // Up to two requests at once draft with DFlash2 without the lookup; more draft not at all.
+    for (const std::uint32_t concurrency : {2U, 8U, 9U}) {
         EngineOptions automatic         = base(artifact, concurrency);
         automatic.speculative.automatic = true;
+        automatic.max_context           = 2048; // nine slots beside the drafter
         Engine engine(automatic);
         const SpeculativeOptions& chosen = engine.options().speculative;
-        expect(concurrency == 2 ? chosen.backend == SpeculativeBackend::DFlash2 &&
-                                      chosen.draft_tokens ==
-                                          SpeculativeOptions::kAutomaticDFlash2Tokens &&
-                                      !chosen.draft_min_p && chosen.lookup_ngram == 0
-                                : chosen.backend == SpeculativeBackend::None &&
-                                      chosen.lookup_ngram == 0,
-               "automatic drafting chooses DFlash2 alone for two requests and nothing for three");
+        if (concurrency <= 8) {
+            expect_automatic(automatic, chosen);
+        } else {
+            expect(chosen.backend == SpeculativeBackend::None && chosen.lookup_ngram == 0,
+                   "automatic drafting chooses nothing past eight slots");
+        }
     }
     {
         EngineOptions lookup            = base(artifact, 1);

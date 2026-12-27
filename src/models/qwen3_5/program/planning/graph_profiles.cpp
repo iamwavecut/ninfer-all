@@ -63,45 +63,51 @@ bool verify_uses_chunked_small_t(std::uint32_t draft_window, std::uint32_t batch
     return max_visible_keys > prompt_visible_limit;
 }
 
-// The attention route family of a call of `columns` query columns whose visible keys end at
-// `target`, as the op resolves it. Only a copy round runs past 16 columns, and it asks for the
-// wide verify route.
+// The attention route family of a call of `columns` query columns for each of `batch_size` requests
+// whose visible keys end at `target`, as the op resolves it. Only a copy round runs past 16 columns,
+// and it asks for the wide verify route.
 int route_family(ops::AttentionHeadGeometry attention, KvCacheStorage storage,
-                 std::uint32_t columns, std::uint32_t target) {
+                 std::uint32_t batch_size, std::uint32_t columns, std::uint32_t target) {
     return ops::causal_softmax_attention_route_family(
-        attention, storage, {1U, std::max(target, 1U), false, columns > 16U}, 1,
-        static_cast<std::int32_t>(columns));
+        attention, storage, {1U, std::max(target, 1U), false, columns > 16U},
+        static_cast<std::int32_t>(batch_size), static_cast<std::int32_t>(columns));
 }
 
 int verify_route_family(ops::AttentionHeadGeometry attention, KvCacheStorage storage,
-                        std::uint32_t verify_window, std::uint32_t target) {
-    return route_family(attention, storage, verify_window + 1U, target);
+                        std::uint32_t batch_size, std::uint32_t verify_window,
+                        std::uint32_t target) {
+    return route_family(attention, storage, batch_size, verify_window + 1U, target);
 }
 
 // The node sequence of a call: its route family and how many small-T launches it makes. Past
 // eight columns the chunked route's chunk width depends on the envelope (INT8 at 9 or 10 columns
 // over more than 4096 keys), so the family alone does not fix the nodes.
 int launch_shape(ops::AttentionHeadGeometry attention, KvCacheStorage storage,
-                 std::uint32_t columns, std::uint32_t target) {
+                 std::uint32_t batch_size, std::uint32_t columns, std::uint32_t target) {
     const ops::CausalAttentionExecutionEnvelope envelope{1U, std::max(target, 1U), false,
                                                          columns > 16U};
     const int launches = ops::causal_softmax_attention_small_t_launches(
-        attention, storage, envelope, 1, static_cast<std::int32_t>(columns));
-    return route_family(attention, storage, columns, target) * 256 + launches;
+        attention, storage, envelope, static_cast<std::int32_t>(batch_size),
+        static_cast<std::int32_t>(columns));
+    return route_family(attention, storage, batch_size, columns, target) * 256 + launches;
 }
 
 // Largest target that still takes the route of the smallest one, or zero when the route does
 // not change up to `capacity`. The route flips at most once as the target grows (prompt below a
 // storage's cutoff, small-T or chunked small-T above), so bisection finds the flip.
 std::uint32_t verify_route_flip_target(ops::AttentionHeadGeometry attention, KvCacheStorage storage,
-                                       std::uint32_t verify_window, std::uint32_t capacity) {
-    const int first = verify_route_family(attention, storage, verify_window, 1U);
-    if (verify_route_family(attention, storage, verify_window, capacity) == first) { return 0U; }
+                                       std::uint32_t batch_size, std::uint32_t verify_window,
+                                       std::uint32_t capacity) {
+    const auto family = [&](std::uint32_t target) {
+        return verify_route_family(attention, storage, batch_size, verify_window, target);
+    };
+    const int first = family(1U);
+    if (family(capacity) == first) { return 0U; }
     std::uint32_t same_side  = 1U;
     std::uint32_t other_side = capacity;
     while (other_side - same_side > 1U) {
         const std::uint32_t mid = same_side + (other_side - same_side) / 2U;
-        if (verify_route_family(attention, storage, verify_window, mid) == first) {
+        if (family(mid) == first) {
             same_side = mid;
         } else {
             other_side = mid;
@@ -114,7 +120,8 @@ std::uint32_t verify_route_flip_target(ops::AttentionHeadGeometry attention, KvC
 
 std::vector<GraphExecutionProfile> ordinary_graph_profiles(std::uint32_t capacity,
                                                            ops::AttentionHeadGeometry attention,
-                                                           KvCacheStorage storage) {
+                                                           KvCacheStorage storage,
+                                                           std::uint32_t batch_size) {
     // E+1 is the one-token visible window. Early ranges limit empty producer CTAs; later ranges
     // follow measured split-policy transitions until the producer grid reaches its fixed cap.
     std::vector<GraphExecutionProfile> profiles =
@@ -123,7 +130,8 @@ std::vector<GraphExecutionProfile> ordinary_graph_profiles(std::uint32_t capacit
     // past it, so the class is the route: an executable cannot be updated across the change.
     for (GraphExecutionProfile& profile : profiles) {
         profile.topology_class =
-            static_cast<std::uint32_t>(route_family(attention, storage, 1U, profile.max + 1U));
+            static_cast<std::uint32_t>(
+                route_family(attention, storage, batch_size, 1U, profile.max + 1U));
     }
     return profiles;
 }
@@ -132,9 +140,10 @@ std::vector<GraphExecutionProfile> mtp_graph_profiles(std::uint32_t capacity,
                                                       std::uint32_t verify_window,
                                                       std::uint32_t draft_window,
                                                       ops::AttentionHeadGeometry attention,
-                                                      KvCacheStorage storage) {
-    // An adaptive round verifies fewer drafts than it proposes, and an ngram copy round more.
-    if (verify_window == 0 || draft_window == 0 || capacity == 0) { return {}; }
+                                                      KvCacheStorage storage,
+                                                      std::uint32_t batch_size) {
+    // An ngram copy round verifies more drafts than it proposes.
+    if (verify_window == 0 || draft_window == 0 || capacity == 0 || batch_size == 0) { return {}; }
     // Bound the final AR window E+V+K at split-policy transitions until the grid reaches its cap.
     std::vector<std::uint32_t> ends;
     const auto add_shifted = [&](std::uint32_t visible_end, std::uint32_t offset) {
@@ -167,7 +176,7 @@ std::vector<GraphExecutionProfile> mtp_graph_profiles(std::uint32_t capacity,
                                                   storages[0] == storages[1] ? 1U : 2U);
     for (const KvCacheStorage format : formats) {
         const std::uint32_t flip_target =
-            verify_route_flip_target(attention, format, verify_window, capacity);
+            verify_route_flip_target(attention, format, batch_size, verify_window, capacity);
         if (flip_target != 0U) { add_shifted(flip_target, verify_window + 1); }
     }
     std::sort(ends.begin(), ends.end());
@@ -188,10 +197,10 @@ std::vector<GraphExecutionProfile> mtp_graph_profiles(std::uint32_t capacity,
         std::vector<int> signature;
         for (const KvCacheStorage format : formats) {
             signature.push_back(launch_shape(
-                attention, format, verify_window + 1U,
+                attention, format, batch_size, verify_window + 1U,
                 visible(static_cast<std::uint64_t>(profile.max) + verify_window + 1ULL)));
             for (std::uint32_t step = 0; step + 1 < draft_window; ++step) {
-                signature.push_back(launch_shape(attention, format, 1U,
+                signature.push_back(launch_shape(attention, format, batch_size, 1U,
                                                  visible(static_cast<std::uint64_t>(profile.max) +
                                                          verify_window + step + 2ULL)));
             }

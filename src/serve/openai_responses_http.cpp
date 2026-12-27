@@ -560,7 +560,7 @@ void HttpServer::handle_response_input_tokens(const httplib::Request& req, httpl
             resolve_openai_responses_prompt(request, openai_responses_store_, std::nullopt, false);
         const int tokens = lease.service().count_prompt_tokens(
             resolved.generation, [&req] { return client_disconnected(req); });
-        res.set_content(make_openai_response_input_tokens_body(tokens), "application/json");
+        res.set_content(make_openai_response_input_tokens_body(tokens), kJsonType);
     } catch (const ApiException& exception) {
         write_openai_error(res, responses_error(exception.error()));
     } catch (const std::exception& exception) {
@@ -584,7 +584,7 @@ void HttpServer::handle_response_get(const httplib::Request& req, httplib::Respo
         write_openai_error(res, response_not_found(id));
         return;
     }
-    res.set_content(dump_response(stored->response), "application/json");
+    res.set_content(dump_response(stored->response), kJsonType);
 }
 
 void HttpServer::handle_response_delete(const httplib::Request& req, httplib::Response& res) {
@@ -594,7 +594,7 @@ void HttpServer::handle_response_delete(const httplib::Request& req, httplib::Re
         return;
     }
     res.set_content(Json{{"id", id}, {"object", "response.deleted"}, {"deleted", true}}.dump(),
-                    "application/json");
+                    kJsonType);
 }
 
 void HttpServer::handle_response_input_items(const httplib::Request& req, httplib::Response& res) {
@@ -605,8 +605,7 @@ void HttpServer::handle_response_input_items(const httplib::Request& req, httpli
         return;
     }
     try {
-        res.set_content(dump_response(paginated_input_items(req, stored->input_items)),
-                        "application/json");
+        res.set_content(dump_response(paginated_input_items(req, stored->input_items)), kJsonType);
     } catch (const ApiException& exception) { write_openai_error(res, exception.error()); }
 }
 

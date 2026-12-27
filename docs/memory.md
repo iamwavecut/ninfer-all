@@ -60,7 +60,10 @@ A device that stops finishing work raises no CUDA error, so the CLI, the HTTP se
 end the process instead: when a wait of any thread for the device, or a probe the process submits
 every 5 s to each device in use, lasts 120 s while no host service answers the device ([Stop the
 server](https://iamwavecut.github.io/ninfer-all/docs/serving.html#stop-the-server) shows the messages). `NINFER_DEVICE_STALL_SECONDS` sets that
-limit in whole seconds, and `0` turns the waits' watch and the probes off. Below its first line the
+limit in whole seconds, and `0` turns the waits' watch and the probes off. On Windows and under WSL2
+a kernel that waits for the host's answer (host and disk experts) also stops after one and a half
+times the limit, 180 s by default, so a process killed inside such a wait gives the card and its
+memory back; a native Linux driver does that itself. Below its first line the
 message lists every wait in progress (the thread, its seconds, the device and the kind of wait),
 each host service of host or disk experts (the sequences its device requested, it prepared and
 completed, the device retired and it released, and what it has done for how many seconds: the step
@@ -161,12 +164,15 @@ each device free for the kernels CUDA loads on their first launch. `--kv-capacit
 selected weights, measures the remaining GPU memory, and directly chooses the largest legal page
 capacity for the complete enabled runtime layout. This includes the selected speculative backend,
 fixed sequence state, unified workspace, and CUDA Graph allowance, while leaving the default 1 GiB
-automatic headroom unallocated. The allowance prices each MTP or DFlash graph class at 24 MiB per 64
-text layers on compute 8.6 (RTX 30 series) and 12.0 (RTX 50 series, RTX PRO 6000 Blackwell), from
-startup measurements of at most 14.5 MiB a class; other cards keep 64 to 96 MiB a class. Qwen3.8-27B
-with `rk8v4` KV on an RTX 3090 holds 250,368 KV tokens instead of 142,464 with DFlash2 5 and four
-requests, and 353,536 instead of 328,704 with MTP 3; an RTX 5070 Ti now starts MTP 3 with four
-requests at `--max-context 40960`. It does not probe allocations or resize the pool at request time.
+automatic headroom unallocated. The allowance prices each MTP or DFlash graph class per 64 text
+layers above what the captures at startup took on each architecture, which differs by driver:
+6 MiB on compute 12.0 (RTX 50 series, RTX PRO 6000 Blackwell), 16 MiB on 8.0, 8.6 and 8.9
+(A100, RTX 30 and RTX 40 series), 16 MiB on 7.5 (Turing) beside 64 MiB with the first graph, and on
+7.0 (Volta) 12 MiB for up to four requests in a round and 40 MiB for more. Pascal, not measured,
+keeps 64 to 96 MiB a class. Drafts that the Engine chose without `--spec` for several requests give
+way when they would leave the pool less than half of the tokens it holds without them and less than
+every request's whole context: the Engine warns with both sizes and loads again without drafts, which
+`--spec mtp` keeps. It does not probe allocations or resize the pool at request time.
 The single-request CLI normally leaves the option omitted so it follows
 `--max-context`; the distinction matters primarily to a concurrent Engine or server.
 
@@ -174,15 +180,16 @@ The single-request CLI normally leaves the option omitted so it follows
 
 With host or disk experts, the sequences of Mistral 5 Nano, Flint, Gemma 4, DeepSeek-V4.1 and
 Inkling 2 map their attention caches only as far as each position reaches, beside an expert cache
-that gives experts back to make room and takes the room back when a sequence ends. Where the caches
-of all sequences cannot reach `--max-context` even with the narrowest prompt chunk, but one whole
-context fits, the sequences share the room there is. A warning names the positions they share. A
-request holds the rows of its prompt, output limit and drafts while it runs and waits in the queue
-while they do not fit; idle sequences give theirs back, least recently used first and the request's
-own sequence last, after the [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html)
-takes their state. No running request is stopped for another. Drafts chosen without `--spec` that
-do not fit give way first. `--expert-cache-mib N` reserves every sequence's whole context instead,
-and `--kv-page-budget N` uses the pool below.
+that gives experts back to make room and, once they hold less than a growth needs, its second layer
+bank. It takes both back when enough memory is free again. Where the caches of all sequences cannot
+reach `--max-context` even with the narrowest prompt chunk, but one whole context fits, the
+sequences share the room there is. A warning names the positions they share. A request holds the
+rows of its prompt, output limit and drafts while it runs and waits in the queue while they do not
+fit; idle sequences give theirs back, least recently used first and the request's own sequence last,
+after the [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html) takes
+their state. No running request is stopped for another. Drafts chosen without `--spec` that do not
+fit give way first. `--expert-cache-mib N` reserves every sequence's whole context instead, and
+`--kv-page-budget N` uses the pool below.
 
 Sequences with host experts on an RTX 4090 that did not start before:
 
@@ -334,6 +341,10 @@ formats on your own prompts first.
 On Qwen4-35B-A3B UD-IQ1_S (RTX 3090, device experts, 6,000-token prompts, no drafts) one request
 decodes at 179 tok/s with `sk4v4` or `sk2v2` and 185 with `int8`, and four at 399, 398 and 389 in all.
 
+Qwen3.6-35B-A3B on an RTX 5080 16 GB, experts in host memory behind a 3 GiB cache, the default drafts:
+the KV cache holds 974,272 tokens with `sk4v4` and 266,816 with `bf16`; a prompt of 69,931 tokens has
+its first token after 7.4 s and 8.7 s and decodes at 176 and 148 tok/s (December 26, one run each).
+
 Qwen3.5-core models, Flash-Next, Edge0, Qwen4, Flint and Inkling 2 take the three formats, with one
 or many requests, speculation, the context cache, pipeline stages and tensor parallelism by heads. An
 MTP block or drafter beside them keeps its own cache in `rk4v4`. Mistral 5 seals its target layers'
@@ -352,10 +363,27 @@ pool gives, byte for byte. `auto` adds the pages that every request needs to rea
 `--max-context` (`--kv-capacity` when given), within the host's available memory less 4 GiB, the
 hybrid cache's host budget and the media caches. Requests take device pages first: a request runs at
 full speed until its context outgrows the device pages, and from then on every decode step reads the
-host part across the bus once, and every prompt chunk reads it several times.
+host part across the bus once. When a reply begins, its host pages move to the device in place of those
+of ended conversations and of prompts that still run.
+
+A prompt chunk would read each host page many times, so each attention layer brings them to the device
+once and reads them there. The memory for that is part of the pool's own device pages: while a prompt
+needs them their contents move to host memory, and once no prompt runs they hold KV pages again.
+Ternary Bonsai 2 9B on an RTX 5070 12 GB (PCIe 4.0 x16) read 130,874 tokens of BF16 KV in 37.3 s,
+with 157,504 of the pool's 262,144 tokens on the host, against 62.6 s in place, with the same answer.
+An RTX 3060 12 GB (PCIe 3.0 x16) read them in 80.9 s, against 97.3 s.
+
+A conversation that returns gets its device pages back before its next turn. Three conversations of
+40,000 tokens, more than the device holds, each with a second turn of 300 tokens (`--max-concurrency 3
+--max-context 65536 --kv-headroom-mib 7168 --kv-host-mib auto`, 2026-12-26):
+
+| Card, bus | First tokens of the second turns | Second turns |
+|---|---:|---:|
+| RTX 5070 12 GB, PCIe 4.0 x16 | 0.10–0.18 s | 152–154 tok/s |
+| RTX 3060 12 GB, PCIe 3.0 x16 | 0.16–0.37 s | 92–93 tok/s |
 
 Measured with Qwen3.8-27B GSQ-RCO IQ3_S, `--kv-dtype rk8v4 --gdn-state-fp16`, one request,
-128 greedy tokens (2026-11-27):
+128 greedy tokens (2026-11-27, when prompts still read their host pages in place):
 
 | Card, bus | Pool | Prompt | Of it on the host | Prefill | Decode |
 |---|---|---:|---:|---:|---:|
@@ -385,6 +413,61 @@ tier runs on one device with the routed experts on the GPU, under a native Linux
 or WSL2), and refuses a DFlash drafter with full-attention layers (Qwen3.6-35B-A3B's), whose
 head-major pool has no page tail to place in host memory; MTP and DFlash2 run with it. Vision windows
 and the expert cache borrow device pages only.
+
+MTP with its attention window reads the first page and the newest 4,096 keys of its own cache. Over a
+tier those keys keep the device: before a round the newest pages trade places with the oldest ones.
+
+### KV recall
+
+`--kv-recall N` bounds what a decode step reads of a long KV cache, in the Qwen3.5 family on one
+device. Every full-attention layer reads the newest 4,096 tokens, the page it writes and the `N` older
+tokens that the step's queries weigh most. Off by default, because it is lossy: the answer can change.
+Prompts read all of the cache. Text generated with the option keeps the keys and states of its bounded
+steps, also where the prefix cache reuses it for a later prompt, so a saved cache or session is not read
+by a server without the option or with another `N`.
+
+The choice follows [HorizonKV](https://github.com/ashhart/HKV): a small index of the keys stays on the
+device, and each step's queries pick from it. NInfer keeps one record for each page of 64 tokens, layer
+and KV head: the means of its four blocks of 16 keys and one variance, in INT8. A page's share of a
+query's attention is estimated from the record. A layer takes the pages with the largest share for any
+of its heads, and chooses again at every step. The pages it chose are read at their full precision,
+with exact attention over them and the newest tokens.
+
+The index takes about 2% of a BF16 cache: 21 bytes for each token, attention layer and KV head
+(168 MiB for 262,144 tokens of Qwen3.5 9B).
+
+With [`--kv-host-mib`](#kv-host-tier) the option is most useful. The pool's host part then costs only
+the pages a step chose, and the newest pages keep the device: before a round they trade places with the
+sequence's oldest pages, or with those of a conversation that does not run.
+
+Measured on an RTX 5070 12 GB (250 W, driver 595.112.07), greedy, `--spec none`, BF16 keys and values.
+Ternary Bonsai 2 9B read a novel of 130,874 tokens with 12 access codes hidden in it, then listed the
+codes and wrote a summary (400 tokens). Of the 262,144 tokens of `--max-context`, 157,504 to 162,880 had
+their place in host memory (`--kv-headroom-mib 6144 --kv-host-mib auto`):
+
+| `--kv-recall` | Codes found | Decode | Prompt |
+|---|---:|---:|---:|
+| off | 12 of 12 | 22.3 tok/s | 37.3 s |
+| 4096 | 12 of 12 | 158.3 tok/s | 38.0 s |
+| 2048 | 12 of 12 | 178.6 tok/s | 37.9 s |
+
+An RTX 3060 12 GB (170 W, PCIe 3.0 x16) found all 12 codes too: 15.7 tok/s without the option and
+85.0 tok/s with 4096, after prompts of 80.9 and 80.6 s.
+
+With the whole cache on the device and the experts of Qwen3.6-35B-A3B in host memory, the same kind of
+text at 31,900 and 105,487 tokens. The last two columns compare the next 64 tokens with those of the
+exact run; the second row is exact too and shows what another rounding alone changes:
+
+| Run | Codes found | Decode | Same next token | Mean KL divergence |
+|---|---:|---:|---:|---:|
+| off | 12 and 12 of 12 | 122.7 and 86.0 tok/s | | |
+| off, `--prefill-chunk 1024` | 12 and 12 | | 61 of 62, 63 of 64 | 0.005, 0.005 |
+| 4096 | 12 and 12 | 133.1 and 118.2 tok/s | 62 of 64, 62 of 63 | 0.014, 0.023 |
+| 2048 | 12 and 12 | 137.0 and 117.7 tok/s | 62 of 64, 61 of 63 | 0.030, 0.042 |
+| 1024 | 12 and 12 | 137.7 and 120.1 tok/s | 61 of 63, 58 of 63 | 0.042, 0.065 |
+
+It needs attention heads of 256 values, one device and any `--kv-dtype` but the sealed ones. It works
+with MTP, DFlash2 and lookup drafts, and with up to 64 requests. Scoring ignores it.
 
 At Engine startup NInfer reserves model weights, persistent sequence state, one phase-reused
 Program workspace, and a separate CUDA Graph driver allowance. With Vision enabled, that one

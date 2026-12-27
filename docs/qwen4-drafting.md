@@ -189,6 +189,28 @@ prose it ran from 0.89 to 1.09 times as fast as the block, depending on the prom
 artifact, and it loses on sampled prose and, with device experts, on prompts of 3,965 to 65,130
 tokens ([prompt length](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#prompt-length)), so the block keeps the default.
 
+Two later drafters of the same layout attach with the same command: OceanZ's
+[Qwen4-35B-A3B-DFlash2](https://huggingface.co/OceanZ/Qwen4-35B-A3B-DFlash2) and version 9 of Prexon's
+[Qwen4-35B-A3B-NVFP4-DFlash2](https://huggingface.co/prexon-ai/Qwen4-35B-A3B-NVFP4-DFlash2), both
+trained on from RadixArk's. Prexon's is the fastest of the three on most prompts and pays on math,
+code and agents; chat, Russian and file edits decode faster with the automatic MTP drafts. Decode
+tok/s, greedy, on one RTX 3090 (400 W):
+
+| Drafts | Chat | Code | File edits | Russian | Thinking | Math | Agent |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| none | 183 | 183 | 182 | 183 | 196 | 189 | 183 |
+| automatic (MTP and lookup) | 261 | 356 | 762 | 267 | 313 | 409 | 511 |
+| RadixArk's, 6, floor 0.6 | 246 | 363 | 556 | 209 | 308 | 484 | 374 |
+| OceanZ's, 6, floor 0.6 | 244 | 363 | 554 | 211 | 309 | 481 | 506 |
+| Prexon's, 6, floor 0.6 | 250 | 378 | 563 | 241 | 318 | 483 | 532 |
+| Prexon's, 6, floor 0.6, and lookup 8 | 249 | 368 | 747 | 242 | 317 | 466 | 505 |
+
+UD-IQ4_XS with the IQ4_NL table, Q8_0 projections, a context of 8,192, `ninfer-serve` with one request
+at a time, driver 595.112.07, eight prompts a kind of up to 300 tokens, one run a cell, December 25,
+2026. The agent prompts end in tool calls. With four drafts at the floor 0.7 Prexon's drafter decoded
+252, 364, 488, 243, 318, 449 and 468 tok/s. At temperature 1 its six drafts gave 246, 373, 558, 242,
+298, 464 and 536 against the automatic 262, 355, 764, 265, 298, 397 and 503.
+
 `--matrix-format q4_0` stores the projections as Q4_0 blocks, 134 MB less than Q8_0, for cards
 short of memory. On an RTX 3060 12 GB (170 W, driver 580.95.05, 2026-12-12) with UD-IQ1_S, the
 IQ4_NL table read from its file, BF16 KV and a context of 8,192, `--spec dflash2 --draft-tokens 4

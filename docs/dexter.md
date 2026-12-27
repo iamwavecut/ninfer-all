@@ -74,7 +74,7 @@ the model was trained at, and 33 ms.
 
 ### INT8 on the RTX 3060
 
-The built-in RTX 3060 profile groups blocks that read the same weight tile. This lets several
+The built-in profiles of the RTX 3060 (12 GB and 8 GB) group blocks that read the same weight tile. This lets several
 token tiles reuse those weights in L2. The schedule applies to INT8 weight matrices larger than
 2 MiB and passes of 320 to 3,712 rows after padding to a multiple of 64. Shorter passes keep the
 usual block order, including the step with the cursor at rest below.
@@ -92,6 +92,11 @@ RTX 3060 12 GB at 170 W, Ubuntu 24.04, driver 580.178.04, CUDA 12.8, 1,280 × 80
 Both runs used the same device profile apart from the block order. Each case had three rounds
 of 12 warm-up and 48 timed steps, with the run order rotated each round. The median fell by
 7.1% and 6.8% in the first two cases. At rest it rose by 0.17%.
+
+The 8 GB card, whose memory bus is 128 bits wide instead of 192, gains more. Its server answered a step
+with a new screen in 78.1 and 78.3 ms (94.8 and 95.0 with the usual order), a moved cursor in 40.8 and
+41.1 ms (49.4 and 49.4) and a cursor at rest in 11.9 ms either way: medians over the HTTP step API, two
+servers each, 170 W, CUDA 13.4, 2026-12-26.
 
 ## Endpoints
 

@@ -88,6 +88,14 @@ TextConfig parse_text_config(const Json& value) {
         }
         out.full_attention.push_back(full);
     }
+    if (value.contains("scaled_hadamard_block")) {
+        const auto block = integer(value, "scaled_hadamard_block");
+        if ((block != 512 && block != 1024 && block != 4096) || out.hidden_size % block ||
+            out.query_width() % block || out.intermediate_size % block) {
+            throw ArtifactError("Muse Glimmer: incomplete or unsupported scaled Hadamard blocks");
+        }
+        out.scaled_hadamard_block = block;
+    }
     out.image_token_id = token(value, "image_token_id", out.vocab_size);
     out.video_token_id = token(value, "video_token_id", out.vocab_size);
     // The kernels: width-128 heads with sixteen query heads per KV head, rows of whole 512-value

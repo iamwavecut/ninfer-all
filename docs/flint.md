@@ -110,9 +110,10 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
   `--lookup-draft-tokens`, 7 by default and at most): the occurrence the sequence was already
   copying while it still matches, for 64 tokens past an edit the nearest occurrence of its last four
   tokens within 64 positions of that copy, else the newest, and the target verifies the proposal in
-  one pass of decode rows; the output is the one plain decoding gives. Serving one request at a time
-  (`--max-concurrency 1`) without `--spec`, Flint drafts with `--lookup-ngram 8`; `--spec none` turns
-  it off. A [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html)
+  one pass of decode rows; the output is the one plain decoding gives. Several requests share a pass of
+  at most eight rows ([how the Engine divides them](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafts-with-several-slots)). Without `--spec`
+  Flint drafts with `--lookup-ngram 8` on servers of up to eight slots
+  ([speeds](#drafts-with-several-slots)); `--spec none` turns it off. A [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html)
   drafter trained for Flint drafts with `--spec dspine --draft-model PATH --draft-tokens N` (1 to
   7); none is published yet.
 - **Expert residency.** The routed experts stay on the GPU, in pinned host memory or in the
@@ -403,6 +404,41 @@ not.
   2.39 s cold and 68, 118 and 274 ms warm. A cold read runs the state's last chunk and the first
   questions in one pass; reading them after it took 162, 195 and 299 ms (short state) and 2.24,
   2.27 and 2.44 s (long one).
+
+### Drafts with several slots
+
+Requests that decode together share a verification of at most eight rows: before every round the
+Engine gives each request the copied tokens that commit the most tokens a second
+([how it weighs them](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafts-with-several-slots)),
+and a request whose lookup found nothing reads its next token beside them.
+
+A server of eight slots, `--spec none` / default, decode tok/s of all clients. Each client sends
+prompt after prompt and takes up to 300 greedy tokens an answer; the edits ask for a file of 45 lines
+back with one change. UD-Q4_K_XL, a context of 4,096 tokens, December 25, 2026. Two RTX 3090 (400 W)
+with `--tensor-parallel` and the experts on the GPUs, the mean of two runs:
+
+| Text | 1 client | 2 | 3 | 4 | 8 |
+|---|---:|---:|---:|---:|---:|
+| Chat | 150 / 149 | 271 / 271 | 369 / 370 | 459 / 459 | 700 / 702 |
+| Code | 150 / 151 | 270 / 272 | 369 / 371 | 460 / 461 | 705 / 708 |
+| Edits | 147 / 531 | 268 / 596 | 370 / 633 | 465 / 652 | 704 / 707 |
+
+One RTX PRO 4000 Blackwell with the experts in pinned host memory (`--expert-residency host`), the
+mean of two runs:
+
+| Text | 1 client | 2 | 3 | 4 | 8 |
+|---|---:|---:|---:|---:|---:|
+| Chat | 165 / 165 | 263 / 262 | 338 / 337 | 404 / 402 | 558 / 559 |
+| Code | 165 / 166 | 266 / 266 | 343 / 342 | 410 / 408 | 573 / 568 |
+| Edits | 165 / 470 | 272 / 514 | 371 / 529 | 439 / 542 | 607 / 615 |
+
+The same card with the experts in the artifact's file (`--expert-residency disk`, a cache of 17.4 GiB
+on the GPU), one run:
+
+| Text | 1 client | 2 | 3 | 4 | 8 |
+|---|---:|---:|---:|---:|---:|
+| Chat | 145 / 146 | 217 / 215 | 265 / 278 | 327 / 334 | 467 / 493 |
+| Edits | 157 / 444 | 252 / 481 | 334 / 465 | 385 / 506 | 592 / 593 |
 
 ## Numerical checks
 

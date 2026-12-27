@@ -4,6 +4,8 @@
 /third_party/spdlog/src/** -whitespace
 /third_party/xgrammar/** -whitespace
 /third_party/cpp-httplib/** -whitespace
+/third_party/orbitquant_stq/include/** -whitespace
+/third_party/orbitquant_stq/src/** -whitespace
 
 # Shell scripts must be LF in the repository and in every checkout, not merely normalised on
 # commit. `core.autocrlf=input` was not enough: every .sh in scripts/ had CRLF committed, and

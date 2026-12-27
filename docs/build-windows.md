@@ -39,7 +39,8 @@ CUDA 13.4 on an RTX 5070 Ti, and `89` builds with CUDA 13.4 on RTX 4090s
   [HTTPS media URLs](https://iamwavecut.github.io/ninfer-all/docs/media.html#trusted-certificates), from the release archive that
   `scripts\build-native.bat configure` and `scripts\build.ps1` fetch into
   `third_party\media-sources`;
-- the Microsoft Visual C++ runtime to run the executables, and a `.ninfer` artifact.
+- a `.ninfer` artifact. A PC other than the build machine also needs the Microsoft Visual C++
+  runtime, which release packages include.
 
 Configure stops on an MSVC older than 19.44: cl 19.38 (Visual Studio 17.8) computes the overflow
 flag of `core::wide_add` wrongly at `/O2` when its inputs are constants, so `ninfer_wide_math_test`
@@ -106,9 +107,10 @@ registers the mapped and pinned blocks. This includes the zero fill for `--memor
 
 Every card in use maps the pinned memory, and the mappings of all cards share one budget, the
 smallest shared-memory budget DXGI reports for a card. With two cards each pinned block counts
-twice. For host experts the loader keeps 4 GiB of what a card's mapping may still take free, and
-the sizes `--host-cache-mib N` and `--kv-host-mib N` ask for. It plans excess experts in
-`VirtualLock`ed host memory while available RAM less 4 GiB holds them (`--expert-locked-mib`). WDDM
+twice. For host experts the loader keeps 4 GiB of what a card's mapping may still take free (or a
+KV cache streamed from RAM with 512 MiB, where that is more), and the sizes `--host-cache-mib N` and
+`--kv-host-mib N` ask for. It plans excess experts in `VirtualLock`ed host memory while available RAM
+less the same 4 GiB or streamed KV cache holds them (`--expert-locked-mib`). WDDM
 does not charge those pages to shared GPU memory. The loader checks the shared budget again before
 registration. When a start fails, the log names what the process then held of every card's dedicated
 and shared memory.
@@ -116,10 +118,11 @@ If the budget fell, only whole parts that still fit are pinned beside the requir
 additional overflow stays in the artifact's files and can increase disk reads. The automatic host
 tier of the context cache uses the remaining budget. `--expert-host-mib N` replaces the automatic
 pin limit for experts.
-The block pins up to `N` MiB until the host refuses a part, and a later startup pin may then fail.
+The block pins up to `N` MiB until the host refuses a part. It leaves a KV cache that streams from
+RAM its size and 512 MiB; another later startup pin may still fail.
 Under WSL2 host experts read the same budget through `/dev/dxg`; it does not depend on the memory
-WSL2 is given, and without it they pin until the host refuses a part, then give up to 4 GiB of it
-back. The host images of the families with a context cache of their own (Gemma 4,
+WSL2 is given, and without it they pin until the host refuses a part, then give up to the same
+reserve back. The host images of the families with a context cache of their own (Gemma 4,
 Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next's) pin their budget
 (`--host-cache-mib`, 8 GiB by default) only while shared GPU memory keeps 1 GiB for later pins.
 On Windows and WSL2, Qwen3.8-Flash-Next's family pins pages when it stores or restores images.

@@ -1,12 +1,14 @@
 #pragma once
 
-// SM120 BF16 GDN gating projection for the two exact registered geometries:
+// BF16 GDN gating projection, with two geometries fixed at compile time and one that reads its
+// heads and hidden width at run time:
 //
 //   Qwen3.6-27B:     a/b = W[48,5120] @ x[5120,T]
 //   Qwen3.6-35B-A3B: a/b = W[32,2048] @ x[2048,T]
+//   any other:       a/b = W[H,D] @ x[D,T], H a multiple of 16 and D of 128
 //
 // A CTA computes the same 16 output rows from both weights over 128 (27B) or
-// 64 (35B) tokens.
+// 64 (the others) tokens.
 // Split-K routes use a tuned eight- or sixteen-warp specialization and an
 // in-kernel cooperative grid reduction; the unsplit long-context route uses
 // eight warps for more independent MMA accumulators. One cooperative launch remains fused, while
@@ -48,6 +50,13 @@ struct Bf16Gdn35Geometry {
     static constexpr int kBlockN = 64;
 };
 
+// Every other width: the launch passes the heads and the hidden width (Qwen3.5's 0.8B to 9B).
+struct Bf16GdnRuntimeGeometry {
+    static constexpr int kHeads  = 0;
+    static constexpr int kHidden = 0;
+    static constexpr int kBlockN = 64;
+};
+
 static_assert(Bf16Gdn27Geometry::kHidden % kBf16GdnBlockK == 0);
 static_assert(Bf16Gdn35Geometry::kHidden % kBf16GdnBlockK == 0);
 
@@ -60,17 +69,18 @@ __global__ __launch_bounds__(Warps * 32, 1) void bf16_gdn_gating_proj_gemm_mma_k
     const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ a_weight,
     const __nv_bfloat16* __restrict__ b_weight, const float* __restrict__ A_log,
     const float* __restrict__ dt_bias, float* __restrict__ partial, float* __restrict__ g,
-    float* __restrict__ beta, std::int32_t t) {
-    constexpr int kBf16GdnHeads       = Geometry::kHeads;
-    constexpr int kBf16GdnHidden      = Geometry::kHidden;
-    constexpr int kBf16GdnBlockN      = Geometry::kBlockN;
-    constexpr int kBf16GdnLogicalRows = 2 * kBf16GdnHeads;
-    constexpr int kBf16GdnKTiles      = kBf16GdnHidden / kBf16GdnBlockK;
-    static_assert(SplitK >= 1 && kBf16GdnKTiles % SplitK == 0,
+    float* __restrict__ beta, std::int32_t t, std::int32_t heads, std::int32_t hidden) {
+    // Constants for the fixed geometries, whose launches pass the same numbers.
+    const int kBf16GdnHeads       = Geometry::kHeads != 0 ? Geometry::kHeads : heads;
+    const int kBf16GdnHidden      = Geometry::kHidden != 0 ? Geometry::kHidden : hidden;
+    constexpr int kBf16GdnBlockN  = Geometry::kBlockN;
+    const int kBf16GdnLogicalRows = 2 * kBf16GdnHeads;
+    const int kBf16GdnKTiles      = kBf16GdnHidden / kBf16GdnBlockK;
+    static_assert(SplitK >= 1 && (Geometry::kHidden / kBf16GdnBlockK) % SplitK == 0,
                   "BF16 GDN split-K must divide the exact geometry's K tiles");
     static_assert(Warps == 8 || Warps == 16);
     static_assert(kBf16GdnBlockN % Warps == 0);
-    constexpr int kTilesPerSplit = kBf16GdnKTiles / SplitK;
+    const int kTilesPerSplit     = kBf16GdnKTiles / SplitK;
     constexpr int kKSubtiles     = kBf16GdnBlockK / 16;
     constexpr int kThreads       = Warps * 32;
     constexpr int kWarpN         = kBf16GdnBlockN / Warps;
@@ -110,8 +120,8 @@ __global__ __launch_bounds__(Warps * 32, 1) void bf16_gdn_gating_proj_gemm_mma_k
     // fp64 oracle drops 2.6x at T=3457 and 2.5x at T=4097. Breaking the single dependency chain
     // in two additionally exposes instruction-level parallelism the MMA pipeline was stalling
     // on, so the route also got faster. a_head and b_head fold away on the cooperative routes.
-    constexpr int kFirstHalfTiles = kTilesPerSplit / 2;
-    static_assert(SplitK > 1 || kTilesPerSplit % 2 == 0,
+    const int kFirstHalfTiles = kTilesPerSplit / 2;
+    static_assert(SplitK > 1 || (Geometry::kHidden / kBf16GdnBlockK) % 2 == 0,
                   "unsplit pairwise accumulation needs an even K-tile count");
     float a_head[kBf16GdnMFragments][kNFragments][4] = {};
     float b_head[kBf16GdnMFragments][kNFragments][4] = {};

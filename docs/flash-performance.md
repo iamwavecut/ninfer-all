@@ -301,8 +301,9 @@ build) answered the Python and blue-sky prompts twice and a 31,865-token prompt 
 | 29 | 92.3, 85.2, 76.5, 92.6, 86.7 | 13 of 271 |
 
 Every answer was equal. Here 22 threads decoded 3-8% faster than 15, where the first host gained
-nothing past 16. The default is one thread per physical core, one usable CPU in eight staying
-free; `--expert-cpu-threads` tunes a host.
+nothing past 16. The default is one thread per physical core with one usable CPU in eight left free,
+and [under a quota](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#cpu-threads-under-a-quota) up to 24 threads or the quota's share of the cores, whichever is more: 24 on
+the second host and 30 on the first.
 
 ### The expert tier's paced rounds on one RTX 4090
 

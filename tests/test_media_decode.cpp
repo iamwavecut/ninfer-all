@@ -10,6 +10,7 @@
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <fstream>
 #include <functional>
 #include <iostream>
@@ -423,7 +424,67 @@ void test_unlisted_formats_are_refused() {
     expect_invalid_media([&] { (void)decode::decode_image(tiff, {}); }, "pixels.tiff");
 }
 
+// A text that names other files is no media: an FFmpeg that knows playlists would open the picture
+// it names in the working directory.
+void test_playlists_are_refused() {
+    namespace decode                      = ninfer::media::decode;
+    const std::vector<std::uint8_t> image = read_fixture("pixels.png");
+    {
+        std::ofstream file("playlist-picture.png", std::ios::binary);
+        file.write(reinterpret_cast<const char*>(image.data()), std::streamsize(image.size()));
+    }
+    for (const std::string_view text :
+         {"ffconcat version 1.0\nfile playlist-picture.png\n",
+          "#EXTM3U\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nplaylist-picture.png\n#EXT-X-ENDLIST\n",
+          "v=0\no=- 0 0 IN IP4 127.0.0.1\ns=x\nc=IN IP4 127.0.0.1\nt=0 0\n"
+          "m=video 50000 RTP/AVP 96\na=rtpmap:96 H264/90000\n"}) {
+        const std::vector<std::uint8_t> bytes(text.begin(), text.end());
+        expect_invalid_media([&] { (void)decode::decode_image(bytes, {}); }, text.substr(0, 8));
+        expect_invalid_media([&] { (void)decode::decode_video(bytes, {}, 6.0, 1, 64); },
+                             text.substr(0, 8));
+    }
+    std::remove("playlist-picture.png");
+}
+
 #endif // _WIN32
+
+#ifndef _WIN32
+
+// A transparent picture lies over white, as a page shows it: the color that a file stores under its
+// clear pixels, mostly black, is none of the picture.
+void test_transparent_pictures() {
+    // Black clear and half clear, one opaque color, and that color a quarter opaque; twice.
+    constexpr std::string_view rgba = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAYAAAB/"
+                                      "qH1jAAAAGElEQVR42mNkgICGExoB9QwMDI5MDGgAADtaAoTzmfwg"
+                                      "AAAAAElFTkSuQmCC";
+    constexpr std::string_view gray = "iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAQAAADVobXoAAAAFElEQVR42mNg"
+                                      "YGBoiPkf48DEAAUAHjgCej4VXlcAAAAA"
+                                      "SUVORK5CYII=";
+    constexpr std::string_view webp =
+        "UklGRiYAAABXRUJQVlA4TBkAAAAvA0AAEB8wKIM8UAIBQroz0gLAj1DaiP4HAA==";
+    // The clear color of a palette and the opaque one, four times.
+    constexpr std::string_view gif =
+        "R0lGODlhBAACAIEAAAAAAMgoUAAAAAAAACH5BAEAAAAALAAAAAAEAAIAAAgIAAEEEEgwQEAAOw==";
+    using Pixels = std::array<std::array<int, 3>, 4>;
+    const Pixels color{{{255, 255, 255}, {127, 127, 127}, {200, 40, 80}, {241, 201, 211}}};
+    const auto check = [](std::string_view encoded, const Pixels& pixels, std::string_view what) {
+        const auto image = ninfer::media::decode::decode_image(decode_base64(encoded), {});
+        if (image.width != 4 || image.height != 2) {
+            throw std::runtime_error(std::string(what) + ": dimensions mismatch");
+        }
+        for (int y = 0; y < 2; ++y) {
+            for (int x = 0; x < 4; ++x) { expect_pixel(image, x, y, pixels[x], 0, what); }
+        }
+    };
+    check(rgba, color, "transparent PNG");
+    check(webp, color, "transparent WebP");
+    check(gray, {{{255, 255, 255}, {127, 127, 127}, {92, 92, 92}, {214, 214, 214}}},
+          "transparent gray PNG");
+    check(gif, {{{255, 255, 255}, {200, 40, 80}, {255, 255, 255}, {200, 40, 80}}},
+          "transparent GIF");
+}
+
+#endif
 
 #if !defined(_WIN32) || defined(NINFER_MEDIA_NATIVE_PNG)
 // A TIFF block of one orientation entry, in either byte order.
@@ -758,8 +819,10 @@ int main() {
         test_display_matrix();
         test_listed_image_formats();
         test_listed_netpbm_formats();
+        test_transparent_pictures();
         test_exif_orientation(read_fixture("pixels.png"));
         test_unlisted_formats_are_refused();
+        test_playlists_are_refused();
 #endif
 #ifdef NINFER_MEDIA_NATIVE_PNG
         test_png_decoders();

@@ -12,6 +12,7 @@
 #include "models/expert_parallel.h"
 #include "models/hy4_flash/config.h"
 #include "models/hy4_flash/engram.h"
+#include "models/qwen3_5/auxiliary_replicas.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/model.h"
 #include "models/qwen3_5/weights.h"
@@ -64,6 +65,8 @@ struct MoeWeights {
     // Set where the gate and up rows lie in two banks; gate_up is then the gate rows' bank.
     std::optional<WeightId> up;
     std::vector<WeightId> gate_up_shares, up_shares, down_shares;
+    // The input bases of STQ banks.
+    std::optional<qwen3_5::RpbhUse> gate_up_basis, down_basis;
 };
 
 struct LayerWeights {
@@ -128,6 +131,10 @@ public:
     [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
     [[nodiscard]] ops::WeightInput input(WeightId id) const;
+    // The tables of an STQ bank's input basis on device `rank`.
+    [[nodiscard]] RpbhInput input_basis(const qwen3_5::RpbhUse& basis, std::size_t rank) const {
+        return replicas_.rpbh_input(bound_, basis, rank);
+    }
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
     [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept {
@@ -144,6 +151,7 @@ private:
     TextConfig config_;
     TextWeights weights_;
     std::vector<BoundWeight> bound_;
+    qwen3_5::AuxiliaryReplicas replicas_; // of the STQ input bases, for the other ranks' experts
     FrontendResources resources_;
     InstanceInfo info_;
     ExpertResidency expert_residency_ = ExpertResidency::Device;
@@ -162,6 +170,7 @@ private:
 
 [[nodiscard]] std::vector<double> default_expert_split(const artifact::Reader& reader,
                                                        std::span<const std::uint64_t> free_bytes,
-                                                       std::span<const double> speed);
+                                                       std::span<const double> speed,
+                                                       std::optional<std::uint64_t> reserve = {});
 
 } // namespace ninfer::models::hy4_flash

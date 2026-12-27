@@ -147,7 +147,7 @@ int main(int argc, char** argv) {
                         }
                         fast.collect_fixed(dst, l.n, mask, root);
                     } else {
-                        for (void* p : stage.collect(bytes, slot, root))
+                        for (void* p : stage.collect(root))
                             parts.push_back(static_cast<const U*>(p));
                     }
                     gguf::add_fixed_parts(y, parts.data(), int(parts.size()), l.n, root);

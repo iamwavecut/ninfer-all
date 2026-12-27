@@ -301,6 +301,10 @@ public:
                 } else {
                     out.gate_up = ops::prepare_linear_weight(gate);
                     out.up      = ops::prepare_linear_weight(up);
+                    if (is_stq(out.gate_up.weight.qtype) || is_stq(out.up->weight.qtype)) {
+                        throw std::invalid_argument(
+                            "STQ gate and up projections must be the rows of one stored matrix");
+                    }
                 }
                 out.down = rotated_linear(w.down);
                 // A tensor-parallel rank holds gate and up as two parents: its share of the 17408
@@ -391,7 +395,9 @@ public:
                         const auto& uses = model_.weight(id).uses;
                         if (uses.size() != 1 || uses[0].policy != ops::LinearPolicy::AllowA4 ||
                             !uses[0].activation_input_divisor) {
-                            throw std::invalid_argument("streamed NVFP4 experts require AllowA4");
+                            throw std::invalid_argument(
+                                "SparseMoe: NVFP4 experts need an sm_120a GPU (RTX 50 series or "
+                                "RTX PRO Blackwell) and AllowA4 on every expert input");
                         }
                         if (id == e.down) {
                             if (!down_divisor) { down_divisor = uses[0].activation_input_divisor; }
@@ -895,7 +901,7 @@ Parameters::Parameters(const Model& source) : model(source) {
     if (text.token_embedding.qtype == QType::T2_G128_FP16 ||
         text.token_embedding.qtype == QType::GGUF_PTQ1_0) {
         // A ternary checkpoint (PrismML's T2 or PTQ1_0 rows) stores its token table rotated by the
-        // same hidden-width signs as every 5120-wide input, the output head's among them; the
+        // same hidden-width signs as every hidden-wide input, the output head's among them; the
         // table has no Use of its own.
         if (!rotated(text.output_head.hadamard_signs) ||
             text.output_head.hadamard_signs.ne[0] != text.token_embedding.k) {

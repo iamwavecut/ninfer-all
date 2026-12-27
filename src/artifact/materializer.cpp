@@ -763,12 +763,14 @@ UploadTotals clear_device_objects(const MaterializationPlan& plan,
 // Where the pinned block holds each placement it keeps: every placement that must be pinned at its
 // plan offset, then the Residency::PinnedOrFiles ones in order while they fit the memory the host
 // has available and MaterializeOptions::files_after_bytes, or without that cap, on Windows and
-// WSL2, what the process may still pin for its GPUs less pinned_headroom() for what startup pins
-// later: an explicit cap replaces that estimate. The latter lie in parts of at least
+// WSL2, what the process may still pin for its GPUs less the mapped block and pinned_headroom() for
+// what startup pins later: an explicit cap replaces that estimate but for the pins the run cannot
+// start without (block_headroom()). The latter lie in parts of at least
 // kPinPartBytes, each starting on a page of its own, so each registers apart and the first part
-// the host refuses ends the block without splitting an object. When they do not all fit and the plan
-// names pieces of them (MaterializationPlan::pinned_pieces), the block takes the leading pieces that
-// fit instead, in the order they are stored: neighbours stay neighbours, read and copied as one run.
+// the host refuses ends the block without splitting an object. When they do not all fit and the
+// plan names pieces of them (MaterializationPlan::pinned_pieces), the block takes the leading
+// pieces that fit instead, in the order they are stored: neighbours stay neighbours, read and
+// copied as one run.
 struct PinnedLayout {
     struct Piece {
         PinnedPiece piece;
@@ -781,6 +783,7 @@ struct PinnedLayout {
     bool fallback = false; // some placement may stay in the files
     PinnedBlockEnd ended_by  = PinnedBlockEnd::Complete;
     std::uint64_t limit_bytes = 0; // the memory figure that ended it
+    std::uint64_t headroom_bytes = 0; // what the block left of it for other pins
     // What the locked block holds (whole objects as pieces from 0), by object, then by begin, at
     // offsets in that block; its end.
     std::vector<Piece> locked;
@@ -791,8 +794,11 @@ constexpr std::uint64_t kPinPartBytes = 1ULL << 30;
 constexpr std::uint64_t kPinPage      = 64ULL << 10; // a multiple of every host page size
 constexpr std::uint64_t kPieceAlign   = 64;          // a cache line
 
-std::uint64_t pinned_headroom(const MaterializeOptions& options) {
-    return checked_add(kPinnedHeadroomBytes, options.later_pins_bytes, "pinned headroom");
+std::uint64_t required_headroom(const MaterializeOptions& options) {
+    return options.required_pins_bytes == 0
+               ? 0
+               : checked_add(kRequiredPinMarginBytes, options.required_pins_bytes,
+                             "required pinned headroom");
 }
 
 PinnedLayout lay_out_pinned_block(const Reader& reader, const MaterializationPlan& plan,
@@ -829,10 +835,12 @@ PinnedLayout lay_out_pinned_block(const Reader& reader, const MaterializationPla
     out.fallback = true;
     constexpr std::uint64_t kNone = std::numeric_limits<std::uint64_t>::max();
     const auto available          = available_host_memory_bytes();
-    const auto pinnable           = options.files_after_bytes
-                                        ? std::nullopt
-                                        : pinnable_host_memory_bytes(device);
-    const std::uint64_t headroom  = pinned_headroom(options);
+    const auto block              = block_headroom(options);
+    const auto pinnable           = block ? pinnable_host_memory_bytes(device) : std::nullopt;
+    // The mapped block is pinned before this one.
+    const std::uint64_t headroom =
+        checked_add(block.value_or(0), plan.mapped_capacity_bytes, "pinned headroom");
+    out.headroom_bytes = headroom;
     const std::uint64_t pinnable_limit =
         !pinnable              ? kNone
         : *pinnable > headroom ? *pinnable - headroom
@@ -926,8 +934,9 @@ PinnedLayout lay_out_pinned_block(const Reader& reader, const MaterializationPla
 
 // The pinned block (lay_out_pinned_block), then the locked block: the placements or pieces the
 // pinned one leaves, in the same order, while they fit MaterializeOptions::locked_after_bytes and
-// the host's available memory past the pinned block less kLockedHeadroomBytes. Its pieces lie in
-// the order they are stored, neighbours next to each other.
+// the host's available memory past the pinned and mapped blocks less kLockedHeadroomBytes or, where
+// that is more, the required pins with their margin. Its pieces lie in the order they are stored,
+// neighbours next to each other.
 PinnedLayout lay_out_pinned(const Reader& reader, const MaterializationPlan& plan,
                             const MaterializeOptions& options, const DeviceContext& device) {
     PinnedLayout out = lay_out_pinned_block(reader, plan, options, device);
@@ -943,10 +952,11 @@ PinnedLayout lay_out_pinned(const Reader& reader, const MaterializationPlan& pla
     }
     constexpr std::uint64_t kNone = std::numeric_limits<std::uint64_t>::max();
     const auto available          = available_host_memory_bytes();
-    const std::uint64_t room =
-        available && *available > out.end && *available - out.end > kLockedHeadroomBytes
-            ? *available - out.end - kLockedHeadroomBytes
-            : 0;
+    // The mapped block and the pinned one take their memory first, the required pins later.
+    const std::uint64_t held =
+        checked_add(checked_add(out.end, plan.mapped_capacity_bytes, "locked Host room"),
+                    std::max(kLockedHeadroomBytes, required_headroom(options)), "locked Host room");
+    const std::uint64_t room   = available && *available > held ? *available - held : 0;
     const std::uint64_t budget = std::min(room, options.locked_after_bytes.value_or(kNone));
     std::uint64_t taken = 0;
     std::size_t count   = 0;
@@ -973,6 +983,17 @@ PinnedLayout lay_out_pinned(const Reader& reader, const MaterializationPlan& pla
 }
 
 } // namespace
+
+std::uint64_t pinned_headroom(const MaterializeOptions& options) {
+    return checked_add(std::max(kPinnedHeadroomBytes, required_headroom(options)),
+                       options.later_pins_bytes, "pinned headroom");
+}
+
+std::optional<std::uint64_t> block_headroom(const MaterializeOptions& options) {
+    if (!options.files_after_bytes) { return pinned_headroom(options); }
+    if (options.required_pins_bytes == 0) { return std::nullopt; }
+    return required_headroom(options);
+}
 
 const WeightParent& MaterializedArtifact::device_parent(ObjectHandle handle) const {
     if (!has_device(handle)) { throw ArtifactError("object has no device weight backing"); }
@@ -1400,18 +1421,21 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
         pinned = pinned_layout.end;
     } else if (out.pinned_) {
         // Planning preceded the device arenas and mandatory registrations. Use what the process
-        // may pin now too, without overriding an explicit host cap. A part dropped here stays in
-        // the files, like one the driver refuses, but needs no second reserve.
+        // may pin now too, under an explicit host cap for the pins the run cannot start without,
+        // whose margin takes what changed since. A part dropped here stays in the files, like one
+        // the driver refuses, but needs no second reserve.
         const std::uint64_t headroom = pinned_headroom(options);
-        if (!options.files_after_bytes) {
+        if (block_headroom(options)) {
             if (const auto room = pinnable_host_memory_bytes(device)) {
-                const auto end = pinnable_prefix_bytes(pinned_layout.part_ends,
-                                                       pinned_layout.required_end != 0, *room,
-                                                       headroom);
+                const std::uint64_t left =
+                    options.files_after_bytes ? options.required_pins_bytes : headroom;
+                const auto end = pinnable_prefix_bytes(
+                    pinned_layout.part_ends, pinned_layout.required_end != 0, *room, left);
                 if (end < pinned_layout.end) {
-                    pinned_layout.end         = end;
-                    pinned_layout.ended_by    = PinnedBlockEnd::Pinnable;
-                    pinned_layout.limit_bytes = *room;
+                    pinned_layout.end            = end;
+                    pinned_layout.ended_by       = PinnedBlockEnd::Pinnable;
+                    pinned_layout.limit_bytes    = *room;
+                    pinned_layout.headroom_bytes = left;
                 }
             }
         }
@@ -1430,7 +1454,8 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     out.stats_.pinned_block_end         = pinned < pinned_layout.end ? PinnedBlockEnd::Refused
                                                                      : pinned_layout.ended_by;
     out.stats_.pinned_block_limit_bytes = pinned < pinned_layout.end ? 0 : pinned_layout.limit_bytes;
-    out.stats_.pinned_headroom_bytes    = pinned_headroom(options);
+    out.stats_.pinned_headroom_bytes =
+        pinned < pinned_layout.end ? pinned_headroom(options) : pinned_layout.headroom_bytes;
     for (std::size_t i = 0; i < plan.pinned_objects.size(); ++i) {
         const auto& placement = plan.pinned_objects[i];
         if (i >= pinned_layout.offsets.size() ||

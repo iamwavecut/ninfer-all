@@ -109,7 +109,7 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
 void candidate_topk(const Tensor& logits, std::int32_t valid_rows, Tensor& candidate_ids,
                     Tensor& candidate_scores, WorkspaceArena& workspace, cudaStream_t stream);
 
-// A BF16 vocabulary shard [rows,U] contributes a list of 16 score/id pairs per column.
+// A BF16 or FP32 vocabulary shard [rows,U] contributes a list of 16 score/id pairs per column.
 // The first valid_rows rows carry global ids starting at first_id. A shard may contain only
 // padding. The opaque I64 [16,U] entries preserve the represented score and distinguish a
 // vacant slot from a real negative infinity. Workspace size is the same as for candidate_topk.

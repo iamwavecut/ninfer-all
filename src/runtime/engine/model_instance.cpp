@@ -81,6 +81,12 @@ void validate_options(const EngineOptions& options) {
     default:
         throw std::invalid_argument("Engine kv_capacity mode is invalid");
     }
+    if (options.vision_max_merged_tokens != 0 &&
+        options.vision_min_merged_tokens > options.vision_max_merged_tokens) {
+        throw std::invalid_argument(
+            "--vision-min-merged " + std::to_string(options.vision_min_merged_tokens) +
+            " exceeds --vision-max-merged " + std::to_string(options.vision_max_merged_tokens));
+    }
     if (options.suspend.enabled) {
         if (options.wddm_evictable_budget) {
             throw std::invalid_argument(
@@ -222,8 +228,8 @@ load_engine_steering(const EngineOptions& options, const models::qwen3_5::TextCo
 
 // Everything the bytes of a persisted hybrid Host tier depend on besides its geometry (which the
 // file records itself): the exact artifact, its execution signature, the KV and speculative
-// formats, RoPE scaling, the control vectors and the product binary's build identity. Any
-// difference makes the saved state meaningless, so the file is ignored.
+// formats, RoPE scaling, the control vectors, --kv-recall and the product binary's build identity.
+// Any difference makes the saved state meaningless, so the file is ignored.
 std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::string& signature,
                                      const std::string& control_vectors) {
     std::error_code error;
@@ -241,6 +247,9 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
            std::to_string(options.rope_scaling_original_context);
     out += ";build=" + options.context_cache.hybrid.persistent_identity;
     if (!control_vectors.empty()) { out += ";control=" + control_vectors; }
+    if (options.kv_recall.enabled()) {
+        out += ";recall=" + std::to_string(options.kv_recall.tokens);
+    }
     if (!options.loop_depth.adapter.empty()) {
         const auto& adapter     = options.loop_depth.adapter;
         const auto adapter_size = std::filesystem::file_size(adapter, error);
@@ -315,9 +324,9 @@ std::vector<std::size_t> free_bytes_by_rank(const DeviceContext& device, std::si
 }
 
 // Disk-tier pages are keyed by token digests, which say nothing about the weights that produced
-// them: each artifact, each set of control vectors run with it and each DSpine drafter beside it
-// (whose ring every StateImage holds) gets its own directory so one model can never restore
-// another's KV or drafter state.
+// them: each artifact, each set of control vectors run with it, each DSpine drafter beside it
+// (whose ring every StateImage holds) and each --kv-recall gets its own directory so one model can
+// never restore another's KV or drafter state.
 EngineOptions artifact_scoped_disk_tier(const EngineOptions& options,
                                         const artifact::ArtifactId& artifact,
                                         const std::string& control_vectors,
@@ -332,6 +341,9 @@ EngineOptions artifact_scoped_disk_tier(const EngineOptions& options,
     }
     if (!control_vectors.empty()) { name += "_control_" + control_vectors; }
     if (!drafter.empty()) { name += "_dspine_" + drafter; }
+    if (options.kv_recall.enabled()) {
+        name += "_recall_" + std::to_string(options.kv_recall.tokens);
+    }
     scoped.context_cache.disk_kv_path /= name;
     return scoped;
 }
@@ -621,6 +633,7 @@ ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
            .media_live_bytes         = options.media_live_bytes,
            .media_preprocess_threads = options.media_preprocess_threads,
            .vision_max_merged_tokens = options.vision_max_merged_tokens,
+           .vision_min_merged_tokens = options.vision_min_merged_tokens,
            .thinking_budget_message  = options.thinking_budget_message,
            .ngram_sources_enabled    = options.speculative.ngram_draft_tokens != 0,
            .ngram_archive_enabled    = options.speculative.ngram_archive_bytes != 0,
@@ -672,7 +685,8 @@ void install_device_route_profile_on(const EngineOptions& options, int device) {
     if (!calibrate) {
         try {
             profile = find_device_route_profile(
-                hardware_class, multiprocessors, path, route_catalog, [&](const std::string& line) {
+                hardware_class, multiprocessors, props.memoryBusWidth, path, route_catalog,
+                [&](const std::string& line) {
                     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning, "%s",
                                        line.c_str());
                 });
@@ -704,7 +718,8 @@ void install_device_route_profile_on(const EngineOptions& options, int device) {
         }
         // Keys calibration does not measure (the unified/* switches of the other formats) keep
         // the compiled table's routes.
-        const auto compiled = compiled_device_route_profile(hardware_class, multiprocessors);
+        const auto compiled =
+            compiled_device_route_profile(hardware_class, multiprocessors, props.memoryBusWidth);
         profile = compiled ? layer_device_route_profiles(entry.profile, *compiled) : entry.profile;
     }
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
@@ -881,9 +896,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     // the device cache of host or disk experts, which takes what automatic KV leaves
     // (expert_admission.h). Any other automatic pool stops at --max-context per request. A draft
     // step gathers its token's row over the bus on its round's critical path (MTP with 3 drafts
-    // decoded 0.15% to 0.39% slower), so drafting keeps the table on the device unless more than
-    // kMaximumSpeculativeRows requests may run: rounds past that run without drafts, and their KV
-    // takes the table's memory.
+    // decoded 0.15% to 0.39% slower), so one drafting request keeps the table on the device;
+    // several leave its memory to their KV.
     if (options.embedding_residency == EmbeddingResidency::Auto) {
         const bool automatic_kv = options.kv_capacity.mode == KvCapacityMode::Automatic;
         const bool kv_fills_memory =
@@ -894,7 +908,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
               options.expert_cache_bytes.value_or(1) != 0));
         const bool drafts = (options.speculative.backend != SpeculativeBackend::None ||
                              options.speculative.lookup_ngram != 0) &&
-                            options.max_concurrency <= kMaximumSpeculativeRows;
+                            options.max_concurrency == 1;
         options.embedding_residency =
             kv_fills_memory && !drafts &&
                     models::qwen3_5::host_embedding_suits(reader, models::load_options(options))
@@ -1077,6 +1091,47 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         device.synchronize();
         options.tensor_split = std::move(*refit);
     }
+    // One request with host or disk experts on one device: a prompt step carries every expert its
+    // tokens route to and the device does not hold over the bus or off the drive once, so steps of
+    // several pieces (TextParameters::prompt_piece) carry them for more tokens. The pieces keep the
+    // arithmetic and its workspace; the Engine holds the steps to a few seconds (PromptStepPacing).
+    // The longer chunk's rows take some memory of the expert cache. Where they would push the
+    // context asked for off the device, or a bank of a whole layer's experts, the chunk stays one
+    // piece.
+    std::optional<std::uint32_t> one_piece;
+    std::int64_t banks_held = 0;
+    if (requested.prefill_chunk == 0 && options.expert_residency != ExpertResidency::Device &&
+        options.max_concurrency == 1 && free_by_rank.size() == 1 &&
+        instance->parameters.text.prompt_piece() != 0) {
+        constexpr std::uint64_t kGranule = 2ULL << 20;
+        const std::uint64_t bank =
+            (models::qwen3_5::execution::NativeExpertRuntime::layer_bytes(*instance->model) +
+             kGranule - 1U) /
+            kGranule * kGranule;
+        // The banks, two at most, that fit beside one context's KV, the expert cache asked for and
+        // the memory the delivery leaves free.
+        const auto banks = [&]() -> std::int64_t {
+            const auto& curve = planner->capacity_curve();
+            const std::int64_t spare =
+                kv_capacity_spare(options.kv_capacity, curve,
+                                  (options.max_context + curve.main_page_tokens - 1U) /
+                                      curve.main_page_tokens,
+                                  free_by_rank.front())
+                    .front() -
+                static_cast<std::int64_t>((512ULL << 20) + options.expert_cache_bytes.value_or(0));
+            return spare < 0 ? 0
+                             : std::min<std::int64_t>(2, spare / static_cast<std::int64_t>(bank));
+        };
+        banks_held                 = banks();
+        const std::uint32_t narrow = std::exchange(options.prefill_chunk, 16384U);
+        plan_sequences();
+        if (banks_held != 0 && banks() == banks_held) {
+            one_piece = narrow;
+        } else {
+            options.prefill_chunk = narrow;
+            plan_sequences();
+        }
+    }
     // --max-concurrency auto: the most requests, up to the count asked for, whose recurrent states
     // and one --max-context KV window each fit beside the weights (with an explicit KV capacity,
     // whose windows it holds), the default hybrid snapshot slots yielding as they do to KV.
@@ -1206,7 +1261,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         const auto& curve             = planner->capacity_curve();
         const std::size_t granularity = vmm::granularity(device.device);
         const std::uint64_t step      = curve.bytes_per_additional_main_page_group;
-        if (shape.planes == 0 || granularity == 0 || step == 0 || step != shape.page_bytes) {
+        if (shape.planes == 0 || granularity == 0 || step == 0 ||
+            step != shape.page_bytes + shape.device_page_bytes) {
             throw std::invalid_argument(
                 "--kv-host-mib needs one device with CUDA virtual memory management and no "
                 "full-attention draft layers");
@@ -1221,15 +1277,12 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
             throw std::invalid_argument(
                 "--kv-host-mib: the device lacks room for the Program beside its KV pages");
         }
-        // Main pages the device holds beside the slack: what stays device memory.
-        const std::int64_t device_pages =
-            static_cast<std::int64_t>(curve.minimum_main_page_groups) +
-            (free >= fixed ? static_cast<std::int64_t>((free - fixed) / step)
-                           : -static_cast<std::int64_t>((fixed - free + step - 1) / step));
+        KvHostTierRoom room{.device_bytes = free + curve.minimum_main_page_groups * step - fixed,
+                            .page_bytes   = shape.page_bytes,
+                            .device_page_bytes = shape.device_page_bytes};
         const std::uint64_t context_pages =
             (std::uint64_t(options.max_context) + curve.main_page_tokens - 1U) /
             curve.main_page_tokens;
-        std::uint64_t budget_pages = 0;
         if (options.kv_host_tier.automatic) {
             // Pinned host memory left once the hybrid cache's Host tier and the media caches
             // have theirs, less the headroom every pinned allocation keeps.
@@ -1248,31 +1301,28 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                                   (options.enable_vision ? std::uint64_t(options.media_cache_bytes) +
                                                                options.media_live_bytes
                                                          : 0U);
-            budget_pages = *available > taken ? (*available - taken) / step : 0;
+            room.budget_pages = *available > taken ? (*available - taken) / shape.page_bytes : 0;
         } else {
-            budget_pages = options.kv_host_tier.bytes / step;
+            room.budget_pages = options.kv_host_tier.bytes / shape.page_bytes;
         }
-        std::uint64_t target_pages =
+        const std::uint64_t target_pages =
             options.kv_capacity.mode == KvCapacityMode::Explicit
                 ? (std::uint64_t(options.kv_capacity.explicit_tokens) + curve.main_page_tokens -
-                   1U) / curve.main_page_tokens + curve.resident_main_pages
+                   1U) / curve.main_page_tokens +
+                      curve.resident_main_pages
             : options.kv_host_tier.automatic
                 ? context_pages * options.max_concurrency + curve.resident_main_pages
-                : static_cast<std::uint64_t>(std::max<std::int64_t>(device_pages, 0)) +
-                      budget_pages;
-        target_pages = std::min<std::uint64_t>(target_pages, curve.maximum_main_page_groups);
-        const std::uint64_t held = static_cast<std::uint64_t>(std::max<std::int64_t>(device_pages, 0));
-        if (target_pages > held) {
-            if (device_pages <= 0) {
-                throw std::invalid_argument(
-                    "--kv-host-mib: the device holds no KV page beside the Program");
-            }
-            const std::uint64_t host = std::min(target_pages - held, budget_pages);
-            if (host > 0) {
-                kv_host_pages   = static_cast<std::uint32_t>(host);
-                kv_device_pages = held;
-                free_by_rank.front() += host * step - slack;
-            }
+                : curve.maximum_main_page_groups;
+        const KvHostSplit split = split_kv_pool(
+            room, std::min(target_pages, std::uint64_t(curve.maximum_main_page_groups)));
+        if (split.device_pages == 0) {
+            throw std::invalid_argument(
+                "--kv-host-mib: the device holds no KV page beside the Program");
+        }
+        if (split.host_pages != 0) {
+            kv_host_pages   = static_cast<std::uint32_t>(split.host_pages);
+            kv_device_pages = split.device_pages;
+            free_by_rank.front() += split.host_pages * shape.page_bytes - slack;
         }
         if (kv_host_pages == 0) {
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
@@ -1280,6 +1330,27 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         }
     }
     auto resolution = resolve_capacity();
+    if (options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None &&
+        options.max_concurrency > 1 && options.kv_capacity.mode == KvCapacityMode::Automatic &&
+        !options.kv_host_tier.enabled()) {
+        // The pool without drafts, whose weights would leave it a little more still.
+        const std::uint64_t undrafted =
+            resolve_kv_capacity(
+                options.kv_capacity,
+                models::qwen3_5::make_sequence_planner(instance->parameters, device, options,
+                                                       graft_main_pages, /*without_drafts=*/true)
+                    .capacity_curve(),
+                free_by_rank.front(), std::span<const std::size_t>(free_by_rank).subspan(1))
+                .resolved_tokens;
+        if (!drafts_leave_kv(resolution.resolved_tokens, undrafted,
+                             std::uint64_t(options.max_concurrency) * options.max_context)) {
+            throw KvCapacityShortage("they leave a KV pool of " +
+                                     std::to_string(resolution.resolved_tokens) + " tokens for " +
+                                     std::to_string(options.max_concurrency) +
+                                     " requests, against " +
+                                     std::to_string(undrafted) + " without them");
+        }
+    }
     if (kv_host_pages != 0) {
         // The pages beyond what the device holds: fewer when the pool's maximum capped the plan.
         const std::uint64_t resolved = resolution.main_page_groups;
@@ -1291,35 +1362,55 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         // Price startup with the real allocations before the KV plan is finalized: the delivery
         // keeps free what the runtime reserves (expert_admission.h decides how much KV that is),
         // and automatic KV then resolves on what the cache left.
-        std::vector<std::uint64_t> reserved{resolution.runtime_reservation_bytes};
-        reserved.insert(reserved.end(), resolution.extra_rank_reservation_bytes.begin(),
-                         resolution.extra_rank_reservation_bytes.end());
-        const bool automatic_kv = options.kv_capacity.mode == KvCapacityMode::Automatic;
-        const std::uint64_t headroom =
-            automatic_kv ? options.kv_capacity.automatic_headroom_bytes : 0;
-        const auto& curve = planner->capacity_curve();
-        reserved[0] = models::qwen3_5::native_expert_runtime_reservation(
-            automatic_kv, options.expert_cache_bytes, reserved[0],
-            curve.minimum_device_reservation_bytes) + headroom;
-        for (std::size_t rank = 1; rank < reserved.size(); ++rank) {
-            reserved[rank] = models::qwen3_5::native_expert_runtime_reservation(
-                automatic_kv, options.expert_cache_bytes, reserved[rank],
-                curve.extra_ranks[rank - 1].minimum_device_reservation_bytes) + headroom;
+        const auto deliver = [&] {
+            std::vector<std::uint64_t> reserved{resolution.runtime_reservation_bytes};
+            reserved.insert(reserved.end(), resolution.extra_rank_reservation_bytes.begin(),
+                            resolution.extra_rank_reservation_bytes.end());
+            const bool automatic_kv = options.kv_capacity.mode == KvCapacityMode::Automatic;
+            const std::uint64_t headroom =
+                automatic_kv ? options.kv_capacity.automatic_headroom_bytes : 0;
+            const auto& curve = planner->capacity_curve();
+            reserved[0]       = models::qwen3_5::native_expert_runtime_reservation(
+                                    automatic_kv, options.expert_cache_bytes, reserved[0],
+                                    curve.minimum_device_reservation_bytes) +
+                                headroom;
+            for (std::size_t rank = 1; rank < reserved.size(); ++rank) {
+                reserved[rank] = models::qwen3_5::native_expert_runtime_reservation(
+                                     automatic_kv, options.expert_cache_bytes, reserved[rank],
+                                     curve.extra_ranks[rank - 1].minimum_device_reservation_bytes) +
+                                 headroom;
+            }
+            // The routing profile given, else the one recorded on this family's release.
+            models::qwen3_5::execution::NativeExpertProfile profile;
+            const auto widths =
+                models::qwen3_5::execution::NativeExpertRuntime::widths(*instance->model);
+            profile.counts = models::expert_profile(
+                options.hybrid_experts.routing_profile, instance->model->info().base_artifact_id,
+                "qwen3.5-moe", widths, instance->model->info().expert_counts);
+            profile.record   = options.hybrid_experts.record_profile;
+            profile.artifact = instance->model->info().base_artifact_id;
+            return std::make_unique<models::qwen3_5::execution::NativeExpertRuntime>(
+                *instance->model, device, reserved, options.expert_cache_bytes, std::move(profile),
+                models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,
+                                                            options.hybrid_experts.cpu_threads},
+                ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct},
+                options.cuda_graph_mode == CudaGraphMode::On);
+        };
+        try {
+            experts = deliver();
+        } catch (const DeviceMemoryExhausted&) {
+            if (!one_piece) { throw; }
         }
-        // The routing profile given, else the one recorded on this family's release.
-        models::qwen3_5::execution::NativeExpertProfile profile;
-        const auto widths = models::qwen3_5::execution::NativeExpertRuntime::widths(*instance->model);
-        profile.counts = models::expert_profile(options.hybrid_experts.routing_profile,
-                                                instance->model->info().base_artifact_id, "qwen3.5-moe",
-                                                widths, instance->model->info().expert_counts);
-        profile.record   = options.hybrid_experts.record_profile;
-        profile.artifact = instance->model->info().base_artifact_id;
-        experts          = std::make_unique<models::qwen3_5::execution::NativeExpertRuntime>(
-            *instance->model, device, reserved, options.expert_cache_bytes, std::move(profile),
-            models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,
-                                                        options.hybrid_experts.cpu_threads},
-            ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct},
-            options.cuda_graph_mode == CudaGraphMode::On);
+        if (one_piece && experts && std::int64_t(experts->memory(0).banks) < banks_held) {
+            experts.reset();
+        }
+        if (!experts) {
+            // The rows of the wider chunk took what a bank needed after all.
+            options.prefill_chunk = *one_piece;
+            plan_sequences();
+            resolution = resolve_capacity();
+            experts    = deliver();
+        }
         experts->set_route_bias(options.hybrid_experts.route_bias,
                                 options.hybrid_experts.route_bias_prompts);
         if (const std::string cpu = experts->cpu_description(); !cpu.empty()) {

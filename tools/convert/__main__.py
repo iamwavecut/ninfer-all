@@ -30,8 +30,10 @@ from .edge0 import Edge0Pack, with_latent_moe
 from .recipe import Recipe
 from .sources.gguf import GGUFFile, open_gguf
 from .sources.lora import LoraSource
+from .sources.orbitquant import ExpertPack
 from .sources.safetensors import SafetensorsSource
 from .gguf_blocks import RECIPES as GGUF_RECIPES
+from .orbitquant import RECIPES as ORBITQUANT_RECIPES
 from .gemma4 import ARCHITECTURES as GEMMA4_ARCHITECTURES
 from .gemma4 import RECIPES as GEMMA4_RECIPES
 from .gemma4 import build_model as build_gemma4
@@ -46,6 +48,11 @@ from .deepseek_v41 import build_model as build_deepseek_v41
 from .inkling2 import ARCHITECTURES as INKLING2_ARCHITECTURES
 from .inkling2 import RECIPES as INKLING2_RECIPES
 from .inkling2 import build_model as build_inkling2
+from .neutrino2 import ARCHITECTURES as NEUTRINO2_ARCHITECTURES
+from .neutrino2 import RECIPES as NEUTRINO2_RECIPES
+from .neutrino2 import WEIGHTS as NEUTRINO2_WEIGHTS
+from .neutrino2 import build_model as build_neutrino2
+from .sources.fermion import FermionSource
 from .muse_glimmer import ARCHITECTURES as MUSE_GLIMMER_ARCHITECTURES
 from .muse_glimmer import RECIPES as MUSE_GLIMMER_RECIPES
 from .muse_glimmer import build_model as build_muse_glimmer
@@ -184,10 +191,11 @@ def _layers(value: str):
 
 
 def _function(value: str):
-    recipes = {**RECIPES, **TERNARY_RECIPES, **GGUF_RECIPES, **QWEN4_EXP_GGUF_RECIPES,
+    recipes = {**RECIPES, **TERNARY_RECIPES, **ORBITQUANT_RECIPES, **GGUF_RECIPES,
+               **QWEN4_EXP_GGUF_RECIPES,
                **EDGE0_RECIPES, **GEMMA4_RECIPES, **FLINT_RECIPES, **DEEPSEEK_V41_RECIPES,
-               **INKLING2_RECIPES, **MUSE_GLIMMER_RECIPES, **HY4_FLASH_RECIPES, **DSPINE_RECIPES,
-               **DEXTER_RECIPES}
+               **INKLING2_RECIPES, **NEUTRINO2_RECIPES, **MUSE_GLIMMER_RECIPES,
+               **HY4_FLASH_RECIPES, **DSPINE_RECIPES, **DEXTER_RECIPES}
     if value in recipes:
         return recipes[value]
     filename, function = _recipe_parts(value)
@@ -235,7 +243,8 @@ def main(argv=None):
         "lora=DIR, a PEFT LoRA adapter merged into the weights of --model while they convert "
         "(the Qwen3.5 core, Qwen3.8-Flash-Next and Qwen4); "
         "for Qwen3.8-Flash-Next pack=FOLDER, an Edge0 release folder, whose skeleton, n-gram table "
-        "and MTP block are the defaults of gguf, ngram and mtp",
+        "and MTP block are the defaults of gguf, ngram and mtp; for Hy4-Flash experts=FOLDER, the "
+        "routed experts of an OrbitQuant calibration in place of the GGUF's",
     )
     parser.add_argument(
         "--components",
@@ -328,14 +337,24 @@ def main(argv=None):
         raise ValueError("select the base source with --model")
     overrides = _pairs(args.resource, "resource")
     with ExitStack() as stack:
-        if args.recipe == "mistral5_mxfp4":
+        if args.recipe in ("mistral5_mxfp4", "mistral5_gguf"):
             from . import mistral5
 
-            if (paths or overrides or args.layers or args.proposal or args.components or
+            if (overrides or args.layers or args.proposal or args.components or
                     args.override or args.ngram_sha256 or args.loop_passes):
-                raise ValueError("Mistral 5 converts text, vision and MTP from --model FOLDER")
-            index = args.model / "consolidated.safetensors.index.json"
-            model = mistral5.build_model(stack.enter_context(SafetensorsSource(index)))
+                raise ValueError("Mistral 5 converts text, vision and MTP from --model FOLDER, or "
+                                 "with mistral5_gguf from its --source files")
+            if args.recipe == "mistral5_gguf":
+                if "gguf" not in paths or set(paths) - {"gguf", "mtp", "mmproj"}:
+                    raise ValueError("mistral5_gguf reads --source gguf=FILE and optionally "
+                                     "--source mtp=FILE and --source mmproj=FILE")
+                files = {name: stack.enter_context(open_gguf(path)) for name, path in paths.items()}
+                model = mistral5.build_gguf_model(args.model, **files)
+            else:
+                if paths:
+                    raise ValueError("mistral5_mxfp4 reads --model FOLDER alone")
+                index = args.model / "consolidated.safetensors.index.json"
+                model = mistral5.build_model(stack.enter_context(SafetensorsSource(index)))
             recipe = Recipe(model)
             mistral5.configure(model, recipe)
             report = convert(
@@ -529,23 +548,75 @@ def main(argv=None):
                     if "gguf" in paths else None)
             engram = (stack.enter_context(GGUFFile(paths["engram"]))
                       if "engram" in paths else None)
+            if "experts" in paths and "text" not in components:
+                raise ValueError("--source experts=FOLDER replaces routed experts of Hy4-Flash's "
+                                 "text component")
+            experts = (stack.enter_context(ExpertPack(paths["experts"]))
+                       if "experts" in paths else None)
             model = build_hy4_flash(base, gguf, components=components, engram=engram,
-                                    resource_overrides=overrides)
+                                    resource_overrides=overrides, experts=experts)
             recipe = Recipe(model)
             hy4_sources = ({"base": base}
                            | ({"gguf": gguf} if gguf is not None else {})
-                           | ({"engram": engram} if engram is not None else {}))
+                           | ({"engram": engram} if engram is not None else {})
+                           | ({"experts": experts} if experts is not None else {}))
             _function(args.recipe)(model, recipe, hy4_sources)
             if args.override:
                 _function(args.override)(model, recipe, hy4_sources)
             source_paths = {"base": {"path": str(args.model)}}
-            for name in ("gguf", "engram"):
+            for name in ("gguf", "engram", "experts"):
                 if name in paths:
                     source_paths[name] = {"path": str(paths[name])}
             report = convert(
                 model, recipe, args.out, name=args.name,
                 provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
                             "sources": source_paths},
+                device=args.device, rows_per_chunk=args.rows_per_chunk,
+                max_file_bytes=args.max_file_bytes,
+                artifact_version=args.artifact_version,
+                progress=lambda index, total, job: print(
+                    f"[{index+1}/{total}] {job.parameters[0]}"
+                    + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
+                    + f": {job.spec.format} {job.spec.shape}", flush=True))
+            print(describe(report), flush=True)
+            return
+        if architectures[0] in NEUTRINO2_ARCHITECTURES:
+            wanted = (args.components or "text").split(",")
+            extras = set(wanted) - {"text"}
+            if (args.layers or wanted[0] != "text" or len(set(wanted)) != len(wanted)
+                    or not extras <= {"vision", "dspark", "dflash2"}
+                    or set(paths) - {"weights", "inkling"} != extras
+                    or ("inkling" in paths) != bool(extras & {"vision", "dspark"})):
+                raise ValueError(f"Neutrino-2 converts its text component from {NEUTRINO2_WEIGHTS} in "
+                                 "--model or from --source weights=FILE. --components text,vision "
+                                 "adds Inkling 2 Mini's vision tower from --source "
+                                 "vision=MMPROJ.gguf, text,dspark its DSpark drafter from --source "
+                                 "dspark=DRAFTER.gguf, both with --source inkling=DIR, the folder of "
+                                 "its config.json, and text,dflash2 its DFlash2 drafter from "
+                                 "--source dflash2=DIR")
+            stored = Path(paths.get("weights", Path(args.model) / NEUTRINO2_WEIGHTS))
+            weights = stack.enter_context(FermionSource(stored))
+            print(f"checking {stored}", flush=True)
+            weights.verify()
+            opened = {name: stack.enter_context(
+                (SafetensorsSource if name == "dflash2" else GGUFFile)(paths[name]))
+                for name in sorted(extras)}
+            release = (json.loads((Path(paths["inkling"]) / "config.json").read_text())
+                       if "inkling" in paths else None)
+            model = build_neutrino2(base, weights, release=release, resource_overrides=overrides,
+                                    **opened)
+            recipe = Recipe(model)
+            neutrino_sources = {"base": base, "weights": weights} | opened
+            _function(args.recipe)(model, recipe, neutrino_sources)
+            if args.override:
+                _function(args.override)(model, recipe, neutrino_sources)
+            report = convert(
+                model, recipe, args.out, name=args.name,
+                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
+                            "sources": {"base": {"path": str(args.model)},
+                                        "weights": {"path": str(stored)}}
+                            | {name: {"path": str(paths[name])}
+                               for name in ("inkling", *sorted(extras)) if name in paths}},
                 device=args.device, rows_per_chunk=args.rows_per_chunk,
                 max_file_bytes=args.max_file_bytes,
                 artifact_version=args.artifact_version,

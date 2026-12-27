@@ -14,18 +14,19 @@ namespace ninfer::models::qwen3_5::execution {
 namespace {
 
 constexpr float kNormEpsilon = 1.0e-6F;
-// The two-axis rotary geometry of the Qwen3.5 tower: 72-wide heads rotate 36 pairs, the first 18
-// by the patch row and the rest by its column, at 10000^(-2i/36) for i = pair % 18 -- the device
-// kernel's constant table (ops/kernel/rope.cuh), so both encoders rotate by the same angles.
-constexpr std::int32_t kHeadDim                   = 72;
-constexpr std::int32_t kAxisPairs                 = 18;
-constexpr std::int32_t kRotaryPairs               = 2 * kAxisPairs;
-constexpr float kRopeInverseFrequency[kAxisPairs] = {
-    1.000000000e+00F, 5.994842503e-01F, 3.593813664e-01F, 2.154434690e-01F, 1.291549665e-01F,
-    7.742636827e-02F, 4.641588834e-02F, 2.782559402e-02F, 1.668100537e-02F, 1.000000000e-02F,
-    5.994842503e-03F, 3.593813664e-03F, 2.154434690e-03F, 1.291549665e-03F, 7.742636827e-04F,
-    4.641588834e-04F, 2.782559402e-04F, 1.668100537e-04F,
-};
+
+// The two-axis rotary schedule of the Qwen3.5 towers. A head of width R rotates R/2 pairs, the
+// first half by the patch row and the rest by its column, at 10000^(-i/P) for i = pair % P and
+// P = R/4: the device kernel's constant tables (ops/kernel/rope.cuh), so both encoders rotate by
+// the same angles.
+std::vector<float> rope_inverse_frequency(std::int32_t axis_pairs) {
+    std::vector<float> out(static_cast<std::size_t>(axis_pairs));
+    for (std::int32_t i = 0; i < axis_pairs; ++i) {
+        out[static_cast<std::size_t>(i)] =
+            static_cast<float>(std::pow(10'000.0, -static_cast<double>(i) / axis_pairs));
+    }
+    return out;
+}
 
 float bf16_to_f32(std::uint16_t word) {
     return std::bit_cast<float>(static_cast<std::uint32_t>(word) << 16U);
@@ -281,16 +282,20 @@ void gelu_exact(Matrix& x, Team& team) {
     });
 }
 
-// Rotates the query and key rows of every head in place: element i of a head pairs with i + 36,
-// by the patch row for i < 18 and by its column otherwise.
+// Rotates the query and key rows of every head in place: element i of a head of width R pairs with
+// i + R/2, by the patch row for i < R/4 and by its column otherwise.
 void rope(Matrix& qkv, std::int32_t hidden, std::int32_t heads,
           const std::vector<std::int32_t>& ids, Team& team) {
-    const std::int32_t tokens = qkv.cols;
-    std::vector<float> cosine(static_cast<std::size_t>(kRotaryPairs) * tokens);
+    const std::int32_t tokens     = qkv.cols;
+    const std::int32_t head_dim   = hidden / heads;
+    const std::int32_t pairs      = head_dim / 2;
+    const std::int32_t axis_pairs = head_dim / 4;
+    const auto frequencies        = rope_inverse_frequency(axis_pairs);
+    std::vector<float> cosine(static_cast<std::size_t>(pairs) * tokens);
     std::vector<float> sine(cosine.size());
-    for (std::int32_t pair = 0; pair < kRotaryPairs; ++pair) {
-        const std::int32_t axis = pair / kAxisPairs;
-        const float frequency   = kRopeInverseFrequency[pair % kAxisPairs];
+    for (std::int32_t pair = 0; pair < pairs; ++pair) {
+        const std::int32_t axis = pair / axis_pairs;
+        const float frequency   = frequencies[static_cast<std::size_t>(pair % axis_pairs)];
         for (std::int32_t t = 0; t < tokens; ++t) {
             const float angle =
                 static_cast<float>(ids[static_cast<std::size_t>(axis) * tokens + t]) * frequency;
@@ -302,10 +307,10 @@ void rope(Matrix& qkv, std::int32_t hidden, std::int32_t heads,
     team.run(static_cast<std::size_t>(2 * heads), 1, [&](std::size_t begin, std::size_t end) {
         for (auto head = static_cast<std::int32_t>(begin); head < static_cast<std::int32_t>(end);
              ++head) {
-            const std::int32_t base = (head / heads) * hidden + (head % heads) * kHeadDim;
-            for (std::int32_t pair = 0; pair < kRotaryPairs; ++pair) {
+            const std::int32_t base = (head / heads) * hidden + (head % heads) * head_dim;
+            for (std::int32_t pair = 0; pair < pairs; ++pair) {
                 float* first         = qkv.row(base + pair);
-                float* second        = qkv.row(base + pair + kRotaryPairs);
+                float* second        = qkv.row(base + pair + pairs);
                 const float* cosines = cosine.data() + static_cast<std::size_t>(pair) * tokens;
                 const float* sines   = sine.data() + static_cast<std::size_t>(pair) * tokens;
                 for (std::int32_t t = 0; t < tokens; ++t) {
@@ -326,28 +331,29 @@ void segment_attention(const Matrix& qkv, std::int32_t hidden, std::int32_t head
                        std::int32_t segment, Matrix& out, Team& team) {
     constexpr std::int32_t kQueries = 32;
     constexpr std::int32_t kKeys    = 256;
+    const std::int32_t head_dim     = hidden / heads;
     const std::int32_t tokens       = qkv.cols;
     const std::int32_t segments     = tokens / segment;
     const std::int32_t blocks       = (segment + kQueries - 1) / kQueries;
-    const float scale       = static_cast<float>(1.0 / std::sqrt(static_cast<double>(kHeadDim)));
+    const float scale       = static_cast<float>(1.0 / std::sqrt(static_cast<double>(head_dim)));
     const std::size_t tasks = static_cast<std::size_t>(heads) * segments * blocks;
     team.run(tasks, 1, [&](std::size_t begin, std::size_t end) {
         std::vector<float> scores(static_cast<std::size_t>(kQueries) * segment);
-        std::vector<float> result(static_cast<std::size_t>(kQueries) * kHeadDim);
+        std::vector<float> result(static_cast<std::size_t>(kQueries) * head_dim);
         for (std::size_t task = begin; task < end; ++task) {
             const auto head        = static_cast<std::int32_t>(task / (segments * blocks));
             const auto rest        = static_cast<std::int32_t>(task % (segments * blocks));
             const std::int32_t s0  = (rest / blocks) * segment;
             const std::int32_t q0  = s0 + (rest % blocks) * kQueries;
             const std::int32_t qn  = std::min(kQueries, s0 + segment - q0);
-            const std::int32_t row = head * kHeadDim;
+            const std::int32_t row = head * head_dim;
             for (std::int32_t k0 = 0; k0 < segment; k0 += kKeys) {
                 const std::int32_t kn = std::min(kKeys, segment - k0);
                 for (std::int32_t q = 0; q < qn; ++q) {
                     std::fill_n(scores.data() + static_cast<std::size_t>(q) * segment + k0, kn,
                                 0.0F);
                 }
-                for (std::int32_t d = 0; d < kHeadDim; ++d) {
+                for (std::int32_t d = 0; d < head_dim; ++d) {
                     const float* queries = qkv.row(row + d) + q0;
                     const float* keys    = qkv.row(hidden + row + d) + s0 + k0;
                     for (std::int32_t q = 0; q < qn; ++q) {
@@ -373,7 +379,7 @@ void segment_attention(const Matrix& qkv, std::int32_t hidden, std::int32_t head
             std::fill(result.begin(), result.end(), 0.0F);
             for (std::int32_t k0 = 0; k0 < segment; k0 += kKeys) {
                 const std::int32_t kn = std::min(kKeys, segment - k0);
-                for (std::int32_t d = 0; d < kHeadDim; ++d) {
+                for (std::int32_t d = 0; d < head_dim; ++d) {
                     const float* values = qkv.row(2 * hidden + row + d) + s0 + k0;
                     for (std::int32_t q = 0; q < qn; ++q) {
                         const float* line =
@@ -388,14 +394,14 @@ void segment_attention(const Matrix& qkv, std::int32_t hidden, std::int32_t head
                         float sum = ((lanes[0] + lanes[1]) + (lanes[2] + lanes[3])) +
                                     ((lanes[4] + lanes[5]) + (lanes[6] + lanes[7]));
                         for (; key < kn; ++key) { sum += line[key] * values[key]; }
-                        result[static_cast<std::size_t>(q) * kHeadDim + d] += sum;
+                        result[static_cast<std::size_t>(q) * head_dim + d] += sum;
                     }
                 }
             }
-            for (std::int32_t d = 0; d < kHeadDim; ++d) {
+            for (std::int32_t d = 0; d < head_dim; ++d) {
                 float* target = out.row(row + d) + q0;
                 for (std::int32_t q = 0; q < qn; ++q) {
-                    target[q] = result[static_cast<std::size_t>(q) * kHeadDim + d];
+                    target[q] = result[static_cast<std::size_t>(q) * head_dim + d];
                 }
             }
         }

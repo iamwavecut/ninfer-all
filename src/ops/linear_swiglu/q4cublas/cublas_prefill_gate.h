@@ -57,4 +57,15 @@ inline constexpr std::int32_t kNvfp4CublasFloorTokens = 128;
 [[nodiscard]] bool nvfp4_cublas_exact_takes(std::int32_t rows, std::int32_t cols,
                                             std::int32_t min_tokens, std::int32_t max_tokens);
 
+// The int8 forms of NVFP4 matrices (nvfp4_cublas_write), which --fast-prefill admits, are written
+// once a prompt pass whatever its rows. That paid from the same floor on every card measured (RTX
+// 3090, RTX 4090, RTX A5000 and Quadro RTX 6000); a measured shape's profile bands
+// (`nvfp4_cublas_int8/<rows>x<k>`, `on` or `off`) name the passes of a card where it does not.
+
+// Whether some pass of min_tokens..max_tokens rows takes a [rows, cols] matrix in that form on the
+// current device: a card from Turing to Ada, whose int8 tensor cores outrun its BF16 ones. Pascal
+// and Volta have none, and Blackwell multiplies NVFP4 matrices by NVFP4 rows faster.
+[[nodiscard]] bool nvfp4_cublas_int8_takes(std::int32_t rows, std::int32_t cols,
+                                           std::int32_t min_tokens, std::int32_t max_tokens);
+
 } // namespace ninfer::ops::detail

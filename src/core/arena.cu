@@ -316,6 +316,13 @@ void DeviceArena::reset() noexcept {
     for (RankBacking& backing : ranks_) { backing.off = 0; }
 }
 
+void DeviceArena::set_capacity(std::size_t bytes) {
+    if (!ranks_.empty() || off_ > bytes) {
+        throw std::logic_error("an arena changes its capacity empty and on one device");
+    }
+    cap_ = bytes;
+}
+
 void* DeviceArena::base() const noexcept { return base_; }
 
 std::size_t DeviceArena::used() const noexcept { return off_; }

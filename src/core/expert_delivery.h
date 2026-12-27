@@ -89,15 +89,17 @@ struct ExpertCpuOptions {
     std::size_t input_bytes = 0, product_bytes = 0;
     double share = 0;          // the share of a call's missing experts the CPU computes
     bool balance = false;      // instead, the split whose copies and products end soonest
-    std::uint32_t threads = 0; // the CPU pool, the service thread included; 0: pool_cpu_count()
+    // The CPU pool, the service thread included; 0: pool_cpu_count(), of disk experts
+    // file_pool_place().
+    std::uint32_t threads    = 0;
     std::uint32_t first_core = 0; // the pool's first physical core (another pool holds those before)
 };
 
 struct ExpertDeliveryOptions {
     std::uint32_t pair_capacity = 0;
     // The experts a token routes through a layer: a decode pass's routes, the scale of a routing
-    // profile's and a prompt's counts in the tier (ExpertTier::steady). 0: a profile and a prompt
-    // place experts only into free slots and leave the counts to the decode.
+    // profile's counts in the tier (ExpertTier::steady). 0: a profile places experts only into free
+    // slots and leaves the counts to the decode.
     std::uint32_t top_k = 0;
     // Persistent cache only; the layer banks are separate. Both explicit and automatic cache keep
     // keep_free_bytes free after physical allocation rounding.
@@ -106,8 +108,9 @@ struct ExpertDeliveryOptions {
     // What else the owner placed on the device, for an error that finds it short: "12,288 MiB of
     // weights, 9,216 MiB of attention caches for 393,216 positions".
     std::string residents;
-    // Disk only: the two pinned halves that reads of the artifact's files fill while the other's
-    // copies run. Mistral 5 Nano with disk experts, the file in the page cache and no drafts
+    // Disk only: the pinned memory that reads of the artifact's files fill, in four parts: while one
+    // or two are read, the copies of the others run. In two halves, each read to its end before the
+    // next began, Mistral 5 Nano with disk experts, the file in the page cache and no drafts
     // reached the first token of 4,096 and 64,000 tokens in 1.87-1.88 and 9.23-9.25 s with 16 MiB
     // against 2.03-2.05 and 9.39-9.40 s with 128 MiB on an RTX 4090 (i9-13900KF), and in 0.97-1.03
     // and 6.28-6.35 s against 1.33-1.77 and 6.66-6.70 s on an RTX 5090 (Ryzen 9 9950X3D); 8 and 32
@@ -115,7 +118,7 @@ struct ExpertDeliveryOptions {
     // 7B12) took 2.46-2.49 and 18.94-18.97 s against 2.89-3.06 and 19.13-19.44 s (2.34-2.37 and
     // 18.73-18.78 s with 8 MiB).
     std::uint64_t staging_bytes = 16ULL << 20;
-    // Disk only: the two halves of the direct path's device window (core/expert_direct.h).
+    // Disk only: the two parts of the direct path's device window (core/expert_direct.h).
     std::uint64_t direct_bytes = 128ULL << 20;
     // Disk only: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads disk{};
@@ -124,8 +127,8 @@ struct ExpertDeliveryOptions {
     // one halves their memory and gives that up. Two fall back to one when memory is short.
     std::uint32_t banks = 2;
     // Between wide calls the banks serve as cache slots: once two narrow passes have run without a
-    // wide call, each bank holds whole slots for the narrow calls' misses the tier does not admit,
-    // and the next wide call takes its bank back.
+    // wide call, each bank holds whole slots for the narrow calls' misses that find no free cache
+    // slot and no colder expert in one, and the next wide call takes its bank back.
     bool lend_banks = true;
     bool suspendable = false; // existing VmmRegion allocations, fixed virtual addresses
     // The cache reserves addresses for every expert and backs only the slots it has, so its owner
@@ -222,36 +225,36 @@ struct ExpertDeliveryMemory {
 // One Program, rank and serial compute stream. Sources outlive this object. All device addresses
 // stay fixed until destruction. The caller drains graph users before destroying their graphs.
 //
-// The cache's slots form pools, one for the layers whose experts need the same room (each blob's
-// largest bytes and tail): every layer holds about as many slots as any other whatever its
-// experts' size, and an expert enters only a slot of its own pool.
+// The cache's slots form pools, one for the experts that need the same room (each blob's bytes and
+// tail), of whatever layers: every pool has slots for about the same share of its experts, and an
+// expert enters only a slot of its own pool.
 //
 // Each call splits its routes into experts the persistent cache holds and the rest. A call that
 // comes with the CPU's operands (decode, verification) leaves a share of its missing experts to the
 // CPU when the family computes them there (ExpertCpuOptions): those cross no bus and take no slot.
 // A narrow call's other misses enter a free cache slot, else the slot of the coldest expert the
-// call does not route when the expert tier admits them, else a layer bank. The tier counts the narrow calls' routes; a call to a layer
-// below the last narrow call's ends a pass, and every few passes a round swaps the most routed
-// experts the cache lacks into the slots of the least routed ones, copied on a side stream a few
-// at a time after the calls' own work, each candidate's entries moved once its copy has landed.
+// call does not route (core/expert_tier.h), else a layer bank. The tier counts the narrow calls'
+// routes; a call to a layer below the last narrow call's ends a pass, and every few passes a round
+// swaps the warmest experts the cache lacks into the slots of its coldest ones, as far as the
+// misses did not fill it themselves, copied on a side stream a few at a time after the calls' own
+// work, each candidate's entries moved once its copy has landed.
 // A wide call (half the layer's experts or more: a prompt chunk, a decode round of many requests)
 // brings its misses into a layer bank, laid out like a resident bank (expert e of blob b at a fixed
 // stride) with one copy per run of consecutive experts (repeated wide calls to one layer, a prompt
 // span's chunks, fill only what its bank lacks). One without the CPU's operands starts the bank of
 // the other layer whose wide call followed its last wide call (narrow calls between prompts do not
 // change that order); one with them leaves the next layer's misses to the CPU and the bus by the
-// measured split instead of bringing in the whole layer. A wide call promotes its most routed experts
-// from the bank by device copies: into free cache slots up to the layer's share, then, with top_k,
-// into the slots of colder experts under the tier's rule, its routes joining the tier's counts
-// scaled down to the decode's steady sum (ExpertTier::prompt). A prompt so places the cache its
-// reply starts with, and a long one never outweighs the reply's own routes.
-// While only narrow calls run, the banks are lent to the cache (ExpertDeliveryOptions::lend_banks):
-// a narrow call's miss that no cache slot takes enters a free slot of a lent bank, else the slot of
-// its least routed expert the call does not route, and stays there for later calls. A round
-// candidate that a narrow call routes from a lent slot moves to its cache slot only at a later call,
-// so no miss of the call takes the slot its cached pairs read. A wide call treats the lent slots as
-// misses and takes back the bank it fills. A call that routes every expert without CPU
-// operands also takes back the second bank when a previous pass identified the next layer.
+// measured split instead of bringing in the whole layer. A wide call promotes its most routed
+// experts from the bank by device copies into free cache slots, up to the layer's share. It evicts
+// nothing and leaves the tier's counts alone: the experts that earlier replies routed serve the
+// next reply better than those of its prompt (docs/flash-experts.md). While only narrow
+// calls run, the banks are lent to the cache (ExpertDeliveryOptions::lend_banks): a narrow call's
+// miss that no free cache slot takes enters a free slot of a lent bank, else the slot of the
+// coldest expert of both that the call does not route, and stays there. A round candidate that a
+// narrow call routes from a lent slot moves to its cache slot only at a later call, so no miss of
+// the call takes the slot its cached pairs read. A wide call treats the lent slots as misses and
+// takes back the bank it fills. A call that routes every expert without CPU operands also takes
+// back the second bank when a previous pass identified the next layer.
 class ExpertDelivery {
 public:
     ExpertDelivery(const RankContext& rank, std::vector<std::filesystem::path> files,
@@ -328,12 +331,18 @@ public:
 
     // An elastic cache (ExpertDeliveryOptions::elastic), after the compute stream's last call:
     // shrink_cache gives at least `bytes` of whole granules back to the device, or every slot when
-    // the cache has fewer, from the pools whose layers hold the most slots each, keeping each
-    // pool's most routed experts (moved into its remaining slots when they sat past them);
+    // the cache has fewer, from the pools that hold the largest shares of their experts, keeping
+    // each pool's most routed ones (moved into its remaining slots when they sat past them);
     // grow_cache takes free device memory, beyond keep_free_bytes, for empty slots, to the pools
-    // whose layers hold the fewest. Both return the device bytes they freed or took. Graphs stay
-    // valid.
+    // that hold the smallest shares. make_room is for memory that stays taken for long (a growing
+    // KV cache): when the slots hold less than `bytes`, it gives the second layer bank back, and
+    // the slots keep what that frees beyond `bytes`. grow_cache takes the bank again, with slots
+    // where free memory falls short, once enough of them stay beside it. give_way shrinks by what
+    // `bytes` need beyond the free memory past keep_free_bytes. All return the device bytes they
+    // freed or took. Graphs stay valid.
     std::uint64_t shrink_cache(std::uint64_t bytes);
+    std::uint64_t give_way(std::uint64_t bytes);
+    std::uint64_t make_room(std::uint64_t bytes);
     std::uint64_t grow_cache();
     // The free device memory grow_cache leaves (ExpertDeliveryOptions::keep_free_bytes).
     void set_keep_free_bytes(std::uint64_t bytes);

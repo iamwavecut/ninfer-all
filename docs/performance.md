@@ -19,7 +19,7 @@ The [measurement reports](#measurement-pages) cover other builds, power limits, 
 | Reference | Use this page to |
 |---|---|
 | [Qwen4 results](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html) | Compare expert placement, context length and drafting. See also the [release checks](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html). |
-| [Ternary Bonsai results](https://iamwavecut.github.io/ninfer-all/docs/performance-bonsai.html) | Compare generations 2 and 2.5 by card, context and drafter. |
+| [Ternary Bonsai results](https://iamwavecut.github.io/ninfer-all/docs/performance-bonsai.html) | Compare generations 2 and 2.5, and the smaller sizes, by card, context and drafter. |
 | [Qwen results](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html) | Compare Qwen3.8 dense weights, loop adapters and Qwen3.6 MoE. |
 | [Flash-Next and Edge0 results](https://iamwavecut.github.io/ninfer-all/docs/performance-flash.html) | Compare expert placements and prompt lengths. |
 | [Muse Glimmer results](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#measurements) | Choose a draft width for one request or compare 1 to 64 clients on eight GPUs. |
@@ -71,6 +71,7 @@ The table below also lists configurations from other reports.
 | A40 | 48 GB | `86` | 300 W | [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#measurements), [Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html#measurements), [Looped Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/looped-flash.html#flash-next-measurements) |
 | RTX 3090 | 24 GB | `86` | 350 W baseline, 300 to 420 W across reports | [Four models](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#compare-gpus-without-drafts), [Reference tests](https://iamwavecut.github.io/ninfer-all/docs/performance/reference-2026-09.html), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements) and the model reports above, [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#document-summaries) |
 | RTX 3060 | 12 GB | `86`, the image | 170 W | [small cards](https://iamwavecut.github.io/ninfer-all/docs/performance/small-cards-2026-10.html) |
+| RTX 3060 | 8 GB | `86` | 170 W | [Qwen3.5 9B](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#qwen35-9b-4b-2b-and-08b) |
 | RTX 3060 Ti | 8 GB | `86`, the image | 200 W | [small cards](https://iamwavecut.github.io/ninfer-all/docs/performance/small-cards-2026-10.html) |
 | TITAN RTX | 24 GB | `75` | 280 W | [TITAN RTX](https://iamwavecut.github.io/ninfer-all/docs/performance/titan-rtx-2026-10.html) |
 | Quadro RTX 6000 | 24 GB | `75` | 250 W; 260 W boards for Mistral 5 Nano and Muse Glimmer | [Bonsai 2.5](https://iamwavecut.github.io/ninfer-all/docs/performance/bonsai-2-5-2026-11.html), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements), [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#document-summaries) |

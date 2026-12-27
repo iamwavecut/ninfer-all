@@ -263,10 +263,18 @@ Shared activation quantization must satisfy the intersection of permissions and 
 The optional `auxiliaries` map binds extra inputs by role.
 
 - `activation_input_divisor` is a positive finite FP32 scalar. A part can select one vector element.
-- `hadamard_signs` is a contiguous BF16 vector of K signs, each +1 or −1. K must be divisible by 1,024.
+- `hadamard_signs` holds K contiguous BF16 signs, each +1 or −1: `[K]` for transform blocks of 1,024 values,
+  `[K / block, block]` for blocks of 512 or 4,096. K must be a whole number of blocks.
   Apply the signs before the normalized Sylvester Walsh–Hadamard transform in each block. Reject unsupported input positions.
 - `input_columns` is a contiguous INT32 permutation of `0..K-1` for GGUF weights.
   Stored column c consumes input element `input_columns[c]`. Read in that order during activation quantization.
+- `rpbh_permutation` and `rpbh_signs` are the input rotation of an `stq*_row_bf16` weight, which needs both:
+  contiguous INT32 and INT8 tensors `[rounds, K / block, block]` with one or two rounds and a power of two as `block`.
+  Each round permutes `0..K-1`; each sign is 1 or −1. Rounds apply in stored order.
+- `activation_codebook` and `activation_codes` quantize that rotated input to `L` levels (4 to 64, a power of two).
+  The codebook is a contiguous FP32 vector of `L + 1` values: `L - 1` ascending boundaries, the positive scale
+  of the codes and the epsilon added to a row's norm. The codes are `L` INT8 values.
+  Without the pair, the input is INT8 with one absmax scale per input row.
 
 ```json
 {

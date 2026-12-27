@@ -212,6 +212,7 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   budget (`--thinking-budget`, `--default-thinking-budget`, a request's) counts the tokens of the
   thinking blocks the model opens, at `none` too (which a forced tool call also sets); once
   reached, the engine closes the open block with Qwen's early-close guidance and `<|end_message|>`,
+  opens the next message with `<|message_model|>`, so that the turn does not end without an answer,
   masks `<|content_thinking|>` for the rest of the response and decodes it without drafts.
   `--reasoning-loop conclude` closes it the same way ([Serving](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html#openai-chat-completions)).
 - **Sampling defaults.** The release's: temperature 1.0 (top-k 64, the candidates the sampler
@@ -228,12 +229,14 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   taken over the candidates. The Markov embedding, of which a step reads its predecessor's row,
   stays in pinned host memory that the GPU reads (98 MiB less device memory); the output table,
   which a step reads for every candidate, stays on the GPU. Without `--spec`, an artifact
-  that carries the drafter drafts with it while the Engine serves one request at a time: 3 drafts a
-  round, the round's width adapting from 1 to 3 by how far the drafts survive and how long the
-  rounds take (`--adaptive-mtp`), each proposal ending after its first draft at or below probability
+  that carries the drafter drafts with it while the Engine serves one request at a time or, with
+  device experts, up to [eight slots](#drafts-with-several-slots): 3 drafts a round, the round's
+  width adapting from 1 to 3 by how far the drafts survive and how long the rounds take
+  (`--adaptive-mtp`), each proposal ending after its first draft at or below probability
   0.5 (`--draft-min-p`); the request decodes plainly while its timed rounds commit tokens slower
   than plain steps do, trying the other mode every 64 steps
-  ([Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp)). The target keeps a draft only while it equals the token
+  ([Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp)). With host or disk experts it starts without the
+  drafter where the cache beside it would hold [less than a tenth of the experts](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#drafts-with-a-small-expert-cache). The target keeps a draft only while it equals the token
   it draws itself, so the output is plain decoding's. Beside that drafter a context lookup proposes the next
   [rows of a table](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table), up to 7 tokens a round, and no copies. Context lookup (`--lookup-ngram`, up to
   `--lookup-draft-tokens` drafts, at most 7; by default 3 of a copy and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) also drafts, and so does a [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html) drafter trained
@@ -269,8 +272,8 @@ Not built for this family: MTP, DFlash, n-gram copy drafts and their archive, `-
 rotation scaling (the attention has no rotation), video and
 pipeline stages; the server refuses their options at startup ([Serving](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)). Of the
 `--kv-dtype` formats, all but `bf16p` are built ([KV cache](#kv-cache)): its packing keeps BF16
-values, and the cache holds F16 ones. DSpark drafts for one request at a
-time; with several requests decoding, each decodes a token a step.
+values, and the cache holds F16 ones. Several requests that decode together share the rows of one
+DSpark round ([speeds](#drafts-with-several-slots)).
 
 ## Converting
 
@@ -373,7 +376,8 @@ selector settings and refuses a tensor stored other than BF16.
 
 ## Running
 
-With one request the server selects DSpark automatically when it fits. To reproduce the
+The server selects DSpark automatically when it fits: with one slot, and with up to eight where the
+experts are on one GPU. To reproduce the
 [INT8 KV measurements](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini), select `--spec dspark --draft-tokens 3`
 or `--spec none` and use the [comparison settings](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#reproduce-the-comparison).
 
@@ -381,7 +385,7 @@ To change the number of routed experts per token, see
 [experimental MoE routing](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing).
 
 ```bash
-# A chat server over 64K-token contexts; one request at a time drafts with DSpark.
+# A chat server over 64K-token contexts, which drafts with DSpark.
 ninfer-serve models/Inkling-2-Mini-UD-IQ4_XS-ninfer-v3.ninfer --model-id inkling-2-mini \
   --max-context 65536
 
@@ -405,6 +409,35 @@ including 972 MiB of workspace and 352 MiB of sequence storage. With
 `--expert-residency host` the GPU keeps 1.57 GiB of weights (2.04 GiB with the drafter), two
 whole-layer banks of 1,337 MiB and a cache of as many experts as fit, and the host pins 13.1 GiB
 for the routed experts; `disk` reads them from the artifact through the OS page cache.
+
+### Drafts with several slots
+
+One decoding request takes the full width of its drafts. Two or three share a verification of at most
+eight rows, the token each request reads among them: before every round the Engine gives each request
+the drafts that commit the most tokens a second ([how it weighs them](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafts-with-several-slots)),
+up to three to each of two requests and two of three. Four requests and more run plain steps, and so
+do fewer while plain steps are faster.
+
+A server of eight slots, `--spec none` / default, decode tok/s of all clients. Each client sends
+prompt after prompt and takes up to 300 greedy tokens an answer; the edits ask for a file of 45 lines
+back with one change. RTX 3090 (400 W), UD-IQ4_XS with its experts on the GPU, a context of 4,096
+tokens, the mean of two runs (one for four clients and more), December 25, 2026:
+
+| Text | 1 client | 2 | 3 | 4 | 6 | 8 |
+|---|---:|---:|---:|---:|---:|---:|
+| Chat | 129 / 143 | 196 / 201 | 245 / 230 | 285 / 275 | 350 / 346 | 390 / 383 |
+| Code | 134 / 182 | 207 / 248 | 263 / 274 | 304 / 303 | 369 / 370 | 417 / 410 |
+| Edits | 131 / 231 | 205 / 296 | 254 / 316 | 289 / 290 | 349 / 347 | 382 / 371 |
+
+At temperature 1 one client decoded 136-203 tok/s against 128-134, two 197-272 against 196-203 and
+three 229-297 against 241-259 (one run). Chat of three clients is 5-6% slower with drafts, their code
+and edits 4-25% faster.
+
+The experts divided over two RTX PRO 4000 Blackwell (`--devices 0,1 --tensor-parallel`; 24 GB, 145 W,
+PCIe 4.0 x16, peer access), the 2026-12-26.3 package, December 26, 2026: one, two, three, four and
+eight clients that each send a chat, a coding and an editing prompt got 155.7, 228.4, 265.9, 282.0 and
+408.9 tokens a second together, prompts included, against 108.7, 177.9, 239.4, 275.8 and 415.6 without
+drafts.
 
 ### Expert workspace
 

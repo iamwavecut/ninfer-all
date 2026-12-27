@@ -229,57 +229,57 @@ std::string InklingToolCallDecoder::feed(std::string_view text) {
         region_.append(pending_, 0, close);
         pending_.erase(0, close + kInklingEnd.size());
         in_call_ = false;
-        GeneratedToolCall call;
-        bool repaired = false;
-        // The model closed this call itself, so a JSON that lacks only the closers after its last
-        // whole value, or a quote before a parameter's name, is read with them supplied. A call cut
-        // off before its close stays strict (finish()): its arguments may be incomplete.
-        const bool read = parse_closed_inkling_call(
-            region_, forced_ ? contract_->forced_tool_name : "", contract_.get(), call, repaired);
-        if (read) {
-            calls_.push_back(std::move(call));
-            ++diagnostics_.structured_call_count;
-            if (repaired) {
-                diagnostics_.fallback_reason = ToolCallParseFallbackReason::MalformedStructure;
-                diagnostics_.recovered       = true;
-                ++diagnostics_.recovered_call_count;
-            }
-        }
-        text_.close_call(read, region_, kInklingEnd, pending_, {published, calls_, diagnostics_});
+        text_.close_call(read_call(true), region_, kInklingEnd, pending_,
+                         {published, calls_, diagnostics_});
         region_.clear();
         forced_ = false;
     }
 }
 
-void InklingToolCallDecoder::begin_message() {
+// Where the model ended the call itself, a JSON that lacks only the closers after its last whole
+// value, or a quote before a parameter's name, is read with them supplied. A call that was cut
+// stays strict: its arguments may be incomplete.
+bool InklingToolCallDecoder::read_call(bool ended) {
+    const std::string_view forced =
+        forced_ ? std::string_view(contract_->forced_tool_name) : std::string_view{};
+    GeneratedToolCall call;
+    bool repaired = false;
+    if (!(ended ? parse_closed_inkling_call(region_, forced, contract_.get(), call, repaired)
+                : parse_inkling_call(region_, forced, call))) {
+        return false;
+    }
+    calls_.push_back(std::move(call));
+    ++diagnostics_.structured_call_count;
+    if (repaired) { count_repaired_call(diagnostics_); }
+    return true;
+}
+
+void InklingToolCallDecoder::end_call(bool ended_by_model, std::string& content) {
+    region_.append(std::exchange(pending_, {}));
+    const bool read = read_call(ended_by_model);
+    // A forced turn that ends after its JSON is a complete call missing only its closing marker;
+    // anything less complete does not parse and stays text.
+    if (text_.finish_call(read, region_, ended_by_model, {content, calls_, diagnostics_}) &&
+        forced_) {
+        diagnostics_.forced_call_closed = true;
+    }
+    region_.clear();
+    forced_  = false;
+    in_call_ = false;
+}
+
+std::string InklingToolCallDecoder::begin_message() {
     std::string content;
+    if (in_call_) { end_call(true, content); }
     text_.begin_message({content, calls_, diagnostics_});
+    return content;
 }
 
 InklingToolCallDecoder::Terminal InklingToolCallDecoder::finish(bool ended_by_model) {
     Terminal out;
-    if (in_call_) {
-        region_.append(pending_);
-        GeneratedToolCall call;
-        const bool read =
-            parse_inkling_call(region_, forced_ ? contract_->forced_tool_name : "", call);
-        if (read) {
-            calls_.push_back(std::move(call));
-            ++diagnostics_.structured_call_count;
-        }
-        // A forced turn that ends after its JSON is a complete call missing only its closing
-        // marker; anything less complete does not parse and stays text.
-        if (text_.finish_call(read, region_, ended_by_model, {out.content, calls_, diagnostics_}) &&
-            forced_) {
-            diagnostics_.forced_call_closed = true;
-        }
-    } else {
-        text_.finish_text(pending_, ended_by_model, {out.content, calls_, diagnostics_});
-    }
-    pending_.clear();
-    region_.clear();
-    forced_         = false;
-    in_call_        = false;
+    if (in_call_) { end_call(ended_by_model, out.content); }
+    text_.finish_text(std::exchange(pending_, {}), ended_by_model,
+                      {out.content, calls_, diagnostics_});
     out.tool_calls  = std::move(calls_);
     out.diagnostics = diagnostics_;
     return out;

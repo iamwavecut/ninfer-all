@@ -291,7 +291,7 @@ each preparing the same owned media through the frontend's bounded media cache w
 resume past them, and past the state, from the context cache. Continued label reads keep the
 image's geometry and mRoPE positions. A Runoff choice adds a second
 branched read for its listings, and `recheck_margin` one read per near tie. A Qwen3.5-core model split over several devices runs no branched reads, and on a
-Qwen3.5-core model a branch holds at most `--prefill-chunk` tokens; there, when a question with
+Qwen3.5-core model a branch holds at most `--prefill-chunk` tokens (4096 with experts in host memory or files); there, when a question with
 its options is longer, or with media, the first question runs alone and leaves the state in the context cache,
 and the rest resume from it a lane's worth (`--max-concurrency`) at a time, each window submitted
 as one group. The reads draft

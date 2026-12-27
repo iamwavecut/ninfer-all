@@ -157,6 +157,14 @@ DeviceKVPagePoolLayout plan_device_kv_page_pool(std::span<LayoutBuilder* const> 
                 plane.dtype, {plane.leading_extent, kPagedKVPageSize, pages, plane.head_extent},
                 plane.alignment, label);
         }
+        // Each page adds the same bytes to the pool, whole alignments: the memory plan prices one
+        // page for all, and a sealed page of an odd or twice odd count of heads ends between two.
+        const std::size_t page_bytes =
+            planned.storage.region.bytes / static_cast<std::size_t>(pages);
+        const std::size_t past = page_bytes % plane.alignment;
+        if (past != 0) {
+            (void)builder.add(static_cast<std::size_t>(pages) * (plane.alignment - past), 1, label);
+        }
         layout.planes.push_back(planned);
     }
     return layout;
@@ -511,6 +519,17 @@ std::uint32_t DeviceKVPagePool::device_page_limit() const noexcept {
     return std::min(host_tier_begin_, capacity_pages());
 }
 
+std::uint32_t DeviceKVPagePool::free_pages_in(std::uint32_t begin,
+                                              std::uint32_t end) const noexcept {
+    std::uint32_t pages = 0;
+    for (const KVPageRun& run : free_page_runs_) {
+        const std::uint32_t first = std::max(static_cast<std::uint32_t>(run.begin), begin);
+        const std::uint32_t last = std::min(static_cast<std::uint32_t>(run.begin) + run.count, end);
+        if (first < last) { pages += last - first; }
+    }
+    return pages;
+}
+
 std::optional<DeviceKVPageReservation> DeviceKVPagePool::reserve(std::uint32_t pages) noexcept {
     if (pages == 0 || pages > available_pages() || !cover(pages)) { return std::nullopt; }
     reserved_pages_ += pages;
@@ -838,35 +857,120 @@ void DeviceKVPagePool::zero_pages(std::span<const DeviceKVPageHandle> pages,
 
 void DeviceKVPagePool::copy_page(DeviceKVPageHandle source, DeviceKVPageHandle destination,
                                  RankStreams streams) const {
-    const std::int32_t source_index      = physical_index(source);
-    const std::int32_t destination_index = physical_index(destination);
-    if (source_index == destination_index) { return; }
+    copy_page_run(physical_index(source), physical_index(destination), 1, streams);
+}
+
+void DeviceKVPagePool::copy_page_run(std::int32_t source, std::int32_t destination,
+                                     std::uint32_t count, RankStreams streams) const {
+    if (source == destination) { return; }
     for (std::size_t plane_index = 0; plane_index < planes_.size(); ++plane_index) {
         const KVPlaneGeometry& geometry = spec_.geometry.planes[plane_index];
         if (geometry.page_stride > 1) {
             // Residue siblings: the plane holding the source copies to the one holding the
             // destination, once per sibling group.
             if (geometry.page_residue != 0) { continue; }
-            copy_residue_page(plane_index, source_index, destination_index, streams);
+            for (std::uint32_t page = 0; page < count; ++page) {
+                const auto offset = static_cast<std::int32_t>(page);
+                copy_residue_page(plane_index, source + offset, destination + offset, streams);
+            }
             continue;
         }
         const Tensor& plane       = planes_[plane_index];
         const cudaStream_t stream = streams[plane_ranks_[plane_index]];
         const HoldingDeviceBinding bind(plane_devices_[plane_index]);
-        auto* base                = static_cast<unsigned char*>(plane.data);
+        auto* base = static_cast<unsigned char*>(plane.data);
         if (spec_.geometry.device_plane_order == PagedKVPlaneOrder::PageMajor) {
-            CUDA_CHECK(
-                cudaMemcpyAsync(base + static_cast<std::int64_t>(destination_index) * plane.nb[3],
-                                base + static_cast<std::int64_t>(source_index) * plane.nb[3],
-                                plane.nb[3], cudaMemcpyDeviceToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(base + static_cast<std::int64_t>(destination) * plane.nb[3],
+                                       base + static_cast<std::int64_t>(source) * plane.nb[3],
+                                       static_cast<std::size_t>(plane.nb[3]) * count,
+                                       cudaMemcpyDeviceToDevice, stream));
         } else {
             CUDA_CHECK(cudaMemcpy2DAsync(
-                base + static_cast<std::int64_t>(destination_index) * plane.nb[2], plane.nb[3],
-                base + static_cast<std::int64_t>(source_index) * plane.nb[2], plane.nb[3],
-                plane.nb[2], static_cast<std::size_t>(plane.ne[3]), cudaMemcpyDeviceToDevice,
-                stream));
+                base + static_cast<std::int64_t>(destination) * plane.nb[2], plane.nb[3],
+                base + static_cast<std::int64_t>(source) * plane.nb[2], plane.nb[3],
+                static_cast<std::size_t>(plane.nb[2]) * count,
+                static_cast<std::size_t>(plane.ne[3]), cudaMemcpyDeviceToDevice, stream));
         }
     }
+}
+
+DeviceKVPageLease DeviceKVPagePool::take_free_page(std::size_t run_index, std::int32_t page) {
+    consume_free_run(run_index, page, 1);
+    page_allocated_[static_cast<std::size_t>(page)] = true;
+    ++allocated_pages_;
+    return DeviceKVPageLease(*this, page, page_generations_[static_cast<std::size_t>(page)]);
+}
+
+bool DeviceKVPagePool::raise_page(DeviceKVPageLease& raised, TierMoves& moves) {
+    const auto limit = static_cast<std::int32_t>(device_page_limit());
+    if (physical_index(raised.handle()) < limit) {
+        throw std::invalid_argument("Paged KV tier move names a page of the wrong tier");
+    }
+    // The free list is sorted: the first run is the device's where the device has a free page.
+    if (free_page_runs_.empty() || free_page_runs_.front().begin >= limit) { return false; }
+    DeviceKVPageLease moved = take_free_page(0, free_page_runs_.front().begin);
+    moves.raised_.push_back({physical_index(raised.handle()), physical_index(moved.handle())});
+    moves.left_.push_back(std::exchange(raised, std::move(moved)));
+    return true;
+}
+
+std::optional<DeviceKVPageLease> DeviceKVPagePool::take_tier_page() {
+    const auto limit = static_cast<std::int32_t>(device_page_limit());
+    for (std::size_t index = 0; index < free_page_runs_.size(); ++index) {
+        const KVPageRun& run = free_page_runs_[index];
+        if (static_cast<std::int64_t>(run.begin) + run.count > limit) {
+            return take_free_page(index, std::max(run.begin, limit));
+        }
+    }
+    return std::nullopt;
+}
+
+bool DeviceKVPagePool::lower_page(DeviceKVPageLease& lowered, TierMoves& moves) {
+    if (physical_index(lowered.handle()) >= static_cast<std::int32_t>(device_page_limit())) {
+        throw std::invalid_argument("Paged KV tier move names a page of the wrong tier");
+    }
+    std::optional<DeviceKVPageLease> moved = take_tier_page();
+    if (!moved) { return false; }
+    moves.lowered_.push_back({physical_index(lowered.handle()), physical_index(moved->handle())});
+    moves.left_.push_back(std::exchange(lowered, std::move(*moved)));
+    return true;
+}
+
+bool DeviceKVPagePool::exchange_tiers(DeviceKVPageLease& raised, DeviceKVPageLease& lowered,
+                                      TierMoves& moves) {
+    const auto limit = static_cast<std::int32_t>(device_page_limit());
+    if (physical_index(raised.handle()) < limit || physical_index(lowered.handle()) >= limit) {
+        throw std::invalid_argument("Paged KV tier exchange names pages of the wrong tier");
+    }
+    std::optional<DeviceKVPageLease> moved = take_tier_page();
+    if (!moved) { return false; }
+    moves.lowered_.push_back({physical_index(lowered.handle()), physical_index(moved->handle())});
+    moves.raised_.push_back({physical_index(raised.handle()), physical_index(lowered.handle())});
+    moves.left_.push_back(std::exchange(raised, std::exchange(lowered, std::move(*moved))));
+    return true;
+}
+
+void DeviceKVPagePool::copy_moves(TierMoves& moves, RankStreams streams) {
+    // Neighbours that stay neighbours are one copy a plane.
+    const auto copy = [&](std::vector<TierMoves::Copy>& copies) {
+        std::ranges::sort(copies, {}, &TierMoves::Copy::source);
+        for (std::size_t begin = 0; begin < copies.size();) {
+            std::size_t end = begin + 1;
+            while (end < copies.size() && copies[end].source == copies[end - 1].source + 1 &&
+                   copies[end].destination == copies[end - 1].destination + 1) {
+                ++end;
+            }
+            copy_page_run(copies[begin].source, copies[begin].destination,
+                          static_cast<std::uint32_t>(end - begin), streams);
+            begin = end;
+        }
+        copies.clear();
+    };
+    copy(moves.lowered_);
+    copy(moves.raised_);
+    // The places left go back to the free list; a later owner's writes follow the copies on the
+    // same streams.
+    moves.left_.clear();
 }
 
 void DeviceKVPagePool::copy_residue_page(std::size_t first_sibling, std::int32_t source,

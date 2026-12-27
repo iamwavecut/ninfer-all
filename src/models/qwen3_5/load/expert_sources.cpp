@@ -37,7 +37,7 @@ Planes planes(const artifact::Reader& reader, std::span<const PendingWeight> pen
     for (const auto id : parameters) {
         const auto& parameter = pending[id.index];
         for (const auto& use : parameter.uses) {
-            if (use.hadamard_signs || use.input_columns) {
+            if (!use.auxiliaries().empty()) {
                 throw artifact::ArtifactError(parameter.reference.name +
                                               ": native streamed experts require unrotated rows");
             }

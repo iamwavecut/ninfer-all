@@ -49,6 +49,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ninfer::models::inkling2 {
@@ -106,6 +107,9 @@ struct ExecutorOptions {
     // Drafts of a context lookup a verification may carry per sequence (--lookup-draft-tokens, 0:
     // no lookup). A verification takes the wider of the two.
     std::uint32_t lookup_tokens = 0;
+    // Rows a round of several sequences may verify, anchors included, which the Engine divides
+    // among them by the drafts' probabilities (runtime::SharedRoundPlanner): at most 8; 0 for none.
+    std::uint32_t shared_rows = 0;
     // One checkpoint of every sequence's rings (snapshot/restore), allocated with the caches.
     bool checkpoints = true;
     // Drafts with the model's DSpine drafter (Model::dspine(), draft_tokens of them at most).
@@ -284,6 +288,12 @@ public:
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {});
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> kept);
+    // The most rows of a round that several sequences share (ExecutorOptions::shared_rows).
+    static constexpr std::uint32_t kMaxSharedRows = 8;
+    // What verifying a round of (rows in all, seconds) took at startup, for the plan's first rounds
+    // (runtime::SharedRoundPlanner::seed); none without shared_rows.
+    [[nodiscard]] std::span<const std::pair<std::uint32_t, double>>
+    shared_round_seconds() const noexcept;
     // The drafter's greedy drafts of the `k` positions after each sequence's anchor and each
     // draft's probability under it, sequence-major; returns once they are on the host. DSpark runs
     // one block per sequence. A block needs a committed token before it. With sampled_drafts and

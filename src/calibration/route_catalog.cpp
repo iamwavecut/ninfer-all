@@ -21,11 +21,10 @@ namespace ninfer::calibration {
 namespace {
 
 // Every block type of the MoE vector products (ggml_bridge.cu's moe_launcher).
-constexpr std::array<std::string_view, 29> kMoeColumnsFormats = {
-    "q1_0",    "q4_1",   "q5_1",
-    "q8_0",    "q4_0",   "q5_0",  "q2_0",    "q2_k",  "q3_k",  "q4_k",   "q5_k",   "q6_k",  "iq2_xxs",
-    "iq2_xs",  "iq2_s",  "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "iq4_nl", "iq4_xs", "mxfp4", "nvfp4",
-    "tq2_t",  "tqk6",  "tqk7", "tqp5",   "tqp6",   "tqp7"};
+constexpr std::array<std::string_view, 30> kMoeColumnsFormats = {
+    "q1_0",   "q4_1",  "q5_1",    "q8_0",   "q4_0",  "q5_0",    "q2_0",  "q2_k",  "q3_k",  "q4_k",
+    "q5_k",   "q6_k",  "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq1_s", "iq1_m", "iq4_nl",
+    "iq4_xs", "mxfp4", "nvfp4",   "tq2_t",  "tqk6",  "tqk7",    "tqp5",  "tqp6",  "tqp7",  "t3_2"};
 
 // The products over routed experts, each launched, and so measured, by itself (vec::MoeProduct of
 // ggml_bridge_vec.cuh).
@@ -42,13 +41,24 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
 
     add("moe_route/bf16/2048", {"two_columns"});
     add("moe_route/bf16/2560", {"two_columns"});
+    // Routed experts over STQ rows (ops/moe_experts/stq_rows.h) per call width in pairs: the
+    // kernel of a few pairs against the one that decodes the rows once for 64.
+    if (pre_turing) {
+        add("moe_stq_rows", {"simt", "wide"});
+    } else {
+        add("moe_stq_rows", {"simt", "mma"});
+        // Routed experts over TCQ rows (ops/moe_experts/tcq_rows.h) per call width in pairs.
+        add("moe_tcq_rows", {"simt", "mma"});
+    }
     add("gguf_projection/q5_k/12288x2048", {"static_k"});
     for (const auto& shape : ops::gguf::kQ8Projections) {
         add(std::string(shape.key), {"static_k", "aligned_r2", "aligned_r4"});
     }
     if (tier != ops::DeviceTier::Blackwell) {
         add("gguf_vector/q4_0", {"w1"});
+        add("gguf_vector/q4_1", {"w1"});
         add("gguf_vector/q5_0", {"w1"});
+        add("gguf_vector/q5_1", {"w1"});
         add("gguf_vector/q8_0", {"w1", "aligned_w1"});
         add("gguf_vector_fused/q8_0", {"w1", "aligned_w1"});
     }
@@ -69,7 +79,9 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         const std::string base = "gguf_moe_columns/" + std::string(format);
         for (const std::string_view product : kMoeProducts) {
             const std::string name = "/" + std::string(product);
-            if (format != "q2_k" && format != "iq2_xs") { add(base + "/spread" + name, {"one"}); }
+            if (format != "q2_k" && format != "iq2_xs") {
+                add(base + "/spread" + name, {"one"});
+            }
             add(base + "/whole" + name, {"one"});
         }
     }
@@ -184,6 +196,13 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
             add(family, {"on", "off"});
             add(std::string(family) + "/a8", {"on", "off"});
         }
+        // The same gate per NVFP4 matrix of Muse Glimmer (--fast-prefill). A 12.0 card keeps its
+        // products whichever tier runs it, so its catalog leaves these keys out.
+        if (tier != ops::DeviceTier::Blackwell) {
+            for (const auto& shape : ops::detail::kNvfp4GeneralShapes) {
+                if (!shape.int8.empty()) { add(std::string(shape.int8), {"on", "off"}); }
+            }
+        }
         // Q8 G32 K-split contractions (MTP heads, DFlash2 drafters, the official artifacts' heads):
         // the four-K-warp form of each 8-column tile (ops/linear/q8/q8_ksplit_config.h).
         for (const char* shape :
@@ -287,9 +306,11 @@ std::string catalog_digest(ops::DeviceTier tier, int cc = 0) {
         hash *= 0x100000001b3ULL;
     };
     for (const RouteCatalogEntry& entry : calibration_route_catalog(tier)) {
-        if (cc >= 90 && (entry.key == "gguf_vector/q4_0" || entry.key == "gguf_vector/q5_0" ||
+        if (cc >= 90 && (entry.key == "gguf_vector/q4_0" || entry.key == "gguf_vector/q4_1" ||
+                         entry.key == "gguf_vector/q5_0" || entry.key == "gguf_vector/q5_1" ||
                          entry.key == "gguf_vector/q8_0" ||
-                         entry.key == "gguf_vector_fused/q8_0")) {
+                         entry.key == "gguf_vector_fused/q8_0" ||
+                         entry.key.starts_with("nvfp4_cublas_int8/"))) {
             continue;
         }
         feed(entry.key, '\n');

@@ -59,10 +59,10 @@ and on disk alike.
   before the decode form changed.
 - The down kernel of a decode or verification call runs one block a multiprocessor. Its warps share
   the call's experts and rows evenly, load an expert's rows while they compute the one before, and
-  decode a row once for all the expert's tokens, over as many columns as it has. IQ4 codes select
-  their values in the codes' order, two tables and four byte permutations a word, and the sums of
-  several columns share their lane exchanges. [Expert kernels by width](#expert-kernels-by-width)
-  has the numbers.
+  decode a row once for all the expert's tokens, over as many columns as it has. 4-bit codes
+  (IQ4, NVFP4, MXFP4) select their values in the codes' order, two tables and four byte
+  permutations a word, and the sums of several columns share their lane exchanges.
+  [Expert kernels by width](#expert-kernels-by-width) has the numbers.
 - Without a high floor two drafts a round decoded faster than three at this step cost
   ([with one](#mtp-with-a-confidence-floor-on-one-gpu) six do). Through the whole head with the
   floor 0.5, UD-IQ4_XS decoded 227.8 tok/s with two drafts and 211.8 with three on code, 185.1 and
@@ -136,8 +136,8 @@ instead of 672, and every token reads most of them. The form is an option of NVF
 python3.11 scripts/pods/requantize_hc.py INPUT.ninfer OUTPUT.ninfer --format bf16_c12
 ```
 
-The published artifacts do not use it: those converted from a GGUF hold Q8_0 matrices already, and on an RTX 5090 D the
-form is slower than BF16 (below).
+The published artifacts do not use it: those converted from a GGUF hold Q8_0 matrices already, and on an RTX 5090 the
+form's rounds take 0.4-2.3% longer than BF16's (below).
 The NVFP4 Abliterated model on an RTX PRO 4500 Blackwell (200 W), every expert on the card, INT8 KV,
 a context of 65,536, one request without drafts, two runs each, 2026-12-15:
 
@@ -163,6 +163,100 @@ perplexity over 65,304 targets is 6.629401 in both forms:
 | automatic | 670.3 / 645.0 | 594.8 / 581.1 | 709.9 / 678.9 |
 | MTP, 3 drafts, floor 0.5 | 653.5 / 616.3 | 565.9 / 553.9 | 689.3 / 653.2 |
 | DFlash2, 6 drafts, floor 0.6 | 642.8 / 624.0 | 561.9 / 538.1 | 681.8 / 647.4 |
+
+Both tables predate the kernels of 2026-12-25
+([below](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#hyper-connections-of-several-columns)). With those, on an RTX 5090 (600 W, driver
+580.178.04), NVIDIA's NVFP4 and its 12-bit form, INT8 KV, a summary of 18 KB, greedy, fixed MTP
+drafts of 0, 1, 3 and 7 tokens, ms a round (two or three runs of BF16, one of 12 bits):
+
+| Columns a round | BF16 | 12 bits before | 12 bits |
+|---|---:|---:|---:|
+| 1, no drafts | 2.58 | 2.68 | 2.64 |
+| 2 | 3.19-3.20 | 3.44 | 3.21 |
+| 4 | 4.58-4.59 | 5.24 | 4.66 |
+| 8 | 6.86-6.88 | 8.23 | 6.98 |
+
+A copy of 1,024 tokens with lookup drafts decoded at 1,310 tok/s in BF16, and in 12 bits at
+1,060-1,070 before and 1,340 now.
+
+### Experts of 9 to 32 columns
+
+A pass of 9 to 64 columns gives the GGUF experts up to 32 columns in one call instead of eight. The
+call groups the routes of all its columns by expert, so an expert's rows are read and decoded once
+for each eight routes to it, not once for each eight columns that hold one, and each output keeps
+the bits of the calls of eight. A layer's experts with
+the shared one, in µs, on an RTX 3090 (370 W, 2026-12-25), random routes with a skew like a model's:
+
+| Columns | Qwen4-35B-A3B's shape, IQ3_S: calls of eight | One call | Flash-Next's shape, Q2_0: calls of eight | One call |
+|---:|---:|---:|---:|---:|
+| 9 | 225 | 160 | 302 | 234 |
+| 16 | 314 | 237 | 456 | 385 |
+| 32 | 646 | 383 | 919 | 684 |
+| 64 | 1,222 | 755 | 1,788 | 1,329 |
+
+Qwen4-35B-A3B GSQ-RCO IQ3_XXS on the same card, INT8 KV, greedy, the n-gram table in RAM, two runs
+each, decode tok/s; every text is the same before and after:
+
+| Workload | Before | One call |
+|---|---:|---:|
+| 1,024 tokens of a Python file, a variable renamed, default drafts | 645-647 | 756-757 |
+| The same with `--lookup-ngram 3 --lookup-draft-tokens 63` | 608-609 | 716 |
+| 32 stories at once | 511-518 | 591-602 |
+| 16 stories at once | 500-510 | 494-560 |
+| 8 stories at once | 496-507 | 495-507 |
+| 4 stories at once | 396-400 | 392-396 |
+| One story, default drafts | 215 | 215 |
+
+On an RTX 5090 (600 W, driver 580.178.04, the `cuda13.4` package, 2026-12-25), the same model and
+settings with another file of 9 KB, two runs each; every text is the same before and after:
+
+| Workload | Before | One call |
+|---|---:|---:|
+| 1,024 tokens of a Python file, a variable renamed, default drafts | 1,420-1,440 | 1,620-1,630 |
+| The same with `--lookup-ngram 3 --lookup-draft-tokens 63` | 1,460 | 1,650 |
+| A summary of 18 KB, default drafts | 606-607 | 605-606 |
+| One story, default drafts | 450 | 448-450 |
+| One story without drafts | 364 | 363-368 |
+
+### Hyper-connections of several columns
+
+A pass of 9 to 64 columns that keeps a decode step's bits reads and writes the hyper-connections of
+all its columns in one call: each launch loads and decodes its matrix rows once and multiplies them
+by the columns in groups of up to eight. The narrow kernels of the three matrix formats share this
+form, so a column has the same bits at every width. One write and read, in µs, on an RTX 3090
+(370 W, 2026-12-25), before and after; the 32 and 64 columns were calls of eight before:
+
+| Columns | Q8_0, hidden 2048 | Q8_0, 2560 | BF16, 2048 | 12 bits, 2048 | 12 bits, 2560 |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 15.0 → 13.7 | 17.4 → 17.3 | 17.1 → 17.1 | 18.3 → 17.4 | 23.6 → 22.2 |
+| 8 | 28.6 → 25.3 | 36.9 → 33.5 | 33.0 → 29.7 | 45.2 → 29.0 | 67.1 → 38.2 |
+| 32 | 101.6 → 67.9 | 149.4 → 96.8 | 131.5 → 73.4 | 181.7 → 72.2 | 270 → 113.5 |
+
+The 12-bit kernels lost their time to shared-memory bank conflicts and to activation loads that
+touched many cache lines a warp. At dense Qwen4's hidden size of 5120 the 12-bit reads take 175 µs
+instead of 373 at eight columns; BF16 and Q8_0 calls of seven columns take longer there (90.9 → 107
+and 137.5 → 152.3), and the other widths measured stay within 5%.
+
+Qwen4-35B-A3B GSQ-RCO IQ3_XXS (Q8_0 matrices) on the same card, INT8 KV, greedy, two runs each,
+decode tok/s, with the experts of up to 32 columns in one call on both sides:
+
+| Workload | Before | One call |
+|---|---:|---:|
+| 1,024 tokens of a Python file, a variable renamed, default drafts | 754-758 | 794-795 |
+| The same with `--lookup-ngram 3 --lookup-draft-tokens 63` | 714-715 | 758-759 |
+| 32 stories at once | 593-604 | 623 |
+| 16 stories at once | 550-562 | 564-577 |
+| 8 stories at once | 496-506 | 506-516 |
+| One story without drafts | 173.7-173.9 | 174.3 |
+
+Blackwell cards whose profile runs Q8_0 or BF16 reads on the pair of thread-block cluster launches
+keep calls of eight columns, because a decode step's bits are that pair's: the RTX 5090's copies
+stay at 1,620 and 1,650-1,660 tok/s, and in one call of the narrow launches they measured the same.
+
+The sums of narrow calls add in another order than before, so a story or a summary takes another
+course at its first near tie, the same one with and without drafts. Rounds of two, four and six
+columns take the same time as before (7.31-7.33, 9.71-9.74 and 12.48 ms against 7.33-7.34,
+9.76-9.77 and 12.54-12.56).
 
 ### Expert kernels by width
 
@@ -254,10 +348,41 @@ With device experts six drafts at 0.9 gained most on code and JSON (333.1 to 416
 220.8; 277.1 and 274.7 to 277.4 and 270.6). Past seven drafts a verification has more than eight
 columns, which take other kernels, and a round costs more than its extra drafts bring.
 
+#### The same drafts over several GPUs
+
+With `--devices`, with or without `--tensor-parallel`, the drafts above and the context lookup run by
+default too. Two RTX PRO 4000 Blackwell (24 GB, 145 W, PCIe 4.0 x16, peer access), UD-IQ4_XS without
+its n-gram table, every expert on the cards, the 2026-12-26.3 package, four greedy requests of up to
+256 tokens in turn, decode tok/s, December 26, 2026. Each division gave the same four texts with and
+without drafts:
+
+| Division | Drafts | chat | code | file edit | table |
+|---|---|---:|---:|---:|---:|
+| `--tensor-parallel` | none | 232.6 | 232.3 | 232.1 | 232.4 |
+| | **6, floor 0.9, with lookup** | 358.0 | 259.8 | 412.9 | 356.4 |
+| | 6, floor 0.9 | 329.9 | 260.2 | 409.1 | 370.7 |
+| | 3, floor 0.9 | 326.9 | 260.1 | 391.2 | 381.9 |
+| | 3, floor 0.7, with lookup | 360.6 | 257.7 | 413.7 | 367.2 |
+| | 3, floor 0.5, with lookup | 351.2 | 252.8 | 411.1 | 355.3 |
+| | 3, no floor | 293.8 | 226.6 | 397.9 | 355.5 |
+| | 6, no floor | 216.2 | 190.2 | 370.5 | 271.5 |
+| layers | none | 191.2 | 191.5 | 190.8 | 191.8 |
+| | **6, floor 0.9, with lookup** | 238.4 | 241.5 | 335.8 | 277.8 |
+| one card, experts in RAM, all cached | none | 187.9 | 187.7 | 186.4 | 187.0 |
+| | **6, floor 0.9, with lookup** | 222.1 | 255.1 | 305.1 | 270.0 |
+
+With `--tensor-parallel --max-concurrency 8 --kv-dtype int8`, one, two, four and eight clients that
+each send three prompts got 258.5, 373.6, 492.8 and 602.6 tokens a second together, prompts included,
+against 217.6, 283.3, 456.7 and 598.6 without drafts, and over layers 219.1, 265.8, 345.2 and 404.2
+against 179.6, 193.8, 292.8 and 401.9. More than four running requests take plain steps
+there: a wider round would not keep a decode step's bits over several devices. With a numeric
+`--kv-resident`, which streams the KV from the host over `--tensor-parallel`, the drafts run without
+the lookup.
+
 ### Context lookup
 
-Without `--spec`, a request on one device drafts with the MTP block and a context lookup
-(`--lookup-ngram 8`), with device experts up to `--max-concurrency 32` and with host experts at
+Without `--spec`, a request drafts with the MTP block and a context lookup (`--lookup-ngram 8`), with
+device experts up to `--max-concurrency 32` and with host experts on one device at
 `--max-concurrency 1`: where its last eight tokens appeared earlier in the sequence, the round
 verifies up to 31 tokens of what followed them with device-resident GGUF experts and up to seven
 elsewhere (`--lookup-draft-tokens`, which sets the width explicitly) in place of the MTP block's
@@ -312,10 +437,11 @@ copied unchanged (698.3 and 707.2 against 696.4 and 685.3), with one word replac
 #### Wide verifications
 
 On one device with device-resident GGUF experts and no loop adapter, a round verifies up to 64
-columns, of one request or of several, with decoding's bits: the mixture of experts, its router, the
-hyper-connections and the sparse attention take the columns in groups of eight on the kernels a
-decode step runs, and the GGUF projections run every column with the vector kernel's arithmetic, so
-each column of a round equals the decode step at its position. With NVFP4 experts this holds for one
+columns, of one request or of several, with decoding's bits: the router, the hyper-connections and
+the sparse attention take the columns in groups of eight on the kernels a decode step runs, the
+experts up to 32 columns in one call ([below](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#experts-of-9-to-32-columns)), and the GGUF projections run every
+column with the vector kernel's arithmetic, so each column of a round equals the decode step at its
+position. A decode step of 9 to 64 requests runs the same way. With NVFP4 experts this holds for one
 request, and a round of several stays within eight columns. The lookup there proposes up to 31
 tokens by default, and the requests of a round share its 64 columns.
 
@@ -391,8 +517,8 @@ with the lookup at 452.7-453.3 (1.85x); the other prompts stayed within the spre
 which the CPU share widens to 3.3% (prose 170.3-176.0 against 171.2-171.7 with the lookup, the six
 prompts 220.6-222.5 against 224.7-224.9). Without drafts the prompts decode at 136.6-146.5. Every
 text equals decoding without drafts; the lookup's verify graphs take 56 MiB more. A lookup for
-several requests with host experts, over several devices or with disk experts (which run without drafts by
-default) is not measured, so the default adds none there.
+several requests with host experts, for host experts over several devices or with disk experts (which
+run without drafts by default) is not measured, so the default adds none there.
 
 ### Prompt length
 
@@ -575,7 +701,7 @@ cannot save a pass this way. This test covers one input and one KV format.
 ### Disk expert reuse
 
 The [expert stream](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#slots-of-the-expert-stream) evicts the experts with the
-smallest share of their layers' routes, first those of the layers a prompt span has passed.
+smallest share of their layers' routes for their age, first those of the layers a prompt span has passed.
 The measurements below are from 2026-12-14, with the order before that one: CLOCK, and a frequency
 policy that first took slots of the preceding layer's least frequent experts.
 For wide prompts the engine builds the list of experts in a single

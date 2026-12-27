@@ -18,8 +18,8 @@
 
 namespace ninfer::ops::detail {
 
-std::string small_t_i8_route_key(std::int32_t q_heads, KvCacheStorage storage,
-                                 std::int32_t width) {
+std::string small_t_i8_route_key(std::int32_t group_size, std::int32_t q_heads,
+                                 KvCacheStorage storage, std::int32_t width) {
     const char* coding = "int8";
     switch (storage) {
     case KvCacheStorage::RotatedInt8KeyInt4ValueGroup64:
@@ -37,7 +37,9 @@ std::string small_t_i8_route_key(std::int32_t q_heads, KvCacheStorage storage,
     default:
         break;
     }
-    return "attn_i8_small/h" + std::to_string(q_heads) + "/" + coding + "/w" +
+    // Sixteen query heads are over two KV heads or, with a name of their own, over four.
+    const char* heads = group_size == CausalD256H16Kv4::GroupSize ? "kv4/" : "/";
+    return "attn_i8_small/h" + std::to_string(q_heads) + heads + coding + "/w" +
            std::to_string(width);
 }
 
@@ -46,8 +48,8 @@ std::optional<SmallTI8Tier> small_t_i8_routed_tier(std::int32_t group_size,
                                                    KvCacheStorage storage, std::int32_t width,
                                                    std::int32_t window) {
     const int rows = small_t_i8_row_tiles(group_size, width);
-    const std::string_view routed =
-        device_route_schedule(small_t_i8_route_key(model_q_heads, storage, width), window);
+    const std::string_view routed = device_route_schedule(
+        small_t_i8_route_key(group_size, model_q_heads, storage, width), window);
     if (routed.empty()) { return std::nullopt; }
     for (int index = 0; index <= kSmallTI8TiledTiers; ++index) {
         const auto tier = static_cast<SmallTI8Tier>(index);
@@ -77,6 +79,12 @@ SmallTI8Tier small_t_i8_select_tier(std::int32_t group_size, std::int32_t model_
             small_t_i8_routed_tier(group_size, model_q_heads, storage, width, window);
         routed && (*routed != Pipelined || !partition.strided())) {
         return *routed;
+    }
+    if (group_size == CausalD256H16Kv4::GroupSize) {
+        // One Q row tile up to four columns and two up to eight: more warps a CTA on small grids,
+        // as six query heads per KV head take with two row tiles.
+        const std::int32_t small_window = width >= 6 ? 8198 : 1029;
+        return rows == 2 && window <= small_window ? W16C1K32 : W8C2K32;
     }
     if (width >= 6) {
         // Small grids need more warps per CTA. From 2K to 8K, Bc=64 halves key loop iterations;
@@ -227,6 +235,8 @@ NINFER_SMALL_T_I8_DISPATCH(CausalD256H24Kv4, CausalAppendInput)
 NINFER_SMALL_T_I8_DISPATCH(CausalD256H24Kv4, CausalCachedInput)
 NINFER_SMALL_T_I8_DISPATCH(CausalD256H16Kv2, CausalAppendInput)
 NINFER_SMALL_T_I8_DISPATCH(CausalD256H16Kv2, CausalCachedInput)
+NINFER_SMALL_T_I8_DISPATCH(CausalD256H16Kv4, CausalAppendInput)
+NINFER_SMALL_T_I8_DISPATCH(CausalD256H16Kv4, CausalCachedInput)
 #undef NINFER_SMALL_T_I8_DISPATCH
 
 } // namespace ninfer::ops::detail

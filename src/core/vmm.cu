@@ -120,7 +120,8 @@ void set_access_impl(CUdeviceptr va, std::size_t bytes, std::span<const int> dev
                           .flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE});
     }
     const DeviceWaitScope waiting("a change of memory access");
-    NINFER_CU_CHECK(cuMemSetAccess(va, bytes, access.data(), access.size()));
+    check_device_allocation(cuMemSetAccess(va, bytes, access.data(), access.size()),
+                            "cuMemSetAccess");
 }
 
 } // namespace
@@ -177,7 +178,7 @@ CUmemGenericAllocationHandle create_host_numa(std::size_t bytes,
     }
     const CUmemAllocationProp prop = host_numa_allocation_properties(host);
     CUmemGenericAllocationHandle handle{};
-    NINFER_CU_CHECK(cuMemCreate(&handle, bytes, &prop, 0));
+    check_device_allocation(cuMemCreate(&handle, bytes, &prop, 0), "cuMemCreate");
     return handle;
 }
 
@@ -192,7 +193,7 @@ CUresult unmap(CUdeviceptr va, std::size_t bytes) noexcept {
 
 void map(CUdeviceptr va, std::size_t bytes, CUmemGenericAllocationHandle handle,
          std::span<const int> devices) {
-    NINFER_CU_CHECK(cuMemMap(va, bytes, 0, handle, 0));
+    check_device_allocation(cuMemMap(va, bytes, 0, handle, 0), "cuMemMap");
     try {
         set_access(va, bytes, devices);
     } catch (...) {
@@ -209,7 +210,7 @@ void map_host_numa(CUdeviceptr va, std::size_t bytes, CUmemGenericAllocationHand
     if (!host.accepts(bytes)) {
         throw std::invalid_argument("a host NUMA mapping must be a nonzero granule multiple");
     }
-    NINFER_CU_CHECK(cuMemMap(va, bytes, 0, handle, 0));
+    check_device_allocation(cuMemMap(va, bytes, 0, handle, 0), "cuMemMap");
     try {
         set_access_impl(va, bytes, devices, &host);
     } catch (...) {

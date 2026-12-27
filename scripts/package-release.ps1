@@ -88,6 +88,22 @@ foreach ($name in "cublas64_$CudaMajor.dll", "cublasLt64_$CudaMajor.dll") {
     Copy-Item -LiteralPath $found[0] -Destination $BackendRoot
 }
 Copy-Item -LiteralPath $Eula -Destination (Join-Path $BackendRoot 'NVIDIA-CUDA-EULA.txt')
+# The Visual C++ runtime of the build's toolset, beside the launchers and in the backend directory:
+# the backend's own imports resolve in its directory and System32 only.
+if (-not $env:VCToolsRedistDir) { throw 'VCToolsRedistDir is not set: run from a Visual Studio developer environment' }
+$VcRuntime = @(Get-ChildItem -Path (Join-Path $env:VCToolsRedistDir 'x64\Microsoft.VC*.CRT\*.dll'))
+if ($VcRuntime.Count -eq 0) { throw "No Visual C++ runtime under $env:VCToolsRedistDir" }
+foreach ($directory in $ProductRoot, $BackendRoot) {
+    $VcRuntime | Copy-Item -Destination $directory
+    foreach ($binary in (Get-ChildItem -Path (Join-Path $directory '*') -Include '*.exe', '*.dll')) {
+        $dependents = (& dumpbin /dependents $binary.FullName 2>&1) -join "`n"
+        if ($LASTEXITCODE -ne 0) { throw "Cannot inspect the imports of $($binary.FullName)" }
+        foreach ($match in [regex]::Matches($dependents, '(?im)^\s*((?:msvcp|vcruntime|concrt|vccorlib|vcomp)\S*\.dll)\s*$')) {
+            $name = $match.Groups[1].Value
+            if (-not (Test-Path -LiteralPath (Join-Path $directory $name))) { throw "$($binary.Name) needs $name, which the package lacks" }
+        }
+    }
+}
 Copy-Item -LiteralPath (Join-Path $RepoRoot 'LICENSE') -Destination $ProductRoot
 Copy-Item -LiteralPath (Join-Path $RepoRoot 'docs\release-archive-windows.md') -Destination (Join-Path $ProductRoot 'README.md')
 foreach ($script in 'run.bat', 'chat.bat', 'setup-chat.ps1', 'chat-models.txt', 'download-model.bat', 'model-catalog.txt') {

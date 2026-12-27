@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from tools.artifact.reader import Artifact
+from tools.convert import mistral5
 from tools.convert.fetch_tensors import write_safetensors
 from tools.convert.mistral5_stq import (
     PAIR1_RATES,
@@ -256,3 +257,41 @@ def test_multi_group_bank_is_refused_before_conversion(tmp_path):
         model = Model({"text": {"config": {}, "resources": {}}})
         with pytest.raises(ValueError, match="one expert group"):
             add_stq_layer(model, store, "layers.0", "text/layers/0", 2, 128, 256, set())
+
+
+def test_gguf_frame_rejects_stq_pack(tmp_path):
+    (tmp_path / "params.json").write_text(json.dumps({
+        "sushi_mistral5_pack": {"format": "mistral5_stq_v1", "pack_version": 1,
+                                "expert_format": "pair1"},
+        "expert_quant": {"format": "stq", "codebook": "pair1"},
+    }))
+    with pytest.raises(ValueError, match="safetensors converter"):
+        mistral5.frame(tmp_path)
+
+
+def test_stq_frame_marks_text_metadata(tmp_path, monkeypatch):
+    config = {
+        "hybrid_layer_pattern": "M-M*E", "n_layers": 5, "dim": 256,
+        "hidden_dim": 512, "vocab_size": 40, "n_heads": 2, "head_dim": 32,
+        "dsa": {"head_dim": 32, "n_heads": 4},
+        "gdp": {"n_qk_heads": 5, "qk_head_dim": 8, "v_head_dim": 4},
+        "residual": {"wide_residual": {"num_residuals": 3,
+                                       "retention": {"max_forget": .1}}},
+        "moe": {"num_experts": 6, "num_experts_per_tok": 2, "expert_latent_dim": 64,
+                "expert_hidden_dim": 256, "router_bias_space": "score",
+                "shortcut_moe_pos1": True, "renorm_strategy": "NORMALIZED_SIGMOID"},
+        "ffn_type": "squared_relu", "nope": "nope",
+        "converted": {"PackMxfp4RoutedExperts": True},
+        "vision_encoder": {}, "mtp": {},
+        "sushi_mistral5_pack": {"format": "mistral5_stq_v1", "pack_version": 1,
+                                "expert_format": "pair1"},
+        "expert_quant": {"format": "stq", "codebook": "pair1"},
+    }
+    (tmp_path / "params.json").write_text(json.dumps(config))
+    (tmp_path / "tekken.json").write_text("{}")
+    monkeypatch.setattr(mistral5, "geometry", lambda _: "Nano")
+    monkeypatch.setattr(mistral5, "tekken_resources", lambda *_: {})
+    _, model, stq = mistral5._frame(tmp_path, ("text",), True)
+    assert stq
+    assert model.components["text"]["config"]["stq"] == {
+        "experts": "pair1_w16", "tile_order": "pack"}

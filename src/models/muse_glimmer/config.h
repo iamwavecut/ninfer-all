@@ -40,6 +40,8 @@ struct TextConfig {
     float qk_scale_factor                 = 0;
     float output_multiplier               = 0;
     float final_logit_softcapping         = 0;
+    // Width of the scaled Walsh-Hadamard inputs, zero for ordinary projections.
+    std::uint32_t scaled_hadamard_block = 0;
     // Per block: true for full attention (no rotation), false for a sliding window of
     // `sliding_window` positions (the query's own included) that rotates its queries and keys.
     std::vector<bool> full_attention;

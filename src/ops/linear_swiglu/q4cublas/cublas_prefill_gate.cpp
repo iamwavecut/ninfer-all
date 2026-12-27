@@ -81,4 +81,30 @@ bool nvfp4_cublas_exact_takes(std::int32_t rows, std::int32_t cols, std::int32_t
            CublasCall::starts();
 }
 
+bool nvfp4_cublas_int8_takes(std::int32_t rows, std::int32_t cols, std::int32_t min_tokens,
+                             std::int32_t max_tokens) {
+    const std::int32_t first = std::max(min_tokens, kNvfp4CublasFloorTokens + 1);
+    // The card decides, not the tier: a 12.0 card runs Ampere's code from a build without 120a.
+    if (first > max_tokens || current_device_pre_turing() ||
+        current_device_compute_capability() >= 90) {
+        return false;
+    }
+    const Nvfp4GeneralShape& shape = nvfp4_general_shape(rows, cols, true);
+    const std::string_view key     = shape.rows == rows && shape.k == cols ? shape.int8 : "";
+    // The answer changes only where a band ends.
+    std::vector<std::int32_t> starts = {first};
+    if (const auto profile = installed_device_route_profile(); profile && !key.empty()) {
+        if (const auto found = profile->routes.find(key); found != profile->routes.end()) {
+            for (const DeviceRouteBand& band : found->second) {
+                starts.push_back(std::max(first, band.last + 1));
+            }
+        }
+    }
+    return std::any_of(starts.begin(), starts.end(), [&](std::int32_t tokens) {
+               if (tokens > max_tokens) { return false; }
+               return key.empty() || device_route_schedule(key, tokens) != "off";
+           }) &&
+           CublasCall::starts();
+}
+
 } // namespace ninfer::ops::detail

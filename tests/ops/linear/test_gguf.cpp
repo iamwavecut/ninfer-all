@@ -1707,10 +1707,17 @@ int main() {
             }
         }
         for (const auto& c : cases()) {
-            if (c.qtype != QType::GGUF_Q4_0 && c.qtype != QType::GGUF_Q5_0) { continue; }
+            if (c.qtype != QType::GGUF_Q4_0 && c.qtype != QType::GGUF_Q4_1 &&
+                c.qtype != QType::GGUF_Q5_0 && c.qtype != QType::GGUF_Q5_1) {
+                continue;
+            }
             constexpr std::array<std::int32_t, 7> widths{1, 2, 3, 5, 7, 8, 9};
             const ops::DeviceRouteForce force(
-                c.qtype == QType::GGUF_Q4_0 ? "gguf_vector/q4_0" : "gguf_vector/q5_0", "w1");
+                c.qtype == QType::GGUF_Q4_0   ? "gguf_vector/q4_0"
+                : c.qtype == QType::GGUF_Q4_1 ? "gguf_vector/q4_1"
+                : c.qtype == QType::GGUF_Q5_0 ? "gguf_vector/q5_0"
+                                              : "gguf_vector/q5_1",
+                "w1");
             failures += run_type(c, seed, 2048, 256, widths);
         }
         for (const auto& c : cases()) {

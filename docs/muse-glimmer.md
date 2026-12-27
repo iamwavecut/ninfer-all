@@ -66,8 +66,8 @@ tokens (`configs/muse-glimmer.ini`) 1.90 GiB, and `--kv-dtype sk4v4` at 131,072 
   and the head gain 64 zero rows to a whole number of 128-row tiles. `--nvfp4-w4a16` keeps every
   activation BF16 on any card; `--nvfp4-w4a8-int` runs the blocks' and the vision tower's NVFP4
   matrices on the int8 tensor cores with int8 activations (W4A8), the head W4A16
-  ([measurements](#measurements)); `--fast-prefill` does so in prompt passes on Ada cards
-  ([fast prefill](#fast-prefill)).
+  ([measurements](#measurements)); `--fast-prefill` runs the wide prompt passes of cards from Turing
+  to Ada, Volta apart, in int8 ([fast prefill](#fast-prefill)).
 - **GGUF blocks.** In a GSQ-RCO artifact every text matrix keeps the ggml block format its GGUF
   gives it, a format of its own for each of a block's eight matrices. Most products quantize their
   activation to ggml's int8 `q8_1` numbers; the IQ1_M matrices, 13 of the 417, dequantize for more than 64 columns ([GGUF block formats](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)):
@@ -78,7 +78,10 @@ tokens (`configs/muse-glimmer.ini`) 1.90 GiB, and `--kv-dtype sk4v4` at 131,072 
   `--draft-gemv-order` do not apply to these matrices.
 - **Attention.** Prompt chunks run llama.cpp's tensor-core flash attention, each tile of query rows
   over the key blocks its rows see, and a kernel of its own applies the gate; decode runs a kernel of
-  its own with the gate in its merge. With `int8` KV on one GPU, long verifications of one sequence
+  its own with the gate in its merge. When a prompt pass spans more than 4,096 live key slots,
+  the tensor-core kernel accumulates the attention numerator across key tiles in FP32.
+  This keeps a long run of similar values from overflowing a half sum before normalization.
+  With `int8` KV on one GPU, long verifications of one sequence
   [share a key split across two query rows](#paired-int8-verification).
 - **KV cache.** The sliding blocks keep a ring of their window, a round's drafts and 64 positions
   more per sequence in F16. The full-attention blocks keep every position in F16 or in a `--kv-dtype` format
@@ -95,11 +98,12 @@ tokens (`configs/muse-glimmer.ini`) 1.90 GiB, and `--kv-dtype sk4v4` at 131,072 
 - **Rotation scaling** is refused: the full-attention blocks have no rotary positions, and the
   sliding ones never rotate a distance past their window. Pipeline stages are unavailable.
 - **Multiple GPUs.** Use `--devices 0,1 --tensor-parallel` to divide attention, KV and the MLP.
-  The first card also holds the head, drafter and vision tower. Use `--tensor-split` to set the
-  MLP shares. Summing partial results changes the order of floating-point additions, so greedy
-  text can differ from one GPU. Cards without peer access read prompts faster with
-  `--tensor-parallel-prompt-partials int8`: two RTX 5060 Ti on PCIe 3.0 x8 3,660 tok/s against 1,770 at
-  4,081 tokens, two RTX 3090 on PCIe 4.0 x8 1,910 against 1,900. See [tensor parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-muse-glimmer).
+  Two cards also divide the head and the drafter; the first holds the vision tower. Use
+  `--tensor-split` to set the shares of the MLP and the head. Summing partial results changes the
+  order of floating-point additions, so greedy text can differ from one GPU. Cards without peer
+  access read prompts faster with `--tensor-parallel-prompt-partials int8`: two RTX 5060 Ti on PCIe
+  3.0 x8 3,660 tok/s against 1,770 at 4,081 tokens, two RTX 3090 on PCIe 4.0 x8 1,910 against 1,900.
+  See [tensor parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-muse-glimmer).
 
 ## Prompts and generation
 
@@ -163,15 +167,16 @@ output_multiplier and soft cap, and reads its best 16 public tokens directly fro
 output. A round drafts a block of up to 15 tokens in one pass, and the target verifies them in one
 call. On an RTX 3090 the drafter's ring, features and workspace take 235 MiB beside its weights.
 
-Without `--spec`, one request at a time (`--max-concurrency 1`) uses 7 DFlash2 drafts on a single
-Volta or newer GPU, and 4 on older GPUs and across devices. With [GGUF blocks](#gsq-rco-iq3_xxs) a single
-Ampere or newer GPU [adapts the width](#gsq-rco-iq3_xxs) of each round between 1 and 15 drafts
-(`--adaptive-mtp`), and an older one uses 3.
+Without `--spec`, a server of up to eight slots (`--max-concurrency` 1 to 8) uses up to 7 DFlash2
+drafts a request on Volta and newer GPUs, over `--tensor-parallel` too, and up to 4 where one of them
+is older. With [GGUF blocks](#gsq-rco-iq3_xxs) a single Ampere or newer GPU
+[adapts the width](#gsq-rco-iq3_xxs) of each round between 1 and 15 drafts (`--adaptive-mtp`), a
+single older one uses 3, and several use up to 4.
 The target checks every proposal without a confidence cutoff. A context lookup of 8 tokens
 (`--lookup-ngram 8`) proposes where the reply repeats its context. It runs alone if the artifact
-has no drafter. At `--max-concurrency` 2 to 8 the Engine uses 4 drafts a request beside the same
-lookup, and decodes without drafts while as many requests commit tokens faster that way
-([below](#drafts-with-several-slots)). Above 8 it chooses no drafter.
+has no drafter. Requests that decode together share a round, and the Engine
+[plans how many drafts each of them takes](#drafts-with-several-slots). Above eight slots it chooses
+no drafter.
 The drafter's block size minus one limits the number of drafts in all cases.
 
 Use `--spec dflash2 --draft-tokens N` for 1 to 15 drafts, or `--spec none` to turn drafting off.
@@ -195,39 +200,82 @@ the sampled story 384 at temperature 0.7 and seed 7. Seven drafts change these r
 59.4 and a story at 31.9 and 33.1, with the same text. The [workload measurements](https://github.com/iamwavecut/ninfer-all/blob/master/docs/performance/muse-glimmer/workloads.csv)
 hold other widths, cutoffs and INT8 KV.
 
+Two RTX PRO 4000 Blackwell (24 GB, 145 W, PCIe 4.0 x16, peer access) with `--tensor-parallel`, the
+2026-12-26.3 package, a 32,768-token context and the 8-token lookup, four greedy requests of up to 256
+tokens in turn, decode tok/s, December 26, 2026. The defaults are in bold:
+
+| Artifact | Drafts | Chat | Code | File edit | Table |
+|---|---|---:|---:|---:|---:|
+| NVFP4 | none | 74.0 | 73.8 | 73.1 | 74.0 |
+| | 4 | 149.2 | 168.4 | 395.5 | 239.4 |
+| | **7** | 154.5 | 179.2 | 409.2 | 319.0 |
+| | 1 to 15, adaptive | 147.7 | 168.6 | 399.3 | 253.4 |
+| GSQ-RCO IQ3_XXS | none | 92.2 | 91.8 | 90.7 | 91.4 |
+| | **4** | 147.3 | 162.6 | 343.5 | 229.0 |
+| | 7 | 132.6 | 147.5 | 342.7 | 251.4 |
+| | 1 to 15, adaptive | 146.0 | 159.9 | 326.6 | 240.2 |
+
+With eight slots, one, two, four and eight clients that each send three prompts got 192.6, 307.2, 454.3
+and 679.2 tokens a second together from the NVFP4 artifact with up to 7 drafts, prompts included, and
+185.6, 301.5, 473.4 and 676.8 with up to 4.
+
 #### Drafts with several slots
 
-One to four clients of a server with four slots, 400 greedy tokens each, reasoning effort `none`,
-INT8 KV and a 16,384-token context (23 December 2026): decode tok/s of a lone client on four
-prompts, then of all clients together. NVFP4 unless named.
+Requests that decode together share a round: one pass of the drafter and one verification, whose
+time grows with its rows. Before each round the Engine gives every request from 0 to
+`--draft-tokens` drafts, so that the round commits the most tokens a second. It weighs
 
-| Server | Drafts | B-tree | Code | Mathematics | Essay | 2 clients | 4 clients |
-|---|---|---:|---:|---:|---:|---:|---:|
-| RTX 5090, 575 W | `--spec none` | 98.0 | 98.1 | 97.5 | 97.2 | 192.6 | 379.4 |
-| | 4 and the lookup | 190.0 | 276.6 | 257.8 | 178.0 | 265.3 | 369.2 |
-| RTX 5090, 575 W, IQ3_XXS | `--spec none` | 114.4 | 114.2 | 114.2 | 113.3 | 222.6 | 408.1 |
-| | 4 and the lookup | 168.8 | 278.4 | 298.9 | 186.7 | 279.6 | 398.0 |
-| Two RTX 5060 Ti, 180 W, PCIe 3.0 x8 | `--spec none` | 45.4 | 45.4 | 45.5 | 45.8 | 86.5 | 159.5 |
-| | 4 and the lookup | 75.3 | 105.5 | 108.6 | 69.8 | 107.8 | 155.8 |
+- the time of a round of so many rows, from launches at startup and the rounds that ran since;
+- each draft's chance to be accepted, from the drafter's own probabilities and how well they held
+  for that request; a lookup's copy counts as half likely until its rounds show otherwise;
+- plain steps, which run where drafts do not pay.
 
-Eight clients of eight slots decoded 674.3 tok/s on the RTX 5090 against 692.8 without drafts. The
-drafter and its state take 2.1 GiB there at four slots and 2.4 GiB at eight; a server whose memory
-does not hold them starts without drafts.
+`--batch-draft-tokens A,B,...` with an explicit `--spec dflash2` caps the drafts a request takes in
+a round of two requests, of three and so on. A round verifies at most 64 tokens.
+
+Decode tok/s of all clients of a server with eight slots, **`--spec none` / default**. Each client
+sends prompt after prompt and takes up to 300 tokens an answer at temperature 1 and reasoning effort
+`none`. The edits ask for a file of 45 lines back with one change, so that the lookup copies most of
+it. NVFP4 artifact, 8,192-token context, F16 KV, 24 December 2026.
+
+| GPU | Text | 1 client | 2 | 4 | 6 | 8 |
+|---|---|---:|---:|---:|---:|---:|
+| RTX 5090, 600 W | chat | 96.7 / 160 | 190 / 301 | 374 / 552 | 538 / 713 | 701 / 901 |
+|  | code | 96.7 / 282 | 189 / 508 | 374 / 871 | 543 / 1,021 | 701 / 1,327 |
+|  | edits | 94.9 / 610 | 186 / 1,087 | 370 / 1,697 | – | 690 / 2,463 |
+| RTX 4090, 450 W | chat | 55.5 / 98.7 | 101 / 188 | 222 / 348 | 330 / 432 | 437 / 538 |
+|  | code | 55.5 / 165 | 101 / 308 | 222 / 522 | 330 / 552 | 437 / 729 |
+|  | edits | 54.1 / 362 | 92.9 / 646 | 210 / 966 | – | 431 / 1,099 |
+| RTX 3090, 350 W | chat | 44.7 / 70.1 | 74.7 / 136 | 169 / 222 | 251 / 243 | 327 / 313 |
+|  | code | 44.6 / 122 | 74.7 / 196 | 171 / 311 | 251 / 270 | 327 / 367 |
+|  | edits | 42.7 / 233 | 67.3 / 377 | 152 / 446 | – | 317 / 519 |
+| Two RTX 3090, 370 and 350 W, `--tensor-parallel` | chat | 62.1 / 96.8 | 107 / 167 | 230 / 258 | 322 / 282 | 402 / 370 |
+|  | code | 62.1 / 144 | 107 / 238 | 229 / 353 | 320 / 356 | 400 / 440 |
+|  | edits | 59.2 / 311 | 97.5 / 455 | 210 / 575 | 304 / 487 | 396 / 609 |
+
+Many chat clients on RTX 3090 cards decode slower with drafts: there the rounds rarely pay, and each
+plain step also feeds the drafter's context. Without drafts answers of 300 tokens also end together,
+so that the next prompts share one pass. With answers of 140 to 460 tokens one RTX 3090 gives six chat
+clients 228 tok/s instead of 209 and eight 305 instead of 317; two give them 272 instead of 275 and 376
+instead of 396.
+
+At startup an eight-slot server records and times rounds of several widths, in 0.8 s on an RTX 5090,
+1.3 s on an RTX 4090 and 1.6 s on two RTX 3090. Other widths are recorded as rounds first run them: 88 MiB
+on an RTX 3090 after rounds of one to eight clients, out of the 320 MiB that startup keeps free. The drafter and its state take 2.1 GiB on an RTX 5090
+at four slots and 2.4 GiB at eight; a server whose memory does not hold them starts without drafts.
+
+On an RTX 50 card a round of more than eight rows runs the MLPs with
+4-bit activations, as a prompt does, and a lone request's round of
+up to eight rows with BF16. A temperature-0 answer there can depend on the requests that share its
+rounds. `--nvfp4-w4a16` keeps BF16 in all of them: four chat clients of an RTX 5090 then decode at
+548 tok/s instead of 552 and eight at 815 instead of 901.
 
 Drafted runs on two RTX 4090 hosts ended with non-finite logits or a CUDA memory access error
 ([#1169](https://github.com/iamwavecut/ninfer-all/issues/1169)); the cause is not known. Prompt
 attention leaves out keys and values outside a sequence's own prefix and window, so a failed
 request cannot reach a later one through unused cache slots.
 
-Concurrent requests share their prompt passes with the drafter. N clients at once, each asking
-four questions in turn with 512 greedy tokens an answer, decode in all:
-
-| GPU | Drafts a round | N = 2 | N = 4 | N = 8 |
-|---|---|---:|---:|---:|
-| RTX 3090 | 4 | 93.0 | 117.7 | 217.7 |
-| RTX 3090 | none | 76.0 | 122.2 | 224.1 |
-| RTX 4090 | 4 | 150.4 | 192.9 | 377.9 |
-| RTX 4090 | none | 101.7 | 201.1 | 391.7 |
+Concurrent requests share their prompt passes with the drafter.
 
 With `--gumbel-sampling` a sampled request's drafts are the drafter's own draws under the target's
 keyed noise, among the candidates the request's top-k, top-p and min-p keep
@@ -847,10 +895,13 @@ builds of 2026-12-19, the Quadro's of 2026-12-22 and the rows of 4,080 and 63,80
 | | | 64,000 | 17.7 s | 3,620 | 103.9 |
 | RTX 4090, 450 W | W4A16 (default) | 4,080 | 1.6 s | 2,500 | 68.3 |
 | | | 63,807 | 26.6 s | 2,400 | 65.1 |
-| | `--fast-prefill` | 4,080 | 1.4 s | 3,000 | 68.3 |
-| | | 63,807 | 23.0 s | 2,780 | 65.0 |
+| | `--prefill-cublas` | 4,080 | 0.83 s | 4,890 | 68.4 |
+| | | 63,807 | 13.9 s | 4,580 | 65.0 |
+| | `--nvfp4-w4a8-int` | 4,080 | 1.4 s | 3,010 | — |
 | RTX 3090, 350 W | W4A16 (default) | 4,080 | 3.3 s | 1,220 | 56.8 |
 | | | 63,807 | 55.9 s | 1,140 | 51.5 |
+| | `--prefill-cublas` | 4,080 | 1.6 s | 2,570 | 56.8 |
+| | | 63,807 | 28.5 s | 2,240 | 51.4 |
 | | `--nvfp4-w4a8-int` | 4,080 | 3.0 s | 1,350 | 60.2 |
 | | | 63,807 | 52.2 s | 1,220 | 54.4 |
 | Tesla V100-SXM2 32 GB, 300 W | W4A16 (default) | 4,097 | 3.8 s | 1,080 | 20.7 |
@@ -960,14 +1011,49 @@ between 32 and 33 active slots.
 
 ### Fast prefill
 
-`--fast-prefill` on an Ada card (`sm_89`) runs a prompt pass's NVFP4 block matrices on the int8
-tensor cores, as `--nvfp4-w4a8-int` runs every pass, and leaves decode, verification and the head
-on their routes: an RTX 4090 reached the first token of the 63,807-token document in 23.0 s
-instead of 26.6 s (table above). A pass of 64 rows or fewer, such as
-the span that closes the reasoning or a short turn, keeps the default routes, which are faster
-there. Over 63,260 tokens of WikiText the
-mean NLL went from 1.795575 to 1.795883 (+0.017%). Other cards keep their routes. Blackwell's W4A4
-MLPs are faster than these products, and an RTX 3090 runs them under `--nvfp4-w4a8-int` ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
+`--fast-prefill` (or `--prefill-cublas`) on RTX 20 and 30 series cards, the RTX A5000 and A100-class
+cards runs the wide passes of a prompt in int8 through cuBLAS. On RTX 40 series cards `--prefill-cublas`
+does, and `--fast-prefill` alone takes the int8 tensor cores: slower, and closer to the default
+([below](#fast-prefill-tensor-cores)). Such a pass writes each NVFP4 matrix of
+a block as int8 with one scale per row, and its inputs as int8 with one scale per token; decode,
+verification, the head, the drafter and the vision tower keep their routes. The matrices are written
+once a pass, so passes of up to 128 rows keep the default products. The option is lossy and off by default.
+
+Prompt tok/s without drafts, F16 KV, stock power limits, Linux, CUDA 13.4, default → `--prefill-cublas`:
+
+| Card | 195 tokens | 278 | 646 | 4,080 | 15,995 | 63,807 |
+|---|---:|---:|---:|---:|---:|---:|
+| RTX 4090, 450 W | 1,490 → 1,700 | 1,480 → 2,190 | 2,000 → 3,470 | 2,500 → 4,890 | 2,540 → 5,080 | 2,400 → 4,580 |
+| RTX 3090, 350 W | 730 → 1,040 | 776 → 1,290 | 950 → 1,900 | 1,220 → 2,570 | 1,240 → 2,570 | 1,140 → 2,240 |
+| RTX A5000, 230 W | 646 → 759 | 694 → 916 | 1,060 → 1,410 | 1,360 → 1,870 | 1,360 → 1,890 | 1,250 → 1,680 |
+| Quadro RTX 6000, 250 W | 362 → 571 | 443 → 733 | 645 → 1,060 | 764 → 1,290 | 689 → 1,100 | 540 → 794 |
+
+The means of two runs, 24 December 2026. The Quadro stood at 81 to 84 °C, where its driver lowers
+the clocks: its second runs read up to 14% slower than the first. Decode keeps its speed, and
+0.17 GiB less is free after startup.
+
+Perplexity over 95,557 tokens rises by 0.12% ([5.8764 → 5.8835](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
+`--no-prefill-cublas-projections` keeps the attention's inputs on the default products: +0.04%
+(+0.07% on the Quadro), and 4,420, 2,260, 1,790 and 1,210 tok/s at 4,080 tokens on the four cards. The
+replies to the prompts of the table changed on most of them, and a reply can also depend on which
+other prompts share its pass, whose rows set the scales of a matrix's columns.
+
+<a id="fast-prefill-tensor-cores"></a>The int8 tensor cores hold a scale per 16 weights and per 32 inputs and cost +0.03%. `--fast-prefill`
+takes them for prompt passes of more than 64 rows on RTX 40 series cards: 3,020 tok/s at 4,080 tokens on
+the RTX 4090, and 2,780 instead of 2,400 at 63,807. `--nvfp4-w4a8-int` takes them on any card, in decode
+too: 1,350 tok/s at 4,080 tokens on the RTX 3090; on the RTX A5000 and the Quadro it reads prompts
+slower than the default. With `--prefill-cublas` beside it the wide prompt passes go through cuBLAS all
+the same.
+
+Over two RTX 3090 (370 and 350 W, PCIe 4.0 x8, `--tensor-parallel`) prompts of 4,080 and 15,995 tokens
+read at 3,030 and 3,390 tok/s instead of 1,740 and 1,850, and at 3,760 and 3,880 with
+`--tensor-parallel-prompt-partials int8`. Perplexity rises by 0.25% there, and by 0.14% with
+`--no-prefill-cublas-projections`.
+
+A100-class cards take the route as well, unmeasured. Pascal, Volta and Blackwell cards keep their
+routes, and so do GGUF and packed INT4 text blocks. `--nvfp4-w4a16`, which keeps every activation BF16,
+leaves `--fast-prefill` without effect. `ninfer-calibrate` times the route from 136 to 4,096 rows
+and can turn it off for a range of widths ([`nvfp4_cublas_int8`](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
 
 ### GSQ-RCO IQ3_XXS
 
@@ -1186,6 +1272,111 @@ read 1–4% slower.
 1.9446 for IQ2_S. The engine gave 2.1163 and 1.9457 on the RTX 4090, and 2.1120 and 1.9506 on the RTX 3060: up to 0.006
 from it. IQ3_XXS came within 0.0003 on another passage.
 
+## Loyal Puli 1.5
+
+Based on Loyal Puli 1.5 by [Loyal](https://loyal.ai). WaveCut makes two text-only NInfer v4 conversions.
+The [TQ1_G file](https://huggingface.co/WaveCut/Loyal-Puli-1.5-30B-TQ1_G-NInfer-all) (8.81 GiB)
+keeps the ternary blocks and FP32 channel scales of the 7,603,581,504-byte source and adds
+Meta's DFlash2 drafter. For [conversion from GGUF](#gguf-blocks), use
+`Loyal-Puli-1.5-30B-TQ1_G.gguf`, `--components text,dflash2` and `--name Loyal-Puli-1.5-30B-TQ1_G`.
+
+The [Q4_K_M file](https://huggingface.co/WaveCut/Loyal-Puli-1.5-30B-NInfer-all)
+(17.53 GiB) keeps the text matrix blocks of
+[Loyal's Q4_K_M GGUF](https://huggingface.co/LoyalAI/Loyal-Puli-1.5-30B-GGUF)
+and adds Meta's DFlash2 drafter. Meta trained it on Muse Glimmer weights. It has had no
+training on Puli. The file contains `text` and `dflash2` only. It accepts no images or video.
+For [conversion from GGUF](#gguf-blocks), use Loyal's `Loyal-Puli-1.5-30B-Q4_K_M.gguf`,
+`--components text,dflash2` and `--name Loyal-Puli-1.5-30B-Q4_K_M`.
+
+Set `--max-context` to at most 131,072 tokens, including the reply, as specified by
+[Loyal](https://huggingface.co/LoyalAI/Loyal-Puli-1.5-30B). Meta's configuration lists 1,048,576.
+See the [launch recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#loyal-puli-15).
+
+Meta's base model is under Apache-2.0. Loyal's changes are under the
+[No Anthropic License v1.0](https://huggingface.co/WaveCut/Loyal-Puli-1.5-30B-NInfer-all/blob/main/LICENSE-NAL.txt).
+Read sections 10 and 11, including the restrictions on integration with Anthropic products.
+Use “Based on Loyal Puli 1.5 by [Loyal](https://loyal.ai) — NInfer-all TQ1_G with Meta DFlash2”
+for the ternary file. For the other file, replace `TQ1_G` with `Q4_K_M`. Show the credit at CLI startup or with
+each result, beside the selector or output in a UI, and in each unattended run's log or metadata.
+Include it in API documentation and each inference response header or metadata, once per stream.
+`ninfer-serve` does not add it. Link Loyal where supported. Loyal does not endorse either conversion.
+
+### TQ1_G on the RTX 4090
+
+One stock RTX 4090 (24 GB), Linux, CUDA 12.9.2, [NInfer-all test build 1d91cce197](https://github.com/iamwavecut/ninfer-all/pull/1383),
+the built-in device profile, F16 KV and one request at a time. Run
+`ninfer-serve --config configs/loyal-puli-tq1-g.ini --max-context 131072 --no-prefix-reuse`.
+For the second pair of rows, add `--spec none`. Each row is one summary of NInfer-all documentation
+with temperature 0, reasoning off and 128 generated tokens. Prompt counts include the template.
+The first token time includes prefill. Decode speed counts the remaining 127 tokens.
+
+| File | Drafting | Input tokens | First token, s | Prompt tok/s | Decode tok/s | Drafts accepted/proposed |
+|---|---|---:|---:|---:|---:|---:|
+| TQ1_G | DFlash2 + lookup | 4,096 | 6.833 | 599.4 | 43.7 | 92/149 |
+| TQ1_G | DFlash2 + lookup | 64,000 | 107.293 | 596.5 | 38.4 | 79/168 |
+| TQ1_G | `--spec none` | 4,096 | 6.957 | 588.8 | 42.5 | — |
+| TQ1_G | `--spec none` | 64,000 | 108.216 | 591.4 | 41.1 | — |
+
+Both modes produced one `get_weather` call with `city` set to `Oslo`. Both filled
+131,072 tokens with a separate 131,071-token repeated-word prompt and one generated token.
+The single generated token produced no visible text. This checks capacity only.
+
+#### With 12 GiB available
+
+RunPod did not list an RTX 3060. For a memory check on the RTX 4090, a second CUDA
+process held enough memory to leave 12,276 MiB free before startup. With `--max-context 131072`,
+the server used 512-token prompt chunks and reported 493 MiB free with DFlash2.
+With `--spec none`, it used 2,048-token chunks and reported 1.46 GiB free.
+Both modes answered “Warsaw” and called `get_weather` for Oslo under this limit.
+With DFlash2, the 131,071-token capacity prompt and one generated token also fit under
+this memory limit. Speed and maximum context on a physical RTX 3060 remain unmeasured.
+
+### TQ1_G perplexity
+
+The CPU reference uses [llama.cpp b13449](https://github.com/ggml-org/llama.cpp/tree/b13449)
+with [Loyal's patch](https://huggingface.co/LoyalAI/Loyal-Puli-1.5-30B-GGUF/blob/1942c4667ec1ac4ba2c64513739f3b99390ab983/llama.cpp-puli-tq1g.patch).
+Both runs use F16 KV and six disjoint windows of 1,025 input tokens from NInfer-all documentation.
+The input IDs match at all 6,150 positions. Each window scores 1,024 next-token predictions.
+
+The CPU run used `llama-perplexity -ngl 0 -c 1025 -b 1025 -ub 512 -t 10 --chunks 6`.
+The scorer omitted BOS, started at the first next-token prediction and recorded cumulative
+negative log likelihood. A literal `<|eom|>` in the last window required special-token parsing.
+We discarded that window's original score and scored it again with the matching IDs.
+The RTX 4090 run used `ninfer-perplexity --context 1025 --disjoint` with the same text.
+The table gives mean negative log likelihood in nats per target and the difference
+(NInfer-all minus llama.cpp) before rounding.
+
+Perplexity was 8.4811 in llama.cpp and 8.4827 in NInfer-all.
+
+| Window | llama.cpp | NInfer-all | Difference |
+|---:|---:|---:|---:|
+| 1 | 2.140248 | 2.139260 | -0.000988 |
+| 2 | 1.618130 | 1.619083 | +0.000953 |
+| 3 | 2.061522 | 2.062004 | +0.000483 |
+| 4 | 2.191642 | 2.191645 | +0.000003 |
+| 5 | 1.994895 | 1.995240 | +0.000345 |
+| 6 | 2.820601 | 2.820953 | +0.000352 |
+| Mean | 2.137839 | 2.138031 | +0.000191 |
+
+### Q4_K_M on the RTX 4090
+
+One RTX 4090 (24 GB), Linux, [NInfer-all 2026-12-25.4](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-25.4),
+CUDA 13.4, one request at a time, the built-in device profile, F16 KV and `--max-context 131072`.
+The model answered “Warsaw” both with `--spec none` and with default drafting. It also
+generated a `get_weather` call with `city` set to `Oslo`. A separate repeated-word prompt of 131,071 tokens
+plus one generated token filled Puli's 131,072-token limit. The server reported 2.55 GiB free
+at startup. The single token produced no visible text. This last request tests capacity only.
+
+Each row is one summary of a prefix of the NInfer-all documentation, with default DFlash2 and context lookup,
+no prefix reuse, temperature 0, reasoning off and up to 128 new tokens. Input includes the chat
+template. Time to first token runs from admission to the first generated token. Decode speed
+counts subsequent tokens. These checks do not measure answer quality.
+
+| Input tokens | Output tokens | First token, s | Prompt tok/s | Decode tok/s | Drafts accepted/proposed |
+|---:|---:|---:|---:|---:|---:|
+| 4,096 | 128 | 1.087 | 3,768.3 | 117.9 | 84/159 |
+| 64,000 | 128 | 18.604 | 3,440.2 | 102.5 | 83/152 |
+
 ## Convert
 
 Download Meta's NVFP4 release and its DFlash2 assistant; for the Uncensored artifact also
@@ -1276,6 +1467,27 @@ the INT8 kernels within 3.5 × 10⁻⁷ of exact sums over the quantized activat
 
 On the A100 and the RTX 5090 the narrower MLP output matrix (6,656 × 19,968) is slower with INT8
 activations at 2 to 8 tokens: 112 against 143 µs on the A100 and 65 against 70 µs on the RTX 5090 at 8.
+
+### Scaled Hadamard projections
+
+A Muse Glimmer GGUF can store a normalized Sylvester matrix for each layer and for the
+embedding and head. The converter checks every coefficient and records the common block
+width (512, 1,024 or 4,096) in `scaled_hadamard_block`. Only whole blocks can cross a
+tensor-parallel split. Each text projection has its own FP32 input factors. Ternary
+projections have FP32 output factors too. The query factors follow the query row permutation.
+
+The executor multiplies the BF16 input by the input factors in FP32, applies the normalized
+Walsh–Hadamard transform within each block, multiplies by the stored matrix and applies any
+output factors. A gathered embedding row takes the transform first and the input factors
+last. DFlash2 uses that same table and output head. Through 32 columns the GPU reads the
+blocks directly. For wider prompts it decodes up to 32 MiB of matrix rows at a time for
+FP32 cuBLAS products. The transformed activations stay in FP32 on both paths.
+
+The [TQ1_G format](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#36-gguf-block-formats)
+has a different gain for each group of 16 trits. PTQ1_0 and PQ2_0 have only one scale per 128.
+The [Loyal Puli file](#loyal-puli-15) keeps Q8_0 blocks for keys and values and Q4_1 blocks
+for the embedding and output head. Loyal describes the precision of the key and value weights
+as four bits. The GGUF uses eight-bit storage for them.
 
 ### GGUF blocks
 

@@ -713,11 +713,29 @@ void test_shown_channel_markers() {
     }
 }
 
+// The output of a prompt without a chat template: every token is content, the reasoning too, and
+// special tokens have no text.
+void test_plain_text() {
+    const auto frontend = gemma_frontend();
+    auto session        = frontend.make_output_session(frontend.prepare_tokens({'H', 'i'}), {},
+                                                       ninfer::OutputOptions{.plain_text = true});
+    std::string text;
+    for (const ninfer::TokenId token : {ninfer::TokenId(kChannelOpenId), ninfer::TokenId('t'),
+                                        ninfer::TokenId(kChannelCloseId), ninfer::TokenId('O')}) {
+        (void)session.preview_model(std::span(&token, 1), 256, ninfer::FinishReason::OutputLimit);
+        for (const ninfer::OutputDelta& delta : session.commit_preview()) {
+            text += delta.channel == ninfer::OutputChannel::Content ? delta.text : "!";
+        }
+    }
+    expect(text == "tO", "plain text: [" + text + "]");
+}
+
 } // namespace
 
 int main() {
     const std::string q = "<|\"|>";
     test_shown_channel_markers();
+    test_plain_text();
     {
         ninfer::GeneratedToolCall call;
         expect(parse_gemma_call("call:get_weather{city:" + q + "Paris" + q + ",days:3}", call),
@@ -757,6 +775,19 @@ int main() {
     {
         ninfer::GeneratedToolCall call;
         expect(!parse_gemma_call("get_weather{city:Paris}", call), "reject a region without call:");
+    }
+    {
+        // A model that repeats a bracket until its output ends.
+        const auto nested = [](std::size_t levels) {
+            return "call:f{a:" + std::string(levels, '[') + std::string(levels, ']') + "}";
+        };
+        ninfer::GeneratedToolCall call;
+        expect(parse_gemma_call(nested(127), call), "128 levels of arguments");
+        expect(!parse_gemma_call(nested(128), call), "129 levels of arguments");
+        expect(!parse_gemma_call(nested(200000), call), "200,000 levels of arguments");
+        std::string flat = "call:f{a:[[]";
+        for (int i = 0; i < 1000; ++i) { flat += ",[],{},{b:[1]}"; }
+        expect(parse_gemma_call(flat + "]}", call), "values beside one another nest nothing");
     }
     {
         // Keys the model put in plain quotes name the parameter without them.
@@ -940,9 +971,12 @@ int main() {
     {
         // Less than a complete call is never completed: the model's own bytes return as content,
         // without the prompt's `<|tool_call>call:NAME{`.
-        const std::vector<std::string> unfinished = {
-            "caption:" + q + "x" + q + ",cou", "caption:" + q + "x", "caption:" + q + "x" + q + ",",
-            "a:{b:1}", std::string{}, "caption:" + q + "x" + q + ",opts:{a:1}"};
+        const std::vector<std::string> unfinished = {"caption:" + q + "x" + q + ",cou",
+                                                     "caption:" + q + "x",
+                                                     "caption:" + q + "x" + q + ",",
+                                                     "a:{b:1",
+                                                     std::string{},
+                                                     "caption:" + q + "x" + q + ",opts:{a:1"};
         for (const std::string& text : unfinished) {
             std::string streamed;
             const auto terminal = run({text}, streamed, "draw_image");
@@ -953,6 +987,15 @@ int main() {
                        terminal.diagnostics.fallback_reason ==
                            ToolCallParseFallbackReason::MalformedStructure,
                    "unfinished forced call reports malformed_structure: '" + text + "'");
+        }
+        // Behind a whole object only the brackets of the call can be missing.
+        for (const std::string text : {"a:{b:1}", "a:[{b:1}"}) {
+            std::string streamed;
+            const auto terminal = run({text}, streamed, "draw_image");
+            expect(terminal.tool_calls.size() == 1 && streamed.empty() &&
+                       terminal.diagnostics.forced_call_closed &&
+                       terminal.diagnostics.recovered_call_count == 1,
+                   "a forced call without its last brackets: '" + text + "'");
         }
         // A terminated region that does not read keeps the model's closing marker.
         std::string streamed;

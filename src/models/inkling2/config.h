@@ -20,6 +20,7 @@
 #include "models/dflash2/config.h"
 
 #include <cstdint>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -28,6 +29,12 @@ namespace ninfer::models::inkling2 {
 // The RMS epsilon of the depth mixes and the controllers' inputs (the release's constant, not
 // rms_norm_eps).
 inline constexpr float kMixEps = 1e-6f;
+
+// Rows of the token table or the head in one format: "nf4", "nf3", "tcq" or "bf16".
+struct RowPart {
+    std::string name;
+    std::uint32_t rows = 0;
+};
 
 struct TextConfig {
     std::uint32_t hidden_size             = 0;
@@ -62,6 +69,11 @@ struct TextConfig {
     float logit_softcap = 0;
     // The loop: [core_start, core_end) runs num_passes times; gate_rank is its controllers' rank.
     std::uint32_t core_start = 0, core_end = 0, num_passes = 1, gate_rank = 0;
+    // A model stored in rotated bases (tools/convert/neutrino2.py): the rows of its token table and
+    // of its head in each format, in the order the parts lie in. Empty for every other model.
+    std::vector<RowPart> token_embedding_rows, output_head_rows;
+
+    [[nodiscard]] bool rotated() const noexcept { return !token_embedding_rows.empty(); }
 
     [[nodiscard]] bool core(std::uint32_t layer) const noexcept {
         return num_passes > 1 && layer >= core_start && layer < core_end;

@@ -20,7 +20,7 @@ void require_rope_axes(const Tensor& positions, const RopeConfig& config) {
     }
 }
 
-// The fused text form is registered for the two text head geometries with a one-dimensional
+// The fused text form is registered for the text head geometries with a one-dimensional
 // position axis. The MRoPE path and any other geometry take the three calls it replaces.
 //
 // It is also bounded in width. One warp owns one head, so the fused kernel stops gaining once a
@@ -40,7 +40,9 @@ bool fused_text_qk_norm_rope(const Tensor& positions, const RopeConfig& rope,
     return positions.ne[1] == 1 && tokens <= kFusedTextQkNormRopeMaximumTokens &&
            ops::rmsnorm_rope_constants_match(rope.rope_theta, rms_norm_eps) &&
            attention.head_dim == 256 && rope.rotary_dim == 64 &&
-           ((attention.num_attention_heads == 16 && attention.num_key_value_heads == 2) ||
+           ((attention.num_attention_heads == 8 && attention.num_key_value_heads == 2) ||
+            (attention.num_attention_heads == 16 &&
+             (attention.num_key_value_heads == 2 || attention.num_key_value_heads == 4)) ||
             (attention.num_attention_heads == 24 && attention.num_key_value_heads == 4));
 }
 

@@ -668,7 +668,7 @@ std::vector<double> default_tensor_split(const artifact::Reader& reader, LoadOpt
                                    static_cast<double>(sizes.divided)
                              : 0.0;
     }
-    return fill_shares(speed, capacity, sizing.automatic_kv);
+    return nonempty_shares(fill_shares(speed, capacity, sizing.automatic_kv));
 }
 
 std::optional<std::vector<double>>
@@ -695,7 +695,7 @@ refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
         rooms += room[rank];
     }
     LoadOptions candidate  = options;
-    candidate.tensor_split = fill_shares(speed, room, sizing.automatic_kv);
+    candidate.tensor_split = nonempty_shares(fill_shares(speed, room, sizing.automatic_kv));
     const bool same = std::ranges::equal(
         candidate.tensor_split, options.tensor_split,
         [&](double a, double b) { return std::abs(a - b / total) <= 1e-9; });
@@ -743,7 +743,7 @@ refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
                     room[rank] = std::max(0.0, room[rank] - (lack[rank] / divided + 1.0 / 4096.0));
                 }
             }
-            candidate.tensor_split = fill_shares(speed, room, sizing.automatic_kv);
+            candidate.tensor_split = nonempty_shares(fill_shares(speed, room, sizing.automatic_kv));
             placed                 = place(candidate);
             lack                   = lacking(placed);
         }
@@ -755,7 +755,8 @@ refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
                     middle[rank] = (short_room[rank] + fitting[rank]) / 2.0;
                 }
                 LoadOptions probe  = options;
-                probe.tensor_split = fill_shares(speed, middle, sizing.automatic_kv);
+                probe.tensor_split =
+                    nonempty_shares(fill_shares(speed, middle, sizing.automatic_kv));
                 RankBytes at       = place(probe);
                 if (fit(lacking(at))) {
                     fitting   = std::move(middle);
@@ -791,11 +792,9 @@ refit_tensor_split(const artifact::Reader& reader, const LoadOptions& options,
             return out;
         };
         const auto normalized = [](std::vector<double> split) {
+            split      = nonempty_shares(std::move(split));
             double sum = 0.0;
-            for (double& share : split) {
-                share = std::max(0.0, share);
-                sum += share;
-            }
+            for (const double share : split) { sum += share; }
             for (double& share : split) { share /= sum; }
             return split;
         };

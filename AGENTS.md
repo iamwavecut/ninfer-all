@@ -81,7 +81,8 @@ the family's placements, CPU share, MTP, Vision, loop adapter and tensor paralle
 Unsloth's GGUFs (`qwen3_8_flash_next_gguf`, the MTP block from the model's GGUF), and its
 safetensors convert with `qwen3_8_flash_next` or, for disk residency and tensor parallelism,
 `qwen3_8_flash_next_q8`; a ModelOpt NVFP4 checkpoint of it converts with
-`qwen3_8_flash_next_nvfp4`, its routed experts kept as stored.
+`qwen3_8_flash_next_nvfp4`, its routed experts kept as stored; TernaryNet's ternary GGUFs of it
+convert with the GGUF recipe, their experts in blocks of three and five levels.
 Native Qwen MoE, Gemma MoE, Flint, Hy4-Flash, Inkling 2 and Mistral 5 Nano also support host/disk expert placements, with
 whole-layer device banks beside the optional persistent cache and the same CPU share of decode
 misses.
@@ -139,10 +140,17 @@ DFlash2 one (the `dflash2` component), a DSpine one (`--spec dspine`) or by cont
 images with the release's vision tower (the `vision` component; resident or streamed from pinned
 memory), and has no rotation scaling, video or pipeline stages; several GPUs
 divide its routed experts (`--tensor-parallel`).
+Neutrino-2 (`docs/neutrino2.md`) is a form of this family converted from Fermion Research's release
+(`neutrino2`): each matrix's rows are normal-float (3 to 5 bits) or trellis codes (experts, 1 to 2 bits)
+over an input rotated by signs, Walsh-Hadamard blocks and a mix (`rotated.cpp`), its token table and
+head in rows of four formats. It takes the family's placements, KV formats, drafters and vision tower;
+its trellis experts have no CPU kernel, so the GPU copies every miss. The release's own draft head is
+not implemented.
 Mistral 5 Nano (`Mistral5ForCausalLM`, NemoChonk Nano 95B-A7B Preview; `src/models/mistral5`,
 `runtime/engine/mistral5_core`, `docs/mistral5.md`) is a seventh explicit family, converted from
 Mistral's release (`mistral5_mxfp4`) with its MXFP4 routed experts kept as stored, the matrices the
-release scales per 32 values as MXFP8 and other dense words in 12 bits: gated delta product mixers
+release scales per 32 values as MXFP8 and other dense words in 12 bits, or from a llama.cpp GGUF of
+it (`mistral5_gguf`) in the GGUF's own blocks: gated delta product mixers
 and eight NoPE sparse-attention layers with an indexer on three residual streams, 512 sigmoid-routed
 experts of width 768, ten a token. It shares the Qwen3.5 frontend in a Mistral dialect (Tekken v15,
 the release's template, `[THINK]` reasoning, v15 tool calls), runs one to 64 sequences in prompt
@@ -152,7 +160,8 @@ MTP block (one to three drafts; without `--spec` two at one request, or up to tw
 experts, beside a context lookup of 8) or by context lookup, encodes images with the release's Pixtral tower (resident or streamed from
 pinned memory), and keeps its routed experts on the GPU, in pinned host memory or in the artifact's
 files with the CPU share of decode misses. No video, rotation scaling or pipeline stages; several GPUs
-divide its routed experts (`--tensor-parallel`, on the devices or from host or disk). Flash
+divide its routed experts (`--tensor-parallel`, on the devices or from host or disk) and, where the
+first lacks the memory for them, take the output matrix and MLPs. Flash
 422B-A24B's geometry runs through the same code (`docs/mistral5.md#flash-422b-a24b`).
 Muse Glimmer 1.5 30B (`MuseGlimmerForConditionalGeneration`; `src/models/muse_glimmer`,
 `runtime/engine/muse_glimmer_core`, `docs/muse-glimmer.md`) is an eighth explicit family, Meta's

@@ -122,6 +122,9 @@ struct ExecutorOptions {
     // verification calls, with `prompts` also of prompt chunks (HybridExpertOptions::route_bias).
     float expert_route_bias        = 0.0F;
     bool expert_route_bias_prompts = false;
+    // The backbone's routers keep the experts of first_token_experts.h for the first token
+    // (EngineOptions::first_token_expert_guard). Construction fails on another checkpoint.
+    bool first_token_expert_guard = false;
     // Disk experts: a drive mirror and the direct path (core/expert_disk.h).
     ExpertDiskReads expert_disk{};
     // Drafts with the model's DSpine drafter (Model::dspine(), draft_tokens of them at most). When

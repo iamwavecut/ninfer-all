@@ -47,6 +47,7 @@
 #include "ninfer/ops/gdn_replay.h"
 #include "ninfer/ops/gated_rmsnorm.h"
 #include "ninfer/ops/gdn_gating.h"
+#include "ninfer/ops/hadamard_transform.h"
 #include "ninfer/ops/hyper_connection.h"
 #include "ninfer/ops/kv_cache_append.h"
 #include "ninfer/ops/kv_cache_seal.h"
@@ -75,6 +76,7 @@
 #include "ninfer/ops/weight_input.h"
 #include "ops/common/device_route_lookup.h"
 #include "ops/common/device_tier.h"
+#include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/softmax_attention/dense/sealed/sealed_attention.h"
 #include "ops/sparse_attention/sealed.h"
@@ -141,6 +143,11 @@ struct Projection {
     std::vector<Piece> pieces;
     std::int32_t rows = 0;
     std::int32_t k    = 0;
+    // A rotated matrix: the projection reads H (signs * x) in the signs' blocks, which the caller
+    // makes (rotated_input), x first gathered through `gather` (INT32 [k]) when it is set. Null
+    // data for every other matrix, whose own gather the linear Op applies.
+    HadamardSigns signs;
+    const std::int32_t* gather = nullptr;
 };
 
 Projection make_projection(const std::vector<ops::WeightInput>& inputs) {
@@ -158,6 +165,19 @@ Projection make_projection(const std::vector<ops::WeightInput>& inputs) {
         if (out.k == 0) { out.k = piece.weight.weight.k; }
         if (piece.weight.weight.k != out.k) {
             throw std::invalid_argument("projection parts read different input widths");
+        }
+        if (piece.weight.hadamard_signs.data != nullptr) {
+            const std::int32_t* gather = std::exchange(piece.weight.weight.input_columns, nullptr);
+            if (begin == 0) {
+                out.signs  = piece.weight.hadamard_signs;
+                out.gather = gather;
+            }
+            if (gather != out.gather) {
+                throw std::invalid_argument("projection parts gather their input differently");
+            }
+        }
+        if (!(piece.weight.hadamard_signs == out.signs)) {
+            throw std::invalid_argument("projection parts read differently rotated inputs");
         }
         out.rows += piece.rows;
         out.pieces.push_back(std::move(piece));
@@ -204,8 +224,9 @@ std::size_t projection_workspace(const Projection& p, std::int32_t tokens, bool 
 // out (BF16 [p.rows, T]) <- the projection of x (BF16 [p.k, T]). In an exact wide verification
 // (ops::detail::GgufColumnsAlone), where a GGUF projection's columns keep a decode step's bits at
 // any width, a projection of another format takes calls of alone_columns.
+// `q8` as ops::linear's vector_input, for a projection of one piece.
 void project(const Projection& p, const Tensor& x, Tensor& out, WorkspaceArena& workspace,
-             cudaStream_t stream) {
+             cudaStream_t stream, const void* q8 = nullptr) {
     const std::int32_t t = x.ne[1];
     if (t > 1 && ops::detail::gguf_columns_alone() && !gguf_projection(p)) {
         if (const std::int32_t step = alone_columns(p); step < t) {
@@ -220,7 +241,7 @@ void project(const Projection& p, const Tensor& x, Tensor& out, WorkspaceArena& 
     }
     if (p.pieces.size() == 1) {
         ops::linear(x, p.pieces.front().weight.weight, out, p.pieces.front().weight.policy,
-                    workspace, stream);
+                    workspace, stream, q8);
         return;
     }
     std::vector<ops::LinearInto> into;
@@ -269,9 +290,9 @@ constexpr std::int32_t kWideColumnsGguf  = 64;
 // Each out <- its projection of x (BF16 [k, T]). The GGUF projections run as one gguf_project,
 // which quantizes x to q8_1 once for all of their parts and gives each part's rows what a call of
 // its own gives them; a projection of another format (a BF16 gate or indexer) takes a call of its
-// own.
+// own. `q8`, when given, is that activation of x (activation_form).
 void project_together(std::span<const ProjectionInto> list, const Tensor& x,
-                      WorkspaceArena& workspace, cudaStream_t stream) {
+                      WorkspaceArena& workspace, cudaStream_t stream, const void* q8 = nullptr) {
     std::vector<ops::detail::GgufProduct> products;
     for (const ProjectionInto& into : list) {
         if (!gguf_projection(*into.projection)) {
@@ -291,7 +312,58 @@ void project_together(std::span<const ProjectionInto> list, const Tensor& x,
                                 .f32_rows = into.out->dtype == DType::FP32 ? into.out->ne[0] : 0});
         }
     }
-    ops::detail::gguf_project(x, products, workspace, stream);
+    ops::detail::gguf_project(x, products, workspace, stream, q8);
+}
+
+// The q8_1 activation that every one of these projections reads at `tokens` columns, None when
+// one of them quantizes its input in another form or reads none.
+[[nodiscard]] ops::GgufVectorInput activation_form(std::initializer_list<const Projection*> list,
+                                                   std::int32_t tokens) {
+    std::optional<ops::GgufVectorInput> form;
+    for (const Projection* p : list) {
+        for (const auto& piece : p->pieces) {
+            const auto read = ops::gguf_vector_input(piece.weight.weight, tokens);
+            if (form && *form != read) { return ops::GgufVectorInput::None; }
+            form = read;
+        }
+    }
+    return form.value_or(ops::GgufVectorInput::None);
+}
+
+// Where the kernel that makes a rotated input also writes its q8_1 activation, null for none.
+struct ActivationSink {
+    void* data      = nullptr;
+    bool transposed = false;
+};
+
+// Whether the input order of a matrix (Projection::gather, INT32 [k] on the current device) moves
+// whole runs of `run` columns.
+[[nodiscard]] bool gathers_runs(const std::int32_t* gather, std::int32_t k, std::int32_t run) {
+    std::vector<std::int32_t> order(static_cast<std::size_t>(k));
+    CUDA_CHECK(cudaMemcpy(order.data(), gather, order.size() * sizeof(std::int32_t),
+                          cudaMemcpyDeviceToHost));
+    for (std::int32_t c = 0; c < k; ++c) {
+        const std::int32_t first = order[static_cast<std::size_t>(c - c % run)];
+        if (first % run != 0 || order[static_cast<std::size_t>(c)] != first + c % run) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The one rotation of a mixer's input that these projections of it read, null data when they all
+// read the input itself (SiteInput).
+[[nodiscard]] HadamardSigns common_rotation(std::initializer_list<const Projection*> list) {
+    HadamardSigns signs;
+    for (const Projection* p : list) {
+        if (p->signs.data == nullptr) { continue; }
+        if (signs.data == nullptr) { signs = p->signs; }
+        if (!(p->signs == signs) || p->gather != nullptr) {
+            throw std::invalid_argument(
+                "qwen4_exp: a mixer's input projections take one rotation of their input");
+        }
+    }
+    return signs;
 }
 
 // The workspace project_together needs for these projections at up to `tokens` columns.
@@ -437,14 +509,19 @@ HcPlan make_hc(const Model& model, const HyperConnectionWeights& w, const TextCo
 // value heads that read them.
 struct GdnPlan {
     Projection qkv, z, a, b, output;
+    HadamardSigns rotation; // of the input of qkv, z, a and b
     Tensor convolution, a_log, dt_bias, norm;
     std::int32_t key_heads = 0, value_heads = 0;
+    // Whether one launch makes the output projection's rotated input from the recurrence's
+    // output (ops::gated_rmsnorm_hadamard).
+    bool fused_output = false;
 };
 
 // A sparse-attention mixer's operands: every KV head, or a tensor-parallel rank's with their query
 // heads (the indexer whole either way).
 struct QsaPlan {
     Projection query, gate, key, value, index, output;
+    HadamardSigns rotation; // of the input of query, gate, key, value and index
     Tensor query_norm, key_norm, index_query_norm, index_key_norm;
     std::int32_t kv_heads = 0;
 };
@@ -485,16 +562,44 @@ struct ExpertTable {
     std::int64_t row_bytes = 0;
     std::int32_t rows      = 0;
     std::vector<const void*> pointers; // each expert's rows where the artifact put them
-    std::vector<const void*> device_pointers; // device aliases for pinned host experts, if any
+    // Device aliases for pinned host experts, if any; the entry of an expert that lives in device
+    // memory beside them (MoeWeights::fixed), whose `pointers` entry is null.
+    std::vector<const void*> device_pointers;
     // The device table, which every visit of the layer (a loop adapter's passes) reads, and which
     // the expert cache and stream rewrite as experts move.
     std::shared_ptr<DeviceBuffer> table;
     bool aligned16 = false;
+    // The P5_1 matrices of a T3_2 bank whose experts move between host and device memory:
+    // `pointers` holds plain host addresses, `device_pointers` marked entries.
+    P51Experts p51;
+    // Where each expert's rows begin in a bank that holds all of them side by side, and its end.
+    std::vector<std::uint64_t> offsets;
+
+    [[nodiscard]] std::uint64_t expert_bytes() const {
+        return std::uint64_t(rows) * std::uint64_t(row_bytes);
+    }
+
+    [[nodiscard]] std::uint64_t bytes_of(std::size_t expert) const {
+        return offsets[expert + 1] - offsets[expert];
+    }
+
+    [[nodiscard]] std::uint64_t bank_bytes() const { return offsets.empty() ? 0 : offsets.back(); }
 
     [[nodiscard]] void* table_p() const { return table ? table->p : nullptr; }
 
+    // Whether a host bank's expert lives in device memory.
+    [[nodiscard]] bool fixed(std::size_t expert) const {
+        return pointers[expert] == nullptr && !device_pointers.empty() &&
+               device_pointers[expert] != nullptr;
+    }
+
     // A null entry (another rank's expert, or one in the artifact's files) is never read.
     void seal() {
+        offsets.assign(1, 0);
+        for (std::size_t e = 0; e < pointers.size(); ++e) {
+            const auto own = std::int64_t(expert_bytes());
+            offsets.push_back(offsets.back() + std::uint64_t(p51.bytes_of(e, own)));
+        }
         const auto& entries = device_pointers.empty() ? pointers : device_pointers;
         aligned16 = std::any_of(entries.begin(), entries.end(),
                                 [](const void* pointer) { return pointer != nullptr; }) &&
@@ -508,8 +613,30 @@ struct ExpertTable {
     }
 };
 
+// One expert's rows in a bank's table. A T3_2 bank also takes P5_1 experts, whose entries carry the
+// mark ops::kGgufP51Expert.
+struct ExpertEntry {
+    QType format           = QType::GGUF_Q8_0;
+    std::int64_t row_bytes = 0;
+    const void* pointer    = nullptr;
+};
+
+std::int64_t gguf_row_bytes(QType type, std::int64_t k) {
+    const auto block = gguf_block_shape(type);
+    return k / block.elements * block.bytes;
+}
+
+ExpertEntry expert_entry(const Weight& w) {
+    if (w.qtype != QType::GGUF_P5_1) { return {w.qtype, gguf_row_bytes(w.qtype, w.k), w.qdata}; }
+    return {QType::GGUF_T3_2, gguf_row_bytes(QType::GGUF_T3_2, w.k),
+            reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(w.qdata) |
+                                          ops::kGgufP51Expert)};
+}
+
+// `fixed`: the experts of a host bank that live in device memory, by index.
 ExpertTable make_table(const Model& model, std::span<const WeightId> ids,
-                       bool pinned_experts = false) {
+                       bool pinned_experts = false,
+                       std::span<const MoeWeights::Fixed> fixed = {}) {
     ExpertTable out;
     std::vector<const void*> pointers;
     std::vector<const void*> device_pointers;
@@ -519,22 +646,36 @@ ExpertTable make_table(const Model& model, std::span<const WeightId> ids,
             throw std::invalid_argument(model.weight(id).name +
                                         ": the expert kernels take GGUF block banks");
         }
-        const auto block       = gguf_block_shape(w.qtype);
-        const std::int64_t row = std::int64_t(w.k / block.elements) * block.bytes;
+        const ExpertEntry entry = expert_entry(w);
+        const std::int64_t row  = entry.row_bytes;
         if (pointers.empty()) {
-            out.format    = w.qtype;
+            out.format    = entry.format;
             out.row_bytes = row;
-        } else if (w.qtype != out.format || row != out.row_bytes) {
+        } else if (entry.format != out.format || row != out.row_bytes) {
             throw std::invalid_argument(model.weight(id).name +
                                         ": every expert of a bank must share its block type");
         }
-        pointers.push_back(w.qdata);
-        if (pinned_experts) {
-            const auto* alias = model.pinned_device_alias(w.qdata, std::size_t(row) * std::size_t(w.n));
-            if (!alias) { throw std::runtime_error("host expert is outside the pinned block"); }
-            device_pointers.push_back(alias);
+        if (std::any_of(fixed.begin(), fixed.end(),
+                        [&](const auto& expert) { return expert.expert == pointers.size(); })) {
+            pointers.push_back(nullptr);
+            device_pointers.push_back(entry.pointer);
+            continue;
         }
         out.rows = w.n;
+        if (!pinned_experts) {
+            pointers.push_back(entry.pointer);
+            continue;
+        }
+        const std::int64_t bytes = gguf_row_bytes(w.qtype, w.k) * w.n;
+        const auto* alias        = model.pinned_device_alias(w.qdata, std::size_t(bytes));
+        if (!alias) { throw std::runtime_error("host expert is outside the pinned block"); }
+        if (w.qtype == QType::GGUF_P5_1) {
+            out.p51.mask.resize(ids.size());
+            out.p51.mask[pointers.size()] = 1;
+            out.p51.bytes                 = bytes;
+        }
+        device_pointers.push_back(out.p51.entry(alias, pointers.size()));
+        pointers.push_back(w.qdata);
     }
     out.table = std::make_shared<DeviceBuffer>(pointers.size() * sizeof(void*));
     const auto& device_entries = pinned_experts ? device_pointers : pointers;
@@ -577,23 +718,47 @@ ExpertTable make_rank_table(const Model& model, std::span<const WeightId> ids, s
 
 // A layer's table for experts that stay in the artifact's files: every entry null until the
 // expert stream makes the expert resident. Host experts that the pinned block holds in part have
-// entries for its experts; the expert cache makes the others resident.
-ExpertTable make_located_table(std::span<const ExpertLocation> locations) {
+// entries for its experts; the expert cache makes the others resident. `fixed`: the experts that
+// live in device memory, whose projection is `part`.
+ExpertTable make_located_table(const Model& model, std::span<const ExpertLocation> locations,
+                               std::span<const MoeWeights::Fixed> fixed,
+                               WeightId MoeWeights::Fixed::* part) {
     ExpertTable out;
-    for (const auto& location : locations) {
+    const auto entry_of = [&](std::size_t expert) -> const void* {
+        const auto found = std::find_if(fixed.begin(), fixed.end(),
+                                        [&](const auto& f) { return f.expert == expert; });
+        return found == fixed.end()
+                   ? nullptr
+                   : expert_entry(native_weight(model.weight((*found).*part).view)).pointer;
+    };
+    for (std::size_t expert = 0; expert < locations.size(); ++expert) {
+        const auto& location = locations[expert];
+        if (entry_of(expert) != nullptr) { continue; }
+        QType format           = location.format;
+        std::int64_t row_bytes = location.row_bytes;
+        if (format == QType::GGUF_P5_1) {
+            const auto block = gguf_block_shape(format);
+            format           = QType::GGUF_T3_2;
+            row_bytes        = gguf_row_bytes(format, row_bytes / block.bytes * block.elements);
+            out.p51.mask.resize(locations.size());
+            out.p51.mask[expert] = 1;
+            out.p51.bytes        = std::int64_t(location.bytes);
+        }
         if (out.row_bytes == 0) {
-            out.format    = location.format;
-            out.row_bytes = location.row_bytes;
+            out.format    = format;
+            out.row_bytes = row_bytes;
             out.rows      = location.rows;
-        } else if (location.format != out.format || location.row_bytes != out.row_bytes ||
+        } else if (format != out.format || row_bytes != out.row_bytes ||
                    location.rows != out.rows) {
             throw std::invalid_argument("every expert of a bank must share its block type");
         }
     }
-    for (const auto& location : locations) {
+    for (std::size_t expert = 0; expert < locations.size(); ++expert) {
+        const auto& location = locations[expert];
         out.pointers.push_back(location.pinned);
-        out.device_pointers.push_back(location.pinned_device != nullptr ? location.pinned_device
-                                                                        : location.pinned);
+        out.device_pointers.push_back(out.p51.entry(
+            location.pinned_device != nullptr ? location.pinned_device : location.pinned, expert));
+        if (const void* entry = entry_of(expert)) { out.device_pointers.back() = entry; }
     }
     out.table = std::make_shared<DeviceBuffer>(out.device_pointers.size() * sizeof(void*));
     out.table->copy_from_host(out.device_pointers.data(),
@@ -717,7 +882,11 @@ struct LatentPlan {
 struct MoePlan {
     Tensor router, shared_gate;
     Tensor expert_scales;
-    Tensor input_signs, middle_signs; // TextConfig::expert_rotation
+    // TextConfig::expert_rotation. With `rotated_shared` (TextConfig::shared_expert_rotation) every
+    // expert reads the rotated input, which a call makes once (expert_input).
+    Tensor input_signs, middle_signs;
+    std::int32_t rotation_block = 128;
+    bool rotated_shared         = false;
     ExpertTable gate, up, down, shared_gate_table, shared_up_table, shared_down_table;
     std::optional<NativeMoePlan> native;
     std::optional<LatentPlan> latent;
@@ -766,8 +935,9 @@ struct MoePlan {
         }
         out.top = top;
         out.tensor_core = nvfp4_tc;
-        out.input_signs  = static_cast<const float*>(input_signs.data);
+        out.input_signs    = rotated_shared ? nullptr : static_cast<const float*>(input_signs.data);
         out.middle_signs = static_cast<const float*>(middle_signs.data);
+        out.rotation_block = rotation_block;
         return out;
     }
     // The latent call over `routed`'s routed and shared tables (banks(), pooled() or cached()).
@@ -1110,6 +1280,9 @@ struct RankState {
     std::int32_t* mrope     = nullptr; // a media prompt's [T, 3] RoPE positions
     std::int32_t* scatter   = nullptr; // columns that take a Vision embedding
     void* mixed             = nullptr; // BF16 [H, T]
+    // The rotated input of the projections and experts that read one (site_input, rotated_input,
+    // gdn_output, expert_input): BF16 [k, T] of the widest such k, null without rotated matrices.
+    void* rotated           = nullptr;
     float* inject           = nullptr; // [4, T]
     void* y                 = nullptr; // BF16 or FP32 [H, T]
     // Tensor parallelism: BF16 [H, T], a prompt piece's exchanged mixer output, which the experts'
@@ -1581,7 +1754,8 @@ struct Executor::Impl {
         // at a time; kPagedPlane: every sequence's, through the page table; kRecurrentPlane: every
         // sequence's recurrent states, `page_bytes` each, in every one of `layers` runs of them
         // `stride` apart from `first` on, backed while the sequence holds a position;
-        // kSpanPlane: a prompt span's tokens, `page_bytes` each, the first span_reach of them.
+        // kSpanPlane: a prompt span's tokens, `page_bytes` each, the first span_reach of them;
+        // kPoolPlane: buffer `first` of the rank's slot pool (back_pools).
         std::int32_t slot = 0;
         // A streamed layer's pool: the first blocks' slots, as many as the sequence's positions.
         bool pool           = false;
@@ -1590,7 +1764,7 @@ struct Executor::Impl {
     };
 
     static constexpr std::int32_t kStagePlane = -1, kPagedPlane = -2, kRecurrentPlane = -3,
-                                  kSpanPlane = -4;
+                                  kSpanPlane = -4, kPoolPlane = -5;
     std::vector<GrowingPlane> growing;
     std::vector<std::uint32_t> reached; // by sequence: the positions whose pages are backed
     // By sequence: the slots of its streamed layers' pools that are backed, which their resolves
@@ -1601,6 +1775,8 @@ struct Executor::Impl {
     // A reset sequence's pages may go back to the expert cache (settle_reach).
     bool reach_stale            = false;
     std::uint64_t growth_margin = 0; // what the expert cache leaves free on each device
+    // By rank: what return_pools freed since the cache last took memory (settle_reach).
+    std::vector<std::uint64_t> pool_spare;
     // The routing profile that filled the cache's slots; grow_expert_cache fills its new ones.
     std::optional<ExpertRouteCounts> cache_profile;
     std::unique_ptr<HybridExperts> hybrid;
@@ -1661,15 +1837,19 @@ struct Executor::Impl {
     // layer's matrix bytes, so experts adjacent on the host cross the bus in one copy.
     struct SlotPool {
         struct Buffer {
-            DeviceBuffer storage; // gate, up and down banks, zeroed when allocated
-            DeviceBuffer tables;  // gate, up and down tables of every expert
+            ElasticBuffer storage; // gate, up and down banks, zeroed when allocated
+            DeviceBuffer tables;   // gate, up and down tables of every expert
         };
 
         std::array<std::uint64_t, 3> offset{}; // of each bank in a buffer's storage
         std::uint32_t slots = 0;               // experts a buffer holds: all of a layer's, or none
+        std::uint32_t used  = 0;               // the buffers that hold them, from the first
         // One buffer, or two that consecutive layers alternate between, so that a wide call's
         // copies of the next layer run while this layer's experts do.
         std::vector<Buffer> buffers;
+        // No memory was left for the buffers beside every context's: wide passes back them with
+        // memory that no context has reached (back_pools), and slots is 0 otherwise.
+        bool borrowed = false;
     };
 
     std::vector<SlotPool> slot_pools; // by rank; empty unless the experts are host resident
@@ -1725,7 +1905,7 @@ struct Executor::Impl {
     // past kSpanChunks chunks. The further chunks' planes come out of the expert cache (for good,
     // or while a prompt runs when the cache takes the stack between prompts), so they may take at
     // most 1 / kLoneSpanShare of the memory the device has free when the executor starts
-    // (plan_span_chunks).
+    // (plan_span_chunks), or leave the slot pools as they were (extend_span).
     static constexpr std::uint32_t kLoneSpanChunks = 16;
     static constexpr std::uint64_t kLoneSpanShare  = 24;
     // With disk experts whose cache takes what the context lacks (context_grows), a lone
@@ -2612,6 +2792,11 @@ struct Executor::Impl {
             !updated(LoopLoraRole::SharedDown)) {
             return;
         }
+        if (plan.moe.rotated_shared) {
+            throw std::invalid_argument(
+                "a loop adapter that updates the shared expert does not run "
+                "over experts stored in a rotated basis");
+        }
         const MoeWeights& moe = rank == 0 ? model.weights().layers[layer].moe
                                           : model.layer_weights(rank, layer).moe;
         RankBinding bind(device, plan.rank);
@@ -2941,6 +3126,7 @@ struct Executor::Impl {
             gdn.a               = make_projection(model, {g->a_projection});
             gdn.b               = make_projection(model, {g->b_projection});
             gdn.output          = make_projection(model, {g->output});
+            gdn.rotation        = common_rotation({&gdn.qkv, &gdn.z, &gdn.a, &gdn.b});
             const auto channels = static_cast<std::int32_t>(gdn.qkv.rows);
             gdn.convolution =
                 direct(model, g->convolution,
@@ -2951,6 +3137,12 @@ struct Executor::Impl {
             gdn.norm =
                 direct(model, g->norm, {static_cast<std::int32_t>(config.linear_value_head_dim)},
                        scalar_dtype());
+            const HadamardSigns& turned = gdn.output.signs;
+            gdn.fused_output =
+                turned.data != nullptr && config.gdn_gate_silu && gdn.norm.dtype == DType::BF16 &&
+                ops::gated_rmsnorm_hadamard_fused(gdn.norm.ne[0], gdn.value_heads, turned.block) &&
+                (gdn.output.gather == nullptr ||
+                 gathers_runs(gdn.output.gather, gdn.output.k, gdn.norm.ne[0]));
             plan.gdn = std::move(gdn);
         } else if (const auto* sparse = std::get_if<SparseAttentionWeights>(&lw.mixer)) {
             const auto& a = *sparse;
@@ -2964,6 +3156,8 @@ struct Executor::Impl {
             qsa.value            = make_projection(model, {a.value});
             qsa.index            = make_projection(model, {a.index_query, a.index_key});
             qsa.output           = make_projection(model, {a.output});
+            qsa.rotation =
+                common_rotation({&qsa.query, &qsa.gate, &qsa.key, &qsa.value, &qsa.index});
             const auto d         = static_cast<std::int32_t>(config.head_dim);
             const auto di        = static_cast<std::int32_t>(config.indexer_head_dim);
             qsa.query_norm       = direct(model, a.query_norm, {d}, scalar_dtype());
@@ -3007,6 +3201,8 @@ struct Executor::Impl {
             plan.moe.middle_signs =
                 direct(model, *lw.moe.middle_signs,
                        {static_cast<std::int32_t>(config.moe_intermediate_size)}, DType::FP32);
+            plan.moe.rotation_block = static_cast<std::int32_t>(config.expert_rotation_block);
+            plan.moe.rotated_shared = config.shared_expert_rotation;
         }
         if (banks != nullptr) {
             plan.moe.share           = true;
@@ -3090,14 +3286,15 @@ struct Executor::Impl {
                 make_latent_plan(*lw.moe.latent, experts, 0, config.latent_moe->groups);
         }
         if (lw.moe.gate.empty()) {
-            plan.moe.gate = make_located_table(lw.moe.located_gate);
-            plan.moe.up   = make_located_table(lw.moe.located_up);
-            plan.moe.down = make_located_table(lw.moe.located_down);
+            using Fixed   = MoeWeights::Fixed;
+            plan.moe.gate = make_located_table(model, lw.moe.located_gate, lw.moe.fixed, &Fixed::gate);
+            plan.moe.up   = make_located_table(model, lw.moe.located_up, lw.moe.fixed, &Fixed::up);
+            plan.moe.down = make_located_table(model, lw.moe.located_down, lw.moe.fixed, &Fixed::down);
         } else {
             const bool pinned_experts = model.options().experts == ExpertResidency::Host;
-            plan.moe.gate = make_table(model, lw.moe.gate, pinned_experts);
-            plan.moe.up   = make_table(model, lw.moe.up, pinned_experts);
-            plan.moe.down = make_table(model, lw.moe.down, pinned_experts);
+            plan.moe.gate = make_table(model, lw.moe.gate, pinned_experts, lw.moe.fixed);
+            plan.moe.up   = make_table(model, lw.moe.up, pinned_experts, lw.moe.fixed);
+            plan.moe.down = make_table(model, lw.moe.down, pinned_experts, lw.moe.fixed);
         }
         plan.moe.device_resident   = model.options().experts != ExpertResidency::Host;
         plan.moe.nvfp4_tc =
@@ -3119,6 +3316,10 @@ struct Executor::Impl {
             plan.moe.shared_up_table   = make_table(model, std::span(&moe.shared_up, 1));
             plan.moe.shared_down_table = make_table(model, std::span(&moe.shared_down, 1));
             return;
+        }
+        if (plan.moe.rotated_shared) {
+            throw std::invalid_argument(model.weight(moe.shared_gate).name +
+                                        ": a rotated shared expert takes GGUF blocks");
         }
         // The latent calls always add the shared expert from their tables.
         if (moe.latent) {
@@ -3544,6 +3745,7 @@ struct Executor::Impl {
                 {reinterpret_cast<void**>(&rank.mrope), 3 * t * 4},
                 {reinterpret_cast<void**>(&rank.scatter), t * 4},
                 {&rank.mixed, h * t * 2},
+                {&rank.rotated, rotated_width(r) * t * 2},
                 {reinterpret_cast<void**>(&rank.inject), std::uint64_t(config.hc_count) * t * 4},
                 {&rank.y, h * t * 4},
                 {&rank.mixer_out, pieces ? h * t * 2 : 0},
@@ -4299,6 +4501,15 @@ struct Executor::Impl {
             }
         }
         if (!growing.empty()) {
+            for (std::size_t r = 0; r < slot_pools.size(); ++r) {
+                if (!slot_pools[r].borrowed) { continue; }
+                for (std::size_t b = 0; b < slot_pools[r].buffers.size(); ++b) {
+                    growing.push_back({.buffer = &slot_pools[r].buffers[b].storage,
+                                       .rank   = r,
+                                       .slot   = kPoolPlane,
+                                       .first  = b});
+                }
+            }
             reached.assign(sequences.size(), options.max_context);
             pool_limits.assign(sequences.size(), static_cast<std::int32_t>(stream_slots));
         }
@@ -4324,6 +4535,10 @@ struct Executor::Impl {
         }
         if (plane.slot == kSpanPlane) {
             mark(0, span_reach * plane.page_bytes);
+            return;
+        }
+        if (plane.slot == kPoolPlane) {
+            if (plane.first < slot_pools[plane.rank].used) { mark(0, plane.buffer->bytes); }
             return;
         }
         const auto count = std::min<std::uint64_t>(
@@ -4459,7 +4674,105 @@ struct Executor::Impl {
         CUDA_CHECK(ninfer::wait_for_device());
         const auto freed = cache ? cache->shrink(rank, lacking) : stream->shrink(rank, lacking);
         cache_released += freed;
-        return freed != 0;
+        // The contexts come before a pool that borrows their memory.
+        const bool returned = freed < lacking && return_pools();
+        return freed != 0 || returned;
+    }
+
+    // Whether a rank's slot pool borrows the memory of the positions no sequence has reached.
+    [[nodiscard]] bool borrows_pools() const noexcept {
+        return growth_started && std::any_of(slot_pools.begin(), slot_pools.end(),
+                                             [](const SlotPool& pool) { return pool.borrowed; });
+    }
+
+    // Whether borrows_pools() and the borrowed pools have no memory now.
+    [[nodiscard]] bool pools_away() const noexcept {
+        return growth_started &&
+               std::any_of(slot_pools.begin(), slot_pools.end(),
+                           [](const SlotPool& pool) { return pool.borrowed && pool.slots == 0; });
+    }
+
+    // The widest prompt chunk that the misses take beside slot pools.
+    [[nodiscard]] std::uint32_t pooled_miss_tokens() const noexcept {
+        return options.hybrid_experts.tail_skip_rank != 0 ? 0 : kMissTokens;
+    }
+
+    // Before a prompt pass that slot pools serve faster than the misses, once its positions are
+    // backed: the borrowed pools' buffers take memory from the expert cache, the second where the
+    // cache keeps as much as both. Where a rank has too little for one, the misses serve the pass.
+    // The pools go back with the pages of a reset sequence, at the next narrow pass (settle_reach),
+    // or once a context needs their memory (make_room).
+    void back_pools() {
+        if (!pools_away()) { return; }
+        std::vector<std::uint32_t> count(slot_pools.size(), 0);
+        for (std::size_t r = 0; r < slot_pools.size(); ++r) {
+            const SlotPool& pool = slot_pools[r];
+            if (!pool.borrowed) { continue; }
+            RankBinding bind(device, r);
+            const std::uint64_t bytes = pool.buffers[0].storage.region().bytes();
+            const std::uint64_t slots = cache->elastic_bytes(r);
+            const auto room           = cache_room(r);
+            // On Windows the lack includes what the device holds past its budget.
+            if (room.deficit(bytes + growth_margin) > slots) { return; }
+            const std::uint64_t held = slots + room.available();
+            count[r] = pool.buffers.size() == 2 && 4 * bytes + growth_margin <= held ? 2 : 1;
+        }
+        settle_routes();
+        forget_prefetches();
+        reach_stale = true;
+        for (std::size_t r = 0; r < slot_pools.size(); ++r) {
+            SlotPool& pool = slot_pools[r];
+            if (!pool.borrowed) { continue; }
+            RankBinding bind(device, r);
+            const std::uint64_t bytes = pool.buffers[0].storage.region().bytes();
+            (void)make_room(r, count[r] * bytes + growth_margin);
+            pool.used = 0;
+            while (pool.used < count[r] && pool.buffers[pool.used].storage.region().map(0, bytes)) {
+                ++pool.used;
+            }
+        }
+        // A rank has none, or make_room() took an earlier rank's back for a later one.
+        if (std::any_of(slot_pools.begin(), slot_pools.end(),
+                        [](const SlotPool& pool) { return pool.borrowed && pool.used == 0; })) {
+            return_pools();
+            return;
+        }
+        for (SlotPool& pool : slot_pools) {
+            if (pool.borrowed) { pool.slots = static_cast<std::uint32_t>(config.num_experts); }
+        }
+        prompt_miss_tokens = pooled_miss_tokens();
+    }
+
+    // Between passes: the borrowed pools give their memory back. Whether they had any.
+    bool return_pools() {
+        if (!borrows_pools()) { return false; }
+        forget_prefetches();
+        bool held = false;
+        pool_spare.resize(device.size(), 0);
+        for (std::size_t r = 0; r < slot_pools.size(); ++r) {
+            if (!slot_pools[r].borrowed) { continue; }
+            RankBinding bind(device, r);
+            CUDA_CHECK(ninfer::wait_for_device());
+            for (auto& buffer : slot_pools[r].buffers) {
+                const std::uint64_t bytes = buffer.storage.region().mapped_bytes();
+                held                      = held || bytes != 0;
+                pool_spare[r] += bytes;
+                buffer.storage.region().unmap(0, buffer.storage.region().bytes());
+            }
+        }
+        // What the contexts leave of it goes to the cache.
+        reach_stale = reach_stale || held;
+        drop_pools();
+        return held;
+    }
+
+    // The passes after this take the misses instead of borrowed pools.
+    void drop_pools() {
+        if (!borrows_pools()) { return; }
+        for (SlotPool& pool : slot_pools) {
+            if (pool.borrowed) { pool.slots = pool.used = 0; }
+        }
+        prompt_miss_tokens = options.prefill_chunk;
     }
 
     // Before a pass over the positions below `end` of sequence `s`, between passes.
@@ -4473,7 +4786,8 @@ struct Executor::Impl {
         for (std::size_t i = 0; i < growing.size(); ++i) {
             marks[i].assign(
                 growing[i].buffer->region().bytes() / growing[i].buffer->region().granule(), 0);
-            mark_reach(growing[i], s, reach, marks[i]);
+            // back_marks may take a slot pool's memory for the positions.
+            if (growing[i].slot != kPoolPlane) { mark_reach(growing[i], s, reach, marks[i]); }
         }
         std::vector<std::pair<GrowingPlane*, std::uint64_t>> fresh;
         each_recurrent_range(s, [&](GrowingPlane& plane, std::uint64_t at) {
@@ -4526,16 +4840,18 @@ struct Executor::Impl {
     // Between passes, at the first narrow pass after a reset: the pages no sequence reaches leave
     // the device and the expert cache takes the memory, its new slots the most routed experts it
     // lacks (the profile's at startup), a disk stream's the experts later calls read.
-    void settle_reach(bool startup = false) {
+    void settle_reach(bool startup = false, bool refill = true) {
         if (growing.empty() || !growth_started || !reach_stale) { return; }
         reach_stale = false;
         span_reach  = span_kept;
+        drop_pools();
         std::vector<std::uint32_t> target(sequences.size(), 0);
         for (std::size_t s = 0; s < sequences.size(); ++s) {
             if (sequences[s].position != 0) { target[s] = reach_for(sequences[s].position); }
         }
         std::vector<std::vector<char>> keep(growing.size());
-        std::vector<std::uint64_t> spare(device.size(), 0);
+        pool_spare.resize(device.size(), 0);
+        std::vector<std::uint64_t> spare = pool_spare;
         for (std::size_t i = 0; i < growing.size(); ++i) {
             const GrowableRegion& region = growing[i].buffer->region();
             keep[i].assign(region.bytes() / region.granule(), 0);
@@ -4576,6 +4892,7 @@ struct Executor::Impl {
         constexpr std::uint64_t kLeast = 64ULL << 20;
         for (std::size_t r = 0; r < device.size(); ++r) {
             if (!startup && spare[r] < kLeast) { continue; }
+            pool_spare[r] = 0;
             RankBinding bind(device, r);
             CUDA_CHECK(ninfer::wait_for_device());
             for (std::size_t i = 0; i < growing.size(); ++i) {
@@ -4595,7 +4912,7 @@ struct Executor::Impl {
             const auto bytes  = cache_budgets[r].growth(room, growth_margin, mapped);
             if (bytes != 0) {
                 if (cache) {
-                    cache_grown += cache->expand(r, bytes, !startup);
+                    cache_grown += cache->expand(r, bytes, refill && !startup);
                 } else {
                     cache_grown += stream->expand(r, bytes);
                 }
@@ -5653,12 +5970,20 @@ struct Executor::Impl {
             std::vector<ExpertStreamLayer> stream_layers;
             for (std::size_t i = 0; i < expert.size(); ++i) {
                 const auto& [plan, moe] = expert[i];
+                const auto fixed        = [&moe](const ExpertTable& table) {
+                    std::vector<const void*> entries;
+                    for (std::size_t e = 0; e < table.pointers.size() && !moe->fixed.empty(); ++e) {
+                        entries.push_back(table.fixed(e) ? table.device_pointers[e] : nullptr);
+                    }
+                    return entries;
+                };
                 stream_layers.push_back(ExpertStreamLayer{
-                    .rank        = plan->rank,
-                    .stream      = ranks[plan->rank].stream,
-                    .experts     = {moe->located_gate, moe->located_up, moe->located_down},
-                    .tables      = {plan->moe.gate.table_p(), plan->moe.up.table_p(),
-                                    plan->moe.down.table_p()},
+                    .rank    = plan->rank,
+                    .stream  = ranks[plan->rank].stream,
+                    .experts = {moe->located_gate, moe->located_up, moe->located_down},
+                    .tables  = {plan->moe.gate.table_p(), plan->moe.up.table_p(),
+                                plan->moe.down.table_p()},
+                    .fixed   = {fixed(plan->moe.gate), fixed(plan->moe.up), fixed(plan->moe.down)},
                     .widest_call = i >= text_experts() ? widest_draft : widest_call,
                     .own_pool    = i >= text_experts()});
             }
@@ -5676,11 +6001,12 @@ struct Executor::Impl {
         for (const auto& [plan, moe] : expert) {
             const auto bank = [](const ExpertTable& table,
                                  const std::vector<ExpertLocation>& located) {
-                return ExpertBank{.expert_bytes = std::int64_t(table.rows) * table.row_bytes,
+                return ExpertBank{.expert_bytes = std::int64_t(table.expert_bytes()),
                                   .host         = table.pointers,
                                   .table        = table.table_p(),
                                   .device       = table.device_pointers,
-                                  .located      = located};
+                                  .located      = located,
+                                  .p51          = table.p51};
             };
             cache_layers.push_back(ExpertCacheLayer{.rank   = plan->rank,
                                                     .stream = ranks[plan->rank].stream,
@@ -5767,9 +6093,13 @@ struct Executor::Impl {
                                                                  : config.hidden_size);
                 p.expert_bytes = std::int64_t(p.rows) * p.row_bytes;
                 p.located      = located[k];
+                p.p51          = tables[k]->p51;
                 if (!stream) {
                     p.host   = tables[k]->pointers;
                     p.device = tables[k]->device_pointers;
+                    for (std::size_t e = 0; e < p.device.size(); ++e) {
+                        if (p.p51.has(e)) { p.device[e] = P51Experts::address(p.device[e]); }
+                    }
                 }
             }
             if (const auto& latent = plan->moe.latent) {
@@ -5795,6 +6125,7 @@ struct Executor::Impl {
                 CUDA_CHECK(cudaMemcpy(layer.middle_signs.data(), plan->moe.middle_signs.data,
                                       layer.middle_signs.size() * sizeof(float),
                                       cudaMemcpyDeviceToHost));
+                layer.rotation_block = plan->moe.rotation_block;
             }
             layer.gate_table = static_cast<const void* const*>(plan->moe.gate.table_p());
             // The text layers' slots follow their misses; the MTP block's keep the cache's own
@@ -5858,50 +6189,77 @@ struct Executor::Impl {
         for (auto& rank : memory.ranks) { rank.workspace_bytes += staging_bytes(); }
     }
 
-    // One slot per expert on every rank, sized for its layers' widest projections, when half the
-    // free memory holds them, and a second such buffer when half holds both and two are wanted:
-    // --expert-prefill-buffers 2, or by default with the automatic expert cache, which holds both
-    // between prompts. The expert cache takes what is left.
-    void allocate_slot_pools() {
-        const std::size_t experts = config.num_experts;
+    // Where rank `r`'s slot pool keeps its gate, up and down banks, each as wide as the widest of
+    // the rank's layers, and the pool's bytes last; all 0 without experts there.
+    [[nodiscard]] std::array<std::uint64_t, 4> slot_pool_layout(std::size_t r) const {
+        std::array<std::uint64_t, 3> widest{};
+        for (const auto& plan : layers) {
+            if (plan.rank != r) { continue; }
+            const ExpertTable* tables[3] = {&plan.moe.gate, &plan.moe.up, &plan.moe.down};
+            for (int k = 0; k < 3; ++k) {
+                widest[k] = std::max(widest[k], tables[k]->bank_bytes());
+            }
+        }
+        if (widest[0] == 0) { return {}; }
+        const std::uint64_t up = round_up(widest[0]), down = up + round_up(widest[1]);
+        // Zeros follow the last down in its bank: the matrix kernel reads past a down.
+        return {0, up, down, down + round_up(widest[2] + kSlotTail)};
+    }
+
+    // The slot pools rank `r` takes with `free` bytes free: one when half of them holds it, two
+    // when half holds both and two are wanted: --expert-prefill-buffers 2, or by default with the
+    // automatic expert cache, which holds both between prompts.
+    [[nodiscard]] std::uint32_t slot_pool_count(std::size_t r, std::uint64_t free) const {
+        const std::uint64_t bytes = slot_pool_layout(r)[3];
+        if (bytes == 0 || bytes > free / 2) { return 0; }
         const std::uint32_t wanted =
             options.hybrid_experts.prefill_buffers != 0 ? options.hybrid_experts.prefill_buffers
             : options.expert_cache_bytes == ExecutorOptions::kAutoExpertCache ? 2
                                                                                : 1;
+        return wanted == 2 && 2 * bytes <= free / 2 ? 2 : 1;
+    }
+
+    // One slot per expert on every rank, in slot_pool_count() buffers. The expert cache takes what
+    // is left. A rank without memory for one beside contexts that grow borrows it (back_pools).
+    void allocate_slot_pools() {
+        const std::size_t experts = config.num_experts;
         slot_pools.resize(device.size());
         for (std::size_t r = 0; r < device.size(); ++r) {
-            std::array<std::uint64_t, 3> widest{};
-            for (const auto& plan : layers) {
-                if (plan.rank != r) { continue; }
-                const ExpertTable* tables[3] = {&plan.moe.gate, &plan.moe.up, &plan.moe.down};
-                for (int k = 0; k < 3; ++k) {
-                    widest[k] = std::max<std::uint64_t>(widest[k], std::uint64_t(tables[k]->rows) *
-                                                                       tables[k]->row_bytes);
-                }
-            }
-            if (widest[0] == 0) { continue; }
-            SlotPool& pool = slot_pools[r];
-            pool.offset    = {0, round_up(experts * widest[0]),
-                              round_up(experts * widest[0]) + round_up(experts * widest[1])};
             RankBinding bind(device, r);
             std::size_t free_bytes = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total));
-            // Zeros follow the last down in its bank: the matrix kernel reads past a down.
-            const std::uint64_t bytes = pool.offset[2] + round_up(experts * widest[2] + kSlotTail);
-            if (bytes > free_bytes / 2) { continue; }
-            pool.slots = static_cast<std::uint32_t>(experts);
-            pool.buffers.resize(wanted == 2 && 2 * bytes <= free_bytes / 2 ? 2 : 1);
+            const std::uint32_t count = slot_pool_count(r, free_bytes);
+            const auto layout         = slot_pool_layout(r);
+            const std::uint64_t bytes = layout[3];
+            SlotPool& pool            = slot_pools[r];
+            pool.offset               = {layout[0], layout[1], layout[2]};
+            constexpr std::uint64_t kTables = 16ULL << 20; // more than a borrowed pool's
+            pool.borrowed = count == 0 && bytes != 0 && free_bytes >= kTables && context_grows();
+            if (count == 0 && !pool.borrowed) { continue; }
+            if (pool.borrowed) {
+                memory.borrowed_pool_bytes = std::max(memory.borrowed_pool_bytes, bytes);
+            } else {
+                pool.slots = static_cast<std::uint32_t>(experts);
+                pool.used  = count;
+            }
+            // As many as slot_pool_count() gives with memory to spare.
+            pool.buffers.resize(pool.borrowed ? slot_pool_count(r, ~std::uint64_t{0}) : count);
             for (auto& buffer : pool.buffers) {
-                buffer.storage = DeviceBuffer(bytes);
-                CUDA_CHECK(ninfer::fill_and_wait(buffer.storage.p, 0, buffer.storage.bytes));
+                if (pool.borrowed) {
+                    buffer.storage = ElasticBuffer::reserved(bytes, device.rank(r).device);
+                } else {
+                    buffer.storage = ElasticBuffer(bytes);
+                    CUDA_CHECK(ninfer::fill_and_wait(buffer.storage.p, 0, buffer.storage.bytes));
+                    memory.ranks[r].workspace_bytes += buffer.storage.bytes;
+                }
                 buffer.tables = DeviceBuffer(3 * experts * sizeof(void*));
-                memory.ranks[r].workspace_bytes += buffer.storage.bytes + buffer.tables.bytes;
+                memory.ranks[r].workspace_bytes += buffer.tables.bytes;
             }
         }
         slot_entries = std::make_unique<PinnedHostBuffer>(3 * experts * sizeof(void*));
         prefetches.resize(device.size());
         for (std::size_t r = 0; r < device.size(); ++r) {
-            if (slot_pools[r].slots == 0) { continue; }
+            if (slot_pools[r].buffers.empty()) { continue; }
             RankBinding bind(device, r);
             auto& prefetch = prefetches[r];
             for (std::size_t b = 0; b < slot_pools[r].buffers.size(); ++b) {
@@ -5922,11 +6280,11 @@ struct Executor::Impl {
     }
 
     // Copies the experts of text call `index` (a visit) that `wanted` selects and the cache lacks
-    // into the pool's banks, each at its own index, and points `entries` (the gate, up and down tables) at
-    // the cache or the copies; unselected experts get none. While the layer's cache slots are not
-    // all taken (a handed-over layer, ExpertCache::admit_free), such an expert goes into a free
-    // slot instead and the cache's tables point at it behind the copy, so later calls find it
-    // cached, as the staged misses leave theirs. A run of pool copies goes in one copy per
+    // into the pool's banks, each at its own place, and points `entries` (the gate, up and down
+    // tables) at the cache or the copies; unselected experts get none. While the layer's cache
+    // slots are not all taken (a handed-over layer, ExpertCache::admit_free), such an expert goes
+    // into a free slot instead and the cache's tables point at it behind the copy, so later calls
+    // find it cached, as the staged misses leave theirs. A run of pool copies goes in one copy per
     // projection wherever the host's are adjacent, and zeros follow the run's last down, which the
     // matrix kernel reads past: inside a run the bytes after a down are the next expert's down, as
     // in a host bank.
@@ -5937,13 +6295,10 @@ struct Executor::Impl {
         const std::size_t layer      = expert_of(index); // the cache's
         const std::size_t experts    = m.gate.pointers.size();
         const ExpertTable* tables[3] = {&m.gate, &m.up, &m.down};
-        std::array<std::uint64_t, 3> bytes{};
-        for (int k = 0; k < 3; ++k) {
-            bytes[k] = std::uint64_t(tables[k]->rows) * tables[k]->row_bytes;
-        }
         auto* storage     = static_cast<std::byte*>(buffer.storage.p);
         const auto cached = [&](std::size_t e) {
-            return cache && cache->cached(layer, 0, std::int32_t(e)) != nullptr;
+            return m.gate.fixed(e) ||
+                   (cache && cache->cached(layer, 0, std::int32_t(e)) != nullptr);
         };
         const std::array<void*, 3> cache_tables =
             cache ? cache->tables(layer) : std::array<void*, 3>{};
@@ -5961,15 +6316,15 @@ struct Executor::Impl {
             for (int k = 0; k < 3; ++k) {
                 if (tables[k]->pointers[e] != nullptr) {
                     CUDA_CHECK(cudaMemcpyAsync(slot.slot[k], tables[k]->pointers[e],
-                                               std::size_t(bytes[k]), cudaMemcpyHostToDevice,
-                                               stream));
+                                               std::size_t(tables[k]->bytes_of(e)),
+                                               cudaMemcpyHostToDevice, stream));
                 } else {
                     items[k].push_back({&files[k]->at(e), static_cast<std::byte*>(slot.slot[k])});
                     if (read_admissions.empty() || read_admissions.back() != std::int32_t(e)) {
                         read_admissions.push_back(std::int32_t(e));
                     }
                 }
-                entries[k * experts + e] = slot.slot[k];
+                entries[k * experts + e] = tables[k]->p51.entry(slot.slot[k], e);
                 CUDA_CHECK(cudaMemcpyAsync(static_cast<const void**>(cache_tables[k]) + e,
                                            entries + k * experts + e, sizeof(void*),
                                            cudaMemcpyHostToDevice, stream));
@@ -5981,30 +6336,31 @@ struct Executor::Impl {
             if (run == experts) { return; }
             for (int k = 0; k < 3; ++k) {
                 std::byte* bank = storage + pool.offset[k];
+                const auto& at  = tables[k]->offsets;
                 for (std::size_t a = run; a < end;) {
                     std::size_t b = a + 1;
                     if (tables[k]->pointers[a] == nullptr) {
-                        items[k].push_back({&files[k]->at(a), bank + a * bytes[k]});
+                        items[k].push_back({&files[k]->at(a), bank + at[a]});
                         a = b;
                         continue;
                     }
                     const auto& pointers = tables[k]->pointers;
                     while (b < end &&
-                           static_cast<const std::byte*>(pointers[b - 1]) + bytes[k] ==
+                           static_cast<const std::byte*>(pointers[b - 1]) + (at[b] - at[b - 1]) ==
                                pointers[b] &&
                            model.same_pinned_registration(pointers[a], pointers[b])) {
                         ++b;
                     }
-                    CUDA_CHECK(cudaMemcpyAsync(bank + a * bytes[k], tables[k]->pointers[a],
-                                               std::size_t((b - a) * bytes[k]),
-                                               cudaMemcpyHostToDevice, stream));
+                    CUDA_CHECK(cudaMemcpyAsync(bank + at[a], tables[k]->pointers[a],
+                                               std::size_t(at[b] - at[a]), cudaMemcpyHostToDevice,
+                                               stream));
                     a = b;
                 }
                 for (std::size_t x = run; x < end; ++x) {
-                    entries[k * experts + x] = bank + x * bytes[k];
+                    entries[k * experts + x] = tables[k]->p51.entry(bank + at[x], x);
                 }
             }
-            CUDA_CHECK(cudaMemsetAsync(storage + pool.offset[2] + end * bytes[2], 0, kSlotTail,
+            CUDA_CHECK(cudaMemsetAsync(storage + pool.offset[2] + m.down.offsets[end], 0, kSlotTail,
                                        stream));
             run = experts;
         };
@@ -6012,8 +6368,9 @@ struct Executor::Impl {
             if (!wanted(e) || cached(e)) {
                 flush(e);
                 for (int k = 0; k < 3; ++k) {
-                    entries[k * experts + e] =
-                        wanted(e) ? cache->cached(layer, k, std::int32_t(e)) : nullptr;
+                    entries[k * experts + e] = !wanted(e)        ? nullptr
+                                               : m.gate.fixed(e) ? tables[k]->device_pointers[e]
+                                                                 : cache->cached(layer, k, std::int32_t(e));
                 }
                 continue;
             }
@@ -6041,7 +6398,7 @@ struct Executor::Impl {
     // The pool buffer that text call `index`'s wide calls read: with two, consecutive calls
     // alternate.
     [[nodiscard]] std::size_t pool_buffer(std::size_t index) const {
-        return slot_pools[layers[index].rank].buffers.size() == 2 ? index % 2 : 0;
+        return slot_pools[layers[index].rank].used == 2 ? index % 2 : 0;
     }
 
     // Whether text call `index` exists on `rank` and runs its wide calls through the pool.
@@ -6682,6 +7039,73 @@ struct Executor::Impl {
         }
     }
 
+    // The planes a mixer's projections read: its input and, for its matrices in a rotated basis,
+    // the rotation of it with the q8_1 activation that one call of them reads, when the rotation
+    // wrote it.
+    struct SiteInput {
+        void* plain    = nullptr;
+        void* rotated  = nullptr;
+        const void* q8 = nullptr;
+    };
+
+    // Room for the q8_1 activation of `readers`' rotated input (BF16 [k, *]) in the caller's
+    // workspace scope, when one call (the only one of `groups`) takes every column of the span and
+    // all of them read the same form, null otherwise.
+    static ActivationSink activation_sink(std::initializer_list<const Projection*> readers,
+                                          std::int32_t k, std::span<const ColumnRun> groups,
+                                          const ColumnRun& span, WorkspaceArena& ws) {
+        if (groups.size() != 1 || groups.front().count != span.count) { return {}; }
+        const auto form = activation_form(readers, span.count);
+        if (form == ops::GgufVectorInput::None) { return {}; }
+        return {ws.alloc_bytes(ops::gguf::vector_activation_bytes(k, span.count)).data,
+                form == ops::GgufVectorInput::Transposed};
+    }
+
+    // The input rank.mixed of a mixer whose rotated matrices are among `readers`. The activation
+    // lies in the caller's workspace scope.
+    static SiteInput site_input(const HadamardSigns& signs,
+                                std::initializer_list<const Projection*> readers, RankState& rank,
+                                std::span<const Part> parts) {
+        if (signs.data == nullptr) { return {rank.mixed, rank.mixed}; }
+        const ColumnRun span = covered(parts);
+        bool every           = true;
+        for (const Projection* p : readers) { every &= p->signs == signs; }
+        const ActivationSink sink =
+            every ? activation_sink(readers, signs.ne[0],
+                                    projection_groups(parts, true, kWideColumnsGguf), span,
+                                    *rank.workspace)
+                  : ActivationSink{};
+        return {rank.mixed, rotated_input(signs, nullptr, rank.mixed, rank, span, sink), sink.data};
+    }
+
+    // The plane a site's projections read for their input `x` (BF16 [k, *]): x itself or, for
+    // matrices in a rotated basis, its columns `span` rotated in rank.rotated, gathered first when
+    // the matrices are stored over permuted input columns. The rotation also fills `sink`.
+    static void* rotated_input(const HadamardSigns& signs, const std::int32_t* gather, void* x,
+                               RankState& rank, const ColumnRun& span,
+                               const ActivationSink& sink = {}) {
+        if (signs.data == nullptr) { return x; }
+        const std::int32_t k = signs.ne[0];
+        Tensor in(columns(x, k, span.column, 2), DType::BF16, {k, span.count});
+        Tensor out(columns(rank.rotated, k, span.column, 2), DType::BF16, {k, span.count});
+        if (gather != nullptr) {
+            ops::gguf::gather_columns(static_cast<const __nv_bfloat16*>(in.data), k, span.count,
+                                      gather, static_cast<__nv_bfloat16*>(out.data), rank.stream);
+            in = out;
+        }
+        ops::hadamard_transform(in, signs, false, out, rank.stream, sink.data, sink.transposed);
+        return rank.rotated;
+    }
+
+    // The activation of a mixer's output projection `p`, where it reads a rotated input in one
+    // call (project takes the activation of a projection of one piece).
+    static ActivationSink output_sink(const Projection& p, std::int32_t k,
+                                      std::span<const ColumnRun> groups, const ColumnRun& span,
+                                      WorkspaceArena& ws) {
+        if (p.signs.data == nullptr || p.pieces.size() != 1) { return {}; }
+        return activation_sink({&p}, k, groups, span, ws);
+    }
+
     // Several projections of one input x (BF16 [k, *]) into their planes, over the parts'
     // columns: the GGUF projections share each column group's q8_1 activation (project_together);
     // the operands of the others take one linear_together a part, which runs the BF16 ones that a
@@ -6692,8 +7116,20 @@ struct Executor::Impl {
         void* out                    = nullptr;
         DType dtype                  = DType::BF16;
     };
-    static void project_columns(std::initializer_list<ColumnsInto> list, void* x,
+
+    static void project_columns(std::initializer_list<ColumnsInto> list, const SiteInput& x,
                                 std::span<const Part> parts, WorkspaceArena& ws, cudaStream_t s) {
+        std::vector<ColumnsInto> plain, turned;
+        for (const ColumnsInto& into : list) {
+            (into.projection->signs.data != nullptr ? turned : plain).push_back(into);
+        }
+        if (!plain.empty()) { project_columns(plain, x.plain, parts, ws, s); }
+        if (!turned.empty()) { project_columns(turned, x.rotated, parts, ws, s, x.q8); }
+    }
+
+    static void project_columns(std::span<const ColumnsInto> list, void* x,
+                                std::span<const Part> parts, WorkspaceArena& ws, cudaStream_t s,
+                                const void* q8 = nullptr) {
         std::vector<const ColumnsInto*> gguf;
         std::vector<const ColumnsInto*> others;
         gguf.reserve(list.size());
@@ -6744,7 +7180,11 @@ struct Executor::Impl {
         std::vector<ProjectionInto> into;
         outs.reserve(gguf.size());
         into.reserve(gguf.size());
-        for (const ColumnRun& group : projection_groups(parts, true, kWideColumnsGguf)) {
+        const auto groups = projection_groups(parts, true, kWideColumnsGguf);
+        if (q8 != nullptr && groups.size() != 1) {
+            throw std::logic_error("qwen4_exp: an activation serves one call of its projections");
+        }
+        for (const ColumnRun& group : groups) {
             const Tensor in(columns(x, k, group.column, 2), DType::BF16, {k, group.count});
             outs.clear();
             into.clear();
@@ -6756,7 +7196,7 @@ struct Executor::Impl {
             for (std::size_t i = 0; i < outs.size(); ++i) {
                 into.push_back({gguf[i]->projection, &outs[i]});
             }
-            project_together(into, in, ws, s);
+            project_together(into, in, ws, s, q8);
         }
     }
 
@@ -6820,28 +7260,30 @@ struct Executor::Impl {
         const cudaStream_t s = rank.stream;
         GdnPlanes p          = gdn_planes(g, rank, t);
         if (records != nullptr) { p.qkv = records; }
+        auto input_scope  = ws.scope();
+        const SiteInput x = site_input(g.rotation, {&g.qkv, &g.z, &g.a, &g.b}, rank, parts);
         if (side_convolution(g, parts, t, loop)) {
             // a and b on the side stream, then (gdn_part) the convolution and the recurrence
             // there behind q/k/v, while z projects on this stream.
             CUDA_CHECK(cudaEventRecord(rank.side.fork, s));
             CUDA_CHECK(cudaStreamWaitEvent(rank.side.stream, rank.side.fork));
-            project_columns({{&g.a, p.a}, {&g.b, p.b}}, rank.mixed, parts, ws, rank.side.stream);
-            project_columns({{&g.qkv, p.qkv}}, rank.mixed, parts, ws, s);
+            project_columns({{&g.a, p.a}, {&g.b, p.b}}, x, parts, ws, rank.side.stream);
+            project_columns({{&g.qkv, p.qkv}}, x, parts, ws, s);
             CUDA_CHECK(cudaEventRecord(rank.side.fork, s));
-            project_columns({{&g.z, p.z}}, rank.mixed, parts, ws, s);
+            project_columns({{&g.z, p.z}}, x, parts, ws, s);
             rank.side_convolution = true;
         } else if (side_gate_inputs(g, t)) {
             // a and b, one BF16 GEMV launch without workspace, on the side stream while q/k/v and
             // z project on this one.
             CUDA_CHECK(cudaEventRecord(rank.side.fork, s));
             CUDA_CHECK(cudaStreamWaitEvent(rank.side.stream, rank.side.fork));
-            project_columns({{&g.a, p.a}, {&g.b, p.b}}, rank.mixed, parts, ws, rank.side.stream);
+            project_columns({{&g.a, p.a}, {&g.b, p.b}}, x, parts, ws, rank.side.stream);
             CUDA_CHECK(cudaEventRecord(rank.side.join, rank.side.stream));
-            project_columns({{&g.qkv, p.qkv}, {&g.z, p.z}}, rank.mixed, parts, ws, s);
+            project_columns({{&g.qkv, p.qkv}, {&g.z, p.z}}, x, parts, ws, s);
             CUDA_CHECK(cudaStreamWaitEvent(s, rank.side.join));
         } else {
-            project_columns({{&g.qkv, p.qkv}, {&g.z, p.z}, {&g.a, p.a}, {&g.b, p.b}}, rank.mixed,
-                            parts, ws, s);
+            project_columns({{&g.qkv, p.qkv}, {&g.z, p.z}, {&g.a, p.a}, {&g.b, p.b}}, x, parts, ws,
+                            s);
         }
         const auto nv        = g.value_heads;
         const ColumnRun span = covered(parts);
@@ -6868,9 +7310,9 @@ struct Executor::Impl {
         }
         const auto h = static_cast<std::int32_t>(config.hidden_size);
         auto scope   = ws.scope();
-        const Tensor x(columns(rank.mixed, h, span.column, 2), DType::BF16, {h, span.count});
+        const Tensor plain(columns(rank.mixed, h, span.column, 2), DType::BF16, {h, span.count});
         std::array<std::int32_t, 4> offsets{};
-        const Tensor u = project_updates(updates, x, ws, s, offsets);
+        const Tensor u = project_updates(updates, plain, ws, s, offsets);
         Tensor qkv(columns(p.qkv, g.qkv.rows, span.column, 2), DType::BF16,
                    {g.qkv.rows, span.count});
         Tensor z(columns(p.z, g.z.rows, span.column, 2), DType::BF16, {g.z.rows, span.count});
@@ -7050,20 +7492,39 @@ struct Executor::Impl {
         const ColumnRun span = covered(parts);
         const Tensor rows_o(columns(p.o, vd, span.column, 2), DType::BF16, {dh, nv * span.count});
         const Tensor rows_z(columns(p.z, vd, span.column, 2), DType::BF16, {dh, nv * span.count});
+        const auto groups =
+            projection_groups(parts, columns_together(g.output), wide_columns(g.output));
+        const LoraPlan* const update = loop ? loop->update(LoopLoraRole::GdnOutput) : nullptr;
+        if (g.fused_output && update == nullptr) {
+            // The projection's input in one launch: the gated norm, its heads in the matrix's
+            // order, their rotation and, for one call of the projection, its activation.
+            auto scope                = ws.scope();
+            const ActivationSink sink = output_sink(g.output, vd, groups, span, ws);
+            Tensor rotated(columns(rank.rotated, vd, span.column, 2), DType::BF16,
+                           {vd, span.count});
+            ops::gated_rmsnorm_hadamard(rows_o, g.norm, rows_z, config.rms_norm_eps, g.output.signs,
+                                        rotated, s, sink.data, sink.transposed, g.output.gather);
+            for (const ColumnRun& group : groups) {
+                const Tensor in(columns(rank.rotated, vd, group.column, 2), DType::BF16,
+                                {vd, group.count});
+                Tensor y = mixer_output(rank, group, partial);
+                project(g.output, in, y, ws, s, sink.data);
+            }
+            return;
+        }
         Tensor gated_rows(columns(p.gated, vd, span.column, 2), DType::BF16,
                           {dh, nv * span.count});
         ops::gated_rmsnorm(rows_o, g.norm, rows_z,
                            config.gdn_gate_silu ? ops::GateActivation::Silu
                                                 : ops::GateActivation::Sigmoid,
                            config.rms_norm_eps, gated_rows, s);
-        for (const ColumnRun& group :
-             projection_groups(parts, columns_together(g.output), wide_columns(g.output))) {
-            const Tensor gated(columns(p.gated, vd, group.column, 2), DType::BF16,
-                               {vd, group.count});
+        void* const x = rotated_input(g.output.signs, g.output.gather, p.gated, rank, span);
+        for (const ColumnRun& group : groups) {
+            const Tensor gated(columns(x, vd, group.column, 2), DType::BF16, {vd, group.count});
             Tensor y = mixer_output(rank, group, partial);
             project(g.output, gated, y, ws, s);
         }
-        if (const LoraPlan* update = loop ? loop->update(LoopLoraRole::GdnOutput) : nullptr) {
+        if (update != nullptr) {
             const Tensor gated(columns(p.gated, vd, span.column, 2), DType::BF16, {vd, span.count});
             Tensor y = mixer_output(rank, span, partial);
             add_output_update(update, gated, y, ws, s);
@@ -7290,6 +7751,9 @@ struct Executor::Impl {
         const auto nq        = query_heads(a);
         const auto kv_type   = kv_input_type();
         const auto kv_bytes  = dtype_size(kv_type);
+        auto input_scope     = ws.scope();
+        const SiteInput x =
+            site_input(a.rotation, {&a.query, &a.gate, &a.key, &a.value, &a.index}, rank, parts);
         int side             = qsa_side(a, t, loop, with_output);
         if (side == 2 && attends && parts.size() == 1 && stream_width == 0) { side = 3; }
         if (side != 0) {
@@ -7302,27 +7766,27 @@ struct Executor::Impl {
             CUDA_CHECK(cudaEventRecord(rank.side.fork, s));
             CUDA_CHECK(cudaStreamWaitEvent(aside, rank.side.fork));
             if (side == 3) {
-                project_columns({{&a.index, p.index}}, rank.mixed, parts, ws, aside);
+                project_columns({{&a.index, p.index}}, x, parts, ws, aside);
                 project_columns({{&a.query, p.q},
                                  {&a.key, p.k, kv_type},
                                  {&a.value, p.v, kv_type},
                                  {&a.gate, p.gate}},
-                                rank.mixed, parts, ws, s);
+                                x, parts, ws, s);
                 rank.side_index = true;
             } else if (side == 2) {
-                project_columns({{&a.key, p.k, kv_type}, {&a.value, p.v, kv_type}}, rank.mixed,
-                                parts, ws, aside);
+                project_columns({{&a.key, p.k, kv_type}, {&a.value, p.v, kv_type}}, x, parts, ws,
+                                aside);
                 CUDA_CHECK(cudaEventRecord(rank.side.join, aside));
-                project_columns({{&a.query, p.q}, {&a.index, p.index}}, rank.mixed, parts, ws, s);
+                project_columns({{&a.query, p.q}, {&a.index, p.index}}, x, parts, ws, s);
                 CUDA_CHECK(cudaStreamWaitEvent(s, rank.side.join));
-                project_columns({{&a.gate, p.gate}}, rank.mixed, parts, ws, aside);
+                project_columns({{&a.gate, p.gate}}, x, parts, ws, aside);
             } else {
-                project_columns({{&a.gate, p.gate}}, rank.mixed, parts, ws, aside);
+                project_columns({{&a.gate, p.gate}}, x, parts, ws, aside);
                 project_columns({{&a.query, p.q},
                                  {&a.key, p.k, kv_type},
                                  {&a.value, p.v, kv_type},
                                  {&a.index, p.index}},
-                                rank.mixed, parts, ws, s);
+                                x, parts, ws, s);
             }
             if (side != 3) {
                 CUDA_CHECK(cudaEventRecord(rank.side.join, aside));
@@ -7330,14 +7794,14 @@ struct Executor::Impl {
             }
         } else if (!with_output) {
             project_columns({{&a.key, p.k, kv_type}, {&a.value, p.v, kv_type}, {&a.index, p.index}},
-                            rank.mixed, parts, ws, s);
+                            x, parts, ws, s);
         } else {
             project_columns({{&a.query, p.q},
                              {&a.gate, p.gate},
                              {&a.key, p.k, kv_type},
                              {&a.value, p.v, kv_type},
                              {&a.index, p.index}},
-                            rank.mixed, parts, ws, s);
+                            x, parts, ws, s);
         }
         if (loop != nullptr) { add_query_updates(a, rank, parts, t, index, *loop); }
         // The parts' columns; a media prompt's three-axis positions hold every column of the pass.
@@ -7765,12 +8229,16 @@ struct Executor::Impl {
             CUDA_CHECK(cudaStreamWaitEvent(s, rank.side.join));
         }
         if (!std::exchange(rank.gate_taken, false)) { ops::sigmoid_mul(gate, flat, s); }
-        for (const ColumnRun& group :
-             projection_groups(parts, columns_together(a.output), wide_columns(a.output))) {
-            const Tensor in(columns(p.attention, width, group.column, 2), DType::BF16,
-                            {width, group.count});
+        const auto groups =
+            projection_groups(parts, columns_together(a.output), wide_columns(a.output));
+        auto scope                = ws.scope();
+        const ActivationSink sink = output_sink(a.output, width, groups, span, ws);
+        void* const x =
+            rotated_input(a.output.signs, a.output.gather, p.attention, rank, span, sink);
+        for (const ColumnRun& group : groups) {
+            const Tensor in(columns(x, width, group.column, 2), DType::BF16, {width, group.count});
             Tensor y = mixer_output(rank, group, partial);
-            project(a.output, in, y, ws, s);
+            project(a.output, in, y, ws, s, sink.data);
         }
         if (const LoraPlan* update = loop ? loop->update(LoopLoraRole::AttentionOutput) : nullptr) {
             Tensor y = mixer_output(rank, span, partial);
@@ -7910,13 +8378,14 @@ struct Executor::Impl {
     // the cache does not hold are copied into the rank's slots, and the experts run from device
     // memory through tables that point at cache slots and pool slots. False, leaving the call to
     // the vector products over the cache's tables, when the pool cannot hold them.
-    bool run_through_slots(const LayerPlan& plan, RankState& rank, std::int32_t t,
+    bool run_through_slots(const LayerPlan& plan, RankState& rank, const Tensor& mixed,
                            std::size_t index, Tensor& ids, Tensor& weights, const Tensor* shared) {
+        const std::int32_t t = mixed.ne[1];
         SlotPool& pool = slot_pools[rank.rank];
         if (pool.slots == 0) { return false; }
         const cudaStream_t s = rank.stream;
         const std::size_t b        = pool_buffer(index);
-        const bool double_buffered = pool.buffers.size() == 2;
+        const bool double_buffered = pool.used == 2;
         // A span's last chunk may be shorter than kPrefetchTokens, but the pool still holds the
         // layer's experts that its earlier chunks prefetched: it runs from the pool too, rather
         // than copying its routed experts over the pool again, and the next layer's copies start
@@ -7938,7 +8407,6 @@ struct Executor::Impl {
             const ops::GgufMoeWeights banks =
                 plan.moe.pooled(static_cast<const void* const*>(pool.buffers[b].tables.p));
             const auto h = static_cast<std::int32_t>(config.hidden_size);
-            const Tensor mixed(rank.mixed, DType::BF16, {h, t});
             Tensor y(rank.y, DType::FP32, {h, t});
             {
                 auto scope = rank.workspace->scope();
@@ -7992,7 +8460,6 @@ struct Executor::Impl {
         const ops::GgufMoeWeights banks =
             m.pooled(static_cast<const void* const*>(pool.buffers[0].tables.p));
         const auto h = static_cast<std::int32_t>(config.hidden_size);
-        const Tensor mixed(rank.mixed, DType::BF16, {h, t});
         Tensor y(rank.y, DType::FP32, {h, t});
         auto scope = rank.workspace->scope();
         run_gguf(m, mixed, ids, weights, shared, banks, *rank.workspace, y, s);
@@ -8258,6 +8725,17 @@ struct Executor::Impl {
                           Tensor(rank.route_shared, DType::FP32, {t}), y);
     }
 
+    // The input the experts of a call read, `mixed` (BF16 [hidden, t] in rank.mixed) or, when the
+    // shared expert reads the routed experts' rotated input, its rotation in rank.rotated.
+    static Tensor expert_input(const MoePlan& m, RankState& rank, const Tensor& mixed,
+                               cudaStream_t stream) {
+        if (!m.rotated_shared) { return mixed; }
+        Tensor out(rank.rotated, DType::BF16, {mixed.ne[0], mixed.ne[1]});
+        ops::moe_experts_rotate(mixed, static_cast<const float*>(m.input_signs.data),
+                                m.rotation_block, out, stream);
+        return out;
+    }
+
     // The call's routing and routed experts into rank.y, with the shared expert unless the plan
     // runs its own (add_shared_expert).
     void run_routed(const LayerPlan& plan, RankState& rank, std::int32_t t, std::size_t index) {
@@ -8266,19 +8744,27 @@ struct Executor::Impl {
         const cudaStream_t s = rank.stream;
         const auto h         = static_cast<std::int32_t>(config.hidden_size);
         const auto top       = static_cast<std::int32_t>(config.num_experts_per_tok);
-        const Tensor mixed(rank.mixed, DType::BF16, {h, t});
+        // A decode-form call prepares its inputs and sum on the side stream before the routing,
+        // so they run beside the router (moe_experts_gguf_decode_open). With every expert on the
+        // device nothing else reads the rotated inputs, which it then makes there too.
+        const bool decode_form  = !m.native && !m.latent && t <= kVectorTokens &&
+                                  ops::moe_experts_gguf_decode_supported(m.banks(), t);
+        const bool rotate_aside = decode_form && m.rotated_shared && !misses && !stream;
+        if (rotate_aside) {
+            CUDA_CHECK(cudaEventRecord(rank.side.fork, s));
+            CUDA_CHECK(cudaStreamWaitEvent(rank.side.stream, rank.side.fork));
+        }
+        const Tensor mixed = expert_input(m, rank, Tensor(rank.mixed, DType::BF16, {h, t}),
+                                          rotate_aside ? rank.side.stream : s);
         Tensor ids(route_records[index], DType::I32, {top, t});
         Tensor weights(rank.route_weights, DType::FP32, {top, t});
         Tensor shared(rank.route_shared, DType::FP32, {t});
         const Tensor* const with_shared = plan.own_shared() ? nullptr : &shared;
         // The experts' layer: the stored layer of a visit, the MTP block's after the text's.
         const std::size_t layer = expert_of(index);
-        // A decode-form call prepares its inputs and sum on the side stream before the routing,
-        // so they run beside the router (moe_experts_gguf_decode_open).
         auto call_scope = ws.scope();
         std::optional<ops::GgufMoeDecode> opened;
-        if (!m.native && !m.latent && t <= kVectorTokens &&
-            ops::moe_experts_gguf_decode_supported(m.banks(), t)) {
+        if (decode_form) {
             opened = ops::moe_experts_gguf_decode_open(mixed, m.banks(), ws, s, rank.side,
                                                        with_shared != nullptr);
         }
@@ -8332,9 +8818,9 @@ struct Executor::Impl {
             // The CPU's experts read what the device's read.
             Tensor read = mixed;
             const Tensor* rotated = nullptr;
-            if (m.input_signs.data != nullptr) {
+            if (m.banks().input_signs != nullptr) {
                 read = ws.alloc(DType::BF16, {h, t});
-                ops::moe_experts_rotate(mixed, static_cast<const float*>(m.input_signs.data), read, s);
+                ops::moe_experts_rotate(mixed, m.banks().input_signs, m.rotation_block, read, s);
                 rotated = &read;
             }
             const auto call = misses->begin(layer, ids, read, t, m.banks(), s);
@@ -8343,7 +8829,7 @@ struct Executor::Impl {
                 // cross the bus, then each round of them, and the CPU's products of the few-pair
                 // experts it took (stage_wide).
                 const auto stage = ops::moe_experts_gguf_begin(
-                    mixed, ws, s, top, m.banks().input_signs, rotated);
+                    mixed, ws, s, top, m.banks().input_signs, rotated, m.rotation_block);
                 ops::moe_experts_gguf_add(stage, mixed, call.cached_ids, weights, with_shared,
                                           m.cached(), ws, s);
                 const std::int32_t computed =
@@ -8370,7 +8856,7 @@ struct Executor::Impl {
                 return;
             }
             const auto stage = ops::moe_experts_gguf_begin(mixed, ws, s, top, m.banks().input_signs,
-                                                           rotated);
+                                                           rotated, m.rotation_block);
             ops::moe_experts_gguf_add(stage, mixed, call.cached_ids, weights, with_shared,
                                       m.banks(), ws, s);
             misses->await(layer, s);
@@ -8386,7 +8872,7 @@ struct Executor::Impl {
         // The slot pools are sized for the text layers' experts (the MTP block's calls, a draft
         // step's, take the vector products).
         if (t > kVectorTokens && !slot_pools.empty() && index < layers.size() &&
-            run_through_slots(plan, rank, t, index, ids, weights, with_shared)) {
+            run_through_slots(plan, rank, mixed, index, ids, weights, with_shared)) {
             return;
         }
         // The stream has no entry for an MTP block that runs from its device banks.
@@ -8414,28 +8900,39 @@ struct Executor::Impl {
             return;
         }
         // A verification past kVectorTokens, or a step that keeps a decode step's bits, runs the
-        // fused decode kernels in calls of up to that many columns: on an RTX 4090 (Qwen4-35B-A3B
-        // GSQ-RCO IQ3_S) a round of 14 columns took 17.4 ms so and 20.7 ms through one wide call.
+        // decode kernels: calls of the wide form where the device takes it, else of up to
+        // kVectorTokens columns. On an RTX 4090 (Qwen4-35B-A3B GSQ-RCO IQ3_S) a round of 14 columns
+        // took 17.4 ms in the latter and 20.7 ms through one call of the matrix kernels.
         if ((verifying || exact_wide) && t > kVectorTokens && t <= ops::kGgufMoeSplitTokens &&
             m.banks().device_resident &&
             ops::moe_experts_gguf_decode_supported(m.banks(), kVectorTokens)) {
-            const std::int32_t groups = (t + kVectorTokens - 1) / kVectorTokens;
+            const std::int32_t widest =
+                ops::moe_experts_gguf_wide_supported(m.banks(), kVectorTokens + 1)
+                    ? ops::kGgufMoeWideTokens
+                    : kVectorTokens;
+            const std::int32_t groups = (t + widest - 1) / widest;
             for (std::int32_t g = 0, first = 0; g < groups; ++g) {
                 const std::int32_t n = (t - first + groups - g - 1) / (groups - g);
                 auto group_scope     = ws.scope();
-                const Tensor group_mixed(columns(rank.mixed, h, first, 2), DType::BF16, {h, n});
+                const Tensor group_mixed(columns(mixed.data, h, first, 2), DType::BF16, {h, n});
                 const Tensor group_ids(columns(ids.data, top, first, 4), DType::I32, {top, n});
                 const Tensor group_weights(columns(weights.data, top, first, 4), DType::FP32,
                                            {top, n});
                 const Tensor group_shared(columns(shared.data, 1, first, 4), DType::FP32, {n});
                 Tensor group_y(columns(rank.y, h, first, 4), DType::FP32, {h, n});
+                first += n;
+                if (n > kVectorTokens) {
+                    ops::moe_experts_gguf_wide(group_mixed, group_ids, group_weights,
+                                               with_shared != nullptr ? &group_shared : nullptr,
+                                               m.banks(), ws, group_y, s, &rank.side);
+                    continue;
+                }
                 const auto state = ops::moe_experts_gguf_decode_begin(
                     group_mixed, group_ids, with_shared != nullptr ? &group_shared : nullptr,
                     m.banks(), ws, s, &rank.side, nullptr);
                 ops::moe_experts_gguf_decode_finish(state, group_ids, nullptr, group_weights,
                                                     m.banks(), nullptr, nullptr, nullptr, nullptr,
                                                     group_y, s);
-                first += n;
             }
             return;
         }
@@ -8506,8 +9003,7 @@ struct Executor::Impl {
 
     // The calls over `t` columns of an Op whose route changes with the width: f(first, count). An
     // exact wide pass (exact_wide) takes kVectorTokens columns a call, each column on a decode
-    // step's route: a wider hyper-connection call multiplies BF16 activations on the tensor cores,
-    // a wider recurrence takes the prompt kernels.
+    // step's route: a wider recurrence takes the prompt kernels.
     template <typename F>
     void step_columns(std::int32_t t, F&& f) const {
         if (!exact_wide || t <= kVectorTokens) {
@@ -8519,43 +9015,27 @@ struct Executor::Impl {
         }
     }
 
-    // ops::hyper_connection_write of a stack [h, hc, t] over step_columns.
-    void hc_write(const Tensor& stack, const Tensor& y, const Tensor& inject,
-                  cudaStream_t s) const {
-        step_columns(stack.ne[2], [&](std::int32_t c, std::int32_t n) {
-            Tensor part = stack.slice(2, c, n);
-            ops::hyper_connection_write(part, y.slice(1, c, n), inject.slice(1, c, n), s);
-        });
-    }
-
     // A second sequence entering a decode round must not change how the first
-    // sequence sums its hyper-connections. Target verification follows decode.
+    // sequence sums its hyper-connections. Target verification follows decode, and the columns of
+    // an exact wide pass (exact_wide) do in one call.
     [[nodiscard]] ops::HyperConnectionOrder hc_order() const {
-        return !prompt_weights()
-                   ? ops::HyperConnectionOrder::Decode
-                   : ops::HyperConnectionOrder::Profiled;
+        return exact_wide          ? ops::HyperConnectionOrder::DecodeColumns
+               : !prompt_weights() ? ops::HyperConnectionOrder::Decode
+                                   : ops::HyperConnectionOrder::Profiled;
     }
 
     // ops::hyper_connection_read of a stack [h, hc, t] into `mixed`, after the pending write of
     // `y` with `inject`'s old values when given (ops::hyper_connection_write_read, which needs
-    // `inject`), over step_columns.
-    void hc_read(const Tensor& stack, const Tensor* y, const ops::HyperConnectionWeights& weights,
+    // `inject`).
+    void hc_read(Tensor& stack, const Tensor* y, const ops::HyperConnectionWeights& weights,
                  WorkspaceArena& ws, Tensor& mixed, Tensor* inject, cudaStream_t s) const {
-        step_columns(stack.ne[2], [&](std::int32_t c, std::int32_t n) {
-            Tensor part = stack.slice(2, c, n);
-            Tensor out  = mixed.slice(1, c, n);
-            std::optional<Tensor> inject_part;
-            if (inject != nullptr) { inject_part = inject->slice(1, c, n); }
-            Tensor* const into = inject_part ? &*inject_part : nullptr;
-            if (y != nullptr) {
-                ops::hyper_connection_write_read(part, y->slice(1, c, n), inject_part.value(),
-                                                 weights, config.rms_norm_eps, ws, out, into, s,
-                                                 hc_order());
-            } else {
-                ops::hyper_connection_read(part, weights, config.rms_norm_eps, ws, out, into, s,
-                                           hc_order());
-            }
-        });
+        if (y != nullptr) {
+            ops::hyper_connection_write_read(stack, *y, *inject, weights, config.rms_norm_eps, ws,
+                                             mixed, inject, s, hc_order());
+        } else {
+            ops::hyper_connection_read(stack, weights, config.rms_norm_eps, ws, mixed, inject, s,
+                                       hc_order());
+        }
     }
 
     // Queues one segment of the pass for the parts' `t` tokens on its rank's stream; with `head`,
@@ -8623,12 +9103,12 @@ struct Executor::Impl {
             const bool ahead      = reads_ahead && !kv_only && read_ahead(i);
             // The loop adapter works on the completed stack.
             if (loop_enters(plan)) {
-                if (pending) { hc_write(stack, moe_out, inject, rank.stream); }
+                if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
                 pending = false;
                 loop_enter(plan, rank, rank.stack, t, rank.loop);
             }
             if (plan.ple) {
-                if (pending) { hc_write(stack, moe_out, inject, rank.stream); }
+                if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
                 pending = false;
                 for (std::size_t k = 0; k < parts.size(); ++k) {
                     LayerState& state = parts[k].sequence->layers[i];
@@ -8676,19 +9156,19 @@ struct Executor::Impl {
             rank.side.read_ahead = false;
             pending              = true;
             if (loop_exits(plan)) {
-                hc_write(stack, moe_out, inject, rank.stream);
+                ops::hyper_connection_write(stack, moe_out, inject, rank.stream);
                 pending = false;
                 loop_exit(plan, rank, rank.stack, t, rank.loop, pass_lanes(rank, 0, t));
             }
             if (taps(i)) {
                 // The DFlash2 tap reads the completed stack, which takes the deferred write's
                 // rounding now.
-                if (pending) { hc_write(stack, moe_out, inject, rank.stream); }
+                if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
                 pending = false;
                 capture_tap(rank, rank.stack, i);
             }
         }
-        if (pending) { hc_write(stack, moe_out, inject, rank.stream); }
+        if (pending) { ops::hyper_connection_write(stack, moe_out, inject, rank.stream); }
         for (std::size_t lane = 0; lane < rank.ahead.size(); ++lane) {
             // A capture ends with every stream it forked joined.
             if (!ahead_forked[lane]) { continue; }
@@ -8955,7 +9435,7 @@ struct Executor::Impl {
             }
         }
         const std::size_t first_row = branch_origin != nullptr ? 0 : std::size_t(t - n);
-        const Tensor last(rank.stack + std::size_t(hc) * h * first_row, DType::FP32, {h, hc, n});
+        Tensor last(rank.stack + std::size_t(hc) * h * first_row, DType::FP32, {h, hc, n});
         Tensor head_mixed(rank.mixed, DType::BF16, {h, n});
         auto scope = rank.workspace->scope();
         hc_read(last, nullptr, mixer.weights(), *rank.workspace, head_mixed, nullptr, rank.stream);
@@ -9666,12 +10146,18 @@ struct Executor::Impl {
         settle_routes();
         // A copy queued for an earlier pass may predate the cache's last swaps.
         forget_prefetches();
-        const bool wide = t > kVectorTokens && !served_by_misses(t);
-        if (!wide) { settle_reach(); }
+        // A prompt chunk that borrowed pools serve, if there is memory for them.
+        const bool pools = borrows_pools() && !verifying && t >= kPrefetchTokens;
+        if (pools ? pools_away() : t <= kVectorTokens || served_by_misses(t)) {
+            // The pools take most of what it frees: no copies into slots that go at once.
+            settle_reach(false, !pools);
+        }
         for (const Part& part : parts) {
             ensure_reach(part.sequence->slot,
                          part.sequence->position + part.offset + std::uint32_t(part.count));
         }
+        if (pools) { back_pools(); }
+        const bool wide = t > kVectorTokens && !served_by_misses(t);
         place_pools(wide);
         if (stream) {
             stream->give_back(0);
@@ -9943,6 +10429,29 @@ struct Executor::Impl {
         return std::min(chunks * options.prefill_chunk, planned_span_tokens());
     }
 
+    // The columns of rank `r`'s rotated plane: its widest rotated input, 0 without one.
+    [[nodiscard]] std::uint64_t rotated_width(std::size_t r) const {
+        const auto columns_of = [](const HadamardSigns& signs) {
+            return signs.data != nullptr ? signs.ne[0] : 0;
+        };
+        std::int32_t width = 0;
+        for (const LayerPlan& plan : layers) {
+            if (plan.rank != r) { continue; }
+            if (plan.gdn) {
+                width = std::max(
+                    {width, columns_of(plan.gdn->rotation), columns_of(plan.gdn->output.signs)});
+            }
+            if (plan.qsa) {
+                width = std::max(
+                    {width, columns_of(plan.qsa->rotation), columns_of(plan.qsa->output.signs)});
+            }
+            if (plan.moe.rotated_shared) {
+                width = std::max(width, static_cast<std::int32_t>(config.hidden_size));
+            }
+        }
+        return static_cast<std::uint64_t>(width);
+    }
+
     // Whether a text layer's routed experts are GGUF experts (not latent or native).
     [[nodiscard]] bool gguf_experts() const {
         return std::any_of(layers.begin(), layers.end(), [](const LayerPlan& plan) {
@@ -9970,13 +10479,11 @@ struct Executor::Impl {
         allocate_span_planes(tokens, span_group > 1 ? group_tokens(span_group) : 0);
     }
 
-    // Once the context's buffers are in: the lone disk-expert sequence's longer span (see
-    // kDiskSpanTokens), whose further planes follow the prompts (ensure_span, settle_reach). A
-    // drafter's ring takes the features of two windows of a span at most, as planned.
+    // Once the context's buffers are in: the lone sequence's longer span. A drafter's ring takes
+    // the features of two windows of a span at most, as planned.
     void extend_span() {
         const std::uint32_t kept = span_tokens;
-        if (kept == 0 || options.sequences != 1 || loops() || !context_grows() ||
-            model.options().experts != ExpertResidency::Disk ||
+        if (kept == 0 || options.sequences != 1 || loops() ||
             (drafter && 2 * std::uint64_t(drafter_window()) > kept)) {
             return;
         }
@@ -9984,6 +10491,35 @@ struct Executor::Impl {
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         const std::uint64_t planes = memory.span_bytes;
+        if (model.options().experts == ExpertResidency::Host) {
+            // A card whose free memory is less than plan_span_chunks() asks for: kLoneSpanChunks
+            // where the slot pools stay as many beside the further planes. Without a pool each
+            // chunk brings its own experts, and prompts run three to five times slower.
+            const std::uint32_t tokens =
+                std::min(kLoneSpanChunks * options.prefill_chunk, options.max_context);
+            if (tokens <= kept || options.expert_cache_bytes == 0) { return; }
+            // What allocate_cache() takes before the pools: the calls' route records.
+            constexpr std::uint64_t kRecords = 16ULL << 20;
+            // And what startup takes after them: cuBLAS's handle, graphs, kernels.
+            constexpr std::uint64_t kLater = 384ULL << 20;
+            const std::uint64_t further    = planes / kept * (tokens - kept) + kRecords;
+            const std::uint32_t pools      = slot_pool_count(0, free);
+            const std::uint64_t taken = pools * slot_pool_layout(0)[3] + kStagingBytes + kLater;
+            if (pools == 0 || free < further + taken ||
+                slot_pool_count(0, free - further) != pools) {
+                return;
+            }
+            span_stack = ElasticBuffer();
+            span_mixed = ElasticBuffer();
+            span_rows  = ElasticBuffer();
+            memory.ranks[0].workspace_bytes -= planes;
+            span_chunks = kLoneSpanChunks;
+            allocate_span_planes(tokens, span_group_tokens);
+            return;
+        }
+        // Disk experts (see kDiskSpanTokens): the further planes follow the prompts (ensure_span,
+        // settle_reach).
+        if (!context_grows() || model.options().experts != ExpertResidency::Disk) { return; }
         for (const std::uint32_t most : {kDiskSpanTokens, kDiskSpanTokens / 2}) {
             const std::uint32_t tokens = std::min(most, options.max_context);
             if (tokens > kept && planes / kept * (tokens - kept) <= free / kDiskSpanShare) {
@@ -10249,6 +10785,12 @@ struct Executor::Impl {
         Tensor weights(weights_p, DType::FP32, {top, t});
         Tensor shared(shared_p, DType::FP32, {t});
         const Tensor* const with_shared = plan.own_shared() ? nullptr : &shared;
+        if (m.rotated_shared) {
+            // As expert_input, in place: only the routers above read the group's plain input.
+            Tensor mixed(rank.mixed, DType::BF16, {h, t});
+            ops::moe_experts_rotate(mixed, static_cast<const float*>(m.input_signs.data),
+                                    m.rotation_block, mixed, st);
+        }
         if (device_groups()) {
             // The group's rows over the device banks, as run_moe() runs a chunk's.
             const Tensor mixed(rank.mixed, DType::BF16, {h, t});
@@ -10302,7 +10844,8 @@ struct Executor::Impl {
         rank.y            = span_y.p;
         bool pooled       = false;
         try {
-            pooled = run_through_slots(plan, rank, t, index, ids, weights, with_shared);
+            pooled = run_through_slots(plan, rank, Tensor(rank.mixed, DType::BF16, {h, t}), index,
+                                       ids, weights, with_shared);
         } catch (...) {
             rank.y = own_y;
             throw;
@@ -10460,6 +11003,18 @@ struct Executor::Impl {
                   const SequenceState* hinted, std::span<const std::int32_t> next,
                   SpanCut cut = {}, const ScoreRows& score = {}) {
         const std::size_t n = chunks.back().at + std::size_t(chunks.back().count);
+        // Packed prompts of a few tokens each run through the misses whatever the span's length.
+        const bool pools = n >= std::size_t(kPrefetchTokens) &&
+                           std::any_of(chunks.begin(), chunks.end(), [](const SpanChunk& chunk) {
+                               return chunk.count > kVectorTokens;
+                           });
+        if (pools && pools_away()) {
+            // Before the cut's snapshot and the span's planes are backed: it takes back what
+            // nothing holds yet.
+            settle_routes();
+            forget_prefetches();
+            settle_reach(false, false);
+        }
         if (cut.state != nullptr) {
             if (cut.chunk == 0 || cut.chunk >= chunks.size() ||
                 chunks[cut.chunk - 1].sequence != chunks[cut.chunk].sequence) {
@@ -10483,6 +11038,7 @@ struct Executor::Impl {
         for (const SpanChunk& chunk : chunks) {
             ensure_reach(chunk.sequence->slot, chunk.first + std::uint32_t(chunk.count));
         }
+        if (pools) { back_pools(); }
         place_pools(true);
         if (stream) {
             // reclaim() rewrites the tables, which the misses of a pass still queued patch.
@@ -11630,6 +12186,7 @@ struct Executor::Impl {
         std::vector<ExpertCache::Loan> loans;
         if (cache) {
             for (std::size_t r = 0; r < slot_pools.size(); ++r) {
+                if (slot_pools[r].borrowed) { continue; }
                 for (const auto& buffer : slot_pools[r].buffers) {
                     loans.push_back(
                         {.rank = r, .base = buffer.storage.p, .bytes = buffer.storage.bytes});
@@ -11666,6 +12223,7 @@ struct Executor::Impl {
             reach_stale = true;
             settle_reach(true);
             for (const GrowingPlane& plane : growing) {
+                if (plane.slot == kPoolPlane) { continue; } // never counted
                 (plane.slot == kStagePlane || plane.slot == kSpanPlane ? stage
                                                                        : state)[plane.rank] +=
                     plane.buffer->bytes - plane.buffer->prefix_bytes();
@@ -14248,6 +14806,8 @@ bool Executor::reserve_context(std::uint32_t sequence, std::uint32_t tokens) {
 void Executor::release_context(std::uint32_t sequence) { impl_->release_context(sequence); }
 
 void Executor::expect_context(std::uint32_t sequence, std::uint32_t tokens) {
+    // A borrowed slot pool serves a prompt's first passes from the memory its last ones take.
+    if (impl_->borrows_pools()) { return; }
     impl_->ensure_reach(sequence, std::min(tokens, impl_->options.max_context));
 }
 
@@ -14298,9 +14858,10 @@ void Executor::set_span_progress(
     impl_->span_progress = std::move(progress);
 }
 std::uint32_t Executor::narrow_prompt_tokens() const noexcept {
-    return impl_->span_tokens == 0
-               ? 0
-               : std::max(std::uint32_t(kVectorTokens), impl_->prompt_miss_tokens);
+    return impl_->span_tokens == 0 ? 0
+                                   : std::max(std::uint32_t(kVectorTokens),
+                                              impl_->borrows_pools() ? impl_->pooled_miss_tokens()
+                                                                     : impl_->prompt_miss_tokens);
 }
 
 void Executor::forward_pieces(std::span<const PromptPiece> pieces,

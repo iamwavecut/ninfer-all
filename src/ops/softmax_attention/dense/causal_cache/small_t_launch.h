@@ -32,6 +32,7 @@ void causal_attention_small_t_launch(const Tensor& q, const Tensor& k, const Ten
 // after one batched append, instead of the serial fused chunks. Opt-in: NINFER_ATTN_PARALLEL_TILES
 // or the device profile's "attn_parallel_tiles".
 [[nodiscard]] std::int32_t causal_attention_parallel_tile_width(std::int32_t q_heads,
+                                                                std::int32_t kv_heads,
                                                                 std::int32_t width,
                                                                 std::int32_t batch_size,
                                                                 KvCacheStorage storage);

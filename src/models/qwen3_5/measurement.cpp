@@ -89,8 +89,14 @@ std::string prefill_signature(const Model& model) {
             if (!use.input.starts_with("text/") && !use.input.starts_with("vision/")) { continue; }
             Json fact = {use.input, use.policy, use.activation_input_divisor.has_value()};
             // Only a rotated Use adds a fact, so every unrotated signature stays what it was.
-            if (use.hadamard_signs) { fact.push_back("hadamard_1024"); }
+            if (use.hadamard_signs) {
+                fact.push_back("hadamard_" + std::to_string(hadamard_block(
+                                                 model.weight(*use.hadamard_signs).view.shape)));
+            }
             if (use.input_columns) { fact.push_back("input_columns"); }
+            if (use.rpbh) {
+                fact.push_back({"rpbh", use.rpbh->rounds, use.rpbh->block, use.rpbh->levels});
+            }
             item["uses"].push_back(std::move(fact));
         }
         inventory.push_back(std::move(item));

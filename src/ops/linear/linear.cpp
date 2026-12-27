@@ -17,6 +17,7 @@
 #include "ops/linear/sm70/sm70_gemm.h"
 #include "ops/linear/sm70/sm70_integer.h"
 #include "ops/linear/sm70/sm70_project.h"
+#include "ops/linear/stq/orbit_linear.h"
 #include "ops/linear/t2/t2_a8.h"
 #include "ops/linear/t2/t2_dispatch.h"
 
@@ -65,7 +66,8 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
     if (x.dtype != DType::BF16 ||
         (out.dtype != DType::BF16 && !(out.dtype == DType::FP32 && linear_writes_fp32(w.qtype)))) {
         throw std::invalid_argument("linear: x must be BF16 and out BF16 (or FP32 for BF16, GGUF, "
-                                    "row-split Q4/Q5/Q6/Q8/T2, FP8, NVFP4 and fractional Q4 weights)");
+                                    "row-split Q4/Q5/Q6/Q8/T2, FP8, NVFP4, STQ and fractional Q4 "
+                                    "weights)");
     }
     (void)checked_numel(x, "x");
     (void)checked_numel(out, "out");
@@ -119,6 +121,13 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
                      const void* vector_input = nullptr) {
     if (is_fractional_q4(w.qtype)) {
         detail::fractional_q4(x, w, out, policy, workspace, stream);
+        return;
+    }
+    if (is_stq(w.qtype)) {
+        if (workspace == nullptr) {
+            throw std::invalid_argument("linear: an STQ weight needs the workspace overload");
+        }
+        detail::orbit_linear(x, w, out, *workspace, stream);
         return;
     }
     if (sm70_route(x, w, policy, workspace)) {
@@ -242,6 +251,7 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
                    ? detail::fractional_q4_int8_bytes(input_rows, max_tokens)
                    : 0;
     }
+    if (is_stq(qtype)) { return detail::orbit_workspace_bytes(0, input_rows, max_tokens); }
     if (is_gguf(qtype)) {
         const detail::GgufShape shape{qtype, output_rows, input_rows};
         return detail::gguf_project_workspace_bytes({&shape, 1}, min_tokens, max_tokens);
@@ -374,13 +384,13 @@ bool linear_writes_fp32(QType format) noexcept {
     case QType::FRACTIONAL_Q4_G256_MMA:
         return true;
     default:
-        return is_gguf(format);
+        return (is_gguf(format) && format != QType::GGUF_TQ1_G) || is_stq(format);
     }
 }
 
 GgufVectorInput gguf_vector_input(const Weight& w, std::int32_t tokens) {
-    if (!is_gguf(w.qtype) || tokens <= 0 || w.input_columns != nullptr ||
-        (current_device_volta() && detail::sm70::takes(tokens))) {
+    if (!is_gguf(w.qtype) || w.qtype == QType::GGUF_TQ1_G || tokens <= 0 ||
+        w.input_columns != nullptr || (current_device_volta() && detail::sm70::takes(tokens))) {
         return GgufVectorInput::None;
     }
     const gguf::GgmlType type = detail::gguf_type(w.qtype);

@@ -15,7 +15,9 @@
 #include "core/weight_view.h"
 #include "core/cpu_spin_pool.h"
 #include "core/host_copy.h"
+#include "core/prompt_span.h"
 #include "models/deepseek_v41/cpu_experts.h"
+#include "models/deepseek_v41/first_token_experts.h"
 #include "models/deepseek_v41/kernels.h"
 #include "models/deepseek_v41/vision.h"
 #include "models/kv_page_pool.h"
@@ -39,6 +41,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -245,6 +248,8 @@ struct LayerPlan : models::ExpertBankFormats {
                 *index_weights = nullptr;
     const float *router = nullptr, *router_bias = nullptr;
     const float* image_bias = nullptr; // with the vision tower: the router's bias of image tokens
+    // The biases of every token but the first (plan_route_guard), null without a guarded expert.
+    const float *guard_bias = nullptr, *guard_image_bias = nullptr;
     DeviceBuffer tables; // device experts: [E] gate, [E] up, [E] gate_up, [E] down
     // A drafter block under --draft-experts: its kept experts' weights, router rows and biases.
     DeviceBuffer kept_experts, kept_router;
@@ -529,6 +534,10 @@ struct Executor::Impl {
     std::vector<ImageRows> step_images;
     std::vector<std::uint8_t> step_dead;
     const std::uint8_t* image_mask = nullptr;
+    // ExecutorOptions::first_token_expert_guard: the guarded blocks' biases, and the tokens of the
+    // current pass's rows.
+    DeviceBuffer d_guard;
+    const std::int32_t* row_tokens = nullptr;
     // Decode attention splits: one count for every row count, so a row sums its keys in the same
     // order however many rows its pass decodes (a verified draft's values are plain decoding's).
     int decode_splits = 1;
@@ -914,6 +923,7 @@ struct Executor::Impl {
             engram_scratch.resize(engram_rows);
         }
         if (options.vision_max_patches > 0) { plan_vision(rows); }
+        if (options.first_token_expert_guard) { plan_route_guard(); }
         span_borrow_bytes = growing && span_tokens != 0 ? span_buffers(span_tokens) : 0;
         workspace_bytes   = plan_workspace(growing ? 0 : span_tokens);
         if (tower) { workspace_bytes = std::max(workspace_bytes, tower->workspace_bytes()); }
@@ -1524,6 +1534,51 @@ struct Executor::Impl {
         d_media                 = DeviceBuffer(std::max(row_values, patch_values) * 2);
     }
 
+    // Each guarded block's router biases with its first-token experts ranked last. Startup only.
+    void plan_route_guard() {
+        // Below any score plus a stored bias.
+        constexpr float kLast   = -1.0e4F;
+        const std::size_t kinds = tower ? 2 : 1;
+        std::vector<std::size_t> blocks;
+        for (const FirstTokenExpert& f : kFirstTokenExperts) {
+            std::array<float, 4> row{};
+            const bool stored = f.layer < layers.size() && f.expert < experts;
+            if (stored) {
+                CUDA_CHECK(cudaMemcpy(row.data(),
+                                      layers[f.layer].router + std::size_t(f.expert) * hidden,
+                                      sizeof(row), cudaMemcpyDeviceToHost));
+            }
+            for (std::size_t i = 0; i < row.size(); ++i) {
+                if (!stored || std::bit_cast<std::uint32_t>(row[i]) != std::uint32_t(f.router[i])
+                                                                           << 16U) {
+                    throw std::invalid_argument(
+                        "--bos-expert-guard needs the routers of DeepSeek-V4.1-Flash-1214: this "
+                        "model routes block " +
+                        std::to_string(f.layer) + "'s expert " + std::to_string(f.expert) +
+                        " by another row");
+                }
+            }
+            if (blocks.empty() || blocks.back() != f.layer) { blocks.push_back(f.layer); }
+        }
+        const std::size_t row = std::size_t(experts);
+        std::vector<float> biases(blocks.size() * kinds * row);
+        d_guard = DeviceBuffer(biases.size() * sizeof(float));
+        for (std::size_t b = 0; b < blocks.size(); ++b) {
+            LayerPlan& p = layers[blocks[b]];
+            for (std::size_t kind = 0; kind < kinds; ++kind) {
+                const std::size_t at = (b * kinds + kind) * row;
+                CUDA_CHECK(cudaMemcpy(biases.data() + at, kind == 0 ? p.router_bias : p.image_bias,
+                                      row * sizeof(float), cudaMemcpyDeviceToHost));
+                for (const FirstTokenExpert& f : kFirstTokenExperts) {
+                    if (f.layer == blocks[b]) { biases[at + f.expert] = kLast; }
+                }
+                (kind == 0 ? p.guard_bias : p.guard_image_bias) =
+                    static_cast<const float*>(d_guard.p) + at;
+            }
+        }
+        d_guard.copy_from_host(biases.data(), biases.size() * sizeof(float));
+    }
+
     [[nodiscard]] std::uint64_t vision_owned_bytes() const noexcept {
         if (!tower) { return 0; }
         return tower->owned_bytes() + d_image.bytes + d_media.bytes;
@@ -1821,7 +1876,7 @@ struct Executor::Impl {
         }
         // The CPU's share of a call's missing experts, on every rank that copies them: under
         // expert parallelism each rank's delivery has a pool of its own on cores of its own, the
-        // pools dividing the threads one rank's pool takes alone (shared_pool_threads()); a rank
+        // pools dividing the threads of shared_pool_threads(); a rank
         // past them copies all its misses. Disk experts need the same read for CPU compute as for
         // copying. Only split them at an explicit share.
         std::vector<CpuExpertLayer> cpu_layers;
@@ -1863,14 +1918,15 @@ struct Executor::Impl {
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
             // Where the sequences' compressed caches cannot all reach max_context, they share the
-            // room there is beside the headroom and a span's borrowed rows, when it holds one
+            // room there is beside the headroom and a two-chunk span's rows, when it holds one
             // sequence's whole context: the Engine core admits a request when the rows of its
             // prompt and output fit beside the running requests' (runtime/engine/shared_context.h).
             if (bank + metadata + cache + unbacked() + launch_reserve() > free) {
-                const std::uint64_t kept = bank + metadata + cache + launch_reserve() +
-                                           kKvHeadroom + span_borrow_bytes;
-                if (sharing() && free > kept &&
-                    context_bytes(options.max_context) <= free - kept) {
+                std::uint64_t kept = bank + metadata + cache + launch_reserve() + kKvHeadroom;
+                const std::uint64_t context = context_bytes(options.max_context);
+                const std::uint64_t pair = span_borrow_bytes != 0 ? span_buffers(least_span()) : 0;
+                if (kept + context + pair <= free) { kept += pair; }
+                if (sharing() && free > kept && context <= free - kept) {
                     shared   = free - kept;
                     kv_bytes = kv_fixed + shared;
                 } else {
@@ -2044,8 +2100,7 @@ struct Executor::Impl {
             CUDA_CHECK(ninfer::wait_for_stream(peer.stream));
             std::size_t free = 0, total = 0;
             CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            while (free < need && peer.delivery->shrink_cache(
-                                      std::max(need - free, std::size_t(64) << 20)) != 0) {
+            while (free < need && peer.delivery->make_room(need - free) != 0) {
                 CUDA_CHECK(cudaMemGetInfo(&free, &total));
             }
             if (free >= need) {
@@ -2199,7 +2254,7 @@ struct Executor::Impl {
                     if (mapped) {
                         fast_exchange->collect_fixed(dst, count, peers, stream);
                     } else {
-                        (void)expert_exchange->collect(count * 8, slot, stream);
+                        (void)expert_exchange->collect(stream);
                     }
                 }
                 if (mapped) { fast_exchange->end_pass(stream, streams, peers); }
@@ -2340,31 +2395,47 @@ struct Executor::Impl {
         return std::max<std::size_t>(std::max(options.prefill_chunk, span_tokens), options.sequences);
     }
 
+    // The shortest span: two chunks. Contexts that share their room leave it that much.
+    [[nodiscard]] std::uint32_t least_span() const {
+        return std::min(span_tokens, 2 * options.prefill_chunk);
+    }
+
     // The tokens of a prompt span (0: spans off): with host or disk experts, the most chunks
     // (kSpanChunks, 4 or 2, within max_context) whose span buffers (in rank 0's workspace, or
-    // borrowed from its elastic cache for each span) and staging take no more than the memory
-    // rank 0's expert cache would get beside two whole-layer banks, and at most an eighth of that
-    // memory and the banks together, so the cache keeps most of its slots while a span runs.
+    // borrowed from its elastic cache for each span) and staging fit the device beside two
+    // whole-layer banks and save more copies than they cost (core/prompt_span.h).
     [[nodiscard]] std::uint32_t plan_span() const {
-        if (model.expert_banks().empty()) { return 0; }
+        const auto& banks = model.expert_banks();
+        if (banks.empty()) { return 0; }
         const bool empty_root     = !expert_ranges.empty() && expert_ranges[0].second == 0;
         const std::uint64_t chunk = plan_workspace(0), bank = empty_root ? 0 : bank_bytes();
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         const std::uint64_t fixed =
-            chunk + launch_reserve() + growable() + (growing ? kKvHeadroom : 0) +
-            (empty_root ? 0 : delivery_metadata() + options.expert_cache_bytes.value_or(0));
-        if (free <= fixed + 2 * bank) { return 0; }
-        const std::uint64_t room = free - fixed - 2 * bank;
+            chunk + launch_reserve() + (growing ? kKvHeadroom : 0) + 2 * bank +
+            (empty_root ? growable()
+                        : delivery_metadata() + options.expert_cache_bytes.value_or(0));
+        if (free <= fixed) { return 0; }
+        const std::uint64_t room = free - fixed;
+        const PromptSpanMemory memory =
+            span_memory(growing, options.expert_cache_bytes, room, bank * banks.size());
+        // The staging of a span's tokens stays allocated: it must fit beside whole contexts too.
+        const std::uint64_t whole = chunk + launch_reserve() + growable() + bank +
+                                    delivery_metadata() + options.expert_cache_bytes.value_or(0);
         const std::uint64_t row  = 12 + (options.engram_table ? std::uint64_t(hasher.rows_per_token()) *
                                                                     engram_row_bytes : 0);
         for (std::uint32_t chunks = kSpanChunks; chunks >= 2; chunks /= 2) {
             const auto tokens = std::uint32_t(std::min<std::uint64_t>(
                 options.max_context, std::uint64_t(chunks) * options.prefill_chunk));
             if (tokens <= options.prefill_chunk) { continue; }
-            const std::uint64_t extra =
-                plan_workspace(tokens) - chunk + std::uint64_t(tokens - options.prefill_chunk) * row;
-            if (extra <= room && 8 * extra <= room + 2 * bank) { return tokens; }
+            const std::uint64_t staging = std::uint64_t(tokens - options.prefill_chunk) * row;
+            if (whole + staging > free) { continue; }
+            const std::uint64_t extra = plan_workspace(tokens) - chunk + staging;
+            // A first device without experts has no cache to weigh the span against.
+            if (empty_root ? 8 * extra <= room
+                           : span_pays(memory, extra, (tokens - 1) / options.prefill_chunk)) {
+                return tokens;
+            }
         }
         return 0;
     }
@@ -2612,44 +2683,15 @@ struct Executor::Impl {
         }
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        if (free < need + launch_reserve()) {
-            delivery->shrink_cache(need + launch_reserve() - free);
-        }
+        if (free < need + launch_reserve()) { delivery->make_room(need + launch_reserve() - free); }
         while (!apply()) {
-            if (delivery->shrink_cache(std::max(need, std::size_t(64) << 20)) == 0) {
+            if (delivery->make_room(std::max(need, std::size_t(64) << 20)) == 0) {
                 count_backed();
                 throw InsufficientMemory("DeepSeek-V4.1: no device memory left to grow the "
                                          "compressed caches to " + std::to_string(upto) + " positions");
             }
         }
         count_backed();
-    }
-
-    // Beside an elastic expert cache, before a span of `n` tokens: its span_buffers, the cache
-    // giving memory back when the device keeps less than them and launch_reserve(). Empty
-    // when the cache has no more to give. Outside capture.
-    DeviceBuffer borrow_span(std::uint32_t n) {
-        const std::size_t bytes = span_buffers(n), need = bytes + launch_reserve();
-        std::size_t free = 0, total = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        while (free < need) {
-            if (delivery->shrink_cache(std::max(need - free, std::size_t(64) << 20)) == 0) { return {}; }
-            CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        }
-        try {
-            return DeviceBuffer(bytes);
-        } catch (const std::runtime_error&) {
-            (void)cudaGetLastError(); // the failed allocation's error
-            return {};
-        }
-    }
-
-    // After the span: its buffers back to the expert cache, once the span's work is done.
-    void give_back(DeviceBuffer& borrowed) {
-        if (!borrowed.p) { return; }
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
-        borrowed = DeviceBuffer();
-        delivery->grow_cache();
     }
 
     void release(std::uint32_t sequence) {
@@ -4048,7 +4090,7 @@ struct Executor::Impl {
             }
             fast_exchange->collect_fixed(dst, std::size_t(t) * hidden, fast_peer_mask, stream);
         } else {
-            for (void* received : expert_exchange->collect(part, slot, stream)) {
+            for (void* received : expert_exchange->collect(stream)) {
                 append(static_cast<unsigned long long*>(received));
             }
         }
@@ -4080,7 +4122,8 @@ struct Executor::Impl {
                 ? delivery->route_bias(std::size_t(p.delivery_layer), options.expert_route_bias)
                 : ExpertRouteBias{};
         kernels::route(logits, p.router_bias, t, e, k, config.routed_scaling_factor, ids, weights,
-                       stream, p.image_bias, p.image_bias != nullptr ? image_mask : nullptr, held);
+                       stream, p.image_bias, p.image_bias != nullptr ? image_mask : nullptr, held,
+                       {p.guard_bias, p.guard_image_bias, row_tokens, kFirstToken});
         const auto* xb   = static_cast<const __nv_bfloat16*>(x.data);
         if (p.stq) {
             // An STQ drafter block's resident experts: a pair per routed expert of a row through its
@@ -4459,6 +4502,7 @@ struct Executor::Impl {
                                                                            : steps.size();
         prompt_pass = s.chunk;
         image_mask  = step_images.empty() ? nullptr : static_cast<const std::uint8_t*>(d_image.p) + s.row;
+        row_tokens  = static_cast<const std::int32_t*>(d_tokens.p) + s.row;
         workspace->reset();
         auto scope = workspace->scope();
         auto* h    = alloc<float>(std::size_t(t) * streams * hidden);
@@ -4495,6 +4539,7 @@ struct Executor::Impl {
                                 co.comb + std::size_t(row) * streams * streams};
         };
         const std::uint8_t* const images = image_mask;
+        const std::int32_t* const tokens = row_tokens;
         // A DSpine drafter's taps: a prompt call's rows it keeps, a decode or verification pass's
         // every row.
         const int spine_row = !spine ? t : s.chunk ? s.spine_row : 0;
@@ -4569,6 +4614,7 @@ struct Executor::Impl {
             float* hr            = h + std::size_t(r) * streams * hidden;
             const Coefficients a = rows_of(attention_site, r), f = rows_of(ffn_site, r);
             image_mask           = images == nullptr ? nullptr : images + r;
+            row_tokens            = tokens + r;
             const LoopPlanes rows = loop_rows(planes, r);
             const float* entered =
                 loop_enter(visit, hr, part.t, rows,
@@ -4597,6 +4643,7 @@ struct Executor::Impl {
             fast_guard.active  = false;
         }
         image_mask = images;
+        row_tokens = tokens;
         if (span.end < steps.size()) { return; }
         if (!s.kv_only) {
             spine_tap(std::size_t(steps.back().layer), h, spine_row, t, spine_row);
@@ -4638,6 +4685,7 @@ struct Executor::Impl {
                     std::span<const int> spine_at, int t, int logit_rows) {
         prompt_pass = true;
         image_mask  = nullptr;
+        row_tokens  = static_cast<const std::int32_t*>(d_tokens.p);
         workspace->reset();
         auto scope = workspace->scope();
         auto* h    = alloc<float>(std::size_t(t) * streams * hidden);
@@ -4741,7 +4789,9 @@ struct Executor::Impl {
         ~Loans() {
             try {
                 impl.give_back_peers();
-                if (borrowed != nullptr) { impl.give_back(*borrowed); }
+                if (borrowed != nullptr && borrowed->p) {
+                    return_span(*impl.delivery, *borrowed, impl.stream);
+                }
             } catch (...) {} // a failed wait, under the error that ends the call
         }
     };
@@ -4875,13 +4925,13 @@ struct Executor::Impl {
         DeviceBuffer borrowed;
         Loans loans{*this, &borrowed};
         if (span_borrow_bytes != 0) {
-            borrowed = borrow_span(std::uint32_t(n));
+            borrowed = borrow_span(*delivery, span_buffers(std::size_t(n)), launch_reserve());
             if (!borrowed.p) {
                 // The cache cannot lend the span's buffers now: its halves (whole chunks) as spans
                 // whose buffers it may lend, down to chunk by chunk.
-                const int half = (n / 2 + c - 1) / c * c;
+                const int half = int(half_span(std::size_t(n), std::size_t(c)));
                 if (score.take != nullptr) {
-                    if (half >= n) {
+                    if (half == 0) {
                         score_chunks(sequence, tokens, score);
                         return;
                     }
@@ -4902,7 +4952,7 @@ struct Executor::Impl {
             }
         }
         if (!lend_peers(std::min(n, int(options.prefill_chunk)))) {
-            give_back(borrowed);
+            if (borrowed.p) { return_span(*delivery, borrowed, stream); }
             throw InsufficientMemory("DeepSeek-V4.1: no device memory left on another device for "
                                      "the experts' workspace of a prompt span; lower "
                                      "--prefill-chunk");
@@ -4987,6 +5037,7 @@ struct Executor::Impl {
                 image_mask = step_images.empty()
                                  ? nullptr
                                  : static_cast<const std::uint8_t*>(d_image.p) + lo;
+                row_tokens = static_cast<const std::int32_t*>(d_tokens.p) + lo;
                 // The first block reads stream 0; a later one the previous visit's ffn site, a
                 // later pass's first the anchor's.
                 const LoopPlanes rows = loop_rows(planes, lo);
@@ -5033,7 +5084,7 @@ struct Executor::Impl {
             score.hand(std::size_t(row), row_logits(std::size_t(t)));
         }
         give_back_peers();
-        give_back(borrowed);
+        if (borrowed.p) { return_span(*delivery, borrowed, stream); }
         decoder_ran(sequence, first + std::uint32_t(n), decoder_row, n);
         positions[sequence] = first + std::uint32_t(n);
     }
@@ -5437,11 +5488,13 @@ struct Executor::Impl {
         }
         if (spine) {
             // The kept rows' taps (each sequence's from its first row) into its lane.
+            std::vector<dspine::Runtime::Kept> rows;
             for (std::size_t j = 0; j < sequences.size(); ++j) {
                 const std::uint32_t s = sequences[j];
-                spine->commit(spine->lane(s), positions[s] - kept[j],
-                              std::uint32_t(verify_starts[j]), kept[j], stream);
+                rows.push_back({spine->lane(s), positions[s] - kept[j],
+                                std::uint32_t(verify_starts[j]), kept[j]});
             }
+            spine->commit_round(rows, stream);
         }
         if (drafter) {
             // The kept rows' taps into the drafter's rings, at the positions and sequences the

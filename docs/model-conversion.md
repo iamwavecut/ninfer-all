@@ -159,6 +159,98 @@ def configure(model, recipe, sources):
     recipe.assign("text/layers/*/gdn/output", format="q6_g64_fp16", method="grouped_absmax")
 ```
 
+### Qwen3.5 9B, 4B, 2B and 0.8B
+
+`qwen3_8_27b_gguf` takes its sizes from the model's configuration and checks them against the
+GGUF's, so it imports a GGUF of any dense Qwen3.5, 3.6 or 3.8 release. The smaller Qwen3.5 releases
+(9B, 4B, 2B and 0.8B) run from GGUF blocks only: the native integer, FP8 and NVFP4 formats have
+kernels for the 27B's and the 35B's shapes.
+
+- 4B, 2B and 0.8B tie their output head to the token table. The artifact stores the table once, in
+  its own blocks, and the head reads it.
+- These releases have no `generation_config.json`. The converter takes the stop tokens from the
+  tokenizer's `eos_token` and the configuration's `eos_token_id`, and prints them.
+- Their `mmproj` files hold smaller Vision towers (24 blocks of width 1024, or 12 of width 768),
+  which run as the 27B's does. An `-MTP` GGUF's block becomes the `mtp` component.
+- Matrices the GGUF keeps in F16 or BF16, as in Unsloth's UD-Q8_K_XL files and 9B's UD-Q6_K_XL, stay
+  BF16 and run beside the blocks, for the 27B too.
+- An RTX 3060 writes 95 tok/s with 4B and 163 with three MTP drafts after a 4,066-token prompt
+  ([every size](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#qwen35-9b-4b-2b-and-08b)).
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/Qwen3.5-4B \
+  --recipe qwen3_8_27b_gguf \
+  --source gguf=/path/to/Qwen3.5-4B-UD-Q4_K_XL-MTP.gguf \
+  --source vision=/path/to/mmproj-Qwen3.5-4B-BF16.gguf \
+  --components text,vision,mtp \
+  --name qwen3.5-4b \
+  --out models/qwen3_5_4b_q4_k_xl.ninfer
+```
+
+### A rotated ternary GGUF
+
+Some releases ternarize a Qwen3.8-27B after rotating its text projections with the Hadamard
+transform, as [Loyal 6GB](https://huggingface.co/LoyalAI/loyal-6gb) does with 400 `TQ1_0` matrices.
+llama.cpp needs the release's patch for them; `qwen3_8_27b_gguf` reads the rotation from the file's
+`prism.hadamard.*` metadata. The matrices are stored as `gguf_ptq1_0` (1.75 bits a weight) with the
+same ternary values and scales, and their Uses carry the `hadamard_signs` auxiliary, so the runtime
+rotates the activations as it does for Ternary Bonsai. Where the release signs the transform's
+output instead of its input (`explicit-post`), the converter moves the signs into the matrix, which
+changes the sign of its ternary values and rounds nothing. The token table and the output head, which these
+releases leave unrotated, keep their blocks.
+
+Loyal 6GB has no MTP head, drafter or Vision tower of its own, and Qwen3.8-27B's fit it. The
+[published artifact](https://huggingface.co/WaveCut/Loyal-6GB-NInfer-all) also holds the tower and a proposal head
+(`--components text,vision,mtp,dflash2 --proposal`):
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/Qwen3.8-27B \
+  --recipe qwen3_8_27b_gguf \
+  --source gguf=/path/to/loyal-6gb.gguf \
+  --source mtp=/path/to/Qwen3.8-27B/model-00018-of-00018.safetensors \
+  --source dflash2=/path/to/Qwen3.8-27B-DFlash2 \
+  --components text,mtp,dflash2 \
+  --resource chat_template.jinja=tools/chat_templates/qwen3_8.jinja \
+  --name loyal-6gb \
+  --out models/loyal-6gb.ninfer
+```
+
+On an RTX 3090 (370 W, one request, greedy, 256 new tokens) it decodes 104.8 tok/s after a prompt of
+4,082 tokens and 66.3 after 63,822, with `--spec dflash2 --draft-tokens 7` 323.7 and 239.3; the
+release's llama.cpp decodes 39.5 tok/s after an empty prompt. The same 14 WikiText windows of 2,048
+tokens score within 0.005 nats a token of that llama.cpp.
+
+A 27B file whose token table is rotated too is a Ternary Bonsai release: its recipe is
+[`bonsai2_27b_ternary`](#ternary-bonsai-2-and-25-27b).
+
+### Ternary Bonsai 2 9B, 4B and 2B
+
+`qwen3_8_27b_gguf` also imports PrismML's smaller ternary models
+([9B](https://huggingface.co/prism-ml/Ternary-Bonsai-2-9B-gguf),
+[4B](https://huggingface.co/prism-ml/Ternary-Bonsai-2-4B-gguf),
+[2B](https://huggingface.co/prism-ml/Ternary-Bonsai-2-2B-gguf)). Their rotation has blocks of 4,096
+inputs (9B) or 512 (4B and 2B).
+
+- Take the `PTQ1_0` file or the `PQ2_0` one: both hold the same ternary values, and the artifact
+  stores `gguf_ptq1_0` (1.75 bits a weight) from either.
+- The token table is rotated too. In 4B and 2B it is also the output head, and the artifact stores
+  it once.
+- The `PQ2_0-MTP-Q8_0` files of 9B and 4B give the `mtp` component, whose Q8_0 blocks stay as stored.
+- `--model` names the base Qwen3.5 checkpoint of the same size.
+
+```bash
+python3 -m tools.convert \
+  --model /path/to/Qwen3.5-4B \
+  --recipe qwen3_8_27b_gguf \
+  --source gguf=/path/to/Ternary-Bonsai-2-4B-PQ2_0-MTP-Q8_0.gguf \
+  --source vision=/path/to/Ternary-Bonsai-2-4B-mmproj-BF16.gguf \
+  --components text,vision,mtp \
+  --name ternary-bonsai-2-4b \
+  --out models/ternary_bonsai_2_4b.ninfer
+```
+
 ### A condensed vocabulary
 
 A GGUF can have its vocabulary condensed: pruned to fewer token rows and numbered anew, as
@@ -357,3 +449,15 @@ every row as stored. `--components text,vision,dspark` adds the vision tower fro
 (the release's mmproj, projector `inkling2v`) and the DSpark drafter from `--source dspark=`
 (llama.cpp's mainline architecture `dflash`, Unsloth's root `dspark-Inkling-2-Mini-Q8_0.gguf`, its
 Markov output folded with the head; the earlier `dspark-Inkling-2-Mini-Q8_0_Old.gguf` is refused). Commands, runtime defaults and measurements: [Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html).
+
+## Neutrino-2
+
+`neutrino2` ([`neutrino2.py`](../tools/convert/neutrino2.py)) imports Fermion Research's
+`neutrino-2-server.weights` with `--model` holding the release's `config.json`, tokenizer and
+`chat_template.jinja`, or `--source weights=` naming the file. It checks the file's directory and the
+SHA-256 of every entry, and stores the normal-float and trellis codes, their FP16 scales and the
+rotations unchanged ([code rows](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#53-code_rows_v1)).
+`--components text,vision,dspark` takes Inkling 2 Mini's tower and drafter from the same GGUFs as
+`inkling2_gguf`, with `--source inkling=` the folder of Inkling 2 Mini's `config.json`; `dflash2` works
+the same way.
+Commands and measurements: [Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html).

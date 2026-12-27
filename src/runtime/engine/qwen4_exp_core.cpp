@@ -114,15 +114,21 @@ constexpr std::uint64_t kWideChunkMargin = 384ULL << 20;
 // The shared-slot choice for partly pinned A3B experts keeps the same room beside the weights.
 constexpr std::uint64_t kVisionRoom = 2608ULL << 20;
 
-// Every position's sparse-attention KV and index keys of all the requests, the MTP block's with
-// them: what a context whose KV does not stream takes on the device.
-std::uint64_t context_bytes(const models::qwen4_exp::TextConfig& text, const EngineOptions& options,
-                            bool mtp) {
+// A request's sparse-attention states, the MTP block's with them.
+std::uint64_t attention_states(const models::qwen4_exp::TextConfig& text, bool mtp) {
     std::uint64_t states = mtp ? 1 : 0;
     for (std::uint32_t visit = 0; visit < text.visits(); ++visit) {
         states += text.layer_types[text.visit_layer(visit)] !=
                   models::qwen4_exp::MixerKind::GatedDeltaNet;
     }
+    return states;
+}
+
+// Every position's sparse-attention KV and index keys of all the requests, the MTP block's with
+// them: what a context whose KV does not stream takes on the device.
+std::uint64_t context_bytes(const models::qwen4_exp::TextConfig& text, const EngineOptions& options,
+                            bool mtp) {
+    const std::uint64_t states = attention_states(text, mtp);
     const auto layout = paged_kv_storage_layout(options.kv_cache, static_cast<int>(text.head_dim));
     const std::uint32_t resident = models::qwen4_exp::resident_positions(
         options.kv_resident_positions, options.tensor_parallel, options.expert_residency,
@@ -134,6 +140,30 @@ std::uint64_t context_bytes(const models::qwen4_exp::TextConfig& text, const Eng
         options.max_context / text.indexer_compress_ratio;
     return states * options.max_concurrency *
            (positions * text.num_key_value_heads * layout.physical_bytes_per_token_head() + keys);
+}
+
+// The pinned host memory a KV cache that streams from the start (--kv-resident, host and disk
+// experts) cannot do without: every position of all the requests, the pages --kv-page-budget keeps,
+// or one request's positions where the requests may share a context on one device (pool_fewer in
+// construct_qwen4_exp). `drafts` is the most a round verifies.
+std::uint64_t streamed_kv_bytes(const models::qwen4_exp::TextConfig& text,
+                                const EngineOptions& options, bool mtp, std::uint32_t drafts,
+                                std::size_t devices) {
+    const std::uint32_t resident = models::qwen4_exp::resident_positions(
+        options.kv_resident_positions, options.tensor_parallel, options.expert_residency,
+        options.kv_cache);
+    const std::uint32_t width =
+        models::qwen4_exp::streamed_width(drafts == 0 ? 0 : drafts + 1, /*wide_exact=*/false);
+    if (models::qwen4_exp::streamed_slots(resident, options.max_context, width) == 0) { return 0; }
+    const std::uint64_t budget   = std::uint64_t(options.kv_page_budget_mib) << 20;
+    const bool shares            = devices == 1 && budget == 0 && !options.max_concurrency_auto;
+    const std::uint64_t requests = shares ? 1 : options.max_concurrency;
+    const auto layout = paged_kv_storage_layout(options.kv_cache, static_cast<int>(text.head_dim));
+    const std::uint64_t positions = (std::uint64_t(options.max_context) + kPagedKVPageSize - 1) /
+                                    kPagedKVPageSize * kPagedKVPageSize;
+    const std::uint64_t bytes = attention_states(text, mtp) * requests * positions *
+                                text.num_key_value_heads * layout.physical_bytes_per_token_head();
+    return budget != 0 ? std::min(bytes, budget) : bytes;
 }
 
 std::uint64_t elapsed_ns(Clock::time_point from, Clock::time_point to) {
@@ -474,6 +504,9 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     load.expert_host_bytes = options.hybrid_experts.host_bytes;
     load.expert_locked_bytes = options.hybrid_experts.locked_bytes;
     load.expert_pinning    = models::expert_pinning(options);
+    load.expert_pinning.required_pins_bytes = streamed_kv_bytes(
+        text, options, mtp, std::max(drafts ? speculative.draft_tokens : 0U, lookup_drafts),
+        device.size());
     load.host_embedding    = options.embedding_residency == EmbeddingResidency::Host;
     load.vision            = options.enable_vision;
     load.vision_overlay    = options.enable_vision &&
@@ -569,6 +602,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
              .media_live_bytes         = options.media_live_bytes,
              .media_preprocess_threads = options.media_preprocess_threads,
              .vision_max_merged_tokens = options.vision_max_merged_tokens,
+             .vision_min_merged_tokens = options.vision_min_merged_tokens,
              .vision_adaptive_video    = options.vision_adaptive_video,
              .thinking_budget_message  = options.thinking_budget_message,
              .steering                 = directions ? steering : nullptr,
@@ -859,7 +893,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                           "sequences fit: lower --max-concurrency or --max-context",
                           static_cast<unsigned long long>(all_ranks >> 20U),
                           static_cast<unsigned long long>(fit));
-            throw std::runtime_error(what);
+            throw DeviceMemoryExhausted(what);
         }
         (instance->executor->options().host_snapshots ? host_snapshot_bytes : snapshot_bytes) =
             all_ranks;
@@ -949,6 +983,13 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "%s: released %.0f MiB of unused context memory until requests grow",
                            family.c_str(), double(growing) / 1048576.0);
+    }
+    if (const std::uint64_t pool = instance->executor->memory().borrowed_pool_bytes; pool != 0) {
+        publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Info,
+            "%s: prompts take a prefill buffer of %.0f MiB a device (two with memory to spare) "
+            "from unused context memory while they run; without enough of it they run slower",
+            family.c_str(), double(pool) / 1048576.0);
     }
     const auto& ranks = instance->executor->memory().ranks;
     for (std::size_t r = 0; r < ranks.size(); ++r) {
@@ -1482,7 +1523,7 @@ struct Qwen4ExpCore::Impl {
           peer_prefill_span_chunks(options.peer_prefill_span_chunks) {
         if (drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             mtp_controller.emplace();
-            mtp_controller->reset(drafts, 1);
+            mtp_controller->reset(drafts);
         }
         for (std::size_t b = 1; b <= slots.size(); ++b) {
             for (const auto& [width, seconds] : i.executor->batch_widths(b)) {

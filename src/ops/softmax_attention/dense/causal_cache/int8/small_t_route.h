@@ -30,8 +30,10 @@ inline constexpr bool kSmallTI8KeyBlock64Built = kBuildStandardShapes;
 }
 
 // Device-profile key of the INT8-family partial kernel's launch tier:
-// "attn_i8_small/h24/rk8v4/w8". The axis is the launch's implementation window.
-std::string small_t_i8_route_key(std::int32_t q_heads, KvCacheStorage storage, std::int32_t width);
+// "attn_i8_small/h24/rk8v4/w8", with "h16kv4" for 16 query heads over four KV heads. The axis is
+// the launch's implementation window.
+std::string small_t_i8_route_key(std::int32_t group_size, std::int32_t q_heads,
+                                 KvCacheStorage storage, std::int32_t width);
 
 // The tier the device profile routes a launch of `width` query columns to at `window` keys, when
 // the geometry has it.

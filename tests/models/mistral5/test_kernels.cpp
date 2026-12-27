@@ -561,7 +561,7 @@ void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& 
         for (unsigned threads : {1U, 5U, 12U, 16U}) {
             if (threads > 5 && ids.host.size() != std::size_t(routes)) { continue; }
             CpuSpinPool pool(threads, false);
-            CpuExperts cpu(G::latent, G::width, routes, tiled, backend);
+            CpuExperts cpu(G::latent, G::width, routes, tiled, {}, backend);
             std::vector<B> out(rows.host.size());
             const auto done = cpu.compute({0, used, blobs, ids.host,
                                            reinterpret_cast<const std::byte*>(x.host.data()),
@@ -575,28 +575,32 @@ void cpu_rows(Array<unsigned char>& up, Array<unsigned char>& down, Array<int>& 
 }
 
 // The up product is one in lanes 0 and 31. The clamped tanh rounds to one in BF16.
-// Read one of those lanes per down row, with scales outside the finite nonzero half range.
+// Read one of those lanes per down row, with scales outside the finite nonzero half range and at
+// both ends of the scales whose products are normal halves (114 and 140) and just past them.
 void single_expert_scales() {
     using Backend = ops::GgufCpuBackend;
     if (!ops::gguf_cpu_backend_available(Backend::Avx2)) { return; }
     constexpr float magnitudes[] = {0, 0.5F, 1, 1.5F, 2, 3, 4, 6};
-    std::vector<std::byte> up(32 * 17), down(32 * 17);
-    for (int r = 0; r < 32; ++r) {
-        up[17 * r] = std::byte{157};
-        if (r == 0 || r == 31) { up[17 * r + 1] = std::byte{2}; }
-        down[17 * r]                     = std::byte(r < 16 ? 97 : 157);
-        down[17 * r + (r < 16 ? 1 : 16)] = std::byte((r % 16) << (r < 16 ? 0 : 4));
-    }
-    const std::vector<std::vector<const std::byte*>> blobs{{up.data(), down.data()}};
+    constexpr int scales[][2]    = {{97, 157}, {113, 141}, {114, 140}, {127, 118}};
     const std::int32_t ids[] = {0};
     std::vector<B> x(32, B(0.0F)), y(32);
     x[0] = B(0x1p-30F);
-    CpuExperts cpu(32, 32, 1, false, Backend::Avx2);
-    cpu.compute({0, ids, blobs, ids, reinterpret_cast<const std::byte*>(x.data()),
-                 reinterpret_cast<std::byte*>(y.data()), nullptr});
-    for (int r = 0; r < 32; ++r) {
-        const float value = std::ldexp(magnitudes[r % 8], r < 16 ? -30 : 30);
-        expect(float(y[r]) == ((r & 8) ? -value : value), "MXFP4 single-input scale or sign");
+    CpuExperts cpu(32, 32, 1, false, {}, Backend::Avx2);
+    for (const auto& scale : scales) {
+        std::vector<std::byte> up(32 * 17), down(32 * 17);
+        for (int r = 0; r < 32; ++r) {
+            up[17 * r] = std::byte{157};
+            if (r == 0 || r == 31) { up[17 * r + 1] = std::byte{2}; }
+            down[17 * r]                     = std::byte(scale[r / 16]);
+            down[17 * r + (r < 16 ? 1 : 16)] = std::byte((r % 16) << (r < 16 ? 0 : 4));
+        }
+        const std::vector<std::vector<const std::byte*>> blobs{{up.data(), down.data()}};
+        cpu.compute({0, ids, blobs, ids, reinterpret_cast<const std::byte*>(x.data()),
+                     reinterpret_cast<std::byte*>(y.data()), nullptr});
+        for (int r = 0; r < 32; ++r) {
+            const float value = std::ldexp(magnitudes[r % 8], scale[r / 16] - 127);
+            expect(float(y[r]) == ((r & 8) ? -value : value), "MXFP4 single-input scale or sign");
+        }
     }
 }
 
@@ -995,8 +999,9 @@ void products(int n, int used, bool tabled = false, int routes = selected, int s
             }
         }
         for (int i = p % stride; i < latent; i += stride) {
-            close(y[p * latent + i], rounded(dot(down, ids[p], i, width, &mid[p * width])), 1e-4,
-                  "expert down", .008);
+            double size    = 0;
+            const double s = dot(down, ids[p], i, width, &mid[p * width], &size);
+            close(y[p * latent + i], rounded(s), 1e-4 + 1e-5 * size, "expert down", .008);
         }
     }
     for (int t = 0; t < n; ++t) {
@@ -1370,7 +1375,7 @@ void coded_attention(KvForm form, const char* name, int base, int n, double key_
     first.upload();
     k::Attention early{};
     early.k = keys.p(), early.v = v.p(), early.idx_k = ik.p(), early.form = form;
-    k::draft_cache<G>(early, cache.p(), first.p(), base, nullptr);
+    k::draft_cache<G>(early, k::Sequences{{cache.p()}, {first.p()}}, base, nullptr);
     pos[0] = base;
     pos.upload();
     k::Attention a{q.p(),
@@ -1462,33 +1467,109 @@ void coded_attention(KvForm form, const char* name, int base, int n, double key_
     check_attention<G>(cached, query, turned, iw, top, y, base, n, 1e-4, .01);
 }
 
+// A token's result is the same alone, as in a decode step, and in the check of any drafts: every
+// width up to piece_tokens gives the bits of the widest call, whose rows wait in the cache.
+template <class G>
+void same_widths(KvForm form, int base) {
+    constexpr int H = G::index_heads, QW = G::query_heads * 256, most = k::piece_tokens;
+    const int end = base + most;
+    Array<int> pos(1), first(1), top(most * index_top);
+    Array<unsigned> scores(std::size_t(most) * k::index_stride(end));
+    Array<float> parts(std::size_t(most) * k::attention_parts<G>);
+    Array<unsigned char> cache(std::size_t(end) * row_layout(form).bytes);
+    Array<B> q(most * QW), iq(most * H * 128), iw(most * H), y(most * QW),
+        keys(std::size_t(end) * 256), v(std::size_t(end) * 256), ik(std::size_t(end) * 128);
+    q.random(.25f);
+    iq.random();
+    iw.random();
+    keys.random();
+    v.random();
+    ik.random();
+    first[0] = 1;
+    first.upload();
+    k::Attention early{};
+    early.k = keys.p(), early.v = v.p(), early.idx_k = ik.p(), early.form = form;
+    k::draft_cache<G>(early, k::Sequences{{cache.p()}, {first.p()}}, base, nullptr);
+    const auto run = [&](int from, int n) {
+        const std::size_t row = std::size_t(base + from);
+        pos[0]                = base + from;
+        pos.upload();
+        k::Attention a{q.p() + std::size_t(from) * QW,
+                       keys.p() + row * 256,
+                       v.p() + row * 256,
+                       iq.p() + std::size_t(from) * H * 128,
+                       ik.p() + row * 128,
+                       iw.p() + std::size_t(from) * H,
+                       y.p() + std::size_t(from) * QW,
+                       scores.p(),
+                       top.p()};
+        a.form = form;
+        k::attend<G>(a, cache.p(), pos.p(), base + from + n, n, parts.p(), n, nullptr);
+    };
+    run(0, most);
+    y.load();
+    const std::vector<B> want = y.host;
+    for (int width = 1; width < most; ++width) {
+        for (int from = 0; from < most; from += width) { run(from, std::min(width, most - from)); }
+        y.load();
+        for (std::size_t i = 0; i < want.size(); ++i) {
+            expect(std::memcmp(&y.host[i], &want[i], sizeof(B)) == 0,
+                   std::string(G::name) + " attention: token " + std::to_string(i / QW) +
+                       " of a call of " + std::to_string(width) + " differs from the call of " +
+                       std::to_string(most));
+        }
+    }
+}
+
+// The MTP block's inputs and caches for the rows of three sequences in one call. The first pair of
+// each uses the preceding target's final row, which its last row then replaces.
 template <class G>
 void draft() {
-    // At a chunk boundary the first pair uses the preceding target's final row.
-    constexpr int n = 3, hidden = G::hidden;
-    Array<B> table(n * hidden), h(n * hidden), prior(hidden), we(hidden), wh(hidden),
-        paired(2 * n * hidden), sum(n * hidden), out(n * hidden);
-    Array<int> ids(n);
-    table.random();
-    h.random();
-    prior.random();
-    we.random();
-    wh.random();
-    ids.host = {2, 0, 1};
+    constexpr int n = 6, hidden = G::hidden, count = 3, room = 8;
+    const int first[count] = {0, 1, 4}, base[count] = {0, 5, 3}; // position 0 has no cell before it
+    Array<B> table(n * hidden), h(n * hidden), prior(count * hidden), we(hidden), wh(hidden),
+        paired(2 * n * hidden), sum(n * hidden), out(n * hidden), keys(n * 256), values(n * 256),
+        index(n * 128), cache(count * room * k::cache_width);
+    Array<int> ids(n), at(count);
+    for (auto* x : {&table, &h, &prior, &we, &wh, &keys, &values, &index}) { x->random(); }
+    ids.host = {2, 0, 1, 5, 4, 3};
     ids.upload();
-    k::draft_input<G>(ids.p(), table.p(), prior.p(), h.p(), we.p(), wh.p(), paired.p(), n, nullptr);
+    for (int s = 0; s < count; ++s) { at[s] = base[s]; }
+    at.upload();
+    std::fill(cache.host.begin(), cache.host.end(), B(-7.f));
+    cache.upload();
+    k::Sequences rows;
+    rows.count = count;
+    for (int s = 0; s < count; ++s) {
+        rows.cache[s]    = cache.p() + s * room * k::cache_width;
+        rows.position[s] = at.p() + s;
+        rows.prior[s]    = prior.p() + s * hidden;
+        rows.first[s]    = first[s];
+    }
+    k::draft_input<G>(ids.p(), table.p(), rows, h.p(), we.p(), wh.p(), paired.p(), n, nullptr);
     k::residual_norm<G>(h.p(), table.p(), table.p(), wh.p(), sum.p(), out.p(), n, nullptr);
+    k::draft_prior<G>(rows, h.p(), n, nullptr);
+    k::Attention a{};
+    a.k = keys.p(), a.v = values.p(), a.idx_k = index.p();
+    a.form     = KvForm::Bf16;
+    a.round_kv = false;
+    k::draft_cache<G>(a, rows, n, nullptr);
     out.load();
     sum.load();
     paired.load();
+    cache.load();
+    const std::vector<B> before = prior.host;
+    prior.load();
     for (int t = 0; t < n; ++t) {
+        const int s = rows.of(t);
+        expect(s == (t < 1 ? 0 : t < 4 ? 1 : 2), "a row's sequence");
         for (int part = 0; part < 3; ++part) {
             double sq = 0;
             std::vector<double> x(hidden);
             for (int i = 0; i < hidden; ++i) {
                 int j = t * hidden + i;
                 x[i]  = part == 0   ? double(table[ids[t] * hidden + i])
-                        : part == 1 ? double(t ? h[j - hidden] : prior[i])
+                        : part == 1 ? double(t > first[s] ? h[j - hidden] : before[s * hidden + i])
                                     : double(h[j]) + 2 * double(table[j]);
                 sq += x[i] * x[i];
                 if (part == 2) { close(sum[j], rounded(x[i]), 0, "MTP residual"); }
@@ -1499,6 +1580,28 @@ void draft() {
                                           : double(paired[(2 * t + part) * hidden + i]);
                 close(actual, x[i] * inv * float(part == 0 ? we[i] : wh[i]), 1e-6, "MTP pair",
                       .004);
+            }
+        }
+    }
+    for (int s = 0; s < count; ++s) {
+        const int end = s + 1 < count ? first[s + 1] : n;
+        for (int i = 0; i < hidden; ++i) {
+            close(prior[s * hidden + i], h[(end - 1) * hidden + i], 0, "MTP hidden state");
+        }
+        for (int p = 0; p < room; ++p) { // the cell of position p holds the pair of p and p + 1
+            const int t       = p + 1 - base[s] + first[s];
+            const bool stored = p + 1 >= base[s] && t < end;
+            std::vector<float> want(k::cache_width, -7.f);
+            if (stored) {
+                for (int i = 0; i < 256; ++i) {
+                    want[i]       = float(keys[t * 256 + i]);
+                    want[256 + i] = float(values[t * 256 + i]);
+                }
+                for (int i = 0; i < 128; ++i) { want[512 + i] = float(index[t * 128 + i]); }
+                round_fp8(&want[512], 128);
+            }
+            for (int i = 0; i < k::cache_width; ++i) {
+                close(cache[(s * room + p) * k::cache_width + i], want[i], 0, "MTP cache");
             }
         }
     }
@@ -1703,6 +1806,10 @@ void geometry(bool wide_calls) {
         coded_attention<G>(form, name, index_top - 1, 5, key_bound, value_bound);
         coded_attention<G>(form, name, 6000, 17, key_bound, value_bound);
     }
+    for (const KvForm form : {KvForm::Exact, KvForm::Bf16, KvForm::K8v4, KvForm::Rk4v4}) {
+        same_widths<G>(form, 300);
+        same_widths<G>(form, index_top + 700);
+    }
     draft<G>();
     std::cout << G::name << " kernels passed\n";
 }
@@ -1716,10 +1823,12 @@ int main() {
     auto err    = cudaGetDeviceCount(&devices);
     if (ninfer::test::cuda_unavailable(err) || (err == cudaSuccess && !devices)) { return 77; }
     try {
-        // Inputs of up to 48 KiB staged in shared memory, larger ones in registers: seven tokens, four
-        // of 7168 columns (56 KiB), two of 12544 (49 KiB).
-        for (const auto [n, cols] : {std::pair{1, 3072}, std::pair{2, 3072}, std::pair{3, 768},
-                                     std::pair{7, 5632}, std::pair{4, 7168}, std::pair{2, 12544}}) {
+        // Input rows in registers (up to six tokens), staged whole (up to 48 KiB) and in a ring,
+        // with odd and even counts of 256 columns.
+        for (const auto [n, cols] :
+             {std::pair{1, 3072}, std::pair{2, 12544}, std::pair{3, 768}, std::pair{6, 7168},
+              std::pair{7, 3072}, std::pair{8, 256}, std::pair{8, 2816}, std::pair{7, 5632},
+              std::pair{9, 3072}, std::pair{12, 3328}, std::pair{16, 1536}, std::pair{16, 7168}}) {
             for (int form : {0, 1, 2}) { projections(n, cols, form); }
         }
         decoded(1001, 3072);

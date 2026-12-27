@@ -57,8 +57,14 @@ struct WeightSpans {
 class WeightReadAhead {
 public:
     // On the current device. Inactive, with no streams, where the device's budget is 0
-    // (ops::weight_read_ahead_budget).
-    WeightReadAhead();
+    // (ops::weight_read_ahead_budget). With `rejoins` the pass waits for a lane's last launch
+    // before the lane's next one, not only at its end: for a graph that waits on the device for a
+    // host service while it exchanges experts with other devices, whose open branches must leave
+    // the service's copies a work queue (ExpertParallelExchange, core/expert_parallel.h). Mistral 5
+    // Nano with host experts over two RTX PRO 4000 Blackwell, tok/s without drafts and with
+    // them: 86.9 and 128.8 joined at the end, 86.0 and 128.3 with `rejoins`, 81.5 and 122.7 without
+    // the lanes.
+    explicit WeightReadAhead(bool rejoins = false);
     ~WeightReadAhead();
     WeightReadAhead(const WeightReadAhead&)            = delete;
     WeightReadAhead& operator=(const WeightReadAhead&) = delete;
@@ -84,6 +90,7 @@ private:
     unsigned launches_   = 0;
     std::int64_t budget_ = 0;
     int columns_         = kWeightReadAheadColumns;
+    bool rejoins_        = false;
 };
 
 } // namespace ninfer::models

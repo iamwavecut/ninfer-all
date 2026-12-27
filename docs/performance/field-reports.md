@@ -1,7 +1,7 @@
 # Field reports
 
 Measurements that users took on their own machines and sent as GitHub issues or in a model's
-Hugging Face discussions. Each report keeps its reporter's setup, method and caveats. The methods differ from the
+Hugging Face discussions, or published in a repository of their own. Each report keeps its reporter's setup, method and caveats. The methods differ from the
 [project's methods](https://iamwavecut.github.io/ninfer-all/docs/performance.html), so these numbers are not read against the project's tables
 or against each other as a benchmark. [Send a report](#send-a-report) to add a card or a workload.
 
@@ -18,6 +18,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 4090, 24 GB | not given | Qwen3.8-27B UD-Q3_K_XL, GSQ-RCO IQ3_S | llmprobe's hard suite, 50 questions | [RTX 4090: llmprobe](#rtx-4090-llmprobe-hard-suite) |
 | RTX 5060 Ti, 16 GB, two and four | Linux | Qwen3.8-27B NVFP4 | `--tensor-parallel` prompts to 28.8K tokens, KV capacity | [RTX 5060 Ti](#rtx-5060-ti-two-and-four-cards) |
 | RTX 5060 Ti, 16 GB, two | Linux | Qwen4-35B-A3B UD-Q4_K_XL | `--tensor-parallel` without peer access, DFlash2: decode over restarts and releases | [RTX 5060 Ti: Qwen4-35B-A3B](#rtx-5060-ti-qwen4-35b-a3b-on-two-cards) |
+| RTX 5060 Ti, 16 GB, two | Linux | Muse Glimmer 1.5 30B NVFP4 | `--tensor-parallel` without peer access: the default DFlash2 drafts for one, two and four clients, a restart with `--prefix-cache-file` | [RTX 5060 Ti: Muse Glimmer](#rtx-5060-ti-muse-glimmer-on-two-cards) |
 | Tesla T10, 16 GB, two | Linux | Inkling 2 Mini UD-IQ4_XS | `--tensor-parallel` without peer access, retrieval prompts to 261,760 tokens, against llama.cpp | [Tesla T10](#tesla-t10-two-cards) |
 | RTX 3070 Ti, 8 GB | Windows 11 | Inkling 2 Mini UD-IQ4_XS | experts in host memory, the largest context with `rk4v4`, a 168K-token retrieval prompt | [RTX 3070 Ti](#rtx-3070-ti-windows-11) |
 | RTX 3060, 12 GB | Windows 11, WSL2 | Inkling 2 Mini GSQ-RCO IQ2_S | a 3,038-token prompt with experts in host memory, two releases | [RTX 3060](#rtx-3060-wsl2) |
@@ -30,7 +31,9 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 5070, 12 GB | Linux | Qwen4-35B-A3B GSQ-RCO IQ3_S | experts in host memory without drafts, with DFlash2 and with MTP, two releases | [RTX 5070: Qwen4-35B-A3B](#rtx-5070-qwen4-35b-a3b-with-host-experts) |
 | RTX 4060, 8 GB and GTX 1080 Ti, 11 GB | Linux | Gemma 4 26B-A4B-it UD-IQ4_XS | 64K INT8 KV, with expert compute on both GPUs in the reporter's build | [RTX 4060 and GTX 1080 Ti](#rtx-4060-and-gtx-1080-ti-gemma-4) |
 | Tesla V100-SXM2, 16 GB | Windows 11, WDDM | Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS | one 169-token request with and without DFlash2, F16 KV, a 16,384-token window | [Tesla V100: Muse Glimmer](#tesla-v100-muse-glimmer-under-windows) |
+| RTX 3090, 24 GB, two; RTX 3060, 12 GB, one and two | Linux | Qwen4-35B-A3B, Mistral 5 Nano, Edge0-120B, Muse Glimmer, DeepSeek-V4.1-Flash, Hy4.1-flash | prompts to 48K tokens with experts in host memory or on two cards, against Strata and llama.cpp | [Two home servers](#two-home-servers-with-rtx-3090-and-rtx-3060) |
 | RTX 3090 and RTX 5090 | not given | Inkling 2 Mini UD-IQ4_XS | admission and shared KV at 131,072 tokens | [Inkling 2](#inkling-2-on-rtx-3090-and-rtx-5090) |
+| RTX 2080 Ti, 22 GB (modified) | not given | Mistral 5 Nano Preview MXFP4 | experts in host memory, MTP 2: a projection patch and a shortened draft head | [RTX 2080 Ti: Mistral 5 Nano](#rtx-2080-ti-mistral-5-nano) |
 | RTX 5090, 32 GB | Linux | Mistral 5 Nano Preview MXFP4 | experts in host memory, four 262,144-token sequences: prompts to 128K with and without MTP 2, concurrent sessions, a coding eval | [RTX 5090: Mistral 5 Nano](#rtx-5090-mistral-5-nano-with-host-experts) |
 | RTX PRO 6000 Blackwell Workstation Edition, 96 GB | Windows 11, WSL2 | Mistral 5 Nano Uncensored MXFP4 | per-slot and paired CUDA graphs, two concurrent requests and a million-token prompt | [Mistral 5 Nano on RTX PRO 6000](#mistral-5-nano-on-rtx-pro-6000) |
 | RTX 3090, 24 GB | not given | DeepSeek-V4.1-Flash 1214 Q2_K-Fast | host experts and DSpark: no loop adapter, 0xMagnus's, early exit, Jason Titus's | [RTX 3090: DeepSeek-V4.1 loop adapters](#rtx-3090-deepseek-v41-loop-adapters) |
@@ -527,6 +530,52 @@ things that do not exist got a made-up answer in 23 of 197 samples on `758baa4`,
 between the releases (Fisher p = 0.46 and 1.0). The reporter's agent benchmark passed 44 of 44 public
 and 42 of 44 sealed tasks on `f657014`, 43 and 42 before.
 
+## RTX 5060 Ti: Muse Glimmer on two cards
+
+Reported by @franckmahia in
+[iamwavecut/ninfer-all#1249](https://github.com/iamwavecut/ninfer-all/issues/1249#issuecomment-8070166102),
+25 December 2026: two RTX 5060 Ti 16 GB on PCIe 3.0 x8 without peer access, a Ryzen 7 3700X, 45 GiB of
+RAM, Ubuntu 26.04, driver 595.112.07, the CUDA 13.4 package of `2026-12-25.8`.
+
+```bash
+ninfer-serve Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer --devices 0,1 --tensor-parallel \
+  --max-context 524288 --max-concurrency 4 --spec dflash2 --draft-tokens 7
+```
+
+Tokens per second of all clients together, prompt time included, 300 tokens an answer, temperature 1,
+the average of two runs:
+
+| Clients, text | `--spec none` | Default draft counts | With `--gumbel-sampling` | And `--batch-draft-tokens 3,2,2` |
+|---|---:|---:|---:|---:|
+| 1, chat | 47.2 | 61.5 | 62.5 | 62.8 |
+| 1, code | 46.5 | 122.7 | 140.9 | 141.4 |
+| 2, chat | 86.7 | 110.8 | 111.5 | 112.2 |
+| 2, code | 86.6 | 172.4 | 186.2 | 174.7 |
+| 4, chat | 157.8 | 173.1 | 181.8 | 179.8 |
+| 4, code | 158.2 | 251.3 | 249.1 | 230.3 |
+
+Two runs of one cell differed by up to about 12%. Images, tool calls and a direction LoRA worked. The
+reporter wrote the prompt exchange in pieces and the fixed draft caps, which this release carries;
+their build of `2026-12-23.4` with those patches read an 11,846-token prompt at 3,629 tok/s with
+`--tensor-parallel-prompt-partials int8`, against 967 before them.
+
+### A restart with the prefix cache in a file
+
+The same machine and package with `--prefix-cache-file` and a direction LoRA,
+[26 December 2026](https://github.com/iamwavecut/ninfer-all/issues/1249#issuecomment-8089343477). Time
+to the first token of a chat's second turn after the server restarted:
+
+| Prompt tokens | Without the file | With it | Tokens reused |
+|---:|---:|---:|---:|
+| 6,071 | 1.91 s | 0.13 s | 6,040 |
+| 47,317 | 15.2 s | 0.21 s | 47,286 |
+| 79,805 | about 28 s | 0.26 s | 79,774 |
+
+A stop with SIGTERM took 2.2 to 3.0 s with the save of 2.8 to 6.1 GiB, a start 13.5 s without a file
+and about 21 s with 6.1 GiB. A restart without the LoRA reused nothing of the file and kept it for the
+next start with the LoRA. After a SIGKILL during the save the previous file was whole and worked.
+Image prompts were not tested.
+
 ## Tesla T10, two cards
 
 Reported by @uos1231234 in
@@ -982,6 +1031,56 @@ reporter put the latter difference within run variation. Seven prompts gave iden
 bytes on each card. These measurements cover the contributor's builds. The integrated
 [shared pool](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#shared-kv-page-pool) uses a single budget and the engine's queue.
 
+## Two home servers with RTX 3090 and RTX 3060
+
+Published by [mauriziovescovi](https://github.com/mauriziovescovi) in
+[ai-homelab-benchmarks](https://github.com/mauriziovescovi/ai-homelab-benchmarks), 26 December 2026,
+with the thermals, the power sweep and the pictures of both machines. All rows are at temperature 0
+with 256 to 512 tokens out, from builds of `master` on the machine itself.
+
+**Two RTX 3090** (48 GB together) at 320 W and 280 to 300 W, below their stock limits; EPYC 7402,
+251 GiB of eight-channel DDR4-3200, Linux, CUDA 13.3:
+
+| Model | Placement | Prompt ~3K | Prompt ~39K to 48K | Decode |
+|---|---|---:|---:|---:|
+| Qwen4-35B-A3B DealignAI Q4_K_M | two cards, BF16 table in RAM | | 9,702 to 10,329 tok/s | 305.2 to 314.1 tok/s |
+| Mistral 5 Nano Uncensored MXFP4 | `--tensor-parallel`, host experts | 5,388 tok/s | 6,209 tok/s | 145.5 to 151.6 tok/s |
+| Edge0-120B Q3_K | `--tensor-parallel`, FP8 table in RAM | 3,127 tok/s | 3,597 tok/s | 155.6 to 177.0 tok/s |
+| Muse Glimmer 1.5 30B NVFP4 | `--tensor-parallel` | 2,126 tok/s | 2,078 tok/s | 147.9 to 192.8 tok/s |
+| DeepSeek-V4.1-Flash 1214 IQ1_M | `--tensor-parallel`, experts and Engram table in RAM (230 GiB in use) | 856 tok/s | 1,516 tok/s | 63.3 to 64.9 tok/s |
+| Hy4.1-flash OrbitQuant STQ 2-bit | one card, experts and Engram table in RAM | 1,552 tok/s | | 32.2 tok/s |
+
+The same author's Strata rows on this machine, with other quantizations of the same models:
+Qwen4-35B-A3B SC117 UD-Q6_K_XL with DFlash2 at 7,582 to 7,621 and 257.0 to 282.3 tok/s, Nano Compact
+at 392 to 466 and 99.0 tok/s.
+
+**RTX 3060 12 GB** at 180 W (stock is 170 W) and a second one at 160 W; Ryzen 9 9950X, 62 GiB of
+DDR5-6400, CUDA 13.4. Qwen4-35B-A3B UD-IQ4_XS with experts in RAM, the BF16 table and the
+OpenUncensored adapter in a 96K context, with another service holding 7.8 GB of the second card:
+
+| Engine | Cards | Prompt 3.6K / 18.9K | Decode 3.6K / 18.9K |
+|---|---|---:|---:|
+| NInfer-all | one | 2,066 / 2,000 tok/s | 58.8 / 56.8 tok/s |
+| NInfer-all | two, as a pipeline | 516 / 557 tok/s | 76.0 / 72.1 tok/s |
+| Strata, the same UD-IQ4_XS | one | about 2,358 tok/s | 82.9 tok/s |
+| llama.cpp, 262K context | one | about 2,019 tok/s | 68.1 tok/s |
+
+On our RTX 3060 12 GB (170 W, Xeon W-2133, release 2026-12-26.17) the same model, table, adapter and
+context decode faster than in this table, because a request that runs alone drafts by default with
+MTP and a context lookup. The rates below are greedy. The next to last row leaves 8.3 GiB of the card
+free, about what the author's card had, and the last row turns drafts off in an expert cache of about
+the same size. The author's 58.8 and 56.8 tok/s lie near the last row:
+
+| Our run | Chat / code / Russian / math | After 4,513 tokens | After 26,290 tokens |
+|---|---:|---:|---:|
+| whole card free | 93.0 / 119.4 / 97.5 / 141.1 tok/s | 103.6 tok/s | 96.8 tok/s |
+| whole card free, `--spec none` | 72.0 / 69.2 / 73.6 / 74.0 tok/s | 62.2 tok/s | 62.5 tok/s |
+| 8.3 GiB free | 82.4 / 101.6 / 85.8 / 113.6 tok/s | 85.6 tok/s | 68.9 tok/s |
+| `--expert-cache-mib 4400`, `--spec none` | 59.4 / 59.7 / 62.9 / 61.1 tok/s | 65.7 tok/s | 51.9 tok/s |
+
+The table and the adapter cost nothing there: without them the free card decodes 86.1 to 126.4 tok/s,
+with the table alone 95.7 to 143.1.
+
 ## Mistral 5 Nano on RTX PRO 6000
 
 @lirexxx linked [the measurements and patches](https://github.com/kim-opensourcer/mistral-nano-cuda-graphs/tree/c95286f38616498f937e73186bddf16cd00bd3b2)
@@ -1012,6 +1111,31 @@ In a separate B2 test with an empty cache, a 1,000,207-token prompt took 94.29 s
 The first token arrived at 94.65 s and the answer finished at 95.78 s. Both million-token
 prompts in the concurrent cold test finished in 192.31 s together. The reporter observed
 only one request ready to decode at a time in that test.
+
+## RTX 2080 Ti: Mistral 5 Nano
+
+Reported by @neuronruslan-svg in
+[iamwavecut/ninfer-all#1368](https://github.com/iamwavecut/ninfer-all/issues/1368) and
+[#1369](https://github.com/iamwavecut/ninfer-all/issues/1369), 25 December 2026.
+
+- RTX 2080 Ti modified to 22 GB, Xeon E5-2680 v4, 64 GB of DDR4.
+- A build of `11eed3b` (24 December) for `sm_75`, the MXFP4 artifact with experts in host memory,
+  10,240 slots in the device cache, `--max-context 262144`.
+- Three fixed greedy prompts (code, a story, a calculation), 3,000 tokens an answer.
+
+| Build | Decode, tok/s |
+|---|---:|
+| the default drafts | 84.9 / 71.1 / 78.5 |
+| and the reporter's projection patch | 86.9 / 73.2 / 80.5 |
+| and a draft head of 93,552 rows instead of 262,144, with a vocabulary of 58,963 tokens | 89.5 / 75.8 / 84.1 |
+
+The projection patch kept every answer's hash. The releases since `2026-12-25.12` lay out these
+products by the number of tokens too, with
+[kernels of their own](https://github.com/iamwavecut/ninfer-all/pull/1393); the reporter has not measured
+them. In this build a copied draft could change a greedy answer, since the attention added its sums in
+another order for another number of checked tokens;
+[#1371](https://github.com/iamwavecut/ninfer-all/pull/1371) removed that. With `--spec mtp
+--draft-tokens 2 --draft-min-p 0.8` the answers were those of `--spec none`.
 
 ## RTX 5090: Mistral 5 Nano with host experts
 

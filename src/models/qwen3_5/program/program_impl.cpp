@@ -110,7 +110,13 @@ std::unique_ptr<EvictableKVPool> make_kv_arena(DeviceContext& device,
         window = pool->window_capacity_bytes() <= lendable ? pool->window_capacity_bytes() : 0;
     }
     std::vector<std::size_t> host_granules;
-    if (plan.kv_host_pages != 0) { host_granules = kv_host_granules(plan, granularity); }
+    std::vector<std::size_t> shadow_granules;
+    if (plan.kv_host_pages != 0) {
+        host_granules   = kv_host_granules(plan, granularity);
+        shadow_granules = plan_kv_prompt_window(plan.persistent.decoder.text_kv, plan.kv_host_pages,
+                                                host_granules, granularity)
+                              .shadow_granules;
+    }
     if (window == 0 && !expert_loan && host_granules.empty()) { return nullptr; }
     return std::make_unique<EvictableKVPool>(
         device, EvictableKVPool::Config{
@@ -118,6 +124,7 @@ std::unique_ptr<EvictableKVPool> make_kv_arena(DeviceContext& device,
                     .lendable_prefix_bytes = plan.persistent.lendable_kv_end_bytes,
                     .window_capacity_bytes = window,
                     .host_granules         = std::move(host_granules),
+                    .shadow_granules       = std::move(shadow_granules),
                 });
 }
 
@@ -164,6 +171,47 @@ ProgramImpl::SuspendableStorage make_suspendable_storage(DeviceContext& device,
             out.workspace_by_rank.push_back(
                 make_region(device, rank, plan.workspace.general_capacity));
         }
+    }
+    return out;
+}
+
+// What only prompt steps wider than one piece use of the workspace: the general region past what
+// every other pass needs, and the final hidden states past those one piece or a verification has.
+std::vector<WorkspaceExpertLoan::Range> wide_step_ranges(const SequencePlanImpl& plan) {
+    const WorkspacePlan& workspace = plan.workspace;
+    const std::size_t column =
+        workspace.hidden_bytes / static_cast<std::size_t>(workspace.hidden_columns);
+    const std::size_t kept = std::min<std::size_t>(
+        workspace.hidden_columns, std::max(plan.prompt_piece, widest_verify_window(plan) + 1U));
+    return {{.begin = std::min(workspace.piece_capacity, workspace.general_capacity),
+             .end   = workspace.general_capacity},
+            {.begin = workspace.hidden_offset + kept * column,
+             .end   = workspace.hidden_offset + workspace.hidden_bytes}};
+}
+
+// Prompt chunks of several pieces beside an elastic expert cache on one device: a workspace whose
+// part for the wide steps can change hands (WorkspaceExpertLoan). A suspendable Model keeps its own
+// region, and a scoring one runs nothing but wide steps.
+std::optional<GrowableRegion> make_workspace_region(const DeviceContext& device,
+                                                    const SequencePlanImpl& plan, bool elastic,
+                                                    bool suspendable) {
+    const WorkspacePlan& workspace = plan.workspace;
+    if (!elastic || suspendable || device.size() != 1 || workspace.piece_capacity == 0 ||
+        plan.causal_scoring) {
+        return std::nullopt;
+    }
+    const std::size_t granule = vmm::granularity(device.rank(0).device);
+    std::size_t lendable      = 0;
+    for (const auto& range : wide_step_ranges(plan)) {
+        lendable += WorkspaceExpertLoan::lendable_bytes(range, granule);
+    }
+    if (lendable == 0) { return std::nullopt; }
+    std::optional<GrowableRegion> out;
+    out.emplace(workspace.capacity, GrowableRegion::Options{.device = device.rank(0).device});
+    if (!out->map(0, workspace.capacity)) {
+        throw DeviceMemoryExhausted("the sequence workspace of " +
+                                    std::to_string(workspace.capacity >> 20U) +
+                                    " MiB does not fit the device");
     }
     return out;
 }
@@ -325,25 +373,31 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
       context_cache(plan.context_cache),
       continuation_capacity(normalized_private_capacity(plan.context_cache)),
       shared_prefix_capacity(plan.context_cache.max_shared_prefixes.value_or(0)),
-      prefill_chunk(plan.prefill_chunk), fast_prefill_kernel(plan.fast_prefill_kernel),
-      draft_window(plan.draft_window), lookup_ngram(plan.lookup_ngram), mtp_policy(plan.mtp_policy),
+      prefill_chunk(plan.prefill_chunk),
+      shared_pass_columns(plan.prompt_piece != 0 ? plan.prompt_piece : plan.prefill_chunk),
+      fast_prefill_kernel(plan.fast_prefill_kernel), draft_window(plan.draft_window),
+      lookup_ngram(plan.lookup_ngram), mtp_policy(plan.mtp_policy),
       ngram_draft_window(plan.ngram_draft_window), ngram_min_match(plan.ngram_min_match),
       speculative_backend(plan.speculative_backend), kv_storage(plan.kv_storage),
       proposal_head(plan.proposal_head), rope_yarn(plan.rope_yarn),
       mtp_attention_window(plan.mtp_attention_window), vision_enabled(plan.features.vision),
       use_cuda_graph(plan.use_cuda_graph), causal_scoring(plan.causal_scoring),
-      gumbel_sampling(plan.gumbel_sampling),
-      kv_payload_bytes(plan.persistent.kv_payload_bytes), kv_host_pages(plan.kv_host_pages),
-      graph_allowance_bytes(plan.graph_allowance_bytes), workspace_plan(plan.workspace),
+      gumbel_sampling(plan.gumbel_sampling), kv_payload_bytes(plan.persistent.kv_payload_bytes),
+      kv_host_pages(plan.kv_host_pages), graph_allowance_bytes(plan.graph_allowance_bytes),
+      workspace_plan(plan.workspace),
       kv_arena(make_kv_arena(device_in, parameters_in, plan,
                              expert_runtime && expert_runtime->elastic() && device_in.size() == 1)),
       suspendable(make_suspendable_storage(device_in, parameters_in, plan, kv_arena != nullptr)),
+      workspace_region(make_workspace_region(
+          device_in, plan, expert_runtime && expert_runtime->elastic(), suspendable.enabled)),
       persistent(kv_arena                 ? DeviceArena(kv_arena->arena())
                  : suspendable.persistent ? DeviceArena(suspendable.persistent->span())
                                           : DeviceArena(plan.persistent.bytes)),
       persistent_by_rank(make_rank_persistent(device_in, plan.persistent.extra_rank_bytes,
                                               suspendable.persistent_by_rank)),
       workspace_storage(suspendable.workspace ? DeviceArena(suspendable.workspace->span())
+                        : workspace_region    ? DeviceArena(DeviceSpan{workspace_region->data(),
+                                                                       plan.workspace.capacity})
                                               : DeviceArena(plan.workspace.capacity)),
       workspace_storage_by_rank(make_rank_workspaces(device_in, parameters_in.text,
                                                      plan.workspace.general_capacity,
@@ -464,6 +518,14 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     text_kv_addresses = std::make_unique<KVAddressSpaceStore>(
         *text_kv_pages, decoder->text_kv.execution_tables(), address_capacity,
         decoder->text_kv.execution_tables().logical_page_capacity());
+    if (kv_arena && kv_arena->shadow_offset() != 0) {
+        const std::size_t granularity = kv_arena->granularity();
+        kv_prompt_window              = std::make_unique<KvPromptWindow>(
+            decoder->text_kv,
+            plan_kv_prompt_window(plan.persistent.decoder.text_kv, plan.kv_host_pages,
+                                  kv_host_granules(plan, granularity), granularity),
+            kv_arena->shadow_offset());
+    }
     if (vision_broker && kv_arena && kv_arena->window_capacity_bytes() != 0) {
         // A loan changes the admission capacity, so it may not race a sealed plan: refuse one while
         // a context transaction or a pressure-planning session is in flight, or while any lane has
@@ -483,6 +545,10 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             },
             [this] { advance_resource_revision(); });
     }
+    if (plan.prompt_piece != 0) {
+        if (!experts) { throw std::logic_error("a prompt chunk of several pieces needs experts"); }
+        experts->set_prompt_piece(static_cast<std::int32_t>(plan.prompt_piece));
+    }
     if (kv_arena && experts && experts->elastic() && device.size() == 1) {
         // Free pages kept back from the loan: a few small reservations' worth (prompt chunks,
         // checkpoint tails), and a Vision window's.
@@ -491,7 +557,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             for (std::size_t plane = 0; plane < pool.plane_count(); ++plane) {
                 page_bytes += static_cast<std::size_t>(pool.plane(plane).nb[3]);
             }
-            const std::uint32_t tokens = std::max<std::uint32_t>(8192, 2 * prefill_chunk);
+            const std::uint32_t tokens = std::max<std::uint32_t>(8192, 2 * shared_pass_columns);
             std::uint64_t pages = (tokens + kPagedKVPageSize - 1) / kPagedKVPageSize;
             if (page_bytes != 0) { pages += (kv_arena->window_capacity_bytes() + page_bytes - 1) / page_bytes; }
             return static_cast<std::uint32_t>(std::min<std::uint64_t>(pages, pool.capacity_pages()));
@@ -503,7 +569,13 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         kv_expert_loan = std::make_unique<KvExpertLoan>(
             *kv_arena, std::move(pools), std::move(margins),
             KvExpertLoan::Cache{[this] { return experts->grow_cache(); },
-                                [this](std::uint64_t bytes) { return experts->shrink_cache(bytes); }});
+                                [this](std::uint64_t bytes) { return experts->give_way(bytes); }});
+    }
+    if (workspace_region) {
+        wide_workspace = std::make_unique<WorkspaceExpertLoan>(
+            *workspace_region, wide_step_ranges(plan),
+            KvExpertLoan::Cache{[this] { return experts->grow_cache(); },
+                                [this](std::uint64_t bytes) { return experts->give_way(bytes); }});
     }
     state_images = std::make_unique<qwen3_5::StateImageDevicePool>(backings,
                                                                     plan.persistent.state_images);
@@ -799,7 +871,13 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     if (io.dflash_decode.has_value() != is_masked_draft_backend(speculative_backend)) {
         throw std::logic_error("DFlash decode frame does not match the sequence plan");
     }
-    prefill_hidden = plan.persistent.prefill_hidden.bind(backing);
+    prefill_hidden = plan.persistent.prefill_hidden
+                         ? plan.persistent.prefill_hidden->bind(backing)
+                         : Tensor(static_cast<std::byte*>(workspace_storage.base()) +
+                                      workspace_plan.hidden_offset,
+                                  DType::BF16,
+                                  {execution::dimension(parameters.model.config().text.hidden_size),
+                                   workspace_plan.hidden_columns});
     bind_steering(plan, steering_source, backings);
     if (plan.persistent.score_hidden) {
         score_hidden = plan.persistent.score_hidden->bind(backing);
@@ -812,6 +890,11 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
     if (plan.persistent.draft_sampling_config) {
         draft_sampling_config = plan.persistent.draft_sampling_config->bind(backing);
+    }
+    if (plan.persistent.kv_recall_index) {
+        kv_recall = std::make_unique<KvRecallStore>(plan.persistent.kv_recall_index->bind(backing),
+                                                    plan.persistent.kv_recall_pages->bind(backing),
+                                                    plan.kv_recall);
     }
     if (plan.persistent.grammar_masks) {
         structured_round = std::make_unique<qwen3_5::StructuredRound>(
@@ -892,6 +975,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     if (speculative_backend == SpeculativeBackend::Mtp && mtp_policy == MtpDraftPolicy::Adaptive) {
         mtp_controller.emplace();
         mtp_controller->reset(draft_window);
+        if (draft_window > 2) { mtp_controller->avoid(2, 2); } // mtp_neural_windows
     }
     if (is_masked_draft_backend(speculative_backend) && mtp_policy == MtpDraftPolicy::Adaptive) {
         const auto windows = masked_neural_windows(draft_window, true);
@@ -940,10 +1024,11 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         experts->prime();
         expert_startup_stats = experts->stats();
     }
-    if (kv_expert_loan) {
+    if (kv_expert_loan || workspace_region) {
         // The cache grows only into what loans free: the memory free now stays free.
         experts->set_keep_free_bytes(device.free_bytes());
         lend_kv_to_experts();
+        lend_wide_workspace();
     }
 }
 
@@ -1041,6 +1126,30 @@ void ProgramImpl::lend_kv_to_experts() {
     // rare: 16,384 tokens.
     constexpr std::uint32_t kMinimumPages = 16384 / kPagedKVPageSize;
     kv_expert_loan->lend(kMinimumPages);
+}
+
+void ProgramImpl::lend_wide_workspace() {
+    if (!wide_workspace || wide_workspace->lent()) { return; }
+    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+        const std::optional<RequestControl::Prefill>& staged = requests[lane].prefill;
+        if (requests[lane].lifecycle == Lifecycle::Prefilling && staged &&
+            staged->prompt_tokens - staged->cursor > shared_pass_columns) {
+            return;
+        }
+    }
+    CUDA_CHECK(ninfer::wait_for_stream(device.stream));
+    work.reset();
+    work.set_capacity(std::min(workspace_plan.piece_capacity, workspace_plan.general_capacity));
+    wide_workspace->lend();
+}
+
+bool ProgramImpl::take_wide_workspace() {
+    if (!wide_workspace || !wide_workspace->lent()) { return true; }
+    CUDA_CHECK(ninfer::wait_for_stream(device.stream));
+    work.reset();
+    if (!wide_workspace->take()) { return false; }
+    work.set_capacity(workspace_plan.general_capacity);
+    return true;
 }
 
 void ProgramImpl::synchronize_transfer_streams() const {
@@ -1322,6 +1431,7 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
     out.kv_payload_bytes             = kv_payload_bytes;
     out.kv_host_tier_bytes           = kv_arena ? kv_arena->host_bytes() : 0;
     out.kv_host_tier_pages           = kv_host_pages;
+    out.kv_recall_index_bytes        = kv_recall ? kv_recall->index_bytes() : 0;
     out.host_state_image_bytes       = state_images->host_layout().image_bytes;
     out.host_kv_page_group_bytes     = text_host_kv_page_stride;
     out.host_cache_budget_bytes      = context_cache.host_cache_budget_bytes.value_or(0);

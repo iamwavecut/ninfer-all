@@ -64,12 +64,14 @@ public:
     void release_device_backing();
     void restore_device_backing();
     [[nodiscard]] std::uint64_t device_backing_bytes() const noexcept;
+
     // One device with virtual memory management: the cache grows into free device memory beyond
     // the bytes set_keep_free_bytes keeps and gives memory back (ExpertDelivery::grow_cache,
-    // shrink_cache), so free KV pages can fund it (core/kv_expert_loan.h).
+    // give_way), so memory that is idle for a while can fund it (core/kv_expert_loan.h,
+    // core/workspace_expert_loan.h).
     [[nodiscard]] bool elastic() const noexcept { return elastic_; }
     std::uint64_t grow_cache();
-    std::uint64_t shrink_cache(std::uint64_t bytes);
+    std::uint64_t give_way(std::uint64_t bytes);
     void set_keep_free_bytes(std::uint64_t bytes);
     // With a CPU share: its threads and vector backend, e.g. "15 pinned threads, avx2"; else empty.
     [[nodiscard]] std::string cpu_description() const;
@@ -85,6 +87,16 @@ public:
         return verify || route_bias_prompts_ ? route_bias_ : 0.0F;
     }
 
+    // The most columns a layer takes of a prompt chunk in one call, 0 for the whole chunk
+    // (SequencePlanImpl::prompt_piece): the pieces of a wider chunk share the experts one delivery
+    // brought in.
+    void set_prompt_piece(std::int32_t columns) noexcept { prompt_piece_ = columns; }
+
+    [[nodiscard]] std::int32_t prompt_piece() const noexcept { return prompt_piece_; }
+
+    // The bytes of the widest layer's experts, which a bank of a whole layer holds.
+    [[nodiscard]] static std::uint64_t layer_bytes(const Model& model);
+
 private:
     struct Handle { std::size_t rank, local; };
     std::vector<Handle> handles_;
@@ -95,6 +107,7 @@ private:
     bool elastic_ = false;
     float route_bias_        = 0.0F;
     bool route_bias_prompts_ = false;
+    std::int32_t prompt_piece_ = 0; // set by the Program
 };
 
 } // namespace ninfer::models::qwen3_5::execution

@@ -212,6 +212,7 @@ std::string usage_text(const char* argv0) {
            "                                256 more)\n" +
            std::string(ninfer::product::kPrefillTailHelp) +
            std::string(ninfer::product::kIq1mExpertsHelp) +
+           std::string(ninfer::product::kBosExpertGuardHelp) +
            "  --max-new N                   cap on generated tokens (default 128)\n"
            "  --device N                    CUDA device index (default 0)\n"
            "  --devices A,B,...             one pipeline stage per listed GPU, each owning\n"
@@ -267,6 +268,11 @@ std::string usage_text(const char* argv0) {
            "  --mistral5-host-numa-kv       Mistral 5 PP2: put K/V rows in pinned memory on\n"
             "                                each rank's nearest NUMA node, keeping indexer\n"
             "                                rows on the GPU; unsupported modes use device KV\n"
+           "  --kv-recall N                 Qwen3.5 family, one device: in decode steps every\n"
+           "                                full-attention layer reads the newest 4096 tokens\n"
+           "                                of its KV cache and the N older ones nearest to\n"
+           "                                the step's queries; prompts read all of it. Lossy\n"
+           "                                (default 0, off)\n"
             "  --kv-dtype T                  bf16 (default), int8, fp8, rk8v4, rk4v4,\n"
            "                                rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
            "                                sk4v4, sk4v2 or sk2v2;\n"
@@ -287,12 +293,16 @@ std::string usage_text(const char* argv0) {
            "                                device experts or disk experts on a GPU of 40 GiB\n"
            "                                or more; mtp with 6 for Qwen4-35B-A3B and Gemma 4\n"
            "                                26B-A4B; with one slot mtp or dspark with 7 for\n"
-           "                                Gemma 4 31B (3 on Volta and Turing), mtp\n"
-           "                                with 2 for Mistral 5 Nano, dspark with 3 adapting\n"
-           "                                for Inkling 2; dspark for DeepSeek-V4.1 up to 2\n"
-           "                                slots; dflash2 for Muse Glimmer with its\n"
-           "                                drafter up to 8 slots (7 drafts for one slot\n"
-           "                                on a single Volta or newer GPU, 4 otherwise),\n"
+           "                                Gemma 4 31B (3 on Volta and Turing) and mtp\n"
+           "                                with 2 for Mistral 5 Nano; dspark with 3 adapting\n"
+           "                                for Inkling 2, with device experts up to 8 slots;\n"
+           "                                dspark for DeepSeek-V4.1 up to 2 slots; dflash2\n"
+           "                                for Muse Glimmer with its drafter up to 8 slots\n"
+           "                                (7 drafts on Volta and newer GPUs, 4 where one is\n"
+           "                                older; with GGUF blocks 1..15 adapting on a single\n"
+           "                                Ampere or newer GPU, 3 on a single older one, 4 on\n"
+           "                                several); on Volta and newer GPUs dflash2 or mtp\n"
+           "                                for Qwen3.8-27B and mtp for Qwen3.6-35B-A3B),\n"
            "                                else none; dspark: the release's\n"
            "                                DSpark drafter\n"
            "                                (DeepSeek-V4.1, Inkling 2); dflash2 on Inkling 2:\n"
@@ -313,6 +323,9 @@ std::string usage_text(const char* argv0) {
            "                                Inkling 2; Gemma 4 dflash and dspark: 1..7;\n"
            "                                dspine: up to its block less one, 7 for Gemma 4,\n"
            "                                Flint and DeepSeek-V4.1)\n"
+           "  --batch-draft-tokens A,B,...  Muse DFlash2: the most drafts a request in a round of\n"
+           "                                two requests, of three and so on, the last for more\n"
+           "                                (0..15; --draft-tokens by default)\n"
            "  --draft-tree N                Muse DFlash2: 1..31 nodes (one slot, F16 KV, greedy)\n"
            "  --draft-gemv-order            Muse DFlash2: keep single-token NVFP4 sums during\n"
            "                                verification (one GPU and slot, F16 KV, slower)\n"
@@ -408,10 +421,11 @@ std::string usage_text(const char* argv0) {
            "                                activations, one scale a token, as the release was\n"
            "                                trained; default BF16\n"
            "  --fast-prefill                lossy prompt routes past the defaults (Qwen3.5\n"
-           "                                core: --prefill-cublas. Mistral 5: Q8 dense products\n"
+           "                                core, and Muse Glimmer NVFP4 on Turing and Ampere:\n"
+           "                                --prefill-cublas; Muse on Ada: the int8 tensor\n"
+           "                                cores. Mistral 5: Q8 dense products\n"
            "                                except on Volta, Turing, A100-class and RTX A6000.\n"
-           "                                Experts: E4M3 on Ada and Blackwell, int8 on Ampere.\n"
-           "                                Muse Glimmer on Ada: int8 for NVFP4 blocks).\n"
+           "                                Experts: E4M3 on Ada and Blackwell, int8 on Ampere).\n"
            "                                Decode keeps its usual routes. Off by\n"
            "                                default\n"
            "  --gguf-shared-scales          lossy: round the activations of GGUF weights' matrix\n"
@@ -422,8 +436,9 @@ std::string usage_text(const char* argv0) {
            "                                prefill speedup for a small perplexity cost;\n"
            "                                wants a larger --prefill-chunk\n"
            "  --no-prefill-cublas-projections\n"
-           "                                with --prefill-cublas, keep the attention and\n"
-           "                                GDN input projections off that route\n"
+           "                                with --prefill-cublas or, on Muse Glimmer,\n"
+           "                                --fast-prefill, keep the attention and GDN\n"
+           "                                input projections off that route\n"
            "  --rope-yarn                   past the model's native window, apply Qwen's\n"
            "                                YaRN at factor --max-context / native instead of\n"
            "                                unscaled RoPE\n"
@@ -507,6 +522,8 @@ std::string usage_text(const char* argv0) {
            "                                (default off; preserves frame sampling)\n"
            "  --vision-max-merged N         merged tokens of one media item (default 16384);\n"
            "                                larger media is downscaled\n"
+           "  --vision-min-merged N         enlarge an image of fewer merged tokens to about\n"
+           "                                N, 0..16384 (default 0: its own size)\n"
            "\n"
            "LOGGING\n"
            "  --log-level L                 trace, debug, info (default), warning, error,\n"
@@ -586,6 +603,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 }
                 options.kv_host_tier = KvHostTier{.bytes = static_cast<std::size_t>(mib << 20)};
             }
+        } else if (arg == "--kv-recall") {
+            options.kv_recall.tokens = parse_u32(value(arg), "kv-recall");
         } else if (arg == "--prefill-chunk") {
             options.prefill_chunk = parse_u32(value(arg), "prefill-chunk");
         } else if (arg == "--device") {
@@ -670,6 +689,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 parse_float(value(arg), "draft-confidence", 0.0F, 1.0F);
         } else if (arg == "--draft-experts") {
             options.speculative.draft_experts = parse_u32(value(arg), "draft-experts", true);
+        } else if (arg == "--batch-draft-tokens") {
+            options.speculative.batch_draft_tokens = product::parse_batch_draft_tokens(value(arg));
         } else if (arg == "--draft-tree") {
             options.speculative.draft_tree = parse_u32(value(arg), "draft-tree");
         } else if (product::switch_option(arg, "draft-gemv-order", [&](bool on) {
@@ -833,6 +854,11 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             vision_max_merged_explicit       = true;
             if (options.vision_max_merged_tokens < 64 || options.vision_max_merged_tokens > 16384) {
                 throw std::invalid_argument("--vision-max-merged must be in [64, 16384]");
+            }
+        } else if (arg == "--vision-min-merged") {
+            options.vision_min_merged_tokens = parse_u32(value(arg), "vision-min-merged");
+            if (options.vision_min_merged_tokens > 16384) {
+                throw std::invalid_argument("--vision-min-merged must be in [0, 16384]");
             }
         } else if (product::switch_option(arg, "cuda-graph", [&](bool on) {
                        options.cuda_graph_mode = on ? CudaGraphMode::On : CudaGraphMode::Off;

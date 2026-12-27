@@ -1,6 +1,6 @@
 # Ternary Bonsai results
 
-Compare generations 2 and 2.5 by card, context and drafter.
+Compare generations 2 and 2.5, and the smaller sizes, by card, context and drafter.
 
 [Compare measurement methods](https://iamwavecut.github.io/ninfer-all/docs/performance.html#measurement-methods) · [GPU list](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards)
 
@@ -388,3 +388,34 @@ rate, a third of Bonsai 2's on a Tesla V100-SXM2-16GB, is not diagnosed
 `ninfer-perplexity --quick` on `ninfer-ppl-1m-v1`, `rk8v4`, RTX 5090: 6.6668 for PTQ1_0, 6.6647 for
 PQ2_0, against Bonsai 2's 5.6308 on the same host
 ([by corpus](https://iamwavecut.github.io/ninfer-all/docs/performance/bonsai-2-5-2026-11.html#quality)).
+
+## Ternary Bonsai 2 9B, 4B and 2B
+
+PrismML's files, [converted](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#ternary-bonsai-2-9b-4b-and-2b) to PTQ1_0 text
+matrices. One RTX 5070 Ti (16 GB, 300 W), CLI, BF16 KV, a 70,000-token context, 256 greedy tokens
+after a document of 4,066 or 64,020 tokens, tok/s, December 25, 2026:
+
+| Model | File, GiB | Prompt, 4K / 64K | Decode, 4K / 64K | With three MTP drafts, 4K / 64K | GPU memory left |
+|---|---:|---:|---:|---:|---:|
+| 9B | 2.36 | 10,300 / 7,090 | 368.8 / 185.6 | 567.4 / 310.3 | 11.1 GiB |
+| 4B | 1.19 | 17,300 / 9,840 | 561.3 / 234.7 | 788.4 / 365.7 | 12.1 GiB |
+| 2B | 0.59 | 40,700 / 25,300 | 929.1 / 466.1 | no MTP block | 14.0 GiB |
+
+`llama-bench` on the same card, F16 KV, flash attention and a batch of 2,048, at 4,066 and 64,000
+tokens: PrismML's fork (30256a2) with the `PTQ1_0` files, and upstream llama.cpp with the `Q2_0`
+ones:
+
+| Model | Fork: prompt | Fork: decode | Upstream: prompt | Upstream: decode |
+|---|---:|---:|---:|---:|
+| 9B | 8,530 / 5,820 | 281.4 / 163.4 | 7,030 / 5,630 | 237.6 / 147.8 |
+| 4B | 13,310 / 7,770 | 435.0 / 204.2 | 11,290 / 8,030 | 347.7 / 183.3 |
+| 2B | 31,920 / 21,160 | 763.7 / 440.3 | 26,200 / 19,560 | 631.0 / 390.1 |
+
+NInfer is faster in every row.
+
+Without `--spec` the 9B and 4B draft with three MTP drafts too. Two drafts decoded 543.4 / 271.6 tok/s
+with the 9B and 767.9 / 388.1 with the 4B. Each size named the shape and the colors of a test
+picture.
+
+Over six windows of 1,024 scored tokens, the largest difference between NInfer and upstream llama.cpp is
+0.0053 nats a token (9B), 0.0039 (4B) and 0.0079 (2B), and between the fork and upstream up to 0.0048.

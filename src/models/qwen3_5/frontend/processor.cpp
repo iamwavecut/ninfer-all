@@ -664,6 +664,17 @@ std::uint32_t grid_part_budget(const ChatPart& part, const ImageGridOptions& k) 
 
 int ceil_div(int a, int b) { return (a + b - 1) / b; }
 
+// The size an image is planned at: its own, or enlarged to image_least_tokens cells of `cell`
+// pixels.
+Size planned_size(int height, int width, int cell, const ProcessorOptions& options) {
+    const double area  = static_cast<double>(height) * width;
+    const double least = static_cast<double>(options.image_least_tokens) * cell * cell;
+    if (area <= 0.0 || area >= least) { return {height, width}; }
+    const double ratio = std::sqrt(least / area);
+    return {static_cast<int>(std::ceil(height * ratio)),
+            static_cast<int>(std::ceil(width * ratio))};
+}
+
 // ---- Muse Glimmer 1.5 ---------------------------------------------------------------------------
 
 constexpr std::string_view kMuseImageStart     = "<|image_start|>";
@@ -835,7 +846,8 @@ Prepared prepare_grid_image(std::span<const std::uint8_t> bytes, std::uint32_t b
                                const PreparationControl& control) {
     const ImageGridOptions& k     = *options.image_grid;
     const media::decode::Image image = media::decode::decode_image(bytes, policy);
-    const ImageGridPlan plan      = image_grid_plan(image.width, image.height, k, budget);
+    const Size size          = planned_size(image.height, image.width, k.patch * k.merge, options);
+    const ImageGridPlan plan = image_grid_plan(size.w, size.h, k, budget);
     Prepared out;
     out.item.modality = Modality::Image;
     out.item.grid     = {1, plan.grid_h, plan.grid_w};
@@ -856,8 +868,8 @@ VisionItem inspect_grid_item(const ChatPart& part, const ProcessorOptions& optio
                                 const media::decode::Policy& policy) {
     const ImageGridOptions& k         = *options.image_grid;
     const media::decode::ImageInfo image = media::decode::inspect_image(part.media.bytes, policy);
-    const ImageGridPlan plan =
-        image_grid_plan(image.width, image.height, k, grid_part_budget(part, k));
+    const Size size          = planned_size(image.height, image.width, k.patch * k.merge, options);
+    const ImageGridPlan plan = image_grid_plan(size.w, size.h, k, grid_part_budget(part, k));
     VisionItem item;
     item.modality = Modality::Image;
     item.grid     = {1, plan.grid_h, plan.grid_w};
@@ -870,7 +882,8 @@ Prepared prepare_deepseek_image(std::span<const std::uint8_t> bytes, std::uint32
                                 const PreparationControl& control) {
     const DeepSeekMediaOptions& d = *options.deepseek;
     const media::decode::Image image = media::decode::decode_image(bytes, policy);
-    const DeepSeekImagePlan plan = deepseek_image_plan(image.width, image.height, d, budget);
+    const Size size = planned_size(image.height, image.width, d.patch * d.merge, options);
+    const DeepSeekImagePlan plan = deepseek_image_plan(size.w, size.h, d, budget);
     const int gh = plan.height / d.patch, gw = plan.width / d.patch;
     Prepared out;
     out.item.modality = Modality::Image;
@@ -907,8 +920,9 @@ VisionItem inspect_deepseek_item(const ChatPart& part, const ProcessorOptions& o
                                  const media::decode::Policy& policy) {
     const DeepSeekMediaOptions& d        = *options.deepseek;
     const media::decode::ImageInfo image = media::decode::inspect_image(part.media.bytes, policy);
+    const Size size = planned_size(image.height, image.width, d.patch * d.merge, options);
     const DeepSeekImagePlan plan =
-        deepseek_image_plan(image.width, image.height, d, deepseek_part_budget(part, d));
+        deepseek_image_plan(size.w, size.h, d, deepseek_part_budget(part, d));
     VisionItem item;
     item.modality = Modality::Image;
     item.grid     = {1, plan.height / d.patch, plan.width / d.patch};
@@ -1095,7 +1109,8 @@ Prepared prepare_muse_image(std::span<const std::uint8_t> bytes, std::uint32_t b
                             const PreparationControl& control) {
     const MuseMediaOptions& m  = *options.muse;
     media::decode::Image image = media::decode::decode_image(bytes, policy);
-    const MuseSize size        = muse_resize(image.height, image.width, m.patch * m.merge, budget);
+    const Size taken    = planned_size(image.height, image.width, m.patch * m.merge, options);
+    const MuseSize size = muse_resize(taken.h, taken.w, m.patch * m.merge, budget);
     const int gh = size.height / m.patch, gw = size.width / m.patch;
     Prepared out;
     out.item.modality = Modality::Image;
@@ -1167,8 +1182,9 @@ VisionItem inspect_muse_item(const ChatPart& part, const ProcessorOptions& optio
     VisionItem item;
     if (part.kind == ChatPartKind::Image) {
         const media::decode::ImageInfo image = media::decode::inspect_image(part.media.bytes, policy);
-        const MuseSize size = muse_resize(image.height, image.width, m.patch * m.merge,
-                                          muse_image_budget(part, m));
+        const Size taken = planned_size(image.height, image.width, m.patch * m.merge, options);
+        const MuseSize size =
+            muse_resize(taken.h, taken.w, m.patch * m.merge, muse_image_budget(part, m));
         item.modality       = Modality::Image;
         item.grid           = {1, size.height / m.patch, size.width / m.patch};
         return item;
@@ -1244,8 +1260,13 @@ constexpr std::uint64_t kLowDetailMergedTokens = 256;
 // The options one media part is counted and prepared with: a low-detail image is bounded further.
 ProcessorOptions part_options(const ChatPart& part, const ProcessorOptions& options) {
     ProcessorOptions out = options;
-    if (part.kind == ChatPartKind::Image && part.media.image_detail == ImageDetail::Low) {
+    if (part.kind != ChatPartKind::Image) { return out; }
+    if (part.media.image_detail == ImageDetail::Low) {
+        out.image_least_tokens = 0;
         bound_merged_tokens(out, kLowDetailMergedTokens);
+    } else if (out.image_least_tokens != 0) {
+        out.image_min_pixels = std::clamp(std::uint64_t(out.image_least_tokens) * kFactor * kFactor,
+                                          out.image_min_pixels, out.image_max_pixels);
     }
     return out;
 }
@@ -1254,6 +1275,17 @@ ProcessorOptions part_options(const ChatPart& part, const ProcessorOptions& opti
 // whose Vision tokens differ from the same bytes seen at full detail.
 Sha256Digest part_digest(const ChatPart& part, const Sha256Digest& bytes_digest,
                          const ProcessorOptions& options) {
+    if (part.kind == ChatPartKind::Image && options.image_least_tokens != 0 &&
+        part.media.image_detail != ImageDetail::Low) {
+        // --vision-min-merged gives a small picture more tokens than its own size does.
+        ProcessorOptions own           = options;
+        own.image_least_tokens         = 0;
+        const Sha256Digest at_own_size = part_digest(part, bytes_digest, own);
+        std::string keyed =
+            "ninfer image least " + std::to_string(options.image_least_tokens) + "\n";
+        keyed.append(reinterpret_cast<const char*>(at_own_size.data()), at_own_size.size());
+        return sha256(std::string_view(keyed));
+    }
     if (options.muse) {
         // Muse Glimmer's cells depend on an image's budget and on a video's frame budget and the
         // clip bound.
@@ -2328,10 +2360,10 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
             check_preparation_control(control);
             const ProcessorOptions options = part_options(*part, options_);
             enforce_image_resize_policy(*part, options, policy);
-            VisionItem item = options_.muse         ? inspect_muse_item(*part, options_, policy)
-                              : options_.image_grid ? inspect_grid_item(*part, options_, policy)
-                              : options_.deepseek ? inspect_deepseek_item(*part, options_, policy)
-                              : options_.gemma  ? inspect_gemma_item(*part, options_, policy)
+            VisionItem item = options.muse         ? inspect_muse_item(*part, options, policy)
+                              : options.image_grid ? inspect_grid_item(*part, options, policy)
+                              : options.deepseek   ? inspect_deepseek_item(*part, options, policy)
+                              : options.gemma      ? inspect_gemma_item(*part, options, policy)
                               : part->kind == ChatPartKind::Image
                                   ? inspect_image_item(part->media.bytes, options, policy)
                                   : inspect_video_item(part->media.bytes, options, policy);

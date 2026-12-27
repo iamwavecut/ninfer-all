@@ -730,6 +730,23 @@ void test_shown_reasoning_markers() {
     }
 }
 
+// The output of a prompt without a chat template: every token is content, the reasoning too, and
+// special tokens have no text.
+void test_plain_text() {
+    const auto frontend = flint_frontend();
+    auto session        = frontend.make_output_session(frontend.prepare_tokens({'H', 'i'}), {},
+                                                       ninfer::OutputOptions{.plain_text = true});
+    std::string text;
+    for (const ninfer::TokenId token : {ninfer::TokenId(kThinkOpenId), ninfer::TokenId('a'),
+                                        ninfer::TokenId(kThinkCloseId), ninfer::TokenId('b')}) {
+        (void)session.preview_model(std::span(&token, 1), 256, ninfer::FinishReason::OutputLimit);
+        for (const ninfer::OutputDelta& delta : session.commit_preview()) {
+            text += delta.channel == ninfer::OutputChannel::Content ? delta.text : "!";
+        }
+    }
+    expect(text == "ab", "plain text: [" + text + "]");
+}
+
 } // namespace
 
 int main() {
@@ -740,6 +757,7 @@ int main() {
         test_tool_calls();
         test_thinking_control();
         test_reasoning_closed();
+        test_plain_text();
         test_call_in_open_thought();
         test_shown_reasoning_markers();
     } catch (const std::exception& error) {

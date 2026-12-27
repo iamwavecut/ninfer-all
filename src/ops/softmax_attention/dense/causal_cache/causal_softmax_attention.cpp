@@ -47,10 +47,11 @@ constexpr std::uint32_t kThreeChunkPromptVisibleKeys = 1024;
 constexpr std::uint32_t kSmallPrefillKeysPerRow24 = 64;
 constexpr std::uint32_t kSmallPrefillKeysPerRow16 = 80;
 
-std::int32_t causal_attention_chunk_tokens(std::int32_t q_heads, std::int32_t width,
-                                           std::int32_t batch_size, KvCacheStorage storage,
+std::int32_t causal_attention_chunk_tokens(std::int32_t q_heads, std::int32_t kv_heads,
+                                           std::int32_t width, std::int32_t batch_size,
+                                           KvCacheStorage storage,
                                            CausalAttentionExecutionEnvelope envelope) {
-    if (causal_attention_model_query_heads(q_heads) == 16) return 6;
+    if (causal_attention_small_t_widest(q_heads, kv_heads) == 6) return 6;
     // Balance the two narrow BF16 chunks; INT8 benefits from 5+4/5 at long contexts.
     const bool bf16 = storage == KvCacheStorage::BFloat16 || storage == KvCacheStorage::Bf16Packed;
     if (batch_size == 1 && ((bf16 && width >= 9 && width <= 12) ||
@@ -331,12 +332,12 @@ struct SmallTTileWorkspace {
 // The partials and per-tile metadata of the parallel query tiles over `width` columns.
 template <class Allocator>
 SmallTTileWorkspace allocate_small_t_tile_workspace(Allocator& workspace, std::int32_t q_heads,
-                                                    std::int32_t width, std::int32_t tile_width,
-                                                    KvCacheStorage storage,
+                                                    std::int32_t kv_heads, std::int32_t width,
+                                                    std::int32_t tile_width, KvCacheStorage storage,
                                                     CausalAttentionExecutionEnvelope envelope) {
     const std::int32_t tiles  = width / tile_width;
-    const std::int32_t splits = detail::causal_attention_split_capacity(q_heads, tile_width,
-                                                                        storage, envelope, tiles);
+    const std::int32_t splits = detail::causal_attention_split_capacity(
+        q_heads, kv_heads, tile_width, storage, envelope, tiles);
     SmallTWorkspace partial =
         allocate_small_t_workspace(workspace, q_heads, tile_width, splits, tiles);
     Tensor valid = workspace.alloc(DType::I32, {tiles});
@@ -345,18 +346,19 @@ SmallTTileWorkspace allocate_small_t_tile_workspace(Allocator& workspace, std::i
 }
 
 template <typename Launch>
-void for_each_small_t_chunk(const Tensor& q, const Tensor& positions, WorkspaceArena& workspace,
-                            KvCacheStorage cache_storage, CausalAttentionExecutionEnvelope envelope,
-                            Tensor& out, Launch&& launch) {
+void for_each_small_t_chunk(const Tensor& q, std::int32_t kv_heads, const Tensor& positions,
+                            WorkspaceArena& workspace, KvCacheStorage cache_storage,
+                            CausalAttentionExecutionEnvelope envelope, Tensor& out,
+                            Launch&& launch) {
     for (std::int32_t begin = 0; begin < q.ne[2];
          begin +=
-         causal_attention_chunk_tokens(q.ne[1], q.ne[2], 1, cache_storage, envelope)) {
+         causal_attention_chunk_tokens(q.ne[1], kv_heads, q.ne[2], 1, cache_storage, envelope)) {
         const std::int32_t count = std::min(
-            causal_attention_chunk_tokens(q.ne[1], q.ne[2], 1, cache_storage, envelope),
+            causal_attention_chunk_tokens(q.ne[1], kv_heads, q.ne[2], 1, cache_storage, envelope),
             q.ne[2] - begin);
         auto chunk_scope = workspace.scope();
-        const std::int32_t splits =
-            detail::causal_attention_split_capacity(q.ne[1], count, cache_storage, envelope);
+        const std::int32_t splits = detail::causal_attention_split_capacity(
+            q.ne[1], kv_heads, count, cache_storage, envelope);
         SmallTWorkspace partial = allocate_small_t_workspace(workspace, q.ne[1], count, splits, 1);
         Tensor q_chunk          = q.slice(2, begin, count);
         Tensor position_chunk   = positions.slice(0, begin, count);
@@ -373,14 +375,14 @@ bool launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
                             Tensor& out, cudaStream_t stream, const void* gate,
                             float* partial_out) {
     if (const std::int32_t tile = detail::causal_attention_parallel_tile_width(
-            q.ne[1], q.ne[2], q.ne[3], cache.storage);
+            q.ne[1], cache.num_kv_heads, q.ne[2], q.ne[3], cache.storage);
         tile > 0) {
         // One batched append, then every tile reads the cache at once; the reduce applies the gate.
         detail::kv_cache_append_batch_launch(k, v, positions, valid_columns, table_rows, cache,
                                              stream);
         auto tile_scope = workspace.scope();
         SmallTTileWorkspace tiles = allocate_small_t_tile_workspace(
-            workspace, q.ne[1], q.ne[2], tile, cache.storage, envelope);
+            workspace, q.ne[1], cache.num_kv_heads, q.ne[2], tile, cache.storage, envelope);
         detail::causal_attention_small_t_tiles_launch(
             q, positions, valid_columns.data == nullptr ? nullptr : &valid_columns, &table_rows,
             scale, cache, envelope, tile, tiles.valid, tiles.rows, tiles.partial.acc,
@@ -388,14 +390,15 @@ bool launch_chunked_small_t(const Tensor& q, const Tensor& k, const Tensor& v,
         return true;
     }
     for (std::int32_t begin = 0; begin < q.ne[2];
-         begin += causal_attention_chunk_tokens(q.ne[1], q.ne[2], q.ne[3], cache.storage,
-                                                        envelope)) {
-        const std::int32_t count  = std::min(causal_attention_chunk_tokens(
-                                                q.ne[1], q.ne[2], q.ne[3], cache.storage, envelope),
-                                             q.ne[2] - begin);
+         begin += causal_attention_chunk_tokens(q.ne[1], cache.num_kv_heads, q.ne[2], q.ne[3],
+                                                cache.storage, envelope)) {
+        const std::int32_t count =
+            std::min(causal_attention_chunk_tokens(q.ne[1], cache.num_kv_heads, q.ne[2], q.ne[3],
+                                                   cache.storage, envelope),
+                     q.ne[2] - begin);
         auto chunk_scope          = workspace.scope();
         const std::int32_t splits = detail::causal_attention_split_capacity(
-            q.ne[1], count, cache.storage, envelope, q.ne[3]);
+            q.ne[1], cache.num_kv_heads, count, cache.storage, envelope, q.ne[3]);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[1], count, splits, q.ne[3]);
         detail::causal_attention_small_t_launch(q, k, v, positions, valid_columns, table_rows,
@@ -410,12 +413,12 @@ void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, flo
                                    const PagedKVLayerView& cache,
                                    CausalAttentionExecutionEnvelope envelope,
                                    WorkspaceArena& workspace, Tensor& out, cudaStream_t stream) {
-    if (const std::int32_t tile =
-            detail::causal_attention_parallel_tile_width(q.ne[1], q.ne[2], 1, cache.storage);
+    if (const std::int32_t tile = detail::causal_attention_parallel_tile_width(
+            q.ne[1], cache.num_kv_heads, q.ne[2], 1, cache.storage);
         tile > 0) {
         auto tile_scope = workspace.scope();
         SmallTTileWorkspace tiles = allocate_small_t_tile_workspace(
-            workspace, q.ne[1], q.ne[2], tile, cache.storage, envelope);
+            workspace, q.ne[1], cache.num_kv_heads, q.ne[2], tile, cache.storage, envelope);
         detail::causal_attention_small_t_tiles_launch(
             q, positions, nullptr, nullptr, scale, single_row_paged_kv_batch_view(cache), envelope,
             tile, tiles.valid, tiles.rows, tiles.partial.acc, tiles.partial.m, tiles.partial.l,
@@ -423,7 +426,7 @@ void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, flo
         return;
     }
     for_each_small_t_chunk(
-        q, positions, workspace, cache.storage, envelope, out,
+        q, cache.num_kv_heads, positions, workspace, cache.storage, envelope, out,
         [&](std::int32_t, std::int32_t, const Tensor& q_chunk, const Tensor& position_chunk,
             SmallTWorkspace& partial, Tensor& out_chunk) {
             detail::causal_attention_cached_small_t_launch(q_chunk, position_chunk, scale, cache,
@@ -436,20 +439,22 @@ void launch_cached_chunked_small_t(const Tensor& q, const Tensor& positions, flo
 
 namespace detail {
 
-CausalAttentionRoute causal_attention_resolve_route(std::int32_t call_q_heads, std::int32_t width,
-                                                    std::int32_t batch_size, KvCacheStorage storage,
+CausalAttentionRoute causal_attention_resolve_route(std::int32_t q_heads, std::int32_t kv_heads,
+                                                    std::int32_t width, std::int32_t batch_size,
+                                                    KvCacheStorage storage,
                                                     CausalAttentionExecutionEnvelope envelope) {
     (void)causal_cache_profile(storage);
     if (kv_storage_sealed(storage)) {
         return sealed::prompt_width(width) ? CausalAttentionRoute::Prompt
                                            : CausalAttentionRoute::SmallT;
     }
-    // A tensor-parallel share takes the routes measured for its model.
-    const std::int32_t q_heads = causal_attention_model_query_heads(call_q_heads);
+    // A tensor-parallel share takes the routes measured for its model. Four query heads per KV head
+    // take the 27B's, whose small-T calls are as wide.
+    const std::int32_t widest = causal_attention_small_t_widest(q_heads, kv_heads);
     if (envelope.small_prefill && batch_size == 1 && width > kMaximumVerifyTokens &&
         width <= kMaximumSingleRowVerifyTokens) {
         const std::uint32_t keys_per_row =
-            q_heads == 16 ? kSmallPrefillKeysPerRow16 : kSmallPrefillKeysPerRow24;
+            widest == 6 ? kSmallPrefillKeysPerRow16 : kSmallPrefillKeysPerRow24;
         if (envelope.max_visible_keys >= static_cast<std::uint32_t>(width) * keys_per_row) {
             return CausalAttentionRoute::ChunkedSmallT;
         }
@@ -461,10 +466,9 @@ CausalAttentionRoute causal_attention_resolve_route(std::int32_t call_q_heads, s
     if (envelope.invariant_segment_keys != 0 && width <= maximum_verify_tokens) {
         // Invariant reductions: every verification width on the split-KV kernels, whose splits
         // the segments fix.
-        return width <= (q_heads == 24 ? 8 : 6) ? CausalAttentionRoute::SmallT
-                                                : CausalAttentionRoute::ChunkedSmallT;
+        return width <= widest ? CausalAttentionRoute::SmallT : CausalAttentionRoute::ChunkedSmallT;
     }
-    if (q_heads == 24 && width <= maximum_verify_tokens) {
+    if (widest == 8 && width <= maximum_verify_tokens) {
         if (batch_size == 1) {
             std::uint32_t prompt_limit = 0;
             switch (storage) {
@@ -509,7 +513,7 @@ CausalAttentionRoute causal_attention_resolve_route(std::int32_t call_q_heads, s
     if (batch_size > 1) return CausalAttentionRoute::ChunkedSmallT;
     const std::uint32_t prompt_visible_keys =
         width <= 12 ? kTwoChunkPromptVisibleKeys : kThreeChunkPromptVisibleKeys;
-    if (q_heads == 16 && width <= maximum_verify_tokens &&
+    if (widest == 6 && width <= maximum_verify_tokens &&
         envelope.max_visible_keys > prompt_visible_keys)
         return CausalAttentionRoute::ChunkedSmallT;
     return CausalAttentionRoute::Prompt;
@@ -531,7 +535,7 @@ const char* causal_attention_route_name(CausalAttentionRoute route) {
 
 std::uint32_t causal_attention_invariant_segment_keys(std::uint32_t max_context) {
     // The smallest geometry's split capacity (CausalD256H24Kv4::SmallTMaximumSplits), so one
-    // segment serves either geometry.
+    // segment serves every geometry.
     constexpr std::uint32_t kMaximumSegments = 85;
     const std::uint32_t keys =
         (max_context + kMaximumSegments - 1) / kMaximumSegments + kPagedKVPageSize - 1;
@@ -543,8 +547,8 @@ int causal_softmax_attention_route_family(AttentionHeadGeometry geometry,
                                           CausalAttentionExecutionEnvelope envelope,
                                           std::int32_t batch_size, std::int32_t width) {
     require_causal_geometry(geometry, "causal_softmax_attention route family");
-    switch (detail::causal_attention_resolve_route(geometry.query_heads, width, batch_size,
-                                                   cache_storage, envelope)) {
+    switch (detail::causal_attention_resolve_route(geometry.query_heads, geometry.kv_heads, width,
+                                                   batch_size, cache_storage, envelope)) {
     case detail::CausalAttentionRoute::SmallT:
         return 0;
     case detail::CausalAttentionRoute::ChunkedSmallT:
@@ -560,19 +564,19 @@ int causal_softmax_attention_small_t_launches(AttentionHeadGeometry geometry,
                                               CausalAttentionExecutionEnvelope envelope,
                                               std::int32_t batch_size, std::int32_t width) {
     require_causal_geometry(geometry, "causal_softmax_attention small-T launches");
-    switch (detail::causal_attention_resolve_route(geometry.query_heads, width, batch_size,
-                                                   cache_storage, envelope)) {
+    switch (detail::causal_attention_resolve_route(geometry.query_heads, geometry.kv_heads, width,
+                                                   batch_size, cache_storage, envelope)) {
     case detail::CausalAttentionRoute::SmallT:
         return 1;
     case detail::CausalAttentionRoute::ChunkedSmallT: {
         // Parallel query tiles run as one launch; otherwise launch_chunked_small_t's loop runs
         // one per chunk of this width.
-        if (detail::causal_attention_parallel_tile_width(geometry.query_heads, width, batch_size,
-                                                         cache_storage) > 0) {
+        if (detail::causal_attention_parallel_tile_width(geometry.query_heads, geometry.kv_heads,
+                                                         width, batch_size, cache_storage) > 0) {
             return 1;
         }
-        const std::int32_t chunk = causal_attention_chunk_tokens(geometry.query_heads, width,
-                                                                 batch_size, cache_storage, envelope);
+        const std::int32_t chunk = causal_attention_chunk_tokens(
+            geometry.query_heads, geometry.kv_heads, width, batch_size, cache_storage, envelope);
         return (width + chunk - 1) / chunk;
     }
     case detail::CausalAttentionRoute::Prompt:
@@ -650,7 +654,8 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
                                             CausalAttentionExecutionEnvelope envelope,
                                             std::int32_t batch_size, std::int32_t min_width,
                                             std::int32_t max_width) {
-    const std::int32_t q_heads = geometry.query_heads;
+    const std::int32_t q_heads  = geometry.query_heads;
+    const std::int32_t kv_heads = geometry.kv_heads;
     // Propagate d256_kv_cache_profile's own diagnostic for an unrecognized storage selection
     // rather than folding it into the generic message below.
     (void)causal_cache_profile(cache_storage);
@@ -672,33 +677,33 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
 
     const auto chunk_capacity = [&](std::int32_t width) {
         const std::int32_t splits = detail::causal_attention_split_capacity(
-            q_heads, width, cache_storage, envelope, batch_size);
+            q_heads, kv_heads, width, cache_storage, envelope, batch_size);
         WorkspaceLayoutBuilder layout;
         (void)allocate_small_t_workspace(layout, q_heads, width, splits, batch_size);
         return layout.peak_bytes(1);
     };
     const auto exact_capacity = [&](std::int32_t width) {
         const detail::CausalAttentionRoute route = detail::causal_attention_resolve_route(
-            q_heads, width, batch_size, cache_storage, envelope);
+            q_heads, kv_heads, width, batch_size, cache_storage, envelope);
         if (route == detail::CausalAttentionRoute::Prompt) { return std::size_t{0}; }
         if (route == detail::CausalAttentionRoute::SmallT) { return chunk_capacity(width); }
         std::size_t maximum = 0;
         if (const std::int32_t tile = detail::causal_attention_parallel_tile_width(
-                q_heads, width, batch_size, cache_storage);
+                q_heads, kv_heads, width, batch_size, cache_storage);
             tile > 0) {
             WorkspaceLayoutBuilder layout;
-            (void)allocate_small_t_tile_workspace(layout, q_heads, width, tile, cache_storage,
-                                                  envelope);
+            (void)allocate_small_t_tile_workspace(layout, q_heads, kv_heads, width, tile,
+                                                  cache_storage, envelope);
             return layout.peak_bytes(1);
         }
         for (std::int32_t begin = 0; begin < width;
-             begin += causal_attention_chunk_tokens(q_heads, width, batch_size,
-                                                            cache_storage, envelope)) {
-            maximum = std::max(
-                maximum,
-                chunk_capacity(std::min(causal_attention_chunk_tokens(
-                                            q_heads, width, batch_size, cache_storage, envelope),
-                                        width - begin)));
+             begin += causal_attention_chunk_tokens(q_heads, kv_heads, width, batch_size,
+                                                    cache_storage, envelope)) {
+            maximum =
+                std::max(maximum, chunk_capacity(std::min(causal_attention_chunk_tokens(
+                                                              q_heads, kv_heads, width, batch_size,
+                                                              cache_storage, envelope),
+                                                          width - begin)));
         }
         return maximum;
     };
@@ -746,7 +751,7 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
         const auto prompt_route = [&](std::int32_t width, std::uint32_t keys) {
             CausalAttentionExecutionEnvelope at = envelope;
             at.max_visible_keys                 = keys;
-            return detail::causal_attention_resolve_route(q_heads, width, batch_size,
+            return detail::causal_attention_resolve_route(q_heads, kv_heads, width, batch_size,
                                                           cache_storage, at) ==
                    detail::CausalAttentionRoute::Prompt;
         };
@@ -860,8 +865,8 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     }
 
     auto scope = workspace.scope();
-    const detail::CausalAttentionRoute route =
-        detail::causal_attention_resolve_route(q.ne[1], width, batch, cache.storage, envelope);
+    const detail::CausalAttentionRoute route = detail::causal_attention_resolve_route(
+        q.ne[1], kv_heads, width, batch, cache.storage, envelope);
     // A bf16p cache's small-T kernels read packed rows only: the call's rows are appended first.
     if (packed && route != detail::CausalAttentionRoute::Prompt) {
         detail::kv_cache_append_batch_launch(k, v, positions, valid_columns, kv_table_rows, cache,
@@ -876,8 +881,8 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
         return;
     }
     if (route == detail::CausalAttentionRoute::SmallT) {
-        const std::int32_t splits =
-            detail::causal_attention_split_capacity(q.ne[1], width, cache.storage, envelope, batch);
+        const std::int32_t splits = detail::causal_attention_split_capacity(
+            q.ne[1], kv_heads, width, cache.storage, envelope, batch);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[1], width, splits, batch);
         // Only the shared BF16/INT8-family reducer carries a gate; its epilogue rounds exactly as
@@ -990,7 +995,8 @@ void causal_softmax_attention_append(const Tensor& k, const Tensor& v, const Ten
         throw std::invalid_argument("causal_softmax_attention_append: invalid position split");
     }
     // Every prompt route of causal_softmax_attention appends with this launch before it attends.
-    if (detail::causal_attention_resolve_route(geometry.query_heads, width, batch, cache.storage,
+    if (detail::causal_attention_resolve_route(geometry.query_heads, kv_heads, width, batch,
+                                               cache.storage,
                                                envelope) != detail::CausalAttentionRoute::Prompt) {
         throw std::invalid_argument(
             "causal_softmax_attention_append: the call does not take the prompt route");
@@ -1021,15 +1027,15 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
     }
 
     auto scope = workspace.scope();
-    const detail::CausalAttentionRoute route =
-        detail::causal_attention_resolve_route(q.ne[1], q.ne[2], 1, cache.storage, envelope);
+    const detail::CausalAttentionRoute route = detail::causal_attention_resolve_route(
+        q.ne[1], geometry.kv_heads, q.ne[2], 1, cache.storage, envelope);
     if (route == detail::CausalAttentionRoute::ChunkedSmallT) {
         launch_cached_chunked_small_t(q, positions, scale, cache, envelope, workspace, out, stream);
         return;
     }
     if (route == detail::CausalAttentionRoute::SmallT) {
-        const std::int32_t splits =
-            detail::causal_attention_split_capacity(q.ne[1], q.ne[2], cache.storage, envelope);
+        const std::int32_t splits = detail::causal_attention_split_capacity(
+            q.ne[1], geometry.kv_heads, q.ne[2], cache.storage, envelope);
         SmallTWorkspace partial =
             allocate_small_t_workspace(workspace, q.ne[1], q.ne[2], splits, 1);
         detail::causal_attention_cached_small_t_launch(

@@ -474,9 +474,8 @@ Three greedy requests at each width and two sampled requests slowed down. The la
 were 0.6%, 0.4% and 0.8% respectively.
 
 The target then runs the anchor and the drafts of every speculating request as decode rows of one
-pass: a request decoding alone takes the configured drafts, two or three decoding at once take one
-draft each, and four or more decode plainly (see the measurements below). The
-rows' logits are bit for bit those of decoding the same tokens one at a time, and the acceptance
+pass: a request decoding alone takes the configured drafts, several share the pass's eight rows
+([Drafts with several slots](#drafts-with-several-slots)). The rows' logits are bit for bit those of decoding the same tokens one at a time, and the acceptance
 draws each position as the request samples (greedy or the request's seeded sampler, penalties and
 grammars included), keeping drafts while they equal the draw; the first difference, or the token
 after the last draft, is the target's own draw. The output is therefore the one plain decoding
@@ -594,7 +593,8 @@ same bytes. At two drafts a round the copy decoded at 358.0, and `--lookup-ngram
 Python function (287.0 against 308.5).
 
 26B-A4B drafts with its assistant by default with host or disk experts, and with device experts at
-`--max-concurrency 1` on one GPU: up to six tokens a round, which ends at the first draft at or
+up to `--max-concurrency 8`, on [several GPUs](#drafts-with-several-slots) too: up to six tokens a
+round, which ends at the first draft at or
 below probability 0.9 (`--draft-min-p`). Over ten requests of up to 512 tokens (code, summaries,
 reasoning, stories in Russian, JSON; greedy or sampled; INT8 KV, a context of 32,768, no context
 lookup, two runs each with the same texts, 2026-12-15) an RTX PRO 4500 Blackwell (200 W) decoded, by
@@ -634,15 +634,8 @@ context: the verification pass 8.0 ms against 4.7 ms for one token, the three dr
 Most of the verification's extra time is the routed experts: four tokens touch about three times
 as many experts as one, and their weights are read once per pass.
 
-With several requests decoding the verification's extra rows route to ever more experts, so the
-round drafts shrink as requests join (same streams as above, `--spec mtp`, tok/s together):
-
-| Streams | plain | with the assistant |
-|---|---:|---:|
-| 1 | 208.4 | 295.5 with three drafts, 291.8 with two |
-| 2 | 310.1 | 370.0 with one draft each (332.5 with two, 330.0 with three) |
-| 3 | 354.7 | 365.7 with one draft each |
-| 4 | 397.2 | 387.6 with one draft each, so four or more decode plainly |
+With several requests decoding the verification's extra rows route to ever more experts, so drafts
+gain less as requests join ([measurements](#drafts-with-several-slots)).
 
 ## Structured output
 
@@ -733,7 +726,7 @@ dominate a small one. A follow-up turn over the same picture reuses it without e
 memory and `disk` in the artifact's files, read through the OS page cache. Both run the experts
 with the resident kernels and outputs (top-8 GeGLU, the 704-wide middle, the dense branch and the
 sandwich norms) on the GPU, except the share of decode and verification misses that CPU threads
-compute (the CPU share below). A 12 GB card runs the model this way; the GPU holds 1.7 GiB of other
+compute (the CPU share below). Cards of 8 and 12 GB run the model this way; the GPU holds 1.7 GiB of other
 weights instead of 13.7 GiB. Host experts the pinned block cannot hold (`--expert-host-mib`, or a
 host that cannot pin them all, such as Windows past about half its RAM) are copied from locked
 host memory while it holds them (`--expert-locked-mib`) and past that read from the artifact's files
@@ -756,9 +749,9 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   every expert of every layer, so a longer prompt runs its chunks in spans (below) and the expert
   bank crosses the bus about once per span; prompts take the resident chunks of up to 2048 tokens.
   Between prompts the banks serve as cache slots: once two passes have run without a prompt chunk,
-  a decode or verification miss that the cache does not admit enters a free slot of a lent bank,
-  else the slot of its least routed expert the call does not route, and stays there for later
-  calls. The next prompt chunk reads those slots as misses and takes back the bank it fills.
+  a decode or verification miss that finds no free cache slot enters a free slot of a lent bank,
+  else the slot of the coldest expert of both that the call does not route, and stays there for
+  later calls. The next prompt chunk reads those slots as misses and takes back the bank it fills.
   When a call routes every expert without CPU operands and the engine has seen the next layer
   in an earlier pass, it also takes back the other bank to start that layer's transfers.
 - **Prompt spans.** A prompt step of host or disk experts runs up to eight chunks (16,384 tokens),
@@ -767,30 +760,33 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   block's bank arrives. Each chunk computes the bits it would alone, so the outputs equal
   chunk-by-chunk and resident execution. The span keeps its chunks' residual streams (FP32) and
   normalized inputs (BF16) between blocks, 264 MiB for 16,384 tokens of the 26B. Beside the
-  automatic cache it borrows them from the cache while it runs and takes at most an eighth of the
-  cache and the banks together (a span the cache cannot lend to at that moment runs chunk by
-  chunk); beside a fixed `--expert-cache-mib` they stay in the workspace, at most half the memory
-  left. Where the cache would hold every expert a chunk copies nothing, so prompts run chunk by
-  chunk; so they do where a span's other chunks would copy less than its rows displace from the
-  automatic cache. The startup log names the span (`prompt chunks of 2048 tokens block by block in
-  spans of 16384 tokens`). A span is one prompt step: other requests decode before and after it,
-  not between its chunks, and a request is cancelled and reports its progress at its end. A step
-  that reaches an image or a video frame takes one chunk, a span runs alone (not in a [shared
-  prompt pass](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#execution-behavior)), and a message checkpoint moves to a span's end
-  ([prefix reuse](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)). Measured: [prompt spans with
-  host and disk experts](https://iamwavecut.github.io/ninfer-all/docs/performance-gemma-flint.html#prompt-spans-with-host-and-disk-experts).
+  automatic cache it borrows them from the cache while it runs, up to all the memory the cache can
+  lend. The growing KV takes that memory first: where a long context leaves the cache less than a
+  span needs, the span runs as two halves of whole chunks, down to chunk by chunk. Beside a fixed
+  `--expert-cache-mib` the rows stay in the workspace, at most half the memory left. Where the cache
+  would hold every expert a chunk copies nothing, so prompts run chunk by chunk; so they do where a
+  span's other chunks would copy less than twice what its rows displace from the automatic cache,
+  which the span and then decode copy again. The startup log names the span (`prompt chunks of 2048
+  tokens block by block in spans of 16384 tokens`). A span is one prompt step: other requests decode
+  before and after it, not between its chunks, and a request is cancelled and reports its progress
+  at its end. A step that reaches an image or a video frame takes one chunk, a span runs alone (not
+  in a [shared prompt
+  pass](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#execution-behavior)), and a
+  message checkpoint moves to a span's end ([prefix
+  reuse](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)).
+  Measured: [prompt spans with host and disk
+  experts](https://iamwavecut.github.io/ninfer-all/docs/performance-gemma-flint.html#prompt-spans-with-host-and-disk-experts).
 - **Cache.** `--expert-cache-mib` (default: what is free after startup) holds the experts decode and
   verification route most, by the expert tier every MoE family with host or disk experts shares
   ([the expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)). Its slots form a pool for each size
   of expert: the layers whose experts need the same room share one, each layer about as many slots
   as any other, so a model of mixed formats spends no slot bytes on room its experts lack. A miss
   the GPU copies takes a free slot of its pool, or the slot of the coldest expert of that pool the
-  call does not route when its routes beat that expert's, and every four decode passes a round
-  swaps the most routed missing experts in, copied behind the calls. A prompt chunk evicts nothing
+  call does not route, by routes and age, and every four decode passes a round swaps in the warmest
+  missing experts, copied behind the calls. A prompt chunk evicts nothing
   itself: it promotes its most routed experts from the bank into free slots by device copies, up to
-  each layer's share of its pool, and its routes join the tier's counts scaled down to the sum a
-  decode settles to, so the first decode call after it swaps in the experts the prompt calls for
-  and a long prompt does not flush decode's working set. A routing profile (`--expert-profile`,
+  each layer's share of its pool, and leaves the tier's counts to the decode, so a long prompt does
+  not flush decode's working set. A routing profile (`--expert-profile`,
   else the built-in one of the model family where the build has one) fills the slots at startup
   and seeds the counts. `0` keeps the banks only.
 - **CPU share.** Of a decode or verification call's misses that neither the cache nor the layer's
@@ -818,11 +814,13 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   256-position tiles, on devices with CUDA virtual memory management), and the cache takes the rest
   of the device. When the next positions need memory the device lacks beside its 320 MiB graph
   reserve (256 MiB for kernel loading when the graphs are off), the cache gives slots back: it keeps
-  its most routed experts, moved by device copies into the slots that stay, and the others leave. A
+  its warmest experts, moved by device copies into the slots that stay, and the others leave. A
   reset sequence's rows go back to the device, and the cache takes what is free beyond 256 MiB of
   headroom for the next positions. Startup still checks that every sequence's whole context fits
-  beside the layer banks, so a context never runs out of memory: the cache can shrink to no slots.
-  An explicit `--expert-cache-mib` and device experts keep the whole KV allocated.
+  beside one layer bank, so a context never runs out of memory: where the slots hold less than the
+  next positions need, the second bank goes, and what it frees beyond them stays in slots. Prompt
+  chunks share the bank that stays until enough memory is free again for the cache to take the
+  second one back. An explicit `--expert-cache-mib` and device experts keep the whole KV allocated.
 
 On an RTX 4090 (450 W, PCIe 4.0 x16, CUDA 12.8) with the QAT artifact, host experts, four sequences
 of 131,072 positions and three drafts a round, 2026-10-20: commit `5ed86dff9`, which reserves every
@@ -928,6 +926,40 @@ decodes 61.8 tok/s after an 8,192-token prompt of the bench corpus (acceptance 0
 chat answers of 229 to 384 tokens decode at 42.1 to 42.2 tok/s plainly, 72.3 to 77.6 with one
 draft, 94.8 to 109.5 with two and 98.0 to 132.4 with three (acceptance 59% to 96%), each answer
 byte for byte the plain one. llama.cpp was not measured on the 31B.
+
+### Drafts with several slots
+
+One decoding request takes the full width of its drafts. Several share a verification of at most
+eight rows, the token each request reads among them: before every round the Engine gives each request
+the drafts that commit the most tokens a second ([how it weighs them](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafts-with-several-slots)),
+up to three to each of two requests, two of three and one of four to seven. Eight requests and more
+run plain steps, and so do fewer while plain steps are faster.
+
+A server of eight slots, `--spec none` / default, decode tok/s of all clients. Each client sends
+prompt after prompt and takes up to 300 greedy tokens an answer; the edits ask for a file of 45 lines
+back with one change. RTX 3090 (400 W), the QAT artifact with its experts on the GPU, a context of
+4,096 tokens, the mean of two runs, December 25, 2026:
+
+| Text | 1 client | 2 | 3 | 4 | 6 | 8 |
+|---|---:|---:|---:|---:|---:|---:|
+| Chat | 232 / 333 | 352 / 453 | 426 / 540 | 508 / 589 | 607 / 631 | 676 / 672 |
+| Code | 233 / 413 | 363 / 536 | 456 / 626 | 543 / 668 | 671 / 705 | 744 / 740 |
+| Edits | 225 / 684 | 350 / 680 | 442 / 685 | 520 / 701 | 641 / 669 | 701 / 681 |
+
+Every prompt had the same answer in all rows. At temperature 1 one client decoded 309-685 tok/s
+against 224-231, two 431-669 against 349-361, three 521-666 against 423-454, four 578-694 against
+504-538 and six 623-696 against 601-665; eight lost up to 0.4% (one run).
+
+With the experts in host memory (`--expert-residency host`) two clients decoded chat at 407 tok/s and
+code at 490 against 311 and 324 without drafts, and three 498 and 582 against 390 and 414.
+
+The experts divided over several GPUs (`--devices 0,1 --tensor-parallel`) draft the same way. On two
+RTX PRO 4000 Blackwell (24 GB, 145 W, PCIe 4.0 x16, peer access), the 2026-12-26.3 package, December
+26, 2026, four greedy requests of up to 256 tokens in turn decoded a chat at 313.8 tok/s, code at
+393.4, a file edit at 713.4 and a table at 533.3, against 196.3, 195.7, 188.5 and 196.4 without
+drafts, with the same answers. With eight slots and `--kv-dtype int8`, one, two, four and eight
+clients that each send three prompts got 391.4, 510.8, 586.8 and 731.4 tokens a second together,
+prompts included, against 190.8, 309.0, 469.1 and 737.4.
 
 ### Drafting by default
 

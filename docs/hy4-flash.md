@@ -1,10 +1,10 @@
 # Tencent Hy4-Flash
 
-NInfer runs Tencent's Hy4-Flash (`HYV4FlashForCausalLM`, 125B total / 13B active parameters, 42
-layers) as an explicit model family (`src/models/hy4_flash`, `src/runtime/engine/hy4_flash_core`)
-converted directly from community GGUF releases with their ggml block formats kept as stored.
-Hy4.1-flash, Tencent's release of December 22, 2026, is the same text model with other weights and
-uses the same family ([Hy4.1-flash](#hy41-flash)).
+NInfer runs Tencent's Hy4-Flash (`HYV4FlashForCausalLM`, 42 layers, 220B parameters with the 64B of its
+Engram table, about 12B active per token) as an explicit model family (`src/models/hy4_flash`,
+`src/runtime/engine/hy4_flash_core`) converted directly from community GGUF releases with their ggml block
+formats kept as stored. Hy4.1-flash, Tencent's release of December 22, 2026, is the same text model with
+other weights and uses the same family ([Hy4.1-flash](#hy41-flash)).
 
 Hy4-Flash uses the [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families). Before
 its first prefill step a request can reuse a longer prefix that another request just stored.
@@ -22,6 +22,9 @@ its first prefill step a request can reuse a longer prefix that another request 
     (`index_heads = 16`, `index_dim = 128`, `index_kpool = 4`, `index_topk = 2048`). Completed
     4-token pooled keys are cached once in F16 (`[max_ctx / 4][128]`), avoiding full-history
     recomputation on each decode step.
+  - A prompt's attention runs in groups of 64 tokens whose scores and sums are matrix products over
+    the keys and values that any token of the group reads. The indexer scores a group's tokens
+    against all pooled keys in one product.
 - **Latent MoE:** Layer 0 is a dense SwiGLU FFN (`intermediate_size = 13824`). Layers 1..41 are
   latent MoE blocks (`512` routed experts, `top_k = 16`, sigmoid routing with learned bias and
   renormalization × `3.998`) projecting `[3072 -> 1536]`, running `[1536, 1536]` experts with
@@ -90,8 +93,100 @@ accepts the tensors of these files:
 | [AngelSlim](https://huggingface.co/AngelSlim/Hy4.1-flash-GGUF) `IQ2_CH`, `IQ2_AH`, `Q3_K`, `Q4_K_M` | 62.7 to 105.0 GB | FP8, 63.4 GB |
 | AngelSlim `SPARK-4Bit` (NVFP4 experts) | 162.5 GB with the table | `Q8_0` |
 
-This was checked on the files' tensor directories. No Hy4.1-flash artifact has been run yet, so the
-measurements below are Hy4-Flash's.
+This was checked on the files' tensor directories. Xylolabs' `IQ2_M` has also been converted and run,
+with its own experts and with [STQ experts](#hy41-flash-with-stq-experts).
+
+### STQ experts
+
+The routed experts can come from an [OrbitQuant](https://github.com/iamwavecut/OrbitQuant) calibration
+of the checkpoint in place of the GGUF's: rows of
+[STQ tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles) at 1.5, 1.75, 2, 2.5, 3, 4
+or 5 bits, whose inputs are rotated (RPBH) and quantized to INT8. The experts of a layer may differ in
+width. All other matrices stay the GGUF's. The 20,992 experts take 37.3 GB at 2 bits, 55.9 GB at 3 and
+74.5 GB at 4; `IQ2_S` gate and up rows with `IQ3_S` down rows take 53.0 GB.
+
+Name the folder with the calibration's `experts-layer-NN.safetensors` files as the source `experts`.
+Install `orbitquant` in the converter's environment: it draws the rotation from the seed that the
+files name. The conversion compares its rounds, Hadamard block, permutation and signs with the
+calibration's, whose digests the files hold, and stops if they differ.
+
+```bash
+python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_gguf \
+  --source gguf="$weights" --source engram="$table" \
+  --source experts=/path/to/Hy4.1-flash-experts \
+  --components text,engram --device cpu --out models/hy4.1-flash-stq2.ninfer
+```
+
+The files must hold every expert layer, with INT8 activations of one scale a row (`absmax_int8`). A
+layer of one width has the tensors `gate_up_codes` and `down_codes`. A layer of several has
+`experts_nR`, the numbers of its experts of `R` bits per 16 weights (24, 28, 32, 40, 48, 64 or 80), with
+their tiles in that order in `gate_up_codes_nR` and `down_codes_nR`. The norms are every expert's, in
+order. The artifact stores each width of a layer as an object of its own, and an expert keeps its
+number.
+
+The artifact runs with every placement below: experts on the GPU, in host memory or in the artifact's
+files, a CPU share of the decode misses, and `--tensor-parallel`. The cache of host and disk experts
+gives each width slots for the same share of its experts. `--tensor-parallel` divides the bytes of
+each layer's experts, so a device's count may differ between layers. On random three-layer models at
+2, 3 and 4 bits all placements returned the same logits bit for bit.
+`src/ops/moe_experts/stq_expert_cpu.h` computes the products of `stq_rows.h`; a change to either keeps
+their bits equal. CPUs with AVX-512 run the AVX2 code.
+
+STQ rows decode more slowly than IQ blocks on the CPU and take fewer bytes over the bus. One expert's
+4,608 rows on a Ryzen 5 5600G (AVX2, random weights, microseconds). Each value is the lower of two
+runs. The host ran other services, and the runs differed by up to 28 %:
+
+| Tokens | Threads | STQ 2 bits | STQ 3 bits | STQ 4 bits | IQ2_S |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 1 | 1,663 | 1,625 | 1,585 | 558 |
+| 1 | 6 | 288 | 286 | 284 | 104 |
+| 1 | 12 | 244 | 263 | 259 | 97 |
+| 4 | 1 | 1,995 | 2,021 | 1,965 | 977 |
+| 4 | 6 | 398 | 412 | 370 | 205 |
+| 4 | 12 | 305 | 335 | 320 | 171 |
+
+A layer's expert products, sixteen experts a token, with the rotation of their inputs, in microseconds
+by the number of tokens (random weights, stock power limits, December 26, 2026). The experts of 1.5 to
+3 bits have the widths of the [calibration below](#hy41-flash-with-stq-experts) in its proportions:
+
+| Card | Experts | 1 | 4 | 8 | 32 | 128 | 512 | 2,048 |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| GeForce GTX 1080 Ti, 260 W | IQ2_S, IQ3_S | 582 | 1,218 | 2,308 | 8,054 | 13,966 | 19,018 | 36,482 |
+|  | STQ, 1.5 to 3 bits | 550 | 2,008 | 3,734 | 10,928 | 34,974 | 56,482 | 95,848 |
+|  | STQ, 2 bits | 522 | 1,922 | 3,577 | 10,566 | 25,559 | 40,580 | 71,400 |
+| Tesla V100-SXM2-32GB, 300 W | IQ2_S, IQ3_S | 104 | 398 | 800 | 9,806 | 17,096 | 20,966 | 21,260 |
+|  | STQ, 1.5 to 3 bits | 178 | 606 | 1,129 | 3,451 | 8,223 | 13,208 | 25,487 |
+|  | STQ, 2 bits | 178 | 587 | 1,074 | 3,324 | 8,234 | 13,264 | 25,596 |
+| GeForce RTX 2080 Ti, 260 W | IQ2_S, IQ3_S | 123 | 437 | 868 | 3,559 | 6,318 | 8,730 | 17,743 |
+|  | STQ, 1.5 to 3 bits | 162 | 602 | 1,120 | 3,398 | 5,584 | 6,804 | 10,849 |
+|  | STQ, 2 bits | 156 | 568 | 1,075 | 3,283 | 5,766 | 7,024 | 10,862 |
+| GeForce RTX 3090, 350 W | IQ2_S, IQ3_S | 78 | 265 | 486 | 1,842 | 3,266 | 5,158 | 11,646 |
+|  | STQ, 1.5 to 3 bits | 122 | 418 | 760 | 2,244 | 3,693 | 4,396 | 7,434 |
+|  | STQ, 2 bits | 112 | 384 | 716 | 2,212 | 3,612 | 4,318 | 7,388 |
+| GeForce RTX 4060 Ti, 165 W | IQ2_S, IQ3_S | 139 | 596 | 1,106 | 3,068 | 5,451 | 8,420 | 18,324 |
+|  | STQ, 1.5 to 3 bits | 158 | 660 | 1,214 | 3,614 | 7,589 | 9,092 | 13,902 |
+|  | STQ, 2 bits | 136 | 634 | 1,218 | 3,784 | 6,978 | 8,408 | 13,320 |
+| GeForce RTX 4090, 450 W | IQ2_S, IQ3_S | 33 | 183 | 333 | 935 | 1,632 | 2,431 | 5,661 |
+|  | STQ, 1.5 to 3 bits | 51 | 192 | 344 | 1,022 | 2,284 | 2,737 | 4,085 |
+|  | STQ, 2 bits | 46 | 178 | 332 | 1,026 | 2,170 | 2,613 | 3,959 |
+| GeForce RTX 5090, 575 W | IQ2_S, IQ3_S | 37 | 118 | 206 | 676 | 1,209 | 1,724 | 3,228 |
+|  | STQ, 1.5 to 3 bits | 38 | 142 | 288 | 922 | 1,627 | 1,926 | 3,026 |
+|  | STQ, 2 bits | 34 | 131 | 276 | 873 | 1,597 | 1,902 | 3,014 |
+| RTX PRO 6000 Blackwell, 600 W | IQ2_S, IQ3_S | 32 | 102 | 208 | 650 | 1,154 | 1,655 | 3,106 |
+|  | STQ, 1.5 to 3 bits | 36 | 120 | 266 | 840 | 1,567 | 1,861 | 2,880 |
+|  | STQ, 2 bits | 32 | 115 | 257 | 798 | 1,534 | 1,830 | 2,860 |
+
+At 128 tokens and fewer STQ rows mostly take longer than IQ blocks: 1.7 times as long for one token on a
+Tesla V100, 1.4 times at 128 tokens on an RTX 4090. At 512 tokens they are faster on the V100, the RTX 2080
+Ti and the RTX 3090, and at 2,048 tokens on every card from the RTX 2080 Ti on, while the V100 takes 20 %
+longer there. On a GTX 1080 Ti they take 5 % less time for one token and up to 3 times as long beyond, most
+at 512 tokens. Experts of 2 bits alone take from 14 % less to 5 % more time than those of several widths,
+and up to 28 % less on the GTX 1080 Ti.
+
+STQ experts gain where the bus carries most misses and lose where the CPU computes them. On an RTX 4060 Ti
+(PCIe 3.0 x4) with a six-core Ryzen 5 5600G, a decode step of a random three-layer model at 2 bits took
+21.2 ms against 29.3 with every miss copied, 7.7 against 4.4 with every miss on the CPU, and 8.4 to 8.9
+against 5.0 to 5.3 with the default share.
 
 ## Serving and Placements
 
@@ -109,9 +204,27 @@ To change the number of routed experts per token, see
   --tensor-parallel --devices 0,1 --max-context 32768
 ```
 
-The full Q2_K_M model with the Q4_0 table ran on one RTX 3090 (24 GB, 350 W). With a 512 MiB
-expert cache, host and disk residency produced the same total negative log-likelihood,
-393.45104455431647, across 135 targets in the first 560 bytes of the repository's
+A prompt runs in chunks of 2,048 tokens, or of 1,024 or 512 where the device memory is short. With every
+expert on the devices, the first keeps at least 320 MiB for CUDA graphs and kernels, or 256 MiB with
+`--no-cuda-graph`.
+
+With experts in host memory or files, a longer prompt runs up to eight chunks block by block (a span), as on
+[Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#expert-residency), so each block's
+missing experts cross the bus once a span instead of once a chunk. Every chunk computes what it would alone.
+The span's residual streams and Engram rows, 822 MiB for 16,384 tokens with a Q4_0 table, come from the
+automatic expert cache while the span runs and go back to it for decoding; beside a fixed
+`--expert-cache-mib` they stay on the device, in at most half the memory left. The startup log names the
+span. It is one prompt step: other requests decode before and after it, not between its chunks.
+
+A chunk's length changes how its products round. In a prompt of more than 1,024 tokens the engine may keep a
+checkpoint. A chunk ends there with the experts on the devices, while host and disk experts move the
+checkpoint back to the end of a whole span, and a prompt with no span before it keeps none. So a greedy
+answer after such a prompt may differ between these placements, and between chunk sizes. Over equal chunks
+two cards and one gave the same bits.
+
+The full Q2_K_M model with the Q4_0 table produced the same total negative log-likelihood,
+379.2275899511633, on one RTX 3090 with host experts and on four that divide the experts, across 135
+targets in the first 560 bytes of the repository's
 [WikiText sample](../eval/corpora/perplexity-1m/data/wikitext/00.txt). The scoring context was
 256 tokens and the stride was 128. With host or disk experts, a prompt can use both experts already on
 the GPU and experts copied for this call. The engine includes both sets in each token’s weighted
@@ -123,23 +236,140 @@ sequence in one pool of N MiB instead of one `--max-context` cache each ([Shared
 
 ## Measurements
 
+The Q2_K_M model with its Q4_0 table on RTX 3090 cards at 400 W (PCIe 4.0, CUDA 12.9) with 503 GB of
+RAM, December 25, 2026: `--max-context 70000 --spec none`, one greedy request through `ninfer`, 256
+tokens after a prompt of 4,066 or 64,068 tokens. One card keeps the routed experts in host memory
+(`--expert-residency host`), four divide them (`--tensor-parallel`).
+
+| Cards | Prefill, 4K | Decode, 4K | Prefill, 64K | Decode, 64K |
+|---:|---:|---:|---:|---:|
+| 1 | 899 tok/s | 27.3 tok/s | 1,020 tok/s | 23.8 tok/s |
+| 4 | 1,500 tok/s | 47.6 tok/s | 1,530 tok/s | 45.1 tok/s |
+
+[Prompt spans](#serving-and-placements) with the same artifact on an RTX 4090 (24 GB, 450 W, PCIe 4.0
+x16, driver 595.112.13, CUDA 13.4) with an EPYC 7502 and 251 GB of RAM, December 26, 2026:
+`ninfer-serve --max-context 70000 --max-concurrency 1`, one greedy request of 128 tokens a cell, one
+run. Release 2026-12-26.8 ran the prompts chunk by chunk and gave the same answers.
+
+| Experts | Prompt | First token before | With spans | Prefill before | With spans |
+|---|---:|---:|---:|---:|---:|
+| `host` | 3,682 | 3.3 s | 1.9 s | 1,130 tok/s | 1,980 tok/s |
+| `host` | 14,275 | 10.0 s | 5.4 s | 1,430 tok/s | 2,630 tok/s |
+| `host` | 56,931 | 36.2 s | 21.7 s | 1,570 tok/s | 2,620 tok/s |
+| `host`, `--expert-cache-mib 4096` | 56,931 | 40.7 s | 20.3 s | 1,400 tok/s | 2,810 tok/s |
+| `disk`, the file in the page cache | 56,961 | 79.3 s | 21.9 s | 719 tok/s | 2,600 tok/s |
+
+Decode keeps its rate: the two builds in turn gave 22.3 to 23.8 and 22.3 to 24.0 tok/s after 3,700
+tokens with `host`. The log probabilities of 14,418 tokens in windows of 12,288 have the same sum
+with and without spans, 45253.24294351161. A span holds up the other requests for longer than a
+chunk: with two clients, the longest pause of a stream grew from 1.6 to 6.3 s while the other
+request read 48,000 tokens. All pauses above 200 ms together fell from 31.6 to 16.6 s, and that
+request's first token came after 45 s instead of 66 s.
+
 AngelSlim's `Q4_K_M_MTP_Q8_0_Prune25` (384 of 512 experts a block, 139,749,200,640 bytes with its FP8
 Engram table) on an RTX 4090 (450 W, driver 620.73, CUDA 13.4) with 385 GB of RAM, December 23, 2026:
 `--expert-residency host --max-context 66000`, one greedy request through `ninfer`, 256 tokens after a
 prompt of Wikipedia text, one run a cell, no drafts; the first token is the prompt over its rate.
+Prompt attention and the ranking of the experts have become faster since this run.
 
 | Prompt | First token | Prefill | Decode |
 |---:|---:|---:|---:|
 | 4,074 | 5.7 s | 717 tok/s | 22.8 tok/s |
 | 63,807 | 90 s | 707 tok/s | 19.0 tok/s |
 
+### Hy4.1-flash with STQ experts
+
+The published [Hy4.1-flash OrbitQuant
+STQ](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all) artifact
+([recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#hy41-flash)) gives every expert 1.5,
+1.75, 2, 2.5 or 3 bits within the size of 2 bits for all, 37.3 GB. The other matrices and the table are
+those of Xylolabs' `IQ2_M`, whose own experts are `IQ2_S` and `IQ3_S` blocks. Measured on RTX 4090 cards
+(450 W, PCIe 4.0 x16, driver 610.57.04, CUDA 13.4) with two EPYC 7742 and 1,007 GB of RAM, December 26,
+2026.
+
+The loss over 95 answers that the original model wrote (130,077 tokens, at most 2,048 a row), in nats a
+token, and how often the most likely token is the original's:
+
+| Experts | Run by | Model without the table | Loss | Same first choice |
+|---|---|---:|---:|---:|
+| Original | PyTorch | | 0.3702 | |
+| STQ, 1.5 to 3 bits | PyTorch | | 0.4502 | 92.09 % |
+| STQ, 1.5 to 3 bits | NInfer | 45.4 GB | 0.4507 | 91.99 % |
+| `IQ2_S`, `IQ3_S` | NInfer | 56.3 GB | 0.4508 | 91.76 % |
+
+The two artifacts do not differ measurably here: the loss by -0.0001 (95 % interval over the answers -0.005
+to 0.005), the first choice by 0.23 points (-0.01 to 0.45). The calibration read other answers of the same
+model, so these texts favour it.
+
+One greedy request through `ninfer`, 256 tokens, `--max-context 66000 --spec none`, one run a cell. One card
+keeps the experts in host memory (`--expert-residency host`), two divide them (`--tensor-parallel`):
+
+| Cards | Prompt | Experts | First token | Prefill | Decode |
+|---:|---:|---|---:|---:|---:|
+| 1 | 4,089 | STQ, 1.5 to 3 bits | 3.4 s | 1,200 tok/s | 35.9 tok/s |
+| 1 | 4,089 | `IQ2_S`, `IQ3_S` | 4.2 s | 969 tok/s | 34.7 tok/s |
+| 1 | 63,989 | STQ, 1.5 to 3 bits | 37.5 s | 1,710 tok/s | 34.6 tok/s |
+| 1 | 63,989 | `IQ2_S`, `IQ3_S` | 48.8 s | 1,310 tok/s | 35.5 tok/s |
+| 2 | 4,089 | STQ, 1.5 to 3 bits | 1.9 s | 2,100 tok/s | 53.3 tok/s |
+| 2 | 63,989 | STQ, 1.5 to 3 bits | 23.5 s | 2,720 tok/s | 51.4 tok/s |
+
+These one-card prompts ran chunk by chunk, before [prompt spans](#serving-and-placements). Release
+2026-12-26.10 has them. Its `ninfer-serve` with the settings of the [launch
+files](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#hy41-flash), a 65,536-token context and the
+default drafts, on RTX 4090 cards (450 W, PCIe 4.0 x16, driver 595.99.02) with 23 threads of an EPYC 7402,
+one greedy request of up to 256 tokens a cell, one run:
+
+| Cards | Experts | Prompt | First token | Decode |
+|---:|---|---:|---:|---:|
+| 1 | `host` | 4,058 | 1.6 s | 33.9 tok/s |
+| 1 | `host` | 58,324 | 20.9 s | 31.1 tok/s |
+| 1 | `disk`, the file in the page cache | 4,058 | 2.5 s | 24.4 tok/s |
+| 1 | `disk`, the file in the page cache | 58,324 | 20.8 s | 23.7 tok/s |
+| 2 | divided | 4,058 | 1.4 s | 49.2 tok/s |
+| 2 | divided | 58,324 | 21.1 s | 46.7 tok/s |
+
+A file of 45 lines returned with one change decoded at 107 tok/s on one card with `host` and at 185 on two,
+against 50 on two without drafts. The process took 44 GiB of host memory with `host` and 9 GiB with `disk`.
+Six short requests, a tool call and the answer to its result among them, had the same greedy answers in all
+three placements, and on two cards also without drafts.
+
+In the first table the device cache of one card held 6,416 STQ experts in 9.2 GiB and 5,184 of the others in
+8.9 GiB. Two cards run the prompt in chunks of 1,024 tokens; the other artifact does not fit on them.
+
+With the experts divided over two cards, in host memory and on disk, the model returned the same log
+probabilities for 18,672 prompt tokens, bit for bit. So it did for the 288 tokens of three greedy answers to
+short prompts, also with none, half or all of the experts that the cache lacked computed by the CPU. After
+a longer prompt the placements [may answer differently](#serving-and-placements).
+
+## Drafts by context lookup
+
+Without `--spec`, servers of up to eight slots with the experts on the GPUs or in host memory draft with
+`--lookup-ngram 8`: where the reply repeats its context, the tokens that followed there are proposed, and
+one pass verifies them. `--spec none` turns it off. Requests that decode together share a round of at
+most eight rows, which the Engine
+[divides](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafts-with-several-slots) by
+what each request's copies are worth. A pass over several rows rounds apart from single steps, so a
+greedy answer may differ from the one without drafts, as it does between numbers of clients.
+
+Decode tok/s of all clients, without drafts / default. Each client sends prompt after prompt and takes
+up to 300 greedy tokens an answer; the edits ask for a file of 45 lines back with one change. A context
+of 4,096 tokens, the Q2_K_M model, RTX 3090 (400 W), one run, December 25, 2026:
+
+| Experts | Text | 1 client | 2 | 4 | 8 |
+|---|---|---:|---:|---:|---:|
+| Four GPUs | Chat | 46.0 / 46.0 | 83.5 / 83.9 | | 230 / 231 |
+| Four GPUs | Code | 46.0 / 47.9 | 83.9 / 85.0 | | 231 / 233 |
+| Four GPUs | Edits | 45.1 / 98.7 | 82.0 / 152 | | 221 / 224 |
+| Host memory, one GPU | Chat | 23.6 / 24.6 | 38.5 / 37.3 | 49.2 / 47.9 | |
+| Host memory, one GPU | Edits | 22.9 / 40.7 | 37.6 / 51.1 | 53.4 / 57.1 | |
+
 ## Frontend Dialect
 
 Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:
 
-- **Reasoning:** `<think:opensource>` / `</think:opensource>`, with `reasoning_effort=no_think`
-  (or `enable_thinking: false` / `reasoning_effort=off`) disabling reasoning through the official
-  chat template.
+- **Reasoning:** `<think:opensource>` / `</think:opensource>`. `reasoning_effort` `none` or `off`, or
+  `enable_thinking: false`, turns it off; the engine passes the official chat template its own value
+  for that, `no_think`, which requests do not accept.
 - **Tool calls:** `<tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>K</arg_key:opensource><arg_value:opensource>V</arg_value:opensource></tool_call:opensource></tool_calls:opensource>`.
   A forced `tool_choice` ends the generation prompt with the function's name, and
   `<arg_key:opensource>` where the function requires a parameter; a reply that makes another
@@ -153,7 +383,8 @@ Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:
 
 - F16 MLA KV and F16 pooled indexer caches only (`--kv-dtype bf16` or `fp16`).
 - Context-lookup speculative decoding (`--lookup-ngram`, up to `--lookup-draft-tokens` drafts a
-  round, at most 7; by default 3 of a copy and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) is the only drafting. The
+  round, at most 7; by default 3 of a copy and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) is the only drafting. Several
+  requests [share a round](#drafts-by-context-lookup) of at most eight rows. The
   releases' DFly2 drafters (`dfly_layers`), the multi-token-prediction block of some GGUFs and the
   vision encoder are not read, so images are refused.
 - No pipeline stages (`--devices` without `--tensor-parallel`).

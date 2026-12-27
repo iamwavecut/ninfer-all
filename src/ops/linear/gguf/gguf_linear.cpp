@@ -349,12 +349,16 @@ gguf::GgmlType gguf_type(QType format) {
     case QType::GGUF_TQP5: return gguf::GgmlType::TQP5;
     case QType::GGUF_TQP6: return gguf::GgmlType::TQP6;
     case QType::GGUF_TQP7: return gguf::GgmlType::TQP7;
+    case QType::GGUF_T3_2:
+        return gguf::GgmlType::T3_2;
     default: break;
     }
     throw std::invalid_argument("gguf: not a GGUF block format");
 }
 
-bool gguf_or_bf16(QType format) noexcept { return is_gguf(format) || format == QType::BF16; }
+bool gguf_or_bf16(QType format) noexcept {
+    return (is_gguf(format) && format != QType::GGUF_TQ1_G) || format == QType::BF16;
+}
 
 void require_gguf(const Weight& w, const char* label) {
     const auto block = gguf_block_shape(w.qtype);

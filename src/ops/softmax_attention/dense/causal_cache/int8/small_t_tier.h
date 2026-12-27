@@ -93,7 +93,7 @@ struct SmallTI8TierShape {
 // Whether a launch of `row_tiles` Q tiles has `tier` in the geometry with `group_size` query heads
 // per KV head: shapes whose warps divide among the row tiles. Each one compiles for every query
 // width of that row-tile count. Six query heads per KV head have the shapes the device profiles
-// choose from; eight, which no profile measures, have those of the compiled rule
+// choose from; eight and four, which no profile measures, have those of the compiled rule
 // (small_t_i8_select_tier) and no pipelined kernel.
 [[nodiscard]] constexpr bool small_t_i8_tier_built(int group_size, int row_tiles,
                                                    SmallTI8Tier tier) {

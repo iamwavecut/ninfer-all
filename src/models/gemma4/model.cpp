@@ -82,7 +82,8 @@ ops::WeightInput Model::input(WeightId id) const {
 
 std::vector<double> default_expert_split(const artifact::Reader& reader, const LoadOptions& options,
                                          std::span<const std::uint64_t> free_bytes,
-                                         std::span<const double> speed) {
+                                         std::span<const double> speed,
+                                         std::optional<std::uint64_t> reserve) {
     // A DSpine drafter and its head-write table sit on rank 0 too.
     std::vector<std::uint64_t> rank_free(free_bytes.begin(), free_bytes.end());
     if (!options.dspine.empty() && !rank_free.empty()) {
@@ -100,7 +101,7 @@ std::vector<double> default_expert_split(const artifact::Reader& reader, const L
         [](std::string_view name) {
             return name.ends_with("/moe/gate_up") || name.ends_with("/moe/down");
         },
-        rank_free, speed);
+        rank_free, speed, reserve);
 }
 
 bool is_gemma4(const artifact::Reader& reader) {

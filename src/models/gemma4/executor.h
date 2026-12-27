@@ -39,6 +39,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ninfer::models::gemma4 {
@@ -66,6 +67,9 @@ struct ExecutorOptions {
     std::uint32_t draft_tokens = 0;
     // End the assistant's chain after its first token at or below this probability.
     float draft_min_p = 0.0F;
+    // Rows a round of several sequences may verify, anchors included, which the Engine divides
+    // among them by the drafts' probabilities (runtime::SharedRoundPlanner): at most 8; 0 for none.
+    std::uint32_t shared_rows = 0;
     // Drafts of a context lookup a round may verify per sequence (--lookup-draft-tokens), beside
     // the drafter's: the verification and the rings take the wider of the two, the drafter keeps
     // draft_tokens. 0: no lookup.
@@ -279,12 +283,13 @@ public:
     // (configs[j].seed, lengths[j] + i + 1, kSamplePurposeDecode), the key of the verification
     // column that draws the target's token at its place; a row at temperature 0 takes the argmax.
     // With extents, return each row's length through the first token at or below draft_min_p.
-    // Unused columns of that row contain zero.
+    // Unused columns of that row contain zero. With `probabilities` (shared_rows, laid out as
+    // `drafts`), also the assistant's probability of each draft within its row's length.
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
                std::span<std::int32_t> drafts, std::uint32_t steps,
                std::span<const ops::SamplingConfig> configs = {},
-               std::span<const std::int32_t> lengths = {},
-               std::span<std::uint32_t> extents = {});
+               std::span<const std::int32_t> lengths = {}, std::span<std::uint32_t> extents = {},
+               std::span<float> probabilities = {});
     // The DSpine drafter's proposals (ExecutorOptions::dspine): for each of up to eight `sequences`
     // (distinct), the k (1..draft_tokens) greedy drafts after its anchor, the token its next
     // position takes, and each draft's probability under the drafter's refined law;
@@ -302,6 +307,12 @@ public:
                 std::span<const std::uint32_t> widths = {});
     // Keeps the first kept[j] (1..its width) of sequence j's verified tokens.
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> kept);
+    // The most rows of a round that several sequences share (ExecutorOptions::shared_rows).
+    static constexpr std::uint32_t kMaxSharedRows = 8;
+    // What verifying a round of (rows in all, seconds) took at startup, for the plan's first rounds
+    // (runtime::SharedRoundPlanner::seed); none without shared_rows.
+    [[nodiscard]] std::span<const std::pair<std::uint32_t, double>>
+    shared_round_seconds() const noexcept;
     [[nodiscard]] cudaStream_t head_stream() const noexcept;
     void snapshot(std::uint32_t sequence, SequenceSnapshot& out);
     void restore(std::uint32_t sequence, const SequenceSnapshot& from);

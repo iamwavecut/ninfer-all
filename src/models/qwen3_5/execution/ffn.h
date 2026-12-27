@@ -41,6 +41,6 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
 [[nodiscard]] ops::GgufVectorInput ffn_vector_input(const FfnParameters& parameters,
                                                    std::int32_t tokens);
 // The sign vector of a rotated Dense FFN's input projection, or null.
-[[nodiscard]] const Tensor* ffn_input_signs(const FfnParameters& parameters);
+[[nodiscard]] const HadamardSigns* ffn_input_signs(const FfnParameters& parameters);
 
 } // namespace ninfer::models::qwen3_5::execution

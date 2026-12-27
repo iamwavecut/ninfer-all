@@ -92,6 +92,18 @@ struct MoeWeights {
     // One per expert; empty when the experts stay in the files, which `located` then describes.
     std::vector<WeightId> gate, up, down;
     std::vector<ExpertLocation> located_gate, located_up, located_down;
+
+    // Host or disk experts that live in device memory all the same: TernaryNet's experts whose gate
+    // and up are P5_1, which a T3_2 slot of the device cache cannot hold (753 of 10,240 in
+    // Qwen4-35B-A3B's 8.9 GB file). Each matrix is a piece of its own, apart from the bank that the
+    // moving experts' rows are read from.
+    // The downs of the experts that move mix both formats (P51Experts).
+    struct Fixed {
+        std::size_t expert = 0;
+        WeightId gate, up, down;
+    };
+
+    std::vector<Fixed> fixed;
     // The shared expert, or under tensor parallelism the rank's run of it (TensorShare).
     WeightId shared_gate, shared_up, shared_down;
 };

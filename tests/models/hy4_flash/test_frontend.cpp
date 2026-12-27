@@ -28,7 +28,7 @@ namespace {
 using namespace ninfer::models::qwen3_5::frontend;
 using namespace ninfer::models::hy4_flash;
 
-void require(bool cond, const char* msg) {
+void require(bool cond, const std::string& msg) {
     if (!cond) { throw std::runtime_error(msg); }
 }
 
@@ -56,7 +56,7 @@ void test_hy4_tool_decoder() {
     const auto inner    = std::string_view(payload).substr(
         open_pos + kHy4CallsOpen.size(),
         payload.find(kHy4CallsClose) - (open_pos + kHy4CallsOpen.size()));
-    require(parse_hy4_calls(inner, {}, *contract, true, calls, diag) == CallBlockState::Read,
+    require(parse_hy4_calls(inner, {}, *contract, {}, calls, diag) == CallBlockState::Read,
             "parse_hy4_calls failed");
     require(calls.size() == 2, "expected 2 parsed tool calls");
     require(calls[0].name == "get_weather", "first tool call name mismatch");
@@ -356,12 +356,29 @@ void test_engram_hasher() {
     require(ids == inc && valid == inc_v, "incremental vs batch EngramHasher mismatch");
 }
 
+// The output of a prompt without a chat template: every token is content, the reasoning too. The
+// release's tokenizer does not mark the reasoning markers as special, so they keep their text.
+void test_plain_text() {
+    const auto frontend = hy4_frontend();
+    auto session        = frontend.make_output_session(frontend.prepare_tokens({'H', 'i'}), {},
+                                                       ninfer::OutputOptions{.plain_text = true});
+    std::string text;
+    for (const ninfer::TokenId token : tokens_of("plan" + std::string(kHy4ThinkClose) + "OK")) {
+        (void)session.preview_model(std::span(&token, 1), 256, ninfer::FinishReason::OutputLimit);
+        for (const ninfer::OutputDelta& delta : session.commit_preview()) {
+            text += delta.channel == ninfer::OutputChannel::Content ? delta.text : "!";
+        }
+    }
+    require(text == "plan" + std::string(kHy4ThinkClose) + "OK", "plain text: [" + text + "]");
+}
+
 } // namespace
 
 int main() {
     try {
         test_hy4_tool_decoder();
         test_hy4_grammars();
+        test_plain_text();
         test_engram_hasher();
         std::cout << "hy4_flash_frontend_test: PASS\n";
     } catch (const std::exception& e) {

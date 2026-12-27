@@ -43,11 +43,14 @@ struct Hy4Markers {
 
 // Parse one or more `<tool_call:opensource>...</tool_call:opensource>` inside a calls block;
 // malformed when unreadable, or when `forced` (empty for none) is not the first call's function.
-// `quotes` is find_argument_value_end's.
+// A call that has every argument that its function requires may lack its closing tag
+// (ends_without_tag). `cut_from`: read_call_block.
 [[nodiscard]] CallBlockState parse_hy4_calls(std::string_view region, std::string_view forced,
-                                             const ToolCallOutputContract& contract, bool quotes,
+                                             const ToolCallOutputContract& contract,
+                                             CallReading reading,
                                              std::vector<GeneratedToolCall>& out,
-                                             ToolCallParseDiagnostics& diagnostics);
+                                             ToolCallParseDiagnostics& diagnostics,
+                                             std::size_t* cut_from = nullptr);
 
 // The calls block a structured final response may give instead (an XGrammar structural tag), or the
 // rest of the block a forced call opened, from its name or its first argument's key on. Each
@@ -77,7 +80,10 @@ private:
     // The function of the block's first call when the prompt opened it, else empty.
     [[nodiscard]] std::string_view forced_name() const noexcept;
     // Reads `region` as a block's calls into calls_.
-    [[nodiscard]] CallBlockState read_region(std::string_view region, bool quotes);
+    [[nodiscard]] CallBlockState read_region(std::string_view region, CallReading reading,
+                                             std::size_t* cut_from = nullptr);
+    // Whether the turn ended inside a forced call that lacks no more than its closing tag.
+    [[nodiscard]] bool forced_call_lacks_close() const noexcept;
 
     std::shared_ptr<const ToolCallOutputContract> contract_;
     CallText text_;
@@ -85,10 +91,10 @@ private:
     std::string region_;
     std::size_t seeded_bytes_ = 0;
     bool in_block_            = false;
-    // Whether region_ holds a closing marker that a value still open may quote, and whether the
-    // calls are read again after that proved wrong: the first marker then ends its block.
-    bool holds_close_ = false;
-    bool quotes_      = true;
+    // Whether region_ holds a closing marker that a value still open may quote, and how the calls
+    // are read: at the turn's end once more with fewer quotes, where that proved wrong.
+    bool holds_close_    = false;
+    ValueReading values_ = ValueReading::Json;
     std::vector<GeneratedToolCall> calls_;
     ToolCallParseDiagnostics diagnostics_;
 };

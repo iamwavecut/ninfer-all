@@ -13,6 +13,7 @@
 #include "ops/linear/sm70/sm70_gemm.h"
 #include "ops/linear/sm70/sm70_integer.h"
 #include "ops/linear/sm70/sm70_project.h"
+#include "ops/linear/stq/orbit_linear.h"
 #include "ops/linear/t2/t2_a8.h"
 #include "ops/linear_swiglu/fp8/fp8_linear_swiglu_plan.h"
 #include "ops/linear_swiglu/nvfp4/nvfp4_linear_swiglu_int8_grouped.cuh"
@@ -149,6 +150,17 @@ std::size_t linear_swiglu_workspace_capacity_bytes(QType qtype, std::int32_t gat
                                                    std::int32_t min_tokens,
                                                    std::int32_t max_tokens) {
     validate_policy(policy);
+    if (is_stq(qtype)) {
+        if (min_tokens <= 0 || max_tokens < min_tokens || (gate_up_rows % 2) != 0) {
+            throw std::invalid_argument(
+                "linear_swiglu workspace: invalid profile or token interval");
+        }
+        return detail::orbit_workspace_bytes(gate_up_rows, input_rows, max_tokens);
+    }
+    if (qtype == QType::BF16) {
+        return detail::gguf_swiglu_workspace_bytes({qtype, gate_up_rows, input_rows}, nullptr,
+                                                   min_tokens, max_tokens);
+    }
     const auto routes = [&](std::int32_t lo, std::int32_t hi) {
         return linear_swiglu_route_workspace_bytes(qtype, gate_up_rows, input_rows, policy, lo, hi);
     };
@@ -177,9 +189,13 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
         throw std::invalid_argument("linear_swiglu: x/out must be BF16");
     }
     const std::int32_t t   = x.ne[1];
-    if (is_gguf(gate_up_weight.qtype)) {
+    if (detail::gguf_or_bf16(gate_up_weight.qtype)) {
         detail::gguf_swiglu(x, gate_up_weight, nullptr, out, ws, stream,
                             gguf::GateActivation::Silu, vector_input);
+        return;
+    }
+    if (is_stq(gate_up_weight.qtype)) {
+        detail::orbit_swiglu(x, gate_up_weight, out, ws, stream);
         return;
     }
     const bool large_shape = x.ne[0] == 5120 && out.ne[0] == 17408 && gate_up_weight.n == 34816 &&
@@ -308,21 +324,26 @@ bool fp32_pair(QType gate, QType up) {
     return packed(gate) && packed(up);
 }
 
+// Two GGUF parents, or one beside a BF16 one as mixed-format files store them.
+bool gguf_pair(QType gate, QType up) {
+    return (is_gguf(gate) || is_gguf(up)) && detail::gguf_or_bf16(gate) && detail::gguf_or_bf16(up);
+}
+
 } // namespace
 
 void linear_swiglu(const Tensor& x, const Weight& gate_weight, const Weight& up_weight, Tensor& out,
                    LinearPolicy policy, WorkspaceArena& ws, cudaStream_t stream,
                    const void* vector_input) {
     validate_policy(policy);
-    if (is_gguf(gate_weight.qtype) && is_gguf(up_weight.qtype)) {
+    if (gguf_pair(gate_weight.qtype, up_weight.qtype)) {
         detail::gguf_swiglu(x, gate_weight, &up_weight, out, ws, stream,
                             gguf::GateActivation::Silu, vector_input);
         return;
     }
     if (!fp32_pair(gate_weight.qtype, up_weight.qtype)) {
         throw std::invalid_argument(
-            "linear_swiglu: the two-parent form takes GGUF, BF16, row-split Q4/Q5/Q6/Q8/T2, FP8 or "
-            "NVFP4 parents");
+            "linear_swiglu: the two-parent form takes GGUF and BF16 parents, or BF16, row-split "
+            "Q4/Q5/Q6/Q8/T2, FP8 and NVFP4 ones");
     }
     if (x.dtype != DType::BF16 || out.dtype != DType::BF16 || gate_weight.n != up_weight.n ||
         gate_weight.k != up_weight.k || x.ne[0] != gate_weight.k || out.ne[0] != gate_weight.n ||
@@ -361,7 +382,7 @@ std::size_t linear_swiglu_pair_workspace_capacity_bytes(QType gate_qtype, QType 
                                                         std::int32_t min_tokens,
                                                         std::int32_t max_tokens) {
     validate_policy(policy);
-    if (!is_gguf(gate_qtype) || !is_gguf(up_qtype)) {
+    if (!gguf_pair(gate_qtype, up_qtype)) {
         if (!fp32_pair(gate_qtype, up_qtype) || min_tokens <= 0 || max_tokens < min_tokens) {
             throw std::invalid_argument("linear_swiglu workspace: unsupported two-parent form");
         }

@@ -36,7 +36,14 @@ public:
         // (the KV host tier): strictly increasing. The device reads and writes them across the
         // bus at their home addresses; they are never lent or released.
         std::vector<std::size_t> host_granules;
+        // A second address range over the arena (shadow_offset), empty for none: every device
+        // granule lies there again at its home offset, and host granule i of `host_granules` is
+        // backed there by the device granule shadow_granules[i], which several may share, or by its
+        // own host memory where that is kInPlace. A pool with a shadow releases no granules.
+        std::vector<std::size_t> shadow_granules;
     };
+
+    static constexpr std::size_t kInPlace = static_cast<std::size_t>(-1);
 
     struct LeaseStats {
         double lease_seconds     = 0.0;
@@ -95,6 +102,9 @@ public:
     // Whether a granule is backed by host memory, and how many bytes the host backs in all.
     [[nodiscard]] bool host_granule(std::size_t granule) const noexcept;
     [[nodiscard]] std::size_t host_bytes() const noexcept;
+    // What turns an arena address into its shadow address; zero without a shadow. Two addresses of
+    // one granule agree only between kernels and copies that a stream orders.
+    [[nodiscard]] std::ptrdiff_t shadow_offset() const noexcept;
     [[nodiscard]] bool lease_open() const noexcept;
     [[nodiscard]] bool poisoned() const noexcept;
 

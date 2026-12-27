@@ -23,11 +23,11 @@ In a [Windows package](https://iamwavecut.github.io/ninfer-all/docs/release-arch
 
 Each name links to its Hugging Face card. `hf download REPO FILE.ninfer --local-dir models` fetches a file, and the
 programs also take the repository itself in place of a path ([artifacts from the Hub](https://iamwavecut.github.io/ninfer-all/docs/configuration.html#artifacts-from-the-hugging-face-hub)).
-The Bonsai, GSQ-RCO, looped, Flash-Next, Edge0, Qwen4-35B-A3B, Gemma 4, Flint, Mistral 5, DeepSeek-V4.1-Flash, Inkling 2 and Muse Glimmer artifacts use formats that only this engine reads.
+The Bonsai, GSQ-RCO, looped, Flash-Next, Edge0, Qwen4-35B-A3B, Gemma 4, Flint, Mistral 5, DeepSeek-V4.1-Flash, Hy4.1-flash, Inkling 2, Neutrino-2 and Muse Glimmer artifacts use formats that only this engine reads.
 Rows go from the fewest bits per weight to the most.
 ✓ means the artifact carries the component, — that it does not.
 Drafting lists the drafters the artifact carries; a linked one is an artifact of its own.
-Flash-Next, Edge0, Qwen4-35B-A3B and DeepSeek-V4.1-Flash models also need an n-gram table, an artifact of its own:
+Flash-Next, Edge0, Qwen4-35B-A3B, DeepSeek-V4.1-Flash and Hy4.1-flash models also need an n-gram table, an artifact of its own:
 their Notes link it, and [N-gram tables](#n-gram-tables) lists them all. Take the recommended table;
 the smaller ones are for machines short of disk space.
 
@@ -43,6 +43,12 @@ the smaller ones are for machines short of disk space.
 |---|---:|---|:-:|---|---|
 | [PTQ1_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PTQ1_0-NInfer-all) | 6.17 | ternary PTQ1_0, 1.75 bits | ✓ | MTP<br>Proposal head | PrismML's MTP head; the longest windows |
 | [PQ2_0](https://huggingface.co/WaveCut/Ternary-Bonsai-2.5-27B-PQ2_0-NInfer-all) | 7.37 | ternary, 2.125 bits | ✓ | MTP<br>Proposal head | PrismML's MTP head, [faster prefill in the two-format test](https://iamwavecut.github.io/ninfer-all/docs/performance-bonsai.html#prompt-time-by-depth-1) |
+
+## Loyal 6GB
+
+| Model | Size, GiB | Weights | Vision | Drafting | Notes |
+|---|---:|---|:-:|---|---|
+| [Loyal 6GB](https://huggingface.co/WaveCut/Loyal-6GB-NInfer-all) | 8.95 | ternary PTQ1_0, 1.75 bits | ✓ | MTP<br>DFlash2<br>Proposal head | Loyal AI's ternary Qwen3.8-27B for assistants and tool calls, with Qwen3.8-27B's MTP head and vision tower and z-lab's DFlash2 drafter ([recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#loyal-6gb)) |
 
 ## Qwen3.8-27B
 
@@ -186,12 +192,19 @@ runs three passes with its
 The base artifact keeps its drafter and vision tower, and without `--loop-adapter` it runs as before
 ([Looped DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#looped-deepseek-v41)).
 
+## Hy4.1-flash
+
+| Model | Size, GiB | Weights | Vision | Drafting | Notes |
+|---|---:|---|:-:|---|---|
+| [OrbitQuant STQ, 2 bits](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all) | 42.24 | STQ experts of 1.5 to 3 bits with INT8 inputs, 2 on average; GGUF blocks elsewhere | — | — | An OrbitQuant [calibration of the experts](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#hy41-flash-with-stq-experts); the other matrices are those of Xylolabs' IQ2_M GGUF byte for byte. One 24 GB card with the experts in host memory or on disk, or two that divide them; drafts by context lookup; requires the Engram table of the same repository and release `2026-12-26.7` or newer |
+
 ## Inkling 2 Mini
 
 Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-OpenUncensored-LoRA-NInfer-all) with an unedited Inkling 2 Mini base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
 
 | Model | Size, GiB | Weights | Vision | Drafting | Notes |
 |---|---:|---|:-:|---|---|
+| [Neutrino-2](https://huggingface.co/WaveCut/Neutrino-2-NInfer-all) | 5.39 | trellis experts of 1 to 2 bits, 3-bit to 5-bit normal-float attention, token table and head, over rotated inputs | ✓ | DSpark | Fermion Research's [quantization of Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html), its codes and scales as stored; Inkling 2 Mini's Q8_0 vision tower and DSpark drafter. The whole model on one 8 GB GPU with 32,768 tokens. Powered by Neutrino, Fermion Research, under its [Community License](https://huggingface.co/FermionResearch/Neutrino-2/blob/main/LICENSE.md) |
 | [Inkling 2 Mini UD-IQ1_M](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-IQ1_M-NInfer-all) | 8.87 | GGUF blocks, IQ1_S to IQ2_S [gate; up], Q2_0 down banks | ✓ | DSpark<br>DFlash2 | Unsloth's UD-IQ1_M GGUF byte for byte; otherwise as UD-IQ4_XS |
 | [Inkling 2 Mini GSQ-RCO IQ2_S](https://huggingface.co/WaveCut/Inkling-2-Mini-GSQ-RCO-IQ2_S-NInfer-all) | 9.75 | GGUF blocks, IQ1_S to IQ2_S [gate; up], Q2_0 and IQ4_NL down banks; BF16 token table and relative projections | ✓ | DSpark<br>DFlash2 | ISTA-DASLab's GSQ-RCO IQ2_S GGUF byte for byte; otherwise as UD-IQ4_XS |
 | [Inkling 2 Mini UD-Q2_K_XL](https://huggingface.co/WaveCut/Inkling-2-Mini-UD-Q2_K_XL-NInfer-all) | 10.07 | GGUF blocks, IQ1_S to IQ2_S [gate; up], Q2_0 and NVFP4 down banks | ✓ | DSpark<br>DFlash2 | Unsloth's UD-Q2_K_XL GGUF byte for byte, its one MXFP4 bank as the same values in Q8_0; otherwise as UD-IQ4_XS |
@@ -212,6 +225,8 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
 | [Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-NInfer-all) | 15.13 | mixed GGUF blocks, 3.00 bits a weight on average, BF16 token table, MXFP8, NVFP4 and BF16 vision tower | ✓ | DFlash2 | ISTA-DASLab's [IQ3_XXS GGUF](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gsq-rco-iq3_xxs) with Meta's vision tower and DFlash2 drafter. 12.4 GiB of the GPU with the tower and drafter, and 2.5 GiB of host memory; 131,072 tokens with images fit a 16 GB card under Linux. |
 | [Muse Glimmer 1.5 30B GSQ-RCO IQ2_S](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S-NInfer-all) | 14.37 | mixed GGUF blocks, 2.75 bits a weight on average, BF16 token table, MXFP8, NVFP4 and BF16 vision tower | ✓ | DFlash2 | ISTA-DASLab's [IQ2_S GGUF](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gsq-rco-iq2_xs-and-iq2_s) with Meta's vision tower and DFlash2 drafter. 8.5 GiB of text weights on the GPU and 2.5 GiB of host memory; 32,768 tokens with drafts fit a 12 GB card under Linux. |
 | [Muse Glimmer 1.5 30B GSQ-RCO IQ2_XS](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS-NInfer-all) | 13.61 | mixed GGUF blocks, 2.50 bits a weight on average, BF16 token table, MXFP8, NVFP4 and BF16 vision tower | ✓ | DFlash2 | ISTA-DASLab's [IQ2_XS GGUF](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gsq-rco-iq2_xs-and-iq2_s) with Meta's vision tower and DFlash2 drafter. 7.7 GiB of text weights on the GPU and 2.5 GiB of host memory; 65,536 tokens with drafts fit a 12 GB card under Linux. |
+| [Loyal Puli 1.5 30B Q4_K_M](https://huggingface.co/WaveCut/Loyal-Puli-1.5-30B-NInfer-all) | 17.53 | Q4_K_M GGUF blocks | — | DFlash2 | Based on Loyal Puli 1.5 by [Loyal](https://loyal.ai). NInfer v4 conversion with Meta's drafter. [Attribution, use restrictions and context limit](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#loyal-puli-15) |
+| [Loyal Puli 1.5 30B TQ1_G](https://huggingface.co/WaveCut/Loyal-Puli-1.5-30B-TQ1_G-NInfer-all) | 8.81 | TQ1_G GGUF blocks, FP32 channel scales | — | DFlash2 | Based on Loyal Puli 1.5 by [Loyal](https://loyal.ai) — NInfer-all TQ1_G with Meta DFlash2. [Attribution, use restrictions and context limit](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#loyal-puli-15) |
 
 For a switchable edit, use the [OpenUncensored LoRA](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OpenUncensored-LoRA-NInfer-all) (7.79 MB)
 with the base model or a compatible fine-tune. The [adapter guide](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-muse-glimmer)
@@ -264,6 +279,13 @@ choose.
 |---|---:|---|:-:|---|
 | [Engram](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer-all) | 103.32 | IQ4_NL blocks: the release's rows | ✓ | GSQ-RCO IQ1_M, Coder IQ2_XXS |
 | [1214 Engram](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all) | 103.32 | IQ4_NL blocks: the 1214 release's rows | ✓ | 1214 GSQ-RCO IQ1_M, 1214 GSQ-RCO IQ2_XXS, 1214 Uncensored GSQ-RCO IQ2_XXS |
+
+Hy4.1-flash has an Engram table of its own, which belongs to its weights. A model takes only the table it
+names.
+
+| Table | Size, GiB | Rows | Hot-row profile | Named by |
+|---|---:|---|:-:|---|
+| [Hy4.1-flash Engram](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all) | 33.19 | IQ4_NL blocks: the table of Xylolabs' IQ2_M GGUF byte for byte | — | OrbitQuant STQ, 2 bits |
 
 See [Bonsai conversion](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#ternary-bonsai-2-and-25-27b) and
 [GSQ-RCO conversion](https://iamwavecut.github.io/ninfer-all/docs/model-conversion.html#a-mixed-precision-qwen38-27b-gguf) to build your own artifacts.

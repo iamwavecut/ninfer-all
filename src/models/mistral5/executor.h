@@ -20,6 +20,13 @@
 
 namespace ninfer::models::mistral5 {
 
+// The bytes of a sequence's recurrent state, of which it keeps the running one and a checkpoint.
+[[nodiscard]] std::uint64_t recurrent_state_bytes(const artifact::Reader& reader, bool mtp);
+// The bytes of an image tower's activations for images of up to `cells` merged cells.
+[[nodiscard]] constexpr std::uint64_t vision_activation_bytes(std::uint64_t cells) {
+    return 4 * cells * 8 * 2048 * sizeof(std::uint16_t);
+}
+
 struct Options {
     std::uint32_t max_context{}, sequences{}, prefill_chunk = 2048, lookup_tokens{}, mtp_tokens{};
     // PP2 copy proposals use the host n-gram index. Non-PP2 Mistral keeps this disabled.
@@ -27,10 +34,15 @@ struct Options {
     // PP2 may continue a periodic suffix when neither lookup nor the host n-gram finds a copy.
     bool suffix_drafting{};
     std::uint32_t trail_rows{}; // intermediate recurrent states in one verification round
+    // Rows in all, anchors included, that a round of several requests may verify, of which the
+    // Engine plans each request's drafts (runtime::SharedRoundPlanner); 0: at most one draft each.
+    std::uint32_t shared_rows{};
     bool checkpoints{}, cuda_graphs{};
     // Hard backstop for a PP2 call that cannot complete. The ordinary device stall watch normally
     // fires first when no host service is answering; this bound also covers a stalled service.
     std::uint32_t pipeline_wait_timeout_ms = 300000;
+    // Without it a prompt call takes one chunk, whatever memory is free (coded_span()).
+    bool wide_spans = true;
     // Routed experts a token (--experts-per-token, 1..most_selected); 0: the trained ten.
     std::uint32_t experts_per_token{};
     // Banned words (--structured-output): each sequence keeps its recurrent state where a banned
@@ -120,6 +132,9 @@ struct Piece {
 class Executor {
 public:
     static constexpr std::uint32_t kMaxLogitRows = 256;
+    // A round's verification that reads the fixed weights once for its requests
+    // (Options::shared_rows).
+    static constexpr std::uint32_t kMaxSharedRows = 16;
     Executor(const Model& model, DeviceContext& device, Options options);
     ~Executor();
     const Options& options() const;
@@ -205,8 +220,12 @@ public:
 
     std::uint32_t draft_tokens() const { return options().mtp_tokens; }
 
+    // `steps` drafts after each anchor and their probabilities, a sequence's side by side. With a
+    // floor the chain ends once every row holds a draft at or below it (`joint`: whose probability
+    // times those of the drafts before it is); the drafts after are 0 with probability 0.
     void draft(std::span<const std::uint32_t> slots, std::span<const int> anchors,
-               std::uint32_t steps, std::span<int> drafts, std::span<float> confidence);
+               std::uint32_t steps, std::span<int> drafts, std::span<float> confidence,
+               float floor = 0.0F, bool joint = false);
 
     std::uint32_t verify_tokens() const {
         return std::max({options().lookup_tokens, options().mtp_tokens, options().ngram_tokens});

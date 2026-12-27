@@ -169,6 +169,8 @@ MoeLaunch moe_launcher(GgmlType type) {
     case GgmlType::TQP5: return moe_launch<GGML_TYPE_TQP5>;
     case GgmlType::TQP6: return moe_launch<GGML_TYPE_TQP6>;
     case GgmlType::TQP7: return moe_launch<GGML_TYPE_TQP7>;
+    case GgmlType::T3_2:
+        return moe_launch<GGML_TYPE_T3_2>;
     case GgmlType::PTQ1_0: break; // dense products only
     }
     throw std::invalid_argument("gguf moe product: unsupported block type");
@@ -209,6 +211,8 @@ Fn decode_launcher(GgmlType type) {
     case GgmlType::TQP5: return Pick<GGML_TYPE_TQP5>::launch;
     case GgmlType::TQP6: return Pick<GGML_TYPE_TQP6>::launch;
     case GgmlType::TQP7: return Pick<GGML_TYPE_TQP7>::launch;
+    case GgmlType::T3_2:
+        return Pick<GGML_TYPE_T3_2>::launch;
     case GgmlType::PTQ1_0: break; // dense products only
     }
     throw std::invalid_argument("gguf moe decode: unsupported block type");
@@ -225,6 +229,11 @@ struct PickDown {
 template <ggml_type type>
 struct PickPrep {
     static constexpr auto launch = &moe_decode_prep_launch<type>;
+};
+
+template <ggml_type type>
+struct PickWide {
+    static constexpr auto launch = &moe_decode_wide_fits<type>;
 };
 
 // One block: the pairs of each expert counted, scanned into bounds, then placed. The experts with
@@ -452,7 +461,9 @@ VectorLaunch vector_launch(GgmlType type) {
     case GgmlType::TQK7:
     case GgmlType::TQP5:
     case GgmlType::TQP6:
-    case GgmlType::TQP7: break; // routed experts only
+    case GgmlType::TQP7:
+    case GgmlType::T3_2:
+        break; // routed experts only
     }
     throw std::invalid_argument("gguf vector product: unsupported block type");
 }
@@ -807,7 +818,9 @@ void dispatch_dequantize(GgmlType type, const void* weight, std::int64_t row_byt
     case GgmlType::TQK7:
     case GgmlType::TQP5:
     case GgmlType::TQP6:
-    case GgmlType::TQP7: break; // routed experts only
+    case GgmlType::TQP7:
+    case GgmlType::T3_2:
+        break; // routed experts only
     }
     throw std::invalid_argument("gguf dequantize: unsupported block type");
 }
@@ -850,12 +863,14 @@ BlockShape block_shape(GgmlType type) {
     case GgmlType::TQP5: return {128, 42};
     case GgmlType::TQP6: return {128, 50};
     case GgmlType::TQP7: return {128, 58};
+    case GgmlType::T3_2:
+        return {512, 108};
     }
     throw std::invalid_argument("gguf: unsupported block type");
 }
 
 bool has_matrix_kernel(GgmlType type) {
-    return type != GgmlType::IQ1_M && type != GgmlType::MXFP4 && !is_trellis(type);
+    return type != GgmlType::IQ1_M && type != GgmlType::MXFP4 && !is_expert_only(type);
 }
 
 int multiprocessor_count() { return detail::device_facts().sm_count; }
@@ -1258,6 +1273,10 @@ void moe_decode_prep(GgmlType type, const MoeDecodePrepArgs& args, cudaStream_t 
     }
     detail::decode_launcher<void (*)(const MoeDecodePrepArgs&, cudaStream_t), detail::PickPrep>(
         type)(args, stream);
+}
+
+bool moe_decode_wide(GgmlType down_type, int width) {
+    return detail::decode_launcher<bool (*)(int), detail::PickWide>(down_type)(width);
 }
 
 void moe_vector_swiglu_pair(GgmlType gate_type, GgmlType up_type, const MoeTable& gate,
@@ -1734,6 +1753,7 @@ std::size_t matrix_fixup_bytes(GgmlType type, int rows, int columns, int k) {
     case GgmlType::TQP5:
     case GgmlType::TQP6:
     case GgmlType::TQP7:
+    case GgmlType::T3_2:
     case GgmlType::MXFP4: break;
     }
     throw std::invalid_argument("gguf matrix product: no integer kernel for this block type");
@@ -1836,9 +1856,8 @@ bool moe_matrix_supported(GgmlType type, int rows, int k, bool tail, bool a4) {
         return detail::moe_matrix_fits_impl<GGML_TYPE_NVFP4, GGML_PREC_Q4>(rows, k, tail);
     }
     if (moe_matrix_sm70()) {
-        return (has_matrix_kernel(type) || type == GgmlType::MXFP4 || is_trellis(type)) && rows > 0 &&
-               rows % 32 == 0 && k > 0 &&
-               k % block_shape(type).elements == 0;
+        return (has_matrix_kernel(type) || type == GgmlType::MXFP4 || is_expert_only(type)) &&
+               rows > 0 && rows % 32 == 0 && k > 0 && k % block_shape(type).elements == 0;
     }
 #define NINFER_GGUF_MOE_FITS_CASE(NAME)                                                            \
     case GgmlType::NAME:                                                                           \
@@ -1869,6 +1888,7 @@ bool moe_matrix_supported(GgmlType type, int rows, int k, bool tail, bool a4) {
         NINFER_GGUF_MOE_FITS_CASE(TQP5);
         NINFER_GGUF_MOE_FITS_CASE(TQP6);
         NINFER_GGUF_MOE_FITS_CASE(TQP7);
+        NINFER_GGUF_MOE_FITS_CASE(T3_2);
         NINFER_GGUF_MOE_FITS_CASE(IQ4_NL);
         NINFER_GGUF_MOE_FITS_CASE(IQ4_XS);
         NINFER_GGUF_MOE_FITS_CASE(NVFP4);
@@ -2049,7 +2069,9 @@ constexpr MoeRouteFit kMoeRouteFits[] = {
 } // namespace
 
 double moe_vector_matrix_ratio(GgmlType type, int k, std::int64_t pairs, std::int64_t experts) {
-    if (!has_matrix_kernel(type) && type != GgmlType::IQ1_M && !is_trellis(type)) { return 0.0; }
+    if (!has_matrix_kernel(type) && type != GgmlType::IQ1_M && !is_expert_only(type)) {
+        return 0.0;
+    }
     const MoeRouteFit* below = nullptr;
     const MoeRouteFit* above = nullptr;
     for (const MoeRouteFit& fit : kMoeRouteFits) {
@@ -2135,6 +2157,7 @@ void moe_matrix_product(GgmlType type, const MoeTable& table, const MoeRouting& 
             NINFER_GGUF_MOE_SM70_CASE(TQP5);
             NINFER_GGUF_MOE_SM70_CASE(TQP6);
             NINFER_GGUF_MOE_SM70_CASE(TQP7);
+            NINFER_GGUF_MOE_SM70_CASE(T3_2);
         case GgmlType::IQ1_M:
         case GgmlType::PTQ1_0:
             break;
@@ -2182,6 +2205,7 @@ void moe_matrix_product(GgmlType type, const MoeTable& table, const MoeRouting& 
         NINFER_GGUF_MOE_MATRIX_CASE(TQP5);
         NINFER_GGUF_MOE_MATRIX_CASE(TQP6);
         NINFER_GGUF_MOE_MATRIX_CASE(TQP7);
+        NINFER_GGUF_MOE_MATRIX_CASE(T3_2);
         NINFER_GGUF_MOE_MATRIX_CASE(IQ4_NL);
         NINFER_GGUF_MOE_MATRIX_CASE(IQ4_XS);
         NINFER_GGUF_MOE_MATRIX_CASE(NVFP4);

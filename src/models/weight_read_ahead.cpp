@@ -50,7 +50,7 @@ std::int64_t WeightSpans::bytes() const noexcept {
     return total;
 }
 
-WeightReadAhead::WeightReadAhead() {
+WeightReadAhead::WeightReadAhead(bool rejoins) : rejoins_(rejoins) {
     int device = 0;
     CUDA_CHECK(cudaGetDevice(&device));
     budget_ = ops::weight_read_ahead_budget(device);
@@ -89,6 +89,10 @@ bool WeightReadAhead::launch(const WeightSpans& spans, cudaStream_t stream) {
     if (kept == 0) { return false; }
     const unsigned id      = ++launches_;
     const std::size_t lane = id & 1u;
+    if (rejoins_ && forked_[lane]) {
+        CUDA_CHECK(cudaEventRecord(join_, lanes_[lane]));
+        CUDA_CHECK(cudaStreamWaitEvent(stream, join_));
+    }
     CUDA_CHECK(cudaEventRecord(fork_, stream));
     CUDA_CHECK(cudaStreamWaitEvent(lanes_[lane], fork_));
     ops::weight_read_ahead(spans.items.data(), kept, lanes_[lane],

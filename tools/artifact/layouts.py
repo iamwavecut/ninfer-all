@@ -8,15 +8,19 @@ roles to tensors.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import prod
+from math import gcd, prod
 import operator
 from types import MappingProxyType
 from typing import Sequence
 
 
 from .formats import (
+    CODE_ROW_FORMATS,
     ROW_BLOCK_FORMATS,
     GGUF_FORMATS,
+    TCQ_COLUMNS,
+    TRELLIS_FORMATS,
+    CodeRowFormat,
     RowBlockFormat,
     DirectFormat,
     Fp8RowFormat,
@@ -24,12 +28,14 @@ from .formats import (
     Nvfp4Format,
     NumericFormat,
     QuantFormat,
+    TrellisFormat,
     get_format,
 )
 
 PLANE_ALIGNMENT = 256
 K_ALIGNMENT = 128
 COLUMN_TILE_ROWS = 64
+TRELLIS_TILE_ROWS = 16
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,7 +107,7 @@ class RowInterleavedGeometry:
 
 
 CONTIGUOUS_LE_V1 = Layout(
-    "contiguous_le_v1", 256, frozenset(("bf16", "fp32", "int32", "fp16", "uint16"))
+    "contiguous_le_v1", 256, frozenset(("bf16", "fp32", "int32", "fp16", "uint16", "int8"))
 )
 ROW_SPLIT_K128_V1 = Layout(
     "row_split_k128_v1",
@@ -124,6 +130,9 @@ ROW_INTERLEAVED_V1 = Layout(
 GGUF_BLOCKS_V1 = Layout("gguf_blocks_v1", 256, frozenset(GGUF_FORMATS))
 ROW_BLOCKS_V1 = Layout("row_blocks_v1", 256, frozenset(ROW_BLOCK_FORMATS))
 COLUMN_TILES_M64_V1 = Layout("column_tiles_m64_v1", 256, frozenset(("gguf_mxfp4",)))
+TRELLIS_TILES_M16_V1 = Layout("trellis_tiles_m16_v1", 256, frozenset(TRELLIS_FORMATS))
+
+CODE_ROWS_V1 = Layout("code_rows_v1", 256, frozenset(CODE_ROW_FORMATS))
 
 LAYOUTS = MappingProxyType(
     {
@@ -137,6 +146,8 @@ LAYOUTS = MappingProxyType(
             GGUF_BLOCKS_V1,
             ROW_BLOCKS_V1,
             COLUMN_TILES_M64_V1,
+            TRELLIS_TILES_M16_V1,
+            CODE_ROWS_V1,
         )
     }
 )
@@ -337,6 +348,59 @@ def column_tiles_geometry(
     return geometry
 
 
+def trellis_tiles_geometry(
+    format: str | TrellisFormat, shape: Sequence[int]
+) -> RowScaleGeometry:
+    """The tiles of 16 rows together, first column to last, then one BF16 norm per row."""
+    spec = _format(format)
+    if not isinstance(spec, TrellisFormat):
+        raise ValueError("trellis_tiles_m16_v1 requires an STQ format")
+    n, k = _shape(shape, rank=2)
+    # A row's share of its tiles is whole bytes: at 1.75 bits, of two tiles.
+    columns = max(TRELLIS_TILE_ROWS, 128 // gcd(128, spec.rate))
+    if n % TRELLIS_TILE_ROWS or k % columns:
+        raise ValueError(
+            f"trellis_tiles_m16_v1 requires N divisible by {TRELLIS_TILE_ROWS} and K by "
+            f"{columns} in {spec.name}, got {(n, k)}"
+        )
+    code_plane_bytes = n * spec.row_bytes(k)
+    scale_plane_offset = align_up(code_plane_bytes, 256)
+    return RowScaleGeometry(
+        n=n,
+        k=k,
+        code_plane_bytes=code_plane_bytes,
+        scale_plane_offset=scale_plane_offset,
+        scale_plane_bytes=n * 2,
+        payload_bytes=scale_plane_offset + n * 2,
+    )
+
+
+def code_rows_geometry(
+    format: str | CodeRowFormat, shape: Sequence[int]
+) -> RowScaleGeometry:
+    """Every row's codes, then every row's FP16 scales."""
+    spec = _format(format)
+    if not isinstance(spec, CodeRowFormat):
+        raise ValueError("code_rows_v1 requires an nf or tcq format")
+    n, k = _shape(shape, rank=2)
+    columns = spec.group_size or TCQ_COLUMNS
+    # Rows of whole 32-bit words: at 1.25 and 1.75 bits, of two trellises.
+    if k % columns or k * spec.rate % 128:
+        raise ValueError(f"code_rows_v1 requires K divisible by {columns} and rows of whole 32-bit "
+                         f"words in {spec.name}, got K={k}")
+    code_plane_bytes = n * spec.row_bytes(k)
+    scale_plane_offset = align_up(code_plane_bytes, PLANE_ALIGNMENT)
+    scale_plane_bytes = n * spec.scales(k) * 2
+    return RowScaleGeometry(
+        n=n,
+        k=k,
+        code_plane_bytes=code_plane_bytes,
+        scale_plane_offset=scale_plane_offset,
+        scale_plane_bytes=scale_plane_bytes,
+        payload_bytes=scale_plane_offset + scale_plane_bytes,
+    )
+
+
 def _row_blocks_geometry(
     layout: str, spec: GgufFormat | RowBlockFormat, shape: Sequence[int]
 ) -> RowBlocksGeometry:
@@ -399,4 +463,8 @@ def encoded_size(
         return row_blocks_geometry(numeric_spec, shape).payload_bytes
     if layout_spec is COLUMN_TILES_M64_V1:
         return column_tiles_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is TRELLIS_TILES_M16_V1:
+        return trellis_tiles_geometry(numeric_spec, shape).payload_bytes
+    if layout_spec is CODE_ROWS_V1:
+        return code_rows_geometry(numeric_spec, shape).payload_bytes
     raise ValueError(f"unsupported tensor layout: {layout_spec.name!r}")

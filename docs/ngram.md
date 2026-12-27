@@ -97,7 +97,9 @@ faster on the six models measured; Gemma and Flint ran the tables only.
 A round in which at least one row has a copy proposal is a copy round and verifies at the ngram
 window; every other round keeps the neural drafter's own width, including the narrower widths
 adaptive MTP selects. In a multi-request copy round a row without a match verifies its neural
-proposal inside the wider round. The decode frame, replay records and target workspace are
+proposal inside the wider round. With adaptive MTP and several requests the Engine compares the
+tokens a copy round is expected to commit per second with those of the narrower widths, at which the
+copies are cut to the width, and takes the better one. The decode frame, replay records and target workspace are
 planned for the wider of the two windows, and a round packs its rows at the width it verified.
 DFlash and DFlash2 run the drafter in a multi-request copy round too, so a row without a match
 keeps its neural proposal, and retain an append buffer sized for the widest round: a neural round
