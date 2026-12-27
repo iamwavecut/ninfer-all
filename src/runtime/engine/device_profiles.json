@@ -4176,7 +4176,7 @@
         "gguf_moe_columns/q8_0/spread/fused": [[8, ""]],
         "gguf_moe_columns/q8_0/whole/fused": [[4, ""], [8, "one"]]
      }},
-    {"hardware_class": "nvidia-rtx-pro-4500-blackwell-sm120", "multiprocessors": 82, "origin": "built in: RTX PRO 4500 Blackwell at 200 W, 2026-11-23; ternary small-T 33-64 columns at 200 W, 2026-11-28; PTQ1_0 matrix, GGUF projection, hyper-connection, head, route and dense-row keys at 200 W, 2026-12-15; two full calibrations with CUDA 13.4 at 200 W, 2026-12-24",
+    {"hardware_class": "nvidia-rtx-pro-4500-blackwell-sm120", "multiprocessors": 82, "origin": "built in: RTX PRO 4500 Blackwell at 200 W, 2026-11-23; ternary small-T 33-64 columns at 200 W, 2026-11-28; PTQ1_0 matrix, GGUF projection, hyper-connection, head, route and dense-row keys at 200 W, 2026-12-15; two full calibrations with CUDA 13.4 at 200 W, 2026-12-24; gguf_moe_columns, moe_stq_rows, moe_tcq_rows keys at 200 W, 2026-12-27",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[8192, "16x1x32"], [1048576, ""]],
         "attn_i8_small/h24/int8/w2": [[1048576, ""]],
@@ -4518,7 +4518,15 @@
         "nvfp4_general_prefill/6656x19968": [[4096, ""]],
         "nvfp4_general_prefill/6656x4096": [[256, "packed"], [4096, ""]],
         "nvfp4_general_prefill/7168x5120": [[256, "packed"], [4096, ""]],
-        "nvfp4_general_prefill/8704x6656": [[4096, ""]]
+        "nvfp4_general_prefill/8704x6656": [[4096, ""]],
+        "gguf_moe_columns/t3_2/spread/down": [[8, ""]],
+        "gguf_moe_columns/t3_2/spread/fused": [[8, "one"]],
+        "gguf_moe_columns/t3_2/spread/up": [[8, "one"]],
+        "gguf_moe_columns/t3_2/whole/down": [[4, "one"], [8, ""]],
+        "gguf_moe_columns/t3_2/whole/fused": [[8, "one"]],
+        "gguf_moe_columns/t3_2/whole/up": [[8, "one"]],
+        "moe_stq_rows": [[512, ""], [1024, "simt"], [32768, ""]],
+        "moe_tcq_rows": [[16384, ""]]
      }},
     {"hardware_class": "nvidia-rtx-pro-5000-blackwell-sm120", "multiprocessors": 110, "origin": "built in: RTX PRO 5000 Blackwell at 300 W, 2026-11-23; ternary small-T 33-64 columns at 300 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows, PTQ1_0 matrix tiles at 300 W, 2026-12-07; GGUF projections, BF16 router and Q6 head at 300 W, 2026-12-14; gguf_grouped_columns keys from FutoTan's measurement, 2026-12-15; two full calibrations with CUDA 13.4 at 300 W, 2026-12-24",
      "routes": {
