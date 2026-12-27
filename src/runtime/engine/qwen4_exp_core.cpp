@@ -1482,7 +1482,6 @@ struct Qwen4ExpCore::Impl {
     // the idle one leaves the device.
     static constexpr std::size_t kRestTokens      = 32;
     static constexpr auto kRestAfter              = std::chrono::seconds(10);
-    static constexpr auto kPinAheadGrace          = std::chrono::milliseconds(50);
     // --prefix-cache-file: the store written at a clean stop and read at startup.
     std::filesystem::path cache_file;
     std::string cache_identity;
@@ -1622,14 +1621,12 @@ struct Qwen4ExpCore::Impl {
                 device);
             const std::uint64_t budget =
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
-            // The pages of two images of a whole context (where a prompt's turn closed and where
-            // its sequence ended, what a new request stores first), within a quarter of the
-            // budget, pinned now rather than while the request that displaces them waits. Without
-            // the memory, the store pins its pages as it needs them.
-            const std::uint64_t reserve = pin_images_ahead
-                ? std::min<std::uint64_t>(
-                      budget / 4, 2 * Store::page_rounded(i.executor->image_bytes(max_context)))
-                : 0;
+            // Pinned now rather than while the request that displaces them waits. Without the
+            // memory, the store pins its pages as it needs them.
+            const std::uint64_t reserve =
+                pin_images_ahead
+                    ? Store::start_reserve(budget, i.executor->image_bytes(max_context))
+                    : 0;
             const std::string profile = profile_name(options);
             auto* executor            = i.executor.get();
             store.configure(
@@ -1834,7 +1831,7 @@ struct Qwen4ExpCore::Impl {
                     return stopping || !pending.empty() || any_active() || session.tasks.pending();
                 };
                 if (!ready() && pin_images_ahead && store.pins_ahead() &&
-                    !queue_cv.wait_for(lock, kPinAheadGrace, ready)) {
+                    !queue_cv.wait_for(lock, Store::kPinAheadGrace, ready)) {
                     lock.unlock();
                     store.pin_ahead();
                     continue;
@@ -1863,17 +1860,12 @@ struct Qwen4ExpCore::Impl {
                 // can take as long as the whole prompt.
                 if (admit()) {
                     if (pin_images_ahead && reuse_prefixes && slots.size() > 1) {
-                        // Each reusable sequence can displace a turn boundary and an endpoint.
-                        // Grow on demand, within the same quarter of the host budget as at startup.
-                        const auto count = std::ranges::count_if(slots, [](const Slot& slot) {
-                            return slot.request && slot.request->reusable;
-                        });
-                        if (count > 1) {
-                            const auto image =
-                                Store::page_rounded(instance.executor->image_bytes(max_context));
-                            store.grow_reserve(std::min<std::uint64_t>(
-                                store.host_budget() / 4, 2 * count * image));
-                        }
+                        store.grow_for(std::ranges::count_if(slots,
+                                                             [](const Slot& slot) {
+                                                                 return slot.request &&
+                                                                        slot.request->reusable;
+                                                             }),
+                                       instance.executor->image_bytes(max_context));
                     }
                     publish_stats();
                 }
