@@ -15,7 +15,14 @@ Several build directories are checked together, and a translation unit whose com
 between them only in the build directory and the architecture numbers (`sm_86`, `compute_86`) is
 compiled once: its host code differs only in __CUDA_ARCH_LIST__, which no host code reads.
 
+With --changed-since REVISION only the translation units that the changes since it reach are
+compiled: those whose source or an included file changed (the include graph of
+.github/scripts/change_scopes.py) and, with --base-build, a build directory configured from that
+revision, those whose command or generated source differs there. Without --base-build a change of
+the CMake files selects everything.
+
 usage: check-host-compile.py BUILD_DIR... [--jobs N] [--shard I/N] [--filter REGEX]
+                             [--changed-since REVISION [--base-build DIR]]
 
 NINFER_HOST_CHECK_TRACE=REGEX prints the dryrun of the .cu sources it matches.
 """
@@ -32,6 +39,9 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / ".github" / "scripts"))
+import change_scopes
 
 WINDOWS = os.name == "nt"
 # Where cicc writes the module id (CUDA 12), cudafe++ only reads an identifier from it.
@@ -130,13 +140,16 @@ def tool_name(command):
     return Path(first.group(1)).name.lower() if first else ""
 
 
-def host_key(entry, build_dir):
+def host_key(entry, build_dir, source_dir=None):
     """What decides a translation unit's host code: its source and its command, less the build
-    directory and the architecture numbers."""
+    directory, the checkout (with source_dir) and the architecture numbers."""
+    places = [(build_dir, "<build>")] + ([(source_dir, "<source>")] if source_dir else [])
+
     def relative(text):
-        for spelling in {str(build_dir), build_dir.as_posix()}:
-            text = re.sub(re.escape(spelling), "<build>", text,
-                          flags=re.IGNORECASE if WINDOWS else 0)
+        for place, name in places:
+            for spelling in {str(place), place.as_posix()}:
+                text = re.sub(re.escape(spelling), lambda _: name, text,
+                              flags=re.IGNORECASE if WINDOWS else 0)
         return text
 
     return relative(entry["file"]), ARCH_TOKEN.sub(r"\1_*", relative(entry_command(entry)))
@@ -183,6 +196,69 @@ def load_entries(build_dirs):
     return entries, total
 
 
+def source_directory(build_dir):
+    """The checkout a build directory was configured from."""
+    cache = (build_dir / "CMakeCache.txt").read_text(errors="replace")
+    return Path(re.search(r"^CMAKE_HOME_DIRECTORY:INTERNAL=(.+)$", cache, re.M).group(1).strip())
+
+
+def below(path, directory):
+    """`path` relative to `directory` as a POSIX path, or None outside it."""
+    path, directory = Path(path).as_posix(), directory.as_posix().rstrip("/") + "/"
+    same = path[:len(directory)].lower() == directory.lower() if WINDOWS else path.startswith(directory)
+    return path[len(directory):] if same else None
+
+
+def changed_entries(entries, build_dirs, revision, base_build):
+    """The translation units that the changes since `revision` reach."""
+    source = source_directory(build_dirs[0])
+    changed = subprocess.run(
+        ["git", "-C", str(source), "diff", "--name-only", "--no-renames", "-z", revision, "HEAD"],
+        check=True, stdout=subprocess.PIPE).stdout.decode()
+    changed = [change_scopes.HOST_DATA.get(path, path) for path in changed.split("\0") if path]
+    configured = any(path.endswith((".cmake", "CMakeLists.txt")) for path in changed)
+    if any(map(change_scopes.reaches_every_unit, changed)) or (configured and not base_build):
+        return entries
+    reached = change_scopes.reached_sources(
+        changed, change_scopes.include_lines(change_scopes.CI_ROOTS, source))
+    names = {}
+    for path in reached:
+        names.setdefault(path.rsplit("/", 1)[-1], []).append(path)
+    commands = None
+    if base_build:
+        base_source = source_directory(base_build)
+        commands = {host_key(entry, base_build, base_source): entry["file"] for entry in
+                    json.loads((base_build / "compile_commands.json").read_text())}
+
+    def generated(file, before):
+        """Whether a source written by CMake differs from the revision's or includes a reached file."""
+        text = Path(file).read_bytes()
+        if before is None:
+            if any(path.endswith(".in") for path in reached):
+                return True
+        elif not Path(before).is_file() or Path(before).read_bytes() != text:
+            return True
+        included = re.findall(r'^\s*#\s*include\s*["<]([^">]+)', text.decode(errors="replace"), re.M)
+        return any(path == name or path.endswith("/" + name) for name in included
+                   for path in names.get(name.rsplit("/", 1)[-1], ()))
+
+    selected = []
+    for entry in entries:
+        build_dir = next(d for d in build_dirs if Path(entry["directory"]).resolve() == d)
+        before = None
+        if commands is not None:
+            before = commands.get(host_key(entry, build_dir, source))
+            if before is None:
+                selected.append(entry)
+                continue
+        if below(entry["file"], build_dir) is not None:
+            if generated(entry["file"], before):
+                selected.append(entry)
+        elif below(entry["file"], source) in reached:
+            selected.append(entry)
+    return selected
+
+
 class Checker:
     def __init__(self, work, fatbin_template):
         self.work = work
@@ -195,7 +271,10 @@ class Checker:
     def check_cu(self, entry, index):
         keep = self.work / f"tu{index}"
         keep.mkdir(parents=True, exist_ok=True)
-        command = entry_command(entry) + f' --dryrun --keep --keep-dir "{keep}"'
+        # --threads (ninfer_cuda_threaded_units) concerns device code only, and with it the dryrun
+        # redirects each step's errors to a file of nvcc's own.
+        command = re.sub(r"\s--threads[= ]\d+", "", entry_command(entry))
+        command += f' --dryrun --keep --keep-dir "{keep}"'
         status, output = run(command, entry["directory"])
         if status != 0:
             return status, "nvcc --dryrun failed:\n" + output
@@ -272,14 +351,26 @@ def main():
     parser.add_argument("--shard", type=shard, default=(1, 1),
                         help="check only every N-th source, from the I-th")
     parser.add_argument("--filter", default=None, help="only sources matching this regex")
+    parser.add_argument("--changed-since", metavar="REVISION",
+                        help="only the translation units that the changes since this commit reach")
+    parser.add_argument("--base-build", type=Path, metavar="DIR",
+                        help="that commit's configured build directory, for changes of CMake files")
     args = parser.parse_args()
 
-    entries, total = load_entries([d.resolve() for d in args.build_dirs])
+    build_dirs = [d.resolve() for d in args.build_dirs]
+    entries, total = load_entries(build_dirs)
+    if args.changed_since:
+        entries = changed_entries(entries, build_dirs, args.changed_since,
+                                  args.base_build.resolve() if args.base_build else None)
     if args.filter:
         entries = [e for e in entries if re.search(args.filter, e["file"])]
     distinct = len(entries)
     index, count = args.shard
     entries = entries[index - 1::count]
+    if not entries:
+        print(f"The changes reach no translation unit of this shard ({total} in {len(build_dirs)} "
+              "build(s)).")
+        return 0
     work = Path(tempfile.mkdtemp(prefix="ninfer-host-check-"))
     started = time.monotonic()
     try:
@@ -308,7 +399,7 @@ def main():
     cu = sum(e["file"].endswith(".cu") for e in entries)
     print(f"{len(entries) - len(failures)} of {len(entries)} translation units ({cu} .cu) "
           f"compile on the host in {time.monotonic() - started:.0f} s; shard {index}/{count} of "
-          f"{distinct} distinct among {total} in {len(args.build_dirs)} build(s)")
+          f"{distinct} selected among {total} in {len(args.build_dirs)} build(s)")
     return 1 if failures else 0
 
 

@@ -204,7 +204,12 @@ route catalog and built-in profile of its own single-architecture build. The rou
 digest are per tier (`calibration_route_catalog`), so a calibrated profile entry applies to the
 same card in any build that runs it on the same tier. `DeviceContext` admits ranks of different
 compute capabilities when each runs the build's code ([pipeline stages](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html)).
-Compile time and binary size grow with the number of architectures.
+Compile time and binary size grow with the number of architectures. The units that take longest
+compile their architectures side by side, on up to four threads (`ninfer_cuda_threaded_units` in
+`cmake/NinferTargets.cmake`, nvcc's `--threads`), so that none of them ends the build alone. A
+kernel that one architecture never launches may leave its body out of that image, as the GGUF
+vector products unrolled for a fixed width do from `sm_90` on (`kVecStaticUnused` in
+`src/ops/linear/gguf/ggml_bridge_vec.cuh`).
 
 Most objects carry machine code for each listed architecture. A card of `sm_89`
 runs `sm_86` code, and the compiler emits the same instructions for both except where a kernel

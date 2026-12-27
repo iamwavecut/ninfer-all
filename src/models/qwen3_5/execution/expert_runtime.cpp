@@ -37,6 +37,14 @@ NativeExpertRuntime::NativeExpertRuntime(const Model& model, DeviceContext& devi
         std::copy(layer.delivery.aliases.begin(), layer.delivery.aliases.end(), cpu_layer.aliases.begin());
         cpu_layers.at(layer.rank).push_back(cpu_layer);
     }
+    in_memory_ = std::all_of(source.layers.begin(), source.layers.end(), [](const auto& layer) {
+        return std::all_of(layer.delivery.experts.begin(), layer.delivery.experts.end(),
+                           [](const auto& blobs) {
+                               return std::all_of(blobs.begin(), blobs.end(), [](const auto& blob) {
+                                   return blob.pinned != nullptr;
+                               });
+                           });
+    });
     ranks_.resize(device.size());
     cpu_.resize(device.size());
     delivered_experts_.assign(device.size(), 0);
@@ -142,6 +150,13 @@ ExpertDeliveryMemory NativeExpertRuntime::memory(std::size_t rank) const noexcep
 void NativeExpertRuntime::check() const {
     for (const auto& rank : ranks_) { if (rank) { rank->check(); } }
 }
+
+void NativeExpertRuntime::settle() {
+    for (auto& rank : ranks_) {
+        if (rank) { rank->settle(); }
+    }
+}
+
 void NativeExpertRuntime::drain() {
     for (const auto& rank : ranks_) { if (rank) { rank->drain(); } }
 }
@@ -168,6 +183,9 @@ std::uint64_t NativeExpertRuntime::grow_cache() {
     return ranks_.front()->grow_cache();
 }
 
+std::uint64_t NativeExpertRuntime::growable_bytes() const {
+    return elastic_ ? ranks_.front()->growable_bytes() : 0;
+}
 std::uint64_t NativeExpertRuntime::give_way(std::uint64_t bytes) {
     if (!elastic_ || !ranks_.front()) { throw std::logic_error("native expert cache is not elastic"); }
     return ranks_.front()->give_way(bytes);

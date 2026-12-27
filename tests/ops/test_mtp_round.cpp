@@ -31,6 +31,7 @@ int run_case(int k, int proposal_k, const std::vector<std::int32_t>& accepted) {
     std::vector<std::int32_t> licensed(static_cast<std::size_t>(batch));
     std::vector<std::int32_t> rope_deltas(static_cast<std::size_t>(batch));
     std::vector<std::int32_t> expected_alignment(static_cast<std::size_t>(T * batch));
+    std::vector<std::int32_t> expected_columns(static_cast<std::size_t>(T * batch));
     std::vector<std::int32_t> expected_extents(static_cast<std::size_t>(batch));
     const int steps = std::max(proposal_k - 1, 1);
     std::vector<std::int32_t> expected_positions(static_cast<std::size_t>(batch * steps));
@@ -52,6 +53,11 @@ int run_case(int k, int proposal_k, const std::vector<std::int32_t>& accepted) {
                 j < accepted[static_cast<std::size_t>(b)]
                     ? verify[static_cast<std::size_t>(b * T + j + 1)]
                     : anchors[static_cast<std::size_t>(b)];
+        }
+        for (int j = 0; j < T; ++j) {
+            const int live = licensed[static_cast<std::size_t>(b)];
+            expected_columns[static_cast<std::size_t>(b * T + j)] =
+                frontiers[static_cast<std::size_t>(b)] - live + std::min(j, live - 1);
         }
         const int budget_extent = std::max(
             budgets[static_cast<std::size_t>(b)] - licensed[static_cast<std::size_t>(b)] - 1, 0);
@@ -76,11 +82,13 @@ int run_case(int k, int proposal_k, const std::vector<std::int32_t>& accepted) {
     DeviceBuffer d_licensed    = to_device(licensed);
     DeviceBuffer d_rope_deltas = to_device(rope_deltas);
     GuardedDeviceBuffer d_alignment(expected_alignment.size() * sizeof(std::int32_t));
+    GuardedDeviceBuffer d_columns(expected_columns.size() * sizeof(std::int32_t));
     GuardedDeviceBuffer d_extents(expected_extents.size() * sizeof(std::int32_t));
     GuardedDeviceBuffer d_positions(expected_positions.size() * sizeof(std::int32_t));
     GuardedDeviceBuffer d_rope_positions(expected_rope_positions.size() * sizeof(std::int32_t));
     GuardedDeviceBuffer d_valid(expected_valid.size() * sizeof(std::int32_t));
     d_alignment.fill(0xcd);
+    d_columns.fill(0xcd);
     d_extents.fill(0xcd);
     d_positions.fill(0xcd);
     d_rope_positions.fill(0xcd);
@@ -94,12 +102,13 @@ int run_case(int k, int proposal_k, const std::vector<std::int32_t>& accepted) {
     Tensor t_licensed(d_licensed.p, DType::I32, {batch});
     Tensor t_rope_deltas(d_rope_deltas.p, DType::I32, {batch});
     Tensor t_alignment(d_alignment.data(), DType::I32, {T, batch});
+    Tensor t_columns(d_columns.data(), DType::I32, {T, batch});
     Tensor t_extents(d_extents.data(), DType::I32, {batch});
     Tensor t_positions(d_positions.data(), DType::I32, {batch, steps});
     Tensor t_rope_positions(d_rope_positions.data(), DType::I32, {batch, steps});
     Tensor t_valid(d_valid.data(), DType::I32, {batch, steps});
     ops::mtp_prepare_next_round(t_verify, t_anchors, t_accepted, t_frontiers, t_budgets, t_licensed,
-                                t_rope_deltas, t_alignment, t_extents, t_positions,
+                                t_rope_deltas, t_alignment, t_columns, t_extents, t_positions,
                                 t_rope_positions, t_valid, proposal_k, max_context, nullptr);
     cuda_synchronize();
 
@@ -110,9 +119,9 @@ int run_case(int k, int proposal_k, const std::vector<std::int32_t>& accepted) {
             bool rejected = false;
             try {
                 ops::mtp_prepare_next_round(t_verify, t_anchors, t_accepted, t_frontiers, t_budgets,
-                                            t_licensed, t_rope_deltas, t_alignment, t_extents,
-                                            t_positions, t_rope_positions, t_valid, invalid_limit,
-                                            max_context, nullptr);
+                                            t_licensed, t_rope_deltas, t_alignment, t_columns,
+                                            t_extents, t_positions, t_rope_positions, t_valid,
+                                            invalid_limit, max_context, nullptr);
             } catch (const std::invalid_argument&) { rejected = true; }
             if (!rejected) { ++invalid_failures; }
         }
@@ -122,9 +131,9 @@ int run_case(int k, int proposal_k, const std::vector<std::int32_t>& accepted) {
             bool rejected = false;
             try {
                 ops::mtp_prepare_next_round(invalid, t_anchors, t_accepted, t_frontiers, t_budgets,
-                                            t_licensed, t_rope_deltas, t_alignment, t_extents,
-                                            t_positions, t_rope_positions, t_valid, proposal_k,
-                                            max_context, nullptr);
+                                            t_licensed, t_rope_deltas, t_alignment, t_columns,
+                                            t_extents, t_positions, t_rope_positions, t_valid,
+                                            proposal_k, max_context, nullptr);
             } catch (const std::invalid_argument&) { rejected = true; }
             if (!rejected) { ++invalid_failures; }
         }
@@ -135,6 +144,9 @@ int run_case(int k, int proposal_k, const std::vector<std::int32_t>& accepted) {
         verify_exact((label + " alignment").c_str(),
                      from_device<std::int32_t>(d_alignment.data(), expected_alignment.size()),
                      expected_alignment);
+    failures += verify_exact((label + " alignment positions").c_str(),
+                             from_device<std::int32_t>(d_columns.data(), expected_columns.size()),
+                             expected_columns);
     failures += verify_exact((label + " next extents").c_str(),
                              from_device<std::int32_t>(d_extents.data(), expected_extents.size()),
                              expected_extents);
@@ -150,6 +162,7 @@ int run_case(int k, int proposal_k, const std::vector<std::int32_t>& accepted) {
                              from_device<std::int32_t>(d_valid.data(), expected_valid.size()),
                              expected_valid);
     failures += d_alignment.verify_guards((label + " alignment guards").c_str());
+    failures += d_columns.verify_guards((label + " alignment position guards").c_str());
     failures += d_extents.verify_guards((label + " extent guards").c_str());
     failures += d_positions.verify_guards((label + " position guards").c_str());
     failures += d_rope_positions.verify_guards((label + " rope position guards").c_str());

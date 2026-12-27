@@ -547,6 +547,7 @@ void ProgramImpl::prepare_graphs() {
     const auto prepare_profile = [&](const DecodeGraphProfile& profile) {
         prepare_representative(profile.min_execution_frontier, profile.batch_size,
                                profile.verify_window);
+        if (experts) { experts->settle(); }
     };
     const auto untimed = [](const DecodeGraphProfile&, double) {};
     if (!ordinary_graphs.profiles.empty()) {

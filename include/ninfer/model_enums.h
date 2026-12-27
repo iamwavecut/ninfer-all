@@ -35,6 +35,7 @@ enum class SpeculativeBackend : std::uint8_t {
     DSpark, // the release's DSpark drafter (DeepSeek-V4.1, Inkling 2)
     DSpine, // a standalone DSpine drafter artifact (SpeculativeOptions::draft_model)
     DMtp, // Qwen4-35B-A3B MTP followed by a standalone DMTP block
+    DFly2, // the DFly2 draft model of a Hy4-Flash artifact
 };
 
 // How many of its drafts an MTP round verifies: always all of them, or a width the Engine adapts
@@ -86,12 +87,10 @@ enum class ExpertResidency : std::uint8_t {
 
 // Whether decode replays CUDA Graphs.
 enum class CudaGraphMode : std::uint8_t {
-    // Graphs, except where a device's copies queue behind one another (WDDM: Windows, WSL2) and
-    // Qwen3.5 MoE, Gemma 4, Flint, DeepSeek-V4.1-Flash or Inkling 2 keep their routed experts in
-    // host memory or on disk: those passes run eagerly and wait for the experts on the host.
-    // Startup resolves it to On or Off (Engine::options()).
+    // Graphs. Startup resolves it to On, or to Off where the model runs none (Engine::options()).
     Auto,
-    // Graphs for every model and placement.
+    // As Auto, and Qwen4-35B-A3B's experts split between the GPU and the host keep their per-layer
+    // staging, whatever the cache holds.
     On,
     // Eager decode.
     Off,

@@ -3,7 +3,7 @@
 // Tencent Hy4-Flash (HYV4FlashForCausalLM): immutable model loaded from a v3 artifact.
 // Matrices stay in their stored GGUF blocks (or BF16 where unquantized); vectors are FP32.
 // Routed experts may be device-resident, divided over devices (--tensor-parallel), or streamed
-// from pinned host memory / files (ExpertDelivery).
+// from pinned host memory / files (ExpertDelivery), which the executor may divide too.
 
 #include "artifact/materializer.h"
 #include "core/device.h"
@@ -43,7 +43,11 @@ struct IhcSiteWeights {
 struct AttentionWeights {
     WeightId q_a, q_a_norm, q_b;
     WeightId kv_a_mqa, kv_a_norm;
-    WeightId k_b, v_b;
+    // Each head's keys as [kv_lora][qk_nope] and its values as [v_dim][kv_lora], a matrix each, or
+    // in `kv_b`, with STQ rows, the checkpoint's own: a head's [qk_nope][kv_lora] key rows and then
+    // its value rows, whose input is the latent in the basis `kv_basis`.
+    std::optional<WeightId> k_b, v_b, kv_b;
+    std::optional<qwen3_5::RpbhUse> kv_basis;
     WeightId gate, output, sinks;
 };
 
@@ -81,8 +85,29 @@ struct LayerWeights {
 
 struct TextWeights {
     WeightId token_embedding, output_head, final_norm;
+    std::optional<qwen3_5::RpbhUse> token_basis; // of STQ rows
     WeightId hc_head_fn, hc_head_base, hc_head_scale;
     std::vector<LayerWeights> layers;
+};
+
+struct Dfly2LayerWeights {
+    WeightId input_norm, post_attention_norm, ffn_norm;
+    WeightId q_a, q_a_norm, q_b, kv_a_mqa, kv_a_norm, gate, output, sinks;
+    // A head's key rows, then its value rows, STQ or BF16, over latents in the basis of the target
+    // layer's cache.
+    WeightId kv_b;
+    std::optional<qwen3_5::RpbhUse> kv_basis;
+    WeightId mlp_gate, mlp_up, mlp_down;
+};
+
+// The draft model (LoadOptions::dfly2). Token table and output head are the target's.
+struct Dfly2Weights {
+    WeightId embedding_norm, hidden_norm, projection, gates; // of the target's state
+    std::vector<Dfly2LayerWeights> layers;
+    WeightId final_norm;
+    WeightId pair_hidden_norm, pair_embedding_norm; // of the logit correction
+    WeightId correction_gate, correction_up, correction_down, slot_scale, correction_output;
+    WeightId confidence, confidence_bias;
 };
 
 struct LoadOptions {
@@ -99,6 +124,8 @@ struct LoadOptions {
     std::vector<std::vector<std::uint64_t>> expert_counts;
     bool load_engram = true;
     std::filesystem::path engram_table;
+    bool host_embedding = false; // the token table in mapped host memory, read over the bus
+    bool dfly2          = false; // the artifact's draft model too, on the first device
 };
 
 class Model {
@@ -109,6 +136,11 @@ public:
 
     [[nodiscard]] const TextConfig& config() const noexcept { return config_; }
     [[nodiscard]] const TextWeights& weights() const noexcept { return weights_; }
+    // The draft model, with LoadOptions::dfly2.
+    [[nodiscard]] const std::optional<Dfly2Config>& dfly2_config() const noexcept {
+        return dfly2_config_;
+    }
+    [[nodiscard]] const std::optional<Dfly2Weights>& dfly2() const noexcept { return dfly2_; }
     [[nodiscard]] ExpertResidency expert_residency() const noexcept { return expert_residency_; }
     [[nodiscard]] bool expert_parallel() const noexcept { return !expert_owners_.empty(); }
     [[nodiscard]] std::span<const std::uint32_t> experts_held(std::size_t block,
@@ -150,6 +182,8 @@ private:
     artifact::MaterializedArtifact backing_;
     TextConfig config_;
     TextWeights weights_;
+    std::optional<Dfly2Config> dfly2_config_;
+    std::optional<Dfly2Weights> dfly2_;
     std::vector<BoundWeight> bound_;
     qwen3_5::AuxiliaryReplicas replicas_; // of the STQ input bases, for the other ranks' experts
     FrontendResources resources_;
@@ -163,6 +197,8 @@ private:
 };
 
 [[nodiscard]] bool is_hy4_flash(const artifact::Reader& reader);
+// Whether the artifact carries the draft model.
+[[nodiscard]] bool has_dfly2(const artifact::Reader& reader);
 
 [[nodiscard]] std::unique_ptr<Model> load_model(const artifact::Reader& reader,
                                                 const LoadOptions& options, DeviceContext& device,
@@ -171,6 +207,8 @@ private:
 [[nodiscard]] std::vector<double> default_expert_split(const artifact::Reader& reader,
                                                        std::span<const std::uint64_t> free_bytes,
                                                        std::span<const double> speed,
-                                                       std::optional<std::uint64_t> reserve = {});
+                                                       std::optional<std::uint64_t> reserve = {},
+                                                       bool host_embedding = false,
+                                                       bool dfly2          = false);
 
 } // namespace ninfer::models::hy4_flash

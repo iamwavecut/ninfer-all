@@ -1,6 +1,7 @@
-"""Verify that object sharding covers the release graph exactly once."""
+"""Verify that the objects a cache lacks are found and divided exactly once."""
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / ".github/scripts"))
 SPEC = importlib.util.spec_from_file_location(
     "object_shards", Path(__file__).resolve().parents[2] / ".github/scripts/build-object-shard.py")
 SHARDS = importlib.util.module_from_spec(SPEC)
@@ -16,33 +18,36 @@ SPEC.loader.exec_module(SHARDS)
 
 
 class ObjectShardsTest(unittest.TestCase):
-    def test_complete_disjoint_partition_independent_of_order_and_separator(self):
-        objects = [f"src/ops/CMakeFiles/ops.dir/kernel{i}.cu.obj" for i in range(600)]
-        commands = [{"output": path} for path in objects] + [{"output": "apps/ninfer.exe"}]
-        parts = [SHARDS.select_objects(commands, index, 8) for index in range(8)]
-        self.assertEqual(sorted(output for part in parts for output in part), sorted(objects))
-        self.assertTrue(all(parts))
-        changed = [{"output": item["output"].replace("/", "\\")} for item in reversed(commands)]
-        for index, part in enumerate(parts):
-            self.assertEqual(SHARDS.select_objects(changed, index, 8), part)
-
-    def test_weighed_objects_spread_longest_first_and_others_keep_their_hash_owner(self):
-        light = [f"src/ops/CMakeFiles/ops.dir/light{i}.cu.obj" for i in range(200)]
-        heavy = [f"src/ops/CMakeFiles/ops.dir/heavy{i}.cu.obj" for i in range(6)]
+    def test_a_small_rest_stays_and_a_large_one_is_divided_once(self):
         weights = {f"src/ops/CMakeFiles/ops.dir/heavy{i}.cu": seconds
-                   for i, seconds in enumerate((3600, 3000, 2900, 2800, 600, 500))}
-        commands = [{"output": path} for path in light + heavy]
-        parts = [SHARDS.select_objects(commands, index, 4, weights) for index in range(4)]
-        self.assertEqual(sorted(output for part in parts for output in part),
-                         sorted(light + heavy))
-        loads = [sum(weights[SHARDS.object_key(o)] for o in part if "heavy" in o) for part in parts]
-        self.assertEqual(sorted(loads), [3000, 3400, 3400, 3600])
-        unweighed = [SHARDS.select_objects(commands, index, 4) for index in range(4)]
-        for part, plain in zip(parts, unweighed):
-            self.assertEqual([o for o in part if "light" in o], [o for o in plain if "light" in o])
-        linux = [{"output": path.replace(".obj", ".o")} for path in heavy]
-        self.assertEqual(SHARDS.select_objects(linux, 0, 4, weights),
-                         ["src/ops/CMakeFiles/ops.dir/heavy0.cu.o"])
+                   for i, seconds in enumerate((1100, 900, 800, 700, 600, 500))}
+        heavy = [key + ".o" for key in weights]
+        self.assertEqual(SHARDS.divide([], 2, weights), [])
+        self.assertEqual(SHARDS.divide(heavy[2:4], 2, weights), [])
+        self.assertEqual(SHARDS.divide(heavy, 32, weights), [])
+        for jobs, count in ((3, 4), (4, 3)):
+            shards = SHARDS.divide(heavy, jobs, weights)
+            self.assertEqual(len(shards), count)
+            self.assertEqual(sorted(sum(shards, [])), sorted(heavy))
+            loads = [sum(weights[SHARDS.object_key(output)] for output in shard) for shard in shards]
+            self.assertLessEqual(max(loads) - min(loads), 500)
+        light = {f"src/ops/CMakeFiles/ops.dir/light{i}.cu.obj" for i in range(3000)}
+        shards = SHARDS.divide(light, 2, weights)
+        self.assertEqual(len(shards), SHARDS.MOST_SHARDS)
+        self.assertEqual(sorted(sum(shards, [])), sorted(light))
+        self.assertLessEqual(max(map(len, shards)) - min(map(len, shards)), 1)
+        self.assertEqual(len(SHARDS.divide(heavy[:1], 1, {SHARDS.object_key(heavy[0]): 9000})), 1)
+
+    def test_times_follow_the_platform_table_the_source_and_the_language(self):
+        weights = {"src/ops/CMakeFiles/ops.dir/a.cu": 300}
+        source = next(iter(SHARDS.HOST_WEIGHTS))
+        folder, name = source.rsplit("/", 1)
+        for output, seconds in (("src/ops/CMakeFiles/ops.dir/a.cu.obj", 300),
+                                ("src/ops/CMakeFiles/ops.dir/b.cu.o", SHARDS.CUDA_SECONDS),
+                                (f"{folder}/CMakeFiles/target.dir/{name}.o", SHARDS.HOST_WEIGHTS[source]),
+                                ("src/CMakeFiles/target.dir/new.cpp.o", SHARDS.HOST_SECONDS)):
+            with self.subTest(output=output):
+                self.assertEqual(SHARDS.object_seconds(output, weights), seconds)
 
     def test_checked_in_weights_name_both_platforms_in_whole_seconds(self):
         weights = json.loads(SHARDS.WEIGHTS.read_text())
@@ -61,12 +66,6 @@ class ObjectShardsTest(unittest.TestCase):
         self.assertFalse([key for key, source in sources.items()
                           if not source.startswith("src/ops/causal_cache/")
                           and not (root / source).is_file()])
-
-    def test_duplicate_rules_do_not_compile_twice_and_invalid_shards_fail(self):
-        self.assertEqual(SHARDS.select_objects([{"output": "x.o"}] * 2, 0, 1), ["x.o"])
-        for index, count in ((-1, 8), (8, 8), (0, 0)):
-            with self.assertRaises(ValueError):
-                SHARDS.select_objects([], index, count)
 
     def test_foreign_objects_are_compiled_objects_of_other_shards(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -94,16 +93,84 @@ class ReleaseCommandsTest(unittest.TestCase):
                 "build a.o: cc a.c\nbuild b.o: cc b.c\nbuild test.o: cc test.c\n"
                 "build ninfer: link a.o\nbuild ninfer-serve: link a.o b.o\n"
                 "build ninfer_bench: link b.o\nbuild tests: link test.o\n")
-            outputs = sorted(item["output"] for item in SHARDS.release_commands(build))
+            targets = ("ninfer", "ninfer-serve", "ninfer_bench")
+            outputs = sorted(item["output"] for item in SHARDS.release_commands(build, targets))
             self.assertEqual(outputs, ["a.o", "b.o", "ninfer", "ninfer-serve", "ninfer_bench"])
-            self.assertEqual(SHARDS.select_objects(SHARDS.release_commands(build), 0, 1),
-                             ["a.o", "b.o"])
             version = subprocess.run(["ninja", "--version"], capture_output=True, text=True).stdout
             if tuple(int(part) for part in version.split(".")[:2]) >= (1, 13):
                 targets = json.loads(subprocess.check_output(
-                    ["ninja", "-C", str(build), "-t", "compdb-targets", *SHARDS.RELEASE_TARGETS],
+                    ["ninja", "-C", str(build), "-t", "compdb-targets", *targets],
                     text=True))
                 self.assertEqual(sorted(item["output"] for item in targets), outputs)
+
+
+@unittest.skipUnless(shutil.which("ninja") and shutil.which("cmake"), "needs CMake and ninja")
+class CachePlanTest(unittest.TestCase):
+    """A stand-in for ccache restores the objects its folder holds and else runs CCACHE_PREFIX."""
+
+    def plan(self, cached, *options):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "bin").mkdir()
+            compiler = root / "bin/compiler"
+            compiler.write_text('#!/bin/sh\n[ -e "$0.$1" ] && { : > "$2"; exit 0; }\nexec $CCACHE_PREFIX : > "$2"\n')
+            compiler.chmod(0o755)
+            for name in cached:
+                (root / f"bin/compiler.{name}").touch()
+            build = root / "build"
+            build.mkdir()
+            names = ["a", "b", "c"]
+            absent = "CMakeFiles/ninfer_cublas_absent.dir/absent_kernels.c.o"
+            (build / "CMakeFiles/ninfer_cublas_absent.dir").mkdir(parents=True)
+            for name in names:
+                (build / f"{name}.cu").touch()
+            (build / "CMakeCache.txt").write_text(
+                "CMAKE_GENERATOR:INTERNAL=Ninja\nCMAKE_PROJECT_NAME:STATIC=plan\n"
+                f"CMAKE_MAKE_PROGRAM:FILEPATH={shutil.which('ninja')}\n")
+            (build / "build.ninja").write_text(
+                f"rule cc\n  command = {compiler} $name $out\nrule link\n  command = touch $out\n"
+                # FFmpeg's build fails under the compiler that always fails, and "a" waits for it.
+                + 'rule ffmpeg\n  command = [ -z "$$CCACHE_PREFIX" ] && touch $out\n'
+                + "build ffmpeg.stamp: ffmpeg\nbuild ninfer_ffmpeg_build: phony ffmpeg.stamp\n"
+                + "".join(f"build {name}.cu.o: cc {name}.cu{' || ninfer_ffmpeg_build' if name == 'a' else ''}\n"
+                          f"  name = {name}\n" for name in names)
+                + f"build {absent}: cc a.cu\n  name = absent\n"
+                + "".join(f"build {target}: link {' '.join(name + '.cu.o' for name in names)} {absent}\n"
+                          for target in SHARDS.RELEASE_TARGETS)
+                + "build test.cu.o: cc a.cu\n  name = test\n"
+                + f"build all: phony test.cu.o {' '.join(SHARDS.RELEASE_TARGETS)}\n")
+            output = root / "github-output"
+            environment = dict(os.environ, GITHUB_OUTPUT=str(output))
+            script = root / "plan.py"
+            script.write_text(Path(SHARDS.__file__).read_text().replace("OWN_SECONDS = 900", "OWN_SECONDS = 10")
+                              .replace("SHARD_SECONDS = 400", "SHARD_SECONDS = 20"))
+            for name in ("object-weights.json", "host-weights.json", "build_telemetry.py"):
+                shutil.copy(Path(SHARDS.__file__).with_name(name), root / name)
+            subprocess.run([sys.executable, str(script), "plan", "--build", str(build), "--jobs", "2",
+                            "--output", str(root / "shards.json"), *options],
+                           env=environment, check=True, capture_output=True, text=True)
+            return (json.loads((root / "shards.json").read_text()),
+                    dict(line.split("=", 1) for line in output.read_text().splitlines()),
+                    (build / "ninfer").exists())
+
+    def test_only_objects_outside_the_cache_are_missing(self):
+        shards, output, linked = self.plan(["a"], "--divide")
+        self.assertEqual(sorted(sum(shards, [])), ["b.cu.o", "c.cu.o"])
+        self.assertEqual(output["count"], str(len(shards)))
+        self.assertEqual(json.loads(output["shards"]), list(range(len(shards))))
+        self.assertFalse(linked)
+
+    def test_ci_divides_every_target_within_its_own_limits(self):
+        shards, output, _ = self.plan(["a"], "--divide", "--all", "--most-shards", "2")
+        self.assertEqual(sorted(sum(shards, [])), ["b.cu.o", "c.cu.o", "test.cu.o"])
+        self.assertEqual(output["count"], "2")
+        self.assertEqual(self.plan(["a"], "--divide", "--all", "--own-seconds", "100")[0], [])
+
+    def test_a_complete_cache_or_a_whole_build_needs_no_object_jobs(self):
+        for cached, options, linked in ((["a", "b", "c", "absent"], ["--divide"], True), ([], [], False)):
+            shards, output, result = self.plan(cached, *options)
+            self.assertEqual((shards, output), ([], dict(count="0", shards="")))
+            self.assertEqual(result, linked)
 
 
 class ObjectWeightsTest(unittest.TestCase):

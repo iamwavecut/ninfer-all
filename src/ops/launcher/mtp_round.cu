@@ -14,10 +14,10 @@ void mtp_prepare_next_round_launch(const Tensor& verify_ids, const Tensor& next_
                                    const Tensor& accepted, const Tensor& updated_frontiers,
                                    const Tensor& remaining_budgets, const Tensor& licensed_counts,
                                    const Tensor& rope_deltas, Tensor& alignment_ids,
-                                   Tensor& next_extents, Tensor& ar_positions,
-                                   Tensor& ar_rope_positions, Tensor& ar_valid_columns,
-                                   std::int32_t proposal_drafts, std::int32_t max_context,
-                                   cudaStream_t stream) {
+                                   Tensor& alignment_positions, Tensor& next_extents,
+                                   Tensor& ar_positions, Tensor& ar_rope_positions,
+                                   Tensor& ar_valid_columns, std::int32_t proposal_drafts,
+                                   std::int32_t max_context, cudaStream_t stream) {
     constexpr int kBlock = 32;
     const int k          = verify_ids.ne[0] - 1;
     const int batch      = verify_ids.ne[1];
@@ -34,6 +34,7 @@ void mtp_prepare_next_round_launch(const Tensor& verify_ids, const Tensor& next_
         static_cast<const std::int32_t*>(licensed_counts.data),
         static_cast<const std::int32_t*>(rope_deltas.data),
         static_cast<std::int32_t*>(alignment_ids.data),
+        static_cast<std::int32_t*>(alignment_positions.data),
         static_cast<std::int32_t*>(next_extents.data),
         static_cast<std::int32_t*>(ar_positions.data),
         static_cast<std::int32_t*>(ar_rope_positions.data),

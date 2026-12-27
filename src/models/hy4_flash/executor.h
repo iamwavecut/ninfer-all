@@ -19,6 +19,7 @@
 #include "models/qwen4_exp/ngram_table.h"
 #include "models/score_rows.h"
 #include "ninfer/model_enums.h"
+#include "ninfer/ops/sampling.h"
 
 #include <cuda_runtime.h>
 
@@ -46,6 +47,9 @@ struct ExecutorOptions {
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
     std::uint32_t draft_tokens  = 0;
+    bool dfly2                  = false; // draft() with the model's draft model (Model::dfly2)
+    // --gumbel-sampling: draft() may take samplers, whose keyed draws then choose the drafts.
+    bool sampled_drafts         = false;
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
     // sparse layers' latent and pool rows (0: none; --kv-page-budget).
     std::uint64_t kv_page_budget_bytes = 0;
@@ -53,12 +57,16 @@ struct ExecutorOptions {
     std::optional<std::uint64_t> expert_cache_bytes;
     std::optional<ExpertRouteCounts> expert_profile;
     std::optional<float> expert_dma_share;
+    // Host or disk experts on several devices: each one's share of every block's experts. Empty: by
+    // the memory for its cache and its bus speed.
+    std::vector<double> expert_split;
     std::uint32_t expert_cpu_threads = 0;
     float expert_route_bias          = 0.0F;
     bool expert_route_bias_prompts   = false;
     ExpertDiskReads expert_disk{};
     std::optional<qwen4_exp::NgramTableLayout> engram_table;
     QType engram_format = QType::GGUF_Q4_0;
+    std::vector<std::uint32_t> engram_step_tables; // EngramTableSource::step_tables
     qwen4_exp::NgramReadOptions engram_read;
 };
 
@@ -121,6 +129,9 @@ public:
     [[nodiscard]] std::string engram_description() const;
     [[nodiscard]] std::string expert_cpu_description() const;
     [[nodiscard]] std::uint32_t prompt_step() const noexcept;
+    // Host or disk experts on several devices: the last expert of a block that each device serves,
+    // plus one, by device. Empty otherwise.
+    [[nodiscard]] std::vector<std::uint32_t> expert_ends() const;
 
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows);
@@ -141,6 +152,38 @@ public:
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {});
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> accepted);
+
+    // The draft model (ExecutorOptions::dfly2): the drafts it proposes a round, 0 without it, and
+    // the most sequences of one draft() call.
+    static constexpr std::uint32_t kMaxDraftSequences = 8;
+    [[nodiscard]] std::uint32_t model_drafts() const noexcept;
+    // Whether draft() can run at the sequence's position: the target's last call on it kept that
+    // position's state, so it computed logits of its last token (forward() and score() without
+    // logit rows, restore(), rewind() and load_image() leave none).
+    [[nodiscard]] bool can_draft(std::uint32_t sequence) const;
+    // The drafts [sequence][model_drafts()] of the positions after each sequence's newest token
+    // `tokens`, which the target has not read, and the draft model's own estimate of the chance
+    // that each is right, given those before it. Greedy, or with sampled_drafts and one of
+    // `samplers` a row that samples, drawn with the keys of the target's own draws: draft i of a
+    // row with (seed, lengths[row] + i + 1, kSamplePurposeDecode). Changes no sequence.
+    void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
+               std::span<std::int32_t> drafts, std::span<float> confidence,
+               std::span<const ops::SamplingConfig> samplers = {},
+               std::span<const std::int32_t> lengths         = {});
+
+    // What draft() reads of the target at the sequence's position, on the host: its last hidden
+    // state after the last norm and, for each layer of the draft model, the positions its target
+    // layer chose and their rows [positions][kv_lora_rank + qk_rope_head_dim] in that layer's
+    // cache. For checks against a reference.
+    struct DraftState {
+        struct Layer {
+            std::vector<std::int32_t> positions;
+            std::vector<float> rows;
+        };
+        std::vector<float> hidden;
+        std::vector<Layer> layers;
+    };
+    [[nodiscard]] DraftState draft_state(std::uint32_t sequence) const;
 
     [[nodiscard]] SequenceSnapshot snapshot(std::uint32_t sequence);
     void snapshot(std::uint32_t sequence, SequenceSnapshot& out);

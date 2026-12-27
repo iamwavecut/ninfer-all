@@ -97,6 +97,10 @@ picks 15 or 7 drafts each round from measured survival and round time
   --spec dspine --draft-model models/Qwen3.8-27B-DSpine-b16-ninfer-v3.ninfer --draft-tokens 7
 ```
 
+Hy4.1-flash's own draft model, DFly2.1, is the `dfly2` component of its artifact and the default there:
+seven drafts from one pass over what the target's sparse attention layers already keep, verified while
+their confidence holds `--draft-confidence` ([DFly2](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#drafts-by-the-dfly2-draft-model)).
+
 A request that samples (temperature above zero) verifies MTP and DFlash drafts with coupled
 draws: the model draws each verified position with the request's seed and that position as the key,
 exactly as plain decoding does, and keeps a draft only while it equals that draw. Every emitted
@@ -109,8 +113,8 @@ retained proposal distribution by rejection sampling.
 Gumbel noise (keyed by the seed, the position and the token) is largest. The tokens follow the same
 distribution, but a seed gives other tokens than the default draw, so the option is off by default.
 Drafts from an MTP block (Qwen3.5-core models, Qwen3.8-Flash-Next), from Gemma 4's assistant and
-from the DSpark drafters of Inkling 2 and DeepSeek-V4.1 then are the drafter's own draws under the
-same noise (Inkling 2's among each draft row's 16,384 candidates), so a draft and the target's draw
+from the DSpark drafters of Inkling 2 and DeepSeek-V4.1 and from Hy4.1-flash's DFly2 then are the
+drafter's own draws under the same noise (Inkling 2's among each draft row's 16,384 candidates), so a draft and the target's draw
 agree wherever the two distributions agree. So are the drafts of the DFlash2 drafters of Muse
 Glimmer, Inkling 2 and Qwen3.8-Flash-Next and of the Gemma 4 31B's DSpark drafter: each is drawn
 among its 16 candidates after the request's top-k, min-p and top-p cut them as they cut the target's

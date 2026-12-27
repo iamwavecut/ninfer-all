@@ -13,9 +13,9 @@ this guide is for a checkout.
 **Status.** The last full native build and test run was in October 2026: every target of a `75`
 build and of an `86` build with Visual Studio 2022 (MSVC 14.44) and CUDA 12.8, the test suite on a
 TITAN RTX (TCC, and WDDM for the virtual-memory tests) and an RTX 3060 (WDDM), run by a contributor.
-This repository has no Windows test host. CI compiles the host code of every translation unit with
-MSVC 14.44 for `60;61;70;75;80;86;89` (CUDA 12.9) and `75;80;86;89;120a` (CUDA 13.4) on each change
-to the build inputs (`scripts/check-host-compile.py`), but that host check builds no device code.
+This repository has no Windows test host. CI compiles the host code of the translation units that a
+change reaches with MSVC 14.44 for `60;61;70;75;80;86;89` (CUDA 12.9) and `75;80;86;89;120a`
+(CUDA 13.4) (`scripts/check-host-compile.py`), but that host check builds no device code.
 The separate `Native release` workflow compiles
 and links the release products for two CUDA versions, checks their device images and tests `--help`
 without the Toolkit on `PATH`. It has no GPU and does not qualify inference or performance.
@@ -144,59 +144,58 @@ build offers `--wddm-evictable-budget`,
 which sizes the KV cache against the card's memory less the weights and a 512 MiB desktop floor
 instead of what is free at startup, and commits the device arenas at startup. Another process that
 later takes memory makes WDDM page some of this process's memory out, which slows generation until
-it comes back. WDDM may queue a device's copies behind one another whatever their streams. The
+it comes back.
+
+### CUDA Graphs with experts in RAM or files
+
+WDDM may queue a device's copies behind one another whatever their streams. The
 exchange of Flash-Next native host experts, which put a host-to-device copy behind a device-side
 wait for the host, hung under WSL2 with queued copies; it uses mapped host memory and a copy kernel on Windows and under WSL2
-([native host banks](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)). GGUF host experts with staged
-misses, whose service copies the missing experts while a replayed layer waits for them on the
-device, hung while the warm-up prepared the CUDA Graphs on Windows, and so did a copy kernel the
-service launched beside that wait on some drivers (591.59 on an RTX 3060). On Windows and under
-WSL2 the service only lists a decode or verification call's copies in pinned memory: a kernel that
-the call runs after its cached experts waits on the device for the list and copies the experts
-from where they are, so the service submits no device work
-(`NINFER_MISS_COPY_KERNEL=0` forces the copy engine, `1` the kernel on any driver). The pinned
-expert block is registered as mapped, and kernels read it at the device address CUDA gives each
-registered part: under WDDM that address may differ from the host's, and an RTX 4090 D faulted
-reading the host address. Native Qwen
-MoE, Gemma MoE, Flint, DeepSeek-V4.1-Flash and Inkling 2 with host or disk experts deliver the
-missing experts while a replayed graph waits for them on the device, and on Windows such graphs
-hung (below), so on Windows and under WSL2 these placements decode without CUDA Graphs unless
-`--cuda-graph` asks for them: only the host waits for the delivery, which copies with the copy
-engine (`NINFER_MISS_COPY_KERNEL=1` forces the kernel), and Gemma MoE, Flint, DeepSeek-V4.1-Flash
-and Inkling 2 keep 64 MiB free for kernel loading instead of their 320 MiB graph reserve. With
-`--cuda-graph` their delivery runs every copy of a call and of the work after it (layer banks,
-promotions, the cache's rounds) as the same kernel, reading the pinned block at its device addresses
-(`NINFER_MISS_COPY_KERNEL` forces either copy here too). What graphs gain over eager decode there
-has not been measured. A decode or verification
-call's launch is a grid of 32 blocks at the device's greatest stream priority; a prompt chunk's
-copies (its layer banks) run on an eighth of the device's multiprocessors, at least 4 blocks, so
-the chunk's kernels keep the rest. Forced on Linux with Inkling 2 Mini GSQ-RCO IQ2_S, host experts
-and a 3.1K-token prompt (the flags of #500), 32 blocks for every copy prefilled 14% below the copy
-engine on an RTX 3060 (1.10k against 1.28k tokens/s) and 17% below on an RTX 4090 (4.52k against
-5.41k); of 4 to 64 blocks for every copy, 4 cost least on the RTX 3060 (1.19k) and 8 to 16 on the
-RTX 4090 (5.03k to 5.06k; 4 blocks 3.55k), and the stream priority changed nothing. With the
-prompt's copies on their eighth the RTX 3060 prefilled at 1.19k (4 blocks; copy engine 1.27k,
-32 blocks 1.10k) and the RTX 4090 at 5.04k (16 blocks; copy engine 5.40k, 32 blocks 4.56k), 6-7%
-below the copy engine, and the RTX 4090 with disk experts at 2.44k (copy engine 2.42k, 32 blocks
-2.18k to 2.45k); Gemma 4 26B-A4B prefilled at 3.90k with host experts and 1.74k with disk experts,
-as with 32 blocks (copy engine 3.86k and 1.73k). Decode, whose calls keep 32 blocks, stayed within
-the runs' spread. Earlier, with 32 blocks on an RTX 4090 (PCIe 4.0 x16, 5,753-token prompt, 128
-tokens), Flint and Qwen3.6-35B-A3B with host experts prefilled 0.8-1.7% faster with the kernel than
-with the copy engine, the five families with disk experts 0.9% (DeepSeek-V4.1-Flash) to 16% faster,
-and decode changed by −1.9% (DeepSeek-V4.1-Flash) to +10.8% (Qwen3.6-35B-A3B); those prompt copies
-now run on 16 blocks there. This repository has no Windows or WSL2 host:
-`ninfer_qwen4_exp_hybrid_experts_test`,
+([native host banks](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)). The other host and disk
+experts, except Hy4-Flash's, whose calls then run without a graph, are delivered while a replayed CUDA Graph waits for them on the device. Device work that the
+delivery's service submitted beside that wait never ran on Windows, neither the copy engine's nor a
+kernel (#357, #444), so on Windows and under WSL2 the service submits none: it lists a decode or
+verification call's copies in pinned memory, and kernels that run beside the call's cached experts
+wait on the device for each list and copy the experts, their table entries and the CPU's products
+from where they are. Experts from the files pass through 128 MiB of pinned memory, in as many lists
+as the call could need. Before such a graph starts, the engine ends the copies that a prompt's calls
+left under way; those run eagerly, with the copy engine, and only the host waits for them.
+`NINFER_MISS_COPY_KERNEL=0` forces the copy engine, `1` the lists on any driver. Native Linux keeps
+the copy engine: on an RTX PRO 4500 Blackwell with 3,072 MiB of experts cached (8,192 MiB for
+Mistral 5 Nano) the lists decoded Flint, Mistral 5 Nano and Qwen3.6-35B-A3B within 2% of it from host
+memory, Gemma 4 and Inkling 2 4 to 8% slower, and Inkling 2 9 to 15% slower from its files.
+
+Under WSL2 on an RTX 5080 (16 GB, 360 W, driver 610.88) beside a Ryzen 9 9950X, in a container of
+8 CPUs and 48 GiB of RAM, with a 40,000-token context, the automatic expert cache and the default
+drafts, greedy answers of 300 tokens decode at these rates (tok/s) without graphs, as every release up to
+2026-12-27.5 decoded, and with them:
+
+| Model | Experts | Chat, without | Chat, with | Code, without | Code, with |
+|---|---|---:|---:|---:|---:|
+| Gemma 4 26B-A4B QAT Q4_0 | host memory | 137.3 | 294.0 | 174.0 | 360.5 |
+| Gemma 4 26B-A4B QAT Q4_0 | files | 137.6 | 279.0 | 146.3 | 297.3 |
+| Flint UD-Q4_K_XL | host memory | 36.2 | 130.4 | 35.2 | 117.6 |
+| Flint UD-Q4_K_XL | files | 29.2 | 75.4 | 29.8 | 82.8 |
+| Inkling 2 Mini UD-IQ4_XS | host memory | 55.9 | 118.6 | 61.7 | 105.4 |
+| Inkling 2 Mini UD-IQ4_XS | files | 39.6 | 81.2 | 46.3 | 75.7 |
+| Qwen3.6-35B-A3B, 4,096 MiB cached | host memory | 81.0 | 193.6 | 88.9 | 200.2 |
+| Qwen3.6-35B-A3B, 6,144 MiB cached | host memory | 96.5 | 223.6 | 97.9 | 245.7 |
+| Mistral 5 Nano MXFP4 | files | 25.7 | 47.1 | 29.0 | 43.8 |
+
+The pinned expert block is registered as mapped, and kernels read it at the device address CUDA
+gives each registered part: under WDDM that address may differ from the host's, and an RTX 4090 D
+faulted reading the host address. `ninfer_qwen4_exp_hybrid_experts_test`,
 `ninfer_qwen4_exp_expert_misses_test` and `ninfer_expert_delivery_test` run both forms on Linux and
-only the kernel under WDDM, where a contributor ran the second on an RTX 4090 D, and Edge0-145B
-with host experts served there with CUDA Graphs. Inkling 2 ran under Windows 11 in a
-[field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-3070-ti-windows-11) with eager passes, before its
-delivery copied with the kernel. With the kernel's copies, Windows 11 users reported Inkling 2
-with host experts serving with CUDA Graphs on two RTX 5060 Ti, and the stall watch ending the
-first graph replays of Inkling 2 (`ninfer_bench`, host experts, an RTX 5070) and the CUDA Graphs'
-warm-up of DeepSeek-V4.1-Flash (disk experts, DSpark, an RTX 5070 Ti) (#444, #357), which is why
-those placements decode eagerly there by default. The [stall message](https://iamwavecut.github.io/ninfer-all/docs/memory.html#device-stall-watch)
+only the lists under WDDM; all three pass on that WSL2 machine. This repository has no native Windows
+host; users serve Edge0-145B and Qwen3.8-Flash-Next with host experts and CUDA Graphs there
+([field reports](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html)).
+`--no-cuda-graph` decodes eagerly.
+The [stall message](https://iamwavecut.github.io/ninfer-all/docs/memory.html#device-stall-watch)
 names the step of each delivery's request and how it copies, and the Engine-ready log the driver
 model and Windows' hardware-accelerated GPU scheduling.
+
+### Process and file priorities
+
 A process started
 by a low-priority parent (a Task Scheduler task at its default priority, a service, some IDE
 terminals) inherits I/O priority Low, and Windows throttles its reads; the Engine raises such a
@@ -210,7 +209,9 @@ The [Flash-Next expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash
 uses this budget when it grows, and the other families' host and disk experts size their layer
 banks and automatic expert caches (and grow an elastic cache) in no more of it than the budget
 less the process's use leaves, on each GPU of expert parallelism. An overrun puts allocations at
-risk of eviction.
+risk of eviction. A request for device memory that follows GPU work can wait for seconds under
+WDDM, so an elastic expert cache, the KV cache, the prompt workspace and the buffers of long prompts
+pass memory to each other in pieces of 2 MiB inside the process, without the driver.
 Set process affinity before startup. The CPU expert pool selects an allowed logical CPU
 per physical core in the caller's processor group, with faster cores first.
 
@@ -254,13 +255,13 @@ The `Native release` workflow builds two single-CUDA x64 packages with VS 2022 a
 | CUDA 12.9.2 | `60;61;70;75;80;86;89` (Pascal through Ada) |
 | CUDA 13.4.3 | `75;80;86;89;120a` (Turing through consumer Blackwell) |
 
-Each Toolkit uses up to eight object jobs, depending on the affected sources. The backend
+One job per Toolkit compiles what the compiler cache lacks, links the executables and verifies the
+package. When that takes longer than a quarter of an hour, up to eight object jobs per Toolkit
+compile it, and a package job restores their HF cache families. The backend
 supports the full architecture set above. Individual kernels need images only for the cards
-that can launch them. Jobs checkpoint separate HF cache families. A final job restores them,
-links the executables and verifies the package. At most eight object jobs run together across
-both Toolkits. Each runner uses two compiler processes with two nvcc optimization threads each,
-to limit the memory pressure observed on the four-CPU Windows runners. This does not establish
-a bound on compilation time for the largest individual source files.
+that can launch them. Each runner uses two compiler processes with two nvcc optimization threads each,
+to limit the memory pressure observed on the four-CPU Windows runners. The source files that take
+longest compile their architectures side by side, on up to four threads.
 
 Release builds set `NINFER_CUDA_PTX=OFF`: their objects hold machine code only, and the packages
 run on the cards their launchers list. Local builds embed PTX by default
@@ -277,10 +278,9 @@ instantiations, and is staged for apps, the product benchmark and tests. Local b
 the static libraries. The packager checks device images in the kernel DLL and the shared runtime
 DLL.
 
-A push to `master` that starts a release cancels the previous release build. That build saves its
-completed objects for the next run. Feature branches build
+A push to `master` waits for the running release build and then starts the next one. Feature branches build
 only through a manual run, which builds the packages without publication by default. Select
-`publish` on `master` to publish. Both final Windows and both final Linux jobs must pass before
+`publish` on `master` to publish. Both Windows and both Linux packages must pass before
 publication. The workflow creates a `YYYY-MM-DD.N` release for the source revision,
 then marks it **latest** after checking every uploaded asset. Earlier releases remain available
 with their original assets. See [release process](https://iamwavecut.github.io/ninfer-all/docs/maintainer/release-process.html).

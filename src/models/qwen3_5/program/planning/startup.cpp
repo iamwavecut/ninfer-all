@@ -1770,6 +1770,8 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         throw std::invalid_argument("--spec dmtp requires Qwen4-35B-A3B");
     case SpeculativeBackend::DSpark:
         throw std::invalid_argument("--spec dspark drafts for DeepSeek-V4.1 only");
+    case SpeculativeBackend::DFly2:
+        throw std::invalid_argument("--spec dfly2 drafts for Hy4-Flash only");
     }
     // 12.0 is admitted alongside the qualified capabilities: consumer Blackwell runs the same
     // warp-level mma.sync schedules this family is written against, with the same 100 KiB of shared

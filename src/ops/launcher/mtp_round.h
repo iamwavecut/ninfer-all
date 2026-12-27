@@ -11,10 +11,10 @@ void mtp_prepare_next_round_launch(const Tensor& verify_ids, const Tensor& next_
                                    const Tensor& accepted, const Tensor& updated_frontiers,
                                    const Tensor& remaining_budgets, const Tensor& licensed_counts,
                                    const Tensor& rope_deltas, Tensor& alignment_ids,
-                                   Tensor& next_extents, Tensor& ar_positions,
-                                   Tensor& ar_rope_positions, Tensor& ar_valid_columns,
-                                   std::int32_t proposal_drafts, std::int32_t max_context,
-                                   cudaStream_t stream);
+                                   Tensor& alignment_positions, Tensor& next_extents,
+                                   Tensor& ar_positions, Tensor& ar_rope_positions,
+                                   Tensor& ar_valid_columns, std::int32_t proposal_drafts,
+                                   std::int32_t max_context, cudaStream_t stream);
 
 void mtp_prepare_follow_launch(const Tensor& licensed, const Tensor& count, std::int32_t anchor,
                                std::int32_t position, std::int32_t rope_before, std::int32_t rope,

@@ -15,6 +15,10 @@
 // ops::detail::orbit_linear on that expert. The sum is an integer, so a pair's row does not depend
 // on the call's other pairs or on the route. Other pairs' rows of out are left as they are.
 //
+// Every width of the format runs. 1.5, 1.75, 2, 2.5, 3, 4 and 5 bits have decoders of their own;
+// the others, and all experts of a layer that has one of them, share a slower decoder that takes
+// the width from the call.
+//
 // Three routes, whose kernels decode the weights as they multiply:
 //  - simt (every card): a block a (16 rows, expert), four pairs at a time, each decoding the rows.
 //  - wide (every card): a block a (32 rows, 64 pairs of an expert), decoding the rows once.
@@ -34,6 +38,10 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+
+namespace orbitquant::stq::cuda {
+struct AnyWidth;
+} // namespace orbitquant::stq::cuda
 
 namespace ninfer::ops {
 
@@ -59,9 +67,18 @@ public:
         return static_cast<const std::uint8_t*>(table_.p);
     }
 
+    // Whether every width has a decoder of its own (orbitquant::stq::has_own_code).
+    [[nodiscard]] bool own_code() const noexcept { return own_code_; }
+
+    // Every expert's decoder constants, where the widths differ and one has no decoder of its own.
+    [[nodiscard]] const orbitquant::stq::cuda::AnyWidth* any() const noexcept {
+        return static_cast<const orbitquant::stq::cuda::AnyWidth*>(any_.p);
+    }
+
 private:
-    int width_ = 0;
-    DeviceBuffer table_;
+    int width_     = 0;
+    bool own_code_ = true;
+    DeviceBuffer table_, any_;
 };
 
 // The experts' matrices by expert: the tiles (4-byte aligned) and the BF16 norms of the rows.

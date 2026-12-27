@@ -106,7 +106,7 @@ python3 -m tools.convert \
 
 `--components` defaults to `text` (`text,ngram` for Qwen3.8-Flash-Next, `text,engram` for
 DeepSeek-V4.1 and Hy4-Flash). Include only the optional
-components you want to distribute.
+components you want to distribute, such as `dfly2`, the draft model of Hy4.1-flash.
 Flash-Next also accepts `--layers A..B` for a zero-based, half-open source layer slice with its
 embedding and head. Source indices survive in provenance; runtime blocks are renumbered from
 zero. A slice without PLE needs no n-gram table. These are qualification models, not full-model
@@ -203,6 +203,8 @@ with `outlier_channels`. Several GPUs can take whole layers of such a model (`--
 
 `hy4_flash_gguf` takes the routed experts of an OrbitQuant calibration as the source `experts`
 ([STQ experts](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#stq-experts)).
+`hy4_flash_orbitquant` converts a calibration of the whole text model and its Engram table without a GGUF
+([source `orbitquant`](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#a-whole-model-from-orbitquant)).
 
 `qwen3_8_27b_q6` differs from `qwen3_8_27b` in one place: the MLP gate and up projections carry Q6
 instead of Q4. Those two parameters are 43% of the text weights, and at 4.25 bits per weight Q4

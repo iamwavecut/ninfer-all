@@ -10,9 +10,9 @@ namespace ninfer {
 
 // Memory that only some passes use (prompt steps wider than one piece of a layer's calls) as expert
 // cache memory between them. It lies in a growable region, whole at first; lend() gives the device
-// the granules that lie entirely inside the ranges and lets the elastic expert cache grow into
-// them; take() has the cache give the bytes back and maps them again. Before either the caller
-// drains every stream that addresses the ranges.
+// granules that lie entirely inside the ranges, as many as hold the bytes that the elastic expert
+// cache can take, and lets the cache grow into them; take() has the cache give the bytes back and
+// maps them again. Before either the caller drains every stream that addresses the ranges.
 class WorkspaceExpertLoan {
 public:
     struct Range {
@@ -30,7 +30,7 @@ public:
 
     [[nodiscard]] std::size_t lent_bytes() const noexcept;
 
-    void lend();
+    void lend(std::uint64_t bytes);
     // False when the device cannot supply the bytes, which then stay lent.
     [[nodiscard]] bool take();
 

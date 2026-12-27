@@ -202,7 +202,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         // Every sequence's recurrent state, its checkpoint and the one a banned word returns to,
         // the branches' and a verification's.
         const std::uint64_t states = options.max_concurrency * (options.structured_output ? 3 : 2) +
-                                     1 + (mtp || spec.lookup_ngram ? 8 : 0);
+                                     1 + (mtp || spec.lookup_ngram ? 15 : 0);
         // Images: the tower's activations and, streamed, two blocks' matrices at a time.
         const std::string tower = "vision/vision_encoder/transformer/layers/";
         std::uint64_t vision    = 0;
@@ -300,10 +300,10 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         .record_profile     = hybrid.record_profile});
     front.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
-    // PP2 table rows can use a wider verification than copies. The automatic copy width stays
-    // seven; an explicit --lookup-draft-tokens may widen both within this bound.
+    // PP2 table rows can use a wider verification than copies. Outside PP2 the automatic copy
+    // width stays fourteen; an explicit --lookup-draft-tokens may widen both within this bound.
     const auto lookup_width = lookup_widths(
-        spec, pipeline ? kAutomaticRowDrafts : 7, SpeculativeOptions::kAutomaticLookupDraftTokens,
+        spec, pipeline ? kAutomaticRowDrafts : 14, SpeculativeOptions::kAutomaticLookupDraftTokens,
         "Mistral 5");
     Options run;
     run.max_context   = options.max_context;
@@ -343,7 +343,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     }
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     run.image_blocks = options.context_cache.host_cache_sharing.value();
-    run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
+    run.cuda_graphs  = resolve_cuda_graphs(options);
     // The start that measures what the first device needs (Engine::Impl::first_device_need) counts
     // no memory that a prompt call takes only where it is free.
     run.wide_spans =

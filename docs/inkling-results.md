@@ -283,6 +283,38 @@ every block scored at 346.0 tok/s (three runs, against 348.6 three times) and 26
 rates above are the build that runs one group a block there, which wrote the same NLL, prefilled the
 two prompts at 536 and 1.11k tok/s and wrote the same texts.
 
+### Copies beside the drafter
+
+An RTX 3090 (370 W, PCIe 4.0 x16, CUDA 12.9), UD-IQ4_XS on the device, thinking off, greedy except
+the chats (temperature 0.7), decode tok/s, one request at a time, default options, December 27, 2026.
+Release 2026-12-26.21 drafts with DSpark and the rows of tables; "copies" also copies from the context
+where its last 24 tokens match, 3 tokens a round and 7 while a copy is accepted whole:
+
+| | Release 2026-12-26.21 | Copies |
+|---|---:|---:|
+| Three file edits | 273.7 | 309.5 |
+| Two JSON lists | 202.4 | 212.6 |
+| A file explained with quotes | 198.5 | 207.3 |
+| An essay | 154.7 | 163.1 |
+| Six Rust programs | 181.8 | 181.6 |
+| 25 notes quoted word for word | 217.2 | 218.4 |
+| Four chats | 130.0 | 130.8 |
+| Arithmetic | 193.9 | 195.2 |
+| A proof | 164.5 | 163.1 |
+| A table of elements | 186.9 | 187.7 |
+| Russian prose | 121.5 | 121.7 |
+
+With the experts in RAM (`--expert-cache-mib 6144`, two runs each) the edits decoded at 239.7 and 238.9
+tok/s against 188.1 and 188.1, the JSON lists at 162.3 and 162.8 against 145.1 and 145.2, the
+explained file at 148.3 and 146.8 against 130.4 and 127.8, the Rust programs at 131.1 and 130.0
+against 125.4 and 124.2 and the chats at 100.8 and 100.2 against 96.7 and 95.2; arithmetic lost 11%
+(126.1 and 125.5 against 142.6 and 141.1), and the other texts changed by less than 5%.
+
+On a server of four slots two, three and four clients together decoded file edits at 301.3, 334.0 and
+279.5 tok/s against 291.2, 316.3 and 279.6 (279.7, 305.7 and 279.1 in a second run), chats at 190.7,
+231.9 and 248.6 against 191.8, 225.1 and 248.6, and JSON lists at 260.9, 273.4 and 327.0 against 258.3,
+282.4 and 295.9.
+
 ### The mainline drafter
 
 Since November 24 the published artifacts carry the drafter in llama.cpp's mainline layout,
@@ -752,6 +784,40 @@ GiB were cached during the second essay): it prefilled 2,048 and 10,000 tokens a
 and decoded at 9.6 tok/s, 8.3 after 10,000 tokens; the essay decoded at 8.8 tok/s, 8.7 with DSpark,
 with the same text as with host experts. CPU threads computed 22.1% of the essay's expert routes
 from the file, and copies brought 47.8 GiB to the card over its 384 tokens.
+
+#### Three drafts a round with experts in RAM
+
+A lone request's rounds adapt between one and three drafts, but with the experts in RAM each round
+takes three. UD-IQ4_XS with its experts in RAM, one greedy
+request of 800 tokens each (four chats and three file edits on their own rows), tok/s, December 27, 2026.
+The first number adapts the width, the second takes three drafts:
+
+| | RTX 3090, 45% of the experts cached | RTX 3090, 22% | RTX 3090, 12% | RTX PRO 4500 Blackwell, 45% | RTX PRO 4500 Blackwell, 12% |
+|---|---:|---:|---:|---:|---:|
+| Essay | 116.7 → 125.9 | 93.6 → 95.5 | 76.5 → 73.7 | 130.0 → 127.2 | 84.5 → 79.7 |
+| Proof | 118.3 → 123.7 | 95.8 → 95.9 | 76.9 → 77.3 | 165.1 → 165.9 | 100.9 → 104.4 |
+| Russian prose | 87.3 → 89.7 | 63.3 → 66.6 | 57.9 → 58.2 | 112.7 → 112.7 | 75.8 → 74.6 |
+| Arithmetic | 127.0 → 148.4 | 114.4 → 115.0 | 79.9 → 91.1 | 183.1 → 188.8 | 104.2 → 117.4 |
+| Quotes | 165.0 → 164.9 | 114.8 → 116.0 | 75.7 → 88.2 | 200.6 → 214.5 | 92.8 → 107.2 |
+| A table | 144.5 → 144.2 | 110.8 → 111.2 | 80.0 → 86.5 | 188.1 → 195.6 | 109.1 → 119.7 |
+| Code changed | 149.0 → 150.1 | 101.6 → 102.5 | 77.3 → 77.6 | 184.2 → 186.4 | 88.0 → 91.2 |
+| These seven | 124.9 → 130.7 | 95.6 → 97.2 | 74.1 → 77.4 | 159.7 → 162.1 | 92.3 → 96.3 |
+| Four chats | 101.5 → 101.1 | 78.3 → 78.7 | 64.9 → 62.3 | 120.2 → 118.1 | 80.6 → 76.1 |
+| Three file edits | 240.2 → 239.9 | 143.7 → 144.4 | 103.0 → 102.7 | 264.9 → 268.9 | 112.9 → 114.8 |
+
+The RTX 3090 (370 W, PCIe 4.0 x16, 12 CPUs of a Threadripper PRO 3955WX) ran each once, the RTX PRO
+4500 (200 W, PCIe 5.0, Ryzen 9 9950X3D) twice at 45%, the mean shown. The adapted width differs from
+start to start: on the RTX 3090 one start at 45% decoded the seven texts at 107.4 tok/s and the next
+at 126.7. Without drafts the RTX 3090 decoded them at 89.0, 64.6 and 55.4. At temperature 1 and 45%, the
+mean of two runs each, the RTX 3090 decoded chats at 98.1 tok/s against 99.2, code at 113.0 against
+111.5, Russian prose at 86.8 against 86.6 and tool calls at 188.9 against 182.1; the RTX PRO 4500 at
+125.2 against 124.8, 141.3 against 140.1, 109.2 against 113.2 and 237.1 against 227.6.
+`--adaptive-mtp` adapts the width there too.
+
+With the experts in files (6,144 MiB of cache, the file in the page cache) three drafts brought
+nothing on the RTX 3090: the seven texts decoded at 75.2 tok/s against 75.5, the table at 79.4 against
+88.3, chats at 59.3 against 61.2 and arithmetic at 90.4 against 86.4, one run each. So the width
+adapts there.
 
 ## Numerical checks
 

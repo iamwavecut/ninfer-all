@@ -1011,8 +1011,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         instance = std::make_unique<ModelInstance>(std::move(model), options);
         frontend.complete();
         // CudaGraphMode::Auto resolves before planning prices the graphs.
-        options.cuda_graph_mode = resolved_cuda_graph_mode(
-            resolve_cuda_graphs(options, !instance->model->expert_sources().layers.empty()));
+        options.cuda_graph_mode = resolved_cuda_graph_mode(resolve_cuda_graphs(options));
         planning.emplace(options.startup_observer, StartupPhase::TargetFinalize);
         overlay_window_bytes =
             models::qwen3_5::prepare_vision_overlay(instance->parameters, device, options);
@@ -1362,6 +1361,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         // Price startup with the real allocations before the KV plan is finalized: the delivery
         // keeps free what the runtime reserves (expert_admission.h decides how much KV that is),
         // and automatic KV then resolves on what the cache left.
+        std::uint64_t kept = 0; // the first device's part of what stays free
         const auto deliver = [&] {
             std::vector<std::uint64_t> reserved{resolution.runtime_reservation_bytes};
             reserved.insert(reserved.end(), resolution.extra_rank_reservation_bytes.begin(),
@@ -1380,6 +1380,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                                      curve.extra_ranks[rank - 1].minimum_device_reservation_bytes) +
                                  headroom;
             }
+            kept = reserved[0];
             // The routing profile given, else the one recorded on this family's release.
             models::qwen3_5::execution::NativeExpertProfile profile;
             const auto widths =
@@ -1419,9 +1420,26 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                                cpu.c_str(), options.hybrid_experts.dma_share ? "fixed share"
                                                                              : "by measured speeds");
         }
-        free_by_rank = free_bytes_by_rank(device, kernel_reserve(options),
-                                          options.wddm_evictable_budget,
-                                          instance->model->storage_stats().device_capacity_bytes);
+        const auto measure = [&] {
+            free_by_rank = free_bytes_by_rank(
+                device, kernel_reserve(options), options.wddm_evictable_budget,
+                instance->model->storage_stats().device_capacity_bytes);
+        };
+        measure();
+        // Under WDDM the device may have less left than the cache was sized to leave: an elastic
+        // one gives the difference back, as long as that shows in what is free.
+        const std::size_t left = free_by_rank.front();
+        for (std::size_t before = 0; experts->elastic() && free_by_rank.front() < kept &&
+                                     free_by_rank.front() > before;) {
+            before = free_by_rank.front();
+            if (experts->give_way(kept - before) == 0) { break; }
+            measure();
+        }
+        if (free_by_rank.front() > left) {
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                               "expert cache: gave %llu MiB back to the KV cache and the workspace",
+                               static_cast<unsigned long long>((free_by_rank.front() - left) >> 20));
+        }
         resolution = resolve_capacity();
     }
     auto sequence = std::move(*planner).finalize(resolution.main_page_groups, kv_host_pages);

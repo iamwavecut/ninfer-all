@@ -23,6 +23,7 @@ namespace ninfer::product {
     if (value == "dflash2") { return SpeculativeBackend::DFlash2; }
     if (value == "dspark") { return SpeculativeBackend::DSpark; }
     if (value == "dspine") { return SpeculativeBackend::DSpine; }
+    if (value == "dfly2") { return SpeculativeBackend::DFly2; }
     throw std::invalid_argument("invalid speculative backend: " + std::string(value));
 }
 
@@ -42,6 +43,8 @@ namespace ninfer::product {
         return "dspark";
     case SpeculativeBackend::DSpine:
         return "dspine";
+    case SpeculativeBackend::DFly2:
+        return "dfly2";
     }
     return "unknown";
 }
@@ -65,8 +68,8 @@ namespace ninfer::product {
     }
 }
 
-// Copy drafting rides along with every drafter but DMTP, DSpark and DSpine unless the command line sets
-// its width (a DSpine drafter serves models whose Engines have no copy proposals). Fifteen drafts
+// Copy drafting rides along with every drafter but DMTP, DSpark, DFly2 and DSpine unless the command
+// line sets its width (a DSpine drafter serves models whose Engines have no copy proposals). Fifteen drafts
 // (SpeculativeOptions::kDefaultNgramDraftTokens) is the widest a multi-request batch verifies, so
 // the default holds at any concurrency.
 inline void apply_default_draft_widths(SpeculativeOptions& options, bool draft_width_explicit,
@@ -77,6 +80,7 @@ inline void apply_default_draft_widths(SpeculativeOptions& options, bool draft_w
     if (!ngram_width_explicit && options.backend != SpeculativeBackend::None &&
         options.backend != SpeculativeBackend::DMtp &&
         options.backend != SpeculativeBackend::DSpark &&
+        options.backend != SpeculativeBackend::DFly2 &&
         options.backend != SpeculativeBackend::DSpine) {
         options.ngram_draft_tokens = SpeculativeOptions::kDefaultNgramDraftTokens;
     }
@@ -123,8 +127,10 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
          *options.draft_confidence > 1)) {
         throw std::invalid_argument("--draft-confidence takes a finite value in [0,1]");
     }
-    if (options.draft_confidence && options.backend != SpeculativeBackend::DSpark) {
-        throw OptionConflict({"draft-confidence", "spec"}, "--draft-confidence requires --spec dspark");
+    if (options.draft_confidence && options.backend != SpeculativeBackend::DSpark &&
+        options.backend != SpeculativeBackend::DFly2) {
+        throw OptionConflict({"draft-confidence", "spec"},
+                             "--draft-confidence requires --spec dspark or dfly2");
     }
     if (options.draft_experts && options.backend != SpeculativeBackend::DSpark) {
         throw OptionConflict({"draft-experts", "spec"}, "--draft-experts requires --spec dspark");
@@ -217,7 +223,7 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         if (options.draft_tokens != 0 || options.proposal_head != ProposalHead::Auto) {
             throw OptionConflict({"lm-head-draft", "draft-tokens", "spec"},
                                  "--lm-head-draft, --full-draft-head and --draft-tokens require "
-                                 "--spec mtp|dflash|dflash2|dspark|dspine (a context lookup's "
+                                 "--spec mtp|dflash|dflash2|dspark|dspine|dfly2 (a context lookup's "
                                  "rounds take --lookup-draft-tokens)");
         }
         return;
@@ -242,6 +248,13 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
         if (options.draft_tokens > 15 || options.proposal_head != ProposalHead::Auto) {
             throw OptionConflict({"spec", "draft-tokens", "lm-head-draft"},
                                  "--spec dspark takes --draft-tokens up to 15 and no proposal head");
+        }
+        return;
+    case SpeculativeBackend::DFly2:
+        // Without --draft-tokens a round verifies up to the draft model's whole block.
+        if (options.draft_tokens > 7 || options.proposal_head != ProposalHead::Auto) {
+            throw OptionConflict({"spec", "draft-tokens", "lm-head-draft"},
+                                 "--spec dfly2 takes --draft-tokens up to 7 and no proposal head");
         }
         return;
     case SpeculativeBackend::DMtp:

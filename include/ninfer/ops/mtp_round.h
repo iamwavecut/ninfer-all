@@ -17,6 +17,8 @@ namespace ninfer::ops {
  *   For T=K+1 and each row b with A=accepted[b], L=licensed_counts[b]:
  *     alignment_ids[j,b] = verify_ids[j+1,b]  for 0<=j<A
  *                          next_anchors[b]     otherwise;
+ *     alignment_positions[j,b] = updated_frontiers[b]-L+min(j,L-1), the masked columns at the
+ *                                last licensed position (causal_softmax_attention);
  *     remaining_after = max(remaining_budgets[b]-L,0);
  *     context_after   = max(max_context-updated_frontiers[b]-1,0);
  *     next_extents[b] = min(P,max(remaining_after-1,0),context_after);
@@ -29,7 +31,8 @@ namespace ninfer::ops {
  *   it proposes, and an ngram copy round verifies more.
  *
  * Logical shapes / effects:
- *   verify_ids/alignment_ids are distinct contiguous I32 [K+1,B]. ar_positions,
+ *   verify_ids, alignment_ids and alignment_positions are distinct contiguous I32 [K+1,B].
+ *   ar_positions,
  *   ar_rope_positions, and ar_valid_columns are I32 [B,max(P-1,1)] with contiguous rows and one
  *   shared step stride at least B; this permits an exact-B prefix of a fixed-capacity frame. All
  *   other tensors are contiguous I32 [B]. B>=1, 1<=K<=31 (up to 63 at B=1), 1<=P<=15,
@@ -41,10 +44,11 @@ namespace ninfer::ops {
 void mtp_prepare_next_round(const Tensor& verify_ids, const Tensor& next_anchors,
                             const Tensor& accepted, const Tensor& updated_frontiers,
                             const Tensor& remaining_budgets, const Tensor& licensed_counts,
-                            const Tensor& rope_deltas, Tensor& alignment_ids, Tensor& next_extents,
-                            Tensor& ar_positions, Tensor& ar_rope_positions,
-                            Tensor& ar_valid_columns, std::int32_t proposal_drafts,
-                            std::int32_t max_context, cudaStream_t stream);
+                            const Tensor& rope_deltas, Tensor& alignment_ids,
+                            Tensor& alignment_positions, Tensor& next_extents, Tensor& ar_positions,
+                            Tensor& ar_rope_positions, Tensor& ar_valid_columns,
+                            std::int32_t proposal_drafts, std::int32_t max_context,
+                            cudaStream_t stream);
 
 /**
  * Op: mtp_prepare_follow

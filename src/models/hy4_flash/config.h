@@ -125,4 +125,22 @@ struct TextConfig {
 
 [[nodiscard]] TextConfig parse_text_config(const artifact::Json& value);
 
+// The rows of the draft model's block that the target's hidden state enters, and the most rows.
+inline constexpr std::uint32_t kDfly2FusedRows = 3, kDfly2MaxDrafts = 7;
+
+// The DFly2.1 draft model of Hy4.1-flash (the artifact's `dfly2` component,
+// tools/convert/hy4_flash_dfly2.py). Each of its layers reads the latents that one sparse layer of
+// the target has cached, at the positions that layer's indexer chose for the last token read.
+struct Dfly2Config {
+    std::vector<std::uint32_t> target_layers; // of each draft layer
+    std::uint32_t drafts = 0;                 // of a round, the rows of the draft model's block
+    std::int32_t mask_token               = 0;
+    std::uint32_t intermediate_size       = 0;
+    std::uint32_t correction_rank         = 0;
+    std::uint32_t correction_intermediate = 0;
+    float rms_norm_eps                    = 0;
+};
+
+[[nodiscard]] Dfly2Config parse_dfly2_config(const artifact::Json& value, const TextConfig& target);
+
 } // namespace ninfer::models::hy4_flash

@@ -15,7 +15,8 @@ namespace ninfer::ops::detail {
 
 // Whether a streamed call of `tokens` columns runs the grouped prefill: from the codec's prefill
 // frontier on, except a call of up to kSparseMoeStreamSmallTMax columns with `small_t_wide` (a
-// decode or verification call of Q4, Q5, Q6 or Q8 experts the delivery can miss), which runs the
+// decode or verification call, or a short prompt the CPU shares, of Q4, Q5, Q6 or Q8 experts the
+// delivery can miss), which runs the
 // Small-T arithmetic so its cached pairs need not wait for its misses and the CPU can take a
 // share. Such a call rounds as Small-T does, not as the resident experts' prefill route at the
 // same width.

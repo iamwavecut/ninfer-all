@@ -301,12 +301,12 @@ expert while the rest arrive, then run the delivered pairs; both phases write pe
 that one rank-order sum reduces, adds to the residual and rounds to BF16. This is the resident
 Small-T arithmetic; the Op test holds the streamed Q4/Q5, Q4/Q6 and Q8 outputs to the resident bits
 at every tested call width. A decode or verification call of 47 to 64 columns (up to 64 requests)
-whose experts can miss (the cache has fewer slots than the experts delivered to its device) takes
-the same arithmetic past the frontier, NVFP4 excepted: its router scores each token as a call of at
-most 46 tokens does, so the cached pairs start while the rest arrive and the CPU may take a share,
+whose experts can miss (the cache has fewer slots than the experts delivered to its device), and a
+prompt call that narrow whose misses the CPU shares from host memory, take the same arithmetic past
+the frontier, NVFP4 excepted: its router scores each token as a call of at most 46 tokens does, so the cached pairs start while the rest arrive and the CPU may take a share,
 as below. Such a call's bits differ from a resident call of the same width, which takes the prefill
-route; host and disk experts give the same bits. Wider calls, prompt calls past the frontier and
-calls of experts the cache holds whole take the resident grouped prefill route with per-expert raw
+route; host and disk experts give the same bits, prompt calls of 47 to 64 columns excepted. Wider calls, prompt calls past the frontier that copy every
+miss and calls of experts the cache holds whole take the resident grouped prefill route with per-expert raw
 pointer addressing, after one delivery request per bounded native slice (up to 4096 token rows)
 covers every selected expert. NVFP4 keeps its admitted W4A4 path. Grouped streaming does not take
 the resident adaptive narrow-job shortcut; it takes the same frontier and tile width as resident

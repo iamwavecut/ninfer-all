@@ -32,7 +32,8 @@ its first prefill step a request can reuse a longer prefix that another request 
   expert (`[3072, 1536]`).
 - **Engram:** 4 blocks at 0-based layers `[1, 11, 21, 31]` (`ngram_size = 3`, `heads_per_ngram = 8`,
   `head_dim = 96`), stored embedded or as a separate table artifact (`--ngram-table`) in the GGUF's
-  own rows (`Q4_0`, `IQ4_NL`, `Q8_0` and other blocks that fill a row, FP8 or BF16), read via `NgramTableReader` (`--ngram-residency disk|ram|ram-hot`).
+  own rows (`Q4_0`, `IQ4_NL`, `Q8_0` and other blocks that fill a row, FP8 or BF16) or in OrbitQuant's
+  [rows of unequal length](#a-whole-model-from-orbitquant), read via `NgramTableReader` (`--ngram-residency disk|ram|ram-hot`).
   The rows stay in the file by default, so prefer a `Q8_0` Engram shard where one is available; the
   4-bit ones are for machines short of disk space
   ([which table to use](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#which-table-to-use)).
@@ -100,8 +101,8 @@ with its own experts and with [STQ experts](#hy41-flash-with-stq-experts).
 
 The routed experts can come from an [OrbitQuant](https://github.com/iamwavecut/OrbitQuant) calibration
 of the checkpoint in place of the GGUF's: rows of
-[STQ tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles) at 1.5, 1.75, 2, 2.5, 3, 4
-or 5 bits, whose inputs are rotated (RPBH) and quantized to INT8. The experts of a layer may differ in
+[STQ tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles) of any width
+from 1 to 8 bits, whose inputs are rotated (RPBH) and quantized to INT8. The experts of a layer may differ in
 width. All other matrices stay the GGUF's. The 20,992 experts take 37.3 GB at 2 bits, 55.9 GB at 3 and
 74.5 GB at 4; `IQ2_S` gate and up rows with `IQ3_S` down rows take 53.0 GB.
 
@@ -119,7 +120,7 @@ python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_gguf \
 
 The files must hold every expert layer, with INT8 activations of one scale a row (`absmax_int8`). A
 layer of one width has the tensors `gate_up_codes` and `down_codes`. A layer of several has
-`experts_nR`, the numbers of its experts of `R` bits per 16 weights (24, 28, 32, 40, 48, 64 or 80), with
+`experts_nR`, the numbers of its experts of `R` bits per 16 weights (an even number from 16 to 128), with
 their tiles in that order in `gate_up_codes_nR` and `down_codes_nR`. The norms are every expert's, in
 order. The artifact stores each width of a layer as an object of its own, and an expert keeps its
 number.
@@ -183,10 +184,60 @@ longer there. On a GTX 1080 Ti they take 5 % less time for one token and up to 3
 at 512 tokens. Experts of 2 bits alone take from 14 % less to 5 % more time than those of several widths,
 and up to 28 % less on the GTX 1080 Ti.
 
+1.5, 1.75, 2, 2.5, 3, 4 and 5 bits have decoders of their own. The other widths share one, which takes longer.
+The gate and up products of a layer on an RTX 4080 SUPER, sixteen experts a token on the faster route, in
+microseconds by the number of tokens:
+
+| Bits | Decoder | 1 | 8 | 64 | 512 |
+|---:|---|---:|---:|---:|---:|
+| 2 | own | 42 | 205 | 323 | 739 |
+| 5 | own | 48 | 296 | 513 | 1,092 |
+| 1 | shared | 56 | 228 | 274 | 1,028 |
+| 2.25 | shared | 56 | 262 | 454 | 1,050 |
+| 3.625 | shared | 56 | 285 | 487 | 1,066 |
+| 8 | shared | 114 | 403 | 517 | 1,089 |
+
+One expert's 4,608 rows on one thread of a Ryzen 9 5950X take 1.4 to 1.7 ms at the first seven widths and 1.6
+to 1.9 ms at the others.
+
 STQ experts gain where the bus carries most misses and lose where the CPU computes them. On an RTX 4060 Ti
 (PCIe 3.0 x4) with a six-core Ryzen 5 5600G, a decode step of a random three-layer model at 2 bits took
 21.2 ms against 29.3 with every miss copied, 7.7 against 4.4 with every miss on the CPU, and 8.4 to 8.9
 against 5.0 to 5.3 with the default share.
+
+### A whole model from OrbitQuant
+
+A calibration of the whole text model needs no GGUF. The recipe `hy4_flash_orbitquant` takes one folder:
+
+| Files | Contents |
+|---|---|
+| `experts-layer-NN.safetensors` | the routed experts, as [above](#stq-experts) |
+| `trunk-*.safetensors`, `embed.safetensors` | the other matrices, the output head and the token table: STQ tiles `NAME.codes_nR` of `R` bits per 16 weights (an even number from 16 to 128) and the rows' BF16 norms `NAME.norms` |
+| `engram-layer-N.safetensors` | the Engram table in [rows of unequal length](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#311-engram-rows-of-unequal-length) |
+| `rest.safetensors` | the other text tensors as the checkpoint has them |
+
+```bash
+python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_orbitquant \
+  --source orbitquant=/path/to/Hy4.1-flash-orbitquant \
+  --source dfly2=/path/to/Hy4.1-flash-orbitquant/draft-cal5.safetensors \
+  --components text,dfly2,engram --device cpu --out models/hy4.1-flash-stq.ninfer
+```
+
+`$hf` needs the checkpoint's `config.json`, tokenizer files, chat template and `generation_config.json`,
+no weights. `--components text` and `--components engram` write the model and its table as two
+artifacts. Tiles, norms, table rows and BF16 tensors are copied as they are. The `dfly2` component is the
+[draft model](#drafts-by-the-dfly2-draft-model); leave it and its source out for a model without one.
+
+The multipliers of the n-gram hash are drawn from the seed in `config.json`, as the checkpoint's own
+code draws them, and the token map is the checkpoint's `lookup_table`. As there, a token past the map
+counts as the padding token, and the padding token owns no n-gram. The GGUFs map those tokens
+to themselves.
+
+The checkpoint's image encoder stays out of the artifact: the engine has no code for it on this family.
+
+The attention keeps its latent keys and values in the rotated basis of `kv_b_proj`, so queries and sums
+are multiplied by its decoded rows without another rotation. The latents are not quantized, while a
+PyTorch model of the same files rounds them to INT8.
 
 ## Serving and Placements
 
@@ -202,6 +253,10 @@ To change the number of routed experts per token, see
 # Two GPUs that hold the model together, routed experts divided, Engram in the model artifact.
 ./build/apps/ninfer-serve models/hy4-flash-q2km.ninfer \
   --tensor-parallel --devices 0,1 --max-context 32768
+
+# Two GPUs that divide the routed experts of host memory, where the experts do not fit them together.
+./build/apps/ninfer-serve models/hy4-flash-q2km.ninfer \
+  --tensor-parallel --devices 0,1 --expert-residency host --max-context 32768
 ```
 
 A prompt runs in chunks of 2,048 tokens, or of 1,024 or 512 where the device memory is short. With every
@@ -215,6 +270,13 @@ The span's residual streams and Engram rows, 822 MiB for 16,384 tokens with a Q4
 automatic expert cache while the span runs and go back to it for decoding; beside a fixed
 `--expert-cache-mib` they stay on the device, in at most half the memory left. The startup log names the
 span. It is one prompt step: other requests decode before and after it, not between its chunks.
+
+With `--tensor-parallel`, experts in host memory or files are divided too: each device serves a run of
+consecutive experts of every block from its own cache, over its own bus and with its own CPU threads
+([expert parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)). Without
+`--tensor-split` the shares follow each device's free memory and bus. On eight random
+three-layer models, with matrices of 1.5 to 7.875 bits and layers of mixed widths, the logits equal one device's
+bit for bit.
 
 A chunk's length changes how its products round. In a prompt of more than 1,024 tokens the engine may keep a
 checkpoint. A chunk ends there with the experts on the devices, while host and disk experts move the
@@ -341,10 +403,143 @@ probabilities for 18,672 prompt tokens, bit for bit. So it did for the 288 token
 short prompts, also with none, half or all of the experts that the cache lacked computed by the CPU. After
 a longer prompt the placements [may answer differently](#serving-and-placements).
 
+### Hy4.1-flash from OrbitQuant alone
+
+A [conversion without a GGUF](#a-whole-model-from-orbitquant),
+[published](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2.4bit-NInfer-all) with its draft model:
+experts of 1.5 to 3 bits, 2.38 on average (44.2 GB), the other matrices and the token table in 5 bits
+(4.2 GB), and an Engram table in rows of unequal length. Its model takes 49.1 GB, 49.7 with the draft
+model, and its table 25.0 GB, against 45.4 and 35.6 GB of the older artifact with a GGUF's other matrices.
+Measured on RTX 4090 cards (450 W, PCIe 4.0 x16, driver 595.99.02, CUDA 13.4) with two EPYC 7532 and 503 GB
+of RAM, December 26, 2026.
+
+The loss over 95 answers that the original model wrote (130,077 tokens), in nats a token, and how often the
+most likely token is the original's:
+
+| Model | Run by | Loss | Same first choice |
+|---|---|---:|---:|
+| Original | PyTorch | 0.3707 | |
+| This conversion | PyTorch | 0.4143 | 93.69 % |
+| This conversion, experts in host memory, on one card and on two | NInfer | 0.4148 | 93.51 % |
+
+NInfer and PyTorch choose the same first token at 97.60 % of the positions, and their losses differ by 0.043 a
+token in the mean of the absolute values. One card and two gave the same 154,954 log probabilities, bit for
+bit. PyTorch rounds the attention's latents to INT8, NInfer does not.
+
+One greedy request through `ninfer`, 256 tokens, `--max-context 66000 --spec none`; the lower and the higher of
+two runs, or one run:
+
+| Cards | Experts | Prompt | Model | First token | Prefill | Decode |
+|---:|---|---:|---|---:|---:|---:|
+| 1 | `host` | 4,089 | This conversion | 2.4 s | 1,680 to 1,690 tok/s | 40.1 to 40.4 tok/s |
+| 1 | `host` | 4,089 | Published | 2.3 to 2.4 s | 1,680 to 1,740 tok/s | 37.0 to 37.7 tok/s |
+| 1 | `host` | 63,989 | This conversion | 25.4 to 25.5 s | 2,510 to 2,520 tok/s | 35.8 to 37.9 tok/s |
+| 1 | `host` | 63,989 | Published | 24.3 to 25.8 s | 2,480 to 2,630 tok/s | 35.7 to 35.9 tok/s |
+| 2 | `host`, divided | 4,089 | This conversion | 2.5 s | 1,630 tok/s | 39.9 tok/s |
+| 2 | `host`, divided | 63,989 | This conversion | 26.2 s | 2,450 tok/s | 38.7 tok/s |
+| 2 | on the devices, divided | 4,089 | Published | 1.8 s | 2,220 tok/s | 52.8 tok/s |
+| 2 | on the devices, divided | 63,989 | Published | 23.3 s | 2,750 tok/s | 50.3 tok/s |
+
+Two 24 GB cards do not hold every expert of this conversion beside its state: a start with
+`--tensor-parallel` alone fails at 4,096 tokens of context already. With `--expert-residency host` their caches held
+17,992 of the 20,992 experts at 66,000 tokens and 16,543 at 262,144, where a prompt of 63,989 tokens decoded at
+38.5 tok/s. Nearly every block then still waits for a copy, so two cards decode no faster than one. A server's
+repeated request, whose experts the caches had seen, decoded at 39.4 to 41.7 tok/s. The process took 43 GiB of
+host memory in `ninfer` and 51 GiB in `ninfer-serve`; the table stays on disk.
+
+## Drafts by the DFly2 draft model
+
+Hy4.1-flash comes with a draft model, DFly2.1 (`dfly_layers` in the checkpoint): five layers that propose
+the next seven tokens in one pass. The `dfly2` component of an artifact holds it, and `--spec dfly2`
+drafts with it. The recipes `hy4_flash_gguf` and `hy4_flash_orbitquant` read it with
+`--source dfly2=FILE`, from the checkpoint's own BF16 tensors or from OrbitQuant's 5-bit STQ file, for a
+target of the same width, vocabulary and attention geometry.
+
+- A pass reads the newest token, which the target has not computed yet, and the target's last hidden
+  state at the token before it. The block's rows are that token and six mask tokens. The embedding and the
+  output head are the target's.
+- Layer `i` of the draft model attends to what one sparse layer of the target (25, 29, 33, 37 and 41) keeps
+  in its latent cache: at the positions which that layer's index chose for its last token, and at the
+  block's rows up to its own. The draft model has no cache of its own, so a prompt, a restored prefix and
+  a rejected draft cost it nothing.
+- A correction of low rank adds to each row's logits what follows from the token before it, so the
+  seven drafts are drawn one after another from one pass.
+- A confidence head scores each draft. `--draft-confidence C` ends a round before the first draft that
+  scores below `C`; `0` verifies all. `--draft-tokens N` takes the first `N` of the seven.
+
+A context lookup may run beside it (`--lookup-ngram`): where it finds a copy, the copy is verified, else
+the draft model's block. Requests that decode together share one pass of the draft model and one
+verification of at most eight rows, which the Engine divides by the drafts' confidence. The experts may
+be on the GPUs, in host memory or in files, on one card or divided over several; the draft model runs on
+the first card. With `--gumbel-sampling` a sampled request draws its drafts with the keys its own tokens
+use, so more of them are accepted.
+
+Drafts accepted a round, all seven verified: a draft counts where it is the target's first choice and
+every draft before it is the text. Both sides ran the OrbitQuant conversion with its 5-bit draft model
+over the same positions of answers that the original model wrote.
+
+| Text | Blocks | NInfer | PyTorch |
+|---|---:|---:|---:|
+| 95 answers of up to 2,048 tokens | 18,229 | 2.46 | 2.47 |
+| 15 talks of 8,192 tokens, before token 2,048 | 960 | 2.56 | 2.53 |
+| The same, from 2,048 to 4,096 | 961 | 3.29 | 3.23 |
+| The same, from 4,096 on | 1,919 | 3.71 | 3.73 |
+
+Decode tok/s without drafts / with a context lookup alone (`--spec none --lookup-ngram 8`) / by default, and
+the drafts accepted a round by default: `ninfer-serve` with the OrbitQuant conversion,
+`--expert-residency host --max-context 66000 --max-concurrency 1`, on two cards also `--tensor-parallel
+--devices 0,1`. RTX 4090 cards (450 W, PCIe 4.0 x16, driver 620.73.04, CUDA 13.4), Threadripper PRO 7965WX,
+385 GB of RAM, greedy answers of 400 tokens (770 for the edit), the second of two runs, December 27, 2026:
+
+| Text | Prompt | One card | Two cards | Accepted |
+|---|---:|---:|---:|---:|
+| Chat answer | 73 | 44.9 / 44.9 / 60.8 | 43.8 / 43.8 / 66.4 | 0.9 |
+| Code | 83 | 41.9 / 41.2 / 76.5 | 43.9 / 43.9 / 104.7 | 2.5 |
+| File of 95 lines back with an edit | 718 | 40.0 / 69.7 / 97.2 | 43.3 / 91.8 / 168.9 | 6.2 |
+| Reasoning | 111 | 45.6 / 48.5 / 79.5 | 46.3 / 50.8 / 103.1 | 1.8 |
+| Summary | 4,092 | 43.3 / 43.4 / 72.4 | 43.0 / 42.6 / 92.0 | 2.5 |
+| Summary | 63,992 | 40.5 / 40.9 / 69.8 | 41.5 / 41.2 / 83.4 | 2.0 |
+
+The first token came 1.6 s after a prompt of 4,092 tokens and 24.3 s after one of 63,992, on two cards 1.4 and
+23.3 s, with drafts and without. The server took 51.2 GiB of host memory, 41.2 GiB of it pinned for the
+experts, and the expert cache filled the cards to 23.1 GiB.
+
+Beside the draft model the default lookup proposes the
+[rows of tables](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table) alone. `--lookup-ngram 8`
+adds copies, which take the place of better drafts: the edit accepted 644 of 766 drafts against 663 of 738
+and decoded at 96.0 against 97.2 tok/s on one card and 156.9 against 168.9 on two, the reasoning at 77.4
+against 79.5 and 99.0 against 103.1.
+
+With `--expert-residency disk` on one card and the file in the page cache, the first four texts decoded at
+44.3, 47.0, 53.8 and 55.9 tok/s with `--spec dfly2` against 37.4, 33.1, 30.2 and 37.4 without drafts; the
+server took 10 GiB of host memory beside the page cache. With the file's pages dropped twice a second, so that nearly every missing expert came from an NVMe drive, answers of 150 tokens decoded
+slower with drafts in one run: chat 10.8 against 13.8 tok/s, reasoning 13.9 against 14.2 and the edit 8.8
+against 10.3. So the server does not draft with disk experts unless `--spec dfly2` asks for it, which pays
+where the page cache holds the file.
+
+Several clients, tok/s of all of them, each sending the chat, code, edit and reasoning prompts in turn for up
+to 200 tokens an answer: one card, `--max-context 16384 --max-concurrency` at the number of clients, one run:
+
+| Clients | No drafts | Context lookup alone | Default |
+|---:|---:|---:|---:|
+| 2 | 50.2 | 53.8 | 61.4 |
+| 4 | 57.3 | 58.8 | 59.6 |
+| 8 | 71.3 | 69.8 | 67.3 |
+
+A round has eight rows, so eight requests that decode at once leave none for drafts, while the draft model
+takes 0.5 GiB of the expert cache. For a server that is always that busy, turn it off with `--spec none`.
+
+A pass over several tokens rounds apart from a pass over one, so a greedy answer may leave the one without
+drafts. Over 1,536 positions of four answers the log probabilities of the text differed by 0.031 in the mean of
+the absolute values, by 0.44 at the 99th percentile and by 0.88 at most, the most likely token at 1.7 % of
+the positions, and the loss was 0.346 against 0.347. Of the answers above, the edit was the same text with
+drafts and without; the others parted after 150 to 608 characters. A round whose last drafts are rejected left
+the same bits as a round kept whole.
+
 ## Drafts by context lookup
 
-Without `--spec`, servers of up to eight slots with the experts on the GPUs or in host memory draft with
-`--lookup-ngram 8`: where the reply repeats its context, the tokens that followed there are proposed, and
+Without `--spec` and without a draft model in the artifact, servers of up to eight slots with the experts
+on the GPUs or in host memory draft with `--lookup-ngram 8`: where the reply repeats its context, the tokens that followed there are proposed, and
 one pass verifies them. `--spec none` turns it off. Requests that decode together share a round of at
 most eight rows, which the Engine
 [divides](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafts-with-several-slots) by
@@ -383,8 +578,9 @@ Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:
 
 - F16 MLA KV and F16 pooled indexer caches only (`--kv-dtype bf16` or `fp16`).
 - Context-lookup speculative decoding (`--lookup-ngram`, up to `--lookup-draft-tokens` drafts a
-  round, at most 7; by default 3 of a copy and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) is the only drafting. Several
-  requests [share a round](#drafts-by-context-lookup) of at most eight rows. The
-  releases' DFly2 drafters (`dfly_layers`), the multi-token-prediction block of some GGUFs and the
-  vision encoder are not read, so images are refused.
+  round, at most 7; by default 3 of a copy, 7 while a single request's copies are accepted whole, and 7 of a
+  [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) and the
+  [DFly2 draft model](#drafts-by-the-dfly2-draft-model) are the only drafting. Several requests
+  [share a round](#drafts-by-context-lookup) of at most eight rows. The multi-token-prediction block of
+  some GGUFs and the vision encoder are not read, so images are refused.
 - No pipeline stages (`--devices` without `--tensor-parallel`).

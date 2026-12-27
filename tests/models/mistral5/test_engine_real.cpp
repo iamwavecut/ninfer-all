@@ -269,15 +269,12 @@ void check_drafting(const char* artifact, ExpertResidency place) {
            "Gumbel sampling with MTP gives the same tokens for the same seed");
 }
 
-// Automatic drafting with host experts: two requests at once draft, four do not.
-// Without --spec the Engine drafts up to a count of slots that depends on where the experts are.
+// Without --spec the Engine drafts up to a count of slots with the experts on the device or in RAM.
 void check_automatic_concurrency(const char* artifact, ExpertResidency place) {
     const PromptInput prompt =
         chat("Write a Python function that returns the n-th Fibonacci number, with a docstring.",
              false);
-    const std::uint32_t most = place == ExpertResidency::Device
-                                   ? SpeculativeOptions::kAutomaticNanoDraftConcurrency
-                                   : SpeculativeOptions::kAutomaticHostDraftConcurrency;
+    const std::uint32_t most = SpeculativeOptions::kAutomaticNanoDraftConcurrency;
     for (const std::uint32_t concurrency : {most, 2 * most}) {
         EngineOptions options         = base(artifact, place, concurrency);
         options.speculative.automatic = true;

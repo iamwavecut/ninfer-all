@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Choose the Linux runner of CI and Native release: the temporary runner while one is online.
+"""Choose the Linux runner of CI and Native release: the temporary runner while one is free.
 
 The repository variable NINFER_LINUX_RUNNER is `auto` (the default), `ninfer-native-debian13` or
 `github-hosted`. With the secret NINFER_RUNNER_TOKEN (read access to the repository's
 administration) the workflow sees the registered runners: `auto` and `ninfer-native-debian13` take
-the temporary runner while one with its label is online and GitHub-hosted runners otherwise.
+the temporary runner while one with its label is online without a job and GitHub-hosted runners
+otherwise: a job that names the label waits for that runner alone, however long its queue is.
 Without the secret `auto` stays hosted and `ninfer-native-debian13` trusts the variable.
 """
 import argparse
@@ -22,7 +23,7 @@ def choose(choice, configured, fork, runners):
     """Return LABEL or HOSTED and the reason.
 
     choice is a dispatch's input (`configured` follows the variable), configured the variable's
-    value, runners None when the runner list cannot be read, else (status, labels) pairs."""
+    value, runners None when the runner list cannot be read, else (status, busy, labels) triples."""
     if fork:
         return HOSTED, 'a pull request from a fork'
     if choice in (HOSTED, LABEL):
@@ -38,14 +39,14 @@ def choose(choice, configured, fork, runners):
         if configured == LABEL:
             return LABEL, 'NINFER_LINUX_RUNNER names it; the runner list is not readable'
         return HOSTED, 'the runner list is not readable'
-    online = sum(status == 'online' and LABEL in labels for status, labels in runners)
-    if online:
-        return LABEL, f'{online} runner(s) with label {LABEL} online'
-    return HOSTED, f'no runner with label {LABEL} online'
+    online = [busy for status, busy, labels in runners if status == 'online' and LABEL in labels]
+    if not all(online):
+        return LABEL, f'{online.count(False)} of {len(online)} online runner(s) with label {LABEL} free'
+    return HOSTED, f'none of {len(online)} online runner(s) with label {LABEL} free'
 
 
 def registered_runners(api, repository, token):
-    """The (status, labels) of the repository's runners, or None when they cannot be read."""
+    """The (status, busy, labels) of the repository's runners, or None when they cannot be read."""
     if not token:
         return None
     request = urllib.request.Request(
@@ -58,7 +59,7 @@ def registered_runners(api, repository, token):
     except (urllib.error.URLError, TimeoutError, ValueError) as error:
         print(f'::warning::The runner list is not readable: {error}', file=sys.stderr)
         return None
-    return [(runner['status'], {label['name'] for label in runner['labels']})
+    return [(runner['status'], runner['busy'], {label['name'] for label in runner['labels']})
             for runner in body.get('runners', [])]
 
 

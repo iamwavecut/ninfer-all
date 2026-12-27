@@ -5,6 +5,7 @@
 #include <cuda.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -23,7 +24,8 @@ void check(CUresult result, const char* expression);
 
 // check() of a call that takes device memory: DeviceMemoryExhausted (core/device_buffer.h) when the
 // device lacks it. cuMemCreate need not be the one that says so: a driver may accept a piece past
-// what the device has free and refuse its mapping or the access to it.
+// what the device has free and refuse its mapping or the access to it. WDDM words its first refusal
+// CUDA_ERROR_NOT_READY and the following ones CUDA_ERROR_OUT_OF_MEMORY.
 void check_device_allocation(CUresult result, const char* expression);
 
 void ensure_driver_initialized();
@@ -77,6 +79,49 @@ void map(CUdeviceptr va, std::size_t bytes, CUmemGenericAllocationHandle handle,
 // cuMemUnmap, which CUDA documents as synchronous for most uses: a device wait of the calling
 // thread (core/device_wait.h), as is the cuMemSetAccess of set_access().
 CUresult unmap(CUdeviceptr va, std::size_t bytes) noexcept;
+
+// Memory that changes hands between owners on one device: while an exchange lives, the granules
+// (granularity(device)) of its devices that growable regions and evictable KV pools release on its
+// thread stay in it, and those that they create there come out of it before the device is asked.
+// Its end gives the devices what nobody took. Under WDDM a cuMemCreate that follows work of the GPU
+// can wait for seconds. An exchange inside another adds nothing on the devices of the outer one.
+class GranuleExchange {
+public:
+    explicit GranuleExchange(int device);
+    explicit GranuleExchange(std::span<const int> devices);
+    ~GranuleExchange();
+
+    GranuleExchange(const GranuleExchange&)            = delete;
+    GranuleExchange& operator=(const GranuleExchange&) = delete;
+
+    // Whether the calling thread has an exchange for `device`, and what that holds of it: memory
+    // that is free for the next owner and that cudaMemGetInfo counts as used.
+    [[nodiscard]] static bool open(int device) noexcept { return of(device) != nullptr; }
+
+    [[nodiscard]] static std::uint64_t held_bytes(int device) noexcept;
+    // Gives `device` at least `bytes` of what the exchange holds of it, or all, for an allocation
+    // that is no granule.
+    static void flush(int device, std::uint64_t bytes) noexcept;
+
+private:
+    friend CUmemGenericAllocationHandle create_granule(std::size_t granule, int device);
+    friend void release_granule(CUmemGenericAllocationHandle handle, int device) noexcept;
+
+    struct Share {
+        int device            = 0;
+        std::uint64_t granule = 0;
+        std::vector<CUmemGenericAllocationHandle> held;
+    };
+
+    [[nodiscard]] static Share* of(int device) noexcept;
+
+    std::vector<Share> shares_;
+    GranuleExchange* outer_ = nullptr;
+};
+
+// One granule (granularity(device) bytes) of device memory, and its release (GranuleExchange).
+[[nodiscard]] CUmemGenericAllocationHandle create_granule(std::size_t granule, int device);
+void release_granule(CUmemGenericAllocationHandle handle, int device) noexcept;
 
 } // namespace vmm
 

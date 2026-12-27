@@ -49,30 +49,71 @@ struct Trellis {
     double int8;              // codebook units to INT8 codes
 };
 
-// The formats by rate, bits per 16 weights: sushi's pair1-w16-v1 (up to 2.5 bits) and spec1-w15 (3
-// to 5 bits) tables, with OrbitQuant's two scales.
-inline constexpr std::pair<int, QType> kFormats[] = {
-    {24, QType::STQ1_5_ROW_BF16}, {28, QType::STQ1_75_ROW_BF16}, {32, QType::STQ2_ROW_BF16},
-    {40, QType::STQ2_5_ROW_BF16}, {48, QType::STQ3_ROW_BF16},    {64, QType::STQ4_ROW_BF16},
-    {80, QType::STQ5_ROW_BF16}};
+// Every width by rate, bits per 16 weights, as the table of OrbitQuant's description of the format
+// has them: rows of sushi's pair1-w16-v1 (1.5 to less than 3 bits) and spec1-w15 (the others) with
+// OrbitQuant's two scales.
+inline constexpr Trellis kTrellises[] = {
+    {16, 15, 1, 0x84D1CF89U, {0x8FE08947U, 0U}, 0, 0.895, 48.53125},
+    {18, 15, 1, 0x84C1CF49U, {0x8FE48A47U, 0U}, 0, 0.905, 46.21875},
+    {20, 15, 1, 0x84D1CFE9U, {0x8FE08A47U, 0U}, 0, 0.93, 46.28125},
+    {22, 15, 1, 0x84D1CFC9U, {0x8FF08B67U, 0U}, 0, 0.93, 43.78125},
+    {24, 16, 2, 0x58F41BF3U, {0x8ED78C13U, 0x8EEE8C03U}, 3, 0.985, 46.545},
+    {26, 16, 2, 0x58F41BF3U, {0x8ED78C13U, 0x8EEE8C03U}, 3, 0.985, 46.59375},
+    {28, 16, 2, 0x7AA2BE15U, {0x8ED78C13U, 0x8ECE8C03U}, 3, 1.0, 46.545},
+    {30, 16, 2, 0x7B229E11U, {0x8ED78C13U, 0x8ECE8C03U}, 3, 1.01, 46.71875},
+    {32, 16, 2, 0x3B22BE15U, {0x8ED78C13U, 0x8ECE8C03U}, 3, 1.0325839, 46.545},
+    {34, 16, 2, 0x46C63E17U, {0x8F9A8E6EU, 0x8E258FFEU}, 19, 0.895, 36.0625},
+    {36, 16, 2, 0x46C63E17U, {0x8F9A8E6EU, 0x8E258FFEU}, 19, 0.89, 36.0625},
+    {38, 16, 2, 0x46C63E17U, {0x8E6E8F9AU, 0x8E258FFEU}, 19, 0.89, 36.0625},
+    {40, 16, 2, 0x46C63E17U, {0x8F9A8E6EU, 0x8E258FFEU}, 19, 0.925, 32.0},
+    {42, 16, 2, 0xF75D60FFU, {0x8E6E8F9AU, 0x8E258FFEU}, 19, 0.91, 36.0625},
+    {44, 16, 2, 0xF75D60FFU, {0x8E6E8F9AU, 0x8E258FFEU}, 19, 0.915, 36.0625},
+    {46, 16, 2, 0xF75D60FFU, {0x8E6E8F9AU, 0x8E258FFEU}, 19, 0.925, 36.0625},
+    {48, 15, 1, 0x84181FB5U, {0x8FE08F80U, 0U}, 0, 0.867, 32.0},
+    {50, 15, 1, 0x84081F75U, {0x8FFA8F72U, 0U}, 0, 0.875, 33.0625},
+    {52, 15, 1, 0x84081F75U, {0x8FD68FD0U, 0U}, 0, 0.865, 32.5625},
+    {54, 15, 1, 0x84241F27U, {0x8FFC8FC0U, 0U}, 0, 0.87, 32.40625},
+    {56, 15, 1, 0x84081F73U, {0x8FE08F80U, 0U}, 0, 0.885, 33.15625},
+    {58, 15, 1, 0x84081F75U, {0x8FBE8FF0U, 0U}, 0, 0.89, 32.5},
+    {60, 15, 1, 0x3FED4CEFU, {0x8FE08FE0U, 0U}, 0, 0.89, 32.375},
+    {62, 15, 1, 0x3FED4CEFU, {0x8FC18FF2U, 0U}, 0, 0.885, 32.5},
+    {64, 15, 1, 0x3FED4CEFU, {0x8FF08FF0U, 0U}, 0, 0.8897471, 32.0},
+    {66, 15, 1, 0x3FED4CEFU, {0x8FE28FF0U, 0U}, 0, 0.895, 32.25},
+    {68, 15, 1, 0x3FED4CEFU, {0x8FE08FE0U, 0U}, 0, 0.915, 32.375},
+    {70, 15, 1, 0x80081B7BU, {0x8FF08FC8U, 0U}, 0, 0.91, 32.4375},
+    {72, 15, 1, 0x80081B7BU, {0x8FF48FC0U, 0U}, 0, 0.935, 32.46875},
+    {74, 15, 1, 0x400036CBU, {0x8F448FFFU, 0U}, 0, 0.995, 33.46875},
+    {76, 15, 1, 0x400036CBU, {0x8FE48FFFU, 0U}, 0, 1.0, 32.28125},
+    {78, 15, 1, 0x400036CBU, {0x8F448FF9U, 0U}, 0, 1.025, 33.46875},
+    {80, 15, 1, 0x8000387BU, {0x8FE08FF7U, 0U}, 0, 1.02, 32.0},
+    {82, 15, 1, 0x8000387BU, {0x8FC08FEEU, 0U}, 0, 0.98, 32.5},
+    {84, 15, 1, 0x80003779U, {0x8FE88FFEU, 0U}, 0, 0.985, 32.09375},
+    {86, 15, 1, 0x80003779U, {0x8FC88FFCU, 0U}, 0, 0.995, 32.375},
+    {88, 15, 1, 0x80003779U, {0x8FCA8FFCU, 0U}, 0, 1.03, 32.375},
+    {90, 15, 1, 0x80003779U, {0x8FCC8FFEU, 0U}, 0, 1.0, 32.375},
+    {92, 15, 1, 0x80003879U, {0x8FFC8FEFU, 0U}, 0, 1.005, 32.28125},
+    {94, 15, 1, 0x50003851U, {0x8FF98FFFU, 0U}, 0, 1.005, 32.125},
+    {96, 15, 1, 0xD0003751U, {0x8FF98FFFU, 0U}, 0, 1.005, 32.0},
+    {98, 15, 1, 0x50003851U, {0x8FF98FF6U, 0U}, 0, 1.045, 32.125},
+    {100, 15, 1, 0xD0003931U, {0x8FF98FFFU, 0U}, 0, 1.025, 32.25},
+    {102, 15, 1, 0xD0003931U, {0x8FF98FFAU, 0U}, 0, 1.045, 32.28125},
+    {104, 15, 1, 0xD0003931U, {0x8FF48FFAU, 0U}, 0, 1.025, 32.34375},
+    {106, 15, 1, 0x300031B1U, {0x8FFB8FFCU, 0U}, 0, 1.045, 32.0625},
+    {108, 15, 1, 0x300031B1U, {0x8FFA8FFEU, 0U}, 0, 1.045, 32.09375},
+    {110, 15, 1, 0x300031B1U, {0x8FFB8FFCU, 0U}, 0, 1.105, 32.0625},
+    {112, 15, 1, 0xC00031F1U, {0x8FFE8FFAU, 0U}, 0, 1.045, 31.96875},
+    {114, 15, 1, 0x400031F1U, {0x8FFE8FFEU, 0U}, 0, 1.045, 31.9375},
+    {116, 15, 1, 0x400031F1U, {0x8FFE8FFEU, 0U}, 0, 1.065, 31.9375},
+    {118, 15, 1, 0x40003931U, {0x8FFC8FFCU, 0U}, 0, 1.085, 32.28125},
+    {120, 15, 1, 0x40003931U, {0x8FFC8FFCU, 0U}, 0, 1.045, 32.28125},
+    {122, 15, 1, 0x40003931U, {0x8FF88FFEU, 0U}, 0, 1.085, 32.25},
+    {124, 15, 1, 0x40003931U, {0x8FF88FFCU, 0U}, 0, 1.065, 32.28125},
+    {126, 15, 1, 0x80003811U, {0x8FFC8FFCU, 0U}, 0, 1.105, 32.1875},
+    {128, 15, 1, 0x80003811U, {0x8FFC8FFCU, 0U}, 0, 1.085, 32.1875},
+};
 
-inline Trellis trellis(int rate) {
-    switch (rate) {
-    case 24:
-        return {24, 16, 2, 0x58F41BF3U, {0x8ED78C13U, 0x8EEE8C03U}, 3, 0.985, 46.545};
-    case 28:
-        return {28, 16, 2, 0x7AA2BE15U, {0x8ED78C13U, 0x8ECE8C03U}, 3, 1.0, 46.545};
-    case 32:
-        return {32, 16, 2, 0x3B22BE15U, {0x8ED78C13U, 0x8ECE8C03U}, 3, 1.0325839, 46.545};
-    case 40:
-        return {40, 16, 2, 0x46C63E17U, {0x8F9A8E6EU, 0x8E258FFEU}, 19, 0.925, 32.0};
-    case 48:
-        return {48, 15, 1, 0x84181FB5U, {0x8FE08F80U, 0U}, 0, 0.867, 32.0};
-    case 80:
-        return {80, 15, 1, 0x8000387BU, {0x8FE08FF7U, 0U}, 0, 1.02, 32.0};
-    default:
-        return {64, 15, 1, 0x3FED4CEFU, {0x8FF08FF0U, 0U}, 0, 0.8897471, 32.0};
-    }
+inline const Trellis& trellis(int rate) {
+    return *std::ranges::find(kTrellises, rate, &Trellis::rate);
 }
 
 // The 256 values of one tile in codebook units, [output][input].
@@ -239,10 +280,6 @@ struct Matrix {
         return bf16_to_f32(std::uint16_t(at[0] | at[1] << 8));
     }
 };
-
-inline QType stq_format(int rate) {
-    return std::ranges::find(kFormats, rate, &std::pair<int, QType>::first)->second;
-}
 
 inline Matrix make_matrix(std::mt19937& rng, std::int32_t n, std::int32_t k, int rate,
                           std::vector<std::int32_t> rows) {

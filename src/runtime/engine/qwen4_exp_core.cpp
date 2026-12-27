@@ -38,6 +38,7 @@
 #include "runtime/contract/rope_scaling.h"
 #include "runtime/engine/bad_words_rewind.h"
 #include "runtime/engine/context_image_store.h"
+#include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/session_slots.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/numerical_failure.h"
@@ -317,7 +318,8 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     }
     const SpeculativeOptions& speculative = options.speculative;
     if (speculative.backend == SpeculativeBackend::DFlash ||
-        speculative.backend == SpeculativeBackend::DSpark) {
+        speculative.backend == SpeculativeBackend::DSpark ||
+        speculative.backend == SpeculativeBackend::DFly2) {
         throw std::invalid_argument(family + " drafts with its MTP block (--spec mtp), its DFlash2 "
                                     "drafter (--spec dflash2) or a DSpine drafter (--spec dspine)");
     }
@@ -648,9 +650,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     executor.nvfp4_tc            = !options.nvfp4_w4a8_int;
     executor.expert_cache_bytes =
         options.expert_cache_bytes.value_or(models::qwen4_exp::ExecutorOptions::kAutoExpertCache);
-    // Flash-Next and Edge0 keep their graphs with host or disk experts on every driver: Edge0's
-    // host experts served with them on Windows (#357).
-    executor.cuda_graphs = options.cuda_graph_mode != CudaGraphMode::Off;
+    executor.cuda_graphs    = resolve_cuda_graphs(options);
     executor.sampled_drafts = !dmtp && options.gumbel_sampling;
     // The controller of --adaptive-mtp picks each round's steps once the host has the run.
     executor.follow_drafts            = speculative.mtp_policy != MtpDraftPolicy::Adaptive;

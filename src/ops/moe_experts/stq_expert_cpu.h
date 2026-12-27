@@ -75,10 +75,12 @@ void stq_cpu_rows(const StqCpuMatrix& w, const StqCpuActivation& x, int row_begi
                   float* y, std::size_t y_stride, GgufCpuBackend backend);
 
 namespace stq_cpu_detail {
-// sums[t * 16 + r] = the integer sums of the sixteen rows whose tiles start at `tiles`.
-using Sums = void (*)(const std::uint8_t* tiles, const StqCpuActivation& x, std::int32_t* sums);
+// sums[t * 16 + r] = the integer sums of the sixteen rows whose tiles, of the width `width`
+// (stq_width), start at `tiles`.
+using Sums = void (*)(int width, const std::uint8_t* tiles, const StqCpuActivation& x,
+                      std::int32_t* sums);
 #if defined(NINFER_CPU_EXPERT_X86)
-[[nodiscard]] Sums sums_avx2(int width); // stq_width
+[[nodiscard]] Sums sums_avx2(int width);
 #endif
 } // namespace stq_cpu_detail
 

@@ -218,7 +218,7 @@ int run_case(std::mt19937& rng, const Basis& basis, const Case& c) {
 
 // The CPU's rows of every width against the oracle's integer sums, whose FP32 scaling is the same.
 int cpu_rows(std::mt19937& rng) {
-    constexpr int rows = 32, k = 96, tokens = 7;
+    constexpr int rows = 32, k = 128, tokens = 7;
     std::uniform_int_distribution<int> code(-127, 127);
     std::uniform_real_distribution<float> unit(0.01F, 3.0F);
     ops::StqCpuActivation x;
@@ -235,11 +235,12 @@ int cpu_rows(std::mt19937& rng) {
     std::vector<std::int32_t> all(rows);
     std::iota(all.begin(), all.end(), 0);
     int failures = 0;
-    for (const auto& [rate, format] : kFormats) {
+    for (const Trellis& t : kTrellises) {
+        const int rate      = t.rate;
+        const QType format  = stq_format(rate);
         const Matrix m      = make_matrix(rng, rows, k, rate, all);
         const Products want = oracle(m, want_x);
         const auto* tiles   = m.payload.data();
-        const Trellis t     = trellis(rate);
         const auto factor   = float(t.unit / t.int8 / std::sqrt(double(k)));
         const ops::StqCpuMatrix matrix{
             format, tiles,
@@ -273,7 +274,10 @@ int main() {
         const Basis one = make_basis(rng, kWidth, 512, 1, 0);
         const Basis two = make_basis(rng, kWidth, 256, 2, 16);
         const std::vector<int> mixed = {24, 40, 28, 48, 32, 64, 80};
-        const Case cases[]           = {
+        std::vector<int> every, coded = mixed; // every width, and those with decoders and one more
+        for (const Trellis& t : kTrellises) { every.push_back(t.rate); }
+        coded.push_back(58);
+        const Case cases[] = {
             {"gate_up 2 bits, 1 token", {32}, 2 * kWidth, 24, 1, kTopK},
             {"down 2 bits, 1 token", {32}, kWidth, 24, 1, 1},
             {"gate_up 2 bits, 96 tokens", {32}, 2 * kWidth, 40, 96, kTopK, 5},
@@ -288,6 +292,13 @@ int main() {
             {"gate_up of mixed widths, 1 token", mixed, 2 * kWidth, 24, 1, kTopK},
             {"down of mixed widths, 5 tokens", mixed, kWidth, 40, 5, 1},
             {"gate_up of mixed widths, 96 tokens", mixed, 2 * kWidth, 40, 96, kTopK, 5},
+            {"down 1 bit, 5 tokens", {16}, kWidth, 40, 5, 1},
+            {"gate_up 2.25 bits, 17 tokens", {36}, 2 * kWidth, 32, 17, kTopK},
+            {"down 3.625 bits, 5 tokens", {58}, kWidth, 40, 5, 1},
+            {"gate_up 8 bits, 5 tokens", {128}, 2 * kWidth, 32, 5, kTopK},
+            {"down of the coded widths and 3.625 bits, 5 tokens", coded, kWidth, 40, 5, 1},
+            {"gate_up of every width, 17 tokens", every, 2 * kWidth, 114, 17, kTopK},
+            {"down of every width, 96 tokens", every, kWidth, 114, 96, 1, 2},
         };
         for (const Case& c : cases) { failures += run_case(rng, one, c); }
         failures += run_case(rng, two, {"down 2 bits, two rounds and a codebook", {32}, kWidth, 24, 9, 1});

@@ -26,6 +26,18 @@ def planned_objects(command, env):
             if (step := NINJA_STEP.match(line)) and (match := OBJECT.fullmatch(step[2]))}
 
 
+def cached_only():
+    """An environment in which ccache restores every cached object and fails to compile the others: it
+    runs the compiler through a program that fails whatever its arguments are."""
+    environment = dict(os.environ, CCACHE_PREFIX="false")
+    if os.name == "nt":
+        # Git for Windows has one. The prefix cannot be a path with a space, as its folder has.
+        environment["PATH"] += os.pathsep + str(Path(os.environ["ProgramFiles"]) / "Git/usr/bin")
+    if not shutil.which("false", path=environment["PATH"]):
+        raise SystemExit("No failing command to find the missing objects with")
+    return environment
+
+
 class BuildProgress:
     """Track Ninja steps and successful object outputs across all batches of a build."""
 

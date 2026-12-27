@@ -8,7 +8,7 @@ import shutil
 import sys
 import uuid
 
-from build_telemetry import cache_stats
+from build_telemetry import cache_stats, cached_only
 
 
 def run(*args):
@@ -56,6 +56,12 @@ if hits != 2 or stats["cache_miss"]:
 run("ccache", "--zero-stats")
 kernel = root / "kernel.cu"
 kernel.write_text(kernel.read_text().replace("return 17", "return 18"))
+# build-object-shard.py finds the objects the cache lacks this way.
+restored = subprocess.run(["cmake", "--build", str(root / "out"), "--clean-first", "-j", "--", "-k", "0"],
+                          env=cached_only(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+objects = sorted(path.name.split(".")[0] for path in (root / "out").rglob("*.o*") if path.suffix in (".o", ".obj"))
+if not restored.returncode or [name for name in objects if name in ("host", "kernel")] != ["host"]:
+    sys.exit(f"A build without a compiler left {objects} of a cached and a changed object")
 run("cmake", "--build", str(root / "out"), "-j")
 if cache_stats()["cache_miss"] != 1:
     sys.exit("CUDA host-only source change did not invalidate its cached object")

@@ -120,6 +120,24 @@ function(ninfer_cuda_fp8_units target pattern)
   set_property(SOURCE ${units} APPEND PROPERTY COMPILE_DEFINITIONS NINFER_SM89_IMAGE=1)
 endfunction()
 
+# ninfer_cuda_threaded_units(target pattern): nvcc compiles the architectures of the target's CUDA
+# units that match the pattern side by side, on up to four threads (--threads); the objects are the
+# same. Alone on a thread such a unit of a multi-architecture build takes 5 to 35 minutes on a hosted
+# runner and ends the build after every other one. Called like ninfer_cuda_fp8_units.
+function(ninfer_cuda_threaded_units target pattern)
+  get_target_property(architectures ${target} CUDA_ARCHITECTURES)
+  list(LENGTH architectures count)
+  if(count LESS 2)
+    return()
+  endif()
+  get_target_property(units ${target} SOURCES)
+  list(FILTER units INCLUDE REGEX "${pattern}")
+  if(NOT units)
+    message(FATAL_ERROR "No source of ${target} matches ${pattern}")
+  endif()
+  set_property(SOURCE ${units} APPEND PROPERTY COMPILE_OPTIONS "--threads=4")
+endfunction()
+
 # Whole-program device code: every device symbol is defined and used in one translation unit (no
 # extern __device__ or __constant__, no cross-unit device calls), and relocatable device code made
 # ptxas assume external linkage, lower computed-lane shuffles to out-of-line calls and give up

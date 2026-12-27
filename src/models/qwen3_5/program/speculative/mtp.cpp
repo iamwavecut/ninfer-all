@@ -178,13 +178,15 @@ auto mtp_decode_batch_body(MtpBatchContext& state, std::int32_t batch_size,
             ar_positions      = ar_positions.slice(1, 0, steps);
             ar_rope_positions = ar_rope_positions.slice(1, 0, steps);
             ar_valid_columns  = ar_valid_columns.slice(1, 0, steps);
-            ops::mtp_prepare_next_round(verify_ids, anchors, accepted, frontiers, budgets,
-                                        licensed_counts, rope_deltas, alignment_ids, next_extents,
-                                        ar_positions, ar_rope_positions, ar_valid_columns,
-                                        static_cast<std::int32_t>(draft_window),
-                                        static_cast<std::int32_t>(state.text_cache.max_context()),
-                                        state.execution.device.stream);
-            card.mtp_forward_decode_batch(alignment_ids, target_hidden, target_positions,
+            // The verification is done with its positions: the alignment's take their place.
+            Tensor alignment_positions = target_positions;
+            ops::mtp_prepare_next_round(
+                verify_ids, anchors, accepted, frontiers, budgets, licensed_counts, rope_deltas,
+                alignment_ids, alignment_positions, next_extents, ar_positions, ar_rope_positions,
+                ar_valid_columns, static_cast<std::int32_t>(draft_window),
+                static_cast<std::int32_t>(state.text_cache.max_context()),
+                state.execution.device.stream);
+            card.mtp_forward_decode_batch(alignment_ids, target_hidden, alignment_positions,
                                           target_rope, licensed_counts, mtp_rows, envelopes.batch,
                                           alignment_hidden);
             ops::speculative_select_accepted_hidden(alignment_hidden, accepted, ar_hidden,

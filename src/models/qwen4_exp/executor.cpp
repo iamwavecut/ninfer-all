@@ -24,6 +24,7 @@
 #include "core/sealed_kv.h"
 #include "core/stage_link.h"
 #include "core/tensor_parallel.h"
+#include "core/vmm.h"
 #include "core/weight_view.h"
 #include "ninfer/ops/target_logprobs.h"
 #include "models/qwen4_exp/dflash2.h"
@@ -4584,6 +4585,7 @@ struct Executor::Impl {
         // The slots that leave may be the last pass's to count or a queued copy's to read.
         settle_routes();
         forget_prefetches();
+        const vmm::GranuleExchange exchange(device.device_ids());
         for (std::size_t r = 0; r < need.size(); ++r) {
             if (need[r] == 0) { continue; }
             RankBinding bind(device, r);
@@ -4660,9 +4662,10 @@ struct Executor::Impl {
     ExpertMemoryRoom cache_room(std::size_t rank) const {
         std::size_t free = 0, total = 0;
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        return {free, serialized_copy_queue()
-                          ? local_video_memory_bytes(device.rank(rank).props.luid)
-                          : std::nullopt};
+        return {free,
+                serialized_copy_queue() ? local_video_memory_bytes(device.rank(rank).props.luid)
+                                        : std::nullopt,
+                vmm::GranuleExchange::held_bytes(device.rank(rank).device)};
     }
 
     // Frees `bytes` of the bound rank's memory from the expert cache, a few granules at least when
@@ -4720,6 +4723,7 @@ struct Executor::Impl {
         settle_routes();
         forget_prefetches();
         reach_stale = true;
+        const vmm::GranuleExchange exchange(device.device_ids());
         for (std::size_t r = 0; r < slot_pools.size(); ++r) {
             SlotPool& pool = slot_pools[r];
             if (!pool.borrowed) { continue; }
@@ -4894,6 +4898,7 @@ struct Executor::Impl {
             if (!startup && spare[r] < kLeast) { continue; }
             pool_spare[r] = 0;
             RankBinding bind(device, r);
+            const vmm::GranuleExchange exchange(device.rank(r).device);
             CUDA_CHECK(ninfer::wait_for_device());
             for (std::size_t i = 0; i < growing.size(); ++i) {
                 if (growing[i].rank != r) { continue; }
@@ -14177,6 +14182,7 @@ struct Executor::Impl {
             settle_routes();
             forget_prefetches();
             RankBinding bind(device, kept->rank);
+            const vmm::GranuleExchange exchange(device.rank(kept->rank).device);
             (void)make_room(kept->rank, lacking + growth_margin);
             back_range(region, kept->rank, 0, kept->buffer.bytes, nullptr);
         }

@@ -13,22 +13,31 @@ on:
         type: string
         required: true
       phase:
+        description: full (compile, link and package), objects (one shard of what a full build left) or package
         type: string
-        required: true
+        default: full
+      divide:
+        description: Whether a full build leaves many missing objects to shards and the package phase
+        type: boolean
+        default: false
       shard:
         type: number
         default: 0
       count:
+        description: Shards whose snapshots the package phase adds to the aggregate
         type: number
-        default: 8
-      shards:
-        description: Whether the package phase adds the snapshots of this run's object shards to the aggregate
-        type: boolean
-        default: true
+        default: 0
       version:
         description: Release tag the binaries report; empty outside publication
         type: string
         default: ''
+    outputs:
+      count:
+        description: Object shards a full build left its missing objects to, 0 where it packaged itself
+        value: ${{ jobs.windows.outputs.count }}
+      shards:
+        description: Their indexes as a JSON list, empty without shards
+        value: ${{ jobs.windows.outputs.shards }}
     secrets:
       HF_BUILD_CACHE_TOKEN:
         required: true
@@ -40,6 +49,9 @@ jobs:
   windows:
     runs-on: windows-2022
     timeout-minutes: 350
+    outputs:
+      count: ${{ steps.plan.outputs.count }}
+      shards: ${{ steps.plan.outputs.shards }}
     env:
       HF_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
       HF_HUB_DISABLE_TELEMETRY: '1'
@@ -118,42 +130,33 @@ jobs:
         id: object-cache
         timeout-minutes: 30
         run: |
-          # Every phase starts from the aggregate of the last finished build, and on master also from
-          # the branch the head commit merged. A shard then adds its own snapshot and later saves
-          # only what differs from the aggregate; the package job adds every shard's snapshot over
-          # the aggregate's copies, which a hit in another build may have made newer. Without object
-          # jobs the package job needs the aggregate and compiles any changed units itself.
+          # As in native-linux.yml: a build starts from the aggregate and the shards that ran after it,
+          # a shard from what an earlier attempt of its own saved, the package job from the aggregate
+          # and this run's shards.
           $restore = @('.github/scripts/hf-build-cache.py', 'restore', '--directory', '.cache/objects', '--merged-branch')
           if ('${{ inputs.phase }}' -eq 'objects') {
-            $restore += '--warm-start'
-            python @restore --family $env:HF_CACHE_AGGREGATE --baseline build-cache-baseline.tsv
-            if ($LASTEXITCODE -ne 0) { throw 'Aggregate cache restore failed' }
-            "HF_CACHE_BASELINE=$pwd/build-cache-baseline.tsv" >> $env:GITHUB_ENV
-          }
-          $shards = '${{ inputs.phase }}' -eq 'package' -and '${{ inputs.shards }}' -eq 'true'
-          $own = @('--family', $env:HF_CACHE_FAMILY)
-          if ($shards) { $own += @('--baseline', 'build-cache-baseline.tsv') }
-          elseif ('${{ inputs.phase }}' -eq 'package') { $own += '--required' }
-          python @restore @own
-          if ($LASTEXITCODE -ne 0) { throw 'Object cache restore failed' }
-          if ($shards) {
-            for ($shard = 0; $shard -lt ${{ inputs.count }}; $shard++) {
-              python @restore --family "$env:HF_CACHE_AGGREGATE-shard-$shard" --required --over-baseline build-cache-baseline.tsv
-              if ($LASTEXITCODE -ne 0) { throw "Shard $shard cache restore failed" }
+            New-Item -ItemType Directory -Force .cache/objects | Out-Null
+            if ([int]$env:GITHUB_RUN_ATTEMPT -gt 1) {
+              python @restore --family $env:HF_CACHE_FAMILY --optional
+              if ($LASTEXITCODE -ne 0) { throw 'Shard cache restore failed' }
             }
+            exit 0
+          }
+          $source = if ('${{ inputs.phase }}' -eq 'package') { @('--baseline', 'build-cache-baseline.tsv') } else { @('--newer-shards', '8') }
+          python @restore --family $env:HF_CACHE_AGGREGATE @source
+          if ($LASTEXITCODE -ne 0) { throw 'Aggregate cache restore failed' }
+          for ($shard = 0; $shard -lt ${{ inputs.count }}; $shard++) {
+            python @restore --family "$env:HF_CACHE_AGGREGATE-shard-$shard" --required --over-baseline build-cache-baseline.tsv
+            if ($LASTEXITCODE -ne 0) { throw "Shard $shard cache restore failed" }
           }
       - name: Verify object-cache reuse and CUDA invalidation
+        if: inputs.phase != 'objects'
         timeout-minutes: 10
         env:
           ARCHS: ${{ inputs.archs }}
         run: |
           python .github/scripts/run-cached-build.py --checkpoint-family= --log build-release/cache-probe.log -- python .github/scripts/check-compiler-cache.py
           if ($LASTEXITCODE -ne 0) { throw 'Object cache probe failed' }
-          if ('${{ inputs.phase }}' -eq 'package') {
-            # Exercise a second invocation with every previous probe variant already cached.
-            python .github/scripts/run-cached-build.py --checkpoint-family= --log build-release/cache-probe-repeat.log -- python .github/scripts/check-compiler-cache.py
-            if ($LASTEXITCODE -ne 0) { throw 'Repeated object cache probe failed' }
-          }
       - name: Resolve the pinned vcpkg revision
         id: vcpkg
         run: |
@@ -255,40 +258,66 @@ jobs:
           python .github/scripts/hf-build-cache.py save
           --directory ~/AppData/Local/vcpkg/archives
           --family vcpkg-${{ steps.vcpkg.outputs.baseline }}-${{ hashFiles('vcpkg.json') }}-${{ inputs.cuda }}
+      - name: Find the objects the cache lacks
+        id: plan
+        if: inputs.phase == 'full'
+        run: python .github/scripts/build-object-shard.py plan --jobs 2 ${{ inputs.divide && '--divide' || '' }}
+      - name: Pass the missing objects to the shards
+        if: steps.plan.outputs.count > 0
+        uses: actions/upload-artifact@v7
+        env:
+          NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
+        with:
+          name: object-shards-windows-${{ inputs.cuda }}
+          path: object-shards.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+      - name: Read the missing objects
+        if: inputs.phase == 'objects'
+        uses: actions/download-artifact@v8
+        with:
+          name: object-shards-windows-${{ inputs.cuda }}
       - name: Build release products
         id: build
+        if: "!(steps.plan.outputs.count > 0)"
         timeout-minutes: 305
         run: |
           $kernelCommands = & ninja -C build-release -t commands ninfer_ggml_quants
           if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect CUDA kernel compile commands' }
           $kernelCommands | Set-Content build-release/ggml-commands.log
           if ('${{ inputs.phase }}' -eq 'objects') {
-            $build = @('python', '.github/scripts/build-object-shard.py', '--shard', '${{ inputs.shard }}', '--count', '${{ inputs.count }}', '--jobs', '2')
+            $build = @('python', '.github/scripts/build-object-shard.py', 'shard', '--shard', '${{ inputs.shard }}', '--jobs', '2')
           } else {
-            $build = @('cmake', '--build', 'build-release', '-j', '2', '--target', 'ninfer', 'ninfer-serve', 'ninfer_bench', 'ninfer-calibrate', 'ninfer-perplexity', 'ninfer-ngram-profile', '--', '-k', '0')
+            # On the four-CPU runner four compilers built rests of about 110 objects in 507 and
+            # 576 s, two in 563 and 664 (27 December 2026). A shard keeps two: its longest units set
+            # its time, and beside three others each took almost twice as long.
+            $build = @('cmake', '--build', 'build-release', '-j', '4', '--target', 'ninfer', 'ninfer-serve', 'ninfer_bench', 'ninfer-calibrate', 'ninfer-perplexity', 'ninfer-ngram-profile', '--', '-k', '0')
           }
           python .github/scripts/run-cached-build.py --timeout-seconds 18000 --deadline-env BUILD_DEADLINE --log build-release/build.log --cache-stats build-release/cache-progress.jsonl -- @build
           if ($LASTEXITCODE -ne 0) { throw 'Release compilation failed' }
       - name: Prepare completed object cache for upload
         timeout-minutes: 2
         if: always() && steps.compiler-cache.outcome == 'success'
-        # A finished build keeps only the entries it used; an unfinished one keeps the restored rest.
+        # A finished build keeps only the entries it used; any other keeps the restored rest.
         run: >-
           python .github/scripts/finish-compiler-cache.py --stats build-release/cache-stats.json
           ${{ steps.build.outcome == 'success' && '--evict-unused-since "$env:JOB_START"' || '' }}
       - name: Save completed objects even after cancellation
-        if: always() && steps.build.outcome != 'skipped' && steps.object-cache.outcome == 'success'
+        # What the first job read, also from an earlier run's shards, is what the package job starts from.
+        if: always() && (steps.build.outcome != 'skipped' || steps.plan.outputs.count > 0) && steps.object-cache.outcome == 'success'
         timeout-minutes: ${{ job.status == 'cancelled' && 3 || 20 }}
         run: python .github/scripts/hf-build-cache.py save --directory .cache/objects --family $env:HF_CACHE_FAMILY
       - name: Package, verify device images and test startup without Toolkit on PATH
-        if: inputs.phase == 'package'
+        id: package
+        if: inputs.phase != 'objects' && steps.build.outcome == 'success'
         run: |
           $env:NINFER_BUILD_ROOT = "$pwd/build-release"
           python .github/scripts/run-cached-build.py --checkpoint-family= --log build-release/package.log -- pwsh -NoProfile -File scripts/package-release.ps1
       - uses: actions/upload-artifact@v7
         env:
           NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
-        if: inputs.phase == 'package'
+        if: steps.package.outcome == 'success'
         with:
           name: native-windows-cuda-${{ inputs.cuda }}
           path: |

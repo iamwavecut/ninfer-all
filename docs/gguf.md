@@ -272,9 +272,10 @@ dense products of more than 64 columns.
   banks keep the vector kernels and `q8_1`, which `--nvfp4-w4a8-int` selects for device banks too.
   This form belongs to the Flash-Next expert kernels; Inkling 2's NVFP4 experts and Edge0's latent
   ones keep their vector kernels ([measurements](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#an-nvfp4-checkpoint)).
-- **Routed experts in decode and verification calls of 9 to 64 columns** (DeepSeek-V4.1, and Gemma
-  4, Flint and Inkling 2 host or disk experts the device cache does not hold entirely, serving more
-  than eight requests or verifying more than eight draft rows) take the vector kernel, two of an
+- **Routed experts in calls of 9 to 64 columns** (DeepSeek-V4.1, and Gemma 4, Flint and Inkling 2
+  host or disk experts the device cache does not hold entirely: rounds of more than eight requests,
+  verifications of more than eight draft rows, and short prompts where the CPU computes a share of
+  the layer's misses from RAM) take the vector kernel, two of an
   expert's columns a pass (`gguf::moe_columns`; the Flash-Next family's vector pairs too): few of
   such a call's pairs share an expert, and over eight pairs of formats and shapes on an RTX 3090,
   4090 and 5090 a product at two columns took a median of 0 to 2% longer than at its best number, at
@@ -295,7 +296,7 @@ dense products of more than 64 columns.
   past eight columns: on an A40 the vector kernels' rounds of 16 to 64 requests ran up to a quarter
   slower there end to end, against the table's operator times. Calls that take the vector kernels
   round differently from the device experts' matrix kernel; host and disk experts give the same
-  bits.
+  bits, prompt steps of 9 to 64 tokens excepted, which stay on the matrix kernel with disk experts.
   With a 4 GiB cache on an A40, 64 requests decode Gemma 4 26B at 528.9 tok/s, Flint at 238.6 and
   Inkling 2 at 211.5, against 167.8-181.5 and 79.4-81.5 on either kernel and 78.7 on the vector
   kernels before wide calls had the CPU share ([host experts at up to 64

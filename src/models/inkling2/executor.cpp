@@ -2035,9 +2035,10 @@ struct Executor::Impl {
             (void)apply();
             return;
         }
-        std::size_t free = 0, total = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        if (free < need + launch_reserve()) { delivery->make_room(need + launch_reserve() - free); }
+        const vmm::GranuleExchange exchange(device.rank(0).device);
+        if (const std::size_t lack = loan_lack(need, launch_reserve())) {
+            delivery->make_room(lack);
+        }
         while (!apply()) {
             if (delivery->make_room(std::max(need, std::size_t(64) << 20)) == 0) {
                 count_backed();
@@ -2059,6 +2060,7 @@ struct Executor::Impl {
         }
         if (!growing || sequence_areas.empty() || sequence_areas.front()->backed[sequence] == 0) { return; }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
+        const vmm::GranuleExchange exchange(device.rank(0).device);
         for (KvArea* area : sequence_areas) { trim(*area, sequence, 0); }
         count_backed();
         delivery->grow_cache();
@@ -2437,7 +2439,8 @@ struct Executor::Impl {
 
     [[nodiscard]] std::size_t expert_part_bytes(int t) const {
         const std::size_t pairs = std::size_t(t) * config.top_k_experts;
-        // A vector call: up to 8 tokens, or a decode call of up to CpuExperts::kMaxTokens.
+        // A vector call: up to 8 tokens, or a decode call or short prompt of up to
+        // CpuExperts::kMaxTokens.
         const std::size_t vector_tokens =
             std::min<std::size_t>(std::size_t(t), std::size_t(CpuExperts::kMaxTokens));
         const std::size_t vector_pairs = vector_tokens * config.top_k_experts;
@@ -3792,20 +3795,23 @@ struct Executor::Impl {
 
     // Whether call c runs layer p's routed experts on the vector kernels into the exact fixed-point
     // sum, the cached experts while the missing ones arrive and the CPU's share beside them: a call
-    // with q8_1 rows (up to 8 tokens) always, a wider decode call of GGUF experts that can miss
+    // with q8_1 rows (up to 8 tokens) always, a wider one of GGUF experts that can miss
     // (experts_can_miss) when the CPU computes the layer's share (its misses then go to the CPU and
-    // the bus, not as the whole layer), or else where the vector kernels are no slower than both
-    // products on the matrix kernel (gguf::moe_vector_call_pays). Resident or wholly cached experts
-    // take the matrix kernel past 8 tokens: on an A40 the vector kernels' rounds of 16 to 64
-    // requests were up to a fifth slower there end to end, against the route table's op
-    // measurements.
+    // the bus, not as the whole layer), or else a decode call where the vector kernels are no
+    // slower than both products on the matrix kernel (gguf::moe_vector_call_pays). Resident or
+    // wholly cached experts take the matrix kernel past 8 tokens: on an A40 the vector kernels'
+    // rounds of 16 to 64 requests were up to a fifth slower there end to end, against the route
+    // table's op measurements.
     [[nodiscard]] bool vector_call(const LayerPlan& p, const Call& c) const {
         if (c.q8) { return true; }
-        if (c.chunk || bf16_rows || p.bf16 || p.mxfp8 || c.t <= gguf::kMaxVectorColumns ||
+        if (bf16_rows || p.bf16 || p.mxfp8 || c.t <= gguf::kMaxVectorColumns ||
             c.t > CpuExperts::kMaxTokens || !experts_can_miss(p)) {
             return false;
         }
+        // A prompt's experts on disk come as whole layers: the drive takes the time, not the bus.
+        if (c.chunk && model.expert_residency() != ExpertResidency::Host) { return false; }
         if (cpu_experts && cpu_experts->supports(std::size_t(p.delivery_layer))) { return true; }
+        if (c.chunk) { return false; }
         const std::int64_t pairs   = std::int64_t(c.t) * config.top_k_experts;
         const std::int64_t experts = config.num_experts;
         return gguf::moe_vector_call_pays(p.gate_up_type, p.gate_up_type, p.down_type, hidden,
@@ -4232,10 +4238,11 @@ struct Executor::Impl {
             throw std::invalid_argument("inkling2 forward: context capacity exceeded");
         }
         back(sequence, start + std::uint32_t(n));
-        DeviceBuffer borrowed;
+        GrowableRegion borrowed;
+        const SpanGuard guard{delivery.get(), borrowed, stream};
         if (span_borrow) {
             borrowed = borrow_span(*delivery, span_buffers(std::size_t(n)), launch_reserve());
-            if (!borrowed.p) {
+            if (!borrowed) {
                 // The cache cannot lend the span's buffers now: its halves (whole chunks) as spans
                 // whose buffers it may lend, down to chunk by chunk, which compute the same bits.
                 const std::size_t half = half_span(std::size_t(n), std::size_t(c));
@@ -4260,8 +4267,8 @@ struct Executor::Impl {
         auto scope        = workspace->scope();
         std::size_t taken = 0;
         const auto take   = [&](std::size_t bytes) -> void* {
-            if (!borrowed.p) { return workspace->alloc_bytes(bytes).data; }
-            void* at = static_cast<std::byte*>(borrowed.p) + taken;
+            if (!borrowed) { return workspace->alloc_bytes(bytes).data; }
+            void* at = static_cast<std::byte*>(borrowed.data()) + taken;
             taken += round_up(bytes, kAlign);
             return at;
         };
@@ -4570,6 +4577,7 @@ struct Executor::Impl {
             });
             entry.executable.instantiate(entry.definition);
         }
+        if (delivery) { delivery->settle(); }
         entry.executable.launch(stream);
     }
 

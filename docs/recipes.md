@@ -676,7 +676,25 @@ ninfer-serve --config configs/deepseek-v4.1-flash-1214-uncensored-disk.ini
 
 ## Hy4.1-flash
 
-The [OrbitQuant STQ](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all) artifact holds
+OrbitQuant's [conversion of the whole model](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2.4bit-NInfer-all) comes with the release's draft model, which the server
+drafts with by itself, and an Engram table that stays on disk ([Hy4-Flash](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html)):
+
+```bash
+hf download WaveCut/Hy4.1-flash-OrbitQuant-STQ-2.4bit-NInfer-all --include '*.ninfer' --local-dir models
+
+# One 24 GB GPU and room to pin 41.2 GiB of host memory: the experts in RAM, the most used cached on the
+# GPU, 65,536 tokens.
+ninfer-serve --config configs/hy4.1-flash-2.4bit-host.ini
+
+# Two 24 GB GPUs that divide the experts in RAM.
+ninfer-serve --config configs/hy4.1-flash-2.4bit-two-gpus.ini
+```
+
+On RTX 4090 cards one GPU decoded 60.8 to 97.2 tok/s and two 66.4 to 168.9, against 40.0 to 46.3 without
+drafts ([measurements](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#drafts-by-the-dfly2-draft-model)). The server takes 51 GiB of host
+memory. `--spec none` turns the drafts off.
+
+The older [OrbitQuant STQ](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all) artifact holds
 the text model with its routed experts at 2 bits on average (34.8 GiB of them). Its repository also has
 the Engram table, which stays on disk ([Hy4-Flash](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html)):
 

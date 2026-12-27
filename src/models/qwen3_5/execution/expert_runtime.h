@@ -53,14 +53,24 @@ public:
     [[nodiscard]] std::size_t local_layer(std::size_t index) const;
     // Whether expert layer `index`'s calls can miss: its rank's cache holds fewer slots than that
     // rank's experts of every layer. Its slots change only between calls, so every step of one
-    // call reads the same answer. A decode or verification call of up to 64 columns of such
-    // experts runs the Small-T arithmetic (ops::detail::sparse_moe_stream_uses_prefill).
+    // call reads the same answer. A decode or verification call or a short prompt (shares_prompts())
+    // of up to 64 columns of such experts runs the Small-T arithmetic
+    // (ops::detail::sparse_moe_stream_uses_prefill).
     [[nodiscard]] bool can_miss(std::size_t index) const;
+
+    // Whether CPU threads compute a share of what a short prompt misses in expert layer `index`:
+    // experts from host memory. Those of a file take the drive's time wherever they run.
+    [[nodiscard]] bool shares_prompts(std::size_t index) const {
+        return in_memory_ && cpu_[handles_[index].rank] != nullptr;
+    }
+
     [[nodiscard]] ExpertDeliveryMemory memory(std::size_t rank) const noexcept;
     [[nodiscard]] ExpertDeliveryStats stats() const;
     void check() const;
     // Waits for every rank's delivery work, prefetches included.
     void drain();
+    // Before a graph launch (ExpertDelivery::settle).
+    void settle();
     void release_device_backing();
     void restore_device_backing();
     [[nodiscard]] std::uint64_t device_backing_bytes() const noexcept;
@@ -71,6 +81,7 @@ public:
     // core/workspace_expert_loan.h).
     [[nodiscard]] bool elastic() const noexcept { return elastic_; }
     std::uint64_t grow_cache();
+    [[nodiscard]] std::uint64_t growable_bytes() const;
     std::uint64_t give_way(std::uint64_t bytes);
     void set_keep_free_bytes(std::uint64_t bytes);
     // With a CPU share: its threads and vector backend, e.g. "15 pinned threads, avx2"; else empty.
@@ -104,7 +115,8 @@ private:
     std::vector<std::unique_ptr<ExpertDelivery>> ranks_;
     std::vector<std::uint64_t> delivered_experts_; // per rank, over its layers
     NativeExpertProfile profile_;
-    bool elastic_ = false;
+    bool elastic_   = false;
+    bool in_memory_ = false; // every expert lies in pinned host memory
     float route_bias_        = 0.0F;
     bool route_bias_prompts_ = false;
     std::int32_t prompt_piece_ = 0; // set by the Program

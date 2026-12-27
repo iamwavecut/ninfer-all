@@ -1,6 +1,7 @@
 #!/usr/bin/env python3.11
 """Combine two verified native archives without compiling or changing their backends."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
@@ -140,10 +141,12 @@ def main():
     args = parser.parse_args()
     if not re.fullmatch('[a-f0-9]{40}', args.revision):
         parser.error('revision must be a full commit SHA')
-    roots = {}
-    for cuda in VARIANTS:
-        print(f'Checking and extracting CUDA {cuda}', flush=True)
-        roots[cuda] = extract(args.input, args.output / f'input-{cuda}', args.platform, cuda, args.revision)
+    print('Checking and extracting both packages', flush=True)
+    # A 7z or zstd stream unpacks on one core, so the two packages unpack side by side.
+    with ThreadPoolExecutor(len(VARIANTS)) as pool:
+        roots = dict(zip(VARIANTS, pool.map(
+            lambda cuda: extract(args.input, args.output / f'input-{cuda}', args.platform, cuda,
+                                 args.revision), VARIANTS)))
     name = f'ninfer-{args.platform}-cuda12.9-13.4-{args.revision[:12]}'
     root = args.output / name
     assemble(roots, root, args.platform, args.revision)
