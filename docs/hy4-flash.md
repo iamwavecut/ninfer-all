@@ -219,20 +219,21 @@ A calibration of the whole text model needs no GGUF. The recipe `hy4_flash_orbit
 ```bash
 python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_orbitquant \
   --source orbitquant=/path/to/Hy4.1-flash-orbitquant \
-  --components text,engram --device cpu --out models/hy4.1-flash-stq.ninfer
+  --source dfly2=/path/to/Hy4.1-flash-orbitquant/draft-cal5.safetensors \
+  --components text,dfly2,engram --device cpu --out models/hy4.1-flash-stq.ninfer
 ```
 
 `$hf` needs the checkpoint's `config.json`, tokenizer files, chat template and `generation_config.json`,
 no weights. `--components text` and `--components engram` write the model and its table as two
-artifacts. Tiles, norms, table rows and BF16 tensors are copied as they are.
+artifacts. Tiles, norms, table rows and BF16 tensors are copied as they are. The `dfly2` component is the
+[draft model](#drafts-by-the-dfly2-draft-model); leave it and its source out for a model without one.
 
 The multipliers of the n-gram hash are drawn from the seed in `config.json`, as the checkpoint's own
 code draws them, and the token map is the checkpoint's `lookup_table`. As there, a token past the map
 counts as the padding token, and the padding token owns no n-gram. The GGUFs map those tokens
 to themselves.
 
-The checkpoint's image encoder and draft layers stay out of the artifact: the engine has no code for
-either on this family.
+The checkpoint's image encoder stays out of the artifact: the engine has no code for it on this family.
 
 The attention keeps its latent keys and values in the rotated basis of `kv_b_proj`, so queries and sums
 are multiplied by its decoded rows without another rotation. The latents are not quantized, while a
@@ -405,7 +406,7 @@ a longer prompt the placements [may answer differently](#serving-and-placements)
 ### Hy4.1-flash from OrbitQuant alone
 
 A [conversion without a GGUF](#a-whole-model-from-orbitquant) that is not published: experts of 1.5 to 3
-bits, 2.37 on average (44.2 GB), the other matrices and the token table in 5 bits (4.2 GB), and an Engram table
+bits, 2.38 on average (44.2 GB), the other matrices and the token table in 5 bits (4.2 GB), and an Engram table
 in rows of unequal length. Its model takes 49.1 GB and its table 25.0 GB, against 45.4 and 35.6 GB of the
 published artifact. Measured on RTX 4090 cards (450 W, PCIe 4.0 x16, driver 595.99.02, CUDA 13.4) with two
 EPYC 7532 and 503 GB of RAM, December 26, 2026.
@@ -444,10 +445,99 @@ Two 24 GB cards do not hold every expert of this conversion beside its state: a 
 repeated request, whose experts the caches had seen, decoded at 39.4 to 41.7 tok/s. The process took 43 GiB of
 host memory in `ninfer` and 51 GiB in `ninfer-serve`; the table stays on disk.
 
+## Drafts by the DFly2 draft model
+
+Hy4.1-flash comes with a draft model, DFly2.1 (`dfly_layers` in the checkpoint): five layers that propose
+the next seven tokens in one pass. The `dfly2` component of an artifact holds it, and `--spec dfly2`
+drafts with it. The recipes `hy4_flash_gguf` and `hy4_flash_orbitquant` read it with
+`--source dfly2=FILE`, from the checkpoint's own BF16 tensors or from OrbitQuant's 5-bit STQ file, for a
+target of the same width, vocabulary and attention geometry.
+
+- A pass reads the newest token, which the target has not computed yet, and the target's last hidden
+  state at the token before it. The block's rows are that token and six mask tokens. The embedding and the
+  output head are the target's.
+- Layer `i` of the draft model attends to what one sparse layer of the target (25, 29, 33, 37 and 41) keeps
+  in its latent cache: at the positions which that layer's index chose for its last token, and at the
+  block's rows up to its own. The draft model has no cache of its own, so a prompt, a restored prefix and
+  a rejected draft cost it nothing.
+- A correction of low rank adds to each row's logits what follows from the token before it, so the
+  seven drafts are drawn one after another from one pass.
+- A confidence head scores each draft. `--draft-confidence C` ends a round before the first draft that
+  scores below `C`; `0` verifies all. `--draft-tokens N` takes the first `N` of the seven.
+
+A context lookup may run beside it (`--lookup-ngram`): where it finds a copy, the copy is verified, else
+the draft model's block. Requests that decode together share one pass of the draft model and one
+verification of at most eight rows, which the Engine divides by the drafts' confidence. The experts may
+be on the GPUs, in host memory or in files, on one card or divided over several; the draft model runs on
+the first card. With `--gumbel-sampling` a sampled request draws its drafts with the keys its own tokens
+use, so more of them are accepted.
+
+Drafts accepted a round, all seven verified: a draft counts where it is the target's first choice and
+every draft before it is the text. Both sides ran the OrbitQuant conversion with its 5-bit draft model
+over the same positions of answers that the original model wrote.
+
+| Text | Blocks | NInfer | PyTorch |
+|---|---:|---:|---:|
+| 95 answers of up to 2,048 tokens | 18,229 | 2.46 | 2.47 |
+| 15 talks of 8,192 tokens, before token 2,048 | 960 | 2.56 | 2.53 |
+| The same, from 2,048 to 4,096 | 961 | 3.29 | 3.23 |
+| The same, from 4,096 on | 1,919 | 3.71 | 3.73 |
+
+Decode tok/s without drafts / with a context lookup alone (`--spec none --lookup-ngram 8`) / by default, and
+the drafts accepted a round by default: `ninfer-serve` with the OrbitQuant conversion,
+`--expert-residency host --max-context 66000 --max-concurrency 1`, on two cards also `--tensor-parallel
+--devices 0,1`. RTX 4090 cards (450 W, PCIe 4.0 x16, driver 620.73.04, CUDA 13.4), Threadripper PRO 7965WX,
+385 GB of RAM, greedy answers of 400 tokens (770 for the edit), the second of two runs, December 26, 2026:
+
+| Text | Prompt | One card | Two cards | Accepted |
+|---|---:|---:|---:|---:|
+| Chat answer | 73 | 44.1 / 44.5 / 59.9 | 43.4 / 43.2 / 66.1 | 0.9 |
+| Code | 83 | 41.3 / 41.6 / 76.2 | 43.3 / 43.4 / 103.6 | 2.5 |
+| File of 95 lines back with an edit | 718 | 38.8 / 63.7 / 98.9 | 42.7 / 80.5 / 168.1 | 6.2 |
+| Reasoning | 111 | 44.7 / 47.2 / 81.5 | 45.7 / 49.9 / 102.5 | 1.8 |
+| Summary | 4,092 | 42.4 / 42.5 / 71.2 | 42.7 / 42.8 / 91.1 | 2.5 |
+| Summary | 63,992 | 39.9 / 39.8 / 67.0 | 41.2 / 41.2 / 82.8 | 2.0 |
+
+The first token came 1.6 s after a prompt of 4,092 tokens and 24.3 s after one of 63,992, on two cards 1.4 and
+23.3 s, with drafts and without. The server took 51.2 GiB of host memory, 41.2 GiB of it pinned for the
+experts, and the expert cache filled the cards to 23.1 GiB.
+
+Beside the draft model the default lookup proposes the
+[rows of tables](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table) alone. `--lookup-ngram 8`
+adds copies, which took the place of better drafts: on one card the edit fell from 100.5 to 86.7 tok/s with
+copies of 3 tokens and to 95.1 with 7, and the reasoning from 81.0 to 76.2 and 74.1.
+
+With `--expert-residency disk` on one card and the file in the page cache, the first four texts decoded at
+37.4 / 37.4 / 44.3, 33.1 / 32.7 / 47.0, 30.2 / 42.6 / 53.8 and 37.4 / 39.8 / 55.9 tok/s, the last figure with
+`--spec dfly2`; the server took 10 GiB of host memory beside the page cache. With the file's pages dropped
+twice a second, so that nearly every missing expert came from an NVMe drive, answers of 150 tokens decoded
+slower with drafts in one run: chat 10.8 against 13.8 tok/s, reasoning 13.9 against 14.2 and the edit 8.8
+against 10.3. So the server does not draft with disk experts unless `--spec dfly2` asks for it, which pays
+where the page cache holds the file.
+
+Several clients, tok/s of all of them, each sending the chat, code, edit and reasoning prompts in turn for up
+to 200 tokens an answer: one card, `--max-context 16384 --max-concurrency` at the number of clients, one run:
+
+| Clients | No drafts | Context lookup alone | Default |
+|---:|---:|---:|---:|
+| 2 | 50.2 | 53.8 | 61.4 |
+| 4 | 57.3 | 58.8 | 59.6 |
+| 8 | 71.3 | 69.8 | 67.3 |
+
+A round has eight rows, so eight requests that decode at once leave none for drafts, while the draft model
+takes 0.5 GiB of the expert cache. For a server that is always that busy, turn it off with `--spec none`.
+
+A pass over several tokens rounds apart from a pass over one, so a greedy answer may leave the one without
+drafts. Over 1,536 positions of four answers the log probabilities of the text differed by 0.031 in the mean of
+the absolute values, by 0.44 at the 99th percentile and by 0.88 at most, the most likely token at 1.7 % of
+the positions, and the loss was 0.346 against 0.347. Of the answers above, the edit was the same text with
+drafts and without; the others parted after 150 to 608 characters. A round whose last drafts are rejected left
+the same bits as a round kept whole.
+
 ## Drafts by context lookup
 
-Without `--spec`, servers of up to eight slots with the experts on the GPUs or in host memory draft with
-`--lookup-ngram 8`: where the reply repeats its context, the tokens that followed there are proposed, and
+Without `--spec` and without a draft model in the artifact, servers of up to eight slots with the experts
+on the GPUs or in host memory draft with `--lookup-ngram 8`: where the reply repeats its context, the tokens that followed there are proposed, and
 one pass verifies them. `--spec none` turns it off. Requests that decode together share a round of at
 most eight rows, which the Engine
 [divides](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafts-with-several-slots) by
@@ -486,8 +576,9 @@ Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:
 
 - F16 MLA KV and F16 pooled indexer caches only (`--kv-dtype bf16` or `fp16`).
 - Context-lookup speculative decoding (`--lookup-ngram`, up to `--lookup-draft-tokens` drafts a
-  round, at most 7; by default 3 of a copy, 7 while a single request's copies are accepted whole, and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) is the only drafting. Several
-  requests [share a round](#drafts-by-context-lookup) of at most eight rows. The
-  releases' DFly2 drafters (`dfly_layers`), the multi-token-prediction block of some GGUFs and the
-  vision encoder are not read, so images are refused.
+  round, at most 7; by default 3 of a copy, 7 while a single request's copies are accepted whole, and 7 of a
+  [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) and the
+  [DFly2 draft model](#drafts-by-the-dfly2-draft-model) are the only drafting. Several requests
+  [share a round](#drafts-by-context-lookup) of at most eight rows. The multi-token-prediction block of
+  some GGUFs and the vision encoder are not read, so images are refused.
 - No pipeline stages (`--devices` without `--tensor-parallel`).

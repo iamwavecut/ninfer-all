@@ -90,6 +90,26 @@ struct TextWeights {
     std::vector<LayerWeights> layers;
 };
 
+struct Dfly2LayerWeights {
+    WeightId input_norm, post_attention_norm, ffn_norm;
+    WeightId q_a, q_a_norm, q_b, kv_a_mqa, kv_a_norm, gate, output, sinks;
+    // A head's key rows, then its value rows, STQ or BF16, over latents in the basis of the target
+    // layer's cache.
+    WeightId kv_b;
+    std::optional<qwen3_5::RpbhUse> kv_basis;
+    WeightId mlp_gate, mlp_up, mlp_down;
+};
+
+// The draft model (LoadOptions::dfly2). Token table and output head are the target's.
+struct Dfly2Weights {
+    WeightId embedding_norm, hidden_norm, projection, gates; // of the target's state
+    std::vector<Dfly2LayerWeights> layers;
+    WeightId final_norm;
+    WeightId pair_hidden_norm, pair_embedding_norm; // of the logit correction
+    WeightId correction_gate, correction_up, correction_down, slot_scale, correction_output;
+    WeightId confidence, confidence_bias;
+};
+
 struct LoadOptions {
     std::filesystem::path artifact;
     std::optional<std::uint32_t> experts_per_token;
@@ -105,6 +125,7 @@ struct LoadOptions {
     bool load_engram = true;
     std::filesystem::path engram_table;
     bool host_embedding = false; // the token table in mapped host memory, read over the bus
+    bool dfly2          = false; // the artifact's draft model too, on the first device
 };
 
 class Model {
@@ -115,6 +136,11 @@ public:
 
     [[nodiscard]] const TextConfig& config() const noexcept { return config_; }
     [[nodiscard]] const TextWeights& weights() const noexcept { return weights_; }
+    // The draft model, with LoadOptions::dfly2.
+    [[nodiscard]] const std::optional<Dfly2Config>& dfly2_config() const noexcept {
+        return dfly2_config_;
+    }
+    [[nodiscard]] const std::optional<Dfly2Weights>& dfly2() const noexcept { return dfly2_; }
     [[nodiscard]] ExpertResidency expert_residency() const noexcept { return expert_residency_; }
     [[nodiscard]] bool expert_parallel() const noexcept { return !expert_owners_.empty(); }
     [[nodiscard]] std::span<const std::uint32_t> experts_held(std::size_t block,
@@ -156,6 +182,8 @@ private:
     artifact::MaterializedArtifact backing_;
     TextConfig config_;
     TextWeights weights_;
+    std::optional<Dfly2Config> dfly2_config_;
+    std::optional<Dfly2Weights> dfly2_;
     std::vector<BoundWeight> bound_;
     qwen3_5::AuxiliaryReplicas replicas_; // of the STQ input bases, for the other ranks' experts
     FrontendResources resources_;
@@ -169,6 +197,8 @@ private:
 };
 
 [[nodiscard]] bool is_hy4_flash(const artifact::Reader& reader);
+// Whether the artifact carries the draft model.
+[[nodiscard]] bool has_dfly2(const artifact::Reader& reader);
 
 [[nodiscard]] std::unique_ptr<Model> load_model(const artifact::Reader& reader,
                                                 const LoadOptions& options, DeviceContext& device,
@@ -178,6 +208,7 @@ private:
                                                        std::span<const std::uint64_t> free_bytes,
                                                        std::span<const double> speed,
                                                        std::optional<std::uint64_t> reserve = {},
-                                                       bool host_embedding = false);
+                                                       bool host_embedding = false,
+                                                       bool dfly2          = false);
 
 } // namespace ninfer::models::hy4_flash

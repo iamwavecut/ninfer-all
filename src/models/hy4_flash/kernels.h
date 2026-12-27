@@ -35,11 +35,13 @@ void gemm_bf16_bf16(int m, int n, int k, const __nv_bfloat16* w, const __nv_bflo
 // BF16 strided batched GEMM with FP32 output (row-major):
 // out[h][t][n] = sum_k a[t][h][k] * b[h][n][k]
 // (when a_token_stride == heads * k, b is [heads][n][k] row-major, out is [T][heads][n] row-major).
-// `b_by_input`: b is [heads][k][n] instead.
+// `b_by_input`: b is [heads][k][n] instead. `b_head_stride`: the values from one head of b to the
+// next, n * k if 0.
 void batched_head_gemm_bf16_f32(int tokens, int heads, int n, int k, const __nv_bfloat16* a,
                                 int a_head_stride, int a_token_stride, const __nv_bfloat16* b,
                                 float* out, int out_head_stride, int out_token_stride,
-                                cudaStream_t stream, bool b_by_input = false);
+                                cudaStream_t stream, bool b_by_input = false,
+                                std::int64_t b_head_stride = 0);
 // h[t][s] = h[t][0] for s = 1..streams-1.
 void expand_streams(float* h, int tokens, int streams, int hidden, cudaStream_t stream);
 
@@ -178,6 +180,9 @@ void indexer_select_pools(const float* scores, int width, int tokens, const std:
 //   indexed modulo `ring`.
 // - Sparse mode (`window_size == 0`): if `vis_count[t] > 0`, attends over `vis_pos[t][0..count-1]`;
 //   otherwise attends densely over [0 .. pos].
+// - With `block`, the rows of a draft model behind those of the sparse mode: token t also reads the
+//   rows t - t % block_rows .. t of `block`. Its cached keys are those its sequence chose:
+//   vis_count[seq * selection_stride] of them at vis_pos + seq * selection_stride, or [0 .. pos].
 struct MlaAttentionArgs {
     const __half* q               = nullptr; // [T][heads][kv_lora + qk_rope]
     int tokens = 0, heads = 32, kv_lora = 512, qk_rope = 64;
@@ -196,6 +201,9 @@ struct MlaAttentionArgs {
     int splits                    = 1;
     float* partial                = nullptr; // mla_attention_workspace_floats
     __nv_bfloat16* out            = nullptr; // [T][heads][kv_lora]
+    const __half* block           = nullptr; // [T][kv_lora + qk_rope]
+    int block_rows                = 0;
+    std::int64_t selection_stride = 0;
 };
 [[nodiscard]] std::size_t mla_attention_workspace_floats(int tokens, int heads, int kv_lora,
                                                          int splits);
@@ -301,5 +309,31 @@ void guard_columns(__nv_bfloat16* x, int rows, int columns, float* scale, cudaSt
 void unscale_columns(float* out, std::int64_t out_stride, int out_rows, int columns,
                      const float* scale, cudaStream_t stream);
 void f32_to_bf16(const float* in, __nv_bfloat16* out, std::int64_t n, cudaStream_t stream);
+
+// The draft model's own steps (executor.cpp, draft_pass).
+// out[t] = [rms_norm(a[t], eps) * wa, rms_norm(b[t], eps) * wb], rows of `width` values each.
+void norm_pairs(const float* a, std::int64_t a_stride, const float* wa, const float* b,
+                const float* wb, int rows, int width, float eps, __nv_bfloat16* out,
+                cudaStream_t stream);
+// h[t * block_rows + r] += gates[r] * rows[t] for r < gated, rows of `width` values.
+void add_gated_rows(float* h, const float* rows, const float* gates, int gated, int block_rows,
+                    int count, int width, cudaStream_t stream);
+// low[t] = bf16(raw[t] * scale) and confidence[t] = sigmoid(weight . [hidden[t], raw[t] * scale] +
+// bias), `hidden_stride` values between the hidden rows.
+struct DraftConfidenceArgs {
+    const float* hidden = nullptr;
+    std::int64_t hidden_stride = 0;
+    const float* raw           = nullptr; // [rows][rank]
+    const float* scale         = nullptr; // one value
+    const float* weight        = nullptr; // [width + rank]
+    const float* bias          = nullptr;
+    int rows = 0, width = 0, rank = 0;
+    __nv_bfloat16* low = nullptr; // [rows][rank]
+    float* confidence  = nullptr; // [rows]
+};
+void draft_confidence(const DraftConfidenceArgs& args, cudaStream_t stream);
+// logits[t][v] += base[t * base_stride + v], rows of `width` values.
+void add_base_logits(float* logits, const __nv_bfloat16* base, std::int64_t base_stride, int rows,
+                     int width, cudaStream_t stream);
 
 } // namespace ninfer::models::hy4_flash::kernels

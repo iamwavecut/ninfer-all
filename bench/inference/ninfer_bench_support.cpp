@@ -341,7 +341,7 @@ std::string usage_text(std::string_view program) {
            "sk4v2|sk2v2|mxfp8>  "
            "KV cache storage (default: bf16; mxfp8 for Inkling 2)\n"
         << "  --fast-prefill-kernel       fast INT8/FP8-KV prompt kernel, wave-aligned chunks\n"
-        << "  --spec <mtp|dmtp|dflash|dflash2|dspine> speculative backend (default: none)\n"
+        << "  --spec <mtp|dmtp|dflash|dflash2|dspine|dfly2> speculative backend (default: none)\n"
            "  --draft-model PATH          DMTP or DSpine drafter artifact\n"
         << "  --draft-tokens <n>         DMTP 2..7 (default 7), MTP, DFlash and DFlash2 1..15\n"
         << "  --adaptive-mtp              verify an adaptive 3..K drafts per MTP round\n"

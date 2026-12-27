@@ -164,4 +164,40 @@ TextConfig parse_text_config(const Json& value) {
     return c;
 }
 
+Dfly2Config parse_dfly2_config(const Json& value, const TextConfig& target) {
+    if (!value.is_object() || value.value("model_type", "") != "hy4_flash_dfly2") {
+        throw ArtifactError("expected a hy4_flash_dfly2 draft model config");
+    }
+    Dfly2Config c;
+    const std::uint32_t layers = positive_u32(value, "num_hidden_layers");
+    const Json& targets        = value.at("target_layer_ids");
+    if (!targets.is_array() || targets.size() != layers) {
+        throw ArtifactError("Hy4-Flash draft model: target_layer_ids must name a layer of the "
+                            "target for each draft layer");
+    }
+    for (const Json& item : targets) {
+        const std::uint64_t layer = artifact::require_u64(item, "target_layer_ids");
+        if (layer >= target.num_hidden_layers || target.is_swa(std::uint32_t(layer))) {
+            throw ArtifactError("Hy4-Flash draft model: target layer " + std::to_string(layer) +
+                                " is no sparse layer");
+        }
+        c.target_layers.push_back(std::uint32_t(layer));
+    }
+    const std::uint32_t block = positive_u32(value, "block_size");
+    c.drafts                  = block - 1;
+    if (c.drafts < kDfly2FusedRows || c.drafts > kDfly2MaxDrafts) {
+        throw ArtifactError("Hy4-Flash draft model: block_size must be 4 to 8");
+    }
+    const std::uint64_t mask = artifact::require_u64(value.at("mask_token_id"), "mask_token_id");
+    if (mask >= target.vocab_size) {
+        throw ArtifactError("Hy4-Flash draft model: mask_token_id is past the vocabulary");
+    }
+    c.mask_token              = std::int32_t(mask);
+    c.intermediate_size       = positive_u32(value, "intermediate_size");
+    c.correction_rank         = positive_u32(value, "correction_rank");
+    c.correction_intermediate = positive_u32(value, "correction_intermediate_size");
+    c.rms_norm_eps            = positive_f32(value, "rms_norm_eps");
+    return c;
+}
+
 } // namespace ninfer::models::hy4_flash

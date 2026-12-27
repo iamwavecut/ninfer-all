@@ -18,6 +18,7 @@
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
 #include "runtime/contract/draft_round.h"
+#include "runtime/contract/draft_sampling.h"
 #include "runtime/contract/mtp_adaptive.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/grammar_masks.h"
@@ -71,6 +72,13 @@ double seconds(Clock::time_point from, Clock::time_point to) {
     return std::chrono::duration<double>(to - from).count();
 }
 
+// A round verifies the draft model's drafts while each one's confidence is at least this, unless
+// --draft-confidence sets another floor. With host experts on an RTX 4090 a round took 24 ms, 2.9
+// ms more for each draft and 2.5 ms for the draft model; at these costs 0.7 gave the most tokens a
+// second of the floors 0.3 to 0.9 over 8,981 blocks of answers, 1.4% more than 0.5. Where a draft
+// costs less, as with device experts, 0.5 led by up to 1.7%.
+constexpr float kDraftConfidence = 0.7F;
+
 bool request_error(const std::exception_ptr& error) {
     try {
         std::rethrow_exception(error);
@@ -111,18 +119,22 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                                     "applies to Qwen3.5-family models");
     }
     if (options.enable_vision) { throw std::invalid_argument("Hy4-Flash has no vision tower"); }
+    // A speculative round verifies what the artifact's DFly2 draft model proposes (--spec dfly2) or
+    // what a context lookup does (--lookup-ngram), which proposes first where it matches.
     const SpeculativeOptions& speculative = options.speculative;
-    if (speculative.backend != SpeculativeBackend::None) {
-        throw std::invalid_argument("Hy4-Flash drafts by context lookup (--lookup-ngram)");
+    const bool dfly2                      = speculative.backend == SpeculativeBackend::DFly2;
+    if (speculative.backend != SpeculativeBackend::None && !dfly2) {
+        throw std::invalid_argument("Hy4-Flash drafts with its DFly2 draft model (--spec dfly2) or by "
+                                    "context lookup (--lookup-ngram)");
     }
     // A context lookup's drafts a round: a verification takes at most eight rows, the anchor and
     // seven drafts; three by default, as on the other families with experts in many layers whose
     // wider default is unmeasured.
     const runtime::LookupWidths lookups = runtime::lookup_widths(
         speculative, 7, SpeculativeOptions::kNarrowLookupDraftTokens, "Hy4-Flash");
-    if (speculative.draft_tokens != 0) {
-        throw std::invalid_argument("Hy4-Flash has no drafter for --draft-tokens; a context "
-                                    "lookup's rounds take --lookup-draft-tokens");
+    if (!dfly2 && speculative.draft_tokens != 0) {
+        throw std::invalid_argument("Hy4-Flash: --draft-tokens sizes the rounds of --spec dfly2; a "
+                                    "context lookup's take --lookup-draft-tokens");
     }
     if (speculative.draft_min_p.value_or(0.0F) != 0 ||
         speculative.mtp_attention_window.value_or(0) != 0 || speculative.ngram_draft_tokens != 0 ||
@@ -204,6 +216,10 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                                         "table artifact or --ngram-hot-profile PATH");
         }
     }
+    if (dfly2 && !models::hy4_flash::has_dfly2(reader)) {
+        throw std::invalid_argument("Hy4-Flash: --spec dfly2 needs an artifact converted with the "
+                                    "draft model (--source dfly2=FILE --components text,dfly2,engram)");
+    }
     inspect.complete();
     install_device_route_profile_for(options, device);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
@@ -216,13 +232,14 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                                         .load_engram         = !table.disabled,
                                         .engram_table        = table.path,
                                         .host_embedding      = options.embedding_residency ==
-                                                               EmbeddingResidency::Host};
+                                                               EmbeddingResidency::Host,
+                                        .dfly2               = dfly2};
     if (options.tensor_parallel && !offload) {
         load.expert_split = options.tensor_split;
         if (load.expert_split.empty()) {
             load.expert_split = models::hy4_flash::default_expert_split(
                 reader, rank_free_bytes(device), rank_copy_bandwidth(device),
-                options.first_device_reserve_bytes, load.host_embedding);
+                options.first_device_reserve_bytes, load.host_embedding, dfly2);
         }
         if (hot) {
             const std::vector<std::size_t> widths(text_cfg.moe_layer_count(),
@@ -260,7 +277,20 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     executor.max_context               = options.max_context;
     executor.sequences                 = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs               = resolve_cuda_graphs(options, !model->expert_banks().empty());
-    executor.draft_tokens              = lookups.rows;
+    // A round verifies up to the draft model's block, or fewer drafts with --draft-tokens.
+    std::uint32_t drafter_drafts = 0;
+    if (dfly2) {
+        const std::uint32_t block = model->dfly2_config()->drafts;
+        drafter_drafts            = speculative.draft_tokens != 0 ? speculative.draft_tokens : block;
+        if (drafter_drafts > block) {
+            throw std::invalid_argument("Hy4-Flash: the draft model proposes " +
+                                        std::to_string(block) +
+                                        " tokens a round at most (--draft-tokens)");
+        }
+    }
+    executor.dfly2                     = dfly2;
+    executor.sampled_drafts            = dfly2 && options.gumbel_sampling;
+    executor.draft_tokens              = std::max(lookups.rows, drafter_drafts);
     executor.kv_page_budget_bytes      = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.expert_cache_bytes        = options.expert_cache_bytes;
     executor.expert_dma_share          = hybrid.dma_share;
@@ -383,11 +413,23 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
             executor.expert_profile ? "from --expert-profile" : "by the first requests");
     }
     instance->record_profile = hybrid.record_profile;
+    if (dfly2) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Hy4-Flash: DFly2 speculative decoding, up to %u drafts a round while "
+                           "their confidence is at least %.2f",
+                           drafter_drafts,
+                           double(speculative.draft_confidence.value_or(kDraftConfidence)));
+    }
     if (lookups.copies != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Hy4-Flash: context-lookup speculative decoding, %u-token match, up to %u "
                            "drafts a round for a copy and %u for a table's rows",
                            speculative.lookup_ngram, lookups.copies, lookups.rows);
+    } else if (lookups.rows != 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Hy4-Flash: speculative decoding of a table's rows, up to %u drafts a "
+                           "round",
+                           lookups.rows);
     }
     ConstructedHy4Flash out;
     const auto& stats              = model->storage_stats();
@@ -514,7 +556,7 @@ struct Hy4FlashCore::Request {
     runtime::LookupIndex lookup_index;
     // How well its copies survive in the rounds it shares, and how many of the last round's were
     // expected to.
-    runtime::DraftYield lookup_yield;
+    runtime::DraftYield lookup_yield, draft_yield;
     float predicted_drafts     = 0.0F;
     // The most drafts of a lone request's next copy, where copies grow (runtime::copy_width).
     std::uint32_t copy_width = 0;
@@ -589,10 +631,14 @@ struct Hy4FlashCore::Impl {
     const bool structured_output;
     const bool reuse_prefixes;
     const std::uint32_t drafts;       // drafts a round; 0 without speculation
+    const SpeculativeBackend backend;
+    const std::uint32_t drafter_drafts; // the draft model's a round (--spec dfly2); 0 without it
+    const float draft_floor;            // the least confidence of a draft it verifies
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
-    const std::uint32_t copy_drafts;  // a copy's drafts a round; a table's rows take `drafts`
+    const std::uint32_t lookup_drafts; // a table's rows' drafts a round
+    const std::uint32_t copy_drafts;   // a copy's drafts a round
     // Whether a lone request's copies grow past copy_drafts while they are accepted whole.
-    const bool copies_grow = copy_drafts != 0 && copy_drafts < drafts;
+    const bool copies_grow = copy_drafts != 0 && copy_drafts < lookup_drafts;
     const DiagnosticObserver diagnostics;
 
     mutable std::mutex queue_mutex;
@@ -679,8 +725,17 @@ struct Hy4FlashCore::Impl {
           domain(i.model->resources().public_token_count),
           structured_output(options.structured_output),
           reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->draft_tokens()),
+          backend(options.speculative.backend),
+          drafter_drafts(backend != SpeculativeBackend::DFly2 ? 0U
+                         : options.speculative.draft_tokens != 0 ? options.speculative.draft_tokens
+                                                                 : i.executor->model_drafts()),
+          draft_floor(options.speculative.draft_confidence.value_or(kDraftConfidence)),
           lookup_ngram(options.speculative.lookup_ngram),
-          copy_drafts(runtime::copy_drafts(options.speculative, drafts,
+          lookup_drafts(runtime::lookup_widths(options.speculative, 7,
+                                               SpeculativeOptions::kNarrowLookupDraftTokens,
+                                               "Hy4-Flash")
+                            .rows),
+          copy_drafts(runtime::copy_drafts(options.speculative, lookup_drafts,
                                            SpeculativeOptions::kNarrowLookupDraftTokens)),
           diagnostics(options.diagnostic_observer),
           slots(i.executor->options().sequences),
@@ -1491,7 +1546,7 @@ struct Hy4FlashCore::Impl {
         if (reused > 0 || r.departure_at != 0) { place_checkpoint(r, reused); }
         if (drafts > 0) {
             r.speculative.enabled      = true;
-            r.speculative.backend      = SpeculativeBackend::None;
+            r.speculative.backend      = backend;
             r.speculative.draft_window = drafts;
             r.speculative.accepted_per_position.assign(drafts, 0);
         }
@@ -2541,27 +2596,84 @@ struct Hy4FlashCore::Impl {
                !(r.options.execution.post_thinking_sampling && !r.post_thinking);
     }
 
-    // Cuts the copies of the requests that share a round to those worth their rows.
-    void plan_shared_round(const std::vector<std::shared_ptr<Request>>& batch,
-                           std::vector<std::vector<TokenId>>& proposals) {
+    // Cuts the drafts of the requests that share a round to those worth their rows: the context
+    // lookups' `copied` of the requests `copying`, and the draft model's `drafted` of those
+    // `drafting`, `asked` a request with their `confidence`.
+    void plan_shared_round(const std::vector<std::shared_ptr<Request>>& copying,
+                           std::vector<std::vector<TokenId>>& copied,
+                           const std::vector<std::shared_ptr<Request>>& drafting,
+                           std::vector<std::vector<TokenId>>& drafted, std::uint32_t asked,
+                           const std::vector<float>& confidence) {
         std::vector<runtime::SharedRoundPlanner::Row> rows;
-        for (std::size_t j = 0; j < batch.size(); ++j) {
-            const Request& r = *batch[j];
-            // The correction takes a token of the output budget as well.
+        // The correction takes a token of the output budget as well.
+        const auto within_budget = [](const Request& r, std::size_t ready) {
+            return static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                ready, r.output.model_token_budget_remaining(r.budget->remaining()) - 1));
+        };
+        for (std::size_t j = 0; j < copying.size(); ++j) {
+            const Request& r = *copying[j];
+            rows.push_back({.yield  = r.lookup_yield.copy_yield(),
+                            .copied = within_budget(r, copied[j].size())});
+        }
+        for (std::size_t j = 0; j < drafting.size(); ++j) {
+            const Request& r = *drafting[j];
             rows.push_back(
-                {.yield  = r.lookup_yield.copy_yield(),
-                 .copied = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-                     proposals[j].size(),
-                     r.output.model_token_budget_remaining(r.budget->remaining()) - 1))});
+                {.probabilities =
+                     std::span(confidence).subspan(j * asked, within_budget(r, drafted[j].size())),
+                 .yield = r.draft_yield.ratio()});
         }
         std::vector<std::uint32_t> extents(rows.size());
-        shared_plan.plan(rows, 0, extents);
+        shared_plan.plan(rows, asked, extents);
         for (std::size_t j = 0; j < rows.size(); ++j) {
-            if (extents[j] == 0 && rows[j].copied != 0) { batch[j]->lookup_yield.leave_out(); }
-            proposals[j].resize(extents[j]);
-            rows[j].yield              = 1.0F;
-            batch[j]->predicted_drafts = rows[j].expected(extents[j]);
+            const bool copy = j < copying.size();
+            Request& r      = copy ? *copying[j] : *drafting[j - copying.size()];
+            (copy ? copied[j] : drafted[j - copying.size()]).resize(extents[j]);
+            // A request whose drafts no longer pay a row learns nothing about them: every round
+            // that leaves them out brings them nearer to another try.
+            if (extents[j] == 0 && !copy) { r.draft_yield.skip(); }
+            if (extents[j] == 0 && rows[j].copied != 0) { r.lookup_yield.leave_out(); }
+            rows[j].yield      = 1.0F;
+            r.predicted_drafts = rows[j].expected(extents[j]);
         }
+    }
+
+    // The draft model's proposals of at most `steps` drafts for each request of `rows`, each while
+    // the drafts' confidence holds the floor, and in `confidence` that of the first `steps` of each
+    // request. A row that samples with Gumbel draws takes them with the keys its verification
+    // columns draw the target's tokens with (runtime::draft_sampling).
+    std::vector<std::vector<TokenId>>
+    drafter_proposals(const std::vector<std::shared_ptr<Request>>& rows, std::uint32_t steps,
+                      std::vector<float>& confidence) {
+        const std::size_t made = instance.executor->model_drafts();
+        std::vector<std::uint32_t> sequences;
+        std::vector<std::int32_t> anchors, lengths;
+        std::vector<ops::SamplingConfig> samplers;
+        for (const auto& request : rows) {
+            sequences.push_back(request->slot);
+            anchors.push_back(request->feed.front());
+            samplers.push_back(runtime::draft_sampling(*sample_row(*request).params));
+            lengths.push_back(static_cast<std::int32_t>(request->position));
+        }
+        std::vector<std::int32_t> drafted(rows.size() * made);
+        std::vector<float> right(rows.size() * made);
+        instance.executor->draft(sequences, anchors, drafted, right, samplers, lengths);
+        NINFER_CUDA_STAGE("draft");
+        confidence.clear();
+        std::vector<std::vector<TokenId>> out(rows.size());
+        for (std::size_t j = 0; j < rows.size(); ++j) {
+            bool holds = true;
+            for (std::uint32_t i = 0; i < steps; ++i) {
+                const float p = right[j * made + i];
+                if (!std::isfinite(p)) {
+                    throw std::runtime_error("Hy4-Flash: non-finite draft confidence");
+                }
+                confidence.push_back(p);
+                const std::int32_t id = drafted[j * made + i];
+                holds = holds && p >= draft_floor && id >= 0 && std::uint32_t(id) < domain;
+                if (holds) { out[j].push_back(id); }
+            }
+        }
+        return out;
     }
 
     // Context lookup (--lookup-ngram N): when the request's last N tokens, its anchor last, appeared
@@ -2577,10 +2689,10 @@ struct Hy4FlashCore::Impl {
         return found;
     }
 
-    // One step of every decoding request. Those whose context lookup proposes a continuation
-    // run one speculative round together, the rest one batched decode step.
+    // One step of every decoding request. Those whose context or draft model proposes a
+    // continuation run one speculative round together, the rest one batched decode step.
     void decode_step() {
-        std::vector<std::shared_ptr<Request>> alone, batch, speculative;
+        std::vector<std::shared_ptr<Request>> alone, batch, speculative, drafting;
         std::vector<std::vector<TokenId>> proposals;
         // Which of the round's proposals came from a context lookup.
         std::vector<char> looked_up;
@@ -2595,9 +2707,12 @@ struct Hy4FlashCore::Impl {
             return slot.request && slot.request->decoding &&
                    slot.request->options.execution.logprobs;
         });
+        // The draft model's drafts a round, and a context lookup's.
         const std::uint32_t steps =
-            runtime::shared_round_drafts(decoding, drafts, kSharedRows, {}, uniform);
-        // The requests of a planned round whose lookup found nothing.
+            runtime::shared_round_drafts(decoding, drafter_drafts, kSharedRows, {}, uniform);
+        const std::uint32_t lookup_steps =
+            runtime::shared_round_drafts(decoding, lookup_drafts, kSharedRows, {}, uniform);
+        // The requests of a planned round that nothing drafts for.
         std::vector<std::shared_ptr<Request>> unmatched;
         std::vector<std::shared_ptr<Request>> deferred;
         for (const Slot& slot : slots) {
@@ -2617,17 +2732,30 @@ struct Hy4FlashCore::Impl {
                 alone.push_back(request);
                 continue;
             }
-            if (steps > 0 && speculates(*request)) {
-                std::vector<TokenId> proposal(steps);
+            if ((steps > 0 || lookup_steps > 0) && speculates(*request)) {
+                std::vector<TokenId> proposal(lookup_steps);
                 const std::uint32_t copies =
                     decoding == 1 ? std::max(copy_drafts, request->copy_width) : copy_drafts;
-                const std::uint32_t found =
-                    lookup_ngram != 0 ? lookup(*request, steps, copies, proposal.data()) : 0;
+                std::uint32_t found =
+                    lookup_ngram != 0 && lookup_steps > 0
+                        ? lookup(*request, lookup_steps, copies, proposal.data())
+                        : 0;
+                const bool draftable = steps > 0 && instance.executor->can_draft(request->slot);
+                // In a planned round the draft model takes the rows of a request whose lookups keep
+                // failing or pay no row, for a while (DraftYield::rests).
+                if (planned && found != 0 && draftable && request->lookup_yield.rests()) {
+                    request->lookup_yield.rest();
+                    found = 0;
+                }
                 if (found != 0) {
                     proposal.resize(found);
                     proposals.push_back(std::move(proposal));
                     speculative.push_back(request);
                     looked_up.push_back(1);
+                    continue;
+                }
+                if (draftable) {
+                    drafting.push_back(request);
                     continue;
                 }
                 if (planned) {
@@ -2638,9 +2766,9 @@ struct Hy4FlashCore::Impl {
             batch.push_back(request);
         }
         // They verify their next token alone in the others' round, one pass for all of them, or
-        // decode plainly where no lookup found anything.
+        // decode plainly where nothing drafts.
         for (const auto& request : unmatched) {
-            if (speculative.empty()) {
+            if (speculative.empty() && drafting.empty()) {
                 batch.push_back(request);
             } else {
                 proposals.emplace_back();
@@ -2648,30 +2776,55 @@ struct Hy4FlashCore::Impl {
                 looked_up.push_back(0);
             }
         }
-        if (alone.empty() && batch.empty() && speculative.empty() && deferred.empty()) {
+        if (alone.empty() && batch.empty() && speculative.empty() && drafting.empty() &&
+            deferred.empty()) {
             return;
         }
         // The decoding requests alone, every one drafting: a step the batch gate times, plain while
         // plain steps of that many requests commit tokens faster than rounds.
         const bool batch_gated = deferred.empty() && alone.empty() && batch.empty() &&
-                                 speculative.size() == decoding;
-        if (batch_gated && decoding == 1) { batch_gate.lone(speculative.front()->id); }
+                                 speculative.size() + drafting.size() == decoding;
+        if (batch_gated && decoding == 1) {
+            batch_gate.lone((speculative.empty() ? drafting : speculative).front()->id);
+        }
         if (batch_gated && !batch_gate.speculates(decoding)) {
             batch.insert(batch.end(), speculative.begin(), speculative.end());
+            batch.insert(batch.end(), drafting.begin(), drafting.end());
+            drafting.clear();
             speculative.clear();
             proposals.clear();
             looked_up.clear();
         }
         std::vector<std::pair<std::shared_ptr<Request>, std::size_t>> gated_from;
         if (batch_gated) {
-            for (const auto* group : {&batch, &speculative}) {
+            for (const auto* group : {&batch, &speculative, &drafting}) {
                 for (const auto& request : *group) {
                     gated_from.emplace_back(request, request->generated.size());
                 }
             }
         }
         const auto start = Clock::now();
-        if (planned && !speculative.empty()) { plan_shared_round(speculative, proposals); }
+        const std::size_t round_drafters = drafting.size();
+        double draft_seconds             = 0.0;
+        std::vector<std::vector<TokenId>> drafted;
+        std::vector<float> confidence;
+        if (!drafting.empty()) {
+            drafted       = drafter_proposals(drafting, steps, confidence);
+            draft_seconds = seconds(start, Clock::now());
+        }
+        if (planned && !(speculative.empty() && drafting.empty())) {
+            plan_shared_round(speculative, proposals, drafting, drafted, steps, confidence);
+        }
+        for (std::size_t j = 0; j < drafting.size(); ++j) {
+            // A lone request whose first draft the draft model does not trust decodes plainly.
+            if (drafted[j].empty() && !planned) {
+                batch.push_back(drafting[j]);
+                continue;
+            }
+            proposals.push_back(std::move(drafted[j]));
+            speculative.push_back(drafting[j]);
+            looked_up.push_back(0);
+        }
         if (!deferred.empty()) { sample_deferred(deferred); }
         for (const auto& request : alone) {
             // The control span that closes the reasoning, after the token before it: one forward
@@ -2706,7 +2859,8 @@ struct Hy4FlashCore::Impl {
         }
         const double step_seconds = seconds(start, Clock::now());
         if (planned && !speculative.empty() && alone.empty() && batch.empty() && deferred.empty()) {
-            shared_plan.observe(proposals.size(), 0, 0, 0.0, verified, step_seconds);
+            shared_plan.observe(proposals.size(), round_drafters, steps, draft_seconds, verified,
+                                step_seconds - draft_seconds);
         }
         if (batch_gated) {
             std::size_t tokens = 0;
@@ -2826,7 +2980,7 @@ struct Hy4FlashCore::Impl {
         }
     }
 
-    // One round of each request: the target verifies the anchor and its context's proposal at once,
+    // One round of each request: the target verifies the anchor and its proposal at once,
     // the acceptance licenses a run of tokens on the device (the accepted drafts and a correction
     // or bonus, each the target's own keyed draw, so the output is what plain decoding samples),
     // the output policy takes what it accepts of the run, and the executor commits the tokens fed
@@ -3072,12 +3226,16 @@ struct Hy4FlashCore::Impl {
             r.speculative.drafted_tokens += draft_extents[j];
             r.speculative.accepted_tokens += std::uint32_t(drafts_n);
             if (const float predicted = std::exchange(r.predicted_drafts, 0.0F); predicted > 0.0F) {
-                r.lookup_yield.observe_copy(predicted, std::uint32_t(drafts_n));
+                if (looked_up[j] != 0) {
+                    r.lookup_yield.observe_copy(predicted, std::uint32_t(drafts_n));
+                } else {
+                    r.draft_yield.observe(predicted, std::uint32_t(drafts_n));
+                }
             }
             if (copies_grow && looked_up[j] != 0 && !slots[r.slot].lookup_cursor.rows) {
                 r.copy_width = runtime::copy_width(std::max(copy_drafts, r.copy_width),
                                                    draft_extents[j], std::uint32_t(drafts_n),
-                                                   copy_drafts, drafts);
+                                                   copy_drafts, lookup_drafts);
             }
             if (looked_up[j] != 0) {
                 // Reported with the n-gram proposals as well: the context, not a model, proposed

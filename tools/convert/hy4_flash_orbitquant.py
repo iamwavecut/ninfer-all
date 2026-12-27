@@ -9,14 +9,15 @@
 - `rest.safetensors`: the text tensors that stay as the checkpoint has them, by their own names.
 
     python -m tools.convert --model HF_DIR --recipe hy4_flash_orbitquant \\
-        --source orbitquant=FOLDER --components text,engram --out hy4.1-flash.ninfer
+        --source orbitquant=FOLDER --source dfly2=DRAFT.safetensors \\
+        --components text,dfly2,engram --out hy4.1-flash.ninfer
 
 `HF_DIR` holds the release's `config.json`, `tokenizer.json`, `tokenizer_config.json`,
 `chat_template.jinja` and `generation_config.json`. Everything is imported as stored. The n-gram
-hash comes from `config.json` and the checkpoint's `lookup_table` as the model draws it. The image
-encoder and the draft layers of the checkpoint have no place in the artifact: the engine runs
-Hy4-Flash as a text model without a drafter of its own. The tables of the matrices' input bases need
-the `orbitquant` package.
+hash comes from `config.json` and the checkpoint's `lookup_table` as the model draws it. The draft
+model is a component of its own (`hy4_flash_dfly2`), which `--components text,engram` leaves out. The
+image encoder has no place in the artifact: the engine runs Hy4-Flash as a text model. The tables of
+the matrices' input bases need the `orbitquant` package.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ import torch
 from tools.artifact.formats import TRELLIS_FORMATS
 
 from .hy4_flash import CANONICAL_ARCHITECTURE
+from .hy4_flash_dfly2 import assign_dfly2
 from .methods import cast_direct, import_encoded
 from .orbitquant import input_basis
 from .sources.engram_steps import EngramSteps, stored_words
@@ -275,7 +277,11 @@ def hy4_flash_orbitquant(model, recipe, sources):
     def basis(width):
         return input_basis(folder.experts.basis_config(), width)
 
+    if "dfly2" in model.components:
+        assign_dfly2(model, recipe, sources["dfly2"], folder)
     for name, parameter in model.parameters.items():
+        if name.startswith("dfly2/"):
+            continue
         if name.startswith("engram/"):
             recipe.assign(name, format=EngramSteps.TENSORS[name.removeprefix("engram/")][2],
                           method=stored_words)

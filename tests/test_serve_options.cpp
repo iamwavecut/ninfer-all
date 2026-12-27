@@ -240,6 +240,14 @@ int main() {
         failures += check(rejected, "server accepted an invalid --draft-confidence");
     }
     {
+        // Hy4-Flash's DFly2 draft model: its block and its confidence head's floor.
+        const auto dfly2 = parse({"ninfer-serve", "model.ninfer", "--spec", "dfly2",
+                                  "--draft-confidence", "0.65"}).speculative;
+        failures += check(dfly2.backend == ninfer::SpeculativeBackend::DFly2 &&
+                              dfly2.draft_tokens == 0 && dfly2.draft_confidence == 0.65F,
+                          "server did not preserve --spec dfly2");
+    }
+    {
         // Inkling 2's DSpark drafter takes the floor of its drafts' probabilities.
         const auto spark = parse({"ninfer-serve", "model.ninfer", "--spec", "dspark",
                                   "--draft-tokens", "2", "--draft-min-p", "0.3"}).speculative;

@@ -10,6 +10,7 @@ from pathlib import Path
 import struct
 from types import SimpleNamespace
 
+import numpy as np
 import torch
 
 from tools.artifact.formats import TRELLIS_FORMATS
@@ -89,6 +90,33 @@ def stq_rows(
         )
 
     return LogicalSource(shape, f"{store.path}:{prefix} ({format})", values, encoded)
+
+
+def stq_weights(source: LogicalSource) -> torch.Tensor:
+    """The weights of `stq_rows`, FP64, in the basis of their stored rows."""
+    from orbitquant.codebooks import stq
+
+    n, k = source.shape
+    rows = source.read_encoded(0, n)
+    bits = TRELLIS_FORMATS[rows.format].rate / 16
+    if bits in stq.STQ_BITS:
+        units = stq.decode_stq(rows.codes, bits=bits, out_features=n, in_features=k)
+    else:  # 5 bits, which the package's Python lacks: the constants of orbitquant_stq
+        if bits != 5:
+            raise ValueError(f"{source.label}: the orbitquant package decodes {stq.STQ_BITS} bits")
+        hashes = np.arange(1 << 15, dtype=np.uint32) * np.uint32(0x8000387B) & np.uint32(0x8FE08FF7)
+        low, high = (part.astype(np.uint16).view(np.float16) for part in (hashes & 0xFFFF, hashes >> 16))
+        table = torch.from_numpy((low + high).astype(np.float32) * np.float32(4096 * 1.02))
+        words = torch.from_numpy(np.ascontiguousarray(rows.codes.numpy()).reshape(-1).view("<u4")
+                                 .astype(np.int64)).reshape(-1, 40)
+        start = (5 * torch.arange(1, 257) - 16) % 1280
+        first, offset = start >> 5, start & 31
+        pair = (words[:, first] & (0xFFFFFFFF >> offset)) << 32 | words[:, (first + 1) % 40]
+        slots = table[(pair >> (48 - offset)) & 0x7FFF]
+        tiles = torch.empty_like(slots)
+        tiles[:, stq.tile_slot_positions()] = slots
+        units = tiles.reshape(-1, k // 16, 16, 16).transpose(1, 2).reshape(n, k)
+    return units.to(torch.float64) * (rows.scales.to(torch.float64) * k ** -0.5)[:, None]
 
 
 @dataclass(frozen=True, slots=True)
@@ -236,16 +264,20 @@ class ExpertPack:
                 )
 
     def basis_config(self) -> SimpleNamespace:
-        """What ``orbitquant.input_basis`` reads of an OrbitQuantConfig."""
-        def whole(text: str) -> int | str:
-            return int(text) if text.isdigit() else text
+        return rotation_config(self.metadata)
 
-        return SimpleNamespace(
-            rotation_seed=int(self.metadata["rotation_seed"]),
-            block_size=whole(self.metadata["block_size"]),
-            rotation_rounds=whole(self.metadata["rotation_rounds"]),
-            activation_quantizer="absmax_int8",
-        )
+
+def rotation_config(metadata: dict[str, str]) -> SimpleNamespace:
+    """What ``orbitquant.input_basis`` reads of an OrbitQuantConfig, from a file's metadata."""
+    def whole(text: str) -> int | str:
+        return int(text) if text.isdigit() else text
+
+    return SimpleNamespace(
+        rotation_seed=int(metadata["rotation_seed"]),
+        block_size=whole(metadata["block_size"]),
+        rotation_rounds=whole(metadata["rotation_rounds"]),
+        activation_quantizer="absmax_int8",
+    )
 
 
 def safetensors_metadata(file: Path) -> dict[str, str]:

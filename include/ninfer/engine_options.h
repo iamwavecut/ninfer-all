@@ -78,9 +78,10 @@ struct SpeculativeOptions {
     std::optional<float> draft_min_p;
     // Muse DFlash2 can apply a floor to the product of successive edge confidences.
     std::optional<float> draft_min_joint_p;
-    // DeepSeek-V4.1 DSpark: verify a round's drafts up to the first its confidence head scores below
-    // this, in [0,1]; 0 keeps every draft. Unset is the drafter's default floor 0.5, or 0.7 with
-    // disk experts of which the device caches fewer than half.
+    // DeepSeek-V4.1 DSpark and Hy4-Flash DFly2: verify a round's drafts up to the first its
+    // confidence head scores below this, in [0,1]; 0 keeps every draft. Unset is the drafter's
+    // default floor: 0.7 for DFly2, 0.5 for DSpark, or 0.7 with disk experts of which the device
+    // caches fewer than half.
     std::optional<float> draft_confidence;
     // DeepSeek-V4.1 DSpark: each drafter block keeps the N experts of its 128 that its shipped
     // ranking routes most to on the device and routes among those (the others stay in pinned host
@@ -164,7 +165,9 @@ struct SpeculativeOptions {
     // with host experts at max_concurrency 1 on one device, with a context lookup of
     // kAutomaticLookupNgram tokens beside them unless lookup_ngram is set; Flint at max_concurrency
     // up to kMaximumSpeculativeRows by a context lookup of kAutomaticLookupNgram tokens unless
-    // lookup_ngram is set, and Hy4-Flash the same with device or host experts; the Gemma 4 26B-A4B
+    // lookup_ngram is set, and Hy4-Flash the same with device or host experts, or with its DFly2
+    // draft model where the artifact carries one, the lookup then for the rows of tables alone
+    // (lookup_rows_only); the Gemma 4 26B-A4B
     // with its assistant, kAutomaticLongDraftTokens and kAutomaticLongDraftMinP, with host or disk
     // experts and, beside the context lookup, with device experts at max_concurrency up to
     // kMaximumSpeculativeRows; the dense Gemma 4 31B at max_concurrency 1 on one device with its
