@@ -18,6 +18,7 @@
 #include <memory>
 #include <limits>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -256,6 +257,43 @@ int resident_preload(DeviceContext& device, bool disk, const std::filesystem::pa
     if (full.fully_resident() || !full.preload_all()) { return 1; }
     return full.stats().admissions != 2 * before.admissions ||
            full.stats().read_bytes != 2 * before.read_bytes;
+}
+
+// The delivery of a pipeline's second stage, reset while the first stage's device is current: the
+// program primes every stage's cache from one thread.
+int second_stage_reset(int device_count, const std::filesystem::path& path) {
+    if (device_count < 2) { return 0; }
+    const std::array<int, 2> ids{0, 1};
+    DeviceContext stages{std::span<const int>(ids)};
+    for (const bool suspendable : {false, true}) {
+        if (suspendable && vmm::granularity(ids[1]) == 0) { continue; }
+        ExpertDeliveryOptions options;
+        options.copy_kernel   = copy_kernel;
+        options.pair_capacity = kPairs;
+        options.cache_bytes   = 6ULL << 20;
+        options.suspendable   = suspendable;
+        Fixture fixture(false, path);
+        ExpertDelivery delivery(stages.rank(1), {}, std::move(fixture.layers), options);
+        std::vector<std::vector<std::uint64_t>> profile(kLayers,
+                                                        std::vector<std::uint64_t>(kExperts));
+        profile[0][0]    = 1;
+        const auto entry = [&] {
+            DeviceBinding bind(ids[1]);
+            const void* value = nullptr;
+            CUDA_CHECK(
+                cudaMemcpy(&value, delivery.tables(0), sizeof(value), cudaMemcpyDeviceToHost));
+            return value;
+        };
+        DeviceBinding first(ids[0]);
+        delivery.prime(&profile);
+        const bool primed = entry() != nullptr;
+        delivery.prime(nullptr);
+        const bool reset = entry() == nullptr;
+        std::printf("second stage reset%s: %s\n", suspendable ? " suspendable" : "",
+                    primed && reset ? "PASS" : "FAIL");
+        if (!primed || !reset) { return 1; }
+    }
+    return 0;
 }
 
 int preload_error(DeviceContext& device, const std::filesystem::path& path) {
@@ -1674,6 +1712,8 @@ int main(int argc, char** argv) {
             disk_reads = {};
             failures += failure_control(device, path, false);
         }
+        // Last: it leaves allocator blocks behind, which admission_boundaries would count as free.
+        failures += second_stage_reset(count, path);
         return failures ? 1 : 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL %s\n", error.what());
