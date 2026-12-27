@@ -4351,7 +4351,15 @@ std::uint32_t Executor::position(std::uint32_t sequence) const {
 
 void Executor::warm_up() { impl_->warm_up(); check_experts(); }
 
-void Executor::check_experts() const { if (impl_->delivery) { impl_->delivery->check(); } }
+void Executor::check_experts() const {
+    if (impl_->delivery) { impl_->delivery->check(); }
+}
+
+void Executor::recover() {
+    impl_->device.synchronize();
+    if (impl_->delivery) { impl_->delivery->recover(); }
+}
+
 ExpertDeliveryStats Executor::expert_stats() const {
     if (!impl_->delivery) { return {}; }
     std::lock_guard lock(impl_->expert_stats_mutex);

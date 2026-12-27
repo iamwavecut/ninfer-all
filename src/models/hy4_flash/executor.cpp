@@ -3208,6 +3208,14 @@ void Executor::check_experts() const {
     impl_->for_deliveries([](auto, const ExpertDelivery& from, auto, auto) { from.check(); });
 }
 
+void Executor::recover() {
+    impl_->device.synchronize();
+    impl_->for_deliveries([&](std::size_t rank, ExpertDelivery& from, auto, auto) {
+        RankBinding bind(impl_->device, rank);
+        from.recover();
+    });
+}
+
 ExpertDeliveryStats Executor::expert_stats() const {
     ExpertDeliveryStats sum;
     impl_->for_deliveries(

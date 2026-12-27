@@ -132,6 +132,10 @@ public:
     [[nodiscard]] std::uint32_t position(std::uint32_t sequence) const;
     void warm_up();
     void check_experts() const;
+    // After a pass that a failed read of the model's files ended (FileReadError): ends the work
+    // under way and has the next pass read its experts again. The sequences of that pass need a
+    // reset().
+    void recover();
     [[nodiscard]] ExpertDeliveryStats expert_stats() const;
     [[nodiscard]] ExpertRouteCounts expert_totals() const;
     [[nodiscard]] std::optional<NgramTableStats> engram_stats() const;

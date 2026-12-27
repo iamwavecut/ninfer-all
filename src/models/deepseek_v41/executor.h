@@ -307,6 +307,10 @@ public:
     void warm_up();
     // Check after a stream completion and before output publication.
     void check_experts() const;
+    // After a pass that a failed read of the model's files ended (FileReadError): ends the work
+    // under way and has the next pass read its experts again. The sequences of that pass need a
+    // reset().
+    void recover();
     [[nodiscard]] ExpertDeliveryStats expert_stats() const;
     [[nodiscard]] ExpertRouteCounts expert_totals() const;
     // The Engram reader's counters, or empty without the Engram.

@@ -10,6 +10,7 @@
 #include "core/expert_mirror.h"
 #include "core/expert_order.h"
 #include "core/expert_split.h"
+#include "core/file_read_error.h"
 #include "core/file_read_pool.h"
 #include "core/graph_branch.h"
 #include "core/growable_region.h"
@@ -3166,6 +3167,20 @@ void ExpertDelivery::invalidate() {
         *static_cast<std::int32_t*>(p.host_flag->data()) = 0;
         p.cpu_flag.fill();
     }
+}
+
+void ExpertDelivery::recover() {
+    auto& p = *impl_;
+    p.quiesce();
+    try {
+        p.check();
+        return;
+    } catch (const FileReadError&) {}
+    {
+        std::lock_guard lock(p.mutex);
+        p.failure = nullptr;
+    }
+    invalidate();
 }
 void ExpertDelivery::release_device_backing() {
     auto& p = *impl_;

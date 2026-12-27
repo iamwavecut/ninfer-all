@@ -15,6 +15,8 @@
 #include "core/arena.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/file_read_error.h"
+#include "core/host_copy.h"
 #include "core/pinned_memory.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
@@ -422,6 +424,9 @@ struct SequenceCore<Instance>::Impl {
     // The fewest tokens of a prompt step cut to the room a shared prompt pass has left.
     static constexpr std::uint32_t kMinSharedPiece = 64;
     std::uint32_t decode_run                = 0;
+    // Rounds that failed in a row and were recovered from (recover_from_failed_round): as many as
+    // the Qwen3.5 core allows.
+    RecoveryStreak recoveries{8, std::chrono::seconds(30)};
     std::uint32_t decode_rounds_per_prefill = 1;
 
     DeviceBuffer sample_config, sample_position, sample_out, token_counts, score_targets, score_out;
@@ -821,6 +826,41 @@ struct SequenceCore<Instance>::Impl {
         queue_cv.notify_all();
     }
 
+    // A round that could not finish though the device is sound: a read of the model's files failed
+    // (experts or n-gram rows), or the driver refused a copy of a sequence's kept state. Every
+    // running request fails with it, their sequences keep nothing, and the Engine serves the queue
+    // on: the next round reads again what it needs.
+    void recover_from_failed_round(const std::exception_ptr& error) {
+        if (!recoveries.record_failure(Clock::now())) { std::rethrow_exception(error); }
+        auto& executor = *instance.executor;
+        if constexpr (requires { executor.recover(); }) {
+            executor.recover();
+        } else {
+            device.synchronize();
+        }
+        const std::string what = exception_text(error);
+        const auto unavailable =
+            std::make_exception_ptr(RequestError(RequestErrorKind::Unavailable, what));
+        std::uint32_t failed_requests = 0;
+        for (std::uint32_t s = 0; s < slots.size(); ++s) {
+            if (!slots[s].request) { continue; }
+            clear_session(s);
+            complete(std::exchange(slots[s].request, {}), unavailable);
+            ++failed_requests;
+        }
+        publish_diagnostic(diagnostics, DiagnosticLevel::Warning,
+                           "%s; failed %u running request(s), serving on", what.c_str(),
+                           failed_requests);
+        std::lock_guard lock(stats_mutex);
+        ++stats.engine_recoveries;
+    }
+
+    void recover_or_fail(const std::exception_ptr& error) {
+        try {
+            recover_from_failed_round(error);
+        } catch (...) { fail_engine(std::current_exception()); }
+    }
+
     void loop() {
         for (;;) {
             {
@@ -852,7 +892,15 @@ struct SequenceCore<Instance>::Impl {
                 if (admit()) { publish_stats(); }
                 worked = step();
                 check_progress();
-            } catch (...) { fail_engine(std::current_exception()); }
+                if (worked) { recoveries.record_success(); }
+            } catch (const FileReadError&) {
+                recover_or_fail(std::current_exception());
+            } catch (const HostCopyRefused&) {
+                recover_or_fail(std::current_exception());
+            } catch (...) {
+                // The device may be in an unknown state, so the Engine fails with every request.
+                fail_engine(std::current_exception());
+            }
             publish_stats();
             if (!worked) {
                 // Every active request waits for its grammar mask.
@@ -1368,7 +1416,14 @@ struct SequenceCore<Instance>::Impl {
             }
             try {
                 begin(request, *best);
-            } catch (...) { fail(request, std::current_exception()); }
+            } catch (...) {
+                const std::exception_ptr error = std::current_exception();
+                // The requests that hold a slot end with the round; this one may not hold one yet.
+                if (!request_error(error) && slots[*best].request != request) {
+                    complete(request, error);
+                }
+                fail(request, error);
+            }
         }
     }
 
@@ -3170,6 +3225,9 @@ struct SequenceCore<Instance>::Impl {
         // request's prompt for example, never returns.
         if (instance.model->expert_residency() != ExpertResidency::Device) {
             CUDA_CHECK(ninfer::wait_for_stream(instance.executor->head_stream()));
+            // A failed read ends the round here: the request may leave before its mask is ready,
+            // and its sequence would stay for another prompt to go on from.
+            instance.executor->check_experts();
         }
         r.awaiting_sample  = true;
         r.awaiting_purpose = purpose;

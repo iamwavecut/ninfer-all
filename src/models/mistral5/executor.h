@@ -125,6 +125,10 @@ public:
     void warm_up();
     cudaStream_t head_stream() const;
     void check_experts() const;
+    // After a pass that a failed read of the model's files ended (FileReadError): ends the work
+    // under way and has the next pass read its experts again. The sequences of that pass need a
+    // reset().
+    void recover();
     ExpertDeliveryStats expert_stats() const;
     ExpertRouteCounts expert_totals() const;
     std::string expert_cpu_description() const; // ExpertDelivery::cpu_description

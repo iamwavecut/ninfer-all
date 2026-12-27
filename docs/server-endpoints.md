@@ -143,11 +143,11 @@ ready rather than treating an accepted TCP connection as a signal of readiness.
 
 After startup, a worker out-of-memory failure (and, with `--recover-invariant-failures`, a broken
 internal invariant) fails only the requests that were running or being admitted, waits for the
-device, releases and if necessary rebuilds the context cache, and keeps serving the queue. A
-Flash-Next model file read that fails (disk experts or n-gram rows) likewise fails only the running
-requests, with `unavailable`. Non-finite logits (a token the sampler cannot name) end only the
-request whose row produced them, with an HTTP 500 `numerical_failure` error or an error event on a
-started stream, and the other requests continue. A NaN that reaches a MoE router first (an
+device, releases and if necessary rebuilds the context cache, and keeps serving the queue. A read of
+the model's files that fails (disk experts, n-gram or Engram rows) likewise fails only the running
+requests, with `unavailable`, in every family that reads them while it serves. Non-finite logits (a
+token the sampler cannot name) end only the request whose row produced them, with an HTTP 500
+`numerical_failure` error or an error event on a started stream, and the other requests continue. A NaN that reaches a MoE router first (an
 overflowed hidden state) still selects distinct experts in range, so it travels on to the logits
 instead of faulting the device. When non-finite logits appear at the end of a prompt, a
 Qwen3.5-core model takes the out-of-memory recovery (nothing vouches for what that pass cached), and
