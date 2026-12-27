@@ -14935,6 +14935,12 @@ std::uint32_t Executor::narrow_prompt_tokens() const noexcept {
                                                                      : impl_->prompt_miss_tokens);
 }
 
+std::uint32_t Executor::whole_layer_tokens() const noexcept {
+    const std::uint32_t chunk = impl_->options.prefill_chunk;
+    return impl_->stream || narrow_prompt_tokens() >= chunk ? chunk + 1
+                                                            : std::uint32_t(Impl::kPrefetchTokens);
+}
+
 void Executor::forward_pieces(std::span<const PromptPiece> pieces,
                               std::span<const std::int32_t> next) {
     impl_->settle_mtp();

@@ -454,6 +454,11 @@ public:
     // from the layer's copied experts (64 tokens without the lossy tail skip, else 8); 0 without
     // spans. A step of such chunks only copies the experts it misses.
     [[nodiscard]] std::uint32_t narrow_prompt_tokens() const noexcept;
+    // From this many tokens on a prompt step off the GPU brings every expert of a layer that the
+    // device lacks, ahead of the layer's routes, or routes to nearly all of them. A shorter one
+    // brings the experts it routes to: with the experts in the artifact's files a step of up to a
+    // chunk.
+    [[nodiscard]] std::uint32_t whole_layer_tokens() const noexcept;
     // The prompt tokens of several distinct sequences in one span (prompt_step() tokens in all,
     // at most max_logit_rows() pieces), each piece at its sequence's next positions with the
     // arithmetic forward() gives it, while each layer's uncached experts cross the bus once for
