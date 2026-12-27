@@ -3385,6 +3385,7 @@ struct Executor::Impl {
         }
         GraphEntry& entry = table[key];
         if (!entry.warmed) {
+            CUDA_CHECK(ninfer::wait_for_stream(stream)); // a first launch may load its kernels
             body();
             entry.warmed = true;
             return;
@@ -3398,6 +3399,7 @@ struct Executor::Impl {
             });
             entry.executable.instantiate(entry.definition);
         }
+        if (delivery) { delivery->settle(); }
         entry.executable.launch(stream);
     }
 

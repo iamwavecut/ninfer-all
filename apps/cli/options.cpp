@@ -248,9 +248,9 @@ std::string usage_text(const char* argv0) {
            "                                Disk slots must hold one full layer call\n" +
            std::string(ninfer::product::kHybridExpertHelp) +
            std::string(ninfer::product::kNgramTableHelp) +
-           "  --no-cuda-graph               decode without CUDA Graphs\n"
-           "  --cuda-graph                  enable graphs for host or disk experts on\n"
-           "                                Windows and WSL2 (already on for Flash-Next)\n"
+           "  --no-cuda-graph               decode without CUDA Graphs (on by default)\n"
+           "  --cuda-graph                  decode in CUDA Graphs again after a configuration\n"
+           "                                file's cuda-graph = false\n"
            "  --gpu-clock-floor MHZ         hold the GPUs' graphics clock at MHZ or more while\n"
            "                                a request runs, so pipeline stages do not wait at\n"
            "                                idle clocks (needs administrator or root rights)\n"

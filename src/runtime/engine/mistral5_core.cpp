@@ -294,7 +294,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     }
     run.checkpoints = options.context_cache.enabled && options.purpose == EnginePurpose::Generation;
     run.image_blocks = options.context_cache.host_cache_sharing.value();
-    run.cuda_graphs = resolve_cuda_graphs(options, !model->banks.empty());
+    run.cuda_graphs  = resolve_cuda_graphs(options);
     // The start that measures what the first device needs (Engine::Impl::first_device_need) counts
     // no memory that a prompt call takes only where it is free.
     run.wide_spans =

@@ -150,6 +150,13 @@ ExpertDeliveryMemory NativeExpertRuntime::memory(std::size_t rank) const noexcep
 void NativeExpertRuntime::check() const {
     for (const auto& rank : ranks_) { if (rank) { rank->check(); } }
 }
+
+void NativeExpertRuntime::settle() {
+    for (auto& rank : ranks_) {
+        if (rank) { rank->settle(); }
+    }
+}
+
 void NativeExpertRuntime::drain() {
     for (const auto& rank : ranks_) { if (rank) { rank->drain(); } }
 }

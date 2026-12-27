@@ -557,7 +557,7 @@ struct ExpertMisses::Impl {
             }
             rank.patches = std::make_unique<PinnedHostBuffer>(2 * kMaxExperts * sizeof(TablePatch));
             // With the copy kernel this stream carries only wide calls' copy-engine copies.
-            rank.copies = create_copy_stream(false);
+            rank.copies = create_copy_stream();
             if (copy_kernel) {
                 rank.segments = std::make_unique<SegmentCopies>(rank.copies, segment_capacity);
             }

@@ -69,6 +69,8 @@ public:
     void check() const;
     // Waits for every rank's delivery work, prefetches included.
     void drain();
+    // Before a graph launch (ExpertDelivery::settle).
+    void settle();
     void release_device_backing();
     void restore_device_backing();
     [[nodiscard]] std::uint64_t device_backing_bytes() const noexcept;

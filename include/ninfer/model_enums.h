@@ -87,12 +87,10 @@ enum class ExpertResidency : std::uint8_t {
 
 // Whether decode replays CUDA Graphs.
 enum class CudaGraphMode : std::uint8_t {
-    // Graphs, except where a device's copies queue behind one another (WDDM: Windows, WSL2) and
-    // Qwen3.5 MoE, Gemma 4, Flint, DeepSeek-V4.1-Flash or Inkling 2 keep their routed experts in
-    // host memory or on disk: those passes run eagerly and wait for the experts on the host.
-    // Startup resolves it to On or Off (Engine::options()).
+    // Graphs. Startup resolves it to On, or to Off where the model runs none (Engine::options()).
     Auto,
-    // Graphs for every model and placement.
+    // As Auto, and Qwen4-35B-A3B's experts split between the GPU and the host keep their per-layer
+    // staging, whatever the cache holds.
     On,
     // Eager decode.
     Off,

@@ -138,13 +138,20 @@ struct ExpertDeliveryOptions {
     // Which experts the cache holds once it is full (core/expert_tier.h), a pool per slot size.
     ExpertTierOptions tier{};
     ExpertCpuOptions cpu{};
-    // Whether the calls' copies and their post work's run as kernel launches on the delivery's copy
-    // streams that read their sources in place (core/mapped_host_copy.h, SegmentCopies) instead of
-    // the copy engine. Where a device's copies queue behind one another (serialized_copy_queue),
-    // a copy-engine copy could wait behind the copies a replayed graph queued after a layer's
-    // device-side wait for the call, and the wait would never end. Unset:
-    // copy_kernel_default(device_waits).
+    // Whether a captured call's copies (its missing experts, their table entries, the CPU's
+    // products) run as kernels of the graph beside its cached pairs and before the missing ones,
+    // which read their sources in place once the service has listed them (core/mapped_host_copy.h,
+    // SegmentCopies). The service then submits no device work for a replay, and waits only until
+    // the device has copied a list whose memory it fills again.
+    // Under WDDM work it submitted while the replay waited on the device for it never ran, neither
+    // the copy engine's nor a kernel (#357, #444). Eager calls copy with the copy engine: only the
+    // host waits for those. Unset: copy_kernel_default(device_waits).
     std::optional<bool> copy_kernel;
+    // With it, the pinned memory that a replayed call's file reads (and experts in ordinary host
+    // memory) pass through, in four parts, a list of copies each; direct reads take the direct
+    // window's two. A captured call enqueues as many lists as every expert it can route needs, so
+    // smaller parts lengthen its graph.
+    std::uint64_t replay_staging_bytes = 128ULL << 20;
     // Whether a replayed CUDA Graph may wait on the device for the calls (the owner captures
     // graphs); without, only the host waits for them.
     bool device_waits = true;
@@ -289,6 +296,11 @@ public:
     [[nodiscard]] Call begin(std::size_t layer, const std::int32_t* ids, std::uint32_t pairs,
                              cudaStream_t stream, std::span<const Input> inputs = {});
     void await(cudaStream_t stream);
+    // Before the launch of a graph that captured calls: ends the copies that earlier eager calls
+    // left under way, which could wait for the graph while it waits for the service, and stops the
+    // next bank's filling. Does nothing where the copy engine serves the replays, or after no eager
+    // call.
+    void settle();
     // Projection-major [aliases][experts], including aliases into the same blob.
     [[nodiscard]] const void* const* tables(std::size_t layer) const;
     // The route bias `bias` toward layer `layer`'s experts in the cache or a lent bank (alias 0 of

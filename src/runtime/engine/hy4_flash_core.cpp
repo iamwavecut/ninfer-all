@@ -276,7 +276,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     executor.image_blocks = options.context_cache.host_cache_sharing.value();
     executor.max_context               = options.max_context;
     executor.sequences                 = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
-    executor.cuda_graphs               = resolve_cuda_graphs(options, !model->expert_banks().empty());
+    executor.cuda_graphs = resolve_cuda_graphs(options);
     // A round verifies up to the draft model's block, or fewer drafts with --draft-tokens.
     std::uint32_t drafter_drafts = 0;
     if (dfly2) {
