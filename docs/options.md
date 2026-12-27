@@ -699,15 +699,15 @@ Opt-in native adaptive video geometry for Qwen4/Flash-Next; bounded by the Visio
 
 #### `--no-cuda-graph`
 
-**Default** graphs on, including Flash-Next host and disk experts under WDDM. See `--cuda-graph` for exceptions.
+**Default** graphs on
 
-Disable CUDA Graph decode; Gemma 4, Flint, DeepSeek-V4.1, Inkling 2, Mistral 5 Nano and Muse Glimmer then keep 256 MiB free for kernel loading instead of their 320 MiB graph reserve.
+Disable CUDA Graph decode; Gemma 4, Flint, DeepSeek-V4.1, Inkling 2, Mistral 5 Nano and Muse Glimmer then keep 256 MiB free for kernel loading instead of their 320 MiB graph reserve. Hy4-Flash decodes without graphs whenever its experts are in host memory or files.
 
 #### `--cuda-graph`
 
 **Default** see `--no-cuda-graph`
 
-CUDA Graph decode also where it is off by default: Qwen3.5 MoE, Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 and Mistral 5 Nano with host or disk experts on Windows and under WSL2, where such graphs hung ([Windows](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html#build)).
+Decode in CUDA Graphs, as by default: undoes a configuration file's `cuda-graph = false`. Qwen4-35B-A3B's experts split between the GPU and the host then also keep their per-layer staging, whatever the cache holds.
 
 #### `--gpu-clock-floor`
 

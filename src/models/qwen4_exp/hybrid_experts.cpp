@@ -705,7 +705,7 @@ struct HybridExperts::Impl {
             // retirement. Otherwise mask every routed lane before letting the graph proceed.
             if (!prepared) {
                 if (rank.copies) {
-                    rank.copies->discard();
+                    rank.copies->restart();
                     rank.copies->publish(request.sequence);
                 }
                 std::memset(selection->data(), 0, max_top * tokens);

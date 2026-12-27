@@ -1152,6 +1152,7 @@ struct Executor::Impl {
         common.cache_bytes     = options.expert_cache_bytes;
         common.disk            = options.expert_disk;
         common.keep_free_bytes = kKeepFree;
+        common.device_waits    = false; // calls with a delivery run without a graph (can_graph)
         for (std::size_t r = 1; r < ranks; ++r) {
             RankBinding bind(device, r);
             if (expert_peers.empty()) { expert_peers.resize(ranks); }

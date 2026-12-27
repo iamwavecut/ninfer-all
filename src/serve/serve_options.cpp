@@ -294,9 +294,8 @@ std::string serve_usage_text(const char* argv0) {
            std::string(ninfer::product::kHybridExpertHelp) +
            std::string(ninfer::product::kNgramTableHelp) +
            "  --no-cuda-graph               decode without CUDA Graphs (on by default)\n"
-           "  --cuda-graph                  enable graphs for host or disk experts on\n"
-           "                                Windows and WSL2 (already on for Flash-Next)\n"
-           "                                (the Qwen3.8-Flash-Next family keeps its graphs)\n"
+           "  --cuda-graph                  decode in CUDA Graphs again after a configuration\n"
+           "                                file's cuda-graph = false\n"
            "  --cuda-graph-allowance-mib N  CUDA Graph driver-state allowance taken from the\n"
            "                                KV sizing budget (default 0: computed per\n"
            "                                profile)\n"

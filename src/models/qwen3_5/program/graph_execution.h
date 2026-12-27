@@ -1,4 +1,5 @@
 #pragma once
+#include "models/qwen3_5/execution/expert_runtime.h"
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/program/context.h"
 
@@ -14,6 +15,7 @@ void run_prepared(Context& state, DecodeGraphExecutable* executable, Body&& body
         if (!executable->ready()) {
             throw std::logic_error("decode graph was not prepared at load time");
         }
+        if (state.execution.experts != nullptr) { state.execution.experts->settle(); }
         executable->launch(state.execution.device.stream);
     } else {
         nvtx::ScopedRange eager_range(nvtx::Name::DecodeEager, nvtx::Category::Decode);

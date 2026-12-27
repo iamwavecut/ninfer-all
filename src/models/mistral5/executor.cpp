@@ -828,9 +828,7 @@ struct Core : Products {
             transport.device_waits  = options.cuda_graphs;
             // A graph that also takes rows to the matrices another device holds must not wait for
             // copies of the copy engine: over two RTX 4090 a decode round of Nano's after a prompt
-            // of 57,000 tokens once waited for them forever. The kernel copies as fast there
-            // (57,000 tokens in 6.42 against 6.36 s, replies at 123.9 to 127.5 tok/s and 123.9 to
-            // 126.6).
+            // of 57,000 tokens once waited for them forever.
             transport.copy_kernel = copy_kernel_default(options.cuda_graphs, !holders.empty());
             const float dma_share   = options.expert_dma_share.value_or(0.F);
             if (!(dma_share >= 0 && dma_share <= 1) || options.expert_cpu_threads > 256) {
@@ -1985,6 +1983,14 @@ struct Core : Products {
         }
     }
 
+    // Before a graph launch (ExpertDelivery::settle).
+    void settle_experts() {
+        if (delivery) { delivery->settle(); }
+        for (auto& peer : peers) {
+            if (peer.delivery) { peer.delivery->settle(); }
+        }
+    }
+
     // The product rows of a call's pairs whose experts `from` holds (`count` of them, which `ids`
     // number): a staged call's in two stages around the transfer of the missing experts.
     void held_products(const Layer& l, ExpertDelivery& from, const ExpertDelivery::Call& c,
@@ -2406,6 +2412,7 @@ struct Core : Products {
         for (int j = 0; j < steps; ++j) {
             if (n == 1 && slots[0] < graphs.size() &&
                 std::size_t(j) < graphs[slots[0]].draft.size()) {
+                settle_experts();
                 graphs[slots[0]].draft[j].launch(stream);
             } else {
                 draft_step(Parts(parts).first(n), j, longest + j);
@@ -2722,6 +2729,7 @@ struct Core : Products {
             input.size() <= graphs[slot].plain.size() &&
             (n == 1 || (verifies && !seq.trail_offset)) &&
             seq.next_image == seq.items.size()) {
+            settle_experts();
             (seq.steered ? graphs[slot].steered : graphs[slot].plain)[n - 1].launch(stream);
         } else {
             span_rows = static_cast<float*>(borrowed.p);
@@ -2792,6 +2800,7 @@ struct Core : Products {
                 }
             }
             if (pair && pair->ready()) {
+                settle_experts();
                 pair->launch(stream);
             } else {
                 run(Parts(parts).first(count), n, limit, n, int(row));

@@ -5396,6 +5396,10 @@ struct Executor::Impl {
             entry.executable.instantiate(entry.definition);
         }
         if (fast_exchange) { fast_exchange->check(); }
+        if (delivery) { delivery->settle(); }
+        for (auto& peer : expert_peers) {
+            if (peer.delivery) { peer.delivery->settle(); }
+        }
         entry.executable.launch(stream);
     }
 

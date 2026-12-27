@@ -1011,8 +1011,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         instance = std::make_unique<ModelInstance>(std::move(model), options);
         frontend.complete();
         // CudaGraphMode::Auto resolves before planning prices the graphs.
-        options.cuda_graph_mode = resolved_cuda_graph_mode(
-            resolve_cuda_graphs(options, !instance->model->expert_sources().layers.empty()));
+        options.cuda_graph_mode = resolved_cuda_graph_mode(resolve_cuda_graphs(options));
         planning.emplace(options.startup_observer, StartupPhase::TargetFinalize);
         overlay_window_bytes =
             models::qwen3_5::prepare_vision_overlay(instance->parameters, device, options);
