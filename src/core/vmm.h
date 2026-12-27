@@ -22,7 +22,8 @@ void check(CUresult result, const char* expression);
 
 // check() of a call that takes device memory: DeviceMemoryExhausted (core/device_buffer.h) when the
 // device lacks it. cuMemCreate need not be the one that says so: a driver may accept a piece past
-// what the device has free and refuse its mapping or the access to it.
+// what the device has free and refuse its mapping or the access to it. WDDM words its first refusal
+// CUDA_ERROR_NOT_READY and the following ones CUDA_ERROR_OUT_OF_MEMORY.
 void check_device_allocation(CUresult result, const char* expression);
 
 void ensure_driver_initialized();
