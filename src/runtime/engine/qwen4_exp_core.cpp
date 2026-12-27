@@ -12,6 +12,7 @@
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
 #include "core/paged_kv_page.h"
+#include "core/prompt_span.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
 #include "models/proposal_rows.h"
@@ -2685,13 +2686,6 @@ struct Qwen4ExpCore::Impl {
                              tokens);
     }
 
-    // A prompt step: the tokens it computes, and the shared frontier inside it whose state it
-    // keeps in the slot's snapshot as it passes (Executor::forward's cut; 0: none).
-    struct PromptStep {
-        std::uint32_t tokens = 0;
-        std::uint32_t cut    = 0;
-    };
-
     // Prompt tokens still to compute (prefills_before's `left`).
     [[nodiscard]] static std::uint32_t remaining_prompt_tokens(const Request& r) {
         const std::size_t n = r.prompt_tokens.size();
@@ -2782,50 +2776,34 @@ struct Qwen4ExpCore::Impl {
         }
         // A step ends where the context cache keeps the state: with host or disk experts every
         // step's wide pass copies the experts, so a prompt the cache does not keep runs whole.
-        // `after` is where the cache keeps the state next past the first frontier ahead.
-        std::uint32_t until = prompt_n, frontier = 0, after = prompt_n;
+        PromptStops stops{.until = prompt_n, .chunk = executor.options().prefill_chunk};
         if (reuse_prefixes && r.reusable) {
-            if (r.prefilled < r.anchor_at) { until = r.anchor_at; }
-            after = until;
-            for (std::size_t i = 0; i < r.shared_at.size(); ++i) {
-                if (r.shared_at[i] > r.prefilled) {
-                    frontier = r.shared_at[i];
-                    if (i + 1 < r.shared_at.size()) { after = std::min(after, r.shared_at[i + 1]); }
-                    break;
-                }
-            }
+            stops.kept = r.shared_at;
+            if (r.prefilled < r.anchor_at) { stops.until = r.anchor_at; }
         }
+        // A span passes a shared frontier and keeps the state there.
+        if (cuts && !r.branches) { stops.narrow = executor.narrow_prompt_tokens(); }
         // A media prompt prefills no further than its encoded media reach.
-        if (!r.media.empty() && r.media_ready > r.prefilled) {
-            until = std::min(until, r.media_ready);
-            after = std::min(after, until);
-        }
-        const std::uint32_t chunk_tokens = executor.options().prefill_chunk;
-        std::uint32_t step               = executor.prompt_step();
-        const bool peers_decoding =
-            std::any_of(slots.begin(), slots.end(), [&](const Slot& other) {
-                return other.request && other.request.get() != &r && other.request->decoding;
+        const bool waits_for_media =
+            !r.media.empty() && r.media_ready > r.prefilled && r.media_ready < stops.until;
+        if (waits_for_media) { stops.until = r.media_ready; }
+        const auto beside = [&](auto&& counts) {
+            return std::any_of(slots.begin(), slots.end(), [&](const Slot& other) {
+                return other.request && other.request.get() != &r && counts(*other.request);
             });
-        step = span_budget_tokens(peers_decoding);
-        if (frontier != 0 && frontier < until) {
-            // A span goes on past the frontier with the chunks the steps from there would run
-            // (to `after`, or whole chunks), so that the experts cross the bus once for both
-            // sides, and keeps the state at the frontier as it passes. Only where each side
-            // starts with a chunk wider than the narrow ones: a step of narrow chunks copies only
-            // the experts it misses, so passing the frontier saves no copy there, and a span
-            // that passed one into a narrow chunk measured slower than the two steps.
-            const std::uint32_t narrow = executor.narrow_prompt_tokens();
-            if (cuts && narrow != 0 && !r.branches && frontier - r.prefilled < step &&
-                frontier - r.prefilled > narrow) {
-                const std::uint32_t room = r.prefilled + step - frontier;
-                const std::uint32_t end  = after - frontier <= room
-                                               ? after
-                                               : frontier + room / chunk_tokens * chunk_tokens;
-                if (end - frontier > narrow) { return {end - r.prefilled, frontier}; }
-            }
-            until = frontier;
+        };
+        const std::uint32_t step =
+            span_budget_tokens(beside([](const Request& other) { return other.decoding; }));
+        // Another prompt's chunks fill what a short span leaves (packed_prefill_step), and a
+        // branched prompt's short last step takes the first branches along (opens_branches).
+        const bool filled = r.branches || (plain_prompt(r) && beside([](const Request& other) {
+                                               return !other.decoding && plain_prompt(other);
+                                           }));
+        if (instance.model->options().experts != ExpertResidency::Device && !waits_for_media &&
+            !filled) {
+            return even_prompt_step(stops, r.prefilled, step, executor.whole_layer_tokens());
         }
-        return {std::min(step, until > r.prefilled ? until - r.prefilled : 0U)};
+        return ninfer::prompt_step(stops, r.prefilled, step);
     }
 
     // Publishes a committed preview with the logprob records it released, which a streaming
