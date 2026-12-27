@@ -5413,10 +5413,68 @@ struct Executor::Impl {
             page_runs(state, 0, used, [&](auto logical, auto physical, auto count) {
                 auto* dst = static_cast<std::byte*>(rank.stage_planes[i]) + logical * size;
                 auto* src = static_cast<std::byte*>(plane.p) + physical * size;
-                CUDA_CHECK(cudaMemcpyAsync(dst, src, count * size, cudaMemcpyDefault, rank.stream));
+                queue_host_copy(rank.stream, [&] {
+                    return cudaMemcpyAsync(dst, src, count * size, cudaMemcpyDefault, rank.stream);
+                });
             });
         }
         rank.kv_staged = &state;
+    }
+
+    // The staging copy as a layer of `heads` KV heads.
+    [[nodiscard]] PagedKVLayerView stage_view(const RankState& rank, std::int32_t heads) const {
+        const auto count = static_cast<std::int32_t>(pages);
+        return kv_view([&](std::size_t i) { return rank.stage_planes[i]; }, kPagedKVPageSize, count,
+                       rank.block_table.p, count, heads);
+    }
+
+    // Copies the rows [first, first + n) that a call appended to the staging copy into the layer's
+    // host copy, and no other row of their pages.
+    void write_back(const LayerState& state, RankState& rank, std::int32_t heads,
+                    std::uint32_t first, std::uint32_t n) {
+        const auto layout       = kv_planes();
+        const std::uint32_t end = first + n;
+        for (std::size_t i = 0; i < state.kv.size(); ++i) {
+            const KvPlane& plane = state.kv[i];
+            if (plane.p == nullptr) { continue; }
+            const std::size_t row  = std::size_t(layout[i].first) * dtype_size(layout[i].second);
+            const std::size_t head = row * kPagedKVPageSize;
+            const std::size_t page = head * std::size_t(heads);
+            // `count` pages from `at`: the rows [from, past) of each head.
+            const auto copy = [&](std::uint32_t at, std::uint32_t count, std::uint32_t from,
+                                  std::uint32_t past) {
+                page_runs(state, at, at + count, [&](auto logical, auto physical, auto run) {
+                    auto* dst = static_cast<std::byte*>(plane.p) + physical * page + from * row;
+                    auto* src =
+                        static_cast<std::byte*>(rank.stage_planes[i]) + logical * page + from * row;
+                    queue_host_copy(rank.stream, [&] {
+                        return past - from == kPagedKVPageSize
+                                   ? cudaMemcpyAsync(dst, src, run * page, cudaMemcpyDefault,
+                                                     rank.stream)
+                                   : cudaMemcpy2DAsync(dst, head, src, head, (past - from) * row,
+                                                       run * std::size_t(heads), cudaMemcpyDefault,
+                                                       rank.stream);
+                    });
+                });
+            };
+            std::uint32_t at         = first / kPagedKVPageSize;
+            const std::uint32_t last = end / kPagedKVPageSize;
+            const std::uint32_t from = first % kPagedKVPageSize;
+            const std::uint32_t past = end % kPagedKVPageSize;
+            if (at == last) {
+                copy(at, 1, from, past);
+                continue;
+            }
+            if (from != 0) { copy(at++, 1, from, kPagedKVPageSize); }
+            if (at < last) { copy(at, last - at, 0, kPagedKVPageSize); }
+            if (past != 0) { copy(last, 1, 0, past); }
+        }
+    }
+
+    // Whether a call of `n` columns belongs to a prompt, whose launches may use the positions the
+    // host knows; a decode round, which the Graphs replay at later positions, is never this wide.
+    [[nodiscard]] bool prompt_call(std::int32_t n) const {
+        return static_cast<std::uint32_t>(n) >= std::max(kPromptSelectTokens, verify_width + 1);
     }
 
     // Each rank's Gated DeltaNet layers keep their state in one pool with a slot per sequence,
@@ -7961,7 +8019,6 @@ struct Executor::Impl {
         // at most stream_width tokens reads its device pool once kv_stream_resolve has made the
         // call's blocks resident there; a wider call (a prompt chunk) reads the rank's staging
         // copy, into which it appends as well, and then drops the blocks it wrote from the pool.
-        const auto paged_count = static_cast<std::int32_t>(pages);
         PagedKVLayerView cache = sequence_kv(state, rank, nk);
         auto held              = ws.scope();
         if (const std::size_t window = state.edges.p != nullptr ? kv_window_bytes(nk, n) : 0) {
@@ -7981,8 +8038,21 @@ struct Executor::Impl {
             qsa_part_wide(a, state, rank, part, t, in, cache, read, streamed, ko, v3, index);
             return;
         }
+        // The small append can skip most pages. A whole chunk or a staged span
+        // keeps the copy it can reuse on the next step.
+        const bool selective = streamed && !pooled_read && !kv_only && !tensor() &&
+                               config.indexer_block_budget() == 512 &&
+                               std::uint32_t(n) < options.prefill_chunk &&
+                               rank.kv_staged != &state && nk == config.num_key_value_heads &&
+                               ops::kv_stream_selective_stage(options.kv_cache, nk, in.first, n);
+        // A prompt call appends into the staging copy alone, from which its rows go to the host
+        // copy (write_back). The append kernel writes a row in pieces of a few bytes, each a bus
+        // transfer of its own in host memory: 1.33 ms for the 1,024 int8 rows of an A3B layer on an
+        // RTX 5060 Ti (PCIe 4.0 x8), against 10 us in device memory and 80 us of copies.
+        const bool staged_append =
+            streamed && !pooled_read && !rank.raw_attention && prompt_call(n);
         if (!rank.raw_attention) {
-            ops::kv_cache_append(ko, v3, positions, cache, s);
+            if (!staged_append) { ops::kv_cache_append(ko, v3, positions, cache, s); }
             if (seal_appends && n <= kSealedKVStoreColumns) {
                 std::vector<ops::SealedKVPage> completed;
                 completed_pages(state, nk, in.first, in.first + std::uint32_t(n), completed);
@@ -8016,17 +8086,19 @@ struct Executor::Impl {
             if (streamed) {
                 // As the attention's appends leave them: a staging copy that holds the layer's
                 // positions before the part takes the part's too, and no pool slot keeps a block
-                // older than the host copy.
+                // older than the host copy. Without those positions a staged append leaves no
+                // layer's copy there.
+                const bool holds =
+                    rank.kv_staged == &state &&
+                    (tensor() ? rank.kv_staged_end == in.first : rank.kv_staged_end >= in.first);
                 if (pooled_read) {
                     if (rank.kv_staged == &state) { rank.kv_staged = nullptr; }
-                } else if (rank.kv_staged == &state &&
-                           (tensor() ? rank.kv_staged_end == in.first : rank.kv_staged_end >= in.first)) {
-                    const PagedKVLayerView staged =
-                        kv_view([&](std::size_t i) { return rank.stage_planes[i]; },
-                                kPagedKVPageSize, paged_count, rank.block_table.p, paged_count, nk);
-                    ops::kv_cache_append(ko, v3, positions, staged, s);
+                } else if (holds || staged_append) {
+                    ops::kv_cache_append(ko, v3, positions, stage_view(rank, nk), s);
+                    rank.kv_staged     = holds ? &state : nullptr;
                     rank.kv_staged_end = in.first + std::uint32_t(n);
                 }
+                if (staged_append) { write_back(state, rank, nk, in.first, std::uint32_t(n)); }
                 ops::kv_stream_evict(state.map, first, n, s);
             }
             if (in.keep_tail) {
@@ -8038,13 +8110,6 @@ struct Executor::Impl {
             }
             return;
         }
-        // The small append can skip most pages. A whole chunk or a staged span
-        // keeps the copy it can reuse on the next step.
-        const bool selective =
-            streamed && !pooled_read && !tensor() && config.indexer_block_budget() == 512 &&
-            std::uint32_t(n) < options.prefill_chunk && rank.kv_staged != &state &&
-            nk == config.num_key_value_heads &&
-            ops::kv_stream_selective_stage(options.kv_cache, nk, in.first, n);
         PagedKVLayerView read = cache;
         if (pooled_read) {
             if (rank.kv_staged == &state) { rank.kv_staged = nullptr; }
@@ -8053,12 +8118,13 @@ struct Executor::Impl {
                            state.map.table, state.map.blocks, nk);
         } else if (streamed) {
             if (!selective) { stage(state, rank, in.first); }
-            read = kv_view([&](std::size_t i) { return rank.stage_planes[i]; }, kPagedKVPageSize,
-                           paged_count, rank.block_table.p, paged_count, nk);
-            if (!selective) {
+            read = stage_view(rank, nk);
+            if (!selective || staged_append) {
                 ops::kv_cache_append(ko, v3, positions, read, s);
+                rank.kv_staged     = selective ? nullptr : &state;
                 rank.kv_staged_end = in.first + std::uint32_t(n);
             }
+            if (staged_append) { write_back(state, rank, nk, in.first, std::uint32_t(n)); }
         }
         const cudaStream_t indexing = rank.side_index ? rank.side.stream : s;
         if (in.keep_tail) {
@@ -8159,11 +8225,10 @@ struct Executor::Impl {
         // A prompt call's launches cover the blocks its last query sees; a decode round, which the
         // Graphs replay at later positions, covers the whole context's.
         const std::uint32_t blocks =
-            static_cast<std::uint32_t>(n) >= std::max(kPromptSelectTokens, verify_width + 1)
-                ? std::min(pooled_slots,
-                           (begin + static_cast<std::uint32_t>(n)) / config.indexer_compress_ratio +
-                               1)
-                : pooled_slots;
+            prompt_call(n) ? std::min(pooled_slots, (begin + static_cast<std::uint32_t>(n)) /
+                                                            config.indexer_compress_ratio +
+                                                        1)
+                           : pooled_slots;
         const Tensor pooled =
             pooled_tensor(state.index_base(), static_cast<std::int32_t>(pooled_slots));
         const ops::QsaIndexerWeights iw{&a.index_query_norm, &a.index_key_norm,
