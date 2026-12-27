@@ -283,6 +283,38 @@ every block scored at 346.0 tok/s (three runs, against 348.6 three times) and 26
 rates above are the build that runs one group a block there, which wrote the same NLL, prefilled the
 two prompts at 536 and 1.11k tok/s and wrote the same texts.
 
+### Copies beside the drafter
+
+An RTX 3090 (370 W, PCIe 4.0 x16, CUDA 12.9), UD-IQ4_XS on the device, thinking off, greedy except
+the chats (temperature 0.7), decode tok/s, one request at a time, default options, December 27, 2026.
+Release 2026-12-26.21 drafts with DSpark and the rows of tables; "copies" also copies from the context
+where its last 24 tokens match, 3 tokens a round and 7 while a copy is accepted whole:
+
+| | Release 2026-12-26.21 | Copies |
+|---|---:|---:|
+| Three file edits | 273.7 | 309.5 |
+| Two JSON lists | 202.4 | 212.6 |
+| A file explained with quotes | 198.5 | 207.3 |
+| An essay | 154.7 | 163.1 |
+| Six Rust programs | 181.8 | 181.6 |
+| 25 notes quoted word for word | 217.2 | 218.4 |
+| Four chats | 130.0 | 130.8 |
+| Arithmetic | 193.9 | 195.2 |
+| A proof | 164.5 | 163.1 |
+| A table of elements | 186.9 | 187.7 |
+| Russian prose | 121.5 | 121.7 |
+
+With the experts in RAM (`--expert-cache-mib 6144`, two runs each) the edits decoded at 239.7 and 238.9
+tok/s against 188.1 and 188.1, the JSON lists at 162.3 and 162.8 against 145.1 and 145.2, the
+explained file at 148.3 and 146.8 against 130.4 and 127.8, the Rust programs at 131.1 and 130.0
+against 125.4 and 124.2 and the chats at 100.8 and 100.2 against 96.7 and 95.2; arithmetic lost 11%
+(126.1 and 125.5 against 142.6 and 141.1), and the other texts changed by less than 5%.
+
+On a server of four slots two, three and four clients together decoded file edits at 301.3, 334.0 and
+279.5 tok/s against 291.2, 316.3 and 279.6 (279.7, 305.7 and 279.1 in a second run), chats at 190.7,
+231.9 and 248.6 against 191.8, 225.1 and 248.6, and JSON lists at 260.9, 273.4 and 327.0 against 258.3,
+282.4 and 295.9.
+
 ### The mainline drafter
 
 Since November 24 the published artifacts carry the drafter in llama.cpp's mainline layout,
