@@ -256,8 +256,13 @@ docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
 - **Other releases.** IQ3_S and the Coder IQ1_M build take the same files with their own artifact on
   the command line (`ninfer-serve models/<file>.ninfer --config ...`) and the same table. The
   [performance page](https://iamwavecut.github.io/ninfer-all/docs/performance-flash.html#qwen38-flash-next) shows the placements measured for each.
-- **Memory.** Host experts pin 34 GB of RAM for Q2_0, 50 GB for IQ3_S and 25 GB for the Coder
-  build. Disk experts need under 1 GB of RAM; the page cache does the rest. The GPU expert cache
+- **Gyro Coder.** [This coding build](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-Gyro-Coder-TQ2_0-NInfer-all) is one file with its own
+  n-gram table and starts with `configs/qwen3.8-flash-next-gyro-coder-host.ini`. Its 16 GB of experts also
+  fit a 24 GB card without drafts: `--expert-residency device --spec none`
+  ([speeds](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html#gyro-ggufs)). The table in the
+  file is IQ4_NL; `--ngram-table` with the FP8 one replaces it.
+- **Memory.** Host experts pin 34 GB of RAM for Q2_0, 50 GB for IQ3_S, 25 GB for the Coder build and
+  16 GB for Gyro Coder. Disk experts need under 1 GB of RAM; the page cache does the rest. The GPU expert cache
   takes what is free after startup, or `--expert-cache-mib`.
 - **The n-gram table.** These commands read Edge0's FP8 table (48.38 GiB), the recommended one
   ([which table to use](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#which-table-to-use)). Only when disk space
