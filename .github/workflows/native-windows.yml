@@ -289,7 +289,10 @@ jobs:
           if ('${{ inputs.phase }}' -eq 'objects') {
             $build = @('python', '.github/scripts/build-object-shard.py', 'shard', '--shard', '${{ inputs.shard }}', '--jobs', '2')
           } else {
-            $build = @('cmake', '--build', 'build-release', '-j', '2', '--target', 'ninfer', 'ninfer-serve', 'ninfer_bench', 'ninfer-calibrate', 'ninfer-perplexity', 'ninfer-ngram-profile', '--', '-k', '0')
+            # On the four-CPU runner four compilers built rests of about 110 objects in 507 and
+            # 576 s, two in 563 and 664 (27 December 2026). A shard keeps two: its longest units set
+            # its time, and beside three others each took almost twice as long.
+            $build = @('cmake', '--build', 'build-release', '-j', '4', '--target', 'ninfer', 'ninfer-serve', 'ninfer_bench', 'ninfer-calibrate', 'ninfer-perplexity', 'ninfer-ngram-profile', '--', '-k', '0')
           }
           python .github/scripts/run-cached-build.py --timeout-seconds 18000 --deadline-env BUILD_DEADLINE --log build-release/build.log --cache-stats build-release/cache-progress.jsonl -- @build
           if ($LASTEXITCODE -ne 0) { throw 'Release compilation failed' }
