@@ -375,17 +375,16 @@ inline PackedWeight make_patterned_weight(QType qtype, std::int32_t n, std::int3
         packed.payload.assign(
             static_cast<std::size_t>(packed.scale_plane_offset + packed.scale_plane_bytes), 0);
 
-        constexpr std::uint8_t kCodes[]{
-            0x00U, 0x80U, 0x01U, 0x81U, 0x07U, 0x87U, 0x08U, 0x88U,
-            0x18U, 0x98U, 0x38U, 0xb8U, 0x44U, 0xc4U, 0x7eU, 0xfeU,
-        };
+        // Every finite code: 0x00 to 0x7e, then 0x80 to 0xfe.
         for (std::int32_t row = 0; row < n; ++row) {
             const std::uint32_t row_mix =
                 static_cast<std::uint32_t>(row) ^ (static_cast<std::uint32_t>(row) >> 7);
             for (std::int32_t column = 0; column < k; ++column) {
                 const std::uint32_t pattern =
                     row_mix * 13U + static_cast<std::uint32_t>(column) * 7U + seed;
-                packed.payload[static_cast<std::size_t>(row) * k + column] = kCodes[pattern & 15U];
+                const std::uint32_t code = pattern % 254U;
+                packed.payload[static_cast<std::size_t>(row) * k + column] =
+                    static_cast<std::uint8_t>(code < 127U ? code : code + 1U);
             }
         }
         constexpr std::uint16_t kScales[]{0x3b00U, 0x3b40U, 0x3b80U, 0x3bc0U};
