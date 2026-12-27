@@ -2,7 +2,7 @@
 
 // Exact E4M3-to-BF16 operand widening shared by the small-T and GEMM A16 routes.
 
-#include "ops/common/fp8_device.cuh"
+#include "ops/common/e4m3_pair.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
