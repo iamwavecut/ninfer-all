@@ -167,7 +167,7 @@ RadixArk's [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B
 SGLang release of BF16 safetensors (790 MB), drafts a block of tokens from the features of five of
 the model's layers ([the drafter](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#qwen4-35b-a3b)). GSQ-RCO IQ2_S, IQ3_S
 and IQ3_XXS Uncensored carry it, and QUASAR IQ2_S, GSQ-RCO Q3_K and Q4_K_S, NVFP4 and Uncensored
-DealignAI Q4_K_M [a drafter trained on from it](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#quasar-iq2_s); `attach_dflash2.py` appends it
+DealignAI Q4_K_M [a drafter trained on from it](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#quasar-iq2_s), the OrbitQuant files [Prexon's](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#orbitquant-stq); `attach_dflash2.py` appends it
 to the others:
 
 ```bash
