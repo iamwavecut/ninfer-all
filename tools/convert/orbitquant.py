@@ -126,6 +126,9 @@ def input_basis(config, width: int) -> dict[str, AuxiliaryValue]:
     return result
 
 
+# The token table of every family; Mistral 5 keeps the release's name.
+TOKEN_TABLES = ("text/token_embedding", "text/tok_embeddings/weight")
+
 # What the names of matrices begin with, in the artifacts of every family.
 COMPONENTS = ("text", "mtp", "vision", "dflash", "dflash2", "dfly2", "dspark", "dspine", "dmtp", "loop")
 
@@ -168,10 +171,14 @@ def add_orbitquant(recipe, folder) -> None:
         if parameter is None or len(parameter.shape) != 2:
             raise ValueError(f"{folder.path}: {key} is no matrix of this model")
         if not parameter.inputs:
-            if not name.endswith("/token_embedding"):
+            if name in TOKEN_TABLES:
+                # The table's rows leave the basis that a product's input enters.
+                recipe.add_input(name, "text/token_row")
+            elif name.endswith("/weight"):
+                # Mistral 5 keeps the release's names and declares no input of its products.
+                recipe.add_input(name, name + "/input")
+            else:
                 raise ValueError(f"{folder.path}: {key} takes no input, so it has no basis")
-            # The table's rows leave the basis that a product's input enters.
-            recipe.add_input(name, "text/token_row")
         source = folder.source(key, parameter.shape)
         recipe.assign(name, format=source.read_encoded(0, TRELLIS_TILE_ROWS).format, layout="auto",
                       method=import_encoded, source=source, parameters={})

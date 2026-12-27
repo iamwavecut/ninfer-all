@@ -298,6 +298,21 @@ def test_what_stands_beside_stq_is_an_object_a_matrix(tmp_path):
     assert recipe.explicit_groups == []
 
 
+def test_products_that_declare_no_input(tmp_path):
+    """Mistral 5 keeps the release's names; the engine reads each product's basis at NAME/input."""
+    pytest.importorskip("orbitquant")
+    model = Model({"text": {"config": {}, "resources": {}}})
+    names = ("text/tok_embeddings/weight", "text/layers/0/attention/wq/weight")
+    for name in names:
+        model.add(Parameter(name, (32, 64), array_source(torch.randn(32, 64).bfloat16(), "values")))
+    stq_folder(tmp_path / "stq", {name: (32, 64, 80) for name in names}, {})
+    recipe = Recipe(model)
+    with StqFolder(tmp_path / "stq") as folder:
+        add_orbitquant(recipe, folder)
+    assert [model.parameters[name].inputs for name in names] == [
+        ("text/token_row",), (names[1] + "/input",)]
+
+
 @pytest.mark.parametrize("matrices, message", [
     ({"text/layers/7/query": (32, 64, 48)}, "no matrix of this model"),
     ({"layers/0/query": (32, 64, 48)}, "names no component"),
