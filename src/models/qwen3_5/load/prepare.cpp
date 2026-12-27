@@ -860,6 +860,13 @@ std::optional<RpbhUse> Bindings::input_basis(const std::string& name, const std:
     return rpbh(use, width, name + "@" + input);
 }
 
+std::optional<RpbhUse> Bindings::table_basis(const std::string& name, std::uint64_t width) {
+    if (!binder.reader().directory().uses.contains({name, "text/token_row"})) {
+        return std::nullopt;
+    }
+    return input_basis(name, "text/token_row", width);
+}
+
 RpbhUse Bindings::rpbh(const artifact::Use& stored, std::uint64_t width, const std::string& use) {
     const auto refuse = [&](const std::string& what) {
         throw artifact::ArtifactError(use + ": " + what);

@@ -665,7 +665,6 @@ struct Executor::Impl {
                 pl.shared_gate = bind_linear(model, mw.shared_gate);
                 pl.shared_up   = bind_linear(model, mw.shared_up);
                 pl.shared_down = bind_linear(model, mw.shared_down);
-                pl.exp.takes_stq = true;
                 if (mw.gate_up_basis && mw.down_basis) {
                     for (std::size_t r = 0; r < device.size(); ++r) {
                         pl.gate_up_basis.push_back(model.input_basis(*mw.gate_up_basis, r));

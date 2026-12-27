@@ -5,6 +5,7 @@
 #include "models/expert_banks.h"
 #include "models/expert_parallel.h"
 #include "models/expert_profile.h"
+#include "models/qwen3_5/auxiliary_replicas.h"
 #include "models/qwen3_5/model.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "ninfer/model_enums.h"
@@ -69,9 +70,22 @@ struct Model {
 
     std::optional<Drafter> mtp;
     std::vector<Layer> layers;
-    // The matrices in ggml blocks (Matrix::blocks), of an artifact converted from a GGUF.
+    // The matrices in ggml blocks or STQ rows (Matrix::blocks).
     std::deque<ninfer::Weight> blocks;
     bool gguf_experts = false; // some layer's routed experts take the GGUF kernels (Layer::gguf)
+
+    // A layer's routed experts in STQ rows, whose widths may differ from expert to expert.
+    struct StqBank {
+        // The RPBH bases of the up and the down product's inputs on each device rank.
+        std::vector<RpbhInput> up_basis, down_basis;
+        // Experts on the devices: each rank's rows, expert after expert in the order of `owners`.
+        std::vector<WeightView> w1, w2;
+    };
+
+    std::vector<StqBank> stq; // by bank, empty without STQ experts
+    // The STQ matrices and the tables of their input bases.
+    std::vector<qwen3_5::BoundWeight> stq_weights;
+    qwen3_5::AuxiliaryReplicas stq_tables;
     std::vector<ExpertBanks> banks;
     bool tiled = false; // every bank's w2 in column tiles (Layer::tiled)
     int recurrent = 0, attention = 0, routed = 0;

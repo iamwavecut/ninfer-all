@@ -1,16 +1,20 @@
 #pragma once
 
-// Ordinary GGUF products. Scaled Hadamard projections (required for TQ1_G) have their own
-// FP32 path in scaled_hadamard.h. Every product below quantizes
-// its activation to ggml's q8_1 exactly as llama.cpp does -- that is the format's arithmetic, so it
-// happens whatever the Use's policy says -- and accumulates in FP32: ggml's vector kernel through
-// eight columns (PTQ1_0's own kernels through gguf::vector_columns), its integer tensor-core kernel
-// above.
+// The products of a model whose matrices keep a format each: ggml's blocks, BF16 or OrbitQuant's STQ
+// tiles. gguf_project, gguf_linear, gguf_linear_add, gguf_swiglu, gguf_embedding and table_rows take
+// any mix of them (block_product_format), so a family that multiplies through them runs all three.
 //
-// A mixed-format GGUF keeps some matrices in BF16 (or F16, stored as BF16). gguf_project, gguf_linear,
-// gguf_linear_add, gguf_swiglu, gguf_embedding and table_rows take those too: a BF16 matrix multiplies
-// the BF16 activation as ops::linear does, unquantized. The functions that take only a quantized
-// activation (gguf_vector_project) do not.
+// - A GGUF product quantizes its activation to ggml's q8_1 exactly as llama.cpp does -- that is the
+//   format's arithmetic, so it happens whatever the Use's policy says -- and accumulates in FP32:
+//   ggml's vector kernel through eight columns (PTQ1_0's own kernels through gguf::vector_columns),
+//   its integer tensor-core kernel above. Scaled Hadamard projections (required for TQ1_G) have
+//   their own FP32 path in scaled_hadamard.h.
+// - A BF16 matrix (a mixed-format GGUF's, F16 stored as BF16) multiplies the BF16 activation as
+//   ops::linear does, unquantized.
+// - An STQ matrix turns the BF16 activation into its basis (Weight::rpbh) and quantizes it to INT8
+//   (stq/orbit_linear.h); consecutive STQ products of one basis share that.
+//
+// The functions that take only a q8_1 activation (gguf_vector_project) run GGUF matrices alone.
 
 #include "core/arena.h"
 #include "core/graph_branch.h"
@@ -32,8 +36,12 @@ namespace ninfer::ops::detail {
 // Throws unless `w` is a resident GGUF matrix over whole blocks.
 void require_gguf(const Weight& w, const char* label);
 
-// Whether a GGUF family runs a matrix of this format: a GGUF block format or BF16.
-[[nodiscard]] bool gguf_or_bf16(QType format) noexcept;
+// Whether gguf_project runs a matrix of this format: a GGUF block format, BF16 or STQ.
+[[nodiscard]] bool block_product_format(QType format) noexcept;
+// Stored bytes of one row of `w`, in any of those formats, without an STQ row's norm.
+[[nodiscard]] std::int64_t row_bytes(const Weight& w);
+// Rows [first, first + n) of `w`, in any of those formats: of an STQ matrix, whole 16-row tiles.
+[[nodiscard]] Weight matrix_rows(const Weight& w, std::int32_t first, std::int32_t n);
 
 enum class GgufEpilogue {
     Store,       // out = W x
@@ -41,7 +49,7 @@ enum class GgufEpilogue {
     GateProduct, // out = silu(gate) * (W x), gate an FP32 plane of the same rows
 };
 
-// One GGUF matrix and where its rows land: rows [row, row + weight->n) of `out` (BF16 [R,T]) or,
+// One matrix and where its rows land: rows [row, row + weight->n) of `out` (BF16 [R,T]) or,
 // with `f32`, of an FP32 plane with `f32_rows` rows per column.
 struct GgufProduct {
     const Weight* weight  = nullptr;
@@ -64,6 +72,8 @@ struct GgufShape {
     QType qtype       = QType::GGUF_Q8_0;
     std::int32_t rows = 0;
     std::int32_t k    = 0;
+    // The product stores every row of its output, unscaled: an STQ one then takes no FP32 plane.
+    bool whole = false;
 };
 
 // Transient bytes gguf_project needs for these products (one K) at every width in
@@ -147,8 +157,8 @@ void gguf_swiglu(const Tensor& x, const Weight& gate, const Weight* up, Tensor& 
 // Gather of token-table rows: out[:, i] = W[ids[i], :] as BF16.
 void gguf_embedding(const Weight& table, const Tensor& ids, Tensor& out, cudaStream_t stream);
 
-// Rows ids[0, n) of a GGUF or BF16 table, `stride` values apart: every value exact in FP32, or in
-// BF16.
+// Rows ids[0, n) of a table in any format of block_product_format, `stride` values apart: a GGUF or
+// BF16 table's values exact in FP32, an STQ one's turned back out of its basis, or either in BF16.
 void table_rows(const Weight& table, const std::int32_t* ids, std::int32_t n, float* out,
                 std::int64_t stride, cudaStream_t stream);
 void table_rows(const Weight& table, const std::int32_t* ids, std::int32_t n, __nv_bfloat16* out,

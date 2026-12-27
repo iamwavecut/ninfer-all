@@ -5,7 +5,8 @@
 // their calibrated activation divisors); the vision tower's attention and fc2 matrices keep their
 // MXFP8 codes and exponents, its fc1 NVFP4, the rest BF16; norms, biases and the ablation vectors
 // are FP32. An artifact of a GGUF keeps each text matrix in its own ggml blocks and the token table
-// in BF16 or GGUF blocks. Scaled Hadamard matrices bind their own FP32 channel factors.
+// in BF16 or GGUF blocks. Scaled Hadamard matrices bind their own FP32 channel factors. Any matrix
+// may be an STQ one, whose Use names the RPBH basis of its input (Weight::rpbh).
 // The frontend resources are the release's tokenizer and chat template, which the shared
 // frontend serves in its Muse Glimmer dialect.
 
@@ -15,6 +16,7 @@
 #include "core/startup.h"
 #include "models/dflash2/drafter.h"
 #include "models/muse_glimmer/config.h"
+#include "models/qwen3_5/auxiliary_replicas.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/model.h"
 #include "models/qwen3_5/weights.h"
@@ -51,6 +53,7 @@ struct LayerWeights {
 
 struct TextWeights {
     WeightId token_embedding, output_head, final_norm;
+    std::optional<qwen3_5::RpbhUse> token_basis; // of STQ rows
     std::vector<LayerWeights> layers;
 };
 
@@ -144,6 +147,8 @@ public:
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
     [[nodiscard]] ops::WeightInput input(WeightId id) const;
     [[nodiscard]] ScaledHadamard scaled_basis(WeightId id, std::size_t rank) const;
+    // A rank's token table `table`, whose STQ rows leave the table's basis.
+    [[nodiscard]] Weight token_table(WeightId table) const;
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
     [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept {
@@ -201,6 +206,7 @@ private:
     TextConfig config_;
     TextWeights weights_;
     std::vector<BoundWeight> bound_;
+    qwen3_5::AuxiliaryReplicas replicas_; // of the STQ input bases
     FrontendResources resources_;
     InstanceInfo info_;
     std::optional<VisionConfig> vision_config_;
@@ -223,6 +229,8 @@ private:
 [[nodiscard]] bool has_ablation(const artifact::Reader& reader);
 // Whether the text blocks keep a GGUF's blocks.
 [[nodiscard]] bool has_gguf_text(const artifact::Reader& reader);
+// Whether the text blocks are STQ matrices.
+[[nodiscard]] bool has_stq_text(const artifact::Reader& reader);
 // Whether the text blocks keep packed INT4 in the tensor cores' order, which --int4-w4a8 multiplies.
 [[nodiscard]] bool has_packed_int4_text(const artifact::Reader& reader);
 

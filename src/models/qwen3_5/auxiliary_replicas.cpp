@@ -4,6 +4,7 @@
 #include "core/device_wait.h"
 
 #include <cstdint>
+#include <stdexcept>
 
 namespace ninfer::models::qwen3_5 {
 namespace {
@@ -67,6 +68,25 @@ RpbhInput AuxiliaryReplicas::rpbh_input(std::span<const BoundWeight> bound, cons
         out.eps        = basis.eps;
     }
     return out;
+}
+
+ops::WeightInput matrix_input(std::span<const BoundWeight> bound,
+                              const AuxiliaryReplicas& replicas, WeightId id) {
+    const BoundWeight& weight = bound[id.index];
+    if (weight.uses.size() != 1) {
+        throw std::invalid_argument(weight.name + ": a weight input needs exactly one use");
+    }
+    const WeightUse& use = weight.uses.front();
+    ops::WeightInput input{weight.view, use.policy, use.activation_input_divisor};
+    if (use.rpbh) { input.basis = replicas.rpbh_input(bound, *use.rpbh, weight.rank); }
+    return input;
+}
+
+Weight token_table(std::span<const BoundWeight> bound, const AuxiliaryReplicas& replicas,
+                   WeightId id, const std::optional<RpbhUse>& basis) {
+    Weight table = native_weight(bound[id.index].view);
+    if (basis) { table.rpbh = replicas.rpbh_input(bound, *basis, bound[id.index].rank); }
+    return table;
 }
 
 } // namespace ninfer::models::qwen3_5

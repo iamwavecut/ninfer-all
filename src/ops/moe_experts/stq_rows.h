@@ -81,11 +81,13 @@ private:
     DeviceBuffer table_, any_;
 };
 
-// The experts' matrices by expert: the tiles (4-byte aligned) and the BF16 norms of the rows.
+// The experts' matrices by expert: the tiles (4-byte aligned) and the BF16 norms of the rows, as
+// addresses or, with `offsets`, as the bytes from the expert's tiles to its norms.
 struct StqExpertBank {
     const void* const* tiles      = nullptr;
     const void* const* norms      = nullptr;
     const StqExpertWidths* widths = nullptr;
+    bool offsets                  = false;
 };
 
 // The input columns of a call in the experts' basis.

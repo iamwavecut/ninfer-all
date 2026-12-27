@@ -68,12 +68,17 @@ struct Call {
     const void* matrix_norms; // and norms
     int columns;              // and pairs
     bool bf16;                // whether out holds BF16
+    bool offsets;             // whether norms holds the bytes from an expert's tiles to its norms
 
     __device__ __forceinline__ const std::uint32_t* tiles_of(int e) const {
         return static_cast<const std::uint32_t*>(tiles != nullptr ? tiles[e] : matrix);
     }
 
     __device__ __forceinline__ const __nv_bfloat16* norms_of(int e) const {
+        if (offsets) {
+            return reinterpret_cast<const __nv_bfloat16*>(
+                static_cast<const char*>(tiles[e]) + reinterpret_cast<std::uintptr_t>(norms[e]));
+        }
         return static_cast<const __nv_bfloat16*>(tiles != nullptr ? norms[e] : matrix_norms);
     }
 
@@ -613,8 +618,9 @@ void stq_expert_rows(const StqExpertBank& bank, int rows, int k, const RpbhInput
     }
     if (max_active <= 0 || pairs <= 0) { return; }
     Call c{};
-    c.tiles  = bank.tiles;
-    c.norms  = bank.norms;
+    c.tiles         = bank.tiles;
+    c.norms         = bank.norms;
+    c.offsets       = bank.offsets;
     c.codes  = reinterpret_cast<const std::uint32_t*>(x.codes);
     c.scales = x.scales;
     c.bounds = routing.bounds;

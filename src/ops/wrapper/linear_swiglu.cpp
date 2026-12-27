@@ -189,13 +189,9 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
         throw std::invalid_argument("linear_swiglu: x/out must be BF16");
     }
     const std::int32_t t   = x.ne[1];
-    if (detail::gguf_or_bf16(gate_up_weight.qtype)) {
+    if (detail::block_product_format(gate_up_weight.qtype)) {
         detail::gguf_swiglu(x, gate_up_weight, nullptr, out, ws, stream,
                             gguf::GateActivation::Silu, vector_input);
-        return;
-    }
-    if (is_stq(gate_up_weight.qtype)) {
-        detail::orbit_swiglu(x, gate_up_weight, out, ws, stream);
         return;
     }
     const bool large_shape = x.ne[0] == 5120 && out.ne[0] == 17408 && gate_up_weight.n == 34816 &&
@@ -326,7 +322,8 @@ bool fp32_pair(QType gate, QType up) {
 
 // Two GGUF parents, or one beside a BF16 one as mixed-format files store them.
 bool gguf_pair(QType gate, QType up) {
-    return (is_gguf(gate) || is_gguf(up)) && detail::gguf_or_bf16(gate) && detail::gguf_or_bf16(up);
+    return (is_gguf(gate) || is_gguf(up)) && detail::block_product_format(gate) &&
+           detail::block_product_format(up);
 }
 
 } // namespace

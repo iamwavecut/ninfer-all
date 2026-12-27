@@ -301,17 +301,25 @@ inline Matrix make_matrix(std::mt19937& rng, std::int32_t n, std::int32_t k, int
     }
     m.rows = std::move(rows);
     m.values.resize(m.rows.size() * std::size_t(k));
+    // The tiles of a row's band, which the rows of one band read in turn.
+    std::vector<std::vector<double>> tiles(std::size_t(k / 16));
+    std::int32_t held = -1;
     for (std::size_t i = 0; i < m.rows.size(); ++i) {
         const std::int32_t band = m.rows[i] / 16;
         for (std::int32_t tile = 0; tile < k / 16; ++tile) {
-            const std::size_t at = (std::size_t(band) * std::size_t(k / 16) + std::size_t(tile)) *
-                                   std::size_t(2 * rate);
-            const auto decoded   = decode_tile(m.payload.data() + at, rate);
+            auto& decoded = tiles[std::size_t(tile)];
+            if (band != held) {
+                const std::size_t at =
+                    (std::size_t(band) * std::size_t(k / 16) + std::size_t(tile)) *
+                    std::size_t(2 * rate);
+                decoded = decode_tile(m.payload.data() + at, rate);
+            }
             for (int j = 0; j < 16; ++j) {
                 m.values[i * std::size_t(k) + std::size_t(tile * 16 + j)] =
                     decoded[std::size_t((m.rows[i] % 16) * 16 + j)];
             }
         }
+        held = band;
     }
     return m;
 }

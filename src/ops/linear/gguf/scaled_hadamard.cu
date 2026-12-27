@@ -234,11 +234,6 @@ void with_type(const Weight& w, Run run) {
     }
 }
 
-int row_bytes(const Weight& w) {
-    const auto b = gguf_block_shape(w.qtype);
-    return w.k / b.elements * b.bytes;
-}
-
 } // namespace
 
 std::size_t scaled_project_bytes(const Weight& w, int columns) {

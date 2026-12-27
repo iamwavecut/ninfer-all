@@ -222,7 +222,7 @@ void orbit_linear_add(const Tensor& x, const Weight& w, Tensor& residual, Worksp
 }
 
 void orbit_swiglu(const Tensor& x, const Weight& gate_up, Tensor& out, WorkspaceArena& workspace,
-                  cudaStream_t stream) {
+                  cudaStream_t stream, gguf::GateActivation activation) {
     require_activation(x);
     const std::int32_t k = x.ne[0], tokens = x.ne[1], rows = out.ne[0];
     require_weight(gate_up, k);
@@ -236,6 +236,7 @@ void orbit_swiglu(const Tensor& x, const Weight& gate_up, Tensor& out, Workspace
     product.epilogue           = gguf::Epilogue::GateProduct;
     product.gate               = buffers.plane;
     product.gate_column_stride = gate_up.n;
+    product.activation         = activation;
     for (std::int32_t first = 0; first < tokens; first += kOrbitColumns) {
         const std::int32_t columns = std::min(kOrbitColumns, tokens - first);
         orbit_quantize(static_cast<const std::uint16_t*>(x.data) + std::int64_t(first) * k,

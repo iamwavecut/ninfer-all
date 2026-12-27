@@ -12,6 +12,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -19,7 +20,9 @@ namespace {
 namespace orbit = orbitquant::stq;
 
 constexpr int kThreads       = 256;
-constexpr int kMaxTableWidth = 6144; // two FP32 copies of a row in 48 KiB
+constexpr int kTwoCopyWidth  = 6144;  // two FP32 copies of a row in 48 KiB
+constexpr int kMaxTableWidth = 12288; // one, beside the output's
+constexpr int kMaxHalfWidth  = 8192;  // one and the low halves of another
 
 // The width is an argument of the kernels, so one of each reads the tiles of every width.
 struct Rows {
@@ -74,9 +77,16 @@ __global__ void decode_rows_kernel(Rows w, int group, int first, int count, std:
     out[3] = __float2bfloat16(v.w);
 }
 
-__global__ void table_rows_kernel(Rows w, RpbhInput basis, const std::int32_t* ids, float* out,
+// Shared memory holds a row's values and, up to kTwoCopyWidth values, those that a round scatters.
+// A wider row scatters into its place in `out` and is read back for the next round: BF16 words hold
+// the high halves of the FP32 values, whose low halves lie in shared memory.
+template <class Out>
+__global__ void table_rows_kernel(Rows w, RpbhInput basis, const std::int32_t* ids, Out* out,
                                   std::int64_t stride) {
     extern __shared__ float shared[];
+    constexpr bool floats = std::is_same_v<Out, float>;
+    const bool wide       = w.k > kTwoCopyWidth;
+    out += std::int64_t(blockIdx.x) * stride;
     float* values = shared;
     float* turned = shared + w.k;
     const int row = ids[blockIdx.x];
@@ -94,6 +104,43 @@ __global__ void table_rows_kernel(Rows w, RpbhInput basis, const std::int32_t* i
         hadamard_blocks(values, w.k, basis.block);
         const std::int32_t* permutation = basis.permutation + std::int64_t(round) * w.k;
         const std::int8_t* signs        = basis.signs + std::int64_t(round) * w.k;
+        if (wide && round == 0) {
+            for (int j = int(threadIdx.x); j < w.k; j += kThreads) {
+                const __nv_bfloat16 value =
+                    __float2bfloat16(values[j] * unit * float(signs[j]));
+                if constexpr (floats) {
+                    out[permutation[j]] = __bfloat162float(value);
+                } else {
+                    out[permutation[j]] = value;
+                }
+            }
+            return;
+        }
+        if (wide) {
+            auto* const low = reinterpret_cast<unsigned short*>(turned);
+            for (int j = int(threadIdx.x); j < w.k; j += kThreads) {
+                const float value = values[j] * unit * float(signs[j]);
+                const int to      = permutation[j];
+                if constexpr (floats) {
+                    out[to] = value;
+                } else {
+                    const std::uint32_t bits = __float_as_uint(value);
+                    out[to]                  = __ushort_as_bfloat16((unsigned short)(bits >> 16));
+                    low[to]                  = (unsigned short)bits;
+                }
+            }
+            __syncthreads();
+            for (int i = int(threadIdx.x); i < w.k; i += kThreads) {
+                if constexpr (floats) {
+                    values[i] = out[i];
+                } else {
+                    values[i] = __uint_as_float(
+                        std::uint32_t(__bfloat16_as_ushort(out[i])) << 16 | low[i]);
+                }
+            }
+            __syncthreads();
+            continue;
+        }
         for (int j = int(threadIdx.x); j < w.k; j += kThreads) {
             turned[permutation[j]] = values[j] * unit * float(signs[j]);
         }
@@ -102,9 +149,13 @@ __global__ void table_rows_kernel(Rows w, RpbhInput basis, const std::int32_t* i
         values            = turned;
         turned            = last;
     }
-    out += std::int64_t(blockIdx.x) * stride;
     for (int i = int(threadIdx.x); i < w.k; i += kThreads) {
-        out[i] = __bfloat162float(__float2bfloat16(values[i]));
+        const __nv_bfloat16 value = __float2bfloat16(values[i]);
+        if constexpr (floats) {
+            out[i] = __bfloat162float(value);
+        } else {
+            out[i] = value;
+        }
     }
 }
 
@@ -122,6 +173,22 @@ Rows rows_of(const Weight& w) {
             w.k,
             static_cast<float>(orbit::unit_scale(bits) / std::sqrt(double(w.k)) *
                                double(w.rpbh.code_scale))};
+}
+
+template <class Out>
+void table_rows(const Weight& table, const std::int32_t* ids, std::int32_t n, Out* out,
+                std::int64_t stride, cudaStream_t stream) {
+    require_orbit_table(table);
+    if (n <= 0) { return; }
+    const bool halves = !std::is_same_v<Out, float> && table.rpbh.rounds > 1;
+    if (ids == nullptr || out == nullptr || stride < table.k ||
+        (halves && table.k > kMaxHalfWidth)) {
+        throw std::invalid_argument("STQ rows: invalid output");
+    }
+    const std::size_t bytes = table.k <= kTwoCopyWidth ? 8 : halves ? 6 : 4; // of a value
+    table_rows_kernel<Out><<<unsigned(n), kThreads, bytes * std::size_t(table.k), stream>>>(
+        rows_of(table), table.rpbh, ids, out, stride);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace
@@ -146,20 +213,18 @@ void require_orbit_table(const Weight& table) {
         basis.block <= 0 || table.k % basis.block != 0 || table.k > kMaxTableWidth) {
         throw std::invalid_argument(
             "STQ rows: a token table needs the RPBH basis of its rows, of at "
-            "most 6144 values");
+            "most 12288 values");
     }
 }
 
 void orbit_table_rows(const Weight& table, const std::int32_t* ids, std::int32_t n, float* out,
                       std::int64_t stride, cudaStream_t stream) {
-    require_orbit_table(table);
-    if (n <= 0) { return; }
-    if (ids == nullptr || out == nullptr || stride < table.k) {
-        throw std::invalid_argument("STQ rows: invalid output");
-    }
-    table_rows_kernel<<<unsigned(n), kThreads, 2 * sizeof(float) * table.k, stream>>>(
-        rows_of(table), table.rpbh, ids, out, stride);
-    CUDA_CHECK(cudaGetLastError());
+    table_rows(table, ids, n, out, stride, stream);
+}
+
+void orbit_table_rows(const Weight& table, const std::int32_t* ids, std::int32_t n,
+                      __nv_bfloat16* out, std::int64_t stride, cudaStream_t stream) {
+    table_rows(table, ids, n, out, stride, stream);
 }
 
 } // namespace ninfer::ops::detail

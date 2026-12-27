@@ -1,9 +1,13 @@
 #include "models/deepseek_v41/vision.h"
 
 #include "core/device_buffer.h"
+#include "core/qtype.h"
 #include "core/weight_view.h"
 #include "models/deepseek_v41/vision_kernels.h"
+#include "models/tower_matrix.h"
+#include "ninfer/ops/linear.h"
 #include "ninfer/ops/softmax_attention.h"
+#include "ninfer/ops/weight_input.h"
 
 #include <algorithm>
 #include <cmath>
@@ -79,11 +83,13 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches)
     const VisionWeights& w = *model.vision();
     const int h = int(config_.hidden_size), big = int(config_.projection_dim);
     const auto matrix = [&](WeightId id, int n, int k) {
-        const Tensor tensor = weight_tensor(model.weight(id).view, {k, n});
-        if (tensor.dtype != DType::BF16) {
-            throw std::invalid_argument(model.weight(id).name + ": the tower runs BF16 matrices");
+        const Weight weight = ops::prepare_linear_weight(model.input(id)).weight;
+        if ((weight.qtype != QType::BF16 && !is_stq(weight.qtype)) || weight.n != n ||
+            weight.k != k) {
+            throw std::invalid_argument(model.weight(id).name +
+                                        ": the tower runs BF16 or STQ matrices of its geometry");
         }
-        return Matrix{tensor.data, n, k};
+        return weight;
     };
     patch_embedding_ = matrix(w.patch_embedding, h, int(config_.patch_features()));
     aligner_up_      = matrix(w.aligner_up, big, int(config_.merged_features()));
@@ -91,9 +97,7 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches)
     if (streamed_) {
         // The patch projection and the aligner stay resident: copies, which the same cuBLAS calls
         // multiply as the resident tower does, so both give the same rows.
-        for (Matrix* m : {&patch_embedding_, &aligner_up_, &aligner_out_}) {
-            m->data = own(m->data, m->bytes());
-        }
+        for (Weight* m : {&patch_embedding_, &aligner_up_, &aligner_out_}) { *m = own(*m); }
     }
     patch_bias_       = fp32(model, w.patch_bias, h);
     final_norm_       = fp32(model, w.final_norm, h);
@@ -117,9 +121,14 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches)
         layers_.push_back(layer);
     }
     if (streamed_) {
-        const Layer& first = layers_.front();
-        for (const Matrix* m : {&first.qkv, &first.output, &first.gate, &first.up, &first.down}) {
-            slot_bytes_ += round_up(m->bytes());
+        // A slot holds the largest block.
+        for (const Layer& layer : layers_) {
+            std::size_t bytes = 0;
+            for (const Weight* m :
+                 {&layer.qkv, &layer.output, &layer.gate, &layer.up, &layer.down}) {
+                bytes += round_up(staged_bytes(*m));
+            }
+            slot_bytes_ = std::max(slot_bytes_, bytes);
         }
         for (int i = 0; i < 2; ++i) {
             slots_[i] = DeviceBuffer(slot_bytes_);
@@ -150,15 +159,27 @@ VisionTower::~VisionTower() {
     if (blas_ != nullptr) { cublasDestroy(blas_); }
 }
 
-const void* VisionTower::own(const void* host, std::size_t bytes) {
-    DeviceBuffer& buffer = owned_.emplace_back(bytes);
-    buffer.copy_from_host(host, bytes);
-    owned_bytes_ += bytes;
-    return buffer.p;
+Weight VisionTower::own(const Weight& host) {
+    DeviceBuffer& buffer = owned_.emplace_back(staged_bytes(host));
+    stage(host, buffer.p, nullptr);
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    owned_bytes_ += staged_bytes(host);
+    return ninfer::models::staged(host, buffer.p);
 }
 
 std::size_t VisionTower::workspace_bytes() const {
-    return scratch_bytes(config_, max_patches_) + (std::size_t(4) << 20);
+    // An STQ matrix's product comes on top of the phase that multiplies it.
+    std::size_t product = 0;
+    const auto add      = [&](const Weight& m) {
+        product = std::max(product, round_up(stq_product_bytes(m, max_patches_)));
+    };
+    for (const Weight* m : {&patch_embedding_, &aligner_up_, &aligner_out_}) { add(*m); }
+    for (const Layer& layer : layers_) {
+        for (const Weight* m : {&layer.qkv, &layer.output, &layer.gate, &layer.up, &layer.down}) {
+            add(*m);
+        }
+    }
+    return scratch_bytes(config_, max_patches_) + product + (std::size_t(4) << 20);
 }
 
 std::uint32_t VisionTower::aligner_rows(int grid_h) const noexcept {
@@ -169,11 +190,15 @@ std::uint32_t VisionTower::aligner_columns(int grid_w) const noexcept {
     return std::uint32_t((grid_w + int(config_.downsample_ratio) - 1) / int(config_.downsample_ratio));
 }
 
-void VisionTower::gemm(const __nv_bfloat16* x, int tokens, const Matrix& w, float* out, int ldc,
-                       cudaStream_t stream) const {
+void VisionTower::gemm(const __nv_bfloat16* x, int tokens, const Weight& w, float* out, int ldc,
+                       WorkspaceArena& workspace, cudaStream_t stream) const {
+    if (is_stq(w.qtype)) {
+        stq_product(x, tokens, w, out, ldc, workspace, stream);
+        return;
+    }
     check_blas(cublasSetStream(blas_, stream), "cublasSetStream");
     const float alpha = 1.0f, beta = 0.0f;
-    check_blas(cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, w.n, tokens, w.k, &alpha, w.data,
+    check_blas(cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, w.n, tokens, w.k, &alpha, w.qdata,
                             CUDA_R_16BF, w.k, x, CUDA_R_16BF, w.k, &beta, out, CUDA_R_32F, ldc,
                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
                "cublasGemmEx");
@@ -182,9 +207,9 @@ void VisionTower::gemm(const __nv_bfloat16* x, int tokens, const Matrix& w, floa
 VisionTower::Layer VisionTower::staged(std::size_t i, int slot) const {
     Layer layer  = layers_[i];
     auto* cursor = static_cast<std::byte*>(slots_[slot].p);
-    for (Matrix* m : {&layer.qkv, &layer.output, &layer.gate, &layer.up, &layer.down}) {
-        m->data = cursor;
-        cursor += round_up(m->bytes());
+    for (Weight* m : {&layer.qkv, &layer.output, &layer.gate, &layer.up, &layer.down}) {
+        *m = ninfer::models::staged(*m, cursor);
+        cursor += round_up(staged_bytes(*m));
     }
     return layer;
 }
@@ -194,11 +219,10 @@ void VisionTower::upload(std::size_t i, int slot) const {
     CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, used_[slot]));
     const Layer& from = layers_[i];
     const Layer to    = staged(i, slot);
-    const Matrix* src[] = {&from.qkv, &from.output, &from.gate, &from.up, &from.down};
-    const Matrix* dst[] = {&to.qkv, &to.output, &to.gate, &to.up, &to.down};
+    const Weight* src[] = {&from.qkv, &from.output, &from.gate, &from.up, &from.down};
+    const Weight* dst[] = {&to.qkv, &to.output, &to.gate, &to.up, &to.down};
     for (int m = 0; m < 5; ++m) {
-        CUDA_CHECK(cudaMemcpyAsync(const_cast<void*>(dst[m]->data), src[m]->data, src[m]->bytes(),
-                                   cudaMemcpyHostToDevice, copy_stream_));
+        stage(*src[m], const_cast<void*>(dst[m]->qdata), copy_stream_);
     }
     CUDA_CHECK(cudaEventRecord(copied_[slot], copy_stream_));
 }
@@ -230,7 +254,7 @@ void VisionTower::encode(const __nv_bfloat16* patches, int grid_w, int grid_h, _
     {
         auto embed_scope = workspace.scope();
         float* projected = f32(std::size_t(n) * h);
-        gemm(patches, n, patch_embedding_, projected, h, stream);
+        gemm(patches, n, patch_embedding_, projected, h, workspace, stream);
         vk::residual(residual, projected, patch_bias_, true, n, h, layers_.front().attention_norm,
                      eps, x, stream);
     }
@@ -246,24 +270,24 @@ void VisionTower::encode(const __nv_bfloat16* patches, int grid_w, int grid_h, _
         {
             auto attention_scope = workspace.scope();
             float* qkv           = f32(std::size_t(n) * 3 * h);
-            gemm(x, n, layer.qkv, qkv, 3 * h, stream);
+            gemm(x, n, layer.qkv, qkv, 3 * h, workspace, stream);
             __nv_bfloat16* rotated = bf16(std::size_t(n) * 3 * h);
             vk::rotate_qkv(qkv, layer.qkv_bias, n, grid_w, h, d,
                            static_cast<const float*>(inv_freq_.p), rotated, stream);
             __nv_bfloat16* attended = bf16(std::size_t(n) * h);
             attention(rotated, n, h, attended, stream);
-            gemm(attended, n, layer.output, qkv, h, stream);
+            gemm(attended, n, layer.output, qkv, h, workspace, stream);
             vk::residual(residual, qkv, layer.output_bias, false, n, h, layer.mlp_norm, eps, x,
                          stream);
         }
         {
             auto mlp_scope    = workspace.scope();
             float* gu         = f32(std::size_t(n) * 2 * width);
-            gemm(x, n, layer.gate, gu, 2 * width, stream);
-            gemm(x, n, layer.up, gu + width, 2 * width, stream);
+            gemm(x, n, layer.gate, gu, 2 * width, workspace, stream);
+            gemm(x, n, layer.up, gu + width, 2 * width, workspace, stream);
             __nv_bfloat16* mid = bf16(std::size_t(n) * width);
             vk::swiglu(gu, n, width, mid, stream);
-            gemm(mid, n, layer.down, gu, h, stream);
+            gemm(mid, n, layer.down, gu, h, workspace, stream);
             const float* next = li + 1 < layers_.size() ? layers_[li + 1].attention_norm : final_norm_;
             vk::residual(residual, gu, nullptr, false, n, h, next, eps, x, stream);
         }
@@ -274,9 +298,9 @@ void VisionTower::encode(const __nv_bfloat16* patches, int grid_w, int grid_h, _
     vk::unfold(x, grid_w, grid_h, h, r, merged, stream);
     float* up          = f32(std::size_t(cells) * big);
     __nv_bfloat16* mid = bf16(std::size_t(cells) * big);
-    gemm(merged, cells, aligner_up_, up, big, stream);
+    gemm(merged, cells, aligner_up_, up, big, workspace, stream);
     vk::gelu_bias(up, aligner_up_bias_, cells, big, mid, stream);
-    gemm(mid, cells, aligner_out_, up, big, stream);
+    gemm(mid, cells, aligner_out_, up, big, workspace, stream);
     vk::span(up, aligner_out_bias_, image_start_, image_newline_, image_end_, rows, columns, big,
              out, stream);
 }

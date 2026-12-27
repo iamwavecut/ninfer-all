@@ -13,9 +13,11 @@
 #include "core/weight.h"
 #include "core/weight_view.h"
 #include "models/qwen3_5/weights.h"
+#include "ninfer/ops/weight_input.h"
 
 #include <cstddef>
 #include <map>
+#include <optional>
 #include <span>
 #include <utility>
 
@@ -49,5 +51,16 @@ private:
 
     std::map<std::pair<std::size_t, std::size_t>, DeviceBuffer> copies_; // by (auxiliary, rank)
 };
+
+// The operand of matrix `id`, bound with exactly one Use: its view, that Use's policy and divisor,
+// and an STQ matrix's input basis in the memory of its device.
+[[nodiscard]] ops::WeightInput matrix_input(std::span<const BoundWeight> bound,
+                                            const AuxiliaryReplicas& replicas, WeightId id);
+
+// The token table `id`, whose rows, where they are STQ, leave the basis `basis`
+// (loading::Bindings::table_basis).
+[[nodiscard]] Weight token_table(std::span<const BoundWeight> bound,
+                                 const AuxiliaryReplicas& replicas, WeightId id,
+                                 const std::optional<RpbhUse>& basis);
 
 } // namespace ninfer::models::qwen3_5

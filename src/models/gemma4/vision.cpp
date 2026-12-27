@@ -4,8 +4,10 @@
 #include "core/qtype.h"
 #include "core/weight_view.h"
 #include "models/gemma4/vision_kernels.h"
+#include "models/tower_matrix.h"
 #include "ninfer/ops/attention_geometry.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/linear_policy.h"
 #include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/weight_input.h"
 
@@ -32,7 +34,7 @@ const float* fp32(const Model& model, WeightId id, std::int32_t count) {
     return static_cast<const float*>(tensor.data);
 }
 
-// One matrix over the rows of `ids`, which must be one stored BF16 parent.
+// One matrix over the rows of `ids`, which must be one stored BF16 or STQ parent.
 Weight matrix(const Model& model, std::initializer_list<WeightId> ids) {
     std::vector<ops::WeightInput> inputs;
     for (const WeightId id : ids) { inputs.push_back(model.input(id)); }
@@ -42,8 +44,8 @@ Weight matrix(const Model& model, std::initializer_list<WeightId> ids) {
     Weight w = inputs.size() == 1
                    ? ops::prepare_linear_weight(inputs.front()).weight
                    : ops::prepare_linear_weight(std::span<const ops::WeightInput>(inputs)).weight;
-    if (w.qtype != QType::BF16) {
-        throw std::invalid_argument("gemma4 vision: the tower runs BF16 matrices");
+    if (w.qtype != QType::BF16 && !is_stq(w.qtype)) {
+        throw std::invalid_argument("gemma4 vision: the tower runs BF16 or STQ matrices");
     }
     return w;
 }
@@ -99,11 +101,8 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches)
         return streamed_ ? static_cast<const float*>(own(p, std::size_t(count) * 4)) : p;
     };
     const auto dense = [&](std::initializer_list<WeightId> ids) {
-        Weight m = matrix(model, ids);
-        if (streamed_) {
-            m.qdata = own(m.qdata, std::size_t(m.n) * m.k * 2);
-        }
-        return m;
+        const Weight m = matrix(model, ids);
+        return streamed_ ? own(m) : m;
     };
     patch_embedding_ = dense({w.patch_embedding});
     projection_      = dense({w.projection});
@@ -136,9 +135,13 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches)
         layers_.push_back(layer);
     }
     if (streamed_) {
-        const Layer& first = layers_.front();
-        for (const Weight* m : {&first.qkv, &first.output, &first.gate_up, &first.down}) {
-            slot_bytes_ += round_up(std::size_t(m->n) * m->k * 2);
+        // A slot holds the largest block.
+        for (const Layer& layer : layers_) {
+            std::size_t bytes = 0;
+            for (const Weight* m : {&layer.qkv, &layer.output, &layer.gate_up, &layer.down}) {
+                bytes += round_up(staged_bytes(*m));
+            }
+            slot_bytes_ = std::max(slot_bytes_, bytes);
         }
         for (int i = 0; i < 2; ++i) {
             slots_[i] = DeviceBuffer(slot_bytes_);
@@ -174,12 +177,29 @@ const void* VisionTower::own(const void* host, std::size_t bytes) {
     return buffer.p;
 }
 
+Weight VisionTower::own(const Weight& host) {
+    DeviceBuffer& buffer = owned_.emplace_back(staged_bytes(host));
+    stage(host, buffer.p, nullptr);
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    owned_bytes_ += staged_bytes(host);
+    return ninfer::models::staged(host, buffer.p);
+}
+
+void VisionTower::linear(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& workspace,
+                         cudaStream_t stream) {
+    if (is_stq(w.qtype)) {
+        ops::linear(x, w, out, ops::LinearPolicy::AllowA8, workspace, stream);
+    } else {
+        ops::linear(x, w, out, stream);
+    }
+}
+
 VisionTower::Layer VisionTower::staged(std::size_t i, int slot) const {
     Layer layer   = layers_[i];
     auto* cursor  = static_cast<std::byte*>(slots_[slot].p);
     for (Weight* m : {&layer.qkv, &layer.output, &layer.gate_up, &layer.down}) {
-        m->qdata = cursor;
-        cursor += round_up(std::size_t(m->n) * m->k * 2);
+        *m = ninfer::models::staged(*m, cursor);
+        cursor += round_up(staged_bytes(*m));
     }
     return layer;
 }
@@ -192,16 +212,22 @@ void VisionTower::upload(std::size_t i, int slot, cudaStream_t stream) const {
     const Weight* src[] = {&from.qkv, &from.output, &from.gate_up, &from.down};
     const Weight* dst[] = {&to.qkv, &to.output, &to.gate_up, &to.down};
     for (int m = 0; m < 4; ++m) {
-        CUDA_CHECK(cudaMemcpyAsync(const_cast<void*>(dst[m]->qdata), src[m]->qdata,
-                                   std::size_t(src[m]->n) * src[m]->k * 2, cudaMemcpyHostToDevice,
-                                   copy_stream_));
+        stage(*src[m], const_cast<void*>(dst[m]->qdata), copy_stream_);
     }
     CUDA_CHECK(cudaEventRecord(copied_[slot], copy_stream_));
     (void)stream;
 }
 
 std::size_t VisionTower::workspace_bytes() const {
-    return scratch(config_, max_patches_).total() + (std::size_t(4) << 20);
+    // An STQ matrix's product comes on top of the phase that multiplies it.
+    std::size_t product = stq_product_bytes(patch_embedding_, max_patches_);
+    product             = std::max(product, stq_product_bytes(projection_, max_patches_));
+    for (const Layer& layer : layers_) {
+        for (const Weight* m : {&layer.qkv, &layer.output, &layer.gate_up, &layer.down}) {
+            product = std::max(product, stq_product_bytes(*m, max_patches_));
+        }
+    }
+    return scratch(config_, max_patches_).total() + round_up(product) + (std::size_t(4) << 20);
 }
 
 void VisionTower::encode(const __nv_bfloat16* patches, int units, int grid_w, int grid_h,
@@ -228,7 +254,7 @@ void VisionTower::encode(const __nv_bfloat16* patches, int units, int grid_w, in
     {
         auto embed_scope = workspace.scope();
         Tensor projected = workspace.alloc(DType::FP32, {h, total});
-        ops::linear(input, patch_embedding_, projected, stream);
+        linear(input, patch_embedding_, projected, workspace, stream);
         vk::EmbedArgs e;
         e.x         = static_cast<const float*>(projected.data);
         e.table     = position_table_;
@@ -260,7 +286,7 @@ void VisionTower::encode(const __nv_bfloat16* patches, int units, int grid_w, in
         {
             auto attention_scope = workspace.scope();
             Tensor qkv           = workspace.alloc(DType::FP32, {3 * h, total});
-            ops::linear(x, layer.qkv, qkv, stream);
+            linear(x, layer.qkv, qkv, workspace, stream);
             Tensor q = workspace.alloc(DType::BF16, {d, heads, total});
             Tensor kk = workspace.alloc(DType::BF16, {d, heads, total});
             Tensor v = workspace.alloc(DType::BF16, {d, heads, total});
@@ -290,7 +316,7 @@ void VisionTower::encode(const __nv_bfloat16* patches, int units, int grid_w, in
             }
             Tensor flat = attended.view({h, total});
             Tensor o    = workspace.alloc(DType::FP32, {h, total});
-            ops::linear(flat, layer.output, o, stream);
+            linear(flat, layer.output, o, workspace, stream);
             vk::residual(residual, static_cast<const float*>(o.data), total, h,
                          layer.post_attention_norm, layer.ffn_norm, eps,
                          static_cast<__nv_bfloat16*>(x.data), stream);
@@ -298,12 +324,12 @@ void VisionTower::encode(const __nv_bfloat16* patches, int units, int grid_w, in
         {
             auto mlp_scope = workspace.scope();
             Tensor gu      = workspace.alloc(DType::FP32, {2 * width, total});
-            ops::linear(x, layer.gate_up, gu, stream);
+            linear(x, layer.gate_up, gu, workspace, stream);
             Tensor mid = workspace.alloc(DType::BF16, {width, total});
             vk::geglu(static_cast<const float*>(gu.data), total, width,
                       static_cast<__nv_bfloat16*>(mid.data), stream);
             Tensor down = workspace.alloc(DType::FP32, {h, total});
-            ops::linear(mid, layer.down, down, stream);
+            linear(mid, layer.down, down, workspace, stream);
             vk::residual(residual, static_cast<const float*>(down.data), total, h,
                          layer.post_ffn_norm, next, eps, static_cast<__nv_bfloat16*>(x.data),
                          stream);
@@ -325,7 +351,7 @@ void VisionTower::encode(const __nv_bfloat16* patches, int units, int grid_w, in
     p.out       = static_cast<__nv_bfloat16*>(pooled.data);
     vk::pool(p, stream);
     Tensor embeddings(out, DType::BF16, {int(config_.projection_dim), tokens});
-    ops::linear(pooled, projection_, embeddings, stream);
+    linear(pooled, projection_, embeddings, workspace, stream);
 }
 
 } // namespace ninfer::models::gemma4
