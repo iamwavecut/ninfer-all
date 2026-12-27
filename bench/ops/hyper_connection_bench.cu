@@ -1,5 +1,5 @@
-// Public HC write/read composition versus the fused public Op, and the fused Op over BF16 versus ggml
-// Q8_0 matrices, at the model's real geometry.
+// Public HC write/read composition versus the fused public Op, and the fused Op over BF16 versus
+// ggml Q8_0 matrices, at every hidden size, from one token to a prompt chunk.
 #include "core/device_buffer.h"
 #include "ninfer_bench_common.h"
 #include "ninfer/ops/hyper_connection.h"
@@ -9,8 +9,9 @@ using namespace ninfer::bench;
 
 namespace {
 
-void run(int tokens, bool fp32, cudaStream_t stream, DeviceBuffer& flush) {
-    constexpr int hidden = 2560, streams = 4, width = hidden * streams, lowrank = 320;
+void run(int hidden, int tokens, bool fp32, cudaStream_t stream, DeviceBuffer& flush) {
+    constexpr int streams = 4;
+    const int width = hidden * streams, lowrank = hidden / 8;
     auto initial = make_f32(std::size_t(width) * tokens, 101, -2.0f, 2.0f);
     DeviceBuffer stack(initial.bytes), mixed(std::size_t(hidden) * tokens * 2);
     auto previous = make_f32(std::size_t(streams) * tokens, 102, 0.0f, 2.0f);
@@ -82,15 +83,15 @@ void run(int tokens, bool fp32, cudaStream_t stream, DeviceBuffer& flush) {
         }
         const auto a = summarize_timings(times[0]), b = summarize_timings(times[1]),
                    c = summarize_timings(times[2]);
-        std::printf("{\"tokens\":%d,\"y\":\"%s\",\"cache\":\"%s\","
+        std::printf("{\"hidden\":%d,\"tokens\":%d,\"y\":\"%s\",\"cache\":\"%s\","
                     "\"separate_us\":%.3f,\"fused_us\":%.3f,\"delta_pct\":%.3f,"
                     "\"separate_p95_us\":%.3f,\"fused_p95_us\":%.3f,"
                     "\"fused_q8_us\":%.3f,\"q8_delta_pct\":%.3f,\"fused_q8_p95_us\":%.3f,"
                     "\"separate_nodes\":%zu,\"fused_nodes\":%zu,\"fused_q8_nodes\":%zu}\n",
-                    tokens, fp32 ? "fp32" : "bf16", cold ? "evicted" : "reused",
-                    a.median_us, b.median_us, 100.0 * (b.median_us / a.median_us - 1.0),
-                    a.p95_us, b.p95_us, c.median_us, 100.0 * (c.median_us / b.median_us - 1.0),
-                    c.p95_us, baseline.nodes(), candidate.nodes(), quantized.nodes());
+                    hidden, tokens, fp32 ? "fp32" : "bf16", cold ? "evicted" : "reused",
+                    a.median_us, b.median_us, 100.0 * (b.median_us / a.median_us - 1.0), a.p95_us,
+                    b.p95_us, c.median_us, 100.0 * (c.median_us / b.median_us - 1.0), c.p95_us,
+                    baseline.nodes(), candidate.nodes(), quantized.nodes());
     }
 }
 
@@ -109,8 +110,12 @@ int main() {
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
     auto flush = make_f32(16 * 1024 * 1024, 108);
-    for (const bool fp32 : {false, true}) {
-        for (const int tokens : {1, 4, 8, 9, 16, 128, 512}) { run(tokens, fp32, stream, flush); }
+    for (const int hidden : {2048, 2560, 5120}) {
+        for (const bool fp32 : {false, true}) {
+            for (const int tokens : {1, 4, 8, 9, 16, 128, 512, 1024, 2048}) {
+                run(hidden, tokens, fp32, stream, flush);
+            }
+        }
     }
     CUDA_CHECK(cudaStreamDestroy(stream));
     return 0;

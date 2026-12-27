@@ -5,18 +5,19 @@
 // group's tokens one after another: write the block output into the stack, reduce the mean square,
 // store the normalized values in BF16, and sum the inject rows' products from the registers.
 //
-// The mix: block (16 hidden indices, span of tokens) of four warps. The 64 up rows of those
-// indices, 16 per stream, stay in shared memory for the whole span, while the low-rank activations
-// pass through it in tiles of 64 tokens, a slice of the rank at a time. Warp w takes 16 tokens of a
-// tile and accumulates all four streams' gates of its 16 x 16 outputs in registers, so the gates
-// meet the stack's values there. The normalized values are recomputed from the stack and its
-// scales.
+// The mix: block (16 hidden indices, span of tokens) of four to twelve warps (MixForm). The 64 up
+// rows of those indices, 16 per stream, stay in shared memory for the whole span, while the
+// low-rank activations pass through it in tiles of 16 tokens a warp, a slice of the rank at a time.
+// Warp w takes 16 tokens of a tile and accumulates all four streams' gates of its 16 x 16 outputs
+// in registers, so the gates meet the stack's values there. The normalized values are recomputed
+// from the stack and its scales.
 //
 // The down product of a narrow call: block (32 rows, 256 of their inputs, 64 tokens), described at
 // its kernel.
 #include "ops/hyper_connection/prompt_read.h"
 
 #include "core/device_launch.h"
+#include "ops/common/device_multiprocessors.h"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
@@ -363,64 +364,79 @@ __global__ void __launch_bounds__(256)
 
 // ------------------------------------------------------------------ the up product and the mix
 
-constexpr int kMixWarps   = 4;
-constexpr int kMixThreads = kMixWarps * 32;
-constexpr int kMixHidden  = 16;             // hidden indices of a block
-constexpr int kMixTile    = kMixWarps * 16; // tokens
-constexpr int kMixSpan    = 4 * kMixTile;
+constexpr int kMixHidden = 16; // hidden indices of a block
 
-template <int Hidden, int Slice>
+// A block's warps, the inputs of the rank it stages at once, and the tiles of its span. Every form
+// adds a token's products in the same order, so they give the same bits.
+template <int Warps, int Slice, int Tiles>
+struct MixForm {
+    static constexpr int kThreads = Warps * 32;
+    static constexpr int kSlice   = Slice;
+    static constexpr int kTile    = Warps * 16; // tokens
+    static constexpr int kSpan    = Tiles * kTile;
+};
+
+template <int Hidden, class Form>
 struct MixShared {
     static constexpr int kUpStride  = Shape<Hidden>::kRank * 2 + 16; // ldmatrix's rows on distinct
-    static constexpr int kLowStride = Slice * 2 + 16;                // banks
+    static constexpr int kLowStride = Form::kSlice * 2 + 16;         // banks
     static constexpr int kUp        = 0;
     static constexpr int kLow       = kStreams * kMixHidden * kUpStride;
-    static constexpr int kStage     = kMixTile * kLowStride;
+    static constexpr int kStage     = Form::kTile * kLowStride;
     static constexpr int kBytes     = kLow + 2 * kStage;
 };
 
-template <int Hidden, int Slice, Format F>
-__global__ void __launch_bounds__(kMixThreads)
+template <int Hidden, class Form, Format F>
+__global__ void __launch_bounds__(Form::kThreads)
     hc_prompt_mix_kernel(const float* __restrict__ stack, const float* __restrict__ scales,
                          DirectWeight norm, float offset, const void* __restrict__ up,
                          const __nv_bfloat16* __restrict__ low, __nv_bfloat16* __restrict__ mixed,
                          int tokens) {
-    using M               = MixShared<Hidden, Slice>;
-    constexpr int kRank   = Shape<Hidden>::kRank;
-    constexpr int kSlices = kRank / Slice;
-    static_assert(kRank % Slice == 0 && Slice % 16 == 0);
+    using M                = MixShared<Hidden, Form>;
+    constexpr int kRank    = Shape<Hidden>::kRank;
+    constexpr int kThreads = Form::kThreads, kTile = Form::kTile, kSlice = Form::kSlice;
+    constexpr int kSlices = kRank / kSlice;
+    static_assert(kRank % kSlice == 0 && kSlice % 16 == 0);
     extern __shared__ __align__(16) unsigned char mix_shared[];
     auto* const up_rows  = mix_shared + M::kUp;
     auto* const low_rows = mix_shared + M::kLow;
-    const int d0 = blockIdx.x * kMixHidden, t0 = blockIdx.y * kMixSpan;
-    const int t1   = min(t0 + kMixSpan, tokens);
+    const int d0 = blockIdx.x * kMixHidden, t0 = blockIdx.y * Form::kSpan;
+    const int t1   = min(t0 + Form::kSpan, tokens);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, tq = lane & 3;
-    const int steps = (t1 - t0 + kMixTile - 1) / kMixTile * kSlices;
+    const int steps = (t1 - t0 + kTile - 1) / kTile * kSlices;
 
     if constexpr (F != Format::BF16) {
         constexpr int kRuns    = kRank / 32; // of a row, 32 values each
-        constexpr int kTurn    = kRank <= 320 ? kStreams * kMixHidden * kRuns / kMixThreads : 5;
+        constexpr int kAll     = kStreams * kMixHidden * kRuns;
+        constexpr int kTurns   = (kAll + kThreads - 1) / kThreads;
+        constexpr int kTurn    = kTurns < 5 ? kTurns : 5;
+        constexpr bool kEven   = kAll % (kTurn * kThreads) == 0;
         const auto* const rows = static_cast<const unsigned char*>(up);
-        for (int p = threadIdx.x; p < kStreams * kMixHidden * kRuns; p += kTurn * kMixThreads) {
+        for (int p = threadIdx.x; p < kAll; p += kTurn * kThreads) {
             Run<Hidden, F> runs[kTurn];
 #pragma unroll
             for (int n = 0; n < kTurn; ++n) {
-                const int row = (p + n * kMixThreads) / kRuns;
-                runs[n]       = Run<Hidden, F>::load(
-                    rows, std::int64_t(row / kMixHidden * Hidden + d0 + row % kMixHidden) * kRuns +
-                              (p + n * kMixThreads) % kRuns);
+                const int at = p + n * kThreads, row = at / kRuns;
+                if (kEven || at < kAll) {
+                    runs[n] = Run<Hidden, F>::load(
+                        rows,
+                        std::int64_t(row / kMixHidden * Hidden + d0 + row % kMixHidden) * kRuns +
+                            at % kRuns);
+                }
             }
 #pragma unroll
             for (int n = 0; n < kTurn; ++n) {
-                const int at = p + n * kMixThreads;
-                runs[n].store(up_rows + at / kRuns * M::kUpStride + at % kRuns * 64);
+                const int at = p + n * kThreads;
+                if (kEven || at < kAll) {
+                    runs[n].store(up_rows + at / kRuns * M::kUpStride + at % kRuns * 64);
+                }
             }
         }
     } else {
         constexpr int kPieces = kRank / 8;
 #pragma unroll 4
-        for (int p = threadIdx.x; p < kStreams * kMixHidden * kPieces; p += kMixThreads) {
+        for (int p = threadIdx.x; p < kStreams * kMixHidden * kPieces; p += kThreads) {
             const int row = p / kPieces, piece = p % kPieces;
             const std::int64_t source =
                 std::int64_t(row / kMixHidden * Hidden + d0 + row % kMixHidden) * kRank + piece * 8;
@@ -430,16 +446,16 @@ __global__ void __launch_bounds__(kMixThreads)
     }
     // Step s takes slice s % kSlices of tile s / kSlices, from buffer s & 1.
     const auto stage = [&](int s) {
-        constexpr int kPieces = Slice / 8;
+        constexpr int kPieces = kSlice / 8;
         const int tile = s / kSlices, slice = s % kSlices;
         unsigned char* const rows = low_rows + (s & 1) * M::kStage;
 #pragma unroll
-        for (int p = threadIdx.x; p < kMixTile * kPieces; p += kMixThreads) {
+        for (int p = threadIdx.x; p < kTile * kPieces; p += kThreads) {
             const int row = p / kPieces, piece = p % kPieces;
-            const int t = t0 + tile * kMixTile + row;
+            const int t = t0 + tile * kTile + row;
             if (t >= t1) { break; }
             cp_async<16, Cache::cg>(rows + row * M::kLowStride + piece * 16,
-                                    low + std::int64_t(t) * kRank + slice * Slice + piece * 8);
+                                    low + std::int64_t(t) * kRank + slice * kSlice + piece * 8);
         }
         cp_commit();
     };
@@ -464,13 +480,13 @@ __global__ void __launch_bounds__(kMixThreads)
         cp_wait<0>();
         __syncthreads(); // step s has landed, and every warp has read step s - 1
         if (s + 1 < steps) { stage(s + 1); }
-        if (t0 + tile * kMixTile + 16 * warp >= t1) { continue; }
+        if (t0 + tile * kTile + 16 * warp >= t1) { continue; }
         if (slice == 0) {
 #pragma unroll
             for (int n = 0; n < 2; ++n) {
 #pragma unroll
                 for (int j = 0; j < 2; ++j) {
-                    const std::int64_t t = t0 + tile * kMixTile + 16 * warp + 8 * n + 2 * tq + j;
+                    const std::int64_t t = t0 + tile * kTile + 16 * warp + 8 * n + 2 * tq + j;
                     const bool real      = t < t1;
                     if (real) { scale[n][j] = reinterpret_cast<const float4*>(scales)[t]; }
 #pragma unroll
@@ -486,9 +502,9 @@ __global__ void __launch_bounds__(kMixThreads)
             }
         }
         const unsigned low_stage = low_address + (s & 1) * M::kStage;
-        const unsigned up_slice  = up_address + slice * Slice * 2;
+        const unsigned up_slice  = up_address + slice * kSlice * 2;
 #pragma unroll
-        for (int k = 0; k < Slice; k += 16) {
+        for (int k = 0; k < kSlice; k += 16) {
             unsigned b0, b1, b2, b3;
             ldmatrix_x4(b0, b1, b2, b3, low_stage + 2 * k);
 #pragma unroll
@@ -506,7 +522,7 @@ __global__ void __launch_bounds__(kMixThreads)
         for (int n = 0; n < 2; ++n) {
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
-                const std::int64_t t     = t0 + tile * kMixTile + 16 * warp + 8 * n + 2 * tq + j;
+                const std::int64_t t     = t0 + tile * kTile + 16 * warp + 8 * n + 2 * tq + j;
                 const float of[kStreams] = {scale[n][j].x, scale[n][j].y, scale[n][j].z,
                                             scale[n][j].w};
 #pragma unroll
@@ -593,15 +609,16 @@ void launch_down(const PromptRead& read, const void* down, const __nv_bfloat16* 
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <int Hidden, int Slice, Format F>
+template <int Hidden, class Form, Format F>
 void launch_mix(const PromptRead& read, const void* up, const __nv_bfloat16* low,
                 __nv_bfloat16* mixed, cudaStream_t stream) {
-    constexpr int kBytes  = MixShared<Hidden, Slice>::kBytes;
-    constexpr auto kernel = hc_prompt_mix_kernel<Hidden, Slice, F>;
+    constexpr int kBytes  = MixShared<Hidden, Form>::kBytes;
+    constexpr auto kernel = hc_prompt_mix_kernel<Hidden, Form, F>;
     allow_shared<kernel>(kBytes);
-    kernel<<<dim3(Hidden / kMixHidden, (read.tokens + kMixSpan - 1) / kMixSpan), kMixThreads,
-             kBytes, stream>>>(read.stack, read.scales, read.norm, read.unit_offset ? 1.0f : 0.0f,
-                               up, low, mixed, read.tokens);
+    kernel<<<dim3(Hidden / kMixHidden, (read.tokens + Form::kSpan - 1) / Form::kSpan),
+             Form::kThreads, kBytes, stream>>>(read.stack, read.scales, read.norm,
+                                               read.unit_offset ? 1.0f : 0.0f, up, low, mixed,
+                                               read.tokens);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -657,18 +674,23 @@ void launch_prompt_down(const PromptRead& read, const HyperConnectionMatrix& dow
 
 void launch_prompt_mix(const PromptRead& read, const HyperConnectionMatrix& up,
                        const __nv_bfloat16* low, __nv_bfloat16* mixed, cudaStream_t stream) {
-    const auto launch = [&]<int Hidden, int Slice>() {
+    const auto launch = [&]<int Hidden, class Form>() {
         with_format(up, [&]<Format F>() {
-            launch_mix<Hidden, Slice, F>(read, up.data, low, mixed, stream);
+            launch_mix<Hidden, Form, F>(read, up.data, low, mixed, stream);
         });
     };
+    // Larger blocks read the up matrix fewer times but leave a card of 128 multiprocessors or more
+    // (RTX 4090, RTX 5090) idle in a short call, where four warps stay faster.
+    const bool many = current_device_multiprocessors(80) >= 128;
     switch (read.hidden) {
     case 2048:
-        return launch.operator()<2048, 64>();
+        return many && read.tokens <= 512 ? launch.operator()<2048, MixForm<4, 64, 4>>()
+                                          : launch.operator()<2048, MixForm<6, 32, 2>>();
     case 2560:
-        return launch.operator()<2560, 64>();
+        return launch.operator()<2560, MixForm<8, 64, 2>>();
     case 5120:
-        return launch.operator()<5120, 32>();
+        return read.tokens <= (many ? 768 : 256) ? launch.operator()<5120, MixForm<4, 32, 4>>()
+                                                 : launch.operator()<5120, MixForm<12, 16, 4>>();
     default:
         throw std::invalid_argument("hyper_connection: no prompt mix of this hidden width");
     }

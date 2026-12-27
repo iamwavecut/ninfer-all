@@ -1437,7 +1437,7 @@ void narrow_workspace(WorkspaceLayoutBuilder& layout, std::int32_t tokens) {
 template <class G>
 std::size_t read_workspace_bytes(std::int32_t tokens) {
     WorkspaceLayoutBuilder layout;
-    if (tokens > kColumnChunk && detail::runs_prompt_read(G::kHidden, tokens)) {
+    if (tokens > kColumnChunk && detail::runs_prompt_read()) {
         narrow_workspace<G>(layout, std::min(tokens, kHyperConnectionColumns));
         return std::max(prompt_workspace_bytes<G>(tokens), layout.peak_bytes(1));
     }
@@ -1577,7 +1577,7 @@ void read(const Tensor& stack, const Tensor* y, const Tensor* previous_inject,
         return;
     }
     auto scope = workspace.scope();
-    if (wide && !columns && detail::runs_prompt_read(G::kHidden, tokens)) {
+    if (wide && !columns && detail::runs_prompt_read()) {
         return read_prompt<G>(stack, y, previous_inject, weights, eps, workspace, mixed,
                               inject_weights, stream);
     }
