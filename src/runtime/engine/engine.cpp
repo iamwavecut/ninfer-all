@@ -584,9 +584,10 @@ EngineOptions with_family_speculation(EngineOptions options) {
     if (runtime::is_inkling2_artifact(options.artifact_path)) {
         // Inkling 2 drafts with the DSpark drafter its artifact carries, on one device or over its
         // expert parallelism, a lone round's width adapting to how far the drafts survive. A
-        // context lookup beside it proposes the rows of tables. On a server of several slots two or
-        // three requests that decode together divide a round of eight rows (SharedRoundPlanner): an
-        // RTX 3090 with eight slots and device experts, greedy answers of up to 300 tokens, decoded
+        // context lookup beside it proposes the rows of tables and copies of what the context
+        // already holds. On a server of several slots two or three requests that decode together
+        // divide a round of eight rows (SharedRoundPlanner): an RTX 3090 with eight slots and
+        // device experts, greedy answers of up to 300 tokens, decoded
         // 143, 182 and 231 tok/s for one client (chat, code, file edits) against 129, 134 and 130
         // without drafts, 201, 248 and 296 against 196, 207 and 205 for two, 230, 274 and 316
         // against 245, 263 and 254 for three, and up to 4% less for four to eight, which run plain
@@ -594,9 +595,12 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // eight clients got 156, 228, 266, 282 and 409 tok/s together against 109, 178, 239, 276
         // and 416. GSQ-RCO IQ3_S on an RTX 5090, 8,192 greedy tokens of a numbered JSON array: 650
         // tok/s with a lookup against 459 with device experts and 596 against 417 with host
-        // experts, the same texts. Its copies gained nothing on the drafter: a chat, an essay,
-        // code, Russian and a proof changed by -2.4 to +2.1% with device experts and -2.9 to +1.8%
-        // with host experts, a document's summary and quotes by -1.8 and +0.5%.
+        // experts, the same texts. UD-IQ4_XS with device experts on an RTX 3090, greedy, without
+        // and with copies of 24 tokens that match: file edits 274 and 310 tok/s, JSON lists 202 and
+        // 213, quotes of a document 217 and 218, a file explained with quotes 199 and 207, an essay
+        // 155 and 163, a proof 165 and 163, a table 187 and 188, arithmetic 194 and 195, Russian
+        // prose 122 and 122. Matches of 8 tokens did as well for one request and lost 6% on the
+        // JSON lists of three and four, which 24 changed by -4 and +10%.
         const bool device = options.expert_residency == ExpertResidency::Device;
         if (options.max_concurrency > (device ? kMaximumSpeculativeRows : 1) ||
             !artifact::Reader(options.artifact_path).directory().components.contains("dspark")) {
@@ -609,8 +613,7 @@ EngineOptions with_family_speculation(EngineOptions options) {
             speculative.draft_min_p = SpeculativeOptions::kAutomaticDSparkMinP;
         }
         if (speculative.lookup_ngram == 0) {
-            speculative.lookup_ngram     = SpeculativeOptions::kAutomaticLookupNgram;
-            speculative.lookup_rows_only = true;
+            speculative.lookup_ngram = SpeculativeOptions::kAutomaticCopyNgram;
         }
         return options;
     }

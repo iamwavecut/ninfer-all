@@ -176,8 +176,8 @@ struct SpeculativeOptions {
     // Inkling 2 at max_concurrency 1 and with device experts up to kMaximumSpeculativeRows, also
     // over tensor parallelism, with its DSpark drafter, kAutomaticDSparkTokens a round adapting
     // (Adaptive) and ending at the first draft at or below kAutomaticDSparkMinP, a lookup of
-    // kAutomaticLookupNgram tokens beside it for the rows of tables alone (lookup_rows_only) unless
-    // lookup_ngram is set; Mistral 5 Nano at max_concurrency 1 with its MTP block,
+    // kAutomaticCopyNgram tokens beside it unless lookup_ngram is set; Mistral 5 Nano at
+    // max_concurrency 1 with its MTP block,
     // kAutomaticNanoDraftTokens a round, with device experts (also at max_concurrency up to
     // kAutomaticNanoDraftConcurrency), with host experts on Volta and newer (also at
     // max_concurrency up to kAutomaticHostDraftConcurrency) and with disk experts on those with at
@@ -233,6 +233,7 @@ struct SpeculativeOptions {
     static constexpr std::uint32_t kAutomaticLookupDraftTokens = 7;
     static constexpr std::uint32_t kNarrowLookupDraftTokens    = 3;
     static constexpr std::uint32_t kAutomaticLookupNgram       = 8;
+    static constexpr std::uint32_t kAutomaticCopyNgram         = 24;
 };
 
 enum class DiagnosticLevel : std::uint8_t {
