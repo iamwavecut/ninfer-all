@@ -61,8 +61,9 @@ __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
     constexpr int ProducerThreads      = RowTiles * 32;
     constexpr int VLoaderThreads       = Threads - ProducerThreads;
     constexpr bool CompactKVStage =
-        RowTiles <= 2 || kCausalSmallTCompactKV<RowTiles, Bc, 11 * Bc * D / 2, TuringShapes>;
-    constexpr bool ShareRawStage = RowTiles == 2;
+        (!TuringShapes && RowTiles <= 2) ||
+        kCausalSmallTCompactKV<RowTiles, Bc, 11 * Bc * D / 2, TuringShapes>;
+    constexpr bool ShareRawStage       = !TuringShapes && RowTiles == 2;
     constexpr float Log2E              = 1.4426950408889634074F;
     constexpr unsigned FullMask        = 0xffffffffU;
 
