@@ -182,7 +182,7 @@ class StqFolder:
                         raise ValueError(f"{file}: {key} repeats another file's experts")
                 elif not role.startswith("codes_n"):
                     raise ValueError(f"{file}: {name} has no form here")
-        if not self._matrices:
+        if not self._matrices and not self._banks:
             raise ValueError(f"{self.path}: no STQ matrices")
         self._left = set(self._matrices) | {f"{key}.{bank}" for key, bank in self._banks}
 

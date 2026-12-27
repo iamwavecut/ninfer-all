@@ -299,6 +299,16 @@ def test_folders_that_do_not_fit(tmp_path, matrices, message):
         add_orbitquant(Recipe(small_model()), folder)
 
 
+def test_a_folder_of_experts_alone(tmp_path):
+    stq_folder(tmp_path / "experts", {}, {"text/layers/1/moe": ({"gate_up": (32, 16), "down": (16, 16)},
+                                                                {32: [0, 2], 48: [1]})})
+    with StqFolder(tmp_path / "experts") as folder:
+        assert folder.matrices() == [] and folder.expert_layers() == ["text/layers/1/moe"]
+    (tmp_path / "empty").mkdir()
+    with pytest.raises(ValueError, match="no STQ matrices"):
+        StqFolder(tmp_path / "empty")
+
+
 def test_a_folder_has_one_rotation(tmp_path):
     stq_folder(tmp_path / "stq", {"text/layers/0/query": (32, 64, 48)}, {}, rotation="hadamard")
     with pytest.raises(ValueError, match="rotation"):
