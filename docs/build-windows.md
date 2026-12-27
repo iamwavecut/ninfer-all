@@ -211,7 +211,9 @@ banks and automatic expert caches (and grow an elastic cache) in no more of it t
 less the process's use leaves, on each GPU of expert parallelism. An overrun puts allocations at
 risk of eviction. A request for device memory that follows GPU work can wait for seconds under
 WDDM, so an elastic expert cache, the KV cache, the prompt workspace and the buffers of long prompts
-pass memory to each other in pieces of 2 MiB inside the process, without the driver.
+pass memory to each other in pieces of 2 MiB inside the process, without the driver. The memory
+for a kernel's code waits the same way, so the Qwen3.5 family loads the kernels of its projections
+at every prompt width up to 64 tokens while it starts; other kernels load at their first use.
 Set process affinity before startup. The CPU expert pool selects an allowed logical CPU
 per physical core in the caller's processor group, with faster cores first.
 

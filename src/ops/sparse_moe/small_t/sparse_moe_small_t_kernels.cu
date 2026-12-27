@@ -3,6 +3,7 @@
 
 #include "core/device_launch.h"
 #include "core/pdl.cuh"
+#include "ops/common/load_kernel.h"
 #include "ops/common/memory.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/sparse_moe/decode/sparse_moe_decode.h"
@@ -293,6 +294,13 @@ void dispatch_tokens(std::int32_t tokens, Launch&& launch) {
 }
 
 } // namespace
+
+void sparse_moe_load_route_modules(std::int32_t columns) {
+    for (std::int32_t tokens = 1; tokens <= std::min(columns, kSparseMoeSmallTMax); ++tokens) {
+        dispatch_tokens(tokens,
+                        []<int Tokens>() { load_kernel(sparse_moe_small_t_s1_kernel<Tokens>); });
+    }
+}
 
 void sparse_moe_stream_route(const Tensor& x, const Weight& router,
                               const SparseMoeSmallTWorkspace& workspace, cudaStream_t stream,
