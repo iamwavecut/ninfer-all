@@ -197,7 +197,7 @@ The [FP8 A8 measurements](https://iamwavecut.github.io/ninfer-all/docs/performan
 | ✅ | RTX 2060 Super | 8 GB | GeForce | ✓ | [Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html) |
 | ✅ | Quadro RTX 8000 | 48 GB | Workstation | ✓ | Bonsai 2, Gemma 4, Flash-Next |
 | ✅ | Quadro RTX 6000 | 24 GB | Workstation | ✓ | Bonsai 2.5, Inkling 2 Mini, Qwen4-35B-A3B ([speed](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#speed-on-a-tesla-v100)), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements), [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#document-summaries) |
-| ⬜ | Quadro RTX 5000 | 16 GB | Workstation | | |
+| ⬜ | Quadro RTX 5000 | 16 GB | Workstation | ✓ | |
 | ⬜ | Quadro RTX 4000 | 8 GB | Workstation | ✓ | |
 | ⬜ | T1000 | 8 GB | Workstation | | no tensor cores; whether the `75` build runs on it is unknown |
 | ⬜ | Tesla T4 | 16 GB | Data center | ✓ | no model; the grouped BF16 GEMV of #602 ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#tesla-t4-grouped-bf16-gemv)) |
