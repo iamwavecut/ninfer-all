@@ -325,6 +325,68 @@ Every run with drafts wrote the text of the same run without them. UD-IQ4_XS dra
 block of 2026-12-07 and writes other texts, so the rows with drafts compare the files. The document prompts
 (3,531 and 24,525 tokens) were read at 16,473 and 18,880 tok/s, UD-IQ4_XS's at 16,516 and 18,823.
 
+### OrbitQuant STQ
+
+Two [OrbitQuant](https://github.com/iamwavecut/OrbitQuant) calibrations of Qwen's BF16 weights, every matrix of the
+layers, the token table, the head, the vision tower and the MTP block in
+[STQ trellis tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles) with rotated INT8 inputs.
+The routed experts take 1.5 to 4 bits by importance, 3 on average, or 2.5 to 5, 4.5 on average; the
+other matrices of the text model take 5 bits, the tower 6. The hyper-connection matrices are Q8_0. The MTP
+block is [fussraider's tuned head](https://huggingface.co/fussraider/Qwen4-35B-A3B-MTP-Tuned), its experts in 4 bits. The DFlash2 drafter is
+[Prexon's](https://huggingface.co/prexon-ai/Qwen4-35B-A3B-NVFP4-DFlash2) with Q4_0 projections. Both files name the BF16 n-gram table.
+
+**Accuracy.** KL divergence from the BF16 model on 106 answers that the model wrote (145,149 tokens, contexts of up to
+8,754), December 27, 2026, in PyTorch with each version's own weights and the BF16 table. The STQ rows include their INT8
+inputs, which alone give 0.0206; the other versions ran with BF16 inputs. The STQ matrices were calibrated on other answers of the
+same model, which favours them here. Sizes are those of the text model without the table:
+
+| Version | Text model | KL | Same first choice |
+|---|---:|---:|---:|
+| QUASAR IQ2_S | 12.9 GB | 0.1424 | 88.8 % |
+| GSQ-RCO IQ2_S | 12.9 GB | 0.1847 | 88.0 % |
+| QUASAR Q2_K_XL | 13.5 GB | 0.1277 | 89.5 % |
+| **OrbitQuant STQ, 3 bits** | **14.1 GB** | **0.0699** | **92.9 %** |
+| Unsloth UD-IQ2_M | 14.6 GB | 0.0932 | 91.1 % |
+| GSQ-RCO IQ3_XXS | 15.0 GB | 0.1066 | 91.1 % |
+| Unsloth UD-Q2_K_XL | 15.7 GB | 0.0804 | 91.8 % |
+| GSQ-RCO IQ3_S | 16.1 GB | 0.0816 | 92.3 % |
+| GSQ-RCO Q3_K | 16.1 GB | 0.1028 | 91.4 % |
+| Unsloth UD-IQ4_XS | 19.9 GB | 0.0458 | 94.1 % |
+| **OrbitQuant STQ, 4.5 bits** | **20.2 GB** | **0.0331** | **95.0 %** |
+| GSQ-RCO Q4_K_S | 20.4 GB | 0.0408 | 94.5 % |
+| Unsloth UD-Q4_K_M | 23.1 GB | 0.0334 | 95.0 % |
+
+The 3-bit file is closer to the original than the eight other versions of up to 16.1 GB in the table, five of which are larger. The 4.5-bit one is level with UD-Q4_K_M, 2.9 GB
+smaller: its KL is 0.0003 lower, but the first choice is the original's in 94.96 % of the places against 95.04 %, and the loss rises by 0.0105 nats against 0.0096. The NVFP4, Q8_0, MACaQ-R 3bit and UD-IQ1_S
+artifacts were not measured, and neither was text that the model did not write. NInfer gives the answers a loss of 0.5199 and 0.4851 nats a token, PyTorch 0.5181 and 0.4836, and the
+original 0.4731; UD-IQ4_XS has 0.4959 in NInfer and 0.4943 in PyTorch. No task benchmark was run.
+
+**Checks.** The 3-bit file gives the same perplexity bit for bit with its experts on the GPU, in host memory and on disk
+(41,184 tokens), and on one card and in pipeline stages over two (38,608 tokens). Both files described a chart correctly. On the 24 GB of an RTX 4090 the 3-bit
+file holds 262,144 tokens of context with images and drafts (23,254 MiB) and the 4.5-bit one 131,072 (24,010 MiB, the vision tower streamed
+from host memory). `--tensor-parallel` refuses STQ matrices,
+and CPU threads compute no share of their missing experts.
+
+**Speed.** An RTX 4090 at its default 450 W (PCIe 4.0 x16, driver 615.71.09), `ninfer-serve` with every expert on the GPU,
+65,536 tokens of context, the BF16 table read from its file, greedy requests with 256 new tokens, no `--vision`, the slowest of two runs (of four for the 3-bit file),
+December 27, 2026:
+
+| Build | Drafts | GPU memory | First token, 4,100 tokens | Prompt tok/s | Decode tok/s | First token, 64,000 tokens | Prompt tok/s | Decode tok/s | Story, tok/s | Code, tok/s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| OrbitQuant STQ, 3 bits | default | 19.4 GiB | 0.43 s | 9,627 | 268.3 | 5.9 s | 10,867 | 260.2 | 243.9 | 275.6 |
+| OrbitQuant STQ, 3 bits | none | 18.5 GiB | 0.39 s | 10,631 | 166.4 | 5.7 s | 11,336 | 161.7 | 175.2 | 173.6 |
+| OrbitQuant STQ, 4.5 bits | default | 22.8 GiB | 0.43 s | 9,482 | 265.4 | 5.9 s | 10,851 | 261.0 | 250.8 | 272.8 |
+| OrbitQuant STQ, 4.5 bits | none | 22.6 GiB | 0.38 s | 10,673 | 161.9 | 5.7 s | 11,309 | 161.4 | 171.9 | 174.5 |
+| QUASAR IQ2_S | default | 20.5 GiB | 0.33 s | 12,472 | 400.7 | 4.9 s | 13,080 | 382.4 | 377.9 | 444.1 |
+| QUASAR IQ2_S | none | 19.8 GiB | 0.33 s | 12,274 | 274.1 | 4.7 s | 13,592 | 212.5 | 273.4 | 284.9 |
+| GSQ-RCO IQ3_S | default | 21.3 GiB | 0.32 s | 12,700 | 381.4 | 4.8 s | 13,410 | 428.9 | 384.8 | 415.5 |
+| GSQ-RCO IQ3_S | none | 20.6 GiB | 0.32 s | 12,824 | 280.8 | 4.6 s | 13,958 | 255.8 | 263.3 | 281.5 |
+| UD-IQ4_XS | default | 22.8 GiB | 0.37 s | 10,963 | 371.9 | 4.9 s | 13,066 | 308.8 | 263.0 | 423.8 |
+| UD-IQ4_XS | none | 21.9 GiB | 0.39 s | 10,500 | 250.9 | 4.7 s | 13,699 | 249.8 | 270.9 | 274.1 |
+
+STQ is the slower format here: without drafts the 3-bit file writes 33 to 41 % more slowly than GSQ-RCO IQ3_S and the 4.5-bit one
+35 to 37 % more slowly than UD-IQ4_XS, and both read long prompts 17 to 19 % more slowly than those.
+
 ### QUASAR IQ2_S
 
 QUASAR-QAT trains the quantized weights and gives each tensor its own ggml type. Of its GGUFs the

@@ -189,6 +189,23 @@ file; leave `ngram` out to write the model without it. The Vision tower is the r
 `--components vision` passes the converter's check, and Flash-Next's 2560-wide mmproj is not
 needed.
 
+### From OrbitQuant
+
+The matrices of an [OrbitQuant](https://github.com/iamwavecut/OrbitQuant) calibration take the place of the recipe's
+([names and layout of the folder](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#stq-matrices-from-an-orbitquant-calibration)).
+`qwen3_8_flash_next_hc8` keeps the hyper-connection matrices in Q8_0 and other small matrices in BF16. The published files took their
+MTP block from [fussraider's tuned head](https://huggingface.co/fussraider/Qwen4-35B-A3B-MTP-Tuned), and `attach_dflash2.py` added the drafter:
+
+```bash
+python3.11 -m tools.convert --model models/Qwen4-35B-A3B --recipe qwen3_8_flash_next_hc8 --device cpu \
+  --source orbitquant=/path/to/Qwen4-35B-A3B-orbitquant --source mtp=/path/to/tuned-mtp.safetensors \
+  --source ngram=models/Qwen4-35B-A3B-GSQ-RCO-GGUF/ngram/Qwen4-35B-A3B-ngram-BF16.gguf \
+  --components text,vision,mtp --name Qwen4-35B-A3B-OrbitQuant-STQ-3bit --out base.ninfer
+python3.11 -m scripts.pods.attach_dflash2 --base base.ninfer --matrix-format q4_0 \
+  --safetensors models/Qwen4-35B-A3B-NVFP4-DFlash2/model.safetensors --config models/Qwen4-35B-A3B-NVFP4-DFlash2/config.json \
+  --source repo=prexon-ai/Qwen4-35B-A3B-NVFP4-DFlash2 --output models/Qwen4-35B-A3B-OrbitQuant-STQ-3bit-ninferall-v4.ninfer
+```
+
 ### From a ModelOpt NVFP4 checkpoint
 
 `qwen3_8_flash_next_nvfp4` reads a checkpoint that NVIDIA ModelOpt quantized to NVFP4, in the
