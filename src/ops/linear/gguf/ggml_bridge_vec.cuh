@@ -37,6 +37,16 @@ inline constexpr bool kVecStaticK =
     type == GGML_TYPE_Q4_K || type == GGML_TYPE_IQ2_S || type == GGML_TYPE_IQ2_XS ||
     type == GGML_TYPE_IQ2_XXS || type == GGML_TYPE_Q2_K;
 
+// Whether this architecture never launches those kernels at K = KS, so that its build leaves their
+// bodies out: from sm_90 on every product takes the runtime K (static_k). The unrolled bodies take
+// most of a unit's compile time.
+template <ggml_type type, int KS>
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+inline constexpr bool kVecStaticUnused = KS != 0 && kVecStaticK<type>;
+#else
+inline constexpr bool kVecStaticUnused = false;
+#endif
+
 inline constexpr int kVecWarps = 4;
 
 namespace vec {
@@ -1523,6 +1533,7 @@ __device__ __forceinline__ void prefetch_first_rows(const VecArgs& p, int block)
 template <ggml_type type, int T, bool Fused, int KS, bool Cooperative = false, int Rows = 2,
           class D = Decoder<type>, bool Wide = false, int Warps = kVecWarps, bool Gather = false>
 __launch_bounds__(Warps * 32) __global__ void kernel(VecArgs p) {
+    if (kVecStaticUnused<type, KS>) { return; }
     if (p.prefetch) { prefetch_first_rows<Fused, Rows, Warps, Gather>(p, int(blockIdx.x)); }
     ninfer::pdl::arch_enter();
     constexpr int kTable = D::kTableWords > 0 ? D::kTableWords : 4;
@@ -1540,6 +1551,7 @@ __launch_bounds__(Warps * 32) __global__ void kernel(VecArgs p) {
 // [p.first[j], p.first[j + 1]) take product j's rows as kernel() takes a product's.
 template <ggml_type type, int T, int KS, bool Cooperative, int Rows, bool Wide = false>
 __launch_bounds__(kVecWarps * 32) __global__ void jobs_kernel(VecJobs p) {
+    if (kVecStaticUnused<type, KS>) { return; }
     using D              = Decoder<type>;
     constexpr int kTable = D::kTableWords > 0 ? D::kTableWords : 4;
     __shared__ __align__(16) std::uint32_t table[kTable];

@@ -156,6 +156,7 @@ if(NOT NINFER_CUDA_PTX AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13)
     target_compile_options(ninfer_ops_unified_linear PRIVATE --static-global-template-stub=true)
   endif()
+  ninfer_cuda_threaded_units(ninfer_ops_unified_linear "/q8/q8_[^/]+_gemm_(splitk|mma|concat)_unified[.]cu$")
 endif()
 
 # The units that convert FP8 values: FP8 weights, the FP8 scales of NVFP4 rows and experts, the KV
@@ -170,6 +171,13 @@ ninfer_cuda_fp8_units(ninfer_ops
   "/moe_experts/(dense_rows|moe_experts_gguf|moe_experts_native|moe_latent_gguf)\\.cu$|/sparse_moe/(decode|prefill)/[^/]+_kernels\\.cu$")
 ninfer_cuda_fp8_units(ninfer_ops
   "/(kv_recall/launch|launcher/embed_gather|ple_inject/ngram_rows|qsa_indexer/qsa_indexer)\\.cu$")
+
+# The units that take longest to compile, with the GGUF vector products (linear/gguf/sources.cmake)
+# and the unified projections above.
+ninfer_cuda_threaded_units(ninfer_ops
+  "/q8/q8_(linear_add|attn_input|gdn_input)_gemm_(splitk|mma)\\.cu$|/q8_dynamic_grouped_conv_add_materialized\\.cu$")
+ninfer_cuda_threaded_units(ninfer_ops
+  "/causal_cache/prompt_h(16|24)_(batch|direct|masked)\\.cu$|/sparse_attention/sparse_attention\\.cu$")
 
 # Windows release builds divide the device code between the shared runtime and this kernel DLL:
 # the Windows loader refuses a PE image whose SizeOfImage passes 0x77000000 (1904 MiB). The DLL
