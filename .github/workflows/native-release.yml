@@ -27,14 +27,15 @@ permissions:
   contents: read
   packages: read
 
-# A release of master runs to its end and is published, and the newest push that came meanwhile starts
-# next with the changes of all of them (a pending run gives way to a newer one): cancelled by each
-# merge, a busy evening's builds published nothing. On other branches a newer dispatch cancels the
-# running build; its object jobs save what they compiled, and the newer run starts from that. So does
-# a manual build of master that will not publish: it is in no release's queue.
+# A newer merge cancels the running release on purpose, at any point: merges come often, and a release
+# of each is not wanted. The cancelled jobs save what they compiled (and did so every ten minutes), and
+# the first job of the next run starts from those snapshots (native-toolkit.yml), so only the units
+# in flight compile again. Master compares with the published release, so a cancelled build hides no
+# source change. A manual build of master that will not publish has a group of its own and cancels no
+# release.
 concurrency:
   group: native-release-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && !inputs.publish && '-unpublished' || '' }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/master' || github.event_name == 'workflow_dispatch' && !inputs.publish }}
+  cancel-in-progress: true
 
 jobs:
   checks:

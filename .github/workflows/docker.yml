@@ -100,5 +100,5 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ github.token }}
-      - name: Promote the images of a revision that master contains
+      - name: Promote only the current master commit
         run: .github/scripts/promote-container-images.sh
