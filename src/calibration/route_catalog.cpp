@@ -172,7 +172,9 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
             for (const char* key :
                  {"unified/q4_q5_attn_input", "unified/q4_q5_gdn_input",
                   "unified/q5_linear_add/5120x6144", "unified/q5_linear_add/5120x17408",
-                  "unified/q4_linear_swiglu", "unified/q4_linear_add"}) {
+                  "unified/q4_linear_swiglu", "unified/q4_linear_add", "unified/q8_attn_input",
+                  "unified/q8_gdn_input", "unified/q8_linear_pair", "unified/q8_linear_swiglu",
+                  "unified/q8_linear_add"}) {
                 add(key, {"unified"});
             }
             // QUASAR NVFP4 fused projections: the A16 chain choice at every width a fused launch

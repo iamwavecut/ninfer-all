@@ -20,6 +20,7 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/moe_route.h"
 #include "ninfer/ops/linear_add.h"
+#include "ninfer/ops/linear_pair.h"
 #include "ninfer/ops/linear_swiglu.h"
 #include "ninfer/ops/rmsnorm.h"
 #include "ninfer/ops/softmax_attention.h"
@@ -2765,6 +2766,139 @@ void calibrate_q8_ksplit(ops::DeviceRouteProfile& profile, Timer& timer,
     }
 }
 
+// Upstream's move of the fused Q8 G32 projections onto the unified templates against this line's
+// launches: one switch per Op, over every registered shape the switch steers. A width takes the
+// unified table where no shape loses by it.
+void calibrate_q8_fused(ops::DeviceRouteProfile& profile, Timer& timer,
+                        const CalibrationOptions& options) {
+    if (!ops::detail::unified_linear_routes_here()) { return; }
+    constexpr std::int32_t max_tokens      = 128;
+    constexpr auto a16                     = ops::LinearPolicy::A16Only;
+    const std::vector<std::int32_t> widths = {1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 12, 14, 16,
+                                              20, 24, 28, 32, 36, 40, 44, 48, 56, 64, 80, 96, 128};
+
+    // A row-split parent, whose rows also bound its outputs, one plane after another, and the rows
+    // of the first plane, which the routes are compared on.
+    struct Shape {
+        std::int32_t rows, k, out_rows;
+    };
+
+    using Run =
+        std::function<void(const Tensor&, const Weight&, const DeviceBuffer&, cudaStream_t)>;
+    WorkspaceArena workspace(256ULL << 20);
+    const auto part = [](const DeviceBuffer& out, std::int32_t first, std::int32_t rows,
+                         std::int32_t cols) {
+        return Tensor(static_cast<std::uint16_t*>(out.p) +
+                          static_cast<std::size_t>(first) * max_tokens,
+                      DType::BF16, {rows, cols});
+    };
+    const auto calibrate = [&](std::string_view key, const std::vector<std::pair<Shape, Run>>& ops,
+                               bool accumulates) {
+        if (!options.only.empty() && key.rfind(options.only, 0) != 0) { return; }
+        std::vector<SyntheticWeight> weights;
+        std::vector<DeviceBuffer> inputs, outputs, pristine;
+        std::vector<Family> families;
+        for (const auto& [shape, run] : ops) {
+            const auto cells = static_cast<std::size_t>(shape.rows) * max_tokens;
+            weights.push_back(row_split_weight(QType::Q8_G32_FP16, shape.rows, shape.k));
+            inputs.push_back(bf16_buffer(static_cast<std::size_t>(shape.k) * max_tokens));
+            outputs.push_back(bf16_buffer(cells));
+            if (accumulates) { pristine.push_back(bf16_buffer(cells)); }
+        }
+        for (std::size_t i = 0; i < ops.size(); ++i) {
+            const Shape shape = ops[i].first;
+            Family family{std::string(key),
+                          widths,
+                          [&, i, shape](std::int32_t cols, cudaStream_t stream) {
+                              auto scope = workspace.scope();
+                              const Tensor x(inputs[i].p, DType::BF16, {shape.k, cols});
+                              ops[i].second(x, weights[i].weight, outputs[i], stream);
+                          },
+                          [&, i, shape](std::int32_t cols) {
+                              return std::pair<const void*, std::size_t>{
+                                  outputs[i].p, static_cast<std::size_t>(shape.out_rows) *
+                                                    static_cast<std::size_t>(cols)};
+                          },
+                          {}};
+            if (accumulates) {
+                family.reset = [&, i] {
+                    CUDA_CHECK(ninfer::copy_and_wait(outputs[i].p, pristine[i].p, outputs[i].bytes,
+                                                     cudaMemcpyDeviceToDevice));
+                };
+            }
+            families.push_back(std::move(family));
+        }
+        std::vector<const Family*> together;
+        for (const Family& family : families) { together.push_back(&family); }
+        auto bands = sweep_together(together, timer, options);
+        if (!bands.empty()) {
+            profile.routes[std::string(key)] = std::move(bands);
+            ops::install_device_route_profile(
+                std::make_shared<const ops::DeviceRouteProfile>(profile));
+        }
+    };
+    // The A3B's attention, whose key and value rows follow the query and the gate, and the
+    // attention of its MTP companion and of a DFlash2 drafter, which has no gate.
+    const Run companion = [&](const Tensor& x, const Weight& weight, const DeviceBuffer& out,
+                              cudaStream_t stream) {
+        Tensor q = part(out, 0, 4096, x.ne[1]), k = part(out, 4096, 1024, x.ne[1]),
+               v = part(out, 5120, 1024, x.ne[1]);
+        ops::attn_input_proj(x, weight, q, k, v, stream);
+    };
+    calibrate(
+        "unified/q8_attn_input",
+        {{{9216, 2048, 4096},
+          [&](const Tensor& x, const Weight& weight, const DeviceBuffer& out, cudaStream_t stream) {
+              Tensor q = part(out, 0, 4096, x.ne[1]), gate = part(out, 4096, 4096, x.ne[1]),
+                     k = part(out, 8192, 512, x.ne[1]), v = part(out, 8704, 512, x.ne[1]);
+              ops::attn_input_proj(x, weight, q, gate, k, v, a16, workspace, stream);
+          }},
+         {{6144, 2048, 4096}, companion},
+         {{6144, 5120, 4096}, companion}},
+        false);
+    calibrate(
+        "unified/q8_gdn_input",
+        {{{12288, 2048, 8192},
+          [&](const Tensor& x, const Weight& weight, const DeviceBuffer& out, cudaStream_t stream) {
+              Tensor qkv = part(out, 0, 8192, x.ne[1]), z = part(out, 8192, 4096, x.ne[1]);
+              ops::gdn_input_proj(x, weight, qkv, z, a16, workspace, stream);
+          }}},
+        false);
+    const auto rows_of = [](const Weight& parent, std::int32_t first, std::int32_t rows) {
+        const auto row = static_cast<std::size_t>(parent.padded_shape[1]);
+        Weight view    = parent;
+        view.qdata     = static_cast<const std::uint8_t*>(parent.qdata) + first * row;
+        view.scales    = static_cast<const std::uint8_t*>(parent.scales) +
+                         first * (row / parent.group_size * sizeof(std::uint16_t));
+        view.n = view.shape[0] = view.padded_shape[0] = rows;
+        return view;
+    };
+    // The adjacent key and value rows of the companion's and the drafter's attention parents.
+    const Run pair = [&](const Tensor& x, const Weight& weight, const DeviceBuffer& out,
+                         cudaStream_t stream) {
+        Tensor k = part(out, 0, 1024, x.ne[1]), v = part(out, 1024, 1024, x.ne[1]);
+        ops::linear_pair(x, rows_of(weight, 4096, 1024), rows_of(weight, 5120, 1024), k, v, stream);
+    };
+    calibrate("unified/q8_linear_pair", {{{6144, 2048, 1024}, pair}, {{6144, 5120, 1024}, pair}},
+              false);
+    const auto swiglu = [&](std::int32_t rows) -> Run {
+        return [&, rows](const Tensor& x, const Weight& weight, const DeviceBuffer& out,
+                         cudaStream_t stream) {
+            Tensor o = part(out, 0, rows, x.ne[1]);
+            ops::linear_swiglu(x, weight, o, a16, workspace, stream);
+        };
+    };
+    calibrate("unified/q8_linear_swiglu",
+              {{{12288, 2048, 6144}, swiglu(6144)}, {{34816, 5120, 17408}, swiglu(17408)}}, false);
+    const Run add = [&](const Tensor& x, const Weight& weight, const DeviceBuffer& out,
+                        cudaStream_t stream) {
+        Tensor residual = part(out, 0, 2048, x.ne[1]);
+        ops::linear_add(x, weight, residual, a16, workspace, stream);
+    };
+    calibrate("unified/q8_linear_add", {{{2048, 4096, 2048}, add}, {{2048, 6144, 2048}, add}},
+              true);
+}
+
 // The INT8-family small-T partial kernel's tiers. A serving process captures its graphs over an
 // envelope as wide as the KV capacity, so the tier is chosen per envelope and has to serve every
 // depth below it: each envelope is timed at its full depth and at a sixteenth of it.
@@ -3172,6 +3306,7 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
             calibrate_q6_head_2048(profile, timer, options);
             calibrate_cublas_prefill(profile, timer, options);
             calibrate_q8_ksplit(profile, timer, options);
+            calibrate_q8_fused(profile, timer, options);
         }
         if (!gguf_only) {
             for (int hidden : {2048, 2560}) { calibrate_router(profile, timer, options, hidden); }
