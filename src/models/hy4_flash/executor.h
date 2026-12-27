@@ -46,7 +46,12 @@ struct ExecutorOptions {
     std::uint32_t prefill_chunk = 2048;
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
+    // Drafts a round of the draft model and of a context lookup at most: a verification takes the
+    // wider of the two per sequence.
     std::uint32_t draft_tokens  = 0;
+    std::uint32_t lookup_tokens = 0;
+    // Rows of a round that several sequences share, anchors included (0: none is planned).
+    std::uint32_t shared_rows   = 0;
     bool dfly2                  = false; // draft() with the model's draft model (Model::dfly2)
     // --gumbel-sampling: draft() may take samplers, whose keyed draws then choose the drafts.
     bool sampled_drafts         = false;
@@ -78,7 +83,9 @@ struct PromptPiece {
 
 struct ExecutorMemory {
     std::uint64_t kv_bytes              = 0;
+    std::uint64_t kv_backed_bytes       = 0; // what the device backs of them: all
     std::uint64_t workspace_bytes       = 0;
+    std::uint64_t drafter_bytes         = 0; // the draft model's buffers, beside the workspace
     std::uint64_t engram_resident_bytes = 0;
     // The shared KV page pool (0 pages: none): its pages, their size, and the positions one
     // sequence holds with the whole pool.
@@ -108,7 +115,9 @@ public:
     Executor& operator=(const Executor&) = delete;
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
+    // What every device holds, and what one of them does.
     [[nodiscard]] ExecutorMemory memory() const noexcept;
+    [[nodiscard]] ExecutorMemory rank_memory(std::size_t rank) const noexcept;
     // Position 0; the shared KV page pool takes the sequence's pages back unless `keep_pages`.
     void reset(std::uint32_t sequence, bool keep_pages = false);
     // The shared KV page pool (ExecutorOptions::kv_page_budget_bytes, runtime/engine/kv_page_pool.h).
@@ -149,6 +158,8 @@ public:
     [[nodiscard]] Tensor logits(std::uint32_t rows) const;
 
     [[nodiscard]] std::uint32_t draft_tokens() const noexcept;
+    // The most drafts a verification takes per sequence.
+    [[nodiscard]] std::uint32_t verify_tokens() const noexcept;
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {});
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> accepted);
@@ -161,15 +172,15 @@ public:
     // position's state, so it computed logits of its last token (forward() and score() without
     // logit rows, restore(), rewind() and load_image() leave none).
     [[nodiscard]] bool can_draft(std::uint32_t sequence) const;
-    // The drafts [sequence][model_drafts()] of the positions after each sequence's newest token
-    // `tokens`, which the target has not read, and the draft model's own estimate of the chance
-    // that each is right, given those before it. Greedy, or with sampled_drafts and one of
-    // `samplers` a row that samples, drawn with the keys of the target's own draws: draft i of a
-    // row with (seed, lengths[row] + i + 1, kSamplePurposeDecode). Changes no sequence.
+    // The first `count` drafts [sequence][count] of the block of model_drafts() that follows each
+    // sequence's newest token `tokens`, which the target has not read, and the draft model's own
+    // estimate of the chance that each is right, given those before it. Greedy, or with
+    // sampled_drafts and one of `samplers` a row that samples, drawn with the keys of the target's
+    // own draws: draft i of a sequence at position p with (seed, p + i + 1, kSamplePurposeDecode).
+    // Changes no sequence.
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
-               std::span<std::int32_t> drafts, std::span<float> confidence,
-               std::span<const ops::SamplingConfig> samplers = {},
-               std::span<const std::int32_t> lengths         = {});
+               std::uint32_t count, std::span<std::int32_t> drafts, std::span<float> confidence,
+               std::span<const ops::SamplingConfig> samplers = {});
 
     // What draft() reads of the target at the sequence's position, on the host: its last hidden
     // state after the last norm and, for each layer of the draft model, the positions its target

@@ -317,13 +317,16 @@ struct Executor::Impl {
     std::vector<KvPlane> pool_caches;           // [sparse_layers] of [S][max_pools][idx_dim] F16
     std::vector<DeviceBuffer> tail_iv, tail_ig; // [sparse_layers] of [S][tail_ring][idx_dim] F32
     std::vector<DeviceBuffer> cp_tail_iv, cp_tail_ig;
+    // One sequence's tails at the prompt's end while the branches of a read run from there, so its
+    // checkpoint stays what snapshot() left: every sparse layer's iv, then its ig.
+    DeviceBuffer branch_tails;
 
     // Sequence states
     std::vector<std::uint32_t> positions;
     std::vector<std::uint32_t> rewind_floors;
     ImageFloors image_floors;
     std::vector<EngramHasher::History> histories;
-    std::vector<std::vector<std::int32_t>> compressed_ledger;
+    std::vector<EngramHasher::Ledger> ledgers;
     std::vector<std::uint32_t> verify_widths;
     std::vector<std::uint32_t> verify_seqs;
     std::vector<std::int32_t> verify_tokens;
@@ -533,6 +536,12 @@ struct Executor::Impl {
 
     std::uint64_t kv_bytes_total        = 0;
     std::uint64_t workspace_bytes_total = 0;
+    std::uint64_t drafter_bytes         = 0;
+
+    // The most drafts a verification takes per sequence.
+    [[nodiscard]] std::uint32_t verify_drafts() const noexcept {
+        return std::max(options.draft_tokens, options.lookup_tokens);
+    }
 
     Impl(const Model& m, DeviceContext& dev, ExecutorOptions opts)
         : model(m), device(dev), options(std::move(opts)), cfg(m.config()) {
@@ -552,9 +561,9 @@ struct Executor::Impl {
             if (span_capacity <= options.prefill_chunk) { span_capacity = 0; }
         }
         lat_dim   = static_cast<int>(cfg.kv_latent_dim());
-        swa_ring  = static_cast<int>(cfg.sliding_window +
-                                     std::max<std::uint32_t>(options.prefill_chunk,
-                                                             options.draft_tokens + 16));
+        swa_ring =
+            static_cast<int>(cfg.sliding_window +
+                             std::max<std::uint32_t>(options.prefill_chunk, verify_drafts() + 16));
         if (cfg.num_experts > std::uint32_t(kernels::kMaxRoutedExperts) ||
             cfg.top_k_experts > std::uint32_t(kernels::kMaxExpertsPerToken)) {
             throw std::invalid_argument("Hy4-Flash routes among at most 1024 experts, 32 a token");
@@ -765,6 +774,10 @@ struct Executor::Impl {
             }
         }
 
+        branch_tails = DeviceBuffer(2 * std::size_t(sparse_count) * std::size_t(tail_ring) *
+                                    cfg.index_dim * sizeof(float));
+        kv_bytes_total += branch_tails.bytes;
+
         if (pages) {
             // Each sequence's latent row and pool row of every sparse layer.
             const std::size_t row_b  = std::size_t(lat_dim) * sizeof(__half);
@@ -786,7 +799,7 @@ struct Executor::Impl {
         rewind_floors.assign(S, 0);
         image_floors.assign(S);
         histories.resize(S);
-        compressed_ledger.resize(S);
+        ledgers.resize(S);
 
         // Engram reader
         if (cfg.engram.enabled() && options.engram_table) {
@@ -2268,7 +2281,7 @@ struct Executor::Impl {
         for (std::size_t t = 0; t < T; ++t) {
             const std::uint32_t s = seqs.size() == 1 ? seqs[0] : seqs[t];
             hasher->rows(histories[s], toks.subspan(t, 1), tmp_ids.data(), valid_dst + t, advance);
-            if (advance) { compressed_ledger[s].push_back(hasher->compressed(toks[t])); }
+            if (advance) { ledgers[s].ids.push_back(hasher->compressed(toks[t])); }
             for (std::size_t e = 0; e < n_e; ++e) {
                 std::memcpy(h_engram_ids.data() + (e * T + t) * n_cols, tmp_ids.data() + e * n_cols,
                             n_cols * sizeof(std::uint64_t));
@@ -2487,8 +2500,9 @@ struct Executor::Impl {
         if (!model.dfly2()) {
             throw std::invalid_argument("Hy4-Flash: the model was loaded without its draft model");
         }
-        drafter               = std::make_unique<Drafter>();
-        Drafter& d            = *drafter;
+        const std::uint64_t before = workspace_bytes_total;
+        drafter                    = std::make_unique<Drafter>();
+        Drafter& d                 = *drafter;
         const Dfly2Weights& w = *model.dfly2();
         d.cfg                 = *model.dfly2_config();
         const std::int64_t h  = cfg.hidden_size;
@@ -2537,8 +2551,7 @@ struct Executor::Impl {
             int(std::min(options.sequences, std::uint32_t(Executor::kMaxDraftSequences)));
         d.choice = 1 + int(cfg.index_topk);
         d.select = std::int64_t(places) * d.choice;
-        d.call_rows =
-            std::max(int(options.sequences), d.sequences * int(1 + options.draft_tokens));
+        d.call_rows = std::max(int(options.sequences), d.sequences * int(1 + verify_drafts()));
         const std::size_t rows = std::size_t(d.sequences) * d.cfg.drafts;
         d.call_selections      = alloc(std::size_t(d.call_rows) * d.select * 4);
         d.selections           = alloc(std::size_t(options.sequences) * d.select * 4);
@@ -2559,6 +2572,7 @@ struct Executor::Impl {
                 ops::sampling_workspace_capacity_bytes(d.domain, 1, d.sequences));
             workspace_bytes_total += d.sampling->capacity();
         }
+        drafter_bytes = std::exchange(workspace_bytes_total, before) - before;
     }
 
     // The choices of the last `count` of a call's T rows, by one of the layers the drafter reads.
@@ -2604,6 +2618,31 @@ struct Executor::Impl {
 
     void forget_state(std::uint32_t sequence) {
         if (drafter) { drafter->at[sequence] = Drafter::kNowhere; }
+    }
+
+    // The sequence's host state back at `at`, whose rings and tails are in place.
+    void return_to(std::uint32_t sequence, const SequenceSnapshot& at) {
+        forget_state(sequence);
+        positions.at(sequence)     = at.position;
+        rewind_floors.at(sequence) = at.position;
+        image_floors.lower(sequence, at.position);
+        histories.at(sequence) = at.history;
+        ledgers.at(sequence).start(at.position, at.history);
+    }
+
+    void copy_branch_tails(std::uint32_t sequence, bool save) {
+        const std::size_t bytes = std::size_t(tail_ring) * cfg.index_dim * sizeof(float);
+        auto* kept              = static_cast<std::byte*>(branch_tails.p);
+        device.activate_rank(0);
+        for (std::size_t i = 0; i < tail_iv.size(); ++i) {
+            for (const DeviceBuffer* tails : {&tail_iv[i], &tail_ig[i]}) {
+                auto* live = static_cast<std::byte*>(tails->p) + sequence * bytes;
+                check_cuda(cudaMemcpyAsync(save ? kept : live, save ? live : kept, bytes,
+                                           cudaMemcpyDeviceToDevice, stream),
+                           "branch tails");
+                kept += bytes;
+            }
+        }
     }
 
     // The buffers of a draft pass over n sequences, one after another from `base` on.
@@ -2867,14 +2906,13 @@ struct Executor::Impl {
     }
 
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
-               std::span<std::int32_t> drafts, std::span<float> confidence,
-               std::span<const ops::SamplingConfig> samplers,
-               std::span<const std::int32_t> lengths) {
+               std::uint32_t count, std::span<std::int32_t> drafts, std::span<float> confidence,
+               std::span<const ops::SamplingConfig> samplers) {
         if (!drafter) { throw std::logic_error("Hy4-Flash draft: no draft model"); }
         Drafter& d           = *drafter;
         const std::size_t n = sequences.size(), k = d.cfg.drafts, rows = n * k;
-        if (n == 0 || n > std::size_t(d.sequences) || tokens.size() != n || drafts.size() != rows ||
-            confidence.size() != rows || samplers.size() != lengths.size() ||
+        if (n == 0 || n > std::size_t(d.sequences) || tokens.size() != n || count == 0 ||
+            count > k || drafts.size() != n * count || confidence.size() != n * count ||
             (!samplers.empty() && samplers.size() != n)) {
             throw std::invalid_argument("Hy4-Flash draft: invalid call");
         }
@@ -2909,7 +2947,7 @@ struct Executor::Impl {
             auto* host = static_cast<std::byte*>(d.h_samplers->data());
             auto* keys = host + std::size_t(d.sequences) * sizeof(ops::SamplingConfig);
             for (std::size_t i = 0; i < n; ++i) {
-                const std::int32_t first = lengths[i] + 1;
+                const auto first = std::int32_t(positions[sequences[i]] + 1);
                 std::memcpy(host + i * sizeof(ops::SamplingConfig), &samplers[i],
                             sizeof(ops::SamplingConfig));
                 std::memcpy(keys + i * 4, &first, 4);
@@ -2929,9 +2967,9 @@ struct Executor::Impl {
         d.copied->record(stream);
         d.copied->synchronize();
         for (std::size_t i = 0; i < n; ++i) {
-            for (std::size_t s = 0; s < k; ++s) {
-                drafts[i * k + s]     = ids[s * n + i];
-                confidence[i * k + s] = right[s * n + i];
+            for (std::size_t s = 0; s < count; ++s) {
+                drafts[i * count + s]     = ids[s * n + i];
+                confidence[i * count + s] = right[s * n + i];
             }
         }
     }
@@ -3009,25 +3047,49 @@ Executor::~Executor() = default;
 const ExecutorOptions& Executor::options() const noexcept { return impl_->options; }
 
 ExecutorMemory Executor::memory() const noexcept {
-    ExecutorMemory m;
-    m.kv_bytes              = impl_->kv_bytes_total;
-    m.workspace_bytes       = impl_->workspace_bytes_total;
-    m.engram_resident_bytes = impl_->engram_reader ? impl_->engram_reader->resident_bytes() : 0;
-    if (impl_->pages) {
-        m.kv_pages          = impl_->pages->pages();
-        m.kv_page_bytes     = impl_->pages->page_bytes();
-        m.kv_page_positions = impl_->pages->positions(0);
+    ExecutorMemory m = rank_memory(0);
+    for (std::size_t r = 1; r < impl_->device.size(); ++r) {
+        const ExecutorMemory own = rank_memory(r);
+        m.workspace_bytes += own.workspace_bytes;
+        m.experts.cache_bytes += own.experts.cache_bytes;
+        m.experts.bank_bytes += own.experts.bank_bytes;
+        m.experts.metadata_bytes += own.experts.metadata_bytes;
+        m.experts.pinned_bytes += own.experts.pinned_bytes;
+        m.experts.cache_slots += own.experts.cache_slots;
+        m.experts.banks += own.experts.banks;
+        m.experts.lent_slots += own.experts.lent_slots;
+        m.experts.experts += own.experts.experts;
     }
-    impl_->for_deliveries([&](auto, const ExpertDelivery& from, auto, auto) {
-        const auto own = from.memory();
-        m.experts.cache_bytes += own.cache_bytes;
-        m.experts.bank_bytes += own.bank_bytes;
-        m.experts.metadata_bytes += own.metadata_bytes;
-        m.experts.pinned_bytes += own.pinned_bytes;
-        m.experts.cache_slots += own.cache_slots;
-        m.experts.banks += own.banks;
-        m.experts.lent_slots += own.lent_slots;
-        m.experts.experts += own.experts;
+    return m;
+}
+
+ExecutorMemory Executor::rank_memory(std::size_t rank) const noexcept {
+    ExecutorMemory m;
+    if (rank == 0) {
+        m.kv_bytes              = impl_->kv_bytes_total;
+        m.kv_backed_bytes       = impl_->kv_bytes_total;
+        m.workspace_bytes       = impl_->workspace_bytes_total;
+        m.drafter_bytes         = impl_->drafter_bytes;
+        m.engram_resident_bytes = impl_->engram_reader ? impl_->engram_reader->resident_bytes() : 0;
+        if (impl_->pages) {
+            m.kv_pages          = impl_->pages->pages();
+            m.kv_page_bytes     = impl_->pages->page_bytes();
+            m.kv_page_positions = impl_->pages->positions(0);
+        }
+    } else {
+        if (impl_->expert_exchange) {
+            m.workspace_bytes = impl_->expert_exchange->device_bytes(rank);
+        }
+        for (const auto* scratch : {&impl_->rank_act, &impl_->rank_route, &impl_->rank_gu,
+                                    &impl_->rank_mid, &impl_->rank_dn}) {
+            if (rank < scratch->size()) { m.workspace_bytes += (*scratch)[rank].bytes; }
+        }
+        if (rank < impl_->expert_peers.size()) {
+            m.workspace_bytes += impl_->expert_peers[rank].cpu_input.bytes;
+        }
+    }
+    impl_->for_deliveries([&](std::size_t r, const ExpertDelivery& from, auto, auto) {
+        if (r == rank) { m.experts = from.memory(); }
     });
     return m;
 }
@@ -3037,7 +3099,7 @@ void Executor::reset(std::uint32_t sequence, bool keep_pages) {
     impl_->rewind_floors.at(sequence) = 0;
     impl_->image_floors.lower(sequence, 0);
     impl_->histories.at(sequence)     = {};
-    impl_->compressed_ledger.at(sequence).clear();
+    impl_->ledgers.at(sequence).start(0, {});
     impl_->forget_state(sequence);
     if (!keep_pages) { impl_->trim_pages(sequence, 0); }
 }
@@ -3126,7 +3188,7 @@ void Executor::warm_up_calls() {
             back_to_prompt();
         }
     }
-    const auto widest = std::min(options.draft_tokens + 1, graph_rows);
+    const auto widest = std::min(verify_tokens() + 1, graph_rows);
     for (auto rows = std::uint32_t(sequences.size()) + 1; !sequences.empty() && rows <= widest;
          ++rows) {
         if (prompt_tokens + rows > options.max_context) { break; }
@@ -3218,14 +3280,17 @@ void Executor::forward_branches(std::uint32_t sequence, std::span<const std::int
     if (lengths.empty() || lengths.size() > kMaxLogitRows) {
         throw std::invalid_argument("Hy4-Flash forward_branches: invalid branch count");
     }
-    const auto snap = snapshot(sequence);
+    // A branch, at most a prompt chunk, overwrites no window row that the prompt's end still
+    // reads (swa_ring), only its tails.
+    const SequenceSnapshot at{impl_->positions.at(sequence), impl_->histories.at(sequence)};
+    impl_->copy_branch_tails(sequence, true);
     std::size_t off = 0;
     for (std::size_t b = 0; b < lengths.size(); ++b) {
-        restore(sequence, snap);
         impl_->forward_into(sequence, tokens.subspan(off, lengths[b]), 1, int(b));
+        impl_->copy_branch_tails(sequence, false);
+        impl_->return_to(sequence, at);
         off += lengths[b];
     }
-    restore(sequence, snap);
 }
 
 void Executor::forward_prompt_branches(std::uint32_t sequence,
@@ -3292,6 +3357,8 @@ Tensor Executor::logits(std::uint32_t rows) const {
 
 std::uint32_t Executor::draft_tokens() const noexcept { return impl_->options.draft_tokens; }
 
+std::uint32_t Executor::verify_tokens() const noexcept { return impl_->verify_drafts(); }
+
 std::uint32_t Executor::model_drafts() const noexcept {
     return impl_->drafter ? impl_->drafter->cfg.drafts : 0;
 }
@@ -3300,11 +3367,10 @@ bool Executor::can_draft(std::uint32_t sequence) const {
     return impl_->drafter && impl_->drafter->at.at(sequence) == impl_->positions.at(sequence);
 }
 
-void Executor::draft(std::span<const std::uint32_t> sequences,
-                     std::span<const std::int32_t> tokens, std::span<std::int32_t> drafts,
-                     std::span<float> confidence, std::span<const ops::SamplingConfig> samplers,
-                     std::span<const std::int32_t> lengths) {
-    impl_->draft(sequences, tokens, drafts, confidence, samplers, lengths);
+void Executor::draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
+                     std::uint32_t count, std::span<std::int32_t> drafts,
+                     std::span<float> confidence, std::span<const ops::SamplingConfig> samplers) {
+    impl_->draft(sequences, tokens, count, drafts, confidence, samplers);
 }
 
 Executor::DraftState Executor::draft_state(std::uint32_t sequence) const {
@@ -3396,11 +3462,11 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
     check_cuda(cudaMemcpyAsync(impl_->d_sequences.p, h_seq, std::size_t(T) * 4,
                                cudaMemcpyHostToDevice, impl_->stream),
                "verify seqs");
-    // Advance temporary histories for the verify rows without mutating compressed_ledger;
+    // Advance temporary histories for the verify rows without mutating the ledgers;
     // commit() restores and advances only accepted.
     std::vector<std::size_t> ledger_sizes(sequences.size());
     for (std::size_t j = 0; j < sequences.size(); ++j) {
-        ledger_sizes[j] = impl_->compressed_ledger[sequences[j]].size();
+        ledger_sizes[j] = impl_->ledgers[sequences[j]].ids.size();
     }
     impl_->prepare_engram(seqs_u32, tokens, true);
     impl_->staged->record(impl_->stream);
@@ -3408,7 +3474,7 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
     // Restore histories & ledgers to pre-verify; commit() will finalize.
     for (std::size_t j = 0; j < sequences.size(); ++j) {
         impl_->histories[sequences[j]] = impl_->verify_histories[j];
-        impl_->compressed_ledger[sequences[j]].resize(ledger_sizes[j]);
+        impl_->ledgers[sequences[j]].ids.resize(ledger_sizes[j]);
     }
 }
 
@@ -3431,7 +3497,7 @@ void Executor::commit(std::span<const std::uint32_t> sequences,
             for (std::uint32_t k = 0; k < accepted[i] && off + k < impl_->verify_tokens.size(); ++k) {
                 const std::int32_t cid = impl_->hasher->compressed(impl_->verify_tokens[off + k]);
                 impl_->histories.at(seq).push(cid, keep);
-                impl_->compressed_ledger.at(seq).push_back(cid);
+                impl_->ledgers.at(seq).ids.push_back(cid);
             }
             off += impl_->verify_widths[i];
         }
@@ -3502,30 +3568,19 @@ void Executor::restore(std::uint32_t sequence, const SequenceSnapshot& snap) {
                        tail_bytes, cudaMemcpyDeviceToDevice, impl_->stream),
                    "restore tail_ig");
     }
-    impl_->forget_state(sequence);
-    impl_->positions.at(sequence)     = snap.position;
-    impl_->rewind_floors.at(sequence) = snap.position;
-    impl_->image_floors.lower(sequence, snap.position);
-    impl_->histories.at(sequence)     = snap.history;
-    if (impl_->compressed_ledger[sequence].size() > snap.position) {
-        impl_->compressed_ledger[sequence].resize(snap.position);
-    }
+    impl_->return_to(sequence, snap);
 }
 
 std::uint32_t Executor::rewind_reach(std::uint32_t sequence, std::uint32_t position) const {
     if (position < impl_->rewind_floors.at(sequence) || position > impl_->positions.at(sequence)) {
         return 0;
     }
-    const std::uint32_t swa_slack =
-        std::uint32_t(impl_->swa_ring) > impl_->cfg.sliding_window + impl_->options.draft_tokens
-            ? std::uint32_t(impl_->swa_ring) - impl_->cfg.sliding_window -
-                  impl_->options.draft_tokens
-            : 0;
-    const std::uint32_t tail_slack =
-        std::uint32_t(impl_->tail_ring) > impl_->cfg.index_kpool + impl_->options.draft_tokens
-            ? std::uint32_t(impl_->tail_ring) - impl_->cfg.index_kpool - impl_->options.draft_tokens
-            : 0;
-    return std::min(swa_slack, tail_slack);
+    const auto slack = [&](int ring, std::uint32_t window) {
+        const std::uint32_t used = window + impl_->verify_drafts();
+        return std::uint32_t(ring) > used ? std::uint32_t(ring) - used : 0;
+    };
+    return std::min(slack(impl_->swa_ring, impl_->cfg.sliding_window),
+                    slack(impl_->tail_ring, impl_->cfg.index_kpool));
 }
 
 bool Executor::rewind(std::uint32_t sequence, std::uint32_t tokens) {
@@ -3535,14 +3590,8 @@ bool Executor::rewind(std::uint32_t sequence, std::uint32_t tokens) {
     const std::uint32_t target = pos - tokens;
     if (tokens > rewind_reach(sequence, target)) { return false; }
     if (impl_->hasher != nullptr) {
-        auto& ledger = impl_->compressed_ledger.at(sequence);
-        if (ledger.size() < target) { return false; }
-        ledger.resize(target);
-        EngramHasher::History h{};
-        const std::uint32_t keep = impl_->cfg.engram.ngram_size - 1;
-        const std::size_t start  = ledger.size() > keep ? ledger.size() - keep : 0;
-        for (std::size_t i = start; i < ledger.size(); ++i) { h.push(ledger[i], keep); }
-        impl_->histories.at(sequence) = h;
+        impl_->histories.at(sequence) =
+            impl_->ledgers.at(sequence).rewind(target, impl_->cfg.engram.ngram_size - 1);
     }
     impl_->positions.at(sequence) = target;
     impl_->forget_state(sequence);
@@ -3592,7 +3641,7 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
     impl_->rewind_floors.at(sequence) = pos;
     impl_->image_floors.loaded(sequence);
     impl_->histories.at(sequence) = image.history;
-    impl_->compressed_ledger.at(sequence).clear();
+    impl_->ledgers.at(sequence).start(pos, image.history);
 }
 
 cudaStream_t Executor::head_stream() const noexcept { return impl_->stream; }

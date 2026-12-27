@@ -575,6 +575,24 @@ void check_disk_tier(const std::filesystem::path& root) {
         Store store;
         configure(store, 8, dir, true, "test-image3-other");
         check(store.images().empty(), "another profile's files are not indexed");
+        check(on_disk(dir) == 3, "and stay for the store of their profile");
+    }
+    {
+        // A run with a smaller context has no size for the longest image, which stays for the next
+        // run that has.
+        Store store;
+        ContextImageStoreOptions options;
+        options.host_budget  = 8 * kPage;
+        options.host_reserve = 4 * kPage;
+        options.disk_dir     = dir;
+        options.disk_budget  = 64 * kPage;
+        options.disk_restore = true;
+        store.configure(
+            options, "test-image3-profile",
+            [](std::uint32_t position) { return position > 250 ? 0 : image_bytes(position); }, {});
+        store.pin_reserve();
+        check(store.images().size() == 2 && on_disk(dir) == 3,
+              "an image past the run's context is not indexed and stays on disk");
     }
 }
 
@@ -1358,6 +1376,93 @@ void check_identity(const std::filesystem::path& root) {
     }
 }
 
+// An image that keeps an n-gram history comes back with it from the disk tier.
+void check_history(const std::filesystem::path& root) {
+    struct Image {
+        std::uint32_t position = 0;
+
+        struct {
+            std::int32_t ids[8] = {};
+            std::uint32_t count = 0;
+        } history;
+    };
+
+    using Codec           = ninfer::runtime::HistoryImageHeader<Image>;
+    using Histored        = ContextImageStore<Image, Codec>;
+    const auto dir        = root / "history";
+    const auto a          = prompt(100);
+    const auto configured = [&](Histored& store, bool write = true) {
+        ContextImageStoreOptions options;
+        options.host_budget  = 8 * kPage;
+        options.host_reserve = 4 * kPage;
+        options.disk_dir     = dir;
+        options.disk_budget  = 64 * kPage;
+        options.disk_restore = true;
+        options.disk_write   = write;
+        store.configure(options, "test-history-profile", image_bytes, {});
+        store.pin_reserve();
+    };
+    Image saved{.position = 100};
+    for (int i = 0; i < 5; ++i) { saved.history.ids[i] = 7000 + i; }
+    saved.history.count = 5;
+    {
+        Histored store;
+        configured(store);
+        Histored::Lineage lineage;
+        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, lineage,
+                        [&](std::span<std::byte* const> pages, std::size_t bytes, std::size_t at) {
+                            for (; at < pages.size(); ++at) { std::memset(pages[at], 1, bytes); }
+                            return saved;
+                        });
+        (void)store.spill_to_disk();
+    }
+    {
+        // A record of the same profile without a history, as another version wrote it.
+        ContextImageStore<Image> plain;
+        ContextImageStoreOptions options;
+        options.host_budget  = 8 * kPage;
+        options.host_reserve = 4 * kPage;
+        options.disk_dir     = dir;
+        options.disk_budget  = 64 * kPage;
+        plain.configure(options, "test-history-profile", image_bytes, {});
+        plain.pin_reserve();
+        ContextImageStore<Image>::Lineage lineage;
+        (void)plain.put(prompt(200), {}, PrefixReusePath::PrivateEndpoint, 200, lineage,
+                        [&](std::span<std::byte* const> pages, std::size_t bytes, std::size_t at) {
+                            for (; at < pages.size(); ++at) { std::memset(pages[at], 2, bytes); }
+                            return Image{.position = 200};
+                        });
+        (void)plain.spill_to_disk();
+        check(on_disk(dir) == 2, "another version's record lies beside the image");
+    }
+    {
+        Histored store;
+        configured(store, false);
+        check(store.images().size() == 1 && on_disk(dir) == 2, "a read-only tier removes no file");
+    }
+    Histored store;
+    configured(store);
+    check(store.images().size() == 1 && on_disk(dir) == 1,
+          "the scan removes the record it cannot read and keeps the image");
+    Histored::Lineage lineage;
+    std::optional<Image> back;
+    (void)store.load(
+        a, {}, lineage,
+        [&](const Image& image, std::span<std::byte* const>, std::size_t) { back = image; });
+    check(back && back->position == 100 && back->history.count == 5 &&
+              std::memcmp(back->history.ids, saved.history.ids, sizeof(saved.history.ids)) == 0,
+          "an image comes back from the disk tier with its n-gram history");
+
+    std::vector<std::byte> extra;
+    Codec::write(saved, extra);
+    Image image;
+    check(!Codec::read({}, image) && !Codec::read(std::span(extra).first(extra.size() - 1), image),
+          "a record without a whole history is refused");
+    saved.history.count = 9;
+    Codec::write(saved, extra);
+    check(!Codec::read(extra, image), "a history longer than its ids is refused");
+}
+
 int main() {
     int count                   = 0;
     const cudaError_t count_err = cudaGetDeviceCount(&count);
@@ -1386,6 +1491,7 @@ int main() {
         check_cache_file(root);
         check_sharing(root);
         check_identity(root);
+        check_history(root);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         ++failures;

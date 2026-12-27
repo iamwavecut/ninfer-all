@@ -31,6 +31,7 @@ namespace ninfer::runtime {
 
 struct MuseGlimmerInstance {
     static constexpr auto family = "muse_glimmer";
+    static constexpr bool kFloat16Cache = true;
     using Executor               = models::muse_glimmer::Executor;
     using Snapshot               = models::muse_glimmer::SequenceSnapshot;
     using Image                  = models::muse_glimmer::SequenceImage;

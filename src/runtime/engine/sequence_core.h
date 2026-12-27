@@ -21,8 +21,19 @@
 namespace ninfer::runtime {
 
 
-// A model with a sequence per slot and explicit checkpoints. The two instantiations share
-// admission, caching, verification and publication. Only the executor mutates sequence state.
+// A model with a sequence per slot and explicit checkpoints. The families share admission, caching,
+// verification and publication; only the executor mutates sequence state.
+//
+// An Instance names its Executor, Snapshot, Image and Piece types and holds the model, the frontend
+// and the executor. What a family does beyond the common part, the core finds by what it declares:
+// an executor's optional calls (images, LoRA scales, shared context rows, one of the forms of
+// draft(), can_draft()), and of the Instance
+//   ImageHeader       the codec of an image's fields past its position,
+//   kFloat16Cache     both unquantized KV options store binary16,
+//   kCopyDrafts       the drafts of a context lookup's copy where --lookup-draft-tokens gives none,
+//   kDraftConfidence  its drafter estimates the chance that a draft is right, and a round verifies
+//                     drafts while that is at least this (--draft-confidence sets another floor),
+//   kDraftsWholeBlock its drafter's pass costs the same however few drafts a round asks for.
 template <class Instance>
 class SequenceCore {
 public:

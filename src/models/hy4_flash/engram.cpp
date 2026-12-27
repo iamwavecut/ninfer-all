@@ -277,6 +277,23 @@ void EngramHasher::History::push(std::int32_t compressed_id, std::uint32_t keep)
     }
 }
 
+void EngramHasher::Ledger::start(std::uint32_t position, const History& history) {
+    base   = position;
+    before = history;
+    ids.clear();
+}
+
+EngramHasher::History EngramHasher::Ledger::rewind(std::uint32_t position, std::uint32_t keep) {
+    if (position < base || position - base > ids.size()) {
+        throw std::logic_error("Hy4-Flash: a rewind past the ids its Engram ledger holds");
+    }
+    ids.resize(position - base);
+    History out             = before;
+    const std::size_t first = ids.size() > keep ? ids.size() - keep : 0;
+    for (std::size_t i = first; i < ids.size(); ++i) { out.push(ids[i], keep); }
+    return out;
+}
+
 void EngramHasher::rows(History& history, std::span<const std::int32_t> tokens, std::uint64_t* out,
                         std::uint8_t* valid, bool advance) const {
     History local = history;
