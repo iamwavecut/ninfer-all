@@ -616,9 +616,9 @@ cache and its rounds):
   one for the model's experts a block: the release's, recorded on summaries of four corpora and on
   chat, code and reasoning requests, or the [Coder build's](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html#coder-build), recorded on 48 coding,
   agent and reasoning requests).
-- **CPU share.** With host experts, CPU threads compute a share of a decode or verification
-  call's misses from the pinned copy while the GPU copies and runs the rest
-  ([below](#the-cpu-share)). Prompt chunks and spans copy every miss.
+- **CPU share.** With host experts, CPU threads compute a share of the misses of a decode or
+  verification call, or of a prompt step of up to 64 tokens, from the pinned copy while the GPU copies
+  and runs the rest ([below](#the-cpu-share)). Longer prompt chunks and spans copy every miss.
 
 ## The CPU share
 
@@ -648,7 +648,9 @@ own:
   with three quarters of them and 17.2 with half. So `auto` copies every miss of disk experts; a
   share below `1` still gives the CPU its part.
 
-A call on the matrix kernel and every prompt chunk of more than 64 tokens copy every miss.
+A call on the matrix kernel and every prompt chunk of more than 64 tokens copy every miss. On an RTX
+3090 the first token after a prompt of 32 tokens came after 544 instead of 809 ms with shared misses
+([short prompts](https://iamwavecut.github.io/ninfer-all/docs/deepseek-results.html#short-prompts-with-experts-in-ram)).
 
 ## The Engram table
 
