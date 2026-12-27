@@ -19,7 +19,7 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
 - **The weights stay the GGUF's blocks.** Every matrix keeps its ggml format (UD-Q4_K_XL mixes Q8_0,
   Q6_K, Q5_K, Q4_K, IQ4_XS and IQ3_S), imported row for row without requantization and multiplied by
   the GGUF kernels: vector kernels for up to eight tokens and, for host or disk experts the device
-  cache does not hold entirely, for decode and verification calls of 9 to 64 while the CPU computes
+  cache does not hold entirely, for decode and verification calls and short prompts of 9 to 64 while the CPU computes
   a share of the misses (the default), otherwise where they are no slower ([GGUF
   products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)), integer matrix kernels for prompt chunks and other
   wider calls, the expert products over the routed experts only. The router, norms and sinks are
@@ -537,19 +537,24 @@ rounds and the growing KV):
 - **Prompt spans.** A longer prompt runs up to eight chunks block by block, as on
   [Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#expert-residency), so each block's missing experts cross the bus once a span;
   the outputs equal chunk-by-chunk. A span of 16,384 tokens keeps 192 MiB of rows between blocks.
+- **Short prompts.** With the experts in RAM a prompt step of up to 64 tokens shares its misses with
+  the CPU as a decode call does, as on [Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#expert-residency). On an RTX 3090 (370 W, PCIe 4.0
+  x16) a prompt of 16 tokens answered after 30 ms instead of 43 and one of 64
+  after 55 instead of 117; with `--expert-cache-mib 3072` after 93 and 211 instead of 238 and 486
+  (medians of four texts, one request, December 27, 2026; "instead" is release 2026-12-26.21).
 - **Cache.** `--expert-cache-mib` (default: what is free after startup) holds the experts decode
   routes most, filled at startup from a routing profile (`--expert-profile`, else the built-in
   Flint profile recorded on coding, chat and reasoning requests). `0` keeps the banks only. A
   slot takes the room of its layer's largest expert, from 1.6 to 2.5 MiB with the layer's formats,
   and each layer gets about as many slots: on a 24 GB card the 19.3 GiB cache holds 10,564 of the
   12,032 routed experts.
-- **CPU share.** Of a decode or verification call's misses, CPU threads compute a share from the
-  stored blocks while the GPU copies and runs the rest (`--expert-dma-share`, `auto` by default;
+- **CPU share.** Of the misses of a decode or verification call or a short prompt, CPU threads
+  compute a share from the stored blocks while the GPU copies and runs the rest (`--expert-dma-share`, `auto` by default;
   `--expert-cpu-threads`). The CPU computes SwiGLU over the [gate; up] rows, the BF16 middle
   quantized as q8_1 and the down rows as the GPU's vector kernels do, into the same 2^-32
-  fixed-point sums, so outputs do not depend on the split. A decode or verification call of 9 to 64
-  tokens has a CPU share when its experts take the vector kernels ([GGUF
-  products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)); a call on the matrix kernel and every prompt chunk use the GPU.
+  fixed-point sums, so outputs do not depend on the split. A call of 9 to 64 tokens (decode,
+  verification or a short prompt) has a CPU share when its experts take the vector kernels ([GGUF
+  products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)); a call on the matrix kernel and every wider prompt chunk use the GPU.
 - **Disk reads.** `--expert-mirror` spreads disk experts' reads over a second drive and
   `--expert-direct` lets the drive write them into device memory
   ([disk expert reads](https://iamwavecut.github.io/ninfer-all/docs/expert-disk-reads.html)).

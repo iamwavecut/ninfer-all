@@ -313,7 +313,8 @@ struct Core : Products {
     // A prompt step (prompt_step()): one chunk, or a span of up to kSpanChunks of them that run
     // layer by layer: with host or disk experts, so that a layer's missing experts cross the bus
     // once for the span, and with device experts beside 12-bit matrices, decoded once for it
-    // (coded_span()). Every chunk computes the bits it would alone.
+    // (coded_span()). Every chunk computes the bits it would alone, except a last one that alone
+    // runs as two calls (prompt()).
     static constexpr std::uint32_t kSpanChunks = 8;
     std::uint32_t span_tokens                  = 0;
     // Beside an elastic expert cache the workspace and residual rows of kept_tokens stay reserved,
@@ -845,7 +846,7 @@ struct Core : Products {
                 pools > 1 ? shared_pool_threads(pools, options.expert_cpu_threads)
                           : std::vector<std::uint32_t>{options.expert_cpu_threads};
             if (dma_share < 1) {
-                const int most              = (kernels::grouped_pairs - 1) / routes;
+                const int most = std::max(kSharedTokens, narrow_tokens());
                 cpu_experts = std::make_unique<CpuExperts>(latent, width, routes, model.tiled,
                                                            bank_formats());
                 transport.cpu.products      = cpu_experts.get();
@@ -862,7 +863,7 @@ struct Core : Products {
                 ExpertDeliveryOptions peer = transport;
                 peer.cpu                   = {};
                 if (dma_share < 1 && threads[r] != 0) {
-                    const int most       = (kernels::grouped_pairs - 1) / routes;
+                    const int most = std::max(kSharedTokens, narrow_tokens());
                     peers[r].cpu = std::make_unique<CpuExperts>(latent, width, routes, model.tiled,
                                                                 bank_formats());
                     peer.cpu.products      = peers[r].cpu.get();
@@ -1919,6 +1920,40 @@ struct Core : Products {
     // A call whose pairs run one by one, in two stages around the transfer of missing experts.
     bool narrow(int n) const { return n * routes < kernels::grouped_pairs; }
 
+    // The most tokens of a call that leaves a share of its missing experts to the CPU.
+    static constexpr int kSharedTokens = 64;
+
+    // The longest prompt step that runs as two of them, the rest first. With 29% of the experts in
+    // the cache of an RTX 3090 on PCIe 4.0 x16 a prompt of 128 tokens took 340 ms in two calls
+    // against 716 in one; with 45% on an RTX PRO 4500 Blackwell on PCIe 5.0 x16 it took 243 against
+    // 282, but one of 192 took 379 in three against 332.
+    static constexpr std::size_t kSharedPrompt = 128;
+
+    // A call in the two stages of a narrow one, a wider one narrow_tokens() tokens a launch: a
+    // short prompt or the verifications of several requests then bring only the experts they route
+    // to, less the CPU's share, instead of whole blocks.
+    bool staged(int n) const { return narrow(n) || (n <= kSharedTokens && shares_misses()); }
+
+    int narrow_tokens() const { return (kernels::grouped_pairs - 1) / routes; }
+
+    // Whether CPU threads compute experts from host memory and a device's cache holds less than
+    // half of those its delivery serves. With more of them cached, or with disk experts, whose
+    // reads take the time, such calls were no faster after a cached history.
+    bool shares_misses() const {
+        if (!cpu_experts || model.expert_residency() != ExpertResidency::Host) { return false; }
+        const auto lacks = [&](const ExpertDelivery& from, std::size_t held) {
+            return 2 * std::size_t(from.memory().cache_slots) < held * model.banks.size();
+        };
+        if (peers.empty()) { return lacks(*delivery, std::size_t(experts)); }
+        for (std::size_t r = 0; r < peers.size(); ++r) {
+            const auto& from = r == 0 ? delivery : peers[r].delivery;
+            if (from && lacks(*from, std::size_t(ranges[r].second - ranges[r].first))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     void route(const Layer& l, const B* in, B* down, int n) {
         auto* ids  = static_cast<int*>(indices.p);
         auto* gate = static_cast<float*>(router.p);
@@ -1944,26 +1979,33 @@ struct Core : Products {
         if (delivery) {
             const ExpertDelivery::Input input{down, CpuExperts::input_bytes(latent, n)};
             call = delivery->begin(l.bank, held, n * routes, stream,
-                                   cpu_experts && narrow(n)
+                                   cpu_experts && staged(n)
                                        ? std::span(&input, 1)
                                        : std::span<const ExpertDelivery::Input>());
         }
     }
 
     // The product rows of a call's pairs whose experts `from` holds (`count` of them, which `ids`
-    // number): a narrow call's in two stages around the transfer of the missing experts.
+    // number): a staged call's in two stages around the transfer of the missing experts.
     void held_products(const Layer& l, ExpertDelivery& from, const ExpertDelivery::Call& c,
                               int count, const int* ids, const B* x, B* intermediate, B* products,
                               void* workspace, int n, cudaStream_t on) {
         const auto table = from.tables(l.bank);
-        if (narrow(n)) {
+        if (staged(n)) {
             const auto stage = [&](const int* which) {
-                if (l.gguf()) {
-                    kernels::gguf_experts<G>(l, table, count, which, x, intermediate, products,
-                                             workspace, n, routes, on);
-                } else {
-                    kernels::narrow_experts<G>(l, table, count, which, x, intermediate, products, n,
-                                               routes, on);
+                for (int first = 0; first < n; first += narrow_tokens()) {
+                    const int tokens        = std::min(narrow_tokens(), n - first);
+                    const std::int64_t pair = std::int64_t(first) * routes;
+                    const auto run          = [&](auto&& experts_of, auto... space) {
+                        experts_of(l, table, count, which + pair, x + std::int64_t(first) * latent,
+                                   intermediate + pair * width, products + pair * latent, space...,
+                                   tokens, routes, on);
+                    };
+                    if (l.gguf()) {
+                        run(kernels::gguf_experts<G>, workspace);
+                    } else {
+                        run(kernels::narrow_experts<G>);
+                    }
                 }
             };
             stage(c.cached_ids);
@@ -2010,9 +2052,10 @@ struct Core : Products {
             // A narrow call's input reaches the CPU's share of its misses, whose rows join the
             // part before the reply (the other devices' pairs' rows there are not read).
             const ExpertDelivery::Input in{input, CpuExperts::input_bytes(latent, n)};
-            const auto c = peer.delivery->begin(
-                l.bank, mine, std::uint32_t(pairs), peer.stream,
-                peer.cpu && narrow(n) ? std::span(&in, 1) : std::span<const ExpertDelivery::Input>());
+            const auto c = peer.delivery->begin(l.bank, mine, std::uint32_t(pairs), peer.stream,
+                                                peer.cpu && staged(n)
+                                                    ? std::span(&in, 1)
+                                                    : std::span<const ExpertDelivery::Input>());
             held_products(l, *peer.delivery, c, int(last - first), mine,
                           reinterpret_cast<const B*>(input), peer.products(),
                           static_cast<B*>(exchange->part(r)), peer.grouping(), n, peer.stream);
@@ -2612,6 +2655,19 @@ struct Core : Products {
         return trail_at(s.trail_offset);
     }
 
+    // A prompt step: where its calls share their misses, one of more than kSharedTokens and up to
+    // kSharedPrompt tokens as two calls.
+    void prompt(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t first = 0) {
+        const auto& seq = sequences.at(slot);
+        const auto call = std::size_t(kSharedTokens);
+        if (input.size() > call && input.size() <= kSharedPrompt && rows <= call &&
+            seq.next_image == seq.items.size() && shares_misses()) {
+            step(slot, input.first(input.size() - call), 0);
+            input = input.last(call);
+        }
+        step(slot, input, rows, first);
+    }
+
     void step(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t first = 0,
               bool verifies = false) {
         auto& seq = sequences.at(slot);
@@ -3137,7 +3193,7 @@ std::array<std::uint64_t, 2> Executor::lora_key(std::uint32_t slot) const {
 void Executor::forward(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t) {
     (*impl_)([&](auto& p) {
         p.prompting = true;
-        p.step(slot, input, rows);
+        p.prompt(slot, input, rows);
         p.prompting = false;
     });
 }
@@ -3163,7 +3219,7 @@ void Executor::forward_branches(std::uint32_t slot, Tokens input, Indices length
         const auto sealed = s.sealed;
         std::uint32_t row = 0;
         for (auto n : lengths) {
-            p.step(slot, input.first(n), 1, row++);
+            p.prompt(slot, input.first(n), 1, row++);
             p.copy(p.branch, s.recurrence);
             if (p.sealed_kv) { p.copy(p.branch_edges, s.edges, s.edges.bytes); }
             s.position = at;
@@ -3184,7 +3240,7 @@ void Executor::forward_pieces(std::span<const Piece> pieces) {
         std::uint32_t row = 0;
         p.prompting       = true;
         for (const auto& piece : pieces) {
-            p.step(piece.sequence, piece.tokens, piece.logits ? 1 : 0, row);
+            p.prompt(piece.sequence, piece.tokens, piece.logits ? 1 : 0, row);
             row += piece.logits;
         }
         p.prompting = false;

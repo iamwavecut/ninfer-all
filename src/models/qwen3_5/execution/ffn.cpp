@@ -294,10 +294,12 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
         delivery.check();
         // A decode or verification call (the Verify phase) of experts that can miss runs Small-T
         // up to 64 columns: its cached pairs start while the misses arrive, the CPU taking a share.
+        // So does a prompt call that narrow, where the CPU does so from host memory.
         ops::detail::sparse_moe_stream(hidden, moe->weights, residual, delivery,
                                        experts->local_layer(moe->delivery_layer), workspace, stream,
                                        mtp ? 0.0F : experts->route_bias(verify),
-                                       verify && experts->can_miss(moe->delivery_layer));
+                                       (verify || experts->shares_prompts(moe->delivery_layer)) &&
+                                           experts->can_miss(moe->delivery_layer));
         return;
     }
     if (const auto* moe = std::get_if<ops::SparseMoeWeights>(&parameters)) {

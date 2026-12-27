@@ -16,6 +16,7 @@
 #include <iostream>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace ninfer::test {
@@ -87,6 +88,57 @@ int prompt_span_check(Executor& executor, std::uint32_t history, std::uint32_t c
                   << (spanned.decoded == chunked.decoded ? "equal" : "differ") << ", copied "
                   << (spanned.copied >> 20) << " MiB against " << (chunked.copied >> 20)
                   << " MiB chunk by chunk\n";
+    }
+    return failures;
+}
+
+// Prompts of 9 to 100 tokens on a family executor with host experts: the CPU computes a
+// share of the experts the cache lacks, as in a decode step. The logit row and the decode step
+// after it are the same bits with every missing expert on the CPU and with nine of ten copied to
+// the device, in an empty cache and beside what other prompts left in it. `make(share)` gives an
+// executor that copies `share` of the missing experts; one exists at a time.
+template <typename Make>
+int short_prompt_check(Make&& make) {
+    int failures = 0;
+    const std::array<std::uint32_t, 5> lengths{9, 17, 33, 64, 100};
+    const std::int32_t next = wide_tokens(1, 302)[0];
+    const auto run          = [&](float share) {
+        auto executor = make(share);
+        std::vector<std::vector<float>> rows;
+        const auto read = [&](std::uint32_t length) {
+            executor->reset(0);
+            executor->forward(0, wide_tokens(length, 500 + length), 1);
+            rows.push_back(shared_logits(*executor, 1)[0]);
+            const std::array<std::uint32_t, 1> row{0};
+            executor->decode(row, std::span<const std::int32_t>(&next, 1));
+            rows.push_back(shared_logits(*executor, 1)[0]);
+        };
+        for (const std::uint32_t length : lengths) { read(length); }
+        for (std::size_t i = lengths.size(); i-- > 0;) { read(lengths[i]); }
+        const auto stats = executor->expert_stats();
+        std::cout << "short prompts, " << share << " of the misses copied: " << stats.cpu_experts
+                  << " experts on the CPU, " << (stats.copied_bytes >> 20) << " MiB copied\n";
+        return std::pair{std::move(rows), stats.cpu_experts};
+    };
+    const auto [cpu, most]     = run(0.0F);
+    const auto [copied, fewer] = run(0.9F);
+    const auto expect          = [&](bool ok, const std::string& what) {
+        if (!ok) {
+            std::cerr << "FAIL " << what << '\n';
+            ++failures;
+        }
+    };
+    expect(most > fewer && fewer > 0, "the CPU computes the share it is given");
+    for (std::size_t i = 0; i < lengths.size(); ++i) {
+        const std::string what = "a prompt of " + std::to_string(lengths[i]) + " tokens";
+        const std::size_t back = 2 * (2 * lengths.size() - 1 - i);
+        for (std::size_t j = 0; j < 2; ++j) {
+            const auto& first = cpu[2 * i + j];
+            expect(first == copied[2 * i + j] && first == cpu[back + j] &&
+                       first == copied[back + j],
+                   what + (j == 0 ? ": the same logits" : ": the same decode step") +
+                       " for either share and in any cache");
+        }
     }
     return failures;
 }

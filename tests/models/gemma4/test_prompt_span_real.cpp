@@ -15,6 +15,8 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -45,9 +47,14 @@ int main() {
     if (const char* mib = std::getenv("NINFER_SPAN_CACHE_MIB")) {
         options.expert_cache_bytes = std::stoull(mib) << 20;
     }
-    models::gemma4::Executor executor(*model, device, options);
-    executor.warm_up();
-    const int failures = test::prompt_span_check(executor, history, options.prefill_chunk);
+    const auto make = [&](std::optional<float> share) {
+        options.expert_dma_share = share;
+        auto executor = std::make_unique<models::gemma4::Executor>(*model, device, options);
+        executor->warm_up();
+        return executor;
+    };
+    int failures = test::prompt_span_check(*make({}), history, options.prefill_chunk);
+    if (load.experts == ExpertResidency::Host) { failures += test::short_prompt_check(make); }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " Gemma prompt spans\n";
     return failures == 0 ? 0 : 1;
 }

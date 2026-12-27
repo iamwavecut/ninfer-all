@@ -17,6 +17,8 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -48,9 +50,14 @@ int main() {
         options.expert_cache_bytes = std::stoull(mib) << 20;
     }
     options.kv_cache = test::kv_from_env();
-    models::inkling2::Executor executor(*model, device, options);
-    executor.warm_up();
-    const int failures = test::prompt_span_check(executor, history, options.prefill_chunk);
+    const auto make  = [&](std::optional<float> share) {
+        options.expert_dma_share = share;
+        auto executor = std::make_unique<models::inkling2::Executor>(*model, device, options);
+        executor->warm_up();
+        return executor;
+    };
+    int failures = test::prompt_span_check(*make({}), history, options.prefill_chunk);
+    if (load.experts == ExpertResidency::Host) { failures += test::short_prompt_check(make); }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " Inkling prompt spans\n";
     return failures == 0 ? 0 : 1;
 }

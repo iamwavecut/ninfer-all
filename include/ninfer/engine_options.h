@@ -569,18 +569,18 @@ struct ModelSuspendOptions {
     bool where_supported = false;
 };
 
-// Host and disk experts: how a decode or verification call gets the routed experts the device
-// cache lacks. The GPU copies a share of them and the CPU computes the rest: for GGUF banks
-// (Flash-Next, Gemma 4, Flint) and Qwen3.5/3.6 MoE experts the GPU's results bit for bit, for
-// Flash-Next native banks different numerical results (and concurrency one).
+// Host and disk experts: how a decode or verification call, or with host experts a prompt call of up
+// to 64 tokens, gets the routed experts the device cache lacks. The GPU copies a share of them and the CPU computes the
+// rest: for GGUF banks (Flash-Next, Gemma 4, Flint) and Qwen3.5/3.6 MoE experts the GPU's results
+// bit for bit, for Flash-Next native banks different numerical results (and concurrency one).
 struct HybridExpertOptions {
     // Experimental routing override for all placements, including device-only models.
     std::optional<std::uint32_t> experts_per_token;
     bool token_alpha = false; // Qwen MoE: normalize by the trained choices' mass
-    // Host or disk experts: the share 0..1 of a decode or verification call's missing experts the
-    // GPU copies; the CPU computes the rest. Unset (default): where the CPU's products are the
-    // GPU's bit for bit (GGUF and Qwen3.5/3.6 MoE experts), each call splits its misses by
-    // measured CPU and bus times; Flash-Next native experts copy every miss.
+    // Host or disk experts: the share 0..1 of such a call's missing experts the GPU copies; the CPU
+    // computes the rest. Unset (default): where the CPU's products are the GPU's bit for bit (GGUF
+    // and Qwen3.5/3.6 MoE experts), each call splits its misses by measured CPU and bus times;
+    // Flash-Next native experts copy every miss.
     std::optional<float> dma_share;
     std::uint32_t cpu_threads = 0; // automatic (cpu_spin_pool.h), or 1..256 within Windows affinity
     // GGUF banks: copy missing experts into device staging while the cached ones run (staged), or

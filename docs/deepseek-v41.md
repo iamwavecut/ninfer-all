@@ -622,7 +622,7 @@ cache and its rounds):
 
 ## The CPU share
 
-A decode or verification call of up to eight tokens, or one of 9 to 64 tokens whose
+A call of up to eight tokens, or one of 9 to 64 tokens (decode, verification or, with host experts, a short prompt) whose
 experts take the vector kernels ([GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)), leaves
 part of its missing experts to CPU threads, which compute them from
 the stored blocks while the GPU copies and runs the rest; the GPU then adds the CPU's sums to its
@@ -648,7 +648,7 @@ own:
   with three quarters of them and 17.2 with half. So `auto` copies every miss of disk experts; a
   share below `1` still gives the CPU its part.
 
-A call on the matrix kernel and every prompt chunk copy every miss.
+A call on the matrix kernel and every prompt chunk of more than 64 tokens copy every miss.
 
 ## The Engram table
 
