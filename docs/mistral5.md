@@ -982,6 +982,44 @@ With `--vision` the same two cards described a picture correctly, and the long p
 because the image encoder takes room from the prompt. Disk experts are not yet tested with Flash. The
 [Convert](#convert) command converts Flash's release folder the same way.
 
+## OrbitQuant STQ
+
+An [OrbitQuant](https://github.com/iamwavecut/OrbitQuant) calibration of Mistral's release puts every matrix of the text model, the
+vision tower and the MTP block in [STQ trellis tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles)
+with rotated INT8 inputs. The release has its routed experts in MXFP4 and no BF16 original of them, so
+the calibration starts from those values. The experts take 1.5 to 4 bits by importance, 2.5 on average; the other matrices of the text model take
+5 bits, the tower 6 and the MTP block's experts 2.5. The file is 33.9 GB ([2.5 bits](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-OrbitQuant-STQ-2.5bit-NInfer-all)), the MXFP4 one 61.1 GB.
+
+**Accuracy.** KL divergence from the release on 108 answers that the model wrote (139,972 tokens, contexts of up to
+7,704), December 27, 2026, in PyTorch with each version's own weights. The STQ row includes the INT8 inputs; the GGUFs ran with
+unrounded inputs. The STQ matrices were calibrated on other answers of the same model, which favours them here:
+
+| Version | Text model | KL | Same first choice |
+|---|---:|---:|---:|
+| GSQ-RCO IQ2_XS | 31.1 GB | 0.1138 | 88.3 % |
+| **OrbitQuant STQ, 2.5 bits** | **31.5 GB** | **0.0349** | **94.2 %** |
+| GSQ-RCO IQ2_S | 34.0 GB | 0.0717 | 90.9 % |
+| GSQ-RCO IQ3_XXS | 37.0 GB | 0.0519 | 92.2 % |
+
+NInfer gives the answers a loss of 0.5546 nats a token, PyTorch 0.5537 and the release 0.5234. Text that the model did not write and task benchmarks were not measured.
+A picture was described correctly, and the perplexity of 38,826 tokens is the same bit for bit with the experts in host memory and on disk.
+
+**Speed.** One RTX 4090 at its default 450 W (PCIe 4.0 x16, driver 615.71.09), `ninfer-serve` with the experts in host memory,
+65,536 tokens of context, no `--vision` and greedy requests with 256 new tokens, the slower of two runs, December 27, 2026:
+
+| Build | Drafts | GPU memory | First token, 4,100 tokens | Prompt tok/s | Decode tok/s | First token, 64,000 tokens | Prompt tok/s | Decode tok/s | Story, tok/s | Code, tok/s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| OrbitQuant STQ, 2.5 bits | default | 23.1 GiB | 0.92 s | 4,439 | 168.1 | 10.3 s | 6,215 | 188.6 | 178.3 | 201.4 |
+| OrbitQuant STQ, 2.5 bits | none | 23.1 GiB | 0.92 s | 4,463 | 127.1 | 9.5 s | 6,725 | 122.4 | 130.9 | 127.2 |
+| MXFP4 release | default | 23.1 GiB | 1.41 s | 2,909 | 107.6 | 9.4 s | 6,803 | 99.1 | 111.1 | 130.0 |
+| MXFP4 release | none | 23.1 GiB | 1.24 s | 3,288 | 102.6 | 9.3 s | 6,913 | 103.1 | 109.0 | 102.7 |
+
+With one request at a time the STQ file decodes 55 to 90 % faster than the MXFP4 one with drafts and 19 to 24 % faster without, because a miss copies fewer bytes and the device cache holds more experts.
+The first token after 64,000 tokens comes later with drafts, 10.3 s against 9.4 s.
+
+The experts take 26.4 GiB of host memory instead of 44.6. [`nemochonk-nano-stq-host.ini`](https://github.com/iamwavecut/ninfer-all/blob/master/configs/nemochonk-nano-stq-host.ini)
+starts the server that way. `--tensor-parallel` divides the experts by whole experts: two parts on one card gave the same perplexity bit for bit; two cards were not tested.
+
 ## Convert
 
 Use a complete local copy of the Nano Preview release with `params.json`, `tekken.json`,
@@ -1063,6 +1101,16 @@ ISTA-DASLab's IQ3_S beside the MXFP4 artifact on RTX 4090 cards (450 W, PCIe 4.0
 The MXFP4 artifact does not fit two cards of 24 GB. A greedy answer to a short prompt was the same with the
 experts of IQ3_S on two cards, in host memory and on disk, with MTP and without it. Over 14,211 tokens
 of Wikipedia text its perplexity is 5.143, that of the MXFP4 artifact 4.941.
+
+### From OrbitQuant
+
+The matrices of an [OrbitQuant](https://github.com/iamwavecut/OrbitQuant) calibration take the place of the recipe's
+([names and layout of the folder](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#stq-matrices-from-an-orbitquant-calibration)):
+
+```bash
+python3.11 -m tools.convert --model /models/NemoChonk-Nano-95B-A7B-Preview --recipe mistral5_mxfp4 --device cpu \
+  --source orbitquant=/path/to/Nano-orbitquant --name NemoChonk-Nano-95B-A7B-OrbitQuant-STQ-2.5bit --out NemoChonk-Nano-95B-A7B-OrbitQuant-STQ-2.5bit-ninferall-v4.ninfer
+```
 
 ### Edited releases
 
