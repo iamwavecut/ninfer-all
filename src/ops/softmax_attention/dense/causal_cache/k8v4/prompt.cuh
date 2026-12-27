@@ -160,6 +160,8 @@ struct K8V4PromptCodec {
     }
 };
 
+// A block of 64 query rows against one of 32, in hundredths of its time.
+inline constexpr int kCausalPromptK8V4WidePercent = 147;
 inline constexpr int kCausalPromptK8V4Quant64SmemBytes =
     causal_prompt_quant64_smem_bytes<K8V4PromptCodec::kRawBytes>();
 static_assert(kCausalPromptK8V4Quant64SmemBytes >=

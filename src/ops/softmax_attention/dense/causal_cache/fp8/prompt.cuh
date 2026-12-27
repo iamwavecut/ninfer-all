@@ -141,6 +141,8 @@ struct Fp8PromptCodec {
     }
 };
 
+// A block of 64 query rows against one of 32, in hundredths of its time.
+inline constexpr int kCausalPromptFp8WidePercent = 141;
 inline constexpr int kCausalPromptFp8Quant64SmemBytes =
     causal_prompt_quant64_smem_bytes<Fp8PromptCodec::kRawBytes>();
 

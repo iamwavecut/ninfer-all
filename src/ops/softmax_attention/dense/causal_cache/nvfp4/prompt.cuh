@@ -142,6 +142,8 @@ struct Nvfp4PromptCodec {
     }
 };
 
+// A block of 64 query rows against one of 32, in hundredths of its time.
+inline constexpr int kCausalPromptNvfp4WidePercent = 159;
 inline constexpr int kCausalPromptNvfp4Quant64SmemBytes =
     causal_prompt_quant64_smem_bytes<Nvfp4PromptCodec::kRawBytes>();
 static_assert(kCausalPromptNvfp4Quant64SmemBytes >=
