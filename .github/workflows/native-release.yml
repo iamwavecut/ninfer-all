@@ -17,16 +17,6 @@ on:
         type: choice
         options: [all, linux, windows]
         default: all
-      windows_phase:
-        description: Windows phase (package restores all required object shards from HF)
-        type: choice
-        options: [full, package]
-        default: full
-      windows_package_shards:
-        description: Windows object jobs per Toolkit to restore for a package retry (0 uses the aggregate alone)
-        type: choice
-        options: ['0', '2', '4', '8']
-        default: '8'
       linux_runner:
         description: Linux runner (configured takes the temporary runner while one is free, see NINFER_LINUX_RUNNER; it must already provide Debian 13)
         type: choice
@@ -47,47 +37,21 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/master' || github.event_name == 'workflow_dispatch' && !inputs.publish }}
 
 jobs:
-  changes:
-    name: Native inputs changed
-    runs-on: ubuntu-24.04
-    outputs:
-      images: ${{ steps.images.outputs.images }}
-      objects: ${{ steps.compare.outputs.objects }}
-      shards: ${{ steps.compare.outputs.shards }}
-      shard_count: ${{ steps.compare.outputs.shard_count }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 2
-      - uses: actions/setup-python@v7
-        with:
-          python-version: '3.11'
-      - id: compare
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: .github/scripts/build-inputs.sh --native >> "$GITHUB_OUTPUT"
-
-      - id: images
-        env:
-          GH_TOKEN: ${{ github.token }}
-          FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
-        run: .github/scripts/linux-toolchain.sh resolve >> "$GITHUB_OUTPUT"
-
   checks:
-    needs: changes
     uses: ./.github/workflows/build-workflow-checks.yml
 
   # The builds do not wait for the checks; publication does.
   validate:
-    needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     # Listing draft releases, whose tags reserve daily numbers, needs write access.
     permissions:
       contents: write
       actions: read
+      packages: read
     outputs:
       version: ${{ steps.version.outputs.version }}
+      images: ${{ steps.images.outputs.images }}
       linux_runner: ${{ steps.runner.outputs.label }}
     steps:
       - uses: actions/checkout@v7
@@ -112,6 +76,11 @@ jobs:
             echo 'Publication requires both Linux and Windows artifacts.' >&2
             exit 1
           fi
+      - name: Look up the Linux build images
+        id: images
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/linux-toolchain.sh resolve >> "$GITHUB_OUTPUT"
       # The binaries report the tag they will be published under; publish checks it again.
       - name: Allocate the release tag
         id: version
@@ -125,125 +94,58 @@ jobs:
             --releases releases.json --refs release-refs.json --revision "$GITHUB_SHA")
           echo "version=$tag" >> "$GITHUB_OUTPUT"
 
-  # Package jobs compile small changes over the aggregate, including local CUDA edits.
-  windows-objects:
-    needs: [changes, validate]
-    if: inputs.platforms != 'linux' && inputs.windows_phase != 'package' && needs.changes.outputs.objects == 'true'
-    strategy:
-      fail-fast: false
-      max-parallel: 8
-      matrix:
-        shard: ${{ fromJSON(needs.changes.outputs.shards) }}
-        toolkit:
-          - cuda: '12.9.2'
-            archs: '60;61;70;75;80;86;89'
-            packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump"]'
-          - cuda: '13.4.3'
-            archs: '75;80;86;89;120a'
-            packages: '["nvcc", "crt", "nvvm", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump"]'
-    uses: ./.github/workflows/native-windows.yml
-    with:
-      cuda: ${{ matrix.toolkit.cuda }}
-      archs: ${{ matrix.toolkit.archs }}
-      packages: ${{ matrix.toolkit.packages }}
-      count: ${{ fromJSON(needs.changes.outputs.shard_count) }}
-      phase: objects
-      shard: ${{ matrix.shard }}
-      version: ${{ needs.validate.outputs.version }}
-    secrets:
-      HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
-
   windows:
-    needs: [changes, validate, windows-objects]
-    if: >-
-      ${{ always() && !cancelled() && needs.validate.result == 'success' && inputs.platforms != 'linux' &&
-          (needs.windows-objects.result == 'success' ||
-           ((inputs.windows_phase == 'package' || needs.changes.outputs.objects != 'true') &&
-            needs.windows-objects.result == 'skipped')) }}
+    needs: validate
+    if: inputs.platforms != 'linux'
     strategy:
       fail-fast: false
       matrix:
-        toolkit:
+        include:
           - cuda: '12.9.2'
             archs: '60;61;70;75;80;86;89'
             packages: '["nvcc", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump"]'
           - cuda: '13.4.3'
             archs: '75;80;86;89;120a'
             packages: '["nvcc", "crt", "nvvm", "cudart", "cublas", "cublas_dev", "nvtx", "thrust", "cuda_profiler_api", "cuobjdump"]'
-    uses: ./.github/workflows/native-windows.yml
+    uses: ./.github/workflows/native-toolkit.yml
     with:
-      cuda: ${{ matrix.toolkit.cuda }}
-      archs: ${{ matrix.toolkit.archs }}
-      packages: ${{ matrix.toolkit.packages }}
-      phase: package
-      count: ${{ fromJSON(inputs.windows_phase == 'package' && inputs.windows_package_shards || needs.changes.outputs.shard_count) }}
-      shards: ${{ inputs.windows_phase == 'package' && inputs.windows_package_shards != '0' || inputs.windows_phase != 'package' && needs.changes.outputs.objects == 'true' }}
+      platform: windows
+      cuda: ${{ matrix.cuda }}
+      archs: ${{ matrix.archs }}
+      packages: ${{ matrix.packages }}
+      # A build that publishes nothing leaves runners to a release (20 run at once on GitHub Free).
+      parallel: ${{ (github.event_name == 'push' || inputs.publish) && 8 || 3 }}
       version: ${{ needs.validate.outputs.version }}
     secrets:
       HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
-
-  # Hosted runners compile the objects in up to eight shards per Toolkit, as Windows does; a rented
-  # runner (the validate job's linux_runner) compiles, links and packages in one job.
-  linux-objects:
-    needs: [changes, validate]
-    if: >-
-      inputs.platforms != 'windows' && needs.validate.outputs.linux_runner != 'ninfer-native-debian13' &&
-      needs.changes.outputs.objects == 'true'
-    strategy:
-      fail-fast: false
-      max-parallel: 8
-      matrix:
-        shard: ${{ fromJSON(needs.changes.outputs.shards) }}
-        toolkit:
-          - cuda: '12.9.2'
-            archs: '60;61;70;75;80;86;89'
-          - cuda: '13.4.3'
-            archs: '75;80;86;89;120a'
-    uses: ./.github/workflows/native-linux.yml
-    with:
-      image: ${{ fromJSON(needs.changes.outputs.images)[matrix.toolkit.cuda] || 'debian:13-slim' }}
-      cuda: ${{ matrix.toolkit.cuda }}
-      archs: ${{ matrix.toolkit.archs }}
-      count: ${{ fromJSON(needs.changes.outputs.shard_count) }}
-      phase: objects
-      shard: ${{ matrix.shard }}
-      version: ${{ needs.validate.outputs.version }}
-    secrets: inherit
 
   linux:
-    needs: [changes, validate, linux-objects]
-    if: >-
-      ${{ always() && !cancelled() && needs.validate.result == 'success' && inputs.platforms != 'windows' &&
-          (needs.linux-objects.result == 'success' ||
-           ((needs.validate.outputs.linux_runner == 'ninfer-native-debian13' || needs.changes.outputs.objects != 'true') &&
-            needs.linux-objects.result == 'skipped')) }}
+    needs: validate
+    if: inputs.platforms != 'windows'
     strategy:
       fail-fast: false
-      max-parallel: 2
       matrix:
         include:
           - cuda: '12.9.2'
             archs: '60;61;70;75;80;86;89'
           - cuda: '13.4.3'
             archs: '75;80;86;89;120a'
-    uses: ./.github/workflows/native-linux.yml
+    uses: ./.github/workflows/native-toolkit.yml
     with:
-      image: ${{ fromJSON(needs.changes.outputs.images)[matrix.cuda] || 'debian:13-slim' }}
+      platform: linux
       cuda: ${{ matrix.cuda }}
       archs: ${{ matrix.archs }}
-      runner: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && 'ninfer-native-debian13' || 'ubuntu-24.04' }}
-      jobs: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && 32 || 4 }}
-      phase: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' && needs.changes.outputs.objects == 'true' && 'full' || 'package' }}
-      count: ${{ fromJSON(needs.changes.outputs.shard_count) }}
-      shards: ${{ needs.changes.outputs.objects == 'true' }}
+      image: ${{ fromJSON(needs.validate.outputs.images)[matrix.cuda] || 'debian:13-slim' }}
+      rented: ${{ needs.validate.outputs.linux_runner == 'ninfer-native-debian13' }}
+      # A build that publishes nothing leaves runners to a release (20 run at once on GitHub Free).
+      parallel: ${{ (github.event_name == 'push' || inputs.publish) && 8 || 3 }}
       version: ${{ needs.validate.outputs.version }}
-    secrets: inherit
+    secrets:
+      HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
 
   universal-linux:
     name: Assemble universal linux package
     needs: linux
-    # A rented runner skips the object-shard ancestor.
-    if: ${{ !cancelled() && needs.linux.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -299,8 +201,6 @@ jobs:
   universal-windows:
     name: Assemble universal windows package
     needs: windows
-    # Package-only runs skip the object-shard ancestor.
-    if: ${{ !cancelled() && needs.windows.result == 'success' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -350,7 +250,6 @@ jobs:
   containers:
     name: Docker images from Linux artifacts
     needs: [checks, linux]
-    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.linux.result == 'success' }}
     uses: ./.github/workflows/docker.yml
     permissions:
       contents: read
@@ -360,13 +259,11 @@ jobs:
       publish: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'push' || inputs.publish) }}
 
   publish:
-    needs: [checks, validate, windows, linux, universal-windows, universal-linux]
-    # Package-only runs skip the object-shard ancestor, which the implicit success() would count.
+    needs: [checks, validate, universal-windows, universal-linux]
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/master' &&
           (github.event_name == 'push' || inputs.publish) &&
           needs.checks.result == 'success' && needs.validate.result == 'success' &&
-          needs.windows.result == 'success' && needs.linux.result == 'success' &&
           needs.universal-windows.result == 'success' &&
           needs.universal-linux.result == 'success' }}
     runs-on: ubuntu-24.04
