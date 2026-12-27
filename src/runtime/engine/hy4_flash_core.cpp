@@ -361,13 +361,14 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
             executor.expert_profile ? "from --expert-profile" : "by the first requests");
     }
     instance->record_profile = hybrid.record_profile;
+    instance->without_table  = table.disabled && text_cfg.engram.enabled();
     if (dfly2) {
         publish_diagnostic(
             options.diagnostic_observer, DiagnosticLevel::Info,
             "Hy4-Flash: DFly2 speculative decoding, up to %u drafts a round while "
             "their confidence is at least %.2f",
             drafter_drafts,
-            double(speculative.draft_confidence.value_or(Hy4FlashInstance::kDraftConfidence)));
+            double(speculative.draft_confidence.value_or(*Hy4FlashInstance::draft_confidence)));
     }
     if (lookups.copies != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,

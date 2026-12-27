@@ -55,7 +55,7 @@ struct Inkling2Instance {
     // Four and five clients that chat decoded 226 and 253 tok/s in rounds the gate tried against
     // 237 and 264 without drafts on an RTX PRO 4000 Blackwell, 276 and 305 against 285 and 318 on
     // an RTX 3090.
-    static constexpr std::size_t kMostDrafting = 3;
+    static constexpr std::size_t most_drafting = 3;
 
     // What a state holds past the model and the KV format: a DSpine drafter's ring, the caches
     // that the --loop-kv mode keeps and LoopCD's.

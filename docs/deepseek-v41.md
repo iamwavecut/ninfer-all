@@ -7,9 +7,9 @@ or its expert-pruned
 [Coder build](https://huggingface.co/ISTA-DASLab/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-GGUF) (192
 of the 384 experts a block), with the Engram table GGUF (IQ4_NL) and the vision tower (the
 repository's BF16 mmproj). It is its own
-model family next to Qwen3.5, Flash-Next, Gemma 4 and Flint: its own executor
-(`src/models/deepseek_v41`) and Engine core
-(`src/runtime/engine/deepseek_v41_core`), sharing the Qwen3.5 frontend for tokenization, chat
+model family next to Qwen3.5, Flash-Next, Gemma 4 and Flint, with its own executor
+(`src/models/deepseek_v41`). It shares the Engine core of several families
+(`src/runtime/engine/sequence_core`), and the Qwen3.5 frontend for tokenization, chat
 templates, output parsing and the serving protocols in a DeepSeek dialect. `--loop-adapter`
 attaches a loop adapter, which runs blocks 24-35 two or three times a token
 ([Looped DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#looped-deepseek-v41)).
@@ -91,7 +91,7 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash
 - **Speculative decoding with the DSpark drafter.** An artifact converted with the release's drafter
   (the `dspark` component, from beamster's STQ pack as in the published artifact, or from Unsloth's
   GGUF, [below](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-dspark-drafter)) drafts with `--spec dspark`: up to 5 tokens a round
-  (`--draft-tokens`, 1 to 5; up to three for each of two requests that decode together), kept while
+  (`--draft-tokens`, 1 to 5; two requests that decode together divide six drafts), kept while
   the drafter's confidence is at least `--draft-confidence`, verified by the target in one pass of
   decode rows. Its tokens and log probabilities are plain decoding's. Without `--spec` such an
   artifact drafts with it for one request, and with host experts, or disk experts on a card of

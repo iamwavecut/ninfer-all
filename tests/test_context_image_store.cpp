@@ -1376,6 +1376,51 @@ void check_identity(const std::filesystem::path& root) {
     }
 }
 
+// The history codec's optional fields: whether LoopCD-Hidden was off, and the LoRA scales' identity.
+// Each makes the state another one, and a record of a wrong size or flag is refused.
+void check_history_fields() {
+    struct Image {
+        struct {
+            std::int32_t ids[8] = {};
+            std::uint32_t count = 0;
+        } history;
+
+        bool loop_cd_off = false;
+        ContextImageIdentity lora{};
+    };
+
+    using Codec = ninfer::runtime::HistoryImageHeader<Image>;
+    std::vector<ContextImageIdentity> identities;
+    for (const bool off : {false, true}) {
+        for (const ContextImageIdentity& lora : {ContextImageIdentity{}, ContextImageIdentity{3, 9}}) {
+            Image image{.loop_cd_off = off, .lora = lora};
+            image.history.ids[0] = 41;
+            image.history.count  = 1;
+            std::vector<std::byte> extra;
+            Codec::write(image, extra);
+            // What the reader leaves alone would survive from here.
+            Image back{.loop_cd_off = !off, .lora = {8, 8}};
+            check(Codec::read(extra, back) && back.loop_cd_off == off && back.lora == lora &&
+                      back.history.count == 1 && back.history.ids[0] == 41,
+                  "a history record keeps LoopCD-Hidden's state and the LoRA identity");
+            identities.push_back(Codec::identity(back));
+            extra.pop_back();
+            check(!Codec::read(extra, back), "a short history record is refused");
+        }
+    }
+    for (std::size_t i = 0; i < identities.size(); ++i) {
+        for (std::size_t j = 0; j < i; ++j) {
+            check(identities[i] != identities[j], "each way to run has an identity of its own");
+        }
+    }
+    check(identities.front() == ContextImageIdentity{}, "a plain state has no identity");
+    Image image;
+    std::vector<std::byte> extra;
+    Codec::write(image, extra);
+    extra.back() = std::byte{2};
+    check(!Codec::read(extra, image), "an unknown LoopCD flag is refused");
+}
+
 // An image that keeps an n-gram history comes back with it from the disk tier.
 void check_history(const std::filesystem::path& root) {
     struct Image {
@@ -1492,6 +1537,7 @@ int main() {
         check_sharing(root);
         check_identity(root);
         check_history(root);
+        check_history_fields();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         ++failures;

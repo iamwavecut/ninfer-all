@@ -322,20 +322,59 @@ template <class ArtifactId>
     return out;
 }
 
+// The identity of a state that a loop adapter computed without LoopCD-Hidden: that of its LoRA
+// scales, `lora`, told apart from the state computed with it.
+[[nodiscard]] constexpr ContextImageIdentity without_loop_cd(ContextImageIdentity lora) {
+    return {lora[0] ^ 0x9E3779B97F4A7C15ULL, lora[1] ^ 0xC2B2AE3D27D4EB4FULL};
+}
+
 // The codec of an image that keeps the n-gram history before its next token (`history`: ids and how
-// many of them count), which an Engram table's rows are hashed from.
+// many of them count), which an Engram table's rows are hashed from; then whether it ran without
+// LoopCD-Hidden (`loop_cd_off`), where a loop adapter can, and the cache identity of its LoRA
+// scales (`lora`), unless every scale was zero.
 template <class Image>
 struct HistoryImageHeader {
+    static constexpr bool kLoopCd = requires(const Image& image) { image.loop_cd_off; };
+    static constexpr bool kLora   = requires(const Image& image) { image.lora; };
+    static constexpr std::size_t kFields = sizeof(Image::history) + (kLoopCd ? 1 : 0);
+
     static void write(const Image& image, std::vector<std::byte>& extra) {
         static_assert(std::is_trivially_copyable_v<decltype(image.history)>);
-        extra.resize(sizeof(image.history));
+        extra.resize(kFields);
         std::memcpy(extra.data(), &image.history, sizeof(image.history));
+        if constexpr (kLoopCd) { extra.back() = std::byte{std::uint8_t(image.loop_cd_off)}; }
+        if constexpr (kLora) {
+            if (image.lora != ContextImageIdentity{}) {
+                extra.resize(kFields + sizeof(image.lora));
+                std::memcpy(extra.data() + kFields, image.lora.data(), sizeof(image.lora));
+            }
+        }
     }
 
     static bool read(std::span<const std::byte> extra, Image& image) {
-        if (extra.size() != sizeof(image.history)) { return false; }
+        if constexpr (kLora) {
+            image.lora = {};
+            if (extra.size() == kFields + sizeof(image.lora)) {
+                std::memcpy(image.lora.data(), extra.data() + kFields, sizeof(image.lora));
+                extra = extra.first(kFields);
+            }
+        }
+        if (extra.size() != kFields) { return false; }
+        if constexpr (kLoopCd) {
+            if (std::to_integer<unsigned>(extra.back()) > 1) { return false; }
+            image.loop_cd_off = std::to_integer<unsigned>(extra.back()) == 1;
+        }
         std::memcpy(&image.history, extra.data(), sizeof(image.history));
         return image.history.count <= std::size(image.history.ids);
+    }
+
+    static ContextImageIdentity identity(const Image& image) {
+        ContextImageIdentity out{};
+        if constexpr (kLora) { out = image.lora; }
+        if constexpr (kLoopCd) {
+            if (image.loop_cd_off) { out = without_loop_cd(out); }
+        }
+        return out;
     }
 };
 

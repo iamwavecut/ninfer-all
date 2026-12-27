@@ -46,11 +46,12 @@ struct Hy4FlashInstance {
     // for the draft model; at these costs 0.7 gave the most tokens a second of the floors 0.3 to
     // 0.9 over 8,981 blocks of answers, 1.4% more than 0.5. Where a draft costs less, as with
     // device experts, 0.5 led by up to 1.7%.
-    static constexpr float kDraftConfidence = 0.7F;
+    static constexpr std::optional<float> draft_confidence = 0.7F;
     // A pass of the draft model makes its whole block, however few of the drafts are asked for.
     static constexpr bool kDraftsWholeBlock = true;
 
-    std::string draft_identity() const { return {}; }
+    // A state computed without the Engram table differs from one computed with it.
+    std::string draft_identity() const { return without_table ? "-notable" : ""; }
 
     // The draft model loads with the model, whose device bytes count it.
     std::uint64_t draft_bytes() const { return 0; }
@@ -63,6 +64,8 @@ struct Hy4FlashInstance {
     std::size_t free_after_startup = 0;
     // --expert-profile-out: the routing profile written at request boundaries.
     std::filesystem::path record_profile;
+    // --no-ngram-table on a model that has an Engram table.
+    bool without_table = false;
 };
 
 struct ConstructedHy4Flash {

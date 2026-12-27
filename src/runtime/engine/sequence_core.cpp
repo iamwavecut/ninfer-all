@@ -1,6 +1,7 @@
 #include "models/dspine/proposal_tree.h"
 #include "runtime/engine/mistral5_core.h"
 #include "runtime/engine/muse_glimmer_core.h"
+#include "runtime/engine/deepseek_v41_core.h"
 #include "runtime/engine/flint_core.h"
 #include "runtime/engine/hy4_flash_core.h"
 #include "runtime/engine/inkling2_core.h"
@@ -135,15 +136,25 @@ constexpr std::uint32_t automatic_copy_drafts() {
     }
 }
 
-// The drafter's floor: of its confidence (Instance::kDraftConfidence), or of a draft's probability
-// (--draft-min-p) or its prefix's (--draft-min-joint-p).
+// The floor of a drafter's own estimate that its draft is right (Instance::draft_confidence); none
+// where a draft's probability has one.
 template <class Instance>
-float automatic_draft_floor(const SpeculativeOptions& speculative) {
-    if constexpr (requires { Instance::kDraftConfidence; }) {
-        return speculative.draft_confidence.value_or(Instance::kDraftConfidence);
+std::optional<float> confidence_floor(const Instance& instance) {
+    if constexpr (requires { instance.draft_confidence; }) {
+        return instance.draft_confidence;
     } else {
-        return speculative.draft_min_joint_p.value_or(speculative.draft_min_p.value_or(0.0F));
+        return std::nullopt;
     }
+}
+
+// The drafter's floor: of its confidence, or of a draft's probability (--draft-min-p) or its
+// prefix's (--draft-min-joint-p).
+template <class Instance>
+float automatic_draft_floor(const Instance& instance, const SpeculativeOptions& speculative) {
+    if (const std::optional<float> floor = confidence_floor(instance)) {
+        return speculative.draft_confidence.value_or(*floor);
+    }
+    return speculative.draft_min_joint_p.value_or(speculative.draft_min_p.value_or(0.0F));
 }
 
 template<class Instance>
@@ -186,9 +197,13 @@ struct SequenceCore<Instance>::Request {
     // image and dropped once a step begins past it.
     std::vector<VisionEmbeddingLease> image_rows;
     // The scale of each LoRA adapter (PreparedPromptData::lora_scales) and their cache identity,
-    // zero when every scale is zero: the request resumes only from states computed with it.
+    // zero when every scale is zero.
     std::array<float, kMaximumLoraAdapters> lora_scales{};
     std::array<std::uint64_t, 2> lora_key{};
+    // A loop adapter runs the request without LoopCD-Hidden (PreparedPromptData::loop_cd_off).
+    bool loop_cd_off = false;
+    // What the two make of a state: the request resumes only from states of this identity.
+    ContextImageIdentity identity{};
     // CacheRetentionHint::Disposable: no request continues where this one ends (a decision read),
     // so the store keeps no image of its end.
     bool disposable = false;
@@ -339,6 +354,8 @@ struct SequenceCore<Instance>::Impl {
     // Verify through the first edge or prefix at or below the requested probability.
     const bool joint_floor;
     const float draft_floor;
+    // Whether the floor is one of the drafter's confidence (Instance::draft_confidence).
+    const bool floors_confidence;
     const DiagnosticObserver diagnostics;
 
     mutable std::mutex queue_mutex;
@@ -443,7 +460,8 @@ struct SequenceCore<Instance>::Impl {
           shared_caps(options.speculative.batch_draft_tokens), backend(options.speculative.backend),
           draft_probes(options.speculative.draft_probes),
           joint_floor(options.speculative.draft_min_joint_p.has_value()),
-          draft_floor(automatic_draft_floor<Instance>(options.speculative)),
+          draft_floor(automatic_draft_floor(i, options.speculative)),
+          floors_confidence(confidence_floor(i).has_value()),
           diagnostics(options.diagnostic_observer), slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
               options.decode_rounds_per_prefill != 0
@@ -845,8 +863,13 @@ struct SequenceCore<Instance>::Impl {
         }
         const std::uint64_t kv_tokens = device_kv_tokens(*this);
         const std::uint32_t kv_pages  = device_kv_pages(*this);
+        std::optional<NgramTableStats> table;
+        if constexpr (requires { instance.executor->engram_stats(); }) {
+            table = instance.executor->engram_stats();
+        }
         std::lock_guard lock(queue_mutex);
         std::lock_guard stats_lock(stats_mutex);
+        if (table) { stats.ngram_table = *table; }
         stats.waiting_requests      = static_cast<std::uint32_t>(pending.size());
         stats.running_requests      = running;
         stats.prefilling_requests   = prefilling;
@@ -895,12 +918,19 @@ struct SequenceCore<Instance>::Impl {
                     numerical_prompt_context(prompt, r.reused, r.reuse_path, reading ? index + 1 : 0));
     }
 
-    void fail(const std::shared_ptr<Request>& request, std::exception_ptr error) {
+    void release_failed(std::uint32_t s) {
+        if (instance.executor->paged_kv()) { instance.executor->reset(s); }
+    }
+
+    // `in_round`: the executor still has to commit the sequence's verification, and the caller
+    // gives its pages back after that (release_failed).
+    void fail(const std::shared_ptr<Request>& request, std::exception_ptr error,
+              bool in_round = false) {
         if (!request_error(error)) { std::rethrow_exception(error); }
         Slot& slot = slots.at(request->slot);
         if (slot.request == request) {
             slot.request = nullptr;
-            if (instance.executor->paged_kv()) { instance.executor->reset(request->slot); }
+            if (!in_round) { release_failed(request->slot); }
             forget(slot);
         }
         complete(request, std::move(error));
@@ -961,19 +991,19 @@ struct SequenceCore<Instance>::Impl {
     }
 
     // Whether sequence `s`, or an image, holds a state computed with the LoRA scales `prompt` runs
-    // (Request::lora_key, state_identity).
-    [[nodiscard]] bool same_lora(std::uint32_t s, const Request& prompt) const {
-        return state_identity(s, nullptr) == prompt.lora_key;
+    // (Request::identity, state_identity).
+    [[nodiscard]] bool same_identity(std::uint32_t s, const Request& prompt) const {
+        return state_identity(s, nullptr) == prompt.identity;
     }
 
-    [[nodiscard]] static bool same_lora(const typename Store::Image& image, const Request& prompt) {
-        return Store::identity_of(image.header) == prompt.lora_key;
+    [[nodiscard]] static bool same_identity(const typename Store::Image& image, const Request& prompt) {
+        return Store::identity_of(image.header) == prompt.identity;
     }
 
     // The stored image that serves the most of the prompt, and how much.
     [[nodiscard]] std::pair<std::size_t, std::uint32_t> find_stored(const Request& prompt) const {
         return store.best([&](const typename Store::Image& image) {
-            return same_lora(image, prompt) ? prefix_reuse(image.tokens, image.media, prompt) : 0;
+            return same_identity(image, prompt) ? prefix_reuse(image.tokens, image.media, prompt) : 0;
         });
     }
 
@@ -993,11 +1023,11 @@ struct SequenceCore<Instance>::Impl {
         std::uint32_t most = 0;
         for (std::uint32_t s = 0; s < slots.size(); ++s) {
             const Slot& held = slots[s];
-            if ((held.request && !held.request->reusable) || !same_lora(s, r)) { continue; }
+            if ((held.request && !held.request->reusable) || !same_identity(s, r)) { continue; }
             most = std::max(most, departure(held.fed, held.media, r));
         }
         for (const auto& image : store.images()) {
-            if (!same_lora(image, r)) { continue; }
+            if (!same_identity(image, r)) { continue; }
             most = std::max(most, departure(image.tokens, image.media, r));
         }
         return most;
@@ -1072,16 +1102,30 @@ struct SequenceCore<Instance>::Impl {
     }
 
     // The store's identity of sequence `s`'s state, or of `at`: the cache identity of the LoRA
-    // scales it was computed with (Request::lora_key).
+    // scales it was computed with, and whether a loop adapter ran it without LoopCD-Hidden
+    // (Request::identity). A checkpoint was computed as its sequence still runs.
     [[nodiscard]] ContextImageIdentity state_identity(std::uint32_t s,
                                                       const typename Instance::Snapshot* at) const {
+        const auto& executor = *instance.executor;
+        ContextImageIdentity out{};
         if constexpr (requires { at->lora; }) {
-            return at != nullptr ? at->lora : instance.executor->lora_key(s);
-        } else if constexpr (requires { instance.executor->lora_key(s); }) {
-            // The sequence's checkpoint was computed with the scales it still runs.
-            return instance.executor->lora_key(s);
+            out = at != nullptr ? at->lora : executor.lora_key(s);
+        } else if constexpr (requires { executor.lora_key(s); }) {
+            out = executor.lora_key(s);
+        }
+        if constexpr (requires { executor.loop_cd_off(s); }) {
+            if (executor.loop_cd_off(s)) { out = without_loop_cd(out); }
+        }
+        return out;
+    }
+
+    // Whether sequence `s`'s live state is a whole one, which a later prompt could resume from: an
+    // executor may leave out of a prompt step what only a kept state at its end would hold.
+    [[nodiscard]] bool resumable(std::uint32_t s) const {
+        if constexpr (requires { instance.executor->resumable(s); }) {
+            return instance.executor->resumable(s);
         } else {
-            return {};
+            return true;
         }
     }
 
@@ -1090,7 +1134,7 @@ struct SequenceCore<Instance>::Impl {
     void store_image(std::uint32_t s, const std::vector<TokenId>& tokens,
                      const std::vector<MediaMark>& media, const typename Instance::Snapshot* at,
                      PrefixReusePath path) {
-        if (!store.enabled()) { return; }
+        if (!store.enabled() || (at == nullptr && !resumable(s))) { return; }
         const bool frontier = path == PrefixReusePath::SharedStablePrefix ||
                               path == PrefixReusePath::PrivateLongAnchor;
         if (frontier ? !image_pays(static_cast<std::uint32_t>(tokens.size()))
@@ -1260,11 +1304,9 @@ struct SequenceCore<Instance>::Impl {
     }
 
     [[nodiscard]] std::uint32_t reuse(const Slot& slot, const Request& prompt) const {
-        if (!reuse_prefixes || !prompt.reusable ||
-            !same_lora(std::uint32_t(&slot - slots.data()), prompt)) {
-            return 0;
-        }
-        return std::max(prefix_reuse(slot.fed, slot.media, prompt),
+        const auto s = static_cast<std::uint32_t>(&slot - slots.data());
+        if (!reuse_prefixes || !prompt.reusable || !same_identity(s, prompt)) { return 0; }
+        return std::max(resumable(s) ? prefix_reuse(slot.fed, slot.media, prompt) : 0,
                         prefix_reuse(slot.anchor, slot.anchor_media, prompt));
     }
 
@@ -1333,9 +1375,10 @@ struct SequenceCore<Instance>::Impl {
         std::uint32_t reused = 0;
         r.departs            = reuse_prefixes && r.reusable ? furthest_departure(r) : 0;
         if (reuse_prefixes && r.reusable) {
-            // The sequence's state serves only a request that runs the scales it ran.
-            const bool same              = same_lora(s, r);
-            const std::uint32_t live     = same ? prefix_reuse(slot.fed, slot.media, r) : 0;
+            // The sequence's state serves only a request that runs as it ran.
+            const bool same          = same_identity(s, r);
+            const bool whole         = same && resumable(s);
+            const std::uint32_t live = whole ? prefix_reuse(slot.fed, slot.media, r) : 0;
             const std::uint32_t anchored =
                 same ? prefix_reuse(slot.anchor, slot.anchor_media, r) : 0;
             const auto [image, from_store] = find_stored(r);
@@ -1345,7 +1388,7 @@ struct SequenceCore<Instance>::Impl {
             // closure of the last prompt, which the anchor at the default boundary would compute
             // again, and the reply's tokens the prompt keeps.
             const std::uint32_t departs =
-                live == 0 && same ? departure(slot.fed, slot.media, r) : 0;
+                live == 0 && whole ? departure(slot.fed, slot.media, r) : 0;
             if (departs > std::max(anchored, from_store) &&
                 executor.rewind(s, static_cast<std::uint32_t>(slot.fed.size()) - departs)) {
                 shorten(slot, departs);
@@ -1361,7 +1404,7 @@ struct SequenceCore<Instance>::Impl {
                 retire(s);
                 bool restored = false;
                 try {
-                    restored = restore_stored(s, tokens, media, r.lora_key);
+                    restored = restore_stored(s, tokens, media, r.identity);
                 } catch (const RequestError&) {
                     forget(slot);
                 } // the prompt computes from its start
@@ -1397,6 +1440,9 @@ struct SequenceCore<Instance>::Impl {
         if (executor.paged_kv()) { executor.trim_pages(s, context_grant(r)); }
         if constexpr (requires { executor.set_lora(s, r.lora_scales, r.lora_key); }) {
             executor.set_lora(s, r.lora_scales, r.lora_key);
+        }
+        if constexpr (requires { executor.set_loop_cd(s, true); }) {
+            executor.set_loop_cd(s, !r.loop_cd_off);
         }
         if constexpr (requires { executor.set_media(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt)); }) {
             executor.set_media(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt));
@@ -1485,26 +1531,34 @@ struct SequenceCore<Instance>::Impl {
         }
         // A scored prompt keeps no state on the way, and each of its steps' columns is a record.
         if (r.scores_prompt) { return std::min(prompt_scores->columns(), prompt_n - r.prefilled); }
+        return prompt_step_tokens(r, r.prefilled);
+    }
+
+    // Whether a prompt step of several chunks may carry images.
+    static constexpr bool kImagesInSpans = requires { requires Instance::kImagesInSpans; };
+
+    // The tokens of the prompt step that begins at position `from`.
+    [[nodiscard]] std::uint32_t prompt_step_tokens(const Request& r, std::uint32_t from) const {
         std::uint32_t step = instance.executor->prompt_step();
-        if constexpr (kCarriesImages) {
-            // A span of several chunks carries no images.
+        if constexpr (kCarriesImages && !kImagesInSpans) {
             const std::uint32_t chunk = instance.executor->options().prefill_chunk;
             if (step > chunk &&
                 std::any_of(r.media.begin(), r.media.end(), [&](const MediaMark& mark) {
-                    return mark.begin < r.prefilled + step && r.prefilled < mark.begin + mark.count;
+                    return mark.begin < from + step && from < mark.begin + mark.count;
                 })) {
                 step = chunk;
             }
         }
-        return std::min(step, prefill_state_at(r) - r.prefilled);
+        return std::min(step, prefill_state_at(r, from) - from);
     }
 
-    // The next position whose state is kept (anchor, shared prefix checkpoint, or prompt end).
-    [[nodiscard]] static std::uint32_t prefill_state_at(const Request& r) {
+    // The next position past `from` whose state is kept (anchor, shared prefix checkpoint, or
+    // prompt end).
+    [[nodiscard]] static std::uint32_t prefill_state_at(const Request& r, std::uint32_t from) {
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
-        std::uint32_t until = r.prefilled < r.anchor_at ? r.anchor_at : prompt_n;
+        std::uint32_t until = from < r.anchor_at ? r.anchor_at : prompt_n;
         for (const std::uint32_t frontier : r.shared_at) {
-            if (frontier > r.prefilled) {
+            if (frontier > from) {
                 until = std::min(until, frontier);
                 break;
             }
@@ -1517,7 +1571,19 @@ struct SequenceCore<Instance>::Impl {
     void forward(Request& r, std::span<const TokenId> chunk, std::uint32_t logit_rows,
                  std::uint32_t state_at) {
         auto& executor = *instance.executor;
-        if constexpr (kCarriesImages) {
+        if constexpr (requires { typename Instance::NextPromptCall; }) {
+            const auto end      = r.prefilled + static_cast<std::uint32_t>(chunk.size());
+            const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
+            typename Instance::NextPromptCall next;
+            std::vector<std::uint8_t> next_images;
+            if (end < prompt_n && !r.scores_prompt) {
+                const std::uint32_t n = prompt_step_tokens(r, end);
+                next_images           = image_flags(r, end, end + n);
+                next = {std::span<const TokenId>(r.prompt_tokens).subspan(end, n), next_images};
+            }
+            executor.forward(r.slot, chunk, logit_rows, chunk_images(r, r.prefilled, end), state_at,
+                             next);
+        } else if constexpr (kCarriesImages) {
             const auto end = r.prefilled + static_cast<std::uint32_t>(chunk.size());
             executor.forward(r.slot, chunk, logit_rows, chunk_images(r, r.prefilled, end),
                              state_at);
@@ -1532,6 +1598,22 @@ struct SequenceCore<Instance>::Impl {
     // (Executor::encode_image). Without it, an executor that reads images encodes a prompt's own
     // (Executor::set_media).
     static constexpr bool kCarriesImages = requires { typename Instance::ImageRows; };
+
+    // A flag for each prompt position in [begin, end) that an image takes; none where no image
+    // takes any.
+    [[nodiscard]] static std::vector<std::uint8_t> image_flags(const Request& r, std::uint32_t begin,
+                                                               std::uint32_t end) {
+        std::vector<std::uint8_t> flags;
+        for (const MediaMark& mark : r.media) {
+            const std::uint32_t first = std::max(mark.begin, begin);
+            const std::uint32_t last  = std::min(mark.begin + mark.count, end);
+            if (first >= last) { continue; }
+            flags.resize(end - begin);
+            std::fill(flags.begin() + (first - begin), flags.begin() + (last - begin),
+                      std::uint8_t{1});
+        }
+        return flags;
+    }
 
     // The image rows of prompt tokens [begin, end) in row order: each image's span, encoded once
     // when a step first reaches it, in pieces where steps divide it.
@@ -1888,7 +1970,7 @@ struct SequenceCore<Instance>::Impl {
                 auto tokens     = store.images()[image].tokens;
                 auto media      = store.images()[image].media;
                 const auto path = store.images()[image].path;
-                if (restore_stored(r.slot, tokens, media, r.lora_key)) {
+                if (restore_stored(r.slot, tokens, media, r.identity)) {
                     forget(slot);
                     slot.fed     = std::move(tokens);
                     slot.media   = std::move(media);
@@ -1940,7 +2022,8 @@ struct SequenceCore<Instance>::Impl {
         if (lengths.empty()) {
             // A chunk before the prompt's end leaves no logits: its last block only writes its
             // keys and values.
-            forward(r, chunk, r.prefilled + n < prompt_n ? 0U : 1U, prefill_state_at(r));
+            forward(r, chunk, r.prefilled + n < prompt_n ? 0U : 1U,
+                    prefill_state_at(r, r.prefilled));
             NINFER_CUDA_STAGE("prefill");
         } else {
             executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
@@ -1994,8 +2077,17 @@ struct SequenceCore<Instance>::Impl {
         const std::optional<std::uint32_t> lead_n = begin_prefill(lead);
         if (!lead_n) { return; }
         const std::uint32_t chunk = executor.options().prefill_chunk;
+        // An executor that leaves out rows of a prompt step runs that step alone.
+        const auto runs_whole = [&](const Request& r, std::uint32_t n) {
+            if constexpr (requires { executor.runs_every_row(r.slot, n, true, 0U); }) {
+                return executor.runs_every_row(r.slot, n, r.prefilled + n == r.prompt_tokens.size(),
+                                               prefill_state_at(r, r.prefilled));
+            } else {
+                return true;
+            }
+        };
         // A span of several chunks runs alone.
-        if (*lead_n > chunk) {
+        if (*lead_n > chunk || !runs_whole(*lead, *lead_n)) {
             feed_prompt(lead, *lead_n);
             return;
         }
@@ -2020,7 +2112,7 @@ struct SequenceCore<Instance>::Impl {
             if (frontier == 0) { return false; }
             return std::any_of(packed.begin(), packed.end(), [&](const Packed& p) {
                 const Request& q = *p.request;
-                return q.reusable && q.prefilled < frontier && q.lora_key == r.lora_key &&
+                return q.reusable && q.prefilled < frontier && q.identity == r.identity &&
                        std::binary_search(q.shared_at.begin(), q.shared_at.end(), frontier) &&
                        std::equal(r.prompt_tokens.begin(), r.prompt_tokens.begin() + frontier,
                                   q.prompt_tokens.begin());
@@ -2044,6 +2136,7 @@ struct SequenceCore<Instance>::Impl {
                 if (*n == left) { continue; }
                 n = chunk - total;
             }
+            if (!runs_whole(*request, *n)) { continue; }
             packed.push_back({request, *n});
             total += *n;
         }
@@ -2057,10 +2150,14 @@ struct SequenceCore<Instance>::Impl {
         for (const Packed& p : packed) {
             const Request& r = *p.request;
             const bool ends  = r.prefilled + p.tokens == r.prompt_tokens.size();
-            pieces.push_back(
-                {.sequence = r.slot,
-                 .tokens   = std::span<const TokenId>(r.prompt_tokens).subspan(r.prefilled, p.tokens),
-                 .logits   = ends});
+            typename Instance::Piece piece{
+                .sequence = r.slot,
+                .tokens   = std::span<const TokenId>(r.prompt_tokens).subspan(r.prefilled, p.tokens),
+                .logits   = ends};
+            if constexpr (requires { piece.state_at; }) {
+                piece.state_at = prefill_state_at(r, r.prefilled);
+            }
+            pieces.push_back(piece);
             columns.push_back(ends ? rows++ : 0);
         }
         try {
@@ -2528,12 +2625,23 @@ struct SequenceCore<Instance>::Impl {
         }
         // The match of a stop string began at accepted token `stop_hold_after`: the sequence had
         // read, or will have once the round commits, this many tokens before it.
-        if (accepted > 0 && decision.stop_hold_after && *decision.stop_hold_after < accepted) {
+        const bool stop_begins =
+            accepted > 0 && decision.stop_hold_after && *decision.stop_hold_after < accepted;
+        if (stop_begins) {
             r.hold_fed = slots[r.slot].fed.size() + (committed ? 0 : 1) + *decision.stop_hold_after;
         }
         if (!decision.bad_words_hold_alive) { r.words_fed.reset(); }
         if (decision.bad_words_hold_after) {
             keep_words_hold(r, *decision.bad_words_hold_after, committed, draws);
+        }
+        // An executor that keeps no rings keeps the state there, one a sequence: a banned word's
+        // hold, which the request may have to return to, goes before a stop string's, which only a
+        // later prompt resumes from.
+        if constexpr (requires { instance.executor->hold(r.slot, 0u); }) {
+            if (stop_begins && reuse_prefixes && !r.words_fed &&
+                !(committed && decision.finished())) {
+                instance.executor->hold(r.slot, static_cast<std::uint32_t>(*r.hold_fed));
+            }
         }
         if (decision.bad_words_rewind) {
             // A banned word was completed: the output stands at its hold again.
@@ -2625,7 +2733,7 @@ struct SequenceCore<Instance>::Impl {
 
     // Model proposals of `steps` drafts for each request of `rows` at once. Each ends after its first
     // draft at or below the floor, or before the first whose confidence is below it
-    // (Instance::kDraftConfidence), which may leave none. `confidence` takes the drafter's
+    // (Instance::draft_confidence), which may leave none. `confidence` takes the drafter's
     // probability of every draft after those before it, `steps` a request.
     std::vector<std::vector<TokenId>> drafter_proposals(
         const std::vector<std::shared_ptr<Request>>& rows, std::uint32_t steps,
@@ -2676,11 +2784,13 @@ struct SequenceCore<Instance>::Impl {
             for (std::uint32_t i = 0; i < steps; ++i) {
                 const float p = confidence[j * steps + i];
                 if (!std::isfinite(p)) {
-                    throw std::runtime_error("Non-finite draft confidence");
+                    // The drafter overflowed: nothing from here on is worth a row.
+                    length = std::min(length, i);
+                    break;
                 }
                 probability = joint_floor ? probability * p : p;
                 if (length != steps) { continue; }
-                if constexpr (requires { Instance::kDraftConfidence; }) {
+                if (floors_confidence) {
                     if (p < draft_floor) { length = i; }
                 } else if (draft_floor > 0 && probability <= draft_floor) {
                     length = i + 1;
@@ -2752,8 +2862,8 @@ struct SequenceCore<Instance>::Impl {
         const bool planned = shared_rows != 0 && decoding > 1 &&
                              decoding <= runtime::SharedRoundPlanner::kMaximumRequests;
         const auto most = [&](std::uint32_t widest) {
-            if constexpr (requires { Instance::kMostDrafting; }) {
-                if (decoding > Instance::kMostDrafting) { return 0U; }
+            if constexpr (requires { instance.most_drafting; }) {
+                if (decoding > instance.most_drafting) { return 0U; }
             }
             return planned ? runtime::shared_round_drafts(decoding, widest, shared_rows, shared_caps)
                            : round_drafts(decoding, widest);
@@ -3052,6 +3162,31 @@ struct SequenceCore<Instance>::Impl {
         }
     }
 
+    // Whether tokens generated outside a reasoning may take one pass of the loop.
+    static constexpr bool kLoopScope = requires(const Instance& i) { i.loop_scope; };
+
+    // --loop-scope thinking: appends a flag for each of `tokens`, the next ones of slot `s`'s
+    // sequence, set where the token takes one pass of the loop: it lies outside a reasoning, whose
+    // closing token does too. The last marker of the tokens read so far decides.
+    void append_single_rows(std::uint32_t s, std::span<const TokenId> tokens,
+                            std::vector<std::uint8_t>& out) const
+        requires kLoopScope
+    {
+        const LoopScopeMarkers& m = *instance.loop_scope;
+        const auto closes         = [&](TokenId token) {
+            return std::find(m.close.begin(), m.close.end(), token) != m.close.end();
+        };
+        const auto& fed = slots[s].fed;
+        const auto last = std::find_if(fed.rbegin(), fed.rend(), [&](TokenId token) {
+            return token == m.open || closes(token);
+        });
+        bool thinking   = last != fed.rend() && *last == m.open;
+        for (const TokenId token : tokens) {
+            thinking = token == m.open || (thinking && !closes(token));
+            out.push_back(thinking ? 0 : 1);
+        }
+    }
+
     void plain_step(const std::vector<std::shared_ptr<Request>>& batch) {
         auto& executor = *instance.executor;
         std::vector<std::uint32_t> sequences;
@@ -3062,7 +3197,15 @@ struct SequenceCore<Instance>::Impl {
             // A structured row without its mask yet starts it now, to fill while the step runs.
             if (request->constrained && !request->mask) { schedule_mask(*request); }
         }
-        executor.decode(sequences, tokens);
+        if constexpr (kLoopScope) {
+            std::vector<std::uint8_t> single;
+            for (std::size_t j = 0; instance.loop_scope && j < batch.size(); ++j) {
+                append_single_rows(sequences[j], std::span(tokens).subspan(j, 1), single);
+            }
+            executor.decode(sequences, tokens, single);
+        } else {
+            executor.decode(sequences, tokens);
+        }
         NINFER_CUDA_STAGE("decode");
         // A grammar row whose mask is still being computed keeps its logits for later; the decode
         // step itself did not wait for the mask.
@@ -3141,6 +3284,21 @@ struct SequenceCore<Instance>::Impl {
                 batch[j]->budget->remaining());
             draft_extents[j] =
                 static_cast<std::uint32_t>(std::min<std::size_t>(draft_extents[j], remaining - 1));
+            if constexpr (kLoopScope) {
+                if (!instance.loop_scope) { continue; }
+                // A draft that opens a reasoning after tokens of one pass waits for the next round
+                // (Executor::verify).
+                std::vector<TokenId> row{anchors[j]};
+                row.insert(row.end(), proposals[j].begin(),
+                           proposals[j].begin() + std::ptrdiff_t(draft_extents[j]));
+                std::vector<std::uint8_t> single;
+                append_single_rows(sequences[j], row, single);
+                const auto opens =
+                    std::adjacent_find(single.begin(), single.end(), std::greater<>{});
+                if (opens != single.end()) {
+                    draft_extents[j] = static_cast<std::uint32_t>(opens - single.begin());
+                }
+            }
         }
         const std::size_t k = std::max<std::size_t>(
             1, *std::max_element(draft_extents.begin(), draft_extents.end()));
@@ -3180,6 +3338,14 @@ struct SequenceCore<Instance>::Impl {
         if constexpr (std::is_same_v<Instance, MuseGlimmerInstance>) {
             if (tree) { executor.verify_tree(tokens, *tree); }
             else { executor.verify(sequences, tokens, widths); }
+        } else if constexpr (kLoopScope) {
+            std::vector<std::uint8_t> single;
+            for (std::size_t j = 0; instance.loop_scope && j < b; ++j) {
+                append_single_rows(sequences[j],
+                                   std::span(tokens).subspan(std::size_t(starts[j]), widths[j]),
+                                   single);
+            }
+            executor.verify(sequences, tokens, widths, single);
         } else {
             executor.verify(sequences, tokens, widths);
         }
@@ -3418,15 +3584,17 @@ struct SequenceCore<Instance>::Impl {
             const std::span<const TokenId> run_tokens(run, std::size_t(licensed_n));
             std::uint32_t taken = 0;
             if (!mask_failures[j].empty()) {
-                fail(request, std::make_exception_ptr(RequestError(
-                                  RequestErrorKind::Unavailable, "structured output: " + mask_failures[j])));
+                fail(request,
+                     std::make_exception_ptr(RequestError(
+                         RequestErrorKind::Unavailable, "structured output: " + mask_failures[j])),
+                     true);
                 failed[j] = 1;
             } else {
                 try {
                     taken = accept(request, run_tokens, records, false,
                                    Draws{.logits = &logits, .column = std::size_t(starts[j])});
                 } catch (...) {
-                    fail(request, std::current_exception());
+                    fail(request, std::current_exception(), true);
                     failed[j] = 1;
                 }
             }
@@ -3459,7 +3627,10 @@ struct SequenceCore<Instance>::Impl {
         NINFER_CUDA_STAGE("commit");
         for (std::size_t j = 0; j < b; ++j) {
             Request& r = *batch[j];
-            if (failed[j]) { continue; }
+            if (failed[j]) {
+                release_failed(r.slot);
+                continue;
+            }
             Slot& slot = slots[r.slot];
             // The verification fed the anchor and the drafts; the sequence keeps the first ones.
             slot.fed.insert(slot.fed.end(), tokens.begin() + starts[j],
@@ -3491,9 +3662,16 @@ struct SequenceCore<Instance>::Impl {
             window.size() > max_context) {
             throw std::invalid_argument("score: invalid token window");
         }
-        // Score the supplied sequence without adding prefix tokens.
-        const std::vector<TokenId>& tokens = window;
-        const std::uint32_t first_target   = window_target;
+        std::vector<TokenId> tokens;
+        std::uint32_t first_target = window_target;
+        if constexpr (requires { Instance::kScoreBos; }) {
+            // The model reads every sequence from this token.
+            if (window.front() != Instance::kScoreBos) {
+                tokens.push_back(Instance::kScoreBos);
+                ++first_target;
+            }
+        }
+        tokens.insert(tokens.end(), window.begin(), window.end());
         executor.reset(0);
         forget(slots[0]);
         hold_context(0, static_cast<std::uint32_t>(tokens.size()));
@@ -3501,6 +3679,8 @@ struct SequenceCore<Instance>::Impl {
         if constexpr (requires { instance.default_lora_key; }) {
             executor.set_lora(0, instance.default_lora, instance.default_lora_key);
         }
+        // Scoring reads the model as a completion runs it, LoopCD-Hidden on.
+        if constexpr (requires { executor.set_loop_cd(0, true); }) { executor.set_loop_cd(0, true); }
         std::vector<float> out = score_window(executor, tokens, first_target,
                                               static_cast<std::int32_t>(domain), score_targets,
                                               score_out);
@@ -3745,7 +3925,12 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
         request->disposable = data.tap_hints.disposable;
         request->lora_scales = data.lora_scales;
         request->lora_key    = data.lora_key;
-        request->anchor_at  = prompt_n;
+        request->identity    = data.lora_key;
+        if constexpr (requires { impl_->instance.executor->loop_cd_off(0); }) {
+            request->loop_cd_off = data.loop_cd_off;
+            if (data.loop_cd_off) { request->identity = without_loop_cd(data.lora_key); }
+        }
+        request->anchor_at = prompt_n;
         if (identity.rewrite_checkpoint &&
             identity.rewrite_checkpoint->kind ==
                 models::qwen3_5::RewriteCheckpointKind::TurnClosure &&
@@ -3759,7 +3944,10 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
         // prompt's last message ends) is where a repeat of the prompt resumes, and the next turn
         // when the template rewrites what follows it. The sequence's anchor moves there: a device
         // snapshot, copied to the host as an image only when another request takes the sequence.
-        if (!options.execution.branches) {
+        // Where images are small (Instance::kSmallImages) that boundary gets one below, and a next
+        // turn that keeps the closure resumes after it.
+        constexpr bool small_images = requires { requires Instance::kSmallImages; };
+        if (!small_images && !options.execution.branches) {
             for (const auto& opportunity : data.context_cache.opportunities) {
                 const bool only_default =
                     has_shared_candidate_evidence(opportunity.evidence,
@@ -3775,14 +3963,17 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
             }
         }
         // Shared prefixes worth an image of their own: a declared or structural boundary. The
-        // default one at the prompt's end moved the anchor above instead; an image there copied
-        // the whole state to the host on every turn.
+        // default one at the prompt's end moved the anchor above instead; an image there would copy
+        // the whole state to the host on every turn, which only small ones are worth.
         for (const auto& opportunity : data.context_cache.opportunities) {
             const auto evidence   = opportunity.evidence;
-            const bool structural = has_shared_candidate_evidence(
-                evidence, SharedCandidateEvidence::ExplicitBoundary |
-                              SharedCandidateEvidence::RequestedAutomatic |
-                              SharedCandidateEvidence::EngineStructural);
+            const bool structural =
+                has_shared_candidate_evidence(evidence,
+                                              SharedCandidateEvidence::ExplicitBoundary |
+                                                  SharedCandidateEvidence::RequestedAutomatic |
+                                                  SharedCandidateEvidence::EngineStructural) ||
+                (small_images && has_shared_candidate_evidence(
+                                     evidence, SharedCandidateEvidence::DefaultAutomatic));
             const std::uint32_t frontier = opportunity.frontier;
             if (opportunity.kind == PromptCacheMarkerKind::SharedStablePrefix && structural &&
                 frontier > 0 && frontier < request->anchor_at && impl_->image_pays(frontier)) {
@@ -4011,6 +4202,7 @@ bool SequenceCore<Instance>::has_failed() const {
     return impl_->failed;
 }
 
+template class SequenceCore<DeepSeekV41Instance>;
 template class SequenceCore<FlintInstance>;
 template class SequenceCore<Hy4FlashInstance>;
 template class SequenceCore<Inkling2Instance>;
