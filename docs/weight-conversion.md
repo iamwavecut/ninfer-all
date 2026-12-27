@@ -225,7 +225,9 @@ some of them: each of the others is then an object of its own. These limits appl
   DeepSeek-V4.1.
 - STQ experts of the Qwen3.5 MoE models (Qwen3.6-35B-A3B) stay on the GPU: `--expert-residency device`.
   A layer of these models takes STQ for its shared expert only together with its routed experts.
-- Muse Glimmer's vision tower takes STQ for all of a block's query, key and value or for none.
+- The Qwen3.5 models keep three small matrices of a layer in BF16: the router and Gated DeltaNet's
+  `a_projection` and `b_projection`.
+- The vision towers of Muse Glimmer and Gemma 4 take STQ for all of a block's query, key and value or for none.
 - DSpine and DMTP drafters and DeepSeek-V4.1's loop adapter overlay convert without STQ matrices.
 - For experts in host memory or files, CPU threads compute a share of the misses in Hy4-Flash and Mistral 5.
   In the other families with STQ experts off the device, the GPU copies all of them.

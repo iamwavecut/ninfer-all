@@ -326,9 +326,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                                                            : artifact::Residency::Device;
         const std::uint64_t vh = vc.hidden_size, vw = vc.intermediate_size;
         const std::uint64_t d  = vc.head_dim;
+        // BF16 matrices, or STQ rows on the device; the tower checks which.
         const auto matrix = [&](const std::string& name, artifact::Shape shape,
                                 const std::string& input) {
-            return b.parameter(name, std::move(shape), {input}, QType::BF16, residency);
+            return b.parameter(name, std::move(shape), {input}, std::nullopt, residency);
         };
         const auto vector = [&](const std::string& name, std::uint64_t n) {
             return b.direct(name, {n}, QType::FP32, residency);

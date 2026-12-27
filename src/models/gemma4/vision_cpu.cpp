@@ -36,6 +36,9 @@ std::uint16_t f32_to_bf16(float value) {
 std::vector<float> host_values(const Model& model, WeightId id, std::size_t columns,
                                std::size_t rows = 1) {
     const auto& bound = model.weight(id);
+    if (contiguous_weight_region(bound.view).parent->geometry.layout != QuantLayout::Contiguous) {
+        throw std::invalid_argument(bound.name + ": the CPU vision tower reads BF16 or FP32");
+    }
     const Tensor t    = rows == 1 ? weight_tensor(bound.view, {static_cast<std::int32_t>(columns)})
                                   : weight_tensor(bound.view, {static_cast<std::int32_t>(columns),
                                                                static_cast<std::int32_t>(rows)});
