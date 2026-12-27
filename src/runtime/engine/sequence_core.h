@@ -20,7 +20,6 @@
 
 namespace ninfer::runtime {
 
-
 // --loop-scope thinking: the token that opens a reasoning, and those that end it. The tokens
 // generated outside one take a single pass of the loop.
 struct LoopScopeMarkers {
@@ -43,6 +42,9 @@ struct LoopScopeMarkers {
 //   kDraftsWholeBlock its drafter's pass costs the same however few drafts a round asks for,
 //   most_drafting     with more decoding requests than this, no round drafts,
 //   kImagesInSpans    a prompt step of several chunks may carry images,
+//   forward_units     runs a prompt step with its media units, each of them whole in one step,
+//   unit_key          keys an item's units apart where an item has several,
+//   vision_memory     describes its vision tower in the memory summary,
 //   NextPromptCall    a prompt step also takes the step after it, whose rows the executor reads
 //                     from files meanwhile,
 //   kSmallImages      an image costs little beside the prompt it saves, so the protocol's default
