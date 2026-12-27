@@ -515,9 +515,16 @@ struct Executor::Impl {
     } ahead;
     // One sequence's rings and tails, the state a branch pass returns to.
     DeviceBuffer branch_state;
-    // Every sequence's held state (hold()): its rings and tails, state() order, branch_bytes each.
+    // Every sequence's held state (hold()): its rings and tails, state() order, branch_bytes each,
+    // with where it stands, or the position whose state the verification under way is to leave
+    // there.
     DeviceBuffer hold_state;
     std::size_t hold_bytes = 0;
+    struct Held {
+        std::optional<SequenceSnapshot> state;
+        std::optional<std::uint32_t> wanted;
+    };
+    std::vector<Held> held;
     // The vision tower, and a prompt step's images: their rows' flags (pinned, then on the
     // device, one byte per staged row), the pieces of their span rows a step places, the device
     // rows a piece passes through (one image span at most, also the tower's output), the patches
@@ -664,6 +671,7 @@ struct Executor::Impl {
         histories.assign(options.sequences, {});
         if (options.engram_table) { engram_row_bytes = options.engram_table->row_bytes; }
         verified.assign(options.sequences, {});
+        held.assign(options.sequences, {});
         const auto& w = model.weights();
         embedding     = model.token_table();
         head          = matrix(model, w.output_head);
@@ -861,7 +869,7 @@ struct Executor::Impl {
         kv_bytes += staging.bytes;
         branch_state = DeviceBuffer(branch_bytes);
         kv_bytes += branch_state.bytes;
-        if (options.checkpoints) {
+        if (options.holds) {
             hold_bytes = branch_bytes;
             hold_state = DeviceBuffer(branch_bytes * std::size_t(sequences));
             kv_bytes += hold_state.bytes;
@@ -917,7 +925,7 @@ struct Executor::Impl {
             d_engram = DeviceBuffer(engram_rows * engram_row_bytes);
             engram_scratch.resize(engram_rows);
         }
-        if (options.vision_max_patches > 0) { plan_vision(rows); }
+        if (max_patches() > 0) { plan_vision(rows); }
         if (options.first_token_expert_guard) { plan_route_guard(); }
         span_borrow_bytes = growing && span_tokens != 0 ? span_buffers(span_tokens) : 0;
         workspace_bytes   = plan_workspace(growing ? 0 : span_tokens);
@@ -1050,8 +1058,27 @@ struct Executor::Impl {
     }
 
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
-               std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence) {
-        if (!spine) { throw std::logic_error("deepseek_v41: an executor without a DSpine drafter"); }
+               std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
+               std::span<const ops::SamplingConfig> samplers) {
+        const std::size_t n = sequences.size();
+        if (n == 0 || anchors.size() != n || k == 0 || k > options.draft_tokens ||
+            drafts.size() != n * k || confidence.size() != n * k ||
+            (!samplers.empty() && samplers.size() != n)) {
+            throw std::invalid_argument("deepseek_v41 draft: invalid call");
+        }
+        if (drafter) {
+            // The block runs whole, one sequence after another.
+            std::vector<std::int32_t> tokens(drafter->block);
+            std::vector<float> trusted(drafter->block);
+            for (std::size_t j = 0; j < n; ++j) {
+                draft_block(sequences[j], anchors[j], tokens, trusted,
+                            samplers.empty() ? nullptr : &samplers[j]);
+                std::copy_n(tokens.begin(), k, drafts.begin() + std::ptrdiff_t(j * k));
+                std::copy_n(trusted.begin(), k, confidence.begin() + std::ptrdiff_t(j * k));
+            }
+            return;
+        }
+        if (!spine) { throw std::logic_error("deepseek_v41: an executor without a drafter"); }
         std::vector<std::uint32_t> lanes, at;
         for (std::size_t j = 0; j < sequences.size(); ++j) {
             const std::uint32_t s = sequences[j];
@@ -1507,12 +1534,20 @@ struct Executor::Impl {
         }
     }
 
+    // The most patches of an image: a span of image_cells positions holds rows x (columns + 1) + 2
+    // of them, so its rows x columns aligner cells, of r x r patches each, are at most 3 fewer.
+    [[nodiscard]] std::uint32_t max_patches() const {
+        if (options.image_cells < 4 || !model.vision_config()) { return 0; }
+        const std::uint32_t r = model.vision_config()->downsample_ratio;
+        return r * r * (options.image_cells - 3);
+    }
+
     // The vision tower and the image buffers: a step's flags, a span's rows, an image's patches.
     void plan_vision(std::size_t rows) {
         if (!model.vision()) {
             throw std::invalid_argument("deepseek_v41 executor: images need the model's vision tower");
         }
-        tower = std::make_unique<VisionTower>(model, options.vision_max_patches);
+        tower = std::make_unique<VisionTower>(model, max_patches());
         const VisionConfig& vc = tower->config();
         const float* bias = fp32(model, model.vision()->image_router_bias,
                                  std::int64_t(config.num_hidden_layers) * experts);
@@ -1525,7 +1560,7 @@ struct Executor::Impl {
         // The tower consumes the patches before it writes the rows. Prompt
         // placement reuses the same storage after encoding has finished.
         const auto row_values   = std::size_t(vc.max_image_tokens) * hidden;
-        const auto patch_values = std::size_t(options.vision_max_patches) * vc.patch_features();
+        const auto patch_values = std::size_t(max_patches()) * vc.patch_features();
         d_media                 = DeviceBuffer(std::max(row_values, patch_values) * 2);
     }
 
@@ -3075,14 +3110,14 @@ struct Executor::Impl {
         }
     }
 
-    void encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
-                      std::span<std::uint16_t> rows) {
+    std::uint32_t encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
+                               std::span<std::uint16_t> rows) {
         if (!tower) { throw std::invalid_argument("deepseek_v41 encode_image: no vision tower"); }
         const VisionConfig& vc = tower->config();
         const std::size_t span =
             VisionConfig::span_tokens(tower->aligner_rows(grid_h), tower->aligner_columns(grid_w));
         if (grid_w <= 0 || grid_h <= 0 ||
-            std::uint64_t(grid_w) * std::uint64_t(grid_h) > options.vision_max_patches ||
+            std::uint64_t(grid_w) * std::uint64_t(grid_h) > max_patches() ||
             patches.size() != std::size_t(grid_w) * grid_h * vc.patch_features() ||
             span > vc.max_image_tokens || rows.size() != span * std::size_t(hidden)) {
             throw std::invalid_argument("deepseek_v41 encode_image: invalid image");
@@ -3095,6 +3130,7 @@ struct Executor::Impl {
         CUDA_CHECK(cudaMemcpyAsync(rows.data(), d_media.p, rows.size() * 2, cudaMemcpyDeviceToHost,
                                    stream));
         CUDA_CHECK(ninfer::wait_for_stream(stream));
+        return static_cast<std::uint32_t>(span);
     }
 
     // Tokens, positions, and when given sequences, to the device.
@@ -4488,9 +4524,8 @@ struct Executor::Impl {
                                    stream));
     }
 
-    void draft(std::uint32_t sequence, std::int32_t anchor, std::span<std::int32_t> drafts,
-               std::span<float> confidence, const ops::SamplingConfig* sampler = nullptr,
-               std::int32_t length = 0) {
+    void draft_block(std::uint32_t sequence, std::int32_t anchor, std::span<std::int32_t> drafts,
+                     std::span<float> confidence, const ops::SamplingConfig* sampler) {
         if (!drafter) { throw std::logic_error("deepseek_v41 draft: no DSpark drafter"); }
         Drafter& d  = *drafter;
         const int b = d.block;
@@ -4513,7 +4548,7 @@ struct Executor::Impl {
         const bool sampled =
             options.sampled_drafts && sampler != nullptr && sampler->temperature > 0.0F;
         if (sampled) {
-            // The target's own draw of draft i's position is keyed (seed, length + i + 1).
+            // The target's own draw of draft i's position is keyed (seed, first + i + 1).
             auto* host            = static_cast<std::byte*>(d.host_sampling->data());
             ops::SamplingConfig c = *sampler;
             c.presence_penalty    = 0.0F;
@@ -4524,7 +4559,7 @@ struct Executor::Impl {
             c.non_finite_token    = 0;
             std::memcpy(host, &c, sizeof(c));
             auto* keys = reinterpret_cast<std::int32_t*>(host + sizeof(c));
-            for (int i = 0; i < b; ++i) { keys[i] = length + i + 1; }
+            for (int i = 0; i < b; ++i) { keys[i] = std::int32_t(first) + i + 1; }
             CUDA_CHECK(cudaMemcpyAsync(d.sampling.p, host, sizeof(c) + std::size_t(b) * 4,
                                        cudaMemcpyHostToDevice, stream));
         }
@@ -5506,37 +5541,31 @@ struct Executor::Impl {
         verify_widths = std::move(row_widths);
     }
 
-    // `hold_after[j]` (0: none), at most kept[j]: `holds[j]` also receives the state after that
-    // many of sequence j's tokens, as hold() keeps it. The verification wrote every row by its
-    // position, so the device state a commit leaves serves each position of the kept rows: a
-    // commit of fewer rows leaves the same bytes. Returns the rows whose state was kept, a bit
-    // each.
-    std::uint32_t commit(std::span<const std::uint32_t> sequences,
-                         std::span<const std::uint32_t> kept,
-                         std::span<const std::uint32_t> hold_after = {},
-                         std::span<SequenceSnapshot* const> holds = {}) {
-        if (kept.size() != sequences.size() || verify_widths.size() != sequences.size() ||
-            hold_after.size() != holds.size() ||
-            (!hold_after.empty() && hold_after.size() != sequences.size())) {
+    // Where a hold began within the kept rows (Held::wanted), the sequence's held state receives the
+    // state after the tokens before it. The verification wrote every row by its position, so the
+    // device state a commit leaves serves each position of the kept rows: a commit of fewer rows
+    // leaves the same bytes.
+    void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> kept) {
+        if (kept.size() != sequences.size() || verify_widths.size() != sequences.size()) {
             throw std::invalid_argument("deepseek_v41 commit: invalid call");
         }
-        std::uint32_t held = 0;
+        std::vector<std::uint32_t> kept_states;
         for (std::size_t j = 0; j < sequences.size(); ++j) {
             const std::uint32_t s = sequences[j];
             if (s >= options.sequences || kept[j] < 1 || kept[j] > verify_widths[j] ||
-                verified[s].size() != verify_widths[j] ||
-                (!hold_after.empty() && hold_after[j] > kept[j])) {
+                verified[s].size() != verify_widths[j]) {
                 throw std::invalid_argument("deepseek_v41 commit: invalid row");
             }
             const std::span<const std::int32_t> tokens(verified[s]);
-            const std::uint32_t before = hold_after.empty() ? 0 : hold_after[j];
-            if (before != 0 && holds[j] != nullptr && hold_bytes != 0 && resumable(s)) {
+            const auto wanted = std::exchange(held[s].wanted, std::nullopt);
+            if (wanted && *wanted <= positions[s] + kept[j] && resumable(s)) {
+                const std::uint32_t before = *wanted - positions[s];
                 advance_history(s, tokens.first(before));
-                holds[j]->position    = positions[s] + before;
-                holds[j]->history     = histories[s];
-                holds[j]->loop_cd_off = loop_cd_off[s] != 0;
+                held[s].state = SequenceSnapshot{.position    = *wanted,
+                                                 .history     = histories[s],
+                                                 .loop_cd_off = loop_cd_off[s] != 0};
                 advance_history(s, tokens.subspan(before, kept[j] - before));
-                held |= 1U << j;
+                kept_states.push_back(s);
             } else {
                 advance_history(s, tokens.first(kept[j]));
             }
@@ -5563,11 +5592,8 @@ struct Executor::Impl {
                      static_cast<const std::int32_t*>(d_sequences.p) + row(j), sequences[j]);
             }
         }
-        for (std::size_t j = 0; j < sequences.size(); ++j) {
-            if ((held >> j & 1U) != 0) { copy_hold_state(sequences[j], true); }
-        }
+        for (const std::uint32_t s : kept_states) { copy_hold_state(s, true); }
         verify_widths.clear();
-        return held;
     }
 
     // ---- Branches -------------------------------------------------------------------------------
@@ -5682,7 +5708,7 @@ struct Executor::Impl {
             for (std::uint32_t k = 1; k <= options.draft_tokens; ++k) {
                 std::vector<std::int32_t> drafts(k);
                 std::vector<float> confidence(k);
-                draft({&s, 1}, {&anchor, 1}, k, drafts, confidence);
+                draft({&s, 1}, {&anchor, 1}, k, drafts, confidence, {});
             }
         }
         reset_state(0);
@@ -5743,11 +5769,11 @@ struct Executor::Impl {
             if (drafter) {
                 std::vector<std::int32_t> drafts(std::size_t(drafter->block));
                 std::vector<float> confidence(drafts.size());
-                draft(0, 2, drafts, confidence);
+                draft_block(0, 2, drafts, confidence, nullptr);
                 if (options.sampled_drafts) {
                     ops::SamplingConfig sampler;
                     sampler.temperature = 1.0F;
-                    draft(0, 2, drafts, confidence, &sampler, 1);
+                    draft_block(0, 2, drafts, confidence, &sampler);
                 }
                 reset_state(0);
             }
@@ -5786,6 +5812,7 @@ struct Executor::Impl {
         image_floors.lower(sequence, 0);
         histories.at(sequence) = {};
         verified.at(sequence).clear();
+        held.at(sequence) = {};
         reset_decoder(sequence);
     }
 
@@ -5883,6 +5910,7 @@ struct Executor::Impl {
         image_floors.loaded(sequence);
         histories.at(sequence) = image.history;
         verified.at(sequence).clear();
+        held.at(sequence) = {};
         reset_decoder(sequence);
         set_loop_cd(sequence, !image.loop_cd_off);
     }
@@ -5899,31 +5927,54 @@ struct Executor::Impl {
     void restore(std::uint32_t sequence, const SequenceSnapshot& from) {
         if (!options.checkpoints) { throw std::logic_error("deepseek_v41: an executor without checkpoints"); }
         copy_state(sequence, false, true);
-        positions[sequence] = from.position;
-        image_floors.lower(sequence, from.position);
-        histories[sequence] = from.history;
-        verified[sequence].clear();
-        reset_decoder(sequence); // a snapshot holds a complete state
-        set_loop_cd(sequence, !from.loop_cd_off);
+        held[sequence] = {};
+        resume(sequence, from);
     }
 
-    bool hold(std::uint32_t sequence, SequenceSnapshot& out) {
-        if (hold_bytes == 0 || !resumable(sequence)) { return false; }
-        copy_hold_state(sequence, true);
-        out.position    = positions[sequence];
-        out.history     = histories[sequence];
-        out.loop_cd_off = loop_cd_off[sequence] != 0;
+    void hold(std::uint32_t sequence, std::uint32_t at) {
+        Held& h = held.at(sequence);
+        h       = {};
+        if (hold_bytes == 0 || !resumable(sequence)) { return; }
+        const std::uint32_t first = positions[sequence];
+        if (verified[sequence].empty()) {
+            if (at != first) { return; }
+            copy_hold_state(sequence, true);
+            h.state = SequenceSnapshot{.position    = first,
+                                       .history     = histories[sequence],
+                                       .loop_cd_off = loop_cd_off[sequence] != 0};
+        } else if (at > first && at <= first + verified[sequence].size()) {
+            h.wanted = at;
+        }
+    }
+
+    bool rewind(std::uint32_t sequence, std::uint32_t n) {
+        if (n == 0) { return true; }
+        const auto& state = held.at(sequence).state;
+        if (!state || n > positions[sequence] || positions[sequence] - n != state->position) {
+            return false;
+        }
+        copy_hold_state(sequence, false);
+        resume(sequence, *state);
         return true;
     }
 
-    void restore_hold(std::uint32_t sequence, const SequenceSnapshot& from) {
-        if (hold_bytes == 0) { throw std::logic_error("deepseek_v41: an executor without checkpoints"); }
-        copy_hold_state(sequence, false);
+    [[nodiscard]] std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t position) const {
+        // hold() keeps the state wherever the sequence stands when a hold begins, so a hold may
+        // begin at its position or later; an earlier one only where hold() kept it.
+        const Held& h    = held.at(sequence);
+        const bool keeps = hold_bytes != 0 && resumable(sequence) &&
+                           (position >= positions[sequence] || h.wanted == position ||
+                            (h.state && h.state->position == position));
+        return keeps ? options.max_context : 0;
+    }
+
+    // The host's part of a sequence's return to a kept state, whose rings are in place.
+    void resume(std::uint32_t sequence, const SequenceSnapshot& from) {
         positions[sequence] = from.position;
         image_floors.lower(sequence, from.position);
         histories[sequence] = from.history;
         verified[sequence].clear();
-        reset_decoder(sequence);
+        reset_decoder(sequence); // a kept state is a complete one
         set_loop_cd(sequence, !from.loop_cd_off);
     }
 };
@@ -5943,23 +5994,55 @@ void Executor::set_lora(unsigned slot, std::span<const float> scales,
 
 const ExecutorOptions& Executor::options() const noexcept { return impl_->options; }
 
-ExecutorMemory Executor::memory() const noexcept {
-    return ExecutorMemory{.kv_bytes        = impl_->kv_bytes,
-                          .kv_backed_bytes = impl_->kv_backed.load(std::memory_order_relaxed),
-                          .kv_grows        = impl_->growing,
-                          .kv_pages          = impl_->pages ? impl_->pages->pages() : 0,
-                          .kv_page_bytes     = impl_->pages ? impl_->pages->page_bytes() : 0,
-                          .kv_page_positions = impl_->pages ? impl_->pages->positions(0) : 0,
-                          .workspace_bytes = impl_->workspace_bytes,
-                          .span_borrow_bytes = impl_->span_borrow_bytes,
-                          .engram_resident_bytes = impl_->engram ? impl_->engram->resident_bytes() : 0,
-                          .vision_encode_bytes = impl_->tower ? impl_->tower->workspace_bytes() : 0,
-                          .vision_owned_bytes  = impl_->vision_owned_bytes(),
-                          .drafter_expert_bytes = impl_->drafter_expert_bytes,
-                          .dspine_bytes = impl_->spine ? impl_->spine->device_bytes() +
-                                                             impl_->spine_stage.bytes
-                                                       : 0,
-                          .experts = impl_->delivery ? impl_->delivery->memory() : ExpertDeliveryMemory{}};
+ExecutorMemory Executor::rank_memory(std::size_t rank) const {
+    const auto exchange = impl_->expert_exchange ? impl_->expert_exchange->device_bytes(rank) : 0;
+    if (rank != 0) {
+        const Impl::ExpertPeer& peer = impl_->expert_peers.at(rank);
+        ExecutorMemory out;
+        out.workspace_bytes = exchange + peer.workspace->capacity();
+        out.experts         = peer.delivery->memory();
+        return out;
+    }
+    const bool streamed =
+        impl_->tower && impl_->model.vision_placement() == VisionPlacement::Pinned;
+    return ExecutorMemory{
+        .kv_bytes              = impl_->kv_bytes,
+        .kv_backed_bytes       = impl_->kv_backed.load(std::memory_order_relaxed),
+        .kv_grows              = impl_->growing,
+        .kv_pages              = impl_->pages ? impl_->pages->pages() : 0,
+        .kv_page_bytes         = impl_->pages ? impl_->pages->page_bytes() : 0,
+        .kv_page_positions     = impl_->pages ? impl_->pages->positions(0) : 0,
+        .workspace_bytes       = impl_->workspace_bytes + impl_->expert_pack.bytes + exchange +
+                                 impl_->vision_owned_bytes(),
+        .span_borrow_bytes     = impl_->span_borrow_bytes,
+        .engram_resident_bytes = impl_->engram ? impl_->engram->resident_bytes() : 0,
+        .vision_encode_bytes   = impl_->tower ? impl_->tower->workspace_bytes() : 0,
+        .vision_owned_bytes    = impl_->vision_owned_bytes(),
+        .vision_window_bytes   = streamed ? impl_->vision_owned_bytes() : 0,
+        .vision_pinned_bytes   = streamed ? impl_->model.storage_stats().pinned_bytes -
+                                                impl_->model.expert_pinned_bytes()
+                                          : 0,
+        .drafter_expert_bytes  = impl_->drafter_expert_bytes,
+        .drafter_bytes =
+            impl_->spine ? impl_->spine->device_bytes() + impl_->spine_stage.bytes : 0,
+        .experts = impl_->delivery ? impl_->delivery->memory() : ExpertDeliveryMemory{}};
+}
+
+ExecutorMemory Executor::memory() const {
+    ExecutorMemory out = rank_memory(0);
+    for (std::size_t r = 1; r < impl_->expert_peers.size(); ++r) {
+        const ExecutorMemory own = rank_memory(r);
+        out.workspace_bytes += own.workspace_bytes;
+        out.experts.cache_bytes += own.experts.cache_bytes;
+        out.experts.bank_bytes += own.experts.bank_bytes;
+        out.experts.metadata_bytes += own.experts.metadata_bytes;
+        out.experts.pinned_bytes += own.experts.pinned_bytes;
+        out.experts.cache_slots += own.experts.cache_slots;
+        out.experts.banks += own.experts.banks;
+        out.experts.lent_slots += own.experts.lent_slots;
+        out.experts.experts += own.experts.experts;
+    }
+    return out;
 }
 
 std::uint64_t Executor::shared_bytes() const noexcept { return impl_->shared; }
@@ -6139,9 +6222,9 @@ std::uint32_t Executor::prefill_tail_rows() const noexcept { return impl_->tail_
 
 bool Executor::vision() const noexcept { return impl_->tower != nullptr; }
 
-void Executor::encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
-                            std::span<std::uint16_t> rows) {
-    impl_->encode_image(patches, grid_w, grid_h, rows);
+std::uint32_t Executor::encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
+                                     std::span<std::uint16_t> rows) {
+    return impl_->encode_image(patches, grid_w, grid_h, rows);
 }
 
 void Executor::forward_branches(std::uint32_t sequence, std::span<const std::int32_t> tokens,
@@ -6174,19 +6257,17 @@ std::uint32_t Executor::draft_tokens() const noexcept { return impl_->options.dr
 
 std::uint32_t Executor::verify_tokens() const noexcept { return impl_->verify_drafts; }
 
-std::uint32_t Executor::dspark_block() const noexcept {
-    return impl_->drafter ? std::uint32_t(impl_->drafter->block) : 0;
+bool Executor::can_draft(std::uint32_t sequence) const {
+    if (!impl_->resumable(sequence)) { return false; }
+    return !impl_->drafter || impl_->positions[sequence] + std::uint32_t(impl_->drafter->block) <=
+                                  impl_->options.max_context;
 }
 
-void Executor::draft(std::uint32_t sequence, std::int32_t anchor, std::span<std::int32_t> drafts,
-                     std::span<float> confidence, const ops::SamplingConfig* sampler,
-                     std::int32_t length) {
-    impl_->draft(sequence, anchor, drafts, confidence, sampler, length);
-}
-
-void Executor::draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
-                     std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence) {
-    impl_->draft(sequences, anchors, k, drafts, confidence);
+void Executor::draft(std::span<const std::uint32_t> sequences,
+                     std::span<const std::int32_t> anchors, std::uint32_t k,
+                     std::span<std::int32_t> drafts, std::span<float> confidence,
+                     std::span<const ops::SamplingConfig> samplers) {
+    impl_->draft(sequences, anchors, k, drafts, confidence, samplers);
 }
 
 void Executor::verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
@@ -6194,11 +6275,9 @@ void Executor::verify(std::span<const std::uint32_t> sequences, std::span<const 
     impl_->verify(sequences, tokens, widths, single);
 }
 
-std::uint32_t Executor::commit(std::span<const std::uint32_t> sequences,
-                               std::span<const std::uint32_t> kept,
-                               std::span<const std::uint32_t> hold_after,
-                               std::span<SequenceSnapshot* const> holds) {
-    return impl_->commit(sequences, kept, hold_after, holds);
+void Executor::commit(std::span<const std::uint32_t> sequences,
+                      std::span<const std::uint32_t> kept) {
+    impl_->commit(sequences, kept);
 }
 
 void Executor::snapshot(std::uint32_t sequence, SequenceSnapshot& out) { impl_->snapshot(sequence, out); }
@@ -6207,10 +6286,14 @@ void Executor::restore(std::uint32_t sequence, const SequenceSnapshot& from) {
     impl_->restore(sequence, from);
 }
 
-bool Executor::hold(std::uint32_t sequence, SequenceSnapshot& out) { return impl_->hold(sequence, out); }
+void Executor::hold(std::uint32_t sequence, std::uint32_t at) { impl_->hold(sequence, at); }
 
-void Executor::restore_hold(std::uint32_t sequence, const SequenceSnapshot& from) {
-    impl_->restore_hold(sequence, from);
+bool Executor::rewind(std::uint32_t sequence, std::uint32_t n) {
+    return impl_->rewind(sequence, n);
+}
+
+std::uint32_t Executor::rewind_reach(std::uint32_t sequence, std::uint32_t position) const {
+    return impl_->rewind_reach(sequence, position);
 }
 
 } // namespace ninfer::models::deepseek_v41

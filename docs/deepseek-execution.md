@@ -122,7 +122,8 @@ model:
   host experts on an RTX PRO 6000. A sampled request keeps a draft only while it equals the
   target's own draw, as context-lookup drafts are kept.
 - **One or two requests.** A verification holds eight rows: a lone request takes up to five drafts,
-  two that decode together up to three each, and with more each round decodes one token per request.
+  two that decode together divide six among them by how often their drafts are kept, and with more
+  each round decodes one token per request.
   The engine times rounds and plain steps on the card that runs, apart for one and for two requests,
   and runs the faster kind.
 - **Memory.** Unsloth's drafter's weights take 7.3 GiB of device memory, almost all of it its 384
