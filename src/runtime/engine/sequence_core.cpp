@@ -445,12 +445,12 @@ struct SequenceCore<Instance>::Impl {
     // EngineOptions::prompt_logprobs: a scored prompt's steps, a column per token.
     std::optional<runtime::PromptScores> prompt_scores;
     std::unique_ptr<WorkspaceArena> sample_workspace;
-    // A speculative round's acceptance, a row per verified sequence: its drafts, the verification's
-    // greedy targets, the live draft count and the tokens fed before the round, and the licensed
-    // run (tokens, count, accepted drafts, last token); and every slot's token counts before the
-    // round, which a round that keeps fewer tokens than it licensed restores.
-    DeviceBuffer spec_drafts, spec_targets, spec_extents, spec_lengths, spec_licensed, spec_counts,
-        spec_accepted, spec_anchors, spec_columns, counts_backup;
+    // A verification round's inputs, which one copy brings (the rows' sampling, their drafts, live
+    // draft counts, lengths and first columns), and what one copy returns (the licensed runs, their
+    // lengths and the accepted drafts); host_spec holds both in the same order. Then the greedy
+    // targets, the runs' last tokens, and every slot's token counts before the round, which a round
+    // that keeps fewer tokens than it licensed restores.
+    DeviceBuffer spec_inputs, spec_run, spec_targets, spec_anchors, counts_backup;
     std::unique_ptr<PinnedHostBuffer> host_spec;
 
     std::thread worker;
@@ -593,18 +593,15 @@ struct SequenceCore<Instance>::Impl {
             const auto plane = [&](std::size_t count) {
                 return DeviceBuffer(rows * count * sizeof(std::int32_t));
             };
-            spec_drafts   = plane(drafts);
+            const std::size_t inputs =
+                rows * (sizeof(ops::SamplingConfig) + (drafts + 3) * sizeof(std::int32_t));
+            spec_inputs   = DeviceBuffer(inputs);
+            spec_run      = plane(width + 2);
             spec_targets  = plane(width);
-            spec_licensed = plane(width);
-            spec_extents  = plane(1);
-            spec_lengths  = plane(1);
-            spec_counts   = plane(1);
-            spec_accepted = plane(1);
             spec_anchors  = plane(1);
-            spec_columns  = plane(1);
             counts_backup = DeviceBuffer(rows * domain * sizeof(std::int32_t));
-            host_spec     = std::make_unique<PinnedHostBuffer>(rows * (drafts + width + 5) *
-                                                               sizeof(std::int32_t));
+            host_spec     = std::make_unique<PinnedHostBuffer>(inputs + rows * (width + 2) *
+                                                                            sizeof(std::int32_t));
         }
         sample_workspace = std::make_unique<WorkspaceArena>(workspace);
         load_sampling_kernels();
@@ -664,23 +661,25 @@ struct SequenceCore<Instance>::Impl {
             ops::increment_token_counts(logical, counts, stream);
         }
         if (drafts > 0) {
-            for (DeviceBuffer* plane : {&spec_drafts, &spec_extents, &spec_lengths, &spec_anchors}) {
-                CUDA_CHECK(ninfer::fill_and_wait(plane->p, 0, plane->bytes));
-            }
+            // One row's drafts, draft count and length, all zero, then its run.
+            CUDA_CHECK(ninfer::fill_and_wait(spec_inputs.p, 0, spec_inputs.bytes));
+            CUDA_CHECK(ninfer::fill_and_wait(spec_anchors.p, 0, spec_anchors.bytes));
+            auto* const inputs = static_cast<std::int32_t*>(spec_inputs.p);
+            auto* const run    = static_cast<std::int32_t*>(spec_run.p);
             // A round's width is its drafts and the bonus column, one draft to all of them.
             for (std::uint32_t k = 1; k <= drafts; ++k) {
                 const auto columns  = static_cast<std::int32_t>(k + 1);
                 const Tensor logits = instance.executor->logits(k + 1);
-                const Tensor drafted(spec_drafts.p, DType::I32, {static_cast<std::int32_t>(k), 1});
+                const Tensor drafted(inputs, DType::I32, {static_cast<std::int32_t>(k), 1});
                 gather(logits, columns, &drafted);
                 Tensor targets(spec_targets.p, DType::I32, {columns});
                 ops::argmax(logits, targets, vocab, stream);
-                Tensor extents(spec_extents.p, DType::I32, {1});
-                Tensor lengths(spec_lengths.p, DType::I32, {1});
+                Tensor extents(inputs + drafts, DType::I32, {1});
+                Tensor lengths(inputs + drafts + 1, DType::I32, {1});
                 Tensor anchors(spec_anchors.p, DType::I32, {1});
-                Tensor licensed(spec_licensed.p, DType::I32, {columns, 1});
-                Tensor counts(spec_counts.p, DType::I32, {1});
-                Tensor accepted(spec_accepted.p, DType::I32, {1});
+                Tensor licensed(run, DType::I32, {columns, 1});
+                Tensor counts(run + drafts + 1, DType::I32, {1});
+                Tensor accepted(run + drafts + 2, DType::I32, {1});
                 auto scope = sample_workspace->scope();
                 ops::speculative_accept_coupled_drafts(
                     targets.view({columns, 1}), logits.view({logits.ne[0], columns, 1}), drafted,
@@ -3522,7 +3521,7 @@ struct SequenceCore<Instance>::Impl {
         for (const auto& request : batch) { rows.push_back(sample_row(*request)); }
         // The rows' sampling, each column of a structured row masked as its drafts before it leave
         // the grammar. A row whose grammar cannot serve samples unmasked and fails after the round.
-        auto* configs = static_cast<ops::SamplingConfig*>(host_sample->data());
+        auto* configs = static_cast<ops::SamplingConfig*>(host_spec->data());
         std::vector<std::string> mask_failures(b);
         bool masked = false;
         for (std::size_t j = 0; j < b; ++j) {
@@ -3565,33 +3564,28 @@ struct SequenceCore<Instance>::Impl {
                                        b * w * mask_words() * sizeof(std::uint32_t),
                                        cudaMemcpyHostToDevice, stream));
         }
-        CUDA_CHECK(cudaMemcpyAsync(sample_config.p, configs, b * sizeof(ops::SamplingConfig),
-                                   cudaMemcpyHostToDevice, stream));
-        // Drafts, live draft counts and the tokens each request fed before the round.
-        auto* staged = static_cast<std::int32_t*>(host_spec->data());
+        // The rows' drafts, live draft counts, the tokens each request fed before the round and the
+        // rows' first columns follow their sampling in one copy.
+        auto* staged = reinterpret_cast<std::int32_t*>(configs + b);
         std::copy(proposed.begin(), proposed.end(), staged);
         for (std::size_t j = 0; j < b; ++j) {
-            staged[b * k + j]     = static_cast<std::int32_t>(draft_extents[j]);
-            staged[b * k + b + j] = static_cast<std::int32_t>(batch[j]->position);
+            staged[b * k + j]       = static_cast<std::int32_t>(draft_extents[j]);
+            staged[b * (k + 1) + j] = static_cast<std::int32_t>(batch[j]->position);
+            staged[b * (k + 2) + j] = starts[j];
         }
-        // Past the licensed run (b * (k + 2) + b * w + 2 * b): the rows' first columns.
-        auto* staged_starts = staged + b * (k + 4) + b * w;
-        std::copy(starts.begin(), starts.end(), staged_starts);
-        CUDA_CHECK(
-            cudaMemcpyAsync(spec_drafts.p, staged, b * k * 4, cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(
-            cudaMemcpyAsync(spec_extents.p, staged + b * k, b * 4, cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(spec_lengths.p, staged + b * k + b, b * 4,
+        CUDA_CHECK(cudaMemcpyAsync(spec_inputs.p, configs,
+                                   b * (sizeof(ops::SamplingConfig) + (k + 3) * 4),
                                    cudaMemcpyHostToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(spec_columns.p, staged_starts, b * 4, cudaMemcpyHostToDevice,
-                                   stream));
         const auto rows_n         = static_cast<std::int32_t>(b);
         const Tensor logits       = executor.logits(static_cast<std::uint32_t>(verified_columns));
         for (std::size_t j = 0; j < b; ++j) {
             ban(logits, std::size_t(starts[j]), widths[j], rows[j].ban_token, stream);
         }
-        const auto* device_config = static_cast<const ops::SamplingConfig*>(sample_config.p);
-        const Tensor drafted(spec_drafts.p, DType::I32, {static_cast<std::int32_t>(k), rows_n});
+        const auto* device_config = static_cast<const ops::SamplingConfig*>(spec_inputs.p);
+        auto* const inputs =
+            reinterpret_cast<std::int32_t*>(static_cast<ops::SamplingConfig*>(spec_inputs.p) + b);
+        auto* const run_words = static_cast<std::int32_t*>(spec_run.p);
+        const Tensor drafted(inputs, DType::I32, {static_cast<std::int32_t>(k), rows_n});
         // The tokens' logprob records, from the distributions their columns are drawn from,
         // before the acceptance adds the round's tokens to the penalty counts.
         const bool gather     = std::any_of(rows.begin(), rows.end(),
@@ -3611,8 +3605,7 @@ struct SequenceCore<Instance>::Impl {
                                             std::size_t(starts[j]) * std::size_t(logits.ne[0]) *
                                                 dtype_size(logits.dtype),
                                         logits.dtype, {logits.ne[0], own, 1});
-                const Tensor row_drafts(static_cast<std::int32_t*>(spec_drafts.p) + j * k,
-                                        DType::I32, {std::max(own - 1, 1), 1});
+                const Tensor row_drafts(inputs + j * k, DType::I32, {std::max(own - 1, 1), 1});
                 Tensor ids(static_cast<std::int32_t*>(logprob_ids.p) + at, DType::I32,
                            {ops::kLogprobTopK, own, 1});
                 Tensor values(static_cast<float*>(logprob_values.p) + at, DType::FP32,
@@ -3637,7 +3630,7 @@ struct SequenceCore<Instance>::Impl {
         }
         Tensor targets(spec_targets.p, DType::I32, {verified_columns});
         ops::argmax(logits, targets, static_cast<std::int32_t>(domain), stream);
-        auto* host = staged + b * (k + 2);
+        auto* host = staged + b * (k + 3);
         std::array<std::int32_t, 16> path{};
         if (tree) {
             CUDA_CHECK(cudaMemcpyAsync(host, targets.data, tokens.size() * sizeof(TokenId),
@@ -3652,26 +3645,22 @@ struct SequenceCore<Instance>::Impl {
             host[w] = count;
             host[w + 1] = count - 1;
         } else {
-            Tensor extents(spec_extents.p, DType::I32, {rows_n});
-            Tensor lengths(spec_lengths.p, DType::I32, {rows_n});
+            Tensor extents(inputs + b * k, DType::I32, {rows_n});
+            Tensor lengths(inputs + b * (k + 1), DType::I32, {rows_n});
             Tensor round_anchors(spec_anchors.p, DType::I32, {rows_n});
-            Tensor licensed(spec_licensed.p, DType::I32, {columns, rows_n});
-            Tensor counts(spec_counts.p, DType::I32, {rows_n});
-            Tensor accepted(spec_accepted.p, DType::I32, {rows_n});
+            Tensor licensed(run_words, DType::I32, {columns, rows_n});
+            Tensor counts(run_words + b * w, DType::I32, {rows_n});
+            Tensor accepted(run_words + b * (w + 1), DType::I32, {rows_n});
             {
                 auto scope = sample_workspace->scope();
-                const Tensor column_starts(spec_columns.p, DType::I32, {rows_n});
+                const Tensor column_starts(inputs + b * (k + 2), DType::I32, {rows_n});
                 ops::speculative_accept_coupled_drafts(
                     targets, logits, drafted, extents, lengths, round_anchors, licensed, counts,
                     accepted, static_cast<std::int32_t>(domain), device_config, *sample_workspace,
                     stream, &column_starts);
             }
             CUDA_CHECK(
-                cudaMemcpyAsync(host, spec_licensed.p, b * w * 4, cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(
-                cudaMemcpyAsync(host + b * w, spec_counts.p, b * 4, cudaMemcpyDeviceToHost, stream));
-            CUDA_CHECK(cudaMemcpyAsync(host + b * w + b, spec_accepted.p, b * 4, cudaMemcpyDeviceToHost,
-                                       stream));
+                cudaMemcpyAsync(host, run_words, b * (w + 2) * 4, cudaMemcpyDeviceToHost, stream));
             NINFER_CUDA_STAGE("verify.sample");
             CUDA_CHECK(ninfer::wait_for_stream(stream));
         }
@@ -3777,8 +3766,8 @@ struct SequenceCore<Instance>::Impl {
                                            std::size_t(domain) * sizeof(std::int32_t),
                                            cudaMemcpyDeviceToDevice, stream));
                 if (counted > 0) {
-                    const Tensor ids(static_cast<std::int32_t*>(spec_licensed.p) + j * w,
-                                     DType::I32, {static_cast<std::int32_t>(counted)});
+                    const Tensor ids(run_words + j * w, DType::I32,
+                                     {static_cast<std::int32_t>(counted)});
                     Tensor row_counts(static_cast<std::int32_t*>(token_counts.p) +
                                           std::size_t(r.slot) * domain,
                                       DType::I32, {static_cast<std::int32_t>(domain)});
