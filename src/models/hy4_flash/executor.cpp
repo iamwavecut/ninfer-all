@@ -466,13 +466,19 @@ struct Executor::Impl {
     // synchronized).
     std::unique_ptr<CudaCompletionEvent> staged;
 
-    // CUDA graphs of decode with device-resident experts, divided ones included (keyed by T
-    // in 1..8)
+    // CUDA graphs of decode and verification calls, keyed by their rows (1..kMaxDecodeGraphT).
     struct GraphEntry {
         DecodeGraphDefinition def;
         DecodeGraphExecutable exec;
+        bool warmed = false; // the calls ran once without it
     };
     std::map<int, GraphEntry> decode_graphs;
+
+    // A graph launched since the stream was last waited for may wait on the device for the experts'
+    // host service.
+    bool graph_waits = false;
+
+    ExpertDeliveryStats startup_stats; // what the warm-up delivered
 
     struct DraftLayer {
         const float* input_norm          = nullptr;
@@ -956,8 +962,11 @@ struct Executor::Impl {
             const std::size_t nr = device.size();
             expert_pack          = alloc(expert_input(max_t).bytes);
             own_ids              = alloc(std::size_t(max_pairs) * 4);
-            expert_exchange      = std::make_unique<ExpertParallelExchange>(
-                device, expert_input(max_t).bytes, std::size_t(max_t) * cfg.expert_latent_size * 8);
+            const bool waits_in_graph =
+                options.cuda_graphs && model.expert_residency() != ExpertResidency::Device;
+            expert_exchange = std::make_unique<ExpertParallelExchange>(
+                device, expert_input(max_t).bytes, std::size_t(max_t) * cfg.expert_latent_size * 8,
+                false, waits_in_graph);
             workspace_bytes_total += expert_exchange->device_bytes(0);
             rank_act.resize(nr);
             rank_route.resize(nr);
@@ -990,7 +999,12 @@ struct Executor::Impl {
         }
     }
 
-    ~Impl() { release_expert_peers(); }
+    ~Impl() {
+        // A graph of rank 0's stream also has work on the peers' devices, which their services
+        // must outlive.
+        if (!expert_peers.empty()) { (void)ninfer::wait_for_stream(stream); }
+        release_expert_peers();
+    }
 
     // The other ranks' deliveries end on their own devices, after the calls they serve.
     void release_expert_peers() noexcept {
@@ -1152,7 +1166,7 @@ struct Executor::Impl {
         common.cache_bytes     = options.expert_cache_bytes;
         common.disk            = options.expert_disk;
         common.keep_free_bytes = kKeepFree;
-        common.device_waits    = false; // calls with a delivery run without a graph (can_graph)
+        common.device_waits    = options.cuda_graphs;
         for (std::size_t r = 1; r < ranks; ++r) {
             RankBinding bind(device, r);
             if (expert_peers.empty()) { expert_peers.resize(ranks); }
@@ -1800,6 +1814,41 @@ struct Executor::Impl {
         if (logit_rows > 0) { head(rows.h, T, logit_rows, logit_dst_row); }
     }
 
+    // Before calls outside a graph: a kernel that loads at its first launch while a graph waits on
+    // the device for the experts' host service never returns, so such a graph ends first.
+    void settle_graph() {
+        if (!graph_waits) { return; }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        graph_waits = false;
+    }
+
+    // A decode or verification call of T staged rows, whose logits it keeps. Up to
+    // kMaxDecodeGraphT rows run from a graph: first without it, so that every kernel is loaded
+    // before the capture, then captured and replayed.
+    void run_rows(int T) {
+        const auto body = [&] { execute_body(T, 0, true, T, nullptr, false); };
+        if (!options.cuda_graphs || T > kMaxDecodeGraphT) {
+            settle_graph();
+            body();
+            return;
+        }
+        GraphEntry& entry = decode_graphs[T];
+        if (!entry.warmed) {
+            settle_graph();
+            body();
+            entry.warmed = true;
+            return;
+        }
+        if (!entry.exec.ready()) {
+            settle_graph();
+            entry.def.capture(stream, body);
+            entry.exec.instantiate(entry.def);
+        }
+        for_deliveries([](auto, ExpertDelivery& from, auto, auto) { from.settle(); });
+        entry.exec.launch(stream);
+        graph_waits = delivery != nullptr;
+    }
+
     // Token embeddings -> stream 0, then replicated across the streams.
     void embed(const std::int32_t* tokens, int T, float* h) {
         const int H = int(cfg.hidden_size), S = int(cfg.hc_mult);
@@ -2286,6 +2335,7 @@ struct Executor::Impl {
             throw std::invalid_argument("Hy4-Flash forward: invalid prompt span");
         }
         device.activate_rank(0);
+        settle_graph();
         const std::uint32_t pos0 = positions.at(sequence);
         if (pos0 + tokens.size() > options.max_context) {
             throw std::invalid_argument("Hy4-Flash forward exceeds max_context");
@@ -2403,6 +2453,7 @@ struct Executor::Impl {
             throw std::invalid_argument("Hy4-Flash forward: invalid token or logit_rows count");
         }
         device.activate_rank(0);
+        settle_graph();
         const std::uint32_t pos0 = positions.at(sequence);
         if (pos0 + tokens.size() > options.max_context) {
             throw std::invalid_argument("Hy4-Flash forward exceeds max_context");
@@ -2777,6 +2828,7 @@ struct Executor::Impl {
         }
         GraphEntry& entry = drafter->graphs[sampled ? -n : n];
         if (!entry.exec.ready()) {
+            settle_graph();
             entry.def.capture(stream, [&] { draft_pass(n, sampled); });
             entry.exec.instantiate(entry.def);
         }
@@ -3019,6 +3071,7 @@ std::uint32_t Executor::position(std::uint32_t sequence) const {
 }
 
 void Executor::warm_up() {
+    warm_up_calls();
     const auto& profile = impl_->options.expert_profile;
     impl_->for_deliveries(
         [&](std::size_t rank, ExpertDelivery& from, std::uint32_t first, std::uint32_t last) {
@@ -3029,9 +3082,65 @@ void Executor::warm_up() {
                     own.emplace_back(block.begin() + first, block.begin() + last);
                 }
             }
+            // Drained, so that the cache starts from the routing profile and the warm-up's
+            // deliveries stay out of the request counters.
+            from.drain();
             from.prime(profile ? &own : nullptr);
         });
     impl_->warm_up_drafter();
+    // The graphs lie in the memory that the caches keep free: a cache that lent memory takes it
+    // back down to what is free now.
+    impl_->for_deliveries([&](std::size_t rank, ExpertDelivery& from, auto, auto) {
+        RankBinding bind(impl_->device, rank);
+        std::size_t free_bytes = 0, total_bytes = 0;
+        check_cuda(cudaMemGetInfo(&free_bytes, &total_bytes), "free memory after the warm-up");
+        from.set_keep_free_bytes(std::min<std::uint64_t>(Impl::kKeepFree, free_bytes));
+    });
+    impl_->startup_stats = {};
+    impl_->startup_stats = expert_stats();
+}
+
+// A short prompt, then the calls of up to kMaxDecodeGraphT rows that requests can make, decode
+// batches of up to every sequence and verifications of up to every draft, each without its graph
+// and then from it: their kernels and graphs load before the first request.
+void Executor::warm_up_calls() {
+    constexpr std::int32_t token = 1;
+    const auto& options          = impl_->options;
+    const auto graph_rows        = std::uint32_t(kMaxDecodeGraphT);
+    const auto prompt_tokens =
+        std::min({16U, options.prefill_chunk, (options.max_context + 1) / 2});
+    std::vector<std::uint32_t> sequences;
+    const auto back_to_prompt = [&] {
+        for (const std::uint32_t s : sequences) {
+            impl_->positions[s] = s == 0 ? prompt_tokens : 1;
+        }
+    };
+    for (std::uint32_t s = 0; s < std::min(options.sequences, graph_rows); ++s) {
+        // With the KV page pool, only as many sequences as it holds at once.
+        if (paged_kv() && !reserve_pages(s, prompt_tokens + graph_rows)) { break; }
+        const std::vector<std::int32_t> prompt(s == 0 ? prompt_tokens : 1, token);
+        forward(s, prompt, 1);
+        sequences.push_back(s);
+        const std::vector<std::int32_t> next(sequences.size(), token);
+        for (int pass = 0; pass < 2; ++pass) {
+            decode(sequences, next);
+            back_to_prompt();
+        }
+    }
+    const auto widest = std::min(options.draft_tokens + 1, graph_rows);
+    for (auto rows = std::uint32_t(sequences.size()) + 1; !sequences.empty() && rows <= widest;
+         ++rows) {
+        if (prompt_tokens + rows > options.max_context) { break; }
+        const std::vector<std::int32_t> row(rows, token);
+        for (int pass = 0; pass < 2; ++pass) {
+            const std::uint32_t one = 1;
+            verify({&sequences[0], 1}, row);
+            commit({&sequences[0], 1}, {&one, 1});
+            back_to_prompt();
+        }
+    }
+    impl_->settle_graph();
+    for (const std::uint32_t s : sequences) { reset(s); }
 }
 
 void Executor::check_experts() const {
@@ -3042,7 +3151,7 @@ ExpertDeliveryStats Executor::expert_stats() const {
     ExpertDeliveryStats sum;
     impl_->for_deliveries(
         [&](auto, const ExpertDelivery& from, auto, auto) { sum = sum + from.stats(); });
-    return sum;
+    return sum - impl_->startup_stats;
 }
 
 ExpertRouteCounts Executor::expert_totals() const {
@@ -3170,23 +3279,7 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
     impl_->prepare_engram(sequences, tokens, true);
     impl_->staged->record(impl_->stream);
 
-    const bool can_graph =
-        impl_->options.cuda_graphs && impl_->delivery == nullptr && T <= kMaxDecodeGraphT;
-    if (can_graph) {
-        auto it = impl_->decode_graphs.find(T);
-        if (it == impl_->decode_graphs.end()) {
-            auto& entry = impl_->decode_graphs[T];
-            entry.def.capture(impl_->stream, [&]() {
-                impl_->execute_body(T, 0, true, T, nullptr, false);
-            });
-            entry.exec.instantiate(entry.def);
-            entry.exec.launch(impl_->stream);
-        } else {
-            it->second.exec.launch(impl_->stream);
-        }
-    } else {
-        impl_->execute_body(T, 0, true, T, nullptr, false);
-    }
+    impl_->run_rows(T);
     for (int i = 0; i < T; ++i) {
         ++impl_->positions[sequences[i]];
         impl_->keep_state(sequences[i], i, i);
@@ -3312,7 +3405,7 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
     }
     impl_->prepare_engram(seqs_u32, tokens, true);
     impl_->staged->record(impl_->stream);
-    impl_->execute_body(T, 0, true, T, nullptr, false);
+    impl_->run_rows(T);
     // Restore histories & ledgers to pre-verify; commit() will finalize.
     for (std::size_t j = 0; j < sequences.size(); ++j) {
         impl_->histories[sequences[j]] = impl_->verify_histories[j];

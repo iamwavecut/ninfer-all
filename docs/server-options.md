@@ -1099,7 +1099,7 @@ Opt-in native adaptive video geometry for Qwen4/Flash-Next; bounded by the Visio
 
 **Default** graphs on
 
-Disable CUDA Graph decode; Gemma 4, Flint, DeepSeek-V4.1, Inkling 2, Mistral 5 Nano and Muse Glimmer then keep 256 MiB free for kernel loading instead of their 320 MiB graph reserve. Hy4-Flash decodes without graphs whenever its experts are in host memory or files.
+Disable CUDA Graph decode; Gemma 4, Flint, DeepSeek-V4.1, Inkling 2, Mistral 5 Nano, Muse Glimmer and Hy4-Flash with every expert on the GPU then keep 256 MiB free for kernel loading instead of their 320 MiB graph reserve.
 
 #### `--cuda-graph`
 

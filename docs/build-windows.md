@@ -152,7 +152,7 @@ WDDM may queue a device's copies behind one another whatever their streams. The
 exchange of Flash-Next native host experts, which put a host-to-device copy behind a device-side
 wait for the host, hung under WSL2 with queued copies; it uses mapped host memory and a copy kernel on Windows and under WSL2
 ([native host banks](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)). The other host and disk
-experts, except Hy4-Flash's, whose calls then run without a graph, are delivered while a replayed CUDA Graph waits for them on the device. Device work that the
+experts are delivered while a replayed CUDA Graph waits for them on the device. Device work that the
 delivery's service submitted beside that wait never ran on Windows, neither the copy engine's nor a
 kernel (#357, #444), so on Windows and under WSL2 the service submits none: it lists a decode or
 verification call's copies in pinned memory, and kernels that run beside the call's cached experts
