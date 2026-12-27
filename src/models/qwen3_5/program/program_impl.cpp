@@ -1,4 +1,5 @@
 #include "core/device_wait.h"
+#include "models/qwen3_5/execution/projection_kernels.h"
 #include "models/qwen3_5/program/structured_round.h"
 #include "models/qwen3_5/program/program_impl.h"
 #include "models/qwen3_5/program/context_work.h"
@@ -999,6 +1000,16 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             ops::causal_softmax_attention_load_modules(geometry, unsealed_kv_storage(kv_storage),
                                                        true, 1);
         }
+    }
+    // The same for the projections' kernels, many of which serve one prompt width.
+    if (!causal_scoring) {
+        execution::launch_projection_kernels(
+            parameters,
+            static_cast<std::int32_t>(
+                std::min<std::uint32_t>(prefill_chunk, execution::kProjectionKernelWidths)),
+            work, device.stream);
+        device.synchronize();
+        work.reset();
     }
     if (use_cuda_graph) {
         StartupPhaseScope graph_phase(startup_observer, StartupPhase::CudaGraphPrepare);

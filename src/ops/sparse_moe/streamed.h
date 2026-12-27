@@ -42,6 +42,8 @@ void sparse_moe_stream_route(const Tensor& x, const Weight& router,
                               const SparseMoeSmallTWorkspace& workspace, cudaStream_t stream,
                               const ExpertRouteBias& held = {}, int top = 8,
                               bool normalize_trained = false);
+// Loads the Small-T router kernels of calls of 1 to `columns` tokens, one a width.
+void sparse_moe_load_route_modules(std::int32_t columns);
 void sparse_moe_stream_decode_route(const Tensor& x, const Weight& router,
                                      const SparseMoeSmallTWorkspace& workspace,
                                      cudaStream_t stream, const ExpertRouteBias& held = {});
