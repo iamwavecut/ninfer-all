@@ -313,6 +313,27 @@ At 1,048,576 tokens Ternary Bonsai 2 and Qwen3.8-27B miss the code at 90% on bot
 262,144-token window every card and KV format found all three codes
 ([needles](https://iamwavecut.github.io/ninfer-all/docs/performance/reference-2026-09.html)).
 
+## Attention over quantized KV
+
+Attention of one layer over a cache of 61,440 tokens in the `fp8` and `k8v4` formats, 27 December
+2026, in microseconds. Each cell gives 16 query heads over 2 KV heads, then 24 over 4. The time of
+the kernels before them is in brackets.
+
+| Card | `fp8`, one token | `fp8`, 2,048-token prompt chunk | `k8v4`, one token | `k8v4`, 2,048-token prompt chunk |
+|---|---:|---:|---:|---:|
+| RTX 3060 | 280 (395) / 546 (787) | 128,744 (172,253) / 189,457 (256,746) | 311 (438) / 609 (864) | 133,986 (172,935) / 197,664 (256,102) |
+| RTX 3090 | 120 (157) / 200 (282) | 48,651 (64,256) / 69,712 (94,983) | 124 (173) / 220 (310) | 50,474 (64,132) / 72,331 (93,994) |
+| RTX 4090 | 82 (88) / 145 (154) | 17,514 (25,321) / 26,280 (38,024) | 73 (93) / 136 (159) | 19,569 (25,775) / 29,345 (38,845) |
+| RTX 5080 | 84 (102) / 201 (227) | 28,633 (36,768) / 40,916 (52,954) | 82 (115) / 188 (252) | 29,078 (36,838) / 41,679 (54,612) |
+
+- A decode or verification step of one to four tokens (one to five with 24 query heads) keeps its
+  key and value tiles in one buffer, so two blocks fit a multiprocessor. Turing measured slower with it and
+  keeps separate buffers.
+- A prompt chunk takes blocks of 64 query rows where they fill the multiprocessors, and of 32 where
+  they would leave some idle, as with 64 tokens on an RTX 3090. Turing has the 32-row form only.
+- `nvfp4` prompt chunks of 2,048 tokens take 15 to 23% less time on the RTX 30 and 40 series. Its
+  decode steps did not change.
+
 ## Measurement pages
 
 | Page | What it measures | Hardware |
