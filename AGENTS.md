@@ -156,7 +156,7 @@ experts of width 768, ten a token. It shares the Qwen3.5 frontend in a Mistral d
 the release's template, `[THINK]` reasoning, v15 tool calls), runs one to 64 sequences in prompt
 chunks of 8192 tokens (spans of up to 65,536) with its
 attention rows in E4M3 (`fp8`, the default), BF16, six lossy formats or sealed pages, drafts with its
-MTP block (one to three drafts; without `--spec` two at one request, or up to two requests with host
+MTP block (one to three drafts; without `--spec` two for up to eight requests, one with disk
 experts, beside a context lookup of 8) or by context lookup, encodes images with the release's Pixtral tower (resident or streamed from
 pinned memory), and keeps its routed experts on the GPU, in pinned host memory or in the artifact's
 files with the CPU share of decode misses. No video, rotation scaling or pipeline stages; several GPUs

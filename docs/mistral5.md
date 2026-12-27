@@ -223,22 +223,18 @@ One cell takes one token. Each row has an extra separator, with an image end tok
 row. The default upper bound is 3025 cells per image. The processor also applies the context
 limit. Causal scoring accepts text.
 
-Without `--spec`, up to eight slots (`--max-concurrency`) with the experts on the GPU, up to two
-with them in RAM on Volta and newer cards, and one with them on disk on those with at least 30 GiB
-of memory draft two tokens a round with the MTP block. With RAM or disk experts a round ends at the
-first draft at or below 0.5 (`--draft-min-p 0.5`), on Turing at or below 0.8, and the block computes
-no draft after it; `--spec none` turns drafting off. Beside the drafts a round verifies a context lookup of 8 tokens (`--lookup-ngram 8`), which
-proposes where the reply repeats its context. On an RTX PRO 6000 Blackwell Server, 512 greedy tokens
+Without `--spec`, up to eight slots (`--max-concurrency`) with the experts on the GPU, or in RAM on
+Volta and newer cards, and one slot with them on disk on those with at least 30 GiB of memory draft
+two tokens a round with the MTP block. With RAM or disk experts a round ends at the first draft at
+or below 0.5 (`--draft-min-p 0.5`), on Turing at or below 0.8, and the block computes no draft after
+it; `--spec none` turns drafting off. Beside the drafts a round verifies a context lookup of 8
+tokens (`--lookup-ngram 8`), which proposes where the reply repeats its context. On an RTX PRO 6000 Blackwell Server, 512 greedy tokens
 of code, prose, arithmetic and a file edit, three runs each, decoded 234.1, 234.8, 277.0 and 251.0
 tok/s with it and 234.4, 222.1, 271.6 and 253.3 without it with device experts, and 206.5, 209.1,
 240.2 and 217.7 against 206.6, 197.6, 235.4 and 221.2 with RAM experts, and 209.3, 212.2, 243.6 and
-220.0 against 209.4, 199.4, 238.2 and 221.0 with disk experts. With RAM experts a server of two
-slots drafts too: on an RTX 3090, two clients that send prompt after prompt decoded 152 tok/s
-together on chat and on code against 144 and 139 without drafts, and one client 109 and 113 against
-91 and 89. Four clients decoded 125.5 against 137.2 and eight 182.2 against 188.9, so more slots run
-without drafts, as several slots do with disk experts. Disk experts on cards with less memory and
-RAM experts on Pascal run without drafts: a verification needs more experts than a step, and a
-smaller GPU cache misses more of them. After 4,096 tokens, with the file in the page cache and 256 new tokens, two
+220.0 against 209.4, 199.4, 238.2 and 221.0 with disk experts. Several slots with disk experts, disk experts on cards with less memory and RAM experts
+on Pascal run without drafts: a verification needs more experts than a step, and a smaller GPU cache
+misses more of them. After 4,096 tokens, with the file in the page cache and 256 new tokens, two
 drafts decoded 125.2 instead of 110.2 tok/s on an RTX 5090 and 55.6 instead of 49.4 on a Tesla V100
 32 GB, both with about 60% of the experts in their caches, but 42.1 instead of 44.3 on an RTX 3090,
 whose 24 GB held 43%. The block pairs a token embedding with the preceding hidden state, has its own
@@ -286,6 +282,19 @@ Every prompt had the same answer in all rows. At temperature 1, before the matri
 the tokens of a call and with rounds of eight rows, one client decoded 148-275 tok/s
 against 103-111, two 236-340 against 188-200, three 269-314 against 260-275 and four 326-376 against
 318-334; chat of three and four clients lost up to 2.3% (one run).
+
+The same three texts with the experts in RAM, RTX 3090 (370 W, 11 to 13 GiB of cache on one card, 35
+GiB on two) with a Threadripper PRO 3955WX, a context of 8,192 tokens, `--spec none` / default, one
+run each, December 27, 2026. Up to four clients ran on a server of four slots, more on one of eight:
+
+| GPUs | Text | 2 clients | 3 | 4 | 5 | 6 | 8 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| One | Chat | 155 / 170 | 189 / 194 | 214 / 220 | 247 / 243 | 257 / 258 | 305 / 302 |
+| | JSON lists | 148 / 199 | 197 / 244 | 240 / 282 | 266 / 283 | 264 / 282 | 315 / 312 |
+| | Edits | 132 / 236 | 163 / 229 | 190 / 239 | 211 / 229 | 218 / 228 | 239 / 236 |
+| Two | Chat | 166 / 183 | 173 / 194 | 199 / 224 | 231 / 248 | 243 / 260 | 294 / 292 |
+| | JSON lists | 128 / 187 | 174 / 234 | 216 / 265 | 240 / 272 | 245 / 269 | 298 / 295 |
+| | Edits | 123 / 265 | 161 / 274 | 194 / 272 | 221 / 261 | 234 / 258 | 266 / 264 |
 
 ## Measurements
 
