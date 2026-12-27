@@ -1334,14 +1334,36 @@ template <ggml_type type, int J, bool fallback, class Reader> static __device__ 
 
 // ---------------------------------------------------------------------------------------------
 
-// NInfer: Warp-pair interleaved row index within one outer step (nwarps * 4 rows):
+// NInfer: whether the IQ1/IQ2 loaders store in the bank-free order (warp pairs interleaved, each
+// thread's four grid slots rotated by its group of four lanes).
+template <ggml_type type>
+static __device__ __forceinline__ constexpr bool ggml_cuda_mmq_iq_interleaves() {
+#if __CUDA_ARCH__ < 750
+    return false;
+#elif __CUDA_ARCH__ >= 890
+    return type != GGML_TYPE_IQ1_S;
+#else
+    return true;
+#endif
+}
+
+template <ggml_type type>
+static __device__ __forceinline__ int ggml_cuda_mmq_iq_group() {
+    if constexpr (ggml_cuda_mmq_iq_interleaves<type>()) {
+        return (threadIdx.x >> 2) & 3;
+    } else {
+        return 0;
+    }
+}
+
+// Warp-pair interleaved row index within one outer step (nwarps * 4 rows):
 // even warp -> {0, 4, 2, 6}, odd warp -> {1, 5, 3, 7}.
 // Eliminates 100% of STS bank conflicts on x_df/x_ds (stride 76 STS.32 & stride 84 STS.64)
 // and pairs with cyclic slot = (l + grp) & 3 for 0-conflict x_qs STS.64 on any stride % 8 == 4.
-template <int warp_size, int nwarps, int nrows>
+template <ggml_type type, int warp_size, int nwarps, int nrows>
 static __device__ __forceinline__ int ggml_cuda_mmq_iq_row_in_step() {
     const int r = threadIdx.x / (warp_size / nrows);
-    if constexpr (warp_size == 32 && nwarps % 2 == 0 && nrows == 4) {
+    if constexpr (ggml_cuda_mmq_iq_interleaves<type>() && warp_size == 32 && nwarps % 2 == 0 && nrows == 4) {
         return (threadIdx.y & ~1) * nrows + (((r & 1) << 2) | (r & 2) | (threadIdx.y & 1));
     } else {
         return threadIdx.y * nrows + r;
@@ -1401,9 +1423,9 @@ template <ggml_type type, int J, bool fallback, class Reader> static __device__ 
     constexpr int threads_per_row = MMQ_ITER_K / (4 * QR1_S);
     constexpr int nrows = warp_size / threads_per_row;
     const int kqsx        = threadIdx.x % threads_per_row;
-    const int grp         = (threadIdx.x >> 2) & 3;
+    const int grp         = ggml_cuda_mmq_iq_group<type>();
     const int rot8        = grp * 8;
-    const int row_in_step = ggml_cuda_mmq_iq_row_in_step<warp_size, nwarps, nrows>();
+    const int row_in_step = ggml_cuda_mmq_iq_row_in_step<type, warp_size, nwarps, nrows>();
 
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
@@ -1480,9 +1502,9 @@ template <ggml_type type, int J, bool fallback, class Reader> static __device__ 
     constexpr int threads_per_row = MMQ_ITER_K / 32; // one 32-value sub-block each
     constexpr int nrows = warp_size / threads_per_row;
     const int kqsx        = threadIdx.x % threads_per_row;
-    const int grp         = (threadIdx.x >> 2) & 3;
+    const int grp         = ggml_cuda_mmq_iq_group<type>();
     const int rot8        = grp * 8;
-    const int row_in_step = ggml_cuda_mmq_iq_row_in_step<warp_size, nwarps, nrows>();
+    const int row_in_step = ggml_cuda_mmq_iq_row_in_step<type, warp_size, nwarps, nrows>();
 
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
@@ -1559,9 +1581,9 @@ template <ggml_type type, int J, bool fallback, class Reader> static __device__ 
     constexpr int threads_per_row = (MMQ_ITER_K / (4 * QR2_XXS)) / 2;
     constexpr int nrows = warp_size / threads_per_row;
     const int kqsx        = warp_size > threads_per_row ? threadIdx.x % threads_per_row : threadIdx.x;
-    const int grp         = (threadIdx.x >> 2) & 3;
+    const int grp         = ggml_cuda_mmq_iq_group<type>();
     const int rot8        = grp * 8;
-    const int row_in_step = ggml_cuda_mmq_iq_row_in_step<warp_size, nwarps, nrows>();
+    const int row_in_step = ggml_cuda_mmq_iq_row_in_step<type, warp_size, nwarps, nrows>();
 
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
@@ -1630,8 +1652,8 @@ template <ggml_type type, int J, bool fallback, class Reader> static __device__ 
     constexpr int threads_per_row = (MMQ_ITER_K / (4 * QR2_XS)) / 2;
     constexpr int nrows = warp_size / threads_per_row;
     const int kqsx        = threadIdx.x % threads_per_row;
-    const int grp         = (threadIdx.x >> 2) & 3;
-    const int row_in_step = ggml_cuda_mmq_iq_row_in_step<warp_size, nwarps, nrows>();
+    const int grp         = ggml_cuda_mmq_iq_group<type>();
+    const int row_in_step = ggml_cuda_mmq_iq_row_in_step<type, warp_size, nwarps, nrows>();
 
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
@@ -1703,9 +1725,9 @@ template <ggml_type type, int J, bool fallback, class Reader> static __device__ 
     constexpr int threads_per_row = (MMQ_ITER_K / (4 * QR2_S)) / 2;
     constexpr int nrows = warp_size / threads_per_row;
     const int kqsx        = threadIdx.x % threads_per_row;
-    const int grp         = (threadIdx.x >> 2) & 3;
+    const int grp         = ggml_cuda_mmq_iq_group<type>();
     const int rot8        = grp * 8;
-    const int row_in_step = ggml_cuda_mmq_iq_row_in_step<warp_size, nwarps, nrows>();
+    const int row_in_step = ggml_cuda_mmq_iq_row_in_step<type, warp_size, nwarps, nrows>();
 
 #pragma unroll
     for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
