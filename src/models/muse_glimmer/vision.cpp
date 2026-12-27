@@ -336,8 +336,9 @@ std::size_t VisionTower::workspace_bytes() const {
         return first.stq ? std::size_t(0) : round_up(rows * columns * 2);
     };
     const auto product = [&](const Matrix& first, std::size_t rows, std::size_t columns) {
-        return first.stq ? round_up(ops::detail::orbit_workspace_bytes(0, std::int32_t(columns),
-                                                                       std::int32_t(chunk)))
+        // An FP32 plane where a stack's matrices fill a part of the output's columns each.
+        return first.stq ? round_up(ops::detail::orbit_workspace_bytes(
+                               std::int32_t(rows), std::int32_t(columns), std::int32_t(chunk)))
                          : bf16_linear(rows, columns, chunk);
     };
     std::size_t attention = 0, mlp = 0;

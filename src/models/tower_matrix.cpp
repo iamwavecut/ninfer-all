@@ -50,7 +50,7 @@ void stq_product(const __nv_bfloat16* x, int tokens, const Weight& w, float* out
 }
 
 std::size_t stq_product_bytes(const Weight& w, std::size_t tokens) {
-    return is_stq(w.qtype) ? ops::detail::orbit_workspace_bytes(0, w.k, std::int32_t(tokens)) : 0;
+    return is_stq(w.qtype) ? ops::detail::orbit_workspace_bytes(w.n, w.k, std::int32_t(tokens)) : 0;
 }
 
 } // namespace ninfer::models

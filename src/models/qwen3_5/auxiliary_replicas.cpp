@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <stdexcept>
+#include <string>
 
 namespace ninfer::models::qwen3_5 {
 namespace {
@@ -48,7 +49,12 @@ Tensor AuxiliaryReplicas::on_rank(std::span<const BoundWeight> bound, WeightId i
                                   std::size_t rank) const {
     Tensor tensor      = auxiliary_tensor(bound[id.index]);
     const auto replica = copies_.find({id.index, rank});
-    if (replica != copies_.end()) { tensor.data = replica->second.p; }
+    if (replica != copies_.end()) {
+        tensor.data = replica->second.p;
+    } else if (bound[id.index].rank != rank) {
+        throw std::logic_error(bound[id.index].name + ": device " + std::to_string(rank) +
+                               " reads this table and has no copy of it");
+    }
     return tensor;
 }
 

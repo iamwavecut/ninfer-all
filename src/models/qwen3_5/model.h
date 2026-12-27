@@ -63,6 +63,12 @@ public:
     // The input basis of an STQ matrix's Use in the memory of device `rank`; empty without one.
     [[nodiscard]] RpbhInput rpbh_input(const WeightUse& use, std::size_t rank) const;
 
+    // The token table, with the basis of its rows where they are STQ.
+    [[nodiscard]] Weight token_table() const {
+        return qwen3_5::token_table(bound_, replicas_, weights_.text.token_embedding,
+                                    weights_.text.token_basis);
+    }
+
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
 
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }

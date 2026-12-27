@@ -229,8 +229,8 @@ private:
 [[nodiscard]] bool has_ablation(const artifact::Reader& reader);
 // Whether the text blocks keep a GGUF's blocks.
 [[nodiscard]] bool has_gguf_text(const artifact::Reader& reader);
-// Whether the text blocks are STQ matrices.
-[[nodiscard]] bool has_stq_text(const artifact::Reader& reader);
+// Whether some matrix of `component` ("text", "dflash2") is STQ.
+[[nodiscard]] bool has_stq(const artifact::Reader& reader, std::string_view component);
 // Whether the text blocks keep packed INT4 in the tensor cores' order, which --int4-w4a8 multiplies.
 [[nodiscard]] bool has_packed_int4_text(const artifact::Reader& reader);
 

@@ -3514,14 +3514,20 @@ struct Executor::Impl {
     [[nodiscard]] std::size_t expert_workspace(std::int32_t experts, std::int32_t tokens) const {
         const auto hidden = static_cast<std::int32_t>(config.hidden_size);
         const auto top    = static_cast<std::int32_t>(config.num_experts_per_tok);
+        std::size_t bytes = 0;
+        bool blocks       = layers.empty();
         for (const LayerPlan& plan : layers) {
             if (plan.moe.stq) {
-                return ops::moe_experts_stq_workspace_bytes(hidden, experts, tokens, top,
-                                                            plan.moe.stq->weights);
+                bytes = std::max(bytes, ops::moe_experts_stq_workspace_bytes(
+                                            hidden, experts, tokens, top, plan.moe.stq->weights));
+            } else {
+                blocks = true;
             }
         }
-        return ops::moe_experts_gguf_workspace_bytes(
-            hidden, experts, tokens, config.expert_output_scales, top, config.expert_rotation);
+        if (!blocks) { return bytes; }
+        return std::max(bytes, ops::moe_experts_gguf_workspace_bytes(
+                                   hidden, experts, tokens, config.expert_output_scales, top,
+                                   config.expert_rotation));
     }
 
     // The workspace of `rank`'s calls; without `lent`, of all but what runs while the expert cache

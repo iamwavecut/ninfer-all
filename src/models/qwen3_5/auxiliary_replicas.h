@@ -34,7 +34,8 @@ public:
     void add(std::span<const BoundWeight> bound, const RpbhUse& basis, std::size_t rank,
              DeviceContext& device);
 
-    // The auxiliary `id` of `bound`, as a 1-D tensor in the memory of device `rank`.
+    // The auxiliary `id` of `bound`, as a 1-D tensor in the memory of device `rank`. Throws where
+    // the device has none.
     [[nodiscard]] Tensor on_rank(std::span<const BoundWeight> bound, WeightId id,
                                  std::size_t rank) const;
 

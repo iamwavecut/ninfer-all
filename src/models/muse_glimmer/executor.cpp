@@ -109,7 +109,8 @@ void route_int4_int8(ops::SingleProjectionWeight& w) {
 
 // The rows of several projections of one input, one part after the other: one part where they are
 // rows of one stored parent (the release's formats), a part per projection where each is a matrix
-// of its own (a GGUF's blocks and STQ tiles, whose format differs from matrix to matrix).
+// of its own (a GGUF's blocks and STQ tiles, whose format differs from matrix to matrix, and what
+// stands beside them).
 struct JointProjection {
     std::vector<ops::SingleProjectionWeight> parts;
     int rows = 0;
@@ -125,13 +126,16 @@ JointProjection joint_projection(const Model& model, std::initializer_list<Weigh
     const auto stored = [&](WeightId id) {
         return contiguous_weight_region(model.weight(id).view).parent->geometry.format;
     };
-    const bool blocks =
-        std::all_of(ids.begin(), ids.end(), [&](WeightId id) { return is_gguf(stored(id)); });
-    if (blocks) {
-        for (const WeightId id : ids) { out.parts.push_back(projection(model, {id}, a16)); }
-    } else if (std::all_of(ids.begin(), ids.end(), [&](WeightId id) { return is_stq(stored(id)); })) {
-        // Neighbours of one width may be rows of one parent.
+    const auto some = [&](bool (*format)(QType)) {
+        return std::any_of(ids.begin(), ids.end(), [&](WeightId id) { return format(stored(id)); });
+    };
+    if (some(is_stq)) {
+        // Neighbours of one width may be rows of one parent; a matrix of another format is one.
         for (auto first = ids.begin(); first != ids.end();) {
+            if (!is_stq(stored(*first))) {
+                out.parts.push_back(projection(model, {*first++}, a16));
+                continue;
+            }
             std::vector<ops::WeightInput> run{model.input(*first++)};
             for (; first != ids.end(); ++first) {
                 run.push_back(model.input(*first));
@@ -143,6 +147,9 @@ JointProjection joint_projection(const Model& model, std::initializer_list<Weigh
             out.parts.push_back(
                 ops::prepare_linear_weight(std::span<const ops::WeightInput>(run)));
         }
+    } else if (std::all_of(ids.begin(), ids.end(),
+                           [&](WeightId id) { return is_gguf(stored(id)); })) {
+        for (const WeightId id : ids) { out.parts.push_back(projection(model, {id}, a16)); }
     } else {
         out.parts.push_back(projection(model, ids, a16));
     }
@@ -1232,10 +1239,18 @@ struct Executor::Impl {
             return bytes;
         }
         std::vector<ops::detail::GgufShape> shapes;
+        std::size_t bytes = 0;
         for (const auto& part : w.parts) {
-            shapes.push_back({part.weight.qtype, part.weight.n, part.weight.k});
+            if (ops::detail::block_product_format(part.weight.qtype)) {
+                shapes.push_back({part.weight.qtype, part.weight.n, part.weight.k});
+            } else {
+                bytes = std::max(bytes, round_up(std::size_t(part.weight.n) * columns * 4, kAlign) +
+                                            std::max(linear_bytes(part, columns),
+                                                     int8_core_bytes(part, columns)));
+            }
         }
-        return ops::detail::gguf_project_workspace_bytes(shapes, 1, std::max(columns, 1));
+        return std::max(bytes, ops::detail::gguf_project_workspace_bytes(shapes, 1,
+                                                                         std::max(columns, 1)));
     }
 
     // A block projection's policy in a pass that takes fast_prefill_int8_cores.
@@ -1516,7 +1531,8 @@ struct Executor::Impl {
     }
 
     // The same of a joint projection: its parts' rows one after the other, the activation quantized
-    // once for all of a GGUF's or of the STQ ones.
+    // once for all of a GGUF's or of the STQ ones. A part of a release's format beside STQ ones is a
+    // product of its own.
     void project(const __nv_bfloat16* x, const JointProjection& w, float* out, int t,
                  bool gemv_order = false) {
         if (w.parts.size() == 1) { return project(x, w.parts.front(), out, t, gemv_order); }
@@ -1530,14 +1546,26 @@ struct Executor::Impl {
             return;
         }
         const Tensor in(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.parts.front().weight.k, t});
-        std::vector<ops::detail::GgufProduct> products(w.parts.size());
+        std::vector<ops::detail::GgufProduct> products;
         std::int32_t row = 0;
-        for (std::size_t i = 0; i < products.size(); ++i) {
-            products[i].weight   = &w.parts[i].weight;
-            products[i].row      = row;
-            products[i].f32      = out;
-            products[i].f32_rows = w.rows;
-            row += w.parts[i].weight.n;
+        for (const auto& part : w.parts) {
+            const std::int32_t n = part.weight.n;
+            if (ops::detail::block_product_format(part.weight.qtype)) {
+                ops::detail::GgufProduct& product = products.emplace_back();
+                product.weight                    = &part.weight;
+                product.row                       = row;
+                product.f32                       = out;
+                product.f32_rows                  = w.rows;
+            } else {
+                auto scope = workspace->scope();
+                auto* rows =
+                    static_cast<float*>(workspace->alloc_bytes(std::size_t(n) * t * 4).data);
+                project(x, part, rows, t, gemv_order);
+                CUDA_CHECK(cudaMemcpy2DAsync(out + row, std::size_t(w.rows) * 4, rows,
+                                             std::size_t(n) * 4, std::size_t(n) * 4, std::size_t(t),
+                                             cudaMemcpyDeviceToDevice, stream));
+            }
+            row += n;
         }
         ops::detail::gguf_project(in, products, *workspace, stream);
     }

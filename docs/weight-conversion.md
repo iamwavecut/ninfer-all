@@ -209,18 +209,24 @@ The folder's safetensors files name each matrix as the artifact does. List those
   the model stores; the converter adds zero rows.
 - The experts of a layer may differ in width, and so may the matrices of a block.
 - With `--layers`, the names are those of the whole model.
+- A matrix of a component or layer that the artifact does not hold stays out of it, and the converter
+  prints which. It refuses a name that begins with no component.
 - The metadata of every file names one rotation: `format` `orbitquant-stq`, `rotation` `rpbh`,
   `rotation_seed`, `block_size`, `rotation_rounds`, `tile_order` `output_major` and `activation`
   `absmax_int8`. Install `orbitquant` in the converter's environment, because it draws the rotation from
   the seed.
 
 All families run such matrices through the same products, so an artifact can mix them with any other format.
-These limits apply:
+A projection whose matrices the recipe stores as one object, such as query, key and value, may take STQ for
+some of them: each of the others is then an object of its own. These limits apply:
 
 - `--tensor-parallel` cannot cut the columns of an STQ matrix, because the rotation mixes them. It
   divides routed experts of STQ rows in Hy4-Flash, Mistral 5, Gemma 4, Flint, Inkling 2 and
   DeepSeek-V4.1.
 - STQ experts of the Qwen3.5 MoE models (Qwen3.6-35B-A3B) stay on the GPU: `--expert-residency device`.
+  A layer of these models takes STQ for its shared expert only together with its routed experts.
+- Muse Glimmer's vision tower takes STQ for all of a block's query, key and value or for none.
+- DSpine and DMTP drafters and DeepSeek-V4.1's loop adapter overlay convert without STQ matrices.
 - For experts in host memory or files, CPU threads compute a share of the misses in Hy4-Flash and Mistral 5.
   In the other families with STQ experts off the device, the GPU copies all of them.
 - Gemma 4's vision tower on the CPU takes BF16 matrices only.

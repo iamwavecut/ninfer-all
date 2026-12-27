@@ -126,10 +126,16 @@ def input_basis(config, width: int) -> dict[str, AuxiliaryValue]:
     return result
 
 
+# What the names of matrices begin with, in the artifacts of every family.
+COMPONENTS = ("text", "mtp", "vision", "dflash", "dflash2", "dfly2", "dspark", "dspine", "dmtp", "loop")
+
+
 def _local(model, key: str) -> str | None:
     """The parameter or layer of `model` that the folder's `key` names; None for one of a component
     or, in a slice, of a layer that the artifact leaves out."""
     component, *path = key.split("/")
+    if component not in COMPONENTS:
+        raise ValueError(f"{key} names no component: its first part is one of {', '.join(COMPONENTS)}")
     if component not in model.components:
         return None
     if component == "text" and path[0] == "layers" and model.source_layers is not None:
@@ -151,11 +157,12 @@ def add_orbitquant(recipe, folder) -> None:
         for use in parameter.inputs:
             recipe.use(name, use, activation_policy="AllowA8", auxiliaries=basis(parameter.shape[1]))
 
-    placed = set()
+    placed, omitted = set(), []
     for key in folder.matrices():
         name = _local(model, key)
         if name is None:
             folder.skip(key)
+            omitted.append(key)
             continue
         parameter = model.parameters.get(name)
         if parameter is None or len(parameter.shape) != 2:
@@ -175,19 +182,25 @@ def add_orbitquant(recipe, folder) -> None:
         for bank in folder.banks(key):
             if layer is None:
                 folder.skip(f"{key}.{bank}")
+                omitted.append(f"{key}.{bank}")
         if layer is not None:
             for name in _add_experts(recipe, folder, key, layer):
                 based(name)
     if left := folder.left():
         raise ValueError(f"{folder.path}: the model has no place for {left[:4]}")
-    # A group is one object: of its matrices, neighbours of one format remain in one.
+    if omitted:
+        print(f"{folder.path}: left out {len(omitted)} STQ matrices and banks of components or layers "
+              f"that this artifact does not hold: {', '.join(omitted[:4])}"
+              f"{', ...' if len(omitted) > 4 else ''}", flush=True)
+    # A group is one object: of its STQ matrices, neighbours of one width remain in one. What stands
+    # beside them is an object a matrix: a product reads whole objects of the block-scaled formats.
     groups = []
     for names, shape in recipe.explicit_groups:
         if not placed & set(names):
             groups.append((names, shape))
             continue
         for run in _runs(names, lambda name: recipe.selections[name][0].format):
-            if len(run) > 1:
+            if len(run) > 1 and set(run) <= placed:
                 groups.append((run, None))
     recipe.explicit_groups = groups
     # A head of at most six bits a weight drafts too, without the copy that a wider one needs.

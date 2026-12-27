@@ -2067,11 +2067,12 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                     : options.artifact);
     }
     if (!options.tensor_split.empty() &&
-        std::any_of(b.weights.begin(), b.weights.end(), [](const auto& weight) {
-            return std::any_of(weight.uses.begin(), weight.uses.end(), [](const auto& use) {
-                return use.hadamard_signs.has_value() || use.rpbh.has_value();
-            });
-        })) {
+        (weights.token_basis ||
+         std::any_of(b.weights.begin(), b.weights.end(), [](const auto& weight) {
+             return std::any_of(weight.uses.begin(), weight.uses.end(), [](const auto& use) {
+                 return use.hadamard_signs.has_value() || use.rpbh.has_value();
+             });
+         }))) {
         throw_undivided();
     }
     // The FP8 A8 / NVFP4 A4 permissions a stored weight asked for, and what this load did with
@@ -2160,6 +2161,17 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                   std::move(bound), std::move(resources), std::move(info), std::move(backing)));
     model->files_          = std::move(files);
     model->replicas_       = qwen3_5::AuxiliaryReplicas(model->bound_, device);
+    // The Uses of a block's first STQ expert name the bases of all its experts.
+    const auto expert_tables = [&](const MoeWeights& moe, std::size_t rank) {
+        if (!moe.input_basis) { return; }
+        for (const auto& basis : {*moe.input_basis, *moe.middle_basis}) {
+            model->replicas_.add(model->bound_, basis, rank, device);
+        }
+    };
+    for (std::size_t i = 0; i < model->weights_.layers.size(); ++i) {
+        expert_tables(model->weights_.layers[i].moe, model->stages_.placement(i).stage);
+    }
+    if (mtp_weights) { expert_tables(mtp_weights->layer.moe, model->head_rank()); }
     model->vision_config_  = std::move(vision_config);
     model->vision_weights_ = std::move(vision_weights);
     model->vision_overlay_ = std::move(vision_overlay);

@@ -267,7 +267,7 @@ def small_model():
     return model
 
 
-def test_padding_groups_and_the_drafting_head(tmp_path):
+def test_padding_groups_and_the_drafting_head(tmp_path, capsys):
     pytest.importorskip("orbitquant")
     stored = stq_folder(tmp_path / "stq", {
         "text/token_embedding": (208, 64, 80), "text/output/weight": (208, 64, 80),
@@ -282,13 +282,25 @@ def test_padding_groups_and_the_drafting_head(tmp_path):
     assert np.array_equal(words(table.scales)[:32], words(stored["text/token_embedding.norms"])[-32:])
     assert not table.scales[16:].any() and not table.codes[16:].any()
     assert model.parameters["text/token_embedding"].inputs == ("text/token_row",)
+    assert "left out 1 STQ matrices" in capsys.readouterr().out
     # Neighbours of one width stay one object; a head this narrow drafts without its copy.
     assert recipe.explicit_groups == [(("text/layers/0/key", "text/layers/0/value"), None)]
     assert "proposal/head" not in model.parameters and "proposal" not in model.components["text"]
 
 
+def test_what_stands_beside_stq_is_an_object_a_matrix(tmp_path):
+    pytest.importorskip("orbitquant")
+    stq_folder(tmp_path / "stq", {"text/layers/0/query": (32, 64, 48)}, {})
+    recipe = Recipe(small_model())
+    recipe.group(["text/layers/0/query", "text/layers/0/key", "text/layers/0/value"])
+    with StqFolder(tmp_path / "stq") as folder:
+        add_orbitquant(recipe, folder)
+    assert recipe.explicit_groups == []
+
+
 @pytest.mark.parametrize("matrices, message", [
     ({"text/layers/7/query": (32, 64, 48)}, "no matrix of this model"),
+    ({"layers/0/query": (32, 64, 48)}, "names no component"),
     ({"text/layers/0/table": (32, 64, 48)}, "takes no input"),
     ({"text/layers/0/query": (48, 64, 48)}, "does not hold"),
     ({"text/layers/0/query": (32, 128, 48)}, "does not hold")])
@@ -304,6 +316,13 @@ def test_a_folder_of_experts_alone(tmp_path):
                                                                 {32: [0, 2], 48: [1]})})
     with StqFolder(tmp_path / "experts") as folder:
         assert folder.matrices() == [] and folder.expert_layers() == ["text/layers/1/moe"]
+    save_file({"text/layers/0/query.codes_n48": torch.zeros(2, 768, dtype=torch.uint8)},
+              tmp_path / "experts" / "bare.safetensors",
+              metadata={"format": "orbitquant-stq", "rotation": "rpbh", "rotation_seed": "0",
+                        "tile_order": "output_major", "activation": "absmax_int8",
+                        "block_size": "16", "rotation_rounds": "1"})
+    with pytest.raises(ValueError, match="has no norms"):
+        StqFolder(tmp_path / "experts")
     (tmp_path / "empty").mkdir()
     with pytest.raises(ValueError, match="no STQ matrices"):
         StqFolder(tmp_path / "empty")

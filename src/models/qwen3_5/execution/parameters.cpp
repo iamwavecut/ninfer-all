@@ -1,6 +1,7 @@
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/qwen3_5/execution/rotation.h"
 #include "models/stq_experts.h"
+#include "core/device.h"
 #include "core/qtype.h"
 
 #include "core/weight_view.h"
@@ -302,10 +303,8 @@ public:
                 } else {
                     out.gate_up = ops::prepare_linear_weight(gate);
                     out.up      = ops::prepare_linear_weight(up);
-                    if (is_stq(out.gate_up.weight.qtype) || is_stq(out.up->weight.qtype)) {
-                        throw std::invalid_argument(
-                            "STQ gate and up projections must be the rows of one stored matrix");
-                    }
+                    // The pair runs under one policy, which an STQ matrix does not read.
+                    if (is_stq(out.gate_up.weight.qtype)) { out.gate_up.policy = out.up->policy; }
                 }
                 out.down = rotated_linear(w.down);
                 // A tensor-parallel rank holds gate and up as two parents: its share of the 17408
@@ -354,6 +353,7 @@ public:
     // STQ experts: their pointer tables and the tables of their inputs, on the layer's device.
     StqMoeParameters stq_moe(const MoeWeights& moe, int top) const {
         const auto& router = model_.weight(moe.router);
+        const HoldingDeviceBinding bind(memory_device(native_weight(router.view).qdata));
         const auto& score  = model_.weight(moe.shared_score);
         const auto bf16    = [](const BoundWeight& weight, std::initializer_list<std::int32_t> shape) {
             const Weight w = native_weight(weight.view);
@@ -411,6 +411,13 @@ public:
             throw std::invalid_argument("SparseMoe expects eight trained routes");
         }
         if (moe.input_basis) { return stq_moe(moe, top); }
+        for (const WeightId id : {moe.shared.gate, moe.shared.up, moe.shared.down}) {
+            const auto& stored = model_.weight(id);
+            if (is_stq(contiguous_weight_region(stored.view).parent->geometry.format)) {
+                throw std::invalid_argument(stored.name + ": an STQ shared expert needs STQ routed "
+                                                          "experts in its layer");
+            }
+        }
         if (moe.delivery_layer) {
             const auto& source = model_.expert_sources().layers.at(*moe.delivery_layer);
             const std::array router{model_.input(moe.router), model_.input(moe.shared_score)};
@@ -953,7 +960,7 @@ WeightSpans layer_read_ahead(const BlockParameters& layer, const BlockParameters
 Parameters::Parameters(const Model& source) : model(source) {
     const Prepare prepare(model);
     const auto& w        = model.weights();
-    text.token_embedding = native_weight(model.weight(w.text.token_embedding).view);
+    text.token_embedding    = model.token_table();
     text.output_head        = prepare.head(w.text.output_head_use, true);
     text.output_head_shares = prepare.head_shares(w.text.output_head_shares, true);
     if (text.token_embedding.qtype == QType::T2_G128_FP16 ||

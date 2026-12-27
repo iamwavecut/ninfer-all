@@ -401,7 +401,10 @@ std::vector<WeightId> layer_weights(const BlockWeights& block) {
                                gdn.output});
     }
     const auto add_dense = [&](const DenseWeights& dense) {
-        out.insert(out.end(), {dense.gate, dense.up, dense.down});
+        out.push_back(dense.gate);
+        // An STQ expert's gate and up are one matrix.
+        if (dense.up != dense.gate) { out.push_back(dense.up); }
+        out.push_back(dense.down);
     };
     if (const auto* dense = std::get_if<DenseWeights>(&block.ffn)) {
         add_dense(*dense);
@@ -879,6 +882,7 @@ TextWeights bind_text(Bindings& b, const TextConfig& config, const LoadOptions& 
         "text/token_embedding", {config.vocab_size, config.hidden_size}, {}, {},
         options.embedding_residency == EmbeddingResidency::Host ? artifact::Residency::Mapped
                                                                 : artifact::Residency::Device);
+    out.token_basis = b.table_basis("text/token_embedding", config.hidden_size);
     std::vector<std::string> head_inputs{"text/final_hidden"};
     // A standalone DSpine drafter reads the head through the target's own use of it.
     if (options.speculative != SpeculativeBackend::None && !options.proposal_enabled() &&

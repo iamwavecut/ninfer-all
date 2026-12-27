@@ -442,7 +442,7 @@ def main(argv=None):
         if is_dmtp(base.config) or is_dspine(base.config):
             dmtp = is_dmtp(base.config)
             component = "dmtp" if dmtp else "dspine"
-            if (paths or overrides or args.layers or args.proposal
+            if (paths or folder is not None or overrides or args.layers or args.proposal
                     or (args.components or component) != component):
                 raise ValueError(f"The {component} drafter converts alone with --model DRAFTER "
                                  f"--recipe {component}_bf16. Load it with --draft-model")
@@ -463,7 +463,8 @@ def main(argv=None):
             components = tuple((args.components or "text,engram").split(","))
             if components == ("loop",):
                 # A loop adapter overlay: kforge's sushi export of Looped DeepSeek-V4.1-Flash.
-                if set(paths) != {"loop"} or not Path(paths["loop"]).is_dir() or \
+                if set(paths) != {"loop"} or folder is not None or \
+                        not Path(paths["loop"]).is_dir() or \
                         args.recipe != "loop_adapter":
                     raise ValueError("a DeepSeek-V4.1 loop adapter overlay converts with --recipe "
                                      "loop_adapter --components loop --source loop=DIR, DIR the "

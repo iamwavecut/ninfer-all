@@ -215,6 +215,8 @@ struct LoopWeights {
 
 struct TextWeights {
     WeightId token_embedding, output_head, final_norm;
+    // The basis that the rows of an STQ token table leave.
+    std::optional<RpbhUse> token_basis;
     WeightUseId output_head_use;
     // Tensor parallelism: every rank's rows of the output head, which decode and verification
     // project divided; rank 0 also keeps the whole head for every other projection. Empty

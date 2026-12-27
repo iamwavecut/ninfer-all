@@ -919,6 +919,14 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
             loading::vision_overlay_layout(*data->weights.vision, bound, backing.pinned_block());
     }
     AuxiliaryReplicas replicas(bound, device);
+    // The Uses of a layer's first STQ expert name the bases of all its experts.
+    for (const BlockWeights& layer : data->weights.text.layers) {
+        const auto* moe = std::get_if<MoeWeights>(&layer.ffn);
+        if (moe == nullptr || !moe->input_basis) { continue; }
+        for (const auto& basis : {*moe->input_basis, *moe->middle_basis}) {
+            replicas.add(bound, basis, bound[moe->router.index].rank, device);
+        }
+    }
     const bool dspine     = data->options.dspine();
     const auto draft_path = data->options.draft_model;
     auto model            = std::unique_ptr<Model>(

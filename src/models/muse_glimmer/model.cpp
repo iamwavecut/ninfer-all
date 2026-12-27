@@ -10,6 +10,7 @@
 #include "models/qwen3_5/load/bindings.h"
 #include "ops/common/device_tier.h"
 
+#include <algorithm>
 #include <array>
 #include <span>
 #include <stdexcept>
@@ -414,11 +415,15 @@ bool has_gguf_text(const artifact::Reader& reader) {
     return is_muse_glimmer(reader) && stored_as_gguf(reader, "text/layers/0/mlp/down");
 }
 
-bool has_stq_text(const artifact::Reader& reader) {
+bool has_stq(const artifact::Reader& reader, std::string_view component) {
     const auto& bindings = reader.directory().bindings;
-    const auto down      = bindings.find("text/layers/0/mlp/down");
-    return is_muse_glimmer(reader) && down != bindings.end() && !down->second.parts.empty() &&
-           is_stq(reader.geometry(down->second.parts.front().object).format);
+    return is_muse_glimmer(reader) &&
+           std::any_of(bindings.begin(), bindings.end(), [&](const auto& bound) {
+               const auto& [name, binding] = bound;
+               return name.starts_with(component) && name[component.size()] == '/' &&
+                      !binding.parts.empty() &&
+                      is_stq(reader.geometry(binding.parts.front().object).format);
+           });
 }
 
 bool has_packed_int4_text(const artifact::Reader& reader) {
@@ -451,7 +456,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         throw std::invalid_argument("Muse Glimmer runs on one device, or one rank a device "
                                     "(tensor parallelism)");
     }
-    if (ranks > 1 && has_stq_text(reader)) {
+    if (ranks > 1 && (has_stq(reader, "text") || (options.dflash2 && has_stq(reader, "dflash2")))) {
         throw artifact::ArtifactError(
             "this artifact's STQ matrices run on one device: the rotation of their inputs mixes "
             "all columns, which tensor parallelism divides");

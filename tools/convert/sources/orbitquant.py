@@ -184,6 +184,13 @@ class StqFolder:
                     raise ValueError(f"{file}: {name} has no form here")
         if not self._matrices and not self._banks:
             raise ValueError(f"{self.path}: no STQ matrices")
+        for store in self._stores:
+            for name in store.weight_map:
+                key, _, role = name.rpartition(".")
+                held = any(layer == key for layer, _ in self._banks) if self.BANK.fullmatch(role) \
+                    else key in self._matrices
+                if not held:
+                    raise ValueError(f"{store.path}: {name} has no norms")
         self._left = set(self._matrices) | {f"{key}.{bank}" for key, bank in self._banks}
 
     def __enter__(self) -> StqFolder:
