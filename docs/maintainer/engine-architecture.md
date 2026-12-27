@@ -178,6 +178,8 @@ On a recoverable host exception, synchronize the device, settle pending transact
 Fail active and materializing requests. Keep untouched waiting requests. Resume only with no open transaction
 and zero physical device and host state and KV usage. Reinstall pinned prompt grafts before serving.
 Count recoveries in `RuntimeStats::engine_recoveries`.
+`SequenceCore` recovers from a failed read of the model's files (`FileReadError`) and from a refused host copy.
+`Executor::recover` ends the interrupted pass and `ExpertDelivery::recover` empties the expert cache. Other failures stop the Engine.
 
 Latch the Engine unavailable if cleanup or graft restoration fails, or after eight consecutive recoveries followed by another failure.
 The [recovery counter](../../src/runtime/engine/worker_recovery.h) resets after a successful unit or a gap of at least 30 seconds.

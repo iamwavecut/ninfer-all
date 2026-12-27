@@ -70,6 +70,8 @@ public:
     // kProbeTimeoutNs until set; only between passes.
     void set_timeout(std::uint64_t ns) noexcept;
     void cancel() noexcept;
+    // Makes the exchange usable again after cancel() or a timeout. Only with every device idle.
+    void restart();
     void check() const;
 
 private:

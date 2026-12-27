@@ -315,6 +315,10 @@ public:
     // Drain before suspend. Invalidate preserves allocations and graph addresses for restore.
     void drain();
     void invalidate();
+    // After a call that failed because a file read did (FileReadError), once the caller has given
+    // up the pass: ends the work under way and forgets the failure and what the cache and the banks
+    // hold, so that the next call reads its experts again. Any other failure is thrown again.
+    void recover();
     void release_device_backing(); // drain first, then release every transport device allocation
     void restore_device_backing(); // map at the same addresses and invalidate residency
     [[nodiscard]] std::uint64_t state_backing_bytes() const noexcept;

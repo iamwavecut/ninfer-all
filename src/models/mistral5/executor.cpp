@@ -3114,6 +3114,18 @@ void Executor::check_experts() const {
     });
 }
 
+void Executor::recover() {
+    (*impl_)([](auto& p) {
+        p.device.synchronize();
+        if (p.delivery) { p.delivery->recover(); }
+        for (std::size_t r = 1; r < p.peers.size(); ++r) {
+            if (!p.peers[r].delivery) { continue; }
+            RankBinding bind(p.device, r);
+            p.peers[r].delivery->recover();
+        }
+    });
+}
+
 ExpertDeliveryStats Executor::expert_stats() const {
     return (*impl_)([](auto& p) {
         auto out = p.delivery ? p.delivery->stats() : ExpertDeliveryStats{};

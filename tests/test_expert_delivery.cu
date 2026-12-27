@@ -1,6 +1,7 @@
 #include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/expert_delivery.h"
+#include "core/file_read_error.h"
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
 #include "core/vmm.h"
@@ -15,6 +16,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <memory>
 #include <limits>
 #include <optional>
@@ -356,6 +358,107 @@ int preload_error(DeviceContext& device, const std::filesystem::path& path) {
     }
     // Rebuild the failed delivery with a fresh, complete source, as on an executor restart.
     return resident_preload(device, true, path);
+}
+
+// Reads that fail while the delivery serves, in calls of an eager pass and in a replayed one: the
+// pass ends, its check() throws FileReadError until recover(), and once the files are whole again
+// the same graph and an eager pass read every expert's own bytes.
+int recovered_reads(DeviceContext& device, std::uint64_t cache, const std::filesystem::path& path) {
+#ifdef _WIN32
+    return 0; // Windows does not allow truncating a file held open by the delivery
+#else
+    Fixture fixture(true, path);
+    ExpertDeliveryOptions options;
+    options.copy_kernel   = copy_kernel;
+    options.pair_capacity = kPairs;
+    options.cache_bytes   = cache;
+    options.disk.direct   = ExpertDirect::Off; // deterministic short read on every host
+    small_staging(options);
+    ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
+    DeviceBuffer ids(kPairs * 4), failures(8), visited(8);
+    std::vector<std::int32_t> routes(kPairs);
+    for (int i = 0; i < kPairs; ++i) { routes[i] = i % kExperts; }
+    ids.copy_from_host(routes.data(), ids.bytes);
+    const auto pass = [&] {
+        for (int l = 0; l < kLayers; ++l) {
+            const auto call =
+                delivery.begin(l, static_cast<const std::int32_t*>(ids.p), kPairs, device.stream);
+            inspect<<<kPairs, 32, 0, device.stream>>>(
+                delivery.tables(l), call.cached_ids, kPairs, l,
+                static_cast<unsigned long long*>(failures.p),
+                static_cast<unsigned long long*>(visited.p), 256, 0);
+            delivery.await(device.stream);
+            inspect<<<kPairs, 32, 0, device.stream>>>(
+                delivery.tables(l), call.missing_ids, kPairs, l,
+                static_cast<unsigned long long*>(failures.p),
+                static_cast<unsigned long long*>(visited.p), 256, 0);
+            CUDA_CHECK(cudaGetLastError());
+        }
+    };
+    pass();
+    delivery.drain();
+    cudaGraph_t graph          = nullptr;
+    cudaGraphExec_t executable = nullptr;
+    CUDA_CHECK(cudaStreamBeginCapture(device.stream, cudaStreamCaptureModeThreadLocal));
+    pass();
+    CUDA_CHECK(cudaStreamEndCapture(device.stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+    const auto replay = [&] {
+        delivery.settle();
+        CUDA_CHECK(cudaGraphLaunch(executable, device.stream));
+        delivery.drain();
+    };
+    // The files' bytes go and come back in place: the delivery keeps them open.
+    std::vector<std::string> whole;
+    for (const auto& file : fixture.paths) {
+        std::ifstream in(file, std::ios::binary);
+        whole.emplace_back(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    const auto refuses = [](auto&& call) {
+        try {
+            call();
+        } catch (const FileReadError&) { return true; }
+        return false;
+    };
+    bool ok = true;
+    for (const bool replayed : {false, true}) {
+        delivery.invalidate();
+        for (const auto& file : fixture.paths) { std::filesystem::resize_file(file, 0); }
+        const auto run_pass = [&] {
+            if (replayed) {
+                replay();
+            } else {
+                pass();
+                delivery.drain();
+            }
+        };
+        // The second pass fails on its own reads, after a recovery that the files did not follow.
+        for (int again = 0; again < 2; ++again) {
+            ok = refuses(run_pass) && ok;
+            ok = refuses([&] { delivery.check(); }) && ok;
+            delivery.recover();
+            delivery.check();
+        }
+        for (std::size_t i = 0; i < whole.size(); ++i) {
+            std::ofstream(fixture.paths[i], std::ios::binary) << whole[i];
+        }
+        failures.fill();
+        visited.fill();
+        replay();
+        pass();
+        delivery.drain();
+        unsigned long long bad = 0, count = 0;
+        failures.copy_to_host(&bad, 8);
+        visited.copy_to_host(&count, 8);
+        ok = ok && bad == 0 && count == 2ULL * kLayers * kPairs;
+        std::printf("reads recovered%s cache=%llu bad=%llu pairs=%llu %s\n",
+                    replayed ? " in a graph" : "", static_cast<unsigned long long>(cache), bad,
+                    count, ok ? "PASS" : "FAIL");
+    }
+    CUDA_CHECK(cudaGraphExecDestroy(executable));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+    return ok ? 0 : 1;
+#endif
 }
 
 int run(DeviceContext& device, bool disk, std::uint64_t cache, const std::filesystem::path& path,
@@ -1770,6 +1873,9 @@ int main(int argc, char** argv) {
             std::printf("-- %s\n", !copy ? "copies as forced" : *copy ? "copy kernel" : "copy engine");
             failures += resident_preload(device, false, path);
             failures += preload_error(device, path);
+            for (const std::uint64_t cache : {std::uint64_t{0}, std::uint64_t{6} << 20}) {
+                failures += recovered_reads(device, cache, path);
+            }
             const auto mirror = path / "mirror";
             for (const auto& reads : {ExpertDiskReads{{}, ExpertDirect::On, true},
                                       ExpertDiskReads{mirror, ExpertDirect::Off, false},

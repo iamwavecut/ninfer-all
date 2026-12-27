@@ -6151,6 +6151,18 @@ void Executor::check_experts() const {
         impl_->expert_peers[r].delivery->check();
     }
 }
+
+void Executor::recover() {
+    impl_->device.synchronize();
+    impl_->settle_ahead();
+    if (impl_->fast_exchange) { impl_->fast_exchange->restart(); }
+    if (impl_->delivery) { impl_->delivery->recover(); }
+    for (std::size_t r = 1; r < impl_->expert_peers.size(); ++r) {
+        RankBinding bind(impl_->device, r);
+        impl_->expert_peers[r].delivery->recover();
+    }
+}
+
 ExpertDeliveryStats Executor::expert_stats() const {
     std::lock_guard lock(impl_->expert_stats_mutex);
     ExpertDeliveryStats out{};
