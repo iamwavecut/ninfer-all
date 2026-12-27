@@ -487,16 +487,16 @@ Decode tok/s without drafts / with a context lookup alone (`--spec none --lookup
 the drafts accepted a round by default: `ninfer-serve` with the OrbitQuant conversion,
 `--expert-residency host --max-context 66000 --max-concurrency 1`, on two cards also `--tensor-parallel
 --devices 0,1`. RTX 4090 cards (450 W, PCIe 4.0 x16, driver 620.73.04, CUDA 13.4), Threadripper PRO 7965WX,
-385 GB of RAM, greedy answers of 400 tokens (770 for the edit), the second of two runs, December 26, 2026:
+385 GB of RAM, greedy answers of 400 tokens (770 for the edit), the second of two runs, December 27, 2026:
 
 | Text | Prompt | One card | Two cards | Accepted |
 |---|---:|---:|---:|---:|
-| Chat answer | 73 | 44.1 / 44.5 / 59.9 | 43.4 / 43.2 / 66.1 | 0.9 |
-| Code | 83 | 41.3 / 41.6 / 76.2 | 43.3 / 43.4 / 103.6 | 2.5 |
-| File of 95 lines back with an edit | 718 | 38.8 / 63.7 / 98.9 | 42.7 / 80.5 / 168.1 | 6.2 |
-| Reasoning | 111 | 44.7 / 47.2 / 81.5 | 45.7 / 49.9 / 102.5 | 1.8 |
-| Summary | 4,092 | 42.4 / 42.5 / 71.2 | 42.7 / 42.8 / 91.1 | 2.5 |
-| Summary | 63,992 | 39.9 / 39.8 / 67.0 | 41.2 / 41.2 / 82.8 | 2.0 |
+| Chat answer | 73 | 44.9 / 44.9 / 60.8 | 43.8 / 43.8 / 66.4 | 0.9 |
+| Code | 83 | 41.9 / 41.2 / 76.5 | 43.9 / 43.9 / 104.7 | 2.5 |
+| File of 95 lines back with an edit | 718 | 40.0 / 69.7 / 97.2 | 43.3 / 91.8 / 168.9 | 6.2 |
+| Reasoning | 111 | 45.6 / 48.5 / 79.5 | 46.3 / 50.8 / 103.1 | 1.8 |
+| Summary | 4,092 | 43.3 / 43.4 / 72.4 | 43.0 / 42.6 / 92.0 | 2.5 |
+| Summary | 63,992 | 40.5 / 40.9 / 69.8 | 41.5 / 41.2 / 83.4 | 2.0 |
 
 The first token came 1.6 s after a prompt of 4,092 tokens and 24.3 s after one of 63,992, on two cards 1.4 and
 23.3 s, with drafts and without. The server took 51.2 GiB of host memory, 41.2 GiB of it pinned for the
@@ -504,13 +504,13 @@ experts, and the expert cache filled the cards to 23.1 GiB.
 
 Beside the draft model the default lookup proposes the
 [rows of tables](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table) alone. `--lookup-ngram 8`
-adds copies, which took the place of better drafts: on one card the edit fell from 100.5 to 86.7 tok/s with
-copies of 3 tokens and to 95.1 with 7, and the reasoning from 81.0 to 76.2 and 74.1.
+adds copies, which take the place of better drafts: the edit accepted 644 of 766 drafts against 663 of 738
+and decoded at 96.0 against 97.2 tok/s on one card and 156.9 against 168.9 on two, the reasoning at 77.4
+against 79.5 and 99.0 against 103.1.
 
 With `--expert-residency disk` on one card and the file in the page cache, the first four texts decoded at
-37.4 / 37.4 / 44.3, 33.1 / 32.7 / 47.0, 30.2 / 42.6 / 53.8 and 37.4 / 39.8 / 55.9 tok/s, the last figure with
-`--spec dfly2`; the server took 10 GiB of host memory beside the page cache. With the file's pages dropped
-twice a second, so that nearly every missing expert came from an NVMe drive, answers of 150 tokens decoded
+44.3, 47.0, 53.8 and 55.9 tok/s with `--spec dfly2` against 37.4, 33.1, 30.2 and 37.4 without drafts; the
+server took 10 GiB of host memory beside the page cache. With the file's pages dropped twice a second, so that nearly every missing expert came from an NVMe drive, answers of 150 tokens decoded
 slower with drafts in one run: chat 10.8 against 13.8 tok/s, reasoning 13.9 against 14.2 and the edit 8.8
 against 10.3. So the server does not draft with disk experts unless `--spec dfly2` asks for it, which pays
 where the page cache holds the file.
