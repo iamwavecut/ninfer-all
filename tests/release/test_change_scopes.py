@@ -116,14 +116,19 @@ class ChangeScopesTest(unittest.TestCase):
         self.assertFalse(result['changed'])
         self.assertFalse(result['native'])
 
-    def test_windows_scopes_keep_both_compilers_and_limit_test_only_changes(self):
-        for unit in ('tests/ops/test_a.cu', 'tests/models/test_b.cpp'):
+    def test_windows_runners_follow_the_units_a_change_reaches(self):
+        for unit in ('tests/ops/test_a.cu', 'tests/models/test_b.cpp', 'scripts/check-host-compile.py'):
             scopes = SCOPES.classify([unit, 'docs/guide.md'])
-            self.assertTrue(scopes['host'] and scopes['changed'])
-            self.assertFalse(scopes['msvc_full'])
-            for other in ('src/kernel.cu', 'include/ninfer/model.h', 'tests/CMakeLists.txt',
-                          'tests/common/helpers.h', 'bench/ops/a.cu', 'scripts/check-host-compile.py'):
-                self.assertTrue(SCOPES.classify([unit, other])['msvc_full'])
+            self.assertTrue(scopes['host'])
+        includes = [(f'tests/test_{index}.cpp', 'ninfer/engine.h') for index in range(1200)]
+        for paths, shards in ((['src/kernel.cu', 'tests/CMakeLists.txt'], 1), (['include/ninfer/engine.h'], 3),
+                              (['cmake/NinferTargets.cmake'], 3), (['CMakeLists.txt'], 3),
+                              (['scripts/check-host-compile.py'], 3)):
+            with self.subTest(paths=paths):
+                self.assertEqual(SCOPES.msvc_shards(paths, includes), shards)
+        self.assertEqual(SCOPES.msvc_shards(['include/ninfer/engine.h'], includes[:700]), 2)
+        includes = list(SCOPES.include_lines(SCOPES.CI_ROOTS))
+        self.assertEqual(SCOPES.msvc_shards(['src/models/mistral5/kernels.cu'], includes), 1)
         fixtures = SCOPES.classify(['tests/fixtures/media/video.mp4'])
         self.assertTrue(fixtures['changed'])
         self.assertFalse(fixtures['host'])
@@ -161,7 +166,7 @@ if "/pulls?" in route:
           base=dict(ref="master", repo=dict(full_name="test/ninfer")))]] if tip else [[]]))
 elif route.endswith("/commits/master"):
     print(os.environ["TEST_HEAD"])
-elif route.endswith("/releases/latest"):
+elif route.endswith("/releases/latest") or "/compare/master..." in route:
     print(os.environ["TEST_BASE"])
 else:
     raise SystemExit("Unexpected API call: " + route)
@@ -220,7 +225,17 @@ else:
         outputs = self.scopes()
         self.assertEqual(outputs.pop('shard_count'), '0')
         self.assertEqual(json.loads(outputs.pop('shards')), [0])
+        self.assertEqual(json.loads(outputs.pop('msvc_shards')), ['1/1'])
+        self.assertEqual(outputs.pop('base'), self.base)
         self.assertEqual(outputs, dict.fromkeys(SCOPES.SCOPES, 'false'))
+
+    def test_a_test_branch_is_compared_with_its_fork_from_master(self):
+        self.git('checkout', '-qb', 'ci/topic')
+        self.commit('src/first.cpp')
+        self.commit('docs/last.md')
+        self.env.update(GITHUB_REF='refs/heads/ci/topic', GITHUB_SHA=self.git('rev-parse', 'HEAD').strip())
+        outputs = self.scopes()
+        self.assertEqual((outputs['base'], outputs['host']), (self.base, 'true'))
 
     def route(self, before, after, prs=None, head=None):
         env = self.env | dict(TEST_PRS=json.dumps(prs or {}), TEST_HEAD=head or after)
@@ -283,6 +298,7 @@ else:
         outputs = self.scopes()
         self.assertEqual(outputs.pop('shard_count'), '8')
         self.assertEqual(json.loads(outputs.pop('shards')), list(range(8)))
+        self.assertEqual(json.loads(outputs.pop('msvc_shards')), ['1/3', '2/3', '3/3'])
         self.assertEqual(outputs, dict.fromkeys(SCOPES.SCOPES, 'true'))
         self.env.update(GITHUB_EVENT_NAME='push', TEST_BASE='')
         p = subprocess.run(['bash', str(ROOT / '.github/scripts/build-inputs.sh'), '--native'],

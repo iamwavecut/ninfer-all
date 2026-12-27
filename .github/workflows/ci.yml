@@ -26,8 +26,8 @@
 #   * scripts/check-host-compile.py on Windows -- the host code of every translation unit of the
 #     sm_60, sm_61, sm_70, sm_75, sm_80, sm_86, sm_89 and sm_120a configurations compiled by MSVC and by nvcc's
 #     MSVC front end, without device code. CI builds no Windows binary, and MSVC broke the Windows
-#     build three times (issues #44 and #62) on code that GCC accepts. A change confined to
-#     test translation units checks all tests on both Toolkits.
+#     build three times (issues #44 and #62) on code that GCC accepts. A pull request checks the
+#     translation units its changes reach.
 #
 #   * tests/host/test_host_kv_clamp.cpp -- pins the pinned-host-KV-cache clamp arithmetic
 #     (src/core/host_kv_clamp.h) used by the Windows startup path in program_impl.h.
@@ -91,7 +91,9 @@ jobs:
       changed: ${{ steps.compare.outputs.changed }}
       calculator: ${{ steps.compare.outputs.calculator }}
       host: ${{ steps.compare.outputs.host }}
-      msvc_full: ${{ steps.compare.outputs.msvc_full == 'true' || github.event.pull_request.stack.size > 1 }}
+      # A stack's top holds every layer's changes, and a direct push names no base: both check all units.
+      base: ${{ !(github.event.pull_request.stack.size > 1) && steps.compare.outputs.base || '' }}
+      msvc_shards: ${{ !(github.event.pull_request.stack.size > 1) && steps.compare.outputs.msvc_shards || '["1/3","2/3","3/3"]' }}
       includes: ${{ steps.compare.outputs.includes }}
       linux_scripts: ${{ steps.compare.outputs.linux_scripts }}
       linux_runtime: ${{ steps.compare.outputs.linux_runtime }}
@@ -111,7 +113,7 @@ jobs:
       - id: compare
         env:
           DIRECT_SCOPES: ${{ inputs.scopes }}
-          BEFORE: ${{ github.event.before }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           if [[ -n "$DIRECT_SCOPES" ]]; then
             jq -r 'to_entries[] | "\(.key)=\(.value)"' <<< "$DIRECT_SCOPES" >> "$GITHUB_OUTPUT"
@@ -149,47 +151,61 @@ jobs:
     if: needs.build-inputs.outputs.release_tools == 'true'
     uses: ./.github/workflows/build-workflow-checks.yml
 
-  calculator:
+  # The checks that take seconds share one runner: a job of its own would wait for one longer than it runs.
+  source-checks:
     needs: build-inputs
-    if: needs.build-inputs.outputs.calculator == 'true'
-    name: Config calculator arithmetic
+    if: >-
+      needs.build-inputs.outputs.calculator == 'true' || needs.build-inputs.outputs.host == 'true' ||
+      needs.build-inputs.outputs.includes == 'true' || needs.build-inputs.outputs.linux_scripts == 'true'
+    name: Source checks
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
+      # The checkout must not normalize line endings, or the CRLF check of check-linux-scripts.sh
+      # tests nothing. Git's default is to write out whatever .gitattributes says, which is exactly
+      # what a release archive would carry, so this is the honest input.
       - uses: actions/checkout@v7
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '22'
+      - name: Run scripts/check-include-boundaries.py and scripts/check-test-entries.py
+        if: needs.build-inputs.outputs.includes == 'true'
+        run: |
+          python3 scripts/check-include-boundaries.py
+          python3 scripts/check-test-entries.py
+      - name: Run scripts/check-linux-scripts.sh
+        if: "!cancelled() && needs.build-inputs.outputs.linux_runtime == 'true'"
+        run: bash scripts/check-linux-scripts.sh
+      # bash -n on every shell script in the tree, under real Linux bash rather than Git Bash.
+      # This is the check that would have caught the CRLF breakage directly.
+      - name: Parse every shell script
+        if: "!cancelled() && needs.build-inputs.outputs.linux_scripts == 'true'"
+        run: |
+          status=0
+          while IFS= read -r script; do
+            if ! bash -n "$script"; then
+              echo "::error file=$script::does not parse under bash -n"
+              status=1
+            fi
+          done < <(git ls-files '*.sh')
+          exit $status
       # No dependencies and no build step: the test loads the page's own <script> into a vm
-      # sandbox, which is what keeps docs/config-calculator.html a single file.
-      - name: Run docs/config-calculator.test.mjs
-        run: node docs/config-calculator.test.mjs
-      # The arithmetic tests never call render(), which is where most of the page's code is.
-      - name: Run docs/config-calculator.render.test.mjs
-        run: node docs/config-calculator.render.test.mjs
-
-  host-kv-clamp:
-    needs: build-inputs
-    if: needs.build-inputs.outputs.host == 'true'
-    name: Host KV clamp arithmetic
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
+      # sandbox, which is what keeps docs/config-calculator.html a single file. The arithmetic
+      # tests never call render(), which is where most of the page's code is.
+      - name: Run docs/config-calculator.test.mjs and docs/config-calculator.render.test.mjs
+        if: "!cancelled() && needs.build-inputs.outputs.calculator == 'true'"
+        run: |
+          node docs/config-calculator.test.mjs
+          node docs/config-calculator.render.test.mjs
       - name: Build and run tests/host/test_host_kv_clamp.cpp
+        if: "!cancelled() && needs.build-inputs.outputs.host == 'true'"
         run: |
           g++ -std=c++20 -Wall -Wextra -Isrc tests/host/test_host_kv_clamp.cpp \
               -o test_host_kv_clamp
           ./test_host_kv_clamp
-
-  cxx20-libcxx:
-    needs: build-inputs
-    if: needs.build-inputs.outputs.host == 'true'
-    name: C++20 text and resource contracts (libc++)
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
       - name: Install libc++
+        id: libcxx
+        if: "!cancelled() && needs.build-inputs.outputs.host == 'true'"
         run: .github/scripts/install-ubuntu-packages.sh clang libc++-dev libc++abi-dev
-      - name: Compile text sources and test copy-on-write state
+      - name: Compile text sources with libc++ and test copy-on-write state
+        if: "!cancelled() && steps.libcxx.outcome == 'success'"
         run: |
           clang++ -std=c++20 -stdlib=libc++ -fsyntax-only -DUTF8PROC_STATIC \
             -Isrc -Iinclude -Ithird_party -Ithird_party/llama-jinja \
@@ -214,10 +230,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # A configuration's check takes 13-18 minutes on one 4-core runner; three runners take a
-        # third each.
-        # If only test translation units changed, check every test on one runner per Toolkit.
-        shard: ${{ fromJSON(needs.build-inputs.outputs.msvc_full == 'true' && '["1/3","2/3","3/3"]' || '["1/1"]') }}
+        # The host code of every translation unit takes 25 minutes on one 4-core runner, that of the
+        # units a change reaches rarely more than three: change_scopes.py's msvc_shards().
+        shard: ${{ fromJSON(needs.build-inputs.outputs.msvc_shards) }}
         build:
           - label: sm_60;61;70;75;80;86;89
             archs: '60;61;70;75;80;86;89'
@@ -229,8 +244,13 @@ jobs:
             cuda: 13.4.3
             installer: cuda_13.4.3_windows_x86_64_network.exe
             packages: nvcc crt nvvm cudart cublas_dev nvtx thrust cuda_profiler_api
+    env:
+      BASE: ${{ needs.build-inputs.outputs.base }}
     steps:
       - uses: actions/checkout@v7
+      - name: Fetch the revision to compare with
+        if: env.BASE
+        run: git fetch --quiet --no-tags --depth=1 origin ${{ env.BASE }}
       # The compiler, runtime, cuBLAS import library and the NVTX and CCCL headers: a configure and
       # a host-only compile need nothing else.
       - name: Install CUDA ${{ matrix.build.cuda }}
@@ -301,62 +321,37 @@ jobs:
         run: |
           cl 2>&1 | Select-Object -First 1
           nvcc --version | Select-Object -Last 2
-          foreach ($arch in '${{ matrix.build.archs }}'.Split(' ')) {
-            # A list of architectures names its build directory with underscores: CMake reads a
-            # semicolon in a path as a list separator.
-            cmake -S . -B "build-$($arch -replace ';', '_')" -G Ninja -DCMAKE_BUILD_TYPE=Release `
-              "-DCMAKE_CUDA_ARCHITECTURES=$arch" "-DCMAKE_CUDA_COMPILER=$env:CUDA_PATH\bin\nvcc.exe" `
+          $trees = @('.')
+          # A change of the CMake files is compared by the commands of both revisions. Where the older
+          # one does not configure (another Mbed TLS release, a defect this change repairs), every
+          # unit is checked.
+          if ($env:BASE -and (git diff --name-only $env:BASE HEAD -- '*.cmake' '*CMakeLists.txt')) {
+            $base = Join-Path $env:RUNNER_TEMP 'base'
+            git worktree add --quiet --detach $base $env:BASE
+            if ($LASTEXITCODE -ne 0) { throw "cannot check out $env:BASE" }
+            New-Item -ItemType Junction -Path "$base\third_party\media-sources" -Target "$pwd\third_party\media-sources" | Out-Null
+            $trees += $base
+          }
+          foreach ($tree in $trees) {
+            $build = if ($tree -eq '.') { 'build-host' } else { "$tree\build" }
+            cmake -S $tree -B $build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+              '-DCMAKE_CUDA_ARCHITECTURES=${{ matrix.build.archs }}' "-DCMAKE_CUDA_COMPILER=$env:CUDA_PATH\bin\nvcc.exe" `
               -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl -DCMAKE_EXPORT_COMPILE_COMMANDS=ON `
               -DCMAKE_CXX_USE_RESPONSE_FILE_FOR_INCLUDES=OFF -DCMAKE_CUDA_USE_RESPONSE_FILE_FOR_INCLUDES=OFF `
               -DBUILD_TESTING=ON -DNINFER_BUILD_APPS=ON -DNINFER_BUILD_BENCHMARKS=ON `
               "-DCMAKE_PREFIX_PATH=$env:VCPKG_ROOT\installed\x64-windows;$env:VCPKG_INSTALLATION_ROOT\installed\x64-windows"
-            if ($LASTEXITCODE -ne 0) { throw "configure for sm_$arch failed ($LASTEXITCODE)" }
+            if ($LASTEXITCODE -eq 0) {
+              if ($tree -ne '.') { "BASE_BUILD=$build" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8 }
+            } elseif ($tree -eq '.') { throw "configure failed ($LASTEXITCODE)" }
+            else { Write-Host "::warning::$env:BASE does not configure; checking every translation unit." }
           }
       - name: Run scripts/check-host-compile.py
         shell: pwsh
         run: |
-          $builds = @('${{ matrix.build.archs }}'.Split(' ') | ForEach-Object { "build-$($_ -replace ';', '_')" })
           $options = @()
-          if ('${{ matrix.shard }}' -eq '1/1') { $options = @('--filter', '(^|[/\\])tests[/\\]') }
-          python -u scripts/check-host-compile.py $builds --shard ${{ matrix.shard }} --jobs 4 @options
-
-  linux-scripts:
-    needs: build-inputs
-    if: needs.build-inputs.outputs.linux_scripts == 'true'
-    name: Linux launcher and downloader guard
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      # The checkout must not normalize line endings, or the CRLF check tests nothing. Git's
-      # default is to write out whatever .gitattributes says, which is exactly what a release
-      # archive would carry, so this is the honest input.
-      - name: Run scripts/check-linux-scripts.sh
-        if: needs.build-inputs.outputs.linux_runtime == 'true'
-        run: bash scripts/check-linux-scripts.sh
-      # bash -n on every shell script in the tree, under real Linux bash rather than Git Bash.
-      # This is the check that would have caught the CRLF breakage directly.
-      - name: Parse every shell script
-        run: |
-          status=0
-          while IFS= read -r script; do
-            if ! bash -n "$script"; then
-              echo "::error file=$script::does not parse under bash -n"
-              status=1
-            fi
-          done < <(git ls-files '*.sh')
-          exit $status
-
-  include-boundaries:
-    needs: build-inputs
-    if: needs.build-inputs.outputs.includes == 'true'
-    name: Include boundaries of the public interface
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - name: Run scripts/check-include-boundaries.py
-        run: python3 scripts/check-include-boundaries.py
-      - name: Run scripts/check-test-entries.py
-        run: python3 scripts/check-test-entries.py
+          if ($env:BASE) { $options += '--changed-since', $env:BASE }
+          if ($env:BASE_BUILD) { $options += '--base-build', $env:BASE_BUILD }
+          python -u scripts/check-host-compile.py build-host --shard ${{ matrix.shard }} --jobs 4 @options
 
   python:
     needs: build-inputs

@@ -28,7 +28,7 @@ on:
         options: ['0', '2', '4', '8']
         default: '8'
       linux_runner:
-        description: Linux runner (configured takes the temporary runner while one is online, see NINFER_LINUX_RUNNER; it must already provide Debian 13)
+        description: Linux runner (configured takes the temporary runner while one is free, see NINFER_LINUX_RUNNER; it must already provide Debian 13)
         type: choice
         options: [configured, github-hosted, ninfer-native-debian13]
         default: configured
@@ -37,14 +37,14 @@ permissions:
   contents: read
   packages: read
 
-# A newer admitted release cancels the running build of its branch: building a superseded revision wastes
-# runners. The cancelled object jobs save what they compiled (and their periodic checkpoints keep
-# the rest), so the newer run starts from those objects; only units in flight compile again.
-# Master compares with the published release, so a cancelled build hides no source change.
-# Publication uses a draft and checks master again before moving latest.
+# A release of master runs to its end and is published, and the newest push that came meanwhile starts
+# next with the changes of all of them (a pending run gives way to a newer one): cancelled by each
+# merge, a busy evening's builds published nothing. On other branches a newer dispatch cancels the
+# running build; its object jobs save what they compiled, and the newer run starts from that. So does
+# a manual build of master that will not publish: it is in no release's queue.
 concurrency:
-  group: native-release-${{ github.ref }}
-  cancel-in-progress: true
+  group: native-release-${{ github.ref }}${{ github.event_name == 'workflow_dispatch' && !inputs.publish && '-unpublished' || '' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' || github.event_name == 'workflow_dispatch' && !inputs.publish }}
 
 jobs:
   changes:
@@ -77,8 +77,9 @@ jobs:
     needs: changes
     uses: ./.github/workflows/build-workflow-checks.yml
 
+  # The builds do not wait for the checks; publication does.
   validate:
-    needs: [changes, checks]
+    needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     # Listing draft releases, whose tags reserve daily numbers, needs write access.
@@ -93,7 +94,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.11'
-      # A push takes the temporary runner while one is online (.github/scripts/choose-linux-runner.py);
+      # A push takes the temporary runner while one is free (.github/scripts/choose-linux-runner.py);
       # a dispatch may choose either runner.
       - name: Choose the Linux runner
         id: runner
@@ -348,8 +349,8 @@ jobs:
 
   containers:
     name: Docker images from Linux artifacts
-    needs: linux
-    if: ${{ !cancelled() && needs.linux.result == 'success' }}
+    needs: [checks, linux]
+    if: ${{ !cancelled() && needs.checks.result == 'success' && needs.linux.result == 'success' }}
     uses: ./.github/workflows/docker.yml
     permissions:
       contents: read
@@ -359,13 +360,14 @@ jobs:
       publish: ${{ github.ref == 'refs/heads/master' && (github.event_name == 'push' || inputs.publish) }}
 
   publish:
-    needs: [validate, windows, linux, universal-windows, universal-linux]
+    needs: [checks, validate, windows, linux, universal-windows, universal-linux]
     # Package-only runs skip the object-shard ancestor, which the implicit success() would count.
     if: >-
       ${{ !cancelled() && github.ref == 'refs/heads/master' &&
           (github.event_name == 'push' || inputs.publish) &&
-          needs.validate.result == 'success' && needs.windows.result == 'success' &&
-          needs.linux.result == 'success' && needs.universal-windows.result == 'success' &&
+          needs.checks.result == 'success' && needs.validate.result == 'success' &&
+          needs.windows.result == 'success' && needs.linux.result == 'success' &&
+          needs.universal-windows.result == 'success' &&
           needs.universal-linux.result == 'success' }}
     runs-on: ubuntu-24.04
     permissions:

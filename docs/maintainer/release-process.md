@@ -22,8 +22,9 @@ complete architecture list. Each image keeps its device images in the shared bac
 `commit12` is the first 12 hexadecimal characters of the source SHA.
 
 The matrix publishes commit tags first. Only after both jobs succeed does promotion update the
-floating CUDA tags, checking for newer release inputs on master before each update. Registry tag updates are
-separate operations: cancellation, a newer commit or registry failure can leave them temporarily
+floating CUDA tags, checking before each update that master still contains the revision and that no
+later one was published. Registry tag updates are
+separate operations: cancellation, a later release or registry failure can leave them temporarily
 pointing to different revisions. Use both commit tags when the same revision is required.
 A failed matrix does not promote either tag. Each variant reuses its previous image's inline
 BuildKit cache. Native artifact jobs save the native compiler caches; CI reads them and saves only
@@ -99,8 +100,8 @@ reports another tag. A run that will not publish builds `untagged` binaries.
    A retry finds its draft by the full source revision and keeps its original date/number. Numbers are
    reserved by both drafts and existing Git tags. Creation returns the draft ID directly, without a
    read-after-write lookup through the release list.
-7. Publish and mark latest only while `master` contains the built revision and has the same release inputs.
-   A superseded build can leave an unpublished draft.
+7. Publish and mark latest only while `master` contains the built revision and no later revision of it
+   is published. The check runs again after the upload, which can then leave an unpublished draft.
 
 After an automatic run succeeds or is cancelled, Build cache retention removes the six temporary
 packages from that run once all consumers have stopped, including Docker. It also removes them
@@ -134,12 +135,19 @@ A push that changes product sources, compiler inputs or shipped files starts Nat
 This includes the model catalog, chat presets and launchers, launch configs and archive READMEs. A guide,
 test or CI control change alone leaves the running release and publishers alone. After admission,
 the diff from the published release selects the object jobs, including any earlier unpublished
-code. Package-only changes use the aggregate object cache for the package jobs. A newer admitted
-release supersedes the older one. Release assets and image labels identify the exact revision built.
+code. Package-only changes use the aggregate object cache for the package jobs. Release assets and
+image labels identify the exact revision built.
+
+A running release is not cancelled. A push that comes meanwhile waits for its end, and a newer push
+takes the place of the waiting one, so the next release holds every change merged until it starts.
+On the evening of 26 December 2026 eight merges in a row had each cancelled the build of the one
+before, and no release came out for four hours. Of merges that follow each other within two
+minutes only the last starts a release. To drop a release that is known to be broken, cancel its run.
+A manual run that does not publish has a queue of its own.
+The release tools' own checks run beside the builds, and publication waits for them.
 
 In **Actions → Native release → Run workflow**, publication defaults to off. Enable `publish` on
 `master` to publish a manual build. Feature branches can run manual builds.
-A superseded upload can leave an unpublished draft; it cannot replace the current release.
 
 ## Portable runtime boundary
 
@@ -181,9 +189,10 @@ to preserve cache compatibility. Remove the runner registrations and rentals aft
 archives and HF snapshots.
 
 Native release's `linux_runner` input defaults to `configured`: Native release and CI's CUDA jobs
-build Linux on the temporary runner while one with label `ninfer-native-debian13` is online, in one
-job per Toolkit, and on GitHub-hosted runners in Debian 13 containers otherwise. Pull requests from
-forks always use hosted runners. The workflows read the runner list with the secret
+build Linux on the temporary runner while one with label `ninfer-native-debian13` is online without
+a job, in one job per Toolkit, and on GitHub-hosted runners in Debian 13 containers otherwise. A job
+that names the label waits for such a runner alone: with one busy runner online, a release's Linux
+jobs once waited 57 minutes for it. Pull requests from forks always use hosted runners. The workflows read the runner list with the secret
 `NINFER_RUNNER_TOKEN`, a fine-grained token with read-only Administration access to this
 repository (`.github/scripts/choose-linux-runner.py`). The repository variable
 `NINFER_LINUX_RUNNER` is `auto` when unset and `github-hosted` keeps the hosted runners. Without the
@@ -211,8 +220,8 @@ original shard count per Toolkit (default 8, or 0 for only the aggregate). Each 
 the required HF snapshots and builds against the selected source revision before packaging. Missing snapshots fail restoration; changed inputs rebuild through ccache normally.
 The default `windows_phase: full` builds the shards first.
 Publication requires `platforms: all`; a `windows_phase: package` run with `platforms: all` and
-`publish: true` builds Linux too and skips only the Windows shard jobs. A new native run on the
-same branch cancels the running one, including its other platform.
+`publish: true` builds Linux too and skips only the Windows shard jobs. On a branch other than
+`master` a new native run cancels the running one, including its other platform.
 
 Native Windows, Debian and CUDA CI use pinned ccache 4.14.2. Native release and its Linux artifact bootstrap write the native compiler
 snapshots. Only Native release writes Windows vcpkg snapshots to the private HF bucket `WaveCut/ninfer-cache`, under `github-actions/v2/`.
