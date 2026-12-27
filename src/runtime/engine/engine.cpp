@@ -510,13 +510,14 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // Hy4-Flash drafts with the DFly2 draft model where its artifact carries one, and by a
         // context lookup without it, as Flint does. Beside the draft model the lookup proposes the
         // rows of tables alone: on output that copies its input the draft model copies too, up to
-        // seven tokens a round, and copies beside it slowed a file edit from 100.5 to 86.7 tok/s.
-        // With host experts one request's six greedy answers decoded 1.36 to 2.55 times as fast as
-        // without drafts on one RTX 4090 and 1.52 to 3.94 times on two. Of several clients on one
-        // card two decoded at 61.4 tok/s against 50.2, four at 59.6 against 57.3 and eight at 67.3
-        // against 71.3: a round of eight requests has no row for a draft, and the draft model's
-        // 0.5 GiB come from the expert cache. Disk experts draft only when asked: from the page
-        // cache the draft model decoded 1.18 to 1.78 times as fast, from the drive 2 to 22% slower.
+        // seven tokens a round, and copies beside it left a file edit 644 accepted drafts of 766
+        // against 663 of 738. With host experts one request's six greedy answers decoded 1.35 to
+        // 2.43 times as fast as without drafts on one RTX 4090 and 1.52 to 3.90 times on two. Of
+        // several clients on one card two decoded at 61.4 tok/s against 50.2, four at 59.6 against
+        // 57.3 and eight at 67.3 against 71.3: a round of eight requests has no row for a draft,
+        // and the draft model's 0.5 GiB come from the expert cache. Disk experts draft only when
+        // asked: from the page cache the draft model decoded 1.18 to 1.78 times as fast, from the
+        // drive 2 to 22% slower.
         // By lookup alone a server of eight slots, greedy answers of up to 300 tokens, with device
         // experts on four RTX 3090 decoded file edits at 98.7 tok/s for one client against 45.1
         // without drafts, 152 against 82 for two and 224 against 221 for eight, chat and code as
