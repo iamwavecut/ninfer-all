@@ -136,6 +136,10 @@ struct MoeWeights {
     };
 
     std::optional<ExpertShare> share;
+
+    // Of STQ experts: the bases of the inputs of every gate_up and every down matrix. Such an
+    // expert's gate and up rows are one matrix, which both of its ids name.
+    std::optional<RpbhUse> input_basis, middle_basis;
 };
 
 struct BlockWeights {

@@ -531,7 +531,7 @@ SplitSizes split_sizes(const artifact::Reader& reader, LoadOptions options,
         // Expert parallelism: every rank routes, rank 0 holds the shared expert.
         const auto& moe   = std::get<MoeWeights>(block.ffn);
         const auto expert = [&](const DenseWeights& e) {
-            return bytes(e.gate) + bytes(e.up) + bytes(e.down);
+            return bytes(e.gate) + (e.up == e.gate ? 0 : bytes(e.up)) + bytes(e.down);
         };
         std::uint64_t experts = 0;
         for (const DenseWeights& e : moe.experts) { experts += expert(e); }

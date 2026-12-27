@@ -215,13 +215,14 @@ The folder's safetensors files name each matrix as the artifact does. List those
   the seed.
 
 All families run such matrices through the same products, so an artifact can mix them with any other format.
-Three limits apply:
+These limits apply:
 
 - `--tensor-parallel` cannot cut the columns of an STQ matrix, because the rotation mixes them. It
   divides routed experts of STQ rows in Hy4-Flash, Mistral 5, Gemma 4, Flint, Inkling 2 and
   DeepSeek-V4.1.
+- STQ experts of the Qwen3.5 MoE models (Qwen3.6-35B-A3B) stay on the GPU: `--expert-residency device`.
 - For experts in host memory or files, CPU threads compute a share of the misses in Hy4-Flash and Mistral 5.
-  In the other families the GPU copies all of them.
+  In the other families with STQ experts off the device, the GPU copies all of them.
 - Gemma 4's vision tower on the CPU takes BF16 matrices only.
 
 ### OrbitQuant packages

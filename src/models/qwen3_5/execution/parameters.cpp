@@ -1,5 +1,6 @@
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/qwen3_5/execution/rotation.h"
+#include "models/stq_experts.h"
 #include "core/qtype.h"
 
 #include "core/weight_view.h"
@@ -350,6 +351,58 @@ public:
         return out;
     }
 
+    // STQ experts: their pointer tables and the tables of their inputs, on the layer's device.
+    StqMoeParameters stq_moe(const MoeWeights& moe, int top) const {
+        const auto& router = model_.weight(moe.router);
+        const auto& score  = model_.weight(moe.shared_score);
+        const auto bf16    = [](const BoundWeight& weight, std::initializer_list<std::int32_t> shape) {
+            const Weight w = native_weight(weight.view);
+            if (w.qtype != QType::BF16 || w.layout != QuantLayout::Contiguous) {
+                throw std::invalid_argument(weight.name + ": STQ experts need a BF16 router");
+            }
+            return Tensor(const_cast<void*>(w.qdata), DType::BF16, shape);
+        };
+        const auto h = dimension(router.view.shape[1]);
+        StqMoeParameters out;
+        out.router      = bf16(router, {h, dimension(router.view.shape[0])});
+        out.shared_gate = bf16(score, {h});
+        out.shared      = dense(moe.shared);
+        out.top         = top;
+        if (model_.options().expert_token_alpha) { out.trained_top = 8; }
+        StqBank banks[2];
+        std::vector<const void*> tiles[2];
+        for (const auto& expert : moe.experts) {
+            for (const std::size_t at : {std::size_t(0), std::size_t(1)}) {
+                const auto& bound = model_.weight(at == 0 ? expert.gate : expert.down);
+                const Weight w    = native_weight(bound.view);
+                if (!is_stq(w.qtype)) {
+                    throw std::invalid_argument(bound.name +
+                                                ": a layer's experts are all STQ matrices or none");
+                }
+                banks[at].formats.push_back(w.qtype);
+                banks[at].norms.push_back(
+                    std::uint64_t(static_cast<const std::byte*>(w.scales) -
+                                  static_cast<const std::byte*>(w.qdata)));
+                tiles[at].push_back(w.qdata);
+            }
+        }
+        const auto table = [](const std::vector<const void*>& pointers) {
+            auto buffer = std::make_shared<DeviceBuffer>(pointers.size() * sizeof(void*));
+            buffer->copy_from_host(pointers.data(), buffer->bytes);
+            return buffer;
+        };
+        out.format  = banks[0].formats.front();
+        out.gate_up = table(tiles[0]);
+        out.down    = table(tiles[1]);
+        WeightUse input, middle;
+        input.rpbh  = moe.input_basis;
+        middle.rpbh = moe.middle_basis;
+        out.experts = std::make_shared<const StqExpertPlan>(
+            banks[0], banks[1], model_.rpbh_input(input, router.rank),
+            model_.rpbh_input(middle, router.rank));
+        return out;
+    }
+
     FfnParameters ffn(const std::variant<DenseWeights, MoeWeights>& w) const {
         if (const auto* d = std::get_if<DenseWeights>(&w)) { return dense(*d); }
         const auto& moe = std::get<MoeWeights>(w);
@@ -357,6 +410,7 @@ public:
         if (top != 8 && !model_.options().experts_per_token) {
             throw std::invalid_argument("SparseMoe expects eight trained routes");
         }
+        if (moe.input_basis) { return stq_moe(moe, top); }
         if (moe.delivery_layer) {
             const auto& source = model_.expert_sources().layers.at(*moe.delivery_layer);
             const std::array router{model_.input(moe.router), model_.input(moe.shared_score)};
@@ -864,6 +918,10 @@ WeightSpans layer_read_ahead(const BlockParameters& layer, const BlockParameters
                 spans.add_payload(ffn.gate_up.weight);
                 if (ffn.up) { spans.add_payload(ffn.up->weight); }
                 spans.add_payload(ffn.down.weight);
+            } else if constexpr (std::is_same_v<Kind, StqMoeParameters>) {
+                spans.add_payload(ffn.shared.gate_up.weight);
+                if (ffn.shared.up) { spans.add_payload(ffn.shared.up->weight); }
+                spans.add_payload(ffn.shared.down.weight);
             } else {
                 const ops::SparseMoeWeights* moe = nullptr;
                 if constexpr (std::is_same_v<Kind, ops::SparseMoeWeights>) {

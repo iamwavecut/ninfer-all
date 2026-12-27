@@ -34,6 +34,7 @@
 #include "models/qwen4_exp/ngram_hash.h"
 #include "models/qwen4_exp/ngram_draft_prefetch.h"
 #include "models/expert_profile.h"
+#include "models/stq_experts.h"
 #include "models/qwen4_exp/expert_misses.h"
 #include "models/qwen4_exp/expert_stream.h"
 #include "models/qwen4_exp/ngram_table.h"
@@ -797,12 +798,6 @@ ExpertTable make_located_fp8_table(std::span<const ExpertLocation> locations) {
     return out;
 }
 
-// A bank of STQ experts: every expert's format and the bytes from its tiles to its rows' norms.
-struct StqBank {
-    std::vector<QType> formats;
-    std::vector<std::uint64_t> norms;
-};
-
 // The table of a layer's STQ experts from their bound weights `ids`, which lie in pinned host
 // memory with `pinned_experts`, or without them from their places in the files, null until the
 // expert cache or stream makes an expert resident. `bank` receives their formats and norms.
@@ -864,32 +859,6 @@ ExpertTable make_empty_table(const ExpertTable& gate) {
     out.seal();
     return out;
 }
-
-// What the calls of a layer's STQ experts read beside the tables (ops::StqMoeWeights).
-struct StqExpertPlan {
-    ops::StqExpertWidths gate_up, down;
-    DeviceBuffer gate_up_norms, down_norms;
-    ops::StqMoeWeights weights;
-
-    StqExpertPlan(const StqBank& gate_up_bank, const StqBank& down_bank, const RpbhInput& input,
-                  const RpbhInput& middle)
-        : gate_up(gate_up_bank.formats), down(down_bank.formats),
-          gate_up_norms(gate_up_bank.norms.size() * sizeof(std::uint64_t)),
-          down_norms(down_bank.norms.size() * sizeof(std::uint64_t)) {
-        static_assert(sizeof(std::uint64_t) == sizeof(void*));
-        gate_up_norms.copy_from_host(gate_up_bank.norms.data(), gate_up_norms.bytes);
-        down_norms.copy_from_host(down_bank.norms.data(), down_norms.bytes);
-        weights = {.gate_up       = &gate_up,
-                   .down          = &down,
-                   .gate_up_norms = static_cast<const void* const*>(gate_up_norms.p),
-                   .down_norms    = static_cast<const void* const*>(down_norms.p),
-                   .input         = input,
-                   .middle        = middle};
-    }
-
-    StqExpertPlan(const StqExpertPlan&)            = delete;
-    StqExpertPlan& operator=(const StqExpertPlan&) = delete;
-};
 
 // A latent MoE's encoder or decoder: the groups [begin, end) of `groups` as one bank of their equal
 // runs of rows (all of them, or a tensor-parallel rank's), as a table of `groups` entries pointing

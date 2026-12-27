@@ -5,10 +5,12 @@
 // activation of them, the down rows. An expert may take a width of its own. A pair's rows have the
 // same bits in every call (ops/moe_experts/stq_rows.h).
 
+#include "core/device_buffer.h"
 #include "core/qtype.h"
 #include "core/weight.h"
 #include "models/qwen3_5/auxiliary_replicas.h"
 #include "models/qwen3_5/weights.h"
+#include "ninfer/ops/moe_experts.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/moe_experts/stq_rows.h"
 
@@ -20,6 +22,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <vector>
 
 namespace ninfer::models {
 
@@ -68,6 +71,27 @@ public:
 private:
     ops::StqExpertWidths gate_up_, down_;
     RpbhInput gate_up_basis_, down_basis_;
+};
+
+// Where a layer stores each expert as two objects of its own, experts/E/gate_up (the gate rows, then
+// the up rows) and experts/E/down: every expert's format and the bytes from its tiles to its rows'
+// norms, for one of the two.
+struct StqBank {
+    std::vector<QType> formats;
+    std::vector<std::uint64_t> norms;
+};
+
+// What the calls of such a layer read beside the tables of its experts (ops::StqMoeWeights).
+struct StqExpertPlan {
+    ops::StqExpertWidths gate_up, down;
+    DeviceBuffer gate_up_norms, down_norms;
+    ops::StqMoeWeights weights;
+
+    // Builds the tables on the current device.
+    StqExpertPlan(const StqBank& gate_up_bank, const StqBank& down_bank, const RpbhInput& input,
+                  const RpbhInput& middle);
+    StqExpertPlan(const StqExpertPlan&)            = delete;
+    StqExpertPlan& operator=(const StqExpertPlan&) = delete;
 };
 
 } // namespace ninfer::models

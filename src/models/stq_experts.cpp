@@ -58,4 +58,20 @@ void StqExperts::down_rows(const Call& call, const __nv_bfloat16* middle, float*
                          call.pairs, input, 1, out, stream);
 }
 
+StqExpertPlan::StqExpertPlan(const StqBank& gate_up_bank, const StqBank& down_bank,
+                             const RpbhInput& input, const RpbhInput& middle)
+    : gate_up(gate_up_bank.formats), down(down_bank.formats),
+      gate_up_norms(gate_up_bank.norms.size() * sizeof(std::uint64_t)),
+      down_norms(down_bank.norms.size() * sizeof(std::uint64_t)) {
+    static_assert(sizeof(std::uint64_t) == sizeof(void*));
+    gate_up_norms.copy_from_host(gate_up_bank.norms.data(), gate_up_norms.bytes);
+    down_norms.copy_from_host(down_bank.norms.data(), down_norms.bytes);
+    weights = {.gate_up       = &gate_up,
+               .down          = &down,
+               .gate_up_norms = static_cast<const void* const*>(gate_up_norms.p),
+               .down_norms    = static_cast<const void* const*>(down_norms.p),
+               .input         = input,
+               .middle        = middle};
+}
+
 } // namespace ninfer::models
