@@ -501,7 +501,9 @@ ninfer-serve --config configs/nemochonk-nano-host.ini
 The file serves a 65,536-token context and pins 44.6 GiB of RAM for the experts. On a Volta or newer
 card the server drafts with the MTP block by itself while it serves one or two requests
 ([drafting](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#prompts-and-generation)).
-With less RAM, append `--expert-residency disk`. See [image input, MTP and memory use](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html).
+With less RAM, append `--expert-residency disk`, or take an [OrbitQuant STQ file](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-OrbitQuant-STQ-2.5bit-NInfer-all) with
+`configs/nemochonk-nano-stq-host.ini`: its experts take 26.4 GiB
+([accuracy and speed](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#orbitquant-stq)). See [image input, MTP and memory use](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html).
 For [OpenUncensored's edit](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-NInfer-all), download `NemoChonk-Nano-95B-A7B-Uncensored-MXFP4-r2-ninferall-v4.ninfer` from it and use `configs/nemochonk-nano-uncensored-host.ini`.
 
 ## Muse Glimmer 1.5
