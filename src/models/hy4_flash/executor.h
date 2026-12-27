@@ -4,7 +4,7 @@
 // Each sequence owns an F16 KV latent ring (`kv_lora + qk_rope`) per sliding-window block,
 // an F16 full KV latent cache + compressed k-pool indexer cache (`[max_ctx/kpool][128]` F16)
 // + kpool-slot FP32 tail per sparse block, and an EngramHasher::History. Supports 1..64
-// sequences, prompt chunks up to 2048 tokens, CUDA graphs for device-resident decode,
+// sequences, prompt chunks up to 2048 tokens, CUDA graphs for decode and verification,
 // host/disk expert delivery with CPU share, expert parallelism (--tensor-parallel),
 // context-lookup verification/commit, checkpoints, and host context images.
 
@@ -206,6 +206,8 @@ public:
     [[nodiscard]] cudaStream_t head_stream() const noexcept;
 
 private:
+    void warm_up_calls();
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };

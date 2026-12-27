@@ -751,7 +751,8 @@ DSpark rounds draft there by default ([measurements](https://iamwavecut.github.i
   card shares a few work queues, and a decode graph that waits for host or disk experts needs one of
   them for their copies. Nano's graphs, which also read weights ahead on two lanes, therefore keep few
   branches open: rank 0's stream receives the replies at the end of the call, and each lane
-  (`WeightReadAhead`) rejoins it before its next launch instead of at the end of the pass. The
+  (`WeightReadAhead`) rejoins it before its next launch instead of at the end of the pass.
+  Hy4-Flash's graphs receive the replies on rank 0's stream too. The
   exchange is a pair of StageLinks
   per peer (pinned host memory between cards, a copy inside the card between two ranks of one),
   legal eagerly and inside the decode graphs, whose capture the peers' streams join. Two or more

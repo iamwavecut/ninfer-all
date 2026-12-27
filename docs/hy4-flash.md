@@ -263,6 +263,22 @@ A prompt runs in chunks of 2,048 tokens, or of 1,024 or 512 where the device mem
 expert on the devices, the first keeps at least 320 MiB for CUDA graphs and kernels, or 256 MiB with
 `--no-cuda-graph`.
 
+Decode calls and the checks of drafts replay a CUDA graph for up to eight rows, wherever the experts are. The
+first call of a width runs without the graph and loads its kernels, the second captures it; startup makes
+both for the widths that `--max-concurrency` and the drafts can reach. Decode tok/s with the experts in host
+memory, without graphs and with them (200 tokens an answer, 300 with DFly2, the same texts):
+
+| Card, artifact | Drafts | Chat | Code | Edit |
+|---|---|---:|---:|---:|
+| RTX A4500, STQ (1.5 to 3 bits) | none | 26.1 → 27.7 | 25.8 → 27.4 | 24.6 → 26.0 |
+| RTX A4500, STQ (1.5 to 3 bits) | context lookup | 26.1 → 28.0 | 25.8 → 27.7 | 42.0 → 44.4 |
+| RTX A4500, STQ (2.4 bits) | DFly2 | 38.7 → 40.0 | 47.4 → 49.0 | 62.2 → 64.1 |
+| RTX 5060 Ti, GGUF IQ2_XXS | context lookup | 27.8 → 29.1 | 28.0 → 29.2 | 44.1 → 45.7 |
+| Two RTX 5060 Ti, `--tensor-parallel` | context lookup | 28.4 → 32.6 | 29.3 → 33.6 | 59.0 → 75.4 |
+
+On the two cards 2, 4 and 8 clients together went from 42.2, 69.4 and 88.9 tok/s to 50.1, 85.5 and 112.7. On one
+card they gained at most 6%: the misses of a wide call take most of its time.
+
 With experts in host memory or files, a longer prompt runs up to eight chunks block by block (a span), as on
 [Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#expert-residency), so each block's
 missing experts cross the bus once a span instead of once a chunk. Every chunk computes what it would alone.
