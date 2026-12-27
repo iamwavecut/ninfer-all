@@ -6,8 +6,6 @@
 #include "runtime/engine/kv_page_pool.h"
 #include "runtime/engine/shared_context.h"
 #include "runtime/engine/prefill_policy.h"
-#include "runtime/prefix_cache/block_hash.h"
-#include "runtime/prefix_cache/block_prefix_tree.h"
 
 #include "artifact/formats.h"
 #include "artifact/reader.h"
@@ -62,7 +60,6 @@
 #include <cstring>
 #include <deque>
 #include <functional>
-#include <map>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -135,10 +132,6 @@ struct SequenceCore<Instance>::Request {
     std::uint64_t id = 0;
     models::qwen3_5::PreparedPrompt prompt;
     std::vector<TokenId> prompt_tokens;
-    // Text-only block hashes for PP2 cache-aware admission, computed lazily. Actual reuse still
-    // compares exact tokens, media and state identity.
-    std::vector<std::uint64_t> block_hashes;
-    bool block_hashes_valid = false;
     models::qwen3_5::OutputSession output;
     PromptSummary prompt_summary;
     double prepare_seconds = 0.0;
@@ -281,10 +274,6 @@ struct SequenceCore<Instance>::Impl {
         // (the rewrite checkpoint's response replay).
         PrefixReusePath anchor_path = PrefixReusePath::PrivateTurnClosure;
         std::uint64_t last_used = 0;
-        // The idle state scheduling hashes. Invalidated whenever the slot becomes active or idle
-        // again; no hash is ever used as proof of a reusable state.
-        std::vector<std::uint64_t> block_hashes;
-        bool block_hashes_valid = false;
         bool disposable         = false; // its last request's
     };
 
@@ -1023,7 +1012,6 @@ struct SequenceCore<Instance>::Impl {
     // A sequence that goes back to its first `n` tokens keeps the image spans that begin there.
     void shorten(Slot& slot, std::size_t n) {
         slot.fed.resize(n);
-        invalidate_block_hashes(slot);
         std::erase_if(slot.media, [n](const MediaMark& mark) { return mark.begin >= n; });
         if (slot.request) {
             slot.request->context_width.reset();
@@ -1150,63 +1138,6 @@ struct SequenceCore<Instance>::Impl {
         }
     }
 
-    // PP2 can use idle text states to choose among queued requests. Other families and single-stage
-    // Mistral retain the ordinary FIFO admission path.
-    [[nodiscard]] bool cache_aware_pp2() const {
-        if constexpr (std::is_same_v<Instance, Mistral5Instance>) {
-            return reuse_prefixes && !instance.model->stages.single_stage();
-        } else {
-            return false;
-        }
-    }
-
-    static void invalidate_block_hashes(Slot& slot) noexcept {
-        slot.block_hashes_valid = false;
-    }
-
-    std::vector<std::uint64_t>& request_block_hashes(Request& request) {
-        if (!request.block_hashes_valid) {
-            request.block_hashes = prefix_cache::block_lookup_hashes(
-                request.prompt_tokens, std::span<const std::uint64_t>{});
-            request.block_hashes_valid = true;
-        }
-        return request.block_hashes;
-    }
-
-    std::vector<std::uint64_t>& slot_block_hashes(Slot& slot) {
-        if (!slot.block_hashes_valid) {
-            slot.block_hashes = prefix_cache::block_lookup_hashes(
-                slot.fed, std::span<const std::uint64_t>{});
-            slot.block_hashes_valid = true;
-        }
-        return slot.block_hashes;
-    }
-
-    // Rank queued requests by the longest full-block hash path in an idle text state. Trees are
-    // partitioned by state identity; media prompts stay out of this scheduling hint. The selected
-    // request still goes through the exact reuse and context checks in admit and begin.
-    [[nodiscard]] std::size_t cache_aware_request() {
-        std::map<ContextImageIdentity, prefix_cache::BlockPrefixTree> trees;
-        for (std::uint32_t s = 0; s < slots.size(); ++s) {
-            Slot& slot = slots[s];
-            if (slot.request || slot.fed.empty() || !slot.media.empty()) { continue; }
-            trees[state_identity(s, nullptr)].insert(slot_block_hashes(slot));
-        }
-        if (trees.empty()) { return 0; }
-        std::vector<std::uint32_t> scores;
-        scores.reserve(pending.size());
-        for (const auto& request : pending) {
-            std::uint32_t score = 0;
-            if (request->reusable && request->media.empty()) {
-                if (const auto tree = trees.find(request->lora_key); tree != trees.end()) {
-                    score = tree->second.longest_prefix(request_block_hashes(*request));
-                }
-            }
-            scores.push_back(score);
-        }
-        return prefix_cache::cache_aware_choice(scores);
-    }
-
     // Keeps the state of sequence `s` up to `tokens` (its live state, or its checkpoint `at`) in
     // the store, unless the store already holds that prefix or it is too short to be worth it.
     void store_image(std::uint32_t s, const std::vector<TokenId>& tokens,
@@ -1285,7 +1216,6 @@ struct SequenceCore<Instance>::Impl {
         slot.anchor.clear();
         slot.anchor_media.clear();
         slot.disposable = false;
-        invalidate_block_hashes(slot);
         return true;
     }
 
@@ -1306,7 +1236,6 @@ struct SequenceCore<Instance>::Impl {
         slot.anchor.clear();
         slot.media.clear();
         slot.anchor_media.clear();
-        invalidate_block_hashes(slot);
     }
 
     // The sequences may share their attention caches' room: the pages of a KV page pool
@@ -1391,45 +1320,29 @@ struct SequenceCore<Instance>::Impl {
             {
                 std::lock_guard lock(queue_mutex);
                 if (pending.empty()) { return moved; }
-                auto selected = pending.begin();
-                if (pending.size() > 1 && cache_aware_pp2()) {
-                    selected += static_cast<std::ptrdiff_t>(cache_aware_request());
-                }
-                const Request* prompt = &*(*selected);
-                const auto choose_slot = [&](const Request& candidate_request) {
-                    std::optional<std::uint32_t> choice;
-                    for (std::uint32_t s = 0; s < slots.size(); ++s) {
-                        if (slots[s].request) { continue; }
-                        if (!choice) {
-                            choice = s;
-                            continue;
-                        }
-                        const auto candidate = reuse(slots[s], candidate_request);
-                        const auto current   = reuse(slots[*choice], candidate_request);
-                        if (candidate > current ||
-                            (candidate == current && slots[s].last_used < slots[*choice].last_used)) {
-                            choice = s;
-                        }
+                for (std::uint32_t s = 0; s < slots.size(); ++s) {
+                    if (slots[s].request) { continue; }
+                    if (!best) {
+                        best = s;
+                        continue;
                     }
-                    return choice;
-                };
-                best = choose_slot(*prompt);
-                if (!best) { return moved; }
-                // A cached request that cannot fit must not block the ordinary FIFO head.
-                if (selected != pending.begin() && !context_fits(*prompt, *best) &&
-                    Clock::now() <= prompt->deadline) {
-                    selected = pending.begin();
-                    prompt   = &*(*selected);
-                    best     = choose_slot(*prompt);
+                    const Request& prompt = *pending.front();
+                    const auto candidate  = reuse(slots[s], prompt);
+                    const auto current   = reuse(slots[*best], prompt);
+                    if (candidate > current ||
+                        (candidate == current && slots[s].last_used < slots[*best].last_used)) {
+                        best = s;
+                    }
                 }
                 if (!best) { return moved; }
-                // Where the sequences share cache room, the request waits for its rows, which the
-                // running requests give back as they finish, until its deadline.
-                if (!context_fits(*prompt, *best) && Clock::now() <= prompt->deadline) {
+                // Where the sequences share their caches' room, the oldest request waits for its
+                // rows, which the running requests give back as they finish, until its deadline.
+                if (!context_fits(*pending.front(), *best) &&
+                    Clock::now() <= pending.front()->deadline) {
                     return moved;
                 }
-                request = std::move(*selected);
-                pending.erase(selected);
+                request = std::move(pending.front());
+                pending.pop_front();
                 moved = true;
             }
             if (Clock::now() > request->deadline) {
@@ -1447,7 +1360,6 @@ struct SequenceCore<Instance>::Impl {
     void begin(const std::shared_ptr<Request>& request, std::uint32_t s) {
         Request& r          = *request;
         Slot& slot          = slots[s];
-        invalidate_block_hashes(slot);
         auto& executor      = *instance.executor;
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
         r.slot              = s;
@@ -1891,7 +1803,6 @@ struct SequenceCore<Instance>::Impl {
         }
         result.timings.total_seconds = r.prepare_seconds + seconds(r.submitted, now);
         Slot& held = slots.at(r.slot);
-        invalidate_block_hashes(held);
         if (reuse_prefixes && !r.reusable) { forget(held); }
         if (instance.executor->paged_kv()) {
             instance.executor->trim_pages(

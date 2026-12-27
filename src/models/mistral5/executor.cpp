@@ -2377,11 +2377,6 @@ struct Core : Products {
 
     // A call whose pairs run one by one, in two stages around the transfer of missing experts.
     bool narrow(int n) const { return n * routes < kernels::grouped_pairs; }
-    // At and above the grouped-pair boundary, a prompt requests the delivery's streamed
-    // layer-bank path. Shorter prompt calls keep the CPU operands below.
-    bool stream_prompt(int n) const {
-        return prompting && prompt_chunk_streams(n, routes, kernels::grouped_pairs);
-    }
 
     void route(const Layer& l, const B* in, B* down, int n) {
         auto* ids  = static_cast<int*>(indices.p);
@@ -2407,12 +2402,10 @@ struct Core : Products {
         }
         if (delivery) {
             const ExpertDelivery::Input input{down, CpuExperts::input_bytes(latent, n)};
-            const bool narrow_call = narrow(n);
-            call = delivery->begin(
-                l.bank, held, n * routes, stream,
-                cpu_experts && narrow_call ? std::span(&input, 1)
-                                           : std::span<const ExpertDelivery::Input>(),
-                stream_prompt(n));
+            call = delivery->begin(l.bank, held, n * routes, stream,
+                                   cpu_experts && narrow(n)
+                                       ? std::span(&input, 1)
+                                       : std::span<const ExpertDelivery::Input>());
         }
     }
 
@@ -2476,12 +2469,9 @@ struct Core : Products {
             // A narrow call's input reaches the CPU's share of its misses, whose rows join the
             // part before the reply (the other devices' pairs' rows there are not read).
             const ExpertDelivery::Input in{input, CpuExperts::input_bytes(latent, n)};
-            const bool narrow_call = narrow(n);
             const auto c = peer.delivery->begin(
                 l.bank, mine, std::uint32_t(pairs), peer.stream,
-                peer.cpu && narrow_call ? std::span(&in, 1)
-                                        : std::span<const ExpertDelivery::Input>(),
-                stream_prompt(n));
+                peer.cpu && narrow(n) ? std::span(&in, 1) : std::span<const ExpertDelivery::Input>());
             held_products(l, *peer.delivery, c, int(last - first), mine,
                           reinterpret_cast<const B*>(input), peer.products(),
                           static_cast<B*>(exchange->part(r)), peer.grouping(), n, peer.stream);

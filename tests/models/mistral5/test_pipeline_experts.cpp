@@ -73,16 +73,6 @@ int main() {
         merge_pipeline_expert_totals(out, first_sources, ExpertRouteCounts{}, seen);
     }, "a route map with the wrong layer count is rejected");
 
-    check(!prompt_chunk_streams(15, 10, 160),
-          "a prompt below the grouped-pair boundary keeps the CPU path");
-    check(prompt_chunk_streams(16, 10, 160),
-          "a prompt at the grouped-pair boundary streams its experts");
-    check(!prompt_chunk_streams(159, 1, 160) && prompt_chunk_streams(160, 1, 160),
-          "the streaming boundary follows routes rather than a fixed token count");
-    check(!prompt_chunk_streams(0, 10, 160) && !prompt_chunk_streams(-1, 10, 160) &&
-              !prompt_chunk_streams(16, 0, 160) && !prompt_chunk_streams(16, 10, 0),
-          "invalid prompt dimensions never request streaming");
-
     if (failures) { return 1; }
     std::cout << "Mistral 5 PP2 expert profile and route-map checks passed\n";
     return 0;
