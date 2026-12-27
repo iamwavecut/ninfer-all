@@ -17,7 +17,7 @@ jobs:
     outputs:
       ci: ${{ steps.route.outputs.ci }}
       scopes: ${{ steps.route.outputs.scopes }}
-      release: ${{ steps.route.outputs.release }}
+      release: ${{ steps.series.outputs.release }}
       toolchain: ${{ steps.route.outputs.toolchain }}
     steps:
       - uses: actions/checkout@v7
@@ -32,6 +32,17 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           BEFORE: ${{ github.event.before }}
         run: python3.11 .github/scripts/master_push.py route "$BEFORE" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      # Of merges that follow each other within two minutes the last starts the release. Once it
+      # runs, it is not cancelled, and a later merge's release waits for its end.
+      - id: series
+        name: Leave the release to a merge that follows at once
+        if: steps.route.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sleep 120
+          release="$(python3.11 .github/scripts/master_push.py current "$GITHUB_SHA")"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
 
   ci:
     needs: changes

@@ -51,7 +51,7 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   exactly; it decodes such a vector from any other ggml block format as well (some GGUFs store
   Q4_K).
   Vector kernels multiply up to eight tokens (and the routed experts of decode and verification
-  calls of 9 to 64 of host or disk experts the device cache does not hold entirely, while the CPU
+  calls and short prompts of 9 to 64 of host or disk experts the device cache does not hold entirely, while the CPU
   computes a share of the misses, the default, otherwise where they are no slower), integer
   matrix kernels the prompt chunks and other wider calls, the FP32 products of the sinks, taps,
   router and controllers past eight tokens in tiles whose k splits over enough slices to fill the
@@ -238,8 +238,9 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   ([Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp)). With host or disk experts it starts without the
   drafter where the cache beside it would hold [less than a tenth of the experts](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#drafts-with-a-small-expert-cache). The target keeps a draft only while it equals the token
   it draws itself, so the output is plain decoding's. Beside that drafter a context lookup proposes the next
-  [rows of a table](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table), up to 7 tokens a round, and no copies. Context lookup (`--lookup-ngram`, up to
-  `--lookup-draft-tokens` drafts, at most 7; by default 3 of a copy, 7 while a single request's copies are accepted whole (three file edits on an RTX 3090: 298.8 instead of 273.6 tok/s), and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) also drafts, and so does a [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html) drafter trained
+  [rows of a table](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table), up to 7 tokens a round, and copies of what the
+  context already holds where 24 tokens match ([measurements](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#copies-beside-the-drafter)). Context lookup (`--lookup-ngram`, up to
+  `--lookup-draft-tokens` drafts, at most 7; by default 3 of a copy, 7 while a single request's copies are accepted whole, and 7 of a [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) also drafts, and so does a [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html) drafter trained
   for this model (`--spec dspine --draft-model PATH`; none is published), which taps the visits'
   states; with a random drafter of this geometry the text equals plain decoding's, greedy and
   sampled. incoai's [DFlash2 drafter](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#inkling-2) (an artifact's optional
@@ -750,12 +751,17 @@ rounds and the growing KV): a whole-layer bank for a prompt chunk's missing expe
 of up to eight chunks run visit by visit (each visit's missing experts cross the bus once a span,
 and the outputs equal chunk-by-chunk; a span holds a whole chunk call's buffers for each of its
 chunks, 1,800 MiB for 8,192 tokens), a cache of the experts decode routes most
-(`--expert-cache-mib`), and a CPU share of a decode call's misses
+(`--expert-cache-mib`), and a CPU share of the misses of a decode call or, with the
+experts in RAM, a prompt of up to 64 tokens
 (`--expert-dma-share`, `--expert-cpu-threads`; at 9 to 64 tokens when the call's experts take the
 vector kernels, [GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)) computed from the stored blocks into the same
 2^-32 fixed-point sums
 as the GPU's, so outputs do not depend on the split. A model whose calls run on
-BF16 rows (UD-Q8_K_XL, [above](#what-runs)) has no CPU share: the GPU copies every miss. At startup the cache takes
+BF16 rows (UD-Q8_K_XL, [above](#what-runs)) has no CPU share: the GPU copies every miss. On an
+RTX 3090 (370 W) with `--expert-cache-mib 3072` a prompt of 16 tokens answered after 124 ms instead of
+255 and one of 64 after 239 instead of 470; with 8,192 MiB after 69 and 138 instead of 128 and 230
+(medians of four texts, one request, December 27, 2026; "instead" is release 2026-12-26.21). At
+startup the cache takes
 the most routed experts of the build's routing profile for this geometry, recorded over four chat
 requests unlike the measured ones (`--expert-profile PATH` reads another); from then on it follows
 the routes.

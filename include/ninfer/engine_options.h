@@ -176,13 +176,11 @@ struct SpeculativeOptions {
     // Inkling 2 at max_concurrency 1 and with device experts up to kMaximumSpeculativeRows, also
     // over tensor parallelism, with its DSpark drafter, kAutomaticDSparkTokens a round adapting
     // (Adaptive) and ending at the first draft at or below kAutomaticDSparkMinP, a lookup of
-    // kAutomaticLookupNgram tokens beside it for the rows of tables alone (lookup_rows_only) unless
-    // lookup_ngram is set; Mistral 5 Nano at max_concurrency 1 with its MTP block,
-    // kAutomaticNanoDraftTokens a round, with device experts (also at max_concurrency up to
-    // kAutomaticNanoDraftConcurrency), with host experts on Volta and newer (also at
-    // max_concurrency up to kAutomaticHostDraftConcurrency) and with disk experts on those with at
-    // least kAutomaticDiskDraftMemory bytes, ending at the first draft at or below
-    // kAutomaticNanoDraftMinP with host or disk experts (kAutomaticNanoTuringDraftMinP on Turing),
+    // kAutomaticCopyNgram tokens beside it unless lookup_ngram is set; Mistral 5 Nano with its MTP
+    // block, kAutomaticNanoDraftTokens a round, at max_concurrency up to
+    // kAutomaticNanoDraftConcurrency with device experts and with host experts on Volta and newer,
+    // and at 1 with disk experts on those with at least kAutomaticDiskDraftMemory bytes, ending at
+    // the first draft at or below kAutomaticNanoDraftMinP with host or disk experts (kAutomaticNanoTuringDraftMinP on Turing),
     // with a context lookup of kAutomaticLookupNgram tokens beside them unless lookup_ngram is set;
     // a Qwen3.5-core artifact with every device a Volta or newer, with copy proposals of
     // kDefaultNgramDraftTokens tokens beside its drafts: at max_concurrency 1 the dense model with
@@ -233,6 +231,7 @@ struct SpeculativeOptions {
     static constexpr std::uint32_t kAutomaticLookupDraftTokens = 7;
     static constexpr std::uint32_t kNarrowLookupDraftTokens    = 3;
     static constexpr std::uint32_t kAutomaticLookupNgram       = 8;
+    static constexpr std::uint32_t kAutomaticCopyNgram         = 24;
 };
 
 enum class DiagnosticLevel : std::uint8_t {
@@ -570,18 +569,18 @@ struct ModelSuspendOptions {
     bool where_supported = false;
 };
 
-// Host and disk experts: how a decode or verification call gets the routed experts the device
-// cache lacks. The GPU copies a share of them and the CPU computes the rest: for GGUF banks
-// (Flash-Next, Gemma 4, Flint) and Qwen3.5/3.6 MoE experts the GPU's results bit for bit, for
-// Flash-Next native banks different numerical results (and concurrency one).
+// Host and disk experts: how a decode or verification call, or with host experts a prompt call of up
+// to 64 tokens, gets the routed experts the device cache lacks. The GPU copies a share of them and the CPU computes the
+// rest: for GGUF banks (Flash-Next, Gemma 4, Flint) and Qwen3.5/3.6 MoE experts the GPU's results
+// bit for bit, for Flash-Next native banks different numerical results (and concurrency one).
 struct HybridExpertOptions {
     // Experimental routing override for all placements, including device-only models.
     std::optional<std::uint32_t> experts_per_token;
     bool token_alpha = false; // Qwen MoE: normalize by the trained choices' mass
-    // Host or disk experts: the share 0..1 of a decode or verification call's missing experts the
-    // GPU copies; the CPU computes the rest. Unset (default): where the CPU's products are the
-    // GPU's bit for bit (GGUF and Qwen3.5/3.6 MoE experts), each call splits its misses by
-    // measured CPU and bus times; Flash-Next native experts copy every miss.
+    // Host or disk experts: the share 0..1 of such a call's missing experts the GPU copies; the CPU
+    // computes the rest. Unset (default): where the CPU's products are the GPU's bit for bit (GGUF
+    // and Qwen3.5/3.6 MoE experts), each call splits its misses by measured CPU and bus times;
+    // Flash-Next native experts copy every miss.
     std::optional<float> dma_share;
     std::uint32_t cpu_threads = 0; // automatic (cpu_spin_pool.h), or 1..256 within Windows affinity
     // GGUF banks: copy missing experts into device staging while the cached ones run (staged), or

@@ -13,9 +13,9 @@ this guide is for a checkout.
 **Status.** The last full native build and test run was in October 2026: every target of a `75`
 build and of an `86` build with Visual Studio 2022 (MSVC 14.44) and CUDA 12.8, the test suite on a
 TITAN RTX (TCC, and WDDM for the virtual-memory tests) and an RTX 3060 (WDDM), run by a contributor.
-This repository has no Windows test host. CI compiles the host code of every translation unit with
-MSVC 14.44 for `60;61;70;75;80;86;89` (CUDA 12.9) and `75;80;86;89;120a` (CUDA 13.4) on each change
-to the build inputs (`scripts/check-host-compile.py`), but that host check builds no device code.
+This repository has no Windows test host. CI compiles the host code of the translation units that a
+change reaches with MSVC 14.44 for `60;61;70;75;80;86;89` (CUDA 12.9) and `75;80;86;89;120a`
+(CUDA 13.4) (`scripts/check-host-compile.py`), but that host check builds no device code.
 The separate `Native release` workflow compiles
 and links the release products for two CUDA versions, checks their device images and tests `--help`
 without the Toolkit on `PATH`. It has no GPU and does not qualify inference or performance.
@@ -254,11 +254,11 @@ The `Native release` workflow builds two single-CUDA x64 packages with VS 2022 a
 | CUDA 12.9.2 | `60;61;70;75;80;86;89` (Pascal through Ada) |
 | CUDA 13.4.3 | `75;80;86;89;120a` (Turing through consumer Blackwell) |
 
-Each Toolkit uses up to eight object jobs, depending on the affected sources. The backend
+One job per Toolkit compiles what the compiler cache lacks, links the executables and verifies the
+package. When that takes longer than a quarter of an hour, up to eight object jobs per Toolkit
+compile it, and a package job restores their HF cache families. The backend
 supports the full architecture set above. Individual kernels need images only for the cards
-that can launch them. Jobs checkpoint separate HF cache families. A final job restores them,
-links the executables and verifies the package. At most eight object jobs run together across
-both Toolkits. Each runner uses two compiler processes with two nvcc optimization threads each,
+that can launch them. Each runner uses two compiler processes with two nvcc optimization threads each,
 to limit the memory pressure observed on the four-CPU Windows runners. This does not establish
 a bound on compilation time for the largest individual source files.
 
@@ -277,10 +277,9 @@ instantiations, and is staged for apps, the product benchmark and tests. Local b
 the static libraries. The packager checks device images in the kernel DLL and the shared runtime
 DLL.
 
-A push to `master` that starts a release cancels the previous release build. That build saves its
-completed objects for the next run. Feature branches build
+A push to `master` waits for the running release build and then starts the next one. Feature branches build
 only through a manual run, which builds the packages without publication by default. Select
-`publish` on `master` to publish. Both final Windows and both final Linux jobs must pass before
+`publish` on `master` to publish. Both Windows and both Linux packages must pass before
 publication. The workflow creates a `YYYY-MM-DD.N` release for the source revision,
 then marks it **latest** after checking every uploaded asset. Earlier releases remain available
 with their original assets. See [release process](https://iamwavecut.github.io/ninfer-all/docs/maintainer/release-process.html).

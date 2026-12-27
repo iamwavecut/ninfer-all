@@ -19,9 +19,9 @@ assets=(ninfer-windows-*.7z.* ninfer-linux-*.tar.zst.*)
 [[ ${#assets[@]} -ge 4 ]] || { echo 'Missing archive volumes' >&2; exit 1; }
 # Refuse extra, unverified volumes and manifests with paths outside this directory.
 python3.11 "$script_dir/native-release-assets.py" "${checksums[@]}"
-current="$(python3.11 "$script_dir/master_push.py" current "$GITHUB_SHA")"
-if [[ "$current" != true ]]; then
-  echo 'A newer revision replaced this build on master. Skipping publication.'
+publishable="$(python3.11 "$script_dir/master_push.py" publishable "$GITHUB_SHA")"
+if [[ "$publishable" != true ]]; then
+  echo 'Master dropped this revision or a later one is published. Skipping publication.'
   exit 0
 fi
 # The binaries report the tag allocated before the build. A retry resolves this revision's release;
@@ -80,9 +80,9 @@ for asset in assets:
     if [asset['size'], asset.get('digest')] != expected[name]:
         raise SystemExit(f'Remote asset verification failed: {name}')
 PY
-current="$(python3.11 "$script_dir/master_push.py" current "$GITHUB_SHA")"
-if [[ "$current" != true ]]; then
-  echo "Source was superseded during upload; $tag remains a draft."
+publishable="$(python3.11 "$script_dir/master_push.py" publishable "$GITHUB_SHA")"
+if [[ "$publishable" != true ]]; then
+  echo "Master dropped this revision or a later one was published during the upload; $tag remains a draft."
   exit 0
 fi
 gh release edit "$tag" -R "$repo" --draft=false --latest --notes-file "$notes"

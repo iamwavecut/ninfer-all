@@ -43,16 +43,14 @@ class ChangeScopesTest(unittest.TestCase):
                 self.assertTrue((ROOT / path).is_file() and (ROOT / unit).is_file())
                 result = SCOPES.classify([path])
                 self.assertTrue(result['native'] and result['changed'] and result['host'])
-                self.assertEqual(SCOPES.object_shards([path], []), 0)
 
-    def test_shipped_files_select_packaging_without_object_jobs(self):
+    def test_shipped_files_select_packaging(self):
         for path in ['docs/release-archive-linux.md', 'docs/release-archive-windows.md', 'LICENSE',
                      'configs/model.json', 'scripts/nvidia-application-profile.json', 'scripts/package-release.sh']:
             with self.subTest(path=path):
                 scopes = SCOPES.classify([path])
                 self.assertTrue(scopes['native'])
                 self.assertFalse(scopes['changed'])
-                self.assertFalse(SCOPES.object_shards([path], []))
 
     def test_catalog_and_chat_updates_reach_the_release_and_launcher_checks(self):
         for name in ('model-catalog.txt', 'chat-models.txt', 'chat.sh', 'chat.bat', 'setup-chat.sh', 'setup-chat.ps1'):
@@ -62,44 +60,6 @@ class ChangeScopesTest(unittest.TestCase):
                 for key in ('native', 'linux_scripts', 'linux_runtime', 'release_tools'):
                     self.assertTrue(result[key])
                 self.assertFalse(result['changed'])
-                self.assertEqual(SCOPES.object_shards([path], []), 0)
-
-    def test_object_jobs_follow_the_include_graph(self):
-        includes = [('src/ops/a/kernel.cu', 'ops/a/kernel.cuh'), ('src/ops/a/kernel.cuh', '../common/shape.h'),
-                    ('src/serving/server.cpp', 'serving/server.h'), ('src/serving/server.h', 'ninfer/engine.h')]
-        for paths, needed in [
-                (['src/serving/server.cpp'], False), (['include/ninfer/engine.h'], False),
-                (['src/runtime/engine/device_profiles.json', 'scripts/run.sh', 'docs/guide.md'], False),
-                (['src/ops/common/shape.h'], False), (['src/ops/a/kernel.cu'], False),
-                (['src/ops/a/new.cuh'], True), (['src/ops/a/sources.cmake'], True),
-                (['cmake/runtime_dispatch.cpp.in'], True), (['CMakeLists.txt'], True),
-                (['third_party/ggml-quants/a.h'], True)]:
-            with self.subTest(paths=paths):
-                self.assertEqual(SCOPES.object_shards(paths, includes), 8 if needed else 0)
-
-    def test_host_work_uses_the_smallest_matrix_with_capacity(self):
-        for multiple, expected in [(1, 0), (2, 2), (4, 4), (5, 8)]:
-            count = SCOPES.PACKAGE_SECONDS * multiple // SCOPES.DEFAULT_HOST_SECONDS
-            includes = [(f'src/serving/{index}.cpp', 'ninfer/engine.h') for index in range(count)]
-            self.assertEqual(SCOPES.object_shards(['include/ninfer/engine.h'], includes), expected)
-        heavy = sorted(SCOPES.HOST_WEIGHTS, key=SCOPES.HOST_WEIGHTS.get, reverse=True)
-        self.assertEqual(SCOPES.object_shards(heavy, []), 2)
-        self.assertEqual(SCOPES.object_shards(heavy + ['CMakeLists.txt'], []), 8)
-
-    def test_cuda_cost_follows_includes_and_counts_each_unit_once(self):
-        paths = ['src/ops/common/shape.h', 'src/ops/a/kernel.cuh']
-        includes = [('src/ops/a/kernel.cuh', '../common/shape.h')]
-        for count, expected in ((1, 0), (5, 2), (9, 4), (17, 8)):
-            users = [(f'src/ops/a/unit_{i}.cu', 'kernel.cuh') for i in range(count)]
-            self.assertEqual(SCOPES.object_shards(paths, includes + users + users), expected)
-        slow = max(SCOPES.CUDA_WEIGHTS, key=SCOPES.CUDA_WEIGHTS.get)
-        self.assertGreater(SCOPES.object_shards([slow], []), 0)
-        self.assertEqual(SCOPES.object_shards(['src/ops/generated.cu.in'], []), 8)
-
-    def test_repository_include_graph_reaches_cuda_units(self):
-        includes = list(SCOPES.include_lines())
-        self.assertTrue(SCOPES.object_shards(['src/ops/common/device_route.h'], includes))
-        self.assertFalse(SCOPES.object_shards(['apps/launcher/selection.h'], includes))
 
     def test_tests_and_python_tools_do_not_repackage_native(self):
         for path in ['tests/test_sampling.cpp', 'tests/fixtures/media/vp9.mkv', 'tests/cmake/CoreTests.cmake',
@@ -110,20 +70,24 @@ class ChangeScopesTest(unittest.TestCase):
                 self.assertFalse(result['native'])
         for path in ['scripts/build-native.bat', 'scripts/build.ps1']:
             self.assertFalse(SCOPES.classify([path])['native'])
-        self.assertFalse(SCOPES.object_shards(['configs/model.json', 'bench/ops/kernel_bench.cu'], []))
         result = SCOPES.classify(['tools/convert/foo.py', 'tests/convert/test_foo.py'])
         self.assertTrue(result['python'])
         self.assertFalse(result['changed'])
         self.assertFalse(result['native'])
 
-    def test_windows_scopes_keep_both_compilers_and_limit_test_only_changes(self):
-        for unit in ('tests/ops/test_a.cu', 'tests/models/test_b.cpp'):
+    def test_windows_runners_follow_the_units_a_change_reaches(self):
+        for unit in ('tests/ops/test_a.cu', 'tests/models/test_b.cpp', 'scripts/check-host-compile.py'):
             scopes = SCOPES.classify([unit, 'docs/guide.md'])
-            self.assertTrue(scopes['host'] and scopes['changed'])
-            self.assertFalse(scopes['msvc_full'])
-            for other in ('src/kernel.cu', 'include/ninfer/model.h', 'tests/CMakeLists.txt',
-                          'tests/common/helpers.h', 'bench/ops/a.cu', 'scripts/check-host-compile.py'):
-                self.assertTrue(SCOPES.classify([unit, other])['msvc_full'])
+            self.assertTrue(scopes['host'])
+        includes = [(f'tests/test_{index}.cpp', 'ninfer/engine.h') for index in range(1200)]
+        for paths, shards in ((['src/kernel.cu', 'tests/CMakeLists.txt'], 1), (['include/ninfer/engine.h'], 3),
+                              (['cmake/NinferTargets.cmake'], 3), (['CMakeLists.txt'], 3),
+                              (['scripts/check-host-compile.py'], 3)):
+            with self.subTest(paths=paths):
+                self.assertEqual(SCOPES.msvc_shards(paths, includes), shards)
+        self.assertEqual(SCOPES.msvc_shards(['include/ninfer/engine.h'], includes[:700]), 2)
+        includes = list(SCOPES.include_lines(checkout=ROOT))
+        self.assertEqual(SCOPES.msvc_shards(['src/models/mistral5/kernels.cu'], includes), 1)
         fixtures = SCOPES.classify(['tests/fixtures/media/video.mp4'])
         self.assertTrue(fixtures['changed'])
         self.assertFalse(fixtures['host'])
@@ -161,7 +125,7 @@ if "/pulls?" in route:
           base=dict(ref="master", repo=dict(full_name="test/ninfer")))]] if tip else [[]]))
 elif route.endswith("/commits/master"):
     print(os.environ["TEST_HEAD"])
-elif route.endswith("/releases/latest"):
+elif "/compare/master..." in route:
     print(os.environ["TEST_BASE"])
 else:
     raise SystemExit("Unexpected API call: " + route)
@@ -182,8 +146,8 @@ else:
         self.git('commit', '-qm', path)
         return self.git('rev-parse', 'HEAD').strip()
 
-    def scopes(self, native=False):
-        p = subprocess.run(['bash', str(ROOT / '.github/scripts/build-inputs.sh'), *(['--native'] if native else [])],
+    def scopes(self):
+        p = subprocess.run(['bash', str(ROOT / '.github/scripts/build-inputs.sh')],
                            cwd=self.root, env=self.env, text=True, capture_output=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         return dict(line.split('=') for line in p.stdout.splitlines())
@@ -218,9 +182,17 @@ else:
         self.git('commit', '--allow-empty', '-qm', 'empty')
         self.env.update(GITHUB_EVENT_NAME='pull_request', GITHUB_REF='refs/pull/1/merge')
         outputs = self.scopes()
-        self.assertEqual(outputs.pop('shard_count'), '0')
-        self.assertEqual(json.loads(outputs.pop('shards')), [0])
+        self.assertEqual(json.loads(outputs.pop('msvc_shards')), ['1/1'])
+        self.assertEqual(outputs.pop('base'), self.base)
         self.assertEqual(outputs, dict.fromkeys(SCOPES.SCOPES, 'false'))
+
+    def test_a_test_branch_is_compared_with_its_fork_from_master(self):
+        self.git('checkout', '-qb', 'ci/topic')
+        self.commit('src/first.cpp')
+        self.commit('docs/last.md')
+        self.env.update(GITHUB_REF='refs/heads/ci/topic', GITHUB_SHA=self.git('rev-parse', 'HEAD').strip())
+        outputs = self.scopes()
+        self.assertEqual((outputs['base'], outputs['host']), (self.base, 'true'))
 
     def route(self, before, after, prs=None, head=None):
         env = self.env | dict(TEST_PRS=json.dumps(prs or {}), TEST_HEAD=head or after)
@@ -238,17 +210,12 @@ else:
         config = self.commit('configs/model.json')
         self.assertEqual(self.route(self.base, code, {code: code}, head=config)[:2], (False, False))
         self.assertTrue(self.route(guide, config)[1])
-        self.assertEqual(self.scopes(native=True)['objects'], 'true')
-        self.env['TEST_BASE'] = code
-        self.assertEqual(self.scopes(native=True)['objects'], 'false')
 
     def test_catalog_update_admits_release_and_supersedes_older_catalog(self):
         code = self.commit('src/kernel.cu')
         catalog = self.commit('scripts/model-catalog.txt')
         self.assertFalse(self.route(self.base, code, head=catalog)[1])
         self.assertTrue(self.route(code, catalog)[1])
-        self.env['TEST_BASE'] = code
-        self.assertEqual(self.scopes(native=True)['shard_count'], '0')
 
     def test_direct_and_rebased_pr_in_one_push(self):
         direct = self.commit('tools/convert/model.py')
@@ -281,11 +248,10 @@ else:
     def test_manual_dispatch_forces_all_and_missing_base_does_not_build(self):
         self.env['GITHUB_EVENT_NAME'] = 'workflow_dispatch'
         outputs = self.scopes()
-        self.assertEqual(outputs.pop('shard_count'), '8')
-        self.assertEqual(json.loads(outputs.pop('shards')), list(range(8)))
+        self.assertEqual(json.loads(outputs.pop('msvc_shards')), ['1/3', '2/3', '3/3'])
         self.assertEqual(outputs, dict.fromkeys(SCOPES.SCOPES, 'true'))
-        self.env.update(GITHUB_EVENT_NAME='push', TEST_BASE='')
-        p = subprocess.run(['bash', str(ROOT / '.github/scripts/build-inputs.sh'), '--native'],
+        self.env['GITHUB_EVENT_NAME'] = 'push'
+        p = subprocess.run(['bash', str(ROOT / '.github/scripts/build-inputs.sh')],
                            cwd=self.root, env=self.env, text=True, capture_output=True)
         self.assertNotEqual(p.returncode, 0)
         self.assertNotIn('=true', p.stdout)

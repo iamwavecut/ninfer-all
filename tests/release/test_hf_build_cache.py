@@ -205,6 +205,20 @@ class CheckpointTests(unittest.TestCase):
                     CACHE.unpack(archive, self.root / 'destination')
                 self.assertFalse((self.root / 'destination/good').exists())
 
+    def test_of_two_copies_of_a_manifest_the_larger_stays_and_then_the_newer(self):
+        # A hit in a release renewed the native manifest after CI had added the branch's entry to it.
+        for native, ci, kept in ((('old', 3000), ('old and new', 2000), 'old and new'),
+                                 (('old and new', 2000), ('old', 3000), 'old and new'),
+                                 (('one', 2000), ('two', 3000), 'two'), (('one', 3000), ('two', 2000), 'one')):
+            with self.subTest(native=native, ci=ci):
+                target = self.root / f'{native}{ci}'
+                for family, (text, time) in ((self.family, native), ('ci-linux-cuda-test-v1', ci)):
+                    (self.source / 'manifest').write_text(text)
+                    os.utime(self.source / 'manifest', (time, time))
+                    CACHE.save(self.bucket, self.source, family, self.ref)
+                    CACHE.restore(self.bucket, target, family, self.ref)
+                self.assertEqual((target / 'manifest').read_text(), kept)
+
     def test_old_copy_in_a_later_snapshot_cannot_replace_a_newer_file(self):
         # A shard that started from the aggregate keeps the manifest of an entry another shard owns.
         aggregate, owner, seeded = self.family, self.family + '-shard-0', self.family + '-shard-1'
@@ -222,11 +236,11 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual((target / 'manifest').read_text(), 'previous and current headers')
 
     def test_package_restore_prefers_a_shard_copy_over_a_renewed_aggregate_copy(self):
-        # Another build's hit renewed the aggregate's manifest after the owner shard extended its
-        # own copy with the current headers' entry: the package job must still take the shard's.
+        # Another build's hit renewed the aggregate's manifest after the owner shard wrote a
+        # manifest with the current headers' entry alone: the package job must still take the shard's.
         aggregate, owner = self.family, self.family + '-shard-0'
         manifest = self.source / 'manifest'
-        manifest.write_text('previous and current headers')
+        manifest.write_text('current headers')
         os.utime(manifest, (2000, 2000))
         CACHE.save(self.bucket, self.source, owner, self.ref)
         manifest.write_text('previous headers')
@@ -237,8 +251,8 @@ class CheckpointTests(unittest.TestCase):
         CACHE.write_baseline(package, baseline)
         self.assertTrue(CACHE.restore(self.bucket, package, owner, self.ref, required=True,
                                       over=CACHE.read_baseline(baseline)))
-        self.assertEqual((package / 'manifest').read_text(), 'previous and current headers')
-        # Without the baseline the newer time keeps the aggregate's copy.
+        self.assertEqual((package / 'manifest').read_text(), 'current headers')
+        # Without the baseline the aggregate's copy stays.
         plain = self.root / 'plain'
         for family in (aggregate, owner):
             self.assertTrue(CACHE.restore(self.bucket, plain, family, self.ref, required=True))
@@ -266,20 +280,22 @@ class CheckpointTests(unittest.TestCase):
                                           over=CACHE.read_baseline(baseline)))
         self.assertEqual((package / 'manifest').read_text(), 'previous and current headers, longer')
 
-    def test_ci_adds_newer_shards_without_replaying_old_or_corrupt_entries(self):
+    def test_newer_shards_add_neither_older_nor_corrupt_entries(self):
         manifest = self.source / 'manifest'
         manifest.write_text('base')
         # A cache hit made the old copy look newer than the shard's manifest.
         os.utime(manifest, (2000000000, 2000000000))
-        CACHE.save(self.bucket, self.source, self.family, CACHE.MASTER, source_run='10')
-        for index, run in enumerate(('9', '10', '11', '12')):
+        # A run saves the aggregate before its shards, and again after them when it finishes.
+        for index in range(4):
+            if index == 2:
+                CACHE.save(self.bucket, self.source, self.family, CACHE.MASTER, source_run='10')
             directory = self.root / str(index)
             directory.mkdir()
             (directory / f'object-{index}').write_text('result')
             if index == 2:
                 (directory / 'manifest').write_text('from cancelled build')
             family = f'{self.family}-shard-{index}'
-            CACHE.save(self.bucket, directory, family, CACHE.MASTER, source_run=run)
+            CACHE.save(self.bucket, directory, family, CACHE.MASTER, source_run='10')
         bad = next(p for p in self.family_files(family, CACHE.MASTER) if p.endswith('.tar'))
         self.bucket.write(bad, b'incomplete')
         before = self.bucket.files.copy()
@@ -617,7 +633,7 @@ class CacheOwnershipTests(unittest.TestCase):
             required = subprocess.run(command + ['--required'], env=env, capture_output=True)
             self.assertNotEqual(required.returncode, 0)
 
-    def test_object_restore_can_compile_cold_after_service_failure_but_package_cannot(self):
+    def test_a_restore_stops_after_five_retries_of_a_service_failure(self):
         class ServiceError(Exception):
             response = SimpleNamespace(status_code=503)
 
@@ -631,30 +647,22 @@ class CacheOwnershipTests(unittest.TestCase):
                 redirect_stdout(output):
             root = Path(directory)
             objects = root / 'objects'
-            base = root / 'baseline.tsv'
             command = ['cache', 'restore', '--directory', str(objects), '--family', 'native-windows-cuda-test']
-            with patch.dict(sys.modules, huggingface_hub=SimpleNamespace(HfApi=Unavailable)):
-                with patch.object(sys, 'argv', [*command, '--warm-start', '--baseline', str(base)]):
-                    CACHE.main()
-                self.assertEqual(sleep.call_count, 5)
-                self.assertEqual(CACHE.read_baseline(base), {})
-                (objects / 'compiled').write_text('new object')
-                with patch.object(sys, 'argv', [*command, '--warm-start']):
-                    CACHE.main()
-                self.assertEqual((objects / 'compiled').read_text(), 'new object')
-                with patch.object(sys, 'argv', [*command, '--required']), self.assertRaises(ServiceError):
-                    CACHE.main()
+            with patch.dict(sys.modules, huggingface_hub=SimpleNamespace(HfApi=Unavailable)), \
+                    patch.object(sys, 'argv', command), self.assertRaises(ServiceError):
+                CACHE.main()
+            self.assertEqual(sleep.call_count, 5)
         self.assertIn('HTTP 503', output.getvalue())
         self.assertNotIn('secret-signed-url', output.getvalue())
 
-    def test_warm_start_rejects_bad_credentials_public_buckets_and_corruption(self):
+    def test_a_restore_rejects_bad_credentials_public_buckets_and_corruption(self):
         class Denied(Exception):
             response = SimpleNamespace(status_code=403)
 
         with tempfile.TemporaryDirectory() as directory, patch('time.sleep') as sleep, \
                 patch.dict(os.environ, self.env | {'HF_TOKEN': 'test-only'}), \
                 patch.object(sys, 'argv', ['cache', 'restore', '--directory', directory,
-                                          '--family', 'native-linux-cuda-test', '--warm-start']):
+                                          '--family', 'native-linux-cuda-test']):
             bucket = Bucket()
             with patch.dict(sys.modules, huggingface_hub=SimpleNamespace(HfApi=lambda: bucket)):
                 bucket.bucket_info = lambda *_: SimpleNamespace(private=False)

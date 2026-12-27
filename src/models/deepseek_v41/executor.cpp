@@ -2145,7 +2145,8 @@ struct Executor::Impl {
     // Workspace of one rank's part of a call of up to `t` tokens (expert_part()).
     [[nodiscard]] std::size_t expert_part_bytes(int t) const {
         const std::size_t pairs = std::size_t(t) * config.top_k_experts;
-        // A vector call: up to 8 tokens, or a decode call of up to CpuExperts::kMaxTokens.
+        // A vector call: up to 8 tokens, or a decode call or short prompt of up to
+        // CpuExperts::kMaxTokens.
         const std::size_t vector_tokens =
             std::min<std::size_t>(std::size_t(t), std::size_t(CpuExperts::kMaxTokens));
         const std::size_t vector_pairs = vector_tokens * config.top_k_experts;
@@ -3749,12 +3750,22 @@ struct Executor::Impl {
         }
     }
 
+    // Whether a call of t tokens brings block p's missing experts to the device as whole layers. A
+    // short prompt does not where the CPU takes a share of the misses from host memory: it runs as a
+    // decode call.
+    [[nodiscard]] bool prompt_step(const LayerPlan& p, int t) const {
+        return prompt_pass &&
+               !(t <= CpuExperts::kMaxTokens && cpu_experts && p.delivery_layer >= 0 &&
+                 model.expert_residency() == ExpertResidency::Host &&
+                 cpu_experts->supports(std::size_t(p.delivery_layer)));
+    }
+
     // Whether a wide call of t tokens runs block p's routed experts of `type`, their gate and up
     // (`gate_up`) or their down products, on the integer matrix kernel (else the vector kernel in
     // groups of eight columns): IQ1_M's only with ExecutorOptions::iq1m_matrix and once the call
     // routes enough rows to each expert (gguf::iq1m_moe_matrix_pays); another type's in a decode
     // call once the vector kernel is the slower (gguf::moe_vector_matrix_ratio), in a prompt step
-    // always.
+    // (prompt_step()) always.
     [[nodiscard]] bool matrix_route(const LayerPlan& p, bool gate_up, gguf::GgmlType type,
                                     int rows, int k, int t) const {
         const std::int64_t pairs = std::int64_t(t) * p.top_k;
@@ -3762,7 +3773,7 @@ struct Executor::Impl {
             if (!options.iq1m_matrix || !gguf::iq1m_moe_matrix_pays(gate_up, pairs, p.experts)) {
                 return false;
             }
-        } else if (!prompt_pass &&
+        } else if (!prompt_step(p, t) &&
                    gguf::moe_vector_matrix_ratio(type, k, pairs, p.experts) <= 1.0) {
             return false;
         }
@@ -3771,12 +3782,12 @@ struct Executor::Impl {
 
     // Whether a call of t tokens runs block p's routed experts on the vector kernels into the exact
     // fixed-point sum, the cached experts while the missing ones arrive and the CPU's share beside
-    // them: up to 8 tokens always, a wider decode call where neither product takes the matrix
-    // kernel.
+    // them: up to 8 tokens always, a wider decode call or short prompt where neither product takes
+    // the matrix kernel.
     [[nodiscard]] bool vector_call(const LayerPlan& p, int t) const {
         if (p.bf16_experts()) { return false; }
         if (t <= gguf::kMaxVectorColumns) { return true; }
-        if (prompt_pass || t > CpuExperts::kMaxTokens) { return false; }
+        if (t > CpuExperts::kMaxTokens || prompt_step(p, t)) { return false; }
         for (const auto& bank : p.gate_up_products(width, 1)) {
             if (matrix_route(p, true, bank.type, bank.rows, hidden, t)) { return false; }
         }

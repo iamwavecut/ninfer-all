@@ -37,6 +37,14 @@ NativeExpertRuntime::NativeExpertRuntime(const Model& model, DeviceContext& devi
         std::copy(layer.delivery.aliases.begin(), layer.delivery.aliases.end(), cpu_layer.aliases.begin());
         cpu_layers.at(layer.rank).push_back(cpu_layer);
     }
+    in_memory_ = std::all_of(source.layers.begin(), source.layers.end(), [](const auto& layer) {
+        return std::all_of(layer.delivery.experts.begin(), layer.delivery.experts.end(),
+                           [](const auto& blobs) {
+                               return std::all_of(blobs.begin(), blobs.end(), [](const auto& blob) {
+                                   return blob.pinned != nullptr;
+                               });
+                           });
+    });
     ranks_.resize(device.size());
     cpu_.resize(device.size());
     delivered_experts_.assign(device.size(), 0);

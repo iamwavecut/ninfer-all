@@ -1605,7 +1605,8 @@ struct Executor::Impl {
     // Workspace of one rank's part of a call of up to `t` tokens (expert_part()).
     [[nodiscard]] std::size_t expert_part_bytes(int t) const {
         const std::size_t pairs = std::size_t(t) * config.top_k_experts;
-        // A vector call: up to 8 tokens, or a decode call of up to CpuExperts::kMaxTokens.
+        // A vector call: up to 8 tokens, or a decode call or short prompt of up to
+        // CpuExperts::kMaxTokens.
         const std::size_t vector_tokens =
             std::min<std::size_t>(std::size_t(t), std::size_t(CpuExperts::kMaxTokens));
         const std::size_t vector_pairs = vector_tokens * config.top_k_experts;
@@ -2197,19 +2198,23 @@ struct Executor::Impl {
 
     // Whether a call of t tokens runs block p's routed experts on the vector kernels into the exact
     // fixed-point sum, the cached experts while the missing ones arrive and the CPU's share beside
-    // them: up to 8 tokens always, a wider decode call where the layer's experts can miss
+    // them: up to 8 tokens always, a wider one where the layer's experts can miss
     // (experts_can_miss) when the CPU computes the layer's share (its misses then go to the CPU and
-    // the bus, not as the whole layer: Gemma 4 26B on an RTX 3090 with a 4,096 MiB cache decoded
-    // 64 requests at 321.9 tok/s against 185.0 on the matrix kernel), or else where the vector
-    // kernels are no slower than both products on the matrix kernel (gguf::moe_vector_call_pays).
-    // Resident or wholly cached experts take the matrix kernel past 8 tokens: on an A40 the vector
-    // kernels' rounds of 16 to 64 requests were up to a quarter slower there end to end, against
-    // the route table's op measurements.
+    // the bus, not as the whole layer: Gemma 4 26B on an RTX 3090 with a 4,096 MiB cache decoded 64
+    // requests at 321.9 tok/s against 185.0 on the matrix kernel, and with 3,072 MiB read a prompt
+    // of 24 tokens in 86 ms against 193, one of 64 in 122 against 243), or else a decode call where
+    // the vector kernels are no slower than both products on the matrix kernel
+    // (gguf::moe_vector_call_pays). Resident or wholly cached experts take the matrix kernel past 8
+    // tokens: on an A40 the vector kernels' rounds of 16 to 64 requests were up to a quarter slower
+    // there end to end, against the route table's op measurements.
     [[nodiscard]] bool vector_call(const LayerPlan& p, int t) const {
         if (p.bf16_experts()) { return false; }
         if (t <= gguf::kMaxVectorColumns) { return true; }
-        if (prompt_pass || t > CpuExperts::kMaxTokens || !experts_can_miss(p)) { return false; }
+        if (t > CpuExperts::kMaxTokens || !experts_can_miss(p)) { return false; }
+        // A prompt's experts on disk come as whole layers: the drive takes the time, not the bus.
+        if (prompt_pass && model.expert_residency() != ExpertResidency::Host) { return false; }
         if (cpu_experts && cpu_experts->supports(std::size_t(p.delivery_layer))) { return true; }
+        if (prompt_pass) { return false; }
         const std::int64_t pairs   = std::int64_t(t) * config.top_k_experts;
         const std::int64_t experts = config.num_experts;
         return gguf::moe_vector_call_pays(p.gate_up_type, p.up_type, p.down_type, hidden,
