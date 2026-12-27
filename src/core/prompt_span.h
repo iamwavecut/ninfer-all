@@ -4,7 +4,7 @@
 // block, so that the experts a block's device cache lacks cross the bus once for all of them; its
 // chunks' rows wait between the blocks in buffers of the span.
 
-#include "core/device_buffer.h"
+#include "core/growable_region.h"
 
 #include <cuda_runtime.h>
 
@@ -92,11 +92,35 @@ template <typename Banks>
     return all;
 }
 
-// Beside an elastic expert cache, `bytes` for a span: the cache gives memory back when the device
-// keeps less than them and `reserve`. Empty when the cache has less to give. Outside capture.
-[[nodiscard]] DeviceBuffer borrow_span(ExpertDelivery& delivery, std::size_t bytes,
-                                       std::size_t reserve);
+// Beside an elastic expert cache, `bytes` for a span on the cache's device: the cache gives memory
+// back when the device keeps less than them and `reserve`, and its granules become the span's
+// (vmm::GranuleExchange). Empty when the cache has less to give. Outside capture.
+[[nodiscard]] GrowableRegion borrow_span(ExpertDelivery& delivery, std::size_t bytes,
+                                         std::size_t reserve);
 // After the span: its buffers back to the expert cache, once the span's work on `stream` is done.
-void return_span(ExpertDelivery& delivery, DeviceBuffer& borrowed, cudaStream_t stream);
+void return_span(ExpertDelivery& delivery, GrowableRegion& borrowed, cudaStream_t stream);
+
+// Returns a span that an error ends, its own errors swallowed under that one. A call that
+// completes returns the span itself, so that an error there reaches it.
+struct SpanGuard {
+    ExpertDelivery* delivery;
+    GrowableRegion& borrowed;
+    cudaStream_t stream;
+    ~SpanGuard();
+};
+
+// Inside a vmm::GranuleExchange, `bytes` more of the current device's memory in granules beside
+// `reserve`: what an elastic cache has to give for them, 0 when it need not. That is what the
+// device lacks. Under WDDM, where a granule that the driver creates can cost seconds, it is every
+// byte that the exchange does not hold, unless the device has room to spare.
+[[nodiscard]] std::size_t loan_lack(std::size_t bytes, std::size_t reserve);
+// Whether the device has them, the exchange's granules included.
+[[nodiscard]] bool loan_fits(std::size_t bytes, std::size_t reserve);
+// Has the elastic cache of the current device make that room; loan_fits says whether it could.
+void make_loan_room(ExpertDelivery& delivery, std::size_t bytes, std::size_t reserve);
+
+// `bytes` as a region; empty when the device lacks them. Under WDDM it takes the exchange's
+// granules first, elsewhere it is one piece and the exchange's go to the device.
+[[nodiscard]] GrowableRegion loan_region(std::size_t bytes);
 
 } // namespace ninfer

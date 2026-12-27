@@ -99,6 +99,17 @@ budgeted_free_bytes(std::uint64_t cuda_free, const std::optional<LocalVideoMemor
     return cuda_free < left ? cuda_free : left;
 }
 
+// The same with `held` bytes that this process keeps for its next owner on the device
+// (vmm::GranuleExchange), which both figures count as used.
+[[nodiscard]] inline std::uint64_t budgeted_free_bytes(std::uint64_t cuda_free,
+                                                       const std::optional<LocalVideoMemory>& local,
+                                                       std::uint64_t held) noexcept {
+    if (!local) { return cuda_free + held; }
+    return budgeted_free_bytes(
+        cuda_free + held, LocalVideoMemory{local->usage_bytes - std::min(local->usage_bytes, held),
+                                           local->budget_bytes});
+}
+
 // The tightest memory limit (not the remainder) any cgroup level above the process sets.
 [[nodiscard]] std::optional<std::uint64_t>
 cgroup_limit_bytes(const std::filesystem::path& cgroup_root, std::string_view proc_self_cgroup);

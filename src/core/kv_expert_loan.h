@@ -20,8 +20,8 @@ namespace ninfer {
 class KvExpertLoan {
 public:
     // The elastic expert cache: grow takes free device memory and returns the bytes it took;
-    // shrink frees what `bytes` need beyond the free device memory (an explicit cache size or one
-    // that holds every expert leaves lent memory free) and returns the bytes it freed.
+    // shrink frees what `bytes` need beyond the free device memory (a cache that has since reached
+    // an explicit size or every expert leaves lent memory free) and returns the bytes it freed.
     struct Cache {
         std::function<std::uint64_t()> grow;
         std::function<std::uint64_t(std::uint64_t bytes)> shrink;
@@ -40,9 +40,9 @@ public:
     KvExpertLoan(const KvExpertLoan&)            = delete;
     KvExpertLoan& operator=(const KvExpertLoan&) = delete;
 
-    // Loans what the pools spare when that reaches `minimum_pages` in some pool, then grows the
-    // cache. Returns the bytes the cache took.
-    std::uint64_t lend(std::uint32_t minimum_pages);
+    // Loans what the pools spare when that reaches `minimum_pages` in some pool, no more than
+    // holds the `bytes` the cache can take, then grows the cache. Returns the bytes it took.
+    std::uint64_t lend(std::uint32_t minimum_pages, std::uint64_t bytes);
     // Every loan returns (before a model suspend, which copies every page outside the free runs).
     void recall_all();
     [[nodiscard]] Stats stats() const noexcept;

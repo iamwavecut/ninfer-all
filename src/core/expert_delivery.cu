@@ -1100,9 +1100,10 @@ struct ExpertDelivery::Impl {
     struct DeviceRoom {
         std::size_t free = 0, total = 0;
         std::optional<LocalVideoMemory> local;
+        std::uint64_t held = 0; // by this thread's vmm::GranuleExchange
 
         [[nodiscard]] std::uint64_t available(std::uint64_t reserve) const {
-            const auto room = budgeted_free_bytes(free, local);
+            const auto room = budgeted_free_bytes(free, local, held);
             return room > reserve ? room - reserve : 0;
         }
     };
@@ -1111,6 +1112,7 @@ struct ExpertDelivery::Impl {
         DeviceRoom room;
         CUDA_CHECK(cudaMemGetInfo(&room.free, &room.total));
         if (serialized_copy_queue()) { room.local = local_video_memory_bytes(rank.props.luid); }
+        room.held = vmm::GranuleExchange::held_bytes(rank.device);
         return room;
     }
 
@@ -2914,6 +2916,7 @@ struct ExpertDelivery::Impl {
             if (room + held < bank + std::min(beside_banks, bank) / 2) { return 0; }
             freed = shrink(bank - room);
         }
+        vmm::GranuleExchange::flush(rank.device, bank);
         try {
             banks.emplace_back(bank_bytes, rank.device, options.suspendable);
         } catch (const std::runtime_error&) {
@@ -2933,11 +2936,23 @@ struct ExpertDelivery::Impl {
         return bytes - std::min(bytes, freed);
     }
 
+    // The free device memory that new slots may take. Where a granule from the driver can cost
+    // seconds, slots take what an open exchange holds, and the driver's too once that is worth a
+    // wait: the granules that no whole slot filled add up there.
+    [[nodiscard]] std::uint64_t slot_room() const {
+        constexpr std::uint64_t kWorthWait = std::uint64_t(512) << 20;
+        const DeviceRoom free              = device_room();
+        const std::uint64_t room           = free.available(options.keep_free_bytes);
+        if (!serialized_copy_queue() || !vmm::GranuleExchange::open(rank.device)) { return room; }
+        const std::uint64_t held = std::min(room, free.held);
+        return room - held < kWorthWait ? held : room;
+    }
+
     // An elastic cache, quiesced and locked: first the bank that drop_bank gave back, then empty
     // slots in the free device memory beyond keep_free_bytes.
     std::uint64_t grow() {
         const std::uint64_t bank  = restore_bank();
-        const std::uint64_t slots = grow_slots(device_room().available(options.keep_free_bytes));
+        const std::uint64_t slots = grow_slots(slot_room());
         if (banks.size() == bank_count) {
             beside_banks = std::max(beside_banks, cache.growable.mapped_bytes());
         }
@@ -3353,7 +3368,13 @@ std::uint64_t ExpertDelivery::give_way(std::uint64_t bytes) {
     {
         DeviceBinding bind(impl_->rank.device);
         std::lock_guard lock(impl_->mutex);
-        room = impl_->device_room().available(impl_->options.keep_free_bytes);
+        const Impl::DeviceRoom free = impl_->device_room();
+        room                        = free.available(impl_->options.keep_free_bytes);
+        // Where a granule from the driver can cost seconds, the exchange is to hold all of them.
+        if (room < bytes && serialized_copy_queue() &&
+            vmm::GranuleExchange::open(impl_->rank.device)) {
+            room = std::min(room, free.held);
+        }
     }
     return room < bytes ? shrink_cache(bytes - room) : 0;
 }
@@ -3365,6 +3386,24 @@ std::uint64_t ExpertDelivery::make_room(std::uint64_t bytes) {
     drain();
     DeviceBinding bind(p.rank.device);
     return p.make_room(bytes);
+}
+
+std::uint64_t ExpertDelivery::growable_bytes() const {
+    const auto& p = *impl_;
+    std::lock_guard lock(p.mutex);
+    if (!p.options.elastic) { return 0; }
+    const std::uint64_t used = p.cache.growable.mapped_bytes();
+    const std::uint64_t most = p.options.cache_bytes.value_or(UINT64_MAX);
+    std::uint64_t slots      = 0;
+    bool fits                = false; // one more slot, of some pool
+    for (const auto& pool : p.pools) {
+        if (pool.count == pool.capacity) { continue; }
+        const std::uint64_t held = p.backing(pool, pool.count);
+        slots += p.backing(pool, pool.capacity) - held;
+        fits = fits || used + p.backing(pool, pool.count + 1) - held <= most;
+    }
+    return (p.bank_count - p.banks.size()) * p.banks.front().backing_bytes() +
+           (fits ? std::min(slots, most - std::min(most, used)) : 0);
 }
 
 std::uint64_t ExpertDelivery::grow_cache() {

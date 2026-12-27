@@ -1121,15 +1121,18 @@ void ProgramImpl::write_lane_scales(const SequenceState& sequence,
 }
 
 void ProgramImpl::lend_kv_to_experts() {
-    if (!kv_expert_loan) { return; }
+    const std::uint64_t room = kv_expert_loan ? experts->growable_bytes() : 0;
+    if (room == 0) { return; }
     // At least this many pages move at once, so a lend (which drains the expert service) stays
     // rare: 16,384 tokens.
     constexpr std::uint32_t kMinimumPages = 16384 / kPagedKVPageSize;
-    kv_expert_loan->lend(kMinimumPages);
+    kv_expert_loan->lend(kMinimumPages, room);
 }
 
 void ProgramImpl::lend_wide_workspace() {
     if (!wide_workspace || wide_workspace->lent()) { return; }
+    const std::uint64_t room = experts->growable_bytes();
+    if (room == 0) { return; }
     for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
         const std::optional<RequestControl::Prefill>& staged = requests[lane].prefill;
         if (requests[lane].lifecycle == Lifecycle::Prefilling && staged &&
@@ -1140,7 +1143,7 @@ void ProgramImpl::lend_wide_workspace() {
     CUDA_CHECK(ninfer::wait_for_stream(device.stream));
     work.reset();
     work.set_capacity(std::min(workspace_plan.piece_capacity, workspace_plan.general_capacity));
-    wide_workspace->lend();
+    wide_workspace->lend(room);
 }
 
 bool ProgramImpl::take_wide_workspace() {

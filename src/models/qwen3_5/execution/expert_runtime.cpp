@@ -183,6 +183,9 @@ std::uint64_t NativeExpertRuntime::grow_cache() {
     return ranks_.front()->grow_cache();
 }
 
+std::uint64_t NativeExpertRuntime::growable_bytes() const {
+    return elastic_ ? ranks_.front()->growable_bytes() : 0;
+}
 std::uint64_t NativeExpertRuntime::give_way(std::uint64_t bytes) {
     if (!elastic_ || !ranks_.front()) { throw std::logic_error("native expert cache is not elastic"); }
     return ranks_.front()->give_way(bytes);

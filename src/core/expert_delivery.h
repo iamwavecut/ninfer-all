@@ -343,16 +343,20 @@ public:
     // the cache has fewer, from the pools that hold the largest shares of their experts, keeping
     // each pool's most routed ones (moved into its remaining slots when they sat past them);
     // grow_cache takes free device memory, beyond keep_free_bytes, for empty slots, to the pools
-    // that hold the smallest shares. make_room is for memory that stays taken for long (a growing
-    // KV cache): when the slots hold less than `bytes`, it gives the second layer bank back, and
-    // the slots keep what that frees beyond `bytes`. grow_cache takes the bank again, with slots
-    // where free memory falls short, once enough of them stay beside it. give_way shrinks by what
-    // `bytes` need beyond the free memory past keep_free_bytes. All return the device bytes they
-    // freed or took. Graphs stay valid.
+    // that hold the smallest shares (under WDDM what an open vmm::GranuleExchange holds, and more
+    // only when it is worth a wait for the driver). make_room is for memory that stays taken for
+    // long (a growing KV cache): when the slots hold less than `bytes`, it gives the second layer
+    // bank back, and the slots keep what that frees beyond `bytes`. grow_cache takes the bank
+    // again, with slots where free memory falls short, once enough of them stay beside it. give_way
+    // shrinks by what `bytes` need beyond the free memory past keep_free_bytes (under WDDM beyond
+    // what an open vmm::GranuleExchange holds). All return the device bytes they freed or took.
+    // Graphs stay valid. growable_bytes is what the cache can still take for the experts and the
+    // bank it lacks, within an explicit size.
     std::uint64_t shrink_cache(std::uint64_t bytes);
     std::uint64_t give_way(std::uint64_t bytes);
     std::uint64_t make_room(std::uint64_t bytes);
     std::uint64_t grow_cache();
+    [[nodiscard]] std::uint64_t growable_bytes() const;
     // The free device memory grow_cache leaves (ExpertDeliveryOptions::keep_free_bytes).
     void set_keep_free_bytes(std::uint64_t bytes);
 

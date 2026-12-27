@@ -1,5 +1,8 @@
 #include "core/workspace_expert_loan.h"
 
+#include "core/vmm.h"
+
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <utility>
@@ -35,15 +38,23 @@ std::size_t WorkspaceExpertLoan::lent_bytes() const noexcept {
     return bytes;
 }
 
-void WorkspaceExpertLoan::lend() {
+void WorkspaceExpertLoan::lend(std::uint64_t bytes) {
     if (lent_) { return; }
-    for (const Range& range : ranges_) { region_.unmap(range.begin, range.end - range.begin); }
+    const vmm::GranuleExchange exchange(region_.device());
+    const std::size_t granule = region_.granule();
+    for (const Range& range : ranges_) {
+        const std::size_t part = std::min<std::uint64_t>(lendable_bytes(range, granule),
+                                                         (bytes + granule - 1) / granule * granule);
+        region_.unmap(range.end / granule * granule - part, part);
+        bytes -= std::min<std::uint64_t>(bytes, part);
+    }
     lent_ = true;
     cache_.grow();
 }
 
 bool WorkspaceExpertLoan::take() {
     if (!lent_) { return true; }
+    const vmm::GranuleExchange exchange(region_.device());
     const std::uint64_t missing = lent_bytes();
     cache_.shrink(missing);
     for (const Range& range : ranges_) {

@@ -13,16 +13,23 @@ __global__ void mtp_prepare_next_round_kernel(
     const std::int32_t* verify_ids, const std::int32_t* next_anchors, const std::int32_t* accepted,
     const std::int32_t* updated_frontiers, const std::int32_t* remaining_budgets,
     const std::int32_t* licensed_counts, const std::int32_t* rope_deltas,
-    std::int32_t* alignment_ids, std::int32_t* next_extents, std::int32_t* ar_positions,
-    std::int32_t* ar_rope_positions, std::int32_t* ar_valid_columns, std::int32_t k,
-    std::int32_t proposal_k, std::int32_t ar_step_stride, std::int32_t max_context) {
+    std::int32_t* alignment_ids, std::int32_t* alignment_positions, std::int32_t* next_extents,
+    std::int32_t* ar_positions, std::int32_t* ar_rope_positions, std::int32_t* ar_valid_columns,
+    std::int32_t k, std::int32_t proposal_k, std::int32_t ar_step_stride,
+    std::int32_t max_context) {
     const int row = static_cast<int>(blockIdx.y);
     const int T   = k + 1;
     int a         = accepted[row];
     a             = a < 0 ? 0 : (a > k ? k : a);
+    // The masked columns of the alignment repeat its last live position: attention reads no key
+    // past it, and those of the rejected drafts were never written.
+    const int live = licensed_counts[row];
+    const int last = live > 1 ? live - 1 : 0;
+    const int base = updated_frontiers[row] - last - 1;
     for (int j = static_cast<int>(blockIdx.x) * blockDim.x + threadIdx.x; j < T;
          j += blockDim.x * gridDim.x) {
-        alignment_ids[row * T + j] = j < a ? verify_ids[row * T + j + 1] : next_anchors[row];
+        alignment_ids[row * T + j]       = j < a ? verify_ids[row * T + j + 1] : next_anchors[row];
+        alignment_positions[row * T + j] = base + (j < last ? j : last);
     }
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         const int licensed       = licensed_counts[row];

@@ -1,6 +1,7 @@
 #include "core/kv_expert_loan.h"
 
 #include "core/kv_loan.h"
+#include "core/vmm.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -28,6 +29,18 @@ void add_run(std::vector<KVPageRun>& runs, KVPageRun run) {
     }
 }
 
+// What a loaned page frees at most: its bytes in the planes collect_loan_granules lends from.
+std::uint64_t page_bytes(const DeviceKVPagePool& pages, std::size_t granularity) {
+    std::uint64_t bytes = 0;
+    for (std::size_t plane = 0; plane < pages.plane_count(); ++plane) {
+        const auto stride = static_cast<std::size_t>(pages.plane(plane).nb[3]);
+        if (stride != 0 && granularity % stride == 0 && granularity / stride <= kMaxLoanUnitPages) {
+            bytes += stride;
+        }
+    }
+    return bytes;
+}
+
 } // namespace
 
 KvExpertLoan::KvExpertLoan(EvictableKVPool& arena, std::vector<DeviceKVPagePool*> pools,
@@ -49,7 +62,8 @@ KvExpertLoan::~KvExpertLoan() {
     for (const Pool& pool : pools_) { pool.pages->set_recall({}); }
 }
 
-std::uint64_t KvExpertLoan::lend(std::uint32_t minimum_pages) {
+std::uint64_t KvExpertLoan::lend(std::uint32_t minimum_pages, std::uint64_t bytes) {
+    const vmm::GranuleExchange exchange(arena_.device());
     const std::size_t granularity = arena_.granularity();
     bool loaned                   = false;
     std::vector<std::size_t> release;
@@ -59,6 +73,10 @@ std::uint64_t KvExpertLoan::lend(std::uint32_t minimum_pages) {
         const std::uint32_t free = pool.pages->unpromised_free_pages();
         std::uint32_t spare      = free > pool.keep ? (free - pool.keep) / unit * unit : 0;
         if (spare == 0 || spare < minimum_pages) { continue; }
+        const std::uint64_t page = page_bytes(*pool.pages, granularity);
+        const std::uint64_t want = (bytes + page * unit - 1) / (page * unit) * unit;
+        spare                    = static_cast<std::uint32_t>(std::min<std::uint64_t>(spare, want));
+        bytes -= std::min(bytes, spare * page);
         const std::vector<KVPageRun> candidates = device_free_runs(*pool.pages);
         for (auto run = candidates.rbegin(); run != candidates.rend() && spare != 0; ++run) {
             const std::uint32_t length = std::min(run->count, spare) / unit * unit;
@@ -130,6 +148,7 @@ void KvExpertLoan::recall(std::size_t index, std::uint32_t pages) {
     if (back.empty()) { return; }
     const std::vector<std::size_t> granules = touched(pool, back);
     if (!granules.empty()) {
+        const vmm::GranuleExchange exchange(arena_.device());
         // The expert cache gives the device the granules' bytes before the arena backs them.
         cache_.shrink(granules.size() * arena_.granularity());
         arena_.restore_granules(granules);

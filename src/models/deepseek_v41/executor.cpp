@@ -429,7 +429,7 @@ struct Executor::Impl {
         std::unique_ptr<ExpertDelivery> delivery;
         ExpertDeliveryStats startup;
         bool elastic = false;
-        DeviceBuffer lent;
+        GrowableRegion lent;
         std::unique_ptr<WorkspaceArena> lent_space;
         [[nodiscard]] WorkspaceArena& space() const { return lent_space ? *lent_space : *workspace; }
     };
@@ -2092,30 +2092,21 @@ struct Executor::Impl {
     // again, when one has no more to give. A call already lent keeps its loan. Outside capture.
     bool lend_peers(int t) {
         if (t <= kept_moe_tokens()) { return true; }
-        const std::size_t bytes = expert_part_bytes(t), need = bytes + launch_reserve();
+        const std::size_t bytes = expert_part_bytes(t), reserve = launch_reserve();
         for (std::size_t r = 1; r < expert_peers.size(); ++r) {
             ExpertPeer& peer = expert_peers[r];
-            if (!peer.elastic || !peer.delivery || peer.lent.p) { continue; }
+            if (!peer.elastic || !peer.delivery || peer.lent) { continue; }
             RankBinding bind(device, r);
             CUDA_CHECK(ninfer::wait_for_stream(peer.stream));
-            std::size_t free = 0, total = 0;
-            CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            while (free < need && peer.delivery->make_room(need - free) != 0) {
-                CUDA_CHECK(cudaMemGetInfo(&free, &total));
-            }
-            if (free >= need) {
-                try {
-                    peer.lent = DeviceBuffer(bytes);
-                } catch (const std::runtime_error&) {
-                    (void)cudaGetLastError(); // the failed allocation's error
-                }
-            }
-            if (!peer.lent.p) {
+            const vmm::GranuleExchange exchange(device.rank(r).device);
+            make_loan_room(*peer.delivery, bytes, reserve);
+            if (loan_fits(bytes, reserve)) { peer.lent = loan_region(bytes); }
+            if (!peer.lent) {
                 peer.delivery->grow_cache();
                 give_back_peers();
                 return false;
             }
-            peer.lent_space = std::make_unique<WorkspaceArena>(DeviceSpan{peer.lent.p, bytes});
+            peer.lent_space = std::make_unique<WorkspaceArena>(DeviceSpan{peer.lent.data(), bytes});
         }
         return true;
     }
@@ -2124,11 +2115,12 @@ struct Executor::Impl {
     void give_back_peers() {
         for (std::size_t r = 1; r < expert_peers.size(); ++r) {
             ExpertPeer& peer = expert_peers[r];
-            if (!peer.lent.p) { continue; }
+            if (!peer.lent) { continue; }
             RankBinding bind(device, r);
             CUDA_CHECK(ninfer::wait_for_stream(peer.stream));
+            const vmm::GranuleExchange exchange(device.rank(r).device);
             peer.lent_space.reset();
-            peer.lent = DeviceBuffer();
+            peer.lent = GrowableRegion();
             peer.delivery->grow_cache();
         }
     }
@@ -2682,9 +2674,10 @@ struct Executor::Impl {
             (void)apply();
             return;
         }
-        std::size_t free = 0, total = 0;
-        CUDA_CHECK(cudaMemGetInfo(&free, &total));
-        if (free < need + launch_reserve()) { delivery->make_room(need + launch_reserve() - free); }
+        const vmm::GranuleExchange exchange(device.rank(0).device);
+        if (const std::size_t lack = loan_lack(need, launch_reserve())) {
+            delivery->make_room(lack);
+        }
         while (!apply()) {
             if (delivery->make_room(std::max(need, std::size_t(64) << 20)) == 0) {
                 count_backed();
@@ -2702,6 +2695,7 @@ struct Executor::Impl {
         }
         if (!growing || sequence_areas.empty() || sequence_areas.front()->backed[sequence] == 0) { return; }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
+        const vmm::GranuleExchange exchange(device.rank(0).device);
         for (KvArea* area : sequence_areas) { trim(*area, sequence, 0); }
         count_backed();
         delivery->grow_cache();
@@ -2729,7 +2723,7 @@ struct Executor::Impl {
             RankBinding bind(device, r);
             ninfer::wait_for_stream(expert_peers[r].stream);
             expert_peers[r].lent_space.reset();
-            expert_peers[r].lent = DeviceBuffer();
+            expert_peers[r].lent = GrowableRegion();
             expert_peers[r].delivery.reset();
             expert_peers[r].cpu.reset();
             expert_peers[r].workspace.reset();
@@ -4796,11 +4790,11 @@ struct Executor::Impl {
     // whole. The call gives it back itself when it completes, so that an error there reaches it.
     struct Loans {
         Impl& impl;
-        DeviceBuffer* borrowed = nullptr;
+        GrowableRegion* borrowed = nullptr;
         ~Loans() {
             try {
                 impl.give_back_peers();
-                if (borrowed != nullptr && borrowed->p) {
+                if (borrowed != nullptr && *borrowed) {
                     return_span(*impl.delivery, *borrowed, impl.stream);
                 }
             } catch (...) {} // a failed wait, under the error that ends the call
@@ -4933,11 +4927,11 @@ struct Executor::Impl {
             throw std::invalid_argument("deepseek_v41 forward: context capacity exceeded");
         }
         back(sequence, first + std::uint32_t(n));
-        DeviceBuffer borrowed;
+        GrowableRegion borrowed;
         Loans loans{*this, &borrowed};
         if (span_borrow_bytes != 0) {
             borrowed = borrow_span(*delivery, span_buffers(std::size_t(n)), launch_reserve());
-            if (!borrowed.p) {
+            if (!borrowed) {
                 // The cache cannot lend the span's buffers now: its halves (whole chunks) as spans
                 // whose buffers it may lend, down to chunk by chunk.
                 const int half = int(half_span(std::size_t(n), std::size_t(c)));
@@ -4963,7 +4957,7 @@ struct Executor::Impl {
             }
         }
         if (!lend_peers(std::min(n, int(options.prefill_chunk)))) {
-            if (borrowed.p) { return_span(*delivery, borrowed, stream); }
+            if (borrowed) { return_span(*delivery, borrowed, stream); }
             throw InsufficientMemory("DeepSeek-V4.1: no device memory left on another device for "
                                      "the experts' workspace of a prompt span; lower "
                                      "--prefill-chunk");
@@ -4978,8 +4972,8 @@ struct Executor::Impl {
         std::size_t taken = 0;
         // The span's buffers: from the borrowed memory (in span_buffers' order), else the workspace.
         const auto span_alloc = [&](std::size_t bytes) -> void* {
-            if (!borrowed.p) { return workspace->alloc_bytes(bytes).data; }
-            void* p = static_cast<std::byte*>(borrowed.p) + taken;
+            if (!borrowed) { return workspace->alloc_bytes(bytes).data; }
+            void* p = static_cast<std::byte*>(borrowed.data()) + taken;
             taken += round_up(bytes, kAlign);
             return p;
         };
@@ -5095,7 +5089,7 @@ struct Executor::Impl {
             score.hand(std::size_t(row), row_logits(std::size_t(t)));
         }
         give_back_peers();
-        if (borrowed.p) { return_span(*delivery, borrowed, stream); }
+        if (borrowed) { return_span(*delivery, borrowed, stream); }
         decoder_ran(sequence, first + std::uint32_t(n), decoder_row, n);
         positions[sequence] = first + std::uint32_t(n);
     }

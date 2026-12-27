@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -76,6 +77,72 @@ CUmemGenericAllocationHandle create(std::size_t bytes, int device) {
     CUmemGenericAllocationHandle handle{};
     check_device_allocation(cuMemCreate(&handle, bytes, &prop, 0), "cuMemCreate");
     return handle;
+}
+
+namespace {
+
+// The calling thread's innermost exchange.
+thread_local GranuleExchange* exchange = nullptr;
+
+} // namespace
+
+GranuleExchange::GranuleExchange(int device) : GranuleExchange(std::span(&device, 1)) {}
+
+GranuleExchange::GranuleExchange(std::span<const int> devices) : outer_(exchange) {
+    for (const int device : devices) {
+        if (of(device) == nullptr) { shares_.push_back({device, granularity(device), {}}); }
+    }
+    exchange = this;
+}
+
+GranuleExchange::~GranuleExchange() {
+    exchange = outer_;
+    for (const Share& share : shares_) {
+        for (const auto handle : share.held) { (void)cuMemRelease(handle); }
+    }
+}
+
+GranuleExchange::Share* GranuleExchange::of(int device) noexcept {
+    for (GranuleExchange* at = exchange; at != nullptr; at = at->outer_) {
+        for (Share& share : at->shares_) {
+            if (share.device == device) { return &share; }
+        }
+    }
+    return nullptr;
+}
+
+std::uint64_t GranuleExchange::held_bytes(int device) noexcept {
+    const Share* const share = of(device);
+    return share == nullptr ? 0 : share->held.size() * share->granule;
+}
+
+void GranuleExchange::flush(int device, std::uint64_t bytes) noexcept {
+    Share* const share = of(device);
+    if (share == nullptr) { return; }
+    for (std::uint64_t given = 0; given < bytes && !share->held.empty(); given += share->granule) {
+        (void)cuMemRelease(share->held.back());
+        share->held.pop_back();
+    }
+}
+
+CUmemGenericAllocationHandle create_granule(std::size_t granule, int device) {
+    if (GranuleExchange::Share* const share = GranuleExchange::of(device);
+        share != nullptr && !share->held.empty()) {
+        const auto handle = share->held.back();
+        share->held.pop_back();
+        return handle;
+    }
+    return create(granule, device);
+}
+
+void release_granule(CUmemGenericAllocationHandle handle, int device) noexcept {
+    if (GranuleExchange::Share* const share = GranuleExchange::of(device)) {
+        try {
+            share->held.push_back(handle);
+            return;
+        } catch (const std::bad_alloc&) {} // the device takes it
+    }
+    (void)cuMemRelease(handle);
 }
 
 namespace {

@@ -1,5 +1,7 @@
 #include "core/evictable_kv_pool.h"
 
+#include "core/device_launch.h"
+#include "core/device_wait.h"
 #include "core/vmm.h"
 
 #include <algorithm>
@@ -313,6 +315,8 @@ DeviceSpan EvictableKVPool::arena() const noexcept {
 
 std::size_t EvictableKVPool::granularity() const noexcept { return impl_->granularity; }
 
+int EvictableKVPool::device() const noexcept { return impl_->device.device; }
+
 std::size_t EvictableKVPool::lendable_granules() const noexcept { return impl_->lendable_granules; }
 
 std::size_t EvictableKVPool::window_capacity_bytes() const noexcept {
@@ -423,7 +427,7 @@ void EvictableKVPool::release_granules(std::span<const std::size_t> granules) {
     impl.refuse_host(granules, "release");
     for (const std::size_t granule : granules) {
         NINFER_CU_CHECK(vmm::unmap(impl.home + impl.offsets[granule], impl.sizes[granule]));
-        NINFER_CU_CHECK(cuMemRelease(impl.handles[granule]));
+        vmm::release_granule(impl.handles[granule], impl.device.device);
         impl.handles[granule]  = {};
         impl.released[granule] = 1;
         ++impl.released_count;
@@ -441,7 +445,7 @@ void EvictableKVPool::restore_granules(std::span<const std::size_t> granules) {
     try {
         for (; created < granules.size(); ++created) {
             const std::size_t piece = granules[created];
-            impl.handles[piece] = vmm::create(impl.sizes[piece], impl.device.device);
+            impl.handles[piece]     = vmm::create_granule(impl.sizes[piece], impl.device.device);
             try {
                 impl.map_home(piece);
             } catch (...) {
@@ -461,6 +465,14 @@ void EvictableKVPool::restore_granules(std::span<const std::size_t> granules) {
     }
     for (const std::size_t granule : granules) { impl.released[granule] = 0; }
     impl.released_count -= granules.size();
+    for (std::size_t i = 0; i < granules.size();) {
+        const std::size_t first = impl.offsets[granules[i]];
+        std::size_t bytes       = 0;
+        for (; i < granules.size() && impl.offsets[granules[i]] == first + bytes; ++i) {
+            bytes += impl.sizes[granules[i]];
+        }
+        CUDA_CHECK(fill_and_wait(reinterpret_cast<void*>(impl.home + first), 0, bytes));
+    }
 }
 
 std::size_t EvictableKVPool::released_granules() const noexcept { return impl_->released_count; }
