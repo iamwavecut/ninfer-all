@@ -84,14 +84,17 @@ block the queries read, claims the missing ones, gives each a pool slot by a CLO
 call uses is never taken), copies them across the bus from the host copy and re-points the table;
 the blocks the call wrote are copied again when it reads them, so no slot holds bytes older than the
 host copy. A prompt chunk reads its layer's whole history from a device staging copy, refreshed from
-the host copy once per span of chunks. With GGUF experts on one GPU, the expert phase can
-use the staging key plane as scratch after attention finishes. The next attention stages its
-history again. This leaves the resident pool and explicit KV limits intact. A single sequence
-without a block drafter can group small chunks into spans of up to 4,096 tokens when memory
-permits after startup. The attention reads the same bytes either way: a streamed and
-a resident sequence give the same logits. The device memory saved goes to the expert cache with host
-or disk experts, and lets a longer context fit beside device experts. The residency scheme follows
-Strata's `kv_stream` (MIT).
+the host copy once per span of chunks. The chunk appends its rows there, and block copies then bring
+exactly these rows to the host copy, since a kernel would send them over the bus a few bytes at a
+time. On an RTX 5060 Ti (180 W, PCIe 4.0 x8) with Qwen4-35B-A3B's experts in RAM this shortened
+prompts of 17,567 and 54,741 tokens from 4.51 to 4.25 s and from 12.5 to 11.7 s (2026-12-27). With
+GGUF experts on one GPU, the expert phase can use the staging key plane as scratch after attention
+finishes. The next attention stages its history again. This leaves the resident pool and explicit KV
+limits intact. A single sequence without a block drafter can group small chunks into spans of up to
+4,096 tokens when memory permits after startup. The attention reads the same bytes either way: a
+streamed and a resident sequence give the same logits. The device memory saved goes to the expert
+cache with host or disk experts, and lets a longer context fit beside device experts. The residency
+scheme follows Strata's `kv_stream` (MIT).
 
 On an RTX 4090 (450 W, CUDA 12.9.2), Qwen4-35B-A3B UD-IQ4_XS, BF16 table on disk,
 INT8 KV, one sequence at a context of 1,048,576 and Vision overlay, these are single
