@@ -3,6 +3,7 @@
 #include "runtime/engine/muse_glimmer_core.h"
 #include "runtime/engine/flint_core.h"
 #include "runtime/engine/hy4_flash_core.h"
+#include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/kv_page_pool.h"
 #include "runtime/engine/shared_context.h"
 #include "runtime/engine/prefill_policy.h"
@@ -19,6 +20,7 @@
 #include "models/kv_storage_name.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/frontend/processor.h"
+#include "models/qwen3_5/program/vision_embedding_key.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/logprob_topk.h"
 #include "ninfer/ops/readout_logprobs.h"
@@ -179,6 +181,10 @@ struct SequenceCore<Instance>::Request {
     bool reusable           = true;
     // The prompt's image spans, ascending.
     std::vector<MediaMark> media;
+    // Where the prompt steps carry encoded images (Instance::ImageRows): each image's span rows
+    // (BF16 [span][hidden], by vision item), encoded once when a prompt step first reaches the
+    // image and dropped once a step begins past it.
+    std::vector<VisionEmbeddingLease> image_rows;
     // The scale of each LoRA adapter (PreparedPromptData::lora_scales) and their cache identity,
     // zero when every scale is zero: the request resumes only from states computed with it.
     std::array<float, kMaximumLoraAdapters> lora_scales{};
@@ -311,6 +317,8 @@ struct SequenceCore<Instance>::Impl {
     const std::chrono::milliseconds pending_timeout;
     const std::uint32_t domain;
     const bool structured_output;
+    // The cache of encoded images, where the core encodes them (kCarriesImages).
+    const models::qwen3_5::VisionEmbeddings encoded_media;
     const bool reuse_prefixes;
     // The most drafts a round verifies per row, the drafter's or a context lookup's; 0 without
     // speculation.
@@ -420,25 +428,23 @@ struct SequenceCore<Instance>::Impl {
           pending_timeout(options.pending_timeout_ms),
           domain(i.model->resources().public_token_count),
           structured_output(options.structured_output),
+          encoded_media(i.frontend.vision_embedding_cache(), options),
           reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->verify_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
           copy_drafts(runtime::copy_drafts(options.speculative, lookup_drafts,
                                            automatic_copy_drafts<Instance>())),
-          model_drafts(i.executor->draft_tokens()),
-          shared_rows([&]() -> std::uint32_t {
+          model_drafts(i.executor->draft_tokens()), shared_rows([&]() -> std::uint32_t {
               if constexpr (requires { i.executor->options().shared_rows; }) {
                   return i.executor->options().shared_rows;
               }
               return 0;
           }()),
-          shared_caps(options.speculative.batch_draft_tokens),
-          backend(options.speculative.backend),
+          shared_caps(options.speculative.batch_draft_tokens), backend(options.speculative.backend),
           draft_probes(options.speculative.draft_probes),
           joint_floor(options.speculative.draft_min_joint_p.has_value()),
           draft_floor(automatic_draft_floor<Instance>(options.speculative)),
-          diagnostics(options.diagnostic_observer),
-          slots(i.executor->options().sequences),
+          diagnostics(options.diagnostic_observer), slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
@@ -1007,7 +1013,10 @@ struct SequenceCore<Instance>::Impl {
             r.shared_at.erase(std::find(r.shared_at.begin(), r.shared_at.end(), r.departure_at));
             r.departure_at = 0;
         }
-        const std::uint32_t at = r.departs / MessageCheckpoint::kGrain * MessageCheckpoint::kGrain;
+        std::uint32_t at = r.departs / MessageCheckpoint::kGrain * MessageCheckpoint::kGrain;
+        for (const MediaMark& mark : r.media) {
+            if (at > mark.begin && at < mark.begin + mark.count) { at = mark.begin; }
+        }
         if (at <= from || at < kMinStoredTokens || at >= r.anchor_at || !image_pays(at)) {
             return;
         }
@@ -1066,8 +1075,11 @@ struct SequenceCore<Instance>::Impl {
     // scales it was computed with (Request::lora_key).
     [[nodiscard]] ContextImageIdentity state_identity(std::uint32_t s,
                                                       const typename Instance::Snapshot* at) const {
-        if constexpr (requires { instance.executor->lora_key(s); }) {
+        if constexpr (requires { at->lora; }) {
             return at != nullptr ? at->lora : instance.executor->lora_key(s);
+        } else if constexpr (requires { instance.executor->lora_key(s); }) {
+            // The sequence's checkpoint was computed with the scales it still runs.
+            return instance.executor->lora_key(s);
         } else {
             return {};
         }
@@ -1473,8 +1485,18 @@ struct SequenceCore<Instance>::Impl {
         }
         // A scored prompt keeps no state on the way, and each of its steps' columns is a record.
         if (r.scores_prompt) { return std::min(prompt_scores->columns(), prompt_n - r.prefilled); }
-        std::uint32_t until = prefill_state_at(r);
-        return std::min(instance.executor->prompt_step(), until - r.prefilled);
+        std::uint32_t step = instance.executor->prompt_step();
+        if constexpr (kCarriesImages) {
+            // A span of several chunks carries no images.
+            const std::uint32_t chunk = instance.executor->options().prefill_chunk;
+            if (step > chunk &&
+                std::any_of(r.media.begin(), r.media.end(), [&](const MediaMark& mark) {
+                    return mark.begin < r.prefilled + step && r.prefilled < mark.begin + mark.count;
+                })) {
+                step = chunk;
+            }
+        }
+        return std::min(step, prefill_state_at(r) - r.prefilled);
     }
 
     // The next position whose state is kept (anchor, shared prefix checkpoint, or prompt end).
@@ -1490,16 +1512,73 @@ struct SequenceCore<Instance>::Impl {
         return until;
     }
 
-    // A prompt step. `state_at` is the next position whose state is kept, for an executor that
-    // leaves out what no later step reads before it.
-    void forward(std::uint32_t s, std::span<const TokenId> chunk, std::uint32_t logit_rows,
+    // The request's next prompt step. `state_at` is the next position whose state is kept, for an
+    // executor that leaves out what no later step reads before it.
+    void forward(Request& r, std::span<const TokenId> chunk, std::uint32_t logit_rows,
                  std::uint32_t state_at) {
         auto& executor = *instance.executor;
-        if constexpr (requires { executor.forward(s, chunk, logit_rows, state_at); }) {
-            executor.forward(s, chunk, logit_rows, state_at);
+        if constexpr (kCarriesImages) {
+            const auto end = r.prefilled + static_cast<std::uint32_t>(chunk.size());
+            executor.forward(r.slot, chunk, logit_rows, chunk_images(r, r.prefilled, end),
+                             state_at);
+        } else if constexpr (requires { executor.forward(r.slot, chunk, logit_rows, state_at); }) {
+            executor.forward(r.slot, chunk, logit_rows, state_at);
         } else {
-            executor.forward(s, chunk, logit_rows);
+            executor.forward(r.slot, chunk, logit_rows);
         }
+    }
+
+    // Whether a prompt step takes its images' rows, encoded by the core one image at a time
+    // (Executor::encode_image). Without it, an executor that reads images encodes a prompt's own
+    // (Executor::set_media).
+    static constexpr bool kCarriesImages = requires { typename Instance::ImageRows; };
+
+    // The image rows of prompt tokens [begin, end) in row order: each image's span, encoded once
+    // when a step first reaches it, in pieces where steps divide it.
+    auto chunk_images(Request& r, std::uint32_t begin, std::uint32_t end)
+        requires kCarriesImages
+    {
+        std::vector<typename Instance::ImageRows> out;
+        if (r.media.empty()) { return out; }
+        const auto& data         = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
+        const std::size_t hidden = instance.model->config().hidden_size;
+        r.image_rows.resize(data.vision_items.size());
+        for (std::size_t i = 0; i < data.vision_items.size(); ++i) {
+            const auto& item = data.vision_items[i];
+            if (item.token_spans.size() != 1) {
+                throw std::logic_error("An image without one span");
+            }
+            const auto& span           = item.token_spans.front();
+            const std::size_t first    = std::max<std::size_t>(span.begin, begin);
+            const std::size_t last     = std::min<std::size_t>(span.begin + span.count, end);
+            VisionEmbeddingLease& rows = r.image_rows[i];
+            // The rows of an image the prompt has passed are not read again.
+            if (span.begin + span.count <= begin) { rows = {}; }
+            if (first >= last) { continue; }
+            if (!rows) {
+                const auto start    = Clock::now();
+                const auto& payload = *data.media_payloads.at(i);
+                bool encoded        = false;
+                rows                = cached_embeddings(
+                    encoded_media.cache, encoded_media.key(item, payload, 0, span.count, hidden),
+                    span.count * hidden,
+                    [&](std::span<std::uint16_t> embeddings) {
+                        if (instance.executor->encode_image(payload.span(), item.grid.width,
+                                                            item.grid.height,
+                                                            embeddings) != span.count) {
+                            throw std::logic_error("An image's rows differ from its span");
+                        }
+                    },
+                    encoded);
+                if (encoded) { r.vision_seconds += seconds(start, Clock::now()); }
+            }
+            out.push_back({.row        = static_cast<std::uint32_t>(first - begin),
+                           .embeddings = rows.span().subspan((first - span.begin) * hidden,
+                                                             (last - first) * hidden)});
+        }
+        std::sort(out.begin(), out.end(),
+                  [](const auto& a, const auto& b) { return a.row < b.row; });
+        return out;
     }
 
     // Decode rounds that run before a prefill step while other requests generate: the configured
@@ -1852,7 +1931,7 @@ struct SequenceCore<Instance>::Impl {
         if (r.scores_prompt) {
             // Every token of a scored prompt's step leaves its logits; the last one's at the
             // prompt's end draw the first token as an ordinary prompt's single column does.
-            forward(r.slot, chunk, n, 0);
+            forward(r, chunk, n, 0);
             NINFER_CUDA_STAGE("prefill");
             score_prompt(r, n);
             end_prefill(request, n, n - 1, n);
@@ -1861,7 +1940,7 @@ struct SequenceCore<Instance>::Impl {
         if (lengths.empty()) {
             // A chunk before the prompt's end leaves no logits: its last block only writes its
             // keys and values.
-            forward(r.slot, chunk, r.prefilled + n < prompt_n ? 0U : 1U, prefill_state_at(r));
+            forward(r, chunk, r.prefilled + n < prompt_n ? 0U : 1U, prefill_state_at(r));
             NINFER_CUDA_STAGE("prefill");
         } else {
             executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
@@ -1893,10 +1972,10 @@ struct SequenceCore<Instance>::Impl {
         }
     }
 
-    // A prompt without branches, whose step may share a pass with other prompts'. A scored prompt
-    // runs alone: its steps keep a column per token.
+    // A prompt without branches, whose step may share a pass with other prompts', which carries no
+    // images. A scored prompt runs alone: its steps keep a column per token.
     [[nodiscard]] static bool plain_prompt(const Request& r) {
-        return !r.branches && !r.scores_prompt;
+        return !r.branches && !r.scores_prompt && !(kCarriesImages && !r.media.empty());
     }
 
     // A prompt step of `lead` that also takes the steps of other plain prompts that are prefilling,
@@ -2051,6 +2130,7 @@ struct SequenceCore<Instance>::Impl {
             r.cv.notify_all();
         }
         if (r.prefilled < prompt_n) { return; }
+        r.image_rows.clear();
         if (!lengths.empty()) {
             read_branches(request, lengths);
             return;
@@ -2605,6 +2685,9 @@ struct SequenceCore<Instance>::Impl {
                 } else if (draft_floor > 0 && probability <= draft_floor) {
                     length = i + 1;
                 }
+                // The target never draws an id outside the vocabulary it samples from.
+                const auto id = static_cast<std::uint32_t>(drafted[j * steps + i]);
+                if (length > i && id >= domain) { length = i; }
             }
             out[j].assign(drafted.begin() + std::ptrdiff_t(j * steps),
                           drafted.begin() + std::ptrdiff_t(j * steps + length));
@@ -2669,6 +2752,9 @@ struct SequenceCore<Instance>::Impl {
         const bool planned = shared_rows != 0 && decoding > 1 &&
                              decoding <= runtime::SharedRoundPlanner::kMaximumRequests;
         const auto most = [&](std::uint32_t widest) {
+            if constexpr (requires { Instance::kMostDrafting; }) {
+                if (decoding > Instance::kMostDrafting) { return 0U; }
+            }
             return planned ? runtime::shared_round_drafts(decoding, widest, shared_rows, shared_caps)
                            : round_drafts(decoding, widest);
         };
@@ -3622,7 +3708,14 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
     {
         const auto& data     = models::qwen3_5::PreparedPromptAccess::view(prompt);
         const auto& identity = data.identity;
-        if constexpr (!requires { impl_->instance.executor->set_media(0, data); }) {
+        if constexpr (Impl::kCarriesImages) {
+            if (data.has_media() && !impl_->instance.executor->vision()) {
+                throw std::invalid_argument("Vision is disabled for this Engine");
+            }
+            if (data.has_media() && options.execution.branches) {
+                throw std::invalid_argument("a branched read needs a text prompt");
+            }
+        } else if constexpr (!requires { impl_->instance.executor->set_media(0, data); }) {
             if (data.has_media()) { throw std::invalid_argument("This model reads text prompts only"); }
         }
         if constexpr (!requires { impl_->instance.executor->lora_key(0); }) {
@@ -3705,7 +3798,7 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
         // state like the shared ones.
         request->closed_at          = closed_at;
         request->message_checkpoint = MessageCheckpoint::at(
-            data.tap_hints.hints, closed_at, Impl::kept_states(*request), {});
+            data.tap_hints.hints, closed_at, Impl::kept_states(*request), request->media);
         impl_->place_checkpoint(*request, 0);
     }
     request->prompt_summary  = prompt_summary;
@@ -3843,14 +3936,20 @@ MemorySummary SequenceCore<Instance>::memory_summary() const {
     }
     // A DSpine drafter's weights load beside the model's on its first device.
     const std::uint64_t drafter_weights = impl_->instance.draft_bytes();
+    const auto sequence_peak            = [](const auto& local) {
+        if constexpr (requires { local.kv_peak_bytes; }) {
+            if (local.kv_pages != 0) { return local.kv_peak_bytes; }
+        }
+        return local.kv_backed_bytes;
+    };
     const auto device_memory = [&](std::size_t rank, const auto& local) {
         const auto weights = stats.device_bytes(rank) + (rank == 0 ? drafter_weights : 0);
         return DeviceMemorySummary{
-            .device = impl_->device.rank(rank).device,
-            .weights = arena(weights),
-            .sequence = {local.kv_bytes, local.kv_backed_bytes, local.kv_backed_bytes},
-            .workspace = arena(local.workspace_bytes + local.experts.bank_bytes +
-                               local.experts.metadata_bytes + local.drafter_bytes),
+            .device             = impl_->device.rank(rank).device,
+            .weights            = arena(weights),
+            .sequence           = {local.kv_bytes, local.kv_backed_bytes, sequence_peak(local)},
+            .workspace          = arena(local.workspace_bytes + local.experts.bank_bytes +
+                                        local.experts.metadata_bytes + local.drafter_bytes),
             .expert_cache_bytes = local.experts.cache_bytes};
     };
     if (impl_->device.size() > 1) {
@@ -3914,6 +4013,7 @@ bool SequenceCore<Instance>::has_failed() const {
 
 template class SequenceCore<FlintInstance>;
 template class SequenceCore<Hy4FlashInstance>;
+template class SequenceCore<Inkling2Instance>;
 template class SequenceCore<Mistral5Instance>;
 template class SequenceCore<MuseGlimmerInstance>;
 

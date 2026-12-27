@@ -785,7 +785,7 @@ struct Executor::Impl {
         }
         kv_backed = kv_fixed;
         if (paged) { build_pool(); }
-        if (options.vision_max_patches > 0) { plan_vision(); }
+        if (options.image_cells > 0) { plan_vision(); }
         span_tokens     = plan_span();
         span_borrow     = growing && span_tokens != 0;
         workspace_bytes = plan_workspace() +
@@ -1677,8 +1677,7 @@ struct Executor::Impl {
 
     // `config` and `length`: a row's sampler and committed length (draft()), or null.
     void spark_draft(std::uint32_t sequence, std::int32_t anchor, std::span<std::int32_t> drafts,
-                     std::span<float> confidence, const ops::SamplingConfig* config = nullptr,
-                     std::int32_t length = 0) {
+                     std::span<float> confidence, const ops::SamplingConfig* config = nullptr) {
         if (!spark) { throw std::logic_error("inkling2: an executor without the DSpark drafter"); }
         Spark& d    = *spark;
         const int b = d.block;
@@ -1699,7 +1698,7 @@ struct Executor::Impl {
         stage(tokens, pos, seq);
         const bool sampled = options.sampled_drafts && config != nullptr && config->temperature > 0.0F;
         if (sampled) {
-            // The target's own draw of draft i's position is keyed (seed, length + i + 1).
+            // The target's own draw of draft i's position is keyed (seed, first + i + 1).
             auto* host = static_cast<std::byte*>(d.host_sampling->data());
             ops::SamplingConfig c = *config;
             c.presence_penalty    = 0.0F;
@@ -1710,7 +1709,7 @@ struct Executor::Impl {
             c.non_finite_token    = 0;
             std::memcpy(host, &c, sizeof(c));
             auto* keys = reinterpret_cast<std::int32_t*>(host + sizeof(c));
-            for (int i = 0; i < k; ++i) { keys[i] = length + i + 1; }
+            for (int i = 0; i < k; ++i) { keys[i] = std::int32_t(first) + i + 1; }
             CUDA_CHECK(cudaMemcpyAsync(d.sampling.p, host, sizeof(c) + std::size_t(k) * 4,
                                        cudaMemcpyHostToDevice, stream));
         }
@@ -3114,14 +3113,17 @@ struct Executor::Impl {
         if (!model.vision()) {
             throw std::invalid_argument("inkling2 executor: images need the model's vision tower");
         }
-        tower = std::make_unique<VisionTower>(model, options.vision_max_patches);
+        tower                  = std::make_unique<VisionTower>(model, max_patches());
         const VisionConfig& vc = tower->config();
         // The tower consumes the patches before it writes the rows. Prompt
         // placement reuses the same storage after encoding has finished.
         const auto row_values   = std::size_t(vc.max_image_tokens) * hidden;
-        const auto patch_values = std::size_t(options.vision_max_patches) * vc.patch_features();
+        const auto patch_values = std::size_t(max_patches()) * vc.patch_features();
         d_media                 = DeviceBuffer(std::max(row_values, patch_values) * 2);
     }
+
+    // The patches of the largest image: 2 x 2 a cell.
+    [[nodiscard]] std::uint32_t max_patches() const noexcept { return 4 * options.image_cells; }
 
     [[nodiscard]] std::uint64_t vision_owned_bytes() const noexcept {
         if (!tower) { return 0; }
@@ -3134,7 +3136,7 @@ struct Executor::Impl {
         const VisionConfig& vc  = tower->config();
         const std::uint32_t span = VisionTower::span_rows(grid_w, grid_h);
         if (grid_w <= 0 || grid_h <= 0 || grid_w % 2 != 0 || grid_h % 2 != 0 ||
-            std::uint64_t(grid_w) * std::uint64_t(grid_h) > options.vision_max_patches ||
+            std::uint64_t(grid_w) * std::uint64_t(grid_h) > max_patches() ||
             patches.size() != std::size_t(grid_w) * grid_h * vc.patch_features() ||
             span > vc.max_image_tokens || rows.size() < std::size_t(span) * hidden) {
             throw std::invalid_argument("inkling2 encode_image: invalid image");
@@ -4732,10 +4734,8 @@ struct Executor::Impl {
 
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
                std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
-               std::span<const ops::SamplingConfig> configs = {},
-               std::span<const std::int32_t> lengths       = {}) {
-        if ((!configs.empty() || !lengths.empty()) &&
-            (configs.size() != sequences.size() || lengths.size() != sequences.size())) {
+               std::span<const ops::SamplingConfig> configs = {}) {
+        if (!configs.empty() && configs.size() != sequences.size()) {
             throw std::invalid_argument("inkling2 draft: invalid samplers");
         }
         if (spark) {
@@ -4745,8 +4745,7 @@ struct Executor::Impl {
             }
             for (std::size_t j = 0; j < sequences.size(); ++j) {
                 spark_draft(sequences[j], anchors[j], drafts.subspan(j * k, k),
-                            confidence.subspan(j * k, k), configs.empty() ? nullptr : &configs[j],
-                            lengths.empty() ? 0 : lengths[j]);
+                            confidence.subspan(j * k, k), configs.empty() ? nullptr : &configs[j]);
             }
             return;
         }
@@ -4791,7 +4790,7 @@ struct Executor::Impl {
                 ops::SamplingConfig sampler;
                 sampler.temperature = 1.0F;
                 for (int pass = 0; pass < 2; ++pass) {
-                    spark_draft(0, 2, drafts, confidence, &sampler, 1);
+                    spark_draft(0, 2, drafts, confidence, &sampler);
                 }
             }
         }
@@ -5114,15 +5113,33 @@ void Executor::set_lora(unsigned slot, std::span<const float> scales,
 const ExecutorOptions& Executor::options() const noexcept { return impl_->options; }
 
 ExecutorMemory Executor::memory() const noexcept {
-    return ExecutorMemory{.kv_bytes        = impl_->kv_bytes,
-                          .kv_backed_bytes = impl_->kv_backed.load(std::memory_order_relaxed),
-                          .kv_grows        = impl_->growing,
-                          .kv_pages        = impl_->pool_pages,
-                          .kv_peak_bytes   = impl_->kv_peak.load(std::memory_order_relaxed),
-                          .history_bytes   = impl_->history_bytes,
-                          .workspace_bytes = impl_->workspace_bytes,
+    auto out = rank_memory(0);
+    for (std::size_t rank = 1; rank < impl_->expert_peers.size(); ++rank) {
+        out.workspace_bytes += rank_memory(rank).workspace_bytes;
+    }
+    return out;
+}
+
+ExecutorMemory Executor::rank_memory(std::size_t rank) const {
+    const auto exchange = impl_->expert_exchange ? impl_->expert_exchange->device_bytes(rank) : 0;
+    if (rank != 0) {
+        ExecutorMemory out;
+        out.workspace_bytes = exchange + impl_->expert_peers.at(rank).workspace->capacity();
+        return out;
+    }
+    return ExecutorMemory{.kv_bytes            = impl_->kv_bytes,
+                          .kv_backed_bytes     = impl_->kv_backed.load(std::memory_order_relaxed),
+                          .kv_grows            = impl_->growing,
+                          .kv_pages            = impl_->pool_pages,
+                          .kv_page_positions   = impl_->pool_pages * kPagedKVPageSize,
+                          .kv_peak_bytes       = impl_->kv_peak.load(std::memory_order_relaxed),
+                          .history_bytes       = impl_->history_bytes,
+                          .workspace_bytes     = impl_->workspace_bytes + impl_->expert_pack.bytes +
+                                                 exchange + impl_->vision_owned_bytes(),
                           .vision_encode_bytes = impl_->tower ? impl_->tower->workspace_bytes() : 0,
                           .vision_owned_bytes  = impl_->vision_owned_bytes(),
+                          .vision_window_bytes = impl_->tower ? impl_->tower->window_bytes() : 0,
+                          .vision_pinned_bytes = impl_->tower ? impl_->tower->pinned_bytes() : 0,
                           .drafter_bytes       = impl_->spine   ? impl_->spine->device_bytes()
                                                  : impl_->spark ? impl_->spark->bytes
                                                                 : 0,
@@ -5301,14 +5318,17 @@ std::span<const std::pair<std::uint32_t, double>> Executor::shared_round_seconds
 void Executor::draft(std::span<const std::uint32_t> sequences,
                      std::span<const std::int32_t> anchors, std::uint32_t k,
                      std::span<std::int32_t> drafts, std::span<float> confidence,
-                     std::span<const ops::SamplingConfig> configs,
-                     std::span<const std::int32_t> lengths) {
-    impl_->draft(sequences, anchors, k, drafts, confidence, configs, lengths);
+                     std::span<const ops::SamplingConfig> configs) {
+    impl_->draft(sequences, anchors, k, drafts, confidence, configs);
 }
 
-std::uint32_t Executor::block_drafts() const noexcept {
-    if (impl_->spark) { return std::uint32_t(impl_->spark->block - 1); }
-    return impl_->spine && impl_->spine->dflash2() ? impl_->spine->block_size() - 1 : 0;
+bool Executor::can_draft(std::uint32_t sequence) const {
+    const std::uint32_t block = impl_->spark ? std::uint32_t(impl_->spark->block)
+                                : impl_->spine && impl_->spine->dflash2()
+                                    ? impl_->spine->block_size()
+                                    : 0;
+    const std::uint32_t at    = impl_->positions.at(sequence);
+    return block == 0 || (at != 0 && at + block <= impl_->options.max_context);
 }
 
 void Executor::snapshot(std::uint32_t sequence, SequenceSnapshot& out) {
