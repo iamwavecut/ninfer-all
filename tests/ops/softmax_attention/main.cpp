@@ -8,6 +8,7 @@ int run_softmax_attention_dflash2_tests();
 int run_softmax_attention_int8_prompt_tests();
 int run_softmax_attention_prompt_split_tests();
 int run_softmax_attention_small_t_tier_tests();
+int run_softmax_attention_fp8_decode_tests();
 int run_softmax_attention_fp8_prompt_tests();
 int run_softmax_attention_pack_gqa_tests();
 int run_softmax_attention_nvfp4_tests();
@@ -67,6 +68,8 @@ int main(int argc, char** argv) {
     }
     if (argc == 2 && std::string_view(argv[1]) == "--small-t-tiers-only")
         return run_guarded("small-T tiers", run_softmax_attention_small_t_tier_tests);
+    if (argc == 2 && std::string_view(argv[1]) == "--fp8-decode-only")
+        return run_guarded("fp8 decode", run_softmax_attention_fp8_decode_tests);
     if (argc == 2 && std::string_view(argv[1]) == "--fp8-prompt-only")
         return run_guarded("fp8 prompt", run_softmax_attention_fp8_prompt_tests);
     if (argc == 2 && std::string_view(argv[1]) == "--pack-gqa-only") {

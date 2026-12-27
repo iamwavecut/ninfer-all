@@ -4264,6 +4264,25 @@ int run_geometry(const Geometry& geometry) {
 // one run_fp8_cases() wrapped by a single run_case_allowing_arch_skip -- so a still-rejected
 // prompt case can't unwind past (and hide the result of) an already-ported decode case that
 // happened to run first in the same try block.
+// Two to five tokens with FP8 keys: one or two 16-row query tiles, whose blocks widen V in the K
+// tile's bytes, two tiles with one buffer for both raw tiles as well. Ends of 32-key tiles and
+// 128-key pages, and depths where a call splits its keys over many blocks.
+template <class Storage>
+int run_shared_stage_cases(const Storage& storage, std::uint32_t seed) {
+    int failures = 0;
+    for (const Geometry& geometry : kGeometries) {
+        for (const std::int32_t tokens : {2, 3, 4, 5}) {
+            failures += run_a1_case(geometry, storage, {tokens, 126, 192, seed++},
+                                    MappingPattern::Fragmented);
+            failures += run_a3_case(geometry, storage, {tokens, 2047, 2060, seed++},
+                                    MappingPattern::Fragmented);
+        }
+        failures +=
+            run_a3_case(geometry, storage, {4, 16381, 16385, seed++}, MappingPattern::Fragmented);
+    }
+    return failures;
+}
+
 int run_fp8_decode_cases() {
     int failures = 0;
     for (const Geometry& geometry : kGeometries) {
@@ -4278,6 +4297,7 @@ int run_fp8_decode_cases() {
                             MappingPattern::Identity);
     failures += run_a1_case(kGeometries[0], kPlanFp8, {1, 16384, 16385, 607u},
                             MappingPattern::Fragmented);
+    failures += run_shared_stage_cases(kPlanFp8, 830u);
     return failures;
 }
 
@@ -4579,6 +4599,7 @@ int run_k8v4_decode_cases() {
                             {1, 16383, 16384, 813u}, MappingPattern::Fragmented);
     failures += run_a3_case(kGeometries[1], KvCacheStorage::Fp8KeyNvfp4Value,
                             {1, 65535, 65536, 814u}, MappingPattern::Fragmented);
+    failures += run_shared_stage_cases(KvCacheStorage::Fp8KeyNvfp4Value, 850u);
     return failures;
 }
 
@@ -5093,6 +5114,13 @@ int run_softmax_attention_small_t_tier_tests() {
         }
     }
     std::cout << (failures ? "FAIL" : "PASS") << " INT8-family small-T tiers\n";
+    return failures ? 1 : 0;
+}
+
+int run_softmax_attention_fp8_decode_tests() {
+    if (cuda_unavailable()) return 77;
+    const int failures = run_fp8_decode_cases() + run_k8v4_decode_cases();
+    std::cout << (failures ? "FAIL" : "PASS") << " FP8 and K8V4 decode causal attention\n";
     return failures ? 1 : 0;
 }
 
