@@ -5,6 +5,7 @@
 // pair across that token tile before advancing K. Output, epilogue, and row policies let fused
 // consumers retain their observable semantics without duplicating the contraction.
 
+#include "ops/common/e4m3_pair.cuh"
 #include "ops/linear/fp8/fp8_gemv.cuh"
 #include "core/pdl.cuh"
 

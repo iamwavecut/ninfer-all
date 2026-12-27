@@ -6,6 +6,7 @@
 // consumers retain their observable semantics without duplicating the contraction.
 
 #include "core/pdl.cuh"
+#include "ops/common/e4m3_pair.cuh"
 #include "ops/linear/fp8/fp8_a16_gemv.cuh"
 
 #include <cuda_bf16.h>

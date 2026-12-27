@@ -4,8 +4,6 @@
 // instruction, sm_86 in a software routine. In a build whose sm_86 code serves sm_89 cards, a unit
 // that converts FP8 values therefore needs an sm_89 image of its own.
 
-#include "ops/common/e4m3_pair.cuh"
-
 #include <cuda_fp8.h>
 
 #if defined(NINFER_SM86_SERVES_SM89) && !defined(NINFER_SM89_IMAGE) && defined(__CUDA_ARCH__) &&   \
