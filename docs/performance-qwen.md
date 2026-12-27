@@ -734,6 +734,22 @@ keeps 4,096. A cancelled request waits for the end of a step. The engine aims at
 from the times of the steps before; on the RTX 3060, whose steps grow slower along a prompt, the
 longest of the 69,931 tokens took 9.9 s; its steps of 4,096 take 2.2 s on average.
 
+### Short prompts with host experts
+
+A prompt step of up to 64 tokens runs as a decode call of that many requests where the CPU computes a
+share of the misses. Before, it did so up to 46 tokens, and a longer one copied every miss.
+Qwen3.6-35B-A3B (`groupwise-int`) on an RTX 3090 (370 W, PCIe 4.0 x16) with a Threadripper PRO 3955WX,
+`--expert-residency host --expert-cache-mib 3072`, one request, medians of four texts, December 27,
+2026; first token in ms, release 2026-12-26.21 → now:
+
+| New tokens | 16 | 32 | 48 | 64 | 96 |
+|---|---:|---:|---:|---:|---:|
+| Alone | 82 → 77 | 119 → 114 | 263 → 155 | 288 → 186 | 361 → 369 |
+| After 3,000 cached | 71 → 68 | 128 → 127 | 280 → 160 | 340 → 348 | 335 → 338 |
+
+With disk experts a step of 47 to 64 tokens keeps copying every miss: shared, 48 tokens took 484 ms
+instead of 437 there and 64 took 561 instead of 476.
+
 ### Up to 64 requests with host experts
 
 `ninfer-serve --max-concurrency 64 --max-context 2048 --kv-dtype rk8v4 --expert-residency host

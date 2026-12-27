@@ -18,6 +18,8 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -51,9 +53,16 @@ int main() {
         if (const char* mib = std::getenv("NINFER_SPAN_CACHE_MIB")) {
             options.expert_cache_bytes = std::stoull(mib) << 20;
         }
-        models::mistral5::Executor executor(*model, device, options);
-        executor.warm_up();
-        failures += test::prompt_span_check(executor, history, options.prefill_chunk);
+        const auto make = [&](std::optional<float> share) {
+            options.expert_dma_share = share;
+            auto executor = std::make_unique<models::mistral5::Executor>(*model, device, options);
+            executor->warm_up();
+            return executor;
+        };
+        failures += test::prompt_span_check(*make({}), history, options.prefill_chunk);
+        if (chunk == 512 && model->expert_residency() == ExpertResidency::Host) {
+            failures += test::short_prompt_check(make);
+        }
     }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " Mistral 5 prompt spans\n";
     return failures == 0 ? 0 : 1;

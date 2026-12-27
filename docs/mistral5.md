@@ -156,6 +156,36 @@ throughput by 20.5%. The mean prompt rate fell from 3,725 to 3,690 tok/s.
 With disk experts the first run was also the slowest. The page cache was
 not controlled, so the disk timings do not establish a speed gain.
 
+### Short prompts with experts in RAM
+
+A prompt chunk of more than 64 tokens copies whole layers of missing experts. Where the CPU computes
+experts from RAM and the GPU caches hold less than half of them, a shorter one, like a verification
+or a round of up to 64 requests' tokens, brings only the experts it routes to, and CPU threads
+compute a share of those. A prompt step of 65 to 128 tokens runs as two such calls.
+`--expert-dma-share 1` turns the CPU's share off, and with it these calls past 16 tokens.
+
+First token in ms, one request, medians of four texts, alone / after 3,000 cached tokens; "whole
+layers" is release 2026-12-26.21, December 27, 2026. RTX 3090: 370 W, PCIe 4.0 x16, 12 CPUs of a
+Threadripper PRO 3955WX, 29% of the experts in the cache, the Uncensored r2 file. RTX PRO 4500
+Blackwell: 200 W, PCIe 5.0 x16, a Ryzen 9 9950X3D, 45% in the cache, the Preview file, means of two
+runs:
+
+| New tokens | RTX 3090: whole layers | shared | RTX PRO 4500: whole layers | shared |
+|---:|---:|---:|---:|---:|
+| 16 | 81 / 64 | 79 / 57 | 54 / 39 | 49 / 38 |
+| 24 | 337 / 198 | 89 / 78 | 119 / 83 | 62 / 47 |
+| 32 | 443 / 256 | 122 / 103 | 158 / 104 | 80 / 64 |
+| 48 | 521 / 280 | 150 / 123 | 193 / 119 | 101 / 76 |
+| 64 | 546 / 460 | 182 / 154 | 207 / 175 | 107 / 112 |
+| 96 | 715 / 504 | 302 / 219 | 266 / 189 | 198 / 155 |
+| 128 | 716 / 529 | 340 / 271 | 278 / 210 | 241 / 226 |
+
+Clients that sent one short prompt each and took 200 tokens got, all together and with their prompts'
+time, 221.7 instead of 200.2 tok/s on the RTX 3090 (four clients), 288.0 instead of 255.4 (eight),
+324.9 instead of 293.7 (sixteen) and 317.0 instead of 296.0 (thirty-two), and on the RTX PRO 4500
+256.7, 347.4, 419.7 and 413.1 instead of 249.2, 335.9, 407.8 and 406.5. The two routes round
+differently, so greedy texts can part.
+
 ## Prompts and generation
 
 The chat template accepts text and images. Reasoning effort can be `low`, `high` (default)

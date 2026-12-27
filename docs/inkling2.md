@@ -51,7 +51,7 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   exactly; it decodes such a vector from any other ggml block format as well (some GGUFs store
   Q4_K).
   Vector kernels multiply up to eight tokens (and the routed experts of decode and verification
-  calls of 9 to 64 of host or disk experts the device cache does not hold entirely, while the CPU
+  calls and short prompts of 9 to 64 of host or disk experts the device cache does not hold entirely, while the CPU
   computes a share of the misses, the default, otherwise where they are no slower), integer
   matrix kernels the prompt chunks and other wider calls, the FP32 products of the sinks, taps,
   router and controllers past eight tokens in tiles whose k splits over enough slices to fill the
@@ -751,12 +751,17 @@ rounds and the growing KV): a whole-layer bank for a prompt chunk's missing expe
 of up to eight chunks run visit by visit (each visit's missing experts cross the bus once a span,
 and the outputs equal chunk-by-chunk; a span holds a whole chunk call's buffers for each of its
 chunks, 1,800 MiB for 8,192 tokens), a cache of the experts decode routes most
-(`--expert-cache-mib`), and a CPU share of a decode call's misses
+(`--expert-cache-mib`), and a CPU share of the misses of a decode call or, with the
+experts in RAM, a prompt of up to 64 tokens
 (`--expert-dma-share`, `--expert-cpu-threads`; at 9 to 64 tokens when the call's experts take the
 vector kernels, [GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)) computed from the stored blocks into the same
 2^-32 fixed-point sums
 as the GPU's, so outputs do not depend on the split. A model whose calls run on
-BF16 rows (UD-Q8_K_XL, [above](#what-runs)) has no CPU share: the GPU copies every miss. At startup the cache takes
+BF16 rows (UD-Q8_K_XL, [above](#what-runs)) has no CPU share: the GPU copies every miss. On an
+RTX 3090 (370 W) with `--expert-cache-mib 3072` a prompt of 16 tokens answered after 124 ms instead of
+255 and one of 64 after 239 instead of 470; with 8,192 MiB after 69 and 138 instead of 128 and 230
+(medians of four texts, one request, December 27, 2026; "instead" is release 2026-12-26.21). At
+startup the cache takes
 the most routed experts of the build's routing profile for this geometry, recorded over four chat
 requests unlike the measured ones (`--expert-profile PATH` reads another); from then on it follows
 the routes.

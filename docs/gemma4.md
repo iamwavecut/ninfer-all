@@ -26,7 +26,7 @@ frontend for tokenization, chat templates, output parsing and the serving protoc
 - **The weights stay the release's blocks.** Every matrix is the GGUF's Q4_0 (the tied token table
   Q6_K), imported row for row without requantization (13.4 GiB) and multiplied by the GGUF kernels:
   vector kernels for up to eight tokens and, for host or disk experts the device cache does not hold
-  entirely, for decode and verification calls of 9 to 64 while the CPU computes a share of the
+  entirely, for decode and verification calls and short prompts of 9 to 64 while the CPU computes a share of the
   misses (the default), otherwise where they are no slower ([GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)),
   integer matrix kernels for prompt chunks and other wider calls, the
   expert products over the routed experts only. A mixed-format GGUF of the same model (a Q4_K_M
@@ -776,6 +776,15 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   reuse](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families)).
   Measured: [prompt spans with host and disk
   experts](https://iamwavecut.github.io/ninfer-all/docs/performance-gemma-flint.html#prompt-spans-with-host-and-disk-experts).
+- **Short prompts.** With the experts in RAM, where the CPU computes a share of the misses, a prompt
+  step of up to 64 tokens, such as the next message of a chat, does not use the layer banks: it runs
+  as a decode round of that many requests, on the experts it routes to alone. With
+  `--expert-cache-mib 3072` a prompt of 16 tokens answered after 63 ms instead of 136 and one of 64
+  after 119 instead of 237 on an RTX 3090 (PCIe 4.0 x16), after 50 instead of 68 and 94 instead of
+  116 on an RTX PRO 4500 Blackwell (PCIe 5.0 x16; medians of four texts, one request, December 27,
+  2026; "instead" is release 2026-12-26.21). The two routes round differently, so greedy texts can
+  part. Disk experts keep the layer banks: on the RTX 3090 a prompt of 64 tokens took 428 ms this way
+  against 410 with the banks, and one of 48 after 3,000 cached tokens 367 against 315.
 - **Cache.** `--expert-cache-mib` (default: what is free after startup) holds the experts decode and
   verification route most, by the expert tier every MoE family with host or disk experts shares
   ([the expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)). Its slots form a pool for each size
@@ -789,8 +798,8 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   not flush decode's working set. A routing profile (`--expert-profile`,
   else the built-in one of the model family where the build has one) fills the slots at startup
   and seeds the counts. `0` keeps the banks only.
-- **CPU share.** Of a decode or verification call's misses that neither the cache nor the layer's
-  bank holds, CPU threads compute a share from the stored blocks while the GPU copies and runs the
+- **CPU share.** Of the misses of a decode or verification call or a short prompt that neither the
+  cache nor the layer's bank holds, CPU threads compute a share from the stored blocks while the GPU copies and runs the
   rest (`--expert-dma-share`, `auto` by default: the split whose copies and CPU products end soonest
   by earlier calls' times; `--expert-cpu-threads`, one pinned thread per physical core by default,
   one usable CPU in eight staying free). The CPU computes GeGLU over the [gate; up] rows, the BF16 middle
@@ -799,9 +808,10 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   so outputs do not depend on the split. Q1_0, Q2_0, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q2_K, Q3_K, Q4_K,
   Q5_K, Q6_K, IQ4_NL, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S, IQ4_XS and NVFP4 blocks have CPU
   products; other layers copy every miss. An expert the CPU computed takes no slot; the cache's
-  rounds decide whether it enters. A decode or verification call of 9 to 64 tokens has a CPU share
-  when its experts take the vector kernels ([GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)); a call on the matrix
-  kernel copies every miss.
+  rounds decide whether it enters. A call of 9 to 64 tokens (decode, verification or a
+  short prompt) has a CPU share when its experts take the vector kernels ([GGUF
+  products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)); a call on the matrix kernel copies every
+  miss.
 - **Calls.** Vector decode and verification run the cached pairs, then the block's dense MLP
   while the rest arrive, then the rest; both expert stages add to one fixed-point sum, so outputs
   equal resident execution bit for bit. A prompt chunk runs the dense MLP while its experts
