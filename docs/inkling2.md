@@ -230,9 +230,9 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   stays in pinned host memory that the GPU reads (98 MiB less device memory); the output table,
   which a step reads for every candidate, stays on the GPU. Without `--spec`, an artifact
   that carries the drafter drafts with it while the Engine serves one request at a time or, with
-  device experts, up to [eight slots](#drafts-with-several-slots): 3 drafts a round, the round's
-  width adapting from 1 to 3 by how far the drafts survive and how long the rounds take
-  (`--adaptive-mtp`), each proposal ending after its first draft at or below probability
+  device experts, up to [eight slots](#drafts-with-several-slots): 3 drafts a round, the
+  round's width adapting from 1 to 3 by how far the drafts survive and how long the rounds take
+  (`--adaptive-mtp`) unless the experts are in RAM ([three a round are faster there](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#three-drafts-a-round-with-experts-in-ram)), each proposal ending after its first draft at or below probability
   0.5 (`--draft-min-p`); the request decodes plainly while its timed rounds commit tokens slower
   than plain steps do, trying the other mode every 64 steps
   ([Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp)). With host or disk experts it starts without the
