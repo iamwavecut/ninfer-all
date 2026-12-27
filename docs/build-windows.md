@@ -259,8 +259,8 @@ package. When that takes longer than a quarter of an hour, up to eight object jo
 compile it, and a package job restores their HF cache families. The backend
 supports the full architecture set above. Individual kernels need images only for the cards
 that can launch them. Each runner uses two compiler processes with two nvcc optimization threads each,
-to limit the memory pressure observed on the four-CPU Windows runners. This does not establish
-a bound on compilation time for the largest individual source files.
+to limit the memory pressure observed on the four-CPU Windows runners. The source files that take
+longest compile their architectures side by side, on up to four threads.
 
 Release builds set `NINFER_CUDA_PTX=OFF`: their objects hold machine code only, and the packages
 run on the cards their launchers list. Local builds embed PTX by default
