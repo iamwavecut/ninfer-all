@@ -2690,6 +2690,7 @@ void ExpertDelivery::invalidate() {
     auto& p = *impl_;
     if (p.released) { throw std::logic_error("expert delivery: restore backing before invalidation"); }
     drain();
+    DeviceBinding bind(p.rank.device);
     for (auto& layer : p.layers) {
         layer.tables.fill();
         std::memset(layer.mirror->data(), 0, layer.mirror->size());
