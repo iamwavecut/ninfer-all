@@ -1024,8 +1024,8 @@ struct Core : Products {
         span_tokens = pipeline ? n : plan_span();
         borrows     = !pipeline && growing && (span_tokens > n || kept_tokens < n);
         if (pipeline) {
-            // The text pipeline exchanges one prompt chunk at a time. Span borrowing remains disabled;
-            // keeping the chunk fixed also bounds every StageLink slot.
+            // The cards exchange one prompt chunk at a time, which bounds every StageLink slot;
+            // spans that borrow their rows from the expert cache stay off.
             reserve(stage_input, span_tokens * span_row);
         }
         if (model.coded) {
@@ -1041,13 +1041,10 @@ struct Core : Products {
                     }
                 }
             }
-            if (rank == 0 && model.head.encoded() && model.head.rank == 0) {
-                coded_values = std::max(coded_values, model.head.values);
-            }
-            const std::int64_t band =
-                rank == 0 && model.head.coded && !model.head.rank
-                    ? std::int64_t(kHeadRows) * hidden
-                    : 0;
+            // The output head is read in bands of kHeadRows rows (linear()).
+            const std::int64_t band = rank == 0 && model.head.encoded() && !model.head.rank
+                                          ? std::int64_t(kHeadRows) * hidden
+                                          : 0;
             const std::int64_t span = span_tokens > n ? layer_values() : 0;
             reserve(words, std::max({coded_values, band, span}) * sizeof(B));
         }
@@ -1211,10 +1208,13 @@ struct Core : Products {
                 next = std::make_unique<Core>(m, device, options, 1, true);
             }
             const auto bytes = span_tokens * span_row;
+            // Two slots: a prompt's next chunk crosses while the one before it is read.
             forward_link = std::make_unique<StageLink>(
-                device, 0, 1, StageLinkOptions{.slot_bytes = bytes, .slots = 1, .force_staged = true});
+                device, 0, 1,
+                StageLinkOptions{.slot_bytes = bytes, .slots = 2, .force_staged = true});
             backward_link = std::make_unique<StageLink>(
-                device, 1, 0, StageLinkOptions{.slot_bytes = bytes, .slots = 1, .force_staged = true});
+                device, 1, 0,
+                StageLinkOptions{.slot_bytes = bytes, .slots = 2, .force_staged = true});
         }
     }
 
@@ -3387,21 +3387,98 @@ struct Core : Products {
         step(slot, input, rows, first);
     }
 
+    // The tokens a prompt step may take: a span on one card, chunks whose stages overlap on two.
+    [[nodiscard]] std::uint32_t prompt_tokens() const {
+        return next ? span_tokens * kSpanChunks : span_tokens;
+    }
+
+    // Several chunks of a prompt on two cards: rank zero runs chunk c + 1 while rank one runs chunk
+    // c. Rank zero's last part of a chunk, the MTP block's rows and the last chunk's logits, comes
+    // after its layers of the next one.
+    void run_overlapped(std::uint32_t slot, Tokens input, std::uint32_t rows) {
+        auto& seq   = sequences.at(slot);
+        auto& child = next->sequences.at(slot);
+        PipelineCallScope pipeline_scope(*this);
+        ScopedPipelinePrompt child_prompt(next->prompting, prompting);
+        const std::uint32_t chunk = options.prefill_chunk, from = seq.position;
+        const std::uint32_t total  = std::uint32_t(input.size());
+        const std::uint32_t chunks = (total + chunk - 1) / chunk;
+        back(seq, from + total);
+        {
+            RankBinding bind(device, next->rank);
+            next->back(child, from + total);
+        }
+        RankBinding bind(device, rank);
+        // Rank zero's inputs of chunk c, which its layers and its last part both read.
+        const auto place = [&](std::uint32_t c) {
+            const std::uint32_t n = std::min(chunk, total - c * chunk);
+            const int at          = int(from + c * chunk);
+            seq.position          = std::uint32_t(at);
+            CUDA_CHECK(cudaMemcpyAsync(tokens.p, input.data() + c * chunk, n * sizeof(int),
+                                       cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(
+                cudaMemcpyAsync(position.p, &at, sizeof(at), cudaMemcpyHostToDevice, stream));
+            return int(n);
+        };
+        const auto finish = [&](std::uint32_t c) {
+            const int n = place(c);
+            const std::array part{Part{&seq, 0, n, {}}};
+            backward_link->recv(stage_input.p, std::size_t(n) * span_row, c % 2, stream);
+            run(Parts(part), n, int(seq.position) + n, c + 1 == chunks ? int(rows) : 0, 0,
+                static_cast<float*>(stage_input.p), false, true, false, false);
+        };
+        for (std::uint32_t c = 0; c < chunks; ++c) {
+            const int n = place(c), at = int(seq.position);
+            const std::array part{Part{&seq, 0, n, {}}};
+            const std::size_t bytes = std::size_t(n) * span_row;
+            run(Parts(part), n, at + n, 0, 0, nullptr, true, false, true);
+            forward_link->send(streams.p, bytes, c % 2, stream);
+            {
+                RankBinding other(device, next->rank);
+                child.position = std::uint32_t(at);
+                CUDA_CHECK(cudaMemcpyAsync(next->position.p, &at, sizeof(at),
+                                           cudaMemcpyHostToDevice, next->stream));
+                const std::array half{Part{&child, 0, n, {}}};
+                forward_link->recv(next->stage_input.p, bytes, c % 2, next->stream);
+                next->run(Parts(half), n, at + n, 0, 0, static_cast<float*>(next->stage_input.p),
+                          false, false, true);
+                backward_link->send(next->stage_input.p, bytes, c % 2, next->stream);
+            }
+            if (c != 0) { finish(c - 1); }
+        }
+        finish(chunks - 1);
+        CUDA_CHECK(wait_stream(stream));
+        {
+            RankBinding other(device, next->rank);
+            CUDA_CHECK(next->wait_stream(next->stream));
+        }
+        seq.position = child.position = from + total;
+    }
+
     void step(std::uint32_t slot, Tokens input, std::uint32_t rows, std::uint32_t first = 0,
               bool verifies = false) {
         auto& seq = sequences.at(slot);
-        if (input.size() > options.prefill_chunk && input.size() <= span_tokens &&
-            seq.next_image < seq.items.size()) {
+        // An image's rows arrive a chunk at a time, and the pages a chunk seals follow it.
+        if (input.size() > options.prefill_chunk && input.size() <= prompt_tokens() &&
+            (seq.next_image < seq.items.size() || (next && sealed_kv))) {
             for (; input.size() > options.prefill_chunk;
                  input = input.subspan(options.prefill_chunk)) {
                 step(slot, input.first(options.prefill_chunk), 0);
             }
         }
-        if (input.empty() || input.size() > span_tokens ||
-            rows > (input.size() - 1) % options.prefill_chunk + 1 || first + rows > Executor::kMaxLogitRows ||
+        if (input.empty() || input.size() > prompt_tokens() ||
+            rows > (input.size() - 1) % options.prefill_chunk + 1 ||
+            first + rows > Executor::kMaxLogitRows ||
             input.size() > options.max_context - seq.position ||
             std::any_of(input.begin(), input.end(), [](int id) { return id < 0 || id >= vocab; })) {
             throw std::invalid_argument("Invalid Mistral 5 token, context or logit range");
+        }
+        if (next && input.size() > options.prefill_chunk) {
+            if (first || verifies) {
+                throw std::logic_error(
+                    "Mistral 5: a call of several chunks on two cards is a prompt");
+            }
+            return run_overlapped(slot, input, rows);
         }
         back(seq, seq.position + std::uint32_t(input.size()));
         GrowableRegion borrowed;
@@ -4018,7 +4095,7 @@ const Options& Executor::options() const {
 }
 
 std::uint32_t Executor::prompt_step() const {
-    return (*impl_)([](auto& p) { return p.span_tokens; });
+    return (*impl_)([](auto& p) { return p.prompt_tokens(); });
 }
 
 std::size_t Executor::state_rank_count() const noexcept {
