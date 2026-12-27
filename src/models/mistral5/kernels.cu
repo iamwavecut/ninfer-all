@@ -302,34 +302,46 @@ __global__ void combine_kernel(const B* products, const float* weights, Weight n
     }
 }
 
-// Keep the last three raw projections, independent of prompt chunk boundaries.
-template <int Dim>
-__global__ void conv_kernel(B* x, Weight weights, B* past, int n) {
-    int c = blockIdx.x * blockDim.x + threadIdx.x;
-    if (c >= Dim) { return; }
-    float u = get(past, c), v = get(past, c + Dim), w = get(past, c + 2 * Dim);
-    float a = get(weights, 4 * c), b = get(weights, 4 * c + 1);
-    float d = get(weights, 4 * c + 2), e = get(weights, 4 * c + 3);
-    for (int t = 0; t < n; ++t) {
-        float z        = get(x, t * Dim + c);
-        float s        = a * u + b * v + d * w + e * z;
-        x[t * Dim + c] = __float2bfloat16_rn(s * sigmoid(s));
-        u              = v;
-        v              = w;
-        w              = z;
+// Keep the last three raw projections, independent of prompt chunk boundaries. A block takes 256
+// channels of the queries, the keys or the values: a launch for each would cost more than its work.
+// `trail` + t * stride: the three rows that token t + 1 convolves with, for every token but the
+// last.
+template <class G>
+__global__ void conv_kernel(Delta d, Weight q_conv, Weight k_conv, Weight v_conv, B* past, int n,
+                            B* trail, std::int64_t stride) {
+    constexpr int q = G::heads * key, k = 3 * q, v = 3 * G::heads * value;
+    static_assert(q % 256 == 0 && v % 256 == 0);
+    int c = blockIdx.x * 256 + threadIdx.x, dim = q, before = 0;
+    B* x           = d.q;
+    Weight weights = q_conv;
+    if (c >= q + k) {
+        c -= q + k, dim = v, before = 3 * (q + k);
+        x       = d.v;
+        weights = v_conv;
+    } else if (c >= q) {
+        c -= q, dim = k, before = 3 * q;
+        x       = d.k;
+        weights = k_conv;
     }
-    past[c]           = __float2bfloat16_rn(u);
-    past[c + Dim]     = __float2bfloat16_rn(v);
-    past[c + 2 * Dim] = __float2bfloat16_rn(w);
-}
-
-// Block (piece, row j, token t): row j of the three that token t + 1 convolves with.
-__global__ void history_kernel(const B* x, const B* past, B* trail, std::int64_t stride, int dim) {
-    const int row = int(blockIdx.z) - 2 + int(blockIdx.y), i = blockIdx.x * 1024 + 4 * threadIdx.x;
-    if (i >= dim) { return; }
-    const B* from = row < 0 ? past + (row + 3) * dim : x + row * dim;
-    *reinterpret_cast<uint2*>(trail + blockIdx.z * stride + blockIdx.y * dim + i) =
-        *reinterpret_cast<const uint2*>(from + i);
+    past += before + c;
+    trail += before + c;
+    float u = get(past, 0), v0 = get(past, dim), w = get(past, 2 * dim);
+    float a = get(weights, 4 * c), b = get(weights, 4 * c + 1);
+    float e = get(weights, 4 * c + 2), f = get(weights, 4 * c + 3);
+    for (int t = 0; t < n; ++t) {
+        float z        = get(x, t * dim + c);
+        float s        = a * u + b * v0 + e * w + f * z;
+        x[t * dim + c] = __float2bfloat16_rn(s * sigmoid(s));
+        u              = v0;
+        v0             = w;
+        w              = z;
+        B* to = t + 1 < n ? (stride ? trail + t * stride : nullptr) : past;
+        if (to) {
+            to[0]       = __float2bfloat16_rn(u);
+            to[dim]     = __float2bfloat16_rn(v0);
+            to[2 * dim] = __float2bfloat16_rn(w);
+        }
+    }
 }
 
 // Each warp owns one complete row of the transition matrix. Decay once per
@@ -938,22 +950,11 @@ void delta(const Layer& l, Delta d, B* conv, float* state, void* workspace, int 
     if (n >= span_tokens) {
         delta_spans<G>(l, d, conv, state, workspace, n, stream);
     } else {
-        if (trail.p && n > 1) {
-            int offset      = 0;
-            const auto keep = [&](const B* x, int dim) {
-                history_kernel<<<dim3((dim + 1023) / 1024, 3, n - 1), 256, 0, stream>>>(
-                    x, conv + offset,
-                    reinterpret_cast<B*>(trail.p + state_values<G> * sizeof(float)) + offset,
-                    std::int64_t(trail.stride / sizeof(B)), dim);
-                offset += 3 * dim;
-            };
-            keep(d.q, q);
-            keep(d.k, k);
-            keep(d.v, v);
-        }
-        conv_kernel<q><<<(q + 255) / 256, 256, 0, stream>>>(d.q, l.q_conv, conv, n);
-        conv_kernel<k><<<(k + 255) / 256, 256, 0, stream>>>(d.k, l.k_conv, conv + 3 * q, n);
-        conv_kernel<v><<<(v + 255) / 256, 256, 0, stream>>>(d.v, l.v_conv, conv + 3 * (q + k), n);
+        const bool keeps = trail.p && n > 1;
+        conv_kernel<G><<<(q + k + v) / 256, 256, 0, stream>>>(
+            d, l.q_conv, l.k_conv, l.v_conv, conv, n,
+            keeps ? reinterpret_cast<B*>(trail.p + state_values<G> * sizeof(float)) : conv,
+            keeps ? std::int64_t(trail.stride / sizeof(B)) : 0);
         delta_kernel<G>
             <<<dim3(value / 8, heads), 256, 0, stream>>>(d, l.a_log, l.dt, state, n, trail);
     }
