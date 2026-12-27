@@ -93,6 +93,8 @@ misses never do, and free slots keep at least 32. Then every count is multiplied
 Mistral 5 Nano). The passes until the next round start an equal share of the swaps each: their victims
 leave the tables at once, and their candidates' copies run on a side stream beside the draft, ahead of
 the next verification, whose missing experts would otherwise queue on the bus behind a whole round. The
+MTP block's tables change behind the draft that reads them: a kernel takes them from pinned memory,
+since the copy engine would first finish the candidates' copies while the next verification waits. The
 candidates' table entries move to their slots once the copies have landed. Of a call's misses with
 equally many pairs the GPU copies those with the highest counts, whose copies the cache is the
 likeliest to use again, and the CPU computes the rest.

@@ -33,6 +33,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <iostream>
 #include <memory>
 #include <random>
@@ -197,6 +198,44 @@ struct Model {
 
 bool holds(const std::vector<int>& set, int expert) {
     return std::find(set.begin(), set.end(), expert) != set.end();
+}
+
+// The last layer as the MTP block, whose tables change on the compute stream, behind the draft: its
+// candidates enter and leave as a text layer's do, and the other layer's tables stay.
+void draft_block(DeviceContext& device) {
+    Model model;
+    ExpertCache cache(device, model.layers(device), std::vector<std::uint64_t>{2 * 102400}, nullptr,
+                      true, ExpertTierOptions{.every = 4, .swaps = 256});
+    const auto pass = [&](const std::vector<std::int32_t>& ids) {
+        cache.observe(1, ids, true);
+        cache.adapt();
+    };
+    const auto routes = [](std::initializer_list<std::int32_t> often) {
+        std::vector<std::int32_t> ids;
+        for (int t = 0; t < 40; ++t) { ids.insert(ids.end(), often.begin(), often.end()); }
+        return ids;
+    };
+    for (int p = 0; p < 4; ++p) { pass(routes({5, 7})); }
+    require(model.cached(1, "draft copies in flight").empty(),
+            "a draft candidate's entries stay on the host until its copy has landed");
+    pass({});
+    const auto first = model.cached(1, "first draft round");
+    require(holds(first, 5) && holds(first, 7), "the MTP block's most routed experts enter");
+
+    // Eighteen experts for twelve slots: some of the first ones have to leave.
+    std::vector<std::int32_t> many;
+    for (int t = 0; t < 40; ++t) {
+        for (int e = 20; e < 38; ++e) { many.push_back(e); }
+    }
+    for (int p = 0; p < 12; ++p) {
+        pass(many);
+        (void)model.cached(1, "draft pass " + std::to_string(p));
+    }
+    const auto second = model.cached(1, "later draft rounds");
+    require(second.size() == 12 && !holds(second, 5) && !holds(second, 7),
+            "the newly routed experts take the MTP block's slots: " +
+                std::to_string(second.size()));
+    require(model.cached(0, "the text layer").empty(), "the text layer's tables stay");
 }
 
 // Rounds every four decode passes, each pass starting sixteen swaps of a small round.
@@ -1029,6 +1068,7 @@ int main() {
     try {
         DeviceContext device;
         rounds(device);
+        draft_block(device);
         paced(device);
         admissions(device);
         free_admissions(device);
