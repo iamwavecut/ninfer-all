@@ -136,6 +136,10 @@ struct MoeWeights {
     };
 
     std::optional<ExpertShare> share;
+
+    // Of STQ experts: the bases of the inputs of every gate_up and every down matrix. Such an
+    // expert's gate and up rows are one matrix, which both of its ids name.
+    std::optional<RpbhUse> input_basis, middle_basis;
 };
 
 struct BlockWeights {
@@ -211,6 +215,8 @@ struct LoopWeights {
 
 struct TextWeights {
     WeightId token_embedding, output_head, final_norm;
+    // The basis that the rows of an STQ token table leave.
+    std::optional<RpbhUse> token_basis;
     WeightUseId output_head_use;
     // Tensor parallelism: every rank's rows of the output head, which decode and verification
     // project divided; rank 0 also keeps the whole head for every other projection. Empty

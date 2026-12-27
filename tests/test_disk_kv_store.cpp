@@ -7,7 +7,9 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <optional>
 #include <random>
 #include <string>
@@ -176,6 +178,55 @@ void capacity_sizing(const std::filesystem::path& root) {
     check(store.slot_count() == 5, "the capacity in bytes sets the slot count");
 }
 
+std::vector<char> contents(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    return {std::istreambuf_iterator<char>(in), {}};
+}
+
+// A read-only store serves the pages of the files and leaves the files as they are.
+void read_only_files(const std::filesystem::path& root) {
+    DiskKVStore::Options options{
+        .path = (root / "shared").string(), .slot_size = kSlot, .max_slots = 4};
+    const auto first = page(kSlot, 31);
+    {
+        DiskKVStore store(options);
+        check(store.upsert_page(id(1, 64), first) && store.upsert_page(id(2, 128), page(kSlot, 32)),
+              "read-only seeds stored");
+    }
+    const auto data = contents(options.path), index = contents(options.path + ".idx");
+    for (const char* file : {"", ".idx"}) {
+        std::filesystem::permissions(options.path + file, std::filesystem::perms::owner_read);
+    }
+    options.read_only = true;
+    {
+        DiskKVStore store(options);
+        check(reads_back(store, id(1, 64), first) && store.touch(id(2, 128)),
+              "a read-only store serves the files' pages");
+        const auto claim = store.claim_read(id(1, 64));
+        check(claim.has_value(), "a read-only store grants a claim");
+        if (claim) { store.release_read(*claim, true); }
+        check(!store.upsert_page(id(3, 192), page(kSlot, 33)) && !store.contains(id(3, 192)),
+              "a read-only store takes no page");
+        check(store.evict(id(2, 128)) && !store.contains(id(2, 128)),
+              "a read-only store drops a page for itself");
+        store.clear();
+        store.flush_index();
+        check(store.live_slots() == 0, "a cleared read-only store serves nothing");
+    }
+    check(contents(options.path) == data && contents(options.path + ".idx") == index,
+          "a read-only store changes neither file");
+    for (const char* file : {"", ".idx"}) {
+        std::filesystem::permissions(options.path + file, std::filesystem::perms::owner_all);
+    }
+    options.path = (root / "absent").string();
+    DiskKVStore store(options);
+    store.clear();
+    check(store.live_slots() == 0 && !store.contains(id(1, 64)) &&
+              !std::filesystem::exists(options.path) &&
+              !std::filesystem::exists(options.path + ".idx"),
+          "a read-only store without a file is empty and makes none");
+}
+
 // A reader copies outside the store lock, so eviction must never recycle a slot mid-read: every
 // successful read returns the exact bytes of its identity.
 void concurrent_reads_survive_eviction(const std::filesystem::path& root) {
@@ -249,6 +300,7 @@ int main() {
         lru_order_survives_reopen(root);
         corruption_is_a_miss(root);
         capacity_sizing(root);
+        read_only_files(root);
         concurrent_reads_survive_eviction(root);
         claimed_reads(root);
         std::filesystem::remove_all(root);

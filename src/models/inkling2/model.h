@@ -17,6 +17,7 @@
 #include "models/dflash2/drafter.h"
 #include "models/dspine/model.h"
 #include "models/expert_banks.h"
+#include "models/stq_experts.h"
 #include "models/expert_parallel.h"
 #include "models/inkling2/config.h"
 #include "models/qwen3_5/frontend/resources.h"
@@ -65,6 +66,7 @@ struct MoeWeights {
     // Expert parallelism: each rank's rows of the two banks (its experts), by rank.
     std::vector<WeightId> gate_up_shares, down_shares;
     std::optional<WeightId> gate_up_scale, down_scale;
+    std::optional<StqExpertUses> stq;
 };
 
 // The rotation of an input (ops/rotation/hadamard_mix.h): signs [k] and mix [blocks][blocks], FP32.
@@ -120,6 +122,7 @@ struct LayerWeights {
 
 struct TextWeights {
     WeightId token_embedding, output_head; // unset in a rotated model
+    std::optional<qwen3_5::RpbhUse> token_basis; // of an STQ token table
     WeightId embedding_norm, final_norm, output_mix;
     std::optional<RotatedTextWeights> rotated;
     std::vector<LayerWeights> layers;
@@ -254,6 +257,13 @@ public:
     [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
     [[nodiscard]] ops::WeightInput input(WeightId id) const;
+    [[nodiscard]] Weight token_table() const {
+        return qwen3_5::token_table(bound_, replicas_, weights_.token_embedding,
+                                    weights_.token_basis);
+    }
+    [[nodiscard]] RpbhInput rpbh_input(const qwen3_5::RpbhUse& basis, std::size_t rank) const {
+        return replicas_.rpbh_input(bound_, basis, rank);
+    }
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
     [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept {
@@ -270,6 +280,7 @@ private:
     TextConfig config_;
     TextWeights weights_;
     std::vector<BoundWeight> bound_;
+    qwen3_5::AuxiliaryReplicas replicas_; // of the STQ input bases
     FrontendResources resources_;
     InstanceInfo info_;
     ExpertResidency expert_residency_ = ExpertResidency::Device;

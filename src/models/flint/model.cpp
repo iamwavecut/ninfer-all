@@ -64,12 +64,7 @@ Model::Model(TextConfig config, TextWeights weights, std::vector<BoundWeight> bo
 Model::~Model() = default;
 
 ops::WeightInput Model::input(WeightId id) const {
-    const auto& parameter = weight(id);
-    if (parameter.uses.size() != 1) {
-        throw std::invalid_argument(parameter.name + ": a weight input needs exactly one use");
-    }
-    const auto& use = parameter.uses.front();
-    return ops::WeightInput{parameter.view, use.policy, use.activation_input_divisor};
+    return qwen3_5::matrix_input(bound_, replicas_, id);
 }
 
 std::vector<double> default_expert_split(const artifact::Reader& reader,
@@ -144,6 +139,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     const std::uint64_t h = config.hidden_size;
     TextWeights weights;
     weights.token_embedding = b.parameter("text/token_embedding", {config.vocab_size, h});
+    weights.token_basis     = b.table_basis("text/token_embedding", h);
     weights.output_head     = b.parameter("text/output_head", {config.vocab_size, h},
                                           {"text/final_hidden"});
     weights.final_norm      = b.direct("text/final_norm", {h}, QType::FP32);
@@ -223,6 +219,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             tail(b, *moe.down);
             tail(b, *moe.gate_up);
         }
+        moe.stq   = stq_expert_uses(b, m, m + "input", m + "product", h, w);
         layer.moe = moe;
         weights.layers.push_back(std::move(layer));
     }
@@ -252,6 +249,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     auto model = std::unique_ptr<Model>(new Model(std::move(config), std::move(weights),
                                                   std::move(bound), std::move(resources),
                                                   std::move(info), std::move(backing)));
+    model->replicas_         = qwen3_5::AuxiliaryReplicas(model->bound_, device);
     model->expert_residency_ = options.experts;
     model->expert_owners_    = std::move(owners);
     model->expert_banks_     = std::move(stored_experts).resolve(reader, model->backing_);

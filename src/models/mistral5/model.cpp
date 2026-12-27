@@ -4,6 +4,7 @@
 #include "core/weight_view.h"
 #include "models/expert_parallel.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
+#include "models/qwen3_5/load/bindings.h"
 
 #include <algorithm>
 #include <array>
@@ -30,8 +31,14 @@ namespace {
 template <class G>
 bool stored_tiles(const artifact::Reader& reader, const std::string& layer,
                   artifact::ObjectHandle w1, artifact::ObjectHandle w2) {
+    if (reader.geometry(w1).layout == QuantLayout::TrellisTiles) {
+        if (reader.geometry(w2).layout != QuantLayout::TrellisTiles) {
+            throw artifact::ArtifactError(layer + "experts/w1 and w2 need STQ rows both");
+        }
+        return false;
+    }
     if (reader.geometry(w1).layout != QuantLayout::GgufBlocks) {
-        throw artifact::ArtifactError(layer + "experts/w1 needs rows of ggml blocks");
+        throw artifact::ArtifactError(layer + "experts/w1 needs rows of ggml blocks or STQ rows");
     }
     if (reader.geometry(w2).layout == QuantLayout::GgufBlocks) { return false; }
     if (reader.geometry(w1).format != QType::GGUF_MXFP4) {
@@ -116,14 +123,40 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
     std::vector<std::pair<Weight*, artifact::ObjectHandle>> pending, pinned;
     std::vector<std::pair<Matrix*, artifact::ObjectHandle>> mxfp8;
     std::vector<std::pair<Matrix*, artifact::ParameterReference>> blocks;
+    // STQ matrices, whose Uses bring the RPBH tables of their input bases.
+    qwen3_5::loading::Bindings orbit(binder);
+    std::vector<std::pair<Matrix*, qwen3_5::WeightId>> stq;
     std::string component = "text/";
-    // A Matrix takes BF16 words plain, in 12 bits each or as MXFP8 rows, or ggml blocks on the
-    // device, a Weight the one format `type`. `on`: the device rank that holds the next matrices.
+    // The format of a parameter's first stored part.
+    const auto stored_format = [&](const std::string& name) -> std::optional<QType> {
+        const auto& bindings = reader.directory().bindings;
+        const auto found     = bindings.find(component + name);
+        if (found == bindings.end() || found->second.parts.empty()) { return std::nullopt; }
+        return reader.geometry(found->second.parts.front().object).format;
+    };
+    const auto is_stored_stq = [&](const std::string& name) {
+        const auto format = stored_format(name);
+        return format && is_stq(*format);
+    };
+    // A Matrix takes BF16 words plain, in 12 bits each or as MXFP8 rows, or ggml blocks or STQ rows
+    // on the device, a Weight the one format `type`. `on`: the device rank that holds the next
+    // matrices.
     int on    = 0;
     auto bind = [&](auto& slot, const std::string& name, artifact::Shape shape,
                     QType type                = QType::BF16,
                     artifact::Residency where = artifact::Residency::Device) {
         constexpr bool matrix = std::is_same_v<std::remove_reference_t<decltype(slot)>, Matrix>;
+        if constexpr (matrix) {
+            if (is_stored_stq(name)) {
+                const auto id = orbit.parameter(component + name, shape,
+                                                {component + name + "/input"}, {}, where);
+                if (on != 0) { orbit.place(id, std::size_t(on)); }
+                slot.values = std::int64_t(shape[0]) * shape[1];
+                slot.rank   = on;
+                stq.emplace_back(&slot, id);
+                return artifact::ParameterReference{};
+            }
+        }
         auto ref = binder.parameter(component + name, shape, where,
                                     matrix ? std::nullopt : std::optional(type));
         if (ref.binding.parts.size() != 1 || ref.binding.parts[0].begin != 0) {
@@ -153,8 +186,8 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
                 blocks.emplace_back(&slot, ref);
             } else if (!slot.coded && geometry.format != QType::BF16) {
                 throw artifact::ArtifactError(
-                    name + " needs BF16 words, plain, in 12 bits each or as MXFP8 rows, or ggml "
-                           "blocks");
+                    name + " needs BF16 words, plain, in 12 bits each or as MXFP8 rows, ggml "
+                           "blocks or STQ rows");
             }
             if (on != 0) {
                 binder.device_rank(object, std::size_t(on));
@@ -186,15 +219,36 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
         return format;
     };
     const auto table_format = block_format("tok_embeddings/weight");
-    const auto table        = bind(
-        out.embedding, "tok_embeddings/weight", {vocab, hidden}, table_format.value_or(QType::BF16),
-        host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
+    const auto table_where =
+        host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device;
+    artifact::ParameterReference table;
+    std::optional<qwen3_5::WeightId> stq_table;
+    std::optional<qwen3_5::RpbhUse> stq_table_basis;
+    if (is_stored_stq("tok_embeddings/weight")) {
+        const std::string name = component + "tok_embeddings/weight";
+        stq_table              = orbit.parameter(name, {vocab, hidden}, {}, {}, table_where);
+        stq_table_basis        = orbit.table_basis(name, hidden);
+        if (!stq_table_basis) {
+            throw artifact::ArtifactError(name + ": STQ rows need the tables of their basis");
+        }
+    } else {
+        table = bind(out.embedding, "tok_embeddings/weight", {vocab, hidden},
+                     table_format.value_or(QType::BF16), table_where);
+    }
     on = ranks_of.head;
     bind(out.head, "output/weight", {vocab, hidden});
     on = 0;
     bind(out.norm, "norm/weight", {hidden});
     bind(out.readout, "wide_residual_readout/read_logit", {3});
     std::vector<ExpertBankReferences> banks;
+
+    struct StqReferences {
+        int bank;
+        qwen3_5::RpbhUse up, down;
+        std::vector<qwen3_5::WeightId> w1, w2; // by device rank, of experts on the devices
+    };
+
+    std::vector<StqReferences> stq_banks;
     out.layers.reserve(count + 1);
     // Expert parallelism over the devices' own experts: each rank's experts of each MoE layer, the
     // MTP layer's in plain ranges (no profile counts its routes).
@@ -309,7 +363,37 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
                                                                 : artifact::Residency::Values;
         std::array<artifact::ObjectHandle, 2> stored_as;
         if constexpr (G::down_tiles) { binder.read_column_tiles(component + p + "experts/w2"); }
-        if (!out.owners.empty()) {
+        if (is_stored_stq(p + "experts/w1")) {
+            // Experts of several widths lie in several objects.
+            const std::string w1 = component + p + "experts/w1", w2 = component + p + "experts/w2";
+            const auto up   = orbit.input_basis(w1, w1 + "/input", latent),
+                       down = orbit.input_basis(w2, w2 + "/input", width);
+            if (!up || !down) {
+                throw artifact::ArtifactError(w1 + ": STQ experts need the tables of their "
+                                                   "input bases");
+            }
+            auto& bank = stq_banks.emplace_back(StqReferences{l.bank, *up, *down, {}, {}});
+            if (where != artifact::Residency::Device) {
+                banks.push_back({binder.parameter(w1, {experts * width, latent}, where),
+                                 binder.parameter(w2, {experts * latent, width}, where)});
+            } else if (out.owners.empty()) {
+                bank.w1.push_back(orbit.parameter(w1, {experts * width, latent}, {w1 + "/input"}));
+                bank.w2.push_back(orbit.parameter(w2, {experts * latent, width}, {w2 + "/input"}));
+            } else {
+                for (std::size_t r = 0; r < ranks; ++r) {
+                    const auto& held = out.owners[std::size_t(l.bank)][r];
+                    bank.w1.push_back(orbit.piece(w1, {experts * width, latent}, {w1 + "/input"},
+                                                  {}, r,
+                                                  qwen3_5::loading::expert_rows(held, width)));
+                    bank.w2.push_back(orbit.piece(w2, {experts * latent, width}, {w2 + "/input"},
+                                                  {}, r,
+                                                  qwen3_5::loading::expert_rows(held, latent)));
+                }
+            }
+            const auto& bindings = reader.directory().bindings;
+            stored_as            = {bindings.find(w1)->second.parts.front().object,
+                                    bindings.find(w2)->second.parts.front().object};
+        } else if (!out.owners.empty()) {
             // Each rank's rows of the two banks, expert after expert, on its own device.
             for (const auto& [name, rows, columns, second] :
                  {std::tuple{p + "experts/w1", std::uint64_t(width), std::uint64_t(latent), false},
@@ -406,6 +490,7 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
                               .input      = latent,
                               .gated      = false,
                               .down_tiles = G::down_tiles});
+    auto orbit_weights = std::move(orbit.weights);
     auto plan = std::move(binder).finish();
     if (placement == ExpertResidency::Host) {
         order_pinned_experts(plan, device, reader, "mistral5", stored.pieces(), pinning);
@@ -425,6 +510,46 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
             &out.blocks.emplace_back(native_weight(artifact::bind_view(reference, out.backing)));
     }
     for (const auto& [slot, id] : pinned) { *slot = out.backing.pinned_parent(id).data; }
+    if (!orbit_weights.empty()) {
+        out.stq_weights  = qwen3_5::loading::resolve_weights(std::move(orbit_weights), out.backing);
+        out.stq_tables   = qwen3_5::AuxiliaryReplicas(out.stq_weights, device);
+        const auto basis = [&](const qwen3_5::RpbhUse& use, std::size_t rank) {
+            return out.stq_tables.rpbh_input(out.stq_weights, use, rank);
+        };
+        const auto weight = [&](qwen3_5::WeightId id, const qwen3_5::RpbhUse& use) {
+            const auto& bound = out.stq_weights[id.index];
+            auto native       = native_weight(bound.view);
+            native.rpbh       = basis(use, bound.rank);
+            return native;
+        };
+        for (const auto& [matrix, id] : stq) {
+            const auto& uses = out.stq_weights[id.index].uses;
+            if (uses.size() != 1 || !uses.front().rpbh) {
+                throw artifact::ArtifactError(out.stq_weights[id.index].name +
+                                              ": STQ rows need the tables of their input's basis");
+            }
+            matrix->blocks = &out.blocks.emplace_back(weight(id, *uses.front().rpbh));
+            matrix->data   = matrix->blocks->qdata;
+        }
+        if (stq_table) { out.table = weight(*stq_table, *stq_table_basis); }
+        if (!stq_banks.empty()) { out.stq.resize(std::size_t(out.routed)); }
+        for (const auto& references : stq_banks) {
+            auto& bank = out.stq[std::size_t(references.bank)];
+            for (std::size_t r = 0; r < device.size(); ++r) {
+                // Every rank may serve host and disk experts, whose banks are bound to none.
+                out.stq_tables.add(out.stq_weights, references.up, r, device);
+                out.stq_tables.add(out.stq_weights, references.down, r, device);
+                bank.up_basis.push_back(basis(references.up, r));
+                bank.down_basis.push_back(basis(references.down, r));
+            }
+            for (const auto id : references.w1) {
+                bank.w1.push_back(out.stq_weights[id.index].view);
+            }
+            for (const auto id : references.w2) {
+                bank.w2.push_back(out.stq_weights[id.index].view);
+            }
+        }
+    }
     if (!out.owners.empty()) {
         out.pieces.assign(ranks, std::vector<Model::Piece>(std::size_t(out.routed)));
         for (const auto& [rank, bank, second, id] : pieces) {
@@ -439,7 +564,7 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
         for (auto& l : out.layers) { own(l); }
         if (out.mtp) { own(out.mtp->layer); }
     }
-    if (host_embedding) {
+    if (host_embedding && !stq_table) {
         out.embedding = out.backing.mapped_parent(table.binding.parts.front().object).data;
     }
     if (table_format) { out.table = native_weight(artifact::bind_view(table, out.backing)); }

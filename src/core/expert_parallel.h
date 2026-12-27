@@ -56,8 +56,8 @@ public:
     // `input_bytes` and `part_bytes`: the largest input and part of one call. `force_staged` takes
     // every rank for one on another card, so that a test runs the shared download on one card.
     // `graph_waits`: whether a graph that holds the calls also waits on the device for a host
-    // service while other branches of the pass stay open (Mistral 5 Nano's divided host and disk
-    // experts beside its weight read-ahead).
+    // service while other branches of the pass may stay open (the divided host and disk experts of
+    // Mistral 5 Nano, beside its weight read-ahead, and of Hy4-Flash).
     ExpertParallelExchange(const DeviceContext& context, std::size_t input_bytes,
                            std::size_t part_bytes, bool force_staged = false,
                            bool graph_waits = false);

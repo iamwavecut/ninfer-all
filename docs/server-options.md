@@ -1099,7 +1099,7 @@ Opt-in native adaptive video geometry for Qwen4/Flash-Next; bounded by the Visio
 
 **Default** graphs on
 
-Disable CUDA Graph decode; Gemma 4, Flint, DeepSeek-V4.1, Inkling 2, Mistral 5 Nano and Muse Glimmer then keep 256 MiB free for kernel loading instead of their 320 MiB graph reserve. Hy4-Flash decodes without graphs whenever its experts are in host memory or files.
+Disable CUDA Graph decode; Gemma 4, Flint, DeepSeek-V4.1, Inkling 2, Mistral 5 Nano, Muse Glimmer and Hy4-Flash with every expert on the GPU then keep 256 MiB free for kernel loading instead of their 320 MiB graph reserve.
 
 #### `--cuda-graph`
 
@@ -1331,6 +1331,14 @@ count and are never deleted.
 **Default** write-only
 
 Seed a new request's matching prefix from the disk tier.
+
+#### `--disk-kv-write`
+
+`--disk-kv-write` or `--no-disk-kv-write` · **Default** on
+
+`--no-disk-kv-write` keeps the disk tier read-only: `--disk-kv-restore`, which it needs, reads the
+files that are there, no file is written or deleted, and what leaves host memory is dropped. Use it
+for a drive whose writes slow other work down, or to share prepared files.
 
 #### `--disk-kv-directstorage`
 

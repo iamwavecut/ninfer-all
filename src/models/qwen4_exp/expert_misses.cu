@@ -798,6 +798,7 @@ struct ExpertMisses::Impl {
     // copy-engine copy, or with `kernel` a segment of the request's next copy kernel launch.
     void queue_copy(Rank& rank, bool kernel, void* target, const void* source, std::uint64_t bytes,
                     cudaMemcpyKind kind) {
+        if (bytes == 0) { return; } // the up bank of STQ experts
         if (!kernel) {
             if (source != nullptr) {
                 CUDA_CHECK(cudaMemcpyAsync(target, source, std::size_t(bytes), kind, rank.copies));

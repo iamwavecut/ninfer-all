@@ -539,6 +539,22 @@ int table_case(std::mt19937& rng, int rate, const Basis& b) {
     cuda_synchronize();
     const auto values = from_device<float>(out.p, filled.size());
     int failures      = 0;
+    if (b.k <= 8192 || basis.input.rounds == 1) { // the BF16 form gives the same rows
+        const DeviceBuffer words = to_device(std::vector<std::uint16_t>(filled.size(), 0x1234));
+        ops::detail::orbit_table_rows(
+            weight, static_cast<const std::int32_t*>(d_ids.p), std::int32_t(ids.size()),
+            static_cast<__nv_bfloat16*>(words.p), std::int64_t(stride), nullptr);
+        cuda_synchronize();
+        const auto held = from_device<std::uint16_t>(words.p, filled.size());
+        for (std::size_t i = 0; i < held.size(); ++i) {
+            const std::uint16_t want =
+                i % stride < std::size_t(b.k) ? f32_to_bf16(values[i]) : std::uint16_t(0x1234);
+            if (held[i] != want) {
+                std::cerr << label << ": the BF16 row differs at value " << i << '\n';
+                return failures + 1;
+            }
+        }
+    }
     for (std::size_t i = 0; i < ids.size(); ++i) {
         const auto* at = values.data() + i * stride;
         std::vector<double> want, got;
@@ -610,6 +626,9 @@ int decoded_rows(std::mt19937& rng) {
     failures += table_case(rng, 80, make_basis(rng, 3072, 1024, 1, 0));
     failures += table_case(rng, 32, make_basis(rng, 1536, 512, 2, 0));
     failures += table_case(rng, 102, make_basis(rng, 1536, 512, 1, 0));
+    // Wider than two copies of a row in 48 KiB of shared memory.
+    failures += table_case(rng, 80, make_basis(rng, 6656, 512, 2, 0));
+    failures += table_case(rng, 64, make_basis(rng, 12288, 4096, 1, 0));
     return failures;
 }
 

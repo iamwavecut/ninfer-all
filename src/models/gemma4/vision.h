@@ -66,6 +66,10 @@ private:
     void upload(std::size_t i, int slot, cudaStream_t stream) const;
     // A resident copy of `bytes` host bytes the tower owns.
     [[nodiscard]] const void* own(const void* host, std::size_t bytes);
+    [[nodiscard]] Weight own(const Weight& host);
+    // out = w x: BF16 values, or STQ rows by the format's own product.
+    static void linear(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& workspace,
+                       cudaStream_t stream);
 
     VisionConfig config_;
     std::uint32_t max_patches_ = 0;

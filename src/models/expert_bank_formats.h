@@ -2,15 +2,16 @@
 
 // The storage of one MoE block's routed experts: every expert's [gate; up] rows in one bank and its
 // down rows in another, or, where a GGUF stores gate and up rows in different formats, a bank of
-// each (`split`). A bank is in a GGUF block format or in BF16, or, for a family that sets
-// `takes_stq`, both banks in OrbitQuant's STQ. The blocks run on the integer kernels of their ggml
-// type, BF16 rows through ops::bf16_expert_rows, STQ rows through ops::stq_expert_rows. The members
-// are named as the families' layer plans use them.
+// each (`split`). A bank is in a GGUF block format or in BF16, or both banks are in OrbitQuant's
+// STQ. The blocks run on the integer kernels of their ggml type, BF16 rows through
+// ops::bf16_expert_rows, STQ rows through StqExperts. The members are named as the families' layer
+// plans use them.
 
 #include "core/qtype.h"
 #include "core/weight.h"
 #include "core/weight_view.h"
 #include "models/expert_banks.h"
+#include "models/stq_experts.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
 
@@ -18,6 +19,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -30,19 +32,18 @@ struct ExpertBankFormats {
     QType gate_up_format{}, up_format{}, down_format{};
     ops::gguf::GgmlType gate_up_type{}, up_type{}, down_type{}; // of the banks in blocks
     std::int64_t gate_up_row_bytes = 0, up_row_bytes = 0, down_row_bytes = 0;
-    bool split     = false;
-    bool takes_stq = false; // the family's products take STQ rows
+    bool split = false;
     // STQ banks, whose experts may differ in width: every expert's formats. The members above are
     // then the first expert's.
     std::vector<QType> stq_gate_up, stq_down;
+    std::vector<StqExperts> stq_banks; // by device: STQ banks' widths and input bases
 
-    // Throws for a format that is neither blocks nor BF16, nor STQ in both banks of a family that
-    // takes it.
+    // Throws for a format that is neither blocks nor BF16, nor STQ in both banks.
     void set_formats(QType gate_up_bank, QType up_bank, QType down_bank) {
         gate_up_format = gate_up_bank;
         up_format      = up_bank;
         down_format    = down_bank;
-        if (takes_stq && is_stq(gate_up_bank) && is_stq(up_bank) && is_stq(down_bank)) { return; }
+        if (is_stq(gate_up_bank) && is_stq(up_bank) && is_stq(down_bank)) { return; }
         if (gate_up_bank != QType::BF16) { gate_up_type = ops::detail::gguf_type(gate_up_bank); }
         if (up_bank != QType::BF16) { up_type = ops::detail::gguf_type(up_bank); }
         if (down_bank != QType::BF16) { down_type = ops::detail::gguf_type(down_bank); }
@@ -83,15 +84,31 @@ struct ExpertBankFormats {
         down_row_bytes    = row_bytes(down);
         split             = up != nullptr;
     }
-    // A bank in BF16: the block's calls keep BF16 activations and FP32 product rows.
     [[nodiscard]] bool bf16_experts() const {
         return gate_up_format == QType::BF16 || up_format == QType::BF16 ||
                down_format == QType::BF16;
     }
 
+    // A bank in BF16 or STQ: the block's calls keep BF16 activations and FP32 product rows.
+    [[nodiscard]] bool row_experts() const { return bf16_experts() || stq_experts(); }
+
     // Both banks in STQ: the pointer table then holds the [gate; up] norms, the down norms, the
     // [gate; up] tiles and the down tiles.
     [[nodiscard]] bool stq_experts() const { return is_stq(gate_up_format); }
+
+    // Adds the next device's side of STQ banks, whose formats are set (stq_expert_table, or
+    // set_banks of a delivery), on that device, which serves the experts [first, last).
+    void add_stq(const RpbhInput& gate_up_basis, const RpbhInput& down_basis, std::size_t first = 0,
+                 std::size_t last = std::numeric_limits<std::size_t>::max()) {
+        last = std::min(last, stq_gate_up.size());
+        if (first >= last) {
+            stq_banks.emplace_back();
+            return;
+        }
+        stq_banks.emplace_back(std::span(stq_gate_up).subspan(first, last - first),
+                               std::span(stq_down).subspan(first, last - first), gate_up_basis,
+                               down_basis);
+    }
 
     [[nodiscard]] std::size_t expert_bytes(int width, int hidden) const {
         return std::size_t(width) * std::size_t(gate_up_row_bytes + up_row_bytes) +
@@ -135,6 +152,7 @@ struct ExpertBankFormats {
 
     // Whether every bank has a matrix product for `width`-wide experts over `hidden` values.
     [[nodiscard]] bool experts_supported(int width, int hidden, bool nvfp4_a4) const {
+        if (stq_experts()) { return !stq_banks.empty() && !split; }
         for (const GateUp& bank : gate_up_products(width, 1)) {
             if (bank.format != QType::BF16 &&
                 !ops::gguf::moe_matrix_supported(bank.type, bank.rows, hidden, true, nvfp4_a4)) {

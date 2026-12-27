@@ -1,6 +1,6 @@
 // A wide prompt and the narrow calls after it must preserve every routed expert's contribution: as
-// the device cache of disk and host experts fills, and with the experts divided over ranks, whose
-// narrow calls are CUDA graphs:
+// the device cache of disk and host experts fills, and with the experts divided over ranks. The
+// narrow calls run without a CUDA graph, then from it:
 //   NINFER_HY4_FLASH_ARTIFACT        a .ninfer of the family (skipped without one)
 //   NINFER_HY4_FLASH_DEVICE_EXPERTS  also divide the experts: over these devices ("0,1,2,3"), or
 //                                    over two ranks of one with a single number

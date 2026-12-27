@@ -6,6 +6,7 @@
 // owning BF16 row multiplier. Output owns the physical row mapping so fused projections reuse the
 // same weight/decode mainloop without materializing a packed parent output.
 
+#include "ops/common/e4m3_pair.cuh"
 #include "ops/common/fp8_device.cuh"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
@@ -65,10 +66,10 @@ __device__ __forceinline__ Fp8CodePack<Values> load_fp8_codes(const std::uint8_t
     }
 }
 
-__device__ __forceinline__ float2 decode_fp8_e4m3x2(std::uint16_t storage) {
-    __nv_fp8x2_e4m3 value;
-    value.__x = storage;
-    return static_cast<float2>(value);
+// A pair of activations in the units that the weights of e4m3x2_to_float2_units leave out.
+__device__ __forceinline__ float2 fp8_activation_pair(std::uint32_t bits) {
+    const float2 value = bf16x2_bits_to_float2(bits);
+    return {value.x * kE4m3PerUnit, value.y * kE4m3PerUnit};
 }
 
 template <int Values, int Rows, int AccumulatorChains>
@@ -78,12 +79,12 @@ __device__ __forceinline__ void accumulate_rows(const Fp8CodePack<Values> (&code
     constexpr int kChainMask = AccumulatorChains - 1;
 #pragma unroll
     for (int pair = 0; pair < Values / 2; ++pair) {
-        const float2 activation = bf16x2_bits_to_float2(activation_pairs[pair]);
+        const float2 activation = fp8_activation_pair(activation_pairs[pair]);
 #pragma unroll
         for (int row = 0; row < Rows; ++row) {
             const std::uint32_t word   = codes[row].words[pair >> 1];
             const std::uint16_t packed = static_cast<std::uint16_t>(word >> ((pair & 1) * 16));
-            const float2 weight        = decode_fp8_e4m3x2(packed);
+            const float2 weight        = e4m3x2_to_float2_units(packed);
             accumulators[row][(2 * pair) & kChainMask] =
                 fmaf(weight.x, activation.x, accumulators[row][(2 * pair) & kChainMask]);
             accumulators[row][(2 * pair + 1) & kChainMask] =

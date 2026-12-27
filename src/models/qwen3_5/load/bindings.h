@@ -139,6 +139,9 @@ public:
     // that are streamed.
     [[nodiscard]] std::optional<RpbhUse> input_basis(const std::string& name,
                                                      const std::string& input, std::uint64_t width);
+    // The basis that the rows of token table `name` leave, `width` values wide: its Use
+    // text/token_row, which only an STQ table has.
+    [[nodiscard]] std::optional<RpbhUse> table_basis(const std::string& name, std::uint64_t width);
 
     // Requests that every stored object behind a parameter be materialized in `target` instead
     // (see artifact/transcode.h). Returns false, leaving the objects alone, when they already

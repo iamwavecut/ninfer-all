@@ -22,7 +22,9 @@ namespace ninfer::ops {
  * Q6 `[248320,5120]` or `[248320,2048]`, Q8 `[248320,2048]` or `[248320,5120]`, and FP8
  * `[248320,5120]`. Q4/Q6/Q8 scales are FP16; FP8 has one BF16 multiplier per
  * row and requires 4-byte-aligned output storage. `out` must not overlap `ids` or any table plane.
- * There is no workspace or persistent state side effect.
+ * An STQ table (16 x 16 trellis tiles with a BF16 norm a row) names the RPBH basis of its rows
+ * (Weight::rpbh), of at most 12288 values; its oracle decodes the codebook's values and turns the
+ * row back out of that basis. There is no workspace or persistent state side effect.
  */
 void embedding(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t stream);
 

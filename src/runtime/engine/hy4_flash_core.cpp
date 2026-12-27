@@ -2881,6 +2881,12 @@ struct Hy4FlashCore::Impl {
         CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint8_t*>(saved_logits.p) + std::size_t(r.slot) * bytes,
                                    static_cast<const std::uint8_t*>(source.data) + row * bytes, bytes,
                                    cudaMemcpyDeviceToDevice, instance.executor->head_stream()));
+        // The row came from a replayed graph that may wait on the device for the experts' host
+        // service. A kernel that loads at its first launch behind such a graph, in another
+        // request's prompt for example, never returns.
+        if (instance.model->expert_residency() != ExpertResidency::Device) {
+            CUDA_CHECK(ninfer::wait_for_stream(instance.executor->head_stream()));
+        }
         r.awaiting_sample  = true;
         r.awaiting_purpose = purpose;
     }

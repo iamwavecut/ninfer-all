@@ -26,7 +26,10 @@ void orbit_decode_rows(const Weight& w, std::int32_t group, std::int32_t first, 
 // to BF16 values.
 void orbit_table_rows(const Weight& table, const std::int32_t* ids, std::int32_t n, float* out,
                       std::int64_t stride, cudaStream_t stream);
-// Throws unless orbit_table_rows can run `table`: a row and its copy fit a block's shared memory.
+// The same rows in BF16 words, of a table of at most 8192 columns if its basis has two rounds.
+void orbit_table_rows(const Weight& table, const std::int32_t* ids, std::int32_t n,
+                      __nv_bfloat16* out, std::int64_t stride, cudaStream_t stream);
+// Throws unless orbit_table_rows can run `table`: a row fits a block's shared memory.
 void require_orbit_table(const Weight& table);
 
 } // namespace ninfer::ops::detail

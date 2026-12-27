@@ -4,7 +4,10 @@
 #include "core/weight.h"
 #include "core/weight_view.h"
 #include "models/inkling2/vision_kernels.h"
+#include "models/tower_matrix.h"
+#include "ninfer/ops/linear.h"
 #include "ninfer/ops/softmax_attention.h"
+#include "ninfer/ops/weight_input.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
 
@@ -89,21 +92,17 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches)
     const int big = int(config_.projection_hidden), text = int(config_.text_hidden_size);
     const auto matrix = [&](WeightId id, int n, int k) {
         const BoundWeight& bound = model.weight(id);
-        const QType format = contiguous_weight_region(bound.view).parent->geometry.format;
-        if (is_gguf(format)) {
-            const Weight weight = native_weight(bound.view);
+        const Weight weight      = ops::prepare_linear_weight(model.input(id)).weight;
+        if (is_gguf(weight.qtype)) {
             ops::detail::require_gguf(weight, bound.name.c_str());
-            if (weight.n != n || weight.k != k) {
-                throw std::invalid_argument(bound.name + ": stored rows differ from the tower's");
-            }
-            return Matrix{weight.qdata, n, k, format};
-        }
-        const Tensor tensor = weight_tensor(bound.view, {k, n});
-        if (tensor.dtype != DType::BF16) {
+        } else if (weight.qtype != QType::BF16 && !is_stq(weight.qtype)) {
             throw std::invalid_argument(bound.name +
-                                        ": the tower runs BF16 matrices or GGUF block rows");
+                                        ": the tower runs BF16, GGUF block or STQ matrices");
         }
-        return Matrix{tensor.data, n, k, QType::BF16};
+        if (weight.n != n || weight.k != k) {
+            throw std::invalid_argument(bound.name + ": stored rows differ from the tower's");
+        }
+        return weight;
     };
     patch_embedding_ = matrix(w.patch_embedding, h, int(config_.patch_features()));
     projector_up_    = matrix(w.projector_up, big, int(config_.merged_features()));
@@ -111,9 +110,7 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches)
     if (streamed_) {
         // The patch projection and the projector stay resident: copies, which the same cuBLAS
         // calls multiply as the resident tower does, so both give the same rows.
-        for (Matrix* m : {&patch_embedding_, &projector_up_, &projector_out_}) {
-            m->data = own(*m);
-        }
+        for (Weight* m : {&patch_embedding_, &projector_up_, &projector_out_}) { *m = own(*m); }
     }
     class_embedding_ = fp32(model, w.class_embedding, h);
     class_position_  = fp32(model, w.class_position, h);
@@ -146,9 +143,9 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches)
         // A slot holds the largest block.
         for (const Layer& layer : layers_) {
             std::size_t bytes = 0;
-            for (const Matrix* m :
+            for (const Weight* m :
                  {&layer.query, &layer.key, &layer.value, &layer.output, &layer.up, &layer.down}) {
-                bytes += round_up(m->bytes());
+                bytes += round_up(staged_bytes(*m));
             }
             slot_bytes_ = std::max(slot_bytes_, bytes);
         }
@@ -180,22 +177,26 @@ VisionTower::~VisionTower() {
     if (blas_ != nullptr) { cublasDestroy(blas_); }
 }
 
-const void* VisionTower::own(const Matrix& host) {
-    DeviceBuffer& buffer = owned_.emplace_back(host.bytes());
-    buffer.copy_from_host(host.data, host.bytes());
-    owned_bytes_ += host.bytes();
-    return buffer.p;
+Weight VisionTower::own(const Weight& host) {
+    DeviceBuffer& buffer = owned_.emplace_back(staged_bytes(host));
+    stage(host, buffer.p, nullptr);
+    CUDA_CHECK(cudaStreamSynchronize(nullptr));
+    owned_bytes_ += staged_bytes(host);
+    return ninfer::models::staged(host, buffer.p);
 }
 
 std::size_t VisionTower::workspace_bytes() const {
-    // A GGUF matrix's BF16 rows come on top of the phase that multiplies it.
+    // A GGUF matrix's BF16 rows and an STQ one's product come on top of the phase that multiplies it.
     std::size_t decoded = 0;
-    const auto add = [&](const Matrix& m) {
-        if (m.blocks()) { decoded = std::max(decoded, round_up(std::size_t(m.n) * m.k * 2)); }
+    const auto add = [&](const Weight& m) {
+        if (is_gguf(m.qtype)) {
+            decoded = std::max(decoded, round_up(std::size_t(m.n) * m.k * 2));
+        }
+        decoded = std::max(decoded, round_up(stq_product_bytes(m, max_patches_ + 1)));
     };
-    for (const Matrix* m : {&patch_embedding_, &projector_up_, &projector_out_}) { add(*m); }
+    for (const Weight* m : {&patch_embedding_, &projector_up_, &projector_out_}) { add(*m); }
     for (const Layer& layer : layers_) {
-        for (const Matrix* m :
+        for (const Weight* m :
              {&layer.query, &layer.key, &layer.value, &layer.output, &layer.up, &layer.down}) {
             add(*m);
         }
@@ -203,17 +204,21 @@ std::size_t VisionTower::workspace_bytes() const {
     return scratch_bytes(config_, max_patches_) + decoded + (std::size_t(4) << 20);
 }
 
-void VisionTower::gemm(const __nv_bfloat16* x, int tokens, const Matrix& w, float* out, int ldc,
+void VisionTower::gemm(const __nv_bfloat16* x, int tokens, const Weight& w, float* out, int ldc,
                        WorkspaceArena& workspace, cudaStream_t stream) const {
+    if (is_stq(w.qtype)) {
+        stq_product(x, tokens, w, out, ldc, workspace, stream);
+        return;
+    }
     auto decode_scope = workspace.scope();
-    const void* rows  = w.data;
-    if (w.blocks()) {
+    const void* rows  = w.qdata;
+    if (is_gguf(w.qtype)) {
         // GGUF rows decode to BF16 and multiply as a BF16 matrix does, so the input stays BF16:
         // ggml's q8_1 input (the GGUF product's) moved the tower's rows by 2.7% RMS.
         auto* decoded = static_cast<__nv_bfloat16*>(
             workspace.alloc_bytes(std::size_t(w.n) * w.k * 2).data);
-        ops::gguf::dequantize_rows(ops::detail::gguf_type(w.format), w.data,
-                                   std::int64_t(w.row_bytes()), w.k, nullptr, w.n, decoded, w.k,
+        ops::gguf::dequantize_rows(ops::detail::gguf_type(w.qtype), w.qdata,
+                                   ops::detail::row_bytes(w), w.k, nullptr, w.n, decoded, w.k,
                                    stream);
         rows = decoded;
     }
@@ -228,9 +233,10 @@ void VisionTower::gemm(const __nv_bfloat16* x, int tokens, const Matrix& w, floa
 VisionTower::Layer VisionTower::staged(std::size_t i, int slot) const {
     Layer layer  = layers_[i];
     auto* cursor = static_cast<std::byte*>(slots_[slot].p);
-    for (Matrix* m : {&layer.query, &layer.key, &layer.value, &layer.output, &layer.up, &layer.down}) {
-        m->data = cursor;
-        cursor += round_up(m->bytes());
+    for (Weight* m :
+         {&layer.query, &layer.key, &layer.value, &layer.output, &layer.up, &layer.down}) {
+        *m = ninfer::models::staged(*m, cursor);
+        cursor += round_up(staged_bytes(*m));
     }
     return layer;
 }
@@ -240,11 +246,10 @@ void VisionTower::upload(std::size_t i, int slot) const {
     CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, used_[slot]));
     const Layer& from = layers_[i];
     const Layer to    = staged(i, slot);
-    const Matrix* src[] = {&from.query, &from.key, &from.value, &from.output, &from.up, &from.down};
-    const Matrix* dst[] = {&to.query, &to.key, &to.value, &to.output, &to.up, &to.down};
+    const Weight* src[] = {&from.query, &from.key, &from.value, &from.output, &from.up, &from.down};
+    const Weight* dst[] = {&to.query, &to.key, &to.value, &to.output, &to.up, &to.down};
     for (int m = 0; m < 6; ++m) {
-        CUDA_CHECK(cudaMemcpyAsync(const_cast<void*>(dst[m]->data), src[m]->data, src[m]->bytes(),
-                                   cudaMemcpyHostToDevice, copy_stream_));
+        stage(*src[m], const_cast<void*>(dst[m]->qdata), copy_stream_);
     }
     CUDA_CHECK(cudaEventRecord(copied_[slot], copy_stream_));
 }

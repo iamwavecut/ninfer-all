@@ -126,12 +126,7 @@ Model::Model(TextConfig config, TextWeights weights, std::vector<BoundWeight> bo
 Model::~Model() = default;
 
 ops::WeightInput Model::input(WeightId id) const {
-    const auto& parameter = weight(id);
-    if (parameter.uses.size() != 1) {
-        throw std::invalid_argument(parameter.name + ": a weight input needs exactly one use");
-    }
-    const auto& use = parameter.uses.front();
-    return ops::WeightInput{parameter.view, use.policy, use.activation_input_divisor};
+    return qwen3_5::matrix_input(bound_, replicas_, id);
 }
 
 bool has_dspark(const artifact::Reader& reader) {
@@ -184,6 +179,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     const std::uint64_t hc = config.hc_mult;
     TextWeights weights;
     weights.token_embedding = b.parameter("text/token_embedding", {config.vocab_size, h});
+    weights.token_basis     = b.table_basis("text/token_embedding", h);
     weights.output_head     = b.parameter("text/output_head", {config.vocab_size, h},
                                           {"text/final_hidden"});
     weights.final_norm      = b.direct("text/final_norm", {h}, QType::FP32);
@@ -267,6 +263,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             tail(b, *layer.moe.gate_up);
             if (split) { tail(b, *layer.moe.up); }
         }
+        layer.moe.stq = stq_expert_uses(b, m, m + "input", m + "product", h, w);
     };
     for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
         const std::string p = "text/layers/" + std::to_string(i) + "/";
@@ -293,6 +290,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                            : artifact::Residency::Values;
             expert_references.push_back(
                 expert_bank_references(binder, m, m + "input", m + "product", e, w, h, residency));
+            layer.moe.stq = stq_expert_uses(b, m, m + "input", m + "product", h, w);
         } else {
             resident_experts(layer, p, e);
         }
@@ -396,9 +394,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         const auto residency = options.vision == VisionPlacement::Pinned
                                    ? artifact::Residency::Pinned : artifact::Residency::Device;
         const std::uint64_t vh = vc.hidden_size, vw = vc.intermediate_size;
+        // BF16 matrices or STQ rows; the tower checks which.
         const auto matrix = [&](const std::string& name, artifact::Shape shape,
                                 const std::string& input) {
-            return b.parameter(name, std::move(shape), {input}, QType::BF16, residency);
+            return b.parameter(name, std::move(shape), {input}, std::nullopt, residency);
         };
         const auto vector = [&](const std::string& name, std::uint64_t n) {
             return b.direct(name, {n}, QType::FP32);
@@ -466,6 +465,16 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->vision_           = std::move(vision_weights);
     model->vision_placement_ = options.vision;
     model->expert_residency_ = options.experts;
+    model->replicas_         = qwen3_5::AuxiliaryReplicas(model->bound_, device);
+    // Every rank may serve host and disk experts, whose banks are bound to none.
+    for (std::size_t r = 1; offload && r < device.size(); ++r) {
+        for (const LayerWeights& layer : model->weights_.layers) {
+            if (!layer.moe.stq) { continue; }
+            for (const auto* basis : {&layer.moe.stq->gate_up, &layer.moe.stq->down}) {
+                model->replicas_.add(model->bound_, *basis, r, device);
+            }
+        }
+    }
     model->expert_banks_     = std::move(stored_experts).resolve(reader, model->backing_);
     if (options.experts == ExpertResidency::Disk || model->expert_file_bytes() > 0) {
         for (const auto& file : reader.directory().files) {

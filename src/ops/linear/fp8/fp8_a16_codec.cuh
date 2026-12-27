@@ -2,9 +2,10 @@
 
 // Exact E4M3-to-BF16 operand widening shared by the small-T and GEMM A16 routes.
 
+#include "ops/common/e4m3_pair.cuh"
+
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#include <cuda_fp8.h>
 
 #include <cstdint>
 
@@ -30,13 +31,9 @@ __device__ __forceinline__ unsigned fp8_e4m3x2_to_bf16x2_bits(unsigned packed) {
     asm("cvt.rn.bf16x2.e4m3x2 %0, %1;" : "=r"(result) : "h"(static_cast<std::uint16_t>(packed)));
     return result;
 #else
-    __nv_fp8x2_e4m3 fp8;
-    fp8.__x                 = static_cast<std::uint16_t>(packed);
-    const __half2 half_pair = static_cast<__half2>(fp8);
-    Fp8A16PairBits result;
-    result.pair = __halves2bfloat162(__nv_bfloat16(__low2half(half_pair)),
-                                     __nv_bfloat16(__high2half(half_pair)));
-    return result.bits;
+    // At most four significant bits: the BF16s are the upper halves of the FP32s.
+    const float2 value = e4m3x2_to_float2(static_cast<std::uint16_t>(packed));
+    return __byte_perm(__float_as_uint(value.x), __float_as_uint(value.y), 0x7632u);
 #endif
 }
 

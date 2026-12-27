@@ -30,10 +30,11 @@ from .edge0 import Edge0Pack, with_latent_moe
 from .recipe import Recipe
 from .sources.gguf import GGUFFile, open_gguf
 from .sources.lora import LoraSource
-from .sources.orbitquant import ExpertPack
+from .sources.orbitquant import ExpertPack, StqFolder
 from .sources.safetensors import SafetensorsSource
 from .gguf_blocks import RECIPES as GGUF_RECIPES
 from .orbitquant import RECIPES as ORBITQUANT_RECIPES
+from .orbitquant import add_orbitquant
 from .gemma4 import ARCHITECTURES as GEMMA4_ARCHITECTURES
 from .gemma4 import RECIPES as GEMMA4_RECIPES
 from .gemma4 import build_model as build_gemma4
@@ -251,7 +252,8 @@ def main(argv=None):
         "routed experts of an OrbitQuant calibration in place of the GGUF's, or orbitquant=FOLDER, "
         "a calibration of the whole text model and its table without a GGUF, and with either "
         "dfly2=PATH, the model's draft layers (a safetensors file, OrbitQuant's among them, or the "
-        "checkpoint's folder)",
+        "checkpoint's folder); with every other recipe orbitquant=FOLDER, STQ matrices and routed "
+        "experts under the artifact's names, which take the place of what the recipe gives them",
     )
     parser.add_argument(
         "--components",
@@ -345,14 +347,46 @@ def main(argv=None):
     if "base" in paths:
         raise ValueError("select the base source with --model")
     overrides = _pairs(args.resource, "resource")
+    # STQ matrices take the place of what any recipe gives them. Hy4-Flash's own recipe reads a
+    # folder of all its tensors instead.
+    stq = None if args.recipe in HY4_FLASH_ORBITQUANT_RECIPES else paths.pop("orbitquant", None)
     with ExitStack() as stack:
+        folder = None if stq is None else stack.enter_context(StqFolder(stq))
+
+        def configure(model, recipe, sources, *, proposal=False, **options):
+            _function(args.recipe)(model, recipe, sources, **options)
+            if folder is not None:
+                add_orbitquant(recipe, folder)
+            if proposal:
+                add_official_proposal(recipe, ranking=args.ranking, rows=args.proposal_rows)
+            if args.override:
+                _function(args.override)(model, recipe, sources)
+
+        def progress(index, total, job):
+            label = job.parameters[0]
+            if len(job.parameters) > 1:
+                label += f" (+{len(job.parameters)-1})"
+            print(f"[{index+1}/{total}] {label}: {job.spec.format} {job.spec.shape}", flush=True)
+
+        def write(model, recipe, sources, *, check=None, **provenance):
+            if folder is not None:
+                sources = {**sources, "orbitquant": {"path": str(stq)}}
+            report = convert(
+                model, recipe, args.out, name=args.name,
+                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
+                            "sources": sources, **provenance},
+                device=args.device, rows_per_chunk=args.rows_per_chunk,
+                max_file_bytes=args.max_file_bytes, artifact_version=args.artifact_version,
+                progress=progress, check=check)
+            print(describe(report), flush=True)
+
         if args.recipe in ("mistral5_mxfp4", "mistral5_gguf"):
             from . import mistral5
 
             if (overrides or args.layers or args.proposal or args.components or
                     args.override or args.ngram_sha256 or args.loop_passes):
-                raise ValueError("Mistral 5 converts text, vision and MTP from --model FOLDER, or "
-                                 "with mistral5_gguf from its --source files")
+                raise ValueError("Mistral 5 converts text, vision and MTP from --model FOLDER, with "
+                                 "mistral5_gguf also from --source files")
             if args.recipe == "mistral5_gguf":
                 if "gguf" not in paths or set(paths) - {"gguf", "mtp", "mmproj"}:
                     raise ValueError("mistral5_gguf reads --source gguf=FILE and optionally "
@@ -361,19 +395,16 @@ def main(argv=None):
                 model = mistral5.build_gguf_model(args.model, **files)
             else:
                 if paths:
-                    raise ValueError("mistral5_mxfp4 reads --model FOLDER alone")
+                    raise ValueError("mistral5_mxfp4 reads --model FOLDER, and no other --source but "
+                                     "orbitquant=FOLDER")
                 index = args.model / "consolidated.safetensors.index.json"
                 model = mistral5.build_model(stack.enter_context(SafetensorsSource(index)))
             recipe = Recipe(model)
             mistral5.configure(model, recipe)
-            report = convert(
-                model, recipe, args.out, name=args.name,
-                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe},
-                device=args.device, rows_per_chunk=args.rows_per_chunk,
-                max_file_bytes=args.max_file_bytes, artifact_version=args.artifact_version,
-                progress=lambda i, total, job: print(
-                    f"[{i+1}/{total}] {job.parameters[0]} {job.spec.format}", flush=True))
-            print(describe(report), flush=True)
+            if folder is not None:
+                add_orbitquant(recipe, folder)
+            write(model, recipe, {"base": {"path": str(args.model)}} |
+                  {name: {"path": str(path)} for name, path in paths.items()})
             return
         if args.model.is_dir() and is_dexter(args.model):
             if set(paths) - {"moments"} or overrides or args.layers or args.proposal or \
@@ -388,22 +419,9 @@ def main(argv=None):
                                         for name, path in paths.items()}
             model = build_dexter(args.model, base, statistics, sources.get("moments"))
             recipe = Recipe(model)
-            _function(args.recipe)(model, recipe, sources)
-            if args.override:
-                _function(args.override)(model, recipe, sources)
-            report = convert(
-                model, recipe, args.out, name=args.name,
-                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
-                            "sources": {"base": {"path": str(args.model)}} |
-                            {name: {"path": str(path)} for name, path in paths.items()}},
-                device=args.device, rows_per_chunk=args.rows_per_chunk,
-                max_file_bytes=args.max_file_bytes,
-                artifact_version=args.artifact_version,
-                progress=lambda index, total, job: print(
-                    f"[{index+1}/{total}] {job.parameters[0]}"
-                    + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
-                    + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(describe(report), flush=True)
+            configure(model, recipe, sources)
+            write(model, recipe, {"base": {"path": str(args.model)}} |
+                  {name: {"path": str(path)} for name, path in paths.items()})
             return
         base = stack.enter_context(SafetensorsSource(args.model))
         architectures = base.config.get("architectures") or [None]
@@ -424,7 +442,7 @@ def main(argv=None):
         if is_dmtp(base.config) or is_dspine(base.config):
             dmtp = is_dmtp(base.config)
             component = "dmtp" if dmtp else "dspine"
-            if (paths or overrides or args.layers or args.proposal
+            if (paths or folder is not None or overrides or args.layers or args.proposal
                     or (args.components or component) != component):
                 raise ValueError(f"The {component} drafter converts alone with --model DRAFTER "
                                  f"--recipe {component}_bf16. Load it with --draft-model")
@@ -436,18 +454,7 @@ def main(argv=None):
                 _function(args.recipe)(model, recipe, {"base": base})
                 if args.override:
                     _function(args.override)(model, recipe, {"base": base})
-            report = convert(
-                model, recipe, args.out, name=args.name,
-                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
-                            "sources": {"base": {"path": str(args.model)}}},
-                device=args.device, rows_per_chunk=args.rows_per_chunk,
-                max_file_bytes=args.max_file_bytes,
-                artifact_version=args.artifact_version,
-                progress=lambda index, total, job: print(
-                    f"[{index+1}/{total}] {job.parameters[0]}"
-                    + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
-                    + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(describe(report), flush=True)
+            write(model, recipe, {"base": {"path": str(args.model)}})
             return
         flash_next = architectures[0] in QWEN4_EXP_ARCHITECTURES
         gemma4 = architectures[0] in GEMMA4_ARCHITECTURES
@@ -456,7 +463,8 @@ def main(argv=None):
             components = tuple((args.components or "text,engram").split(","))
             if components == ("loop",):
                 # A loop adapter overlay: kforge's sushi export of Looped DeepSeek-V4.1-Flash.
-                if set(paths) != {"loop"} or not Path(paths["loop"]).is_dir() or \
+                if set(paths) != {"loop"} or folder is not None or \
+                        not Path(paths["loop"]).is_dir() or \
                         args.recipe != "loop_adapter":
                     raise ValueError("a DeepSeek-V4.1 loop adapter overlay converts with --recipe "
                                      "loop_adapter --components loop --source loop=DIR, DIR the "
@@ -470,18 +478,8 @@ def main(argv=None):
                     cd_reference="first" if args.loop_cd_ref == "first" else "previous")
                 recipe = Recipe(model)
                 _function(args.recipe)(model, recipe, {"base": base})
-                report = convert(
-                    model, recipe, args.out, name=args.name,
-                    provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
-                                "sources": {"base": {"path": str(args.model)},
-                                            "loop": {"path": str(paths["loop"])}}},
-                    device=args.device, rows_per_chunk=args.rows_per_chunk,
-                    max_file_bytes=args.max_file_bytes,
-                    artifact_version=args.artifact_version,
-                    progress=lambda index, total, job: print(
-                        f"[{index+1}/{total}] {job.parameters[0]}: {job.spec.format} "
-                        f"{job.spec.shape}", flush=True))
-                print(describe(report), flush=True)
+                write(model, recipe, {"base": {"path": str(args.model)},
+                      "loop": {"path": str(paths["loop"])}})
                 return
             if args.loop_passes or args.loop_cd_omega is not None or args.loop_cd_ref:
                 raise ValueError("--loop-passes, --loop-cd-omega and --loop-cd-ref set a "
@@ -526,26 +524,13 @@ def main(argv=None):
                                 | ({"gguf": gguf} if gguf is not None else {})
                                 | ({"dspark": dspark} if dspark is not None else {})
                                 | ({"vision": vision} if vision is not None else {}))
-            _function(args.recipe)(model, recipe, deepseek_sources)
-            if args.override:
-                _function(args.override)(model, recipe, deepseek_sources)
+            configure(model, recipe, deepseek_sources)
             source_paths = {"base": {"path": str(args.model)},
                             "engram": {"path": str(paths["engram"])}}
             for name in ("gguf", "dspark", "vision", "bias_vl", "edit"):
                 if name in paths:
                     source_paths[name] = {"path": str(paths[name])}
-            report = convert(
-                model, recipe, args.out, name=args.name,
-                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
-                            "sources": source_paths},
-                device=args.device, rows_per_chunk=args.rows_per_chunk,
-                max_file_bytes=args.max_file_bytes,
-                artifact_version=args.artifact_version,
-                progress=lambda index, total, job: print(
-                    f"[{index+1}/{total}] {job.parameters[0]}"
-                    + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
-                    + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(describe(report), flush=True)
+            write(model, recipe, source_paths)
             return
         if architectures[0] in HY4_FLASH_ARCHITECTURES:
             components = tuple((args.components or "text,engram").split(","))
@@ -579,25 +564,12 @@ def main(argv=None):
                            | ({"engram": engram} if engram is not None else {})
                            | ({"experts": experts} if experts is not None else {})
                            | ({"dfly2": dfly2} if dfly2 is not None else {}))
-            _function(args.recipe)(model, recipe, hy4_sources)
-            if args.override:
-                _function(args.override)(model, recipe, hy4_sources)
+            configure(model, recipe, hy4_sources)
             source_paths = {"base": {"path": str(args.model)}}
             for name in ("gguf", "engram", "experts", "orbitquant", "dfly2"):
                 if name in paths:
                     source_paths[name] = {"path": str(paths[name])}
-            report = convert(
-                model, recipe, args.out, name=args.name,
-                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
-                            "sources": source_paths},
-                device=args.device, rows_per_chunk=args.rows_per_chunk,
-                max_file_bytes=args.max_file_bytes,
-                artifact_version=args.artifact_version,
-                progress=lambda index, total, job: print(
-                    f"[{index+1}/{total}] {job.parameters[0]}"
-                    + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
-                    + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(describe(report), flush=True)
+            write(model, recipe, source_paths)
             return
         if architectures[0] in NEUTRINO2_ARCHITECTURES:
             wanted = (args.components or "text").split(",")
@@ -626,24 +598,11 @@ def main(argv=None):
                                     **opened)
             recipe = Recipe(model)
             neutrino_sources = {"base": base, "weights": weights} | opened
-            _function(args.recipe)(model, recipe, neutrino_sources)
-            if args.override:
-                _function(args.override)(model, recipe, neutrino_sources)
-            report = convert(
-                model, recipe, args.out, name=args.name,
-                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
-                            "sources": {"base": {"path": str(args.model)},
-                                        "weights": {"path": str(stored)}}
-                            | {name: {"path": str(paths[name])}
-                               for name in ("inkling", *sorted(extras)) if name in paths}},
-                device=args.device, rows_per_chunk=args.rows_per_chunk,
-                max_file_bytes=args.max_file_bytes,
-                artifact_version=args.artifact_version,
-                progress=lambda index, total, job: print(
-                    f"[{index+1}/{total}] {job.parameters[0]}"
-                    + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
-                    + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(describe(report), flush=True)
+            configure(model, recipe, neutrino_sources)
+            write(model, recipe, {"base": {"path": str(args.model)},
+                  "weights": {"path": str(stored)}}
+                  | {name: {"path": str(paths[name])}
+                  for name in ("inkling", *sorted(extras)) if name in paths})
             return
         if architectures[0] in INKLING2_ARCHITECTURES:
             wanted = (args.components or "text").split(",")
@@ -668,26 +627,13 @@ def main(argv=None):
             inkling_sources = ({"base": base, "gguf": gguf} | ({"vision": vision} if vision else {})
                                | ({"dspark": dspark} if dspark else {})
                                | ({"dflash2": dflash2} if dflash2 else {}))
-            _function(args.recipe)(model, recipe, inkling_sources)
-            if args.override:
-                _function(args.override)(model, recipe, inkling_sources)
+            configure(model, recipe, inkling_sources)
             source_paths = {"base": {"path": str(args.model)},
                             "gguf": {"path": str(paths["gguf"])}}
             for name in ("vision", "dspark", "dflash2"):
                 if name in paths:
                     source_paths[name] = {"path": str(paths[name])}
-            report = convert(
-                model, recipe, args.out, name=args.name,
-                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
-                            "sources": source_paths},
-                device=args.device, rows_per_chunk=args.rows_per_chunk,
-                max_file_bytes=args.max_file_bytes,
-                artifact_version=args.artifact_version,
-                progress=lambda index, total, job: print(
-                    f"[{index+1}/{total}] {job.parameters[0]}"
-                    + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
-                    + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(describe(report), flush=True)
+            write(model, recipe, source_paths)
             return
         if architectures[0] in MUSE_GLIMMER_ARCHITECTURES:
             wanted = (args.components or "text").split(",")
@@ -715,25 +661,12 @@ def main(argv=None):
             muse_sources = ({"base": base} | ({"dflash2": dflash2} if dflash2 else {})
                             | ({"ablation": ablation} if ablation else {})
                             | ({"gguf": gguf} if gguf else {}))
-            _function(args.recipe)(model, recipe, muse_sources)
-            if args.override:
-                _function(args.override)(model, recipe, muse_sources)
+            configure(model, recipe, muse_sources)
             source_paths = {"base": {"path": str(args.model)}}
             for name in ("gguf", "dflash2", "ablation"):
                 if name in paths:
                     source_paths[name] = {"path": str(paths[name])}
-            report = convert(
-                model, recipe, args.out, name=args.name,
-                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
-                            "sources": source_paths},
-                device=args.device, rows_per_chunk=args.rows_per_chunk,
-                max_file_bytes=args.max_file_bytes,
-                artifact_version=args.artifact_version,
-                progress=lambda index, total, job: print(
-                    f"[{index+1}/{total}] {job.parameters[0]}"
-                    + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
-                    + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(describe(report), flush=True)
+            write(model, recipe, source_paths)
             return
         if flint:
             if "gguf" not in paths or args.layers or (args.components or "text") != "text":
@@ -742,22 +675,9 @@ def main(argv=None):
             model = build_flint(base, gguf, resource_overrides=overrides)
             recipe = Recipe(model)
             flint_sources = {"base": base, "gguf": gguf}
-            _function(args.recipe)(model, recipe, flint_sources)
-            if args.override:
-                _function(args.override)(model, recipe, flint_sources)
-            report = convert(
-                model, recipe, args.out, name=args.name,
-                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
-                            "sources": {"base": {"path": str(args.model)},
-                                        "gguf": {"path": str(paths["gguf"])}}},
-                device=args.device, rows_per_chunk=args.rows_per_chunk,
-                max_file_bytes=args.max_file_bytes,
-                artifact_version=args.artifact_version,
-                progress=lambda index, total, job: print(
-                    f"[{index+1}/{total}] {job.parameters[0]}"
-                    + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
-                    + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(describe(report), flush=True)
+            configure(model, recipe, flint_sources)
+            write(model, recipe, {"base": {"path": str(args.model)},
+                  "gguf": {"path": str(paths["gguf"])}})
             return
         if gemma4:
             wanted = (args.components or "text").split(",")
@@ -782,26 +702,13 @@ def main(argv=None):
             recipe = Recipe(model)
             gemma_sources = ({"base": base, "gguf": gguf} | ({"mtp": mtp} if mtp else {})
                              | ({"vision": vision} if vision else {}) | drafters)
-            _function(args.recipe)(model, recipe, gemma_sources)
-            if args.override:
-                _function(args.override)(model, recipe, gemma_sources)
+            configure(model, recipe, gemma_sources)
             source_paths = {"base": {"path": str(args.model)},
                             "gguf": {"path": str(paths["gguf"])}}
             for name in optional:
                 if name in paths:
                     source_paths[name] = {"path": str(paths[name])}
-            report = convert(
-                model, recipe, args.out, name=args.name,
-                provenance={"converter": f"ninfer-v{args.artifact_version}", "recipe": args.recipe,
-                            "sources": source_paths, "resource_edits": model.resource_edits},
-                device=args.device, rows_per_chunk=args.rows_per_chunk,
-                max_file_bytes=args.max_file_bytes,
-                artifact_version=args.artifact_version,
-                progress=lambda index, total, job: print(
-                    f"[{index+1}/{total}] {job.parameters[0]}"
-                    + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
-                    + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(describe(report), flush=True)
+            write(model, recipe, source_paths, resource_edits=model.resource_edits)
             return
         if args.layers is not None and not flash_next:
             raise ValueError("--layers is implemented for Qwen3.8-Flash-Next and dense Qwen4")
@@ -875,14 +782,8 @@ def main(argv=None):
         if model.overlay and args.proposal:
             raise ValueError("--proposal belongs to the text component, which an overlay lacks")
         recipe = Recipe(model)
-        if args.recipe == "qwen3_8_flash_next_gguf_preserve":
-            _function(args.recipe)(model, recipe, sources, compat_bf16=args.compat_bf16)
-        else:
-            _function(args.recipe)(model, recipe, sources)
-        if args.proposal:
-            add_official_proposal(recipe, ranking=args.ranking, rows=args.proposal_rows)
-        if args.override:
-            _function(args.override)(model, recipe, sources)
+        configure(model, recipe, sources, proposal=args.proposal, **({"compat_bf16": args.compat_bf16}
+                  if args.recipe == "qwen3_8_flash_next_gguf_preserve" else {}))
 
         if args.ngram_sha256 is not None:
             expected = args.ngram_sha256.lower()
@@ -890,23 +791,7 @@ def main(argv=None):
             if actual != expected:
                 raise ValueError(f"n-gram table SHA-256 mismatch: expected {expected}, got {actual}")
 
-        def progress(index, total, job):
-            label = job.parameters[0]
-            if len(job.parameters) > 1:
-                label += f" (+{len(job.parameters)-1})"
-            print(
-                f"[{index+1}/{total}] {label}: {job.spec.format} {job.spec.shape}",
-                flush=True,
-            )
-
-        provenance = {
-            "converter": f"ninfer-v{args.artifact_version}",
-            "recipe": args.recipe,
-            "sources": sources.provenance(),
-        }
-        if adapter is not None:
-            provenance["sources"]["lora"] = {"path": str(adapter.adapter_path),
-                                             "updated_tensors": len(adapter.updated)}
+        provenance = {}
         if args.compat_bf16:
             provenance["compat_bf16"] = True
         if args.override:
@@ -915,20 +800,12 @@ def main(argv=None):
             provenance["source_layers"] = list(model.source_layers)
         if args.proposal:
             provenance["ranking"] = str(args.ranking)
-        report = convert(
-            model,
-            recipe,
-            args.out,
-            name=args.name,
-            provenance=provenance,
-            device=args.device,
-            rows_per_chunk=args.rows_per_chunk,
-            max_file_bytes=args.max_file_bytes,
-            artifact_version=args.artifact_version,
-            progress=progress,
-            check=None if adapter is None else adapter.require_read,
-        )
-        print(describe(report), flush=True)
+        used = sources.provenance()
+        if adapter is not None:
+            used["lora"] = {"path": str(adapter.adapter_path),
+                            "updated_tensors": len(adapter.updated)}
+        write(model, recipe, used, check=None if adapter is None else adapter.require_read,
+              **provenance)
         if adapter is not None:
             print(f"{len(adapter.updated)} tensors updated by the LoRA adapter", flush=True)
 

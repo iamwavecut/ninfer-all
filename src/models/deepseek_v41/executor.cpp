@@ -60,6 +60,7 @@ namespace ninfer::models::deepseek_v41 {
 namespace {
 
 namespace gguf = ops::gguf;
+using ops::detail::row_bytes;
 
 constexpr std::size_t kAlign = 256;
 constexpr int kLatent        = 512; // the attention latent: key and value of every head
@@ -128,9 +129,9 @@ ops::stq::Matrices stq_matrices(const Model& model, const StqWeights& w, int k, 
 
 Weight matrix(const Model& model, WeightId id) {
     const Weight w = ops::prepare_linear_weight(model.input(id)).weight;
-    if (!ops::detail::gguf_or_bf16(w.qtype)) {
+    if (!ops::detail::block_product_format(w.qtype)) {
         throw std::invalid_argument(model.weight(id).name +
-                                    ": DeepSeek-V4.1 runs GGUF block and BF16 matrices");
+                                    ": DeepSeek-V4.1 runs GGUF block, BF16 and STQ matrices");
     }
     return w;
 }
@@ -146,17 +147,11 @@ std::vector<Weight> matrices(const Model& model, std::initializer_list<WeightId>
         for (const auto& input : inputs) { out.push_back(ops::prepare_linear_weight(input).weight); }
     }
     for (const Weight& w : out) {
-        if (!ops::detail::gguf_or_bf16(w.qtype)) {
-            throw std::invalid_argument("DeepSeek-V4.1 runs GGUF block and BF16 matrices");
+        if (!ops::detail::block_product_format(w.qtype)) {
+            throw std::invalid_argument("DeepSeek-V4.1 runs GGUF block, BF16 and STQ matrices");
         }
     }
     return out;
-}
-
-std::int64_t row_bytes(const Weight& w) {
-    if (w.qtype == QType::BF16) { return std::int64_t(w.k) * 2; }
-    const auto block = gguf_block_shape(w.qtype);
-    return std::int64_t(w.k / block.elements) * block.bytes;
 }
 
 // The rotation frequencies of the reference (precompute_freqs_cis) in FP32: base^(-2i/dim), and
@@ -670,11 +665,11 @@ struct Executor::Impl {
         if (options.engram_table) { engram_row_bytes = options.engram_table->row_bytes; }
         verified.assign(options.sequences, {});
         const auto& w = model.weights();
-        embedding     = native_weight(model.weight(w.token_embedding).view);
+        embedding     = model.token_table();
         head          = matrix(model, w.output_head);
         final_norm    = fp32(model, w.final_norm, hidden);
-        if (!ops::detail::gguf_or_bf16(embedding.qtype)) {
-            throw std::invalid_argument("DeepSeek-V4.1: a GGUF or BF16 token table");
+        if (!ops::detail::block_product_format(embedding.qtype)) {
+            throw std::invalid_argument("DeepSeek-V4.1: a GGUF, BF16 or STQ token table");
         }
         if (options.dspine && (model.dspine() == nullptr || model.dspark() ||
                                options.draft_tokens == 0 ||
@@ -1646,8 +1641,40 @@ struct Executor::Impl {
         return p;
     }
 
+    // The next device's side of block `p`'s STQ banks, on that device `rank`, which serves the
+    // experts [first, last).
+    void add_stq(LayerPlan& p, const MoeWeights& w, std::size_t rank, std::size_t first = 0,
+                 std::size_t last = std::numeric_limits<std::size_t>::max()) const {
+        if (w.stq) {
+            p.add_stq(model.rpbh_input(w.stq->gate_up, rank), model.rpbh_input(w.stq->down, rank),
+                      first, last);
+        }
+    }
+
+    // What the experts of STQ banks take from the workspace of a call of `t` tokens and `pairs`
+    // pairs, 0 without any.
+    [[nodiscard]] std::size_t stq_expert_scratch(int t, int pairs) const {
+        const auto any = [](const std::vector<LayerPlan>& list) {
+            return std::any_of(list.begin(), list.end(),
+                               [](const LayerPlan& p) { return p.stq_experts(); });
+        };
+        if (!any(layers) && !(drafter && any(drafter->layers))) { return 0; }
+        return round_up(models::StqExperts::scratch_bytes(hidden, width, t, pairs), kAlign);
+    }
+
     // Device experts: the tables of each expert's gate, up, gate_up and down rows.
     void plan_resident(LayerPlan& p, const MoeWeights& mw) {
+        if (mw.stq) {
+            std::vector<std::uint32_t> all(std::size_t(p.experts), 0U);
+            std::iota(all.begin(), all.end(), 0U);
+            const auto table =
+                models::stq_expert_table(p, model.weight(*mw.gate_up).view,
+                                         model.weight(*mw.down).view, p.experts, width, hidden, all);
+            p.tables = DeviceBuffer(table.size() * sizeof(void*));
+            p.tables.copy_from_host(table.data(), table.size() * sizeof(void*));
+            add_stq(p, mw, 0);
+            return;
+        }
         const Weight gate_up = matrix(model, *mw.gate_up);
         const Weight down    = matrix(model, *mw.down);
         const std::optional<Weight> up =
@@ -1665,6 +1692,11 @@ struct Executor::Impl {
     // the pinned host weights to one device buffer with the kernels' zero tails, and their router
     // rows and biases, so the block routes among them as experts 0..N-1. Startup only.
     void keep_drafter_experts(LayerPlan& p, const LayerWeights& lw, std::span<const std::int32_t> kept) {
+        if (lw.moe.stq) {
+            throw std::invalid_argument("DeepSeek-V4.1: --draft-experts keeps experts of a drafter in "
+                                        "GGUF blocks, BF16 or the STQ pack; this one is in "
+                                        "OrbitQuant STQ");
+        }
         const int n           = int(kept.size());
         constexpr std::size_t kAlign = 256, kTail = 512;
         const auto aligned    = [](std::size_t bytes) { return (bytes + kAlign - 1) / kAlign * kAlign; };
@@ -1783,9 +1815,7 @@ struct Executor::Impl {
                 // The seed's kv rows: of [query_a; kv] when the two are one parent.
                 Weight kv = p.query_kv.back();
                 if (p.query_kv.size() == 1) {
-                    kv.qdata = static_cast<const std::byte*>(kv.qdata) +
-                               std::int64_t(query_rank) * row_bytes(kv);
-                    kv.n = kLatent;
+                    kv = ops::detail::matrix_rows(kv, query_rank, kLatent);
                 }
                 d.kv.push_back(kv);
             }
@@ -1860,6 +1890,13 @@ struct Executor::Impl {
         const auto [first, last] =
             expert_ranges.empty() ? std::pair<std::uint32_t, std::uint32_t>{0, config.num_experts}
                                   : expert_ranges[0];
+        for (std::size_t r = 0; r < std::max<std::size_t>(1, expert_ranges.size()); ++r) {
+            RankBinding bind(device, r);
+            const auto [begin, end] = r == 0 ? std::pair{first, last} : expert_ranges[r];
+            for (std::size_t i = 0; i < layers.size(); ++i) {
+                add_stq(layers[i], model.weights().layers[i].moe, r, begin, end);
+            }
+        }
         const auto metadata = delivery_metadata();
         const auto cache    = options.expert_cache_bytes.value_or(0);
         ExpertDeliveryOptions transport;
@@ -2157,7 +2194,7 @@ struct Executor::Impl {
             round_up(std::max(gguf::moe_matrix_activation_bytes(int(w), int(pairs)),
                               gguf::vector_activation_bytes(int(w), int(pairs))),
                      kAlign) +
-            round_up(pairs * h * 4, kAlign);
+            round_up(pairs * h * 4, kAlign) + stq_expert_scratch(t, int(pairs));
         return bytes + std::max(vector, matrix) + (std::size_t(1) << 20);
     }
 
@@ -2892,6 +2929,7 @@ struct Executor::Impl {
                  std::max(gguf::moe_matrix_activation_bytes(int(w), int(pairs)),
                           gguf::vector_activation_bytes(int(w), int(pairs))),
                  pairs * h * 4, t * h * 8, t * 2 * w * 4, t * w * 2,
+                 stq_expert_scratch(int(t), int(pairs)),
                  expert_ranges.empty() ? 0 : pairs * 4, // expert parallelism: rank 0's own ids
                  t * lora_rows(2), t * lora_rows(1)});    // a loop visit's shared-expert u
         const std::size_t head_bytes = sum({t * h * 2, std::size_t(kHeadRows) * vocab * 4, kHeadRows * 4});
@@ -2941,7 +2979,7 @@ struct Executor::Impl {
     Tensor alloc_bf16(int rows, int t) { return workspace->alloc(DType::BF16, {rows, t}); }
 
     [[nodiscard]] static bool f16_sums(const Weight& w, int t) {
-        if (w.qtype == QType::BF16) { return false; }
+        if (!is_gguf(w.qtype)) { return false; }
         const auto type = ops::detail::gguf_type(w.qtype);
         return t <= gguf::kMaxVectorColumns ? gguf::vector_activation_f16_sums(type)
                                             : gguf::matrix_activation_f16_sums(type);
@@ -3483,10 +3521,7 @@ struct Executor::Impl {
             }
         }
         for (int g = 0; g < groups && !vector && !p.stq; ++g) {
-            Weight part = p.output_a;
-            part.qdata  = static_cast<const std::byte*>(p.output_a.qdata) +
-                         std::int64_t(g) * output_rank * row_bytes(p.output_a);
-            part.n      = output_rank;
+            const Weight part = ops::detail::matrix_rows(p.output_a, g * output_rank, output_rank);
             Tensor xg(grouped + std::int64_t(g) * t * group_k, DType::BF16, {group_k, t});
             project(xg, part, latent, latent_rows, g * output_rank);
         }
@@ -3779,7 +3814,7 @@ struct Executor::Impl {
     // them: up to 8 tokens always, a wider decode call or short prompt where neither product takes
     // the matrix kernel.
     [[nodiscard]] bool vector_call(const LayerPlan& p, int t) const {
-        if (p.bf16_experts()) { return false; }
+        if (p.row_experts()) { return false; }
         if (t <= gguf::kMaxVectorColumns) { return true; }
         if (t > CpuExperts::kMaxTokens || prompt_step(p, t)) { return false; }
         for (const auto& bank : p.gate_up_products(width, 1)) {
@@ -3790,14 +3825,26 @@ struct Executor::Impl {
 
     // The FP32 product rows `rows` ([pairs][H]) of a call that is no vector_call: the pairs `routing`
     // groups over `tables` of n experts, xb their tokens' BF16 rows and `scale` the guard's factors.
-    // Each product runs over BF16 rows (ops::bf16_expert_rows), on the integer matrix kernel or on
-    // the vector kernel (matrix_route()). `gu` and `middle` hold the [gate; up] rows and the middles.
-    void expert_rows(const LayerPlan& p, const void* const* tables, int n, bool gate_up_aligned,
+    // Each product runs over BF16 rows (ops::bf16_expert_rows, StqExperts of device `rank`), on the
+    // integer matrix kernel or on the vector kernel (matrix_route()). `gu` and `middle` hold the [gate; up] rows and the middles.
+    void expert_rows(const LayerPlan& p, std::size_t rank, const void* const* tables, int n,
+                     bool gate_up_aligned,
                      const gguf::MoeTable& down, const gguf::MoeRouting& routing, int max_active,
                      const __nv_bfloat16* xb, const float* scale, int t, float* gu,
                      __nv_bfloat16* middle, float* rows, WorkspaceArena& space, cudaStream_t on) {
         const int k = p.top_k, w = width, pairs = t * k;
         const auto take = [&](std::size_t bytes) { return space.alloc_bytes(bytes).data; };
+        if (p.stq_experts()) {
+            auto scope                    = space.scope();
+            const models::StqExperts& stq = p.stq_banks.at(rank);
+            const models::StqExperts::Call call{tables, n, w, hidden, routing, max_active, pairs};
+            void* scratch = take(models::StqExperts::scratch_bytes(hidden, w, t, pairs));
+            stq.gate_up_rows(call, xb, k, gu, scratch, on);
+            kernels::clamped_swiglu(gu, 2 * w, pairs, w, config.swiglu_limit, scale, k, middle, w,
+                                    on, false);
+            stq.down_rows(call, middle, rows, scratch, on);
+            return;
+        }
         for (const auto& bank : p.gate_up_products(w, pairs)) {
             auto scope                 = space.scope();
             const void* const* experts = tables + std::ptrdiff_t(bank.table) * n;
@@ -3927,12 +3974,13 @@ struct Executor::Impl {
                 from.alias_aligned(l, 3, 16)};
     }
 
-    // One rank's part of a MoE call of block `p` under expert parallelism: the call's pairs routed
+    // Device `rank`'s part of a MoE call of block `p` under expert parallelism: the call's pairs routed
     // to the experts `range` the rank serves, through its delivery `from` (whose tables hold those
     // experts alone), weighted into the 2^-32 fixed-point sum `fixed` ([T][H]). Up to 8 tokens read
     // the call's q8_1 activation `xq`, wider calls its BF16 rows `xb`; `scale` holds the guard's
     // factors. Each contribution is the one a single device computes and rounds.
-    void expert_part(const LayerPlan& p, ExpertDelivery& from, const CpuExperts* cpu,
+    void expert_part(const LayerPlan& p, std::size_t rank, ExpertDelivery& from,
+                     const CpuExperts* cpu,
                      std::pair<std::uint32_t, std::uint32_t> range, const void* xq,
                      const __nv_bfloat16* xb, const float* scale, const std::int32_t* ids,
                      const float* weights, int t, unsigned long long* fixed, WorkspaceArena& space,
@@ -4021,7 +4069,7 @@ struct Executor::Impl {
         if (call) { from.await(on); }
         auto* rows = static_cast<float*>(take(std::size_t(pairs) * hidden * 4));
         auto* middle = static_cast<__nv_bfloat16*>(take(std::size_t(pairs) * w * 2));
-        expert_rows(p, tables, n, gate_up_aligned, down, routing, max_active, xb, scale, t, gu,
+        expert_rows(p, rank, tables, n, gate_up_aligned, down, routing, max_active, xb, scale, t, gu,
                     middle, rows, space, on);
         gguf::moe_weighted_rows(rows, mine, weights, t, k, hidden, fixed, on);
     }
@@ -4058,7 +4106,7 @@ struct Executor::Impl {
                 ? fast_exchange->recv_down(r, layout.bytes, peer.stream)
                 : expert_exchange->receive(r, layout.bytes, slot, peer.stream));
             auto* fixed_part = static_cast<unsigned long long*>(expert_exchange->part(r));
-            expert_part(p, *peer.delivery, peer.cpu.get(), expert_ranges[r], input,
+            expert_part(p, r, *peer.delivery, peer.cpu.get(), expert_ranges[r], input,
                         reinterpret_cast<const __nv_bfloat16*>(input),
                         reinterpret_cast<const float*>(input + layout.scale),
                         reinterpret_cast<const std::int32_t*>(input + layout.ids),
@@ -4073,7 +4121,7 @@ struct Executor::Impl {
         unsigned long long* fixed = nullptr;
         if (delivery) {
             fixed = alloc<unsigned long long>(std::size_t(t) * hidden);
-            expert_part(p, *delivery, cpu_experts.get(), expert_ranges[0], xq, xb, scale, ids,
+            expert_part(p, 0, *delivery, cpu_experts.get(), expert_ranges[0], xq, xb, scale, ids,
                         weights, t, fixed,
                         *workspace, stream);
         }
@@ -4268,7 +4316,7 @@ struct Executor::Impl {
         shared(xq);
         if (call) { delivery->await(stream); }
         auto* rows = alloc<float>(std::size_t(pairs) * hidden);
-        expert_rows(p, tables, e, gate_up_aligned, down, routing, max_active, xb, scale, t, gu,
+        expert_rows(p, 0, tables, e, gate_up_aligned, down, routing, max_active, xb, scale, t, gu,
                     middle, rows, *workspace, stream);
         combine.rows    = rows;
         combine.weights = weights;

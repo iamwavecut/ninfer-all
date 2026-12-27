@@ -64,6 +64,7 @@ namespace ninfer::models::inkling2 {
 namespace {
 
 namespace gguf = ops::gguf;
+using ops::detail::row_bytes;
 
 constexpr std::size_t kAlign = 256;
 constexpr int kD             = 128; // head width
@@ -103,17 +104,11 @@ std::vector<Weight> matrices(const Model& model, std::initializer_list<WeightId>
     return out;
 }
 
-void require_gguf(const Model& model, WeightId id, const Weight& w) {
-    if (!is_gguf(w.qtype) && w.qtype != QType::BF16) {
-        throw std::invalid_argument(model.weight(id).name + ": Inkling 2 runs GGUF block or BF16 "
+void require_matrix(const Model& model, WeightId id, const Weight& w) {
+    if (!ops::detail::block_product_format(w.qtype)) {
+        throw std::invalid_argument(model.weight(id).name + ": Inkling 2 runs GGUF block, BF16 or STQ "
                                     "matrices (" + std::to_string(int(w.qtype)) + ")");
     }
-}
-
-std::int64_t row_bytes(const Weight& w) {
-    if (w.qtype == QType::BF16) { return std::int64_t(w.k) * 2; }
-    const auto block = gguf_block_shape(w.qtype);
-    return std::int64_t(w.k / block.elements) * block.bytes;
 }
 
 // A context-sized cache plane: rows of `row_bytes`, `rows` of them for each owner (a sequence's
@@ -165,9 +160,15 @@ struct LayerPlan {
     bool bf16  = false; // BF16 experts (both banks), multiplied by ops::bf16_expert_rows
     bool mxfp8 = false; // MXFP8 experts (both banks), multiplied by ops::mxfp8_expert_rows
     bool tcq   = false; // TCQ experts (both banks) of a rotated model (RotatedWeights::experts)
+    bool stq   = false; // STQ experts (both banks), multiplied by the device's StqExperts
+    std::vector<models::StqExperts> stq_banks;
+
+    // Experts that no GGUF kernel multiplies: a call keeps an FP32 row for each of its pairs.
+    [[nodiscard]] bool row_experts() const { return bf16 || mxfp8 || tcq || stq; }
+
     std::int64_t gate_up_row_bytes = 0, down_row_bytes = 0;
     DeviceBuffer tables; // pointers: [E] gate, [E] up, [E] gate_up, [E] down (rows), or with scales
-                         // apart (MXFP8, TCQ) the scales of gate_up and down, then their codes
+                         // apart (MXFP8, STQ, TCQ) the scales of gate_up and down, then their codes
     bool gate_up_aligned16 = true, down_aligned16 = true;
     std::vector<DeviceBuffer> peer_tables; // expert parallelism: rank r's (r > 0)
     // Expert parallelism: rank r's [E] INT32 flags of the experts it holds, on its device, and
@@ -500,7 +501,7 @@ struct Executor::Impl {
             head_tiles.n = vocab;
             head_tiles.k = hidden;
         } else {
-            embedding    = native_weight(model.weight(w.token_embedding).view);
+            embedding    = model.token_table();
             head         = matrix(model, {w.output_head});
             head_tiles   = head;
             head_tiles.n = int(round_up(std::size_t(vocab), 128));
@@ -508,8 +509,8 @@ struct Executor::Impl {
                 throw std::invalid_argument("inkling2: the head holds " + std::to_string(head.n) +
                                             " rows, not the vocabulary in whole 128-row tiles");
             }
-            require_gguf(model, w.token_embedding, embedding);
-            require_gguf(model, w.output_head, head);
+            require_matrix(model, w.token_embedding, embedding);
+            require_matrix(model, w.output_head, head);
         }
         head.n = vocab;
         embedding_norm = fp32(model, w.embedding_norm, hidden);
@@ -517,7 +518,7 @@ struct Executor::Impl {
         output_mix     = fp32(model, w.output_mix, hidden);
         // The token table is only read row by row (token_rows), so its format leaves the calls'
         // forms alone.
-        bf16_rows = rotated != nullptr || head.qtype == QType::BF16;
+        bf16_rows = rotated != nullptr || !is_gguf(head.qtype);
         if (options.dspine && (model.dspine() == nullptr || options.draft_tokens == 0 ||
                                options.draft_tokens + 1 > model.dspine()->config().block_size)) {
             throw std::invalid_argument("inkling2 executor: DSpine drafting needs the model's "
@@ -902,17 +903,35 @@ struct Executor::Impl {
         p.key    = matrix(model, {aw.key});
         p.value  = matrix(model, {aw.value});
         p.output = matrix(model, {aw.output});
-        require_gguf(model, aw.key, p.key);
-        require_gguf(model, aw.value, p.value);
-        require_gguf(model, aw.output, p.output);
-        for (const Weight& m : p.query) { require_gguf(model, aw.query, m); }
-        bf16_rows = bf16_rows || p.output.qtype == QType::BF16;
+        require_matrix(model, aw.key, p.key);
+        require_matrix(model, aw.value, p.value);
+        require_matrix(model, aw.output, p.output);
+        for (const Weight& m : p.query) { require_matrix(model, aw.query, m); }
+        bf16_rows = bf16_rows || !is_gguf(p.output.qtype);
         for (const Weight* m : {&p.key, &p.value}) {
-            attention_bf16 = attention_bf16 || m->qtype == QType::BF16;
+            attention_bf16 = attention_bf16 || !is_gguf(m->qtype);
         }
         for (const Weight& m : p.query) {
-            attention_bf16 = attention_bf16 || m.qtype == QType::BF16;
+            attention_bf16 = attention_bf16 || !is_gguf(m.qtype);
         }
+    }
+
+    // Device `rank`'s side of layer `p`'s STQ banks, on that device: every expert's formats.
+    void add_stq(LayerPlan& p, const StqExpertUses& uses, std::size_t rank,
+                 std::span<const QType> gate_up, std::span<const QType> down) const {
+        p.stq = true;
+        p.stq_banks.emplace_back(gate_up, down, model.rpbh_input(uses.gate_up, rank),
+                                 model.rpbh_input(uses.down, rank));
+    }
+
+    // What the experts of STQ banks take from the workspace of a call of `t` tokens, 0 without any.
+    [[nodiscard]] std::size_t stq_scratch_bytes(int t) const {
+        if (std::none_of(layers.begin(), layers.end(), [](const LayerPlan& p) { return p.stq; })) {
+            return 0;
+        }
+        return round_up(models::StqExperts::scratch_bytes(hidden, int(config.moe_intermediate_size),
+                                                          t, t * int(config.top_k_experts)),
+                        kAlign);
     }
 
     LayerPlan plan_layer(std::uint32_t i) {
@@ -975,13 +994,22 @@ struct Executor::Impl {
                     rotated->set_experts(i, rank, gate_up, down);
                     return on_device(table);
                 }
+                if (mw.stq) {
+                    std::vector<const void*> table(4 * std::size_t(e), nullptr);
+                    const auto gate_up = models::own_format_bank(model.weight(gate_up_id).view, e,
+                                                                 2 * width, held, table, 0, 2);
+                    const auto down = models::own_format_bank(model.weight(down_id).view, e, hidden,
+                                                              held, table, 1, 3);
+                    add_stq(p, *mw.stq, rank, gate_up, down);
+                    return on_device(table);
+                }
                 const Weight gate_up = matrix(model, {gate_up_id});
                 const Weight down    = matrix(model, {down_id});
                 const bool bf16      = gate_up.qtype == QType::BF16 && down.qtype == QType::BF16;
                 const bool mxfp8     = gate_up.qtype == QType::MXFP8 && down.qtype == QType::MXFP8;
                 if (!bf16 && !mxfp8 && (!is_gguf(gate_up.qtype) || !is_gguf(down.qtype))) {
                     throw std::invalid_argument("Inkling 2 experts must be GGUF block matrices, "
-                                                "MXFP8, or BF16 (both banks)");
+                                                "MXFP8, STQ or BF16 (both banks)");
                 }
                 const auto gate_up_type =
                     (bf16 || mxfp8) ? gguf::GgmlType{} : ops::detail::gguf_type(gate_up.qtype);
@@ -1072,6 +1100,8 @@ struct Executor::Impl {
             }
             if (rotated) {
                 rotated->set_experts(i, 0, bank.gate_up_formats, bank.down_formats);
+            } else if (mw.stq) {
+                add_stq(p, *mw.stq, 0, bank.gate_up_formats, bank.down_formats);
             } else if (!p.bf16 && !p.mxfp8) {
                 p.gate_up_type = ops::detail::gguf_type(bank.gate_up_type);
                 p.down_type    = ops::detail::gguf_type(bank.down_type);
@@ -1080,8 +1110,8 @@ struct Executor::Impl {
             p.down_row_bytes    = std::int64_t(bank.down_row_bytes);
         }
         p.tcq     = rotated != nullptr;
-        bf16_rows = bf16_rows || p.bf16 || p.mxfp8 || p.tcq;
-        if (!p.bf16 && !p.mxfp8 && !p.tcq &&
+        bf16_rows = bf16_rows || p.row_experts();
+        if (!p.row_experts() &&
             (!gguf::moe_matrix_supported(p.gate_up_type, 2 * width, hidden, true,
                                          options.nvfp4_a4) ||
              !gguf::moe_matrix_supported(p.down_type, hidden, width, true, options.nvfp4_a4))) {
@@ -1170,7 +1200,7 @@ struct Executor::Impl {
                     work.alloc_bytes(kernels::gemm_split_floats(1, hidden) * 4).data);
                 rotated->head(static_cast<const __nv_bfloat16*>(x.data), n, out, rows, split, work,
                               on);
-            } else if (head.qtype == QType::BF16) {
+            } else if (!is_gguf(head.qtype)) {
                 project_f32(x, head_tiles, out, int(rows), 0, work, on);
             } else if (n <= gguf::kMaxVectorColumns) {
                 product.weight   = &head;
@@ -1232,14 +1262,6 @@ struct Executor::Impl {
 
     // ---- The DSpark drafter --------------------------------------------------------------------------
 
-    // Rows [first, first + n) of a stored parent (or the part itself).
-    static Weight rows_of(const Weight& w, int first, int n) {
-        Weight out = w;
-        out.qdata  = static_cast<const std::uint8_t*>(w.qdata) + std::int64_t(first) * row_bytes(w);
-        out.n      = n;
-        return out;
-    }
-
     // The matrices of `ids` (rows `sizes` each), whether one stored parent holds them or each is its
     // own.
     std::vector<Weight> parts_of(std::initializer_list<WeightId> ids, std::initializer_list<int> sizes) {
@@ -1248,7 +1270,7 @@ struct Executor::Impl {
         if (parts.size() == 1 && ids.size() > 1) {
             int first = 0;
             for (const int n : sizes) {
-                out.push_back(rows_of(parts.front(), first, n));
+                out.push_back(ops::detail::matrix_rows(parts.front(), first, n));
                 first += n;
             }
             if (first != parts.front().n) {
@@ -1258,7 +1280,7 @@ struct Executor::Impl {
             out = std::move(parts);
         }
         auto id = ids.begin();
-        for (const Weight& w : out) { require_gguf(model, *id++, w); }
+        for (const Weight& w : out) { require_matrix(model, *id++, w); }
         return out;
     }
 
@@ -1343,7 +1365,7 @@ struct Executor::Impl {
             l.down = parts_of({lw.down}, {hidden}).front();
             for (const Weight* m : {&l.query, &l.key, &l.value, &l.output, &l.context_key,
                                     &l.context_value, &l.gate, &l.up, &l.down}) {
-                d->bf16 = d->bf16 || m->qtype == QType::BF16;
+                d->bf16 = d->bf16 || !is_gguf(m->qtype);
             }
             l.context_norm     = fp32(model, lw.context_norm, hidden);
             l.attention_norm   = fp32(model, lw.attention_norm, hidden);
@@ -1578,7 +1600,7 @@ struct Executor::Impl {
         kernels::rms_norm(h, d.final_norm, hidden, b, deps, nullptr, stream, {}, final_rows);
         // The head's products of the rows the k steps read (1..k), in their rows of `base`.
         auto* base = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * vocab * 4).data);
-        if (rotated || head.qtype == QType::BF16) {
+        if (rotated || !is_gguf(head.qtype)) {
             auto* head_in = static_cast<__nv_bfloat16*>(
                 workspace->alloc_bytes(std::size_t(k) * hidden * 2).data);
             kernels::rms_norm(h + hidden, d.final_norm, hidden, k, deps, head_in, stream);
@@ -2313,13 +2335,13 @@ struct Executor::Impl {
             std::vector<const Weight*> products{&p.key, &p.value, &p.output};
             for (const Weight& part : p.query) { products.push_back(&part); }
             for (const Weight* m : products) {
-                if (!is_gguf(m->qtype)) { continue; }
+                if (m->qtype == QType::BF16) { continue; } // Linear's A16 route
                 const ops::detail::GgufShape shape{m->qtype, m->n, m->k};
                 gguf_scratch = std::max(gguf_scratch, ops::detail::gguf_project_workspace_bytes(
                                                           {&shape, 1}, 1, int(t)));
             }
         }
-        if (is_gguf(head_tiles.qtype)) {
+        if (head_tiles.qtype != QType::BF16) {
             const ops::detail::GgufShape hs{head_tiles.qtype, head_tiles.n, head_tiles.k};
             gguf_scratch = std::max(
                 gguf_scratch, ops::detail::gguf_project_workspace_bytes({&hs, 1}, 1, kHeadRows));
@@ -2395,7 +2417,7 @@ struct Executor::Impl {
                                                               int(h), int(width), int(pairs)),
                                                           kAlign);
             moe += round_up(ExpertMatrixScratch::product_bytes(h, width, pairs), kAlign);
-            moe += std::max(vector, matrix);
+            moe += std::max(vector, matrix) + stq_scratch_bytes(int(t));
             if (model.expert_parallel()) {
                 moe += round_up(pairs * 4, kAlign) +
                        round_up(gguf::moe_routing_bytes(int(config.num_experts), int(pairs)), kAlign) +
@@ -2456,7 +2478,7 @@ struct Executor::Impl {
             rotated ? rotated->expert_workspace_bytes(0, int(pairs))
                     : round_up(ExpertMatrixScratch::activation_bytes(int(h), int(w), int(pairs)),
                                kAlign);
-        return bytes + std::max(vector, matrix) + (std::size_t(1) << 20);
+        return bytes + std::max(vector, matrix) + stq_scratch_bytes(t) + (std::size_t(1) << 20);
     }
 
     void allocate_expert_peers() {
@@ -2527,14 +2549,26 @@ struct Executor::Impl {
             gguf::moe_matrix_activation(down, width, options.nvfp4_a4), routing, act, on);
     }
 
-    // A BF16 or MXFP8 layer's routed experts over the pairs of `routing`: FP32 [gate; up] rows
-    // `gu`, their SiTU middles, then each pair's FP32 product row in `rows` ([pairs][hidden]).
-    void dense_experts(bool mxfp8, const void* const* tables, const gguf::MoeRouting& routing,
-                       int max_active, const __nv_bfloat16* x, float* gu, __nv_bfloat16* middle,
-                       const float* pair_scale, int pairs, float* rows, cudaStream_t on) const {
+    // The routed experts of a layer `p` in BF16, MXFP8 or STQ over the pairs of `routing`, on
+    // device `rank`: FP32 [gate; up] rows `gu`, their SiTU middles, then each pair's FP32 product
+    // row in `rows` ([pairs][hidden]).
+    void dense_experts(const LayerPlan& p, std::size_t rank, const void* const* tables,
+                       const gguf::MoeRouting& routing, int max_active, const __nv_bfloat16* x,
+                       float* gu, __nv_bfloat16* middle, const float* pair_scale, int pairs,
+                       float* rows, WorkspaceArena& space, cudaStream_t on) const {
         const int e = int(config.num_experts), k = int(config.top_k_experts);
         const int width = int(config.moe_intermediate_size);
-        if (mxfp8) {
+        if (p.stq) {
+            auto scope                    = space.scope();
+            const models::StqExperts& stq = p.stq_banks.at(rank);
+            const models::StqExperts::Call call{tables, e, width, hidden, routing, max_active, pairs};
+            void* scratch =
+                space.alloc_bytes(models::StqExperts::scratch_bytes(hidden, width, pairs / k, pairs))
+                    .data;
+            stq.gate_up_rows(call, x, k, gu, scratch, on);
+            situ(gu, pairs, pair_scale, middle, on);
+            stq.down_rows(call, middle, rows, scratch, on);
+        } else if (p.mxfp8) {
             ops::mxfp8_expert_rows(tables + 2 * e, tables, 2 * width, hidden, routing.bounds,
                                        routing.sorted, routing.active, routing.active_count,
                                        max_active, pairs, x, k, gu, on);
@@ -2581,7 +2615,7 @@ struct Executor::Impl {
         auto* gu = static_cast<float*>(
             space.alloc_bytes(ExpertMatrixScratch::product_bytes(hidden, width, pairs)).data);
         const auto* x_bf16 = static_cast<const __nv_bfloat16*>(x);
-        if (p.bf16 || p.mxfp8 || p.tcq) {
+        if (p.row_experts()) {
             auto* rows = gu;
             if (p.tcq) {
                 rotated->experts(
@@ -2591,8 +2625,8 @@ struct Executor::Impl {
                      pair_scale, gu, middle, rows},
                     space, on);
             } else {
-                dense_experts(p.mxfp8, tables, routing, max_active, x_bf16, gu, middle, pair_scale,
-                              pairs, rows, on);
+                dense_experts(p, rank, tables, routing, max_active, x_bf16, gu, middle, pair_scale,
+                              pairs, rows, space, on);
             }
             gguf::moe_weighted_rows(rows, mine, weights, t, k, hidden, fixed, on);
             return;
@@ -2706,13 +2740,14 @@ struct Executor::Impl {
     // out[:, c] = W x_c for BF16 rows x [K, T]: FP32 columns `column_stride` apart, from `row`.
     // A BF16 W (rows a multiple of 4) multiplies through Linear's A16 route, which writes 16-byte
     // aligned [N, T] planes: straight into `out` when it is one, else into a scratch plane whose
-    // first min(N, column_stride - row) rows of each column are then copied out.
+    // first min(N, column_stride - row) rows of each column are then copied out. So does an STQ W
+    // with more rows than the columns take.
     void project_f32(const Tensor& x, const Weight& w, float* out, int column_stride, int row = 0) {
         project_f32(x, w, out, column_stride, row, *workspace, stream);
     }
     void project_f32(const Tensor& x, const Weight& w, float* out, int column_stride, int row,
                      WorkspaceArena& work, cudaStream_t on) const {
-        if (w.qtype == QType::BF16) {
+        if (w.qtype == QType::BF16 || (is_stq(w.qtype) && w.n > column_stride - row)) {
             if (w.n % 4 != 0) {
                 throw std::invalid_argument("inkling2: a BF16 matrix of rows not a multiple of 4");
             }
@@ -2724,8 +2759,12 @@ struct Executor::Impl {
             }
             auto scope  = work.scope();
             auto* plane = static_cast<float*>(work.alloc_bytes(std::size_t(w.n) * t * 4).data);
-            Tensor y(plane, DType::FP32, {w.n, t});
-            ops::linear(x, w, y, on);
+            if (is_stq(w.qtype)) {
+                project_f32(x, w, plane, w.n, 0, work, on);
+            } else {
+                Tensor y(plane, DType::FP32, {w.n, t});
+                ops::linear(x, w, y, on);
+            }
             const int kept = std::min(w.n, column_stride - row);
             CUDA_CHECK(cudaMemcpy2DAsync(out + row, std::size_t(column_stride) * 4, plane,
                                          std::size_t(w.n) * 4, std::size_t(kept) * 4,
@@ -2765,16 +2804,16 @@ struct Executor::Impl {
     }
 
     // W x into FP32 [T][column_stride] from row `row`, x in the call's form: q8_1 rows (up to 8)
-    // or BF16 rows. A BF16 W multiplies the BF16 rows in either form (a call of q8_1 rows writes
+    // or BF16 rows. A BF16 or STQ W multiplies the BF16 rows in either form (a call of q8_1 rows writes
     // them too where attention_bf16 needs them).
     void product(const Weight& w, const void* xq, const __nv_bfloat16* x, int t, float* out,
                  int column_stride, int row = 0) {
-        if (xq != nullptr && w.qtype != QType::BF16) {
+        if (xq != nullptr && is_gguf(w.qtype)) {
             vector_f32(xq, w, t, out, column_stride, row);
             return;
         }
         if (x == nullptr) {
-            throw std::logic_error("inkling2: a BF16 product of a call without BF16 rows");
+            throw std::logic_error("inkling2: a BF16 or STQ product of a call without BF16 rows");
         }
         project_f32(Tensor(const_cast<__nv_bfloat16*>(x), DType::BF16, {w.k, t}), w, out,
                     column_stride, row);
@@ -2795,7 +2834,7 @@ struct Executor::Impl {
         std::vector<ops::detail::GgufVectorProduct> queued;
         queued.reserve(list.size());
         for (const Projection& p : list) {
-            if (p.xq == nullptr || p.w->qtype == QType::BF16) {
+            if (p.xq == nullptr || !is_gguf(p.w->qtype)) {
                 product(*p.w, p.xq, p.x, t, p.out, p.column_stride, p.row);
                 continue;
             }
@@ -3804,7 +3843,7 @@ struct Executor::Impl {
     // table's op measurements.
     [[nodiscard]] bool vector_call(const LayerPlan& p, const Call& c) const {
         if (c.q8) { return true; }
-        if (bf16_rows || p.bf16 || p.mxfp8 || c.t <= gguf::kMaxVectorColumns ||
+        if (bf16_rows || c.t <= gguf::kMaxVectorColumns ||
             c.t > CpuExperts::kMaxTokens || !experts_can_miss(p)) {
             return false;
         }
@@ -3952,7 +3991,7 @@ struct Executor::Impl {
         auto* middle = static_cast<__nv_bfloat16*>(
             workspace->alloc_bytes(std::size_t(pairs) * width * 2).data);
         if (delivery) { delivery->await(stream); }
-        if (p.bf16 || p.mxfp8 || p.tcq) {
+        if (p.row_experts()) {
             auto* rows = gu;
             if (p.tcq) {
                 rotated->experts(
@@ -3962,8 +4001,8 @@ struct Executor::Impl {
                      pair_scale, gu, middle, rows},
                     *workspace, stream);
             } else {
-                dense_experts(p.mxfp8, tables, routing, max_active, c.ffn_bf16, gu, middle,
-                              pair_scale, pairs, rows, stream);
+                dense_experts(p, 0, tables, routing, max_active, c.ffn_bf16, gu, middle, pair_scale,
+                              pairs, rows, *workspace, stream);
             }
             ra.moe_rows    = rows;
             ra.moe_weights = weights;
