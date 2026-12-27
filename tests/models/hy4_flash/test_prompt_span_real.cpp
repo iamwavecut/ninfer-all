@@ -1,6 +1,7 @@
 // Hy4-Flash: prompt spans with host or disk experts on a real artifact (skipped without one), as
 // tests/models/prompt_span_check.h checks them:
-//   NINFER_HY4_FLASH_ARTIFACT  a .ninfer of the family with its Engram table
+//   NINFER_HY4_FLASH_ARTIFACT  a .ninfer of the family; without its Engram table where the file
+//                              holds none
 //   NINFER_SPAN_EXPERTS        host (the default) or disk
 //   NINFER_SPAN_CACHE_MIB      a fixed expert cache (the span's rows then stay on the device);
 //                              unset, an automatic cache (elastic where the device allows), which
@@ -16,6 +17,8 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -38,7 +41,9 @@ int main() {
     const char* place = std::getenv("NINFER_SPAN_EXPERTS");
     load.experts = place != nullptr && std::string_view(place) == "disk" ? ExpertResidency::Disk
                                                                          : ExpertResidency::Host;
-    auto model   = hy4::load_model(reader, load, device);
+    // A model whose Engram table is an artifact of its own runs without it.
+    load.load_engram            = reader.directory().bindings.contains("engram/table");
+    auto model                  = hy4::load_model(reader, load, device);
     const std::uint32_t history = model->config().sliding_window + 100;
     hy4::ExecutorOptions options;
     options.prefill_chunk = 512;
@@ -47,16 +52,21 @@ int main() {
     if (const char* mib = std::getenv("NINFER_SPAN_CACHE_MIB")) {
         options.expert_cache_bytes = std::stoull(mib) << 20;
     }
-    if (model->config().engram.enabled()) {
+    if (load.load_engram) {
         const auto table =
             hy4::engram_table_source(reader, artifact_path, model->config(), {}, false);
         options.engram_table  = table.layout;
         options.engram_format = table.row_format;
         options.engram_step_tables = table.step_tables;
     }
-    hy4::Executor executor(*model, device, options);
-    executor.warm_up();
-    const int failures = test::prompt_span_check(executor, history, options.prefill_chunk);
+    const auto make = [&](std::optional<float> share) {
+        options.expert_dma_share = share;
+        auto executor            = std::make_unique<hy4::Executor>(*model, device, options);
+        executor->warm_up();
+        return executor;
+    };
+    int failures = test::prompt_span_check(*make({}), history, options.prefill_chunk);
+    if (load.experts == ExpertResidency::Host) { failures += test::short_prompt_check(make); }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " Hy4-Flash prompt spans\n";
     return failures == 0 ? 0 : 1;
 }

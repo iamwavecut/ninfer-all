@@ -6,6 +6,7 @@
 // consumers retain their observable semantics without duplicating the contraction.
 
 #include "core/pdl.cuh"
+#include "ops/common/e4m3_pair.cuh"
 #include "ops/linear/fp8/fp8_a16_gemv.cuh"
 
 #include <cuda_bf16.h>
@@ -151,12 +152,12 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_si
             for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
                 const std::uint32_t word   = row_codes[local_row].words[pair >> 1];
                 const std::uint16_t packed = static_cast<std::uint16_t>(word >> ((pair & 1) * 16));
-                weights[local_row]         = decode_fp8_e4m3x2(packed);
+                weights[local_row]         = e4m3x2_to_float2_units(packed);
             }
 #pragma unroll
             for (int local_token = 0; local_token < Schedule::kBlockTokens; ++local_token) {
                 if (token0 + local_token >= ActiveTokens) { continue; }
-                const float2 value = bf16x2_bits_to_float2(activation[local_token].words[pair]);
+                const float2 value = fp8_activation_pair(activation[local_token].words[pair]);
 #pragma unroll
                 for (int local_row = 0; local_row < Schedule::kRowsPerWarp; ++local_row) {
                     accumulators[local_row][local_token][(2 * pair) & kChainMask] =

@@ -68,7 +68,12 @@ Trace the model and its buffers through a forward pass.
   phase that precedes them, and a span's short last chunk runs from the same pool (a 5,669-token
   prompt prefilled at 1,334 instead of 678 tokens/s on an RTX 3090 when spans came; the bank-shaped
   pool and the two phases then took a 9,297-token Q2_0 prompt from 1.12-1.18k to 1.35k tokens/s from
-  a cold expert cache). Streamed [FP8 experts](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#fp8-experts) run in spans too, and
+  a cold expert cache). While one prompt runs, a whole span and a short one behind it share their
+  tokens in whole chunks, where that adds no span: alone, the short one would compute each layer
+  sooner than the layer's experts arrive (Qwen4-35B-A3B NVFP4
+  with host experts on an RTX 5060 Ti: a 16,941-token prompt took 3.44 instead of 4.02 s, as 9,216
+  and 7,725 tokens instead of 16,384 and 557). A second span of fewer than 256 tokens, or of up to
+  a chunk with disk experts, stays as it is: it brings fewer experts than a longer one. Streamed [FP8 experts](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#fp8-experts) run in spans too, and
   so do the windows that [`ninfer-perplexity`](https://iamwavecut.github.io/ninfer-all/docs/perplexity.html) scores. The expert phase runs a
   whole span's chunks in one call (16,384 tokens of sixteen 1,024-token chunks under
   `--max-concurrency 1`) while that call's workspace takes at most a quarter of the memory free

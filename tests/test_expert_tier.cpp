@@ -756,6 +756,61 @@ void prompt_spans() {
     require(half_span(2048, 2048) == 0 && half_span(1, 256) == 0, "a chunk has no halves");
 }
 
+// A whole step and the short one behind it share their tokens where that adds no step.
+void even_prompt_steps() {
+    constexpr std::uint32_t kStep = 16384, kLeast = 256;
+    // The ends of the chunks a prompt runs, and the ends of its steps.
+    const auto run = [](const PromptStops& stops, std::uint32_t at, bool even) {
+        std::vector<std::uint32_t> chunks, steps;
+        while (at < stops.until) {
+            const PromptStep step =
+                even ? even_prompt_step(stops, at, kStep, kLeast) : prompt_step(stops, at, kStep);
+            require(step.tokens != 0 && step.tokens <= kStep, "a step computes up to its budget");
+            const std::uint32_t end = at + step.tokens;
+            for (const std::uint32_t position : stops.kept) {
+                require(position <= at || position >= end || position == step.cut,
+                        "a step saves the state of the kept position it passes");
+            }
+            for (const std::uint32_t side : {step.cut, end}) {
+                while (at < side) { chunks.push_back(at = std::min(side, at + stops.chunk)); }
+            }
+            steps.push_back(end);
+        }
+        return std::pair(chunks, steps);
+    };
+    using Steps      = std::vector<std::uint32_t>;
+    const auto steps = [&](Steps kept, std::uint32_t until, std::uint32_t narrow = 64) {
+        return run({kept, until, 1024, narrow}, 0, true).second;
+    };
+    require(steps({}, 16384) == Steps{16384}, "what one span holds is one step");
+    require(steps({}, 16639) == Steps{16384, 16639}, "a short second span stays short");
+    require(steps({}, 16640) == Steps{9216, 16640} && steps({}, 32767) == Steps{16384, 32767},
+            "two spans share a prompt evenly");
+    require(steps({}, 35000) == Steps{16384, 26624, 35000}, "the last two of three spans share");
+    require(steps({300, 16384}, 17000) == Steps{8492, 17000},
+            "spans that pass kept positions share the rest");
+    require(steps({16960}, 17000) == Steps{9216, 16960, 17000},
+            "two spans share what lies before a message too short to pass its start");
+    require(steps({15000}, 17000, 0) == Steps{15000, 17000},
+            "a step that ends at a kept position is not divided");
+    std::uint32_t seed = 1;
+    const auto random  = [&](std::uint32_t below) {
+        seed = seed * 1664525U + 1013904223U;
+        return std::uint32_t(std::uint64_t(seed) * below >> 32U);
+    };
+    for (int i = 0; i < 20000; ++i) {
+        const std::uint32_t until = 1 + random(70000), at = random(until);
+        Steps kept(random(5));
+        for (std::uint32_t& position : kept) { position = 1 + random(until + 2000); }
+        std::sort(kept.begin(), kept.end());
+        const PromptStops stops{kept, until, 1024U << random(2), random(2) * 64};
+        const auto [chunks, plain]       = run(stops, at, false);
+        const auto [even_chunks, shared] = run(stops, at, true);
+        require(even_chunks == chunks, "even spans run the chunks of whole ones");
+        require(shared.size() == plain.size(), "even spans add no step");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -766,6 +821,7 @@ int main() {
         tier_seed();
         miss_costs();
         prompt_spans();
+        even_prompt_steps();
         split();
         pool();
         rows();

@@ -93,7 +93,8 @@ int prompt_span_check(Executor& executor, std::uint32_t history, std::uint32_t c
 }
 
 // Prompts of 9 to 100 tokens on a family executor with host experts: the CPU computes a
-// share of the experts the cache lacks, as in a decode step. The logit row and the decode step
+// share of the experts the cache lacks, as in a decode step, in the prompts themselves for up to 64
+// tokens. The logit row and the decode step
 // after it are the same bits with every missing expert on the CPU and with nine of ten copied to
 // the device, in an empty cache and beside what other prompts left in it. `make(share)` gives an
 // executor that copies `share` of the missing experts; one exists at a time.
@@ -105,10 +106,13 @@ int short_prompt_check(Make&& make) {
     const auto run          = [&](float share) {
         auto executor = make(share);
         std::vector<std::vector<float>> rows;
-        const auto read = [&](std::uint32_t length) {
+        std::uint64_t in_prompts = 0; // the CPU's experts in the prompts of up to 64 tokens
+        const auto read          = [&](std::uint32_t length) {
             executor->reset(0);
+            const std::uint64_t before = executor->expert_stats().cpu_experts;
             executor->forward(0, wide_tokens(length, 500 + length), 1);
             rows.push_back(shared_logits(*executor, 1)[0]);
+            if (length <= 64) { in_prompts += executor->expert_stats().cpu_experts - before; }
             const std::array<std::uint32_t, 1> row{0};
             executor->decode(row, std::span<const std::int32_t>(&next, 1));
             rows.push_back(shared_logits(*executor, 1)[0]);
@@ -117,8 +121,9 @@ int short_prompt_check(Make&& make) {
         for (std::size_t i = lengths.size(); i-- > 0;) { read(lengths[i]); }
         const auto stats = executor->expert_stats();
         std::cout << "short prompts, " << share << " of the misses copied: " << stats.cpu_experts
-                  << " experts on the CPU, " << (stats.copied_bytes >> 20) << " MiB copied\n";
-        return std::pair{std::move(rows), stats.cpu_experts};
+                  << " experts on the CPU, " << in_prompts << " of them in prompts of up to 64"
+                  << " tokens, " << (stats.copied_bytes >> 20) << " MiB copied\n";
+        return std::pair{std::move(rows), in_prompts};
     };
     const auto [cpu, most]     = run(0.0F);
     const auto [copied, fewer] = run(0.9F);
@@ -128,7 +133,7 @@ int short_prompt_check(Make&& make) {
             ++failures;
         }
     };
-    expect(most > fewer && fewer > 0, "the CPU computes the share it is given");
+    expect(most > fewer && fewer > 0, "the CPU computes the share of a short prompt it is given");
     for (std::size_t i = 0; i < lengths.size(); ++i) {
         const std::string what = "a prompt of " + std::to_string(lengths[i]) + " tokens";
         const std::size_t back = 2 * (2 * lengths.size() - 1 - i);

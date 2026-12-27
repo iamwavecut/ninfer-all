@@ -175,8 +175,11 @@ void products() {
         product_case<Type, 7, true>(k);
         product_case<Type, 8, true>(k);
     }
-    product_case<Type, 4, false, 5120>(5120);
-    product_case<Type, 4, true, 5120>(5120);
+    // The dispatch takes the static-K kernels below sm_90 only; newer code of them is empty.
+    if (vec::static_k(5120)) {
+        product_case<Type, 4, false, 5120>(5120);
+        product_case<Type, 4, true, 5120>(5120);
+    }
 }
 
 template <ggml_type Type, int T, bool Fused>

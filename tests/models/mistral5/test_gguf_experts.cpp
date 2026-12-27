@@ -1,12 +1,14 @@
 // The routed experts of an artifact converted from a GGUF (kernels::gguf_experts, CpuExperts), over
 // random ggml blocks at both releases' expert sizes: against FP64 products of independently decoded
-// blocks with inputs quantized to q8_1, in one call and in the two stages of a narrow one, and the
-// CPU's rows against the GPU's bit for bit.
+// blocks with inputs quantized to q8_1 (or as they are in the FP16 products of sm_70), in one call
+// and in the two stages of a narrow one, and the CPU's rows against the GPU's bit for bit.
 #include "core/cpu_spin_pool.h"
 #include "core/device_buffer.h"
 #include "cuda_availability.h"
 #include "models/mistral5/cpu_experts.h"
 #include "models/mistral5/kernels.h"
+#include "ops/linear/gguf/ggml_bridge.h"
+#include "ops/linear/gguf/gguf_linear.h"
 
 #include <cuda_fp16.h>
 
@@ -154,6 +156,18 @@ std::vector<double> quantized(const B* x, int count) {
     return out;
 }
 
+// A row as a bank's product takes it: `fp16` as the matrix kernels of a device that runs sm_70 code
+// do (ggml_bridge_sm70.cuh), else quantized.
+std::vector<double> multiplied(const Bank& bank, const B* x, bool fp16) {
+    if (!fp16 || !ops::gguf::moe_matrix_supported(ops::detail::gguf_type(bank.format), bank.rows,
+                                                  bank.cols, false, false)) {
+        return quantized(x, bank.cols);
+    }
+    std::vector<double> out(std::size_t(bank.cols));
+    std::transform(x, x + bank.cols, out.begin(), [](B v) { return double(float(v)); });
+    return out;
+}
+
 double rounded(double x) { return float(B(float(x))); }
 
 // The pair's product rows, `bound` the sums of the magnitudes they add.
@@ -229,28 +243,41 @@ void run(QType up_format, QType down_format, int n, std::uint32_t seed) {
         for (int& p : checked) { p = int(rng() % std::uint32_t(pairs)); }
         checked.back() = pairs - 1;
     }
-    std::vector<double> sum, bound;
-    for (int p : checked) {
+    // On sm_70 a wide call's pairs run on the matrix kernels, and those of its short last slice on
+    // the vector kernels: every row of a pair fits the one or the other.
+    const bool sm70 =
+        ops::gguf::moe_matrix_activation(ops::detail::gguf_type(up_format), latent, false).sm70;
+    const auto mismatch = [&](int p, bool fp16) {
+        std::vector<double> sum, bound;
         const int expert = ids[std::size_t(p)];
-        product(up, expert, quantized(&x[std::size_t(p / kRoutes) * latent], latent), sum, bound);
+        product(up, expert, multiplied(up, &x[std::size_t(p / kRoutes) * latent], fp16), sum,
+                bound);
         std::vector<B> middle(width);
         double largest = 0;
         for (int r = 0; r < width; ++r) {
             middle[std::size_t(r)] = B(float(activated(sum[std::size_t(r)])));
             largest                = std::max(largest, double(float(middle[std::size_t(r)])));
         }
-        product(down, expert, quantized(middle.data(), width), sum, bound);
+        expect(largest > 0, name + "no middle passed the activation");
+        product(down, expert, multiplied(down, middle.data(), fp16), sum, bound);
         for (int r = 0; r < latent; ++r) {
             const double got = float(rows[std::size_t(p) * latent + std::size_t(r)]);
             // An up sum next to a boundary of BF16 rounds to either neighbor, a relative 2^-7 of
             // its middle at most, and few of a row's do.
             if (!(std::abs(got - sum[std::size_t(r)]) <= 2e-3 * bound[std::size_t(r)] + 1e-6)) {
-                throw std::runtime_error(name + "pair " + std::to_string(p) + " row " +
-                                         std::to_string(r) + " is " + std::to_string(got) +
-                                         ", expected " + std::to_string(sum[std::size_t(r)]));
+                return "pair " + std::to_string(p) + " row " + std::to_string(r) + " is " +
+                       std::to_string(got) + ", expected " + std::to_string(sum[std::size_t(r)]);
             }
         }
-        expect(largest > 0, name + "no middle passed the activation");
+        return std::string();
+    };
+    for (int p : checked) {
+        std::string wrong = mismatch(p, false);
+        if (!wrong.empty() && sm70) {
+            const std::string fp16 = mismatch(p, true);
+            wrong                  = fp16.empty() ? fp16 : wrong + "; with FP16 inputs " + fp16;
+        }
+        expect(wrong.empty(), name + wrong);
     }
 
     // Two devices that hold a part of the experts each, numbered from their own first one, compute
