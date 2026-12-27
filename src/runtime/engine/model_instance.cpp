@@ -1361,6 +1361,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         // Price startup with the real allocations before the KV plan is finalized: the delivery
         // keeps free what the runtime reserves (expert_admission.h decides how much KV that is),
         // and automatic KV then resolves on what the cache left.
+        std::uint64_t kept = 0; // the first device's part of what stays free
         const auto deliver = [&] {
             std::vector<std::uint64_t> reserved{resolution.runtime_reservation_bytes};
             reserved.insert(reserved.end(), resolution.extra_rank_reservation_bytes.begin(),
@@ -1379,6 +1380,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                                      curve.extra_ranks[rank - 1].minimum_device_reservation_bytes) +
                                  headroom;
             }
+            kept = reserved[0];
             // The routing profile given, else the one recorded on this family's release.
             models::qwen3_5::execution::NativeExpertProfile profile;
             const auto widths =
@@ -1418,9 +1420,18 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                                cpu.c_str(), options.hybrid_experts.dma_share ? "fixed share"
                                                                              : "by measured speeds");
         }
-        free_by_rank = free_bytes_by_rank(device, kernel_reserve(options),
-                                          options.wddm_evictable_budget,
-                                          instance->model->storage_stats().device_capacity_bytes);
+        const auto measure = [&] {
+            free_by_rank = free_bytes_by_rank(
+                device, kernel_reserve(options), options.wddm_evictable_budget,
+                instance->model->storage_stats().device_capacity_bytes);
+        };
+        measure();
+        // Under WDDM the device may have less left than the cache was sized to leave: an elastic
+        // one gives the difference back.
+        while (experts->elastic() && free_by_rank.front() < kept &&
+               experts->give_way(kept - free_by_rank.front()) != 0) {
+            measure();
+        }
         resolution = resolve_capacity();
     }
     auto sequence = std::move(*planner).finalize(resolution.main_page_groups, kv_host_pages);
