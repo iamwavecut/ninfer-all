@@ -10,38 +10,58 @@
 // sparse indexer tails where the prompt's last user turn closes. Shared prefixes and evicted
 // sequences go to pinned host images within --host-cache-mib.
 //
-// With --lookup-ngram, a request whose last tokens appeared earlier in its sequence verifies what
-// followed them then (up to --draft-tokens) after its next token in one pass.
+// With --spec dfly2 the artifact's DFly2 draft model proposes up to --draft-tokens a round while
+// its confidence holds; with --lookup-ngram a request whose last tokens appeared earlier in its
+// sequence verifies what followed them then.
 #include "core/device.h"
 #include "models/hy4_flash/executor.h"
 #include "models/hy4_flash/model.h"
 #include "models/qwen3_5/frontend/frontend.h"
+#include "ninfer/engine_options.h"
 #include "ninfer/observability/resources.h"
-#include "ninfer/observability/snapshot.h"
-#include "ninfer/request.h"
-#include "ninfer/types_fwd.h"
-#include "runtime/contract/request.h"
-#include "runtime/engine/session_slot_record.h"
+#include "runtime/engine/context_image_store.h"
+#include "runtime/engine/sequence_core.h"
 
-#include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
-#include <optional>
-#include <span>
 #include <string>
-#include <utility>
-#include <vector>
 
 namespace ninfer::runtime {
 
 struct Hy4FlashInstance {
+    static constexpr auto family = "hy4-flash";
+    using Executor               = models::hy4_flash::Executor;
+    using Snapshot               = models::hy4_flash::SequenceSnapshot;
+    using Image                  = models::hy4_flash::SequenceImage;
+    using ImageHeader            = HistoryImageHeader<Image>;
+    using Piece                  = models::hy4_flash::PromptPiece;
+
+    static constexpr bool kFloat16Cache = true;
+    // A context lookup's copy verifies this many drafts by default, as on the other families with
+    // experts in many layers whose wider default is unmeasured.
+    static constexpr std::uint32_t kCopyDrafts = SpeculativeOptions::kNarrowLookupDraftTokens;
+    // With host experts on an RTX 4090 a round took 24 ms, 2.9 ms more for each draft and 2.5 ms
+    // for the draft model; at these costs 0.7 gave the most tokens a second of the floors 0.3 to
+    // 0.9 over 8,981 blocks of answers, 1.4% more than 0.5. Where a draft costs less, as with
+    // device experts, 0.5 led by up to 1.7%.
+    static constexpr float kDraftConfidence = 0.7F;
+    // A pass of the draft model makes its whole block, however few of the drafts are asked for.
+    static constexpr bool kDraftsWholeBlock = true;
+
+    std::string draft_identity() const { return {}; }
+
+    // The draft model loads with the model, whose device bytes count it.
+    std::uint64_t draft_bytes() const { return 0; }
+
     std::unique_ptr<models::hy4_flash::Model> model;
     models::qwen3_5::Frontend frontend;
-    std::unique_ptr<models::hy4_flash::Executor> executor;
-    std::uint32_t capacity = 0;
+    std::unique_ptr<Executor> executor;
+    std::uint32_t capacity         = 0;
     std::size_t free_after_weights = 0;
     std::size_t free_after_startup = 0;
+    // --expert-profile-out: the routing profile written at request boundaries.
     std::filesystem::path record_profile;
 };
 
@@ -55,82 +75,6 @@ struct ConstructedHy4Flash {
 [[nodiscard]] ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options,
                                                       DeviceContext& device);
 
-class Hy4FlashCore {
-public:
-    using Clock = std::chrono::steady_clock;
-    struct Request;
-
-    class Submission {
-    public:
-        Submission() noexcept = default;
-        ~Submission();
-        Submission(Submission&& other) noexcept;
-        Submission& operator=(Submission&& other) noexcept;
-        Submission(const Submission&)            = delete;
-        Submission& operator=(const Submission&) = delete;
-
-        GenerationResult wait(OutputSink* sink, const CancellationView& cancellation);
-
-        [[nodiscard]] std::optional<std::uint32_t> effective_thinking_budget() const noexcept {
-            return effective_thinking_budget_;
-        }
-
-    private:
-        friend class Hy4FlashCore;
-        Submission(Hy4FlashCore& owner, std::shared_ptr<Request> request,
-                   std::optional<std::uint32_t> budget) noexcept;
-        Hy4FlashCore* owner_ = nullptr;
-        std::shared_ptr<Request> request_;
-        std::optional<std::uint32_t> effective_thinking_budget_;
-    };
-
-    Hy4FlashCore(Hy4FlashInstance& instance, DeviceContext& device, const EngineOptions& options);
-    ~Hy4FlashCore();
-    Hy4FlashCore(const Hy4FlashCore&)            = delete;
-    Hy4FlashCore& operator=(const Hy4FlashCore&) = delete;
-
-    void stop() noexcept;
-
-    [[nodiscard]] SessionSlotRecord save_slot(std::uint32_t slot,
-                                              const std::string& expected_digest);
-    [[nodiscard]] std::pair<std::uint32_t, std::string>
-    restore_slot(std::uint32_t slot, std::span<const std::uint8_t> record);
-    std::uint32_t erase_slot(std::uint32_t slot, const std::string& expected_digest);
-    void clear_context_cache();
-    [[nodiscard]] std::vector<SlotState> slot_states() const;
-
-    Submission submit(models::qwen3_5::PreparedPrompt prompt, PromptSummary prompt_summary,
-                      double prepare_seconds, ResolvedRequestOptions options,
-                      OutputConsumerMode consumer_mode, GenerationObservationOptions observation,
-                      Clock::time_point pending_deadline = {});
-
-    struct GroupMember {
-        models::qwen3_5::PreparedPrompt prompt;
-        PromptSummary prompt_summary;
-        double prepare_seconds = 0.0;
-        ResolvedRequestOptions options;
-        OutputConsumerMode consumer_mode = OutputConsumerMode::Aggregate;
-        GenerationObservationOptions observation;
-        Clock::time_point pending_deadline;
-    };
-
-    std::vector<Submission> submit_group(std::vector<GroupMember> group);
-
-    [[nodiscard]] std::vector<float> score(models::qwen3_5::PreparedPrompt prompt,
-                                           std::uint32_t first_target);
-
-    [[nodiscard]] MemorySummary memory_summary() const;
-    [[nodiscard]] RuntimeStats runtime_stats() const;
-    [[nodiscard]] bool is_available() const;
-    [[nodiscard]] bool has_failed() const;
-
-    void reset_memory_peaks() noexcept {}
-
-private:
-    struct Impl;
-    std::shared_ptr<Request> make_request(GroupMember& member,
-                                          std::optional<std::uint32_t>& budget);
-    std::unique_ptr<Impl> impl_;
-};
+using Hy4FlashCore = SequenceCore<Hy4FlashInstance>;
 
 } // namespace ninfer::runtime

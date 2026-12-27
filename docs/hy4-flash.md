@@ -1,9 +1,9 @@
 # Tencent Hy4-Flash
 
 NInfer runs Tencent's Hy4-Flash (`HYV4FlashForCausalLM`, 42 layers, 220B parameters with the 64B of its
-Engram table, about 12B active per token) as an explicit model family (`src/models/hy4_flash`,
-`src/runtime/engine/hy4_flash_core`) converted directly from community GGUF releases with their ggml block
-formats kept as stored. Hy4.1-flash, Tencent's release of December 22, 2026, is the same text model with
+Engram table, about 12B active per token) as an explicit model family (`src/models/hy4_flash`, on the
+Engine core it shares, `src/runtime/engine/sequence_core`) converted directly from community GGUF releases
+with their ggml block formats kept as stored. Hy4.1-flash, Tencent's release of December 22, 2026, is the same text model with
 other weights and uses the same family ([Hy4.1-flash](#hy41-flash)).
 
 Hy4-Flash uses the [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families). Before

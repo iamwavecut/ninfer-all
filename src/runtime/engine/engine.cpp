@@ -1327,8 +1327,14 @@ public:
                                           double(std::max<std::size_t>(held[rank].size(), 1)));
         }
         const double movable = std::min(room, expert * (double(held[0].size()) - 1.0));
-        const double missing = double(instance.executor->memory().workspace_bytes) *
-                               (double(whole) / double(chunk) - 1.0);
+        const std::uint64_t workspace = [&] {
+            if constexpr (requires { instance.executor->rank_memory(0); }) {
+                return instance.executor->rank_memory(0).workspace_bytes;
+            } else {
+                return instance.executor->memory().workspace_bytes;
+            }
+        }();
+        const double missing = double(workspace) * (double(whole) / double(chunk) - 1.0);
         if (movable > missing + kept) {
             throw NarrowedChunk("its memory narrowed the prompt chunks to " +
                                 std::to_string(chunk) + " tokens");

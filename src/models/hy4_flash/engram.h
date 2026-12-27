@@ -61,6 +61,19 @@ public:
         void push(std::int32_t compressed_id, std::uint32_t keep) noexcept;
     };
 
+    // The compressed ids a sequence read since position `base`, where its history was `before`:
+    // what a rewind finds the history of an earlier position with. A sequence that takes up a
+    // stored state starts another ledger there.
+    struct Ledger {
+        std::uint32_t base = 0;
+        History before;
+        std::vector<std::int32_t> ids;
+
+        void start(std::uint32_t position, const History& history);
+        // Forgets the ids from `position` on, base at the earliest, and gives the history there.
+        [[nodiscard]] History rewind(std::uint32_t position, std::uint32_t keep);
+    };
+
     // Writes out[t * blocks * columns + block * columns + col] and valid[t] (1 if token t is
     // valid, 0 if dead). Advances `history` when `advance` is true.
     void rows(History& history, std::span<const std::int32_t> tokens, std::uint64_t* out,

@@ -49,6 +49,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -60,6 +61,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -319,6 +321,23 @@ template <class ArtifactId>
     out += extra;
     return out;
 }
+
+// The codec of an image that keeps the n-gram history before its next token (`history`: ids and how
+// many of them count), which an Engram table's rows are hashed from.
+template <class Image>
+struct HistoryImageHeader {
+    static void write(const Image& image, std::vector<std::byte>& extra) {
+        static_assert(std::is_trivially_copyable_v<decltype(image.history)>);
+        extra.resize(sizeof(image.history));
+        std::memcpy(extra.data(), &image.history, sizeof(image.history));
+    }
+
+    static bool read(std::span<const std::byte> extra, Image& image) {
+        if (extra.size() != sizeof(image.history)) { return false; }
+        std::memcpy(&image.history, extra.data(), sizeof(image.history));
+        return image.history.count <= std::size(image.history.ids);
+    }
+};
 
 template <class Header, class Codec = PositionOnlyImageHeader>
 class ContextImageStore {
@@ -1441,24 +1460,39 @@ private:
         }
     }
 
-    // A record's head up to its bytes, checked against this store's profile and the executor's
-    // image size. False when it is not a record of this profile.
-    bool read_record_head(std::istream& in, Image& image, ContextImageRecordHeader& head) const {
+    // A record's head up to the codec's fields. False when it is not a whole head of this
+    // profile's.
+    bool read_record_start(std::istream& in, ContextImageRecordHeader& head,
+                           std::vector<std::byte>& extra) const {
         if (!in.read(reinterpret_cast<char*>(&head), sizeof(head)) ||
             std::memcmp(head.magic, ContextImageRecordHeader{}.magic, 8) != 0 ||
             head.profile_bytes != profile_.size() || head.extra_bytes > (1U << 20)) {
             return false;
         }
         std::string profile(head.profile_bytes, '\0');
-        std::vector<std::byte> extra(head.extra_bytes);
-        if (!in.read(profile.data(), std::streamsize(profile.size())) || profile != profile_ ||
-            !in.read(reinterpret_cast<char*>(extra.data()), std::streamsize(extra.size())) ||
-            head.bytes != image_bytes_(head.position) ||
+        if (!in.read(profile.data(), std::streamsize(profile.size())) || profile != profile_) {
+            return false;
+        }
+        extra.resize(head.extra_bytes);
+        return static_cast<bool>(
+            in.read(reinterpret_cast<char*>(extra.data()), std::streamsize(extra.size())));
+    }
+
+    // The codec's fields into the image. False when this version writes others.
+    static bool read_record_fields(const ContextImageRecordHeader& head,
+                                   std::span<const std::byte> extra, Image& image) {
+        image.header.position = head.position;
+        return Codec::read(extra, image.header);
+    }
+
+    // The rest of the head, up to the image's bytes, checked against the executor's image size,
+    // which can depend on the run's context.
+    bool read_record_prompt(std::istream& in, const ContextImageRecordHeader& head,
+                            Image& image) const {
+        if (head.bytes != image_bytes_(head.position) ||
             std::uint64_t(head.shared_pages) * kPageBytes > head.bytes) {
             return false;
         }
-        image.header.position = head.position;
-        if (!Codec::read(std::span<const std::byte>(extra), image.header)) { return false; }
         image.tokens.resize(head.prompt_tokens);
         image.media.resize(head.media_units);
         if (!in.read(reinterpret_cast<char*>(image.tokens.data()),
@@ -1470,6 +1504,12 @@ private:
         image.path  = static_cast<PrefixReusePath>(head.path);
         image.bytes = head.bytes;
         return true;
+    }
+
+    bool read_record_head(std::istream& in, Image& image, ContextImageRecordHeader& head) const {
+        std::vector<std::byte> extra;
+        return read_record_start(in, head, extra) && read_record_fields(head, extra, image) &&
+               read_record_prompt(in, head, image);
     }
 
     // A record's bytes into the image's pages from page `first` on, which no copy uses.
@@ -1509,22 +1549,34 @@ private:
         return name;
     }
 
-    // Reads the heads of the images a previous run left in the disk tier.
+    // Reads the heads of the images a previous run left in the disk tier. A file of this profile
+    // with fields of another version is removed: nothing would read it or count its bytes again.
+    // Files of other profiles stay, those a run with another context can still read, and every
+    // file of a read-only tier.
     void scan_disk() {
+        std::vector<std::filesystem::path> outdated;
         std::error_code missing;
         for (const auto& entry : std::filesystem::directory_iterator(disk_dir_, missing)) {
             if (entry.path().extension() != ".img") { continue; }
             std::ifstream in(entry.path(), std::ios::binary);
             Image image;
             ContextImageRecordHeader head;
-            if (!read_record_head(in, image, head) || head.shared_pages != 0 ||
-                index(image.tokens, image.media, identity_of(image.header))) {
+            std::vector<std::byte> extra;
+            if (!read_record_start(in, head, extra)) { continue; }
+            if (!read_record_fields(head, extra, image)) {
+                if (disk_write_) { outdated.push_back(entry.path()); }
                 continue;
             }
+            if (!read_record_prompt(in, head, image) || head.shared_pages != 0) { continue; }
+            if (index(image.tokens, image.media, identity_of(image.header))) { continue; }
             image.file      = entry.path();
             image.last_used = ++clock_;
             disk_used_ += entry.file_size();
             images_.push_back(std::move(image));
+        }
+        for (const auto& file : outdated) {
+            std::error_code ignored;
+            std::filesystem::remove(file, ignored);
         }
     }
 

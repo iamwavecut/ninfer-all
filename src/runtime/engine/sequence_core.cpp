@@ -2,6 +2,7 @@
 #include "runtime/engine/mistral5_core.h"
 #include "runtime/engine/muse_glimmer_core.h"
 #include "runtime/engine/flint_core.h"
+#include "runtime/engine/hy4_flash_core.h"
 #include "runtime/engine/kv_page_pool.h"
 #include "runtime/engine/shared_context.h"
 #include "runtime/engine/prefill_policy.h"
@@ -122,6 +123,26 @@ template <class Instance>
 struct ImageCodecOf<Instance> {
     using type = typename Instance::ImageHeader;
 };
+
+template <class Instance>
+constexpr std::uint32_t automatic_copy_drafts() {
+    if constexpr (requires { Instance::kCopyDrafts; }) {
+        return Instance::kCopyDrafts;
+    } else {
+        return SpeculativeOptions::kAutomaticLookupDraftTokens;
+    }
+}
+
+// The drafter's floor: of its confidence (Instance::kDraftConfidence), or of a draft's probability
+// (--draft-min-p) or its prefix's (--draft-min-joint-p).
+template <class Instance>
+float automatic_draft_floor(const SpeculativeOptions& speculative) {
+    if constexpr (requires { Instance::kDraftConfidence; }) {
+        return speculative.draft_confidence.value_or(Instance::kDraftConfidence);
+    } else {
+        return speculative.draft_min_joint_p.value_or(speculative.draft_min_p.value_or(0.0F));
+    }
+}
 
 template<class Instance>
 struct SequenceCore<Instance>::Request {
@@ -403,7 +424,7 @@ struct SequenceCore<Instance>::Impl {
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
           copy_drafts(runtime::copy_drafts(options.speculative, lookup_drafts,
-                                           SpeculativeOptions::kAutomaticLookupDraftTokens)),
+                                           automatic_copy_drafts<Instance>())),
           model_drafts(i.executor->draft_tokens()),
           shared_rows([&]() -> std::uint32_t {
               if constexpr (requires { i.executor->options().shared_rows; }) {
@@ -415,8 +436,7 @@ struct SequenceCore<Instance>::Impl {
           backend(options.speculative.backend),
           draft_probes(options.speculative.draft_probes),
           joint_floor(options.speculative.draft_min_joint_p.has_value()),
-          draft_floor(options.speculative.draft_min_joint_p.value_or(
-              options.speculative.draft_min_p.value_or(0.0F))),
+          draft_floor(automatic_draft_floor<Instance>(options.speculative)),
           diagnostics(options.diagnostic_observer),
           slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
@@ -1165,10 +1185,20 @@ struct SequenceCore<Instance>::Impl {
     };
 
     // The positions request `r` holds while it runs: its prompt, its output and a speculative
-    // round past them (a read's branches, up to max_context).
+    // round past them, or a read's branches, those of one pass side by side (next_branches).
     [[nodiscard]] std::uint32_t context_grant(const Request& r) const {
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
-        if (r.branches || prompt_n >= max_context) { return max_context; }
+        if (prompt_n >= max_context) { return max_context; }
+        if (r.branches) {
+            std::uint64_t all = 0, longest = 0;
+            for (const runtime::ReadBranch& branch : *r.branches) {
+                all += branch.tokens.size();
+                longest = std::max<std::uint64_t>(longest, branch.tokens.size());
+            }
+            const std::uint64_t pass = instance.executor->options().prefill_chunk;
+            return static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                max_context, prompt_n + std::max(longest, std::min(all, pass)) + 1));
+        }
         const std::uint64_t output = effective_output_capacity(
             r.options.execution.requested_output_tokens, max_context, prompt_n);
         return static_cast<std::uint32_t>(
@@ -1458,6 +1488,18 @@ struct SequenceCore<Instance>::Impl {
             }
         }
         return until;
+    }
+
+    // A prompt step. `state_at` is the next position whose state is kept, for an executor that
+    // leaves out what no later step reads before it.
+    void forward(std::uint32_t s, std::span<const TokenId> chunk, std::uint32_t logit_rows,
+                 std::uint32_t state_at) {
+        auto& executor = *instance.executor;
+        if constexpr (requires { executor.forward(s, chunk, logit_rows, state_at); }) {
+            executor.forward(s, chunk, logit_rows, state_at);
+        } else {
+            executor.forward(s, chunk, logit_rows);
+        }
     }
 
     // Decode rounds that run before a prefill step while other requests generate: the configured
@@ -1810,7 +1852,7 @@ struct SequenceCore<Instance>::Impl {
         if (r.scores_prompt) {
             // Every token of a scored prompt's step leaves its logits; the last one's at the
             // prompt's end draw the first token as an ordinary prompt's single column does.
-            executor.forward(r.slot, chunk, n, 0);
+            forward(r.slot, chunk, n, 0);
             NINFER_CUDA_STAGE("prefill");
             score_prompt(r, n);
             end_prefill(request, n, n - 1, n);
@@ -1819,8 +1861,7 @@ struct SequenceCore<Instance>::Impl {
         if (lengths.empty()) {
             // A chunk before the prompt's end leaves no logits: its last block only writes its
             // keys and values.
-            executor.forward(r.slot, chunk, r.prefilled + n < prompt_n ? 0U : 1U,
-                             prefill_state_at(r));
+            forward(r.slot, chunk, r.prefilled + n < prompt_n ? 0U : 1U, prefill_state_at(r));
             NINFER_CUDA_STAGE("prefill");
         } else {
             executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
@@ -2491,9 +2532,21 @@ struct SequenceCore<Instance>::Impl {
         return found;
     }
 
-    // Model proposals of `steps` drafts for each request of `rows` at once, each cut after its
-    // first draft at or below the floor. `confidence` takes the drafter's probability of every draft
-    // after those before it, `steps` a request.
+    // Whether the drafter can propose `steps` drafts for the request: the round has room for them,
+    // and the executor has kept the state that it drafts from.
+    [[nodiscard]] bool draftable(const Request& r, std::uint32_t steps) const {
+        if (steps == 0 || r.position + steps + 1 > max_context) { return false; }
+        if constexpr (requires { instance.executor->can_draft(r.slot); }) {
+            return instance.executor->can_draft(r.slot);
+        } else {
+            return true;
+        }
+    }
+
+    // Model proposals of `steps` drafts for each request of `rows` at once. Each ends after its first
+    // draft at or below the floor, or before the first whose confidence is below it
+    // (Instance::kDraftConfidence), which may leave none. `confidence` takes the drafter's
+    // probability of every draft after those before it, `steps` a request.
     std::vector<std::vector<TokenId>> drafter_proposals(
         const std::vector<std::shared_ptr<Request>>& rows, std::uint32_t steps,
         std::vector<float>& confidence) {
@@ -2546,7 +2599,10 @@ struct SequenceCore<Instance>::Impl {
                     throw std::runtime_error("Non-finite draft confidence");
                 }
                 probability = joint_floor ? probability * p : p;
-                if (draft_floor > 0 && length == steps && probability <= draft_floor) {
+                if (length != steps) { continue; }
+                if constexpr (requires { Instance::kDraftConfidence; }) {
+                    if (p < draft_floor) { length = i; }
+                } else if (draft_floor > 0 && probability <= draft_floor) {
                     length = i + 1;
                 }
             }
@@ -2600,7 +2656,7 @@ struct SequenceCore<Instance>::Impl {
     // run one speculative round together, the rest one batched decode step.
     void decode_step() {
         std::vector<std::shared_ptr<Request>> alone, batch, speculative, drafting;
-        // The requests of a planned round without a drafter whose lookup found nothing.
+        // The requests of a planned round that nothing drafts for.
         std::vector<std::shared_ptr<Request>> unmatched;
         std::vector<std::vector<TokenId>> proposals;
         // Which of the round's proposals came from a context lookup.
@@ -2649,9 +2705,10 @@ struct SequenceCore<Instance>::Impl {
                     decoding == 1 ? std::max(copy_drafts, request->copy_width) : copy_drafts;
                 std::uint32_t found =
                     room != 0 ? lookup(*request, room, copies, proposal.data()) : 0;
+                const bool drafts_model = draftable(*request, steps);
                 // In a planned round the drafter takes the rows of a request whose lookups keep
                 // failing or pay no row, for a while (DraftYield::rests).
-                if (planned && found != 0 && steps > 0 && request->lookup_yield.rests()) {
+                if (planned && found != 0 && drafts_model && request->lookup_yield.rests()) {
                     request->lookup_yield.rest();
                     found = 0;
                 }
@@ -2662,11 +2719,11 @@ struct SequenceCore<Instance>::Impl {
                     model_prefix.push_back(0);
                     continue;
                 }
-                if (steps > 0 && request->position + steps + 1 <= max_context) {
+                if (drafts_model) {
                     drafting.push_back(request);
                     continue;
                 }
-                if (planned && steps == 0) {
+                if (planned) {
                     unmatched.push_back(request);
                     continue;
                 }
@@ -2674,9 +2731,9 @@ struct SequenceCore<Instance>::Impl {
             batch.push_back(request);
         }
         // They verify their next token alone in the others' round, one pass for all of them, or
-        // decode plainly where no lookup found anything.
+        // decode plainly where nothing drafts.
         for (const auto& request : unmatched) {
-            if (speculative.empty()) {
+            if (speculative.empty() && drafting.empty()) {
                 batch.push_back(request);
             } else {
                 proposals.emplace_back();
@@ -2716,9 +2773,11 @@ struct SequenceCore<Instance>::Impl {
         // A plan that spends the rows of a round of several requests also says how many drafts to ask
         // the drafter for. With --adaptive-mtp the drafter proposes the width the controller expects
         // to commit the most tokens a unit of round time, 1..steps.
+        constexpr bool whole_block = requires { Instance::kDraftsWholeBlock; };
         std::uint32_t window =
-            planned ? shared_plan.ask(speculative.size() + drafting.size(), drafting.size(), steps)
-                    : steps;
+            planned && !whole_block
+                ? shared_plan.ask(speculative.size() + drafting.size(), drafting.size(), steps)
+                : steps;
         if (mtp_controller && !planned && !drafting.empty()) {
             std::vector<const runtime::MtpAdaptiveSignal*> signals;
             std::vector<std::uint32_t> available, room;
@@ -2770,6 +2829,11 @@ struct SequenceCore<Instance>::Impl {
         }
         for (std::size_t j = 0; j < drafting.size(); ++j) {
             const auto& r = *drafting[j];
+            // A lone request whose first draft the drafter does not trust decodes plainly.
+            if (drafted[j].empty() && !planned && !tree) {
+                batch.push_back(drafting[j]);
+                continue;
+            }
             model_prefix.push_back(static_cast<std::uint32_t>(drafted[j].size()));
             // Only a lone request can ask for more than a DFlash2 block.
             if (copy_steps > 15 && drafted[j].size() == window) {
@@ -3768,9 +3832,7 @@ MemorySummary SequenceCore<Instance>::memory_summary() const {
         out.kv_capacity_max_page_groups = memory.kv_pages;
     }
     out.kv_cache = impl_->kv_cache;
-    if constexpr (std::is_same_v<Instance, MuseGlimmerInstance> ||
-                  std::is_same_v<Instance, FlintInstance>) {
-        // Both unquantized options select binary16 on these families.
+    if constexpr (requires { Instance::kFloat16Cache; }) {
         if (out.kv_cache == KvCacheStorage::BFloat16) { out.kv_cache = KvCacheStorage::Float16; }
     }
     out.host_kv_capacity_bytes = impl_->store.host_budget();
@@ -3851,6 +3913,7 @@ bool SequenceCore<Instance>::has_failed() const {
 }
 
 template class SequenceCore<FlintInstance>;
+template class SequenceCore<Hy4FlashInstance>;
 template class SequenceCore<Mistral5Instance>;
 template class SequenceCore<MuseGlimmerInstance>;
 

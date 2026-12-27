@@ -50,20 +50,30 @@ struct Run {
         std::vector<std::int32_t> newest, ids(n * k), forced(n * k);
         std::vector<float> right(n * k), again(n * k);
         std::vector<ops::SamplingConfig> samplers(n);
-        std::vector<std::int32_t> lengths;
+        std::vector<std::int32_t> positions;
         for (std::size_t i = 0; i < n; ++i) {
             require(executor.can_draft(sequences[i]), "no state is kept for a draft");
             const std::uint32_t position = executor.position(sequences[i]);
             newest.push_back(tokens.at(position));
-            lengths.push_back(std::int32_t(position));
+            positions.push_back(std::int32_t(position));
             // The best token alone is left to draw from.
             samplers[i].temperature = i % 2 == 0 ? 1.0F : 0.0F;
             samplers[i].top_k       = 1;
             samplers[i].draw        = ops::kSampleDrawGumbel;
         }
-        executor.draft(sequences, newest, ids, right);
-        executor.draft(sequences, newest, forced, again, samplers, lengths);
+        const auto count = std::uint32_t(k);
+        executor.draft(sequences, newest, count, ids, right);
+        executor.draft(sequences, newest, count, forced, again, samplers);
         require(ids == forced && right == again, "a draw from one candidate is not the greedy draft");
+        // Fewer drafts are the block's first ones.
+        std::vector<std::int32_t> two(n * 2);
+        std::vector<float> two_right(n * 2);
+        executor.draft(sequences, newest, 2, two, two_right);
+        for (std::size_t i = 0; i < n * 2; ++i) {
+            const std::size_t at = i / 2 * k + i % 2;
+            require(two[i] == ids[at] && two_right[i] == right[at],
+                    "two drafts are not the block's first two");
+        }
         for (std::size_t i = 0; i < n; ++i) {
             const auto row = [&](const auto& values) {
                 return std::vector(values.begin() + std::ptrdiff_t(i * k),
@@ -75,7 +85,7 @@ struct Run {
                 layers.push_back({{"positions", layer.positions}, {"rows", layer.rows}});
             }
             blocks.push_back({{"how", how},
-                              {"position", lengths[i]},
+                              {"position", positions[i]},
                               {"hidden", state.hidden},
                               {"layers", std::move(layers)},
                               {"drafts", row(ids)},

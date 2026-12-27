@@ -41,6 +41,7 @@ namespace ninfer::runtime {
 
 struct FlintInstance {
     static constexpr auto family = "flint";
+    static constexpr bool kFloat16Cache = true;
     using Executor               = models::flint::Executor;
     using Snapshot               = models::flint::SequenceSnapshot;
     using Image                  = models::flint::SequenceImage;
