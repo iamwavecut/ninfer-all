@@ -19,6 +19,16 @@ class PinnedHostBuffer;
 // device layer defines it (device_wait.cu): its watch asks too, and that archive links alone.
 [[nodiscard]] bool serialized_copy_queue() noexcept;
 
+// Copies `bytes` to `destination`, memory of the current device, with a kernel on `stream`.
+// `source` is pinned host memory at its device address (cudaHostGetDevicePointer). The kernel reads
+// the host bytes when it runs, as a queued cudaMemcpyAsync does, but it waits for no copy of
+// another stream.
+void copy_from_mapped(void* destination, const void* source, std::size_t bytes,
+                      cudaStream_t stream);
+// Loads that kernel on the current device. A load waits for the device, so a first launch must not
+// come while a kernel there waits for the host.
+void load_mapped_copy();
+
 // Pinned host memory that every device also maps into its address space, so a kernel reads it in
 // place: its copy to device memory is an exact, capturable kernel launch on the compute queue.
 class MappedHostBuffer {

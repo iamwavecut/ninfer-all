@@ -2,6 +2,7 @@
 
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
 
 #include <algorithm>
@@ -298,6 +299,9 @@ ExpertCache::ExpertCache(DeviceContext& device, std::vector<ExpertCacheLayer> la
         }
     }
     staging_ = std::make_unique<PinnedHostBuffer>(std::max<std::size_t>(staging_bytes, 64));
+    void* mapped = nullptr;
+    CUDA_CHECK(cudaHostGetDevicePointer(&mapped, staging_->data(), 0));
+    staging_mapped_ = static_cast<const std::byte*>(mapped);
     tier_    = std::make_unique<ExpertTier>(experts_per_layer, pools, tier);
     for (std::size_t index = 0; index < layers_.size(); ++index) {
         const auto& banks = layers_[index].banks;
@@ -331,6 +335,8 @@ ExpertCache::ExpertCache(DeviceContext& device, std::vector<ExpertCacheLayer> la
         CUDA_CHECK(cudaEventCreateWithFlags(&evicted_[rank], cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&uploaded_[rank], cudaEventDisableTiming));
         CUDA_CHECK(cudaEventCreateWithFlags(&handover_[rank], cudaEventDisableTiming));
+        // upload() may first run while a layer waits on the device for its misses.
+        load_mapped_copy();
     }
     if (located) { loader_ = std::make_unique<HostWorkerPool>(1, 4 * layers_.size()); }
 }
@@ -454,10 +460,19 @@ void ExpertCache::observe(std::size_t index, std::span<const std::int32_t> ids, 
 void ExpertCache::upload(Layer& layer, cudaStream_t stream) {
     auto* staging           = static_cast<std::byte*>(staging_->data());
     const std::size_t bytes = layer.experts() * sizeof(void*);
+    // The copy engine takes a stream's queued copies in a row, so on the compute stream a table
+    // would wait for a round's experts, up to 2.6 ms on an RTX 5060 Ti (PCIe 4.0 x8), and the next
+    // pass with it. A kernel reads it past them.
+    const bool compute = stream == layer.banks.stream;
     for (int k = 0; k < 3; ++k) {
-        std::byte* mirror = staging + layer.staging + std::size_t(k) * bytes;
-        std::memcpy(mirror, layer.current[k].data(), bytes);
-        CUDA_CHECK(cudaMemcpyAsync(layer.bank(k).table, mirror, bytes, cudaMemcpyHostToDevice, stream));
+        const std::size_t at = layer.staging + std::size_t(k) * bytes;
+        std::memcpy(staging + at, layer.current[k].data(), bytes);
+        if (compute) {
+            copy_from_mapped(layer.bank(k).table, staging_mapped_ + at, bytes, stream);
+        } else {
+            CUDA_CHECK(cudaMemcpyAsync(layer.bank(k).table, staging + at, bytes,
+                                       cudaMemcpyHostToDevice, stream));
+        }
     }
     layer.dirty = false;
 }

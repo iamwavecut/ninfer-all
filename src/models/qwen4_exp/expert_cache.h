@@ -243,6 +243,7 @@ private:
     DeviceContext& device_;
     std::vector<Layer> layers_;
     std::unique_ptr<PinnedHostBuffer> staging_;
+    const std::byte* staging_mapped_ = nullptr; // the device's address of the staging
     std::unique_ptr<ExpertTier> tier_;
     // One side stream per rank for a round's copies, and the event the rank's compute stream
     // records once a round's victims have left its tables.

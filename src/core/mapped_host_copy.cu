@@ -173,8 +173,23 @@ __global__ void __launch_bounds__(kCopyThreads)
 
 } // namespace
 
+void copy_from_mapped(void* destination, const void* source, std::size_t bytes,
+                      cudaStream_t stream) {
+    if (bytes == 0) { return; }
+    const auto blocks = static_cast<unsigned>(std::min((bytes - 1) / kThreads + 1, kMaximumBlocks));
+    copy_mapped_bytes<<<blocks, kThreads, 0, stream>>>(
+        static_cast<unsigned char*>(destination), static_cast<const unsigned char*>(source), bytes);
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void load_mapped_copy() {
+    cudaFuncAttributes attributes;
+    CUDA_CHECK(cudaFuncGetAttributes(&attributes, copy_mapped_bytes));
+}
+
 MappedHostBuffer::MappedHostBuffer(std::size_t bytes) : size_(bytes) {
     if (bytes == 0) { throw std::invalid_argument("MappedHostBuffer size must be nonzero"); }
+    load_mapped_copy();
     CUDA_CHECK(cudaHostAlloc(&data_, bytes, cudaHostAllocMapped | cudaHostAllocPortable));
 }
 
@@ -189,11 +204,7 @@ void MappedHostBuffer::copy_to_device(void* destination, std::size_t bytes,
     if (destination == nullptr) { throw std::invalid_argument("mapped host copy has no target"); }
     void* source = nullptr;
     CUDA_CHECK(cudaHostGetDevicePointer(&source, data_, 0));
-    const auto blocks =
-        static_cast<unsigned>(std::min((bytes - 1) / kThreads + 1, kMaximumBlocks));
-    copy_mapped_bytes<<<blocks, kThreads, 0, stream>>>(
-        static_cast<unsigned char*>(destination), static_cast<const unsigned char*>(source), bytes);
-    CUDA_CHECK(cudaGetLastError());
+    copy_from_mapped(destination, source, bytes, stream);
 }
 
 bool copy_kernel_default(bool device_waits, bool branches) {
