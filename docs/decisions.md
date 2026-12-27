@@ -275,8 +275,8 @@ Glimmer a pass holds up to 256 branches and 2048 tokens, each branch continuing 
 slots of its own; on Flint, Inkling 2 and Muse Glimmer the state's last chunk runs in the first of
 these passes, ahead of
 the branches, when the first branch fits beside it, so a question about a new short state costs one pass. On
-DeepSeek-V4.1 the branches run one after another, each from a copy of the state, the state's last
-chunk first. On
+DeepSeek-V4.1, Hy4-Flash and Mistral 5 the branches run one after another, each from a copy of the
+state, the state's last chunk first. On
 Flash-Next a pass holds up to `--prefill-chunk` tokens: each branch's recurrent layers start from
 the state at its end, and each layer's routed experts run over every branch's tokens at once, so a
 routed expert the device cache lacks crosses the bus once a pass. The state's last chunk runs in

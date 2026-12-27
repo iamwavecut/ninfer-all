@@ -317,6 +317,9 @@ struct Executor::Impl {
     std::vector<KvPlane> pool_caches;           // [sparse_layers] of [S][max_pools][idx_dim] F16
     std::vector<DeviceBuffer> tail_iv, tail_ig; // [sparse_layers] of [S][tail_ring][idx_dim] F32
     std::vector<DeviceBuffer> cp_tail_iv, cp_tail_ig;
+    // One sequence's tails at the prompt's end while the branches of a read run from there, so its
+    // checkpoint stays what snapshot() left: every sparse layer's iv, then its ig.
+    DeviceBuffer branch_tails;
 
     // Sequence states
     std::vector<std::uint32_t> positions;
@@ -770,6 +773,10 @@ struct Executor::Impl {
                 kv_bytes_total += 2 * tail_b;
             }
         }
+
+        branch_tails = DeviceBuffer(2 * std::size_t(sparse_count) * std::size_t(tail_ring) *
+                                    cfg.index_dim * sizeof(float));
+        kv_bytes_total += branch_tails.bytes;
 
         if (pages) {
             // Each sequence's latent row and pool row of every sparse layer.
@@ -2613,6 +2620,31 @@ struct Executor::Impl {
         if (drafter) { drafter->at[sequence] = Drafter::kNowhere; }
     }
 
+    // The sequence's host state back at `at`, whose rings and tails are in place.
+    void return_to(std::uint32_t sequence, const SequenceSnapshot& at) {
+        forget_state(sequence);
+        positions.at(sequence)     = at.position;
+        rewind_floors.at(sequence) = at.position;
+        image_floors.lower(sequence, at.position);
+        histories.at(sequence) = at.history;
+        ledgers.at(sequence).start(at.position, at.history);
+    }
+
+    void copy_branch_tails(std::uint32_t sequence, bool save) {
+        const std::size_t bytes = std::size_t(tail_ring) * cfg.index_dim * sizeof(float);
+        auto* kept              = static_cast<std::byte*>(branch_tails.p);
+        device.activate_rank(0);
+        for (std::size_t i = 0; i < tail_iv.size(); ++i) {
+            for (const DeviceBuffer* tails : {&tail_iv[i], &tail_ig[i]}) {
+                auto* live = static_cast<std::byte*>(tails->p) + sequence * bytes;
+                check_cuda(cudaMemcpyAsync(save ? kept : live, save ? live : kept, bytes,
+                                           cudaMemcpyDeviceToDevice, stream),
+                           "branch tails");
+                kept += bytes;
+            }
+        }
+    }
+
     // The buffers of a draft pass over n sequences, one after another from `base` on.
     struct DraftRows {
         float *h, *q_a, *q_b, *q_pe, *q_abs, *kv_pe, *gate, *values, *sub, *mlp_gate, *mlp_up, *last;
@@ -3248,14 +3280,17 @@ void Executor::forward_branches(std::uint32_t sequence, std::span<const std::int
     if (lengths.empty() || lengths.size() > kMaxLogitRows) {
         throw std::invalid_argument("Hy4-Flash forward_branches: invalid branch count");
     }
-    const auto snap = snapshot(sequence);
+    // A branch, at most a prompt chunk, overwrites no window row that the prompt's end still
+    // reads (swa_ring), only its tails.
+    const SequenceSnapshot at{impl_->positions.at(sequence), impl_->histories.at(sequence)};
+    impl_->copy_branch_tails(sequence, true);
     std::size_t off = 0;
     for (std::size_t b = 0; b < lengths.size(); ++b) {
-        restore(sequence, snap);
         impl_->forward_into(sequence, tokens.subspan(off, lengths[b]), 1, int(b));
+        impl_->copy_branch_tails(sequence, false);
+        impl_->return_to(sequence, at);
         off += lengths[b];
     }
-    restore(sequence, snap);
 }
 
 void Executor::forward_prompt_branches(std::uint32_t sequence,
@@ -3533,12 +3568,7 @@ void Executor::restore(std::uint32_t sequence, const SequenceSnapshot& snap) {
                        tail_bytes, cudaMemcpyDeviceToDevice, impl_->stream),
                    "restore tail_ig");
     }
-    impl_->forget_state(sequence);
-    impl_->positions.at(sequence)     = snap.position;
-    impl_->rewind_floors.at(sequence) = snap.position;
-    impl_->image_floors.lower(sequence, snap.position);
-    impl_->histories.at(sequence)     = snap.history;
-    impl_->ledgers.at(sequence).start(snap.position, snap.history);
+    impl_->return_to(sequence, snap);
 }
 
 std::uint32_t Executor::rewind_reach(std::uint32_t sequence, std::uint32_t position) const {
