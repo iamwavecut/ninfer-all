@@ -127,6 +127,8 @@ elif route.endswith("/commits/master"):
     print(os.environ["TEST_HEAD"])
 elif "/compare/master..." in route:
     print(os.environ["TEST_BASE"])
+elif route.endswith("/releases/latest"):
+    print(os.environ["TEST_RELEASED"])
 else:
     raise SystemExit("Unexpected API call: " + route)
 ''')
@@ -194,8 +196,10 @@ else:
         outputs = self.scopes()
         self.assertEqual((outputs['base'], outputs['host']), (self.base, 'true'))
 
-    def route(self, before, after, prs=None, head=None):
+    def route(self, before, after, prs=None, head=None, released=None):
         env = self.env | dict(TEST_PRS=json.dumps(prs or {}), TEST_HEAD=head or after)
+        if released:
+            env['TEST_RELEASED'] = released
         run = subprocess.run(['python3.11', str(ROOT / '.github/scripts/master_push.py'),
                               'route', before, after], cwd=self.root, env=env, text=True, capture_output=True)
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -210,6 +214,14 @@ else:
         config = self.commit('configs/model.json')
         self.assertEqual(self.route(self.base, code, {code: code}, head=config)[:2], (False, False))
         self.assertTrue(self.route(guide, config)[1])
+
+    def test_workflow_change_restarts_a_release_that_is_not_out(self):
+        code = self.commit('src/kernel.cu')
+        workflow = self.commit('.github/workflows/docker.yml')
+        self.assertTrue(self.route(code, workflow, {workflow: workflow}, released=self.base)[1])
+        self.assertFalse(self.route(code, workflow, {workflow: workflow}, released=code)[1])
+        script = self.commit('.github/scripts/master_push.py')
+        self.assertFalse(self.route(workflow, script, {script: script}, released=self.base)[1])
 
     def test_catalog_update_admits_release_and_supersedes_older_catalog(self):
         code = self.commit('src/kernel.cu')

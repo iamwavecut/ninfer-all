@@ -132,8 +132,12 @@ when its stage has a new content tag.
 
 A push that changes product sources, compiler inputs or shipped files starts Native release.
 This includes the model catalog, chat presets and launchers, launch configs and archive READMEs. A guide,
-test or CI control change alone leaves the running release and publishers alone. Release assets and
-image labels identify the exact revision built.
+test or CI control change alone leaves the running release and publishers alone, with one exception: a
+change of a file in `.github/workflows` starts a release while `master` has native changes that no
+release contains. GitHub refuses a workflow's token a release of a commit whose workflow files
+[differ from the default branch's](https://docs.github.com/en/rest/releases/releases#create-a-release),
+so the running build could not be published. Release assets and image labels identify the exact
+revision built.
 
 Such a push cancels the release that is running, at any point before its publication. This is
 deliberate: merges come often, and one release for a series of them is enough. While they keep coming
