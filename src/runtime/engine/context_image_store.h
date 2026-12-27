@@ -544,6 +544,25 @@ public:
         return asked - host_budget_;
     }
 
+    // The part of a budget that a start pins: the pages of two images of a whole context (`image`
+    // bytes each: where a prompt's turn closed and where its sequence ended, what a new request
+    // stores first), within a quarter of the budget.
+    [[nodiscard]] static std::uint64_t start_reserve(std::uint64_t budget, std::uint64_t image) {
+        return std::min<std::uint64_t>(budget / 4, 2 * page_rounded(image));
+    }
+
+    // Raises the reserve to two such images for each of `sequences` running requests, each of
+    // which can displace a turn's end and a sequence's, within the same quarter.
+    void grow_for(std::size_t sequences, std::uint64_t image) {
+        if (sequences > 1) {
+            grow_reserve(
+                std::min<std::uint64_t>(host_budget_ / 4, 2 * sequences * page_rounded(image)));
+        }
+    }
+
+    // How long the worker is without work before it pins ahead.
+    static constexpr auto kPinAheadGrace = std::chrono::milliseconds(50);
+
     // Whether the idle worker pins another chunk: the pinned pages hold less than the budget, so
     // an image stored later takes pinned pages instead of pinning its own while its request
     // waits. A pin that fails or finds no room ends idle pinning (pin_within_room).
