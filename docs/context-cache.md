@@ -212,15 +212,23 @@ different GPU kernels, model builds or speculative decoders numerically identica
 
 ### Shared pages
 
-With `--host-cache-sharing` (the default), concurrent Qwen4 and Flash-Next text requests can
-share a prefix even inside an unmarked message. The first request saves the state at the fork.
-While those pages are live, other sequences that restore the image refer to the same complete
-64-token KV pages, their scales and the target indexer's 16 [pooled keys](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#pooled-index-keys) per page. This
-works with resident and streamed KV. A rewind into a shared page copies the page and its pooled
-keys before the sequence writes to it. The incomplete index block, the MTP index, any page that
-MTP can still update, recurrent state and streamed device replicas stay private.
+Concurrent text requests of every family but Qwen3.5's core can share a prefix even inside an
+unmarked message: two prompts that wait at the same time and part after a whole prompt chunk or
+more both get a boundary at the last chunk's end before their fork. The first request saves the
+state there and the other goes on from it. Both compute in the same chunks as they would alone, so
+the sharing changes no text.
+
+Qwen4 and Flash-Next do this with `--host-cache-sharing` (the default), from 1,024 tokens on and at
+the fork itself. The option also shares the restored pages there. While those pages are live, other
+sequences that restore the image refer to the same complete 64-token KV pages, their scales and the
+target indexer's 16 [pooled
+keys](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#pooled-index-keys) per page.
+This works with resident and streamed KV. A rewind into a shared page copies the page and its pooled
+keys before the sequence writes to it. The incomplete index block, the MTP index, any page that MTP
+can still update, recurrent state and streamed device replicas stay private.
 `RuntimeStats::shared_kv_tokens` counts the duplicate positions avoided. Startup still reserves
-enough space for unrelated requests. `--no-host-cache-sharing` disables both kinds of sharing.
+enough space for unrelated requests. `--no-host-cache-sharing` disables both kinds of sharing in
+these families.
 
 An image starts with the append-only KV of its whole 1,024-token blocks, block after block, and a
 later image of the same conversation takes the 8 MiB pages that such blocks fill from the earlier

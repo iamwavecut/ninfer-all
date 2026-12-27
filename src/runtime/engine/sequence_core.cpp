@@ -1124,6 +1124,58 @@ struct SequenceCore<Instance>::Impl {
         r.shared_at.insert(std::upper_bound(r.shared_at.begin(), r.shared_at.end(), at), at);
     }
 
+    // Two prompts that wait at the same time and part inside a message, where neither has a
+    // boundary to share: both get one at the last end of a prompt chunk before their fork, so the
+    // first saves its state there and the other goes on from it (waiting_for) instead of computing
+    // the same tokens again. A chunk ends there in both prompts anyway, so each computes in the
+    // same chunks, and to the same values, as it would alone.
+    void share_fork(Request& r) {
+        if (!reuse_prefixes || !r.reusable || r.branches || !r.media.empty() || !store.enabled()) {
+            return;
+        }
+        const std::uint32_t chunk = instance.executor->options().prefill_chunk;
+        for (Slot& slot : slots) {
+            if (!slot.request || slot.request.get() == &r) { continue; }
+            Request& peer = *slot.request;
+            if (peer.decoding || !peer.reusable || peer.branches || !peer.media.empty() ||
+                peer.identity != r.identity) {
+                continue;
+            }
+            const std::uint32_t fork = departure(peer.prompt_tokens, peer.media, r);
+            const auto last_end      = [&](const Request& q) {
+                return MessageCheckpoint::on_steps(fork, q.shared_at, q.media, chunk, q.prefilled);
+            };
+            const std::uint32_t at = last_end(r);
+            if (at < kMinStoredTokens || at != last_end(peer) || at >= r.anchor_at ||
+                at >= peer.anchor_at || !image_pays(at)) {
+                continue;
+            }
+            // A boundary of both past this one serves them better.
+            const bool served = std::ranges::any_of(r.shared_at, [&](std::uint32_t cut) {
+                return at < cut && cut <= fork &&
+                       std::binary_search(peer.shared_at.begin(), peer.shared_at.end(), cut);
+            });
+            if (served) { continue; }
+            for (Request* q : {&r, &peer}) {
+                const auto where = std::upper_bound(q->shared_at.begin(), q->shared_at.end(), at);
+                q->shared_at.insert(where, at);
+            }
+        }
+    }
+
+    // Whether `peer`, whose prompt is running, will store a state that `r` can go on from: the one
+    // at r's next boundary, which `peer` has not reached yet.
+    [[nodiscard]] bool waiting_for(const Request& r, const Request& peer) const {
+        if (!reuse_prefixes || !r.reusable || !peer.reusable || r.identity != peer.identity) {
+            return false;
+        }
+        const std::uint32_t cut = store.next_frontier(r.shared_at, r.prefilled, r.reused);
+        return cut != 0 && peer.prefilled < cut &&
+               std::binary_search(peer.shared_at.begin(), peer.shared_at.end(), cut) &&
+               std::equal(r.prompt_tokens.begin(), r.prompt_tokens.begin() + cut,
+                          peer.prompt_tokens.begin());
+    }
+
     // The states a request keeps besides its checkpoint: the shared prefixes, and the anchor when
     // it moved inside the last message's closure.
     [[nodiscard]] static std::vector<std::uint32_t> kept_states(const Request& r) {
@@ -1525,6 +1577,7 @@ struct SequenceCore<Instance>::Impl {
         r.seen_publication = store.publication();
         place_departure(r, reused);
         if (reused > 0 || r.departure_at != 0) { place_checkpoint(r, reused); }
+        share_fork(r);
         if (drafts > 0) {
             r.speculative.enabled      = true;
             r.speculative.backend      = backend;
@@ -1575,6 +1628,19 @@ struct SequenceCore<Instance>::Impl {
                 decoding = decoding || !slot.request->awaiting_sample || mask_ready(*slot.request);
             } else if (!prefilling || prefills_before(*slot.request, *prefilling)) {
                 prefilling = slot.request;
+            }
+        }
+        // The next prompt may wait for a state that another is still on its way to: the step is
+        // the other's, which computes the shared tokens for both.
+        if (prefilling && prefilling->prefilled == prefilling->reused &&
+            prefilling->media.empty()) {
+            for (const Slot& slot : slots) {
+                const auto& peer = slot.request;
+                if (peer && !peer->decoding && peer->media.empty() &&
+                    peer->prefilled > peer->reused && waiting_for(*prefilling, *peer)) {
+                    prefilling = peer;
+                    break;
+                }
             }
         }
         if (prefilling && (!decoding || decode_run >= decode_rounds_before(*prefilling))) {
@@ -2202,16 +2268,8 @@ struct SequenceCore<Instance>::Impl {
         std::sort(candidates.begin(), candidates.end(),
                   [](const auto& a, const auto& b) { return prefills_before(*a, *b); });
         const auto shares_store = [&](const Request& r) {
-            if (!reuse_prefixes || !r.reusable) { return false; }
-            const auto frontier = store.next_frontier(r.shared_at, r.prefilled, r.reused);
-            if (frontier == 0) { return false; }
-            return std::any_of(packed.begin(), packed.end(), [&](const Packed& p) {
-                const Request& q = *p.request;
-                return q.reusable && q.prefilled < frontier && q.identity == r.identity &&
-                       std::binary_search(q.shared_at.begin(), q.shared_at.end(), frontier) &&
-                       std::equal(r.prompt_tokens.begin(), r.prompt_tokens.begin() + frontier,
-                                  q.prompt_tokens.begin());
-            });
+            return std::any_of(packed.begin(), packed.end(),
+                               [&](const Packed& p) { return waiting_for(r, *p.request); });
         };
         for (const auto& request : candidates) {
             if (chunk - total < kMinSharedPiece) { break; }
