@@ -176,13 +176,11 @@ struct SpeculativeOptions {
     // Inkling 2 at max_concurrency 1 and with device experts up to kMaximumSpeculativeRows, also
     // over tensor parallelism, with its DSpark drafter, kAutomaticDSparkTokens a round adapting
     // (Adaptive) and ending at the first draft at or below kAutomaticDSparkMinP, a lookup of
-    // kAutomaticCopyNgram tokens beside it unless lookup_ngram is set; Mistral 5 Nano at
-    // max_concurrency 1 with its MTP block,
-    // kAutomaticNanoDraftTokens a round, with device experts (also at max_concurrency up to
-    // kAutomaticNanoDraftConcurrency), with host experts on Volta and newer (also at
-    // max_concurrency up to kAutomaticHostDraftConcurrency) and with disk experts on those with at
-    // least kAutomaticDiskDraftMemory bytes, ending at the first draft at or below
-    // kAutomaticNanoDraftMinP with host or disk experts (kAutomaticNanoTuringDraftMinP on Turing),
+    // kAutomaticCopyNgram tokens beside it unless lookup_ngram is set; Mistral 5 Nano with its MTP
+    // block, kAutomaticNanoDraftTokens a round, at max_concurrency up to
+    // kAutomaticNanoDraftConcurrency with device experts and with host experts on Volta and newer,
+    // and at 1 with disk experts on those with at least kAutomaticDiskDraftMemory bytes, ending at
+    // the first draft at or below kAutomaticNanoDraftMinP with host or disk experts (kAutomaticNanoTuringDraftMinP on Turing),
     // with a context lookup of kAutomaticLookupNgram tokens beside them unless lookup_ngram is set;
     // a Qwen3.5-core artifact with every device a Volta or newer, with copy proposals of
     // kDefaultNgramDraftTokens tokens beside its drafts: at max_concurrency 1 the dense model with
