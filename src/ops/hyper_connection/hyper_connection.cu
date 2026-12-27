@@ -35,7 +35,7 @@
 #include "core/device_launch.h"
 #include "core/layout.h"
 #include "core/pdl_arch.cuh"
-#include "ops/common/math.h"
+#include "ops/common/math.cuh"
 
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
@@ -129,8 +129,6 @@ __device__ __forceinline__ float warp_sum(float value) {
     }
     return value;
 }
-
-__device__ __forceinline__ float sigmoid_f(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
 __device__ __forceinline__ float to_float(float value) { return value; }
 __device__ __forceinline__ float to_float(__nv_bfloat16 value) { return __bfloat162float(value); }
@@ -292,10 +290,10 @@ __global__ void __launch_bounds__(kDownWarps * 32)
     v /= kStreams;
     const int t = t0 + lane;
     if (row < G::kLowrank) {
-        low[static_cast<std::int64_t>(t) * G::kLowrank + row] = v * sigmoid_f(v);
+        low[static_cast<std::int64_t>(t) * G::kLowrank + row] = v * sigmoid_approx(v);
     } else {
         inject_weights[static_cast<std::int64_t>(t) * kStreams + row - G::kLowrank] =
-            2.0f * sigmoid_f(v);
+            2.0f * sigmoid_approx(v);
     }
 }
 
@@ -359,9 +357,9 @@ __global__ void __launch_bounds__(kDownWarps * 32)
         for (int w8 = 0; w8 < kDownWarps; ++w8) { v += sums[w8][r][j]; }
         v /= kStreams;
         if (row < G::kLowrank) {
-            low[t * G::kLowrank + row] = v * sigmoid_f(v);
+            low[t * G::kLowrank + row] = v * sigmoid_approx(v);
         } else {
-            inject_weights[t * kStreams + row - G::kLowrank] = 2.0f * sigmoid_f(v);
+            inject_weights[t * kStreams + row - G::kLowrank] = 2.0f * sigmoid_approx(v);
         }
     }
 }
@@ -417,7 +415,7 @@ __global__ void __launch_bounds__(kStreams * 32)
             acc[j] += __shfl_xor_sync(0xffffffffu, acc[j], 1);
             acc[j] += __shfl_xor_sync(0xffffffffu, acc[j], 2);
             if (part == 0) {
-                gated[c][r][j] = sigmoid_f(acc[j]) *
+                gated[c][r][j] = sigmoid_approx(acc[j]) *
                                  normalized[columns.at(group, j) * G::kWidth + c * G::kHidden + d];
             }
         }
@@ -570,9 +568,9 @@ __global__ void __launch_bounds__(G::kDownQ8Warps * 32)
         for (int w = 0; w < G::kDownQ8Warps; ++w) { v += sums[w][r][j]; }
         v /= kStreams;
         if (row < G::kLowrank) {
-            low[t * G::kLowrank + row] = v * sigmoid_f(v);
+            low[t * G::kLowrank + row] = v * sigmoid_approx(v);
         } else {
-            inject_weights[t * kStreams + row - G::kLowrank] = 2.0f * sigmoid_f(v);
+            inject_weights[t * kStreams + row - G::kLowrank] = 2.0f * sigmoid_approx(v);
         }
     }
 }
@@ -640,7 +638,7 @@ __global__ void __launch_bounds__(kStreams * 32)
             acc[j] += __shfl_xor_sync(0xffffffffu, acc[j], 2);
             if (part == 0) {
                 gated[c][r][j] =
-                    sigmoid_f(acc[j]) *
+                    sigmoid_approx(acc[j]) *
                     normalized[columns.at(group, j) * G::kWidth + c * G::kHidden + d0 + r];
             }
         }
@@ -700,7 +698,7 @@ __global__ void __launch_bounds__(G::kDownQ8Warps * 32)
 #pragma unroll
     for (int w8 = 0; w8 < G::kDownQ8Warps; ++w8) { v += partial[w8][lane]; }
     inject_weights[static_cast<std::int64_t>(t0 + lane) * kStreams + c] =
-        2.0f * sigmoid_f(v / kStreams);
+        2.0f * sigmoid_approx(v / kStreams);
 }
 
 // The wide path's BF16 operand of a Q8_0 matrix: a warp per run of 32 blocks, block i's values
@@ -975,9 +973,9 @@ __global__ void __launch_bounds__(G::kHidden / kClusterValues)
     for (int c = 0; c < kStreams; ++c) { v += gathered[c][threadIdx.x]; }
     v /= kStreams;
     if (row < G::kLowrank) {
-        low[std::int64_t(t) * G::kLowrank + row] = v * sigmoid_f(v);
+        low[std::int64_t(t) * G::kLowrank + row] = v * sigmoid_approx(v);
     } else {
-        notes[(2 * T + t) * kStreams + row - G::kLowrank] = 2.0f * sigmoid_f(v);
+        notes[(2 * T + t) * kStreams + row - G::kLowrank] = 2.0f * sigmoid_approx(v);
     }
 #endif
 }
@@ -1122,9 +1120,9 @@ __global__ void __launch_bounds__(kStreams * 32)
         }
     }
     // The streams' parts in the order (0 + 1) + (2 + 3) at every T.
-    float mix = __fmul_rn(sigmoid_f(sums[0]), xn[0]);
+    float mix = __fmul_rn(sigmoid_approx(sums[0]), xn[0]);
     if constexpr (kHeld == 2) {
-        mix += __fmul_rn(sigmoid_f(sums[1]), xn[1]);
+        mix += __fmul_rn(sigmoid_approx(sums[1]), xn[1]);
         mix += __shfl_xor_sync(0xffffffffu, mix, 1);
     } else {
         mix += __shfl_xor_sync(0xffffffffu, mix, kOwner);
@@ -1209,7 +1207,7 @@ __global__ void __launch_bounds__(256)
     const std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= count) { return; }
     const float x = v[i] / kStreams;
-    low[i]        = __float2bfloat16_rn(x * sigmoid_f(x));
+    low[i]        = __float2bfloat16_rn(x * sigmoid_approx(x));
 }
 
 // The wide path's mix over the up product's gate logits FP32 [tokens][streams * hidden]:
@@ -1225,7 +1223,7 @@ __global__ void __launch_bounds__(256)
 #pragma unroll
     for (int c = 0; c < kStreams; ++c) {
         const std::int64_t at = t * G::kWidth + c * G::kHidden + d;
-        sum += sigmoid_f(gates[at]) * normalized[at];
+        sum += sigmoid_approx(gates[at]) * normalized[at];
     }
     mixed[i] = __float2bfloat16_rn(sum / kStreams);
 }
