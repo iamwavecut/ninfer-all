@@ -1713,6 +1713,22 @@ struct Executor::Impl {
         }
     }
 
+    // Whether a call of T tokens runs block `pl`'s routed experts as a narrow one: on the vector
+    // kernels, with a CPU share of the experts the cache lacks. Up to 8 tokens always, up to
+    // CpuExperts::kMaxTokens where the first device's cache holds fewer experts than it serves and
+    // the CPU computes a share. A wider call copies every miss. So does a prompt with experts on
+    // disk: the drive takes the time there, not the bus.
+    [[nodiscard]] bool vector_call(const PreparedLayer& pl, int T, bool prompt) const {
+        if (T <= gguf::kMaxVectorColumns) { return true; }
+        if (T > CpuExperts::kMaxTokens || !delivery || !cpu_experts || pl.exp.bf16_experts()) {
+            return false;
+        }
+        if (prompt && model.expert_residency() != ExpertResidency::Host) { return false; }
+        const auto memory = delivery->memory();
+        return memory.cache_slots < memory.experts &&
+               cpu_experts->supports(std::size_t(pl.moe_idx));
+    }
+
     // Rank `rank`'s part of a MoE call that several devices divide: the call's pairs of the experts
     // it holds or serves, whose ids go to `own` (`ids` itself may be it).
     void expert_part(const PreparedLayer& pl, std::size_t rank, const std::int32_t* ids,
@@ -2099,7 +2115,7 @@ struct Executor::Impl {
             check_cuda(cudaMemsetAsync(d_moe_fixed.p, 0, std::size_t(T) * lat * 8, stream),
                        "zero moe_fixed");
             auto* fixed_sums = static_cast<unsigned long long*>(d_moe_fixed.p);
-            const bool wide  = T > 8;
+            const bool wide  = !vector_call(pl, T, rows.prompt);
 
             const ExpertScratch scratch{d_moe_route, d_mat_act, d_moe_gu_out, d_moe_mid_bf16,
                                         d_moe_dn_out};
