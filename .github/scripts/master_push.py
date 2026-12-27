@@ -62,6 +62,14 @@ def current_source(source):
     return not classify(paths_between(source, head))['native']
 
 
+def unreleased(revision):
+    """Whether the latest published release lacks native changes that master has at `revision`."""
+    released = subprocess.check_output(
+        ['gh', 'api', f"repos/{os.environ['GITHUB_REPOSITORY']}/releases/latest", '--jq',
+         '.target_commitish'], text=True).strip()
+    return classify(paths_between(released, revision))['native']
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest='operation', required=True)
@@ -86,7 +94,10 @@ def main():
         paths = paths_between(before, args.after)
         direct = direct_paths(before, args.after, paths)
     scopes = ci_scopes(direct)
-    release = classify(paths)['native'] and current_source(args.after)
+    # GitHub lets a workflow's token tag only a commit whose workflow files are master's. After a
+    # change of them a running release cannot be published, so a new one takes its place.
+    retag = any(path.startswith('.github/workflows/') for path in paths)
+    release = (classify(paths)['native'] or retag and unreleased(args.after)) and current_source(args.after)
     print('release=' + str(release).lower())
     print('ci=' + str(any(scopes.values())).lower())
     # Direct Docker checks already publish the toolchain. A merged PR only tested it.
