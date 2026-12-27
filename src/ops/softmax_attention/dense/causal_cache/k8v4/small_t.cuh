@@ -61,7 +61,9 @@ __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
     constexpr int ProducerThreads      = RowTiles * 32;
     constexpr int VLoaderThreads       = Threads - ProducerThreads;
     constexpr bool CompactKVStage =
+        (!TuringShapes && RowTiles <= 2) ||
         kCausalSmallTCompactKV<RowTiles, Bc, 11 * Bc * D / 2, TuringShapes>;
+    constexpr bool ShareRawStage       = !TuringShapes && RowTiles == 2;
     constexpr float Log2E              = 1.4426950408889634074F;
     constexpr unsigned FullMask        = 0xffffffffU;
 
@@ -72,14 +74,15 @@ __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
     static_assert(PVNtPerWarp == 4 || PVNtPerWarp == 8 || PVNtPerWarp == 16);
     static_assert(QKKs == 16);
     __shared__ __align__(16) __nv_bfloat16 q_s[Br * D];
-    __shared__ __align__(16)
-        std::uint8_t static_arena[DynamicArena ? 16 : (CompactKVStage ? 7 : 11) * Bc * D / 2];
+    __shared__ __align__(16) std::uint8_t static_arena
+        [DynamicArena ? 16 : (ShareRawStage ? 6 : (CompactKVStage ? 7 : 11)) * Bc * D / 2];
     extern __shared__ __align__(16) std::uint8_t dynamic_arena[];
     std::uint8_t* arena   = DynamicArena ? dynamic_arena : static_arena;
     std::uint8_t* k_fp8   = arena;
     __nv_bfloat16* k_b16  = reinterpret_cast<__nv_bfloat16*>(arena + Bc * D);
-    std::uint8_t* v_nvfp4 = arena + 3 * Bc * D;
-    // A compact stage widens V into the K tile's bytes once QK is done (kCausalSmallTCompactKV).
+    // RowTiles == 2 shares raw K/V (arena) as well as widened K/V (arena + Bc*D) to fit 2 CTAs/SM
+    // within 99 KiB; RowTiles == 1 already fits 2 CTAs/SM with separate raw K and V buffers.
+    std::uint8_t* v_nvfp4 = ShareRawStage ? arena : arena + 3 * Bc * D;
     __half* v_f16 = reinterpret_cast<__half*>(CompactKVStage ? arena + Bc * D
                                                              : arena + 3 * Bc * D + Bc * D / 2);
     __nv_bfloat16* q_b16  = q_s;
@@ -361,6 +364,65 @@ __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
         ninfer::ops::cp_commit();
     };
 
+    auto issue_k_tile = [&](int tile_k0, int physical_page) {
+        for (int key_l = tid; key_l < Bc; key_l += Threads) {
+            const int key = tile_k0 + key_l;
+            if (key >= split_start && key < load_end) {
+                const std::int64_t k_scale_offset = kv_cache_fp8_scale_index(
+                    physical_page, kv_head, key & kPagedKVPageMask, kv_heads);
+                k_scale_s[key_l] = cache_k_scale[k_scale_offset];
+            } else {
+                k_scale_s[key_l] = __float2half_rn(0.0F);
+            }
+        }
+#pragma unroll 1
+        for (int chunk = tid; chunk < Bc * (D / 16); chunk += Threads) {
+            const int key_l     = chunk / (D / 16);
+            const int dc        = chunk - key_l * (D / 16);
+            const int d         = dc * 16;
+            const int key       = tile_k0 + key_l;
+            std::uint8_t* k_dst = &k_fp8[key_l * D + d];
+            if (key >= split_start && key < load_end) {
+                const std::int64_t code_offset = kv_cache_fp8_code_index(
+                    physical_page, kv_head, d, key & kPagedKVPageMask, kv_heads);
+                cp_async<16, Cache::cg>(k_dst, &cache_k[code_offset]);
+            } else {
+                store_vec(k_dst, make_int4(0, 0, 0, 0));
+            }
+        }
+        ninfer::ops::cp_commit();
+    };
+
+    auto issue_v_tile = [&](int tile_k0, int physical_page) {
+        for (int key_l = tid; key_l < Bc; key_l += Threads) {
+            const int key             = tile_k0 + key_l;
+            std::uint8_t* v_scale_dst = v_scale_s + key_l * kKVCacheNvfp4Groups;
+            if (key >= split_start && key < load_end) {
+                const std::int64_t v_scale_offset = kv_cache_nvfp4_scale_index(
+                    physical_page, kv_head, 0, key & kPagedKVPageMask, kv_heads);
+                cp_async<16>(v_scale_dst, cache_v_scale + v_scale_offset);
+            } else {
+                store_vec(v_scale_dst, make_int4(0, 0, 0, 0));
+            }
+        }
+#pragma unroll 1
+        for (int chunk = tid; chunk < Bc * (D / 32); chunk += Threads) {
+            const int key_l     = chunk / (D / 32);
+            const int dc        = chunk - key_l * (D / 32);
+            const int d         = dc * 32;
+            const int key       = tile_k0 + key_l;
+            std::uint8_t* v_dst = &v_nvfp4[key_l * (D / 2) + d / 2];
+            if (key >= split_start && key < load_end) {
+                const std::int64_t code_offset = kv_cache_nvfp4_code_index(
+                    physical_page, kv_head, d, key & kPagedKVPageMask, kv_heads);
+                cp_async<16, Cache::cg>(v_dst, &cache_v[code_offset]);
+            } else {
+                store_vec(v_dst, make_int4(0, 0, 0, 0));
+            }
+        }
+        ninfer::ops::cp_commit();
+    };
+
     // Dequantizes the just-landed K tile (raw E4M3 codes in k_fp8, one scale per key in
     // k_scale_s) into the tensor-core-friendly BF16 layout QK reads via ldmatrix. All threads
     // participate; callers must cp_wait<0>() first and __syncthreads() after.
@@ -390,7 +452,11 @@ __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
     };
     int physical_page =
         strided ? causal_small_t_owned_tile_page<Bc>(physical_pages_s, 0) : page_at(first_tile);
-    issue_kv_tile(tile_key(0), physical_page);
+    if constexpr (ShareRawStage) {
+        issue_k_tile(tile_key(0), physical_page);
+    } else {
+        issue_kv_tile(tile_key(0), physical_page);
+    }
     ninfer::ops::cp_wait<0>();
     __syncthreads();
     dequant_k_tile();
@@ -398,6 +464,7 @@ __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
 
     for (int kb = 0; kb < key_blocks; ++kb) {
         const int k0 = tile_key(kb);
+        if constexpr (ShareRawStage) { issue_v_tile(k0, physical_page); }
         if (warp < RowTiles) {
             const int row_base = warp * 16;
             __half* p_sw       = &p_s[row_base * PStride];
@@ -519,6 +586,7 @@ __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
                 }
             }
         }
+        if constexpr (ShareRawStage) { ninfer::ops::cp_wait<0>(); }
         __syncthreads();
 
         if constexpr (CompactKVStage) {
@@ -550,7 +618,11 @@ __launch_bounds__(WarpsPerCta * 32, MinBlocksPerSm) __global__
             } else if ((next_k0 & kPagedKVPageMask) == 0) {
                 physical_page = page_at(next_k0);
             }
-            issue_kv_tile(next_k0, physical_page);
+            if constexpr (ShareRawStage) {
+                issue_k_tile(next_k0, physical_page);
+            } else {
+                issue_kv_tile(next_k0, physical_page);
+            }
         }
 
         const int consumer_tile     = warp % RowTiles;
