@@ -42,6 +42,13 @@ HANDLE handle(void* value) noexcept { return static_cast<HANDLE>(value); }
 // file; share every access so a Reader behaves the same way on Windows.
 constexpr DWORD kShareMode = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
 
+// The remote protocol's information exists only for a file of a network share.
+bool on_network_share(HANDLE file) noexcept {
+    FILE_REMOTE_PROTOCOL_INFO information{};
+    return ::GetFileInformationByHandleEx(file, FileRemoteProtocolInfo, &information,
+                                          sizeof(information)) != 0;
+}
+
 DWORD positional_read(HANDLE file, std::uint64_t offset, std::byte* destination, DWORD count,
                       const std::filesystem::path& path, const char* operation) {
     const auto read = read_overlapped(file, offset, destination, count);
@@ -95,12 +102,13 @@ std::size_t InputFile::read_upload(std::uint64_t offset, std::span<std::byte> de
         }
     }
 #endif
-    return read_direct(offset, destination);
+    return read_block(offset, destination);
 }
 
 #ifdef _WIN32
 
-InputFile::InputFile(std::filesystem::path path, Access access) : path_(std::move(path)) {
+InputFile::InputFile(std::filesystem::path path, Access access, BlockReads blocks)
+    : path_(std::move(path)), buffered_blocks_(blocks == BlockReads::Buffered) {
     const HANDLE file =
         ::CreateFileW(path_.c_str(), GENERIC_READ, kShareMode, nullptr, OPEN_EXISTING,
                       FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED |
@@ -122,10 +130,11 @@ InputFile::InputFile(std::filesystem::path path, Access access) : path_(std::mov
     }
     bytes_ = (static_cast<std::uint64_t>(information.nFileSizeHigh) << 32U) |
              information.nFileSizeLow;
+    if (blocks == BlockReads::Automatic) { buffered_blocks_ = on_network_share(file); }
 }
 
 InputFile::~InputFile() {
-    if (direct_file_ != nullptr) { ::CloseHandle(handle(direct_file_)); }
+    if (block_file_ != nullptr) { ::CloseHandle(handle(block_file_)); }
     if (file_ != nullptr) { ::CloseHandle(handle(file_)); }
 }
 
@@ -144,22 +153,22 @@ void InputFile::read_exact(std::uint64_t offset, std::span<std::byte> destinatio
     }
 }
 
-std::size_t InputFile::read_direct(std::uint64_t offset, std::span<std::byte> destination) const {
+std::size_t InputFile::read_block(std::uint64_t offset, std::span<std::byte> destination) const {
     if (!aligned_block(offset, destination)) {
-        throw ArtifactError(path_.string() + ": unaligned direct read");
+        throw ArtifactError(path_.string() + ": unaligned block read");
     }
     if (destination.empty()) { return 0; }
-    std::unique_lock lock(direct_open_);
-    if (direct_file_ == nullptr) {
+    std::unique_lock lock(block_open_);
+    if (block_file_ == nullptr) {
         // FILE_FLAG_NO_BUFFERING is the Windows O_DIRECT: sector-aligned offsets, sizes and
         // buffers, which the checks above already guarantee for the 4096-byte payload alignment.
-        const HANDLE file = ::CreateFileW(
-            path_.c_str(), GENERIC_READ, kShareMode, nullptr, OPEN_EXISTING,
-            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING | FILE_FLAG_OVERLAPPED |
-                FILE_FLAG_SEQUENTIAL_SCAN,
-            nullptr);
-        if (file == INVALID_HANDLE_VALUE) { fail(path_, "CreateFileW direct", ::GetLastError()); }
-        direct_file_ = file;
+        const HANDLE file =
+            ::CreateFileW(path_.c_str(), GENERIC_READ, kShareMode, nullptr, OPEN_EXISTING,
+                          FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OVERLAPPED | FILE_FLAG_SEQUENTIAL_SCAN |
+                              (buffered_blocks_ ? 0 : FILE_FLAG_NO_BUFFERING),
+                          nullptr);
+        if (file == INVALID_HANDLE_VALUE) { fail(path_, "CreateFileW blocks", ::GetLastError()); }
+        block_file_ = file;
     }
     lock.unlock();
     // ReadFile takes a DWORD count; stay a whole number of aligned blocks below 4 GiB.
@@ -168,9 +177,9 @@ std::size_t InputFile::read_direct(std::uint64_t offset, std::span<std::byte> de
     while (total < destination.size()) {
         const auto count =
             static_cast<DWORD>(std::min<std::size_t>(destination.size() - total, kMaximumRequest));
-        const DWORD read = positional_read(handle(direct_file_), offset + total,
-                                           destination.data() + total, count, path_,
-                                           "direct ReadFile");
+        const DWORD read =
+            positional_read(handle(block_file_), offset + total, destination.data() + total, count,
+                            path_, "block ReadFile");
         total += read;
         if (read != count) { break; }
     }
@@ -179,7 +188,8 @@ std::size_t InputFile::read_direct(std::uint64_t offset, std::span<std::byte> de
 
 #else
 
-InputFile::InputFile(std::filesystem::path path, Access access) : path_(std::move(path)) {
+InputFile::InputFile(std::filesystem::path path, Access access, BlockReads blocks)
+    : path_(std::move(path)), buffered_blocks_(blocks == BlockReads::Buffered) {
     fd_ = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd_ < 0) { fail(path_, "open"); }
 
@@ -210,7 +220,7 @@ InputFile::InputFile(std::filesystem::path path, Access access) : path_(std::mov
 }
 
 InputFile::~InputFile() {
-    if (direct_fd_ >= 0) { ::close(direct_fd_); }
+    if (block_fd_ >= 0) { ::close(block_fd_); }
     if (fd_ >= 0) { ::close(fd_); }
 }
 
@@ -231,28 +241,29 @@ void InputFile::read_exact(std::uint64_t offset, std::span<std::byte> destinatio
     }
 }
 
-std::size_t InputFile::read_direct(std::uint64_t offset, std::span<std::byte> destination) const {
+std::size_t InputFile::read_block(std::uint64_t offset, std::span<std::byte> destination) const {
     if (!aligned_block(offset, destination) ||
         destination.size() > static_cast<std::size_t>(std::numeric_limits<ssize_t>::max())) {
-        throw ArtifactError(path_.string() + ": unaligned or oversized direct read");
+        throw ArtifactError(path_.string() + ": unaligned or oversized block read");
     }
     if (destination.empty()) { return 0; }
     {
-        const std::lock_guard lock(direct_open_);
-        if (direct_fd_ < 0) {
-            int fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT);
+        const std::lock_guard lock(block_open_);
+        if (block_fd_ < 0) {
+            int fd =
+                ::open(path_.c_str(), O_RDONLY | O_CLOEXEC | (buffered_blocks_ ? 0 : O_DIRECT));
             // A filesystem without O_DIRECT (tmpfs, a RAM disk) reads the same bytes through the
             // page cache.
             if (fd < 0 && errno == EINVAL) { fd = ::open(path_.c_str(), O_RDONLY | O_CLOEXEC); }
-            if (fd < 0) { fail(path_, "open direct"); }
-            direct_fd_ = fd;
+            if (fd < 0) { fail(path_, "open blocks"); }
+            block_fd_ = fd;
         }
     }
     ssize_t read;
     do {
-        read = ::pread(direct_fd_, destination.data(), destination.size(), file_offset(offset));
+        read = ::pread(block_fd_, destination.data(), destination.size(), file_offset(offset));
     } while (read < 0 && errno == EINTR);
-    if (read < 0) { fail(path_, "direct pread"); }
+    if (read < 0) { fail(path_, "block pread"); }
     return static_cast<std::size_t>(read);
 }
 

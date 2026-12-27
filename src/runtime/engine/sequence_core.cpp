@@ -46,7 +46,7 @@
 #include "runtime/engine/score_window.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/model_instance.h"
-#include "runtime/engine/weight_values.h"
+#include "runtime/engine/weight_source.h"
 #include "text/structured_output.h"
 
 #include <cuda_bf16.h>

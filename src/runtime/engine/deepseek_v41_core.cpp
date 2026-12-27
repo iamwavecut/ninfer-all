@@ -43,7 +43,7 @@
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/prompt_scores.h"
-#include "runtime/engine/weight_values.h"
+#include "runtime/engine/weight_source.h"
 #include "text/structured_output.h"
 
 #include <cuda_bf16.h>
@@ -244,7 +244,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     // artifact's (artifact::Reader).
     std::vector<std::filesystem::path> overlays;
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
-    const artifact::Reader reader(options.artifact_path, overlays, weight_values(options));
+    const artifact::Reader reader(options.artifact_path, overlays, weight_source(options));
     const auto text = models::deepseek_v41::parse_text_config(reader.directory(), options.loop_depth);
     if (dspark && !models::deepseek_v41::has_dspark(reader)) {
         throw std::invalid_argument("DeepSeek-V4.1: --spec dspark needs an artifact converted with "

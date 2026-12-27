@@ -219,7 +219,7 @@ void geometry_and_views() {
 
 // A load reads host-kept objects with several threads on one direct handle, and an artifact may
 // end inside a block. Every read returns its whole range, the last one the bytes up to EOF.
-void concurrent_direct_reads() {
+void concurrent_direct_reads(BlockReads blocks) {
     constexpr std::size_t kPieceBytes = 64 * 1024;
     constexpr std::size_t kPieces     = 48;
     constexpr std::size_t kTailBytes  = 1280;
@@ -237,7 +237,9 @@ void concurrent_direct_reads() {
                   static_cast<std::streamsize>(bytes.size()));
         require(out.good(), "direct read fixture was not written");
     }
-    const InputFile file(path);
+    const InputFile file(path, InputFile::Access::Normal, blocks);
+    require(blocks == BlockReads::Buffered == file.buffered_blocks(),
+            "a local file's blocks are not read as asked");
     alignas(kPayloadAlignment) std::array<std::byte, kPayloadAlignment> page;
     rejects([&] { (void)file.read_upload(1, page); }, "unaligned resident offset accepted");
     rejects([&] { (void)file.read_upload(0, std::span(page).subspan(1)); },
@@ -264,7 +266,7 @@ void concurrent_direct_reads() {
                     const auto expected = std::min(kPieceBytes, bytes.size() - begin);
                     const std::span<std::byte> block(staging.get(), kPieceBytes);
                     const auto received = index / (kPieces + 1) % 2 == 0
-                                              ? file.read_direct(begin, block)
+                                              ? file.read_block(begin, block)
                                               : file.read_upload(begin, block);
                     require(received == expected &&
                                 std::memcmp(staging.get(), bytes.data() + begin, expected) == 0,
@@ -307,7 +309,7 @@ void direct_reads_without_o_direct() {
             release);
         for (std::size_t begin = 0; begin < bytes.size(); begin += kPieceBytes) {
             const auto expected = std::min(kPieceBytes, bytes.size() - begin);
-            const auto received = file.read_direct(begin, {staging.get(), kPieceBytes});
+            const auto received = file.read_block(begin, {staging.get(), kPieceBytes});
             require(received == expected &&
                         std::memcmp(staging.get(), bytes.data() + begin, expected) == 0,
                     "a direct read on tmpfs returned other bytes");
@@ -524,7 +526,10 @@ int main(int argc, char** argv) {
         file_set_and_bindings();
         column_tiles_binding();
         geometry_and_views();
-        concurrent_direct_reads();
+        for (const auto blocks :
+             {BlockReads::Automatic, BlockReads::Direct, BlockReads::Buffered}) {
+            concurrent_direct_reads(blocks);
+        }
         direct_reads_without_o_direct();
         invalid_directories();
         parsed_directory_reuse();

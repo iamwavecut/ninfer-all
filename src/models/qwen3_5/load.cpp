@@ -884,7 +884,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                     });
     }
     const auto& reader = *data->materialization.source;
-    const artifact::WeightValues weight_values = reader.weights();
+    const artifact::WeightSource weight_source = reader.weights();
     artifact::MaterializeOptions settled = materialize;
     settled.device_shortage_hint         = loading::device_experts_hint(
         data->options.expert_residency, std::holds_alternative<MoeConfig>(data->config.text.ffn));
@@ -938,7 +938,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
         // On the head's device, where the drafts' embedding, head and round state are.
         model->dspine_ = dspine::load_model(
             draft_path, device, observer,
-            artifact::MaterializeOptions{.suspendable = materialize.suspendable}, weight_values);
+            artifact::MaterializeOptions{.suspendable = materialize.suspendable}, weight_source);
     }
     return model;
 }

@@ -192,6 +192,12 @@ Routed MoE experts on GPU, in pinned host memory, or in artifact files: [native 
 
 Qwen3.5 family, Qwen3.8-Flash-Next's family (one device or pipeline stages, not `--tensor-parallel`), Mistral 5 Nano, Muse Glimmer and Hy4-Flash: the input token embedding in the GPU's weight arena, or in pinned host memory mapped into the GPU, which the gather reads in place over the bus each step. The table's VRAM goes to the KV cache and the experts (Qwen3.8-27B: 388 MiB for an IQ2_S table, 1.26 GiB for Q8; Mistral 5 Nano: 1.5 GiB; Muse Glimmer: 722 MiB, or 2.5 GiB for the BF16 table of its GGUF artifact; Hy4-Flash: 221 MiB for a 5-bit STQ table); output is unchanged. `auto` selects `host` beside the host or disk experts of Mistral 5 Nano and Hy4-Flash, for Hy4-Flash with `--tensor-parallel`, for Muse Glimmer's BF16 table where the host has room for it (not under Windows' WDDM) and, for the Qwen3.5 family, by [the server's rule](server-options.md#--embedding-residency); `device` otherwise. `host` excludes `--embedding-q4/q6` and is refused for an artifact whose embedding is tied to the output head and for the other families. On Windows (WDDM) mapped host memory may still count against the card.
 
+#### `--model-io`
+
+`--model-io auto|direct|buffered` · **Default** `auto`
+
+How the start reads the model's weights. `direct` goes past the system's file cache, which would hold a second copy of them beside the memory they go to. `buffered` goes through the cache, so a later start can find them there. `auto` is `direct`, but `buffered` for a model on a network share under Windows, where a direct read also skips the server's cache: 5 GiB that an SMB 3.1.1 server had in memory took 13 s direct and 0.5 to 0.8 s buffered over a share of the same machine (its drive reads 0.4 GB/s), and a file nobody had cached took 13 s either way. On Linux the parts of a file that the page cache already holds come from it in every mode when they go straight to the GPU. Disk experts always come through the file cache, and the n-gram table has [`--ngram-io`](#--ngram-io).
+
 #### `--expert-cache-mib`
 
 `--expert-cache-mib N|auto` · **Default** `auto` (what is free after startup)

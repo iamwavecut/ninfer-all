@@ -76,9 +76,9 @@ std::shared_ptr<const Directory> parsed_directory(std::byte version, DirectoryRo
     return entry->directory;
 }
 
-EntryFile open_entry(const std::filesystem::path& path, DirectoryRole role) {
+EntryFile open_entry(const std::filesystem::path& path, DirectoryRole role, BlockReads blocks) {
     EntryFile out;
-    out.file = std::make_unique<InputFile>(path);
+    out.file = std::make_unique<InputFile>(path, InputFile::Access::Normal, blocks);
     std::array<std::byte, kHeaderBytes> header{};
     out.file->read_exact(0, header);
     out.version = header[7];
@@ -228,16 +228,16 @@ struct Reader::Impl {
     // Where each file's payload begins in that file.
     std::vector<std::uint64_t> payload_starts;
     std::uint64_t file_bytes = 0;
-    WeightValues weights     = WeightValues::Stored;
+    WeightSource weights;
     // Continuation files open on first use, which may come from several reading threads at once.
     mutable std::mutex files_mutex;
     mutable std::vector<std::unique_ptr<InputFile>> files;
     mutable std::vector<std::optional<WeightGeometry>> geometries;
 
     Impl(const std::filesystem::path& path, std::span<const std::filesystem::path> overlays,
-         WeightValues values)
-        : entry(path), weights(values) {
-        EntryFile base = open_entry(entry, DirectoryRole::Artifact);
+         WeightSource source)
+        : entry(path), weights(source) {
+        EntryFile base = open_entry(entry, DirectoryRole::Artifact, source.blocks);
         directory      = std::move(base.directory);
         entry_id       = base.id;
         version        = base.version;
@@ -255,7 +255,7 @@ struct Reader::Impl {
         std::shared_ptr<Directory> merged;
         if (!overlays.empty()) { merged = std::make_shared<Directory>(*directory); }
         for (std::size_t i = 0; i < overlays.size(); ++i) {
-            EntryFile layer = open_entry(overlays[i], DirectoryRole::Overlay);
+            EntryFile layer = open_entry(overlays[i], DirectoryRole::Overlay, source.blocks);
             file_bytes      = checked_add(file_bytes, layer.file->bytes(), "file bytes");
             merge_overlay(*merged, Directory(*layer.directory), overlays[i], i);
             files.push_back(std::move(layer.file));
@@ -272,7 +272,8 @@ struct Reader::Impl {
         const std::lock_guard lock(files_mutex);
         if (!files[index]) {
             const auto& record = directory->files[index];
-            auto input         = std::make_unique<InputFile>(entry.parent_path() / *record.path);
+            auto input = std::make_unique<InputFile>(entry.parent_path() / *record.path,
+                                                     InputFile::Access::Normal, weights.blocks);
             std::array<std::byte, kHeaderBytes> header{};
             input->read_exact(0, header);
             if (!std::equal(kPartMagic.begin(), kPartMagic.end() - 1, header.begin()) ||
@@ -292,7 +293,7 @@ struct Reader::Impl {
 };
 
 Reader::Reader(const std::filesystem::path& path, std::span<const std::filesystem::path> overlays,
-               WeightValues weights)
+               WeightSource weights)
     : impl_(std::make_unique<Impl>(path, overlays, weights)) {}
 
 Reader::~Reader()                            = default;
@@ -307,7 +308,7 @@ const ArtifactId& Reader::base_artifact_id() const noexcept { return impl_->entr
 
 std::uint64_t Reader::file_bytes() const noexcept { return impl_->file_bytes; }
 
-WeightValues Reader::weights() const noexcept { return impl_->weights; }
+WeightSource Reader::weights() const noexcept { return impl_->weights; }
 
 ObjectHandle Reader::find(std::string_view id) const {
     const auto found = directory().object_index.find(id);
@@ -448,9 +449,9 @@ std::size_t Reader::read_upload(std::size_t file_index, std::uint64_t file_offse
     return impl_->file(file_index).read_upload(file_offset, destination);
 }
 
-std::size_t Reader::read_direct(std::size_t file_index, std::uint64_t file_offset,
-                                std::span<std::byte> destination) const {
-    return impl_->file(file_index).read_direct(file_offset, destination);
+std::size_t Reader::read_block(std::size_t file_index, std::uint64_t file_offset,
+                               std::span<std::byte> destination) const {
+    return impl_->file(file_index).read_block(file_offset, destination);
 }
 
 } // namespace ninfer::artifact

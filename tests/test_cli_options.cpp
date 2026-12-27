@@ -452,6 +452,15 @@ int run_tests() {
                                        "--embedding-residency", "disk"});
                       }),
                       "CLI accepted an invalid embedding residency");
+    failures += check(
+        parse({"ninfer-cli", "model.ninfer", "--prompt", "x"}).model_io ==
+                ninfer::ModelIo::Automatic &&
+            parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--model-io", "buffered"})
+                    .model_io == ninfer::ModelIo::Buffered &&
+            rejects([] {
+                (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--model-io", "mmap"});
+            }),
+        "CLI did not keep how the model's files are read");
     failures += check(!parse({"ninfer-cli", "model.ninfer", "--prompt", "x"}).kv_host_tier.enabled() &&
                           parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--kv-host-mib",
                                  "2048"})
@@ -823,6 +832,7 @@ int run_tests() {
                                         "--messages",
                                         "--min-p",
                                         "--mlp-a8-decode",
+                                        "--model-io",
                                         "--mtp-attention-window",
                                         "--mtp-experts-q4",
                                         "--ngram-draft-tokens",
