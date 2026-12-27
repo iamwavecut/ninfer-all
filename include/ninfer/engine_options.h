@@ -411,9 +411,9 @@ struct ContextCacheOptions {
     // those KV pages and the StateImage at E and prefills only [E, prompt). Off leaves the tier
     // write-only.
     bool disk_kv_restore = false;
-    // Write side: a cold image evicted from Host memory is written to the disk tier, and a clean
-    // stop spills the host images there. Off keeps the tier read-only: evicted images are dropped
-    // (a slow disk stalls no request), while existing files still restore.
+    // What leaves Host memory is written to the disk tier, and a clean stop writes the rest there.
+    // Off keeps the tier read-only: its files still restore, and what leaves Host memory is
+    // dropped.
     bool disk_kv_write = true;
     // Restore reads go through Microsoft DirectStorage (Windows builds with NINFER_DIRECTSTORAGE);
     // any other build refuses it at load. A failed batch falls back to mapped reads.

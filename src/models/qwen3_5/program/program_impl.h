@@ -1087,6 +1087,7 @@ public:
     std::optional<qwen3_5::HostStateSlotHandle> disk_state_staging;
     std::unique_ptr<DiskKVBridge> disk_kv;
     bool disk_kv_restore = false;
+    bool disk_kv_write   = false;
     // ReplaySSM records and their fold, for the first state shard; the rest, on other devices, are
     // in the `extra_` vectors.
     std::optional<GdnReplayRecords> replay_records;

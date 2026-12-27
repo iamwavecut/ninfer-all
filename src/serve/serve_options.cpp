@@ -554,10 +554,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --disk-kv-gib N               disk tier budget (default 64)\n"
            "  --disk-kv-restore             seed a new request's matching prefix from the\n"
            "                                disk tier\n"
-           "  --disk-kv-write / --no-disk-kv-write\n"
-           "                                write evicted images and the clean stop to the\n"
-           "                                disk tier (default; --no- drops them and keeps\n"
-           "                                restores)\n"
+           "  --no-disk-kv-write            keep the disk tier read-only: --disk-kv-restore reads\n"
+           "                                its files and nothing is written there\n"
            "  --disk-kv-directstorage       read restores through DirectStorage (Windows\n"
            "                                builds with NINFER_DIRECTSTORAGE)\n"
            "  --slot-save-path DIR          enable POST /slots/{id}?action=save|restore|erase,\n"
@@ -1395,7 +1393,8 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (product::switch_option(arg, "disk-kv-restore", [&](bool on) { options.context_cache.disk_kv_restore = on; })) {
             continue;
         }
-        if (product::switch_option(arg, "disk-kv-write", [&](bool on) { options.context_cache.disk_kv_write = on; })) {
+        if (product::switch_option(arg, "disk-kv-write",
+                                   [&](bool on) { options.context_cache.disk_kv_write = on; })) {
             continue;
         }
         if (product::switch_option(arg, "disk-kv-directstorage", [&](bool on) { options.context_cache.disk_kv_directstorage = on; })) {
@@ -2418,10 +2417,18 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     }
     if (options.context_cache.disk_kv_path.empty() &&
         (options.context_cache.disk_kv_restore || options.context_cache.disk_kv_directstorage ||
+         !options.context_cache.disk_kv_write ||
          options.context_cache.disk_kv_capacity_bytes != 0)) {
         throw product::OptionConflict(
-            {"disk-kv-path", "disk-kv-restore", "disk-kv-directstorage", "disk-kv-gib"},
-            "--disk-kv-restore, --disk-kv-directstorage and --disk-kv-gib need --disk-kv-path");
+            {"disk-kv-path", "disk-kv-restore", "disk-kv-write", "disk-kv-directstorage",
+             "disk-kv-gib"},
+            "--disk-kv-restore, --no-disk-kv-write, --disk-kv-directstorage and --disk-kv-gib need "
+            "--disk-kv-path");
+    }
+    if (!options.context_cache.disk_kv_write && !options.context_cache.disk_kv_restore) {
+        throw product::OptionConflict({"disk-kv-write", "disk-kv-restore"},
+                                      "--no-disk-kv-write needs --disk-kv-restore: the disk tier "
+                                      "would neither write nor read");
     }
     if (!options.devices.empty() && device_explicit) {
         throw std::invalid_argument("--device and --devices are mutually exclusive");

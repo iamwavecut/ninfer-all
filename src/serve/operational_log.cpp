@@ -690,7 +690,9 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                       product::format_pretty_bytes(cache.disk_kv_capacity_bytes != 0
                                                        ? cache.disk_kv_capacity_bytes
                                                        : (std::uint64_t(64) << 30)) +
-                      (cache.disk_kv_restore ? ", restores)" : ", write-only)");
+                      (!cache.disk_kv_write    ? ", read-only)"
+                       : cache.disk_kv_restore ? ", restores)"
+                                               : ", write-only)");
         const auto& file = cache.hybrid.persistent_file;
         logger_->info("context cache | host images {}{} | disk tier {} | prefix cache file {} | "
                       "slots {}",

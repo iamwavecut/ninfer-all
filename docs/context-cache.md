@@ -39,9 +39,10 @@ at `E`; under MTP the StateImage's hidden state
 extends the draft KV to `E`. A restore is abandoned after 8 seconds, and any miss or failure falls
 back to recomputing the prompt, so a result never depends on the disk contents. Restores read with
 eight threads and run on the engine thread, so other lanes pause during one; media prompts are never
-restored. Without the flag the tier only writes. Writes of an evicted owner during admission proceed
-a batch at a time between decode rounds; an owner released elsewhere is written within 20 seconds,
-and shutdown writes for at most 60.
+restored. Without the flag the tier only writes, and with `--no-disk-kv-write` it only restores: its
+files stay as they are. Writes of an evicted owner during admission proceed a batch at a time between
+decode rounds; an owner released elsewhere is written within 20 seconds, and shutdown writes for at
+most 60.
 
 On Windows, a build configured with `-DNINFER_DIRECTSTORAGE=ON` fetches the DirectStorage 1.3
 runtime and offers `--disk-kv-directstorage`: a restore then reads its pages into host memory
@@ -170,9 +171,16 @@ image where the last message ends and its snapshot where the prompt ends. Beyond
 - **Disk tier.** With `--disk-kv-path DIR` the lowest priority images go to files, one each,
   in a directory per artifact, KV format and drafter beneath `DIR`, within `--disk-kv-gib`, which
   counts that directory only; without it they are dropped. A clean stop writes the images still only in host memory there too.
+  The files of the images that the next one would evict are written ahead, on a thread of their own,
+  so an eviction frees their pages without a wait. When several images leave at once and a file is
+  not ready, its write goes first and the eviction waits a second for it, or a second per GiB, and
+  then drops the image. A drive that the last file showed to be slower than that is not waited for,
+  and no older file makes room for one that would come too late. In a full tier the files of images
+  that host memory still holds give way first.
   With `--disk-kv-restore` a prompt also resumes from a file, also one a previous run left; without
-  it the tier only writes. Inkling 2 with a 400 MiB host budget: the
-  different question read its 320 MiB image back from disk, and its prompt took about 690 ms.
+  it the tier only writes, and with `--no-disk-kv-write` it only restores and its files stay as they
+  are. Inkling 2 with a 400 MiB host budget: the different question read its 320 MiB image back from
+  disk, and its prompt took about 690 ms.
 - **Prefix cache file.** With `--prefix-cache-file PATH` the server writes every image to `PATH` at
   a clean stop, the highest priority first, and reads them back at startup while the host budget
   holds them; a file another build wrote is not read. Inkling 2 after the probe above: 29 images in
