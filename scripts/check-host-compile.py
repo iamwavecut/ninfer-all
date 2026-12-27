@@ -271,7 +271,10 @@ class Checker:
     def check_cu(self, entry, index):
         keep = self.work / f"tu{index}"
         keep.mkdir(parents=True, exist_ok=True)
-        command = entry_command(entry) + f' --dryrun --keep --keep-dir "{keep}"'
+        # --threads (ninfer_cuda_threaded_units) concerns device code only, and with it the dryrun
+        # redirects each step's errors to a file of nvcc's own.
+        command = re.sub(r"\s--threads[= ]\d+", "", entry_command(entry))
+        command += f' --dryrun --keep --keep-dir "{keep}"'
         status, output = run(command, entry["directory"])
         if status != 0:
             return status, "nvcc --dryrun failed:\n" + output
