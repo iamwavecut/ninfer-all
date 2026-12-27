@@ -1427,10 +1427,18 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         };
         measure();
         // Under WDDM the device may have less left than the cache was sized to leave: an elastic
-        // one gives the difference back.
-        while (experts->elastic() && free_by_rank.front() < kept &&
-               experts->give_way(kept - free_by_rank.front()) != 0) {
+        // one gives the difference back, as long as that shows in what is free.
+        const std::size_t left = free_by_rank.front();
+        for (std::size_t before = 0; experts->elastic() && free_by_rank.front() < kept &&
+                                     free_by_rank.front() > before;) {
+            before = free_by_rank.front();
+            if (experts->give_way(kept - before) == 0) { break; }
             measure();
+        }
+        if (free_by_rank.front() > left) {
+            publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                               "expert cache: gave %llu MiB back to the KV cache and the workspace",
+                               static_cast<unsigned long long>((free_by_rank.front() - left) >> 20));
         }
         resolution = resolve_capacity();
     }
