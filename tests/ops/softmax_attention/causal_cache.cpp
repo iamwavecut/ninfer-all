@@ -4281,8 +4281,36 @@ int run_fp8_decode_cases() {
     return failures;
 }
 
-int run_fp8_prompt_cases() {
+// The prompt kernels of the FP8, K8V4 and NVFP4 caches around the edges of their 64 query rows and
+// 64 keys a tile (32 keys on Turing): the last tile of each short by one, whole and over by one,
+// columns past the valid ones, and production widths over a history of thousands of keys.
+int run_quantized_prompt_tile_cases(KvCacheStorage storage, std::uint32_t seed) {
     int failures = 0;
+    for (const Geometry& geometry : kGeometries) {
+        for (const auto& [tokens, base] :
+             {std::pair{63, 0}, std::pair{64, 0}, std::pair{65, 0}, std::pair{63, 64},
+              std::pair{64, 65}, std::pair{127, 65}, std::pair{128, 191}, std::pair{129, 895}}) {
+            failures +=
+                run_a1_case(geometry, storage,
+                            {tokens, base, static_cast<std::uint32_t>(tokens + base), seed++},
+                            MappingPattern::Fragmented);
+            failures += run_a3_case(geometry, storage, {tokens, base, 1280u, seed++},
+                                    MappingPattern::Offset);
+        }
+        for (const std::int32_t valid : {1, 64, 65, 129}) {
+            failures += run_batch_case(
+                geometry, storage, {130, {190}, {valid}, {0}, MappingPattern::Fragmented, seed++});
+        }
+        failures += run_a1_case(geometry, storage, {1024, 3072, 4096u, seed++, false, true},
+                                MappingPattern::Fragmented);
+        failures += run_a3_case(geometry, storage, {1000, 7193, 8256u, seed++, false, true},
+                                MappingPattern::Offset);
+    }
+    return failures;
+}
+
+int run_fp8_prompt_cases() {
+    int failures = run_quantized_prompt_tile_cases(KvCacheStorage::Fp8E4M3Row256, 8300u);
     for (const Geometry& geometry : kGeometries) {
         failures += run_a1_case(geometry, kPlanFp8, {65, 63, 192, 601u},
                                 MappingPattern::Fragmented);
@@ -4496,7 +4524,7 @@ int run_nvfp4_decode_cases() {
 }
 
 int run_nvfp4_prompt_cases() {
-    int failures = 0;
+    int failures = run_quantized_prompt_tile_cases(KvCacheStorage::Nvfp4Group16, 8200u);
     for (const Geometry& geometry : kGeometries) {
         failures += run_a1_case(geometry, KvCacheStorage::Nvfp4Group16, {64, 0, 128, 704u},
                                 MappingPattern::Fragmented);
@@ -4583,7 +4611,7 @@ int run_k8v4_decode_cases() {
 }
 
 int run_k8v4_prompt_cases() {
-    int failures = 0;
+    int failures = run_quantized_prompt_tile_cases(KvCacheStorage::Fp8KeyNvfp4Value, 8100u);
     for (const Geometry& geometry : kGeometries) {
         failures += run_a1_case(geometry, KvCacheStorage::Fp8KeyNvfp4Value, {64, 0, 128, 804u},
                                 MappingPattern::Fragmented);
