@@ -17,6 +17,7 @@
 #include "ops/kv_cache/hadamard_d256.cuh"
 #include "ops/kv_cache/nvfp4_group16_codec.cuh"
 #include "ops/softmax_attention/dense/causal_cache/prompt_common.cuh"
+#include "ops/softmax_attention/dense/causal_cache/quant_prompt_64.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -25,6 +26,160 @@
 #include <cstdint>
 
 namespace ninfer::ops {
+
+struct K8V4PromptCodec {
+    static constexpr bool kRotateV = true;
+    static constexpr int kKRawBytes =
+        kCausalPromptQuant64Bc * kCausalPromptHeadDim +
+        kCausalPromptQuant64Bc * static_cast<int>(sizeof(__half));
+    static constexpr int kVRawBytes =
+        kCausalPromptQuant64Bc * (kCausalPromptHeadDim / 2) +
+        kCausalPromptQuant64Bc * kKVCacheNvfp4Groups;
+    static constexpr int kRawBytes = kKRawBytes > kVRawBytes ? kKRawBytes : kVRawBytes;
+
+    const std::uint8_t* __restrict__ cache_k;
+    const std::uint8_t* __restrict__ cache_v;
+    const __half* __restrict__ cache_k_scale;
+    const std::uint8_t* __restrict__ cache_v_scale;
+
+    __device__ __forceinline__ void stage_k(std::uint8_t* raw, int kv_head, int kv_heads, int k0,
+                                            int max_query_abs, int physical_page, int tid,
+                                            int threads) const {
+        constexpr int D       = kCausalPromptHeadDim;
+        constexpr int Bc      = kCausalPromptQuant64Bc;
+        const int page_offset = k0 & kPagedKVPageMask;
+        __half* scale_s       = reinterpret_cast<__half*>(raw + Bc * D);
+        if (tid < Bc) {
+            const int key = k0 + tid;
+            if (key <= max_query_abs) {
+                const std::int64_t off =
+                    kv_cache_fp8_scale_index(physical_page, kv_head, page_offset + tid, kv_heads);
+                scale_s[tid] = cache_k_scale[off];
+            } else {
+                scale_s[tid] = __float2half_rn(0.0f);
+            }
+        }
+        const std::uint8_t* base =
+            cache_k + kv_cache_fp8_code_index(physical_page, kv_head, 0, page_offset, kv_heads);
+        const bool full_tile = (k0 + Bc - 1) <= max_query_abs;
+        if (full_tile) {
+#pragma unroll
+            for (int chunk = tid; chunk < Bc * (D / 16); chunk += threads) {
+                const int byte_off = chunk << 4;
+                cp_async<16, Cache::cg>(raw + byte_off, base + byte_off);
+            }
+        } else {
+#pragma unroll
+            for (int chunk = tid; chunk < Bc * (D / 16); chunk += threads) {
+                const int key_l = chunk >> 4;
+                if (k0 + key_l <= max_query_abs) {
+                    const int byte_off = chunk << 4;
+                    cp_async<16, Cache::cg>(raw + byte_off, base + byte_off);
+                }
+            }
+        }
+    }
+
+    __device__ __forceinline__ void stage_v(std::uint8_t* raw, int kv_head, int kv_heads, int k0,
+                                            int max_query_abs, int physical_page, int tid,
+                                            int threads) const {
+        constexpr int D        = kCausalPromptHeadDim;
+        constexpr int Bc       = kCausalPromptQuant64Bc;
+        const int page_offset  = k0 & kPagedKVPageMask;
+        std::uint8_t* scale_s  = raw + Bc * (D / 2);
+        if (tid < Bc) {
+            const int key = k0 + tid;
+            if (key <= max_query_abs) {
+                const std::int64_t off = kv_cache_nvfp4_scale_index(physical_page, kv_head, 0,
+                                                                    page_offset + tid, kv_heads);
+                cp_async<16>(scale_s + tid * kKVCacheNvfp4Groups, cache_v_scale + off);
+            } else {
+                store_vec(scale_s + tid * kKVCacheNvfp4Groups, make_int4(0, 0, 0, 0));
+            }
+        }
+        const std::uint8_t* base =
+            cache_v + kv_cache_nvfp4_code_index(physical_page, kv_head, 0, page_offset, kv_heads);
+        const bool full_tile = (k0 + Bc - 1) <= max_query_abs;
+        if (full_tile) {
+#pragma unroll
+            for (int chunk = tid; chunk < Bc * (D / 32); chunk += threads) {
+                const int byte_off = chunk << 4;
+                cp_async<16, Cache::cg>(raw + byte_off, base + byte_off);
+            }
+        } else {
+#pragma unroll
+            for (int chunk = tid; chunk < Bc * (D / 32); chunk += threads) {
+                const int key_l = chunk >> 3;
+                if (k0 + key_l <= max_query_abs) {
+                    const int byte_off = chunk << 4;
+                    cp_async<16, Cache::cg>(raw + byte_off, base + byte_off);
+                }
+            }
+        }
+    }
+
+    __device__ __forceinline__ void decode_k(__nv_bfloat16* dst, const std::uint8_t* raw, int k0,
+                                             int max_query_abs, int tid, int threads) const {
+        constexpr int D       = kCausalPromptHeadDim;
+        constexpr int Bc      = kCausalPromptQuant64Bc;
+        const __half* scale_s = reinterpret_cast<const __half*>(raw + Bc * D);
+        const int lane        = tid & 31;
+#pragma unroll 4
+        for (int chunk = tid; chunk < Bc * (D / 8); chunk += threads) {
+            const int key_l      = chunk >> 5;
+            const int d          = lane << 3;
+            __nv_bfloat16* k_dst = &dst[key_l * D + causal_prompt_swz(key_l, d)];
+            if (k0 + key_l <= max_query_abs) {
+                store_vec(k_dst, kv_cache_fp8_dequant_bf16x8(&raw[key_l * D + d], scale_s[key_l]));
+            } else {
+                store_vec(k_dst, make_int4(0, 0, 0, 0));
+            }
+        }
+    }
+
+    __device__ __forceinline__ void decode_v(__half* dst, const std::uint8_t* raw, int k0,
+                                             int max_query_abs, int tid, int threads) const {
+        constexpr int D             = kCausalPromptHeadDim;
+        constexpr int Bc            = kCausalPromptQuant64Bc;
+        const std::uint8_t* scale_s = raw + Bc * (D / 2);
+        const int lane              = tid & 31;
+#pragma unroll 4
+        for (int chunk = tid; chunk < Bc * (D / 8); chunk += threads) {
+            const int key_l = chunk >> 5;
+            const int d     = lane << 3;
+            __half* v_dst   = &dst[key_l * D + causal_prompt_swz(key_l, d)];
+            if (k0 + key_l <= max_query_abs) {
+                store_vec(v_dst,
+                          kv_cache_nvfp4_dequant_f16x8(
+                              &raw[key_l * (D / 2) + (d >> 1)],
+                              scale_s[key_l * kKVCacheNvfp4Groups + (d >> 4)]));
+            } else {
+                store_vec(v_dst, make_int4(0, 0, 0, 0));
+            }
+        }
+    }
+};
+
+// A block of 64 query rows against one of 32, in hundredths of its time.
+inline constexpr int kCausalPromptK8V4WidePercent = 147;
+inline constexpr int kCausalPromptK8V4Quant64SmemBytes =
+    causal_prompt_quant64_smem_bytes<K8V4PromptCodec::kRawBytes>();
+static_assert(kCausalPromptK8V4Quant64SmemBytes >=
+              kCausalPromptQuant64Br * kCausalPromptHeadDim * static_cast<int>(sizeof(float)));
+
+template <typename Geometry, typename Metadata>
+__launch_bounds__(kCausalPromptQuant64Threads, 1) __global__
+    void causal_attention_prompt_k8v4_64_kernel(
+        const __nv_bfloat16* __restrict__ q, const std::uint8_t* __restrict__ cache_k,
+        const std::uint8_t* __restrict__ cache_v, const __half* __restrict__ cache_k_scale,
+        const std::uint8_t* __restrict__ cache_v_scale, Metadata metadata,
+        const std::int32_t* __restrict__ positions, float scale, __nv_bfloat16* __restrict__ out,
+        std::int32_t width) {
+    if constexpr (!shape_set_in_image(false)) { return; }
+    const K8V4PromptCodec codec{cache_k, cache_v, cache_k_scale, cache_v_scale};
+    causal_attention_prompt_quant64_body<Geometry, Metadata>(q, codec, metadata, positions, scale,
+                                                             out, width);
+}
 
 inline constexpr int kCausalPromptK8V4Warps         = 16;
 inline constexpr int kCausalPromptK8V4Threads       = kCausalPromptK8V4Warps * 32;
@@ -106,8 +261,9 @@ __global__ __maxnreg__(120) void causal_attention_prompt_k8v4_kernel(
     float* partial_l_s      = partial_m_s + 2 * Br;
     float* alpha_s          = partial_l_s + 2 * Br;
 
-    const int q_block  = static_cast<int>(blockIdx.x);
-    const int q_head   = static_cast<int>(blockIdx.y);
+    const CausalPromptBlock block = causal_prompt_block_longest_first();
+    const int q_block             = block.row_block;
+    const int q_head              = block.y;
     const int q_heads  = causal_prompt_q_heads<Geometry>();
     const int kv_heads = q_heads / Geometry::GroupSize;
     const int tid      = static_cast<int>(threadIdx.x);
