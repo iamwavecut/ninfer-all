@@ -785,6 +785,40 @@ and decoded at 9.6 tok/s, 8.3 after 10,000 tokens; the essay decoded at 8.8 tok/
 with the same text as with host experts. CPU threads computed 22.1% of the essay's expert routes
 from the file, and copies brought 47.8 GiB to the card over its 384 tokens.
 
+#### Three drafts a round with experts in RAM
+
+A lone request's rounds adapt between one and three drafts, but with the experts in RAM each round
+takes three. UD-IQ4_XS with its experts in RAM, one greedy
+request of 800 tokens each (four chats and three file edits on their own rows), tok/s, December 27, 2026.
+The first number adapts the width, the second takes three drafts:
+
+| | RTX 3090, 45% of the experts cached | RTX 3090, 22% | RTX 3090, 12% | RTX PRO 4500 Blackwell, 45% | RTX PRO 4500 Blackwell, 12% |
+|---|---:|---:|---:|---:|---:|
+| Essay | 116.7 → 125.9 | 93.6 → 95.5 | 76.5 → 73.7 | 130.0 → 127.2 | 84.5 → 79.7 |
+| Proof | 118.3 → 123.7 | 95.8 → 95.9 | 76.9 → 77.3 | 165.1 → 165.9 | 100.9 → 104.4 |
+| Russian prose | 87.3 → 89.7 | 63.3 → 66.6 | 57.9 → 58.2 | 112.7 → 112.7 | 75.8 → 74.6 |
+| Arithmetic | 127.0 → 148.4 | 114.4 → 115.0 | 79.9 → 91.1 | 183.1 → 188.8 | 104.2 → 117.4 |
+| Quotes | 165.0 → 164.9 | 114.8 → 116.0 | 75.7 → 88.2 | 200.6 → 214.5 | 92.8 → 107.2 |
+| A table | 144.5 → 144.2 | 110.8 → 111.2 | 80.0 → 86.5 | 188.1 → 195.6 | 109.1 → 119.7 |
+| Code changed | 149.0 → 150.1 | 101.6 → 102.5 | 77.3 → 77.6 | 184.2 → 186.4 | 88.0 → 91.2 |
+| These seven | 124.9 → 130.7 | 95.6 → 97.2 | 74.1 → 77.4 | 159.7 → 162.1 | 92.3 → 96.3 |
+| Four chats | 101.5 → 101.1 | 78.3 → 78.7 | 64.9 → 62.3 | 120.2 → 118.1 | 80.6 → 76.1 |
+| Three file edits | 240.2 → 239.9 | 143.7 → 144.4 | 103.0 → 102.7 | 264.9 → 268.9 | 112.9 → 114.8 |
+
+The RTX 3090 (370 W, PCIe 4.0 x16, 12 CPUs of a Threadripper PRO 3955WX) ran each once, the RTX PRO
+4500 (200 W, PCIe 5.0, Ryzen 9 9950X3D) twice at 45%, the mean shown. The adapted width differs from
+start to start: on the RTX 3090 one start at 45% decoded the seven texts at 107.4 tok/s and the next
+at 126.7. Without drafts the RTX 3090 decoded them at 89.0, 64.6 and 55.4. At temperature 1 and 45%, the
+mean of two runs each, the RTX 3090 decoded chats at 98.1 tok/s against 99.2, code at 113.0 against
+111.5, Russian prose at 86.8 against 86.6 and tool calls at 188.9 against 182.1; the RTX PRO 4500 at
+125.2 against 124.8, 141.3 against 140.1, 109.2 against 113.2 and 237.1 against 227.6.
+`--adaptive-mtp` adapts the width there too.
+
+With the experts in files (6,144 MiB of cache, the file in the page cache) three drafts brought
+nothing on the RTX 3090: the seven texts decoded at 75.2 tok/s against 75.5, the table at 79.4 against
+88.3, chats at 59.3 against 61.2 and arithmetic at 90.4 against 86.4, one run each. So the width
+adapts there.
+
 ## Numerical checks
 
 - **Kernels.** `ninfer_inkling2_kernels_test` qualifies the executor's own kernels against FP64
