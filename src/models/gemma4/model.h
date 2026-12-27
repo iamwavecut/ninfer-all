@@ -10,6 +10,7 @@
 #include "models/dflash/drafter.h"
 #include "models/dspine/model.h"
 #include "models/expert_banks.h"
+#include "models/stq_experts.h"
 #include "models/expert_parallel.h"
 #include "models/gemma4/config.h"
 #include "models/qwen3_5/frontend/resources.h"
@@ -47,6 +48,7 @@ struct MoeWeights {
     // Expert parallelism: each rank's rows of the two banks (its experts), by rank.
     std::vector<WeightId> gate_up_shares, down_shares;
     WeightId mlp_post_norm; // post_feedforward_layernorm_1 of the dense branch
+    std::optional<StqExpertUses> stq;
 };
 
 struct LayerWeights {
@@ -57,7 +59,7 @@ struct LayerWeights {
 };
 
 struct TextWeights {
-    WeightId output_head, final_norm; // the head is also the token table
+    WeightId output_head, final_norm; // the head is also the token table, STQ rows in its basis
     std::vector<LayerWeights> layers;
 };
 
@@ -198,6 +200,9 @@ public:
     [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
     [[nodiscard]] ops::WeightInput input(WeightId id) const;
+    [[nodiscard]] RpbhInput rpbh_input(const qwen3_5::RpbhUse& basis, std::size_t rank) const {
+        return replicas_.rpbh_input(bound_, basis, rank);
+    }
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
     // The standalone DSpine drafter when the model was loaded with one (LoadOptions::dspine).
@@ -233,6 +238,7 @@ private:
     std::optional<VisionWeights> vision_;
     VisionPlacement vision_placement_ = VisionPlacement::None;
     std::vector<BoundWeight> bound_;
+    qwen3_5::AuxiliaryReplicas replicas_; // of the STQ input bases
     FrontendResources resources_;
     InstanceInfo info_;
     ExpertResidency expert_residency_ = ExpertResidency::Device;

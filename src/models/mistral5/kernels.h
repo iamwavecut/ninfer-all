@@ -5,6 +5,7 @@
 #include "core/paged_kv_view.h"
 #include "models/mistral5/kv_rows.h"
 #include "models/mistral5/weights.h"
+#include "ops/moe_experts/stq_rows.h"
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -138,6 +139,23 @@ void gguf_experts(const Layer& layer, const void* const* table, int count, const
                   cudaStream_t stream);
 template <class G>
 std::size_t gguf_workspace_bytes(int n, int routes);
+
+// A layer's STQ experts on one device, in the order of its table: the widths of their rows and the
+// bases of the two products' inputs.
+struct StqExperts {
+    ops::StqExpertWidths up, down;
+    RpbhInput up_basis, down_basis;
+};
+
+// The products of a call of a layer whose experts are STQ rows (Layer::stq, experts_stq.cu).
+// `table` lists the `count` experts' up norms, down norms, up tiles and down tiles; `workspace`
+// holds stq_workspace_bytes. The product row of a pair whose ID is -1 stays as it was.
+template <class G>
+void stq_experts(const StqExperts& bank, const void* const* table, int count, const int* ids,
+                 const B* input, B* intermediate, B* products, void* workspace, int n, int routes,
+                 cudaStream_t stream);
+template <class G>
+std::size_t stq_workspace_bytes(const RpbhInput& up, const RpbhInput& down, int n, int routes);
 // The rows of the pairs whose expert lies in [first, last) from another rank's products.
 template <class G>
 void gather_rows(const B* rows, B* products, const int* ids, int first, int last, int n,

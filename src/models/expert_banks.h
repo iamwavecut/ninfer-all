@@ -59,7 +59,6 @@ struct ExpertBankShape {
     bool gated = true; // An ungated MLP has only the up rows in the first bank.
     bool mxfp8_rows = false; // the family's products take MXFP8 rows too
     bool down_tiles = false; // the family's down products also take column tiles
-    bool stq_rows   = false; // the family's products take STQ rows too
     bool tcq_rows   = false; // the family's products take TCQ rows too
 };
 

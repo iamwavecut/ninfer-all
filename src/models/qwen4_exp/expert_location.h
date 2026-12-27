@@ -23,15 +23,19 @@ namespace ninfer::models::qwen4_exp {
 struct P51Experts {
     std::int64_t bytes = 0;          // one such matrix
     std::vector<unsigned char> mask; // by expert; empty: the bank has none
+    // Instead, of STQ experts, which may differ in width: every expert's bytes.
+    std::vector<std::int64_t> sizes;
 
     [[nodiscard]] bool has(std::size_t expert) const { return !mask.empty() && mask[expert] != 0; }
 
     // The bytes of `expert`'s matrix, `own` those of one in the bank's format.
     [[nodiscard]] std::int64_t bytes_of(std::size_t expert, std::int64_t own) const {
+        if (!sizes.empty()) { return sizes[expert]; }
         return has(expert) ? bytes : own;
     }
 
     [[nodiscard]] std::int64_t widest(std::int64_t own) const {
+        if (!sizes.empty()) { return *std::max_element(sizes.begin(), sizes.end()); }
         return mask.empty() ? own : std::max(own, bytes);
     }
 
@@ -67,6 +71,7 @@ struct ExpertLocation {
     QType format           = QType::GGUF_Q8_0;
     std::int64_t row_bytes = 0;
     std::int32_t rows      = 0;
+    std::uint64_t norms     = 0; // of STQ rows: their norms' place in `bytes`, behind the tiles
     const std::byte* pinned_device = nullptr; // alias used when the GPU reads pinned bytes
     // A host expert's bytes in the locked block (MaterializedArtifact::locked_bytes), ordinary host
     // memory: the CPU reads them in place and readers copy them instead of reading the runs. Null

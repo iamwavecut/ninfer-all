@@ -72,12 +72,7 @@ Model::Model(TextConfig config, TextWeights weights, std::optional<AssistantConf
 Model::~Model() = default;
 
 ops::WeightInput Model::input(WeightId id) const {
-    const auto& parameter = weight(id);
-    if (parameter.uses.size() != 1) {
-        throw std::invalid_argument(parameter.name + ": a weight input needs exactly one use");
-    }
-    const auto& use = parameter.uses.front();
-    return ops::WeightInput{parameter.view, use.policy, use.activation_input_divisor};
+    return qwen3_5::matrix_input(bound_, replicas_, id);
 }
 
 std::vector<double> default_expert_split(const artifact::Reader& reader, const LoadOptions& options,
@@ -257,18 +252,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                 const auto residency = options.experts == ExpertResidency::Host
                                            ? artifact::Residency::PinnedOrFiles
                                            : artifact::Residency::Values;
-                expert_references.push_back({
-                    binder.parameter(m + "gate_up", {e * 2 * w, h}, residency),
-                    binder.parameter(m + "down", {e * h, w}, residency)});
-                // Uses still belong to the family contract, even without a resident operand.
-                for (const auto& use : {std::pair{m + "gate_up", m + "input"},
-                                        std::pair{m + "down", m + "product"}}) {
-                    const auto& contract = binder.use(use.first, use.second);
-                    if (!contract.activation_policy || !contract.auxiliaries.empty()) {
-                        throw artifact::ArtifactError(use.first +
-                            ": streamed GGUF experts require an activation policy and no auxiliaries");
-                    }
-                }
+                expert_references.push_back(expert_bank_references(
+                    binder, m, m + "input", m + "product", e, w, h, residency));
             } else if (!owners.empty()) {
                 for (std::size_t r = 0; r < device.size(); ++r) {
                     const auto held    = owners[i][r];
@@ -287,6 +272,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                 tail(b, *moe.down);
                 tail(b, *moe.gate_up);
             }
+            moe.stq   = stq_expert_uses(b, m, m + "input", m + "product", h, w);
             layer.moe = moe;
         }
         weights.layers.push_back(std::move(layer));
@@ -340,9 +326,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                                                            : artifact::Residency::Device;
         const std::uint64_t vh = vc.hidden_size, vw = vc.intermediate_size;
         const std::uint64_t d  = vc.head_dim;
+        // BF16 matrices, or STQ rows on the device; the tower checks which.
         const auto matrix = [&](const std::string& name, artifact::Shape shape,
                                 const std::string& input) {
-            return b.parameter(name, std::move(shape), {input}, QType::BF16, residency);
+            return b.parameter(name, std::move(shape), {input}, std::nullopt, residency);
         };
         const auto vector = [&](const std::string& name, std::uint64_t n) {
             return b.direct(name, {n}, QType::FP32, residency);
@@ -464,6 +451,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                                             std::move(vision_parts), std::move(bound),
                                             std::move(resources), std::move(info),
                                             std::move(backing)));
+    model->replicas_         = qwen3_5::AuxiliaryReplicas(model->bound_, device);
     model->expert_residency_ = options.experts;
     model->expert_owners_    = std::move(owners);
     model->expert_banks_ = std::move(stored_experts).resolve(reader, model->backing_);

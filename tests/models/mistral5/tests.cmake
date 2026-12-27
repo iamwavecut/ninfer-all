@@ -6,6 +6,10 @@ ninfer_add_op_test(ninfer_mistral5_gguf_experts_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_experts.cpp"
   LIBRARIES ninfer_model_runtime)
 
+ninfer_add_op_test(ninfer_mistral5_stq_experts_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_stq_experts.cpp"
+  LIBRARIES ninfer_model_runtime)
+
 ninfer_add_test(ninfer_mistral5_lora_loader_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora_loader.cpp"
   LIBRARIES ninfer_engine ninfer_core ninfer::json)

@@ -58,29 +58,25 @@ public:
                 WorkspaceArena& workspace, cudaStream_t stream) const;
 
 private:
-    struct Matrix {
-        const void* data = nullptr; // BF16 [n][k], device or pinned host
-        int n = 0, k = 0;
-        [[nodiscard]] std::size_t bytes() const noexcept { return std::size_t(n) * k * 2; }
-    };
+    // The matrices are BF16 values or STQ rows, on the device or in pinned host memory.
     struct Layer {
-        Matrix qkv, output, gate, up, down;
+        Weight qkv, output, gate, up, down;
         const float *attention_norm = nullptr, *qkv_bias = nullptr, *output_bias = nullptr,
                     *mlp_norm = nullptr;
     };
 
     // out[t][column + j] = sum_k w[j][k] x[t][k] (FP32, row stride ldc) for the w rows.
-    void gemm(const __nv_bfloat16* x, int tokens, const Matrix& w, float* out, int ldc,
-              cudaStream_t stream) const;
+    void gemm(const __nv_bfloat16* x, int tokens, const Weight& w, float* out, int ldc,
+              WorkspaceArena& workspace, cudaStream_t stream) const;
     // Streamed: layer i's matrices in window slot `slot`, uploading them first.
     [[nodiscard]] Layer staged(std::size_t i, int slot) const;
     void upload(std::size_t i, int slot) const;
-    [[nodiscard]] const void* own(const void* host, std::size_t bytes);
+    [[nodiscard]] Weight own(const Weight& host);
 
     VisionConfig config_;
     std::uint32_t max_patches_ = 0;
     bool streamed_             = false;
-    Matrix patch_embedding_, aligner_up_, aligner_out_;
+    Weight patch_embedding_, aligner_up_, aligner_out_;
     const float *patch_bias_ = nullptr, *final_norm_ = nullptr, *aligner_up_bias_ = nullptr,
                 *aligner_out_bias_ = nullptr, *image_start_ = nullptr, *image_newline_ = nullptr,
                 *image_end_ = nullptr;

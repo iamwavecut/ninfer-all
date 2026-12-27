@@ -65,8 +65,9 @@ void orbit_linear(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena&
 // residual += W x, rounded once.
 void orbit_linear_add(const Tensor& x, const Weight& w, Tensor& residual, WorkspaceArena& workspace,
                       cudaStream_t stream);
-// out = silu(gate x) * (up x), rounded once; the weight is one [gate; up] parent.
+// out = act(gate x) * (up x), rounded once; the weight is one [gate; up] parent.
 void orbit_swiglu(const Tensor& x, const Weight& gate_up, Tensor& out, WorkspaceArena& workspace,
-                  cudaStream_t stream);
+                  cudaStream_t stream,
+                  gguf::GateActivation activation = gguf::GateActivation::Silu);
 
 } // namespace ninfer::ops::detail

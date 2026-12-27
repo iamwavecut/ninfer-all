@@ -339,7 +339,7 @@ void run(QType up_format, QType down_format, int n, std::uint32_t seed) {
         if (!ops::gguf_cpu_backend_available(backend)) { continue; }
         for (unsigned threads : {1U, 5U, 16U}) {
             CpuSpinPool pool(threads, false);
-            CpuExperts cpu(latent, width, kRoutes, false, {{up_format, down_format}}, backend);
+            CpuExperts cpu(latent, width, kRoutes, false, {{up_format, down_format}}, {}, backend);
             std::fill(staged.begin(), staged.end(), B(0.F));
             const auto done =
                 cpu.compute({0, used, blobs, ids, reinterpret_cast<const std::byte*>(x.data()),

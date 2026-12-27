@@ -261,6 +261,11 @@ FP32 reduction even when K is small. The selected weights sum to one unless
 independent. The same choice applies to resident experts, tensor-parallel shares and streamed
 experts, including the CPU share of misses.
 
+A layer whose routed experts are [STQ matrices](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles)
+runs through Flash-Next's operations instead: `moe_route`, then `moe_experts_gguf` over a table of each
+expert's tiles and norms. Its experts may differ in width. The shared expert runs as a dense FFN of any
+format, and the FP32 sum of both rounds to BF16 once, when it joins the residual. These experts stay on
+the device.
 
 #### Routed expert residency
 

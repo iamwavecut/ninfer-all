@@ -16,6 +16,7 @@
 #include "models/deepseek_v41/config.h"
 #include "models/dspine/model.h"
 #include "models/expert_banks.h"
+#include "models/stq_experts.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/qwen3_5/model.h"
 #include "models/qwen3_5/weights.h"
@@ -60,6 +61,7 @@ struct MoeWeights {
     std::optional<WeightId> gate_up, down;
     // Set where the gate and up rows lie in two banks; gate_up is then the gate rows' bank.
     std::optional<WeightId> up;
+    std::optional<StqExpertUses> stq; // experts in STQ (models/stq_experts.h)
 };
 
 struct EngramWeights {
@@ -109,6 +111,7 @@ struct LoopWeights {
 
 struct TextWeights {
     WeightId token_embedding, output_head, final_norm;
+    std::optional<qwen3_5::RpbhUse> token_basis; // of an STQ token table
     std::vector<LayerWeights> layers;
     std::optional<LoopWeights> loop;
 };
@@ -242,6 +245,13 @@ public:
     [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
     [[nodiscard]] ops::WeightInput input(WeightId id) const;
+    [[nodiscard]] Weight token_table() const {
+        return qwen3_5::token_table(bound_, replicas_, weights_.token_embedding,
+                                    weights_.token_basis);
+    }
+    [[nodiscard]] RpbhInput rpbh_input(const qwen3_5::RpbhUse& basis, std::size_t rank) const {
+        return replicas_.rpbh_input(bound_, basis, rank);
+    }
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
     // The compressed id of every token, the Engram hash's alphabet.
@@ -268,6 +278,7 @@ private:
     std::optional<VisionWeights> vision_;
     VisionPlacement vision_placement_ = VisionPlacement::None;
     std::vector<BoundWeight> bound_;
+    qwen3_5::AuxiliaryReplicas replicas_; // of the STQ input bases
     FrontendResources resources_;
     InstanceInfo info_;
     std::vector<std::int32_t> engram_token_map_;

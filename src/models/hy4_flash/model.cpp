@@ -159,14 +159,7 @@ std::uint64_t Model::expert_file_bytes() const noexcept {
 }
 
 ops::WeightInput Model::input(WeightId id) const {
-    const auto& parameter = weight(id);
-    if (parameter.uses.size() != 1) {
-        throw std::invalid_argument(parameter.name + ": a weight input needs exactly one use");
-    }
-    const auto& use = parameter.uses.front();
-    ops::WeightInput input{parameter.view, use.policy, use.activation_input_divisor};
-    if (use.rpbh) { input.basis = input_basis(*use.rpbh, 0); }
-    return input;
+    return qwen3_5::matrix_input(bound_, replicas_, id);
 }
 
 std::vector<double> default_expert_split(const artifact::Reader& reader,
@@ -269,9 +262,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     weights.token_embedding = b.parameter("text/token_embedding", {config.vocab_size, h}, {}, {},
                                           options.host_embedding ? artifact::Residency::Mapped
                                                                  : artifact::Residency::Device);
-    if (reader.directory().uses.contains({"text/token_embedding", "text/token_row"})) {
-        weights.token_basis = b.input_basis("text/token_embedding", "text/token_row", h);
-    }
+    weights.token_basis = b.table_basis("text/token_embedding", h);
     weights.output_head     = b.parameter("text/output_head", {config.vocab_size, h},
                                           {"text/final_hidden"});
     weights.final_norm      = b.direct("text/final_norm", {h}, QType::FP32);
@@ -455,8 +446,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         reader, expert_references,
         {.experts = config.num_experts,
          .width   = config.moe_intermediate,
-         .input   = config.expert_latent_size,
-         .stq_rows = true});
+         .input   = config.expert_latent_size});
     if (options.experts == ExpertResidency::Host) {
         order_pinned_experts(materialization, device, reader, "hy4-flash", stored_experts.pieces(),
                              options.expert_pinning);

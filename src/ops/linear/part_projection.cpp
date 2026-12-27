@@ -50,7 +50,7 @@ bool gguf_parts(const PartProjectionWeights& weights) {
     const bool gguf = std::any_of(weights.parts.begin(), weights.parts.end(),
                                   [](const auto& part) { return is_gguf(part.weight.qtype); });
     for (const auto& part : weights.parts) {
-        if (gguf ? !gguf_or_bf16(part.weight.qtype) : !linear_part(part.weight.qtype)) {
+        if (gguf ? !block_product_format(part.weight.qtype) : !linear_part(part.weight.qtype)) {
             throw std::invalid_argument("a part projection takes GGUF and BF16 parts, or BF16, "
                                         "row-split, FP8, NVFP4 and STQ parts");
         }
