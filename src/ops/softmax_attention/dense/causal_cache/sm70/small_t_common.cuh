@@ -391,17 +391,21 @@ __device__ __forceinline__ void attend_tile(const Rows& rows, const __half* q_ro
     // chunked rows, 64 consecutive dimensions each.
     const int value_dim0 = Chunks ? 64 * qp + 32 * h : 8 * qp + 4 * h;
     unsigned value_bits  = 0u;
+    // The tile's first live key, whose row a paired step decodes in place of a dead key's: its
+    // scale is a written one. That of a row that another split appends in this call may still be
+    // anything, an infinite one too, which a zero probability turns into NaN.
+    const int first_live = max(k0, key_lo);
 #pragma unroll (value_unroll<Rows>::value)
     for (int step = 0; step < Bc / 4; ++step) {
         const uint2 p4   = *reinterpret_cast<const uint2*>(p_tile + a_row * PStride + 4 * step);
         const int key    = k0 + 4 * step + (lane & 3);
         const bool live  = key >= key_lo && key < key_hi;
-        const auto v_row = rows.value(live ? key : k0, value_dim0);
+        const auto v_row = rows.value(live ? key : (Pairs ? first_live : k0), value_dim0);
         if constexpr (Pairs && !Exact) {
 #pragma unroll
             for (int m = 0; m < 4; ++m) {
-                // A dead key's tile probabilities are zero, so decoding the clamped row
-                // changes nothing and keeps the loop branch-free.
+                // A dead key's tile probabilities are zero, so a live row in its place changes
+                // nothing and keeps the loop branch-free.
                 uint2 v0, v1;
                 rows.value8(v_row, m, v0, v1);
                 hmma<true, Portable>(st.acc[2 * m], p4.x, p4.y, v0.x, v0.y);
