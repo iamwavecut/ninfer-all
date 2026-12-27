@@ -78,7 +78,12 @@ configured builds (`-DCMAKE_EXPORT_COMPILE_COMMANDS=ON`) for syntax only, withou
 whose command differs between the builds only in the architecture numbers is compiled once, and
 `--shard I/N` checks the I-th of N parts. CI runs it on Windows with MSVC for every architecture,
 since nothing else there compiles Windows code; one Linux configuration takes about 80 s on 28
-cores.
+cores. With `--changed-since REVISION` it compiles only what the changes since that commit reach: the
+sources that changed or include a changed file and, given that commit's configured build directory
+as `--base-build`, those whose command or generated source differs. A change that neither an
+`#include` nor a command shows, such as one of the toolchain, checks every unit. A pull request is
+checked this way, and a `ci/` branch against its fork from `master`. Of the 79 merges before 27 December 2026 that changed sources, half reached at most 21 of the
+1,850 translation units and five more than 500.
 
 Alternatively, `cmake --preset dev` enables products, tests and benchmarks together.
 After building, `ctest --preset dev` runs the same CTest suite. See

@@ -1,4 +1,4 @@
-"""The Linux builds take the temporary runner only while one with its label is online."""
+"""The Linux builds take the temporary runner only while one with its label is online and free."""
 import importlib.util
 from pathlib import Path
 import unittest
@@ -8,9 +8,10 @@ SPEC = importlib.util.spec_from_file_location('chooser', Path(__file__).resolve(
 CHOOSER = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(CHOOSER)
 LABEL, HOSTED = CHOOSER.LABEL, CHOOSER.HOSTED
-ONLINE = [('online', {'self-hosted', 'Linux', 'X64', LABEL})]
-OFFLINE = [('offline', {'self-hosted', LABEL})]
-OTHER = [('online', {'self-hosted', 'gpu'})]
+ONLINE = [('online', False, {'self-hosted', 'Linux', 'X64', LABEL})]
+BUSY = [('online', True, {'self-hosted', LABEL})]
+OFFLINE = [('offline', False, {'self-hosted', LABEL})]
+OTHER = [('online', False, {'self-hosted', 'gpu'})]
 
 
 def label(choice='configured', configured='', fork=False, runners=None):
@@ -22,10 +23,11 @@ class ChooseLinuxRunnerTest(unittest.TestCase):
         for configured in ('', 'auto', LABEL):
             self.assertEqual(label(configured=configured, runners=ONLINE), LABEL)
             self.assertEqual(label(configured=configured, runners=OFFLINE + ONLINE), LABEL)
+            self.assertEqual(label(configured=configured, runners=BUSY + ONLINE), LABEL)
 
-    def test_hosted_without_an_online_runner_with_the_label(self):
+    def test_hosted_without_a_free_runner_with_the_label(self):
         for configured in ('', 'auto', LABEL):
-            for runners in ([], OFFLINE, OTHER):
+            for runners in ([], OFFLINE, OTHER, BUSY, BUSY + OTHER):
                 self.assertEqual(label(configured=configured, runners=runners), HOSTED)
 
     def test_unreadable_list_trusts_the_variable(self):

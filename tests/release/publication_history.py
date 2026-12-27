@@ -4,6 +4,7 @@ import subprocess
 
 
 def publication_history(root: Path):
+    """Four commits: one before the built revision, that revision, a guide's and newer sources."""
     def git(*args):
         return subprocess.check_output(['git', *args], cwd=root, text=True).strip()
 
@@ -12,7 +13,7 @@ def publication_history(root: Path):
     git('config', 'user.email', 'test@example.invalid')
     git('remote', 'add', 'origin', str(root))
     tips = []
-    for path in ('LICENSE', 'guide.md', 'configs/launch.json'):
+    for path in ('README.md', 'LICENSE', 'guide.md', 'configs/launch.json'):
         file = root / path
         file.parent.mkdir(exist_ok=True)
         file.write_text('fixture')
