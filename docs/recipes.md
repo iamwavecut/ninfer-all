@@ -528,8 +528,27 @@ ninfer-serve --config models/muse-glimmer-openuncensored.ini
 
 For the model with [OpenUncensored's runtime ablation](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all), download `Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer` from it and use `configs/muse-glimmer-uncensored.ini`.
 
+The calibrated [OrbitQuant STQ build of 4 bits](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-4bit-NInfer-all)
+is smaller than NVFP4 and closer to Meta's BF16 weights ([accuracy, speed and memory](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#orbitquant-stq)).
+It reads prompts faster, and with the default drafts it writes 3 to 25 % slower:
+
+```bash
+hf download WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-4bit-NInfer-all Muse-Glimmer-1.5-30B-OrbitQuant-STQ-4bit-ninferall-v4.ninfer \
+  --local-dir models
+ninfer-serve --config configs/muse-glimmer-stq4.ini
+```
+
+On a 16 GB card take the [build of 3.3 bits](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-3.3bit-NInfer-all),
+with the same tower, drafter and context:
+
+```bash
+hf download WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-3.3bit-NInfer-all Muse-Glimmer-1.5-30B-OrbitQuant-STQ-3.3bit-ninferall-v4.ninfer \
+  --local-dir models
+ninfer-serve --config configs/muse-glimmer-stq.ini
+```
+
 ISTA-DASLab's 3-bit [GSQ-RCO IQ3_XXS](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-NInfer-all)
-build fits a 16 GB card with the same tower, drafter and context
+build fits such a card as well
 ([memory and speed](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gsq-rco-iq3_xxs)):
 
 ```bash
