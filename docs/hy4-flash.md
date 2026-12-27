@@ -126,7 +126,7 @@ order. The artifact stores each width of a layer as an object of its own, and an
 number.
 
 The artifact runs with every placement below: experts on the GPU, in host memory or in the artifact's
-files, a CPU share of the decode misses, and `--tensor-parallel`. The cache of host and disk experts
+files, a [CPU share](#serving-and-placements) of their misses, and `--tensor-parallel`. The cache of host and disk experts
 gives each width slots for the same share of its experts. `--tensor-parallel` divides the bytes of
 each layer's experts, so a device's count may differ between layers. On random three-layer models at
 2, 3 and 4 bits all placements returned the same logits bit for bit.
@@ -270,6 +270,34 @@ The span's residual streams and Engram rows, 822 MiB for 16,384 tokens with a Q4
 automatic expert cache while the span runs and go back to it for decoding; beside a fixed
 `--expert-cache-mib` they stay on the device, in at most half the memory left. The startup log names the
 span. It is one prompt step: other requests decode before and after it, not between its chunks.
+
+With experts in host memory, a prompt step of 9 to 64 tokens, such as the next message of a chat, runs as a
+decode call of that many requests does: CPU threads compute a share of the routed experts that the device
+cache lacks, and the rest cross the bus. Decode calls of 9 to 64 requests have that share with experts in
+files too. This holds where the cache of the first device has fewer slots than the experts it serves, and
+`--expert-dma-share 1` turns the share off. Hy4.1-flash with experts in host memory, December 27, 2026,
+against the engine before this share, which copied every missing expert of such calls:
+
+| First token of a prompt of | STQ, RTX A4500: every miss copied | With the CPU's share | GGUF, RTX 5060 Ti: every miss copied | With the CPU's share | GGUF, two RTX 5060 Ti: every miss copied | With the CPU's share |
+|---|---:|---:|---:|---:|---:|---:|
+| 16 tokens | 356 ms | 230 ms | 615 ms | 277 ms | 239 ms | 166 ms |
+| 32 tokens | 496 ms | 297 ms | 845 ms | 412 ms | 307 ms | 217 ms |
+| 64 tokens | 700 ms | 430 ms | 1,155 ms | 580 ms | 489 ms | 362 ms |
+| 96 tokens, no share | 753 ms | 751 ms | 1,348 ms | 1,357 ms | 527 ms | 527 ms |
+
+| Clients, 200 tokens each | STQ, RTX A4500: every miss copied | With the CPU's share | GGUF, RTX 5060 Ti: every miss copied | With the CPU's share |
+|---|---:|---:|---:|---:|
+| 12 | 22.0 tok/s | 34.7 tok/s | 15.6 tok/s | 39.3 tok/s |
+| 16 | 23.6 tok/s | 37.7 tok/s | 16.1 tok/s | 41.1 tok/s |
+
+STQ: experts of 1.5 to 3 bits, RTX A4500 (20 GB, 200 W, PCIe 4.0 x16) with a Threadripper PRO 9965WX. GGUF:
+ISTA-DASLab's GSQ-RCO `IQ2_XXS`, RTX 5060 Ti 16 GB (180 W, PCIe 4.0 x8) with a Threadripper PRO 3955WX, one card
+and two with `--tensor-parallel`. All ran without the Engram table. The first tokens are medians of four texts,
+one request at a time. The clients ran one round with `--max-concurrency 16` and contexts of
+32,768 tokens (STQ, which left the cache 153 experts) or 4,096 (GGUF); the speed is all their tokens over the
+whole time. STQ experts give the same bits with and without
+the share. GGUF experts take the vector kernels in these calls and the matrix kernels otherwise ([GGUF
+products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)), which round differently.
 
 With `--tensor-parallel`, experts in host memory or files are divided too: each device serves a run of
 consecutive experts of every block from its own cache, over its own bus and with its own CPU threads

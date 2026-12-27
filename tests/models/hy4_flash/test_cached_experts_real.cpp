@@ -102,12 +102,14 @@ int main() {
         device.bind_to_current_thread();
         hy4::LoadOptions load{.artifact = path, .experts = placement.experts};
         load.expert_split = placement.split;
-        const auto model  = hy4::load_model(reader, load, device);
+        // A model whose Engram table is an artifact of its own runs without it.
+        load.load_engram = reader.directory().bindings.contains("engram/table");
+        const auto model = hy4::load_model(reader, load, device);
         hy4::ExecutorOptions options;
         options.max_context = options.prefill_chunk = 32;
         options.draft_tokens                        = 2;
         options.expert_dma_share                    = 1.0F;
-        if (model->config().engram.enabled()) {
+        if (load.load_engram) {
             const auto table = hy4::engram_table_source(reader, path, model->config(), {}, false);
             options.engram_table  = table.layout;
             options.engram_format = table.row_format;
