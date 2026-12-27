@@ -23,6 +23,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -127,6 +128,26 @@ std::size_t on_disk(const std::filesystem::path& dir) {
         n += entry.path().extension() == ".img";
     }
     return n;
+}
+
+// Every file in the tier belongs to an image the store still holds, and the accounting matches
+// the files. Call after settle_writes(): while a write is in flight its file may not exist yet.
+void check_disk_files_match(Store& store, const std::filesystem::path& dir) {
+    std::unordered_set<std::filesystem::path> referenced;
+    std::uint64_t bytes = 0;
+    for (const auto& image : store.images()) {
+        if (image.file.empty()) { continue; }
+        referenced.insert(image.file);
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(image.file, ec);
+        if (!ec) { bytes += size; }
+    }
+    std::unordered_set<std::filesystem::path> files;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.path().extension() == ".img") { files.insert(entry.path()); }
+    }
+    check(files == referenced, "no disk file is left without an image");
+    check(store.disk_used() == bytes, "disk accounting matches the files on disk");
 }
 
 void check_host_budget() {
@@ -539,6 +560,58 @@ void check_disk_tier(const std::filesystem::path& root) {
         Store store;
         configure(store, 8, dir, true, "test-image3-other");
         check(store.images().empty(), "another profile's files are not indexed");
+    }
+}
+
+void check_disk_budget_consistency(const std::filesystem::path& root) {
+    const auto dir = root / "budget";
+    const auto configure_small = [&](Store& store, std::uint64_t disk_pages) {
+        ContextImageStoreOptions options;
+        options.host_budget  = 8 * kPage;
+        options.host_reserve = 4 * kPage;
+        options.disk_dir     = dir;
+        options.disk_budget  = disk_pages * kPage;
+        options.disk_restore = true;
+        options.disk_write   = true;
+        store.configure(options, "test-image3-profile", image_bytes, {});
+        store.pin_reserve();
+    };
+    {
+        // The tier holds one image: every new eviction must either replace the file cleanly or
+        // drop the image, never leave a file written for an image that was already dropped.
+        Store store;
+        configure_small(store, 4);
+        for (int i = 0; i < 12; ++i) {
+            const auto tokens = prompt(100 + 10 * i, i + 1);
+            const auto n      = static_cast<std::uint32_t>(tokens.size());
+            (void)store.put(tokens, {}, PrefixReusePath::PrivateEndpoint, n, own(), save(n, i + 1));
+        }
+        // Drop everything while writes may still be in flight; a pending file must survive until
+        // the writer finishes, then be removable on a second pass.
+        store.drop_if([](const Store::Image&) { return true; });
+        store.settle_writes();
+        check_disk_files_match(store, dir);
+        store.drop_if([](const Store::Image&) { return true; });
+        store.settle_writes();
+        check_disk_files_match(store, dir);
+        check(on_disk(dir) == 0 && store.disk_used() == 0,
+              "dropping every image leaves no file or accounting behind");
+    }
+    {
+        // A record larger than the whole tier stays in host memory without creating a file.
+        Store store;
+        configure_small(store, 1);
+        const auto tokens = prompt(100, 99);
+        const auto n      = static_cast<std::uint32_t>(tokens.size());
+        check(store.put(tokens, {}, PrefixReusePath::PrivateEndpoint, n, own(), save(n, 99))
+                  .has_value(),
+              "an image past the disk budget stays in host memory");
+        const auto at = store.index(tokens, {});
+        check(at && store.images()[*at].file.empty(), "the refused disk write leaves no file name");
+        store.settle_writes();
+        check_disk_files_match(store, dir);
+        check(on_disk(dir) == 0 && store.disk_used() == 0,
+              "a refused write leaves no file or accounting behind");
     }
 }
 
@@ -1035,6 +1108,7 @@ int main() {
         check_refused_queue();
         check_refused_copies(root);
         check_disk_tier(root);
+        check_disk_budget_consistency(root);
         check_records(root);
         check_cache_file(root);
         check_sharing(root);

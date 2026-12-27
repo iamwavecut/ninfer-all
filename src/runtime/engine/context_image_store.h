@@ -59,6 +59,7 @@
 #include <system_error>
 #include <thread>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #ifndef _WIN32
@@ -710,6 +711,9 @@ public:
         for (std::size_t i = images_.size(); i-- > 0;) {
             Image& image = images_[i];
             if (!drop(static_cast<const Image&>(image))) { continue; }
+            // A file still being written belongs to the writer until it finishes: dropping the
+            // image here would leave the writer to publish a file nothing points to.
+            if (!image.file.empty() && pending_file(image.file)) { continue; }
             remove_file(image);
             give_back(image);
             images_.erase(images_.begin() + static_cast<std::ptrdiff_t>(i));
@@ -717,6 +721,13 @@ public:
     }
 
     [[nodiscard]] bool has_disk_tier() const noexcept { return !disk_dir_.empty(); }
+
+    // Whether `path` is the target of a write the writer thread has not finished yet. The writer
+    // owns those pages until it drains; nothing may remove or repoint the image's file meanwhile.
+    [[nodiscard]] bool pending_file(const std::filesystem::path& path) {
+        std::lock_guard lock(writer_mutex);
+        return pending_paths_.contains(path);
+    }
 
     // A clean stop: the images held only in host pages go to the disk tier, the least recently used
     // first, so that the tier's budget keeps the most recent. A file holds its whole image, so of
@@ -1497,6 +1508,7 @@ private:
             Image* oldest = nullptr;
             for (Image& other : images_) {
                 if (!other.file.empty() && other.anchor.use_count() <= 1 &&
+                    !pending_file(other.file) &&
                     (oldest == nullptr || colder(other, *oldest))) {
                     oldest = &other;
                 }
@@ -1555,6 +1567,7 @@ private:
             Image* oldest = nullptr;
             for (Image& other : images_) {
                 if (!other.file.empty() && other.anchor.use_count() <= 1 &&
+                    !pending_file(other.file) &&
                     (oldest == nullptr || colder(other, *oldest))) {
                     oldest = &other;
                 }
@@ -1566,6 +1579,9 @@ private:
             remove_file(*oldest);
         }
         if (sync_) { sync_(); }
+        // Start the writer before publishing the image's file: the writer may finish a small record
+        // as soon as it is queued, and the accounting has to be in place before it can finish.
+        if (!writer_thread.joinable()) { writer_thread = std::thread([this] { writer_loop(); }); }
         const std::filesystem::path path = disk_dir_ / file_name(image);
         PendingWrite task;
         task.pages     = image.pages;
@@ -1574,21 +1590,21 @@ private:
         task.size      = size;
         task.path      = path;
         task.temporary = std::filesystem::path(path).concat(".tmp");
-        {
-            std::lock_guard lock(writer_mutex);
-            writer_queue.push_back(std::move(task));
-        }
-        if (!writer_thread.joinable()) { writer_thread = std::thread([this] { writer_loop(); }); }
-        writer_cv.notify_one();
         image.file  = path;
         disk_used_ += size;
+        {
+            std::lock_guard lock(writer_mutex);
+            pending_paths_.insert(path);
+            writer_queue.push_back(std::move(task));
+        }
+        writer_cv.notify_one();
         return true;
     }
 
-    // Writes a pending record's bytes. On Linux the pages go in chunks of eight pages, each
-    // written back with sync_file_range and dropped from the page cache with POSIX_FADV_DONTNEED:
-    // the cache holds a chunk at a time instead of the whole record, so the write is not throttled
-    // by dirty-page writeback under the memory cgroup's ceiling.
+    // Writes a pending record's bytes. The write is buffered: the writer thread finishes once the
+    // bytes are in the kernel's page cache, and the kernel writes them back beside the engine. A
+    // sync_file_range WAIT_AFTER per chunk made the engine wait for the drive instead of for the
+    // copy, which turned a fast cache eviction into a multi-second stall under sustained churn.
     bool write_pending(const PendingWrite& task) {
 #ifdef _WIN32
         std::ofstream out(task.temporary, std::ios::binary | std::ios::trunc);
@@ -1615,24 +1631,9 @@ private:
             return true;
         };
         bool ok = task.fields.empty() || put(task.fields.data(), task.fields.size());
-        constexpr std::uint64_t kChunkPages = 8;
-        for (std::uint64_t at = 0; ok && at < task.bytes; at += kChunkPages * kPageBytes) {
-            const std::uint64_t end = std::min<std::uint64_t>(
-                task.bytes, at + kChunkPages * kPageBytes);
-            for (std::uint64_t page = at; ok && page < end; page += kPageBytes) {
-                ok = put(task.pages[page / kPageBytes].get(),
-                         static_cast<std::size_t>(std::min<std::uint64_t>(kPageBytes, end - page)));
-            }
-            if (!ok) { break; }
-            const auto offset = static_cast<off_t>(at);
-            const auto length = static_cast<off_t>(end - at);
-            if (::sync_file_range(fd, offset, length,
-                                  SYNC_FILE_RANGE_WAIT_BEFORE | SYNC_FILE_RANGE_WRITE |
-                                      SYNC_FILE_RANGE_WAIT_AFTER) != 0) {
-                ok = false;
-                break;
-            }
-            (void)::posix_fadvise(fd, offset, length, POSIX_FADV_DONTNEED);
+        for (std::uint64_t at = 0; ok && at < task.bytes; at += kPageBytes) {
+            ok = put(task.pages[at / kPageBytes].get(),
+                     static_cast<std::size_t>(std::min<std::uint64_t>(kPageBytes, task.bytes - at)));
         }
         if (::close(fd) != 0) { ok = false; }
         return ok;
@@ -1660,11 +1661,13 @@ private:
                 std::error_code ec;
                 std::filesystem::remove(task.temporary, ec);
                 std::filesystem::remove(task.path, ec);
-                disk_used_ -= task.size;
+                disk_used_ -= std::min<std::uint64_t>(disk_used_.load(), task.size);
             }
             {
                 std::lock_guard lock(writer_mutex);
                 writer_active = false;
+                pending_paths_.erase(task.path);
+                if (failed) { writer_failed_.push_back(task.path); }
                 writer_done.push_back(std::move(task));
             }
             writer_cv.notify_all();
@@ -1673,19 +1676,32 @@ private:
 
 
     // Gives the writer's finished pages back to the free pool. The engine thread calls it where
-    // it would otherwise allocate, and at shutdown.
+    // it would otherwise allocate, and at shutdown. A failed write also clears the image's file:
+    // the writer removed that file, so the image must not keep pointing at it.
     void drain_writer() {
         std::deque<PendingWrite> done;
+        std::deque<std::filesystem::path> failed;
         {
             std::lock_guard lock(writer_mutex);
-            if (writer_done.empty()) { return; }
+            if (writer_done.empty() && writer_failed_.empty()) { return; }
             done.swap(writer_done);
+            failed.swap(writer_failed_);
         }
         for (PendingWrite& task : done) { task.pages.clear(); }
+        if (failed.empty()) { return; }
+        std::erase_if(images_, [&](Image& image) {
+            if (image.file.empty() ||
+                std::ranges::find(failed, image.file) == failed.end()) {
+                return false;
+            }
+            image.file.clear();
+            return image.pages.empty();
+        });
+        drop_dead();
     }
 
     void remove_file(Image& image) {
-        if (image.file.empty()) { return; }
+        if (image.file.empty() || pending_file(image.file)) { return; }
         std::error_code ignored;
         const auto bytes = std::filesystem::file_size(image.file, ignored);
         disk_used_ -= std::min<std::uint64_t>(disk_used_, ignored ? 0 : bytes);
@@ -1736,6 +1752,8 @@ private:
     std::condition_variable writer_cv;
     std::deque<PendingWrite> writer_queue;
     std::deque<PendingWrite> writer_done;
+    std::deque<std::filesystem::path> writer_failed_;
+    std::unordered_set<std::filesystem::path> pending_paths_;
     std::thread writer_thread;
     bool writer_stopped = false;
     bool writer_active = false;
