@@ -10,9 +10,9 @@ UD-Q3_K_XL and UD-Q8_K_XL), IsValorum's
 ISTA-DASLab's [GSQ-RCO](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF) IQ2_S and
 IQ3_S or another quantization of the release, with the release's vision tower (BF16 or Q8_0) and DSpark
 drafter, and fine-tunes of the release such as [Tess 4.5](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html#tess-45). It is the engine's first looped
-transformer and its own model family: its own executor (`src/models/inkling2`) and Engine core
-(`src/runtime/engine/inkling2_core`), sharing the Qwen3.5 frontend in an Inkling dialect for
-tokenization, the chat template, output parsing and the serving protocols.
+transformer and its own model family: its own executor (`src/models/inkling2`) on the Engine core it
+shares with other families (`src/runtime/engine/sequence_core`), and the Qwen3.5 frontend in an
+Inkling dialect for tokenization, the chat template, output parsing and the serving protocols.
 
 | Reference | Use this page to |
 |---|---|

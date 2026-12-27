@@ -45,6 +45,15 @@ public:
     [[nodiscard]] bool streamed() const noexcept { return streamed_; }
     // Device bytes the tower owns: the window and, streamed, its resident copies.
     [[nodiscard]] std::size_t owned_bytes() const noexcept { return owned_bytes_; }
+
+    // Streamed: the two device slots its layers pass through, and the layers in pinned memory.
+    [[nodiscard]] std::size_t window_bytes() const noexcept {
+        return streamed_ ? 2 * slot_bytes_ : 0;
+    }
+
+    [[nodiscard]] std::size_t pinned_bytes() const noexcept {
+        return streamed_ ? layers_.size() * slot_bytes_ : 0;
+    }
     // Scratch one encode() of up to max_patches patches takes from its workspace.
     [[nodiscard]] std::size_t workspace_bytes() const;
     // The span rows of an image of grid_w x grid_h patches (both even): one per 2 x 2 cell.
