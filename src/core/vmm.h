@@ -6,7 +6,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace ninfer {
@@ -42,6 +44,30 @@ void ensure_driver_initialized();
 // (no virtual memory management, or a driver before CUDA 12.2).
 [[nodiscard]] std::size_t host_granularity(int device);
 [[nodiscard]] CUmemGenericAllocationHandle create_host(std::size_t bytes);
+
+// The host NUMA node nearest a CUDA device and the minimum granularity of pinned host
+// allocations on that node. nullopt means that VMM, HOST_NUMA, a known node, or a granularity
+// query is unavailable. The node is a driver NUMA id, not a CUDA device ordinal.
+struct HostNumaAllocation {
+    int node                = -1;
+    std::size_t granularity = 0;
+
+    [[nodiscard]] bool valid() const noexcept { return node >= 0 && granularity != 0; }
+    [[nodiscard]] bool accepts(std::size_t bytes) const noexcept {
+        return valid() && bytes != 0 && bytes % granularity == 0;
+    }
+};
+
+[[nodiscard]] std::optional<HostNumaAllocation> host_numa(int device);
+
+// A nonzero multiple of host.granularity bytes of pinned memory on host.node. Map the result
+// with map_host_numa so both the CPU node and every device that reads it have access.
+[[nodiscard]] CUmemGenericAllocationHandle create_host_numa(std::size_t bytes,
+                                                            const HostNumaAllocation& host);
+
+// Maps a nonzero granule multiple and grants read/write access to the host node and `devices`.
+void map_host_numa(CUdeviceptr va, std::size_t bytes, CUmemGenericAllocationHandle handle,
+                   std::span<const int> devices, const HostNumaAllocation& host);
 
 // Grants read/write access to `[va, va + bytes)` for each device in `devices`. The first device is
 // the one that owns the physical memory; the rest are peers that address it directly.
@@ -100,6 +126,42 @@ void release_granule(CUmemGenericAllocationHandle handle, int device) noexcept;
 } // namespace vmm
 
 #define NINFER_CU_CHECK(expr) ::ninfer::vmm::check((expr), #expr)
+
+// A host-NUMA allocation could not be reserved, created or mapped. Callers that offered the mode
+// as an optimization can retry with their ordinary device-backed layout after this exception.
+class HostNumaAllocationFailed : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+// Pinned host memory on `host.node`, mapped for CPU access on that node and direct device access
+// on `device`. The reservation has a fixed address for graphs and other captured pointers. The
+// allocation is whole and resident; it is not a growable or suspendable device region.
+class HostNumaRegion {
+public:
+    HostNumaRegion(std::size_t bytes, int device, const vmm::HostNumaAllocation& host);
+    ~HostNumaRegion();
+
+    HostNumaRegion(const HostNumaRegion&)            = delete;
+    HostNumaRegion& operator=(const HostNumaRegion&) = delete;
+    HostNumaRegion(HostNumaRegion&& other) noexcept;
+    HostNumaRegion& operator=(HostNumaRegion&& other) noexcept;
+
+    [[nodiscard]] void* data() const noexcept { return reinterpret_cast<void*>(base_); }
+    [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
+    [[nodiscard]] std::size_t reserved_bytes() const noexcept { return reserved_; }
+    [[nodiscard]] int node() const noexcept { return host_.node; }
+
+private:
+    void reset() noexcept;
+
+    CUdeviceptr base_      = 0;
+    std::size_t bytes_     = 0;
+    std::size_t reserved_  = 0;
+    vmm::HostNumaAllocation host_{};
+    CUmemGenericAllocationHandle handle_{};
+    bool created_ = false, mapped_ = false;
+};
 
 // Device memory at an address fixed for the region's lifetime whose physical backing can be released
 // and recreated: suspending a model gives its memory back to the device without invalidating

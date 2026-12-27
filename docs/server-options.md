@@ -152,6 +152,18 @@ Device memory in MiB that `--kv-capacity auto` leaves free after sizing the KV p
 
 Qwen3.5 family on one device under Linux: continue the KV pool into N MiB of pinned host memory that the GPU reads in place, exact but slower for the part of a context there ([KV host tier](https://iamwavecut.github.io/ninfer-all/docs/memory.html#kv-host-tier)); `auto` sizes it for every request to reach `--max-context`.
 
+#### `--mistral5-host-numa-kv`
+
+`--mistral5-host-numa-kv` · **Default** off; `--no-mistral5-host-numa-kv` turns it off
+
+Mistral 5 PP2 only: keep K/V rows in pinned NUMA-local host memory on each rank and indexer rows on the GPU. Unsupported configurations and a failure on either rank fall back to combined device rows on both ranks. This is independent of `--kv-host-mib` and `--kv-dtype`; host reads cross PCIe, and no performance or full-parity claim is made.
+
+#### `--fused-verify-head`
+
+`--fused-verify-head` · **Default** off; `--no-fused-verify-head` turns it off
+
+Mistral 5 PP2 only: use the experimental two-stage verification head with its greedy/top-k shortlist. It requires two pipeline ranks; other configurations refuse it. Heads held on another rank or stored as GGUF blocks use the exact projection fallback. The shortlist is approximate, not a bit-parity claim.
+
 #### `--kv-recall`
 
 `--kv-recall N` · **Default** `0` (off)
@@ -625,7 +637,7 @@ Qwen4 and Flash-Next: positions of each sparse-attention layer's KV a sequence k
 
 `--kv-page-budget N` · **Default** `0` (separate caches)
 
-[Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool) in MiB for the context-sized KV of every sequence: Gemma 4, Flint, Mistral 5 Nano, Muse Glimmer, DeepSeek-V4.1, Hy4-Flash and Inkling 2 map their caches' pages from it as requests grow, and Flash-Next and Qwen4 size their shared context store with it. One whole sequence of `--max-context` positions must fit; Flash-Next and Qwen4 also need two or more sequences on one GPU. Requests wait for pages in the admission queue, and idle prefixes give theirs back. Qwen3.5-family models size their paged KV with [`--kv-capacity`](#--kv-capacity) instead.
+[Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool) in MiB for the context-sized KV of every sequence: Gemma 4, Flint, Mistral 5 Nano, Muse Glimmer, DeepSeek-V4.1, Hy4-Flash and Inkling 2 map their caches' pages from it as requests grow, and Flash-Next and Qwen4 size their shared context store with it. Mistral 5 PP2 applies the budget independently on each pipeline rank. One whole sequence of `--max-context` positions must fit on each rank; Flash-Next and Qwen4 also need two or more sequences on one GPU. Requests wait for pages in the admission queue, and idle prefixes give theirs back. Qwen3.5-family models size their paged KV with [`--kv-capacity`](#--kv-capacity) instead.
 
 ### Loop adapters
 
@@ -775,7 +787,7 @@ Draft through the full output head even when the artifact stores a proposal head
 
 **Default** off
 
-MTP, and DFlash/DFlash2/DSpark/DSpine on Qwen3.8-Flash-Next and Gemma 4: each round verifies 3..`--draft-tokens` drafts (Qwen3.8-Flash-Next and Gemma 4: 1..`--draft-tokens` for a lone request, drafting only those, and up to three in a round of several on Flash-Next), the width favored by the drafts' measured survival and the measured round cost; DFlash, DFlash2 and DSpine on Qwen3.5-core models: each round without a copy drafts and verifies `--draft-tokens` or half of them, chosen the same way; Inkling 2's DSpark and DFlash2: a lone request's round drafts 1..`--draft-tokens`, and the request decodes plainly while its measured rounds commit tokens slower; Mistral 5 Nano's MTP: each round drafts 1..`--draft-tokens` (at most 3), chosen the same way; see [Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp).
+MTP, and DFlash/DFlash2/DSpark/DSpine on Qwen3.8-Flash-Next and Gemma 4: each round verifies 3..`--draft-tokens` drafts (Qwen3.8-Flash-Next and Gemma 4: 1..`--draft-tokens` for a lone request, drafting only those, and up to three in a round of several on Flash-Next), the width favored by the drafts' measured survival and the measured round cost; DFlash, DFlash2 and DSpine on Qwen3.5-core models: each round without a copy drafts and verifies `--draft-tokens` or half of them, chosen the same way; Inkling 2's DSpark and DFlash2: a lone request's round drafts 1..`--draft-tokens`, and the request decodes plainly while its measured rounds commit tokens slower; Mistral 5 Nano's MTP: each round drafts 1..`--draft-tokens` (at most 3), chosen the same way; Mistral 5 PP2 also adapts lookup, n-gram and periodic-suffix context widths to accepted proposals; see [Adaptive MTP](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#adaptive-mtp).
 
 #### `--mtp-attention-window`
 
@@ -793,15 +805,16 @@ Context-lookup drafting alongside `--spec` (Qwen3.8-Flash-Next: `--spec mtp` or 
 
 #### `--lookup-draft-tokens`
 
-`--lookup-draft-tokens N` · **Default** `7`; `31` on Qwen3.8-Flash-Next's family on one device with device-resident GGUF experts; `3` on Inkling 2, DeepSeek-V4.1 and Hy4-Flash
+`--lookup-draft-tokens N` · **Default** `7`; `31` for Mistral 5 PP2 rows and on Qwen3.8-Flash-Next's family on one device with device-resident GGUF experts; `3` on Inkling 2, DeepSeek-V4.1 and Hy4-Flash
 
-The drafts a context lookup proposes a round, apart from the drafter's `--draft-tokens`: `1..63` on Qwen3.8-Flash-Next's family (above 31 only for full copies from the prompt after a fully accepted round of at least 31, more than 15 only on one device with device-resident GGUF experts, whose verification of up to 64 columns keeps the text of decoding without drafts; several requests share those columns), `1..7` on Gemma 4, Inkling 2, Flint, DeepSeek-V4.1 and Hy4-Flash; `1..14` on Mistral 5 Nano; `1..127` on Muse Glimmer (up to 63 with sealed KV). Above 15, a single Muse request can also extend a full DFlash2 proposal with a matching continuation from the context. The combined proposal stays within the lookup limit. Without the option a single request's copy that is accepted whole takes about twice as many drafts the next round until a draft fails, and the [rows of a table](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table) take their most at once: up to 31 drafts on Muse Glimmer, 14 on Mistral 5 Nano and 7 on the families that default to 3. Needs `--lookup-ngram`; Qwen3.5-core models refuse it (their lookup stays within the drafter's round, and `--ngram-draft-tokens` copies past it).
+The drafts a context lookup proposes a round, apart from the drafter's `--draft-tokens`: `1..63` on Qwen3.8-Flash-Next's family (above 31 only for full copies from the prompt after a fully accepted round of at least 31, more than 15 only on one device with device-resident GGUF experts, whose verification of up to 64 columns keeps the text of decoding without drafts; several requests share those columns), `1..31` on Mistral 5 PP2, `1..14` on non-PP2 Mistral 5 Nano and `1..7` on Gemma 4, Inkling 2, Flint, DeepSeek-V4.1 and Hy4-Flash; `1..127` on Muse Glimmer (up to 63 with sealed KV). Above 15, a single Muse request can also extend a full DFlash2 proposal with a matching continuation from the context. The combined proposal stays within the lookup limit. Without the option, on families whose rows are wider than their copies, a single request's copy that is accepted whole takes about twice as many drafts the next round until a draft fails; Mistral 5 PP2 does not use this growth and keeps its automatic context-lookup copy width of seven, while its rows take up to 31. The [rows of a table](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table) take their most at once: up to 31 drafts on Muse Glimmer and Mistral 5 PP2, 14 on non-PP2 Mistral 5 Nano and 7 on the families that default to 3. Needs `--lookup-ngram`; Qwen3.5-core models refuse it (their lookup stays within the drafter's round, and `--ngram-draft-tokens` copies past it).
 
 #### `--ngram-draft-tokens`
 
 `--ngram-draft-tokens N` · **Default** `15` with MTP, DFlash or DFlash2, otherwise `0`
 
-Copy drafting alongside `--spec`: up to `N` tokens (1..63; above 15 only at `--max-concurrency 1`; with DFlash, DFlash2 or DSpine at least `--draft-tokens`) copied from earlier prompt, tool-result or output text that the last `--ngram-min-match` tokens match, verified by the target; `0` disables it; see [Ngram copy proposals](https://iamwavecut.github.io/ninfer-all/docs/ngram.html).
+Mistral 5 PP2 verifies these host copies across both ranks; non-PP2 Mistral 5 ignores this
+option and uses `--lookup-ngram` for copies. Copy drafting alongside `--spec`: up to `N` tokens (1..63; above 15 only at `--max-concurrency 1`; with DFlash, DFlash2 or DSpine at least `--draft-tokens`) copied from earlier prompt, tool-result or output text that the last `--ngram-min-match` tokens match, verified by the target; `0` disables it; see [Ngram copy proposals](https://iamwavecut.github.io/ninfer-all/docs/ngram.html).
 
 #### `--ngram-min-match`
 

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/weight.h"
+#include "core/stage_plan.h"
 #include "models/mistral5/weights.h"
 #include "models/expert_banks.h"
 #include "models/expert_parallel.h"
@@ -34,6 +35,7 @@ struct Model {
     // Flash's geometry (weights.h), Nano's otherwise.
     bool flash = false;
     bool coded = false; // some matrix is encoded (Matrix::encoded)
+    bool stq   = false; // routed experts are direct PAIR1 STQ banks
     // Values of the largest encoded matrix but the head, which a wide call decodes whole.
     std::int64_t coded_values = 0;
 
@@ -69,10 +71,15 @@ struct Model {
 
     std::optional<Drafter> mtp;
     std::vector<Layer> layers;
+    // Contiguous text-layer ranges, one per pipeline rank.
+    StagePlan stages{1};
     // The matrices in ggml blocks (Matrix::blocks), of an artifact converted from a GGUF.
     std::deque<ninfer::Weight> blocks;
     bool gguf_experts = false; // some layer's routed experts take the GGUF kernels (Layer::gguf)
     std::vector<ExpertBanks> banks;
+    // A rank-local view's bank i comes from global bank bank_sources[i]. Empty for the global
+    // model and for device-expert views, whose banks live in the layers instead.
+    std::vector<std::size_t> bank_sources;
     bool tiled = false; // every bank's w2 in column tiles (Layer::tiled)
     int recurrent = 0, attention = 0, routed = 0;
 
@@ -99,6 +106,10 @@ struct Model {
     const auto& storage_stats() const { return backing.stats(); }
 
     ExpertResidency expert_residency() const { return placement; }
+
+    // Rank-local immutable weights, expert banks and rebased state indices for the pipeline.
+    // The global model keeps the artifact backing; the view borrows its weight pointers and frontend.
+    [[nodiscard]] Model stage_view(std::size_t rank) const;
 };
 
 // The device ranks of the matrices that need not lie beside the others: a layer's MLP matrices, by
@@ -131,11 +142,17 @@ struct MatrixRanks {
                                          std::uint64_t state_bytes, double share);
 
 bool is_mistral5(const artifact::Reader& reader);
+
+// The two-rank PP2 partition. One rank is the existing identity plan; two ranks use explicit
+// per-stage counts or an even contiguous split. This does not execute any model feature.
+[[nodiscard]] StagePlan plan_stages(std::uint32_t layer_count, std::size_t pipeline_ranks,
+                                    std::span<const std::uint32_t> stage_layers = {});
 std::unique_ptr<Model>
 load(const artifact::Reader& reader, const std::filesystem::path& path, ExpertResidency placement,
      const artifact::MaterializeOptions& materialize, const ExpertPinning& pinning, bool mtp,
      bool draft_head, bool vision, bool stream_vision, bool host_embedding, DeviceContext& device,
      const StartupObserver* observer, std::span<const double> expert_split = {},
-     const ExpertRouteCounts& expert_counts = {}, const MatrixRanks& ranks = {});
+     const ExpertRouteCounts& expert_counts = {}, const MatrixRanks& ranks = {},
+     std::size_t pipeline_ranks = 1, std::span<const std::uint32_t> stage_layers = {});
 
 } // namespace ninfer::models::mistral5

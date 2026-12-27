@@ -56,25 +56,39 @@ the executor can replay either slot order. Each request keeps its own rollback s
 Other batch shapes and batches with active LoRA scales use individual kernel launches.
 Limiting capture to the first two slots bounds startup memory as concurrency grows.
 
-The device also keeps 320 MiB free for the CUDA graphs that the run captures (256 MiB with
-`--no-cuda-graph`, for the kernels CUDA loads at their first launch), as the other families with an
-executor of their own do, and with growing rows another 256 MiB for their next pages; a start that
-cannot keep it, one block's experts and every whole context reports the memory it lacks. A context
-that needs more than the cache holds takes the second block's transfer bank, until enough memory is
-free again. The cache starts with the experts that a recorded [routing
+The device also keeps 320 MiB free for the CUDA graphs that the run captures
+(256 MiB with `--no-cuda-graph`, for the kernels CUDA loads at their first launch), as the other
+families with an executor of their own do, and with growing rows another 256 MiB for their next
+pages; a start that cannot keep it, one block's experts and every whole context reports the memory
+it lacks. For ordinary execution outside PP2, a context that needs more than the cache holds takes
+the second block's transfer bank until enough memory is free again. PP2 instead keeps fixed
+rank-local prompt chunks and does not use that span loan.
+The cache starts with the experts that a recorded [routing
 profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html) names most often, then
 follows the request's own routes; Nano's halves every expert's count each four decode passes.
 `--expert-dma-share auto` (the default) splits them by measured CPU and bus speeds, `1` copies every
-miss, and `--expert-cpu-threads N` sets the threads. `--expert-route-bias B` (lossy, one GPU) adds
-`B` to the sigmoid score of each expert the GPU holds when a decode or verification call picks a
-layer's ten experts ([route
+miss, and `--expert-cpu-threads N` sets the threads. `--expert-route-bias B` (lossy) adds `B` to the
+sigmoid score of each expert the GPU holds when a decode or verification call picks a layer's ten
+experts, on one GPU with tensor parallelism or independently on each PP2 rank ([route
 bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)).
-Pipeline stages are unavailable for this model. A long prompt then runs layer by layer. Up to 65,536
-tokens pass one layer in chunks of 8192 before the next, so each layer's 1.6 GiB of experts cross
-the bus once per span, on a copy stream of their own while the previous layer's chunks compute.
-After decode borrows the two layer banks for cache slots, a call that routes all 512 experts without
-CPU operands can reclaim both banks. It does this when a previous pass identified the next layer, so
-its transfer can start during the first layer.
+Pipeline stages use device, host or disk experts, with a separate expert delivery and cache on each
+rank; PP2 supports sealed KV, per-rank paged or growing KV, structured output and per-request LoRA
+scales (with rank-local holds, directions and graph families). The host-side ownership and
+layout contracts for a future cross-rank KV share are in
+[the PP2 KV-sharing safety note](maintainer/mistral5-pp2-kv-share.md); they do not enable physical
+cross-GPU KV sharing.
+`--fast-prefill` uses each rank's own dense and expert workspaces, while StageLink carries the
+residual between the ranks. `ninfer-serve --fused-verify-head` enables the experimental PP2
+two-stage verification shortlist; incompatible GGUF or remote-rank heads use the exact projection
+fallback, and the shortlist is not a bit-parity claim.
+Context lookup and host n-gram copy proposals verify across both ranks, with a rollback trail for
+every intermediate recurrent state.
+A long prompt then runs layer by layer. Up to 65,536 tokens pass one layer in chunks of 8192
+before the next, so each layer's 1.6 GiB of experts cross the bus once per span, on a copy stream of
+their own while the previous layer's chunks compute. After decode borrows the two layer banks for
+cache slots, a call that routes all 512 experts without CPU operands can reclaim both banks. It does
+this when a previous pass identified the next layer, so its transfer can start during the first
+layer.
 
 A transfer test on a 350 W RTX 3090 (PCIe 4 ×16, Linux, CUDA 13.4) used four synthetic
 layers with Nano's two 1,671,168-byte arrays per expert. Each layer routed all 512 experts
@@ -130,7 +144,7 @@ took 9.31, 9.46 and 12.4 GiB respectively. The server also ran an image request 
 disk experts and a 2048-token context on this card.
 
 `ninfer-serve --kv-page-budget N` keeps the attention layers' rows of every sequence in one pool of
-N MiB instead of one `--max-context` cache each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
+N MiB per pipeline rank instead of one `--max-context` cache each ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
 With host or disk experts the pool takes the place of the growing rows and of the shared room
 above: its budget is fixed at startup, and requests wait for its pages as they wait for that room.
 
@@ -281,20 +295,38 @@ tok/s with `--adaptive-mtp --draft-tokens 2`, and 82.6, 76.8, 110.1 and 104.2 wi
 86.9, 78.3, 104.0 and 103.6 with the default. The engine verifies them with the target's BF16
 matrix. A verification keeps the recurrent state after each token, so a round that rejects drafts
 continues from the last accepted one without another pass. The startup log gives the size of the
-verification trail. All slots share it: the engine reserves fourteen intermediate states (379 MiB)
-in total. A lookup's copy proposes seven tokens; while a single request's copies are accepted whole,
-the next one takes fourteen. On an RTX 3090 with RAM experts, three file edits decoded 294.1 and
+verification trail. With default widths, non-PP2 execution reserves fourteen intermediate states (379 MiB)
+in total. A non-PP2 lookup's copy proposes seven tokens; while a single non-PP2 request's copies are
+accepted whole, the next one takes fourteen. On an RTX 3090 with RAM experts, three file edits decoded 294.1 and
 293.6 tok/s with it, against 265.7 and 264.6 with seven throughout; chats, Rust programs and JSON
-lists stayed within 1%. `--lookup-ngram N` sets the lookup's length beside `--spec mtp` too. The
-engine ignores `--ngram-draft-tokens` for this drafter.
+lists stayed within 1%. `--lookup-ngram N` sets the lookup's length beside `--spec mtp` too. Outside PP2, the engine ignores `--ngram-draft-tokens` for this drafter.
+PP2 additionally keeps its host n-gram and adaptive context behavior. PP2 instead uses
+`--ngram-draft-tokens` for host n-gram copy proposals, with `--ngram-min-match`; an explicit
+`--ngram-draft-tokens 0` disables them even though `--spec mtp` defaults the width to 15. PP2 lookup
+rows may verify up to 31 drafts while its automatic context-lookup copies stay at seven. PP2 reserves
+the widest of its lookup, MTP and host n-gram rounds on each rank.
+
+When exact lookup and the host n-gram miss, a suffix repeated for at least three periods is continued as a
+periodic proposal; target verification still rejects a wrong guess. With `--adaptive-mtp`, PP2
+context proposals contract to the accepted prefix after a mismatch and probe wider again after
+three complete rounds. This is an incremental drafting policy, not a claim of parity with another
+drafter.
+
+For PP2 rounds that do not use the shared planner, one decoding request can use the full draft width,
+two or three use at most one draft each, and four or more decode without drafts.
+
 
 ### Drafts with several slots
+
+PP2 adaptive-context rounds use the PP2 proposal-width controller instead of this planner.
 
 Requests that decode together share a round: the MTP block drafts for all of them in one call, and
 one pass of at most sixteen rows (eight with the experts in host memory or files) verifies the
 drafts. Before each round the Engine
 [plans](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#drafts-with-several-slots)
 how many drafts each request gets, and runs a plain step where drafts do not pay.
+
+These measurements are for `--tensor-parallel` expert parallelism, not PP2 pipeline ranks.
 
 A server of eight slots, `--spec none` / default, decode tok/s of all clients. Each client sends
 prompt after prompt and takes up to 300 greedy tokens an answer; the edits ask for a file of 45 lines
@@ -454,6 +486,30 @@ representation, the largest relative L2 error over 64 sampled rows per
 projection and pair was 3.8 × 10⁻⁷. Against BF16, the down outputs
 differed by 0.066–0.144% in relative L2. The engine retains BF16.
 These operation times exclude routing, transfers and the rest of the model.
+
+### CPU VNNI is not a drop-in replacement
+
+The CPU and GPU narrow expert kernels have a bit-for-bit contract. For each 32-value MXFP4 block
+they decode the E2M1 code and E8M0 scale to FP32, round the scaled weight, and perform one fused
+FP32 multiply-add into that column's accumulator in block order. They then reduce the 32 lanes in
+the GPU's fixed tree, apply the up projection's activation, and round to BF16. AVX/AVX512 VNNI's
+`vpdpbusd` instead accumulates integer products; a direct substitution cannot reproduce those FP32
+FMA rounding points, per-block scales, or reduction association. Mistral's `Avx512Vnni` dispatch
+name therefore selects the AVX-512F FP32 implementation in `cpu_rows_avx512.cpp`, not an integer
+VNNI kernel. The work-plan cache changes scheduling and reuse only, not this arithmetic.
+
+The INT8 activation experiment above is a different numerical profile: it quantizes BF16 inputs and
+the middle, and its measured down outputs have nonzero error against BF16. It is not evidence for a
+bit-exact CPU VNNI route and is not enabled by the engine.
+
+A future VNNI implementation must first choose and document its numerical contract. A bit-exact
+route would need an integer algorithm that exactly emulates every FP32 FMA and semantic rounding
+boundary, with independent oracle proof and adversarial tests; VNNI alone is not sufficient. A
+lossy route would instead need an explicit opt-in contract for activation quantization, scale and
+accumulator widths, overflow, reduction order and output rounding, maintainer agreement, quality
+(perplexity or task) measurements, and comparable performance evidence. Until then, changing the
+CPU share to VNNI would violate the lossless expert-placement rule; the AVX2/AVX-512F paths remain
+the supported implementation.
 
 ### CPU work distribution for one token
 
@@ -803,6 +859,28 @@ largest score is below its bound. The checkpoint specifies up to
 1,048,576 positions. Beside an elastic expert cache a sequence's rows grow with its position
 ([Run](#run)); otherwise each sequence reserves its configured capacity at startup.
 
+Mistral 5 PP2 accepts `--mistral5-host-numa-kv` (and `--no-mistral5-host-numa-kv`). With the
+option on, each rank reserves its K/V rows in pinned host memory on the NUMA node nearest that
+rank's GPU. The split layout in `src/models/mistral5/host_kv_layout.h` keeps indexer keys and their
+scale in a separate 16-byte-aligned device row; append, attention, MTP, graphs, and context-image
+copies use that split view. Context images are packed back into their canonical combined-row
+format, so their persistent identity does not change.
+
+Sealed and paged caches, non-PP2 execution, and a rank without usable host-NUMA VMM support keep
+the ordinary combined device rows. If either rank cannot reserve or map its host allocation, the
+whole executor is retried with host NUMA disabled on both ranks and a diagnostic is published.
+The host K/V reservation is sized for the configured context and concurrency at startup; it is
+not a paged host pool.
+
+Direct K/V reads cross PCIe on every attention pass, so decode and prompt latency can rise even
+when VRAM is freed. NUMA-local allocation avoids the inter-socket penalty but does not remove
+PCIe traffic; a same-socket pinned allocation can still be slower than VRAM. Keeping the indexer
+in VRAM avoids putting its selection reads on the bus too. Separate 16-byte-aligned rows can add
+padding, so the VRAM saving must be measured rather than inferred from the indexer byte count.
+A cutover must measure both PP2 ranks, prompt and decode, with and without NUMA locality, and
+report host RAM, VRAM, transfer volume, and latency. No performance or full-parity claim is made
+here.
+
 The routed branch reads the pre-mixer residual, so neither it nor the mixer reads the other's
 result. With the experts on the GPU, a call of up to 16 tokens runs the two at the same time, on
 two CUDA streams. The router scores 512 experts with a sigmoid,
@@ -859,8 +937,8 @@ and off by default, a prompt's products of the text layers' matrices round the w
 the inputs to Q8_1 and run on the GGUF families' integer kernels, except on Volta and Turing,
 which keep their FP16 tensor cores, and the A100 class and cards whose
 [profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html) names BF16 (RTX A6000), which keep BF16.
-The first device runs the dense products, including with expert parallelism. The
-routed experts run as E4M3 products on a card with E4M3 tensor cores (sm_89, Blackwell) and as
+Each rank runs the dense products of the layers it owns; with expert parallelism, the first device
+runs its share. The routed experts run as E4M3 products on a card with E4M3 tensor cores (sm_89, Blackwell) and as
 int8 products on Ampere (including both the RTX 3090 and the RTX A6000)
 ([quality trades](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#fast-prefill)).
 
@@ -1003,6 +1081,14 @@ the nearest E4M3 value, as Mistral's inference computes them at load. Another de
 blocks of 256 values all fit takes its BF16 words in 12 bits each; the embedding,
 the router's FP32 matrices and the other weights retain their BF16 or FP32 representation. One
 file supplies all components.
+
+A `mistral5_stq_v1` pack can also be read when its dense tensors are BF16 and each expert layer has
+one uniform PAIR1 W16 group. The converter checks `pair1_meta`, normalizes pair-major tiles to pack
+order, and stores the trellis, `suh`, `svh` and metadata as direct tensors. The Mistral runtime binds
+those planes for device experts and for host/disk delivery, including PP2 layer stages; every even
+PAIR1 rate from 24 through 64 is validated. FAST dense codecs and multi-group or ragged banks are
+refused during conversion. STQ expert parallelism and the MXFP4 CPU expert share are not implemented,
+and the STQ path does not claim MXFP4 numerical or feature parity.
 
 An artifact from before the column layout takes it without the release's files, in a second copy
 that differs only in the order of `w2`'s bytes. The tool reads the source and publishes the output

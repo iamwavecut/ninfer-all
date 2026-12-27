@@ -29,6 +29,7 @@ from .gguf_blocks import (block_format, block_source, dequantize_mxfp4, dequanti
                           matrix_source, quantize_q4_0)
 from .methods import import_encoded
 from .model import Model, Parameter
+from .mistral5_stq import add_stq_layer, require_dense_compatible, stq_pack
 from .sources.gguf import TYPE_BF16, GGUFFile
 from .sources.logical import EncodedRows, LogicalSource, array_source
 from .sources.safetensors import SafetensorsSource, tensor_source
@@ -196,9 +197,14 @@ def geometry(config: dict) -> str:
     return name
 
 
-def frame(root: Path, components=("text", "vision", "mtp")) -> tuple[dict, Model]:
-    """The release's params.json, checked, and the model of `components` without its weights."""
+def _frame(root: Path, components, allow_stq: bool) -> tuple[dict, Model, bool]:
+    """Build the release's component shell, optionally accepting its STQ pack."""
     config = json.loads((root / "params.json").read_text())
+    stq = stq_pack(config)
+    if stq and not allow_stq:
+        raise ValueError("Mistral 5 STQ packs require the safetensors converter")
+    if stq:
+        require_dense_compatible(config)
     pattern = config["hybrid_layer_pattern"]
     moe = config["moe"]
     geometry(config)
@@ -206,25 +212,35 @@ def frame(root: Path, components=("text", "vision", "mtp")) -> tuple[dict, Model
             config["ffn_type"] != "squared_relu" or config["nope"] != "nope" or
             moe["router_bias_space"] not in ("score", "logit") or not moe["shortcut_moe_pos1"] or
             moe["renorm_strategy"] != "NORMALIZED_SIGMOID" or
-            not config["converted"]["PackMxfp4RoutedExperts"]):
-        raise ValueError("Expected Mistral 5 with sigmoid routing and MXFP4 experts")
+            (not stq and not config["converted"]["PackMxfp4RoutedExperts"])):
+        raise ValueError("Expected Mistral 5 with sigmoid routing and MXFP4 experts "
+                         "(or STQ experts in the safetensors converter)")
     vocab = config["vocab_size"]
     tekken = json.loads((root / "tekken.json").read_bytes())
     resources = tekken_resources(tekken, vocab)
     refs = {role: "resource/text/" + role for role in resources}
     text = {**config, "architectures": ["Mistral5ForCausalLM"], "model_type": "mistral5",
             "hidden_size": config["dim"], "num_hidden_layers": len(pattern)}
+    if stq:
+        # Tiles are normalized to pack order; rates remain in each trellis shape and pair1_meta.
+        text["stq"] = {"experts": "pair1_w16", "tile_order": "pack"}
     parts = {"text": {"config": text, "resources": refs},
              "vision": {"config": text.pop("vision_encoder"), "resources": {}},
              "mtp": {"config": text.pop("mtp"), "resources": {}}}
     model = Model({name: parts[name] for name in parts if name in components},
                   resources={refs[k]: v for k, v in resources.items()},
                   token_count=vocab, special_token_ids=tuple(range(1000)))
+    return config, model, stq
+
+
+def frame(root: Path, components=("text", "vision", "mtp")) -> tuple[dict, Model]:
+    """The release's params.json, checked, and the model of `components` without its weights."""
+    config, model, _ = _frame(root, components, False)
     return config, model
 
 
 def build_model(store: SafetensorsSource) -> Model:
-    config, model = frame(store.root)
+    config, model, stq = _frame(store.root, ("text", "vision", "mtp"), True)
     pattern, moe = config["hybrid_layer_pattern"], config["moe"]
     consumed = set()
     for pos in [i-1 for i, kind in enumerate(pattern) if kind == "E"] + [None]:
@@ -235,6 +251,9 @@ def build_model(store: SafetensorsSource) -> Model:
                 raise ValueError("Each MoE must follow a mixer")
             prefix, target = f"layers.{pos}", f"text/layers/{pos}"
         latent, width = moe["expert_latent_dim"], moe["expert_hidden_dim"]
+        if stq:
+            add_stq_layer(model, store, prefix, target, moe["num_experts"], latent, width, consumed)
+            continue
         for projection, rows, cols in (("w1", width, latent), ("w2", latent, width)):
             source = expert_bank(store, prefix, projection, moe["num_experts"], rows, cols, consumed)
             name = f"{target}/experts/{projection}"
@@ -255,6 +274,11 @@ def build_model(store: SafetensorsSource) -> Model:
     consumed |= {name.removesuffix("weight") + "qscale_weight" for name in scaled}
     for name in sorted(store.weight_map.keys() - consumed):
         info = store.describe(name)
+        if name.startswith("__pad__."):
+            if info.dtype != "U8" or len(info.shape) != 1 or info.shape[0] >= 16384:
+                raise ValueError(f"{name}: invalid Mistral STQ padding tensor")
+            consumed.add(name)
+            continue
         if ".experts." in name or info.dtype not in ("BF16", "F32"):
             raise ValueError(f"{name}: unexpected {info.dtype} tensor")
         component = ("mtp" if name.startswith("mtp_") else "vision" if name.startswith(

@@ -293,6 +293,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.max_context              = options.max_context;
     engine_options.kv_capacity              = options.kv_capacity;
     engine_options.kv_page_budget_mib         = options.kv_page_budget_mib;
+    engine_options.mistral5_host_numa_kv      = options.mistral5_host_numa_kv;
     engine_options.qsa_indexer_dtype          = options.qsa_indexer_dtype;
     engine_options.max_concurrency          = options.max_concurrency;
     engine_options.max_concurrency_auto     = options.max_concurrency_auto;
@@ -349,6 +350,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.nvfp4_w4a16              = options.nvfp4_w4a16;
     engine_options.prefill_cublas           = options.prefill_cublas;
     engine_options.fast_prefill             = options.fast_prefill;
+    engine_options.fused_verify_head        = options.fused_verify_head;
     engine_options.gguf_shared_scales       = options.gguf_shared_scales;
     engine_options.int4_w4a8                = options.int4_w4a8;
     engine_options.prefill_cublas_projections = options.prefill_cublas_projections;

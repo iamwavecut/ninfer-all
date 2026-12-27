@@ -11,6 +11,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace ninfer::models::mistral5 {
@@ -41,6 +42,18 @@ void tiles(const CpuRowsCall& call, ops::GgufCpuBackend backend) {
 #endif
     (void)backend;
     cpu_tiles_scalar(call);
+}
+
+// The kernels here multiply FP32 values: where the processor has AVX-512, its sixteen lanes run
+// before the AVX2 kernels that the GGUF products' AVX-VNNI choice would give. VNNI's vpdpbusd is
+// for the generic GGUF integer dots, not these FP32 FMA sums; using it here would change rounding,
+// so this path remains AVX-512F; an integer-dot VNNI kernel would need a separate numerical contract.
+ops::GgufCpuBackend chosen(ops::GgufCpuBackend backend) {
+    if (backend == ops::GgufCpuBackend::Automatic &&
+        ops::gguf_cpu_backend_available(ops::GgufCpuBackend::Avx512Vnni)) {
+        return ops::GgufCpuBackend::Avx512Vnni;
+    }
+    return ops::gguf_cpu_backend_selected(backend);
 }
 
 constexpr float kValues[16] = {0.F,  .5F,  1.F,  1.5F,  2.F,  3.F,  4.F,  6.F,
@@ -113,8 +126,8 @@ void cpu_rows_scalar(const CpuRowsCall& call) {
 
 CpuExperts::CpuExperts(int latent, int width, int routes, bool tiled, std::vector<Formats> formats,
                        ops::GgufCpuBackend backend)
-    : latent_(latent), width_(width), routes_(routes),
-      backend_(ops::gguf_cpu_backend_selected(backend)), tiled_(tiled),
+    : latent_(latent), width_(width), routes_(routes), backend_(chosen(backend)),
+      gguf_backend_(ops::gguf_cpu_backend_selected(backend)), tiled_(tiled),
       formats_(std::move(formats)) {}
 
 bool CpuExperts::blocks(std::size_t layer) const {
@@ -172,7 +185,7 @@ ExpertCpuProducts::Done CpuExperts::compute_blocks(const Work& work) {
         Job& job            = jobs_[task.part];
         const ops::GgufCpuMatrix w{format.up, job.up, row_bytes(format.up, latent), width, latent};
         ops::gguf_cpu_rows(w, job.input, task.begin, task.end, job.rows.data(), std::size_t(width),
-                           backend_);
+                           gguf_backend_);
         for (std::size_t c = 0; c < job.pairs.size(); ++c) {
             const float* row = job.rows.data() + c * width;
             auto* out        = job.activated.data() + c * width;
@@ -194,7 +207,7 @@ ExpertCpuProducts::Done CpuExperts::compute_blocks(const Work& work) {
         const ops::GgufCpuMatrix w{format.down, job.down, row_bytes(format.down, width), latent,
                                    width};
         ops::gguf_cpu_rows(w, job.middle, task.begin, task.end, job.rows.data(),
-                           std::size_t(latent), backend_);
+                           std::size_t(latent), gguf_backend_);
         for (std::size_t c = 0; c < job.pairs.size(); ++c) {
             const float* row = job.rows.data() + c * latent;
             auto* out        = reinterpret_cast<std::uint16_t*>(work.products) +
@@ -220,7 +233,10 @@ std::size_t CpuExperts::product_bytes(int latent, int tokens, int routes) {
 ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     using Clock        = std::chrono::steady_clock;
     const auto started = Clock::now();
-    const int pairs    = int(work.ids.size());
+    if (work.ids.size() > std::size_t(std::numeric_limits<int>::max())) {
+        throw std::invalid_argument("Mistral 5 CPU experts: too many pairs");
+    }
+    const int pairs = int(work.ids.size());
     if (pairs == 0 || pairs % routes_ != 0) {
         throw std::invalid_argument("Mistral 5 CPU experts: a call of whole tokens");
     }
@@ -231,27 +247,9 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     for (std::size_t i = 0; i < inputs_.size(); ++i) {
         inputs_[i] = std::bit_cast<float>(std::uint32_t(values[i]) << 16);
     }
-    groups_.clear();
-    std::size_t columns = 0;
-    for (std::size_t i = 0; i < work.experts.size(); ++i) {
-        if (work.blobs[i].size() < 2) {
-            throw std::invalid_argument("Mistral 5 CPU experts: an expert without its blobs");
-        }
-        bool open = false;
-        for (int p = 0; p < pairs; ++p) {
-            if (work.ids[std::size_t(p)] != work.experts[i]) { continue; }
-            if (!open || groups_.back().size == kCpuColumns) {
-                groups_.push_back({reinterpret_cast<const std::uint8_t*>(work.blobs[i][0]),
-                                   reinterpret_cast<const std::uint8_t*>(work.blobs[i][1]),
-                                   {},
-                                   0,
-                                   columns});
-                open = true;
-            }
-            groups_.back().pairs[groups_.back().size++] = p;
-            ++columns;
-        }
-    }
+    const CpuExpertPlan& plan = cache_.plan(work.ids, work.experts, work.blobs);
+    const auto& groups        = plan.groups;
+    const std::size_t columns = plan.columns;
     middle_.resize(columns * width);
     rows_.resize(columns * latent);
     const std::uint32_t threads = work.pool ? work.pool->threads() : 1;
@@ -260,7 +258,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
         const bool in_tiles = !up && tiled_;
         const int quantum   = in_tiles ? kDownTile : kRowQuantum;
         const auto product = [&](const RowTask& task) {
-            const Group& g      = groups_[task.part];
+            const CpuExpertGroup& g = groups[task.part];
             CpuRowsCall call;
             call.weights  = up ? g.up : g.down;
             call.k        = k;
@@ -292,7 +290,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
         // On AVX-512, Flash's larger expert sets run faster with several tasks per worker.
         const bool large_flash = backend_ == ops::GgufCpuBackend::Avx512Vnni &&
                                  latent_ == 1536 && columns >= (threads == 12 ? 6 : 7);
-        if (!large_flash && pairs == routes_ && columns == groups_.size() &&
+        if (!large_flash && pairs == routes_ && columns == groups.size() &&
             (threads == 12 || threads == 16)) {
             const std::size_t units = columns * (n / quantum);
             const auto tasks = std::min<std::size_t>(threads, units);
@@ -308,9 +306,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
             });
             return;
         }
-        std::vector<RowPart> parts;
-        for (const Group& g : groups_) { parts.push_back({n, ExpertSplit::cpu_work(1.0, g.size)}); }
-        const auto tasks = row_tasks(parts, threads, quantum);
+        const auto& tasks = cache_.tasks(up, groups, n, threads, quantum);
         run(work.pool, tasks.size(), [&](std::size_t i) { product(tasks[i]); });
     };
     phase(true);

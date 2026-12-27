@@ -406,6 +406,28 @@ int main() {
                 150 &&
             parse({"ninfer-serve", "model.ninfer"}).kv_page_budget_mib == 0,
         "Inkling KV pages must be opt-in");
+    const ServeOptions host_numa =
+        parse({"ninfer-serve", "model.ninfer", "--mistral5-host-numa-kv"});
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).mistral5_host_numa_kv &&
+                          host_numa.mistral5_host_numa_kv &&
+                          make_engine_options(host_numa).mistral5_host_numa_kv &&
+                          !parse({"ninfer-serve", "model.ninfer", "--mistral5-host-numa-kv",
+                                  "--no-mistral5-host-numa-kv"})
+                               .mistral5_host_numa_kv &&
+                          serve_usage_text("ninfer-serve").find("--mistral5-host-numa-kv") !=
+                              std::string::npos,
+                      "server did not parse and forward the Mistral host-NUMA switch");
+    const ServeOptions fused =
+        parse({"ninfer-serve", "model.ninfer", "--fused-verify-head"});
+    failures += check(!parse({"ninfer-serve", "model.ninfer"}).fused_verify_head &&
+                          fused.fused_verify_head &&
+                          make_engine_options(fused).fused_verify_head &&
+                          !parse({"ninfer-serve", "model.ninfer", "--fused-verify-head",
+                                  "--no-fused-verify-head"})
+                               .fused_verify_head &&
+                          serve_usage_text("ninfer-serve").find("--fused-verify-head") !=
+                              std::string::npos,
+                      "server did not parse, help and forward the fused verify-head switch");
     for (const auto* value : {"0", "nan", "auto1"}) {
         bool rejected = false;
         try { (void)parse({"ninfer-serve", "model.ninfer", "--kv-resident", value}); }

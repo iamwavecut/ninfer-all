@@ -348,9 +348,11 @@ std::string serve_usage_text(const char* argv0) {
            "                                --prefill-cublas; Muse on Ada: the int8 tensor\n"
            "                                cores. Mistral 5: Q8 dense products\n"
            "                                except on Volta, Turing, A100-class and RTX A6000.\n"
-           "                                Experts: E4M3 on Ada and Blackwell, int8 on Ampere).\n"
+           "                                Experts: E4M3 on Ada and Blackwell, int8 on Ampere.\n"
+           "                                Muse Glimmer on Ada: int8 for NVFP4 blocks).\n"
            "                                Decode keeps its usual routes. Off by\n"
            "                                default\n"
+           "  --fused-verify-head           fused PP2 verify head (greedy/top-k shortlist)\n"
            "  --gguf-shared-scales          lossy: round the activations of GGUF weights' matrix\n"
            "                                products with one scale per 128 values instead of\n"
            "                                one per 32 (faster prompts on Turing and newer).\n"
@@ -436,12 +438,14 @@ std::string serve_usage_text(const char* argv0) {
            "                                memory the GPU reads across the bus (default 0,\n"
            "                                off); auto: enough for every request to reach\n"
            "                                --max-context, within the host's free memory\n"
+           "  --mistral5-host-numa-kv       Mistral 5 PP2: K/V rows in pinned NUMA-local host memory,\n"
+            "                                indexer rows on the GPU; unsupported modes use device KV\n"
            "  --kv-recall N                 Qwen3.5 family, one device: in decode steps every\n"
            "                                full-attention layer reads the newest 4096 tokens\n"
            "                                of its KV cache and the N older ones nearest to\n"
            "                                the step's queries; prompts read all of it. Lossy\n"
            "                                (default 0, off)\n"
-           "  --kv-dtype T                  KV storage: bf16 (default), int8, fp8, rk8v4,\n"
+            "  --kv-dtype T                  KV storage: bf16 (default), int8, fp8, rk8v4,\n"
            "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
            "                                sk4v4, sk4v2 or sk2v2;\n"
            "                                fp16: Flash-Next, Gemma 4, Flint and Muse\n"
@@ -554,6 +558,10 @@ std::string serve_usage_text(const char* argv0) {
            "  --disk-kv-gib N               disk tier budget (default 64)\n"
            "  --disk-kv-restore             seed a new request's matching prefix from the\n"
            "                                disk tier\n"
+           "  --disk-kv-write / --no-disk-kv-write\n"
+           "                                write evicted images and the clean stop to the\n"
+           "                                disk tier (default; --no- drops them and keeps\n"
+           "                                restores)\n"
            "  --disk-kv-directstorage       read restores through DirectStorage (Windows\n"
            "                                builds with NINFER_DIRECTSTORAGE)\n"
            "  --slot-save-path DIR          enable POST /slots/{id}?action=save|restore|erase,\n"
@@ -676,7 +684,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                models) a round drafts and verifies\n"
            "                                --draft-tokens or half of them; with DSpark or\n"
            "                                DFlash2 on Inkling 2 a lone request's round takes\n"
-           "                                1..--draft-tokens drafts\n"
+           "                                1..--draft-tokens drafts; Mistral 5 PP2 also adapts\n"
+           "                                lookup, n-gram and periodic-suffix context widths\n"
            "  --mtp-attention-window auto|N the MTP draft head attends to its first 64 keys\n"
            "                                and the newest N before its query, not the\n"
            "                                whole history; verification is unchanged; 0\n"
@@ -684,8 +693,9 @@ std::string serve_usage_text(const char* argv0) {
            "                                core models the newest 4096 from position 32768)\n"
            "  --ngram-draft-tokens N        copy up to N tokens (1..63) per round from\n"
            "                                earlier prompt, tool-result or output text,\n"
-           "                                verified alongside --spec; on with 15 whenever\n"
-           "                                --spec is set, 0 disables it, above 15 needs\n"
+           "                                verified alongside --spec (Mistral 5 PP2 uses host\n"
+           "                                n-gram copies); on with 15 whenever --spec is set,\n"
+           "                                0 disables it, above 15 needs\n"
            "                                --max-concurrency 1\n"
            "  --ngram-min-match N           shortest match a copy is drawn from, 4..64\n"
            "                                (default 12)\n"
@@ -711,13 +721,15 @@ std::string serve_usage_text(const char* argv0) {
            "                                from --draft-tokens: 1..63 on Flash-Next's family\n"
            "                                (past 15 with device-resident GGUF experts on\n"
            "                                one device), 1..127 on Muse Glimmer (1..63 with\n"
-           "                                sealed KV, above 15 may extend DFlash2), 1..14 on\n"
-           "                                Mistral 5 Nano, 1..7 on other families\n"
+           "                                sealed KV, above 15 may extend DFlash2), 1..31 on\n"
+           "                                Mistral 5 PP2, 1..14 on non-PP2 Mistral 5 Nano and\n"
+           "                                1..7 on other families\n"
            "                                (default 31 on a wide route, 7 elsewhere, 3 on\n"
            "                                Inkling 2, DeepSeek-V4.1 and Hy4-Flash; for the\n"
-           "                                next rows of a table, and a copy that holds, 31\n"
-           "                                on Muse Glimmer, 14 on Mistral 5 Nano and 7 on\n"
-           "                                those three)\n"
+           "                                next rows of a table 31 on Muse Glimmer and Mistral 5\n"
+           "                                PP2, 14 on non-PP2 Mistral 5 Nano and 7 on those three.\n"
+           "                                Accepted-whole copies grow toward the row width where\n"
+           "                                wider, except PP2 context-lookup copies stay at seven)\n"
            "\n"
            "VISION (off by default)\n"
            "  --vision                      accept images and video and load the Vision GPU\n"
@@ -1391,6 +1403,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (product::switch_option(arg, "disk-kv-restore", [&](bool on) { options.context_cache.disk_kv_restore = on; })) {
             continue;
         }
+        if (product::switch_option(arg, "disk-kv-write", [&](bool on) { options.context_cache.disk_kv_write = on; })) {
+            continue;
+        }
         if (product::switch_option(arg, "disk-kv-directstorage", [&](bool on) { options.context_cache.disk_kv_directstorage = on; })) {
             continue;
         }
@@ -1646,6 +1661,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "invariant-attention", [&](bool on) { options.invariant_attention = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "mistral5-host-numa-kv", [&](bool on) {
+                options.mistral5_host_numa_kv = on;
+            })) {
             continue;
         }
         if (arg == "--kv-dtype") {
@@ -2071,6 +2091,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::switch_option(arg, "fast-prefill",
                                    [&](bool on) { options.fast_prefill = on; })) {
+            continue;
+        }
+        if (product::switch_option(arg, "fused-verify-head",
+                                   [&](bool on) { options.fused_verify_head = on; })) {
             continue;
         }
         if (product::switch_option(arg, "gguf-shared-scales",

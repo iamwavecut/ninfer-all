@@ -266,12 +266,15 @@ std::string usage_text(const char* argv0) {
            "                                pool past the device by N MiB of pinned host\n"
            "                                memory the GPU reads across the bus (default 0,\n"
            "                                off); auto: enough for --max-context\n"
+           "  --mistral5-host-numa-kv       Mistral 5 PP2: put K/V rows in pinned memory on\n"
+            "                                each rank's nearest NUMA node, keeping indexer\n"
+            "                                rows on the GPU; unsupported modes use device KV\n"
            "  --kv-recall N                 Qwen3.5 family, one device: in decode steps every\n"
            "                                full-attention layer reads the newest 4096 tokens\n"
            "                                of its KV cache and the N older ones nearest to\n"
            "                                the step's queries; prompts read all of it. Lossy\n"
            "                                (default 0, off)\n"
-           "  --kv-dtype T                  bf16 (default), int8, fp8, rk8v4, rk4v4,\n"
+            "  --kv-dtype T                  bf16 (default), int8, fp8, rk8v4, rk4v4,\n"
            "                                rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
            "                                sk4v4, sk4v2 or sk2v2;\n"
            "                                fp16: Flash-Next, Gemma 4, Flint and Muse\n"
@@ -368,8 +371,9 @@ std::string usage_text(const char* argv0) {
            "  --ngram-draft-tokens 0..63    copy up to that many tokens per round from\n"
            "                                earlier prompt, tool-result or output text that\n"
            "                                the last --ngram-min-match tokens match,\n"
-           "                                verified alongside --spec; on with 15 whenever\n"
-           "                                --spec is set, 0 disables it\n"
+           "                                verified alongside --spec (Mistral 5 PP2 uses host\n"
+           "                                n-gram copies); on with 15 whenever --spec is set,\n"
+           "                                0 disables it\n"
            "  --ngram-min-match N           shortest match a copy is drawn from, 4..64\n"
            "                                (default 12)\n"
            "  --lookup-ngram N              context-lookup drafting: the last N tokens are\n"
@@ -388,13 +392,15 @@ std::string usage_text(const char* argv0) {
            "                                from --draft-tokens: 1..63 on Flash-Next's family\n"
            "                                (past 15 with device-resident GGUF experts on\n"
            "                                one device), 1..127 on Muse Glimmer (1..63 with\n"
-           "                                sealed KV, above 15 may extend DFlash2), 1..14 on\n"
-           "                                Mistral 5 Nano, 1..7 on other families\n"
+           "                                sealed KV, above 15 may extend DFlash2), 1..31 on\n"
+           "                                Mistral 5 PP2, 1..14 on non-PP2 Mistral 5 Nano and\n"
+           "                                1..7 on other families\n"
            "                                (default 31 on a wide route, 7 elsewhere, 3 on\n"
            "                                Inkling 2, DeepSeek-V4.1 and Hy4-Flash; for the\n"
-           "                                next rows of a table, and a copy that holds, 31\n"
-           "                                on Muse Glimmer, 14 on Mistral 5 Nano and 7 on\n"
-           "                                those three)\n"
+           "                                next rows of a table 31 on Muse Glimmer and Mistral 5\n"
+           "                                PP2, 14 on non-PP2 Mistral 5 Nano and 7 on those three.\n"
+           "                                Accepted-whole copies grow toward the row width where\n"
+           "                                wider, except PP2 context-lookup copies stay at seven)\n"
            "\n"
            "PRECISION & KERNELS (off by default)\n"
            "  --lm-head-q4 | --lm-head-q6   store the output head as Q4 or Q6 while loading\n"
@@ -675,6 +681,9 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                  [&] { return value(arg); })) {
         } else if (product::parse_loop_depth_option(arg, options.loop_depth,
                                                     [&] { return value(arg); })) {
+        } else if (product::switch_option(arg, "mistral5-host-numa-kv", [&](bool on) {
+                       options.mistral5_host_numa_kv = on;
+                   })) {
         } else if (arg == "--kv-dtype") {
             options.kv_cache   = parse_kv_cache(value(arg));
             kv_dtype_explicit  = true;

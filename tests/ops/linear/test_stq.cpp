@@ -67,9 +67,41 @@ std::uint16_t half_sum_scaled(std::uint32_t halves) {
 
 std::uint32_t rotl(std::uint32_t x, int r) { return (x << r) | (x >> (32 - r)); }
 
+struct Pair1Row {
+    std::uint32_t multiplier, mask0, mask1;
+    int rotation;
+};
+
+Pair1Row pair1_row(int rate) {
+    switch (rate) {
+    case 24:
+    case 26: return {0x58F41BF3U, 0x8ED78C13U, 0x8EEE8C03U, 3};
+    case 28: return {0x7AA2BE15U, 0x8ED78C13U, 0x8ECE8C03U, 3};
+    case 30: return {0x7B229E11U, 0x8ED78C13U, 0x8ECE8C03U, 3};
+    case 32: return {0x3B22BE15U, 0x8ED78C13U, 0x8ECE8C03U, 3};
+    case 34:
+    case 36:
+    case 40: return {0x46C63E17U, 0x8F9A8E6EU, 0x8E258FFEU, 19};
+    case 38: return {0x46C63E17U, 0x8E6E8F9AU, 0x8E258FFEU, 19};
+    case 42:
+    case 44:
+    case 46:
+    case 48:
+    case 50:
+    case 52:
+    case 54: return {0xF75D60FFU, 0x8E6E8F9AU, 0x8E258FFEU, 19};
+    case 56: return {0x82439F67U, 0x8E6E8F9AU, 0x8E258FAEU, 19};
+    case 58: return {0xE2C7FC0DU, 0x8F408FB0U, 0x8F918F89U, 19};
+    case 60:
+    case 62:
+    case 64: return {0xE2C7FC0DU, 0x8F408FA0U, 0x8F118FC9U, 19};
+    default: throw std::invalid_argument("unsupported PAIR1 rate");
+    }
+}
+
 // The 256 weights of one tile, [input row][output column].
-std::vector<float> decode_tile(const std::uint16_t* words, Codebook codebook) {
-    const int n     = ninfer::ops::stq::tile_words(codebook);
+std::vector<float> decode_tile(const std::uint16_t* words, Codebook codebook, int rate = 0) {
+    const int n     = rate != 0 ? rate : ninfer::ops::stq::tile_words(codebook);
     const int total = 16 * n;
     std::vector<int> bits(static_cast<std::size_t>(total));
     for (int at = 0; at < total; ++at) {
@@ -93,10 +125,11 @@ std::vector<float> decode_tile(const std::uint16_t* words, Codebook codebook) {
                 half_sum_scaled(((windows[std::size_t(slot)] & 0x7FFFU) * 0x3FED4CEFU) & 0x8FF08FF0U);
         }
     } else {
+        const Pair1Row row = pair1_row(n);
         for (int m = 0; m < 128; ++m) {
-            const std::uint32_t p     = windows[std::size_t(2 * m + 1)] * 0x3B22BE15U;
-            slots[std::size_t(2 * m)]     = half_sum_scaled(p & 0x8ED78C13U);
-            slots[std::size_t(2 * m + 1)] = half_sum_scaled(rotl(p, 3) & 0x8ECE8C03U);
+            const std::uint32_t p = windows[std::size_t(2 * m + 1)] * row.multiplier;
+            slots[std::size_t(2 * m)] = half_sum_scaled(p & row.mask0);
+            slots[std::size_t(2 * m + 1)] = half_sum_scaled(rotl(p, row.rotation) & row.mask1);
         }
     }
     std::vector<float> tile(256);
@@ -131,17 +164,23 @@ struct MatrixSet {
     std::vector<std::uint16_t> trellis, suh, svh;
     int k = 0, n = 0, count = 0;
     Codebook codebook{};
+    int pair1_rate = 0;
+    int words() const {
+        return pair1_rate != 0 ? pair1_rate : ninfer::ops::stq::tile_words(codebook);
+    }
     std::int64_t trellis_stride() const {
-        return std::int64_t(k / 16) * (n / 16) * ninfer::ops::stq::tile_words(codebook);
+        return std::int64_t(k / 16) * (n / 16) * words();
     }
 };
 
-MatrixSet random_set(std::mt19937& rng, int k, int n, int count, Codebook codebook) {
+MatrixSet random_set(std::mt19937& rng, int k, int n, int count, Codebook codebook,
+                     int pair1_rate = 0) {
     MatrixSet s;
     s.k = k;
     s.n = n;
     s.count    = count;
     s.codebook = codebook;
+    s.pair1_rate = pair1_rate;
     s.trellis.resize(std::size_t(s.trellis_stride()) * count);
     for (auto& word : s.trellis) { word = std::uint16_t(rng()); }
     std::uniform_real_distribution<float> sign(0.25F, 1.0F);
@@ -154,7 +193,7 @@ MatrixSet random_set(std::mt19937& rng, int k, int n, int count, Codebook codebo
 
 // The FP64 product of matrix m with one row x (k floats).
 std::vector<double> oracle(const MatrixSet& s, int m, const std::vector<float>& x) {
-    const int k = s.k, n = s.n, words = ninfer::ops::stq::tile_words(s.codebook);
+    const int k = s.k, n = s.n, words = s.words();
     std::vector<double> u(static_cast<std::size_t>(k));
     for (int i = 0; i < k; ++i) {
         u[std::size_t(i)] = double(x[std::size_t(i)]) * half_to_float(s.suh[std::size_t(m) * k + i]);
@@ -164,7 +203,8 @@ std::vector<double> oracle(const MatrixSet& s, int m, const std::vector<float>& 
     const std::uint16_t* trellis = s.trellis.data() + std::int64_t(m) * s.trellis_stride();
     for (int ti = 0; ti < k / 16; ++ti) {
         for (int to = 0; to < n / 16; ++to) {
-            const auto tile = decode_tile(trellis + (std::int64_t(ti) * (n / 16) + to) * words, s.codebook);
+            const auto tile = decode_tile(trellis + (std::int64_t(ti) * (n / 16) + to) * words,
+                                          s.codebook, s.pair1_rate);
             for (int r = 0; r < 16; ++r) {
                 const double a = u[std::size_t(ti * 16 + r)];
                 for (int c = 0; c < 16; ++c) { z[std::size_t(to * 16 + c)] += a * tile[std::size_t(r * 16 + c)]; }
@@ -193,7 +233,8 @@ T* upload(const std::vector<T>& host) {
 // items x rows products through the set, item i reading matrix ids[i] (i without ids) and input row
 // group i / divisor; compares every output with the oracle.
 int run_case(const std::string& label, std::mt19937& rng, const MatrixSet& s, int items, int rows,
-             std::vector<std::int32_t> ids, int divisor, bool bf16_out) {
+             std::vector<std::int32_t> ids, int divisor, bool bf16_out, bool tables = false,
+             bool skip = false) {
     const int k = s.k, n = s.n, groups = (items + divisor - 1) / divisor;
     std::normal_distribution<float> normal(0.0F, 1.0F);
     std::vector<std::uint16_t> x(std::size_t(groups) * rows * k);
@@ -206,16 +247,34 @@ int run_case(const std::string& label, std::mt19937& rng, const MatrixSet& s, in
     const std::size_t outputs = std::size_t(items) * rows * n;
     void* d_out = nullptr;
     cudaMalloc(&d_out, outputs * (bf16_out ? 2 : 4));
+    if (skip) { cudaMemset(d_out, 0, outputs * (bf16_out ? 2 : 4)); }
     ninfer::ops::stq::Product p;
-    p.m.trellis        = d_trellis;
-    p.m.suh            = reinterpret_cast<const __half*>(d_suh);
-    p.m.svh            = reinterpret_cast<const __half*>(d_svh);
-    p.m.trellis_stride = s.trellis_stride();
-    p.m.suh_stride     = k;
-    p.m.svh_stride     = n;
+    void **d_trellis_table = nullptr, **d_suh_table = nullptr, **d_svh_table = nullptr;
+    if (tables) {
+        std::vector<void*> trellis_table, suh_table, svh_table;
+        for (int m = 0; m < s.count; ++m) {
+            trellis_table.push_back(d_trellis + std::int64_t(m) * s.trellis_stride());
+            suh_table.push_back(reinterpret_cast<__half*>(d_suh) + std::int64_t(m) * k);
+            svh_table.push_back(reinterpret_cast<__half*>(d_svh) + std::int64_t(m) * n);
+        }
+        d_trellis_table = upload(trellis_table);
+        d_suh_table     = upload(suh_table);
+        d_svh_table     = upload(svh_table);
+        p.m.trellis_table = reinterpret_cast<const void* const*>(d_trellis_table);
+        p.m.suh_table     = reinterpret_cast<const void* const*>(d_suh_table);
+        p.m.svh_table     = reinterpret_cast<const void* const*>(d_svh_table);
+    } else {
+        p.m.trellis        = d_trellis;
+        p.m.suh            = reinterpret_cast<const __half*>(d_suh);
+        p.m.svh            = reinterpret_cast<const __half*>(d_svh);
+        p.m.trellis_stride = s.trellis_stride();
+        p.m.suh_stride     = k;
+        p.m.svh_stride     = n;
+    }
     p.m.k              = k;
     p.m.n              = n;
     p.m.codebook       = s.codebook;
+    p.m.pair1_rate     = s.pair1_rate;
     p.ids              = d_ids;
     p.items            = items;
     p.rows             = rows;
@@ -246,7 +305,9 @@ int run_case(const std::string& label, std::mt19937& rng, const MatrixSet& s, in
         cudaMemcpy(got.data(), d_out, outputs * 4, cudaMemcpyDeviceToHost);
     }
     for (void* ptr : {static_cast<void*>(d_trellis), static_cast<void*>(d_suh), static_cast<void*>(d_svh),
-                      static_cast<void*>(d_x), static_cast<void*>(d_ids), d_out, workspace}) {
+                      static_cast<void*>(d_trellis_table), static_cast<void*>(d_suh_table),
+                      static_cast<void*>(d_svh_table), static_cast<void*>(d_x),
+                      static_cast<void*>(d_ids), d_out, workspace}) {
         cudaFree(ptr);
     }
     double worst = 0.0, sum_squares = 0.0;
@@ -255,6 +316,10 @@ int run_case(const std::string& label, std::mt19937& rng, const MatrixSet& s, in
     for (int i = 0; i < items; ++i) {
         const int m = ids.empty() ? i : ids[std::size_t(i)];
         for (int r = 0; r < rows; ++r) {
+            if (m < 0) {
+                want[std::size_t(i) * rows + r].assign(n, 0.0);
+                continue;
+            }
             std::vector<float> row(static_cast<std::size_t>(k));
             for (int j = 0; j < k; ++j) {
                 row[std::size_t(j)] = from_bf16(x[(std::size_t(i / divisor) * rows + r) * k + j]);
@@ -280,11 +345,52 @@ int run_case(const std::string& label, std::mt19937& rng, const MatrixSet& s, in
     return worst <= 1.0 ? 0 : 1;
 }
 
+int host_validation() {
+    using namespace ninfer::ops::stq;
+    Product p;
+    p.m.trellis = reinterpret_cast<const std::uint16_t*>(std::uintptr_t{0x1000});
+    p.m.suh = reinterpret_cast<const __half*>(std::uintptr_t{0x2000});
+    p.m.svh = reinterpret_cast<const __half*>(std::uintptr_t{0x3000});
+    p.m.trellis_stride = 128;
+    p.m.suh_stride = p.m.svh_stride = 128;
+    p.m.k = p.m.n = 128;
+    p.m.codebook = Codebook::Pair1W16N32;
+    p.x = reinterpret_cast<const __nv_bfloat16*>(std::uintptr_t{0x4000});
+    p.out = reinterpret_cast<float*>(std::uintptr_t{0x5000});
+    p.x_item_stride = p.x_row_stride = 128;
+    p.out_item_stride = p.out_row_stride = 128;
+    int failures = 0;
+    for (int rate : {23, 65}) {
+        p.m.pair1_rate = rate;
+        try {
+            validate(p);
+            ++failures;
+        } catch (const std::invalid_argument&) {
+        }
+    }
+    p.m.pair1_rate = 36;
+    validate(p);
+    p.m.trellis = nullptr;
+    p.m.suh = nullptr;
+    p.m.svh = nullptr;
+    p.m.trellis_table = reinterpret_cast<const void* const*>(std::uintptr_t{0x6000});
+    p.m.suh_table = reinterpret_cast<const void* const*>(std::uintptr_t{0x7000});
+    p.m.svh_table = reinterpret_cast<const void* const*>(std::uintptr_t{0x8000});
+    validate(p);
+    p.m.svh_table = nullptr;
+    try {
+        validate(p);
+        ++failures;
+    } catch (const std::invalid_argument&) {
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
     try {
-        int failures = 0;
+        int failures = host_validation();
         // sushi's decodePair vector (PAIR1, 32 words).
         const std::uint32_t pair = 0x1234U * 0x3B22BE15U;
         if (half_sum_scaled(pair & 0x8ED78C13U) != 0x3822 ||
@@ -319,6 +425,18 @@ int main() {
             failures += run_case("expert gate 5120x2304 pairs 6", rng, gate, 6, 1, {4, 0, 2, 2, 1, 4}, 3, false);
             const auto down = random_set(rng, 2304, 5120, 5, pair1);
             failures += run_case("expert down 2304x5120 pairs 6", rng, down, 6, 1, {3, 1, 0, 0, 4, 2}, 1, false);
+        }
+        // Mistral's PAIR1 banks use every even rate from 24 through 64. Exercise the dynamic
+        // decoder and delivery-style pointer tables at the smallest transform shape.
+        for (int rate = 24; rate <= 64; rate += 2) {
+            const auto set = random_set(rng, 128, 128, 2, pair1, rate);
+            failures += run_case("pair1 rate " + std::to_string(rate), rng, set, 2, 1, {}, 1,
+                                 false, true);
+        }
+        {
+            const auto set = random_set(rng, 128, 128, 2, pair1, 36);
+            failures += run_case("pair1 skipped ids", rng, set, 2, 1, {-1, 1}, 1, false, true,
+                                 true);
         }
         if (failures) { std::cerr << failures << " STQ case(s) failed\n"; }
         return failures ? 1 : 0;

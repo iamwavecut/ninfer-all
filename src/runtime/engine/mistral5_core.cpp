@@ -2,8 +2,10 @@
 
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
+#include "core/vmm.h"
 #include "models/expert_parallel.h"
 #include "models/expert_profile.h"
+#include "models/mistral5/host_kv_layout.h"
 #include "runtime/contract/draft_round.h"
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/engine/cuda_graph_mode.h"
@@ -61,13 +63,23 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     const auto& hybrid = options.hybrid_experts;
     const auto& spec   = options.speculative;
     const bool mtp     = spec.backend == SpeculativeBackend::Mtp;
+    const bool pipeline = !options.tensor_parallel && options.devices.size() > 1;
+    if (options.fused_verify_head && !pipeline) {
+        throw std::invalid_argument("Mistral 5 fused verification head requires PP2");
+    }
+    const bool adaptive_context =
+        pipeline && spec.mtp_policy == MtpDraftPolicy::Adaptive &&
+        (spec.lookup_ngram != 0 || (mtp && spec.ngram_draft_tokens != 0));
     if (options.prefill_stall_budget_ms != 0) {
         throw std::invalid_argument("Mistral 5 sizes its own prefill steps; "
                                     "--prefill-stall-budget-ms applies to Qwen3.5-family models");
     }
-    if (options.tensor_parallel ? device.size() < 2 : device.size() != 1) {
-        throw std::invalid_argument("Mistral 5 runs on one GPU, or divides its routed experts "
-                                    "over several with --tensor-parallel");
+    if (options.tensor_parallel ? device.size() < 2 : (!pipeline && device.size() != 1)) {
+        throw std::invalid_argument("Mistral 5 runs on one GPU, divides its routed experts "
+                                    "over several with --tensor-parallel, or uses two PP2 ranks");
+    }
+    if (pipeline && device.size() != 2) {
+        throw std::invalid_argument("Mistral 5 PP2 requires exactly two pipeline devices");
     }
     const bool hot = options.expert_placement == ExpertPlacement::Hot;
     if (hot && (!options.tensor_parallel || options.expert_residency != ExpertResidency::Device)) {
@@ -80,7 +92,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     }
     if ((!mtp && (spec.backend != SpeculativeBackend::None || spec.draft_tokens != 0)) ||
         (mtp && (spec.draft_tokens == 0 || spec.draft_tokens > 3)) ||
-        (!mtp && spec.mtp_policy != MtpDraftPolicy::Fixed) || spec.mtp_attention_window.value_or(0) ||
+        (!mtp && spec.mtp_policy != MtpDraftPolicy::Fixed && !adaptive_context) ||
+        spec.mtp_attention_window.value_or(0) ||
         (!mtp && spec.ngram_draft_tokens) || spec.ngram_archive_bytes || spec.draft_confidence ||
         spec.draft_experts || !spec.draft_model.empty() ||
         (!mtp && spec.proposal_head == ProposalHead::Optimized)) {
@@ -92,16 +105,26 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         throw std::invalid_argument(
             "Mistral 5 requires --spec mtp for --draft-min-p in [0,1]");
     }
-    if (mtp && spec.ngram_draft_tokens) {
+    if (mtp && spec.ngram_draft_tokens && !pipeline) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Mistral 5 uses MTP. For copy proposals, use --lookup-ngram. "
-                           "This model ignores --ngram-draft-tokens.");
+                           "This model ignores --ngram-draft-tokens without PP2.");
+    }
+    if (pipeline && spec.ngram_draft_tokens != 0 &&
+        (spec.ngram_draft_tokens > 63 || spec.ngram_min_match < 4 ||
+         spec.ngram_min_match > 64)) {
+        throw std::invalid_argument(
+            "Mistral 5 PP2 ngram drafting takes drafts 1..63 and match 4..64");
     }
     if (!options.max_context || options.max_context > context || options.rope_yarn ||
         options.rope_yarn_factor > 1 || options.rope_scaling_factor > 1) {
         throw std::invalid_argument("Mistral 5 uses NoPE with 1 to 1048576 positions");
     }
     const models::mistral5::KvForm form = kv_form(options.kv_cache);
+    if (pipeline &&
+        (spec.backend != SpeculativeBackend::None && spec.backend != SpeculativeBackend::Mtp)) {
+        throw std::invalid_argument("Mistral 5 PP2 supports only MTP speculative decoding");
+    }
     if (hybrid.mapped_misses || hybrid.tail_skip_rank || hybrid.prefill_buffers ||
         hybrid.adaptive_cache) {
         throw std::invalid_argument(
@@ -121,6 +144,13 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
     inspect.complete();
+    const bool stq = reader.directory().component("text").config.contains("stq");
+    if (stq && options.tensor_parallel) {
+        throw std::invalid_argument("Mistral 5 STQ experts do not support tensor parallelism");
+    }
+    if (stq && ((hybrid.dma_share && *hybrid.dma_share < 1.0F) || hybrid.cpu_threads != 0)) {
+        throw std::invalid_argument("Mistral 5 STQ experts use GPU copies, not the MXFP4 CPU share");
+    }
     const auto& proposal = reader.directory().component("text").proposal;
     const bool draft_head =
         proposal && !proposal->indexed && spec.proposal_head != ProposalHead::Full;
@@ -231,7 +261,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                        .later_pins_bytes   = pinning.later_pins_bytes,
                        .locked_after_bytes = hybrid.locked_bytes},
                       pinning, mtp, draft_head, options.enable_vision, stream_vision,
-                      host_embedding, device, &options.startup_observer, split, counts, ranks);
+                      host_embedding, device, &options.startup_observer, split, counts, ranks,
+                      pipeline ? options.devices.size() : 1, options.stage_layers);
     device.synchronize();
     materialize.complete();
     // --lora: the adapters' directions for the executor, and what the frontend resolves a
@@ -261,6 +292,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                  .vision_max_merged_tokens = cells,
                                  .vision_min_merged_tokens = options.vision_min_merged_tokens,
                                  .thinking_budget_message  = options.thinking_budget_message,
+                                 .ngram_sources_enabled = pipeline && spec.ngram_draft_tokens != 0,
                                  .steering                 = steering}),
         .executor           = nullptr,
         .capacity           = options.max_context,
@@ -268,22 +300,39 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         .record_profile     = hybrid.record_profile});
     front.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
+    // PP2 table rows can use a wider verification than copies. Outside PP2 the automatic copy
+    // width stays fourteen; an explicit --lookup-draft-tokens may widen both within this bound.
+    const auto lookup_width = lookup_widths(
+        spec, pipeline ? kAutomaticRowDrafts : 14, SpeculativeOptions::kAutomaticLookupDraftTokens,
+        "Mistral 5");
     Options run;
     run.max_context   = options.max_context;
     run.kv_form       = form;
     run.sealed_kv     = options.kv_cache;
     run.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
+    run.host_numa_kv = options.mistral5_host_numa_kv && pipeline &&
+                       host_kv_supported(form, options.kv_page_budget_mib != 0);
+    if (options.mistral5_host_numa_kv && !run.host_numa_kv) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                           "Mistral 5 host NUMA KV requested but unsupported for this configuration; "
+                           "using combined device rows");
+    }
     run.image_cells   = cells;
     run.sequences     = options.max_concurrency;
-    run.mtp_tokens    = spec.draft_tokens;
-    run.lookup_tokens = lookup_widths(spec, 14, SpeculativeOptions::kAutomaticLookupDraftTokens,
-                                      "Mistral 5")
-                            .rows;
-    // Several requests verify their drafts in one pass while its rows are few; the Engine plans how
-    // many each request's drafts are worth.
-    const std::uint32_t widest = std::max(run.lookup_tokens, run.mtp_tokens);
-    run.trail_rows             = verification_rows(run.sequences, widest);
-    if (run.sequences > 1 && widest != 0) {
+    run.mtp_tokens      = spec.draft_tokens;
+    run.lookup_tokens   = std::max(lookup_width.copies, lookup_width.rows);
+    run.ngram_tokens    = pipeline ? spec.ngram_draft_tokens : 0;
+    run.ngram_min_match = spec.ngram_min_match;
+    run.suffix_drafting = pipeline;
+    // Include every proposal source when sizing the intermediate recurrent-state trail.
+    const std::uint32_t widest =
+        std::max({run.lookup_tokens, run.mtp_tokens, run.ngram_tokens});
+    run.trail_rows = verification_rows(run.sequences, widest);
+    if (run.sequences > 1 && widest != 0 &&
+        !(pipeline && spec.mtp_policy == MtpDraftPolicy::Adaptive)) {
+        // Several requests verify their drafts in one pass while its rows are few; the Engine plans
+        // how many each request's drafts are worth. Adaptive context keeps its own proposal widths:
+        // shared planning can truncate them before the acceptance controller observes them.
         // With device experts on four RTX 3090 rounds of sixteen rows decoded file edits at 485,
         // 513 and 547 tok/s for three, four and eight clients against 447, 456 and 458 with eight
         // rows, code of eight at 494 against 468 and the rest within 1.3%. Host and disk experts
@@ -312,6 +361,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     run.expert_route_bias  = hybrid.route_bias;
     run.expert_route_bias_prompts = hybrid.route_bias_prompts;
     run.fast_prefill              = options.fast_prefill;
+    run.fused_verify_head         = options.fused_verify_head && pipeline;
     if (lora) {
         run.lora = std::make_shared<const models::mistral5::Lora>(std::move(lora->edits));
         instance->default_lora =
@@ -338,25 +388,43 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     // (--kv-page-budget) takes the place of the growing caches, and its budget is the room.
     const bool chosen_drafts =
         options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
-    std::string unshared;
-    for (run.share_context = false;; run.share_context = true) {
-        for (auto chunk = ceiling;; chunk = std::max(256U, chunk / 2)) {
-            run.prefill_chunk = chunk;
-            try {
-                instance->executor = std::make_unique<Executor>(*model, device, run);
-                break;
-            } catch (const DeviceMemoryExhausted& error) {
-                if (chunk > 256) { continue; }
-                if (run.share_context || chosen_drafts || run.sequences < 2 ||
-                    model->banks.empty() || options.expert_cache_bytes ||
-                    options.kv_page_budget_mib) {
-                    throw;
+    std::string unshared, host_fallback;
+    for (;;) {
+        bool host_failed = false;
+        for (run.share_context = false;; run.share_context = true) {
+            for (auto chunk = ceiling;; chunk = std::max(256U, chunk / 2)) {
+                run.prefill_chunk = chunk;
+                try {
+                    instance->executor = std::make_unique<Executor>(*model, device, run);
+                    break;
+                } catch (const HostNumaAllocationFailed& error) {
+                    if (!run.host_numa_kv) { throw; }
+                    // A rank can fail after its peer was constructed. Retry the complete executor
+                    // with the same combined-row layout on both ranks; no partial mode survives.
+                    run.host_numa_kv = false;
+                    host_fallback    = error.what();
+                    host_failed      = true;
+                    break;
+                } catch (const DeviceMemoryExhausted& error) {
+                    if (chunk > 256) { continue; }
+                    // PP2 can retry with independent shared growing caches on both ranks. The second
+                    // pass has run.share_context set and is not retried again.
+                    const bool can_share = !run.share_context && !chosen_drafts &&
+                                           run.sequences >= 2 && !model->banks.empty() &&
+                                           !options.expert_cache_bytes && !options.kv_page_budget_mib;
+                    if (!can_share) { throw; }
+                    unshared = error.what();
+                    break;
                 }
-                unshared = error.what();
-                break;
             }
+            if (instance->executor || host_failed) { break; }
         }
-        if (instance->executor) { break; }
+        if (instance->executor || !host_failed) { break; }
+    }
+    if (!host_fallback.empty()) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
+                           "Mistral 5 host NUMA KV fell back to combined device rows: %s",
+                           host_fallback.c_str());
     }
     program.complete();
     StartupPhaseScope warm(options.startup_observer, StartupPhase::CudaGraphPrepare);
@@ -374,6 +442,12 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         run.sequences, run.prefill_chunk, spans.c_str(), double(memory.kv_bytes) / 1048576,
         memory.kv_grows ? " at most, growing with the sequences beside an elastic expert cache" : "",
         double(memory.experts.cache_bytes) / 1048576);
+    if (memory.host_kv_bytes) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 host NUMA K/V rows: %.0f MiB pinned across PP2 ranks; "
+                           "indexer rows remain on the GPUs",
+                           double(memory.host_kv_bytes) / 1048576);
+    }
     if (run.trail_rows) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Mistral 5 verification trail, %u rows shared across slots, %.1f MiB",

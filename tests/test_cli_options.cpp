@@ -465,6 +465,17 @@ int run_tests() {
                                        "--kv-host-mib", "-1"});
                       }),
                       "CLI accepted an invalid --kv-host-mib");
+    failures += check(!parse({"ninfer-cli", "model.ninfer", "--prompt", "x"})
+                            .mistral5_host_numa_kv &&
+                        parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                               "--mistral5-host-numa-kv"})
+                            .mistral5_host_numa_kv &&
+                        !parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                "--mistral5-host-numa-kv", "--no-mistral5-host-numa-kv"})
+                             .mistral5_host_numa_kv &&
+                        ninfer::cli::usage_text("ninfer-cli").find("--mistral5-host-numa-kv") !=
+                            std::string::npos,
+                    "CLI did not parse the Mistral host-NUMA switch and help");
     failures += check(!parse({"ninfer-cli", "model.ninfer", "--prompt", "x"}).kv_recall.enabled() &&
                           parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--kv-recall",
                                  "4096"})

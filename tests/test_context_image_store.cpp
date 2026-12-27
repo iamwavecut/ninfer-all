@@ -506,12 +506,17 @@ void check_disk_tier(const std::filesystem::path& root) {
         (void)store.put(c, {}, PrefixReusePath::PrivateEndpoint, 300, own(), save(300, 3));
         check(on_disk(dir) == 1 && store.disk_used() > image_bytes(100),
               "the least recently used image spills to the disk tier");
+        check(store.host_used() <= 8 * kPage && store.host_pinned() <= 8 * kPage,
+              "the evictions stay within the host budget");
         check(store.images().size() == 3, "a spilled image stays in the store");
         const auto [served, length] = store.best([&](const Store::Image& image) {
             return image.tokens == a ? 100U : 0U;
         });
         check(length == 0, "without restore a prompt does not resume from the disk tier");
         check(loads(store, a, 100, 1), "a spilled image reads back from its file");
+        // The eviction's file is written on the store's own thread: its pages are only back in
+        // the free pool once the write settles.
+        store.settle_writes();
         check(store.host_used() <= 8 * kPage, "reading it back stays within the budget");
         // A clean stop writes what only host pages hold: the third image.
         const auto [written, bytes] = store.spill_to_disk();

@@ -54,6 +54,10 @@ public:
     [[nodiscard]] std::uint32_t pages_for(std::uint32_t owner, std::uint32_t positions) const;
     [[nodiscard]] std::uint32_t held(std::uint32_t owner) const { return held_.at(owner); }
     [[nodiscard]] std::uint32_t granted(std::uint32_t owner) const { return granted_.at(owner); }
+    // Whether `reserve` can grant `positions` without changing the pool. PP2 checks every rank
+    // before reserving any of them, so a rank that lacks pages cannot leave its peer partially
+    // admitted.
+    [[nodiscard]] bool can_reserve(std::uint32_t owner, std::uint32_t positions) const;
     // Maps `owner`'s rows through `positions` (rounded up to the tile), the new granules zeroed on
     // `zero`; false, with nothing changed, when the pages held would exceed the pool.
     [[nodiscard]] bool reserve(std::uint32_t owner, std::uint32_t positions, cudaStream_t zero);

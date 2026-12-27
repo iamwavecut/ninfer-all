@@ -1,4 +1,11 @@
 target_sources(ninfer_model_loading PRIVATE "${CMAKE_CURRENT_LIST_DIR}/model.cpp")
+add_library(ninfer_mistral5_verify_head STATIC
+  "${CMAKE_CURRENT_LIST_DIR}/verify_head.cu")
+ninfer_internal_includes(ninfer_mistral5_verify_head)
+ninfer_cuda_archive(ninfer_mistral5_verify_head)
+target_link_libraries(ninfer_mistral5_verify_head PRIVATE CUDA::cudart)
+target_link_libraries(ninfer_model_runtime PUBLIC ninfer_mistral5_verify_head)
+
 target_sources(ninfer_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/cpu_experts.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/executor.cpp"

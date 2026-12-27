@@ -8,6 +8,7 @@
 // the vector kernels' of kernels::gguf_experts bit for bit.
 
 #include "core/expert_delivery.h"
+#include "models/mistral5/cpu_expert_cache.h"
 #include "ops/moe_experts/gguf_expert_cpu.h"
 
 #include <cstddef>
@@ -38,14 +39,10 @@ public:
     Done compute(const Work& work) override;
 
 private:
-    // Up to kCpuColumns pairs of one expert, whose rows are decoded once.
-    struct Group {
-        const std::uint8_t* up   = nullptr;
-        const std::uint8_t* down = nullptr;
-        int pairs[4]             = {};
-        int size                 = 0;
-        std::size_t at           = 0; // its first column of middle_ and rows_
-    };
+    int latent_, width_, routes_;
+    ops::GgufCpuBackend backend_, gguf_backend_;
+    bool tiled_;
+    CpuExpertHelperCache cache_;
 
     // A call of a bank of other blocks than MXFP4: an expert with its pairs.
     struct Job {
@@ -60,12 +57,8 @@ private:
     [[nodiscard]] bool blocks(std::size_t layer) const;
     Done compute_blocks(const Work& work);
 
-    int latent_, width_, routes_;
-    ops::GgufCpuBackend backend_;
-    bool tiled_;
     std::vector<Formats> formats_;
     std::vector<Job> jobs_;
-    std::vector<Group> groups_;
     std::vector<float> inputs_, middle_, rows_;
 };
 

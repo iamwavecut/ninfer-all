@@ -115,13 +115,17 @@ void moe(const Layer& layer, const void* const* table, const int* ids, const flo
          int routes, cudaStream_t stream, bool fast = false);
 template <class G>
 std::size_t expert_workspace_bytes(int n, int routes);
+// Additional bounded workspace for direct PAIR1 STQ products. The regular expert workspace and
+// this allocation are maxed by the executor when a layer uses STQ.
+template <class G>
+std::size_t stq_workspace_bytes(int n, int routes);
 // `table` (null: the layer's own experts on the device) holds `count` experts an alias, which the
 // IDs number. A pair whose ID is -1 leaves its product row alone.
 // The products of a call of fewer than grouped_pairs pairs.
 template <class G>
 void narrow_experts(const Layer& layer, const void* const* table, int count, const int* ids,
-                    const B* input, B* intermediate, B* products, int n, int routes,
-                    cudaStream_t stream);
+                    const B* input, B* intermediate, B* products, void* workspace, int n,
+                    int routes, cudaStream_t stream);
 // The products of a call, narrow or grouped by its pairs. `fast` (--fast-prefill's prompt calls):
 // on a card with E4M3 tensor cores, a grouped call's products in E4M3, lossy (experts_e4m3.cu).
 template <class G>
@@ -201,6 +205,10 @@ struct Attention {
     int* top;
     KvForm form   = KvForm::Exact; // the cache's rows
     bool round_kv = true; // the layer rounds its keys and values to E4M3 (all but the MTP layer)
+    // With host NUMA KV, `cache` is the compact device index row and this is the separate host K/V
+    // row. Null keeps the original combined row layout. The pointer is only a kernel operand; the
+    // host allocation remains owned by the executor.
+    void* host_cache = nullptr;
 };
 
 // The rows of a call whose fixed weights are read once for several sequences (project()).
@@ -215,6 +223,9 @@ struct Sequences {
     B* prior[projection_tokens]{};
     int first[projection_tokens]{};
     int count = 1;
+    // Optional split host K/V rows, indexed like `cache`. Empty entries fall back to Attention's
+    // single host pointer; batched draft calls fill one entry per sequence.
+    void* host_cache[projection_tokens]{};
 
     __host__ __device__ int of(int row) const {
         int s = count - 1;

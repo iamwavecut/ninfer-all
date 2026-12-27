@@ -1,5 +1,6 @@
 #include "models/dspine/proposal_tree.h"
 #include "runtime/engine/mistral5_core.h"
+#include "models/mistral5/verify_head.h"
 #include "runtime/engine/muse_glimmer_core.h"
 #include "runtime/engine/flint_core.h"
 #include "runtime/engine/kv_page_pool.h"
@@ -18,6 +19,7 @@
 #include "models/kv_storage_name.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/frontend/processor.h"
+#include "models/qwen3_5/program/ngram_proposer.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/logprob_topk.h"
 #include "ninfer/ops/readout_logprobs.h"
@@ -30,6 +32,7 @@
 #include "runtime/contract/draft_round.h"
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/contract/rope_scaling.h"
+#include "runtime/contract/suffix_draft.h"
 #include "runtime/engine/bad_words_rewind.h"
 #include "runtime/engine/context_image_store.h"
 #include "runtime/engine/prompt_scores.h"
@@ -56,6 +59,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -210,6 +214,12 @@ struct SequenceCore<Instance>::Request {
     PrefixReusePath reuse_path = PrefixReusePath::Root;
     std::uint32_t prefilled    = 0;
     runtime::LookupIndex lookup_index;
+    // PP2 Mistral's host n-gram index is prepared with the prompt. It is appended only with
+    // committed ledger tokens; speculative proposals never enter it.
+    std::shared_ptr<models::qwen3_5::detail::NgramIndexBuild> ngram_build;
+    std::unique_ptr<models::qwen3_5::detail::NgramProposer> ngram;
+    std::size_t ngram_indexed = 0;
+    bool ngram_enabled         = false;
     bool decoding              = false;
     bool penalties             = false;
     bool post_thinking         = false;
@@ -241,6 +251,7 @@ struct SequenceCore<Instance>::Request {
     Clock::time_point prefill_counted_at;
     SpeculativeStats speculative;
     runtime::MtpAdaptiveSignal mtp_signal; // how far its drafts survive, with --adaptive-mtp
+    runtime::ContextAdaptiveWidth context_width; // PP2 lookup, n-gram and suffix proposals
     // In rounds of several requests that a plan divides: how many of the drafter's drafts, and of
     // its context lookup's, survive against what the plan expected of them, and what it expected of
     // the round under way.
@@ -291,22 +302,29 @@ struct SequenceCore<Instance>::Impl {
     const std::uint32_t domain;
     const bool structured_output;
     const bool reuse_prefixes;
-    // The most drafts a round verifies per row, the drafter's or a context lookup's; 0 without
-    // speculation.
+    // The most drafts a round verifies per row from any drafting source; 0 without speculation.
     const std::uint32_t drafts;
+    // PP2 Mistral's independent host n-gram copy width and match threshold. Other SequenceCore
+    // families have no such executor options and keep zero here.
+    const std::uint32_t ngram_drafts, ngram_min_match;
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
     // A context lookup's drafts a round (--lookup-draft-tokens) and the model drafter's
     // (--draft-tokens).
     // A context lookup's drafts a round: the most, which a table's rows take, and a copy's.
     const std::uint32_t lookup_drafts, copy_drafts, model_drafts;
     // Whether a lone request's copies grow past copy_drafts while they are accepted whole.
-    const bool copies_grow = copy_drafts != 0 && copy_drafts < lookup_drafts;
+    const bool copies_grow;
     // Rows a round of several requests may verify, anchors included, which shared_plan spends (0:
     // round_drafts' rule), and the most drafts a request takes there (--batch-draft-tokens).
     const std::uint32_t shared_rows;
     const std::vector<std::uint32_t> shared_caps;
     const SpeculativeBackend backend;
     const bool draft_probes;
+    // PP2 host context proposals may use periodic suffixes and acceptance-adaptive widths.
+    const bool suffix_drafting;
+    // Adaptive context widths are opt-in through --adaptive-mtp; suffix proposals alone do not
+    // change the verification width of a sampled request.
+    const bool adaptive_context;
     // Verify through the first edge or prefix at or below the requested probability.
     const bool joint_floor;
     const float draft_floor;
@@ -393,6 +411,42 @@ struct SequenceCore<Instance>::Impl {
 
     std::thread worker;
 
+    static std::uint32_t ngram_width(const Instance& i) {
+        if constexpr (requires { i.executor->options().ngram_tokens; }) {
+            return i.executor->options().ngram_tokens;
+        } else {
+            return 0;
+        }
+    }
+
+    static std::uint32_t ngram_match_width(const Instance& i) {
+        if constexpr (requires { i.executor->options().ngram_min_match; }) {
+            return i.executor->options().ngram_min_match;
+        } else {
+            return 12;
+        }
+    }
+
+    static bool suffix_drafting_enabled(const Instance& i) {
+        if constexpr (requires { i.executor->options().suffix_drafting; }) {
+            return i.executor->options().suffix_drafting;
+        } else {
+            return false;
+        }
+    }
+
+    static bool copies_grow_enabled(const Instance& i, std::uint32_t copies,
+                                    std::uint32_t rows) {
+        if (copies == 0 || copies >= rows) { return false; }
+        if constexpr (std::is_same_v<Instance, Mistral5Instance>) {
+            // PP2's x07 context-width controller owns proposal widths. Ordinary Nano and the other
+            // families retain upstream's accepted-whole copy growth.
+            return i.model->stages.single_stage();
+        } else {
+            return true;
+        }
+    }
+
     Impl(Instance& i, DeviceContext& d, const EngineOptions& options)
         : instance(i), device(d), max_context(options.max_context), kv_cache(options.kv_cache),
           max_outstanding(std::size_t(options.max_concurrency) + options.max_pending_requests),
@@ -400,11 +454,13 @@ struct SequenceCore<Instance>::Impl {
           domain(i.model->resources().public_token_count),
           structured_output(options.structured_output),
           reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->verify_tokens()),
+          ngram_drafts(ngram_width(i)), ngram_min_match(ngram_match_width(i)),
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
           copy_drafts(runtime::copy_drafts(options.speculative, lookup_drafts,
                                            SpeculativeOptions::kAutomaticLookupDraftTokens)),
           model_drafts(i.executor->draft_tokens()),
+          copies_grow(copies_grow_enabled(i, copy_drafts, lookup_drafts)),
           shared_rows([&]() -> std::uint32_t {
               if constexpr (requires { i.executor->options().shared_rows; }) {
                   return i.executor->options().shared_rows;
@@ -414,6 +470,9 @@ struct SequenceCore<Instance>::Impl {
           shared_caps(options.speculative.batch_draft_tokens),
           backend(options.speculative.backend),
           draft_probes(options.speculative.draft_probes),
+          suffix_drafting(suffix_drafting_enabled(i)),
+          adaptive_context(suffix_drafting &&
+                           options.speculative.mtp_policy == MtpDraftPolicy::Adaptive),
           joint_floor(options.speculative.draft_min_joint_p.has_value()),
           draft_floor(options.speculative.draft_min_joint_p.value_or(
               options.speculative.draft_min_p.value_or(0.0F))),
@@ -652,7 +711,7 @@ struct SequenceCore<Instance>::Impl {
         const auto& executor = *instance.executor;
         const std::uint32_t at    = executor.position(r.slot);
         const std::uint32_t ahead = std::max<std::uint32_t>(
-            (r.words_fed ? std::max(copy_drafts, model_drafts) : drafts) + 1,
+            (r.words_fed ? std::max({copy_drafts, model_drafts, ngram_drafts}) : drafts) + 1,
             static_cast<std::uint32_t>(r.feed.size()));
         const auto from =
             r.words_fed ? static_cast<std::uint32_t>(*r.words_fed) : at;
@@ -741,6 +800,38 @@ struct SequenceCore<Instance>::Impl {
                            [](const Slot& slot) { return slot.request != nullptr; });
     }
 
+    [[nodiscard]] bool any_cancelled() const {
+        return std::any_of(slots.begin(), slots.end(), [](const Slot& slot) {
+            return slot.request && slot.request->cancelled.load(std::memory_order_acquire);
+        });
+    }
+
+    // A pipeline call can already have queued work on both ranks when a client cancels. The
+    // bounded wait observes that flag, but the call must then fail the Engine rather than release
+    // a sequence and reuse rank state that may still be running. Other SequenceCore families have
+    // no binding hook and retain their existing step-boundary cancellation behavior.
+    struct CancellationScope {
+        explicit CancellationScope(Impl& owner) : self(owner) {
+            if constexpr (requires(Instance& i) {
+                              i.executor->bind_cancellation(std::function<bool()>{});
+                              i.executor->clear_cancellation();
+                          }) {
+                Impl* owner = &self;
+                self.instance.executor->bind_cancellation(
+                    [owner] { return owner->any_cancelled(); });
+            }
+        }
+        ~CancellationScope() noexcept {
+            if constexpr (requires(Instance& i) {
+                              i.executor->bind_cancellation(std::function<bool()>{});
+                              i.executor->clear_cancellation();
+                          }) {
+                self.instance.executor->clear_cancellation();
+            }
+        }
+        Impl& self;
+    };
+
     // Not a request's own error: the Engine stops serving, and the cause is logged here, where it
     // is the operator's only lead.
     void fail_engine(std::exception_ptr error) {
@@ -750,14 +841,20 @@ struct SequenceCore<Instance>::Impl {
                            "worker failure: %s - failing %td running request(s), the Engine "
                            "stops serving",
                            exception_text(error).c_str(), running);
+        std::deque<std::shared_ptr<Request>> waiting;
         {
             std::lock_guard lock(queue_mutex);
             failed   = true;
             stopping = true;
+            waiting  = std::move(pending);
+            pending.clear();
         }
         for (auto& slot : slots) {
             if (slot.request) { complete(std::exchange(slot.request, {}), error); }
         }
+        // Do not leave queued requests waiting for a worker that has already failed. This is what
+        // releases the waiting queue after a PP2 pipeline watchdog fires.
+        for (auto& request : waiting) { complete(request, error); }
         queue_cv.notify_all();
     }
 
@@ -787,6 +884,7 @@ struct SequenceCore<Instance>::Impl {
             }
             bool worked = true;
             try {
+                CancellationScope cancellation(*this);
                 // An admitted prompt shows as running while its first step computes, which
                 // can take as long as the whole prompt.
                 if (admit()) { publish_stats(); }
@@ -929,9 +1027,13 @@ struct SequenceCore<Instance>::Impl {
     }
 
     // A sequence that goes back to its first `n` tokens keeps the image spans that begin there.
-    static void shorten(Slot& slot, std::size_t n) {
+    void shorten(Slot& slot, std::size_t n) {
         slot.fed.resize(n);
         std::erase_if(slot.media, [n](const MediaMark& mark) { return mark.begin >= n; });
+        if (slot.request) {
+            slot.request->context_width.reset();
+            reset_ngram(*slot.request, slot.fed);
+        }
     }
 
     // Whether sequence `s`, or an image, holds a state computed with the LoRA scales `prompt` runs
@@ -1376,6 +1478,7 @@ struct SequenceCore<Instance>::Impl {
                 r.speculative.rounds_per_window.assign(drafts, 0);
                 r.mtp_signal.reset();
             }
+            r.context_width.reset();
         }
         r.prefill_start        = Clock::now();
         r.progress             = r.prefill_start;
@@ -2478,6 +2581,71 @@ struct SequenceCore<Instance>::Impl {
                !(r.options.execution.post_thinking_sampling && !r.post_thinking);
     }
 
+    // Rebuild a request's n-gram index after a ledger rewind. The prompt's proposal-only tool
+    // sources are retained, while the live ledger is the new committed prefix.
+    void reset_ngram(Request& r, const std::vector<TokenId>& ledger) {
+        if (!r.ngram_enabled) { return; }
+        const auto& data = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
+        r.ngram.reset();
+        r.ngram_build = models::qwen3_5::detail::NgramIndexBuild::start(
+            data.ngram_boundaries, ledger, data.ngram_sources);
+        r.ngram_indexed = ledger.size();
+    }
+
+    // A host n-gram copy proposal for one request. The anchor is temporary history, just as for
+    // context lookup; only tokens already committed to the slot enter the index. Numeric rows
+    // come first so a copied row with stale numbers does not hide their continuation.
+    std::vector<TokenId> ngram_proposal(Request& r, std::uint32_t steps) {
+        if (!r.ngram_enabled || steps == 0) { return {}; }
+        auto& ledger = slots[r.slot].fed;
+        if (r.ngram_indexed > ledger.size()) { reset_ngram(r, ledger); }
+        if (r.ngram_build) {
+            r.ngram = r.ngram_build->take();
+            r.ngram_build.reset();
+        }
+        if (!r.ngram) { reset_ngram(r, ledger); }
+        while (r.ngram_indexed < ledger.size()) {
+            r.ngram->append(ledger[r.ngram_indexed++]);
+        }
+        std::vector<TokenId> rows(steps);
+        models::qwen3_5::detail::NgramProposer::Match match;
+        ledger.push_back(r.feed.front());
+        try {
+            const auto count = runtime::SeriesDraft::propose(
+                ledger, instance.frontend.digit_tokens(), runtime::kSeriesLeast, steps, rows.data());
+            if (count != 0) {
+                rows.resize(count);
+                slots[r.slot].lookup_cursor.rows = true;
+                ledger.pop_back();
+                return rows;
+            }
+            match = r.ngram->propose_for_round(ledger, steps, model_drafts, ngram_min_match);
+        } catch (...) {
+            ledger.pop_back();
+            throw;
+        }
+        ledger.pop_back();
+        return std::move(match.tokens);
+    }
+
+    // A periodic suffix is a fallback when both exact sources miss. It uses only committed
+    // ledger tokens plus the temporary anchor, and never enters the host n-gram index.
+    std::vector<TokenId> suffix_proposal(Request& r, std::uint32_t steps) {
+        if (!suffix_drafting || steps == 0) { return {}; }
+        auto& ledger = slots[r.slot].fed;
+        std::vector<TokenId> out(steps);
+        ledger.push_back(r.feed.front());
+        try {
+            const auto count = runtime::SuffixDraft::propose(ledger, steps, out.data());
+            out.resize(count);
+        } catch (...) {
+            ledger.pop_back();
+            throw;
+        }
+        ledger.pop_back();
+        return out;
+    }
+
     // Context lookup (--lookup-ngram N): when the request's last N tokens, its anchor last, appeared
     // earlier in its sequence, up to `steps` tokens that followed then; verification keeps the
     // output exact. A copy takes at most `copies` of them. The count proposed, 0 without a match.
@@ -2603,22 +2771,27 @@ struct SequenceCore<Instance>::Impl {
         // The requests of a planned round without a drafter whose lookup found nothing.
         std::vector<std::shared_ptr<Request>> unmatched;
         std::vector<std::vector<TokenId>> proposals;
-        // Which of the round's proposals came from a context lookup.
-        std::vector<std::uint32_t> model_prefix;
+        // Which of the round's proposals came from a context lookup, and its configured width.
+        // The latter remains wider than the adaptive width so a complete narrow round can probe up.
+        std::vector<std::uint32_t> model_prefix, proposal_limits, exact_lookup;
         std::size_t decoding = 0;
         for (const Slot& slot : slots) {
             if (slot.request && slot.request->decoding) { ++decoding; }
         }
-        // The drafter's drafts a round, and a context lookup's, at most.
+        // The drafter's drafts a round, and each context proposal source's, at most. Planned rounds
+        // use the shared planner's hard width limit; unplanned PP2 rounds keep their own widths.
         const bool planned = shared_rows != 0 && decoding > 1 &&
                              decoding <= runtime::SharedRoundPlanner::kMaximumRequests;
         const auto most = [&](std::uint32_t widest) {
             return planned ? runtime::shared_round_drafts(decoding, widest, shared_rows, shared_caps)
                            : round_drafts(decoding, widest);
         };
-        const std::uint32_t steps = most(model_drafts);
-        const std::uint32_t lookup_steps = most(
-            planned ? std::min(lookup_drafts, runtime::kAdaptiveMtpMaximumDrafts) : lookup_drafts);
+        const auto planned_width = [&](std::uint32_t widest) {
+            return planned ? std::min(widest, runtime::kAdaptiveMtpMaximumDrafts) : widest;
+        };
+        const std::uint32_t steps        = most(planned_width(model_drafts));
+        const std::uint32_t lookup_steps = most(planned_width(lookup_drafts));
+        const std::uint32_t ngram_steps  = most(planned_width(ngram_drafts));
         const std::uint32_t copy_steps   = std::min(lookup_steps, copy_drafts);
         std::vector<std::shared_ptr<Request>> deferred;
         for (const Slot& slot : slots) {
@@ -2638,19 +2811,42 @@ struct SequenceCore<Instance>::Impl {
                 alone.push_back(request);
                 continue;
             }
-            if ((steps > 0 || lookup_steps > 0) && speculates(*request)) {
+            if ((steps > 0 || lookup_steps > 0 || ngram_steps > 0) && speculates(*request)) {
                 // While a banned word may be under way a table's rows take a copy's width: a
                 // wider round could move the word's first token out of reach (allow_rewinds).
-                const std::uint32_t room =
-                    std::min<std::uint32_t>(request->words_fed ? copy_steps : lookup_steps,
-                                            max_context - request->position - 1);
-                std::vector<TokenId> proposal(room);
+                const std::uint32_t context_room = max_context - request->position - 1;
+                const std::uint32_t lookup_room = std::min<std::uint32_t>(
+                    request->words_fed ? copy_steps : lookup_steps, context_room);
+                const std::uint32_t ngram_room = std::min<std::uint32_t>(
+                    request->words_fed ? std::min(ngram_steps, copy_steps) : ngram_steps,
+                    context_room);
+                const std::uint32_t context_steps = std::max(lookup_steps, ngram_steps);
+                const bool suffix_copies = copy_drafts != 0 || ngram_drafts != 0;
+                const std::uint32_t suffix_room = suffix_drafting && suffix_copies
+                    ? std::min(context_room,
+                               request->words_fed ? std::min(context_steps, copy_steps)
+                                                  : context_steps)
+                    : 0;
+                const std::uint32_t lookup_window = adaptive_context
+                    ? request->context_width.select(lookup_room)
+                    : lookup_room;
+                const std::uint32_t ngram_window = adaptive_context
+                    ? request->context_width.select(ngram_room)
+                    : ngram_room;
+                const std::uint32_t suffix_window = adaptive_context
+                    ? request->context_width.select(suffix_room)
+                    : suffix_room;
                 const std::uint32_t copies =
-                    decoding == 1 ? std::max(copy_drafts, request->copy_width) : copy_drafts;
+                    decoding == 1 && copies_grow
+                        ? std::max(copy_drafts, request->copy_width)
+                        : copy_drafts;
+                std::vector<TokenId> proposal(
+                    std::max({lookup_window, ngram_window, suffix_window}));
                 std::uint32_t found =
-                    room != 0 ? lookup(*request, room, copies, proposal.data()) : 0;
+                    lookup_window != 0 ? lookup(*request, lookup_window, copies, proposal.data()) : 0;
                 // In a planned round the drafter takes the rows of a request whose lookups keep
-                // failing or pay no row, for a while (DraftYield::rests).
+                // failing or pay no row, for a while (DraftYield::rests). PP2's n-gram and suffix
+                // fallbacks still get a chance to use those rows.
                 if (planned && found != 0 && steps > 0 && request->lookup_yield.rests()) {
                     request->lookup_yield.rest();
                     found = 0;
@@ -2660,7 +2856,31 @@ struct SequenceCore<Instance>::Impl {
                     proposals.push_back(std::move(proposal));
                     speculative.push_back(request);
                     model_prefix.push_back(0);
+                    exact_lookup.push_back(1);
+                    proposal_limits.push_back(lookup_room);
                     continue;
+                }
+                if (ngram_window != 0) {
+                    auto copied = ngram_proposal(*request, ngram_window);
+                    if (!copied.empty()) {
+                        proposals.push_back(std::move(copied));
+                        speculative.push_back(request);
+                        model_prefix.push_back(0);
+                        exact_lookup.push_back(0);
+                        proposal_limits.push_back(ngram_room);
+                        continue;
+                    }
+                }
+                if (suffix_window != 0) {
+                    auto periodic = suffix_proposal(*request, suffix_window);
+                    if (!periodic.empty()) {
+                        proposals.push_back(std::move(periodic));
+                        speculative.push_back(request);
+                        model_prefix.push_back(0);
+                        exact_lookup.push_back(0);
+                        proposal_limits.push_back(suffix_room);
+                        continue;
+                    }
                 }
                 if (steps > 0 && request->position + steps + 1 <= max_context) {
                     drafting.push_back(request);
@@ -2682,6 +2902,8 @@ struct SequenceCore<Instance>::Impl {
                 proposals.emplace_back();
                 speculative.push_back(request);
                 model_prefix.push_back(0);
+                exact_lookup.push_back(0);
+                proposal_limits.push_back(0);
             }
         }
         if (alone.empty() && batch.empty() && speculative.empty() && drafting.empty() &&
@@ -2703,6 +2925,8 @@ struct SequenceCore<Instance>::Impl {
             speculative.clear();
             proposals.clear();
             model_prefix.clear();
+            proposal_limits.clear();
+            exact_lookup.clear();
         }
         std::vector<std::pair<std::shared_ptr<Request>, std::size_t>> gated_from;
         if (batch_gated) {
@@ -2771,6 +2995,8 @@ struct SequenceCore<Instance>::Impl {
         for (std::size_t j = 0; j < drafting.size(); ++j) {
             const auto& r = *drafting[j];
             model_prefix.push_back(static_cast<std::uint32_t>(drafted[j].size()));
+            exact_lookup.push_back(0);
+            proposal_limits.push_back(0);
             // Only a lone request can ask for more than a DFlash2 block.
             if (copy_steps > 15 && drafted[j].size() == window) {
                 const auto room = std::min<std::uint32_t>(copy_steps, max_context - r.position - 1);
@@ -2818,7 +3044,8 @@ struct SequenceCore<Instance>::Impl {
         }
         if (!batch.empty()) { plain_step(batch); }
         if (!speculative.empty()) {
-            speculative_round(speculative, proposals, model_prefix, window, tree ? &*tree : nullptr);
+            speculative_round(speculative, proposals, model_prefix, proposal_limits, exact_lookup,
+                              window, tree ? &*tree : nullptr);
         }
         const double step_seconds = seconds(start, Clock::now());
         // The controller times rounds of the drafter's proposals alone: a step that ran nothing
@@ -2961,7 +3188,9 @@ struct SequenceCore<Instance>::Impl {
     // the last of them. `window`: the drafts the drafter proposed this round.
     void speculative_round(const std::vector<std::shared_ptr<Request>>& batch,
                            const std::vector<std::vector<TokenId>>& proposals,
-                           const std::vector<std::uint32_t>& model_prefix, std::uint32_t window,
+                           const std::vector<std::uint32_t>& model_prefix,
+                           const std::vector<std::uint32_t>& proposal_limits,
+                           const std::vector<std::uint32_t>& exact_lookup, std::uint32_t window,
                            const models::dspine::ProposalTree* tree) {
         auto& executor      = *instance.executor;
         const std::size_t b = batch.size();
@@ -3021,17 +3250,41 @@ struct SequenceCore<Instance>::Impl {
                 std::vector<TokenId>(proposed.begin() + std::ptrdiff_t(j * k),
                                      proposed.begin() + std::ptrdiff_t(j * k + own)));
         }
+        std::vector<SampleRow> rows;
+        for (const auto& request : batch) { rows.push_back(sample_row(*request)); }
         if constexpr (std::is_same_v<Instance, MuseGlimmerInstance>) {
             if (tree) { executor.verify_tree(tokens, *tree); }
             else { executor.verify(sequences, tokens, widths); }
+        } else if constexpr (std::is_same_v<Instance, Mistral5Instance>) {
+            // The shortlist is only for unpenalized, unmasked sampling without logprob/readout or
+            // banned-token side conditions. Any such row keeps the whole round on the exact head.
+            bool exact = std::any_of(rows.begin(), rows.end(), [](const SampleRow& row) {
+                return row.logprobs || row.counts || row.mask != nullptr || row.ban_token.has_value();
+            }) || std::any_of(column_masks.begin(), column_masks.end(),
+                              [](const auto& job) { return job != nullptr; });
+            std::vector<ops::SamplingConfig> head_configs;
+            if (!exact) {
+                head_configs.reserve(b);
+                for (const SampleRow& row : rows) {
+                    if (!models::mistral5::kernels::fused_verify_sampling(
+                            row.params->temperature, row.params->top_k)) {
+                        exact = true;
+                        break;
+                    }
+                    ops::SamplingConfig config;
+                    config.temperature = row.params->temperature;
+                    config.top_k       = row.params->top_k;
+                    head_configs.push_back(config);
+                }
+            }
+            if (exact) { head_configs.clear(); }
+            executor.verify(sequences, tokens, widths, head_configs);
         } else {
             executor.verify(sequences, tokens, widths);
         }
 
         const cudaStream_t stream = executor.head_stream();
         NINFER_CUDA_STAGE("verify.target");
-        std::vector<SampleRow> rows;
-        for (const auto& request : batch) { rows.push_back(sample_row(*request)); }
         // The rows' sampling, each column of a structured row masked as its drafts before it leave
         // the grammar. A row whose grammar cannot serve samples unmasked and fails after the round.
         auto* configs = static_cast<ops::SamplingConfig*>(host_sample->data());
@@ -3199,6 +3452,12 @@ struct SequenceCore<Instance>::Impl {
             const std::int32_t licensed_n = host[b * w + j];
             const std::int32_t drafts_n   = host[b * w + b + j];
             const std::int32_t* run       = host + j * w;
+            if (adaptive_context && model_prefix[j] == 0 && proposal_limits[j] != 0) {
+                const auto accepted = static_cast<std::uint32_t>(std::clamp(
+                    drafts_n, std::int32_t{0}, static_cast<std::int32_t>(draft_extents[j])));
+                batch[j]->context_width.observe(static_cast<std::uint32_t>(draft_extents[j]),
+                                                accepted, proposal_limits[j]);
+            }
             if (licensed_n < 1 || licensed_n > columns) {
                 throw std::runtime_error("Draft verification returned an invalid licensed run");
             }
@@ -3237,7 +3496,7 @@ struct SequenceCore<Instance>::Impl {
                     r.draft_yield.observe(predicted, std::uint32_t(drafts_n));
                 }
             }
-            if (copies_grow && model_prefix[j] == 0 && draft_extents[j] != 0 &&
+            if (copies_grow && exact_lookup[j] && model_prefix[j] == 0 && draft_extents[j] != 0 &&
                 !slots[r.slot].lookup_cursor.rows) {
                 r.copy_width = runtime::copy_width(std::max(copy_drafts, r.copy_width),
                                                    draft_extents[j], std::uint32_t(drafts_n),
@@ -3552,6 +3811,11 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
     {
         const auto& data     = models::qwen3_5::PreparedPromptAccess::view(prompt);
         const auto& identity = data.identity;
+        request->ngram_build = data.ngram_index;
+        request->ngram_enabled =
+            impl_->ngram_drafts != 0 && request->ngram_build &&
+            options.execution.speculative_drafting;
+        request->ngram_indexed = request->prompt_tokens.size();
         if constexpr (!requires { impl_->instance.executor->set_media(0, data); }) {
             if (data.has_media()) { throw std::invalid_argument("This model reads text prompts only"); }
         }

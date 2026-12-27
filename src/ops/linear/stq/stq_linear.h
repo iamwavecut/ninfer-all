@@ -43,23 +43,37 @@ enum class Codebook : std::uint8_t {
 inline constexpr int kMaxRows = 8;
 
 // Matrices of one shape: matrix m's tiles at trellis + m * trellis_stride, its signs at suh + m *
-// suh_stride and svh + m * svh_stride (strides in elements).
+// suh_stride and svh + m * svh_stride (strides in elements). A delivery can instead supply
+// projection-major pointer tables; their entries are indexed by the same matrix id, and the base
+// pointers and strides are then unused. PAIR1 rates other than the original 32-word codebook are
+// carried explicitly; zero keeps the original fixed-rate behavior.
 struct Matrices {
     const std::uint16_t* trellis = nullptr;
     const __half* suh            = nullptr;
     const __half* svh            = nullptr;
+    const void* const* trellis_table = nullptr;
+    const void* const* suh_table     = nullptr;
+    const void* const* svh_table     = nullptr;
     std::int64_t trellis_stride = 0, suh_stride = 0, svh_stride = 0;
     int k = 0, n = 0;
     Codebook codebook = Codebook::Spec1W15N64;
+    int pair1_rate   = 0;
 };
+
+[[nodiscard]] constexpr int matrix_words(const Matrices& m) {
+    return m.codebook == Codebook::Pair1W16N32 && m.pair1_rate != 0 ? m.pair1_rate
+                                                                    : tile_words(m.codebook);
+}
 
 // `items` products of `rows` (1..kMaxRows) BF16 rows each: item i multiplies matrix ids[i] (i
 // without ids), its row r at x + (i / x_divisor) * x_item_stride + r * x_row_stride, and stores
 // output o of that row at out + i * out_item_stride + r * out_row_stride + o (FP32), or at the same
-// place of out_bf16 rounded to BF16.
+// place of out_bf16 rounded to BF16. An id of -1 skips that item and leaves its output untouched;
+// this is the cached/missing partition used by expert delivery.
 struct Product {
     Matrices m;
     const std::int32_t* ids = nullptr;
+    int id_base = 0; // matrix id when ids is null: item + id_base
     int items = 1, rows = 1;
     const __nv_bfloat16* x = nullptr;
     std::int64_t x_item_stride = 0, x_row_stride = 0;

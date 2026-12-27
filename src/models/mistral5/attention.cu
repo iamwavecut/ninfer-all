@@ -83,8 +83,9 @@ __global__ void __launch_bounds__(128)
             for (int i = 0; i < kIndexKeys * 16 / 128; ++i) {
                 const int row = (i * 128 + tid) / 16, piece = tid % 16;
                 if (tile * kIndexKeys + row >= end) { continue; } // past the cache's capacity
-                const B* from = static_cast<const B*>(cache) +
-                                std::int64_t(tile * kIndexKeys + row) * cache_width + 512 + 8 * piece;
+                const auto* cache_row = index_row(a, cache, tile * kIndexKeys + row);
+                const B* from = reinterpret_cast<const B*>(cache_row + index_code_offset(a) +
+                                                           16 * piece);
                 cp_async<16, Cache::cg>(&ks[tile / gridDim.x & 1][row][8 * piece], from);
             }
         }
@@ -92,7 +93,6 @@ __global__ void __launch_bounds__(128)
     };
     uint4 codes[4];
     unsigned scale[4];
-    const RowLayout layout = row_layout(a.form);
     const auto fetch       = [&](int tile) {
 #    pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -101,10 +101,10 @@ __global__ void __launch_bounds__(128)
             scale[i]        = 0;
             if (key < end) {
                 const auto* row =
-                    static_cast<const unsigned char*>(cache) + std::int64_t(key) * layout.bytes;
+                    index_row(a, cache, key);
                 codes[i] = __ldcg(
-                    reinterpret_cast<const uint4*>(row + layout.index + 16 * (piece % 8)));
-                scale[i] = row[layout.index_scale];
+                    reinterpret_cast<const uint4*>(row + index_code_offset(a) + 16 * (piece % 8)));
+                scale[i] = row[index_scale_offset(a)];
             }
         }
     };
@@ -252,7 +252,6 @@ __global__ void __launch_bounds__(128)
     __syncthreads();
     uint4 codes[4];
     unsigned scale[4];
-    const RowLayout layout = row_layout(a.form);
     const auto fetch       = [&](int tile) {
 #    pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -261,10 +260,10 @@ __global__ void __launch_bounds__(128)
             scale[i]        = 0;
             if (key < end) {
                 const auto* row =
-                    static_cast<const unsigned char*>(cache) + std::int64_t(key) * layout.bytes;
+                    index_row(a, cache, key);
                 codes[i] = __ldcg(
-                    reinterpret_cast<const uint4*>(row + layout.index + 16 * (piece % 8)));
-                scale[i] = row[layout.index_scale];
+                    reinterpret_cast<const uint4*>(row + index_code_offset(a) + 16 * (piece % 8)));
+                scale[i] = row[index_scale_offset(a)];
             }
         }
     };
@@ -443,7 +442,6 @@ __global__ void __launch_bounds__(128)
     }
     uint4 codes[4];
     unsigned scale[4];
-    const RowLayout layout = row_layout(a.form);
     const auto fetch       = [&](int tile) {
 #    pragma unroll
         for (int i = 0; i < 4; ++i) {
@@ -452,10 +450,10 @@ __global__ void __launch_bounds__(128)
             scale[i]        = 0;
             if (key < end) {
                 const auto* row =
-                    static_cast<const unsigned char*>(cache) + std::int64_t(key) * layout.bytes;
+                    index_row(a, cache, key);
                 codes[i] = __ldcg(
-                    reinterpret_cast<const uint4*>(row + layout.index + 16 * (piece % 8)));
-                scale[i] = row[layout.index_scale];
+                    reinterpret_cast<const uint4*>(row + index_code_offset(a) + 16 * (piece % 8)));
+                scale[i] = row[index_scale_offset(a)];
             }
         }
     };
@@ -591,28 +589,26 @@ __global__ void index_kernel(Attention a, const void* cache, const int* position
 #pragma unroll
         for (int i = 0; i < 4; ++i) { q[h][i] = get(a.idx_q, (H * t + h) * 128 + 32 * i + lane); }
     }
-    const RowLayout layout = row_layout(a.form);
     for (int pos = blockIdx.x * 8 + threadIdx.x / 32; pos < end; pos += gridDim.x * 8) {
         float k[4];
         if constexpr (Fp8) {
-            const auto* r =
-                static_cast<const unsigned char*>(cache) + std::int64_t(pos) * layout.bytes;
-            const unsigned e = r[layout.index_scale];
+            const auto* r = index_row(a, cache, pos);
+            const unsigned e = r[index_scale_offset(a)];
             const float s    = fp8_scale(e);
             if (fp8_plain(e)) {
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    k[i] = fp8_code(r[layout.index + 32 * i + lane]) * s;
+                    k[i] = fp8_code(r[index_code_offset(a) + 32 * i + lane]) * s;
                 }
             } else {
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    k[i] = fp8_times(r[layout.index + 32 * i + lane], s);
+                    k[i] = fp8_times(r[index_code_offset(a) + 32 * i + lane], s);
                 }
             }
         } else {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) { k[i] = cached<false>(cache, pos, 512 + 32 * i + lane); }
+            for (int i = 0; i < 4; ++i) { k[i] = cached_index(a, cache, pos, 32 * i + lane); }
         }
         float score = 0;
 #pragma unroll
@@ -807,6 +803,9 @@ __global__ void __launch_bounds__(128, 2)
     constexpr int QH       = G::query_heads;
     constexpr bool Fp8     = F != KvForm::Bf16;
     constexpr RowLayout L  = row_layout(F);
+    const SplitKvRowLayout split = split_kv_row_layout(F);
+    const auto* kv_base = static_cast<const unsigned char*>(a.host_cache ? a.host_cache : cache);
+    const int row_bytes = a.host_cache ? split.host.bytes : L.bytes;
     constexpr Coding KC = key_coding(F), VC = value_coding(F);
     __shared__ __align__(16) B queries[16][kPitch];
     __shared__ __align__(16) B tiles[2][kTile][kPitch]; // keys, values
@@ -825,10 +824,9 @@ __global__ void __launch_bounds__(128, 2)
 #    pragma unroll
             for (int row = warp; row < kTile; row += 4) {
                 const int i = c * kTile + row, p = i < count ? (top ? top[i] : i) : 0;
-                ops::cp_async_zfill<16, Cache::cg>(&tiles[part][row][8 * lane],
-                                                   static_cast<const B*>(cache) +
-                                                       std::int64_t(p) * cache_width + 256 * part +
-                                                       8 * lane,
+                const auto* cache_row = kv_base + std::int64_t(p) * row_bytes;
+                const B* from = reinterpret_cast<const B*>(cache_row + 2 * (256 * part + 8 * lane));
+                ops::cp_async_zfill<16, Cache::cg>(&tiles[part][row][8 * lane], from,
                                                    i < count ? 16 : 0);
             }
         }
@@ -857,11 +855,13 @@ __global__ void __launch_bounds__(128, 2)
 #    pragma unroll
         for (int k = 0; k < 4; ++k) {
             const int j     = (k * 128 + tid) % 16;
-            const auto* row =
-                static_cast<const unsigned char*>(cache) + std::int64_t(at[k]) * L.bytes;
-            const uint4 x   = part ? piece_bits<VC>(row + L.values, j) : piece_bits<KC>(row, j);
-            const unsigned e = part ? piece_scale<VC>(row + L.value_scales, j)
-                                    : piece_scale<KC>(row + L.key_scales, j);
+            const auto* row = kv_base + std::int64_t(at[k]) * row_bytes;
+            const int values = a.host_cache ? split.host.values : L.values;
+            const int key_scales = a.host_cache ? split.host.key_scales : L.key_scales;
+            const int value_scales = a.host_cache ? split.host.value_scales : L.value_scales;
+            const uint4 x = part ? piece_bits<VC>(row + values, j) : piece_bits<KC>(row, j);
+            const unsigned e = part ? piece_scale<VC>(row + value_scales, j)
+                                    : piece_scale<KC>(row + key_scales, j);
             held[part][k]  = live[k] ? x : make_uint4(0, 0, 0, 0);
             scale[part][k] = live[k] ? e : 0U;
         }
@@ -1718,6 +1718,9 @@ bool attend_tiles(Attention a, const void* cache, const int* position, float* pa
                   cudaStream_t stream) {
     const bool f16  = f16_attention(a.form, n);
     const bool hmma = hmma_attention(a.form, n);
+    // Those two specialized readers still address combined rows. The generic reader understands
+    // the split host plane, so use it rather than silently reading the wrong offsets.
+    if (a.host_cache && (f16 || hmma)) { return false; }
     if (!tensor_cores() && !f16 && !hmma) { return false; }
     constexpr int groups = G::query_heads / 16;
     const int sms        = int(ops::detail::current_device_multiprocessors(80));

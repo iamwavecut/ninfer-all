@@ -8,9 +8,13 @@
 #include "models/score_rows.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/program/vision_embedding_key.h"
+#include "ninfer/ops/sampling.h"
 
+#include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <span>
 
@@ -25,11 +29,18 @@ namespace ninfer::models::mistral5 {
 
 struct Options {
     std::uint32_t max_context{}, sequences{}, prefill_chunk = 2048, lookup_tokens{}, mtp_tokens{};
+    // PP2 copy proposals use the host n-gram index. Non-PP2 Mistral keeps this disabled.
+    std::uint32_t ngram_tokens{}, ngram_min_match = 12;
+    // PP2 may continue a periodic suffix when neither lookup nor the host n-gram finds a copy.
+    bool suffix_drafting{};
     std::uint32_t trail_rows{}; // intermediate recurrent states in one verification round
     // Rows in all, anchors included, that a round of several requests may verify, of which the
     // Engine plans each request's drafts (runtime::SharedRoundPlanner); 0: at most one draft each.
     std::uint32_t shared_rows{};
     bool checkpoints{}, cuda_graphs{};
+    // Hard backstop for a PP2 call that cannot complete. The ordinary device stall watch normally
+    // fires first when no host service is answering; this bound also covers a stalled service.
+    std::uint32_t pipeline_wait_timeout_ms = 300000;
     // Without it a prompt call takes one chunk, whatever memory is free (coded_span()).
     bool wide_spans = true;
     // Routed experts a token (--experts-per-token, 1..most_selected); 0: the trained ten.
@@ -74,17 +85,24 @@ struct Options {
     // MMQ integer kernels, Q8_0 weights against Q8_1 inputs, and its routed experts in E4M3 or
     // int8 (grouped_experts).
     bool fast_prefill{};
+    // Experimental PP2 two-stage verification head. Off preserves the exact dense head.
+    bool fused_verify_head{};
     // The LoRA adapters each sequence may run at its own scales (set_lora); none without --lora.
     std::shared_ptr<const Lora> lora;
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
-    // attention rows (0: none; --kv-page-budget). It takes the place of growing caches.
+    // attention rows on each rank (0: none; --kv-page-budget). PP2 owns one pool per rank; the
+    // budget is per rank. It takes the place of growing caches.
     std::uint64_t kv_page_budget_bytes{};
+    // Mistral 5 PP2 only: keep K/V rows in pinned memory on the NUMA node nearest each rank's GPU
+    // and indexer rows on that GPU. Unsupported modes fall back to the combined device rows.
+    bool host_numa_kv = false;
 };
 
 struct Memory {
     // kv_backed_bytes: what the device backs now, of kv_bytes at most. Beside an elastic expert
     // cache the attention caches grow with their sequences (kv_grows).
     std::uint64_t kv_bytes{}, kv_backed_bytes{}, workspace_bytes{}, drafter_bytes{};
+    std::uint64_t host_kv_bytes{}; // pinned NUMA K/V rows, separate from device kv_bytes
     std::uint64_t trail_bytes{}; // included in kv_bytes
     // The image encoder's activations (in workspace_bytes) and, streamed, its window of two
     // block slots on the device (in workspace_bytes too) and its blocks in pinned host memory.
@@ -144,6 +162,13 @@ public:
     std::uint64_t context_bytes(std::uint32_t positions) const;
     // The positions sequence `sequence`'s attention caches are backed to.
     std::uint32_t backed_positions(std::uint32_t sequence) const;
+    // PP2 has independent growing caches and, when paged, page pools on its two ranks. The
+    // rank-indexed forms let the engine admit every rank before starting work on either one.
+    std::size_t state_rank_count() const noexcept;
+    std::uint64_t shared_bytes(std::size_t rank) const;
+    std::uint32_t shared_positions(std::size_t rank) const;
+    std::uint64_t context_bytes(std::size_t rank, std::uint32_t positions) const;
+    std::uint32_t backed_positions(std::size_t rank, std::uint32_t sequence) const;
 
     void set_media(std::uint32_t sequence, const qwen3_5::PreparedPromptData& prompt);
     // After the prompt stream has completed.
@@ -160,6 +185,12 @@ public:
     [[nodiscard]] std::uint32_t held_pages(std::uint32_t sequence) const;
     [[nodiscard]] bool reserve_pages(std::uint32_t sequence, std::uint32_t tokens);
     void trim_pages(std::uint32_t sequence, std::uint32_t tokens);
+    // Rank-local page-pool queries used by runtime/engine/kv_page_pool.h. The unindexed forms are
+    // limiting-rank diagnostics; reserve_pages() and trim_pages() always operate on every rank.
+    [[nodiscard]] std::uint32_t kv_pool_pages(std::size_t rank) const;
+    [[nodiscard]] std::uint32_t pages_for(std::size_t rank, std::uint32_t sequence,
+                                          std::uint32_t tokens) const;
+    [[nodiscard]] std::uint32_t held_pages(std::size_t rank, std::uint32_t sequence) const;
     std::uint32_t position(std::uint32_t sequence) const;
     // The scales of Options::lora's adapters that the sequence's next tokens run with, and their
     // cache identity (qwen3_5::lora_identity); a sequence starts with none. Its state holds what
@@ -168,6 +199,11 @@ public:
     void set_lora(std::uint32_t sequence, std::span<const float> scales,
                   const std::array<std::uint64_t, 2>& key);
     std::array<std::uint64_t, 2> lora_key(std::uint32_t sequence) const;
+    // Worker-thread scope only. The callback observes every active request in a round; clearing
+    // it before the borrowed request flags can die is mandatory.
+    void bind_cancellation(std::function<bool()> cancelled);
+    void clear_cancellation() noexcept;
+
     void forward(std::uint32_t seq, std::span<const std::int32_t> tokens, std::uint32_t rows,
                  std::uint32_t state_at = 0);
     void score(std::uint32_t seq, std::span<const std::int32_t> tokens, std::size_t first,
@@ -192,11 +228,12 @@ public:
                float floor = 0.0F, bool joint = false);
 
     std::uint32_t verify_tokens() const {
-        return std::max(options().lookup_tokens, options().mtp_tokens);
+        return std::max({options().lookup_tokens, options().mtp_tokens, options().ngram_tokens});
     }
 
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
-                std::span<const std::uint32_t> widths);
+                std::span<const std::uint32_t> widths,
+                std::span<const ops::SamplingConfig> sampling = {});
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> kept);
     void snapshot(std::uint32_t seq, Snapshot& out);
     void restore(std::uint32_t seq, const Snapshot& from);
@@ -210,10 +247,12 @@ public:
     // sequence's position or a later one); 0 elsewhere and without Options::holds.
     std::uint32_t rewind_reach(std::uint32_t seq, std::uint32_t position) const;
 
+    // Bytes of the complete state image. PP2 includes every rank's KV rows, edge stores and
+    // recurrent state, not just rank zero's.
     std::uint64_t image_bytes(std::uint32_t position) const;
 
     // The leading bytes of an image at `position` that every later image of the same state
-    // repeats: its whole blocks of positions.
+    // repeats: every rank's whole blocks of positions, in the shared cross-rank layout.
     std::uint64_t image_stable_bytes(std::uint32_t position) const;
 
     // The lowest position the sequence went back to since the last take or loaded image

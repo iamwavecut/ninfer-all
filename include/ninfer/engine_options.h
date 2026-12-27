@@ -107,9 +107,12 @@ struct SpeculativeOptions {
     // (up to 63 when explicitly requested, for sustained copies from the prompt).
     // Otherwise kAutomaticLookupDraftTokens on this family, Gemma 4 and Flint,
     // kNarrowLookupDraftTokens on Inkling 2, DeepSeek-V4.1 and Hy4-Flash.
-    // A table's rows (runtime/contract/series_draft.h) take 31 on Muse Glimmer, 14 on Mistral 5 Nano
-    // and 7 on those three; a lone request's copy grows to as many while it is accepted whole.
-    // Muse Glimmer uses 7 by default. At 16..127 (up to 63 with sealed KV),
+    // A table's rows (runtime/contract/series_draft.h) take 31 on Muse Glimmer and Mistral 5 PP2,
+    // 14 on non-PP2 Mistral 5 Nano and 7 on the families capped at seven; without an explicit
+    // width, a lone request's copy grows toward that row width while rounds are accepted whole
+    // where wider, except that Mistral 5 PP2 keeps its automatic context-lookup copy width of seven.
+    // Muse Glimmer uses 7 by default. At 16..127
+    // (up to 63 with sealed KV),
     // a lookup may extend a full
     // DFlash2 proposal up to this limit when its suffix matches the context.
     // Qwen3.5-core models use ngram_draft_tokens to copy past the drafter's window.
@@ -117,9 +120,11 @@ struct SpeculativeOptions {
     // The lookup proposes a table's next rows and no copies, unless lookup_draft_tokens is set: the
     // Engine's choice beside a drafter that copies as well by itself (automatic).
     bool lookup_rows_only = false;
-    // Adaptive verifies 1..draft_tokens drafts per round (Qwen3.8-Flash-Next: a lone request's
-    // round; a round of several drafts up to kAutomaticDraftTokens). Inkling 2's DSpark drafter and
-    // Muse Glimmer's DFlash2 drafter adapt a lone request's round the same way.
+    // MTP and, on Mistral 5 PP2, context proposals. Adaptive verifies 1..draft_tokens drafts per
+    // round (Qwen3.8-Flash-Next: a lone request's round; a round of several drafts up to
+    // kAutomaticDraftTokens). Inkling 2's DSpark drafter and Muse Glimmer's DFlash2 drafter adapt a
+    // lone request's round the same way. Mistral 5 PP2 also adapts lookup, n-gram and
+    // periodic-suffix context widths when one of those proposers is enabled.
     MtpDraftPolicy mtp_policy = MtpDraftPolicy::Fixed;
     // Muse DFlash2: the most drafts a request may take in a round of two requests, of three and so
     // on, the last for every larger round (0: plain steps); empty: as many as draft_tokens. Within
@@ -134,8 +139,8 @@ struct SpeculativeOptions {
     // Muse DFlash2, one slot: propose 1..31 tree nodes when context lookup supplies no copy.
     std::uint32_t draft_tree = 0;
     // Optional target-verified copy proposals, and the next rows of tables, with MTP, DFlash or
-    // DFlash2, C1 only.
-    // Zero disables the proposer; enabled draft width is 1..63 and minimum match 4..64.
+    // DFlash2, C1 only. Mistral 5 PP2 uses this with its host n-gram index; non-PP2 Mistral
+    // ignores it. Zero disables the proposer; enabled draft width is 1..63 and minimum match 4..64.
     std::uint32_t ngram_draft_tokens = 0;
     std::uint32_t ngram_min_match    = 12;
     // CPU-only retention, separate from KV. Zero keeps request-local drafting.
@@ -411,6 +416,10 @@ struct ContextCacheOptions {
     // those KV pages and the StateImage at E and prefills only [E, prompt). Off leaves the tier
     // write-only.
     bool disk_kv_restore = false;
+    // Write side: a cold image evicted from Host memory is written to the disk tier, and a clean
+    // stop spills the host images there. Off keeps the tier read-only: evicted images are dropped
+    // (a slow disk stalls no request), while existing files still restore.
+    bool disk_kv_write = true;
     // Restore reads go through Microsoft DirectStorage (Windows builds with NINFER_DIRECTSTORAGE);
     // any other build refuses it at load. A failed batch falls back to mapped reads.
     bool disk_kv_directstorage = false;
@@ -765,12 +774,16 @@ struct EngineOptions {
     // Qwen3.8-Flash-Next only.
     NgramTableOptions ngram_table;
     // MiB of one device pool that holds every sequence's context-sized KV (the full-attention or
-    // compressed rows) of the families with a core of their own: a request is granted the pages
-    // of its prompt, output and drafts at admission and waits in the queue while they are not
-    // free, and idle sequences give theirs back, their prefix to the context store first. Zero
-    // keeps each sequence's own caches. Qwen3.5-family models size their paged KV with
-    // kv_capacity.
+    // compressed rows) of the families with a core of their own. Mistral 5 PP2 owns one such pool
+    // per pipeline rank and applies this budget to each rank. A request is granted the pages of its
+    // prompt, output and drafts at admission and waits in the queue while they are not free, and
+    // idle sequences give theirs back, their prefix to the context store first. Zero keeps each
+    // sequence's own caches. Qwen3.5-family models size their paged KV with kv_capacity.
     std::uint32_t kv_page_budget_mib = 0;
+    // Mistral 5 PP2 only: request K/V rows in pinned host memory on each rank's nearest NUMA node,
+    // with indexer rows on the GPU. If the mode or either rank is unavailable, the engine falls
+    // back to the ordinary combined device rows. This is independent of the KV numerical format.
+    bool mistral5_host_numa_kv = false;
     // Qwen3.8-Flash-Next only: the indexer's pooled keys' format. BF16 halves their device memory,
     // INT8 and E4M3 take about a quarter (704 MiB at 524,288 positions for A3B become 352, 182 or
     // 176 MiB); the block selection follows the stored keys.
@@ -917,6 +930,9 @@ struct EngineOptions {
     // per-slot host state image. Qwen3.8-Flash-Next and Qwen4 take it too.
     bool lm_head_q4                        = false;
     bool gdn_state_fp16                    = false;
+    // Mistral 5 PP2 only: experimental two-stage verification head (T2 shortlist, then exact
+    // candidate rows). Off by default; not a bit-parity guarantee.
+    bool fused_verify_head                 = false;
     // Device-memory trades that store a W8 vocabulary matrix at a narrower group-64 width while
     // the weights load (the artifact is unchanged). lm_head_q6 saves ~26% of the output head for
     // +0.01% perplexity; embedding_q4 halves the token embedding with no measurable perplexity

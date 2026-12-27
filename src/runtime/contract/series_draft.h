@@ -29,6 +29,7 @@ public:
     template<class Bytes, class Encode>
     DigitTokens(TokenId vocabulary, Bytes&& bytes, Encode&& encode) {
         const std::vector<TokenId> thousand = encode(std::string_view("1000"));
+        if (thousand.empty()) { return; }
         const auto size = [&](std::size_t i) { return std::string_view(bytes(thousand[i])).size(); };
         if (thousand.size() == 4) {
             group_ = 1;
@@ -69,6 +70,11 @@ public:
     // The tokens of a number, as the tokenizer writes it; none where the vocabulary lacks one.
     void write(std::string_view number, std::vector<TokenId>& out) const {
         out.clear();
+        if (number.empty() ||
+            !std::all_of(number.begin(), number.end(),
+                         [](char c) { return c >= '0' && c <= '9'; })) {
+            return;
+        }
         std::size_t head = right_ && group_ != 0 ? number.size() % group_ : 0;
         while (!number.empty() && group_ != 0) {
             const std::string_view part = number.substr(0, head != 0 ? head : group_);
@@ -126,7 +132,9 @@ public:
     static std::uint32_t propose(std::span<const TokenId> ledger, const DigitTokens& digits,
                                  std::uint32_t least, std::uint32_t most, TokenId* out,
                                  std::size_t* length = nullptr) {
-        if (most == 0 || out == nullptr || ledger.size() < 4 * kRight) { return 0; }
+        // The row loop below requires three rows plus kRight predictions. A fixed token
+        // minimum here would reject short numbered lists and JSON arrays before that check.
+        if (most == 0 || out == nullptr || ledger.empty()) { return 0; }
         std::array<Item, kItems> items;
         const auto [count, last] = read(ledger, digits, items);
         // A number at the end may still be growing: it is predicted, not counted on.
