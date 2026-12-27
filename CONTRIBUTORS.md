@@ -80,6 +80,7 @@ their source commit, so `git log` is the complete record; this page keeps the cr
 | [uos1231234](https://github.com/uos1231234) | the Inkling 2 Mini field report on two Tesla T10s without peer access, with its retrieval benchmark runner ([#436](https://github.com/iamwavecut/ninfer-all/issues/436)); the grouped BF16 GEMV's product selection without a stack frame ([#565](https://github.com/iamwavecut/ninfer-all/issues/565)) |
 | [CommanderTurtle/decisive-ninfer](https://github.com/CommanderTurtle/decisive-ninfer) (CommanderTurtle) | the first `/v1/decision` and `/v1/systemone` adapters for NInfer, proposed upstream as [Neroued/ninfer#387](https://github.com/Neroued/ninfer/pull/387), which inspired the typed decisions here |
 | [LuckyKo/ninfer-all](https://github.com/LuckyKo/ninfer-all) (LuckyKo) | prompt chunks that overlap the pipeline stages, adapted to every family with stages, to any number of cards and to drafters and images; page-locked staging of session saves and the restore into a full pool |
+| [dictatenimrod-bot/ninferno](https://github.com/dictatenimrod-bot/ninferno) (nimrod) | the Tesla V100's decode attention over `int8`, `rk8v4` and `rk4v4` keys and values, decoded without branches and with less code in flight |
 
 ## Pull requests to Neroued/ninfer ported here
 
