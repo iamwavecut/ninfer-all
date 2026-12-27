@@ -136,7 +136,9 @@ class CachePlanTest(unittest.TestCase):
                           f"  name = {name}\n" for name in names)
                 + f"build {absent}: cc a.cu\n  name = absent\n"
                 + "".join(f"build {target}: link {' '.join(name + '.cu.o' for name in names)} {absent}\n"
-                          for target in SHARDS.RELEASE_TARGETS))
+                          for target in SHARDS.RELEASE_TARGETS)
+                + "build test.cu.o: cc a.cu\n  name = test\n"
+                + f"build all: phony test.cu.o {' '.join(SHARDS.RELEASE_TARGETS)}\n")
             output = root / "github-output"
             environment = dict(os.environ, GITHUB_OUTPUT=str(output))
             script = root / "plan.py"
@@ -157,6 +159,12 @@ class CachePlanTest(unittest.TestCase):
         self.assertEqual(output["count"], str(len(shards)))
         self.assertEqual(json.loads(output["shards"]), list(range(len(shards))))
         self.assertFalse(linked)
+
+    def test_ci_divides_every_target_within_its_own_limits(self):
+        shards, output, _ = self.plan(["a"], "--divide", "--all", "--most-shards", "2")
+        self.assertEqual(sorted(sum(shards, [])), ["b.cu.o", "c.cu.o", "test.cu.o"])
+        self.assertEqual(output["count"], "2")
+        self.assertEqual(self.plan(["a"], "--divide", "--all", "--own-seconds", "100")[0], [])
 
     def test_a_complete_cache_or_a_whole_build_needs_no_object_jobs(self):
         for cached, options, linked in ((["a", "b", "c", "absent"], ["--divide"], True), ([], [], False)):

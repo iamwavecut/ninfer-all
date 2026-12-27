@@ -1,0 +1,69 @@
+name: CUDA build and tests of one Toolkit
+
+# A small rest of missing objects compiles in the first job, which then builds and tests everything.
+# A rest of more than half an hour goes to object jobs, and a last job builds and tests with what
+# they compiled (.github/scripts/build-object-shard.py), as a release does (native-toolkit.yml).
+on:
+  workflow_call:
+    inputs:
+      cuda:
+        type: string
+        required: true
+      archs:
+        type: string
+        required: true
+      image:
+        type: string
+        required: true
+      runner:
+        type: string
+        required: true
+    secrets:
+      HF_BUILD_CACHE_TOKEN:
+        required: false # A pull request from a fork has none.
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  build:
+    uses: ./.github/workflows/ci-linux.yml
+    with:
+      cuda: ${{ inputs.cuda }}
+      archs: ${{ inputs.archs }}
+      image: ${{ inputs.image }}
+      runner: ${{ inputs.runner }}
+    secrets:
+      HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
+
+  objects:
+    needs: build
+    if: needs.build.outputs.shards
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.build.outputs.shards) }}
+    uses: ./.github/workflows/ci-linux.yml
+    with:
+      cuda: ${{ inputs.cuda }}
+      archs: ${{ inputs.archs }}
+      image: ${{ inputs.image }}
+      runner: ${{ inputs.runner }}
+      phase: objects
+      shard: ${{ matrix.shard }}
+      count: ${{ fromJSON(needs.build.outputs.count) }}
+    secrets:
+      HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
+
+  tests:
+    needs: [build, objects]
+    uses: ./.github/workflows/ci-linux.yml
+    with:
+      cuda: ${{ inputs.cuda }}
+      archs: ${{ inputs.archs }}
+      image: ${{ inputs.image }}
+      runner: ${{ inputs.runner }}
+      phase: tests
+    secrets:
+      HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}

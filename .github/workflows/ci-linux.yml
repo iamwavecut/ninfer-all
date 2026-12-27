@@ -1,0 +1,284 @@
+name: CI Linux build
+
+on:
+  workflow_call:
+    inputs:
+      cuda:
+        type: string
+        required: true
+      archs:
+        type: string
+        required: true
+      image:
+        type: string
+        required: true
+      runner:
+        type: string
+        required: true
+      phase:
+        description: full (compile, link and test), objects (one shard of what a full build left) or tests
+        type: string
+        default: full
+      shard:
+        type: number
+        default: 0
+      count:
+        description: The number of shards, for the job's name
+        type: number
+        default: 0
+    outputs:
+      count:
+        description: Object shards a full build left its missing objects to, 0 where it tested itself
+        value: ${{ jobs.cuda.outputs.count }}
+      shards:
+        description: Their indexes as a JSON list, empty without shards
+        value: ${{ jobs.cuda.outputs.shards }}
+    secrets:
+      HF_BUILD_CACHE_TOKEN:
+        required: false # A pull request from a fork has none.
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  cuda:
+    name: CUDA ${{ inputs.cuda }} multiarch build and tests (no GPU)${{ inputs.phase == 'objects' && format(', objects {0}/{1}', inputs.shard, inputs.count) || '' }}
+    runs-on: ${{ inputs.runner }}
+    # A temporary runner provides Debian 13 itself; on a hosted runner the job runs in a container.
+    container: >-
+      ${{ inputs.runner == 'ubuntu-24.04' && fromJSON(format('{{"image": "{0}",
+      "volumes": ["/usr/share/dotnet:/host-tools/dotnet", "/usr/local/lib/android:/host-tools/android",
+      "/opt/hostedtoolcache:/host-tools/toolcache", "/opt/ghc:/host-tools/ghc"]}}', inputs.image)) || '' }}
+    timeout-minutes: 350
+    outputs:
+      count: ${{ steps.plan.outputs.count }}
+      shards: ${{ steps.plan.outputs.shards }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      HF_HUB_DISABLE_TELEMETRY: '1'
+      CCACHE_DIR: ${{ github.workspace }}/.cache/objects
+      CCACHE_MAXSIZE: 8Gi
+      CCACHE_COMPILERCHECK: content
+      CCACHE_DEPEND: "true"
+      CCACHE_COMPRESSLEVEL: "5"
+      DEBIAN_FRONTEND: noninteractive
+      LANG: C.UTF-8
+      LC_ALL: C.UTF-8
+      LC_CTYPE: C.UTF-8
+      ARCHS: ${{ inputs.archs }}
+      CUDA_VERSION: ${{ inputs.cuda }}
+      CI_CACHE_BRANCH: ci-linux-cuda-${{ inputs.cuda }}-v1
+      CI_CACHE_FAMILY: ci-linux-cuda-${{ inputs.cuda }}-v1${{ inputs.phase == 'objects' && format('-shard-{0}', inputs.shard) || '' }}
+      FORK: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository }}
+      # A pull request saves for its head branch; a fork's receives no bucket credential.
+      CI_CACHE_SAVES: ${{ github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository }}
+      HF_CACHE_TARGET_REF: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.head_ref) || github.ref }}
+    steps:
+      - name: Reserve time for tests and diagnostics
+        run: |
+          echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+          echo "BUILD_DEADLINE=$(( $(date +%s) + 19800 ))" >> "$GITHUB_ENV"
+      - name: Free the hosted runner's disk when it is short
+        if: inputs.runner == 'ubuntu-24.04'
+        # The runner's preinstalled toolchains, mounted under /host-tools, share the disk with the
+        # checkout. A CI job on 12 November had 4.3 GB left when its build started and failed.
+        run: |
+          avail=$(df -B1 --output=avail /__w | tail -1)
+          echo "Free disk: $((avail >> 30)) GiB"
+          if (( avail < 40 << 30 )); then
+            rm -rf /host-tools/*/* || true
+            echo "Free disk without the preinstalled toolchains: $(( $(df -B1 --output=avail /__w | tail -1) >> 30 )) GiB"
+          fi
+      - name: Install checkout tools
+        run: |
+          if [[ -z "${NINFER_CI_MEDIA:-}" ]]; then
+            apt-get update -qq && apt-get install -y --no-install-recommends ca-certificates curl git > /dev/null
+          fi
+      - uses: actions/checkout@v7
+      # Checkout trusts the mounted tree only under its own HOME.
+      - name: Trust the mounted checkout for subsequent Git commands
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git -C "$GITHUB_WORKSPACE" log -1 --format=%s
+      - name: Install Debian build dependencies and official CUDA Toolkit
+        run: |
+          # Python 3.11 becomes available only after this step.
+          mkdir -p build-release
+          .github/scripts/install-linux-release-tools.sh > build-release/toolkit.log 2>&1 || {
+            tail -n 30 build-release/toolkit.log
+            exit 1
+          }
+      - id: compiler-cache
+        name: Install pinned object cache
+        run: |
+          if [[ -n "${NINFER_CI_MEDIA:-}" ]]; then
+            ccache --version | sed -n '1p'
+          else
+            python3.11 .github/scripts/install-compiler-cache.py
+          fi
+      - name: Install cache client and CTest Python dependency
+        run: |
+          packages=(jinja2)
+          if [[ "$FORK" != true ]]; then packages+=(huggingface_hub==1.17.0); fi
+          python3.11 -m pip install -qq --disable-pip-version-check "${packages[@]}"
+      - name: Read available native and CI snapshots (optional)
+        id: object-cache
+        if: env.FORK != 'true'
+        timeout-minutes: 10
+        continue-on-error: true
+        env:
+          # The bucket token reaches only the restore and save steps. Fork PRs receive no secret.
+          HF_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
+          # A stacked pull request reads the snapshots of the stack's base, not of the layer below.
+          CACHE_SOURCE_REF: >-
+            ${{ github.event_name == 'pull_request' && format('refs/heads/{0}',
+            github.event.pull_request.stack.base.ref || github.base_ref) || github.ref }}
+          # A pull request also reads the native snapshot of its own branch, which a Native release
+          # dispatch on that branch writes; a push to master that of the branch it merged.
+          ALSO_REF: ${{ github.event_name == 'pull_request' && format('refs/heads/{0}', github.head_ref) || '' }}
+          PHASE: ${{ inputs.phase }}
+        run: |
+          restore=(python3.11 .github/scripts/hf-build-cache.py restore --directory .cache/objects --source-ref "$CACHE_SOURCE_REF" --optional)
+          [[ -z "$ALSO_REF" ]] || restore+=(--also-ref "$ALSO_REF")
+          # The CI snapshot holds only what differs from the native one recorded here. A branch
+          # without a snapshot of its own, or whose run saved nothing, reads master's.
+          "${restore[@]}" --merged-branch --family native-linux-cuda-${{ inputs.cuda }}-shared-v1 --newer-shards 8 --baseline build-cache-baseline.tsv
+          if [[ -s build-cache-baseline.tsv ]]; then echo native=true >> "$GITHUB_OUTPUT"; fi
+          # Shards newer than that snapshot are this run's, or those of one that a push cancelled.
+          restore+=(--merged-branch --family "$CI_CACHE_BRANCH" --newer-shards 4)
+          # A shard starts from the same objects and saves only what it adds, so that its manifests
+          # keep the entries of the others.
+          if [[ "$PHASE" == objects ]]; then restore+=(--baseline build-cache-baseline.tsv); fi
+          "${restore[@]}"
+      - name: Identify the public CUDA cache
+        if: steps.object-cache.outputs.native != 'true'
+        id: public-key
+        continue-on-error: true
+        run: .github/scripts/linux-toolchain.sh cache-key >> "$GITHUB_OUTPUT"
+      - name: Restore master compiler entries when the private native cache is unavailable
+        if: steps.public-key.outputs.key
+        id: public-cache
+        uses: actions/cache/restore@v6
+        env:
+          NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
+        continue-on-error: true
+        timeout-minutes: 3
+        with:
+          path: .cache/public-objects
+          key: ${{ steps.public-key.outputs.key }}
+          restore-keys: |
+            ${{ steps.public-key.outputs.key }}-
+            ninfer-linux-v1-${{ inputs.cuda }}-
+      - name: Add public entries without replacing any restored branch objects
+        if: steps.public-cache.outputs.cache-matched-key
+        continue-on-error: true
+        run: |
+          mkdir -p .cache/objects
+          cp -aln .cache/public-objects/. .cache/objects/
+      - name: Report a cold CUDA build
+        if: steps.object-cache.outputs.native != 'true' && !steps.public-cache.outputs.cache-matched-key
+        run: echo "::warning::No shared objects for CUDA $CUDA_VERSION. This build can take several hours."
+      - name: Verify object-cache reuse and CUDA invalidation
+        if: inputs.phase != 'objects'
+        timeout-minutes: 10
+        run: >-
+          python3.11 .github/scripts/run-cached-build.py --checkpoint-family=
+          --log build-release/cache-probe.log -- python3.11 .github/scripts/check-compiler-cache.py
+      - name: Configure release products and tests
+        run: >-
+          python3.11 .github/scripts/run-cached-build.py --checkpoint-family=
+          --log build-release/configure.log -- .github/scripts/configure-linux-build.sh ON
+      - name: Check compiler resource budget
+        id: capacity
+        run: python3.11 .github/scripts/check-build-capacity.py --jobs ${{ inputs.runner == 'ubuntu-24.04' && 4 || 32 }}
+      # A branch that saves its objects can leave a rest of more than half an hour to at most four jobs.
+      - name: Find the objects the cache lacks
+        id: plan
+        if: >-
+          inputs.phase == 'full' && inputs.runner == 'ubuntu-24.04' && env.CI_CACHE_SAVES == 'true' &&
+          steps.object-cache.outcome == 'success' && !steps.public-cache.outputs.cache-matched-key
+        run: >-
+          python3.11 .github/scripts/build-object-shard.py plan --all --jobs ${{ steps.capacity.outputs.jobs }}
+          --divide --own-seconds 1800 --most-shards 4
+      - name: Pass the missing objects to the shards
+        if: steps.plan.outputs.count > 0
+        uses: actions/upload-artifact@v7
+        env:
+          NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
+        with:
+          name: ci-object-shards-${{ inputs.cuda }}
+          path: object-shards.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true
+      - name: Read the missing objects
+        if: inputs.phase == 'objects'
+        uses: actions/download-artifact@v8
+        with:
+          name: ci-object-shards-${{ inputs.cuda }}
+      - name: ${{ inputs.phase == 'objects' && 'Compile a share of the missing objects' || 'Build every target' }}
+        id: build
+        if: "!(steps.plan.outputs.count > 0)"
+        timeout-minutes: 305
+        env:
+          # Periodic checkpoints of the CI family; the supervisor keeps the credential from the build.
+          HF_TOKEN: ${{ env.CI_CACHE_SAVES == 'true' && steps.object-cache.outcome == 'success' && !steps.public-cache.outputs.cache-matched-key && secrets.HF_BUILD_CACHE_TOKEN || '' }}
+          HF_CACHE_BASELINE: build-cache-baseline.tsv
+          PHASE: ${{ inputs.phase }}
+          JOBS: ${{ steps.capacity.outputs.jobs }}
+        run: |
+          build=(cmake --build build-release -j "$JOBS")
+          if [[ "$PHASE" == objects ]]; then
+            build=(python3.11 .github/scripts/build-object-shard.py shard --shard ${{ inputs.shard }} --jobs "$JOBS")
+          fi
+          python3.11 .github/scripts/run-cached-build.py --timeout-seconds 18000 --deadline-env BUILD_DEADLINE --log build-release/build.log --cache-stats build-release/cache-progress.jsonl --checkpoint-family "$CI_CACHE_FAMILY" -- "${build[@]}"
+      - name: Run CTest
+        id: tests
+        if: inputs.phase != 'objects' && !(steps.plan.outputs.count > 0)
+        timeout-minutes: 15
+        run: |
+          # The stub lets binaries load without a driver; GPU tests skip with exit 77.
+          mkdir -p /tmp/stub
+          ln -sfn "$CUDA_PATH/lib64/stubs/libcuda.so" /tmp/stub/libcuda.so.1
+          LD_LIBRARY_PATH=/tmp/stub python3.11 .github/scripts/run-cached-build.py --checkpoint-family= \
+            --log build-release/ctest.log -- ctest --test-dir build-release --output-on-failure -j
+          grep 'tests passed,' build-release/ctest.log || true
+      - name: Record local cache counters
+        if: always() && steps.compiler-cache.outcome == 'success'
+        # A finished build keeps only the entries it used; an unfinished one keeps the restored rest.
+        run: >-
+          python3.11 .github/scripts/finish-compiler-cache.py --stats build-release/cache-stats.json
+          ${{ steps.build.outcome == 'success' && '--evict-unused-since "$JOB_START"' || '' }}
+      # A cancelled run saves its CI objects for the branch's next run.
+      - name: Save CI objects for this branch (also after cancellation)
+        if: >-
+          always() && env.CI_CACHE_SAVES == 'true' &&
+          steps.build.outcome != 'skipped' && steps.object-cache.outcome == 'success' &&
+          !steps.public-cache.outputs.cache-matched-key
+        timeout-minutes: ${{ job.status == 'cancelled' && 3 || 20 }}
+        env:
+          HF_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
+        run: >-
+          python3.11 .github/scripts/hf-build-cache.py save --directory .cache/objects
+          --family "$CI_CACHE_FAMILY" --exclude-baseline build-cache-baseline.tsv
+          --completed-head "${{ steps.tests.outcome == 'success' && github.event.pull_request.head.sha || '' }}"
+      - name: Preserve build diagnostics
+        if: always() && github.event_name == 'workflow_dispatch' && github.event.inputs.diagnostics == 'true'
+        uses: actions/upload-artifact@v7
+        env:
+          NODE_OPTIONS: --require ./.github/scripts/quiet-upload-progress.cjs
+        with:
+          name: ci-logs-cuda-${{ inputs.cuda }}-${{ inputs.phase }}${{ inputs.phase == 'objects' && inputs.shard || '' }}
+          include-hidden-files: true
+          path: |
+            build-release/*.log
+            build-release/.ninja_log
+            build-release/cache-stats.json
+            build-release/cache-progress.jsonl
+            build-release/Testing/Temporary/LastTest.log
+            build-cache-check/cache-stats.json
+          if-no-files-found: ignore
+          retention-days: 7

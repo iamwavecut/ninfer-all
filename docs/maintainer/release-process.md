@@ -178,10 +178,17 @@ object (`build-object-shard.py plan`). ccache runs with a compiler that always f
 objects arrive and the missing ones are known exactly. If the measured compile times of those come to
 less than a quarter of an hour on the runner, the job compiles them itself, links and packages. Of 84
 Windows and 156 Linux builds on 26 December 2026, 54 and 120 were that small. A larger rest goes to up
-to eight object jobs, each about a quarter of an hour of compiling (hosted runners take 1.5 to 2.4 times
-the measured times), and a package job starts again from what they compiled. On 12 November
+to eight object jobs, each 10 to 20 minutes of compiling (hosted runners take 1.5 to 3.4 times the
+measured times), and a package job starts again from what they compiled. On 12 November
 2026 one hosted job per Toolkit compiled 16-18 of 41 invalidated attention units in its five
 hours, while eight Windows shards per Toolkit finished the same change in 2 hours 41 minutes.
+
+CI divides the CUDA builds of a pull request the same way (`ci-cuda.yml`), with the tests and tools:
+the first job compiles a rest of up to half an hour itself, and a larger one goes to at most four
+object jobs, so that a pull request leaves runners to a release. An object job starts from the same
+snapshots as the first one and saves what it adds. The last job reads that, and so does the next run
+if a push cancelled this one. A pull request from a fork has no
+access to the cache and builds in one job.
 
 The manual `Linux cache bootstrap` workflow runs the same reusable `native-linux.yml` job without
 object jobs: it compiles, links and packages. Register two temporary Debian 13 x64 runners with label `ninfer-native-debian13`
