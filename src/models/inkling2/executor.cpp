@@ -2321,6 +2321,7 @@ struct Executor::Impl {
         std::size_t query_rows = 0, gguf_scratch = 0, bf16_plane = 0;
         for (const LayerPlan& p : layers) {
             query_rows = std::max<std::size_t>(query_rows, p.query_rows);
+            if (rotated) { continue; } // RotatedWeights holds the projections and plans them below
             // A BF16 query part writes a plane of its own rows: the relative feature's (visit) or
             // project_f32's scratch for another part.
             for (const Weight& part : p.query) {
@@ -2340,7 +2341,7 @@ struct Executor::Impl {
                                                           {&shape, 1}, 1, int(t)));
             }
         }
-        if (head_tiles.qtype != QType::BF16) {
+        if (!rotated && head_tiles.qtype != QType::BF16) {
             const ops::detail::GgufShape hs{head_tiles.qtype, head_tiles.n, head_tiles.k};
             gguf_scratch = std::max(
                 gguf_scratch, ops::detail::gguf_project_workspace_bytes({&hs, 1}, 1, kHeadRows));
