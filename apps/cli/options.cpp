@@ -7,6 +7,7 @@
 #include "product/option_layers.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
+#include "product/model_io_options.h"
 #include "product/post_thinking_options.h"
 #include "product/reasoning_loop_options.h"
 #include "product/rope_yarn_options.h"
@@ -241,7 +242,8 @@ std::string usage_text(const char* argv0) {
            "  --embedding-residency auto|device|host  token embedding on GPU or in mapped\n"
            "                                pinned host memory, read in place (default auto:\n"
            "                                host beside the host or disk experts of Mistral 5\n"
-           "                                Nano and Hy4-Flash)\n"
+           "                                Nano and Hy4-Flash)\n" +
+           std::string(ninfer::product::kModelIoHelp) +
            "  --expert-cache-mib N|auto     persistent GPU cache (default auto); native Qwen,\n"
            "                                Gemma and Flint allow 0 (layer banks only).\n"
            "                                Flash-Next GGUF caps slots including loans at N MiB.\n"
@@ -646,6 +648,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             } else {
                 throw std::invalid_argument("--expert-residency must be device, host or disk");
             }
+        } else if (arg == "--model-io") {
+            options.model_io = ninfer::product::parse_model_io(value(arg));
         } else if (arg == "--embedding-residency") {
             const std::string residency = value(arg);
             if (residency == "auto") {
@@ -666,7 +670,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                     std::uint64_t(parse_u32(mib.c_str(), "expert-cache-mib", true)) << 20;
             }
         } else if (product::parse_hybrid_expert_option(arg, options.hybrid_experts,
-                                                      [&] { return value(arg); })) {
+                                                       [&] { return value(arg); })) {
         } else if (product::parse_ngram_table_option(arg, options.ngram_table,
                                                      [&] { return value(arg); })) {
         } else if (product::parse_kv_resident_option(arg, options.kv_resident_positions,
@@ -750,8 +754,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                           [&](bool on) { options.fp8_fuse_rmsnorm = on; })) {
         } else if (product::switch_option(arg, "fp8-fuse-gated-norm",
                                           [&](bool on) { options.fp8_fuse_gated_norm = on; })) {
-        } else if (product::switch_option(arg, "ada-fp8",
-                                          [&](bool on) { options.ada_fp8 = on; })) {
+        } else if (product::switch_option(arg, "ada-fp8", [&](bool on) { options.ada_fp8 = on; })) {
         } else if (product::switch_option(arg, "nvfp4-w4a8-int",
                                           [&](bool on) { options.nvfp4_w4a8_int = on; })) {
         } else if (product::switch_option(arg, "nvfp4-w4a16",

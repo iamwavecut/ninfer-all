@@ -351,6 +351,21 @@ int main() {
         failures += check(rejected, "server accepted an invalid embedding residency");
     }
     {
+        const auto model_io = [](const char* reads) {
+            return parse({"ninfer-serve", "model.ninfer", "--model-io", reads}).model_io;
+        };
+        bool rejected = false;
+        try {
+            (void)model_io("mmap");
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected && model_io("direct") == ninfer::ModelIo::Direct &&
+                              model_io("buffered") == ninfer::ModelIo::Buffered &&
+                              model_io("auto") == ninfer::ModelIo::Automatic &&
+                              parse({"ninfer-serve", "model.ninfer"}).model_io ==
+                                  ninfer::ModelIo::Automatic,
+                          "server did not keep how the model's files are read");
+    }
+    {
         const ninfer::KvHostTier off = parse({"ninfer-serve", "model.ninfer"}).kv_host_tier;
         const ninfer::KvHostTier mib =
             parse({"ninfer-serve", "model.ninfer", "--kv-host-mib", "6144"}).kv_host_tier;
@@ -1968,6 +1983,7 @@ int main() {
                                         "--min-p",
                                         "--memory-plan",
                                         "--mlp-a8-decode",
+                                        "--model-io",
                                         "--mtp-attention-window",
                                         "--model-id",
                                         "--mtp-experts-q4",

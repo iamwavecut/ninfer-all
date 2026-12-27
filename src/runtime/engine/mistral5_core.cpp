@@ -10,7 +10,7 @@
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/pinned_block.h"
-#include "runtime/engine/weight_values.h"
+#include "runtime/engine/weight_source.h"
 
 #include <algorithm>
 #include <iterator>
@@ -119,7 +119,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
                                     "a profile for --expert-placement hot");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
+    const artifact::Reader reader(options.artifact_path, {}, weight_source(options));
     inspect.complete();
     const auto& proposal = reader.directory().component("text").proposal;
     const bool draft_head =

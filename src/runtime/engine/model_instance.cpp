@@ -27,7 +27,7 @@
 #include "models/qwen3_5/measurement.h"
 #include "runtime/engine/host_memory.h"
 #include "runtime/engine/pinned_block.h"
-#include "runtime/engine/weight_values.h"
+#include "runtime/engine/weight_source.h"
 #include "runtime/contract/rope_scaling.h"
 
 #include <algorithm>
@@ -877,7 +877,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     std::vector<std::filesystem::path> overlays;
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
     const auto retained_reader =
-        std::make_shared<artifact::Reader>(options.artifact_path, overlays, weight_values(options));
+        std::make_shared<artifact::Reader>(options.artifact_path, overlays, weight_source(options));
     const artifact::Reader& reader = *retained_reader;
     inspect.complete();
     // An automatic draft head is the artifact's optimized proposal head when it stores one: it

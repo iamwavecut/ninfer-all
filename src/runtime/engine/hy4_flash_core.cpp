@@ -14,7 +14,7 @@
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/pinned_block.h"
 #include "runtime/engine/score_window.h"
-#include "runtime/engine/weight_values.h"
+#include "runtime/engine/weight_source.h"
 
 #include <cuda_runtime.h>
 
@@ -141,7 +141,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         throw std::invalid_argument("--ngram-io-depth takes 1..1024 reads");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
+    const artifact::Reader reader(options.artifact_path, {}, weight_source(options));
     const auto text_cfg =
         models::hy4_flash::parse_text_config(reader.directory().component("text").config);
     std::optional<models::hy4_flash::EngramTableSource> engram_src;

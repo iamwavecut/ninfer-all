@@ -6,6 +6,7 @@
 #include "product/option_layers.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
+#include "product/model_io_options.h"
 #include "product/post_thinking_options.h"
 #include "product/reasoning_loop_options.h"
 #include "product/rope_yarn_options.h"
@@ -285,7 +286,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                pinned host memory, read in place; auto (default):\n"
            "                                host where the hybrid cache sizes the KV pool from\n"
            "                                free memory, nothing drafts and the table is\n"
-           "                                untied, on Linux\n"
+           "                                untied, on Linux\n" +
+           std::string(ninfer::product::kModelIoHelp) +
            "  --expert-cache-mib N|auto     persistent GPU cache (default auto); native Qwen,\n"
            "                                Gemma, Flint and DeepSeek-V4.1 allow 0 (layer\n"
            "                                banks only).\n"
@@ -1938,6 +1940,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "lm-head-q6", [&](bool on) { options.lm_head_q6 = on; })) {
+            continue;
+        }
+        if (arg == "--model-io") {
+            options.model_io = product::parse_model_io(require_value("--model-io"));
             continue;
         }
         if (arg == "--embedding-residency") {

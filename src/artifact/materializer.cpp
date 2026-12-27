@@ -293,10 +293,10 @@ std::uint64_t read_host_bytes(const Reader& reader, std::span<const HostReadTarg
                 const auto needed    = piece.end - piece.begin;
                 const auto request   = static_cast<std::size_t>(
                     align_up(needed, kPayloadAlignment, "host piece bytes"));
-                const auto received  = reader.read_direct(piece.file, piece.begin,
-                                                          {staging.get(), request});
+                const auto received =
+                    reader.read_block(piece.file, piece.begin, {staging.get(), request});
                 if (received < needed) {
-                    throw ArtifactError("direct read ended before the host payload");
+                    throw ArtifactError("a read ended before the host payload");
                 }
                 read += received;
                 for (auto r = piece.first_range; r < ranges.size() &&
@@ -1121,7 +1121,7 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     // The weights stay zero: the device arenas are cleared and the pinned and mapped blocks keep
     // the zero pages the system gave them. Host objects are read, as code on the host may check
     // them.
-    const bool zeroed    = reader.weights() == WeightValues::Zero;
+    const bool zeroed    = reader.weights().values == WeightValues::Zero;
     std::uint64_t total  = 0;
     if (!zeroed) {
         for (const auto& placement : plan.device_objects) {

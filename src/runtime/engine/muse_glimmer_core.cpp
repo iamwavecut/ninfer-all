@@ -14,7 +14,7 @@
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/model_instance.h"
-#include "runtime/engine/weight_values.h"
+#include "runtime/engine/weight_source.h"
 
 #include <algorithm>
 #include <chrono>
@@ -120,7 +120,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
         throw std::invalid_argument("--draft-tree requires one GPU and unsealed F16 KV");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
+    const artifact::Reader reader(options.artifact_path, {}, weight_source(options));
     inspect.complete();
     if (!options.lora_adapters.empty() && mg::has_ablation(reader)) {
         throw std::invalid_argument(

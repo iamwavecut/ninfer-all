@@ -705,8 +705,16 @@ inline std::size_t qsa_indexer_row_bytes(QsaIndexerDtype dtype, std::size_t head
     return head_dim * 4;
 }
 
+// How a load reads the weights of the model's files. Direct reads skip the system's file cache,
+// which would hold a second copy of them. Buffered reads go through it. Automatic is Direct, except
+// for files that Windows opens from a network share, where a direct read makes the server skip its
+// cache too. Disk experts always come through the cache; the n-gram table has
+// NgramTableOptions::io.
+enum class ModelIo : std::uint8_t { Automatic, Direct, Buffered };
+
 struct EngineOptions {
     std::filesystem::path artifact_path;
+    ModelIo model_io = ModelIo::Automatic;
     std::filesystem::path chat_template_path;
     // Message the model receives when it hits its thinking budget, before the canonical
     // </think> close the frontend appends when the message lacks it. Empty preserves the
