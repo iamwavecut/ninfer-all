@@ -33,7 +33,8 @@ any other table of its shape ([another table of the same shape](https://iamwavec
 without a table the engine refuses to start
 ([running without it](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#without-the-n-gram-table) is an experiment, not a mode).
 
-The published conversions store the models without the table, which is published once in each row format:
+The published conversions store the models without the table, which is published once in each row format;
+only Gyro Coder has it in its file:
 
 | Artifact | Size | |
 |---|---:|---|
@@ -42,12 +43,13 @@ The published conversions store the models without the table, which is published
 | [Q2_0](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Q2_0-NInfer-all) | 38.23 GiB | Vision and shared-Q8_0 MTP |
 | [IQ3_S](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-NInfer-all) | 54.24 GiB | Vision and shared-Q8_0 MTP |
 | [Coder IQ1_M](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-GSQ-RCO-Coder-IQ1_M-NInfer-all) | 30.75 GiB | 256 text experts per layer, Vision, shared-Q8_0 MTP and the DFlash2 drafter |
+| [Gyro Coder TQ2_0](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-Gyro-Coder-TQ2_0-NInfer-all) | 48.08 GiB | 256 text experts per layer in [trellis blocks](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html#gyro-ggufs), the release's MTP block and the IQ4_NL table; no Vision |
 | [Unsloth UD-IQ2_XS](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-UD-IQ2_XS-NInfer-all) | 47.43 GiB | Unsloth Dynamic v3.1, Vision, shared-Q8_0 MTP and the DFlash2 drafter |
 | [Unsloth UD-IQ3_XXS](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-UD-IQ3_XXS-NInfer-all) | 54.66 GiB | Unsloth Dynamic v3.1, Vision, shared-Q8_0 MTP and the DFlash2 drafter |
 
 The model runs with up to 64 concurrent requests, a context cache of prompt prefixes, structured
 output, images and video through its Vision tower (`--vision`, from an artifact converted with the
-tower), and MTP speculative decoding (`--spec mtp`). The five published NInfer models above
+tower), and MTP speculative decoding (`--spec mtp`). The GSQ-RCO and Unsloth models above
 include Unsloth's shared-Q8_0 MTP block. The upstream GSQ-RCO GGUF sources omit it, so new
 conversions must supply it separately; see [MTP](https://iamwavecut.github.io/ninfer-all/docs/flash-drafting.html#mtp-speculative-decoding). `--loop-adapter`
 attaches Jason Titus's loop adapter, which runs layers 16-31 a second time a token
@@ -82,7 +84,7 @@ The release's MTP GGUF converts with `--source mtp=`; its copies of the token ta
 not stored. Trellis blocks have products in routed experts alone, and only this family reads
 rotated ones: the recipes of the other families and the MTP block refuse them.
 
-Gyro Coder (256 experts, 51,621,689,856 bytes with its n-gram table) on an RTX 4090 (450 W, driver
+[Gyro Coder](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-Gyro-Coder-TQ2_0-NInfer-all) (256 experts, 51,621,689,856 bytes with its n-gram table) on an RTX 4090 (450 W, driver
 620.73, CUDA 13.4), December 23, 2026: one greedy request through `ninfer`, `--max-context 66000`, 256
 tokens after a prompt of Wikipedia text, two runs a cell, the slower shown. The first token is the
 prompt over its rate.
