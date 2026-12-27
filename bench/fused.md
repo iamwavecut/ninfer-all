@@ -146,8 +146,8 @@ cmake --build build --parallel --target ninfer_benches
 ## Pointwise Op benchmarks
 
 `ninfer_benches ninfer_hyper_connection_bench` compares the public HC write/read composition
-with `hyper_connection_write_read` at 4 streams, hidden 2560, lowrank 320 and
-T=1/4/8/9/16/128/512. It covers BF16 and FP32 block outputs, reused operands and a 64 MiB L2
+with `hyper_connection_write_read` at 4 streams, hidden 2048, 2560 and 5120, a rank of an eighth of
+it, and T=1/4/8/9/16/128/512/1024/2048. It covers BF16 and FP32 block outputs, reused operands and a 64 MiB L2
 eviction. Each result reports 61 alternating baseline/candidate CUDA Graph samples, median,
 p95 and graph node counts; restoring identical input stacks and inject weights is outside timing.
 This measures the complete Op composition, not whole-model throughput.

@@ -14,15 +14,11 @@
 
 namespace ninfer::ops::detail {
 
-// Whether the current card reads `tokens` tokens on these launches: the products take BF16 tensor
-// cores, and the widest block 91 KiB of shared memory. A hidden size of 5120 keeps the products of
-// hyper_connection.cu beyond 256 tokens on the RTX 30 series, 1-5% faster there.
-[[nodiscard]] inline bool runs_prompt_read(int hidden, int tokens) {
+// Whether the current card reads a prompt on these launches: the products take BF16 tensor cores,
+// and the widest block 99 KiB of shared memory.
+[[nodiscard]] inline bool runs_prompt_read() {
     const DeviceTier tier = current_device_tier();
-    if (tier == DeviceTier::Blackwell) { return true; }
-    return tier == DeviceTier::Ampere &&
-           (hidden <= 2560 || tokens <= 256 ||
-            current_device_compute_capability() == kSm89ComputeCapability);
+    return tier == DeviceTier::Blackwell || tier == DeviceTier::Ampere;
 }
 
 // The widest call whose down product launch_prompt_down takes. It reads the matrix once for 64

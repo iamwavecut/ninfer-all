@@ -9,14 +9,13 @@
 
 #include "core/device_launch.h"
 #include "models/dexter/kernels.h"
+#include "ops/common/device_multiprocessors.h"
 #include "ops/common/device_route_lookup.h"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 
 #include <cuda_fp16.h>
 
-#include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
@@ -349,20 +348,6 @@ __device__ __forceinline__ void int8_product_block(const Int8Rows& x, const Int8
     }
 }
 
-// The streaming multiprocessors of the current device.
-inline int multiprocessors() {
-    static std::array<std::atomic<int>, 16> known{};
-    int device = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    const auto slot = std::size_t(device) < known.size() ? &known[std::size_t(device)] : nullptr;
-    int count       = slot != nullptr ? slot->load(std::memory_order_relaxed) : 0;
-    if (count == 0) {
-        CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device));
-        if (slot != nullptr) { slot->store(count, std::memory_order_relaxed); }
-    }
-    return count;
-}
-
 template <int M, int K, class Tile, class Output, bool Banded>
 __global__ void __launch_bounds__(Tile::kThreads, Tile::kBlocks)
     int8_product_kernel(Int8Rows x, Int8Matrix weight, Output output, int tokens) {
@@ -428,7 +413,7 @@ void int8_product(const Int8Rows& x, const Int8Matrix& weight, const Output& out
                                          std::conditional_t<Fine, Int8Ring<2, 2>, void>>;
         using Half            = Int8Tile<64, 64, 32, 32, 4, Staged::None, Int8Ring<2, 2>>;
         const int half_blocks = M / Half::kRows * (count / Half::kTokens);
-        if (Fine || half_blocks * 2 <= multiprocessors() * 3) {
+        if (Fine || half_blocks * 2 <= ops::detail::current_device_multiprocessors(80) * 3) {
             int8_product_over<M, K, Small>(x, weight, output, count, stream);
         } else {
             int8_product_over<M, K, Half>(x, weight, output, count, stream);

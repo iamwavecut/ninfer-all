@@ -647,13 +647,22 @@ int main() {
     // change of form.
     for (const int hidden : {2048, 2560, 5120}) {
         use_geometry(hidden, hidden / 8);
-        for (const int tokens : {9, 17, 63, 64, 65, 128, 129, 257}) {
-            if (hidden == 5120 && tokens > 129) { continue; }
+        for (const int tokens : {9, 17, 63, 64, 65, 97, 128, 129, 193, 257, 769}) {
+            const bool wide = hidden == 5120; // its long spans hold tiles of 192 tokens
+            if (wide ? tokens == 97 || tokens == 193 : tokens > 257) { continue; }
             const std::uint32_t seed = 8000u + hidden + tokens;
             const bool q8            = tokens != 17 && tokens != 65;
             failures += run_case(tokens, tokens != 63, tokens % 3 == 0, seed, tokens % 4 != 0,
                                  tokens % 2 == 1, q8, tokens > 64, q8 && tokens == 128);
         }
+        // The widest calls' form of the up product, which starts past 768 tokens on some cards.
+        if (hidden == 2560) { continue; }
+        const int widest = hidden == 5120 ? 769 : 513;
+        for (const unsigned coded : {kNone, kAll}) {
+            failures += run_case(widest, true, false, 8900u + hidden + coded, true, false, false,
+                                 false, false, false, coded);
+        }
+        if (hidden == 2048) { failures += run_case(widest, true, false, 8990u, true, false, true); }
     }
     // The BF16 matrices in 12 bits a value: every narrow width, both sides of the down product's
     // change of form, a prefill interior, the final mixer, the fused write/read with both
