@@ -52,17 +52,16 @@ def unpack(archive, directory, over=None):
             if path.is_absolute() or '..' in path.parts or '\\' in item.name or ':' in item.name or \
                     not (item.isdir() or item.isfile()):
                 raise ValueError('Invalid cache archive member')
-            # Snapshots restored into one directory overlap: a Windows shard that started from the
-            # aggregate still holds its copies of other shards' entries. A file at least as new as
-            # the member stays, so an old copy of a ccache manifest cannot replace the one its
-            # owner shard has since extended with the current headers' entry. The base snapshot's
-            # copy always yields: a hit in another build renews its time without the current
-            # headers' entry, so a newer time does not make it the newer manifest.
+            # Snapshots restored into one directory overlap in ccache's manifests, which gain an entry
+            # for each set of headers a source was compiled with: the larger copy stays, of equal
+            # ones the newer. The time alone does not tell, since a hit in another build renews it.
+            # The base snapshot's copy always yields: a shard, which starts without it, holds the
+            # current headers' entry alone.
             if item.isfile():
                 try:
                     existing = (directory / path).stat()
                     from_base = over is not None and over.get(item.name) == existing.st_size
-                    if existing.st_mtime >= item.mtime and not from_base:
+                    if (existing.st_size, existing.st_mtime) >= (item.size, item.mtime) and not from_base:
                         continue
                 except FileNotFoundError:
                     pass
@@ -305,7 +304,7 @@ def add_newer_shards(api, directory, family, ref, aggregate, count, work):
         base = remote.rsplit('/', 1)[0]
         try:
             item = read_manifest(local, base)
-            if not item['files'] or int(item['run_id']) <= int(aggregate['run_id']):
+            if not item['files'] or item['created_ns'] <= aggregate['created_ns']:
                 continue
             if over is None:
                 over = baseline_sizes(directory)
@@ -319,7 +318,7 @@ def restore(api, directory, family, ref, required=False, fallback_families=(), e
     """Unpack the family's snapshot of the branch, or else of master, then those of extra_refs.
 
     An extra ref is a branch whose objects this build can reuse, such as the one master merged.
-    Its snapshot is optional; where it holds the same file as the first, the newer copy stays."""
+    Its snapshot is optional; where it holds the same file as the first, unpack() keeps one."""
     directory.mkdir(parents=True, exist_ok=True)
     had_snapshots = restored = False
     with tempfile.TemporaryDirectory(dir=directory.parent) as temporary:
@@ -512,8 +511,6 @@ def main():
                              'however new (shard snapshots over the aggregate)')
     need = reader.add_mutually_exclusive_group()
     need.add_argument('--optional', action='store_true', help='Continue without an unavailable reader cache')
-    need.add_argument('--warm-start', action='store_true',
-                      help='Compile missing objects locally if the remote cache is temporarily unavailable')
     need.add_argument('--required', action='store_true')
     cleaner = actions.add_parser('prune', help='Delete caches and backups that no current build reads')
     cleaner.add_argument('--live-refs', type=Path, required=True,
@@ -562,7 +559,7 @@ def main():
         else:
             prune(api, live_refs, args.dry_run)
     except Exception as error:
-        if not optional and not (args.action == 'restore' and args.warm_start and hf_client.unavailable(error)):
+        if not optional:
             raise
         print(f'::warning::Native cache unavailable ({hf_client.error_label(error)}). '
               'Compiling missing objects locally.', flush=True)

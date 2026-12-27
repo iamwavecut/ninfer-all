@@ -25,7 +25,7 @@ def merged_pr_tips(commit):
 
 
 def ci_scopes(paths):
-    return {key: value for key, value in classify(paths).items() if key not in ('native', 'objects')}
+    return {key: value for key, value in classify(paths).items() if key != 'native'}
 
 
 def direct_paths(before, after, paths):

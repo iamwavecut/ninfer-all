@@ -7,7 +7,7 @@ import re
 import subprocess
 import sys
 
-SCOPES = ('objects', 'changed', 'native', 'calculator', 'host', 'includes', 'linux_scripts', 'linux_runtime', 'python', 'docker', 'release_tools')
+SCOPES = ('changed', 'native', 'calculator', 'host', 'includes', 'linux_scripts', 'linux_runtime', 'python', 'docker', 'release_tools')
 COMPILER_INPUTS = {
     '.github/scripts/linux-toolchain.sh', '.github/linux-toolchain/CMakeLists.txt',
     '.github/linux-toolchain/Dockerfile', 'CMakeLists.txt', 'CMakePresets.json', '.gitmodules', 'vcpkg.json', 'scripts/fetch-webui.sh',
@@ -29,25 +29,10 @@ RUNTIME_INPUTS = LAUNCH_INPUTS | {
     'scripts/nvidia-application-profile.json', '.github/scripts/fetch-cuda-license.py',
 }
 
-# Compiler-seconds, before parallelism. Host weights come from Ninja logs. An unmeasured
-# file costs the median of those samples. A small change is cheaper in the four link jobs.
-HOST_WEIGHTS = json.loads(Path(__file__).with_name('host-weights.json').read_text())
-DEFAULT_HOST_SECONDS = sorted(HOST_WEIGHTS.values())[len(HOST_WEIGHTS) // 2]
-# object-weights.py lists expensive CUDA units in Ninja output coordinates. Use the
-# slower platform for the shared matrix and the weight table's cutoff for other units.
-CUDA_WEIGHTS = {}
-for platform in json.loads(Path(__file__).with_name('object-weights.json').read_text()).values():
-    for output, seconds in platform.items():
-        source = re.sub(r'CMakeFiles/[^/]+[.]dir/', '', output)
-        CUDA_WEIGHTS[source] = max(CUDA_WEIGHTS.get(source, 0), seconds)
-DEFAULT_CUDA_SECONDS = 120
-PACKAGE_SECONDS = 480
-FULL_SHARDS = 8
 # The check of all 1,850 translation units takes 25 minutes on one four-core runner, a third nine.
 FULL_MSVC_SHARDS = 3
 MSVC_SHARD_UNITS = 500
 PRODUCT_ROOTS = ('src/', 'include/', 'apps/', 'third_party/', 'cmake/')
-SOURCE_ROOTS = (*PRODUCT_ROOTS, 'bench/inference/')
 CI_ROOTS = (*PRODUCT_ROOTS, 'tests/', 'bench/', 'tools/')
 CUDA_SOURCES = ('.cu', '.cuh', '.cu.in')
 HOST_UNITS = ('.cpp', '.cc', '.c', '.cpp.in')
@@ -61,7 +46,7 @@ HOST_DATA = {
 }
 
 
-def include_lines(roots=SOURCE_ROOTS, checkout='.'):
+def include_lines(roots=CI_ROOTS, checkout='.'):
     """Every #include line of the checkout's sources as (path, included name)."""
     result = subprocess.run(
         ['git', '-C', str(checkout), 'grep', '-zE', r'^[[:space:]]*#[[:space:]]*include[[:space:]]*["<]', '--', *roots],
@@ -75,8 +60,8 @@ def include_lines(roots=SOURCE_ROOTS, checkout='.'):
 
 
 def reached_sources(paths, includes):
-    """The files `paths` names and every file that includes one of them, directly or not, each with
-    the files that include it. An include names a file by its last components."""
+    """The files `paths` names and every file that includes one of them, directly or not. An include
+    names a file by its last components."""
     includers = {}
     for path, name in includes:
         relative = posixpath.normpath(posixpath.join(posixpath.dirname(path), name))
@@ -84,45 +69,14 @@ def reached_sources(paths, includes):
             name = name[3:]
         for target in (relative, name):
             includers.setdefault(posixpath.basename(target), set()).add((target, path))
-    reached, pending = {}, list(paths)
+    reached, pending = set(), list(paths)
     while pending:
         path = pending.pop()
         if path not in reached:
-            reached[path] = [includer for target, includer in includers.get(posixpath.basename(path), ())
-                             if path == target or path.endswith('/' + target)]
-            pending.extend(reached[path])
+            reached.add(path)
+            pending.extend(includer for target, includer in includers.get(posixpath.basename(path), ())
+                           if path == target or path.endswith('/' + target))
     return reached
-
-
-def object_shards(paths, includes):
-    """Estimate work from transitive includes. The final job always builds every release target."""
-    changed = []
-    for path in paths:
-        if path.endswith('.md') or path in RUNTIME_INPUTS:
-            continue
-        path = HOST_DATA.get(path, path)
-        if path in COMPILER_INPUTS or path.startswith(('cmake/', 'third_party/')):
-            return FULL_SHARDS
-        if not path.startswith(SOURCE_ROOTS):
-            continue
-        if not path.endswith((*CUDA_SOURCES, *HOST_UNITS, '.h', '.hpp')):
-            if path.startswith(('bench/', 'tools/')) and not path.endswith('/CMakeLists.txt'):
-                continue
-            return FULL_SHARDS
-        changed.append(path)
-    reached = reached_sources(changed, includes)
-    # A template or an unresolved CUDA header can generate many translation units.
-    if any(path.endswith('.cu.in') or (path.endswith('.cuh') and not users)
-           for path, users in reached.items()):
-        return FULL_SHARDS
-    seconds = sum(HOST_WEIGHTS.get(path, DEFAULT_HOST_SECONDS)
-                  for path in reached if path.endswith(HOST_UNITS))
-    seconds += sum(CUDA_WEIGHTS.get(path, DEFAULT_CUDA_SECONDS)
-                   for path in reached if path.endswith('.cu'))
-    for count in (1, 2, 4):
-        if seconds <= PACKAGE_SECONDS * count:
-            return 0 if count == 1 else count
-    return FULL_SHARDS
 
 
 def reaches_every_unit(path):
@@ -180,13 +134,8 @@ if __name__ == '__main__':
         result = dict.fromkeys(SCOPES, True)
     else:
         result = classify(paths)
-    count = FULL_SHARDS if '--force' in sys.argv else (
-        object_shards(paths, include_lines()) if result['native'] else 0)
-    result['objects'] = count > 0
     msvc = FULL_MSVC_SHARDS if '--force' in sys.argv else (
-        msvc_shards(paths, include_lines(CI_ROOTS)) if result['host'] else 1)
+        msvc_shards(paths, include_lines()) if result['host'] else 1)
     print('msvc_shards=' + json.dumps([f'{index}/{msvc}' for index in range(1, msvc + 1)]))
-    print(f'shard_count={count}')
-    print(f'shards={json.dumps(list(range(max(1, count))))}')
     for key, value in result.items():
         print(f'{key}={str(value).lower()}')

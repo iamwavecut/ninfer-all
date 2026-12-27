@@ -1,0 +1,138 @@
+name: Native package of one CUDA Toolkit
+
+# The jobs of one platform and Toolkit in a release. The first takes what the compiler cache holds,
+# compiles a small rest itself, links and packages. A rest of more than a quarter of an hour goes to
+# object jobs, up to eight, and the package job starts again from what they compiled
+# (.github/scripts/build-object-shard.py). No Toolkit waits for the other one's jobs.
+on:
+  workflow_call:
+    inputs:
+      platform:
+        description: linux or windows
+        type: string
+        required: true
+      cuda:
+        type: string
+        required: true
+      archs:
+        type: string
+        required: true
+      packages:
+        description: "Windows: the installer's components, as a JSON list"
+        type: string
+        default: '[]'
+      image:
+        description: "Linux: the build container"
+        type: string
+        default: debian:13-slim
+      rented:
+        description: "Linux: the temporary runner compiles everything in the first job"
+        type: boolean
+        default: false
+      parallel:
+        description: Object jobs that run at once
+        type: number
+        default: 8
+      version:
+        type: string
+        default: ''
+    secrets:
+      HF_BUILD_CACHE_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  linux:
+    if: inputs.platform == 'linux'
+    uses: ./.github/workflows/native-linux.yml
+    with:
+      cuda: ${{ inputs.cuda }}
+      archs: ${{ inputs.archs }}
+      image: ${{ inputs.image }}
+      runner: ${{ inputs.rented && 'ninfer-native-debian13' || 'ubuntu-24.04' }}
+      jobs: ${{ inputs.rented && 32 || 4 }}
+      divide: ${{ !inputs.rented }}
+      version: ${{ inputs.version }}
+    secrets:
+      HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
+
+  linux-objects:
+    needs: linux
+    if: needs.linux.outputs.shards
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.parallel }}
+      matrix:
+        shard: ${{ fromJSON(needs.linux.outputs.shards) }}
+    uses: ./.github/workflows/native-linux.yml
+    with:
+      cuda: ${{ inputs.cuda }}
+      archs: ${{ inputs.archs }}
+      image: ${{ inputs.image }}
+      phase: objects
+      shard: ${{ matrix.shard }}
+      count: ${{ fromJSON(needs.linux.outputs.count) }}
+      version: ${{ inputs.version }}
+    secrets:
+      HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
+
+  linux-package:
+    needs: [linux, linux-objects]
+    uses: ./.github/workflows/native-linux.yml
+    with:
+      cuda: ${{ inputs.cuda }}
+      archs: ${{ inputs.archs }}
+      image: ${{ inputs.image }}
+      phase: package
+      count: ${{ fromJSON(needs.linux.outputs.count) }}
+      version: ${{ inputs.version }}
+    secrets:
+      HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
+
+  windows:
+    if: inputs.platform == 'windows'
+    uses: ./.github/workflows/native-windows.yml
+    with:
+      cuda: ${{ inputs.cuda }}
+      archs: ${{ inputs.archs }}
+      packages: ${{ inputs.packages }}
+      divide: true
+      version: ${{ inputs.version }}
+    secrets:
+      HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
+
+  windows-objects:
+    needs: windows
+    if: needs.windows.outputs.shards
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.parallel }}
+      matrix:
+        shard: ${{ fromJSON(needs.windows.outputs.shards) }}
+    uses: ./.github/workflows/native-windows.yml
+    with:
+      cuda: ${{ inputs.cuda }}
+      archs: ${{ inputs.archs }}
+      packages: ${{ inputs.packages }}
+      phase: objects
+      shard: ${{ matrix.shard }}
+      count: ${{ fromJSON(needs.windows.outputs.count) }}
+      version: ${{ inputs.version }}
+    secrets:
+      HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
+
+  windows-package:
+    needs: [windows, windows-objects]
+    uses: ./.github/workflows/native-windows.yml
+    with:
+      cuda: ${{ inputs.cuda }}
+      archs: ${{ inputs.archs }}
+      packages: ${{ inputs.packages }}
+      phase: package
+      count: ${{ fromJSON(needs.windows.outputs.count) }}
+      version: ${{ inputs.version }}
+    secrets:
+      HF_BUILD_CACHE_TOKEN: ${{ secrets.HF_BUILD_CACHE_TOKEN }}
