@@ -50,7 +50,7 @@ It bypasses requests, scheduling, continuations and cache replicas. Only scoring
 
 Flash-Next and Qwen4, Gemma 4, Flint, Mistral 5 Nano, Muse Glimmer, Hy4-Flash, DeepSeek and Inkling use
 specialized cores.
-Flint, [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html),
+[Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html), Flint, [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html),
 [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html),
 [Hy4-Flash](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html),
 [DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html) and

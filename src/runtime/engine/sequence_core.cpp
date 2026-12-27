@@ -3,6 +3,7 @@
 #include "runtime/engine/muse_glimmer_core.h"
 #include "runtime/engine/deepseek_v41_core.h"
 #include "runtime/engine/flint_core.h"
+#include "runtime/engine/gemma4_core.h"
 #include "runtime/engine/hy4_flash_core.h"
 #include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/kv_page_pool.h"
@@ -98,6 +99,16 @@ std::uint64_t image_key(const models::qwen3_5::VisionItem& item) {
     mix(std::uint64_t(item.grid.height));
     mix(std::uint64_t(item.grid.width));
     return key;
+}
+
+// The key of one of an item's media units: the instance's own (Instance::unit_key), or the item's.
+template <class Instance>
+std::uint64_t media_key(const models::qwen3_5::VisionItem& item, std::size_t unit) {
+    if constexpr (requires { Instance::unit_key(item, unit); }) {
+        return Instance::unit_key(item, unit);
+    } else {
+        return image_key(item);
+    }
 }
 
 bool request_error(const std::exception_ptr& error) {
@@ -390,7 +401,7 @@ struct SequenceCore<Instance>::Impl {
     using Store =
         ContextImageStore<typename Instance::Image, typename ImageCodecOf<Instance>::type>;
     Store store;
-    // Each sequence\'s host pages that its state still holds (--host-cache-sharing).
+    // Each sequence's host pages that its state still holds (--host-cache-sharing).
     std::vector<typename Store::Lineage> lineages;
     // The host images' budget bytes that could not be pinned at startup (pin_reserve).
     std::uint64_t host_refused = 0;
@@ -482,10 +493,15 @@ struct SequenceCore<Instance>::Impl {
             }
         }
         if (reuse_prefixes) {
-            // The host tier's budget, sized here once the weights are loaded when it is
-            // automatic, and pinned now in whole pages.
+            // The host tier's budget, sized here once the weights and a vision tower are loaded
+            // when it is automatic, and pinned now in whole pages.
             const ContextCacheOptions& cache = options.context_cache;
-            const ContextCacheOptions sized  = resolve_auto_host_cache_now(cache, 0U, device);
+            const std::uint64_t media_bytes =
+                options.enable_vision
+                    ? std::uint64_t(options.media_cache_bytes) + options.media_live_bytes
+                    : 0U;
+            const ContextCacheOptions sized =
+                resolve_auto_host_cache_now(cache, media_bytes, device);
             const std::uint64_t budget =
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
             auto* executor            = i.executor.get();
@@ -1540,7 +1556,7 @@ struct SequenceCore<Instance>::Impl {
     // The tokens of the prompt step that begins at position `from`.
     [[nodiscard]] std::uint32_t prompt_step_tokens(const Request& r, std::uint32_t from) const {
         std::uint32_t step = instance.executor->prompt_step();
-        if constexpr (kCarriesImages && !kImagesInSpans) {
+        if constexpr (kReadsMedia && !kImagesInSpans) {
             const std::uint32_t chunk = instance.executor->options().prefill_chunk;
             if (step > chunk &&
                 std::any_of(r.media.begin(), r.media.end(), [&](const MediaMark& mark) {
@@ -1549,7 +1565,15 @@ struct SequenceCore<Instance>::Impl {
                 step = chunk;
             }
         }
-        return std::min(step, prefill_state_at(r, from) - from);
+        std::uint32_t end = from + std::min(step, prefill_state_at(r, from) - from);
+        if constexpr (kWholeUnits) {
+            for (const MediaMark& mark : r.media) {
+                if (from < mark.begin && mark.begin < end && end < mark.begin + mark.count) {
+                    end = mark.begin;
+                }
+            }
+        }
+        return end - from;
     }
 
     // The next position past `from` whose state is kept (anchor, shared prefix checkpoint, or
@@ -1571,7 +1595,11 @@ struct SequenceCore<Instance>::Impl {
     void forward(Request& r, std::span<const TokenId> chunk, std::uint32_t logit_rows,
                  std::uint32_t state_at) {
         auto& executor = *instance.executor;
-        if constexpr (requires { typename Instance::NextPromptCall; }) {
+        if constexpr (kWholeUnits) {
+            r.vision_seconds += instance.forward_units(
+                r.slot, models::qwen3_5::PreparedPromptAccess::view(r.prompt), r.prefilled, chunk,
+                logit_rows, state_at, encoded_media);
+        } else if constexpr (requires { typename Instance::NextPromptCall; }) {
             const auto end      = r.prefilled + static_cast<std::uint32_t>(chunk.size());
             const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
             typename Instance::NextPromptCall next;
@@ -1598,6 +1626,9 @@ struct SequenceCore<Instance>::Impl {
     // (Executor::encode_image). Without it, an executor that reads images encodes a prompt's own
     // (Executor::set_media).
     static constexpr bool kCarriesImages = requires { typename Instance::ImageRows; };
+    // Whether the instance runs the prompt steps with their media units, each whole in one step.
+    static constexpr bool kWholeUnits = requires { &Instance::forward_units; };
+    static constexpr bool kReadsMedia = kCarriesImages || kWholeUnits;
 
     // A flag for each prompt position in [begin, end) that an image takes; none where no image
     // takes any.
@@ -2007,8 +2038,10 @@ struct SequenceCore<Instance>::Impl {
         // beside it: the sequence keeps the chunk's rows and the branches run from its end.
         std::vector<TokenId> branch_tokens;
         std::vector<std::uint32_t> lengths;
-        if (r.branches && r.prefilled + n == prompt_n && n < executor.options().prefill_chunk) {
-            next_branches(r, executor.options().prefill_chunk - n, branch_tokens, lengths);
+        if constexpr (kBranchesBesidePrompt) {
+            if (r.branches && r.prefilled + n == prompt_n && n < executor.options().prefill_chunk) {
+                next_branches(r, executor.options().prefill_chunk - n, branch_tokens, lengths);
+            }
         }
         if (r.scores_prompt) {
             // Every token of a scored prompt's step leaves its logits; the last one's at the
@@ -2025,11 +2058,18 @@ struct SequenceCore<Instance>::Impl {
             forward(r, chunk, r.prefilled + n < prompt_n ? 0U : 1U,
                     prefill_state_at(r, r.prefilled));
             NINFER_CUDA_STAGE("prefill");
-        } else {
+        } else if constexpr (kBranchesBesidePrompt) {
             executor.forward_prompt_branches(r.slot, chunk, branch_tokens, lengths);
         }
         end_prefill(request, n, 0, 1, lengths);
     }
+
+    // Whether a branched read's first branches run in the pass of its prompt's last chunk.
+    static constexpr bool kBranchesBesidePrompt =
+        requires(typename Instance::Executor& executor, std::span<const TokenId> tokens,
+                 std::span<const std::uint32_t> lengths) {
+            executor.forward_prompt_branches(0U, tokens, tokens, lengths);
+        };
 
     // The records of the prompt tokens that the `n` logits columns of a scored prompt's step
     // predict, before end_prefill() counts the step: column j predicts token r.prefilled + j + 1
@@ -2058,7 +2098,7 @@ struct SequenceCore<Instance>::Impl {
     // A prompt without branches, whose step may share a pass with other prompts', which carries no
     // images. A scored prompt runs alone: its steps keep a column per token.
     [[nodiscard]] static bool plain_prompt(const Request& r) {
-        return !r.branches && !r.scores_prompt && !(kCarriesImages && !r.media.empty());
+        return !r.branches && !r.scores_prompt && !(kReadsMedia && !r.media.empty());
     }
 
     // A prompt step of `lead` that also takes the steps of other plain prompts that are prefilling,
@@ -2491,8 +2531,8 @@ struct SequenceCore<Instance>::Impl {
             bytes, cudaMemcpyDeviceToDevice, instance.executor->head_stream()));
         r.words_fed     = slots[r.slot].fed.size() + (committed ? 0 : 1) + index;
         r.words_purpose = draws.purpose;
-        // An executor that keeps no rings keeps the state where the hold begins (or will, when
-        // the round commits).
+        // An executor whose rings do not reach back keeps the state where the hold begins (or will,
+        // when the round commits), or the rows that later steps overwrite.
         if constexpr (requires { instance.executor->hold(r.slot, 0u); }) {
             instance.executor->hold(r.slot, static_cast<std::uint32_t>(*r.words_fed));
         }
@@ -2623,6 +2663,17 @@ struct SequenceCore<Instance>::Impl {
             std::lock_guard lock(stats_mutex);
             stats.committed_decode_tokens += accepted;
         }
+        // The holds that ended in this round, then those that begin in it. A rewind to a banned
+        // word's hold of an earlier round reports no stop hold: one that began before that hold
+        // stays (complete_words_rewind).
+        const bool replay = decision.bad_words_rewind && !decision.bad_words_hold_after;
+        if (!decision.finished() && !decision.stop_hold_alive && !replay) { r.hold_fed.reset(); }
+        if (!decision.bad_words_hold_alive) { r.words_fed.reset(); }
+        if constexpr (requires { instance.executor->release_hold(r.slot); }) {
+            if (!decision.finished() && !r.hold_fed && !r.words_fed) {
+                instance.executor->release_hold(r.slot);
+            }
+        }
         // The match of a stop string began at accepted token `stop_hold_after`: the sequence had
         // read, or will have once the round commits, this many tokens before it.
         const bool stop_begins =
@@ -2630,13 +2681,12 @@ struct SequenceCore<Instance>::Impl {
         if (stop_begins) {
             r.hold_fed = slots[r.slot].fed.size() + (committed ? 0 : 1) + *decision.stop_hold_after;
         }
-        if (!decision.bad_words_hold_alive) { r.words_fed.reset(); }
         if (decision.bad_words_hold_after) {
             keep_words_hold(r, *decision.bad_words_hold_after, committed, draws);
         }
-        // An executor that keeps no rings keeps the state there, one a sequence: a banned word's
-        // hold, which the request may have to return to, goes before a stop string's, which only a
-        // later prompt resumes from.
+        // An executor whose rings do not reach back keeps the state there, or the rows that the
+        // steps from there overwrite, one hold a sequence: a banned word's, which the request may
+        // have to return to, goes before a stop string's, which only a later prompt resumes from.
         if constexpr (requires { instance.executor->hold(r.slot, 0u); }) {
             if (stop_begins && reuse_prefixes && !r.words_fed &&
                 !(committed && decision.finished())) {
@@ -3888,7 +3938,7 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
     {
         const auto& data     = models::qwen3_5::PreparedPromptAccess::view(prompt);
         const auto& identity = data.identity;
-        if constexpr (Impl::kCarriesImages) {
+        if constexpr (Impl::kReadsMedia) {
             if (data.has_media() && !impl_->instance.executor->vision()) {
                 throw std::invalid_argument("Vision is disabled for this Engine");
             }
@@ -3907,10 +3957,11 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
         // A token-only match cannot tell the pixels behind two image grids apart: a prefix with
         // images matches where the same images (MediaMark::key) fill the same spans.
         for (const auto& item : data.vision_items) {
-            for (const auto& span : item.token_spans) {
+            for (std::size_t unit = 0; unit < item.token_spans.size(); ++unit) {
+                const auto& span = item.token_spans[unit];
                 request->media.push_back(MediaMark{.begin = std::uint32_t(span.begin),
                                                    .count = std::uint32_t(span.count),
-                                                   .key   = image_key(item)});
+                                                   .key   = media_key<Instance>(item, unit)});
             }
         }
         std::sort(request->media.begin(), request->media.end(),
@@ -4159,7 +4210,9 @@ MemorySummary SequenceCore<Instance>::memory_summary() const {
         memory.drafter_bytes;
     out.available_after_weights_bytes = impl_->instance.free_after_weights;
     out.available_after_startup_bytes = impl_->instance.free_after_startup;
-    if constexpr (requires { memory.vision_encode_bytes; }) {
+    if constexpr (requires { impl_->instance.vision_memory(memory); }) {
+        out.vision_workspace = impl_->instance.vision_memory(memory);
+    } else if constexpr (requires { memory.vision_encode_bytes; }) {
         if (memory.vision_encode_bytes) {
             VisionWorkspaceMemorySummary vision{
                 .aggregate_prompt_tokens = impl_->max_context,
@@ -4204,6 +4257,7 @@ bool SequenceCore<Instance>::has_failed() const {
 
 template class SequenceCore<DeepSeekV41Instance>;
 template class SequenceCore<FlintInstance>;
+template class SequenceCore<Gemma4Instance>;
 template class SequenceCore<Hy4FlashInstance>;
 template class SequenceCore<Inkling2Instance>;
 template class SequenceCore<Mistral5Instance>;

@@ -1466,7 +1466,10 @@ struct Executor::Impl {
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
                std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
                std::span<const ops::SamplingConfig> samplers = {}) {
-        if (!spine) { throw std::logic_error("gemma4: an executor without a DSpine drafter"); }
+        if (!spine) {
+            draft_chain(sequences, anchors, k, drafts, confidence, samplers);
+            return;
+        }
         std::vector<std::uint32_t> lanes, at;
         for (std::size_t j = 0; j < sequences.size(); ++j) {
             const std::uint32_t s = sequences[j];
@@ -3565,51 +3568,17 @@ struct Executor::Impl {
         verify_widths.clear();
     }
 
-    void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
-               std::span<std::int32_t> out, std::uint32_t steps,
-               std::span<const ops::SamplingConfig> configs = {},
-               std::span<const std::int32_t> lengths = {}, std::span<std::uint32_t> extents = {},
-               std::span<float> probabilities = {}) {
+    // The assistant's drafts (Executor::draft).
+    void draft_chain(std::span<const std::uint32_t> sequences,
+                     std::span<const std::int32_t> anchors, std::uint32_t steps,
+                     std::span<std::int32_t> out, std::span<float> confidence,
+                     std::span<const ops::SamplingConfig> samplers) {
         const int n = int(sequences.size());
         if (!drafting() || n <= 0 || n > gguf::kMaxVectorColumns ||
             anchors.size() != sequences.size() || steps < 1 || steps > options.draft_tokens ||
-            out.size() < std::size_t(n) * steps ||
-            (!extents.empty() && extents.size() != sequences.size()) ||
-            (!probabilities.empty() && (options.shared_rows == 0 || extents.empty() ||
-                                        probabilities.size() < std::size_t(n) * steps)) ||
-            (!configs.empty() &&
-             (configs.size() != sequences.size() || lengths.size() != sequences.size()))) {
+            out.size() < std::size_t(n) * steps || confidence.size() < std::size_t(n) * steps ||
+            (!samplers.empty() && samplers.size() != sequences.size())) {
             throw std::invalid_argument("gemma4 draft: invalid call");
-        }
-        // Sampled only when a row samples: an all-greedy chain keeps the argmax graphs.
-        const bool sampled = options.sampled_drafts &&
-                             std::any_of(configs.begin(), configs.end(),
-                                         [](const ops::SamplingConfig& c) {
-                                             return c.temperature > 0.0F;
-                                         });
-        if (sampled) {
-            auto* host_configs = static_cast<ops::SamplingConfig*>(h_draft_sampling->data());
-            auto* host_keys    = reinterpret_cast<std::int32_t*>(
-                static_cast<std::byte*>(h_draft_sampling->data()) +
-                gguf::kMaxVectorColumns * sizeof(ops::SamplingConfig));
-            for (int j = 0; j < n; ++j) {
-                ops::SamplingConfig c   = configs[j];
-                c.presence_penalty      = 0.0F;
-                c.frequency_penalty     = 0.0F;
-                c.token_counts          = nullptr;
-                c.token_mask            = nullptr;
-                c.token_mask_stride     = 0;
-                c.non_finite_token      = 0;
-                host_configs[j]         = c;
-                for (std::uint32_t i = 0; i < steps; ++i) {
-                    host_keys[i * n + j] = lengths[j] + std::int32_t(i) + 1;
-                }
-            }
-            CUDA_CHECK(cudaMemcpyAsync(d_draft_configs.p, host_configs,
-                                       std::size_t(n) * sizeof(ops::SamplingConfig),
-                                       cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(d_draft_keys.p, host_keys, std::size_t(n) * steps * 4,
-                                       cudaMemcpyHostToDevice, stream));
         }
         std::vector<std::int32_t> pos(n), seq(n), keys(n);
         for (int j = 0; j < n; ++j) {
@@ -3622,14 +3591,41 @@ struct Executor::Impl {
             keys[j] = std::int32_t(positions[s]) - 1;
             seq[j]  = std::int32_t(s);
         }
+        // Sampled only when a row samples: an all-greedy chain keeps the argmax graphs. Draft i is
+        // drawn with the key of the verification column that draws the target's token there.
+        const bool sampled =
+            options.sampled_drafts &&
+            std::any_of(samplers.begin(), samplers.end(),
+                        [](const ops::SamplingConfig& c) { return c.temperature > 0.0F; });
+        if (sampled) {
+            auto* host_configs = static_cast<ops::SamplingConfig*>(h_draft_sampling->data());
+            auto* host_keys    = reinterpret_cast<std::int32_t*>(
+                static_cast<std::byte*>(h_draft_sampling->data()) +
+                gguf::kMaxVectorColumns * sizeof(ops::SamplingConfig));
+            for (int j = 0; j < n; ++j) {
+                ops::SamplingConfig c   = samplers[j];
+                c.presence_penalty      = 0.0F;
+                c.frequency_penalty     = 0.0F;
+                c.token_counts          = nullptr;
+                c.token_mask            = nullptr;
+                c.token_mask_stride     = 0;
+                c.non_finite_token      = 0;
+                host_configs[j]         = c;
+                for (std::uint32_t i = 0; i < steps; ++i) {
+                    host_keys[i * n + j] = pos[j] + std::int32_t(i) + 1;
+                }
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_draft_configs.p, host_configs,
+                                       std::size_t(n) * sizeof(ops::SamplingConfig),
+                                       cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_draft_keys.p, host_keys, std::size_t(n) * steps * 4,
+                                       cudaMemcpyHostToDevice, stream));
+        }
         stage(anchors, pos, seq, keys);
-        // The chain's first `scored` drafts are scored: all of them for their probabilities, else
-        // those the floor may end the chain at.
-        const bool floored = options.draft_min_p > 0 && !extents.empty() && steps > 1;
-        const int scored   = !probabilities.empty() ? int(steps) : floored ? int(steps) - 1 : 0;
-        const float floor  = floored ? std::log(options.draft_min_p) : 0.0F;
-        const std::uint32_t key = std::uint32_t(!probabilities.empty()) << 18 |
-                                  std::uint32_t(floored) << 17 | std::uint32_t(sampled) << 16 |
+        const bool scored       = scores_drafts();
+        const bool floored      = options.draft_min_p > 0 && steps > 1;
+        const float floor       = floored ? std::log(options.draft_min_p) : 0.0F;
+        const std::uint32_t key = std::uint32_t(floored) << 17 | std::uint32_t(sampled) << 16 |
                                   std::uint32_t(n) << 8 | steps;
         // A single-device chain for one row can skip each successor without a host round trip.
         // Capture each successor before the parent capture begins. Eager, multi-row and divided
@@ -3659,40 +3655,34 @@ struct Executor::Impl {
         auto* host = static_cast<std::int32_t*>(h_drafts->data());
         CUDA_CHECK(cudaMemcpyAsync(host, d_drafts.p, std::size_t(n) * steps * 4,
                                    cudaMemcpyDeviceToHost, stream));
-        const float* confidence = nullptr;
-        if (scored != 0) {
+        const float* logprobs = nullptr;
+        if (scored) {
             CUDA_CHECK(cudaMemcpyAsync(host_draft_logprobs->data(), draft_logprobs.p,
-                                       std::size_t(n) * scored * sizeof(float),
+                                       std::size_t(n) * steps * sizeof(float),
                                        cudaMemcpyDeviceToHost, stream));
-            confidence = static_cast<const float*>(host_draft_logprobs->data());
+            logprobs = static_cast<const float*>(host_draft_logprobs->data());
         }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         for (int j = 0; j < n; ++j) {
-            std::uint32_t length = steps;
-            if (floored) {
-                for (std::uint32_t i = 0; i + 1 < steps; ++i) {
-                    const float p = confidence[i * n + j];
-                    if (!std::isfinite(p) || p <= floor) {
-                        length = i + 1;
-                        break;
-                    }
-                }
-            }
-            if (!extents.empty()) { extents[j] = length; }
+            bool ended = false;
             for (std::uint32_t i = 0; i < steps; ++i) {
-                out[j * steps + i] = i < length ? host[i * n + j] : 0;
-                if (!probabilities.empty()) {
-                    const float p = i < length ? std::exp(confidence[i * n + j]) : 0.0F;
-                    probabilities[j * steps + i] = std::isfinite(p) ? p : 0.0F;
-                }
+                out[j * steps + i]        = ended ? 0 : host[i * n + j];
+                confidence[j * steps + i] = ended ? 0.0F : 1.0F;
+                if (ended || !scored) { continue; }
+                const float p = logprobs[i * n + j];
+                // The graphs end a chain by its log probability: the draft that ended it is at the
+                // floor for the caller too, whichever way its exponential rounds.
+                ended                   = floored && (!std::isfinite(p) || p <= floor);
+                const float probability = std::isfinite(p) ? std::exp(p) : 0.0F;
+                confidence[j * steps + i] =
+                    ended ? std::min(probability, options.draft_min_p) : probability;
             }
         }
     }
 
     // The assistant's chain over n rows: anchors, positions, sequences and key limits staged, and
-    // for a `sampled` chain its configs and keys. The first `scored` drafts leave their log
-    // probabilities.
-    void draft_body(int n, int steps, bool sampled, int scored, int first_step, int past_step) {
+    // for a `sampled` chain its configs and keys. `scored` drafts leave their log probabilities.
+    void draft_body(int n, int steps, bool sampled, bool scored, int first_step, int past_step) {
         workspace->reset();
         auto scope        = workspace->scope();
         const int a       = draft_hidden;
@@ -3744,7 +3734,7 @@ struct Executor::Impl {
             const Tensor logits(draft_logits, DType::BF16, {vocab, n});
             Tensor tokens(drafted, DType::I32, {n});
             Tensor logprobs;
-            if (step < scored) {
+            if (scored) {
                 logprobs = Tensor(static_cast<float*>(draft_logprobs.p) + step * n, DType::FP32, {n});
             }
             if (sampled) {
@@ -3909,15 +3899,13 @@ struct Executor::Impl {
             // The assistant's (a greedy and a sampled chain) and the verification's kernels,
             // eagerly.
             const std::uint32_t s = 0;
+            const std::int32_t anchor = 2;
             std::vector<std::int32_t> drafts(options.draft_tokens);
-            std::uint32_t extent;
-            draft({&s, 1}, std::vector<std::int32_t>{2}, drafts, options.draft_tokens, {}, {},
-                  {&extent, 1});
+            std::vector<float> confidence(options.draft_tokens);
+            draft({&s, 1}, {&anchor, 1}, options.draft_tokens, drafts, confidence);
             ops::SamplingConfig sampler;
-            sampler.temperature       = 1.0F;
-            const std::int32_t length = std::int32_t(positions[s]);
-            draft({&s, 1}, std::vector<std::int32_t>{2}, drafts, options.draft_tokens, {&sampler, 1},
-                  {&length, 1}, {&extent, 1});
+            sampler.temperature = 1.0F;
+            draft({&s, 1}, {&anchor, 1}, options.draft_tokens, drafts, confidence, {&sampler, 1});
             std::vector<std::int32_t> tokens(verify_drafts + 1, 2);
             verify({&s, 1}, tokens);
             const std::uint32_t one = 1;
@@ -4205,12 +4193,14 @@ struct Executor::Impl {
         return true;
     }
 
-    std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t position, bool held) const {
-        if (position < ring_floor.at(sequence) || position > positions.at(sequence)) { return 0; }
+    std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t position) const {
+        const std::uint32_t at = positions.at(sequence);
+        if (position < ring_floor.at(sequence) || position > at) { return 0; }
         const std::int64_t slack = std::int64_t(ring) - std::int64_t(config.sliding_window) -
                                    std::int64_t(verify_drafts);
         std::uint32_t reach = slack > 0 ? std::uint32_t(slack) : 0;
-        const std::uint32_t base = held ? position : hold_base[sequence];
+        const std::uint32_t base =
+            hold_base[sequence] == kNoHold && position == at ? position : hold_base[sequence];
         if (hold_rows != 0 && base != kNoHold && position >= base &&
             position - base < hold_rows) {
             reach = std::max(reach, base + hold_rows - position);
@@ -4219,9 +4209,12 @@ struct Executor::Impl {
     }
 
     // The sequence may return to its current position (rewind()) for its next kHoldRows decode
-    // steps; release_hold() ends that.
-    void hold(std::uint32_t sequence) {
-        if (hold_rows != 0) { hold_base.at(sequence) = positions.at(sequence); }
+    // steps, or an earlier hold's; release_hold() ends that.
+    void hold(std::uint32_t sequence, std::uint32_t position) {
+        if (hold_rows != 0 && hold_base.at(sequence) == kNoHold &&
+            position == positions.at(sequence)) {
+            hold_base[sequence] = position;
+        }
     }
     void release_hold(std::uint32_t sequence) { hold_base.at(sequence) = kNoHold; }
 };
@@ -4235,19 +4228,34 @@ const ExecutorOptions& Executor::options() const noexcept { return impl_->option
 
 ExecutorMemory Executor::memory() const noexcept {
     const auto& tower = impl_->vision;
-    return ExecutorMemory{.kv_bytes            = impl_->kv_bytes,
-                          .kv_backed_bytes     = impl_->kv_backed.load(std::memory_order_relaxed),
-                          .kv_grows            = impl_->growing,
-                          .kv_pages          = impl_->pages ? impl_->pages->pages() : 0,
-                          .kv_page_bytes     = impl_->pages ? impl_->pages->page_bytes() : 0,
-                          .kv_page_positions = impl_->pages ? impl_->pages->positions(0) : 0,
-                          .workspace_bytes     = impl_->workspace_bytes + impl_->mask_full.bytes,
-                          .vision_encode_bytes = tower ? tower->workspace_bytes() : 0,
-                          .vision_owned_bytes  = tower ? tower->owned_bytes() : 0,
-                          .dspine_bytes        = impl_->spine ? impl_->spine->device_bytes() +
-                                                                    impl_->spine_embed.bytes
-                                                              : 0,
-                          .experts = impl_->delivery ? impl_->delivery->memory() : ExpertDeliveryMemory{}};
+    return ExecutorMemory{
+        .kv_bytes            = impl_->kv_bytes,
+        .kv_backed_bytes     = impl_->kv_backed.load(std::memory_order_relaxed),
+        .kv_grows            = impl_->growing,
+        .kv_pages            = impl_->pages ? impl_->pages->pages() : 0,
+        .kv_page_bytes       = impl_->pages ? impl_->pages->page_bytes() : 0,
+        .kv_page_positions   = impl_->pages ? impl_->pages->positions(0) : 0,
+        .workspace_bytes     = impl_->workspace_bytes + impl_->mask_full.bytes,
+        .vision_encode_bytes = tower ? tower->workspace_bytes() : 0,
+        .vision_owned_bytes  = tower ? tower->owned_bytes() : 0,
+        .drafter_bytes = impl_->spine ? impl_->spine->device_bytes() + impl_->spine_embed.bytes : 0,
+        .experts       = impl_->delivery ? impl_->delivery->memory() : ExpertDeliveryMemory{}};
+}
+
+ExecutorMemory Executor::rank_memory(std::size_t rank) const {
+    std::uint64_t divided = impl_->expert_exchange ? impl_->expert_exchange->device_bytes(rank) : 0;
+    for (const auto* head : {impl_->divided_head.get(), impl_->divided_draft_head.get()}) {
+        if (head != nullptr) { divided += head->device_bytes(rank); }
+    }
+    ExecutorMemory out;
+    if (rank == 0) {
+        out = memory();
+        out.workspace_bytes += divided + impl_->expert_pack.bytes;
+    } else {
+        const auto& peer    = impl_->expert_peers.at(rank);
+        out.workspace_bytes = divided + peer.workspace->capacity() + peer.grouped.bytes;
+    }
+    return out;
 }
 
 std::uint64_t Executor::shared_bytes() const noexcept { return impl_->shared; }
@@ -4296,13 +4304,13 @@ bool Executor::rewind(std::uint32_t sequence, std::uint32_t tokens) {
     return impl_->rewind(sequence, tokens);
 }
 
-std::uint32_t Executor::rewind_reach(std::uint32_t sequence, std::uint32_t position,
-                                     bool hold) const {
-    return impl_->rewind_reach(sequence, position, hold);
+std::uint32_t Executor::rewind_reach(std::uint32_t sequence, std::uint32_t position) const {
+    return impl_->rewind_reach(sequence, position);
 }
 
-void Executor::hold(std::uint32_t sequence) { impl_->hold(sequence); }
-
+void Executor::hold(std::uint32_t sequence, std::uint32_t position) {
+    impl_->hold(sequence, position);
+}
 void Executor::release_hold(std::uint32_t sequence) { impl_->release_hold(sequence); }
 
 void Executor::reset(std::uint32_t sequence, bool keep_pages) {
@@ -4411,14 +4419,6 @@ bool Executor::can_draft(std::uint32_t sequence) const {
     if (impl_->spine) { return impl_->positions.at(sequence) > 0; }
     return impl_->drafting() && impl_->anchored.at(sequence) != 0 &&
            impl_->positions.at(sequence) > 0;
-}
-
-void Executor::draft(std::span<const std::uint32_t> sequences,
-                     std::span<const std::int32_t> anchors, std::span<std::int32_t> drafts,
-                     std::uint32_t steps, std::span<const ops::SamplingConfig> configs,
-                     std::span<const std::int32_t> lengths, std::span<std::uint32_t> extents,
-                     std::span<float> probabilities) {
-    impl_->draft(sequences, anchors, drafts, steps, configs, lengths, extents, probabilities);
 }
 
 void Executor::draft(std::span<const std::uint32_t> sequences,

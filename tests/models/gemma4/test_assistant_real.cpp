@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -100,105 +101,116 @@ int main() {
     const std::int32_t domain = std::int32_t(model->resources().public_token_count);
     constexpr std::uint32_t kSteps = 3;
     gemma4::ExecutorOptions options;
-    options.max_context   = 4096;
-    options.prefill_chunk = 2048;
-    options.sequences     = 2;
-    options.draft_tokens  = kSteps;
-    options.draft_min_p   = 1.0F;
-    options.shared_rows    = gemma4::Executor::kMaxSharedRows;
+    options.max_context    = 4096;
+    options.prefill_chunk  = 2048;
+    options.sequences      = 2;
+    options.draft_tokens   = kSteps;
     options.sampled_drafts = true;
-    options.kv_cache      = kv_storage(std::getenv("NINFER_GEMMA4_KV"));
-    const bool quantized  = options.kv_cache != KvCacheStorage::BFloat16;
-    gemma4::Executor executor(*model, device, options);
-    executor.warm_up();
-
-    const auto n = std::uint32_t(prompt.size());
-    executor.forward(0, prompt, 1);
-    const std::vector<float> first = host_logits(executor, 1);
-    const std::int32_t anchor      = argmax(first.data(), domain);
-    expect(executor.can_draft(0), "a prefilled sequence can draft");
-    std::vector<std::int32_t> drafts(kSteps);
+    options.kv_cache       = kv_storage(std::getenv("NINFER_GEMMA4_KV"));
+    const bool quantized   = options.kv_cache != KvCacheStorage::BFloat16;
+    const auto n           = std::uint32_t(prompt.size());
     const std::uint32_t s0 = 0, s1 = 1;
-    executor.draft({&s0, 1}, {&anchor, 1}, drafts, kSteps);
-    // Twice more: the eager run, the captured graph and its replay give the same chain.
-    for (int pass = 0; pass < 2; ++pass) {
-        std::vector<std::int32_t> again(kSteps);
-        executor.draft({&s0, 1}, {&anchor, 1}, again, kSteps);
-        expect(again == drafts, "a replayed draft chain gives the same drafts");
+
+    struct Chains {
+        std::vector<std::int32_t> drafts;
+        std::vector<float> confidence;
+        bool operator==(const Chains&) const = default;
+    };
+
+    // Three calls: the eager run, the captured graph and its replay give the same chains.
+    const auto draft = [&](gemma4::Executor& executor, std::span<const std::uint32_t> sequences,
+                           std::span<const std::int32_t> anchors,
+                           std::span<const ops::SamplingConfig> samplers = {}) {
+        std::optional<Chains> first;
+        for (int pass = 0; pass < 3; ++pass) {
+            Chains out{std::vector<std::int32_t>(sequences.size() * kSteps, -1),
+                       std::vector<float>(sequences.size() * kSteps, -1.0F)};
+            executor.draft(sequences, anchors, kSteps, out.drafts, out.confidence, samplers);
+            if (!first) { first = out; }
+            expect(out == *first, "a replayed chain gives the same drafts and probabilities");
+        }
+        return *first;
+    };
+    // What the Engine drafts with: greedily, and for a Gumbel row (--gumbel-sampling) with the
+    // target's keys. The other draw the sampler takes must replay as well.
+    std::vector<ops::SamplingConfig> samplers(3);
+    for (const std::int32_t draw : {ops::kSampleDrawInverseCdf, ops::kSampleDrawGumbel}) {
+        ops::SamplingConfig& sampled = samplers[draw == ops::kSampleDrawGumbel ? 2 : 1];
+        sampled.temperature          = 1.0F;
+        sampled.top_k                = 20;
+        sampled.top_p                = 0.95F;
+        sampled.seed                 = 11;
+        sampled.draw                 = draw;
     }
-    // At probability one the first draft is always the last. Check the eager and captured
-    // chains. The first proposed token must still be the original assistant's token.
-    std::uint32_t extent = 0;
-    for (int pass = 0; pass < 3; ++pass) {
-        std::vector<std::int32_t> cut(kSteps, -1);
-        executor.draft({&s0, 1}, {&anchor, 1}, cut, kSteps, {}, {}, {&extent, 1});
-        expect(extent == 1 && cut[0] == drafts[0] && cut[1] == 0 && cut[2] == 0,
-               "confidence bounds the greedy chain");
-    }
-    // A batch scores whole chains before cutting each row. Its extents index sequences.
-    executor.forward(1, prompt, 1);
-    const std::uint32_t sequences[] = {s0, s1};
-    const std::int32_t anchors[] = {anchor, anchor};
-    std::uint32_t extents[2]{};
-    std::vector<std::int32_t> cut(2 * kSteps);
-    executor.draft(sequences, anchors, cut, kSteps, {}, {}, extents);
-    expect(extents[0] == 1 && extents[1] == 1 && cut[0] == drafts[0] && cut[kSteps] == drafts[0],
-           "the batched assistant keeps each first token");
-    // A shared round's plan takes the drafts' probabilities: of the same drafts, the same in every
-    // run, none past a row's end.
-    std::vector<float> first_run;
-    for (int pass = 0; pass < 3; ++pass) {
-        std::vector<float> probabilities(2 * kSteps, -1.0F);
-        std::fill(cut.begin(), cut.end(), -1);
-        executor.draft(sequences, anchors, cut, kSteps, {}, {}, extents, probabilities);
-        expect(cut[0] == drafts[0] && cut[kSteps] == drafts[0],
-               "scored drafts are the same drafts");
-        expect(probabilities[0] > 0.0F && probabilities[0] <= 1.0F &&
-                   probabilities[0] == probabilities[kSteps] && probabilities[1] == 0.0F,
-               "a draft's probability");
-        if (pass == 0) { first_run = probabilities; }
-        expect(probabilities == first_run, "a replayed chain gives the same probabilities");
-    }
-    executor.reset(1);
-    std::cout << nlohmann::json({{"anchor", anchor}, {"drafts", drafts}}).dump() << '\n';
-    // Sampled chains (the Engine's drafting under --gumbel-sampling): a row at temperature 0
-    // drafts the argmax chain, and a sampled chain depends only on its keys: its eager run,
-    // captured graph and replay agree, for either draw the sampler takes.
-    {
-        const std::int32_t length = std::int32_t(prompt.size());
-        ops::SamplingConfig greedy;
-        std::vector<std::int32_t> argmax_chain(kSteps);
-        executor.draft({&s0, 1}, {&anchor, 1}, argmax_chain, kSteps, {&greedy, 1}, {&length, 1});
-        expect(argmax_chain == drafts, "a temperature-0 row drafts the argmax chain");
-        for (const std::int32_t draw : {ops::kSampleDrawInverseCdf, ops::kSampleDrawGumbel}) {
-            ops::SamplingConfig sampled;
-            sampled.temperature = 1.0F;
-            sampled.top_k       = 20;
-            sampled.top_p       = 0.95F;
-            sampled.seed        = 11;
-            sampled.draw        = draw;
-            std::vector<std::int32_t> chain(kSteps);
-            executor.draft({&s0, 1}, {&anchor, 1}, chain, kSteps, {&sampled, 1}, {&length, 1});
-            for (int pass = 0; pass < 2; ++pass) {
-                std::vector<std::int32_t> again(kSteps);
-                executor.draft({&s0, 1}, {&anchor, 1}, again, kSteps, {&sampled, 1},
-                               {&length, 1});
-                expect(again == chain, "a replayed sampled chain gives the same drafts");
-            }
-            for (int pass = 0; pass < 3; ++pass) {
-                std::vector<std::int32_t> cut(kSteps, -1);
-                executor.draft({&s0, 1}, {&anchor, 1}, cut, kSteps, {&sampled, 1}, {&length, 1},
-                               {&extent, 1});
-                expect(extent == 1 && cut[0] == chain[0] && cut[1] == 0 && cut[2] == 0,
-                       "confidence bounds the sampled chain and preserves its first draw");
-            }
-            for (const std::int32_t token : chain) {
-                expect(token >= 0 && token < domain, "a sampled draft is a public token");
-            }
-            std::cout << "sampled drafts (" << (draw == ops::kSampleDrawGumbel ? "Gumbel" : "CDF")
-                      << "): " << nlohmann::json(chain).dump() << '\n';
+    // The chains of an executor that scores its drafts for a shared round's plan and ends a chain
+    // at `floor`: after the prompt alone, and beside a second sequence of it.
+    std::int32_t anchor = 0;
+    const auto scored   = [&](float floor) {
+        options.draft_min_p = floor;
+        options.shared_rows = gemma4::Executor::kMaxSharedRows;
+        gemma4::Executor executor(*model, device, options);
+        executor.warm_up();
+        executor.forward(0, prompt, 1);
+        anchor = argmax(host_logits(executor, 1).data(), domain);
+        std::vector<Chains> out;
+        for (const ops::SamplingConfig& sampler : samplers) {
+            out.push_back(draft(executor, {&s0, 1}, {&anchor, 1}, {&sampler, 1}));
+        }
+        executor.forward(1, prompt, 1);
+        const std::uint32_t sequences[] = {s0, s1};
+        const std::int32_t anchors[]    = {anchor, anchor};
+        const Chains both               = draft(executor, sequences, anchors);
+        expect(both.drafts[0] == out[0].drafts[0] && both.drafts[kSteps] == out[0].drafts[0] &&
+                   both.confidence[0] == both.confidence[kSteps],
+               "the batched assistant keeps each first draft");
+        out.push_back(both);
+        return out;
+    };
+    // At probability one the first draft is always the last, and it is the draft of the whole
+    // chain.
+    const std::vector<Chains> cut   = scored(1.0F);
+    const std::vector<Chains> whole = scored(0.0F);
+    for (std::size_t c = 0; c < cut.size(); ++c) {
+        for (std::size_t at = 0; at < cut[c].drafts.size(); at += kSteps) {
+            expect(cut[c].drafts[at] == whole[c].drafts[at] &&
+                       cut[c].confidence[at] == whole[c].confidence[at],
+                   "the floor keeps the first draft and its probability");
+            expect(cut[c].drafts[at + 1] == 0 && cut[c].drafts[at + 2] == 0 &&
+                       cut[c].confidence[at + 1] == 0.0F && cut[c].confidence[at + 2] == 0.0F,
+                   "the floor ends the chain");
+        }
+        for (const std::int32_t token : whole[c].drafts) {
+            expect(token >= 0 && token < domain, "a draft is a public token");
+        }
+        for (const float p : whole[c].confidence) {
+            expect(p > 0.0F && p <= 1.0F, "a draft's probability");
         }
     }
+
+    options.draft_min_p = 0.0F;
+    options.shared_rows = 0;
+    gemma4::Executor executor(*model, device, options);
+    executor.warm_up();
+    executor.forward(0, prompt, 1);
+    const std::vector<float> first = host_logits(executor, 1);
+    expect(argmax(first.data(), domain) == anchor, "the same anchor with either executor");
+    expect(executor.can_draft(0), "a prefilled sequence can draft");
+    const Chains plain                      = draft(executor, {&s0, 1}, {&anchor, 1});
+    const std::vector<std::int32_t>& drafts = plain.drafts;
+    std::cout << nlohmann::json({{"anchor", anchor}, {"drafts", drafts}}).dump() << '\n';
+    expect(plain.confidence == std::vector<float>(kSteps, 1.0F),
+           "unscored drafts count as certain");
+    for (std::size_t c = 0; c < samplers.size(); ++c) {
+        const Chains chain = draft(executor, {&s0, 1}, {&anchor, 1}, {&samplers[c], 1});
+        expect(chain.drafts == whole[c].drafts, "scoring a chain leaves its drafts");
+        std::cout << "drafts ("
+                  << (c == 0   ? "argmax"
+                      : c == 1 ? "CDF"
+                               : "Gumbel")
+                  << "): " << nlohmann::json(chain.drafts).dump() << '\n';
+    }
+    expect(whole[0].drafts == drafts, "a temperature-0 row drafts the argmax chain");
+
     const char* reference = std::getenv("NINFER_GEMMA4_DRAFTS");
     if (reference != nullptr && quantized) {
         std::cout << "quantized cache: the F16 oracle's drafts are not compared\n";
@@ -257,8 +269,7 @@ int main() {
     executor.commit({&s0, 1}, {&kept, 1});
     expect(executor.position(0) == n + kept, "commit keeps the given prefix");
     expect(executor.can_draft(0), "a committed sequence can draft");
-    std::vector<std::int32_t> next(kSteps);
-    executor.draft({&s0, 1}, {&run[kept], 1}, next, kSteps);
+    (void)draft(executor, {&s0, 1}, {&run[kept], 1});
     // A host image of a sequence moves it to another: the next token from the image decodes as
     // from the original, from its live state and from its checkpoint. The pages are an odd size,
     // so copies split inside rows, and the host waits for none of the copies.

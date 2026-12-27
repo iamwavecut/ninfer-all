@@ -8,7 +8,8 @@ and the dense 31B,
 [`google/gemma-4-31B-it-qat-q4_0-gguf`](https://huggingface.co/google/gemma-4-31B-it-qat-q4_0-gguf)
 ([below](#gemma-4-31b)). This guide describes the 26B-A4B; the 31B runs the same way except where
 its section says otherwise. It is its own model family next to Qwen3.5 and Flash-Next: its own executor
-(`src/models/gemma4`) and Engine core (`src/runtime/engine/gemma4_core`), sharing the Qwen3.5
+(`src/models/gemma4`), the Engine core it shares with other families
+(`src/runtime/engine/sequence_core`), and the Qwen3.5
 frontend for tokenization, chat templates, output parsing and the serving protocols.
 
 | Reference | Use this page to |
@@ -675,7 +676,8 @@ processor lays them out:
   whose sides are multiples of 48 pixels and whose 16 x 16 patches pool 3 x 3 into at most its
   budget of soft tokens: 70, 140, 280, 560 or 1120. An image takes 280 (`"detail": "low"` 70,
   `"detail": "high"` the `--vision-max-merged` bound, which is rounded down to a budget and defaults
-  to 1120); a video gives 32 frames sampled evenly over its length, 70 soft tokens each.
+  to 1120; where the memory leaves room for prompt chunks of 1024 or 512 tokens only, to 560 or
+  280); a video gives 32 frames sampled evenly over its length, 70 soft tokens each.
 - **Prompt.** An image becomes `<|image>`, its soft tokens and `<image|>`; a video one such run per
   frame (its tokens `<|video|>`), each after the frame's `mm:ss` timestamp.
 - **Tower.** The patch projection plus learned x and y position rows; 27 blocks (sandwich RMS norms,

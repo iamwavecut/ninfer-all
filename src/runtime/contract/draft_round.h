@@ -25,16 +25,14 @@ inline constexpr std::array<std::uint32_t, 17> kSharedRoundTotals{
 // included, which a plan divides (SharedRoundPlanner, whose limit() keeps the round within them):
 // an even share, rounded up so that the plan can spend every row, within `caps`
 // (--batch-draft-tokens): a round of two requests, of three and so on, the last cap for every
-// larger round. `uniform`: every request verifies the round's width, so that the share is rounded
-// down.
+// larger round.
 constexpr std::uint32_t shared_round_drafts(std::size_t decoding, std::uint32_t widest,
                                             std::uint32_t rows,
-                                            std::span<const std::uint32_t> caps = {},
-                                            bool uniform                        = false) noexcept {
+                                            std::span<const std::uint32_t> caps = {}) noexcept {
     if (decoding < 2) { return widest; }
     if (rows <= decoding) { return 0; }
     const auto requests = static_cast<std::uint32_t>(decoding);
-    const auto each     = (rows - requests + (uniform ? 0U : requests - 1U)) / requests;
+    const auto each     = (rows - 1U) / requests;
     if (!caps.empty()) { widest = std::min(widest, caps[std::min(decoding - 2, caps.size() - 1)]); }
     return std::min(widest, each);
 }
