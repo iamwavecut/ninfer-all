@@ -1,9 +1,9 @@
-"""Find the release objects the compiler cache lacks and share a large rest between runners.
+"""Find the objects the compiler cache lacks and share a large rest between runners.
 
-`plan` builds the release targets with a compiler that always fails: every cached object is restored,
-every other one stays missing. A small rest leaves the build to the job that planned. A large one is
-divided by the objects' compile times and each part compiled by a `shard` job, whose cache entries
-the package job then finds."""
+`plan` builds the release targets, or with --all every target, with a compiler that always fails:
+every cached object is restored, every other one stays missing. A small rest leaves the build to the
+job that planned. A large one is divided by the objects' compile times and each part compiled by a
+`shard` job, whose cache entries a last job then finds."""
 import argparse
 import json
 import os
@@ -28,7 +28,8 @@ RELEASE_TARGETS = ("ninfer", "ninfer-serve", "ninfer_bench", "ninfer-calibrate",
 # A shard sets its runner up, and the package job repeats what the planning job did: about 13 minutes
 # that a division has to win. OWN_SECONDS is the longest rest the planning job compiles itself, in
 # the weights' time over its compilers, SHARD_SECONDS a shard's share of a longer one. Hosted runners
-# took 1.5 to 2.4 times that long (11 shards of 27 December 2026).
+# took 1.5 to 1.8 times that long in 14 of 20 shards of 27 December 2026 and up to 3.4 times in the
+# others, all but one of CUDA 12.9.2 with its seven architectures.
 OWN_SECONDS = 900
 SHARD_SECONDS = 400
 MOST_SHARDS = 8
@@ -51,14 +52,14 @@ def object_seconds(output, weights):
             HOST_WEIGHTS.get(re.sub(r"CMakeFiles/[^/]+[.]dir/", "", key), HOST_SECONDS))
 
 
-def divide(missing, jobs, weights):
+def divide(missing, jobs, weights, own=OWN_SECONDS, most=MOST_SHARDS):
     """The shards of `missing` for runners of `jobs` compilers, none where the planning job is the
     faster. An object goes, longest first, to the shard with the least work so far."""
     seconds = {output: object_seconds(output, weights) for output in missing}
     total = sum(seconds.values()) / jobs
-    if total <= OWN_SECONDS:
+    if total <= own:
         return []
-    count = min(MOST_SHARDS, len(missing), -int(-total // SHARD_SECONDS))
+    count = min(most, len(missing), -int(-total // SHARD_SECONDS))
     shards, loads = [[] for _ in range(count)], [0] * count
     for output in sorted(missing, key=lambda output: (-seconds[output], output)):
         least = loads.index(min(loads))
@@ -108,6 +109,7 @@ PACKAGE_OBJECTS = ("/ninfer_cublas_absent.dir/",)
 
 
 def plan(args):
+    targets = ("all",) if args.all else RELEASE_TARGETS
     # Without the toolchain image FFmpeg is built inside the graph, and every object that includes its
     # headers waits for it: a cached one would look missing if FFmpeg's own configure failed first.
     if "\nbuild ninfer_ffmpeg_build:" in (args.build / "build.ninja").read_text():
@@ -115,18 +117,18 @@ def plan(args):
                         "--target", "ninfer_ffmpeg_build"], check=True, stdout=subprocess.DEVNULL)
     # Its missing objects make this build fail; the next one compiles them, or finds nothing to do.
     subprocess.run(["cmake", "--build", str(args.build), "-j", str(max(4, args.jobs)),
-                    "--target", *RELEASE_TARGETS, "--", "-k", "0"],
+                    "--target", *targets, "--", "-k", "0"],
                    env=cached_only(), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    wanted = objects_of(item["output"] for item in release_commands(args.build))
+    wanted = objects_of(item["output"] for item in release_commands(args.build, targets))
     compiled = compiled_objects(args.build)
     if not wanted & compiled and len(wanted) > MOST_SHARDS:
-        print("::warning::The cache holds none of the release objects.", flush=True)
+        print("::warning::The cache holds none of the objects.", flush=True)
     missing = wanted - compiled
     weights = platform_weights()
     shards = divide({output for output in missing if not any(part in output for part in PACKAGE_OBJECTS)},
-                    args.jobs, weights) if args.divide else []
+                    args.jobs, weights, args.own_seconds, args.most_shards) if args.divide else []
     seconds = sum(object_seconds(output, weights) for output in missing)
-    print(f"{len(missing)} of {len(wanted)} release objects are not cached, about {seconds} compiler-seconds: "
+    print(f"{len(missing)} of {len(wanted)} objects are not cached, about {seconds} compiler-seconds: "
           + (f"{len(shards)} object jobs" if shards else "compiled here"), flush=True)
     for output in sorted(missing, key=lambda output: (-object_seconds(output, weights), output))[:12]:
         print(f"  {output}", flush=True)
@@ -140,7 +142,7 @@ def plan(args):
 def shard(args):
     objects = json.loads(args.output.read_text())[args.shard]
     (args.build / "object-shard.json").write_text(json.dumps(objects, indent=2) + "\n")
-    print(f"Compiling {len(objects)} release objects in shard {args.shard + 1}", flush=True)
+    print(f"Compiling {len(objects)} objects in shard {args.shard + 1}", flush=True)
     # Keep commands below Windows' command-line limit. Ninja still builds each
     # object's generated dependencies through the original project graph.
     batches = [[]]
@@ -169,6 +171,11 @@ def main():
                         help="the shards' objects, which plan writes and shard reads")
     parser.add_argument("--divide", action="store_true",
                         help="plan: divide a large rest into shards, their number and indexes to GITHUB_OUTPUT")
+    parser.add_argument("--all", action="store_true",
+                        help="plan: every target of the build tree, as CI builds, not the release's")
+    parser.add_argument("--own-seconds", type=int, default=OWN_SECONDS,
+                        help="plan: the longest rest that is not divided")
+    parser.add_argument("--most-shards", type=int, default=MOST_SHARDS)
     parser.add_argument("--shard", type=int)
     args = parser.parse_args()
     (plan if args.action == "plan" else shard)(args)

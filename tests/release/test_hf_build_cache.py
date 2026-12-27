@@ -305,6 +305,27 @@ class CheckpointTests(unittest.TestCase):
         self.assertEqual((target / 'manifest').read_text(), 'from cancelled build')
         self.assertEqual(before, self.bucket.files)
 
+    def test_ci_reads_the_shards_of_a_cancelled_run_beside_the_snapshots(self):
+        # A push cancelled the branch's first run after its shards had saved. A CI shard starts from
+        # master's snapshot, so of its manifest and the snapshot's the larger one stays.
+        family, branch = 'ci-linux-cuda-13.4.3-v1', 'refs/heads/dev/x'
+        manifest = self.source / 'manifest'
+        manifest.write_text('master and another branch')
+        CACHE.save(self.bucket, self.source, family, CACHE.MASTER, source_run='10')
+        for index, content in enumerate(('master, another branch, this one', 'master')):
+            directory = self.root / str(index)
+            directory.mkdir()
+            (directory / f'object-{index}').write_text('result')
+            (directory / 'manifest').write_text(content)
+            CACHE.save(self.bucket, directory, f'{family}-shard-{index}', branch, source_run='11')
+        # A pull request reads master's snapshot and its branch's; a build of the branch, its own first.
+        for name, ref, extra in (('request', CACHE.MASTER, [branch]), ('branch', branch, [])):
+            with self.subTest(name):
+                target = self.root / name
+                CACHE.restore(self.bucket, target, family, ref, extra_refs=extra, newer_shards=4)
+                self.assertEqual({p.name for p in target.iterdir()}, {'object-0', 'object-1', 'manifest'})
+                self.assertEqual((target / 'manifest').read_text(), 'master, another branch, this one')
+
     def test_optional_shard_lookup_failure_keeps_verified_aggregate(self):
         self.save('complete')
         paths_info = self.bucket.get_bucket_paths_info

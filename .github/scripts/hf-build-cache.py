@@ -287,7 +287,10 @@ def fetch(api, base, item, directory, work, over=None):
 
 
 def add_newer_shards(api, directory, family, ref, aggregate, count, work):
-    """Use checkpoints published after the aggregate, including those from cancelled releases."""
+    """Use checkpoints published after the aggregate, including those from cancelled runs.
+
+    A native shard starts empty, so its copy replaces what the snapshots before it held. A CI shard
+    starts from the same snapshots as this build: unpack() keeps the larger copy, which gained entries."""
     paths = {f'{prefix(f"{family}-shard-{index}", ref)}/{MANIFEST}': work / f'shard-{index}.json'
              for index in range(count)}
     try:
@@ -304,9 +307,9 @@ def add_newer_shards(api, directory, family, ref, aggregate, count, work):
         base = remote.rsplit('/', 1)[0]
         try:
             item = read_manifest(local, base)
-            if not item['files'] or item['created_ns'] <= aggregate['created_ns']:
+            if not item['files'] or aggregate and item['created_ns'] <= aggregate['created_ns']:
                 continue
-            if over is None:
+            if over is None and family.startswith('native-'):
                 over = baseline_sizes(directory)
             fetch(api, base, item, directory, work, over)
         except Exception as error:
@@ -323,9 +326,12 @@ def restore(api, directory, family, ref, required=False, fallback_families=(), e
     had_snapshots = restored = False
     with tempfile.TemporaryDirectory(dir=directory.parent) as temporary:
         work = Path(temporary)
+        own = None
         for source_ref in dict.fromkeys([ref, MASTER]):
             base = prefix(family, source_ref)
             item = current(api, base, work)
+            if source_ref == ref:
+                own = item
             if item is None:
                 continue
             had_snapshots = True
@@ -334,6 +340,9 @@ def restore(api, directory, family, ref, required=False, fallback_families=(), e
                 if newer_shards:
                     add_newer_shards(api, directory, family, source_ref, item, newer_shards, work)
                 break
+        # The object jobs of a branch's first run save before the branch has a snapshot of its own.
+        if newer_shards and not own:
+            add_newer_shards(api, directory, family, ref, None, newer_shards, work)
         if had_snapshots and not restored:
             raise ValueError('No verified cache checkpoint exists')
         for extra in dict.fromkeys(extra_refs):
@@ -343,6 +352,8 @@ def restore(api, directory, family, ref, required=False, fallback_families=(), e
             item = current(api, base, work)
             if item is not None and fetch(api, base, item, directory, work, over):
                 restored = True
+            if newer_shards:
+                add_newer_shards(api, directory, family, extra, item, newer_shards, work)
     if restored or had_snapshots:
         return restored
     # Read previous families without replacing their snapshots. Compiler input hashes
@@ -503,7 +514,7 @@ def main():
     reader.add_argument('--merged-branch', action='store_true',
                         help='On master, also unpack the snapshot of the branch the head commit merged')
     reader.add_argument('--newer-shards', type=int, default=0, metavar='COUNT',
-                        help='Also read newer object checkpoints of the selected native aggregate')
+                        help='Also read the object checkpoints newer than each snapshot read')
     reader.add_argument('--baseline', type=Path,
                         help='Afterwards record the cache files, for a save with --exclude-baseline')
     reader.add_argument('--over-baseline', type=Path,
