@@ -113,7 +113,9 @@ Release 2026-12-28.1 on December 28, 2026, at stock power limits and PCIe 3.0, w
 | RTX 3060 12 GB, x16 | `--spec none` | 8,125 MiB | 3.73 s | 66.73 s | 63 tok/s | 52 tok/s |
 | RTX 3060 12 GB, x16 | default | 8,477 MiB | 3.85 s | 66.99 s | 84 tok/s | 68 tok/s |
 
-With the head both cards wrote the same answers as without drafts, with the same log probabilities.
+With the head both cards wrote the same answers as without drafts, with the same log probabilities. So did
+an RTX 3070 with 8 GB (220 W, PCIe 4.0 x8), where the model, the tower and the head take 7,429 MiB with
+32,768 tokens of context; a prompt of 20,284 tokens takes 12.4 s without the head and 12.8 s with it.
 
 Older cards on December 26, 2026 with [`configs/neutrino-2.ini`](../configs/neutrino-2.ini), images and
 DSpark drafts:
@@ -167,6 +169,9 @@ Answers of 300 tokens on slower cards, at stock power limits:
 | RTX 2080 Ti | `--spec none` | 82.0 | 83.4 | 81.6 | 81.4 |
 | RTX 2080 Ti | default (`eagle3`) | 94.8 | 126.3 | 93.7 | 123.1 |
 | RTX 2080 Ti | `--spec dspark` | 74.4 | 125.3 | 70.0 | 109.4 |
+| RTX 3070 8 GB | `--spec none` | 86.6 | 88.2 | 86.6 | 86.6 |
+| RTX 3070 8 GB | default (`eagle3`) | 102.8 | 140.6 | 102.0 | 136.2 |
+| RTX 3070 8 GB | `--spec dspark` | 80.0 | 139.2 | 75.6 | 123.9 |
 | RTX 3060 12 GB | `--spec none` | 65.8 | 66.9 | 65.6 | 65.7 |
 | RTX 3060 12 GB | default (`eagle3`) | 71.5 | 103.3 | 74.8 | 99.2 |
 | RTX 3060 12 GB | `--spec dspark` | 59.5 | 99.0 | 57.3 | 90.9 |
@@ -216,9 +221,8 @@ python -m tools.convert --model models/neutrino2/hf --recipe neutrino2 --name Ne
   --out models/Neutrino-2-ninferall-v4.ninfer --artifact-version 4 --device cpu
 ```
 
-The artifact has 5,921,088,000 bytes and 1,664 objects; the published one, of 5,785,750,272 bytes, has no
-draft head. The conversion took 151 seconds on an EPYC
-7551P. `--components text` gives 4,942,478,592 bytes.
+The artifact has 5,921,088,000 bytes and 1,664 objects. The conversion took 151 seconds on an EPYC 7551P.
+`--components text` gives 4,942,478,592 bytes.
 
 `--components text` writes the text model alone and needs no `--source`. `--source weights=FILE` names a
 weights file outside the `--model` folder. The DFlash2 drafter converts with `dflash2` among the
