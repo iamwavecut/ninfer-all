@@ -74,7 +74,9 @@ struct Bf16SmemTile {
     static_assert(STRIDE == 16 || STRIDE == 32 || STRIDE == 128);
 
     __device__ __forceinline__ int swizzled_col(int row, int col) const {
-        return col ^ ((row & (STRIDE / 8 - 1)) << 3);
+        if constexpr (STRIDE == 16) { return col ^ (((row >> 2) & 1) << 3); }
+        if constexpr (STRIDE == 32) { return col ^ (((row >> 1) & 3) << 3); }
+        return col ^ ((row & 7) << 3);
     }
 
     __device__ __forceinline__ __nv_bfloat16* ptr(int row, int col) const {

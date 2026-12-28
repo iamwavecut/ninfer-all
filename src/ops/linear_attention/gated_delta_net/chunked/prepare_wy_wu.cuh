@@ -10,9 +10,9 @@
 // W and U. T_inv never crosses HBM or occupies workspace.
 //
 // Math + I/O layouts: see the Gated DeltaNet chunked prepare_wy_wu_config.
-// The wide route (including H_v=48) uses 8 warps and 28.75 KiB (3 CTAs/SM);
-// H_v=32 uses 4 warps and 23.75 KiB (4 CTAs/SM). Both retain a 16 KiB FP32
-// T_inv and 0.75 KiB of controls.
+// The launcher picks a block's K panel, W/U panel and warps by device: 64/32 columns with 4 or 8
+// warps, or 32/16 columns with 4 warps and 5 KiB less shared memory. Each keeps a 16 KiB FP32
+// T_inv and 1 KiB of controls.
 
 namespace ninfer::ops::detail::gated_delta_net::chunked::prepare_wy_wu {
 
@@ -82,7 +82,8 @@ struct Bf16SmemTile {
     static_assert(STRIDE == 32 || STRIDE == 64);
 
     __device__ __forceinline__ int swizzled_col(int row, int col) const {
-        return col ^ ((row & (STRIDE / 8 - 1)) << 3);
+        if constexpr (STRIDE == 32) { return col ^ (((row >> 1) & 3) << 3); }
+        return col ^ ((row & 7) << 3);
     }
 
     __device__ __forceinline__ __nv_bfloat16* ptr(int row, int col) const {
@@ -92,7 +93,9 @@ struct Bf16SmemTile {
 
 template <int Stride>
 __device__ __forceinline__ int wu_output_swizzled_col(int row, int col) {
-    return (((col >> 3) ^ (row & (Stride / 8 - 1))) << 3) | (col & 7);
+    if constexpr (Stride == 16) { return (((col >> 3) ^ ((row >> 2) & 1)) << 3) | (col & 7); }
+    if constexpr (Stride == 32) { return (((col >> 3) ^ ((row >> 1) & 3)) << 3) | (col & 7); }
+    return (((col >> 3) ^ (row & 7)) << 3) | (col & 7);
 }
 
 // ---------------------------------------------------------------------------
@@ -236,19 +239,42 @@ __device__ __forceinline__ void
 load_scaled_wu_panel(SmemTile<WU_PANEL_COLS> panel, const __nv_bfloat16* __restrict__ input_row0,
                      std::int64_t input_row_stride, const float* __restrict__ scale, int panel_col,
                      int tid) {
-    constexpr int VEC_PER_ROW = WU_PANEL_COLS / 4;
-    constexpr int N_VEC       = BT * VEC_PER_ROW;
+    constexpr int VEC8_PER_ROW = WU_PANEL_COLS / 8;
+    constexpr int N_VEC8       = BT * VEC8_PER_ROW;
+    constexpr int ITERS        = (N_VEC8 + BLOCK_THREADS - 1) / BLOCK_THREADS;
+    uint4 packs[ITERS];
 #pragma unroll
-    for (int v = tid; v < N_VEC; v += BLOCK_THREADS) {
-        const int row           = v / VEC_PER_ROW;
-        const int col4          = (v - row * VEC_PER_ROW) * 4;
-        const Bf16x4Pack packed = load_vec<Bf16x4Pack>(
-            input_row0 + (std::int64_t)row * input_row_stride + panel_col + col4);
-        const float2 lo          = bf16x2_to_float2(packed.pair[0]);
-        const float2 hi          = bf16x2_to_float2(packed.pair[1]);
-        const float s            = scale[row];
-        panel.vec4_at(row, col4) = make_float4(round_to_tf32(lo.x * s), round_to_tf32(lo.y * s),
-                                               round_to_tf32(hi.x * s), round_to_tf32(hi.y * s));
+    for (int it = 0; it < ITERS; ++it) {
+        const int v = tid + it * BLOCK_THREADS;
+        if (v < N_VEC8) {
+            const int row  = v / VEC8_PER_ROW;
+            const int col8 = (v - row * VEC8_PER_ROW) * 8;
+            packs[it]      = load_vec<uint4>(input_row0 + (std::int64_t)row * input_row_stride +
+                                             panel_col + col8);
+        }
+    }
+#pragma unroll
+    for (int it = 0; it < ITERS; ++it) {
+        const int v = tid + it * BLOCK_THREADS;
+        if (v < N_VEC8) {
+            const int row   = v / VEC8_PER_ROW;
+            const int col8  = (v - row * VEC8_PER_ROW) * 8;
+            const float s   = scale[row];
+            const auto p0   = *reinterpret_cast<const __nv_bfloat162*>(&packs[it].x);
+            const auto p1   = *reinterpret_cast<const __nv_bfloat162*>(&packs[it].y);
+            const auto p2   = *reinterpret_cast<const __nv_bfloat162*>(&packs[it].z);
+            const auto p3   = *reinterpret_cast<const __nv_bfloat162*>(&packs[it].w);
+            const float2 f0 = bf16x2_to_float2(p0);
+            const float2 f1 = bf16x2_to_float2(p1);
+            const float2 f2 = bf16x2_to_float2(p2);
+            const float2 f3 = bf16x2_to_float2(p3);
+            panel.vec4_at(row, col8) =
+                make_float4(round_to_tf32(f0.x * s), round_to_tf32(f0.y * s),
+                            round_to_tf32(f1.x * s), round_to_tf32(f1.y * s));
+            panel.vec4_at(row, col8 + 4) =
+                make_float4(round_to_tf32(f2.x * s), round_to_tf32(f2.y * s),
+                            round_to_tf32(f3.x * s), round_to_tf32(f3.y * s));
+        }
     }
 }
 
@@ -304,10 +330,11 @@ compute_store_wu_panel(SmemTile<BT> T_view, SmemTile<WU_PANEL_COLS> panel,
         const int k_off  = k_tile * MMA_K;
         const int col_t0 = k_off + lane_t;
         const int col_t1 = col_t0 + 4;
-        const float a0   = round_to_tf32(T_view.at(row_g0, col_t0));
-        const float a1   = round_to_tf32(T_view.at(row_g1, col_t0));
-        const float a2   = round_to_tf32(T_view.at(row_g0, col_t1));
-        const float a3   = round_to_tf32(T_view.at(row_g1, col_t1));
+        // T_view entries are pre-rounded to TF32 once in Phase WY-E.
+        const float a0 = T_view.at(row_g0, col_t0);
+        const float a1 = T_view.at(row_g1, col_t0);
+        const float a2 = T_view.at(row_g0, col_t1);
+        const float a3 = T_view.at(row_g1, col_t1);
 
         const int row_t0 = k_off + lane_t;
         const int row_t1 = row_t0 + 4;
@@ -596,28 +623,36 @@ prepare_wy_wu_kernel(const __nv_bfloat16* __restrict__ k_in, const float* __rest
             // bad product with 0.0f instead, so no NaN escapes (same pattern as
             // stage_chunk_output.cu Phase C).
             A_reg[j_sub][0] = (!is_diag || r_g0 > c0)
-                                  ? nbeta_r0 * A_reg[j_sub][0] * n_c0 * expf(g_r0 - g_c0)
+                                  ? nbeta_r0 * A_reg[j_sub][0] * n_c0 *
+                                        ninfer::ops::exp2_approx((g_r0 - g_c0) * kLog2E)
                                   : 0.0f;
             A_reg[j_sub][1] = (!is_diag || r_g0 > c1)
-                                  ? nbeta_r0 * A_reg[j_sub][1] * n_c1 * expf(g_r0 - g_c1)
+                                  ? nbeta_r0 * A_reg[j_sub][1] * n_c1 *
+                                        ninfer::ops::exp2_approx((g_r0 - g_c1) * kLog2E)
                                   : 0.0f;
             A_reg[j_sub][2] = (!is_diag || r_g1 > c0)
-                                  ? nbeta_r1 * A_reg[j_sub][2] * n_c0 * expf(g_r1 - g_c0)
+                                  ? nbeta_r1 * A_reg[j_sub][2] * n_c0 *
+                                        ninfer::ops::exp2_approx((g_r1 - g_c0) * kLog2E)
                                   : 0.0f;
             A_reg[j_sub][3] = (!is_diag || r_g1 > c1)
-                                  ? nbeta_r1 * A_reg[j_sub][3] * n_c1 * expf(g_r1 - g_c1)
+                                  ? nbeta_r1 * A_reg[j_sub][3] * n_c1 *
+                                        ninfer::ops::exp2_approx((g_r1 - g_c1) * kLog2E)
                                   : 0.0f;
             A_reg[j_sub][4] = (!is_diag || r_g0 > c2)
-                                  ? nbeta_r0 * A_reg[j_sub][4] * n_c2 * expf(g_r0 - g_c2)
+                                  ? nbeta_r0 * A_reg[j_sub][4] * n_c2 *
+                                        ninfer::ops::exp2_approx((g_r0 - g_c2) * kLog2E)
                                   : 0.0f;
             A_reg[j_sub][5] = (!is_diag || r_g0 > c3)
-                                  ? nbeta_r0 * A_reg[j_sub][5] * n_c3 * expf(g_r0 - g_c3)
+                                  ? nbeta_r0 * A_reg[j_sub][5] * n_c3 *
+                                        ninfer::ops::exp2_approx((g_r0 - g_c3) * kLog2E)
                                   : 0.0f;
             A_reg[j_sub][6] = (!is_diag || r_g1 > c2)
-                                  ? nbeta_r1 * A_reg[j_sub][6] * n_c2 * expf(g_r1 - g_c2)
+                                  ? nbeta_r1 * A_reg[j_sub][6] * n_c2 *
+                                        ninfer::ops::exp2_approx((g_r1 - g_c2) * kLog2E)
                                   : 0.0f;
             A_reg[j_sub][7] = (!is_diag || r_g1 > c3)
-                                  ? nbeta_r1 * A_reg[j_sub][7] * n_c3 * expf(g_r1 - g_c3)
+                                  ? nbeta_r1 * A_reg[j_sub][7] * n_c3 *
+                                        ninfer::ops::exp2_approx((g_r1 - g_c3) * kLog2E)
                                   : 0.0f;
         }
     }
@@ -697,18 +732,51 @@ prepare_wy_wu_kernel(const __nv_bfloat16* __restrict__ k_in, const float* __rest
     }
     __syncthreads();
 
-    if (warp == 3) { wave_compute_store.template operator()<3, 0>(); }
+    if (warp == 3) {
+        wave_compute_store.template operator()<3, 0>();
+    } else if constexpr (BLOCK_WARPS == 4 && WU_PANEL_COLS == 32) {
+        // Warps 0..2 are idle during Wave 3 of block-Schur completion (eight warps staged the panel
+        // during the KKT). Use them to preload the first BF16 V panel into output_smem so WU panel
+        // 0 reads SMEM.
+        constexpr int HELPER_THREADS = 3 * ninfer::ops::kWarpSize;
+        constexpr int VECS_PER_ROW   = WU_PANEL_COLS / 8;
+        constexpr int N_VECS         = BT * VECS_PER_ROW;
+        Bf16SmemTile<WU_PANEL_COLS> preload{output_smem};
+#pragma unroll
+        for (int v = tid; v < N_VECS; v += HELPER_THREADS) {
+            const int row  = v / VECS_PER_ROW;
+            const int col8 = (v - row * VECS_PER_ROW) * 8;
+            cp_async<16, Cache::cg>(preload.ptr(row, col8),
+                                    v_in + v_base + static_cast<int64_t>(row) * v_stride_t + col8);
+        }
+        cp_commit();
+        cp_wait<0>();
+    }
     __syncthreads();
 
-    // === Phase WY-E: +I on diagonal of T_inv (no HBM write; sync fused into WU-A) ===
+    // === Phase WY-E: +I on diagonal of T_inv + pre-round T_inv to TF32 once ===
     if (tid < BT) { M_view.at(tid, tid) += 1.0f; }
+    __syncthreads();
+    {
+        constexpr int N_VEC = (BT * BT) / 4;
+        auto* const t_vec4  = reinterpret_cast<float4*>(T_inv_smem);
+#pragma unroll
+        for (int idx = tid; idx < N_VEC; idx += BLOCK_THREADS) {
+            const float4 v = t_vec4[idx];
+            t_vec4[idx]    = make_float4(round_to_tf32(v.x), round_to_tf32(v.y), round_to_tf32(v.z),
+                                         round_to_tf32(v.w));
+        }
+    }
 
     // BF16 inputs are converted to FP32, multiplied by their FP32 row scale
     // (beta, and beta * exp(g) * k_inv_norm for W), stored as FP32, and consumed
     // by TF32 MMA with FP32 accumulation; T_inv and scaled V/K are never
     // down-cast. W is stored BF16 (exact TF32 bit patterns for state passing);
     // U is stored FP16, whose precision its later cancellation in v_new needs.
-    if (tid < BT) { bg_smem[tid] = beta_smem[tid] * expf(g_smem[tid]) * kinv_smem[tid]; }
+    if (tid < BT) {
+        bg_smem[tid] =
+            beta_smem[tid] * ninfer::ops::exp2_approx(g_smem[tid] * kLog2E) * kinv_smem[tid];
+    }
 
     const int64_t out_base       = cs * H_v * kStateDim + static_cast<int64_t>(h_v) * kStateDim;
     const int64_t out_row_stride = H_v * kStateDim;
@@ -720,7 +788,7 @@ prepare_wy_wu_kernel(const __nv_bfloat16* __restrict__ k_in, const float* __rest
     for (int panel = 0; panel < N_WU_PANELS; ++panel) {
         if (panel != 0) { __syncthreads(); }
         const int panel_col = panel * WU_PANEL_COLS;
-        if constexpr (BLOCK_WARPS == 8) {
+        if constexpr (WU_PANEL_COLS == 32) {
             if (panel == 0) {
                 load_scaled_wu_panel_from_smem<WU_PANEL_COLS, BLOCK_THREADS>(
                     WU_view, Bf16SmemTile<WU_PANEL_COLS>{output_smem}, beta_smem, tid);

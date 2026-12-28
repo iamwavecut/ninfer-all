@@ -160,6 +160,24 @@ __device__ __forceinline__ void issue_load_k_bf16(Bf16KView view,
     }
 }
 
+template <int NStrip, int THREADS>
+__device__ __forceinline__ void issue_load_u_f16(SmemTile<NStrip> u_view,
+                                                 const __half* __restrict__ gmem_base_row0,
+                                                 int64_t gmem_row_stride, int tid) {
+    constexpr int COPIES_PER_ROW = NStrip / 8;
+    constexpr int COPIES         = BT * COPIES_PER_ROW;
+#pragma unroll
+    for (int copy = tid; copy < COPIES; copy += THREADS) {
+        const int row  = copy / COPIES_PER_ROW;
+        const int col8 = (copy - row * COPIES_PER_ROW) * 8;
+        // Place rows (row & 4) != 0 in the upper 16 bytes (+4 floats) of the warp's
+        // 32-byte uvd_smem slot so Phase C's 8-row LDS.32 hits all 32 banks with 0 conflicts.
+        const int col_slot = col8 + (row & 4);
+        cp_async<16>(&u_view.at(row, col_slot),
+                     gmem_base_row0 + static_cast<int64_t>(row) * gmem_row_stride + col8);
+    }
+}
+
 __device__ __forceinline__ void unpack_bf16x2_to_fp32_bits(unsigned packed, unsigned& low,
                                                            unsigned& high) {
     low  = packed << 16;
@@ -306,17 +324,20 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
         }
     };
 
-    // W/K stay native BF16 in shared memory. W (with the k factors) is committed
-    // first for MM1; K is the later group and remains in flight until MM2. U is
-    // expanded synchronously while both async groups make progress.
+    // W/K stay native BF16 and U stays native FP16 in shared memory. W, U, and the
+    // k factors share the first async group for MM1/Phase C; K is the later group
+    // and remains in flight until MM2. g_cumsum for chunk 0 is prefetched into a
+    // register so Phase A writes g_smem without stalling on strided global loads.
+    float g_prefetched = 0.0f;
     {
         issue_load_w_bf16<THREADS_K>(W_view, W_in + W_block_base, W_stride, tid);
+        issue_load_u_f16<N_STRIP_PER_BLOCK, THREADS_K>(U_view, U_in + W_block_base + d_off,
+                                                       W_stride, tid);
         issue_kinv(0);
         cp_commit();
         issue_load_k_bf16<THREADS_K>(k_view, k_in + k_block_base, k_stride, tid);
         cp_commit();
-        issue_load_f16_to_float_vec4<BT, N_STRIP_PER_BLOCK, THREADS_K>(
-            U_view, U_in + W_block_base + d_off, W_stride, tid);
+        if (tid < BT) { g_prefetched = g_cumsum[g_thread_base]; }
     }
 
     // === Main chunk loop ===
@@ -335,7 +356,7 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
         // snap_views[s_idx] BEFORE the Phase A drain sync. The single sync
         // below covers W/U/g_smem AND snap visibility, so Phase B no longer
         // needs per-sit scatter+sync.
-        if (tid < BT) { g_smem[tid] = g_cumsum[g_thread_base + g_cs_offset]; }
+        if (tid < BT) { g_smem[tid] = g_prefetched; }
 
         {
             SnapView snap = snap_views[s_idx];
@@ -436,19 +457,27 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
             }
         }
 
-        // === Phase C: subtract converted FP32 U (stored FP16) ===
+        // === Phase C: subtract FP16 U (staged in the warp's own uvd_smem slot) ===
 #pragma unroll
         for (int m_mm1 = 0; m_mm1 < M_TILES_MM1_PW; ++m_mm1) {
             const int row_g0    = s_idx * BT_PER_WARP + m_mm1 * MMA_M + lane_g;
             const int row_g1    = row_g0 + 8;
-            const int col_d0    = warp_d_local + 2 * lane_t;
-            const float2 u_top  = load_vec<float2>(&U_view.at(row_g0, col_d0));
-            const float2 u_bot  = load_vec<float2>(&U_view.at(row_g1, col_d0));
+            const int slot_col0 = warp_d_local + (row_g0 & 4);
+            const int slot_col1 = warp_d_local + (row_g1 & 4);
+            const auto* u_top_p =
+                reinterpret_cast<const __half*>(&U_view.at(row_g0, slot_col0)) + 2 * lane_t;
+            const auto* u_bot_p =
+                reinterpret_cast<const __half*>(&U_view.at(row_g1, slot_col1)) + 2 * lane_t;
+            const float2 u_top  = __half22float2(load_vec<__half2>(u_top_p));
+            const float2 u_bot  = __half22float2(load_vec<__half2>(u_bot_p));
             vnew_frag[m_mm1][0] = u_top.x - vnew_frag[m_mm1][0];
             vnew_frag[m_mm1][1] = u_top.y - vnew_frag[m_mm1][1];
             vnew_frag[m_mm1][2] = u_bot.x - vnew_frag[m_mm1][2];
             vnew_frag[m_mm1][3] = u_bot.y - vnew_frag[m_mm1][3];
         }
+        // Ensure all lanes finish reading FP16 U from the warp's uvd_smem slot before
+        // Phase D overwrites the same slot with FP32 decayed v_new.
+        __syncwarp();
 
         // === Phase D: STG vnew (UNDECAYED, FP16), STS v_decay -> vd_view, scale h_frag ===
         const float g_C = g_smem[BT - 1];
@@ -501,6 +530,11 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
         cp_wait<0>();
         __syncthreads();
 
+        // Prefetch the next chunk's g_cumsum into a register while MM2 executes.
+        if (chunk + 1 < chunks && tid < BT) {
+            g_prefetched = g_cumsum[g_thread_base + g_cs_offset + g_chunk_step];
+        }
+
         // === Phase E: matmul2 over the full chunk of k ===
 #pragma unroll
         for (int kt = 0; kt < K_TILES_MM2; ++kt) {
@@ -530,16 +564,16 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
 
         __syncthreads(); // gates MM2 before the next chunk overwrites W/K/U
 
-        // The next chunk repeats the W-then-K async group order used by the
-        // prologue. Its Phase A drains W only; Phase E drains K.
+        // The next chunk repeats the (W+U+kinv)-then-K async group order used by the
+        // prologue. Its Phase A drains W+U+kinv only; Phase E drains K.
         if (chunk + 1 < chunks) {
             issue_load_w_bf16<THREADS_K>(W_view, W_in + W_base_next, W_stride, tid);
+            issue_load_u_f16<N_STRIP_PER_BLOCK, THREADS_K>(U_view, U_in + W_base_next + d_off,
+                                                           W_stride, tid);
             issue_kinv(chunk + 1);
             cp_commit();
             issue_load_k_bf16<THREADS_K>(k_view, k_in + k_base_next, k_stride, tid);
             cp_commit();
-            issue_load_f16_to_float_vec4<BT, N_STRIP_PER_BLOCK, THREADS_K>(
-                U_view, U_in + W_base_next + d_off, W_stride, tid);
         }
 
         // Advance loop-carried bases for the next chunk.

@@ -61,7 +61,10 @@ struct SmemTile {
         if constexpr (STRIDE >= 32) {
             return ((row & 3) << 3) | (row & 4);
         } else {
-            return ((row >> 1) & 3) << 2;
+            // STRIDE == 16 floats = 16 banks/row, so odd rows already shift by +16 banks.
+            // XORing by 8 on rows 2,3 (mod 4) separates {0..7, 16..23, 8..15, 24..31} across
+            // all 32 banks (0 conflicts for STS.64, LDS.64, STS.128, and MM2 LDS.32).
+            return (row & 2) << 2;
         }
     }
 
@@ -73,26 +76,6 @@ struct SmemTile {
         return *reinterpret_cast<float4*>(&base[row * STRIDE + (col ^ swz_xor(row))]);
     }
 };
-
-template <int ROWS, int STRIDE, int THREADS, class View>
-static __device__ __forceinline__ void
-issue_load_bf16_to_float_vec4(View view, const __nv_bfloat16* __restrict__ gmem_base_row0,
-                              std::int64_t gmem_row_stride_elems, int tid) {
-    static_assert(STRIDE % 4 == 0, "issue_load_bf16_to_float_vec4: STRIDE must be a multiple of 4");
-    constexpr int VEC_PER_ROW = STRIDE / 4;
-    constexpr int N_VEC       = ROWS * VEC_PER_ROW;
-#    pragma unroll
-    for (int v = tid; v < N_VEC; v += THREADS) {
-        const int row  = v / VEC_PER_ROW;
-        const int col4 = v - row * VEC_PER_ROW;
-        const __nv_bfloat16* gmem_ptr =
-            gmem_base_row0 + static_cast<std::int64_t>(row) * gmem_row_stride_elems + col4 * 4;
-        const Bf16x4Pack packed     = load_vec<Bf16x4Pack>(gmem_ptr);
-        const float2 lo             = bf16x2_to_float2(packed.pair[0]);
-        const float2 hi             = bf16x2_to_float2(packed.pair[1]);
-        view.vec4_at(row, col4 * 4) = make_float4(lo.x, lo.y, hi.x, hi.y);
-    }
-}
 
 // The chunked route stores U and v_new as FP16: both are delta-rule corrections whose BF16
 // rounding dominated its error, while FP16 carries three more mantissa bits at the same width.
@@ -110,26 +93,6 @@ static __device__ __forceinline__ __half2 float2_to_f16x2_clamped(float low, flo
     asm("cvt.rn.satfinite.f16x2.f32 %0, %1, %2;" : "=r"(bits) : "f"(high), "f"(low));
     return *reinterpret_cast<const __half2*>(&bits);
 #    endif
-}
-
-template <int ROWS, int STRIDE, int THREADS, class View>
-static __device__ __forceinline__ void
-issue_load_f16_to_float_vec4(View view, const __half* __restrict__ gmem_base_row0,
-                             std::int64_t gmem_row_stride_elems, int tid) {
-    static_assert(STRIDE % 4 == 0, "issue_load_f16_to_float_vec4: STRIDE must be a multiple of 4");
-    constexpr int VEC_PER_ROW = STRIDE / 4;
-    constexpr int N_VEC       = ROWS * VEC_PER_ROW;
-#    pragma unroll
-    for (int v = tid; v < N_VEC; v += THREADS) {
-        const int row  = v / VEC_PER_ROW;
-        const int col4 = v - row * VEC_PER_ROW;
-        const __half* gmem_ptr =
-            gmem_base_row0 + static_cast<std::int64_t>(row) * gmem_row_stride_elems + col4 * 4;
-        const uint2 packed          = load_vec<uint2>(gmem_ptr);
-        const float2 lo             = __half22float2(*reinterpret_cast<const __half2*>(&packed.x));
-        const float2 hi             = __half22float2(*reinterpret_cast<const __half2*>(&packed.y));
-        view.vec4_at(row, col4 * 4) = make_float4(lo.x, lo.y, hi.x, hi.y);
-    }
 }
 
 // mma.tf32 ignores the low 13 mantissa bits of an FP32 operand, truncating it toward zero. The

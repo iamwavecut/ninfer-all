@@ -48,6 +48,9 @@ void launch_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAll
                         const GdnReplayFoldKernelRows& rows, std::int32_t active_rows,
                         cudaStream_t stream);
 
+// SMs of the current device.
+int multiprocessor_count();
+
 std::size_t chunked_workspace_bytes(std::int32_t qk_heads, std::int32_t value_heads,
                                     std::int32_t tokens, bool normalize_qk);
 

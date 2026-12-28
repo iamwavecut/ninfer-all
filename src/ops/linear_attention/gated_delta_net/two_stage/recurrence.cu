@@ -1,11 +1,10 @@
 #include "ops/linear_attention/gated_delta_net/two_stage/launch.h"
+#include "ops/linear_attention/gated_delta_net/launch.h"
 
 #include "core/device_launch.h"
 #include "ops/common/math.cuh"
 #include "ops/common/mma.cuh"
 
-#include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -388,23 +387,6 @@ void launch(const Arguments& args, const QkChunk* qk, const ControlChunk* contro
     } else {
         launch_with<DV, false>(args, qk, control, stream);
     }
-}
-
-// Cached per device index: a model split over several GPUs launches each layer on its own device.
-int multiprocessor_count() {
-    constexpr int kCachedDevices = 64;
-    static std::array<std::atomic<int>, kCachedDevices> cache{};
-    int device = 0;
-    CUDA_CHECK(cudaGetDevice(&device));
-    const bool cached = device >= 0 && device < kCachedDevices;
-    if (cached) {
-        const int known = cache[static_cast<std::size_t>(device)].load(std::memory_order_relaxed);
-        if (known > 0) { return known; }
-    }
-    int count = 0;
-    CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device));
-    if (cached) { cache[static_cast<std::size_t>(device)].store(count, std::memory_order_relaxed); }
-    return count;
 }
 
 } // namespace
