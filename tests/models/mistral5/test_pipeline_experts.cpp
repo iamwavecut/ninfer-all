@@ -31,6 +31,13 @@ int main() {
     using namespace ninfer::models;
     using namespace ninfer::models::mistral5;
 
+    constexpr std::size_t mib = std::size_t{1} << 20;
+    check(pipeline_launch_reserve(320 * mib, false) == 320 * mib,
+          "single-device and tensor-parallel reserves stay unchanged");
+    check(pipeline_launch_reserve(320 * mib, true) == 1088 * mib &&
+              pipeline_launch_reserve(256 * mib, true) == 1024 * mib,
+          "both pipeline ranks reserve extra memory with or without CUDA graphs");
+
     const ExpertRouteCounts global{{1, 2}, {3, 4}, {5, 6}, {7, 8}};
     const std::array<std::size_t, 2> first_sources{0, 3};
     const auto first = pipeline_expert_profile(global, first_sources);

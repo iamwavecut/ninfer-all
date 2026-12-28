@@ -388,15 +388,10 @@ void check_refused_copies(const std::filesystem::path& root) {
         throw HostCopyRefused();
     };
     const auto refused_load = [](Store& store, const std::vector<TokenId>& tokens) {
-        try {
-            (void)store.load(tokens, {}, own(),
-                             [](const Header&, std::span<std::byte* const>, std::size_t) {
-                                 throw HostCopyRefused();
-                             });
-        } catch (const ninfer::RequestError& error) {
-            return error.kind() == ninfer::RequestErrorKind::Unavailable;
-        }
-        return false;
+        return !store.load(tokens, {}, own(),
+                           [](const Header&, std::span<std::byte* const>, std::size_t) {
+                               throw HostCopyRefused();
+                           });
     };
     std::vector<std::uint64_t> notices;
     const auto open = [&](Store& store, std::uint64_t pages, const std::filesystem::path& disk) {
@@ -431,7 +426,7 @@ void check_refused_copies(const std::filesystem::path& root) {
         open(store, 8, {});
         (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
         (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
-        check(refused_load(store, a), "a refused load ends as an error of the request");
+        check(refused_load(store, a), "a refused load becomes a cache miss");
         check(!store.index(a, {}) && store.host_pinned() == 4 * kPage &&
                   store.host_budget() == 4 * kPage && notices.size() == 1 &&
                   loads(store, b, 200, 2),
@@ -568,7 +563,14 @@ void check_disk_tier(const std::filesystem::path& root) {
             return image.tokens == a ? 100U : 0U;
         });
         check(length == 100, "with restore a prompt resumes from the disk tier");
-        check(loads(store, a, 100, 1), "the scanned image reads back");
+        check(length == 100 && store.prefetch(served), "the scanned image starts a background read");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (store.images()[served].pages.empty() && std::chrono::steady_clock::now() < deadline) {
+            store.finish_prefetch();
+            std::this_thread::yield();
+        }
+        check(!store.images()[served].pages.empty() && loads(store, a, 100, 1),
+              "the background reader publishes identical bytes");
     }
     {
         // Another profile's store reads none of those files.

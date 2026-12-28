@@ -9,6 +9,11 @@
 
 namespace ninfer::models::mistral5 {
 
+// Keep room on every pipeline rank for late engine buffers and lazy CUDA allocations.
+constexpr std::size_t pipeline_launch_reserve(std::size_t standard, bool pipeline) {
+    return standard + (pipeline ? std::size_t{768} << 20 : 0);
+}
+
 // Select the global profile rows owned by one pipeline stage. The stage view's bank_sources map
 // is also the map used to put its delivery's route counts back into the global profile order.
 [[nodiscard]] inline ExpertRouteCounts

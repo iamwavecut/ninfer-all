@@ -266,7 +266,8 @@ struct Core : Products {
     static constexpr std::size_t kGraphReserve  = std::size_t(320) << 20;
     static constexpr std::size_t kKernelReserve = std::size_t(256) << 20;
     [[nodiscard]] std::size_t launch_reserve() const {
-        return options.cuda_graphs ? kGraphReserve : kKernelReserve;
+        return pipeline_launch_reserve(options.cuda_graphs ? kGraphReserve : kKernelReserve,
+                                       pipeline);
     }
     std::uint64_t kv_fixed = 0; // the bytes that do not grow
     std::atomic<std::uint64_t> kv_backed{0};

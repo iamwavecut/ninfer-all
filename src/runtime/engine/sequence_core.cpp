@@ -934,10 +934,9 @@ struct SequenceCore<Instance>::Impl {
             }
             publish_stats();
             if (!worked) {
-                // Every active request waits for its grammar mask.
+                // No runnable request yet: wait for a mask, a disk read, or another arrival.
                 std::unique_lock lock(queue_mutex);
-                queue_cv.wait_for(lock, std::chrono::milliseconds(1),
-                                  [&] { return stopping || !pending.empty(); });
+                queue_cv.wait_for(lock, std::chrono::milliseconds(1));
             }
         }
     }
@@ -990,7 +989,19 @@ struct SequenceCore<Instance>::Impl {
             return;
         }
         try {
-            for (std::uint32_t s = 0; s < slots.size(); ++s) { retire(s); }
+            store.settle_writes();
+            for (std::uint32_t s = 0; s < slots.size(); ++s) {
+                const Slot& slot = slots[s];
+                if (!slot.disposable && slot.anchor.size() >= 65536 && store.has_disk_tier()) {
+                    const auto identity = state_identity(s, &slot.snapshot);
+                    store_image(s, slot.anchor, slot.anchor_media, &slot.snapshot, slot.anchor_path,
+                                ImageAdmission::Required);
+                    if (store.checkpoint(slot.anchor, slot.anchor_media, identity)) {
+                        store.settle_writes();
+                    }
+                }
+                retire(s);
+            }
             if (!cache_file.empty()) {
                 save_prefix_cache(store, cache_file, cache_identity, cache_save, diagnostics);
             }
@@ -1096,10 +1107,11 @@ struct SequenceCore<Instance>::Impl {
     }
 
     // The stored image that serves the most of the prompt, and how much.
-    [[nodiscard]] std::pair<std::size_t, std::uint32_t> find_stored(const Request& prompt) const {
+    [[nodiscard]] std::pair<std::size_t, std::uint32_t> find_stored(const Request& prompt,
+                                                                  bool include_disk = false) const {
         return store.best([&](const typename Store::Image& image) {
             return same_identity(image, prompt) ? prefix_reuse(image.tokens, image.media, prompt) : 0;
-        });
+        }, include_disk);
     }
 
     // The message checkpoint at a prompt step's end when the steps copy or read the experts
@@ -1282,7 +1294,7 @@ struct SequenceCore<Instance>::Impl {
     // the store, unless the store already holds that prefix or it is too short to be worth it.
     void store_image(std::uint32_t s, const std::vector<TokenId>& tokens,
                      const std::vector<MediaMark>& media, const typename Instance::Snapshot* at,
-                     PrefixReusePath path) {
+                     PrefixReusePath path, ImageAdmission admission = ImageAdmission::BestEffort) {
         if (!store.enabled() || (at == nullptr && !resumable(s))) { return; }
         const bool frontier = path == PrefixReusePath::SharedStablePrefix ||
                               path == PrefixReusePath::PrivateLongAnchor;
@@ -1299,7 +1311,7 @@ struct SequenceCore<Instance>::Impl {
             [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
                 return executor.save_image(s, at, pages, page_bytes, first);
             },
-            ImageAdmission::BestEffort, state_identity(s, at));
+            admission, state_identity(s, at));
         if (!bytes) { return; }
         std::lock_guard lock(stats_mutex);
         stats.state_d2h_count += 1;
@@ -1461,20 +1473,29 @@ struct SequenceCore<Instance>::Impl {
 
     // Moves queued requests into free sequences; returns whether a request left the queue.
     bool admit() {
+        store.finish_prefetch();
         bool moved = false;
         for (;;) {
             std::optional<std::uint32_t> best;
             std::shared_ptr<Request> request;
+            std::vector<std::shared_ptr<Request>> candidates;
             {
                 std::lock_guard lock(queue_mutex);
-                if (pending.empty()) { return moved; }
+                candidates.assign(pending.begin(), pending.end());
+            }
+            for (const auto& queued : candidates) {
+                best.reset();
+                const Request& prompt = *queued;
+                if (Clock::now() > prompt.deadline || prompt.cancelled.load(std::memory_order_acquire)) {
+                    request = queued;
+                    break;
+                }
                 for (std::uint32_t s = 0; s < slots.size(); ++s) {
                     if (slots[s].request) { continue; }
                     if (!best) {
                         best = s;
                         continue;
                     }
-                    const Request& prompt = *pending.front();
                     const auto candidate  = reuse(slots[s], prompt);
                     const auto current   = reuse(slots[*best], prompt);
                     if (candidate > current ||
@@ -1485,13 +1506,27 @@ struct SequenceCore<Instance>::Impl {
                 if (!best) { return moved; }
                 // Where the sequences share their caches' room, the oldest request waits for its
                 // rows, which the running requests give back as they finish, until its deadline.
-                if (!context_fits(*pending.front(), *best) &&
-                    Clock::now() <= pending.front()->deadline) {
-                    return moved;
+                if (!context_fits(prompt, *best)) { return moved; }
+                if (reuse_prefixes && prompt.reusable) {
+                    const auto [image, matched] = find_stored(prompt, true);
+                    if (matched > reuse(slots[*best], prompt) && store.prefetch(image)) { continue; }
                 }
-                request = std::move(pending.front());
-                pending.pop_front();
-                moved = true;
+                request = queued;
+                break;
+            }
+            if (!request) { return moved; }
+            {
+                std::lock_guard lock(queue_mutex);
+                const auto at = std::ranges::find(pending, request);
+                if (at == pending.end()) { return moved; }
+                pending.erase(at);
+            }
+            moved = true;
+            if (request->cancelled.load(std::memory_order_acquire)) {
+                GenerationResult cancelled;
+                cancelled.finish_reason = FinishReason::Cancelled;
+                complete(request, std::move(cancelled));
+                continue;
             }
             if (Clock::now() > request->deadline) {
                 complete(request, std::make_exception_ptr(

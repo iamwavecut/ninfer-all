@@ -49,6 +49,7 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <iterator>
 #include <limits>
 #include <memory>
@@ -419,6 +420,8 @@ public:
     ContextImageStore& operator=(const ContextImageStore&) = delete;
 
     ~ContextImageStore() {
+        if (read_result_.valid()) { read_result_.wait(); }
+        reading_.reset();
         if (writer_) {
             {
                 std::lock_guard lock(writer_->mutex);
@@ -469,6 +472,7 @@ public:
         std::uint32_t hits      = 0;
         std::shared_ptr<Anchor> anchor;
         Votes ancestors;
+        bool read_failed = false;
     };
 
     // `profile` names what an image's bytes mean; `image_bytes` is the executor's image size at a
@@ -625,17 +629,65 @@ public:
     // host pages, or on disk when the disk tier restores and the budget has room for it. {index, 0}
     // when none serves.
     template <class Length>
-    [[nodiscard]] std::pair<std::size_t, std::uint32_t> best(Length&& length) const {
+    [[nodiscard]] std::pair<std::size_t, std::uint32_t> best(Length&& length,
+                                                            bool include_disk = true) const {
         std::pair<std::size_t, std::uint32_t> out{0, 0};
         for (std::size_t i = 0; i < images_.size(); ++i) {
             if (images_[i].pages.empty() &&
-                (!disk_restore_ || page_rounded(images_[i].bytes) > host_budget_)) {
+                (!include_disk || !disk_restore_ || images_[i].file.empty() ||
+                 images_[i].read_failed || page_rounded(images_[i].bytes) > host_budget_)) {
                 continue;
             }
             const std::uint32_t served = length(images_[i]);
             if (served > out.second) { out = {i, served}; }
         }
         return out;
+    }
+
+    void finish_prefetch() {
+        if (!read_result_.valid() ||
+            read_result_.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+            return;
+        }
+        const bool ok = read_result_.get();
+        Image& read = *reading_;
+        if (const auto at = index(read.tokens, read.media, identity_of(read.header)); at) {
+            Image& image = images_[*at];
+            if (image.anchor == read.anchor && image.file == read.file) {
+                image.read_failed = !ok;
+                if (ok && image.pages.empty()) { image.pages = std::move(read.pages); }
+            }
+        }
+        reading_.reset();
+    }
+
+    // The engine reserves the pages; the reader never calls CUDA or mutates the catalog.
+    bool prefetch(std::size_t at) {
+        if (!images_[at].pages.empty()) { return false; }
+        if (reading_) { return true; }
+        const auto guard = protect(at);
+        Image read = images_[at];
+        const auto order = victims(page_rounded(read.bytes), ImageAdmission::Required);
+        if (!order || std::ranges::any_of(*order, [&](std::size_t victim) {
+                return images_[victim].write || (disk_write_ && images_[victim].file.empty());
+            })) {
+            return false;
+        }
+        for (const auto victim : *order) { give_back(images_[victim]); }
+        drop_dead();
+        read.pages = take_pages(read.bytes);
+        if (read.pages.empty()) { return false; }
+        reading_.emplace(std::move(read));
+        try {
+            read_result_ = std::async(std::launch::async, [this] {
+                try { return read_disk_image(*reading_); }
+                catch (...) { return false; }
+            });
+        } catch (const std::system_error&) {
+            reading_.reset();
+            return false;
+        }
+        return true;
     }
 
     // Keep an already selected source through the outgoing slot's best-effort saves.
@@ -726,8 +778,7 @@ public:
     // reading it from its file first when it is only on disk; the sequence of `lineage`, which it
     // is loaded into, holds its stable pages then. Returns its bytes, or nothing when the store no
     // longer holds it. When the driver refuses the copy (HostCopyRefused), the image leaves the
-    // host pages (for its file, with a disk tier), the sequence holds nothing of use and the
-    // request error says to try again.
+    // host pages, leaving the caller to handle a cache miss.
     template <class Load>
     std::optional<std::uint64_t> load(std::span<const TokenId> tokens,
                                       std::span<const ContextMediaMark> media, Lineage& lineage,
@@ -750,14 +801,11 @@ public:
         try {
             load(static_cast<const Header&>(image.header), std::span<std::byte* const>(pages),
                  kPageBytes);
-        } catch (const HostCopyRefused& refused) {
+        } catch (const HostCopyRefused&) {
             if (sync_) { sync_(); }
             evict({*at});
             give_back_pinned();
-            throw RequestError(RequestErrorKind::Unavailable,
-                               std::string("the prompt's stored prefix could not return to the "
-                                           "GPU, send the request again: ") +
-                                   refused.what());
+            return std::nullopt;
         }
         ++demand_;
         follow(lineage, image, stable_pages(image.header.position));
@@ -788,6 +836,26 @@ public:
     }
 
     [[nodiscard]] bool has_disk_tier() const noexcept { return !disk_dir_.empty(); }
+
+    // Selective write-ahead for a retained turn that may not otherwise be evicted.
+    bool checkpoint(std::span<const TokenId> tokens, std::span<const ContextMediaMark> media,
+                    const ContextImageIdentity& identity) {
+        if (!disk_write_ || tokens.size() < 65536) { return false; }
+        const auto at = index(tokens, media, identity);
+        if (!at) { return false; }
+        Image& image = images_[*at];
+        if (image.pages.empty() || !image.file.empty() || image.write ||
+            page_rounded(image.bytes) > std::min(host_budget_ / 4, std::uint64_t{5} << 30)) {
+            return false;
+        }
+        if (writer_) {
+            std::lock_guard lock(writer_->mutex);
+            if (!writer_->queue.empty()) { return false; }
+        }
+        if (sync_) { sync_(); }
+        begin_write(image, {*at});
+        return image.write != nullptr;
+    }
 
     // Waits for the files being written.
     void settle_writes() {
@@ -1546,8 +1614,11 @@ private:
     // The rest of the head, up to the image's bytes, checked against the executor's image size,
     // which can depend on the run's context.
     bool read_record_prompt(std::istream& in, const ContextImageRecordHeader& head,
-                            Image& image) const {
-        if (head.bytes != image_bytes_(head.position) ||
+                            Image& image, const Image* expected = nullptr) const {
+        if ((expected ? (head.position != expected->header.position || head.bytes != expected->bytes ||
+                         head.prompt_tokens != expected->tokens.size() ||
+                         head.media_units != expected->media.size())
+                      : head.bytes != image_bytes_(head.position)) ||
             std::uint64_t(head.shared_pages) * kPageBytes > head.bytes) {
             return false;
         }
@@ -1826,15 +1897,23 @@ private:
         image.pages = take_pages(image.bytes);
         if (image.pages.empty()) { return false; }
         if (sync_) { sync_(); }
-        std::ifstream in(image.file, std::ios::binary);
-        Image head;
-        ContextImageRecordHeader record;
-        if (!read_record_head(in, head, record) || record.shared_pages != 0 ||
-            head.tokens != image.tokens || head.media != image.media || !read_bytes(in, image)) {
+        if (!read_disk_image(image)) {
             give_back(image);
             return false;
         }
         return true;
+    }
+
+    bool read_disk_image(Image& image) const {
+        std::ifstream in(image.file, std::ios::binary);
+        Image head;
+        ContextImageRecordHeader record;
+        std::vector<std::byte> extra;
+        return read_record_start(in, record, extra) && record.shared_pages == 0 &&
+               read_record_fields(record, extra, head) &&
+               identity_of(head.header) == identity_of(image.header) &&
+               read_record_prompt(in, record, head, &image) && head.tokens == image.tokens &&
+               head.media == image.media && read_bytes(in, image);
     }
 
     std::uint64_t host_budget_ = 0, host_reserve_ = 0, host_used_ = 0;
@@ -1859,6 +1938,8 @@ private:
     // (record()), and the images.
     std::vector<std::shared_ptr<const std::vector<Page>>> lent_;
     std::vector<Image> images_;
+    std::optional<Image> reading_;
+    std::future<bool> read_result_;
     std::unique_ptr<Writer> writer_;
 };
 
