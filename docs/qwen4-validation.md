@@ -332,7 +332,8 @@ layers, the token table, the head, the vision tower and the MTP block in
 [STQ trellis tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles) with rotated INT8 inputs.
 The routed experts take 1.5 to 4 bits by importance, 3 on average, or 2.5 to 5, 4.5 on average; the
 other matrices of the text model take 5 bits, the tower 6. The hyper-connection matrices are Q8_0. The MTP
-block is [fussraider's tuned head](https://huggingface.co/fussraider/Qwen4-35B-A3B-MTP-Tuned), its experts in 4 bits. The DFlash2 drafter is
+block is [fussraider's tuned head](https://huggingface.co/fussraider/Qwen4-35B-A3B-MTP-Tuned), its experts in 4 bits; its drafts read a
+proposal head of 131,072 rows in 3 bits (0.10 GB). The DFlash2 drafter is
 [Prexon's](https://huggingface.co/prexon-ai/Qwen4-35B-A3B-NVFP4-DFlash2) with Q4_0 projections. Both files name the BF16 n-gram table.
 
 **Accuracy.** KL divergence from the BF16 model on 106 answers that the model wrote (145,149 tokens, contexts of up to
@@ -363,7 +364,7 @@ original 0.4731; UD-IQ4_XS has 0.4959 in NInfer and 0.4943 in PyTorch. No task b
 
 **Checks.** The 3-bit file gives the same perplexity bit for bit with its experts on the GPU, in host memory and on disk
 (41,184 tokens), and on one card and in pipeline stages over two (38,608 tokens). Both files described a chart correctly. On the 24 GB of an RTX 4090 the 3-bit
-file holds 262,144 tokens of context with images and drafts (23,254 MiB) and the 4.5-bit one 131,072 (24,010 MiB, the vision tower streamed
+file holds 262,144 tokens of context with images and drafts (23,283 MiB) and the 4.5-bit one 131,072 (23,981 MiB, the vision tower streamed
 from host memory). `--tensor-parallel` refuses STQ matrices,
 and CPU threads compute no share of their missing experts.
 
@@ -377,20 +378,21 @@ December 28, 2026:
 
 | Build | Drafts | GPU memory | First token, 4,100 tokens | Prompt tok/s | Decode tok/s | First token, 64,000 tokens | Prompt tok/s | Decode tok/s | Story, tok/s | Code, tok/s |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| OrbitQuant STQ, 3 bits | default | 19.3 GiB | 0.32 s | 12,836 | 393.4 | 4.8 s | 13,406 | 372.7 | 371.4 | 410.8 |
-| OrbitQuant STQ, 3 bits | none | 18.5 GiB | 0.31 s | 13,177 | 253.4 | 4.5 s | 14,052 | 243.4 | 270.2 | 274.5 |
-| OrbitQuant STQ, 4.5 bits | default | 22.7 GiB | 0.37 s | 11,093 | 336.5 | 4.9 s | 13,120 | 349.6 | 322.5 | 371.4 |
-| OrbitQuant STQ, 4.5 bits | none | 22.6 GiB | 0.37 s | 11,126 | 236.8 | 4.8 s | 13,475 | 233.3 | 250.9 | 255.1 |
-| QUASAR IQ2_S | default | 20.5 GiB | 0.35 s | 11,763 | 402.2 | 4.7 s | 13,612 | 367.4 | 396.6 | 437.5 |
-| QUASAR IQ2_S | none | 19.8 GiB | 0.32 s | 12,866 | 252.8 | 4.5 s | 14,266 | 258.0 | 280.0 | 283.4 |
-| GSQ-RCO IQ3_S | default | 21.3 GiB | 0.34 s | 11,921 | 379.4 | 4.7 s | 13,664 | 406.0 | 375.7 | 430.9 |
-| GSQ-RCO IQ3_S | none | 20.6 GiB | 0.33 s | 12,240 | 277.4 | 4.5 s | 14,251 | 258.9 | 282.4 | 288.4 |
-| UD-IQ4_XS | default | 22.8 GiB | 0.36 s | 11,305 | 358.8 | 4.8 s | 13,232 | 395.7 | 360.7 | 401.1 |
-| UD-IQ4_XS | none | 21.9 GiB | 0.34 s | 11,893 | 245.9 | 4.6 s | 13,896 | 249.8 | 274.4 | 278.1 |
+| OrbitQuant STQ, 3 bits | default | 19.4 GiB | 0.31 s | 13,387 | 424.1 | 4.6 s | 14,037 | 428.8 | 384.2 | 460.6 |
+| OrbitQuant STQ, 3 bits | none | 18.5 GiB | 0.29 s | 13,975 | 272.3 | 4.3 s | 14,730 | 272.5 | 294.7 | 297.8 |
+| OrbitQuant STQ, 4.5 bits | default | 22.8 GiB | 0.32 s | 12,692 | 388.6 | 4.7 s | 13,650 | 410.7 | 378.9 | 417.7 |
+| OrbitQuant STQ, 4.5 bits | none | 22.6 GiB | 0.30 s | 13,627 | 253.1 | 4.5 s | 14,319 | 242.9 | 273.0 | 274.9 |
+| QUASAR IQ2_S | default | 20.5 GiB | 0.31 s | 13,156 | 412.4 | 4.5 s | 14,138 | 382.8 | 411.0 | 449.8 |
+| QUASAR IQ2_S | none | 19.8 GiB | 0.30 s | 13,767 | 256.8 | 4.3 s | 14,857 | 265.7 | 289.3 | 288.9 |
+| GSQ-RCO IQ3_S | default | 21.3 GiB | 0.30 s | 13,517 | 394.6 | 4.5 s | 14,386 | 426.3 | 397.5 | 452.0 |
+| GSQ-RCO IQ3_S | none | 20.6 GiB | 0.29 s | 14,070 | 282.7 | 4.2 s | 15,065 | 271.0 | 294.6 | 294.4 |
+| UD-IQ4_XS | default | 22.8 GiB | 0.32 s | 12,758 | 365.8 | 4.6 s | 13,794 | 413.8 | 378.3 | 415.1 |
+| UD-IQ4_XS | none | 21.9 GiB | 0.31 s | 13,268 | 251.3 | 4.4 s | 14,447 | 260.4 | 283.3 | 283.2 |
 
-The 3-bit file writes 4 to 9 % more slowly than GSQ-RCO IQ3_S without drafts, and between 8 % more slowly and 4 % faster with them;
-the 4.5-bit one is 4 to 9 % behind UD-IQ4_XS without drafts and 6 to 12 % with them. Each file writes a text of its own with another
-share of accepted drafts. Prompts of 64,000 tokens take 1 to 3 % longer than with those two files.
+Against GSQ-RCO IQ3_S the 3-bit file writes between 4 % more slowly and 1 % faster without drafts, and between 3 % more slowly and 7 % faster
+with them. Against UD-IQ4_XS the 4.5-bit one writes between 7 % more slowly and 1 % faster without drafts, and between 1 % more slowly and 6 %
+faster with them. Each file writes a text of its own with another share of accepted drafts. Prompts of 64,000 tokens take 1 to 3 % longer
+than with those two files.
 
 **Other cards.** The 3-bit file with `--no-ngram-table`, 16,384 tokens of context and one greedy request at a time, the slower of two
 runs (one run on the RTX 3090 and the RTX 2080 Ti), December 27 and 28, 2026. The answers after 4,000 tokens repeat parts of the prompt, so drafts help them more:

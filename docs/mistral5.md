@@ -1005,20 +1005,20 @@ unrounded inputs. The STQ matrices were calibrated on other answers of the same 
 NInfer gives the answers a loss of 0.5546 (2.5 bits) and 0.5397 (3 bits) nats a token, PyTorch 0.5537 and 0.5390 and the release 0.5234. Text that the model did not write and task benchmarks were not measured.
 A picture was described correctly, and the perplexity of 38,826 tokens is the same bit for bit with the experts in host memory and on disk, for both files.
 
-**Speed.** One RTX 4090 at its default 450 W (PCIe 4.0 x16, driver 620.70.06), `ninfer-serve` with the experts in host memory,
+**Speed.** One RTX 4090 at its default 450 W (PCIe 4.0 x16, driver 620.70.06) with a Threadripper 9960X, `ninfer-serve` with the experts in host memory,
 65,536 tokens of context, no `--vision` and greedy requests with 256 new tokens, the slower of two runs, December 28, 2026:
 
 | Build | Drafts | GPU memory | First token, 4,100 tokens | Prompt tok/s | Decode tok/s | First token, 64,000 tokens | Prompt tok/s | Decode tok/s | Story, tok/s | Code, tok/s |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| OrbitQuant STQ, 2.5 bits | default | 23.1 GiB | 0.69 s | 5,934 | 174.8 | 6.7 s | 9,501 | 205.8 | 196.5 | 216.3 |
-| OrbitQuant STQ, 2.5 bits | none | 23.0 GiB | 0.67 s | 6,070 | 137.2 | 6.6 s | 9,688 | 134.5 | 141.8 | 139.4 |
-| OrbitQuant STQ, 3 bits | default | 23.1 GiB | 0.90 s | 4,541 | 175.3 | 6.9 s | 9,307 | 194.6 | 175.4 | 191.3 |
-| OrbitQuant STQ, 3 bits | none | 23.0 GiB | 0.85 s | 4,833 | 133.3 | 6.8 s | 9,424 | 128.9 | 139.1 | 129.4 |
-| MXFP4 release | default | 23.1 GiB | 1.37 s | 2,994 | 124.1 | 9.2 s | 6,966 | 127.8 | 119.9 | 124.3 |
-| MXFP4 release | none | 23.0 GiB | 1.29 s | 3,162 | 102.9 | 9.1 s | 7,065 | 100.2 | 104.5 | 97.0 |
+| OrbitQuant STQ, 2.5 bits | default | 23.1 GiB | 0.54 s | 7,628 | 197.8 | 6.3 s | 10,104 | 226.1 | 219.4 | 244.3 |
+| OrbitQuant STQ, 2.5 bits | none | 23.0 GiB | 0.51 s | 7,976 | 154.8 | 6.3 s | 10,212 | 149.9 | 159.2 | 157.7 |
+| OrbitQuant STQ, 3 bits | default | 23.1 GiB | 0.70 s | 5,857 | 203.8 | 6.5 s | 9,925 | 226.7 | 188.5 | 223.6 |
+| OrbitQuant STQ, 3 bits | none | 23.0 GiB | 0.66 s | 6,151 | 149.9 | 6.4 s | 10,045 | 145.3 | 155.9 | 151.1 |
+| MXFP4 release | default | 23.1 GiB | 1.20 s | 3,413 | 163.0 | 8.7 s | 7,371 | 173.7 | 159.2 | 194.3 |
+| MXFP4 release | none | 23.0 GiB | 1.13 s | 3,625 | 124.4 | 8.6 s | 7,482 | 120.9 | 127.0 | 126.1 |
 
-With one request at a time the STQ files decode 41 to 74 % faster than the MXFP4 one with drafts and 29 to 44 % faster without: a miss copies fewer bytes and the device cache holds more experts.
-The first token after 64,000 tokens comes in 6.6 to 6.9 s, a quarter sooner than the 9.1 to 9.2 s of MXFP4.
+With one request at a time the STQ files decode 15 to 38 % faster than the MXFP4 one with drafts and 20 to 25 % faster without: a miss copies fewer bytes and the device cache holds more experts.
+The first token after 64,000 tokens comes in 6.3 to 6.5 s, a quarter sooner than the 8.6 to 8.7 s of MXFP4.
 
 The experts take 26.4 GiB and 31.6 GiB of host memory instead of 44.6. [`nemochonk-nano-stq-host.ini`](https://github.com/iamwavecut/ninfer-all/blob/master/configs/nemochonk-nano-stq-host.ini)
 and [`nemochonk-nano-stq-3bit-host.ini`](https://github.com/iamwavecut/ninfer-all/blob/master/configs/nemochonk-nano-stq-3bit-host.ini)
