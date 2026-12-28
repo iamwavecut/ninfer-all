@@ -2,13 +2,13 @@
 
 // Inkling 2's routed experts of a decode or verification call computed on CPU threads from the
 // stored GGUF blocks of host or disk experts: ExpertDelivery's CPU share of a call's misses. For
-// each pair, the expert's [gate; up] rows times its gate_up scale, SiTU (situ.h) into the BF16
-// middle quantized as q8_1, its down rows, and each row weighted by the pair's route (which carries
-// the expert's down scale) into its token's 2^-32 fixed-point sums, as the GPU's vector kernels and
-// kernels::situ_rows compute them (gguf_expert_cpu, fixed_point.cuh). SiTU's middles stay below
-// gate_cap * up_cap, so their F16 sums never overflow and need no guard. The products are the
-// GPU's bit for bit and integer sums do not depend on order, so no split of a call's misses
-// changes a bit of the layer's output.
+// each pair, the expert's [gate; up] rows times its gate_up scale, SiTU (ops/common/situ.h) into
+// the BF16 middle quantized as q8_1, its down rows, and each row weighted by the pair's route
+// (which carries the expert's down scale) into its token's 2^-32 fixed-point sums, as the GPU's
+// vector kernels and kernels::situ_rows compute them (gguf_expert_cpu, fixed_point.cuh). SiTU's
+// middles stay below gate_cap * up_cap, so their F16 sums never overflow and need no guard. The
+// products are the GPU's bit for bit and integer sums do not depend on order, so no split of a
+// call's misses changes a bit of the layer's output.
 
 #include "core/expert_delivery.h"
 #include "core/qtype.h"

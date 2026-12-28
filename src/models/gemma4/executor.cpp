@@ -1712,8 +1712,27 @@ struct Executor::Impl {
             return 0;
         }
         return round_up(models::StqExperts::scratch_bytes(hidden, int(config.moe_intermediate_size),
-                                                          t, t * int(config.top_k_experts)),
+                                                          t, t * int(config.top_k_experts),
+                                                          int(config.num_experts)),
                         kAlign);
+    }
+
+    // Whether device `rank` runs its STQ experts of a call of t tokens as a decode call.
+    [[nodiscard]] bool stq_decodes(const LayerPlan& p, std::size_t rank, int t) const {
+        return p.stq_experts() &&
+               p.stq_banks.at(rank).decodes(hidden, int(config.moe_intermediate_size), t,
+                                            int(config.top_k_experts));
+    }
+
+    [[nodiscard]] models::StqExperts::DecodeCall stq_decode_call(const void* const* tables,
+                                                                 int t) const {
+        return {.tables     = tables,
+                .experts    = int(config.num_experts),
+                .width      = int(config.moe_intermediate_size),
+                .hidden     = hidden,
+                .tokens     = t,
+                .top_k      = int(config.top_k_experts),
+                .activation = {.kind = ops::StqActivation::Kind::Geglu}};
     }
 
     // Whether a call of t tokens runs block p's experts through the decode kernels.
@@ -1742,9 +1761,10 @@ struct Executor::Impl {
         if (p.stq_experts()) {
             const models::StqExperts& stq = p.stq_banks.at(rank);
             const models::StqExperts::Call call{tables, e, width, hidden, routing, max_active, pairs};
-            void* scratch =
-                space.alloc_bytes(models::StqExperts::scratch_bytes(hidden, width, pairs / k, pairs))
-                    .data;
+            void* scratch = space
+                                .alloc_bytes(models::StqExperts::scratch_bytes(hidden, width,
+                                                                               pairs / k, pairs, e))
+                                .data;
             auto* gu =
                 static_cast<float*>(space.alloc_bytes(std::size_t(pairs) * 2 * width * 4).data);
             stq.gate_up_rows(call, x, k, gu, scratch, on);
@@ -1804,6 +1824,11 @@ struct Executor::Impl {
         auto* mine = static_cast<std::int32_t*>(space.alloc_bytes(std::size_t(pairs) * 4).data);
         gguf::moe_keep_experts(ids, pairs, static_cast<const std::int32_t*>(p.expert_held[rank].p), mine,
                                on);
+        if (stq_decodes(p, rank, t)) {
+            p.stq_banks.at(rank).decode(stq_decode_call(tables, t), x, {.ids = mine},
+                                        {.fixed = fixed, .weights = weights}, space, on);
+            return;
+        }
         const gguf::MoeRouting routing = gguf::moe_sort_routes(
             mine, pairs, e, space.alloc_bytes(gguf::moe_routing_bytes(e, pairs)).data, on);
         const bool gate_up_aligned = p.gate_up_aligned16, down_aligned = p.down_aligned16;
@@ -2416,8 +2441,24 @@ struct Executor::Impl {
             combine.moe_fixed = fixed;
             return;
         }
-        mlp();
-        if (delivery) { delivery->await(stream); }
+        const auto arrive = [&] {
+            mlp();
+            if (delivery) { delivery->await(stream); }
+        };
+        if (stq_decodes(p, 0, t)) {
+            auto* rows =
+                static_cast<float*>(workspace->alloc_bytes(std::size_t(pairs) * hidden * 4).data);
+            p.stq_banks.at(0).decode(stq_decode_call(tables, t), x,
+                                     {.ids         = call ? call->cached_ids : ids,
+                                      .missing_ids = call ? call->missing_ids : nullptr,
+                                      .arrive      = arrive},
+                                     {.rows = rows}, *workspace, stream);
+            combine.moe_rows    = rows;
+            combine.moe_weights = weights;
+            combine.top_k       = k;
+            return;
+        }
+        arrive();
         combine.moe_rows    = expert_rows(p, 0, tables, gate_up, down, routing, max_active, x, pairs,
                                           middle, *workspace, stream);
         combine.moe_weights = weights;

@@ -9,14 +9,11 @@
 #include "core/weight.h"
 #include "ops/common/device_tier.h"
 #include "ops/common/fixed_point.cuh"
-#include "ops/common/math.cuh"
-#include "ops/common/silu.h"
 #include "ops/linear/stq/narrow_tiles.cuh"
-#include "ops/linear/stq/orbit_codes.cuh"
 #include "ops/linear/stq/orbit_linear.h"
+#include "ops/moe_experts/stq_middle.cuh"
 #include "ops/moe_experts/stq_rows.h"
 
-#include <orbitquant/rpbh_cells.cuh>
 #include <orbitquant/stq.h>
 #include <orbitquant/stq_tile.cuh>
 
@@ -360,121 +357,6 @@ __global__ void __launch_bounds__(kUpWarps * 32, kC == 1 ? 3 : 2) stq_decode_up_
 #undef NINFER_STQ_UP
 }
 
-// A basis (RpbhInput) without an activation codebook over the middles.
-struct Basis {
-    const std::int32_t* permutation = nullptr; // [rounds][width]
-    const std::int8_t* signs        = nullptr;
-    int rounds                      = 0;
-    int stages                      = 0;
-    float normalization             = 0;
-};
-
-struct MiddleCall {
-    const float* plane              = nullptr; // [pairs + tokens][2 * width]
-    const std::int32_t* ids         = nullptr;
-    const std::int32_t* missing_ids = nullptr;
-    std::uint32_t* codes            = nullptr; // [pairs + tokens][width / 4]
-    float* scales                   = nullptr;
-    Basis basis, shared_basis;
-    int width = 0, pairs = 0;
-};
-
-// Block p: pair p's middle BF16(silu(gate) * up), rotated and quantized to INT8 with one scale, as
-// swiglu and OrbitQuant's register_quantize_kernel do it one after the other. A thread holds eight
-// values.
-__global__ void stq_decode_middle_kernel(MiddleCall c) {
-    ninfer::pdl::arch_enter();
-    constexpr int kCell = 1, kValues = kCell << orbit::cuda::kCellBits;
-    extern __shared__ __align__(16) float shared[];
-    const int p = int(blockIdx.x), thread = int(threadIdx.x), lane = thread % 32;
-    if (p < c.pairs && c.ids[p] < 0 && (c.missing_ids == nullptr || c.missing_ids[p] < 0)) {
-        return;
-    }
-    const Basis& basis = p < c.pairs ? c.basis : c.shared_basis;
-    float* scratch     = shared + blockDim.x * kValues;
-    const int first    = thread * kValues;
-    const bool own     = first < c.width;
-    const int shift = orbit::cuda::last_cell_shift(basis.stages - orbit::cuda::cell_stages(kCell));
-    float4 gate[2] = {}, up[2] = {};
-    if (own) {
-        const float* at = c.plane + std::int64_t(p) * 2 * c.width + first;
-        gate[0]         = *reinterpret_cast<const float4*>(at);
-        gate[1]         = *reinterpret_cast<const float4*>(at + 4);
-        up[0]           = *reinterpret_cast<const float4*>(at + c.width);
-        up[1]           = *reinterpret_cast<const float4*>(at + c.width + 4);
-    }
-    int4 from[2]      = {};
-    uint2 signs       = {};
-    const auto tables = [&](int round) {
-        const std::int64_t at = std::int64_t(round) * c.width + first;
-        if (own) {
-            from[0] = *reinterpret_cast<const int4*>(basis.permutation + at);
-            from[1] = *reinterpret_cast<const int4*>(basis.permutation + at + 4);
-            signs   = *reinterpret_cast<const uint2*>(basis.signs + at);
-        }
-    };
-    tables(0);
-    if (thread == 0) { scratch[0] = 0.0F; }
-    if (own) {
-        // The routed experts' SiLU and that of silu_mul, which the shared expert's projections
-        // take.
-        const auto value = [&](float g, float u) {
-            return __bfloat162float(
-                __float2bfloat16((p < c.pairs ? portable_silu(g) : silu(g)) * u));
-        };
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            reinterpret_cast<float4*>(shared + first)[i] =
-                make_float4(value(gate[i].x, up[i].x), value(gate[i].y, up[i].y),
-                            value(gate[i].z, up[i].z), value(gate[i].w, up[i].w));
-        }
-    }
-    float v[kValues];
-    for (int round = 0;;) {
-        __syncthreads();
-        const int places[kValues] = {from[0].x, from[0].y, from[0].z, from[0].w,
-                                     from[1].x, from[1].y, from[1].z, from[1].w};
-#pragma unroll
-        for (int i = 0; i < kValues; ++i) {
-            const std::uint32_t four = i < 4 ? signs.x : signs.y;
-            const std::uint32_t sign = (four << (24 - i % 4 * 8)) & 0x80000000U;
-            v[i] = own ? __uint_as_float(__float_as_uint(shared[places[i]]) ^ sign) : 0.0F;
-        }
-        __syncthreads();
-        orbit::cuda::register_transform<kCell>(v, shared, basis.stages);
-        if (++round == basis.rounds) { break; }
-        // The next round reads this one's values as BF16.
-        __syncthreads();
-#pragma unroll
-        for (int i = 0; i < kValues; ++i) {
-            const int at = orbit::cuda::cell_index(i, shift);
-            if (at < c.width) {
-                shared[at] = __bfloat162float(__float2bfloat16(v[i] * basis.normalization));
-            }
-        }
-        tables(round);
-    }
-    float peak = 0.0F;
-#pragma unroll
-    for (int i = 0; i < kValues; ++i) { peak = fmaxf(peak, fabsf(v[i])); }
-#pragma unroll
-    for (int step = 16; step > 0; step /= 2) {
-        peak = fmaxf(peak, __shfl_xor_sync(0xFFFFFFFFU, peak, step));
-    }
-    // Positive floats have the order of their bits.
-    if (lane == 0) { atomicMax(reinterpret_cast<unsigned*>(scratch), __float_as_uint(peak)); }
-    __syncthreads();
-    const PeakCodes codes(scratch[0] * basis.normalization);
-    if (thread == 0) { c.scales[p] = codes.scale; }
-    int code[kValues];
-#pragma unroll
-    for (int i = 0; i < kValues; ++i) { code[i] = codes(v[i] * basis.normalization); }
-    std::uint32_t* const row = c.codes + std::int64_t(p) * (c.width / 4);
-    orbit::cuda::store_codes<kCell>(code, shift, [&](int at, std::uint32_t word) {
-        if (at < c.width) { row[at / 4] = word; }
-    });
-}
-
 struct DownCall {
     const Record* records = nullptr;
     Input input; // the middles, by pair and then the shared expert's
@@ -651,28 +533,8 @@ void require(bool condition, const char* message) {
     if (!condition) { throw std::invalid_argument(std::string("STQ decode form: ") + message); }
 }
 
-int stages_of(std::int32_t block) {
-    int stages = 0;
-    while ((1 << stages) < block) { ++stages; }
-    return stages;
-}
-
 bool aligned(const void* data, std::uintptr_t bytes) {
     return data != nullptr && reinterpret_cast<std::uintptr_t>(data) % bytes == 0;
-}
-
-// Whether the middle kernel takes the basis over `width` values.
-bool basis_supported(const RpbhInput& basis, std::int32_t width) {
-    return basis.rounds > 0 && basis.levels == 0 && basis.block > 0 && width % 8 == 0 &&
-           width % basis.block == 0 && (basis.block & (basis.block - 1)) == 0 &&
-           stages_of(basis.block) <= orbit::cuda::kRegisterStages &&
-           aligned(basis.permutation, 16) && aligned(basis.signs, 8) &&
-           orbit::cuda::register_threads(width, 1) <= orbit::cuda::max_register_threads(1);
-}
-
-Basis basis_of(const RpbhInput& input) {
-    return {input.permutation, input.signs, input.rounds, stages_of(input.block),
-            float(1.0 / std::sqrt(double(input.block)))};
 }
 
 bool matrix_supported(const Weight* w, std::int32_t rows, std::int32_t k) {
@@ -750,7 +612,8 @@ bool stq_decode_supported(const GgufMoeWeights& banks, std::int32_t width, std::
     const StqMoeWeights* stq = banks.stq;
     return stq != nullptr && tokens > 0 && tokens <= stq_decode_tokens() && banks.top >= 0 &&
            banks.top <= kStqDecodeTop && stq->gate_up != nullptr && stq->down != nullptr &&
-           stq->gate_up->own_code() && stq->down->own_code() && basis_supported(stq->middle, width);
+           stq->gate_up->own_code() && stq->down->own_code() &&
+           middle_supported(stq->middle, width);
 }
 
 bool stq_decode_shared_supported(const GgufMoeWeights& banks, std::int32_t width) {
@@ -759,7 +622,7 @@ bool stq_decode_shared_supported(const GgufMoeWeights& banks, std::int32_t width
            matrix_supported(stq->shared_up, width, banks.hidden) &&
            matrix_supported(stq->shared_down, banks.hidden, width) &&
            stq->shared_gate->rpbh == stq->shared_up->rpbh &&
-           basis_supported(stq->shared_down->rpbh, width);
+           middle_supported(stq->shared_down->rpbh, width);
 }
 
 std::size_t stq_decode_state_bytes(std::int32_t hidden, std::int32_t width, std::int32_t tokens,
@@ -838,15 +701,12 @@ void stq_decode_down(const GgufMoeDecode& state, const GgufMoeWeights& banks,
     middle.missing_ids = sum.missing_ids;
     middle.codes       = reinterpret_cast<std::uint32_t*>(s.middle_codes);
     middle.scales      = s.middle_scales;
-    middle.basis       = basis_of(stq.middle);
-    if (sum.shared != nullptr) { middle.shared_basis = basis_of(stq.shared_down->rpbh); }
+    middle.basis       = middle_basis(stq.middle);
+    if (sum.shared != nullptr) { middle.shared_basis = middle_basis(stq.shared_down->rpbh); }
     middle.width       = state.width;
     middle.pairs       = pairs;
-    const auto threads = unsigned(orbit::cuda::register_threads(state.width, 1));
-    pdl::launch_arch(dim3(unsigned(pairs + (sum.shared != nullptr ? state.tokens : 0))), threads,
-                     (std::size_t(threads) * 8 + 1) * sizeof(float), stream,
-                     stq_decode_middle_kernel, middle);
-    CUDA_CHECK(cudaGetLastError());
+    launch_middles<StqActivation::Kind::Swiglu>(
+        middle, unsigned(pairs + (sum.shared != nullptr ? state.tokens : 0)), stream);
     DownCall down;
     down.records       = s.records;
     down.input         = {reinterpret_cast<const std::uint32_t*>(s.middle_codes), s.middle_scales};

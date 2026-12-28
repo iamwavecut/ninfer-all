@@ -91,8 +91,9 @@ class StqExpertWidths; // ops/moe_experts/stq_rows.h
  * GgufExpertTable::experts), and the experts may differ in width. Every call runs
  * ops::stq_expert_rows, over m in the basis `input` and over the BF16 middle in the basis `middle`,
  * each as INT8 with an FP32 scale a column; the SwiGLU, the weights and the fixed-point sum are the
- * other formats'. A pair's rows have the same bits in every call. No shared expert (the caller adds
- * its own, moe_experts_add_scaled), expert_scales or signs.
+ * other formats'. A pair's rows have the same bits in every call. No expert_scales or signs, and a
+ * shared expert only in calls of the decode form that take it (moe_experts_stq_shared_supported);
+ * elsewhere the caller adds its own (moe_experts_add_scaled).
  */
 struct StqMoeWeights {
     const StqExpertWidths* gate_up   = nullptr;

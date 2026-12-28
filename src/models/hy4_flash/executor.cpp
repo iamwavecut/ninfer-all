@@ -28,6 +28,7 @@
 #include "ops/linear/stq/orbit_linear.h"
 #include "ops/linear/stq/orbit_rows.h"
 #include "ops/moe_experts/dense_rows.h"
+#include "ops/moe_experts/stq_products.h"
 #include "ops/moe_experts/stq_rows.h"
 
 #include <cuda_bf16.h>
@@ -1490,9 +1491,14 @@ struct Executor::Impl {
         std::size_t bytes = 0;
         for (const PreparedLayer& pl : layers) {
             if (!pl.exp.stq_experts()) { continue; }
-            bytes = std::max(bytes, ops::stq_expert_input_bytes(max_t, lat, pl.gate_up_basis[0]) +
-                                        ops::stq_expert_input_bytes(max_t * int(cfg.top_k_experts),
-                                                                    width, pl.down_basis[0]));
+            bytes = std::max(
+                {bytes,
+                 ops::stq_expert_input_bytes(max_t, lat, pl.gate_up_basis[0]) +
+                     ops::stq_expert_input_bytes(max_t * int(cfg.top_k_experts), width,
+                                                 pl.down_basis[0]),
+                 ops::stq_expert_input_bytes(ops::kStqProductTokens, lat, pl.gate_up_basis[0]) +
+                     ops::stq_products_bytes(lat, width, ops::kStqProductTokens,
+                                             int(cfg.top_k_experts), int(cfg.num_experts))});
         }
         return bytes;
     }
@@ -1543,6 +1549,28 @@ struct Executor::Impl {
         const auto& widths = pl.stq_widths[rank];
         const ops::StqExpertBank gate_up_bank{tables + 2 * E, tables, &widths.gate_up};
         const ops::StqExpertBank down_bank{tables + 3 * E, tables + E, &widths.down};
+        const ops::StqProductBanks form{
+            .first      = gate_up_bank,
+            .down       = down_bank,
+            .input      = up_basis,
+            .middle     = down_basis,
+            .activation = {.kind  = ops::StqActivation::Kind::ClampedSwiglu,
+                           .limit = cfg.swiglu_limit},
+            .hidden     = lat,
+            .width      = width,
+            .top        = K,
+            .experts    = E};
+        if (ops::stq_products_supported(form, T)) {
+            ops::StqProductPairs of{.ids = ids};
+            if (split != nullptr) {
+                of = {.ids = split->cached_ids, .missing_ids = split->missing_ids, .arrive = [&] {
+                          from.delivery->await(st);
+                      }};
+            }
+            ops::stq_products(form, T, input, of, {.fixed = fixed_sums, .weights = weights},
+                              middle_space, st);
+            return;
+        }
         const auto multiply_gate_up = [&](const gguf::MoeRouting& routing) {
             ops::stq_expert_rows(gate_up_bank, 2 * width, lat, up_basis, routing, max_a, pairs,
                                  input, K, gate_up, ops::StqRowsOut::Fp32, st);

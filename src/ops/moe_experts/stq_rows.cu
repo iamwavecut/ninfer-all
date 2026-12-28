@@ -84,15 +84,16 @@ struct Call {
         return static_cast<const __nv_bfloat16*>(tiles != nullptr ? norms[e] : matrix_norms);
     }
 
+    // Without bounds the active expert of block row y is that of pair y alone.
     __device__ __forceinline__ int begin_of(int e) const {
-        return tiles != nullptr ? bounds[e] : 0;
+        return tiles == nullptr ? 0 : bounds != nullptr ? bounds[e] : int(blockIdx.y);
     }
 
     __device__ __forceinline__ int end_of(int e) const {
-        return tiles != nullptr ? bounds[e + 1] : columns;
+        return tiles == nullptr ? columns : bounds != nullptr ? bounds[e + 1] : int(blockIdx.y) + 1;
     }
 
-    __device__ __forceinline__ int pair(int g) const { return tiles != nullptr ? sorted[g] : g; }
+    __device__ __forceinline__ int pair(int g) const { return sorted != nullptr ? sorted[g] : g; }
 
     // Row `row` of pair `pair` from its integer sum, as OrbitQuant's own product scales it.
     __device__ __forceinline__ void store(int pair, int row, float norm, int sum,
@@ -357,6 +358,7 @@ __global__ void __launch_bounds__(kThreads)
     if (active_count != nullptr && int(blockIdx.y) >= *active_count) { return; }
     __shared__ Partial partial;
     const int e = active != nullptr ? active[blockIdx.y] : 0;
+    if (e < 0) { return; } // of a call without bounds
     NINFER_STQ_WIDTH(few_pairs, c, e, partial)
 }
 
@@ -570,7 +572,7 @@ template <int kBits>
 void launch(const CallOf<kBits>& c, const gguf::MoeRouting& routing, int max_active, int pairs,
             cudaStream_t stream) {
     const StqRowsRoute route = stq_rows_route(pairs);
-    if (route == StqRowsRoute::Simt) {
+    if (route == StqRowsRoute::Simt || routing.bounds == nullptr) {
         pdl::launch_arch(dim3(unsigned(c.rows / kTile), unsigned(max_active)), kThreads, 0, stream,
                          stq_rows_kernel<kBits>, c, routing.active, routing.active_count);
         return;

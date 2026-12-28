@@ -5,6 +5,7 @@
 #include "core/pdl_arch.cuh"
 #include "models/gemma4/kv_codec.cuh"
 #include "ops/common/device_tier.h"
+#include "ops/common/gelu.cuh"
 #include "ops/common/rope_angle.cuh"
 #include "ops/common/route_order.cuh"
 #include "ops/linear/gguf/matrix_activation.cuh"
@@ -70,11 +71,6 @@ __device__ float2 block_sum2(float a, float b) {
     }
     __syncthreads();
     return total2;
-}
-
-__device__ __forceinline__ float gelu_tanh(float x) {
-    const float inner = 0.7978845608028654f * (x + 0.044715f * x * x * x);
-    return 0.5f * x * (1.0f + tanhf(inner));
 }
 
 // Row kernels hold N float4s of a [hidden] row per thread, quads i, i + blockDim.x, ... of thread i
@@ -1315,7 +1311,7 @@ __global__ void geglu_rows_kernel(const float* __restrict__ x, int pairs, int wi
     if (i >= std::int64_t(pairs) * width) { return; }
     const std::int64_t p = i / width, r = i % width;
     const float* row     = x + p * 2 * width;
-    out[i]               = __float2bfloat16(gelu_tanh(row[r]) * row[width + r]);
+    out[i]               = __float2bfloat16(ops::device_gelu_tanh(row[r]) * row[width + r]);
 }
 
 // geglu_rows_kernel's middles of pair p, values i0 .. i0 + 3, for quantize_moe_glu_activation.
@@ -1328,7 +1324,7 @@ struct GegluMiddle {
         const float4 g   = *reinterpret_cast<const float4*>(row + i0);
         const float4 u   = *reinterpret_cast<const float4*>(row + width + i0);
         const auto one   = [](float a, float b) {
-            return __bfloat162float(__float2bfloat16(gelu_tanh(a) * b));
+            return __bfloat162float(__float2bfloat16(ops::device_gelu_tanh(a) * b));
         };
         return make_float4(one(g.x, u.x), one(g.y, u.y), one(g.z, u.z), one(g.w, u.w));
     }
