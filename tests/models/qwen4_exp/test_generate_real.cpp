@@ -1214,8 +1214,8 @@ int run(const char* artifact_path) {
     const auto devices = device_list();
     DeviceContext device{std::span<const int>(devices)};
     // The card's measured routes, as the Engine installs them: some widths change kernels by them.
-    runtime::install_device_route_profile_for(EngineOptions{}, device);
     const artifact::Reader reader(artifact_path);
+    runtime::install_device_route_profile_for(EngineOptions{}, device, reader.directory());
     LoadOptions load;
     load.artifact       = artifact_path;
     load.ranks          = devices.size();

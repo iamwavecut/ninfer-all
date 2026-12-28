@@ -184,7 +184,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
             "(convert with --components text,eagle3)");
     }
     inspect.complete();
-    install_device_route_profile_for(options, device);
+    install_device_route_profile_for(options, device, reader.directory());
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     models::inkling2::LoadOptions load{.artifact            = options.artifact_path,
                                        .experts_per_token   = hybrid.experts_per_token,

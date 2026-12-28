@@ -1,3 +1,5 @@
+#include "ops/common/device_route.h"
+#include "ops/common/device_tier.h"
 #include "core/qtype.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear_add.h"
@@ -350,6 +352,11 @@ int main(int argc, char** argv) {
     failures += run_shape(5120, 6144, 17, 861U, wide_only);
     failures += run_shape(5120, 17408, 20, 863U, wide_only);
     if (!wide_only) {
+        if (ninfer::ops::current_device_fp8_mma()) {
+            ninfer::ops::DeviceRouteForce force("fp8_a8/add/5120x6144",
+                ninfer::ops::current_device_blackwell() ? "tiled" : "default");
+            failures += run_shape(5120, 6144, 17, 883U, false);
+        }
         failures += run_shape(5120, 6144, 17, 877U, false, true);
         failures += run_shape(5120, 17408, 20, 881U, false, true);
     }

@@ -234,6 +234,7 @@ struct RuntimeStats {
 enum class ContextCostPresetSource : std::uint8_t {
     GenericDefault,
     CompiledDefault,
+    Measured,
     External,
 };
 
@@ -244,6 +245,8 @@ context_cost_preset_source_name(ContextCostPresetSource source) noexcept {
         return "generic-default";
     case ContextCostPresetSource::CompiledDefault:
         return "compiled-default";
+    case ContextCostPresetSource::Measured:
+        return "measured";
     case ContextCostPresetSource::External:
         return "external";
     }

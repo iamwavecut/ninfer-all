@@ -59,7 +59,7 @@ void launch_region(const Weight& weight, Tensor& residual, Fp8A8Workspace worksp
 // T=1024 (198.7/332.8, the default at 206.8/379.9).
 void launch_5120_6144(const Weight& weight, Tensor& residual, Fp8A8Workspace workspace,
                       std::int32_t tokens, cudaStream_t stream) {
-    if (current_device_blackwell()) {
+    if (fp8_a8_default("fp8_a8/add/5120x6144", tokens)) {
         return launch_region<Fp8N5120K6144, Fp8A8DefaultSchedule>(
             weight, residual, workspace, tokens, stream);
     }
@@ -85,7 +85,7 @@ void launch_5120_6144(const Weight& weight, Tensor& residual, Fp8A8Workspace wor
 // leads T=384 (194.6 vs 219.1) and from T=1024 (538.6/928.8, the default at 573.4/1078.3).
 void launch_5120_17408(const Weight& weight, Tensor& residual, Fp8A8Workspace workspace,
                        std::int32_t tokens, cudaStream_t stream) {
-    if (current_device_blackwell()) {
+    if (fp8_a8_default("fp8_a8/add/5120x17408", tokens)) {
         return launch_region<Fp8N5120K17408, Fp8A8DefaultSchedule>(
             weight, residual, workspace, tokens, stream);
     }

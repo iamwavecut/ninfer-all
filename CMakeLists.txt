@@ -260,12 +260,26 @@ if(WIN32 AND NINFER_DIRECTSTORAGE)
     "${directstorage_SOURCE_DIR}/native/bin/x64/dstoragecore.dll")
   add_compile_definitions(NINFER_DIRECTSTORAGE=1)
 endif()
-# The largest attention units end a build on one single-threaded ptxas. --split-compile lets nvcc
-# optimize one unit on several threads; 0 means every core, which a parallel ninja multiplies by its
-# job count, so a bound is usually what is wanted.
+# CUDA 13.1 nvcc forwards its own split count to ptxas after -Xptxas, even for a count of one.
+# Keep the two modes separate so the assembler can run in parallel with a serial front end.
 set(NINFER_NVCC_SPLIT_COMPILE "" CACHE STRING
     "Threads nvcc may use per translation unit (--split-compile N); empty is off, 0 is every core")
-if(NOT NINFER_NVCC_SPLIT_COMPILE STREQUAL "")
+set(NINFER_PTXAS_SPLIT_COMPILE "" CACHE STRING
+    "Threads for ptxas alone per architecture and translation unit (empty is off, 0 is every core)")
+if(NOT NINFER_PTXAS_SPLIT_COMPILE STREQUAL "")
+  if(NOT NINFER_NVCC_SPLIT_COMPILE STREQUAL "")
+    message(FATAL_ERROR "Set only one of NINFER_NVCC_SPLIT_COMPILE and NINFER_PTXAS_SPLIT_COMPILE")
+  endif()
+  if(NOT NINFER_PTXAS_SPLIT_COMPILE MATCHES "^[0-9]+$")
+    message(FATAL_ERROR "NINFER_PTXAS_SPLIT_COMPILE requires a nonnegative integer")
+  endif()
+  include(CheckCompilerFlag)
+  check_compiler_flag(CUDA "-Xptxas=--split-compile=2" NINFER_HAS_PTXAS_SPLIT_COMPILE)
+  if(NOT NINFER_HAS_PTXAS_SPLIT_COMPILE)
+    message(FATAL_ERROR "The CUDA compiler did not accept -Xptxas=--split-compile=2")
+  endif()
+  add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:-Xptxas=--split-compile=${NINFER_PTXAS_SPLIT_COMPILE}>)
+elseif(NOT NINFER_NVCC_SPLIT_COMPILE STREQUAL "")
   add_compile_options($<$<COMPILE_LANGUAGE:CUDA>:--split-compile=${NINFER_NVCC_SPLIT_COMPILE}>)
 endif()
 option(NINFER_PTXAS_VERBOSE "Print each kernel's registers and local-memory spills (-Xptxas=-v)" OFF)

@@ -2,6 +2,7 @@
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include "ops/common/device_route_lookup.h"
+#include <cstdio>
 #include "ops/common/device_tier.h"
 #include "ops/linear/nvfp4/nvfp4_general_routes.h"
 #include "ops/linear/nvfp4/nvfp4_instances.cuh"
@@ -127,8 +128,13 @@ int mid_columns(const Nvfp4A16Operands& p) {
 }
 
 bool packed_prefill(const Nvfp4A16Operands& p) {
-    return device_route_schedule(nvfp4_general_shape(p.rows, p.k, true).prefill, p.tokens) ==
-           "packed";
+    char key[96];
+    std::snprintf(key, sizeof(key), "nvfp4_general_prefill/%dx%d", p.rows, p.k);
+    if (device_route_measured(key, p.tokens)) {
+        return device_route_schedule(key, p.tokens) == "packed";
+    }
+    const auto& nearest = nvfp4_general_shape(p.rows, p.k, true);
+    return device_route_schedule(nearest.prefill, p.tokens) == "packed";
 }
 
 template <class Output>

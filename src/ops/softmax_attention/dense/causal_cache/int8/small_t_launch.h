@@ -19,7 +19,7 @@ struct SmallTI8Launch : SmallTPartialLaunch {
     // Splits per full wave of a single-row launch (causal_small_t_active_splits), or zero.
     std::int32_t wave_splits = 0;
     CausalI8Coding coding    = CausalI8Coding::Int8;
-    // FP16 sums of each key tile's PV products (the device profile's "attn_pv_f16").
+    // FP16 sums of each key tile's PV products (the device profile's "attn_pv_f16/decode").
     bool pv_f16 = false;
     // Load the unit's CUDA module and return without a launch; every other field is unread.
     bool load_module_only = false;

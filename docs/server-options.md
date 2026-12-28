@@ -528,7 +528,7 @@ Qwen3.8-Flash-Next: run without the n-gram table, a non-standard experimental mo
 
 `--device-profile auto|off|calibrate` · **Default** `auto`
 
-The per-GPU [route profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html): `auto` uses the stored or built-in one and calibrates a device that has none, `off` keeps the compiled routes, `calibrate` measures anew.
+The per-GPU [route profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html): `auto` checks the device and measures missing model routes within a time budget, `off` keeps the compiled routes, `calibrate` measures anew.
 
 #### `--device-profile-path`
 

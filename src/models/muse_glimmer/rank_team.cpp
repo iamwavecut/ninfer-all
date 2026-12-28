@@ -1,3 +1,4 @@
+#include "ops/common/device_route_scope.h"
 #include "models/muse_glimmer/rank_team.h"
 
 #include "core/device_launch.h"
@@ -31,7 +32,10 @@ RankTeam::RankTeam(const DeviceContext& context, const TensorParallelExchangeOpt
         gather_links_.emplace_back(context, r, 0, StageLinkOptions{.slot_bytes = gather_bytes});
     }
     for (std::size_t r = 1; r < ranks; ++r) {
-        threads_.emplace_back([this, r] { work_loop(r); });
+        threads_.emplace_back([this, r, profiles = ops::DeviceRouteScope::capture()] {
+            ops::DeviceRouteScope routes(profiles);
+            work_loop(r);
+        });
     }
 }
 

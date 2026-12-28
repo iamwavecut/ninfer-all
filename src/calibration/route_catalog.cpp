@@ -225,7 +225,8 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
         // Prompt attention switches, measured on rk8v4. A card without the standard INT8 prompt
         // kernel (causal_prompt_i8_standard) has nothing to pack or to compare the fast one
         // against.
-        add("attn_pv_f16", {"on"});
+        add("attn_pv_f16/prompt", {"on"});
+        add("attn_pv_f16/decode", {"on"});
         if (ops::detail::causal_prompt_i8_standard(turing_shapes)) {
             add("attn_pack_gqa", {"on"});
             add("attn_prompt_fast", {"on"});

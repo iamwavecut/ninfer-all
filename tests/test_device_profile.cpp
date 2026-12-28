@@ -2,6 +2,8 @@
 #include "calibration/route_catalog.h"
 #include "ninfer/ops/gated_delta_net.h"
 #include "ops/common/device_route.h"
+#include "ops/common/device_route_scope.h"
+#include "ops/softmax_attention/dense/causal_cache/pv_route.h"
 #include "ops/common/device_tier.h"
 #include "ops/linear/common/route_table.h"
 #include "runtime/engine/context_cache/context_cost.h"
@@ -9,6 +11,7 @@
 #include "runtime/engine/device_profiles_builtin.h"
 
 #include <algorithm>
+#include <barrier>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -18,6 +21,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -38,8 +42,21 @@ ninfer::ops::DeviceRouteProfile sample_profile() {
     profile.multiprocessors = 82;
     profile.origin          = "unit test";
     profile.routes["attn_i8_small/h24/rk8v4/w2"] = {{65536, ""}, {1048576, "4x2x32e"}};
-    profile.routes["attn_pv_f16"]                = {{1, "on"}};
+    profile.routes["attn_pv_f16/decode"]                = {{1, "on"}};
     return profile;
+}
+
+ninfer::calibration::RouteEnvironment environment(std::string_view revision = kCatalog) {
+    ninfer::calibration::RouteEnvironment env;
+    env.uuid = "GPU-A";
+    env.driver = env.runtime = 12080;
+    env.lt = 130201;
+    env.power_limit = 250;
+    env.rates = {.simt = 12, .half = 100, .mixed = 50, .bf16 = 50, .int8 = 200,
+                 .fp8 = 200, .d2d = 300, .h2d = 8, .d2h = 8};
+    const auto profile = sample_profile();
+    for (const auto& [key, bands] : profile.routes) { env.revisions[key] = revision; }
+    return env;
 }
 
 ninfer::runtime::DeviceProfileEntry sample_entry(std::string_view catalog = kCatalog) {
@@ -47,6 +64,11 @@ ninfer::runtime::DeviceProfileEntry sample_entry(std::string_view catalog = kCat
     entry.profile     = sample_profile();
     entry.calibration = ninfer::runtime::DeviceProfileCalibration{
         std::string(catalog), "v0.0.0-test", 12080, 12080, "2026-10-02T00:00:00Z"};
+    const auto env = environment(catalog);
+    entry.calibration->uuid = env.uuid;
+    for (const auto& [key, bands] : entry.profile.routes) {
+        entry.calibration->stamps[key] = env.stamp(key);
+    }
     return entry;
 }
 
@@ -105,7 +127,7 @@ void test_rejects_other_documents() {
     expect(refused(R"({"schema": "ninfer.device-route-profiles", "schema_version": 1, "devices": []})",
                    "recalibrate"),
            "a schema_version 1 document is refused with a message to recalibrate");
-    expect(refused(R"({"schema": "ninfer.device-route-profiles", "schema_version": 2, "devices": [
+    expect(refused(R"({"schema": "ninfer.device-route-profiles", "schema_version": 3, "devices": [
                       {"hardware_class": "x", "calibration": {"ninfer_build": "b"}, "routes": {}}]})",
                    "route_catalog"),
            "a calibration block without a route catalog is refused");
@@ -382,9 +404,9 @@ void test_builtin_parts() {
         {"Tesla P40", 6, 1, 30},
     };
     for (const Part& part : parts) {
-        const auto found = ninfer::runtime::find_device_route_profile(
+        const auto found = ninfer::runtime::compiled_device_route_profile(
             ninfer::runtime::context_cost_hardware_class(part.name, part.major, part.minor),
-            part.multiprocessors, part.memory_bus_bits, {}, kCatalog);
+            part.multiprocessors, part.memory_bus_bits);
         expect(found.has_value() && !found->routes.empty(), part.name);
     }
 }
@@ -413,21 +435,129 @@ void test_layering() {
            "a measured compiled route overrides the lower layer's choice");
 }
 
+void test_attention_routes() {
+    using namespace ninfer;
+    using namespace ninfer::ops;
+    using namespace ninfer::ops::detail;
+    DeviceRouteScope scope;
+    DeviceRouteProfile profile;
+    profile.routes["attn_pv_f16/decode"] = {{1, "on"}};
+    profile.routes["attn_pv_f16/decode/rk4v4-e8/16x2"] = {{1, ""}};
+    profile.routes["attn_pv_f16/prompt/rk4v4-e8/16x2"] = {{1, "on"}};
+    install_device_route_profile(std::make_shared<const DeviceRouteProfile>(profile));
+    const auto storage = KvCacheStorage::RotatedInt4KeyInt4ValueE8;
+    expect(pv_schedule(true, storage, 16, 2) && !pv_schedule(false, storage, 16, 2),
+           "prompt and decode use independent PV choices");
+    expect(pv_schedule(false, storage, 8, 1) &&
+               pv_schedule(false, KvCacheStorage::RotatedLloyd4KeyInt4Value, 16, 2),
+           "local PV decisions stay with their geometry and coding");
+    for (auto coding : {KvCacheStorage::Int8Group64, KvCacheStorage::RotatedE8RootKeyInt4Value}) {
+        expect(!pv_schedule(true, coding, 16, 2) && pv_schedule(false, coding, 16, 2),
+               "decode-only PV keeps its measured default");
+    }
+}
+
+void test_trial_isolation() {
+    using namespace ninfer::ops;
+    auto installed = std::make_shared<const DeviceRouteProfile>(sample_profile());
+    install_device_route_profile(installed);
+    {
+        DeviceRouteScope trial;
+        expect(!installed_device_route_profile(), "calibration starts with the compiled routes");
+        auto candidate = sample_profile();
+        candidate.routes["attn_pv_f16/decode"] = {{1, ""}};
+        install_device_route_profile(std::make_shared<const DeviceRouteProfile>(candidate));
+        bool isolated = false;
+        std::thread reader([&] {
+            isolated = device_route_schedule("attn_pv_f16/decode", 1) == "on";
+        });
+        reader.join();
+        expect(isolated && device_route_schedule("attn_pv_f16/decode", 1).empty(),
+               "trial schedules are private to the measuring thread");
+    }
+    expect(installed_device_route_profile() == installed, "a trial preserves the installed profile");
+    {
+        DeviceRouteScope engine;
+        install_device_route_profile(installed);
+        auto worker = DeviceRouteScope::capture();
+        DeviceRouteScope second;
+        install_device_route_profile(nullptr);
+        bool original = false;
+        std::thread run([&] {
+            DeviceRouteScope inherited(worker);
+            original = installed_device_route_profile() == installed;
+        });
+        run.join();
+        expect(original && !installed_device_route_profile(),
+               "an off Engine cannot clear the first Engine's worker routes");
+    }
+    install_device_route_profile(nullptr);
+}
+
+void test_simultaneous_updates() {
+    using namespace ninfer::runtime;
+    const auto path = temporary_profile_path("writers");
+    std::barrier start(2);
+    auto write = [&](const char* uuid) {
+        auto entry = sample_entry();
+        entry.calibration->uuid = uuid;
+        start.arrive_and_wait();
+        (void)upsert_device_route_profile_atomic(path, entry);
+    };
+    std::thread a(write, "GPU-A"), b(write, "GPU-B");
+    a.join();
+    b.join();
+    for (const auto* uuid : {"GPU-A", "GPU-B"}) {
+        auto env = environment();
+        env.uuid = uuid;
+        expect(local_device_route_profile("test-gpu-sm86", 82, 384, path, env).has_value(),
+               "simultaneous first starts retain both UUIDs");
+    }
+    std::filesystem::remove(path);
+    std::filesystem::remove(path.string() + ".lock");
+}
+
+void test_diagnostic_file() {
+    using namespace ninfer::runtime;
+    const auto path = temporary_profile_path("diagnostic");
+    auto entry = sample_entry();
+    entry.profile.memory_bus_bits = 384;
+    const auto rejects = [&](int bits) {
+        try {
+            (void)diagnostic_device_route_profile("test-gpu-sm86", 82, bits, path);
+            return false;
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+    };
+    std::ofstream(path) << serialize_device_route_profiles({entry});
+    expect(rejects(384), "a UUID-bound calibration is never a diagnostic override");
+    entry.calibration.reset();
+    std::ofstream(path) << serialize_device_route_profiles({entry});
+    expect(rejects(256), "a diagnostic override requires the target bus geometry");
+    expect(diagnostic_device_route_profile("test-gpu-sm86", 82, 384, path).routes.size() == 2,
+           "matching diagnostic table loads explicitly");
+    expect(!local_device_route_profile("test-gpu-sm86", 82, 384, path, environment()),
+           "diagnostic routes never enter automatic cache selection");
+    std::filesystem::remove(path);
+    std::filesystem::remove(path.string() + ".lock");
+}
+
 void test_file_lookup() {
     const std::filesystem::path path = temporary_profile_path("lookup");
     (void)ninfer::runtime::upsert_device_route_profile_atomic(path, sample_entry());
     auto found =
-        ninfer::runtime::find_device_route_profile("test-gpu-sm86", 82, 384, path, kCatalog);
+        ninfer::runtime::local_device_route_profile("test-gpu-sm86", 82, 384, path, environment());
     expect(found.has_value(), "the stored profile is found");
-    expect(found && found->routes.count("attn_pv_f16") == 1, "its routes come back");
-    expect(!ninfer::runtime::find_device_route_profile("test-gpu-sm86", 84, 384, path, kCatalog)
+    expect(found && found->routes.count("attn_pv_f16/decode") == 1, "its routes come back");
+    expect(!ninfer::runtime::local_device_route_profile("test-gpu-sm86", 84, 384, path, environment())
                 .has_value(),
            "a part with another SM count does not take the entry");
 
     std::vector<std::string> lines;
     const auto log = [&](const std::string& line) { lines.push_back(line); };
-    expect(!ninfer::runtime::find_device_route_profile("test-gpu-sm86", 82, 384, path,
-                                                       "fedcba9876543210", log)
+    expect(!ninfer::runtime::local_device_route_profile("test-gpu-sm86", 82, 384, path,
+                                                       environment("fedcba9876543210"), log)
                 .has_value(),
            "an entry of another route catalog is not applied");
     expect(lines.size() == 1 && lines[0].find("Recalibrate") != std::string::npos,
@@ -435,24 +565,79 @@ void test_file_lookup() {
 
     // A calibration over the same catalog that measured only some keys keeps the others.
     ninfer::runtime::DeviceProfileEntry partial = sample_entry();
-    partial.profile.routes.erase("attn_pv_f16");
+    partial.profile.routes.erase("attn_pv_f16/decode");
     partial.profile.routes["attn_i8_small/h24/rk8v4/w2"] = {{1048576, ""}};
     const auto stored = ninfer::runtime::upsert_device_route_profile_atomic(path, partial);
-    found = ninfer::runtime::find_device_route_profile("test-gpu-sm86", 82, 384, path, kCatalog);
-    expect(stored.profile.routes.count("attn_pv_f16") == 1 && found &&
-               found->routes.count("attn_pv_f16") == 1 &&
+    found = ninfer::runtime::local_device_route_profile("test-gpu-sm86", 82, 384, path, environment());
+    expect(stored.profile.routes.count("attn_pv_f16/decode") == 1 && found &&
+               found->routes.count("attn_pv_f16/decode") == 1 &&
                same_bands(found->routes.at("attn_i8_small/h24/rk8v4/w2"), {{1048576, ""}}),
            "an upsert over the same catalog replaces the measured keys and keeps the rest");
 
-    // A calibration over another catalog replaces the entry.
+    // Untouched keys keep their own revision, even after a partial refresh.
     ninfer::runtime::DeviceProfileEntry other = sample_entry("fedcba9876543210");
-    other.profile.routes.erase("attn_pv_f16");
+    other.profile.routes.erase("attn_pv_f16/decode");
     (void)ninfer::runtime::upsert_device_route_profile_atomic(path, other);
-    found = ninfer::runtime::find_device_route_profile("test-gpu-sm86", 82, 384, path,
-                                                       "fedcba9876543210");
-    expect(found && found->routes.count("attn_pv_f16") == 0,
+    found = ninfer::runtime::local_device_route_profile("test-gpu-sm86", 82, 384, path,
+                                                       environment("fedcba9876543210"));
+    expect(found && found->routes.count("attn_pv_f16/decode") == 0,
            "an upsert over another catalog replaces the entry");
     std::filesystem::remove(path);
+    std::filesystem::remove(path.string() + ".lock");
+}
+
+void test_local_dependencies() {
+    const auto path = temporary_profile_path("dependencies");
+    auto a = sample_entry();
+    auto b = a;
+    b.calibration->uuid = "GPU-B";
+    b.profile.routes["attn_pv_f16/decode"] = {{1, ""}};
+    (void)ninfer::runtime::upsert_device_route_profile_atomic(path, a);
+    (void)ninfer::runtime::upsert_device_route_profile_atomic(path, b);
+    auto env = environment();
+    const auto read = [&] {
+        return ninfer::runtime::local_device_route_profile("test-gpu-sm86", 82, 384, path, env);
+    };
+    env.rates.h2d *= 4;
+    env.rates.free_bytes = 22ULL << 30;
+    env.rates.mixed *= 1.09;
+    auto found = read();
+    expect(found && found->routes.at("attn_pv_f16/decode")[0].schedule == "on",
+           "VRAM, PCIe and small rate fluctuations do not invalidate attention");
+    env.uuid = "GPU-B";
+    found = read();
+    expect(found && found->routes.at("attn_pv_f16/decode")[0].schedule.empty(),
+           "same-name cards with distinct UUIDs do not overwrite each other");
+    env.revisions["attn_i8_small/h24/rk8v4/w2"] = "changed";
+    found = read();
+    expect(found && found->routes.size() == 1 && found->routes.contains("attn_pv_f16/decode"),
+           "a changed candidate only invalidates its key");
+    env.rates.mixed = 100;
+    expect(!read(), "a doubled mixed-precision rate invalidates dependent choices");
+    env = environment();
+    const auto tile = env.stamp("fp8_a8/linear/5120x6144");
+    const auto plan = env.stamp("bf16_projection/bf16/3072x3072/3072");
+    ++env.lt;
+    expect(env.accepts("fp8_a8/linear/5120x6144", tile) &&
+           !env.accepts("bf16_projection/bf16/3072x3072/3072", plan),
+           "a library change invalidates Lt without invalidating FP8");
+    env.power_limit = 160;
+    expect(!read(), "a materially lower power cap rejects the old timings");
+    env = environment();
+    env.power_limit = 0;
+    expect(!read(), "a newly unavailable cap cannot verify a measured power limit");
+    const auto unknown = env.stamp("fp8_a8/linear/5120x6144");
+    expect(env.accepts("fp8_a8/linear/5120x6144", unknown) &&
+           !environment().accepts("fp8_a8/linear/5120x6144", unknown),
+           "unknown power limits are reusable only while both readings are missing");
+    env = environment();
+    env.driver++;
+    expect(!read(), "driver change invalidates local results");
+    env = environment();
+    env.uuid.clear();
+    expect(!read(), "an unavailable UUID cannot address a local profile");
+    std::filesystem::remove(path);
+    std::filesystem::remove(path.string() + ".lock");
 }
 
 // A profile file never shadows a built-in key it does not name, so calibrating a part with a
@@ -466,24 +651,26 @@ void test_file_layers_over_builtin() {
     ninfer::runtime::DeviceProfileEntry entry = sample_entry();
     entry.profile.hardware_class = rtx3090;
     entry.profile.routes.clear();
-    entry.profile.routes["attn_pv_f16"] = {{1, ""}};
+    entry.profile.routes["attn_pv_f16/decode"] = {{1, ""}};
     const std::filesystem::path path = temporary_profile_path("layer");
     (void)ninfer::runtime::upsert_device_route_profile_atomic(path, entry);
-    const auto found = ninfer::runtime::find_device_route_profile(rtx3090, 82, 384, path, kCatalog);
+    auto found = ninfer::runtime::local_device_route_profile(rtx3090, 82, 384, path, environment());
+    if (found) { found = ninfer::runtime::layer_device_route_profiles(*found, *builtin); }
     bool kept = found.has_value();
     for (const auto& [key, bands] : builtin->routes) {
-        if (key == "attn_pv_f16") { continue; }
+        if (key == "attn_pv_f16/decode") { continue; }
         kept = kept && found->routes.count(key) == 1 && same_bands(found->routes.at(key), bands);
     }
     expect(kept, "every built-in key the file does not name keeps its bands");
-    expect(found && same_bands(found->routes.at("attn_pv_f16"), {{1, ""}}), "the file's key wins");
+    expect(found && same_bands(found->routes.at("attn_pv_f16/decode"), {{1, ""}}), "the file's key wins");
 
     // A stale entry leaves the built-in profile in force.
     const auto stale =
-        ninfer::runtime::find_device_route_profile(rtx3090, 82, 384, path, "fedcba9876543210");
-    expect(stale && stale->routes.size() == builtin->routes.size(),
+        ninfer::runtime::local_device_route_profile(rtx3090, 82, 384, path, environment("fedcba9876543210"));
+    expect(!stale,
            "an entry of another catalog falls back to the built-in profile");
     std::filesystem::remove(path);
+    std::filesystem::remove(path.string() + ".lock");
 }
 
 // Two cards of one name and SM count whose memory buses differ (the RTX 3060 of 12 and of 8 GB)
@@ -493,14 +680,14 @@ void test_memory_bus_width() {
     const auto width = [](int bits, const char* route) {
         ninfer::runtime::DeviceProfileEntry entry = sample_entry();
         entry.profile.memory_bus_bits             = bits;
-        entry.profile.routes["attn_pv_f16"]       = {{1, route}};
+        entry.profile.routes["attn_pv_f16/decode"]       = {{1, route}};
         return entry;
     };
     const std::filesystem::path path = temporary_profile_path("bus");
     const auto route                 = [&](int bits) -> std::string {
         const auto found =
-            ninfer::runtime::find_device_route_profile("test-gpu-sm86", 82, bits, path, kCatalog);
-        return found ? found->routes.at("attn_pv_f16").front().schedule : "none";
+            ninfer::runtime::local_device_route_profile("test-gpu-sm86", 82, bits, path, environment());
+        return found ? found->routes.at("attn_pv_f16/decode").front().schedule : "none";
     };
     (void)ninfer::runtime::upsert_device_route_profile_atomic(path, width(192, "wide"));
     expect(route(192) == "wide", "an entry answers for the bus width it records");
@@ -548,27 +735,28 @@ void test_memory_bus_width() {
 void test_schema_versions_on_disk() {
     const std::filesystem::path path = temporary_profile_path("schema");
     write_text(path, R"({"schema": "ninfer.device-route-profiles", "schema_version": 1, "devices": [
-        {"hardware_class": "test-gpu-sm86", "multiprocessors": 82, "routes": {"attn_pv_f16": [[1, "on"]]}}]})");
+        {"hardware_class": "test-gpu-sm86", "multiprocessors": 82, "routes": {"attn_pv_f16/decode": [[1, "on"]]}}]})");
     std::vector<std::string> lines;
     const auto log = [&](const std::string& line) { lines.push_back(line); };
     expect(
-        !ninfer::runtime::find_device_route_profile("test-gpu-sm86", 82, 384, path, kCatalog, log)
+        !ninfer::runtime::local_device_route_profile("test-gpu-sm86", 82, 384, path, environment(), log)
              .has_value(),
         "a schema_version 1 file is not applied");
     expect(lines.size() == 1 && lines[0].find("recalibrate") != std::string::npos,
            "a schema_version 1 file is reported with the remedy");
     (void)ninfer::runtime::upsert_device_route_profile_atomic(path, sample_entry());
-    expect(ninfer::runtime::find_device_route_profile("test-gpu-sm86", 82, 384, path, kCatalog)
+    expect(ninfer::runtime::local_device_route_profile("test-gpu-sm86", 82, 384, path, environment())
                .has_value(),
            "calibrating replaces a schema_version 1 file");
 
-    write_text(path, R"({"schema": "ninfer.device-route-profiles", "schema_version": 3, "devices": []})");
+    write_text(path, R"({"schema": "ninfer.device-route-profiles", "schema_version": 4, "devices": []})");
     bool threw = false;
     try {
         (void)ninfer::runtime::upsert_device_route_profile_atomic(path, sample_entry());
     } catch (const std::exception&) { threw = true; }
     expect(threw, "a file of a newer schema_version is not overwritten");
     std::filesystem::remove(path);
+    std::filesystem::remove(path.string() + ".lock");
 }
 
 void test_bands_and_force() {
@@ -583,12 +771,12 @@ void test_bands_and_force() {
            "a width past the last band keeps the compiled route");
     expect(device_route_schedule("unknown/key", 1).empty(), "an unknown key keeps the compiled route");
     {
-        const ninfer::ops::DeviceRouteForce force("attn_pv_f16", "");
-        expect(device_route_schedule("attn_pv_f16", 1).empty(), "a forced route wins over the profile");
+        const ninfer::ops::DeviceRouteForce force("attn_pv_f16/decode", "");
+        expect(device_route_schedule("attn_pv_f16/decode", 1).empty(), "a forced route wins over the profile");
     }
-    expect(device_route_schedule("attn_pv_f16", 1) == "on", "the profile returns after the force ends");
+    expect(device_route_schedule("attn_pv_f16/decode", 1) == "on", "the profile returns after the force ends");
     ninfer::ops::install_device_route_profile(nullptr);
-    expect(device_route_schedule("attn_pv_f16", 1).empty(), "removing the profile restores the tables");
+    expect(device_route_schedule("attn_pv_f16/decode", 1).empty(), "removing the profile restores the tables");
 }
 
 // Past the widths the route bands were measured at, a call takes the table its Op names for wide
@@ -709,7 +897,12 @@ int main() {
     test_replaces_compiled();
     test_builtin_parts();
     test_layering();
+    test_simultaneous_updates();
+    test_attention_routes();
+    test_trial_isolation();
+    test_diagnostic_file();
     test_file_lookup();
+    test_local_dependencies();
     test_file_layers_over_builtin();
     test_memory_bus_width();
     test_schema_versions_on_disk();

@@ -4,6 +4,7 @@
 # it, with the requirements declared here, instead of compiling copies of these units.
 add_library(ninfer_core_device STATIC
   device.cu
+  device_probe.cu
   device_launch.cpp
   device_wait.cu
   nvlink.cpp

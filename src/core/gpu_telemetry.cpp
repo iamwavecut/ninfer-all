@@ -5,6 +5,12 @@
 #include <cuda_runtime_api.h>
 
 #include <utility>
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <mutex>
 
 namespace ninfer {
 namespace {
@@ -38,6 +44,7 @@ using MemoryFn      = NvmlReturn (*)(NvmlDevice, NvmlMemory*);
 using MemoryV2Fn    = NvmlReturn (*)(NvmlDevice, NvmlMemoryV2*);
 using TemperatureFn = NvmlReturn (*)(NvmlDevice, int, unsigned int*);
 using UnsignedFn    = NvmlReturn (*)(NvmlDevice, unsigned int*);
+using EventsFn      = NvmlReturn (*)(NvmlDevice, unsigned long long*);
 using ClockFn       = NvmlReturn (*)(NvmlDevice, int, unsigned int*);
 constexpr NvmlReturn kSuccess       = 0;
 constexpr int kTemperatureGpu       = 0; // NVML_TEMPERATURE_GPU
@@ -83,6 +90,10 @@ public:
             if (clock_ != nullptr && clock_(handle, kClockMemory, &value) == kSuccess) {
                 r.memory_clock_mhz = value;
             }
+            if (generation_ && generation_(handle, &value) == kSuccess) { r.pcie_generation = value; }
+            if (width_ && width_(handle, &value) == kSuccess) { r.pcie_width = value; }
+            unsigned long long events{};
+            if (events_ && events_(handle, &events) == kSuccess) { r.clock_events = events; }
             out.push_back(r);
         }
         return out;
@@ -109,6 +120,12 @@ private:
         power_limit_ = reinterpret_cast<UnsignedFn>(
             nvml_symbol(library, "nvmlDeviceGetEnforcedPowerLimit"));
         clock_       = reinterpret_cast<ClockFn>(nvml_symbol(library, "nvmlDeviceGetClockInfo"));
+        generation_ = reinterpret_cast<UnsignedFn>(nvml_symbol(library, "nvmlDeviceGetCurrPcieLinkGeneration"));
+        width_ = reinterpret_cast<UnsignedFn>(nvml_symbol(library, "nvmlDeviceGetCurrPcieLinkWidth"));
+        events_ = reinterpret_cast<EventsFn>(nvml_symbol(library, "nvmlDeviceGetCurrentClocksEventReasons"));
+        if (!events_) {
+            events_ = reinterpret_cast<EventsFn>(nvml_symbol(library, "nvmlDeviceGetCurrentClocksThrottleReasons"));
+        }
         int count = 0;
         if (cudaGetDeviceCount(&count) != cudaSuccess) {
             (void)cudaGetLastError();
@@ -132,11 +149,52 @@ private:
     TemperatureFn temperature_ = nullptr;
     UnsignedFn power_          = nullptr;
     UnsignedFn power_limit_    = nullptr;
+    UnsignedFn generation_{}, width_{};
+    EventsFn events_{};
     ClockFn clock_             = nullptr;
 };
+
+std::array<std::atomic_bool, 64> drift{};
 
 } // namespace
 
 std::vector<GpuReading> read_gpu_telemetry() { return Sampler::instance().read(); }
+
+bool consume_gpu_drift(int device) {
+    return device >= 0 && std::size_t(device) < drift.size() && drift[device].exchange(false);
+}
+
+std::jthread watch_gpu_conditions(std::span<const int> devices) {
+    auto baseline = read_gpu_telemetry();
+    std::erase_if(baseline, [&](const auto& r) {
+        return std::ranges::find(devices, r.device) == devices.end() ||
+               r.device < 0 || std::size_t(r.device) >= drift.size();
+    });
+    if (baseline.empty()) { return {}; }
+    return std::jthread([baseline = std::move(baseline)](std::stop_token stop) mutable {
+        std::array<unsigned, 64> consecutive{};
+        std::condition_variable_any changed;
+        std::mutex mutex;
+        std::unique_lock lock(mutex);
+        while (!stop.stop_requested()) {
+            changed.wait_for(lock, stop, std::chrono::seconds(5), [] { return false; });
+            if (stop.stop_requested()) { break; }
+            const auto samples = read_gpu_telemetry();
+            for (auto& base : baseline) {
+                const auto it = std::ranges::find(samples, base.device, &GpuReading::device);
+                if (it == samples.end()) { continue; }
+                const auto limit = base.power_limit_watts.value_or(0);
+                const auto watts = it->power_limit_watts.value_or(0);
+                const bool capped = watts && limit && (watts < limit * 0.88 || watts > limit * 1.12);
+                auto& n = consecutive[base.device];
+                n = capped || it->thermal_slowdown() ? n + 1 : 0;
+                if (n == 3) {
+                    drift[base.device].store(true);
+                    base = *it;
+                }
+            }
+        }
+    });
+}
 
 } // namespace ninfer

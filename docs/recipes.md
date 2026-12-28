@@ -818,9 +818,8 @@ build (the image has one); `sm_86` and `sm_89` builds refuse the file. On an RTX
 The windows the [small cards](https://iamwavecut.github.io/ninfer-all/docs/performance/small-cards-2026-10.html) page measured, checked again in
 November 2026: the server started with `--max-concurrency 1` and answered a request. These three
 cards and most others of this size start with a built-in device profile (the
-[GPU list](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards) marks them); another card
-[calibrates once](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#where-profiles-come-from) at its first start, in
-about four to eight minutes on most cards from Turing on (a 70 W RTX A2000 took eleven).
+[GPU list](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards) marks them); other cards use
+[startup measurements](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#where-profiles-come-from) before loading weights.
 
 ```bash
 # 8 GB (RTX 3060 Ti): Ternary Bonsai 2 with 24,576 tokens of rk4v4 and no drafter. MTP does not fit.

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/transfer_work.h"
+#include "core/device_probe.h"
 #include "ninfer/observability/snapshot.h"
 #include "runtime/contract/resources.h"
 
@@ -123,6 +124,9 @@ parse_context_cost_presets(std::string_view json, std::string_view source_name);
 [[nodiscard]] ResolvedContextMachineCost
 resolve_context_machine_cost(const ContextCostIdentity& identity,
                              const std::filesystem::path& external_preset_path = {});
+
+// Only the bulk byte terms are measured at startup. Explicit user costs take precedence.
+void apply_device_transfer_rates(ResolvedContextMachineCost& cost, const DeviceRates& rates);
 
 // Calibration updates one independently measurable component and preserves every other component.
 void upsert_context_transfer_cost_atomic(const std::filesystem::path& path,

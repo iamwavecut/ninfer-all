@@ -29,8 +29,8 @@ and verification status.
 
 - **Device profiles.** A profile picks the kernel route of every operation and width. The binary
   carries a profile measured on every card the Profile column of the [card tables](#cards) marks; a
-  built-in profile applies to the same GPU name, compute capability and SM count. Any other card of
-  these architectures calibrates once at first start and stores the result
+  built-in profile applies to the same GPU name, compute capability and SM count. Startup probes check
+  the current device and cache model-specific measurements
   ([device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
 - **Architecture limits.** The Qwen3.6-35B-A3B NVFP4 artifact needs a `120a` build; the NVFP4 experts
   of Qwen4-35B-A3B, Edge0, Flint and Inkling 2 run on the other builds too. The Pascal, Turing and
@@ -92,7 +92,7 @@ listed only when the binary carries its device profile.
 ✅ ran the models listed: measured by the project, or reported by a user in a
 [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html) · ⬜ no result yet. **Profile:** ✓ the binary carries a
 [device profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html) measured on this card (or on the variant named); a card with
-an empty cell, or of another variant, calibrates once at its first start.
+an empty cell, or of another variant, uses startup measurements and the compiled kernel defaults.
 
 ### Blackwell (12.0, build `120a`)
 

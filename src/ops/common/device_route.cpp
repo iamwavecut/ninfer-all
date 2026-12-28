@@ -1,5 +1,7 @@
 #include "ops/common/device_route.h"
 
+#include "ops/common/device_route_scope.h"
+
 #include <cuda_runtime.h>
 
 #include <array>
@@ -10,8 +12,15 @@
 
 namespace ninfer::ops {
 namespace {
-
 constexpr int kMaxDevices = 64;
+} // namespace
+
+struct DeviceRouteScope::Profiles {
+    std::array<std::shared_ptr<const DeviceRouteProfile>, kMaxDevices> devices{};
+};
+
+namespace {
+thread_local DeviceRouteScope::Snapshot active;
 
 struct Forced {
     std::string key;
@@ -23,7 +32,7 @@ std::mutex& install_mutex() {
     return mutex;
 }
 
-// Owns every profile ever installed: a replaced profile stays alive, so a lookup that loaded its
+// Standalone Op callers without an Engine scope retain their installed profiles: a replaced profile stays alive, so a lookup that loaded its
 // pointer just before the replacement never reads freed memory. Profiles are installed a handful
 // of times per process.
 std::vector<std::shared_ptr<const DeviceRouteProfile>>& installed_storage() {
@@ -52,14 +61,34 @@ int current_device() {
 
 // A forced route is set only by the calibration tool, on one thread, around synchronous timings.
 Forced*& forced_route() {
-    static Forced* forced = nullptr;
+    static thread_local Forced* forced = nullptr;
     return forced;
+}
+
+const DeviceRouteProfile* lookup(int device) {
+    if (active) { return active->devices[device].get(); }
+    return installed_pointers()[static_cast<std::size_t>(device)].load(std::memory_order_acquire);
 }
 
 } // namespace
 
+DeviceRouteScope::DeviceRouteScope() : DeviceRouteScope(std::make_shared<Profiles>()) {}
+
+DeviceRouteScope::DeviceRouteScope(Snapshot profiles)
+    : previous_(std::exchange(active, std::move(profiles))) {}
+
+DeviceRouteScope::~DeviceRouteScope() { active = std::move(previous_); }
+
+DeviceRouteScope::Snapshot DeviceRouteScope::capture() {
+    return active ? std::make_shared<Profiles>(*active) : nullptr;
+}
+
 void install_device_route_profile(int device, std::shared_ptr<const DeviceRouteProfile> profile) {
     if (device < 0 || device >= kMaxDevices) { return; }
+    if (active) {
+        active->devices[device] = std::move(profile);
+        return;
+    }
     const std::lock_guard lock(install_mutex());
     if (profile) { installed_storage().push_back(profile); }
     installed_pointers()[static_cast<std::size_t>(device)].store(profile.get(),
@@ -74,6 +103,7 @@ void install_device_route_profile(std::shared_ptr<const DeviceRouteProfile> prof
 std::shared_ptr<const DeviceRouteProfile> installed_device_route_profile() {
     const int device = current_device();
     if (device < 0 || device >= kMaxDevices) { return nullptr; }
+    if (active) { return active->devices[device]; }
     const std::lock_guard lock(install_mutex());
     return current_storage()[static_cast<std::size_t>(device)];
 }
@@ -84,8 +114,7 @@ std::string_view device_route_schedule(std::string_view key, std::int32_t width)
     }
     const int device = current_device();
     if (device < 0 || device >= kMaxDevices) { return {}; }
-    const DeviceRouteProfile* profile =
-        installed_pointers()[static_cast<std::size_t>(device)].load(std::memory_order_acquire);
+    const DeviceRouteProfile* profile = lookup(device);
     if (profile == nullptr) { return {}; }
     const auto entry = profile->routes.find(key);
     if (entry == profile->routes.end()) { return {}; }
@@ -101,8 +130,7 @@ bool device_route_measured(std::string_view key, std::int32_t width) {
     }
     const int device = current_device();
     if (device < 0 || device >= kMaxDevices) { return false; }
-    const DeviceRouteProfile* profile =
-        installed_pointers()[static_cast<std::size_t>(device)].load(std::memory_order_acquire);
+    const DeviceRouteProfile* profile = lookup(device);
     if (profile == nullptr) { return false; }
     const auto entry = profile->routes.find(key);
     return entry != profile->routes.end() && !entry->second.empty() &&
@@ -117,8 +145,7 @@ bool device_route_takes(std::string_view key, std::string_view schedule, std::in
     }
     const int device = current_device();
     if (device < 0 || device >= kMaxDevices) { return false; }
-    const DeviceRouteProfile* profile =
-        installed_pointers()[static_cast<std::size_t>(device)].load(std::memory_order_acquire);
+    const DeviceRouteProfile* profile = lookup(device);
     if (profile == nullptr) { return false; }
     const auto entry = profile->routes.find(key);
     if (entry == profile->routes.end()) { return false; }

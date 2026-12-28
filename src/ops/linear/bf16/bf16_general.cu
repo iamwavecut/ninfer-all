@@ -4,7 +4,9 @@
 #include "ops/linear/bf16/bf16_vector.h"
 #include "ops/common/bf16_lt.h"
 #include "ops/common/cublas_call.h"
+#include "ops/common/device_tier.h"
 
+#include "ops/common/device_route_lookup.h"
 #include <cublas_v2.h>
 
 #include <algorithm>
@@ -40,7 +42,11 @@ bool bf16_cublas_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaSt
                                     stream)) {
         return true;
     }
-    const CublasCall blas(stream, std::nothrow);
+    // A split-K reduction rounded to BF16 before the last sum can violate the FP32
+    // accumulator contract even for a BF16 result. Lt above excludes split-K entirely.
+    CublasModes modes;
+    if (out.dtype == DType::BF16) { modes.math = CUBLAS_MATH_DISALLOW_REDUCED_PRECISION_REDUCTION; }
+    const CublasCall blas(stream, std::nothrow, modes);
     if (!blas) { return false; }
     const float alpha = 1.0f, beta = 0.0f;
     const cublasStatus_t status = cublasGemmEx(
@@ -109,7 +115,17 @@ void bf16_general_gemm_as(const Tensor& x, const Weight& weight, Tensor& out, cu
     const std::int32_t K = weight.k;
     const std::int32_t T = x.ne[1];
     // cuBLAS while a handle exists; without one, fall through to the kernels below.
-    if (T >= cublas_min_tokens() && bf16_cublas_gemm(x, weight, out, stream)) { return; }
+    bool gemm = T >= cublas_min_tokens();
+    // Widths through 16 must give every column the bits of a single-token decode.
+    if (T > kGemvMaxTokens && T <= 64 && K % 8 == 0 && aligned16(x.data) && aligned16(weight.qdata)) {
+        char key[96];
+        std::snprintf(key, sizeof(key), "bf16_product/%s/%dx%d",
+                      out.dtype == DType::FP32 ? "fp32" : "bf16", N, K);
+        const auto choice = device_route_schedule(key, T);
+        if (choice == "gemv") { gemm = false; }
+        if (choice == "gemm" && !current_device_pre_turing()) { gemm = true; }
+    }
+    if (gemm && bf16_cublas_gemm(x, weight, out, stream)) { return; }
     if (K % 8 == 0 && aligned16(x.data) && aligned16(weight.qdata)) {
         for (std::int32_t first = 0; first < T; first += kGemvMaxTokens) {
             const std::int32_t tokens = std::min(kGemvMaxTokens, T - first);

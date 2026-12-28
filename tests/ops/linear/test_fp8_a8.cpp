@@ -1,3 +1,5 @@
+#include "ops/common/device_route.h"
+#include "ops/common/device_tier.h"
 #include "core/qtype.h"
 #include "core/weight.h"
 #include "ops/linear/common/route_table.h"
@@ -42,6 +44,13 @@ int run_fp8_a8() {
     };
     failures += run_shape("FP8_A8", ActivationCompute::A8, make_fp8_weight,
                           {14336, 5120, 829U, Comparison::SampledRows, true, attn_invocations});
+    if (ops::current_device_fp8_mma()) {
+        ops::DeviceRouteForce force("fp8_a8/linear/14336x5120",
+                                    ops::current_device_blackwell() ? "tiled" : "default");
+        constexpr std::array cases{Invocation{193, CallForm::Policy, ops::LinearPolicy::AllowA8, true}};
+        failures += run_shape("FP8_A8 alternate", ActivationCompute::A8, make_fp8_weight,
+                              {14336, 5120, 831U, Comparison::SampledRows, true, cases});
+    }
     constexpr std::array attn_bulk_invocations{
         Invocation{129, CallForm::Policy, ops::LinearPolicy::AllowA8, true},
         Invocation{192, CallForm::Policy, ops::LinearPolicy::AllowA8},

@@ -130,7 +130,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         throw std::invalid_argument("--lm-head-draft: the artifact stores no draft head over the "
                                     "whole vocabulary");
     }
-    install_device_route_profile_for(options, device);
+    install_device_route_profile_for(options, device, reader.directory());
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     const bool stream_vision =
         options.enable_vision && options.vision_residency == VisionResidency::Overlay;

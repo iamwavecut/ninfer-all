@@ -211,6 +211,11 @@ int run_nvfp4_cublas_slabs() {
         std::size_t wrong       = 0;
         for (std::int32_t row = 0; row < half; row += 128) {
             // [t][gate slab; up slab]
+            // Exercise the same strided slabs with device scalars on both GEMM paths.
+            const ops::DeviceRouteForce projection(
+                dtype == DType::FP32 ? "bf16_projection/scaled_fp32/128x640/256"
+                                     : "bf16_projection/scaled_bf16/128x640/256",
+                row == 128 ? "lt" : "");
             DeviceBuffer out(std::size_t(t) * 256 * value);
             auto* up = static_cast<std::byte*>(out.p) + 128 * value;
             ops::detail::nvfp4_cublas_exact(in, weight, row, 128, out.p, dtype, 256, arena,
@@ -235,7 +240,8 @@ int run_nvfp4_cublas_slabs() {
                     const std::size_t oracle = std::size_t(token) * n + source;
                     const double rounding =
                         dtype == DType::BF16 ? std::fabs(want[oracle]) / 256 : 0.0;
-                    wrong += std::fabs(got - want[oracle]) > size[oracle] * 2e-6 + rounding;
+                    wrong += !std::isfinite(got) ||
+                             std::fabs(got - want[oracle]) > size[oracle] * 2e-6 + rounding;
                 }
             }
         }

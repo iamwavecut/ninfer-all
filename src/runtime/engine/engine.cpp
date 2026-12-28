@@ -1,3 +1,4 @@
+#include "ops/common/device_route_scope.h"
 #include "ninfer/engine.h"
 
 #include "ninfer/action.h"
@@ -12,6 +13,7 @@
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/gpu_clock_floor.h"
+#include "core/gpu_telemetry.h"
 #include "core/host_memory.h"
 #include "core/io_priority.h"
 #include "core/nvtx.h"
@@ -1277,7 +1279,10 @@ public:
         }
         report_gpu_clock_floor(options, clock_floor);
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
+        ops::DeviceRouteScope routes;
         construct(std::move(engine_options));
+        profiles = ops::DeviceRouteScope::capture();
+        if (options.device_profile == "auto") { monitor = watch_gpu_conditions(device.device_ids()); }
     }
 
     // Whether the experts' division over the devices is the Engine's own (no --tensor-split) and
@@ -2006,6 +2011,10 @@ public:
     DeviceContext device;
     // Held by each generation and scoring call (GpuClockFloor::hold).
     GpuClockFloor clock_floor;
+    // Own-family scoring and session operations that resume the model can execute
+    // on the caller's thread, outside the generation worker's scope.
+    ops::DeviceRouteScope::Snapshot profiles;
+    std::jthread monitor;
     std::unique_ptr<runtime::ModelInstance> active;
     std::unique_ptr<runtime::Qwen4ExpInstance> flash;
     std::unique_ptr<runtime::Gemma4Instance> gemma;
@@ -2255,6 +2264,7 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
     nvtx::ScopedRange score_range(nvtx::Name::Score, nvtx::Category::Scoring,
                                   static_cast<std::uint64_t>(tokens.size()));
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    ops::DeviceRouteScope routes(impl_->profiles);
     if (impl_->options.purpose != EnginePurpose::CausalScoring) {
         throw std::logic_error("score_tokens requires a CausalScoring Engine");
     }
@@ -2650,6 +2660,7 @@ MemorySummary Engine::memory_summary() const {
 SlotSaveResult Engine::save_slot(std::uint32_t slot, const std::string& path,
                                  const std::string& expected_digest) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    ops::DeviceRouteScope routes(impl_->profiles);
     const auto started = std::chrono::steady_clock::now();
     std::scoped_lock io(impl_->slot_io_mutex);
     SlotSaveResult result;
@@ -2678,6 +2689,7 @@ SlotSaveResult Engine::save_slot(std::uint32_t slot, const std::string& path,
 
 SlotRestoreResult Engine::restore_slot(std::uint32_t slot, const std::string& path) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    ops::DeviceRouteScope routes(impl_->profiles);
     const auto started = std::chrono::steady_clock::now();
     std::scoped_lock io(impl_->slot_io_mutex);
     impl_->flush_pending_for_path(path);
@@ -2709,6 +2721,7 @@ SlotRestoreResult Engine::restore_slot(std::uint32_t slot, const std::string& pa
 
 std::uint32_t Engine::erase_slot(std::uint32_t slot, const std::string& expected_digest) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    ops::DeviceRouteScope routes(impl_->profiles);
     std::scoped_lock io(impl_->slot_io_mutex);
     std::uint32_t erased = 0;
     if (impl_->with_own_core(
@@ -2722,6 +2735,7 @@ std::uint32_t Engine::erase_slot(std::uint32_t slot, const std::string& expected
 
 void Engine::clear_context_cache() {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    ops::DeviceRouteScope routes(impl_->profiles);
     std::scoped_lock io(impl_->slot_io_mutex);
     if (impl_->with_own_core([](auto& core) { core.clear_context_cache(); })) {
         impl_->frontend().clear_caches();
@@ -2800,6 +2814,7 @@ bool Engine::has_failed() const {
 
 ResidencyStatus Engine::suspend(std::optional<bool> auto_resume) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    ops::DeviceRouteScope routes(impl_->profiles);
     return std::visit(
         [&](auto& core) -> ResidencyStatus {
             using CoreState = std::remove_cvref_t<decltype(core)>;
@@ -2815,6 +2830,7 @@ ResidencyStatus Engine::suspend(std::optional<bool> auto_resume) {
 
 ResidencyStatus Engine::resume() {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    ops::DeviceRouteScope routes(impl_->profiles);
     return std::visit(
         [&](auto& core) -> ResidencyStatus {
             using CoreState = std::remove_cvref_t<decltype(core)>;

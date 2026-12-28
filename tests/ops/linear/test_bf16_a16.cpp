@@ -1,4 +1,6 @@
+#include "ops/common/bf16_lt.h"
 #include "ops/common/device_route.h"
+#include "ops/common/device_route_scope.h"
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
 
@@ -101,7 +103,7 @@ std::vector<std::int32_t> sampled_tokens(std::int32_t tokens) {
 }
 
 int run_bf16_linear_case(DeviceWeight& weight, std::int32_t tokens, bool replay = false,
-                         bool fp32 = false, bool eager_first = true) {
+                         bool fp32 = false, bool eager_first = true, bool split = false) {
     const std::int32_t rows                    = weight.host.n;
     const std::int32_t hidden                  = weight.host.k;
     std::vector<std::uint16_t> activation_bits = make_activation_bits(hidden, tokens);
@@ -113,7 +115,7 @@ int run_bf16_linear_case(DeviceWeight& weight, std::int32_t tokens, bool replay 
 
     Tensor x(device_activation.p, DType::BF16, {hidden, tokens});
     Tensor output(guarded_output.data(), fp32 ? DType::FP32 : DType::BF16, {rows, tokens});
-    // The A16 routes hold no workspace except sm_70's wide route (ops/linear/sm70).
+    // Size the same interval that the call uses, including any FP32 partial sums.
     DeviceArena workspace(std::max<std::size_t>(
         256, ops::linear_workspace_capacity_bytes(QType::BF16, rows, hidden,
                                                   ops::LinearPolicy::A16Only, tokens, tokens)));
@@ -140,6 +142,10 @@ int run_bf16_linear_case(DeviceWeight& weight, std::int32_t tokens, bool replay 
         cuda_synchronize();
         graph.launch(context.stream);
         cuda_synchronize();
+    }
+    if (split && (workspace.peak_used() == 0 || workspace.used() != 0)) {
+        std::cerr << "BF16 split product did not use and release its planned arena\n";
+        return 1;
     }
     const std::string suffix = " T=" + std::to_string(tokens) + (replay ? " graph" : " eager") +
                                (fp32 ? " fp32" : "");
@@ -607,6 +613,64 @@ int run_partial_rows() {
     return failures;
 }
 
+int run_split_projection() {
+    // A library can offer no base that accepts a split. Exercise the first legal one.
+    if (ops::current_device_pre_turing() || ops::turing_shapes_here()) { return 0; }
+    ops::DeviceRouteScope scope;
+    constexpr int n = 1664, k = 6656, t = 65;
+    const auto bytes = [](int lo, int hi) {
+        return ops::linear_workspace_capacity_bytes(QType::BF16, n, k, ops::LinearPolicy::A16Only,
+                                                    lo, hi);
+    };
+    for (const auto& candidate : ops::detail::bf16_lt::projection_candidates(t, n, k, CUDA_R_16BF)) {
+        auto profile = std::make_shared<ops::DeviceRouteProfile>();
+        profile->routes["bf16_split/1664x6656"] = {{t - 1, ""}, {t, candidate + "/s8"}};
+        ops::install_device_route_profile(profile);
+        const auto size = bytes(t, t);
+        if (!size) { continue; }
+        if (bytes(1, t - 1) || bytes(t + 1, 512) || bytes(1, 512) != size) {
+            std::cerr << "BF16 split workspace interval mismatch\n";
+            return 1;
+        }
+        {
+            ops::DeviceRouteForce local("bf16_projection/bf16/1664x6656/1664/m65", "");
+            if (bytes(t, t)) {
+                std::cerr << "BF16 split overrode an exact local measurement\n";
+                return 1;
+            }
+        }
+        auto interval = std::make_shared<ops::DeviceRouteProfile>(*profile);
+        interval->routes["bf16_split/1664x6656"].back().last = t + 1;
+        interval->routes["bf16_projection/bf16/1664x6656/1664/m65"] = {{t, "builtin"}};
+        ops::install_device_route_profile(interval);
+        if (bytes(t, t) != size || bytes(1, t) != size) {
+            std::cerr << "BF16 split missed an interior width of the retained plan\n";
+            return 1;
+        }
+        DeviceWeight matrix(make_patterned(n, k, 817U));
+        int failures = run_bf16_linear_case(matrix, t, true, false, true, true);
+        auto x = to_device(make_activation_bits(k, t));
+        DeviceBuffer y(n * t * sizeof(std::uint16_t));
+        DeviceBuffer backing(size + 1);
+        DeviceArena borrowed(DeviceSpan{static_cast<unsigned char*>(backing.p) + 1, size});
+        if (!ops::detail::bf16_lt::try_split(x.p, matrix.view().qdata, y.p, t, n, k, borrowed,
+                                             nullptr) ||
+            borrowed.used() != 0 || borrowed.peak_used() != size) {
+            std::cerr << "BF16 split failed to align a borrowed arena\n";
+            ++failures;
+        }
+        cuda_synchronize();
+        DeviceArena small(256);
+        if (ops::detail::bf16_lt::try_split(x.p, matrix.view().qdata, y.p, t, n, k, small, nullptr) ||
+            small.used() != 0) {
+            std::cerr << "BF16 split used an undersized arena\n";
+            ++failures;
+        }
+        return failures;
+    }
+    return 0;
+}
+
 int run_bf16_linear() {
     int failures = 0;
     {
@@ -639,10 +703,46 @@ int run_bf16_linear() {
     }
     {
         DeviceWeight indexer(make_patterned(640, 2560, 426U));
-        const ops::DeviceRouteForce force("bf16_projection/fp32/640x2560/640", "lt");
-        failures += run_bf16_linear_case(indexer, 129, false, true);
+        const char* key = "bf16_projection/fp32/640x2560/640";
+        {
+            const ops::DeviceRouteForce force(key, "lt");
+            failures += run_bf16_linear_case(indexer, 129, true, true);
+        }
+        // A plan cached by the eager call must not override a different library's selection.
+        const ops::DeviceRouteForce unavailable(key, "lt/0/21/15/12/0/0");
+        auto x = to_device(make_activation_bits(2560, 129));
+        DeviceBuffer y(640 * 129 * sizeof(float));
+        if (ops::detail::bf16_lt::try_projection(x.p, indexer.view().qdata, y.p, 129, 640, 2560,
+                                                 640, CUDA_R_32F, nullptr)) {
+            std::cerr << "BF16 projection used a plan for another cuBLASLt version\n";
+            ++failures;
+        }
+        failures += run_bf16_linear_case(indexer, 129, true, true, false);
     }
-    failures += run_gemv_column_identity();
+    if (!ops::current_device_pre_turing()) {
+        DeviceWeight matrix(make_patterned(640, 2560, 427U));
+        for (const bool fp32 : {false, true}) {
+            const auto key = std::string("bf16_product/") + (fp32 ? "fp32" : "bf16") + "/640x2560";
+            for (const auto* schedule : {"gemm", "gemv"}) {
+                const ops::DeviceRouteForce force(key, schedule);
+                for (int t : {16, 17, 32, 63, 64, 65}) {
+                    failures += run_bf16_linear_case(matrix, t, t == 17, fp32);
+                }
+            }
+        }
+        if (!ops::turing_shapes_here()) {
+            for (const auto& candidate :
+                 ops::detail::bf16_lt::projection_candidates(256, 640, 2560, CUDA_R_32F)) {
+                const ops::DeviceRouteForce force("bf16_projection/fp32/640x2560/640", candidate);
+                failures += run_bf16_linear_case(matrix, 256, true, true);
+            }
+        }
+    }
+    {
+        const ops::DeviceRouteForce force("bf16_product/bf16/640x2560", "gemm");
+        failures += run_gemv_column_identity();
+    }
+    failures += run_split_projection();
     failures += run_linear_together();
     failures += run_partial_rows();
     return failures;

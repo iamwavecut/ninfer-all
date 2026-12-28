@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/device_snapshot.h"
+#include "core/device_probe.h"
 #include "models/qwen3_5/model.h"
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/qwen3_5/frontend/steering.h"
@@ -10,13 +11,18 @@
 
 #include <memory>
 
+namespace ninfer::artifact { struct Directory; }
+
 namespace ninfer::runtime {
 
 [[nodiscard]] EngineOptions normalize_engine_options(EngineOptions options);
 
-// Installs each rank's GPU route profile (EngineOptions::device_profile) before any Op runs,
-// calibrating a device that has no measured profile.
-void install_device_route_profile_for(const EngineOptions& options, const DeviceContext& device);
+// Install routes before resource planning. Return the primary device's measured transfer rates.
+DeviceRates install_device_route_profile_for(const EngineOptions& options, const DeviceContext& device,
+                                              const artifact::Directory& directory,
+                                              bool context_transfers = false,
+                                              std::span<const models::qwen3_5::BoundWeight> bound = {},
+                                              std::span<const models::qwen3_5::TensorShare> shares = {});
 
 // Refuses a route bias (HybridExpertOptions::route_bias) out of 0..1, with device experts or with
 // tensor parallelism, whose devices would each route by their own cache.

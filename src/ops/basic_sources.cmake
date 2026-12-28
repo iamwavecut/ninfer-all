@@ -4,12 +4,15 @@ if(NINFER_WINDOWS_KERNEL_DLL)
   add_library(ninfer_device_tier OBJECT "${CMAKE_CURRENT_LIST_DIR}/common/device_tier.cu")
   ninfer_internal_includes(ninfer_device_tier)
   ninfer_cuda_archive(ninfer_device_tier)
-  add_library(ninfer_device_route OBJECT "${CMAKE_CURRENT_LIST_DIR}/common/device_route.cpp")
+  add_library(ninfer_device_route OBJECT
+    "${CMAKE_CURRENT_LIST_DIR}/common/device_route.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/common/bf16_lt.cpp")
   ninfer_internal_includes(ninfer_device_route)
-  target_link_libraries(ninfer_device_route PRIVATE ${NINFER_CUDART_TARGET})
+  target_link_libraries(ninfer_device_route PRIVATE ${NINFER_CUDART_TARGET} ${NINFER_CUBLAS_TARGET})
 else()
   target_sources(ninfer_ops PRIVATE
     "${CMAKE_CURRENT_LIST_DIR}/common/device_route.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/common/bf16_lt.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/common/device_tier.cu")
 endif()
 

@@ -15,6 +15,7 @@
 #include "core/device_launch.h"
 #include "core/layout.h"
 #include "core/pdl_arch.cuh"
+#include "ops/common/bf16_lt.h"
 #include "ops/common/cublas_call.h"
 #include "ops/common/device_route_lookup.h"
 #include "ops/common/device_tier.h"
@@ -420,6 +421,10 @@ bool aligned16(const void* pointer) { return reinterpret_cast<std::uintptr_t>(po
 // W BF16 [rows][hidden] and m BF16 [tokens][hidden].
 void logits_gemm(cudaStream_t stream, const __nv_bfloat16* w, int rows, const __nv_bfloat16* m,
                  int tokens, int hidden, float* logits, int ldc) {
+    if (detail::bf16_lt::try_projection(m, w, logits, tokens, rows, hidden, ldc, CUDA_R_32F,
+                                        stream)) {
+        return;
+    }
     const detail::CublasCall blas(stream);
     const float one = 1.0f, zero = 0.0f;
     if (cublasGemmEx(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, rows, tokens, hidden, &one, w,

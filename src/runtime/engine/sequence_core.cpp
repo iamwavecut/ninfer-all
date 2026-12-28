@@ -1,3 +1,4 @@
+#include "ops/common/device_route_scope.h"
 #include "models/dspine/proposal_tree.h"
 #include "runtime/engine/mistral5_core.h"
 #include "runtime/engine/muse_glimmer_core.h"
@@ -619,7 +620,8 @@ struct SequenceCore<Instance>::Impl {
         }
         sample_workspace = std::make_unique<WorkspaceArena>(workspace);
         load_sampling_kernels();
-        worker = std::thread([this] {
+        worker = std::thread([this, profiles = ops::DeviceRouteScope::capture()] {
+            ops::DeviceRouteScope routes(profiles);
             const DeviceWaitWatch watched(device, "sequence worker");
             device.bind_to_current_thread();
             loop();
