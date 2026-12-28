@@ -5,6 +5,7 @@
 // first tokens alone with their own input, and leaves the rows of another device's pairs untouched.
 // The CPU's products (ops/moe_experts/stq_expert_cpu.h) have those bits with every backend, from a
 // host input too. Without a device they are compared with the oracle alone.
+#include "ops/common/clamped_relu2.h"
 #include "ops/common/device_route.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/moe_experts/stq_expert_cpu.h"
@@ -13,6 +14,7 @@
 #include "ops/stq_oracle.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -104,7 +106,8 @@ int run_case(std::mt19937& rng, const Basis& basis, const Case& c) {
     int failures = 0;
 
     const float sentinel = 12345.0F;
-    const auto product   = [&](int tokens, const std::string& schedule) {
+    const auto multiply  = [&](int tokens, const std::string& schedule, ops::StqRowsOut form,
+                              const DeviceBuffer& out) {
         const int n = tokens * kTopK, columns = c.x_div == 1 ? n : tokens;
         GuardedDeviceBuffer area(ops::stq_expert_input_bytes(columns, kWidth, device_basis.input));
         const ops::StqExpertInput input =
@@ -113,15 +116,17 @@ int run_case(std::mt19937& rng, const Basis& basis, const Case& c) {
         const ops::DeviceRouteForce force("moe_stq_rows", schedule);
         DeviceBuffer space(ops::gguf::moe_routing_bytes(c.experts, n));
         const auto routing = ops::gguf::moe_sort_routes(static_cast<const std::int32_t*>(d_ids.p),
-                                                        n, c.experts, space.p, nullptr);
-        const DeviceBuffer out =
-            to_device(std::vector<float>(std::size_t(n) * std::size_t(c.rows), sentinel));
+                                                         n, c.experts, space.p, nullptr);
         ops::stq_expert_rows(bank, c.rows, kWidth, device_basis.input, routing,
-                             std::min(n, c.experts), n, input, c.x_div, static_cast<float*>(out.p),
-                             nullptr);
+                              std::min(n, c.experts), n, input, c.x_div, out.p, form, nullptr);
         cuda_synchronize();
         failures += area.verify_guards(c.name + " input");
-        return from_device<float>(out.p, std::size_t(n) * std::size_t(c.rows));
+    };
+    const auto product = [&](int tokens, const std::string& schedule) {
+        const std::size_t values = std::size_t(tokens) * kTopK * std::size_t(c.rows);
+        const DeviceBuffer out   = to_device(std::vector<float>(values, sentinel));
+        multiply(tokens, schedule, ops::StqRowsOut::Fp32, out);
+        return from_device<float>(out.p, values);
     };
     const auto got  = product(c.tokens, "simt");
     const auto same = [&](const std::vector<float>& other, const std::string& what) {
@@ -137,6 +142,25 @@ int run_case(std::mt19937& rng, const Basis& basis, const Case& c) {
         if (route == "mma" && !tensor_cores) { continue; }
         same(product(c.tokens, route), "the route " + route);
         same(product(part, route), "the route " + route + " of the first tokens");
+    }
+    // The BF16 outputs are functions of the FP32 rows; the rows without an expert stay.
+    for (const auto form : {ops::StqRowsOut::Bf16, ops::StqRowsOut::ClampedRelu2}) {
+        std::vector<std::uint16_t> expected(got.size(), 0x1234);
+        for (std::size_t i = 0; i < got.size(); ++i) {
+            if (ids[i / std::size_t(c.rows)] < 0) { continue; }
+            const float value = form == ops::StqRowsOut::Bf16 ? got[i] : ops::clamped_relu2(got[i]);
+            expected[i] = std::uint16_t(std::bit_cast<std::uint32_t>(ops::bf16_value(value)) >> 16);
+        }
+        for (const std::string route : {"simt", "wide", "mma"}) {
+            if (route == "mma" && !tensor_cores) { continue; }
+            const DeviceBuffer out =
+                to_device(std::vector<std::uint16_t>(got.size(), std::uint16_t(0x1234)));
+            multiply(c.tokens, route, form, out);
+            if (from_device<std::uint16_t>(out.p, got.size()) != expected) {
+                std::cerr << c.name << ": the BF16 rows of the route " << route << " differ\n";
+                ++failures;
+            }
+        }
     }
 
     if (ops::stq_cpu_supported(formats.front(), kWidth, device_basis.input)) {

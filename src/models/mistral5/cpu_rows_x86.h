@@ -22,9 +22,9 @@ inline __m256 to_bf16(__m256 x) {
     return _mm256_castsi256_ps(_mm256_and_si256(sum, _mm256_set1_epi32(int(0xFFFF0000U))));
 }
 
-// activation.h's expert_relu2, eight values at a time: the same operations in the same order.
+// activation.h's clamped_relu2, eight values at a time: the same operations in the same order.
 // Past e^80 the tanh is 1 whatever the exponential.
-inline __m256 expert_relu2(__m256 sum) {
+inline __m256 clamped_relu2(__m256 sum) {
     const auto set   = [](float v) { return _mm256_set1_ps(v); };
     const __m256 one = set(1.0F);
     const __m256 x   = to_bf16(sum);
@@ -78,7 +78,7 @@ void rows(const CpuRowsCall& call, Row&& row) {
     for (int c = 0; c < C; ++c) {
         for (int r = call.begin; r < call.end; r += 8) {
             __m256 x = _mm256_loadu_ps(call.out[c] + r);
-            if (call.activate) { x = expert_relu2(x); }
+            if (call.activate) { x = clamped_relu2(x); }
             _mm256_storeu_ps(call.out[c] + r, to_bf16(x));
         }
     }

@@ -1477,11 +1477,11 @@ void calibrate_stq_rows(ops::DeviceRouteProfile& profile, Timer& timer,
                                                  width, basis, space_x.p, stream);
             const auto m = ops::stq_expert_input(static_cast<const __nv_bfloat16*>(middle.p), pairs,
                                                  width, basis, space_m.p, stream);
-            ops::stq_expert_rows({tables, tables + 2 * experts, &formats}, 2 * width, width, basis, r,
-                                 active, pairs, x, per_token, static_cast<float*>(gate_up.p),
+            ops::stq_expert_rows({tables, tables + 2 * experts, &formats}, 2 * width, width, basis,
+                                 r, active, pairs, x, per_token, gate_up.p, ops::StqRowsOut::Fp32,
                                  stream);
             ops::stq_expert_rows({tables + experts, tables + 2 * experts, &formats}, width, width,
-                                 basis, r, active, pairs, m, 1, static_cast<float*>(rows.p),
+                                 basis, r, active, pairs, m, 1, rows.p, ops::StqRowsOut::Fp32,
                                  stream);
             const std::size_t count = static_cast<std::size_t>(width) * pairs;
             cast_f32_to_bf16_kernel<<<static_cast<unsigned>((count + 255) / 256), 256, 0,

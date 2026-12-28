@@ -375,7 +375,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
 #    pragma unroll
                 for (int i = 0; i < 4; ++i) {
                     float& s = sum[i / 2][j / 2][2 * (i % 2) + j % 2];
-                    s        = bf16_value(expert_relu2(s));
+                    s        = bf16_value(clamped_relu2(s));
                     m        = fmaxf(m, s);
                 }
                 m       = fmaxf(m, __shfl_xor_sync(0xFFFFFFFFu, m, 4));

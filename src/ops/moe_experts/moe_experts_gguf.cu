@@ -782,7 +782,7 @@ void stq_add(const GgufMoeStage& stage, const Tensor& ids, const Tensor& weights
             auto* const plane =
                 static_cast<float*>(workspace.alloc(DType::FP32, {2 * g.width, pairs}).data);
             stq_expert_rows(gate_up, 2 * g.width, g.hidden, stq.input, routing, active, pairs,
-                            input, g.top, plane, stream);
+                            input, g.top, plane, StqRowsOut::Fp32, stream);
             joined_swiglu_kernel<<<static_cast<unsigned>((std::int64_t(pairs) * g.width + 255) /
                                                          256),
                                    256, 0, stream>>>(plane, own, pairs, g.width,
@@ -795,7 +795,7 @@ void stq_add(const GgufMoeStage& stage, const Tensor& ids, const Tensor& weights
         auto* const rows =
             static_cast<float*>(workspace.alloc(DType::FP32, {g.hidden, pairs}).data);
         stq_expert_rows(down, g.hidden, g.width, stq.middle, routing, active, pairs, input, 1, rows,
-                        stream);
+                        StqRowsOut::Fp32, stream);
         add_weighted_rows_kernel<<<tokens, 256, 0, stream>>>(
             rows, own, static_cast<const float*>(weights.data) + std::int64_t(first) * g.top, g.top,
             g.hidden, stage.fixed + std::int64_t(first) * g.hidden);
