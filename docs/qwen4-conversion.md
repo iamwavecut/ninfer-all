@@ -195,7 +195,7 @@ The matrices of an [OrbitQuant](https://github.com/iamwavecut/OrbitQuant) calibr
 ([names and layout of the folder](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#stq-matrices-from-an-orbitquant-calibration)).
 `qwen3_8_flash_next_hc8` keeps the hyper-connection matrices in Q8_0 and other small matrices in BF16. The published files took their
 MTP block from [fussraider's tuned head](https://huggingface.co/fussraider/Qwen4-35B-A3B-MTP-Tuned), and `attach_dflash2.py` added the drafter.
-`--proposal` gives the drafts [131,072 rows of the head in 3 bits](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#stored-representations):
+`--proposal` gives the drafts [131,072 rows of the head in 3 bits](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#start-with-an-official-recipe):
 
 ```bash
 python3.11 -m tools.convert --model models/Qwen4-35B-A3B --recipe qwen3_8_flash_next_hc8 --device cuda \
