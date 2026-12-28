@@ -554,8 +554,8 @@ void check_disk_tier(const std::filesystem::path& root) {
             (void)store.put(*tokens, {}, PrefixReusePath::PrivateEndpoint, n, own(), save(n, n));
         }
         check(on_disk(root / "stop") == 0, "with room for the next image nothing is written");
-        const auto [written, bytes] = store.spill_to_disk();
-        check(written == 2 && bytes > image_bytes(100) + image_bytes(200) &&
+        const auto spill = store.spill_to_disk();
+        check(spill.written == 2 && spill.bytes > image_bytes(100) + image_bytes(200) &&
                   on_disk(root / "stop") == 2,
               "a clean stop writes the images only in host pages");
     }
@@ -639,7 +639,52 @@ void check_disk_budget(const std::filesystem::path& root) {
         check_disk_files_match(store, dir);
         check(on_disk(dir) == 0 && store.disk_used() == 0 && store.images().size() == 2,
               "an image past the disk budget leaves without a file");
+        const auto spill = store.spill_to_disk();
+        check(spill.limited == 2 && spill.failed == 0 && spill.written == 0,
+              "an image larger than the disk budget does not count as a failed write");
     }
+}
+
+// A clean stop can find the configured directory gone. The worker must report this, keep
+// the host image intact and account for no file. A later write can still use the image.
+void check_stop(const std::filesystem::path& root) {
+    using ninfer::Diagnostic;
+    using ninfer::DiagnosticLevel;
+    using ninfer::runtime::persist_context_cache;
+    const auto dir = root / "stop-gone";
+    Store store;
+    configure(store, 16, dir, false);
+    std::vector<Diagnostic> messages;
+    const ninfer::DiagnosticObserver observer{
+        .callback = [&](const Diagnostic& message) { messages.push_back(message); }};
+    const auto tokens = prompt(100);
+    std::filesystem::remove(dir);
+    persist_context_cache(store, {}, {}, {}, observer, [&] {
+        (void)store.put(tokens, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+    });
+    check(store.disk_used() == 0 && loads(store, tokens, 100, 1) &&
+              std::ranges::any_of(messages, [](const Diagnostic& message) {
+                  return message.level == DiagnosticLevel::Warning &&
+                         message.message.find("disk tier") != std::string::npos;
+              }),
+          "a failed stop write warns and leaves an intact host image");
+    std::filesystem::create_directory(dir);
+    messages.clear();
+    persist_context_cache(store, {}, {}, {}, observer, [] {});
+    check(on_disk(dir) == 1 && store.disk_used() > image_bytes(100) &&
+              messages.size() == 1 && messages.front().level == DiagnosticLevel::Info,
+          "a working disk tier writes the same image and reports success");
+    messages.clear();
+    persist_context_cache(store, {}, {}, {}, observer,
+                          [] { throw std::runtime_error("retire failed"); });
+    check(messages.size() == 1 && messages.front().level == DiagnosticLevel::Warning &&
+              messages.front().message.find("retire failed") != std::string::npos,
+          "a failed retirement reports the cause at a clean stop");
+    Store off;
+    configure(off, 8, {}, false);
+    messages.clear();
+    persist_context_cache(off, {}, {}, {}, observer, [] { check(false, "unexpected save"); });
+    check(messages.empty(), "without a path the stop has no disk activity");
 }
 
 // The files of the images that the next one evicts are written before it comes.
@@ -693,7 +738,9 @@ void check_write_ahead(const std::filesystem::path& root) {
         check(loads(store, prompt(100), 100, 100), "a read-only tier restores");
         store.drop_if([](const Store::Image& image) { return image.tokens.size() == 200; });
         check(!store.index(prompt(200), {}), "a dropped image is gone beside a read-only tier");
-        check(store.spill_to_disk().first == 0 && on_disk(dir) == files,
+        ninfer::runtime::persist_context_cache(
+            store, {}, {}, {}, {}, [] { check(false, "no retirement for a read-only tier"); });
+        check(store.spill_to_disk().written == 0 && on_disk(dir) == files,
               "a read-only tier neither writes nor removes a file");
         check(!store.index(prompt(400), {}), "an image evicted beside a read-only tier is dropped");
     }
@@ -1195,8 +1242,9 @@ void check_sharing(const std::filesystem::path& root) {
         Chat spilled{.pages = {1, 2, 3, 4}, .lineage = {}};
         (void)spilled.save(store, a, 200);
         (void)spilled.save(store, b, 400);
-        const auto [written, bytes] = store.spill_to_disk();
-        check(written == 1 && bytes > Chat::bytes(400) && on_disk(dir) == 1,
+        const auto spill = store.spill_to_disk();
+        check(spill.written == 1 && spill.limited == 1 && spill.bytes > Chat::bytes(400) &&
+                  on_disk(dir) == 1,
               "a clean stop writes the most recent of the images that share pages, whole");
     }
 }
@@ -1363,8 +1411,8 @@ void check_identity(const std::filesystem::path& root) {
         check(keyed_loads(store, a, 1, 0) && keyed_loads(store, a, 2, 5),
               "each identity loads its own image");
         check(!store.index(a, {}, {7, 0}).has_value(), "an identity without an image finds none");
-        const auto [written, bytes] = store.spill_to_disk();
-        check(written == 2 && on_disk(dir) == 2, "both images go to the disk tier at a stop");
+        const auto spill = store.spill_to_disk();
+        check(spill.written == 2 && on_disk(dir) == 2, "both images go to the disk tier at a stop");
     }
     {
         KeyedStore store;
@@ -1528,6 +1576,7 @@ int main() {
         check_refused_copies(root);
         check_disk_tier(root);
         check_disk_budget(root);
+        check_stop(root);
         check_write_ahead(root);
 #ifndef _WIN32
         check_slow_drive(root);

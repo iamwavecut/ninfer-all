@@ -170,7 +170,11 @@ image where the last message ends and its snapshot where the prompt ends. Beyond
   took 48.7 s against 49.0 s.
 - **Disk tier.** With `--disk-kv-path DIR` the lowest priority images go to files, one each,
   in a directory per artifact, KV format and drafter beneath `DIR`, within `--disk-kv-gib`, which
-  counts that directory only; without it they are dropped. A clean stop writes the images still only in host memory there too.
+  counts that directory only. Without a path, the disk tier is off. A clean stop also writes
+  the images still only in host memory, within the cache budgets. Wait for the process to exit
+  after `POST /shutdown`. Its HTTP 202 acknowledges the request before the save. The stop log
+  lists new writes, images skipped by the budgets and the total size on disk, including files
+  written earlier. Failed writes produce a warning.
   The files of the images that the next one would evict are written ahead, on a thread of their own,
   so an eviction frees their pages without a wait. When several images leave at once and a file is
   not ready, its write goes first and the eviction waits a second for it, or a second per GiB, and
