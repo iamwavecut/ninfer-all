@@ -558,6 +558,18 @@ void test_reasoning_closed() {
     }
 }
 
+// Whether `grammar` admits `next` after `prefix`.
+bool admits(const std::shared_ptr<ninfer::text::GrammarState>& grammar,
+            const std::vector<ninfer::TokenId>& prefix, ninfer::TokenId next) {
+    auto state = grammar->fork();
+    try {
+        state->accept(prefix);
+    } catch (const std::exception&) { return false; }
+    std::vector<std::uint32_t> mask((kTokens + 31) / 32);
+    state->fill_masks(mask, {});
+    return (mask[next / 32] & (1U << (next % 32))) != 0;
+}
+
 void test_prompt_and_output() {
     const auto frontend = inkling_frontend();
     const auto prompt   = frontend.prepare(user_prompt("Hi"));
@@ -824,20 +836,28 @@ void test_prompt_and_output() {
                "structured output admits headers and thinking, then the JSON");
         expect(!admits({kModelId}, kCallId), "structured output without tools admits no call");
     }
+    {
+        // A prompt that ends inside a text block (a last assistant message to continue, or a
+        // template that opens the block): the response starts at once and no block follows it.
+        ninfer::PromptInput input = user_prompt("Hi");
+        input.messages.push_back(
+            {.role  = ninfer::ChatRole::Assistant,
+             .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "Here: "}}});
+        input.options.continuation = ninfer::PromptContinuationMode::ContinueFinalAssistant;
+        const auto grammar =
+            frontend
+                .make_output_session(frontend.prepare(std::move(input)), {}, {}, {},
+                                     ninfer::StructuredOutputOptions{
+                                         .kind = ninfer::StructuredOutputKind::JsonObject})
+                .grammar_state();
+        expect(admits(grammar, {}, '{') && !admits(grammar, {}, kModelId) &&
+                   !admits(grammar, {}, 'x') && admits(grammar, {'{', '}'}, kEosId) &&
+                   !admits(grammar, {'{', '}'}, kModelId),
+               "structured output in a block the prompt opened starts with the JSON");
+    }
     test_call_grammars(frontend);
 }
 
-// Whether `grammar` admits `next` after `prefix`.
-bool admits(const std::shared_ptr<ninfer::text::GrammarState>& grammar,
-            const std::vector<ninfer::TokenId>& prefix, ninfer::TokenId next) {
-    auto state = grammar->fork();
-    try {
-        state->accept(prefix);
-    } catch (const std::exception&) { return false; }
-    std::vector<std::uint32_t> mask((kTokens + 31) / 32);
-    state->fill_masks(mask, {});
-    return (mask[next / 32] & (1U << (next % 32))) != 0;
-}
 
 const std::string kStrictTool =
     R"({"type":"function","function":{"name":"get_weather","strict":true,"parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}},"required":["city"],"additionalProperties":false}}})";

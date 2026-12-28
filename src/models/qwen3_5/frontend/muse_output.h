@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -62,6 +63,10 @@ struct MuseMarkers {
     [[nodiscard]] static MuseMarkers from(const Tokenizer& tokenizer);
     [[nodiscard]] bool complete() const noexcept;
     [[nodiscard]] bool markup(std::int32_t token) const noexcept;
+    // Whether the prompt ends inside a message to the user, which the answer continues: a last
+    // assistant message leaves its own open.
+    [[nodiscard]] bool in_answer(std::span<const std::int32_t> prompt,
+                                 const Tokenizer& tokenizer) const;
 };
 
 // What the message being read is: none, a header still naming its recipient, reasoning, content,
