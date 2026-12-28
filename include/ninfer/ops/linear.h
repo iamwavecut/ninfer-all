@@ -160,9 +160,9 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
                      cudaStream_t stream);
 
 // Whether one call of up to `columns` columns of `w`, into a BF16 or an FP32 `out`, reads the
-// weight once instead of once a column: the Q8 rows and tile routes on the calling thread's device
-// and BF16's runtime-shape GEMV form. A caller with that many one-column inputs then does better
-// with one call of them.
+// weight once instead of once a column: the Q8 rows and tile routes on the calling thread's device,
+// BF16's runtime-shape GEMV form and STQ at every width. A caller with that many one-column inputs
+// then does better with one call of them.
 [[nodiscard]] bool linear_columns_together(const Weight& w, std::int32_t columns);
 
 // Whether a call of up to `columns` columns into a BF16 `out` gives every column the bytes of a call
