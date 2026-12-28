@@ -1148,7 +1148,8 @@ struct LayerPlan {
     // with the bits of the projections.
     [[nodiscard]] bool fused_shared(std::int32_t tokens) const {
         return shared_projections && moe.stq && !(loop && loop->shared_updates()) &&
-               tokens <= kVectorTokens && ops::moe_experts_stq_shared_supported(moe.banks());
+               ops::moe_experts_gguf_decode_supported(moe.banks(), tokens) &&
+               ops::moe_experts_stq_shared_supported(moe.banks());
     }
 };
 

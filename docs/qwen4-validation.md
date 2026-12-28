@@ -367,7 +367,7 @@ file holds 262,144 tokens of context with images and drafts (23,254 MiB) and the
 from host memory). `--tensor-parallel` refuses STQ matrices,
 and CPU threads compute no share of their missing experts.
 
-**Decoding.** A call of up to eight tokens multiplies its routed experts and the shared expert in the same launches, one for
+**Decoding.** A call of up to eight tokens (three on Pascal) multiplies its routed experts and the shared expert in the same launches, one for
 gates and ups and one for downs, and adds them in one sum, with the bits of the separate products
 (`src/ops/moe_experts/stq_decode.h`).
 
