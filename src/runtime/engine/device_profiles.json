@@ -10437,7 +10437,7 @@
         "unified/q8_linear_pair": [[4, "unified"], [32, ""], [48, "unified"], [128, ""]],
         "unified/q8_linear_swiglu": [[80, ""], [96, "unified"], [128, ""]]
      }},
-    {"hardware_class": "nvidia-geforce-rtx-3070-sm86", "multiprocessors": 46, "origin": "built in: RTX 3070 at 270 W, 2026-11-23; ternary small-T 33-64 columns at 220 W, 2026-11-28; two full calibrations with CUDA 13.4 at 240 W, 2026-12-24; gguf_moe_columns, moe_stq_rows, nvfp4_cublas_int8 keys at 240 W, 2026-12-26; gguf_vector, unified keys at 240 W, 2026-12-27",
+    {"hardware_class": "nvidia-geforce-rtx-3070-sm86", "multiprocessors": 46, "origin": "built in: RTX 3070 at 270 W, 2026-11-23; ternary small-T 33-64 columns at 220 W, 2026-11-28; two full calibrations with CUDA 13.4 at 240 W, 2026-12-24; gguf_moe_columns, moe_stq_rows, nvfp4_cublas_int8 keys at 240 W, 2026-12-26; gguf_vector, unified keys at 240 W, 2026-12-27; moe_tcq_rows at 220 W as three calibrations agree, 2026-12-28",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[1048576, ""]],
         "attn_i8_small/h24/int8/w2": [[1048576, ""]],
@@ -10785,6 +10785,7 @@
         "gguf_moe_columns/t3_2/whole/fused": [[8, "one"]],
         "gguf_moe_columns/t3_2/whole/up": [[4, "one"], [8, ""]],
         "moe_stq_rows": [[32768, ""]],
+        "moe_tcq_rows": [[8, ""], [16, "octets"], [1024, ""], [2048, "octets"], [16384, ""]],
         "nvfp4_cublas_int8/39936x6656": [[464, ""], [511, "on"], [4096, ""]],
         "nvfp4_cublas_int8/6656x19968": [[136, ""], [200, "off"], [4096, ""]],
         "nvfp4_cublas_int8/6656x4096": [[200, "off"], [4096, ""]],
