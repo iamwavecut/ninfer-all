@@ -853,8 +853,7 @@ struct Executor::Impl {
         {
             std::size_t free_bytes = 0, total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-            if (options.prefill_chunk < kFullChunk &&
-                workspace_bytes + launch_reserve() + growable() > free_bytes) {
+            if (workspace_bytes + launch_reserve() + growable() > free_bytes) {
                 // The destructor does not run for a constructor that throws.
                 if (media_begin != nullptr) { cudaEventDestroy(media_begin); }
                 if (media_end != nullptr) { cudaEventDestroy(media_end); }
@@ -957,8 +956,8 @@ struct Executor::Impl {
 
     // The startup check's room for the workspace and the CUDA graphs: 1.5 GiB at the full
     // 2048-token chunk (measured to leave 0.35-0.46 GiB for the graphs captured while serving
-    // eight sequences); a narrower chunk keeps the least its workspace takes and then checks the
-    // planned workspace with launch_reserve() beside it.
+    // eight sequences), 0.5 GiB at a narrower one. The planned workspace is then checked with
+    // launch_reserve() beside it: the dense 31B's takes 1.65 GiB at the full chunk.
     static constexpr std::uint32_t kFullChunk  = 2048;
     static constexpr std::size_t kGraphReserve = std::size_t(320) << 20;
     // Without graphs the device still keeps room for the kernels CUDA loads at their first

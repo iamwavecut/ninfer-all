@@ -729,8 +729,7 @@ struct Executor::Impl {
         {
             std::size_t free_bytes = 0, total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-            if (options.prefill_chunk < kFullChunk &&
-                workspace_bytes + launch_reserve() + growable() > free_bytes) {
+            if (workspace_bytes + launch_reserve() + growable() > free_bytes) {
                 throw InsufficientMemory(
                     "Flint: the workspace of " + std::to_string(workspace_bytes >> 20) +
                     " MiB, " + std::to_string(growable() >> 20) +
@@ -965,8 +964,8 @@ struct Executor::Impl {
     }
 
     // The startup check's room for the workspace and the CUDA graphs: 1.5 GiB at the full
-    // 2048-token chunk; a narrower chunk keeps the least its workspace takes and then checks the
-    // planned workspace with launch_reserve() beside it.
+    // 2048-token chunk, 0.5 GiB at a narrower one. The planned workspace is then checked with
+    // launch_reserve() beside it.
     static constexpr std::uint32_t kFullChunk  = 2048;
     static constexpr std::size_t kGraphReserve = std::size_t(320) << 20;
     // Without graphs the device still keeps room for the kernels CUDA loads at their first
