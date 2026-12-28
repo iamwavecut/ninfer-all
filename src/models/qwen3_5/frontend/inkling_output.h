@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -44,6 +45,9 @@ struct InklingMarkers {
     [[nodiscard]] bool complete() const noexcept;
     // A token that opens a block's body: thinking, text, an error, a text call or a JSON call.
     [[nodiscard]] bool content(std::int32_t token) const noexcept;
+    // Whether the prompt ends inside a text block, which the answer continues: Neutrino-2's
+    // template opens one with thinking off, and a last assistant message leaves its own open.
+    [[nodiscard]] bool in_text(std::span<const std::int32_t> prompt) const noexcept;
 };
 
 // What the block being read is: no block or a header still naming one, reasoning, content, or a

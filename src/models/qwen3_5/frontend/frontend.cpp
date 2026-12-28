@@ -2434,7 +2434,18 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt,
             envelope.reasoning_close  = impl_->hy4 ? fi::kHy4ThinkClose : kThinkClose;
             envelope.reasoning_format = fi::open_reasoning_format(envelope.reasoning_close, {});
         }
-        if (impl_->inkling) {
+        if (impl_->inkling && impl_->inkling->in_text(prompt.data_->token_ids)) {
+            // The prompt has opened the text block: the response starts at once, or a turn of
+            // calls beside tools.
+            if (tools) {
+                envelope.response_alternative_format = fi::inkling_calls_turn_format(*tools);
+            }
+        } else if (impl_->muse &&
+                   impl_->muse->in_answer(prompt.data_->token_ids, *impl_->tokenizer)) {
+            if (tools) {
+                envelope.response_alternative_format = fi::muse_calls_turn_format(*tools);
+            }
+        } else if (impl_->inkling) {
             // Inkling writes its blocks' headers and any thinking blocks before a text block's
             // opener, then the response; beside tools, call blocks before it or a turn of calls
             // instead of it.

@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -166,6 +167,13 @@ bool InklingMarkers::complete() const noexcept {
 bool InklingMarkers::content(std::int32_t token) const noexcept {
     return token == thinking || token == text || token == tool_error || token == tool_text ||
            token == call;
+}
+
+bool InklingMarkers::in_text(std::span<const std::int32_t> prompt) const noexcept {
+    const auto marker = std::find_if(prompt.rbegin(), prompt.rend(), [&](std::int32_t token) {
+        return token == header || token == end || content(token);
+    });
+    return marker != prompt.rend() && *marker == text;
 }
 
 bool parse_inkling_call(std::string_view region, std::string_view forced, GeneratedToolCall& out) {

@@ -884,6 +884,24 @@ void test_prompt_and_output() {
         const Turn turn            = generate(frontend, continued, bytes(" is 4."), true);
         expect(turn.content == " is 4." && turn.reasoning.empty(),
                "continued answer: " + turn.content);
+        // Structured output continues in the open message: the JSON, then the turn's end.
+        const auto state =
+            frontend
+                .make_output_session(continued, {}, {}, {},
+                                     ninfer::StructuredOutputOptions{
+                                         .kind = ninfer::StructuredOutputKind::JsonObject})
+                .grammar_state();
+        std::vector<std::uint32_t> mask((kTokens + 31) / 32);
+        const auto admits = [&](ninfer::TokenId next) {
+            std::fill(mask.begin(), mask.end(), 0U);
+            state->fill_masks(mask, {});
+            return (mask[next / 32] & (1U << (next % 32))) != 0;
+        };
+        expect(admits('{') && !admits('x') && !admits('t'),
+               "structured output in an open answer starts with the JSON");
+        state->accept(std::vector<ninfer::TokenId>{'{', '}'});
+        expect(admits(kEotId) && !admits(kEomId) && !admits('x'),
+               "structured output in an open answer ends the turn after the JSON");
     }
     {
         // Structured output: the headers and any reasoning, the answer's header, then the JSON.
