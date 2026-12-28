@@ -2269,10 +2269,23 @@ struct Qwen4ExpCore::Impl {
     }
 
     // Loads the stored image of `tokens` and `media` into sequence `s`, reading it from the disk
-    // tier when it is only there; false when the store no longer holds it.
+    // tier when it is only there. An image that cannot keep the grant is a miss: a request
+    // that already resumed a shorter prefix must still be able to continue from it.
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
-                        const std::vector<MediaMark>& media, const ContextImageIdentity& identity) {
-        auto& executor   = *instance.executor;
+                        const std::vector<MediaMark>& media, const ContextImageIdentity& identity,
+                        std::uint32_t grant) {
+        auto& executor = *instance.executor;
+        if (executor.shared_context()) {
+            auto at = store.index(tokens, media, identity);
+            if (!at) { return false; }
+            const auto guard = store.protect(*at);
+            while (!executor.can_restore_image(s, store.images()[*at].header, grant)) {
+                if (!reclaim_idle(s)) { return false; }
+                // Saving a victim can move the image. Releasing it can shorten the resident prefix.
+                at = store.index(tokens, media, identity);
+                if (!at) { return false; }
+            }
+        }
         std::uint64_t copied = 0;
         const auto bytes     = store.load(
             tokens, media, lineages[s],
@@ -2293,10 +2306,9 @@ struct Qwen4ExpCore::Impl {
     // false when the store no longer holds it.
     bool resume_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                        const std::vector<MediaMark>& media, const ContextImageIdentity& identity) {
-        if (instance.executor->shared_context()) {
-            hold_context(s, static_cast<std::uint32_t>(tokens.size()));
-        }
-        if (!restore_stored(s, tokens, media, identity)) { return false; }
+        const auto grant = static_cast<std::uint32_t>(tokens.size());
+        if (instance.executor->shared_context()) { hold_context(s, grant); }
+        if (!restore_stored(s, tokens, media, identity, grant)) { return false; }
         Slot& slot = slots[s];
         forget(slot);
         slot.fed   = tokens;
@@ -2342,23 +2354,26 @@ struct Qwen4ExpCore::Impl {
                context_pages_of(context_grant(r)) <= executor.attainable_pages(idle);
     }
 
-    // Gives sequence `s` the pages of its first `tokens` positions in the shared context store,
-    // taking them from idle sequences, the least recently used first: what each holds goes to the
-    // prefix store before its pages do.
+    // Save and release the least recently used idle sequence other than the one taking pages.
+    bool reclaim_idle(std::uint32_t s) {
+        std::optional<std::uint32_t> victim;
+        for (std::uint32_t t = 0; t < slots.size(); ++t) {
+            if (t == s || slots[t].request || instance.executor->held_pages(t) == 0) { continue; }
+            if (!victim || slots[t].last_used < slots[*victim].last_used) { victim = t; }
+        }
+        if (!victim) { return false; }
+        if (reuse_prefixes) { retire(*victim); }
+        clear_session(*victim);
+        return true;
+    }
+
+    // Gives sequence `s` the pages of its first `tokens` positions in the shared context store.
     void hold_context(std::uint32_t s, std::uint32_t tokens) {
-        auto& executor = *instance.executor;
-        while (!executor.reserve_context(s, tokens)) {
-            std::optional<std::uint32_t> victim;
-            for (std::uint32_t t = 0; t < slots.size(); ++t) {
-                if (t == s || slots[t].request || executor.held_pages(t) == 0) { continue; }
-                if (!victim || slots[t].last_used < slots[*victim].last_used) { victim = t; }
-            }
-            if (!victim) {
+        while (!instance.executor->reserve_context(s, tokens)) {
+            if (!reclaim_idle(s)) {
                 throw RequestError(RequestErrorKind::Overloaded,
                                    "the shared context store has no free pages");
             }
-            if (reuse_prefixes) { retire(*victim); }
-            clear_session(*victim);
         }
     }
 
@@ -2505,7 +2520,7 @@ struct Qwen4ExpCore::Impl {
                 retire(s);
                 bool restored = false;
                 try {
-                    restored = restore_stored(s, tokens, media, r.lora_key);
+                    restored = restore_stored(s, tokens, media, r.lora_key, context_grant(r));
                 } catch (const RequestError&) {
                     forget(slot);
                 } // the prompt computes from its start
@@ -3092,7 +3107,7 @@ struct Qwen4ExpCore::Impl {
                 const std::vector<TokenId> tokens  = store.images()[image].tokens;
                 const std::vector<MediaMark> media = store.images()[image].media;
                 const PrefixReusePath path         = store.images()[image].path;
-                if (restore_stored(r.slot, tokens, media, r.lora_key)) {
+                if (restore_stored(r.slot, tokens, media, r.lora_key, context_grant(r))) {
                     refill(r);
                     forget(slot);
                     slot.fed     = tokens;

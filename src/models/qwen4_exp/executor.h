@@ -522,6 +522,10 @@ public:
     std::uint32_t take_image_floor(std::uint32_t sequence);
     // Target positions for which several sequences use the same physical KV.
     [[nodiscard]] std::uint64_t shared_kv_tokens() const;
+    // Can the sequence restore this image and keep its entire reserved grant writable past
+    // the resident prefix? The answer can change when another sequence releases its pages.
+    [[nodiscard]] bool can_restore_image(std::uint32_t sequence, const SequenceImage& image,
+                                         std::uint32_t grant_tokens) const;
     // Restore the image. Return the bytes copied, excluding pages already resident.
     std::uint64_t load_image(std::uint32_t sequence, const SequenceImage& image,
                     std::span<std::byte* const> pages, std::size_t page_bytes);

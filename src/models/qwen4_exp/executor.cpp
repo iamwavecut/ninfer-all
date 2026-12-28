@@ -15151,6 +15151,12 @@ std::uint64_t Executor::shared_kv_tokens() const {
     return impl_->kv_pages.shared() * kPagedKVPageSize;
 }
 
+bool Executor::can_restore_image(std::uint32_t sequence, const SequenceImage& image,
+                                 std::uint32_t grant_tokens) const {
+    const auto grant = (std::uint64_t(grant_tokens) + kPagedKVPageSize - 1) / kPagedKVPageSize;
+    return impl_->kv_pages.can_restore(impl_->sequences.at(sequence).slot, image.prefix, grant);
+}
+
 std::uint64_t Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
                           std::span<std::byte* const> pages, std::size_t page_bytes) {
     lora_keys_.at(sequence) = image.lora;

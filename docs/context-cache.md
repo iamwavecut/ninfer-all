@@ -230,6 +230,11 @@ can still update, recurrent state and streamed device replicas stay private.
 enough space for unrelated requests. `--no-host-cache-sharing` disables both kinds of sharing in
 these families.
 
+With a shared KV capacity, the engine checks the pages it needs to write before it restores a
+stored prefix. It releases idle sequences first if those pages still have other readers.
+If there is still too little space, the request keeps its current prefix or computes the prompt
+from the start. Other requests keep their pages.
+
 An image starts with the append-only KV of its whole 1,024-token blocks, block after block, and a
 later image of the same conversation takes the 8 MiB pages that such blocks fill from the earlier
 image and copies only what follows: the new blocks, the part of the last page, and the state that
