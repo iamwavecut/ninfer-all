@@ -18,6 +18,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace ninfer::ops {
 namespace {
@@ -229,7 +230,7 @@ ChunkedWorkspace allocate_chunked_workspace(Allocator& allocator, std::int32_t q
 }
 
 // The two-stage prefill against the WY/state-passing/output pipeline, per prompt width: the device
-// profile's "gdn_two_stage/h<value heads>" entry, or NINFER_GDN_TWO_STAGE=0/1 for every width.
+// profile's "gdn_two_stage/h<32 or 48>" entry, or NINFER_GDN_TWO_STAGE=0/1 for every width.
 bool two_stage_route(std::int32_t value_heads, std::int32_t tokens) {
     // The two-stage kernels stage more than Pascal's 48 KiB per-block shared-memory limit.
     if (current_device_pascal()) { return false; }
@@ -239,9 +240,13 @@ bool two_stage_route(std::int32_t value_heads, std::int32_t tokens) {
         return value == nullptr ? -1 : (value[0] == '1' ? 1 : 0);
     }();
     if (forced >= 0) { return forced == 1; }
-    // Calibration times 48 and 32 heads; fewer follow the 32.
-    return device_route_schedule("gdn_two_stage/h" + std::to_string(std::max(value_heads, 32)),
-                                 tokens) == "on";
+    // Calibration times 48 and 32 heads: up to 32 follow the 32, more follow the 48.
+    const std::string_view key = value_heads <= 32 ? "gdn_two_stage/h32" : "gdn_two_stage/h48";
+    // Without an entry, the widths at which every calibrated card takes the two stages.
+    if (!device_route_measured(key, tokens)) {
+        return tokens >= detail::gated_delta_net::kChunkSize;
+    }
+    return device_route_schedule(key, tokens) == "on";
 }
 
 } // namespace

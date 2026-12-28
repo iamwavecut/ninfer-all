@@ -11,9 +11,9 @@
 #include <cstdint>
 
 // The two-stage prefill: one kernel normalizes Q/K and prepares each 16-token chunk's control
-// matrices, a second carries the FP32 state through the chunks and writes the output. The
-// WY/state-passing/output pipeline in ../chunked remains the default; the device profile or
-// NINFER_GDN_TWO_STAGE selects this one.
+// matrices, a second carries the FP32 state through the chunks and writes the output. It is the
+// default from 64 tokens on; the device profile or NINFER_GDN_TWO_STAGE may select the
+// WY/state-passing/output pipeline in ../chunked, the only one Pascal runs.
 namespace ninfer::ops::detail::gated_delta_net::two_stage {
 
 inline constexpr int kChunkSize = 16;

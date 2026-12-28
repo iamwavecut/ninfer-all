@@ -1,6 +1,8 @@
 #include "calibration/device_calibration.h"
 #include "calibration/route_catalog.h"
+#include "ninfer/ops/gated_delta_net.h"
 #include "ops/common/device_route.h"
+#include "ops/common/device_tier.h"
 #include "ops/linear/common/route_table.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/engine/device_profile.h"
@@ -591,6 +593,30 @@ void test_bands_and_force() {
 
 // Past the widths the route bands were measured at, a call takes the table its Op names for wide
 // calls unless a profile band reaches the width; FP8 A16 calls name the unified one.
+void test_gdn_prefill_route() {
+    if (ninfer::ops::current_device_pascal()) { return; }
+    constexpr std::int32_t kTwoStage = 16;
+    constexpr std::int32_t kPipeline = 64;
+    const auto chunk                 = [](std::int32_t heads, std::int32_t tokens) {
+        return ninfer::ops::gated_delta_net_chunk(heads, tokens, tokens);
+    };
+    for (const std::int32_t heads : {16, 32, 36, 48, 64}) {
+        expect(chunk(heads, 63) == kPipeline && chunk(heads, 64) == kTwoStage &&
+                   chunk(heads, 4096) == kTwoStage,
+               "without a profile the two-stage GDN prefill starts at 64 tokens");
+    }
+    ninfer::ops::DeviceRouteProfile profile = sample_profile();
+    profile.routes["gdn_two_stage/h32"]     = {{4096, ""}};
+    profile.routes["gdn_two_stage/h48"]     = {{16, ""}, {4096, "on"}};
+    ninfer::ops::install_device_route_profile(
+        std::make_shared<const ninfer::ops::DeviceRouteProfile>(profile));
+    expect(chunk(16, 128) == kPipeline && chunk(32, 128) == kPipeline,
+           "up to 32 value heads follow the 32");
+    expect(chunk(36, 32) == kTwoStage && chunk(64, 32) == kTwoStage && chunk(48, 16) == kPipeline,
+           "more value heads follow the 48");
+    ninfer::ops::install_device_route_profile(nullptr);
+}
+
 void test_wide_tables() {
     using ninfer::ops::detail::fused_route_table;
     using ninfer::ops::detail::kRouteBandsMeasuredTo;
@@ -688,6 +714,7 @@ int main() {
     test_memory_bus_width();
     test_schema_versions_on_disk();
     test_bands_and_force();
+    test_gdn_prefill_route();
     test_wide_tables();
     test_spans();
     if (failures != 0) {
