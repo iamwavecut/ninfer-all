@@ -159,8 +159,9 @@ attention rows in E4M3 (`fp8`, the default), BF16, six lossy formats or sealed p
 MTP block (one to three drafts; without `--spec` two for up to eight requests, one with disk
 experts, beside a context lookup of 8) or by context lookup, encodes images with the release's Pixtral tower (resident or streamed from
 pinned memory), and keeps its routed experts on the GPU, in pinned host memory or in the artifact's
-files with the CPU share of decode misses. No video, rotation scaling or pipeline stages; several GPUs
-divide its routed experts (`--tensor-parallel`, on the devices or from host or disk) and, where the
+files with the CPU share of decode misses. No video or rotation scaling; two GPUs run
+it as pipeline stages (`--devices`, `docs/mistral5.md#pipeline-stages`), and several divide its
+routed experts (`--tensor-parallel`, on the devices or from host or disk) and, where the
 first lacks the memory for them, take the output matrix and MLPs. Flash
 422B-A24B's geometry runs through the same code (`docs/mistral5.md#flash-422b-a24b`).
 Muse Glimmer 1.5 30B (`MuseGlimmerForConditionalGeneration`; `src/models/muse_glimmer`,

@@ -2,21 +2,29 @@
 //   NINFER_MISTRAL5_ARTIFACT    a .ninfer of the family
 //   NINFER_MISTRAL5_PLACEMENTS  the routed experts' places to compare, comma separated: device,
 //                               host, disk (host,disk by default; device needs about 53 GiB)
+//   NINFER_MISTRAL5_DEVICES     optional, two device ids ("0,1"): every check runs over them as
+//                               pipeline stages, and the stage checks compare them with one device
 //   NINFER_MISTRAL5_IMAGE       optional, an image file: the vision checks run with it
 //   NINFER_MISTRAL5_LORA        optional, a LoRA adapter of the artifact (llama.cpp GGUF): the
 //                               LoRA checks run with it
-// Placements: greedy tokens of a 2,600-token prompt and of a group of four short prompts are the
+// Placements: greedy tokens of a 1,400-token prompt and of a group of four short prompts are the
 // same bit for bit with every place of the experts, an automatic cache and none
 // (--expert-cache-mib 0, which keeps the two whole-layer banks only); experts off the device
-// deliver bytes, and a request group decodes several rows a round.
+// deliver bytes, and a request group decodes several rows a round. A longer prompt keeps a
+// checkpoint, on whose sides its calls end; experts off the device move it to the end of a chunk,
+// so its bits may differ from those with experts on the device.
+// Stages: with prompt chunks of 1024 tokens, whose stages overlap, a long prompt, its
+// continuations from the context cache and two requests at once give the tokens of the first
+// device alone with disk experts, or with experts on the devices those of tensor parallelism, for
+// exact, sealed and paged attention rows and with MTP drafts.
 // Drafting: MTP rounds run, automatic drafting chooses MTP with a context lookup beside it, and
 // Gumbel sampling (--gumbel-sampling) with MTP gives the same tokens for the same seed. With host
 // experts among the placements, automatic drafting also chooses MTP for two requests at once,
 // whose rounds run, and no drafts for four.
 // Thinking budget: a reached budget closes the reasoning the model opened with the guidance and
 // [/THINK], and the model answers after it.
-// Vision: an image prompt gets a reply (reasoning or an answer), with the same greedy tokens with the
-// tower resident and streamed from pinned memory, and again from the prepared-image cache.
+// Vision: an image prompt gets a reply (reasoning or an answer), with the same greedy tokens with
+// the tower resident and streamed from pinned memory, and again from the prepared-image cache.
 // LoRA: at scale 0 and with `lora: []` a request gives the tokens and log probabilities of an
 // Engine without the adapter, bit for bit, and at scale 1 others; one prompt at alternating scales
 // resumes only from states computed at its own scale (none at a scale's first request, most of the
@@ -94,9 +102,20 @@ RequestOptions greedy(std::uint32_t tokens, bool raw) {
     return request;
 }
 
+// The devices of NINFER_MISTRAL5_DEVICES; none for the first device alone.
+std::vector<int> stage_devices() {
+    std::vector<int> out;
+    if (const char* list = std::getenv("NINFER_MISTRAL5_DEVICES")) {
+        std::stringstream in(list);
+        for (std::string id; std::getline(in, id, ',');) { out.push_back(std::stoi(id)); }
+    }
+    return out;
+}
+
 EngineOptions base(const char* artifact, ExpertResidency place, std::uint32_t concurrency) {
     EngineOptions options;
     options.artifact_path         = artifact;
+    options.devices               = stage_devices();
     options.max_context           = 8192;
     options.max_concurrency       = concurrency;
     options.expert_residency      = place;
@@ -148,7 +167,7 @@ std::vector<std::vector<TokenId>> placement_run(const char* artifact, ExpertResi
                name + ": a request completes its 16 tokens");
         out.push_back(std::move(result.generated_token_ids));
     };
-    record(engine.generate(engine.prepare_tokens(raw_prompt(2600, 7), false), request));
+    record(engine.generate(engine.prepare_tokens(raw_prompt(1400, 7), false), request));
     std::vector<GenerationSubmission> group;
     for (std::uint32_t row = 0; row < 4; ++row) {
         group.push_back({.prompt  = engine.prepare_tokens(raw_prompt(17 + row, 11 + row), false),
@@ -197,6 +216,85 @@ void check_placements(const char* artifact) {
                        name + ": request " + std::to_string(i) + " gives the tokens of " +
                            reference_name + ": " + tokens_text(tokens[i]) + "against " +
                            tokens_text((*reference)[i]));
+            }
+        }
+    }
+}
+
+// The greedy tokens of a prompt of several chunks, of its continuation from the context cache and
+// of two short prompts decoded together.
+std::vector<std::vector<TokenId>> stage_run(const EngineOptions& options, const std::string& name) {
+    Engine engine(options);
+    RequestOptions request               = greedy(48, true);
+    request.execution.allow_prefix_reuse = true;
+    std::vector<std::vector<TokenId>> out;
+    std::vector<TokenId> prompt = raw_prompt(5000, 7);
+    std::uint32_t reused        = 0;
+    for (int turn = 0; turn < 3; ++turn) {
+        const auto result = engine.generate(engine.prepare_tokens(prompt), request);
+        reused            = result.reused_prompt_tokens;
+        out.push_back(result.generated_token_ids);
+        prompt.insert(prompt.end(), out.back().begin(), out.back().end());
+        const auto more = raw_prompt(40, 31 + std::uint32_t(turn));
+        prompt.insert(prompt.end(), more.begin() + 1, more.end());
+    }
+    expect(reused > 4000, name + ": the third turn resumes from the context cache");
+    std::vector<GenerationSubmission> group;
+    for (std::uint32_t row = 0; row < 2; ++row) {
+        group.push_back({.prompt  = engine.prepare_tokens(raw_prompt(1100 + row, 11 + row), false),
+                         .options = greedy(48, true)});
+    }
+    for (auto& handle : engine.submit_group(std::move(group))) {
+        out.push_back(handle.wait().generated_token_ids);
+    }
+    expect(!engine.has_failed(), name + ": the Engine has not failed");
+    std::cout << nlohmann::json{{"kind", "stages"}, {"scenario", name}, {"reused", reused}}.dump()
+              << std::endl;
+    return out;
+}
+
+void check_stages(const char* artifact, const std::vector<int>& devices) {
+    struct Rows {
+        const char* name;
+        void (*choose)(EngineOptions&);
+    };
+
+    constexpr Rows kinds[] = {
+        {"exact rows", [](EngineOptions&) {}},
+        {"sealed rows",
+         [](EngineOptions& options) { options.kv_cache = KvCacheStorage::SealedK4V4; }},
+        {"a page pool", [](EngineOptions& options) { options.kv_page_budget_mib = 1024; }},
+        {"drafts",
+         [](EngineOptions& options) {
+             options.speculative.backend      = SpeculativeBackend::Mtp;
+             options.speculative.draft_tokens = 2;
+         }},
+    };
+    for (const Rows& rows : kinds) {
+        EngineOptions options                         = base(artifact, ExpertResidency::Disk, 2);
+        options.prefill_chunk                         = 1024;
+        options.context_cache.enabled                 = true;
+        options.context_cache.host_cache_budget_bytes = 4ULL << 30;
+        rows.choose(options);
+        for (const ExpertResidency place : placements()) {
+            const bool resident        = place == ExpertResidency::Device;
+            EngineOptions reference    = options;
+            reference.devices          = resident ? devices : std::vector<int>{};
+            reference.tensor_parallel  = resident;
+            reference.expert_residency = resident ? place : ExpertResidency::Disk;
+            EngineOptions staged       = options;
+            staged.devices             = devices;
+            staged.expert_residency    = place;
+            const std::string name =
+                std::string(rows.name) + ", " + std::string(place_name(place)) + " experts";
+            const auto expected =
+                stage_run(reference, name + (resident ? ", tensor parallelism" : ", one device"));
+            const auto got = stage_run(staged, name + ", stages");
+            for (std::size_t i = 0; i < expected.size(); ++i) {
+                expect(got.at(i) == expected[i],
+                       name + ": request " + std::to_string(i) +
+                           " gives the same tokens over stages: " + tokens_text(got[i]) +
+                           "against " + tokens_text(expected[i]));
             }
         }
     }
@@ -493,6 +591,9 @@ int main() {
     try {
         const ExpertResidency first = placements().front();
         check_placements(artifact);
+        if (const auto devices = stage_devices(); !devices.empty()) {
+            check_stages(artifact, devices);
+        }
         check_drafting(artifact, first);
         for (const ExpertResidency place : placements()) {
             if (place != ExpertResidency::Disk) { check_automatic_concurrency(artifact, place); }

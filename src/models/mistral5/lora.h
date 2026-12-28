@@ -6,6 +6,7 @@
 #include "ninfer/engine_options.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -51,5 +52,9 @@ struct LoadedLora {
 // Reads and checks every adapter against `model`. Throws std::invalid_argument naming the file
 // and the first inconsistency found.
 LoadedLora load_lora(const std::vector<LoraAdapterSource>& sources, const Model& model);
+
+// The directions at the layers of pipeline stage `rank`, its sites and rows counted from the
+// stage's first layer; adapter numbers, scales and cache identities stay the whole model's.
+[[nodiscard]] Lora pipeline_view(const Lora& edits, const Model& model, std::size_t rank);
 
 } // namespace ninfer::models::mistral5
