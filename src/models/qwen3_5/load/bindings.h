@@ -189,7 +189,8 @@ private:
     std::map<std::string, WeightId, std::less<>> columns_;
     // The tables of the RPBH input bases by object and format, and the pairs of permutation and
     // signs whose values were checked.
-    std::map<std::pair<std::string, QType>, WeightId> tables_;
+    std::map<std::pair<std::string, QType>, WeightId> tables_;         // by object
+    std::map<std::pair<std::string, QType>, WeightId> table_contents_; // by values and shape
     std::set<std::pair<std::size_t, std::size_t>> checked_rotations_;
     std::map<std::string, WeightId, std::less<>> gather_pieces_;
     PolicyTally tally_;

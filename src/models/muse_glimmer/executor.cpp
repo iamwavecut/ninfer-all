@@ -20,6 +20,7 @@
 #include "models/muse_glimmer/vision.h"
 #include "models/muse_glimmer/vision_kernels.h"
 #include "models/sealed_sequences.h"
+#include "models/weight_read_ahead.h"
 #include "ninfer/ops/batch_rows.h"
 #include "ninfer/ops/candidate_selector.h"
 #include "ninfer/ops/linear.h"
@@ -390,6 +391,12 @@ struct Executor::Impl {
     std::unique_ptr<dspine::Runtime> spine;
     std::vector<int> spine_tap_after;
     int spine_final_tap = -1;
+
+    // A decode call of up to its columns() rows reads each block's weights into the L2 cache ahead
+    // of the kernels that take them (models/weight_read_ahead.h). Null over several devices and on
+    // a device whose cache admits no launch. reads_ahead: the pass under way does.
+    std::unique_ptr<WeightReadAhead> ahead;
+    bool reads_ahead = false;
 
     // Media (ExecutorOptions::image_cells, frame_cells): the tower shares the text arena.
     // One buffer holds a group's patches, then its rows. rows_owner identifies
@@ -841,6 +848,10 @@ struct Executor::Impl {
         }
         workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
         if (drafter() != nullptr) { make_spine(); }
+        if (team == nullptr) {
+            ahead = std::make_unique<WeightReadAhead>();
+            if (!ahead->active()) { ahead.reset(); }
+        }
         if (receives_media) { media_io = DeviceBuffer(media_io_bytes); }
         if (tower) {
             for (Media& m : media) { m.timer.emplace(device, stream); }
@@ -1646,6 +1657,35 @@ struct Executor::Impl {
         return std::clamp(int(rows), 128, width);
     }
 
+    static void add_rows(WeightSpans& spans, const ops::SingleProjectionWeight& w) {
+        spans.add_payload(w.weight);
+    }
+
+    static void add_rows(WeightSpans& spans, const JointProjection& w) {
+        for (const auto& part : w.parts) { spans.add_payload(part.weight); }
+    }
+
+    // A narrow decode call's read-ahead in block li: at its start the weights behind the QKV and
+    // gate product, and once the [gate; up] product is issued those of the down product and of the
+    // next block (behind the last one the head's).
+    void read_attention_ahead(std::size_t li) {
+        WeightSpans spans;
+        add_rows(spans, layers[li].output);
+        add_rows(spans, layers[li].gate_up);
+        ahead->launch(spans, stream);
+    }
+
+    void read_down_ahead(std::size_t li) {
+        WeightSpans spans;
+        add_rows(spans, layers[li].down);
+        if (li + 1 < layers.size()) {
+            add_rows(spans, layers[li + 1].qkvg);
+        } else {
+            add_rows(spans, head);
+        }
+        ahead->launch(spans, stream);
+    }
+
     // The MLP's middle rows of rows mlp_x into `mid`, BF16 [T][width] for the down product: its
     // [gate; up] product in planes of kMlpRows tokens and SwiGLU.
     void mlp_middle(const LayerPlan& p, const __nv_bfloat16* mlp_x, int t, Int8Matrix& int8,
@@ -1796,6 +1836,7 @@ struct Executor::Impl {
             auto gate_up = int8_matrix(p.gate_up);
             mlp_middle(p, mlp_x, t, gate_up, mid, gemv_order);
         }
+        if (reads_ahead) { read_down_ahead(li); }
         auto down = int8_matrix(p.down);
         auto* y = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * hidden * 4).data);
         if (team != nullptr) {
@@ -2528,9 +2569,17 @@ struct Executor::Impl {
                 : nullptr;
         kernels::rms_norm(h, layers.front().input_norm, hidden, b, eps, x, nullptr, stream);
         const int q_floats = query_heads * head_dim;
+        reads_ahead        = ahead != nullptr && b <= ahead->columns();
+
+        const struct Reset {
+            bool& flag;
+
+            ~Reset() { flag = false; }
+        } reset{reads_ahead};
         for (std::size_t li = 0; li < layers.size(); ++li) {
             const LayerPlan& p = layers[li];
             auto layer_scope   = workspace->scope();
+            if (reads_ahead) { read_attention_ahead(li); }
             if (kv_heads == 0) { // a rank past the KV heads: the block's rest
                 block_rest(li, h, nullptr, b, x, mlp_x, final_f32);
                 continue;
@@ -2612,6 +2661,7 @@ struct Executor::Impl {
         }
         if (final_f32 != nullptr) { store_tap(spine_final_tap, final_f32, 0, b); }
         head_logits(x, b, 0, gemv_order);
+        if (reads_ahead) { ahead->join(stream); }
         if (spine && keep) {
             // At most commit_rows rows a call.
             const int step = int(std::min(options.sequences, kSpineRows));

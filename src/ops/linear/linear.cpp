@@ -280,10 +280,10 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
                      cudaStream_t stream) {
     std::vector<detail::Bf16VectorProduct> vectors;
     std::vector<detail::Q8RowsProduct> q8_rows;
-    // The GGUF problems without an input gather, grouped by block type and by whether their rows
-    // are whole 128-row tiles (the matrix kernels' condition): each group runs as one gguf_project,
-    // which quantizes x once for all of its products and needs no more workspace than the group's
-    // largest problem alone.
+    // The GGUF and STQ problems without an input gather, grouped by block type and by whether their
+    // rows are whole 128-row tiles (the matrix kernels' condition): each group runs as one
+    // gguf_project, which quantizes x once for all of its products and needs no more workspace than
+    // the group's largest problem alone.
     std::vector<std::vector<detail::GgufProduct>> gguf;
     const bool sm70_gguf = current_device_volta() && detail::sm70::takes(x.ne[1]);
     for (const LinearInto& into : list) {
@@ -305,8 +305,9 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
         }
         // An output-row gather takes the vector kernels at any width, which a product sharing its
         // call would then take too: it runs alone.
-        if (is_gguf(w.qtype) && w.input_columns == nullptr && w.output_rows == nullptr &&
-            !sm70_gguf && !sm70_route(x, w, into.policy, &workspace)) {
+        const bool stq = is_stq(w.qtype);
+        if ((stq || (is_gguf(w.qtype) && !sm70_gguf)) && w.input_columns == nullptr &&
+            w.output_rows == nullptr && !sm70_route(x, w, into.policy, &workspace)) {
             detail::GgufProduct product{.weight = &w, .out = into.out, .row = into.row};
             if (into.out->dtype == DType::FP32) {
                 product.f32      = static_cast<float*>(into.out->data);
@@ -314,6 +315,8 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
             }
             const auto group = std::find_if(gguf.begin(), gguf.end(), [&](const auto& g) {
                 const Weight& first = *g.front().weight;
+                // STQ matrices of any width share x: it is turned and quantized once a basis.
+                if (stq || is_stq(first.qtype)) { return stq && is_stq(first.qtype); }
                 return first.qtype == w.qtype && (first.n % 128 == 0) == (w.n % 128 == 0);
             });
             if (group == gguf.end()) {
