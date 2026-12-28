@@ -9,6 +9,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 |---|---|---|---|---|
 | RTX 5070 Ti, 16 GB | Windows 11 | Qwen3.8-27B GSQ-RCO IQ3_S, Swift 1.5 IQ3_S | single requests to 104K tokens, against llama.cpp | [RTX 5070 Ti](#rtx-5070-ti-windows-11) |
 | RTX 5070 Ti, 16 GB | Windows | Ternary Bonsai 2.5 27B PQ2_0 | a 9,329-token prompt and a 9,962-token answer with MTP 3 in a 200,000-token window | [RTX 5070 Ti: Bonsai 2.5](#rtx-5070-ti-ternary-bonsai-25) |
+| RTX 5070 Ti, 16 GB and RTX 3060, 12 GB | Windows | Qwen4-35B-A3B GSQ-RCO Q3_K | a 10,709-token prompt with the layers split 25 and 15, drafts off | [RTX 5070 Ti and RTX 3060](#qwen4-on-an-rtx-5070-ti-and-an-rtx-3060) |
 | RTX 5080, 16 GB | Windows 11, WSL2 | Qwen3.8-27B GSQ-RCO IQ3_S | single requests to 160K tokens, largest windows | [RTX 5080](#rtx-5080-wsl2) |
 | RTX 4090, 24 GB | Windows | Qwen4 Heretic V2 | draft heads in three coding tasks and two power limits | [RTX 4090 Qwen4](#rtx-4090-qwen4-heretic-v2) |
 | RTX 4090, 48 GB (modified) | Windows 11 | Qwen4-35B-A3B FP8 | `--ada-fp8` against exact A16 with experts on disk, ~116K-token prompts; disk, host and device experts | [RTX 4090: Qwen4 FP8](#rtx-4090-48-gb-qwen4-35b-a3b-fp8-with-ada-fp8) |
@@ -95,6 +96,20 @@ for the stock model (completion tokens over wall time).
 
 **Conversion without CUDA.** A PyTorch without CUDA converts with `--device cpu`; the converter's
 error message names the option.
+
+## Qwen4 on an RTX 5070 Ti and an RTX 3060
+
+[Mecki77](https://huggingface.co/WaveCut/Qwen4-35B-A3B-GSQ-RCO-Q3_K-NInfer-all/discussions/1)
+ran Qwen4-35B-A3B GSQ-RCO Q3_K on Windows with NInfer-all
+[2026-12-26.9](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-26.9).
+The configuration assigned 25 layers to the RTX 5070 Ti (16 GB) and 15 to the RTX 3060 (12 GB).
+It set a 500,000-token window, INT8 KV, 2,048-token prompt chunks and one request at a time.
+The reporter disabled drafting to leave more memory for long prompts.
+
+In one Open WebUI request with no cached tokens, the server read 10,709 tokens in 2.05 s
+(5,236.55 tok/s) and generated 8,006 tokens in 76.90 s (104.10 tok/s). At model load,
+WDDM reported 13,896 MiB in use on the first card and 9,526 MiB on the second.
+The report gives no matching run with MTP on.
 
 ## RTX 5070 Ti: Ternary Bonsai 2.5
 
