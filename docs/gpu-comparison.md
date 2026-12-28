@@ -328,6 +328,8 @@ The RTX 3090 and RTX 5090 are boards with a higher default limit than the 350 W 
 The RTX 4090 was part of a machine that other tenants also used. The load average there was 6–14 of 64 threads,
 our server included. The Tesla hosts were parts of machines too, with a load of at most 12.
 On a whole RTX 4090 machine, Bonsai 2.5 and Gemma 4 26B-A4B decoded within 1% of the rows here.
+On the RTX PRO 6000, the next model file was downloading during every row except Flint's and those with experts on disk. The [methodology](https://iamwavecut.github.io/ninfer-all/docs/performance/methodology.html)
+excludes such a load, so these rows are exceptions.
 
 The two requests of 1,024 input tokens show how steady the first token is. In most rows, their times differ by at most 14%.
 The exceptions are Gemma 4 31B, by up to 1.87 times on the RTX PRO 6000, and Inkling 2 with experts on disk on the RTX 5080, by 1.53 times.
