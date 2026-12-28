@@ -378,10 +378,10 @@ December 28, 2026:
 
 | Build | Drafts | GPU memory | First token, 4,100 tokens | Prompt tok/s | Decode tok/s | First token, 64,000 tokens | Prompt tok/s | Decode tok/s | Story, tok/s | Code, tok/s |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| OrbitQuant STQ, 3 bits | default | 19.4 GiB | 0.31 s | 13,387 | 424.1 | 4.6 s | 14,037 | 428.8 | 384.2 | 460.6 |
-| OrbitQuant STQ, 3 bits | none | 18.5 GiB | 0.29 s | 13,975 | 272.3 | 4.3 s | 14,730 | 272.5 | 294.7 | 297.8 |
-| OrbitQuant STQ, 4.5 bits | default | 22.8 GiB | 0.32 s | 12,692 | 388.6 | 4.7 s | 13,650 | 410.7 | 378.9 | 417.7 |
-| OrbitQuant STQ, 4.5 bits | none | 22.6 GiB | 0.30 s | 13,627 | 253.1 | 4.5 s | 14,319 | 242.9 | 273.0 | 274.9 |
+| OrbitQuant STQ, 3 bits | default | 19.3 GiB | 0.31 s | 13,411 | 449.3 | 4.6 s | 13,973 | 462.4 | 418.4 | 511.2 |
+| OrbitQuant STQ, 3 bits | none | 18.5 GiB | 0.30 s | 13,563 | 271.9 | 4.4 s | 14,678 | 282.3 | 306.1 | 309.3 |
+| OrbitQuant STQ, 4.5 bits | default | 22.7 GiB | 0.32 s | 12,647 | 389.3 | 4.7 s | 13,638 | 433.8 | 412.3 | 443.0 |
+| OrbitQuant STQ, 4.5 bits | none | 22.6 GiB | 0.30 s | 13,562 | 253.0 | 4.5 s | 14,258 | 243.0 | 283.8 | 285.9 |
 | QUASAR IQ2_S | default | 20.5 GiB | 0.31 s | 13,156 | 412.4 | 4.5 s | 14,138 | 382.8 | 411.0 | 449.8 |
 | QUASAR IQ2_S | none | 19.8 GiB | 0.30 s | 13,767 | 256.8 | 4.3 s | 14,857 | 265.7 | 289.3 | 288.9 |
 | GSQ-RCO IQ3_S | default | 21.3 GiB | 0.30 s | 13,517 | 394.6 | 4.5 s | 14,386 | 426.3 | 397.5 | 452.0 |
@@ -389,9 +389,11 @@ December 28, 2026:
 | UD-IQ4_XS | default | 22.8 GiB | 0.32 s | 12,758 | 365.8 | 4.6 s | 13,794 | 413.8 | 378.3 | 415.1 |
 | UD-IQ4_XS | none | 21.9 GiB | 0.31 s | 13,268 | 251.3 | 4.4 s | 14,447 | 260.4 | 283.3 | 283.2 |
 
-Against GSQ-RCO IQ3_S the 3-bit file writes between 4 % more slowly and 1 % faster without drafts, and between 3 % more slowly and 7 % faster
-with them. Against UD-IQ4_XS the 4.5-bit one writes between 7 % more slowly and 1 % faster without drafts, and between 1 % more slowly and 6 %
-faster with them. Each file writes a text of its own with another share of accepted drafts. Prompts of 64,000 tokens take 1 to 3 % longer
+Against GSQ-RCO IQ3_S the 3-bit file writes between 4 % more slowly and 5 % faster without drafts, and 5 to 14 % faster with them. Against
+UD-IQ4_XS the 4.5-bit one writes between 7 % more slowly and 1 % faster without drafts, and 5 to 9 % faster with them. Each file writes a text
+of its own. An answer that reaches the end of its reasoning budget gets the 23 closing tokens in one pass, which shows as 8 % more tokens a
+second; the STQ files' 271.9, 253.0 and 243.0 tok/s are of answers that closed their reasoning themselves. With reasoning off and no table one request decodes at 293 tok/s
+in 3 bits, 278 in IQ3_S, 275 in 4.5 bits and 268 in UD-IQ4_XS. Prompts of 64,000 tokens take 1 to 3 % longer
 than with those two files.
 
 **Other cards.** The 3-bit file with `--no-ngram-table`, 16,384 tokens of context and one greedy request at a time, the slower of two
@@ -413,17 +415,21 @@ runs (one run on the RTX 3090 and the RTX 2080 Ti), December 27 and 28, 2026. Th
 
 The RTX 3090 ran at its temperature limit, below its usual clock. Drafts were not measured on the RTX 2080 Ti.
 
-**Several requests at once**, 200 greedy tokens each, no drafts, tokens a second of all requests together:
+**Several requests at once**, 256 greedy tokens each with reasoning off, no drafts, no table, tokens a second of all requests together, the
+slower of two rounds, December 28, 2026:
 
-| Card | 2 | 4 | 8 | 12 | 16 | 24 | 32 | 64 |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| RTX 5090 | 454 | 559 | 625 | 518 | 535 | 544 | 542 | 507 |
-| RTX 3090 | 173 | 204 | 222 | – | 188 | – | 184 | 175 |
-| Quadro RTX 8000 | – | – | 192 | – | 165 | – | 166 | 166 |
-| Tesla V100 PCIe 32 GB | – | – | 140 | – | – | – | – | – |
-| Tesla P40 | – | – | 28 | – | – | – | – | – |
+| Card | File | 2 | 4 | 8 | 16 | 32 | 48 |
+|---|---|---:|---:|---:|---:|---:|---:|
+| RTX 4090 (450 W) | OrbitQuant STQ, 3 bits | 377 | 575 | 790 | 983 | 1,178 | 1,322 |
+| RTX 4090 (450 W) | GSQ-RCO IQ3_S | 367 | 546 | 789 | 1,015 | 1,195 | 1,237 |
+| RTX 5090 (575 W) | OrbitQuant STQ, 3 bits | 399 | 640 | 878 | 926 | 1,076 | 1,159 |
+| RTX 3090 (350 W) | OrbitQuant STQ, 3 bits | 259 | 399 | 534 | 621 | 700 | – |
+| Tesla V100-SXM2 16 GB | OrbitQuant STQ, 3 bits | – | 172 | – | 199 | – | – |
+| Tesla P40 (250 W) | OrbitQuant STQ, 3 bits | – | 80 | – | – | – | – |
 
-Past eight requests a decode step takes the experts in groups of up to eight requests.
+The RTX 5090 stood in a host whose rounds differed by up to 25 %. On the RTX 4090 a request that repeats a module of 1,500 tokens decodes at
+1,572 tok/s with the default drafts, 1,635 in IQ3_S. Sixteen requests of the 4.5-bit file decode at 968 tok/s, of UD-IQ4_XS at 1,042. STQ sums are integers, so a pass over several requests or many drafts multiplies every
+matrix once and gives each column the bits of a step of its own.
 
 ### QUASAR IQ2_S
 
