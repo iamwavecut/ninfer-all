@@ -787,21 +787,23 @@ public:
         }
     }
 
-    [[nodiscard]] bool has_disk_tier() const noexcept { return !disk_dir_.empty(); }
+    [[nodiscard]] bool writes_to_disk() const noexcept { return disk_write_; }
 
     // Waits for the files being written.
     void settle_writes() {
         for (Image& image : images_) { finish_write(image); }
     }
 
-    // A clean stop: the images held only in host pages go to the disk tier, the least recently used
-    // first, so that the tier's budget keeps the most recent. A file holds its whole image, so of
-    // images that share pages only the highest priority go, as many as the host budget would hold
-    // apart. Returns how many it wrote besides those written ahead, and their bytes.
-    std::pair<std::uint32_t, std::uint64_t> spill_to_disk() {
-        std::uint32_t written = 0;
-        std::uint64_t bytes   = 0;
-        if (!disk_write_) { return {written, bytes}; }
+    struct Spill {
+        std::uint32_t written = 0, limited = 0, failed = 0;
+        std::uint64_t bytes = 0;
+    };
+
+    // A clean stop writes host-only images, coldest first so the disk budget keeps the hottest.
+    // Count only new writes here. Files written ahead are already in disk_used().
+    Spill spill_to_disk() {
+        Spill result;
+        if (!disk_write_) { return result; }
         settle_writes();
         std::vector<std::size_t> order;
         for (std::size_t i = 0; i < images_.size(); ++i) {
@@ -815,17 +817,24 @@ public:
             apart += page_rounded(images_[i].bytes);
             return apart > host_budget_;
         });
+        // Each file needs a full copy of any shared pages. Keep as many images as the host
+        // budget would hold apart.
+        result.limited = static_cast<std::uint32_t>(order.end() - past);
         order.erase(past, order.end());
         std::ranges::reverse(order);
         if (sync_) { sync_(); }
         for (const std::size_t i : order) {
-            begin_write(images_[i], order);
-            if (finish_write(images_[i])) {
-                ++written;
-                bytes += record_bytes(images_[i]);
+            const auto start = begin_write(images_[i], order);
+            if (start == WriteStart::Limited) {
+                ++result.limited;
+            } else if (start == WriteStart::Failed || !finish_write(images_[i])) {
+                ++result.failed;
+            } else {
+                ++result.written;
+                result.bytes += record_bytes(images_[i]);
             }
         }
-        return {written, bytes};
+        return result;
     }
 
     // ---- Records: session slot files and the prefix cache file ---------------------------------
@@ -1736,12 +1745,13 @@ private:
     // Queues the file of an image in host pages, whose copies have completed, one of `leaving`
     // (gives_way). Other files go where the tier has no room; the caller drops images left with
     // neither copy.
-    void begin_write(Image& image, const std::vector<std::size_t>& leaving) {
+    enum class WriteStart { Queued, Limited, Failed };
+    WriteStart begin_write(Image& image, const std::vector<std::size_t>& leaving) {
         const std::uint64_t size = record_bytes(image);
-        if (size > disk_budget_) { return; }
+        if (size > disk_budget_) { return WriteStart::Limited; }
         while (disk_used_ + size > disk_budget_) {
             Image* const other = gives_way(image, leaving);
-            if (other == nullptr) { return; }
+            if (other == nullptr) { return WriteStart::Limited; }
             finish_write(*other, Clock::now());
             remove_file(*other);
         }
@@ -1755,7 +1765,7 @@ private:
             auto writer = std::make_unique<Writer>();
             try {
                 writer->thread = std::thread([&shared = *writer] { run_writer(shared); });
-            } catch (const std::system_error&) { return; } // no thread, no file
+            } catch (const std::system_error&) { return WriteStart::Failed; }
             writer_ = std::move(writer);
         }
         {
@@ -1765,6 +1775,7 @@ private:
         image.write = std::move(write);
         disk_used_ += size;
         writer_->changed.notify_all();
+        return WriteStart::Queued;
     }
 
     // Ends the write of an image's file, if there is one, and returns whether it left the file.
@@ -1915,15 +1926,41 @@ void save_prefix_cache(Store& store, const std::filesystem::path& file, std::str
                        unknown ? 0.0 : static_cast<double>(bytes) / 1048576.0, seconds);
 }
 
-// A clean stop's write of the images only in host pages to the disk tier, reported.
-template <class Store>
-void spill_to_disk_tier(Store& store, const DiagnosticObserver& diagnostics) {
-    if (!store.has_disk_tier()) { return; }
-    const auto [written, bytes] = store.spill_to_disk();
-    if (written != 0) {
+// A clean stop retires live sequences before writing either cache. No exception may escape
+// the worker at shutdown. A read-only disk tier alone needs neither the copies nor the writes.
+template <class Store, class Retire>
+void persist_context_cache(Store& store, const std::filesystem::path& file,
+                           std::string_view identity, const PrefixCacheSaveControl& control,
+                           const DiagnosticObserver& diagnostics, Retire retire) noexcept {
+    if (file.empty() && !store.writes_to_disk()) { return; }
+    if (!store.enabled()) {
+        publish_diagnostic(diagnostics, DiagnosticLevel::Warning,
+                           "context cache not saved at the stop: no host pages available");
+        return;
+    }
+    try {
+        retire();
+        if (!file.empty()) { save_prefix_cache(store, file, identity, control, diagnostics); }
+        if (!store.writes_to_disk()) { return; }
+        const auto result = store.spill_to_disk();
         publish_diagnostic(diagnostics, DiagnosticLevel::Info,
-                           "disk tier: %u image%s, %.1f MiB written at the stop", written,
-                           written == 1 ? "" : "s", static_cast<double>(bytes) / 1048576.0);
+                           "disk tier: %u image%s, %.1f MiB written at the stop, "
+                           "%u skipped by cache budgets, %.1f MiB on disk",
+                           result.written, result.written == 1 ? "" : "s",
+                           double(result.bytes) / 1048576, result.limited,
+                           double(store.disk_used()) / 1048576);
+        if (result.failed != 0) {
+            publish_diagnostic(diagnostics, DiagnosticLevel::Warning,
+                               "disk tier: %u image write%s failed at the stop. Check free space "
+                               "and write access under --disk-kv-path",
+                               result.failed, result.failed == 1 ? "" : "s");
+        }
+    } catch (const std::exception& error) {
+        publish_diagnostic(diagnostics, DiagnosticLevel::Warning,
+                           "context cache save interrupted at the stop: %s", error.what());
+    } catch (...) {
+        publish_diagnostic(diagnostics, DiagnosticLevel::Warning,
+                           "context cache save interrupted at the stop");
     }
 }
 

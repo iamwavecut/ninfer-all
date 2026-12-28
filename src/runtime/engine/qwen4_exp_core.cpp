@@ -1974,19 +1974,11 @@ struct Qwen4ExpCore::Impl {
         stats.host_kv_occupied_bytes = store.host_used();
     }
 
-    // A clean stop: what the sequences hold goes to the store, the store to the prefix cache file,
-    // and what only host pages hold to the disk tier. A failed Engine writes nothing.
     void persist() noexcept {
-        if (failed || !store.enabled() || (cache_file.empty() && !store.has_disk_tier())) {
-            return;
-        }
-        try {
+        if (failed) { return; }
+        persist_context_cache(store, cache_file, cache_identity, cache_save, diagnostics, [&] {
             for (std::uint32_t s = 0; s < slots.size(); ++s) { retire(s); }
-            if (!cache_file.empty()) {
-                save_prefix_cache(store, cache_file, cache_identity, cache_save, diagnostics);
-            }
-            spill_to_disk_tier(store, diagnostics);
-        } catch (...) {}
+        });
     }
 
     // Ends one request whose logits came out non-finite, or whose sampled or licensed token lies
