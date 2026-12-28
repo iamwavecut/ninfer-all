@@ -531,7 +531,7 @@ SplitSizes split_sizes(const artifact::Reader& reader, LoadOptions options,
         // Expert parallelism: every rank routes, rank 0 holds the shared expert.
         const auto& moe   = std::get<MoeWeights>(block.ffn);
         const auto expert = [&](const DenseWeights& e) {
-            return bytes(e.gate) + bytes(e.up) + bytes(e.down);
+            return bytes(e.gate) + (e.up == e.gate ? 0 : bytes(e.up)) + bytes(e.down);
         };
         std::uint64_t experts = 0;
         for (const DenseWeights& e : moe.experts) { experts += expert(e); }
@@ -884,7 +884,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                     });
     }
     const auto& reader = *data->materialization.source;
-    const artifact::WeightValues weight_values = reader.weights();
+    const artifact::WeightSource weight_source = reader.weights();
     artifact::MaterializeOptions settled = materialize;
     settled.device_shortage_hint         = loading::device_experts_hint(
         data->options.expert_residency, std::holds_alternative<MoeConfig>(data->config.text.ffn));
@@ -919,6 +919,14 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
             loading::vision_overlay_layout(*data->weights.vision, bound, backing.pinned_block());
     }
     AuxiliaryReplicas replicas(bound, device);
+    // The Uses of a layer's first STQ expert name the bases of all its experts.
+    for (const BlockWeights& layer : data->weights.text.layers) {
+        const auto* moe = std::get_if<MoeWeights>(&layer.ffn);
+        if (moe == nullptr || !moe->input_basis) { continue; }
+        for (const auto& basis : {*moe->input_basis, *moe->middle_basis}) {
+            replicas.add(bound, basis, bound[moe->router.index].rank, device);
+        }
+    }
     const bool dspine     = data->options.dspine();
     const auto draft_path = data->options.draft_model;
     auto model            = std::unique_ptr<Model>(
@@ -930,7 +938,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
         // On the head's device, where the drafts' embedding, head and round state are.
         model->dspine_ = dspine::load_model(
             draft_path, device, observer,
-            artifact::MaterializeOptions{.suspendable = materialize.suspendable}, weight_values);
+            artifact::MaterializeOptions{.suspendable = materialize.suspendable}, weight_source);
     }
     return model;
 }

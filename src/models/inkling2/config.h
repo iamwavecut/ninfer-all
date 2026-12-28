@@ -18,6 +18,7 @@
 
 #include "artifact/schema.h"
 #include "models/dflash2/config.h"
+#include "models/eagle3/config.h"
 
 #include <cstdint>
 #include <string>
@@ -149,5 +150,10 @@ struct DSparkConfig {
 [[nodiscard]] DSparkConfig parse_dspark_config(const artifact::Json& value, const TextConfig& text);
 [[nodiscard]] dflash2::Config parse_dflash2_config(const artifact::Json& value,
                                                    const TextConfig& text);
+// The EAGLE-3 drafter trained for Neutrino-2 (the artifact's `eagle3` component, from Fermion
+// Research's Neutrino-2-Draft). Tap position v < visit_count() is visit v's output, position
+// visit_count() the final hidden after the final norm.
+[[nodiscard]] eagle3::Config parse_eagle3_config(const artifact::Json& value,
+                                                 const TextConfig& text);
 
 } // namespace ninfer::models::inkling2

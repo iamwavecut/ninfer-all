@@ -59,6 +59,7 @@ namespace ninfer::models::gemma4 {
 namespace {
 
 namespace gguf = ops::gguf;
+using ops::detail::row_bytes;
 
 constexpr std::size_t kAlign = 256;
 
@@ -93,12 +94,6 @@ std::vector<Weight> matrices(const Model& model, std::initializer_list<WeightId>
     std::vector<Weight> out;
     for (const auto& input : inputs) { out.push_back(ops::prepare_linear_weight(input).weight); }
     return out;
-}
-
-std::int64_t row_bytes(const Weight& w) {
-    if (w.qtype == QType::BF16) { return std::int64_t(w.k) * 2; }
-    const auto block = gguf_block_shape(w.qtype);
-    return std::int64_t(w.k / block.elements) * block.bytes;
 }
 
 // A context-sized cache plane: rows of `row_bytes`, `rows` of them for each owner (a sequence's
@@ -239,7 +234,7 @@ struct Executor::Impl {
     // caches: an expert cache beside it keeps its size.
     std::unique_ptr<KvPagePool> pages;
     std::vector<LayerPlan> layers;
-    bool bf16_rows = false; // a matrix or an expert bank is BF16 (q8_rows())
+    bool bf16_rows = false; // a matrix or an expert bank is BF16 or STQ (q8_rows())
     // The CPU's share of missing experts; it outlives the delivery that calls it.
     std::unique_ptr<CpuExperts> cpu_experts;
     std::unique_ptr<ExpertDelivery> delivery;
@@ -438,10 +433,10 @@ struct Executor::Impl {
         hold_base.assign(options.sequences, kNoHold);
         const auto& w = model.weights();
         head          = matrix(model, {w.output_head});
-        if (!ops::detail::gguf_or_bf16(head.qtype)) {
-            throw std::invalid_argument("Gemma 4 runs GGUF block and BF16 matrices");
+        if (!ops::detail::block_product_format(head.qtype)) {
+            throw std::invalid_argument("Gemma 4 runs GGUF block, BF16 and STQ matrices");
         }
-        bf16_rows = head.qtype == QType::BF16;
+        bf16_rows = !is_gguf(head.qtype);
         final_norm    = fp32(model, w.final_norm, hidden);
         // RoPE frequencies, as the reference computes them in FP32. Under YaRN the full-attention
         // blocks' proportional schedule (over the whole head, its first rotary_pairs_full pairs
@@ -563,10 +558,10 @@ struct Executor::Impl {
             for (const Weight& m : p.qkv) { block.push_back(&m); }
             for (const Weight& m : p.gate_up) { block.push_back(&m); }
             for (const Weight* m : block) {
-                if (!ops::detail::gguf_or_bf16(m->qtype)) {
-                    throw std::invalid_argument("Gemma 4 runs GGUF block and BF16 matrices");
+                if (!ops::detail::block_product_format(m->qtype)) {
+                    throw std::invalid_argument("Gemma 4 runs GGUF block, BF16 and STQ matrices");
                 }
-                bf16_rows = bf16_rows || m->qtype == QType::BF16;
+                bf16_rows = bf16_rows || !is_gguf(m->qtype);
             }
             if (lw.moe) {
                 const MoeWeights& mw = *lw.moe;
@@ -582,6 +577,14 @@ struct Executor::Impl {
                     // The tables of the rank's experts `held` (ascending ids), in that order in the two banks.
                     const auto bank_tables = [&](WeightId gate_up_id, WeightId down_id,
                                                  std::span<const std::uint32_t> held) {
+                        if (mw.stq) {
+                            const auto table = models::stq_expert_table(
+                                p, model.weight(gate_up_id).view, model.weight(down_id).view, e,
+                                width, hidden, held);
+                            DeviceBuffer buffer(table.size() * sizeof(void*));
+                            buffer.copy_from_host(table.data(), table.size() * sizeof(void*));
+                            return buffer;
+                        }
                         const Weight gate_up = matrix(model, {gate_up_id});
                         const Weight down    = matrix(model, {down_id});
                         if (p.gate_up_row_bytes == 0) {
@@ -623,6 +626,7 @@ struct Executor::Impl {
                         std::vector<std::uint32_t> all(static_cast<std::size_t>(e), 0U);
                         std::iota(all.begin(), all.end(), 0U);
                         p.tables = bank_tables(*mw.gate_up, *mw.down, all);
+                        add_stq(p, mw, 0);
                     } else {
                         p.peer_tables.resize(device.size());
                         p.expert_held.resize(device.size());
@@ -632,6 +636,7 @@ struct Executor::Impl {
                             RankBinding bind(device, r);
                             (r == 0 ? p.tables : p.peer_tables[r]) =
                                 bank_tables(mw.gate_up_shares.at(r), mw.down_shares.at(r), held);
+                            add_stq(p, mw, r);
                             std::vector<std::int32_t> flags(std::size_t(e), 0);
                             for (const std::uint32_t x : held) { flags[x] = 1; }
                             p.expert_held[r] = DeviceBuffer(flags.size() * sizeof(std::int32_t));
@@ -643,11 +648,10 @@ struct Executor::Impl {
                 } else {
                     const auto& bank = model.expert_banks()[i];
                     p.delivery_layer = int(i);
-                    p.set_formats(bank.gate_up_type, bank.down_type);
-                    p.gate_up_row_bytes = bank.gate_up_row_bytes;
-                    p.down_row_bytes = bank.down_row_bytes;
+                    p.set_banks(bank);
+                    add_stq(p, mw, 0);
                 }
-                bf16_rows = bf16_rows || p.bf16_experts();
+                bf16_rows = bf16_rows || p.row_experts();
                 if (!p.experts_supported(width, hidden, options.nvfp4_a4)) {
                     throw std::invalid_argument(
                         "Gemma 4: no integer expert kernel for these expert formats");
@@ -849,8 +853,7 @@ struct Executor::Impl {
         {
             std::size_t free_bytes = 0, total_bytes = 0;
             CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
-            if (options.prefill_chunk < kFullChunk &&
-                workspace_bytes + launch_reserve() + growable() > free_bytes) {
+            if (workspace_bytes + launch_reserve() + growable() > free_bytes) {
                 // The destructor does not run for a constructor that throws.
                 if (media_begin != nullptr) { cudaEventDestroy(media_begin); }
                 if (media_end != nullptr) { cudaEventDestroy(media_end); }
@@ -953,8 +956,8 @@ struct Executor::Impl {
 
     // The startup check's room for the workspace and the CUDA graphs: 1.5 GiB at the full
     // 2048-token chunk (measured to leave 0.35-0.46 GiB for the graphs captured while serving
-    // eight sequences); a narrower chunk keeps the least its workspace takes and then checks the
-    // planned workspace with launch_reserve() beside it.
+    // eight sequences), 0.5 GiB at a narrower one. The planned workspace is then checked with
+    // launch_reserve() beside it: the dense 31B's takes 1.65 GiB at the full chunk.
     static constexpr std::uint32_t kFullChunk  = 2048;
     static constexpr std::size_t kGraphReserve = std::size_t(320) << 20;
     // Without graphs the device still keeps room for the kernels CUDA loads at their first
@@ -1310,20 +1313,20 @@ struct Executor::Impl {
             std::vector<const Weight*> block{&d.query, &d.output, &d.down};
             for (const Weight& m : d.gate_up) { block.push_back(&m); }
             for (const Weight* m : block) {
-                if (!ops::detail::gguf_or_bf16(m->qtype)) {
+                if (!ops::detail::block_product_format(m->qtype)) {
                     throw std::invalid_argument(
-                        "the Gemma 4 assistant runs GGUF block and BF16 matrices");
+                        "the Gemma 4 assistant runs GGUF block, BF16 and STQ matrices");
                 }
-                draft_bf16 = draft_bf16 || m->qtype == QType::BF16;
+                draft_bf16 = draft_bf16 || !is_gguf(m->qtype);
             }
             draft_layers.push_back(std::move(d));
         }
         for (const Weight* m : {&draft_head, &pre_projection, &post_projection}) {
-            if (!ops::detail::gguf_or_bf16(m->qtype)) {
+            if (!ops::detail::block_product_format(m->qtype)) {
                 throw std::invalid_argument(
-                    "the Gemma 4 assistant runs GGUF block and BF16 matrices");
+                    "the Gemma 4 assistant runs GGUF block, BF16 and STQ matrices");
             }
-            draft_bf16 = draft_bf16 || m->qtype == QType::BF16;
+            draft_bf16 = draft_bf16 || !is_gguf(m->qtype);
         }
         anchor_hidden = DeviceBuffer(std::size_t(options.sequences) * hidden * 2);
         row_hidden    = DeviceBuffer(std::size_t(gguf::kMaxVectorColumns) * hidden * 2);
@@ -1462,7 +1465,10 @@ struct Executor::Impl {
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
                std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
                std::span<const ops::SamplingConfig> samplers = {}) {
-        if (!spine) { throw std::logic_error("gemma4: an executor without a DSpine drafter"); }
+        if (!spine) {
+            draft_chain(sequences, anchors, k, drafts, confidence, samplers);
+            return;
+        }
         std::vector<std::uint32_t> lanes, at;
         for (std::size_t j = 0; j < sequences.size(); ++j) {
             const std::uint32_t s = sequences[j];
@@ -1534,6 +1540,7 @@ struct Executor::Impl {
             moe += round_up(t * (h + config.num_experts) * 4, kAlign);   // router input, logits
             moe += round_up(gguf::moe_routing_bytes(int(config.num_experts), int(pairs)), kAlign);
             moe += round_up(gguf::moe_matrix_activation_bytes(int(h), int(pairs)), kAlign);
+            moe += stq_scratch_bytes(int(t));
             moe += round_up(pairs * 2 * w * 4, kAlign);
             moe += round_up(pairs * w * 2, kAlign);
             moe += round_up(gguf::moe_matrix_activation_bytes(int(w), int(pairs)), kAlign);
@@ -1624,7 +1631,7 @@ struct Executor::Impl {
             round_up(gguf::moe_matrix_activation_bytes(int(h), int(pairs)), kAlign) +
             round_up(pairs * 2 * w * 4, kAlign) +
             round_up(gguf::moe_matrix_activation_bytes(int(w), int(pairs)), kAlign) +
-            round_up(pairs * h * 4, kAlign);
+            round_up(pairs * h * 4, kAlign) + stq_scratch_bytes(t);
         return bytes + std::max(vector, matrix) + (std::size_t(1) << 20);
     }
 
@@ -1690,6 +1697,43 @@ struct Executor::Impl {
         return out;
     }
 
+    // The next device's side of block `p`'s STQ banks, on that device `rank`.
+    void add_stq(LayerPlan& p, const MoeWeights& w, std::size_t rank) const {
+        if (w.stq) {
+            p.add_stq(model.rpbh_input(w.stq->gate_up, rank), model.rpbh_input(w.stq->down, rank));
+        }
+    }
+
+    // What the experts of STQ banks take from the workspace of a call of `t` tokens, 0 without any.
+    [[nodiscard]] std::size_t stq_scratch_bytes(int t) const {
+        if (std::none_of(layers.begin(), layers.end(),
+                         [](const LayerPlan& p) { return p.moe && p.stq_experts(); })) {
+            return 0;
+        }
+        return round_up(models::StqExperts::scratch_bytes(hidden, int(config.moe_intermediate_size),
+                                                          t, t * int(config.top_k_experts),
+                                                          int(config.num_experts)),
+                        kAlign);
+    }
+
+    // Whether device `rank` runs its STQ experts of a call of t tokens as a decode call.
+    [[nodiscard]] bool stq_decodes(const LayerPlan& p, std::size_t rank, int t) const {
+        return p.stq_experts() &&
+               p.stq_banks.at(rank).decodes(hidden, int(config.moe_intermediate_size), t,
+                                            int(config.top_k_experts));
+    }
+
+    [[nodiscard]] models::StqExperts::DecodeCall stq_decode_call(const void* const* tables,
+                                                                 int t) const {
+        return {.tables     = tables,
+                .experts    = int(config.num_experts),
+                .width      = int(config.moe_intermediate_size),
+                .hidden     = hidden,
+                .tokens     = t,
+                .top_k      = int(config.top_k_experts),
+                .activation = {.kind = ops::StqActivation::Kind::Geglu}};
+    }
+
     // Whether a call of t tokens runs block p's experts through the decode kernels.
     [[nodiscard]] bool grouped_experts(const LayerPlan& p, int t) const {
         return gguf::moe_grouped_supported(p.gate_up_type, p.down_type, hidden,
@@ -1705,13 +1749,30 @@ struct Executor::Impl {
 
     // The FP32 product rows ([pairs][H], from `space`) of the pairs `routing` groups, x their
     // tokens' BF16 rows and `middle` room for the pairs' BF16 middles: each product by the integer
-    // matrix kernel of its block type, or over BF16 rows (ops::bf16_expert_rows).
-    float* expert_rows(const LayerPlan& p, const void* const* tables, const gguf::MoeTable& gate_up,
+    // matrix kernel of its block type, or over BF16 rows (ops::bf16_expert_rows, StqExperts of
+    // device `rank`).
+    float* expert_rows(const LayerPlan& p, std::size_t rank, const void* const* tables, const gguf::MoeTable& gate_up,
                        const gguf::MoeTable& down, const gguf::MoeRouting& routing, int max_active,
                        const __nv_bfloat16* x, int pairs, __nv_bfloat16* middle,
                        WorkspaceArena& space, cudaStream_t on) {
         const int e = int(config.num_experts), k = int(config.top_k_experts);
         const int width = int(config.moe_intermediate_size);
+        if (p.stq_experts()) {
+            const models::StqExperts& stq = p.stq_banks.at(rank);
+            const models::StqExperts::Call call{tables, e, width, hidden, routing, max_active, pairs};
+            void* scratch = space
+                                .alloc_bytes(models::StqExperts::scratch_bytes(hidden, width,
+                                                                               pairs / k, pairs, e))
+                                .data;
+            auto* gu =
+                static_cast<float*>(space.alloc_bytes(std::size_t(pairs) * 2 * width * 4).data);
+            stq.gate_up_rows(call, x, k, gu, scratch, on);
+            kernels::geglu_rows(gu, pairs, width, middle, on);
+            auto* rows =
+                static_cast<float*>(space.alloc_bytes(std::size_t(pairs) * hidden * 4).data);
+            stq.down_rows(call, middle, rows, scratch, on);
+            return rows;
+        }
         void* act       = p.gate_up_format == QType::BF16
                               ? nullptr
                               : space.alloc_bytes(gguf::moe_matrix_activation_bytes(hidden, pairs)).data;
@@ -1762,6 +1823,11 @@ struct Executor::Impl {
         auto* mine = static_cast<std::int32_t*>(space.alloc_bytes(std::size_t(pairs) * 4).data);
         gguf::moe_keep_experts(ids, pairs, static_cast<const std::int32_t*>(p.expert_held[rank].p), mine,
                                on);
+        if (stq_decodes(p, rank, t)) {
+            p.stq_banks.at(rank).decode(stq_decode_call(tables, t), x, {.ids = mine},
+                                        {.fixed = fixed, .weights = weights}, space, on);
+            return;
+        }
         const gguf::MoeRouting routing = gguf::moe_sort_routes(
             mine, pairs, e, space.alloc_bytes(gguf::moe_routing_bytes(e, pairs)).data, on);
         const bool gate_up_aligned = p.gate_up_aligned16, down_aligned = p.down_aligned16;
@@ -1803,8 +1869,8 @@ struct Executor::Impl {
                                      chunk, on);
             return;
         }
-        auto* rows = expert_rows(p, tables, gate_up, down, routing, max_active, x, pairs, middle, space,
-                                 on);
+        auto* rows = expert_rows(p, rank, tables, gate_up, down, routing, max_active, x, pairs,
+                                 middle, space, on);
         gguf::moe_weighted_rows(rows, mine, weights, t, k, hidden, fixed, on);
     }
 
@@ -2210,7 +2276,7 @@ struct Executor::Impl {
     // tokens: on an A40 the vector kernels' rounds of 16 to 64 requests were up to a quarter slower
     // there end to end, against the route table's op measurements.
     [[nodiscard]] bool vector_call(const LayerPlan& p, int t) const {
-        if (p.bf16_experts()) { return false; }
+        if (p.row_experts()) { return false; }
         if (t <= gguf::kMaxVectorColumns) { return true; }
         if (t > CpuExperts::kMaxTokens || !experts_can_miss(p)) { return false; }
         // A prompt's experts on disk come as whole layers: the drive takes the time, not the bus.
@@ -2374,10 +2440,26 @@ struct Executor::Impl {
             combine.moe_fixed = fixed;
             return;
         }
-        mlp();
-        if (delivery) { delivery->await(stream); }
-        combine.moe_rows    = expert_rows(p, tables, gate_up, down, routing, max_active, x, pairs, middle,
-                                          *workspace, stream);
+        const auto arrive = [&] {
+            mlp();
+            if (delivery) { delivery->await(stream); }
+        };
+        if (stq_decodes(p, 0, t)) {
+            auto* rows =
+                static_cast<float*>(workspace->alloc_bytes(std::size_t(pairs) * hidden * 4).data);
+            p.stq_banks.at(0).decode(stq_decode_call(tables, t), x,
+                                     {.ids         = call ? call->cached_ids : ids,
+                                      .missing_ids = call ? call->missing_ids : nullptr,
+                                      .arrive      = arrive},
+                                     {.rows = rows}, *workspace, stream);
+            combine.moe_rows    = rows;
+            combine.moe_weights = weights;
+            combine.top_k       = k;
+            return;
+        }
+        arrive();
+        combine.moe_rows    = expert_rows(p, 0, tables, gate_up, down, routing, max_active, x, pairs,
+                                          middle, *workspace, stream);
         combine.moe_weights = weights;
         combine.top_k       = k;
     }
@@ -3526,51 +3608,17 @@ struct Executor::Impl {
         verify_widths.clear();
     }
 
-    void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
-               std::span<std::int32_t> out, std::uint32_t steps,
-               std::span<const ops::SamplingConfig> configs = {},
-               std::span<const std::int32_t> lengths = {}, std::span<std::uint32_t> extents = {},
-               std::span<float> probabilities = {}) {
+    // The assistant's drafts (Executor::draft).
+    void draft_chain(std::span<const std::uint32_t> sequences,
+                     std::span<const std::int32_t> anchors, std::uint32_t steps,
+                     std::span<std::int32_t> out, std::span<float> confidence,
+                     std::span<const ops::SamplingConfig> samplers) {
         const int n = int(sequences.size());
         if (!drafting() || n <= 0 || n > gguf::kMaxVectorColumns ||
             anchors.size() != sequences.size() || steps < 1 || steps > options.draft_tokens ||
-            out.size() < std::size_t(n) * steps ||
-            (!extents.empty() && extents.size() != sequences.size()) ||
-            (!probabilities.empty() && (options.shared_rows == 0 || extents.empty() ||
-                                        probabilities.size() < std::size_t(n) * steps)) ||
-            (!configs.empty() &&
-             (configs.size() != sequences.size() || lengths.size() != sequences.size()))) {
+            out.size() < std::size_t(n) * steps || confidence.size() < std::size_t(n) * steps ||
+            (!samplers.empty() && samplers.size() != sequences.size())) {
             throw std::invalid_argument("gemma4 draft: invalid call");
-        }
-        // Sampled only when a row samples: an all-greedy chain keeps the argmax graphs.
-        const bool sampled = options.sampled_drafts &&
-                             std::any_of(configs.begin(), configs.end(),
-                                         [](const ops::SamplingConfig& c) {
-                                             return c.temperature > 0.0F;
-                                         });
-        if (sampled) {
-            auto* host_configs = static_cast<ops::SamplingConfig*>(h_draft_sampling->data());
-            auto* host_keys    = reinterpret_cast<std::int32_t*>(
-                static_cast<std::byte*>(h_draft_sampling->data()) +
-                gguf::kMaxVectorColumns * sizeof(ops::SamplingConfig));
-            for (int j = 0; j < n; ++j) {
-                ops::SamplingConfig c   = configs[j];
-                c.presence_penalty      = 0.0F;
-                c.frequency_penalty     = 0.0F;
-                c.token_counts          = nullptr;
-                c.token_mask            = nullptr;
-                c.token_mask_stride     = 0;
-                c.non_finite_token      = 0;
-                host_configs[j]         = c;
-                for (std::uint32_t i = 0; i < steps; ++i) {
-                    host_keys[i * n + j] = lengths[j] + std::int32_t(i) + 1;
-                }
-            }
-            CUDA_CHECK(cudaMemcpyAsync(d_draft_configs.p, host_configs,
-                                       std::size_t(n) * sizeof(ops::SamplingConfig),
-                                       cudaMemcpyHostToDevice, stream));
-            CUDA_CHECK(cudaMemcpyAsync(d_draft_keys.p, host_keys, std::size_t(n) * steps * 4,
-                                       cudaMemcpyHostToDevice, stream));
         }
         std::vector<std::int32_t> pos(n), seq(n), keys(n);
         for (int j = 0; j < n; ++j) {
@@ -3583,14 +3631,41 @@ struct Executor::Impl {
             keys[j] = std::int32_t(positions[s]) - 1;
             seq[j]  = std::int32_t(s);
         }
+        // Sampled only when a row samples: an all-greedy chain keeps the argmax graphs. Draft i is
+        // drawn with the key of the verification column that draws the target's token there.
+        const bool sampled =
+            options.sampled_drafts &&
+            std::any_of(samplers.begin(), samplers.end(),
+                        [](const ops::SamplingConfig& c) { return c.temperature > 0.0F; });
+        if (sampled) {
+            auto* host_configs = static_cast<ops::SamplingConfig*>(h_draft_sampling->data());
+            auto* host_keys    = reinterpret_cast<std::int32_t*>(
+                static_cast<std::byte*>(h_draft_sampling->data()) +
+                gguf::kMaxVectorColumns * sizeof(ops::SamplingConfig));
+            for (int j = 0; j < n; ++j) {
+                ops::SamplingConfig c   = samplers[j];
+                c.presence_penalty      = 0.0F;
+                c.frequency_penalty     = 0.0F;
+                c.token_counts          = nullptr;
+                c.token_mask            = nullptr;
+                c.token_mask_stride     = 0;
+                c.non_finite_token      = 0;
+                host_configs[j]         = c;
+                for (std::uint32_t i = 0; i < steps; ++i) {
+                    host_keys[i * n + j] = pos[j] + std::int32_t(i) + 1;
+                }
+            }
+            CUDA_CHECK(cudaMemcpyAsync(d_draft_configs.p, host_configs,
+                                       std::size_t(n) * sizeof(ops::SamplingConfig),
+                                       cudaMemcpyHostToDevice, stream));
+            CUDA_CHECK(cudaMemcpyAsync(d_draft_keys.p, host_keys, std::size_t(n) * steps * 4,
+                                       cudaMemcpyHostToDevice, stream));
+        }
         stage(anchors, pos, seq, keys);
-        // The chain's first `scored` drafts are scored: all of them for their probabilities, else
-        // those the floor may end the chain at.
-        const bool floored = options.draft_min_p > 0 && !extents.empty() && steps > 1;
-        const int scored   = !probabilities.empty() ? int(steps) : floored ? int(steps) - 1 : 0;
-        const float floor  = floored ? std::log(options.draft_min_p) : 0.0F;
-        const std::uint32_t key = std::uint32_t(!probabilities.empty()) << 18 |
-                                  std::uint32_t(floored) << 17 | std::uint32_t(sampled) << 16 |
+        const bool scored       = scores_drafts();
+        const bool floored      = options.draft_min_p > 0 && steps > 1;
+        const float floor       = floored ? std::log(options.draft_min_p) : 0.0F;
+        const std::uint32_t key = std::uint32_t(floored) << 17 | std::uint32_t(sampled) << 16 |
                                   std::uint32_t(n) << 8 | steps;
         // A single-device chain for one row can skip each successor without a host round trip.
         // Capture each successor before the parent capture begins. Eager, multi-row and divided
@@ -3620,40 +3695,34 @@ struct Executor::Impl {
         auto* host = static_cast<std::int32_t*>(h_drafts->data());
         CUDA_CHECK(cudaMemcpyAsync(host, d_drafts.p, std::size_t(n) * steps * 4,
                                    cudaMemcpyDeviceToHost, stream));
-        const float* confidence = nullptr;
-        if (scored != 0) {
+        const float* logprobs = nullptr;
+        if (scored) {
             CUDA_CHECK(cudaMemcpyAsync(host_draft_logprobs->data(), draft_logprobs.p,
-                                       std::size_t(n) * scored * sizeof(float),
+                                       std::size_t(n) * steps * sizeof(float),
                                        cudaMemcpyDeviceToHost, stream));
-            confidence = static_cast<const float*>(host_draft_logprobs->data());
+            logprobs = static_cast<const float*>(host_draft_logprobs->data());
         }
         CUDA_CHECK(ninfer::wait_for_stream(stream));
         for (int j = 0; j < n; ++j) {
-            std::uint32_t length = steps;
-            if (floored) {
-                for (std::uint32_t i = 0; i + 1 < steps; ++i) {
-                    const float p = confidence[i * n + j];
-                    if (!std::isfinite(p) || p <= floor) {
-                        length = i + 1;
-                        break;
-                    }
-                }
-            }
-            if (!extents.empty()) { extents[j] = length; }
+            bool ended = false;
             for (std::uint32_t i = 0; i < steps; ++i) {
-                out[j * steps + i] = i < length ? host[i * n + j] : 0;
-                if (!probabilities.empty()) {
-                    const float p = i < length ? std::exp(confidence[i * n + j]) : 0.0F;
-                    probabilities[j * steps + i] = std::isfinite(p) ? p : 0.0F;
-                }
+                out[j * steps + i]        = ended ? 0 : host[i * n + j];
+                confidence[j * steps + i] = ended ? 0.0F : 1.0F;
+                if (ended || !scored) { continue; }
+                const float p = logprobs[i * n + j];
+                // The graphs end a chain by its log probability: the draft that ended it is at the
+                // floor for the caller too, whichever way its exponential rounds.
+                ended                   = floored && (!std::isfinite(p) || p <= floor);
+                const float probability = std::isfinite(p) ? std::exp(p) : 0.0F;
+                confidence[j * steps + i] =
+                    ended ? std::min(probability, options.draft_min_p) : probability;
             }
         }
     }
 
     // The assistant's chain over n rows: anchors, positions, sequences and key limits staged, and
-    // for a `sampled` chain its configs and keys. The first `scored` drafts leave their log
-    // probabilities.
-    void draft_body(int n, int steps, bool sampled, int scored, int first_step, int past_step) {
+    // for a `sampled` chain its configs and keys. `scored` drafts leave their log probabilities.
+    void draft_body(int n, int steps, bool sampled, bool scored, int first_step, int past_step) {
         workspace->reset();
         auto scope        = workspace->scope();
         const int a       = draft_hidden;
@@ -3705,7 +3774,7 @@ struct Executor::Impl {
             const Tensor logits(draft_logits, DType::BF16, {vocab, n});
             Tensor tokens(drafted, DType::I32, {n});
             Tensor logprobs;
-            if (step < scored) {
+            if (scored) {
                 logprobs = Tensor(static_cast<float*>(draft_logprobs.p) + step * n, DType::FP32, {n});
             }
             if (sampled) {
@@ -3870,15 +3939,13 @@ struct Executor::Impl {
             // The assistant's (a greedy and a sampled chain) and the verification's kernels,
             // eagerly.
             const std::uint32_t s = 0;
+            const std::int32_t anchor = 2;
             std::vector<std::int32_t> drafts(options.draft_tokens);
-            std::uint32_t extent;
-            draft({&s, 1}, std::vector<std::int32_t>{2}, drafts, options.draft_tokens, {}, {},
-                  {&extent, 1});
+            std::vector<float> confidence(options.draft_tokens);
+            draft({&s, 1}, {&anchor, 1}, options.draft_tokens, drafts, confidence);
             ops::SamplingConfig sampler;
-            sampler.temperature       = 1.0F;
-            const std::int32_t length = std::int32_t(positions[s]);
-            draft({&s, 1}, std::vector<std::int32_t>{2}, drafts, options.draft_tokens, {&sampler, 1},
-                  {&length, 1}, {&extent, 1});
+            sampler.temperature = 1.0F;
+            draft({&s, 1}, {&anchor, 1}, options.draft_tokens, drafts, confidence, {&sampler, 1});
             std::vector<std::int32_t> tokens(verify_drafts + 1, 2);
             verify({&s, 1}, tokens);
             const std::uint32_t one = 1;
@@ -4166,12 +4233,14 @@ struct Executor::Impl {
         return true;
     }
 
-    std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t position, bool held) const {
-        if (position < ring_floor.at(sequence) || position > positions.at(sequence)) { return 0; }
+    std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t position) const {
+        const std::uint32_t at = positions.at(sequence);
+        if (position < ring_floor.at(sequence) || position > at) { return 0; }
         const std::int64_t slack = std::int64_t(ring) - std::int64_t(config.sliding_window) -
                                    std::int64_t(verify_drafts);
         std::uint32_t reach = slack > 0 ? std::uint32_t(slack) : 0;
-        const std::uint32_t base = held ? position : hold_base[sequence];
+        const std::uint32_t base =
+            hold_base[sequence] == kNoHold && position == at ? position : hold_base[sequence];
         if (hold_rows != 0 && base != kNoHold && position >= base &&
             position - base < hold_rows) {
             reach = std::max(reach, base + hold_rows - position);
@@ -4180,9 +4249,12 @@ struct Executor::Impl {
     }
 
     // The sequence may return to its current position (rewind()) for its next kHoldRows decode
-    // steps; release_hold() ends that.
-    void hold(std::uint32_t sequence) {
-        if (hold_rows != 0) { hold_base.at(sequence) = positions.at(sequence); }
+    // steps, or an earlier hold's; release_hold() ends that.
+    void hold(std::uint32_t sequence, std::uint32_t position) {
+        if (hold_rows != 0 && hold_base.at(sequence) == kNoHold &&
+            position == positions.at(sequence)) {
+            hold_base[sequence] = position;
+        }
     }
     void release_hold(std::uint32_t sequence) { hold_base.at(sequence) = kNoHold; }
 };
@@ -4196,19 +4268,34 @@ const ExecutorOptions& Executor::options() const noexcept { return impl_->option
 
 ExecutorMemory Executor::memory() const noexcept {
     const auto& tower = impl_->vision;
-    return ExecutorMemory{.kv_bytes            = impl_->kv_bytes,
-                          .kv_backed_bytes     = impl_->kv_backed.load(std::memory_order_relaxed),
-                          .kv_grows            = impl_->growing,
-                          .kv_pages          = impl_->pages ? impl_->pages->pages() : 0,
-                          .kv_page_bytes     = impl_->pages ? impl_->pages->page_bytes() : 0,
-                          .kv_page_positions = impl_->pages ? impl_->pages->positions(0) : 0,
-                          .workspace_bytes     = impl_->workspace_bytes + impl_->mask_full.bytes,
-                          .vision_encode_bytes = tower ? tower->workspace_bytes() : 0,
-                          .vision_owned_bytes  = tower ? tower->owned_bytes() : 0,
-                          .dspine_bytes        = impl_->spine ? impl_->spine->device_bytes() +
-                                                                    impl_->spine_embed.bytes
-                                                              : 0,
-                          .experts = impl_->delivery ? impl_->delivery->memory() : ExpertDeliveryMemory{}};
+    return ExecutorMemory{
+        .kv_bytes            = impl_->kv_bytes,
+        .kv_backed_bytes     = impl_->kv_backed.load(std::memory_order_relaxed),
+        .kv_grows            = impl_->growing,
+        .kv_pages            = impl_->pages ? impl_->pages->pages() : 0,
+        .kv_page_bytes       = impl_->pages ? impl_->pages->page_bytes() : 0,
+        .kv_page_positions   = impl_->pages ? impl_->pages->positions(0) : 0,
+        .workspace_bytes     = impl_->workspace_bytes + impl_->mask_full.bytes,
+        .vision_encode_bytes = tower ? tower->workspace_bytes() : 0,
+        .vision_owned_bytes  = tower ? tower->owned_bytes() : 0,
+        .drafter_bytes = impl_->spine ? impl_->spine->device_bytes() + impl_->spine_embed.bytes : 0,
+        .experts       = impl_->delivery ? impl_->delivery->memory() : ExpertDeliveryMemory{}};
+}
+
+ExecutorMemory Executor::rank_memory(std::size_t rank) const {
+    std::uint64_t divided = impl_->expert_exchange ? impl_->expert_exchange->device_bytes(rank) : 0;
+    for (const auto* head : {impl_->divided_head.get(), impl_->divided_draft_head.get()}) {
+        if (head != nullptr) { divided += head->device_bytes(rank); }
+    }
+    ExecutorMemory out;
+    if (rank == 0) {
+        out = memory();
+        out.workspace_bytes += divided + impl_->expert_pack.bytes;
+    } else {
+        const auto& peer    = impl_->expert_peers.at(rank);
+        out.workspace_bytes = divided + peer.workspace->capacity() + peer.grouped.bytes;
+    }
+    return out;
 }
 
 std::uint64_t Executor::shared_bytes() const noexcept { return impl_->shared; }
@@ -4257,13 +4344,13 @@ bool Executor::rewind(std::uint32_t sequence, std::uint32_t tokens) {
     return impl_->rewind(sequence, tokens);
 }
 
-std::uint32_t Executor::rewind_reach(std::uint32_t sequence, std::uint32_t position,
-                                     bool hold) const {
-    return impl_->rewind_reach(sequence, position, hold);
+std::uint32_t Executor::rewind_reach(std::uint32_t sequence, std::uint32_t position) const {
+    return impl_->rewind_reach(sequence, position);
 }
 
-void Executor::hold(std::uint32_t sequence) { impl_->hold(sequence); }
-
+void Executor::hold(std::uint32_t sequence, std::uint32_t position) {
+    impl_->hold(sequence, position);
+}
 void Executor::release_hold(std::uint32_t sequence) { impl_->release_hold(sequence); }
 
 void Executor::reset(std::uint32_t sequence, bool keep_pages) {
@@ -4304,7 +4391,15 @@ std::uint32_t Executor::position(std::uint32_t sequence) const {
 
 void Executor::warm_up() { impl_->warm_up(); check_experts(); }
 
-void Executor::check_experts() const { if (impl_->delivery) { impl_->delivery->check(); } }
+void Executor::check_experts() const {
+    if (impl_->delivery) { impl_->delivery->check(); }
+}
+
+void Executor::recover() {
+    impl_->device.synchronize();
+    if (impl_->delivery) { impl_->delivery->recover(); }
+}
+
 ExpertDeliveryStats Executor::expert_stats() const {
     if (!impl_->delivery) { return {}; }
     std::lock_guard lock(impl_->expert_stats_mutex);
@@ -4372,14 +4467,6 @@ bool Executor::can_draft(std::uint32_t sequence) const {
     if (impl_->spine) { return impl_->positions.at(sequence) > 0; }
     return impl_->drafting() && impl_->anchored.at(sequence) != 0 &&
            impl_->positions.at(sequence) > 0;
-}
-
-void Executor::draft(std::span<const std::uint32_t> sequences,
-                     std::span<const std::int32_t> anchors, std::span<std::int32_t> drafts,
-                     std::uint32_t steps, std::span<const ops::SamplingConfig> configs,
-                     std::span<const std::int32_t> lengths, std::span<std::uint32_t> extents,
-                     std::span<float> probabilities) {
-    impl_->draft(sequences, anchors, drafts, steps, configs, lengths, extents, probabilities);
 }
 
 void Executor::draft(std::span<const std::uint32_t> sequences,

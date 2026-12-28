@@ -1473,15 +1473,15 @@ void test_stq_cpu_experts(const std::vector<int>& rates, int tokens, std::mt1993
     const int max_active = std::min(pairs, kExperts);
     const ops::StqExpertWidths widths(formats);
     ops::stq_expert_rows({tables, tables + 2 * kExperts, &widths}, 2 * kWidth, kLat, up_basis.input,
-                         routing, max_active, pairs, input, kTopK, static_cast<float*>(d_gu.p),
+                         routing, max_active, pairs, input, kTopK, d_gu.p, ops::StqRowsOut::Fp32,
                          stream);
     K::clamped_swiglu(static_cast<const float*>(d_gu.p), 2 * kWidth, pairs, kWidth, limit, nullptr,
                       kTopK, static_cast<__nv_bfloat16*>(d_mid.p), kWidth, stream);
     const auto middle = ops::stq_expert_input(static_cast<const __nv_bfloat16*>(d_mid.p), pairs, kWidth,
                                               down_basis.input, d_middle_in.p, stream);
     ops::stq_expert_rows({tables + kExperts, tables + 3 * kExperts, &widths}, kLat, kWidth,
-                         down_basis.input, routing, max_active, pairs, middle, 1,
-                         static_cast<float*>(d_dn.p), stream);
+                         down_basis.input, routing, max_active, pairs, middle, 1, d_dn.p,
+                         ops::StqRowsOut::Fp32, stream);
     gguf::moe_weighted_rows(static_cast<const float*>(d_dn.p),
                             static_cast<const std::int32_t*>(d_ids.p),
                             static_cast<const float*>(d_w.p), tokens, kTopK, kLat,

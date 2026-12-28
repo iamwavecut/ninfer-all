@@ -11,12 +11,14 @@
 #include "ops/common/device_tier.h"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/common/ptxas_schedule.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 
 #include <cuda_fp16.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::models::mistral5::kernels {
 namespace {
@@ -258,7 +260,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
             for (int i = 0; i < 4; ++i) {
                 const float sum                 = acc[i / 2][j / 2][2 * (i % 2) + j % 2];
                 out[16 * (i / 2) + 8 * (i % 2)] =
-                    __float2bfloat16_rn(Up ? expert_relu2(sum) : sum);
+                    __float2bfloat16_rn(Up ? clamped_relu2(sum) : sum);
             }
         }
     }
@@ -466,7 +468,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
             for (int i = 0; i < 4; ++i) {
                 const float sum = ldexpf(acc[i / 2][j / 2][2 * (i % 2) + j % 2], -f);
                 out[16 * (i / 2) + 8 * (i % 2)] =
-                    __float2bfloat16_rn(Up ? expert_relu2(sum) : sum);
+                    __float2bfloat16_rn(Up ? clamped_relu2(sum) : sum);
             }
         }
     }
@@ -639,7 +641,7 @@ __global__ void __launch_bounds__(128)
         if (8 * warp + i >= n) { break; }
         float z[8];
 #pragma unroll
-        for (int r = 0; r < 8; ++r) { z[r] = Up ? expert_relu2(acc[i][r]) : acc[i][r]; }
+        for (int r = 0; r < 8; ++r) { z[r] = Up ? clamped_relu2(acc[i][r]) : acc[i][r]; }
         B* out = y + std::int64_t(sorted[g + 8 * warp + i]) * N + row0;
         *reinterpret_cast<uint2*>(out + 4 * lane)       = make_uint2(pack(z[0], z[1]), pack(z[2], z[3]));
         *reinterpret_cast<uint2*>(out + 128 + 4 * lane) = make_uint2(pack(z[4], z[5]), pack(z[6], z[7]));
@@ -657,8 +659,11 @@ __global__ void __launch_bounds__(128)
 // 256 greedy tokens with two drafts and host experts spent 270 instead of 315 ms here on an RTX
 // 3090 and 599 instead of 795 ms on a Quadro RTX 6000, the same answers; an up product's whole row
 // and 16 blocks of a down product's at a time took 283 ms on the 3090. The CPU's rows (cpu_rows.h)
-// are these bit for bit: every weight is exact, and each sum one fused operation a column.
-template <int K, int N, bool Up>
+// are these bit for bit: every weight is exact, and each sum one fused operation a column. The down
+// product takes ptxas' other schedule: 5.3% less time on an RTX 3090, 4.5% on an RTX 4090 and 16.7%
+// on an RTX 5090, where the up product takes 3% more on the first and the last.
+template <int K, int N, bool Up,
+          class Schedule = std::conditional_t<Up, void, ops::cutlass_schedule>>
 __global__ void __launch_bounds__(128)
     narrow_kernel(Weight base, const void* const* table, int count, const int* __restrict__ ids,
                   const B* __restrict__ x, B* __restrict__ y, int routes) {
@@ -775,7 +780,7 @@ __global__ void __launch_bounds__(128)
             sum += __shfl_xor_sync(0xffffffffU, sum, 2);
             if (g < now && !quarter) {
                 y[std::int64_t(list[done + g]) * N + row] =
-                    __float2bfloat16_rn(Up ? expert_relu2(sum) : sum);
+                    __float2bfloat16_rn(Up ? clamped_relu2(sum) : sum);
             }
         }
         __syncthreads(); // the next pairs' inputs replace these
@@ -992,8 +997,8 @@ __global__ void volta_round_kernel(const float4* from, uint2* to, std::int64_t q
          i += std::int64_t(gridDim.x) * blockDim.x) {
         float4 v = from[i];
         if (Up) {
-            v = make_float4(expert_relu2(v.x), expert_relu2(v.y), expert_relu2(v.z),
-                            expert_relu2(v.w));
+            v = make_float4(clamped_relu2(v.x), clamped_relu2(v.y), clamped_relu2(v.z),
+                            clamped_relu2(v.w));
         }
         const __nv_bfloat162 a = __floats2bfloat162_rn(v.x, v.y);
         const __nv_bfloat162 b = __floats2bfloat162_rn(v.z, v.w);

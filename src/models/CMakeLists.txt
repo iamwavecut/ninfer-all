@@ -14,7 +14,7 @@ target_link_libraries(ninfer_model_runtime
   PUBLIC ninfer_model_loading ninfer_ops ninfer_runtime_support
   PRIVATE ninfer_media_decode ninfer_jinja)
 target_sources(ninfer_model_runtime PRIVATE divided_head.cpp kv_page_pool.cpp sealed_sequences.cpp
-  direction.cpp direction.cu weight_read_ahead.cpp)
+  direction.cpp direction.cu stq_experts.cpp tower_matrix.cpp weight_read_ahead.cpp)
 
 include(qwen3_5/loading_sources.cmake)
 include(qwen3_5/frontend_sources.cmake)
@@ -32,5 +32,6 @@ include(dexter/sources.cmake)
 include(dspine/sources.cmake)
 include(dflash2/sources.cmake)
 include(dflash/sources.cmake)
+include(eagle3/sources.cmake)
 ninfer_cuda_fp8_units(ninfer_model_runtime
   "/((deepseek_v41|flint|gemma4|hy4_flash|inkling2|muse_glimmer)/(kernels|kv_kernels|kv_planes)|mistral5/(attention|experts_e4m3|kernels|projection))\\.cu$")

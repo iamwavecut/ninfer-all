@@ -13,8 +13,9 @@ Drafts go through the artifact's optimized proposal head when it stores one: a v
 (131,072 rows of the 27B's 248,320) that is cheaper to project at every draft step. Where those rows
 are the output head's own GGUF rows (any block type but PTQ1_0, as in the 27B GSQ-RCO IQ3_S and
 Qwen4-35B-A3B's GGUF conversions), the drafts read them from the output head and the copy stays in
-the file (0.3 GiB of the 27B's); otherwise the copy takes the memory of that matrix (Bonsai 2's
-PTQ1_0 rows, and on a Qwen3.5-core model `--lm-head-q4`, `--lm-head-q6` or `--tensor-parallel`). The
+the file (0.3 GiB of the 27B's); otherwise the copy takes the memory of that matrix (the 3-bit rows
+beside an STQ head, Bonsai 2's PTQ1_0 rows, and on a Qwen3.5-core model `--lm-head-q4`, `--lm-head-q6`
+or `--tensor-parallel`). The
 converter takes the most frequent tokens of its ranking and 1,024 Russian ones that ranking holds
 too few of (`tools/freq_corpus/fixtures/ranking/proposal.include.ru.json`): the shortlist then holds
 99.61% of the tokens of held-out Russian answers (98.42% without them) and 99.70% of English chat
@@ -101,6 +102,11 @@ Hy4.1-flash's own draft model, DFly2.1, is the `dfly2` component of its artifact
 seven drafts from one pass over what the target's sparse attention layers already keep, verified while
 their confidence holds `--draft-confidence` ([DFly2](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#drafts-by-the-dfly2-draft-model)).
 
+Neutrino-2's own draft head, an EAGLE-3 drafter, is the optional `eagle3` component of its artifact and
+the default where the artifact has it: a pass drafts one token, and the passes end at a draft whose
+probability is at or below `--draft-min-p`
+([Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html#drafting)).
+
 A request that samples (temperature above zero) verifies MTP and DFlash drafts with coupled
 draws: the model draws each verified position with the request's seed and that position as the key,
 exactly as plain decoding does, and keeps a draft only while it equals that draw. Every emitted
@@ -116,7 +122,8 @@ Drafts from an MTP block (Qwen3.5-core models, Qwen3.8-Flash-Next), from Gemma 4
 from the DSpark drafters of Inkling 2 and DeepSeek-V4.1 and from Hy4.1-flash's DFly2 then are the
 drafter's own draws under the same noise (Inkling 2's among each draft row's 16,384 candidates), so a draft and the target's draw
 agree wherever the two distributions agree. So are the drafts of the DFlash2 drafters of Muse
-Glimmer, Inkling 2 and Qwen3.8-Flash-Next and of the Gemma 4 31B's DSpark drafter: each is drawn
+Glimmer, Inkling 2 and Qwen3.8-Flash-Next, of Neutrino-2's EAGLE-3 drafter and of the Gemma 4 31B's
+DSpark drafter: each is drawn
 among its 16 candidates after the request's top-k, min-p and top-p cut them as they cut the target's
 own candidates, since a draw outside the target's cut is never kept. Whether the target keeps more
 of these drafts than of greedy ones depends on the drafter and the temperature: Qwen3.6-35B-A3B's
@@ -166,7 +173,7 @@ back to the backward scan.
 With a fixed count of K drafts, each round verifies K+1 columns. A larger K helps when the
 drafter predicts enough of the continuation to cover that cost.
 
-- On [Qwen4 GSQ-RCO IQ2_S](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-iq2_s-draft-settings) with the recommended BF16 table,
+- On [Qwen4 GSQ-RCO IQ2_S](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen4-iq2_s-draft-settings) with the recommended BF16 table,
   six DFlash2 drafts led the three-task median at 512 tokens on both GeForce cards.
   At 32,768 tokens six MTP drafts led instead.
 - **MTP** on the official Qwen3.8-27B weights favored three drafts for stories on the RTX 3090.
@@ -174,7 +181,7 @@ drafter predicts enough of the continuation to cover that cost.
   story throughput by 38% in the [content test](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#mtp-draft-count-by-content).
 - **DFlash2** with seven drafts led on short chat for the official weights on the RTX 3090,
   4090 and 5090. At 131,072 tokens the [best count](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#best-draft-count)
-  fell to four on the RTX 3090 and 5090. On [IQ3_S with INT8 KV](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-iq3_s-draft-settings),
+  fell to four on the RTX 3090 and 5090. On [IQ3_S with INT8 KV](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen38-iq3_s-draft-settings),
   compare MTP as well. MTP 3 led the RTX 4090 median at 32,768 tokens.
   The optimized proposal head is within noise of the full head for DFlash2 in the count sweep,
   so `--full-draft-head` can save its memory there.

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <iterator>
 #include <optional>
 #include <stdexcept>
 #include <utility>
@@ -244,6 +245,17 @@ bool MuseMarkers::complete() const noexcept {
 
 bool MuseMarkers::markup(std::int32_t token) const noexcept {
     return token == start || token == message || token == eom;
+}
+
+bool MuseMarkers::in_answer(std::span<const std::int32_t> prompt,
+                            const Tokenizer& tokenizer) const {
+    const auto marker = [&](std::int32_t token) { return markup(token) || token == eot; };
+    const auto body   = std::find_if(prompt.rbegin(), prompt.rend(), marker);
+    if (body == prompt.rend() || *body != message) { return false; }
+    const auto opener = std::find_if(std::next(body), prompt.rend(), marker);
+    if (opener == prompt.rend() || *opener != start) { return false; }
+    const std::vector<int> header(opener.base(), std::next(body).base());
+    return muse_block_for(muse_recipient(tokenizer.decode(header))) == MuseBlock::Content;
 }
 
 std::string_view muse_recipient(std::string_view header) noexcept {

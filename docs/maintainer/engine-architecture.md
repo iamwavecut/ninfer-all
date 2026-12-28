@@ -50,8 +50,11 @@ It bypasses requests, scheduling, continuations and cache replicas. Only scoring
 
 Flash-Next and Qwen4, Gemma 4, Flint, Mistral 5 Nano, Muse Glimmer, Hy4-Flash, DeepSeek and Inkling use
 specialized cores.
-Flint, [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html) and
-[Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html) share
+[Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html), Flint, [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html),
+[Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html),
+[Hy4-Flash](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html),
+[DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html) and
+[Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html) share
 `SequenceCore` for scheduling, prefix storage, scoring and generation. Each has a separate
 constructor, weight loader and executor. The executor owns the model state and draft operations.
 Check [their caches](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families) before applying Qwen3.5 rules.
@@ -175,6 +178,8 @@ On a recoverable host exception, synchronize the device, settle pending transact
 Fail active and materializing requests. Keep untouched waiting requests. Resume only with no open transaction
 and zero physical device and host state and KV usage. Reinstall pinned prompt grafts before serving.
 Count recoveries in `RuntimeStats::engine_recoveries`.
+`SequenceCore` recovers from a failed read of the model's files (`FileReadError`) and from a refused host copy.
+`Executor::recover` ends the interrupted pass and `ExpertDelivery::recover` empties the expert cache. Other failures stop the Engine.
 
 Latch the Engine unavailable if cleanup or graft restoration fails, or after eight consecutive recoveries followed by another failure.
 The [recovery counter](../../src/runtime/engine/worker_recovery.h) resets after a successful unit or a gap of at least 30 seconds.

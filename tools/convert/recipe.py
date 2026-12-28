@@ -133,6 +133,26 @@ class Recipe:
         for input_name in parameter.inputs:
             self.policies[(name, input_name)] = "A16Only"
 
+    def add_input(self, name: str, input_name: str) -> None:
+        """Gives a parameter one more mathematical use."""
+        parameter = self.model.parameters[name]
+        self.model.parameters[name] = replace(parameter, inputs=(*parameter.inputs, input_name))
+        self.policies[(name, input_name)] = "A16Only"
+
+    def remove(self, names: Sequence[str]) -> None:
+        """Takes parameters out of the model, with every group they belong to."""
+        gone = set(names)
+        for name in names:
+            del self.model.parameters[name], self.selections[name]
+            self.aliases.pop(name, None)
+        for table in (self.policies, self.auxiliary_overrides):
+            for key in [key for key in table if key[0] in gone]:
+                del table[key]
+        self.separate_parameters -= gone
+        self.explicit_groups = [item for item in self.explicit_groups if not gone & set(item[0])]
+        self.model.packing_groups[:] = [
+            group for group in self.model.packing_groups if not gone & set(group)]
+
     def match(self, selectors: str | Sequence[str]) -> tuple[str, ...]:
         if isinstance(selectors, str):
             selectors = (selectors,)

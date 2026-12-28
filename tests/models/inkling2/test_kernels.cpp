@@ -55,8 +55,8 @@
 #include "models/inkling2/config.h"
 #include "models/inkling2/cpu_experts.h"
 #include "models/inkling2/kernels.h"
-#include "models/inkling2/situ.h"
 #include "ops/common/device_route.h"
+#include "ops/common/situ.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/moe_experts/dense_rows.h"
@@ -1545,7 +1545,7 @@ void situ_case(std::mt19937& rng) {
         for (int r = 0; r < kWidth; ++r) {
             const float g = ops::silu_detail::mul(gu[std::size_t(p) * stride + r], scale[p]);
             const float u = ops::silu_detail::mul(gu[std::size_t(p) * stride + kWidth + r], scale[p]);
-            const bf16 host = __float2bfloat16(mi::situ(g, u, gate_cap, up_cap));
+            const bf16 host = __float2bfloat16(ops::situ(g, u, gate_cap, up_cap));
             const bf16 dev  = got[std::size_t(p) * kWidth + r];
             differ += std::memcmp(&host, &dev, 2) != 0 ? 1 : 0;
             const double exact = gate_cap * std::tanh(double(g) / gate_cap) * sigmoid(g) * up_cap *

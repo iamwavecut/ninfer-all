@@ -35,15 +35,19 @@ void launch_small_t_k8v4(const SmallTPartialLaunch& launch, CacheInput input) {
                 // sm_86/sm_89's ~99KiB-per-block budget (same constraint as
                 // fp8/small_t_launch.cuh; see its comment). KeyBlock=32 fits comfortably (~75KiB).
                 constexpr int KeyBlock  = 32;
-                constexpr int MinBlocks = TokenTile == 1 ? 2 : 1;
-                // k_fp8(Bc*D) + k_b16(2*Bc*D) + v_nvfp4(Bc*D/2) + v_f16(2*Bc*D) = 5.5*Bc*D bytes; a
-                // compact stage widens V into k_b16 (kCausalSmallTCompactKV), 3.5*Bc*D bytes.
+                // Turing measured slower with the smaller stages and keeps the separate ones.
+                constexpr int MinBlocks = (TuringShapes ? TokenTile == 1 : RowTiles <= 2) ? 2 : 1;
+                // k_fp8(Bc*D) + k_b16(2*Bc*D) + v_nvfp4(Bc*D/2) + v_f16(2*Bc*D) = 5.5*Bc*D bytes.
+                // A compact stage shares raw K/V (Bc*D) and widened K/V (2*Bc*D) = 3*Bc*D bytes
+                // (24 KiB at Bc=32), fitting 2 CTAs/SM for RowTiles <= 2 (<= 46.0 KiB/CTA) on
+                // sm_80+ while overlapping V cp.async with QK and K(kb+1) cp.async with PV.
+                constexpr bool Compact =
+                    (!TuringShapes && RowTiles <= 2) ||
+                    kCausalSmallTCompactKV<RowTiles, KeyBlock, 11 * KeyBlock * kCausalHeadDim / 2,
+                                           TuringShapes>;
+                constexpr bool ShareRaw = !TuringShapes && RowTiles == 2;
                 constexpr std::size_t DynamicBytes =
-                    (kCausalSmallTCompactKV<RowTiles, KeyBlock, 11 * KeyBlock * kCausalHeadDim / 2,
-                                            TuringShapes>
-                         ? 7u
-                         : 11u) *
-                    KeyBlock * kCausalHeadDim / 2u;
+                    (ShareRaw ? 6u : (Compact ? 7u : 11u)) * KeyBlock * kCausalHeadDim / 2u;
                 static_assert(kCausalSmallTQuantizedFixedBytes<RowTiles, KeyBlock> + DynamicBytes <=
                               shape_max_shared_bytes_per_block(TuringShapes));
                 auto kernel = causal_attention_small_t_k8v4_tiled_kernel<

@@ -3,6 +3,8 @@
 #include "core/layout.h"
 #include "core/qtype.h"
 #include "ops/linear/stq/orbit_long_block.h"
+#include "ops/linear/stq/orbit_long_rows.h"
+#include "ops/linear/stq/orbit_vector.h"
 #include "ops/moe_experts/stq_rows.h"
 
 #include <orbitquant/rpbh_cuda.h>
@@ -13,6 +15,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -48,20 +51,23 @@ constexpr bool library_product(int width) { return width >= 2 && width <= 5; }
 struct Buffers {
     std::int8_t* codes = nullptr; // [columns, K]
     float* scales      = nullptr; // [columns]
-    void* rotated      = nullptr; // BF16 [columns, K] between two rotations
-    void* interleaved  = nullptr; // the library's own workspace
-    float* plane       = nullptr; // FP32 [columns, rows]
+    void* rotated      = nullptr; // BF16 [kOrbitPlaneColumns, K] between two rotations
+    void* turned       = nullptr; // orbit_quantize_parts' own workspace
+    void* interleaved  = nullptr; // the library's
+    float* plane       = nullptr; // FP32 [kOrbitPlaneColumns, rows]
 };
 
 template <class Allocate>
 Buffers allocate(Allocate&& bytes, std::int32_t rows, std::int32_t k, std::int32_t tokens) {
-    const auto columns = std::size_t(std::min(tokens, kOrbitColumns));
+    const auto columns = std::size_t(std::min(tokens, orbit_columns(k)));
+    const auto part    = std::size_t(std::min(tokens, kOrbitPlaneColumns));
     Buffers out;
     out.codes       = static_cast<std::int8_t*>(bytes(columns * std::size_t(k)));
     out.scales      = static_cast<float*>(bytes(columns * sizeof(float)));
-    out.rotated     = bytes(columns * std::size_t(k) * sizeof(std::uint16_t));
+    out.rotated     = bytes(part * std::size_t(k) * sizeof(std::uint16_t));
+    out.turned      = bytes(orbit_parts_bytes(k, std::int32_t(part)));
     out.interleaved = bytes(orbit::cuda::product_workspace_bytes(std::int64_t(columns), k));
-    out.plane       = static_cast<float*>(bytes(columns * std::size_t(rows) * sizeof(float)));
+    out.plane       = static_cast<float*>(bytes(part * std::size_t(rows) * sizeof(float)));
     return out;
 }
 
@@ -79,18 +85,22 @@ orbit::cuda::RotationTables rotation(const RpbhInput& basis, std::int32_t round,
             basis.block};
 }
 
-// out [columns, w.n] = the product of the quantized columns.
-void multiply(const Weight& w, std::int32_t columns, const Buffers& buffers, void* out,
-              orbit::ValueType type, cudaStream_t stream) {
-    const int bits = stq_width(w.qtype);
+// out [columns, w.n] = the product of the quantized columns from `first` on.
+void multiply(const Weight& w, std::int32_t first, std::int32_t columns, const Buffers& buffers,
+              void* out, orbit::ValueType type, cudaStream_t stream) {
+    const int bits                 = stq_width(w.qtype);
+    const std::int8_t* const codes = buffers.codes + std::int64_t(first) * w.k;
+    const float* const scales      = buffers.scales + first;
+    const bool bf16                = type == orbit::ValueType::kBfloat16;
     if (!library_product(bits)) {
-        stq_matrix_rows(w, {buffers.codes, buffers.scales}, columns, out,
-                        type == orbit::ValueType::kBfloat16, stream);
+        stq_matrix_rows(w, {codes, scales}, columns, out, bf16, stream);
         return;
     }
+    const OrbitVectorProduct one{&w, out, w.n, bf16};
+    if (orbit_vector_products(std::span(&one, 1), codes, scales, columns, stream)) { return; }
     orbit::cuda::Product product{};
-    product.x                  = buffers.codes;
-    product.x_scales           = buffers.scales;
+    product.x                  = codes;
+    product.x_scales           = scales;
     product.packed             = static_cast<const std::uint8_t*>(w.qdata);
     product.bits               = bits;
     product.order              = orbit::TileOrder::kOutputMajor;
@@ -113,7 +123,8 @@ float orbit_factor(QType format, std::int32_t k, float code_scale) {
 }
 
 void orbit_quantize(const void* x, const RpbhInput& basis, std::int32_t k, std::int32_t columns,
-                    void* rotated, std::int8_t* codes, float* scales, cudaStream_t stream) {
+                    void* rotated, std::int8_t* codes, float* scales, cudaStream_t stream,
+                    void* turned) {
     if (basis.block > kOrbitLongPart && !orbit::cuda::rotation_supported(k, basis.block)) {
         const auto* column = static_cast<const __nv_bfloat16*>(x);
         require(basis.rounds <= 2, "a long Hadamard block takes one or two rounds");
@@ -130,12 +141,31 @@ void orbit_quantize(const void* x, const RpbhInput& basis, std::int32_t k, std::
                             rotated, stream);
         x = rotated;
     }
+    if (orbit_quantize_parts(static_cast<const __nv_bfloat16*>(x), basis, k, columns, turned, codes,
+                             scales, stream)) {
+        return;
+    }
     const orbit::cuda::ActivationTables codebook{basis.boundaries, basis.codes, basis.levels,
                                                  basis.eps};
     orbit::cuda::quantize_activations(
         x, orbit::ValueType::kBfloat16, columns, rotation(basis, basis.rounds - 1, k),
         basis.levels > 0 ? &codebook : nullptr, codes, scales, stream);
 }
+
+namespace {
+
+// The columns x in the basis, INT8, in the buffers.
+void quantize(const std::uint16_t* x, const RpbhInput& basis, std::int32_t k, std::int32_t columns,
+              const Buffers& buffers, cudaStream_t stream) {
+    for (std::int32_t first = 0; first < columns; first += kOrbitPlaneColumns) {
+        orbit_quantize(x + std::int64_t(first) * k, basis, k,
+                       std::min(kOrbitPlaneColumns, columns - first), buffers.rotated,
+                       buffers.codes + std::int64_t(first) * k, buffers.scales + first, stream,
+                       buffers.turned);
+    }
+}
+
+} // namespace
 
 std::size_t orbit_workspace_bytes(std::int32_t rows, std::int32_t k, std::int32_t max_tokens) {
     require(rows >= 0 && k > 0 && max_tokens > 0, "invalid workspace query");
@@ -154,10 +184,13 @@ void orbit_project(const Tensor& x, std::span<const OrbitProduct> products,
     require_activation(x);
     require(!products.empty(), "no weights");
     const std::int32_t k = x.ne[0], tokens = x.ne[1];
-    // The FP32 plane of a product whose rows do not fill their output's columns.
+    // A product that accumulates takes an FP32 plane, and one whose rows do not fill their output's
+    // columns where its kernel stores whole columns only.
+    const auto stores = [](const OrbitProduct& p) {
+        return p.out.epilogue == gguf::Epilogue::Store;
+    };
     const auto direct = [&](const OrbitProduct& p) {
-        return p.out.epilogue == gguf::Epilogue::Store &&
-               (p.out.column_stride == p.weight->n || tokens == 1);
+        return stores(p) && (p.out.column_stride == p.weight->n || tokens == 1);
     };
     std::int32_t plane_rows = 0;
     for (const OrbitProduct& p : products) {
@@ -169,33 +202,71 @@ void orbit_project(const Tensor& x, std::span<const OrbitProduct> products,
     }
     auto scope            = workspace.scope();
     const Buffers buffers = allocate(workspace, plane_rows, k, tokens);
-    for (std::int32_t first = 0; first < tokens; first += kOrbitColumns) {
-        const std::int32_t columns = std::min(kOrbitColumns, tokens - first);
+    for (std::int32_t first = 0; first < tokens; first += orbit_columns(k)) {
+        const std::int32_t columns = std::min(orbit_columns(k), tokens - first);
         const auto* input = static_cast<const std::uint16_t*>(x.data) + std::int64_t(first) * k;
-        const RpbhInput* quantized = nullptr;
-        for (const OrbitProduct& p : products) {
-            if (quantized == nullptr || p.weight->rpbh != *quantized) {
-                quantized = &p.weight->rpbh;
-                orbit_quantize(input, *quantized, k, columns, buffers.rotated, buffers.codes,
-                               buffers.scales, stream);
-            }
+        const auto at              = [&](const OrbitProduct& p, std::int32_t column) {
             gguf::VectorOutput out = p.out;
-            const auto offset      = std::int64_t(first) * out.column_stride;
+            const auto offset      = std::int64_t(column) * out.column_stride;
             if (out.bf16 != nullptr) {
                 out.bf16 += offset;
             } else {
                 out.f32 += offset;
             }
-            if (direct(p)) {
-                const bool bf16 = out.bf16 != nullptr;
-                multiply(*p.weight, columns, buffers,
-                         bf16 ? static_cast<void*>(out.bf16) : static_cast<void*>(out.f32),
-                         bf16 ? orbit::ValueType::kBfloat16 : orbit::ValueType::kFloat32, stream);
-                continue;
+            return out;
+        };
+        // The products a basis at a time, whatever their order: each writes rows of its own. Those
+        // of one width go together where one launch takes them.
+        std::vector<const OrbitProduct*> left;
+        for (const OrbitProduct& p : products) { left.push_back(&p); }
+        const RpbhInput* quantized = nullptr;
+        while (!left.empty()) {
+            const OrbitProduct& p = *left.front();
+            if (quantized == nullptr || p.weight->rpbh != *quantized) {
+                quantized = &p.weight->rpbh;
+                quantize(input, *quantized, k, columns, buffers, stream);
             }
-            multiply(*p.weight, columns, buffers, buffers.plane, orbit::ValueType::kFloat32,
-                     stream);
-            gguf::store_plane(buffers.plane, p.weight->n, p.weight->n, columns, out, stream);
+            std::vector<const OrbitProduct*> group;
+            std::vector<OrbitVectorProduct> together;
+            std::erase_if(left, [&](const OrbitProduct* other) {
+                if (other != &p &&
+                    (!stores(p) || !stores(*other) || other->weight->qtype != p.weight->qtype ||
+                     other->weight->rpbh != *quantized)) {
+                    return false;
+                }
+                const gguf::VectorOutput out = at(*other, first);
+                group.push_back(other);
+                together.push_back({other->weight,
+                                    out.bf16 != nullptr ? static_cast<void*>(out.bf16)
+                                                        : static_cast<void*>(out.f32),
+                                    static_cast<std::int32_t>(out.column_stride),
+                                    out.bf16 != nullptr});
+                return true;
+            });
+            if (!stores(p) ||
+                !orbit_vector_products(together, buffers.codes, buffers.scales, columns, stream)) {
+                for (std::size_t i = 0; i < group.size(); ++i) {
+                    const Weight& w = *group[i]->weight;
+                    if (direct(*group[i])) {
+                        multiply(w, 0, columns, buffers, together[i].out,
+                                 together[i].bf16 ? orbit::ValueType::kBfloat16
+                                                  : orbit::ValueType::kFloat32,
+                                 stream);
+                        continue;
+                    }
+                    for (std::int32_t own = 0; own < columns; own += kOrbitPlaneColumns) {
+                        const std::int32_t some = std::min(kOrbitPlaneColumns, columns - own);
+                        multiply(w, own, some, buffers, buffers.plane, orbit::ValueType::kFloat32,
+                                 stream);
+                        gguf::store_plane(buffers.plane, w.n, w.n, some, at(*group[i], first + own),
+                                          stream);
+                    }
+                }
+            }
+            // The rest of the basis before the next.
+            std::stable_partition(left.begin(), left.end(), [&](const OrbitProduct* other) {
+                return other->weight->rpbh == *quantized;
+            });
         }
     }
 }
@@ -222,7 +293,7 @@ void orbit_linear_add(const Tensor& x, const Weight& w, Tensor& residual, Worksp
 }
 
 void orbit_swiglu(const Tensor& x, const Weight& gate_up, Tensor& out, WorkspaceArena& workspace,
-                  cudaStream_t stream) {
+                  cudaStream_t stream, gguf::GateActivation activation) {
     require_activation(x);
     const std::int32_t k = x.ne[0], tokens = x.ne[1], rows = out.ne[0];
     require_weight(gate_up, k);
@@ -236,14 +307,18 @@ void orbit_swiglu(const Tensor& x, const Weight& gate_up, Tensor& out, Workspace
     product.epilogue           = gguf::Epilogue::GateProduct;
     product.gate               = buffers.plane;
     product.gate_column_stride = gate_up.n;
-    for (std::int32_t first = 0; first < tokens; first += kOrbitColumns) {
-        const std::int32_t columns = std::min(kOrbitColumns, tokens - first);
-        orbit_quantize(static_cast<const std::uint16_t*>(x.data) + std::int64_t(first) * k,
-                       gate_up.rpbh, k, columns, buffers.rotated, buffers.codes, buffers.scales,
-                       stream);
-        multiply(gate_up, columns, buffers, buffers.plane, orbit::ValueType::kFloat32, stream);
-        product.bf16 = static_cast<__nv_bfloat16*>(out.data) + std::int64_t(first) * rows;
-        gguf::store_plane(buffers.plane + rows, gate_up.n, rows, columns, product, stream);
+    product.activation         = activation;
+    for (std::int32_t first = 0; first < tokens; first += orbit_columns(k)) {
+        const std::int32_t columns = std::min(orbit_columns(k), tokens - first);
+        quantize(static_cast<const std::uint16_t*>(x.data) + std::int64_t(first) * k, gate_up.rpbh,
+                 k, columns, buffers, stream);
+        for (std::int32_t own = 0; own < columns; own += kOrbitPlaneColumns) {
+            const std::int32_t some = std::min(kOrbitPlaneColumns, columns - own);
+            multiply(gate_up, own, some, buffers, buffers.plane, orbit::ValueType::kFloat32,
+                     stream);
+            product.bf16 = static_cast<__nv_bfloat16*>(out.data) + std::int64_t(first + own) * rows;
+            gguf::store_plane(buffers.plane + rows, gate_up.n, rows, some, product, stream);
+        }
     }
 }
 

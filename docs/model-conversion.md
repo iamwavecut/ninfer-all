@@ -459,5 +459,8 @@ SHA-256 of every entry, and stores the normal-float and trellis codes, their FP1
 rotations unchanged ([code rows](https://iamwavecut.github.io/ninfer-all/docs/maintainer/storage-layouts.html#53-code_rows_v1)).
 `--components text,vision,dspark` takes Inkling 2 Mini's tower and drafter from the same GGUFs as
 `inkling2_gguf`, with `--source inkling=` the folder of Inkling 2 Mini's `config.json`; `dflash2` works
-the same way.
+the same way. `eagle3` adds Fermion Research's own draft head from `--source
+eagle3=neutrino-2-draft-server.weights` ([`eagle3.py`](../tools/convert/eagle3.py)), its codes and scales
+unchanged: the head names the server file it was trained for by its SHA-256, and the converter refuses
+another one ([the component](https://iamwavecut.github.io/ninfer-all/docs/maintainer/eagle3.html#component)).
 Commands and measurements: [Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html).

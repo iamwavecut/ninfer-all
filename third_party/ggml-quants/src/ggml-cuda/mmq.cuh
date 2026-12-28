@@ -1413,10 +1413,18 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
 }
 
 
+// NInfer: the dense products that ptxas' other schedule (the schedule argument of mul_mat_q, a type
+// whose name asks for it) runs faster on Ampere and newer but slower on Turing. Each name of such a
+// kernel has a body for the GPUs it is launched on alone.
+static constexpr __host__ __device__ bool ggml_cuda_mmq_two_schedules(ggml_type type, int J) {
+    return type == GGML_TYPE_Q4_0 && J == 128;
+}
+
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
 template <ggml_type type, int J, bool fallback, ggml_prec prec_src1 = GGML_PREC_Q8,
-          typename Dst = float, bool accumulate = false, int async_tiles = 0, bool shared_scales = false>
+          typename Dst = float, bool accumulate = false, int async_tiles = 0, bool shared_scales = false,
+          typename schedule = void>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback, prec_src1), ggml_cuda_mmq_get_occupancy(type, J, fallback, prec_src1))
 static __global__ void mul_mat_q(
         const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
@@ -1427,6 +1435,12 @@ static __global__ void mul_mat_q(
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
         const uint3 ntx, float * dst_partial = nullptr, const int partial_stride = 0) {
 
+#if defined(__CUDA_ARCH__)
+    if constexpr (ggml_cuda_mmq_two_schedules(type, J) && std::is_void_v<schedule> == (__CUDA_ARCH__ >= GGML_CUDA_CC_AMPERE)) { // NInfer
+        NO_DEVICE_CODE;
+        return;
+    }
+#endif
     // Skip unused template specializations for faster compilation:
     if (ggml_cuda_mmq_get_config(type, J, fallback, prec_src1).type == GGML_TYPE_COUNT) {
         NO_DEVICE_CODE;

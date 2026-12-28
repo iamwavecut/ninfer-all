@@ -1,11 +1,13 @@
 # Qwen4 performance
 
-For 512 and 32,768 input tokens, use the [UD-IQ4_XS comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-35b-a3b)
+For the current release in its default settings, see [Qwen4-35B-A3B on each GPU](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-35b-a3b).
+
+For 512 and 32,768 input tokens, use the [UD-IQ4_XS comparison](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen4-35b-a3b)
 with INT8 KV. On the RTX 3090, three MTP drafts raised median decode speed by 66.7% and 51.1%
 with IQ4_NL in RAM, but the first token took 23.9% and 4.7% longer.
-With [BF16 on disk](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#bf16-on-disk), the decode gains were 69.1% and 63.9%.
+With [BF16 on disk](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#bf16-on-disk), the decode gains were 69.1% and 63.9%.
 The first token took 1.4% and 1.5% longer. [Use BF16 for quality](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality).
-The [GeForce sweep](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks) includes GSQ-RCO IQ2_S with DFlash2.
+The [GeForce sweep](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#geforce-peaks) includes GSQ-RCO IQ2_S with DFlash2.
 
 The RTX 3090 table below uses BF16 **KV** and an IQ4_NL **n-gram table**.
 It measures automatic drafting on shorter prompts.
@@ -301,7 +303,7 @@ drafts. Two earlier passes with the measured share, while other tenants loaded t
 
 #### MTP with a confidence floor on one GPU
 
-To choose between floors of 0.65 and 0.9 at six drafts, see the [UD-IQ4_XS sweep](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-ud-iq4_xs-draft-settings).
+To choose between floors of 0.65 and 0.9 at six drafts, see the [UD-IQ4_XS sweep](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen4-ud-iq4_xs-draft-settings).
 The experiment below isolates a change to the graph.
 
 With device experts, a captured MTP chain can stop on the GPU after the first draft at or below
@@ -517,13 +519,13 @@ with the lookup at 452.7-453.3 (1.85x); the other prompts stayed within the spre
 which the CPU share widens to 3.3% (prose 170.3-176.0 against 171.2-171.7 with the lookup, the six
 prompts 220.6-222.5 against 224.7-224.9). Without drafts the prompts decode at 136.6-146.5. Every
 text equals decoding without drafts; the lookup's verify graphs take 56 MiB more. A lookup for
-several requests with host experts, for host experts over several devices or with disk experts (which
-run without drafts by default) is not measured, so the default adds none there.
+several requests with host experts or for host experts over several devices is not measured, so the
+default adds none there. With disk experts it runs [beside the drafts](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#drafts-with-disk-experts).
 
 ### Prompt length
 
 For code review, Python tests and a guide with no repeated 32-token spans, see
-[the paired prompts](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#reproduce-the-comparison). This section varies WikiText length.
+[the paired prompts](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#reproduce-the-comparison). This section varies WikiText length.
 
 The same card and artifact, 256 greedy tokens without thinking after the code prompt and after the
 first 4, 17, 69, 138 and 276 KB of `eval/corpora/perplexity-1m/data/wikitext/00.txt` and `01.txt`
@@ -746,6 +748,38 @@ the second workload produced different tokens with both CLOCK and frequency-base
 reuse. The cause is unresolved. The 2,048-token runs on this host matched across
 repeats. This comparison does not establish equivalence between chunk sizes.
 
+### Drafts with disk experts
+
+Without `--spec`, a server of one request on one GPU with `--expert-residency disk` drafts as it does with host
+experts: up to six tokens a round with the floor 0.9 beside a context lookup of 8. It does so where the expert cache
+holds at least 60% of the experts. With a smaller cache the engine says so and loads again without drafts. A
+verification routes to more experts than a decode step, and each one the cache lacks is read.
+
+The table shows decode speed in tok/s without drafts and with the MTP drafts alone, 400 greedy tokens after each
+prompt, one run a cell, December 28, 2026. The card is an RTX 3090 (420 W, PCIe 4.0 x16) with a Ryzen 9 5900XT and
+62 GiB of RAM. The UD-IQ4_XS file ran with the IQ4_NL table on disk, a 65,536-token window and thinking off. "Drive"
+rows dropped the file from the page cache 20 times a second. The ratio is the geometric mean over the six prompts
+and, in brackets, the lowest of them.
+
+| Expert cache | Reads from | Code | Guide | Story | Proof | JSON | 4K summary | Ratio |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| 6,000 MiB | page cache | 90 → 85 | 75 → 57 | 105 → 101 | 103 → 106 | 101 → 83 | 62 → 44 | 0.86 (0.72) |
+|  | drive | 30 → 29 | 22 → 19 | 37 → 30 | 34 → 34 | 34 → 32 | 18 → 15 | 0.90 (0.83) |
+| 9,000 MiB | page cache | 115 → 137 | 108 → 108 | 130 → 136 | 127 → 176 | 123 → 152 | 76 → 59 | 1.09 (0.78) |
+|  | drive | 48 → 48 | 41 → 37 | 62 → 52 | 54 → 58 | 52 → 52 | 23 → 20 | 0.94 (0.83) |
+| 12,000 MiB | page cache | 142 → 209 | 135 → 178 | 144 → 162 | 147 → 245 | 140 → 245 | 108 → 110 | 1.36 (1.01) |
+|  | drive | 85 → 88 | 68 → 69 | 87 → 76 | 88 → 105 | 78 → 89 | 41 → 35 | 1.01 (0.87) |
+| 15,000 MiB | page cache | 158 → 250 | 155 → 230 | 158 → 186 | 159 → 287 | 157 → 327 | 138 → 188 | 1.55 (1.17) |
+|  | drive | 128 → 137 | 118 → 125 | 130 → 122 | 130 → 160 | 126 → 168 | 80 → 74 | 1.09 (0.93) |
+| automatic, 18,312 MiB | page cache | 155 → 246 | 164 → 251 | 165 → 197 | 165 → 301 | 165 → 361 | 160 → 247 | 1.62 (1.20) |
+|  | drive | 128 → 142 | 165 → 201 | 165 → 166 | 165 → 233 | 165 → 275 | 161 → 191 | 1.25 (1.00) |
+
+A cache of 9,000 MiB holds 5,519 of the 10,496 experts. With 12,000 MiB and reads from the drive, the drafts break even on average and cost the story and the summary 13%.
+The lookup changed these texts' speed by -7% to +3% where the drafts run by default. Three answers that copy their
+input with a few changes decoded at 603-622 tok/s with it, 413-417 with the drafts alone and 161-162 without drafts.
+Every drafted answer is the answer without drafts. The Flash-Next family's other models are not measured with drafts
+and disk experts.
+
 ### Long contexts with device experts
 
 With device experts on one GPU, the sparse-attention KV streams from pinned host memory, as with
@@ -872,7 +906,7 @@ tokens of the run without drafts.
 
 ## Speed on an RTX 5090
 
-For a 575 W card with thinking off, see the [GeForce results](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks).
+For a 575 W card with thinking off, see the [GeForce results](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#geforce-peaks).
 The following test measures a two-turn conversation with thinking on.
 
 One RTX 5090 (32 GB, 600 W, its default limit; driver 595.99.02, Ryzen 9 9950X3D, PCIe 5.0 x16,
@@ -971,7 +1005,7 @@ defaults.
 
 ## Speed on a Tesla V100
 
-At the default 300 W limit, the [V100-SXM2 comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-35b-a3b)
+At the default 300 W limit, the [V100-SXM2 comparison](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen4-35b-a3b)
 used INT8 KV and either plain decoding or three MTP drafts. At 32,768 tokens, MTP raised
 median decode speed by 73.2% with IQ4_NL in RAM and 55.6% with BF16 on disk.
 The following test changes the power limit, KV format and drafting policy.

@@ -57,7 +57,13 @@ int main() {
         return executor;
     };
     int failures = test::prompt_span_check(*make({}), history, options.prefill_chunk);
-    if (load.experts == ExpertResidency::Host) { failures += test::short_prompt_check(make); }
+    if (load.experts == ExpertResidency::Host) {
+        if (make(0.5F)->expert_cpu_description().empty()) {
+            std::cout << "short prompts: the CPU has no kernel for these experts\n";
+        } else {
+            failures += test::short_prompt_check(make);
+        }
+    }
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " Inkling prompt spans\n";
     return failures == 0 ? 0 : 1;
 }

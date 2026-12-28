@@ -1,7 +1,7 @@
 # Qwen4 drafting
 
-For one request on RTX 4090 and 5090, compare [MTP on UD-IQ4_XS](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-ud-iq4_xs-draft-settings)
-and [MTP and DFlash2 on GSQ-RCO IQ2_S](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-iq2_s-draft-settings).
+For one request on RTX 4090 and 5090, compare [MTP on UD-IQ4_XS](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen4-ud-iq4_xs-draft-settings)
+and [MTP and DFlash2 on GSQ-RCO IQ2_S](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen4-iq2_s-draft-settings).
 Each sweep lists the draft limit and confidence floor for IQ4_NL in RAM and BF16 on disk.
 With either table, six DFlash2 drafts led the IQ2_S median at 512 tokens and six MTP drafts
 led at 32,768. Use [BF16 for quality](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality).
@@ -167,7 +167,7 @@ RadixArk's [Qwen4-35B-A3B-Dflash2](https://huggingface.co/RadixArk/Qwen4-35B-A3B
 SGLang release of BF16 safetensors (790 MB), drafts a block of tokens from the features of five of
 the model's layers ([the drafter](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#qwen4-35b-a3b)). GSQ-RCO IQ2_S, IQ3_S
 and IQ3_XXS Uncensored carry it, and QUASAR IQ2_S, GSQ-RCO Q3_K and Q4_K_S, NVFP4 and Uncensored
-DealignAI Q4_K_M [a drafter trained on from it](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#quasar-iq2_s); `attach_dflash2.py` appends it
+DealignAI Q4_K_M [a drafter trained on from it](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#quasar-iq2_s), the OrbitQuant files [Prexon's](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#orbitquant-stq); `attach_dflash2.py` appends it
 to the others:
 
 ```bash

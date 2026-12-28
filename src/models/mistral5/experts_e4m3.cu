@@ -334,7 +334,7 @@ __global__ void __launch_bounds__(kWarps * 32, 2)
                 for (int i = 0; i < 4; ++i) {
                     const float sum = acc[i / 2][j / 2][2 * (i % 2) + j % 2] * rf[i] * ts;
                     out[16 * (i / 2) + 8 * (i % 2)] =
-                        static_cast<unsigned char>(e4m3_byte(bf16_value(expert_relu2(sum))));
+                        static_cast<unsigned char>(e4m3_byte(bf16_value(clamped_relu2(sum))));
                 }
             } else {
                 B* out = y + pair * N + row0 + 32 * wm + gid;

@@ -73,7 +73,7 @@ private:
     friend std::unique_ptr<Model> load_model(const std::filesystem::path&, DeviceContext&,
                                              const StartupObserver*,
                                              const artifact::MaterializeOptions&,
-                                             artifact::WeightValues);
+                                             artifact::WeightSource);
     Model() = default;
 
     std::shared_ptr<const artifact::Reader> reader_;
@@ -93,6 +93,6 @@ private:
 load_model(const std::filesystem::path& path, DeviceContext& device,
            const StartupObserver* observer                 = nullptr,
            const artifact::MaterializeOptions& materialize = {},
-           artifact::WeightValues weights                  = artifact::WeightValues::Stored);
+           artifact::WeightSource weights                  = {});
 
 } // namespace ninfer::models::dspine

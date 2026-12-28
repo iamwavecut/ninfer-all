@@ -302,8 +302,9 @@ keeps instead of prefilling those tokens again:
 - **From host memory.** Before another request takes a sequence, what it held goes to an image in
   pinned host memory: the rings (53 MiB) and the full-attention keys and values up to its length
   (28 KiB per token in F16, less in a [quantized format](#kv-cache)). A prompt on any sequence resumes from the longest image it starts with.
-  `--host-kv-mib` (or `--host-cache-mib`) sets the store, 8 GiB by default, pinned at startup in
-  8 MiB pages; the least recently used images go first, and a conversation's prefixes shorter than
+  `--host-kv-mib` (or `--host-cache-mib`) sets the store, 8 GiB by default, in 8 MiB pages that
+  are pinned as images need them and while no request runs, the first images' before the first
+  request; the least recently used images go first, and a conversation's prefixes shorter than
   1,024 tokens are not kept.
 - **Shared prefixes.** A prompt chunk also ends where the frontend marks a prefix other requests
   share (the end of the leading system messages, of the tool declarations, a declared cache
@@ -335,6 +336,8 @@ ends in an empty reasoning block that the history does not carry, so the next pr
 the checkpoint at the last user turn whatever ended the reply.
 
 ## Measurements
+
+For the current release in its default settings, see [Flint on each GPU](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#flint).
 
 `ninfer_bench` against llama.cpp b11804's `llama-bench` on the same UD-Q4_K_XL GGUF (flash
 attention on, F16 KV), one sequence, three repetitions each. NInfer's prompts are Flint-tokenized

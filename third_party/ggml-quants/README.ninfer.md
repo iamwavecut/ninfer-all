@@ -99,6 +99,11 @@ later builds), the format's step bytes of shared memory per row on top of the lo
 count that is a whole number of row tiles, since the copy has no row clamp. The bridge selects it
 per format through the `gguf_matrix/<format>` and `gguf_moe_matrix/<format>` device routes.
 
+`mul_mat_q` takes a `schedule` argument, a type that only lends the kernel its name: ptxas schedules a
+kernel named after `cutlass` another way. `ggml_cuda_mmq_two_schedules` lists the products that run
+faster under that name on Ampere and newer and slower on Turing, Q4_0's in 128-column tiles; the
+bridge chooses the name by architecture, and the kernel body is empty where its name is not launched.
+
 The synchronous loop has a form for the grid and K formats that starts each step's weight loads into
 registers while the previous step multiplies (`ggml_cuda_mmq_fetch`, `ggml_cuda_mmq_take` and
 `ggml_cuda_mmq_read_tiles` in `mmq-load-tiles.cuh`): the loaders take a reader as their first argument, and

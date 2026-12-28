@@ -35,16 +35,15 @@ StoredRows stored_rows(const artifact::Reader& reader,
     const auto& geometry = reader.geometry(part.object);
     const bool bf16      = geometry.format == QType::BF16;
     const bool mxfp8     = shape.mxfp8_rows && geometry.format == QType::MXFP8;
-    const bool stq       = shape.stq_rows && is_stq(geometry.format);
+    const bool stq       = is_stq(geometry.format);
     const bool tcq       = shape.tcq_rows && is_tcq(geometry.format);
     if ((!is_gguf(geometry.format) && !bf16 && !mxfp8 && !stq && !tcq) ||
         geometry.shape.size() != 2 || geometry.shape[1] != k || part.begin % k ||
         (part.end - part.begin) % (rows * k)) {
         throw artifact::ArtifactError(reference.name + ": experts must be stored GGUF block" +
-                                      (shape.tcq_rows     ? ", BF16, MXFP8 or TCQ rows"
-                                       : shape.mxfp8_rows ? ", BF16 or MXFP8 rows"
-                                       : shape.stq_rows   ? ", BF16 or STQ rows"
-                                                          : " or BF16 rows"));
+                                      (shape.tcq_rows     ? ", BF16, STQ, MXFP8 or TCQ rows"
+                                       : shape.mxfp8_rows ? ", BF16, STQ or MXFP8 rows"
+                                                          : ", BF16 or STQ rows"));
     }
     StoredRows out{part.object, geometry.format, part.begin / k};
     if (bf16) {

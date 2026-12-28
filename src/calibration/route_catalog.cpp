@@ -48,7 +48,7 @@ std::vector<RouteCatalogEntry> build_catalog(ops::DeviceTier tier) {
     } else {
         add("moe_stq_rows", {"simt", "mma"});
         // Routed experts over TCQ rows (ops/moe_experts/tcq_rows.h) per call width in pairs.
-        add("moe_tcq_rows", {"simt", "mma"});
+        add("moe_tcq_rows", {"simt", "octets", "mma"});
     }
     add("gguf_projection/q5_k/12288x2048", {"static_k"});
     for (const auto& shape : ops::gguf::kQ8Projections) {

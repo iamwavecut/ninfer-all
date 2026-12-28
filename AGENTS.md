@@ -144,8 +144,8 @@ Neutrino-2 (`docs/neutrino2.md`) is a form of this family converted from Fermion
 (`neutrino2`): each matrix's rows are normal-float (3 to 5 bits) or trellis codes (experts, 1 to 2 bits)
 over an input rotated by signs, Walsh-Hadamard blocks and a mix (`rotated.cpp`), its token table and
 head in rows of four formats. It takes the family's placements, KV formats, drafters and vision tower;
-its trellis experts have no CPU kernel, so the GPU copies every miss. The release's own draft head is
-not implemented.
+its trellis experts have no CPU kernel, so the GPU copies every miss. It also drafts with the release's own
+EAGLE-3 head (the `eagle3` component; `src/models/eagle3`, `docs/maintainer/eagle3.md`), a pass a draft.
 Mistral 5 Nano (`Mistral5ForCausalLM`, NemoChonk Nano 95B-A7B Preview; `src/models/mistral5`,
 `runtime/engine/mistral5_core`, `docs/mistral5.md`) is a seventh explicit family, converted from
 Mistral's release (`mistral5_mxfp4`) with its MXFP4 routed experts kept as stored, the matrices the
@@ -159,8 +159,9 @@ attention rows in E4M3 (`fp8`, the default), BF16, six lossy formats or sealed p
 MTP block (one to three drafts; without `--spec` two for up to eight requests, one with disk
 experts, beside a context lookup of 8) or by context lookup, encodes images with the release's Pixtral tower (resident or streamed from
 pinned memory), and keeps its routed experts on the GPU, in pinned host memory or in the artifact's
-files with the CPU share of decode misses. No video, rotation scaling or pipeline stages; several GPUs
-divide its routed experts (`--tensor-parallel`, on the devices or from host or disk) and, where the
+files with the CPU share of decode misses. No video or rotation scaling; two GPUs run
+it as pipeline stages (`--devices`, `docs/mistral5.md#pipeline-stages`), and several divide its
+routed experts (`--tensor-parallel`, on the devices or from host or disk) and, where the
 first lacks the memory for them, take the output matrix and MLPs. Flash
 422B-A24B's geometry runs through the same code (`docs/mistral5.md#flash-422b-a24b`).
 Muse Glimmer 1.5 30B (`MuseGlimmerForConditionalGeneration`; `src/models/muse_glimmer`,

@@ -606,17 +606,22 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // did as well for one request and lost 6% on the JSON lists of three and four, which 24
         // changed by -4 and +10%.
         const bool device = options.expert_residency == ExpertResidency::Device;
+        const artifact::Reader reader(options.artifact_path);
+        const auto& components = reader.directory().components;
+        const bool eagle3      = components.contains("eagle3");
         if (options.max_concurrency > (device ? kMaximumSpeculativeRows : 1) ||
-            !artifact::Reader(options.artifact_path).directory().components.contains("dspark")) {
+            (!eagle3 && !components.contains("dspark"))) {
             return options;
         }
-        speculative.backend      = SpeculativeBackend::DSpark;
-        speculative.draft_tokens = SpeculativeOptions::kAutomaticDSparkTokens;
+        speculative.backend      = eagle3 ? SpeculativeBackend::Eagle3 : SpeculativeBackend::DSpark;
+        speculative.draft_tokens = eagle3 ? SpeculativeOptions::kAutomaticEagle3Tokens
+                                          : SpeculativeOptions::kAutomaticDSparkTokens;
         if (options.expert_residency != ExpertResidency::Host) {
             speculative.mtp_policy = MtpDraftPolicy::Adaptive;
         }
         if (!speculative.draft_min_p) {
-            speculative.draft_min_p = SpeculativeOptions::kAutomaticDSparkMinP;
+            speculative.draft_min_p = eagle3 ? SpeculativeOptions::kAutomaticEagle3MinP
+                                             : SpeculativeOptions::kAutomaticDSparkMinP;
         }
         if (speculative.lookup_ngram == 0) {
             speculative.lookup_ngram = SpeculativeOptions::kAutomaticCopyNgram;
@@ -822,12 +827,13 @@ EngineOptions with_family_speculation(EngineOptions options) {
         gemma_slots || (single && gemma_dense) || (few && a3b) || (lone && latent) || flash;
     const bool device = options.expert_residency == ExpertResidency::Device;
     const bool disk   = options.expert_residency == ExpertResidency::Disk;
-    if ((device && !device_drafts) ||
-        (flash_next && disk &&
-         !(single && latent &&
-           drafts_disk_experts(options, SpeculativeOptions::kAutomaticLatentDiskDraftMemory)))) {
-        return options;
-    }
+    // With disk experts Qwen4-35B-A3B drafts where the cache holds most of the experts
+    // (Engine::Impl::require_disk_draft_cache).
+    const bool disk_drafts =
+        single &&
+        (a3b || (latent && drafts_disk_experts(
+                               options, SpeculativeOptions::kAutomaticLatentDiskDraftMemory)));
+    if ((device && !device_drafts) || (flash_next && disk && !disk_drafts)) { return options; }
     // Beside Qwen3.8-Flash-Next's drafter a context lookup proposes the rows of tables alone, for
     // one request on one device. The GSQ-RCO Q2_0 with host experts on an RTX 5090 decoded 7,230
     // greedy tokens of a numbered JSON array at 602 tok/s with a lookup against 486, the same text;
@@ -888,8 +894,9 @@ EngineOptions with_family_speculation(EngineOptions options) {
     // Qwen4-35B-A3B also verifies a context lookup, up to kAutomaticLookupDraftTokens: a copy of
     // the context then commits several tokens a round, where the MTP block's chain stops at its
     // first unlikely draft. With device experts it does for several requests and over several
-    // devices too, and so does Gemma 4 26B-A4B; with host experts for one request on one device. KV
-    // streamed from the host over tensor parallelism takes no lookup (validate_tensor_streaming).
+    // devices too, and so does Gemma 4 26B-A4B; with host or disk experts for one request on one
+    // device. KV streamed from the host over tensor parallelism takes no lookup
+    // (validate_tensor_streaming).
     const bool streams = options.tensor_parallel && options.kv_resident_positions.value_or(0) != 0;
     const bool lookup  = !streams && ((single && a3b) || (device && (gemma_slots || (few && a3b))));
     if (lookup && speculative.lookup_ngram == 0) {
@@ -1327,8 +1334,14 @@ public:
                                           double(std::max<std::size_t>(held[rank].size(), 1)));
         }
         const double movable = std::min(room, expert * (double(held[0].size()) - 1.0));
-        const double missing = double(instance.executor->memory().workspace_bytes) *
-                               (double(whole) / double(chunk) - 1.0);
+        const std::uint64_t workspace = [&] {
+            if constexpr (requires { instance.executor->rank_memory(0); }) {
+                return instance.executor->rank_memory(0).workspace_bytes;
+            } else {
+                return instance.executor->memory().workspace_bytes;
+            }
+        }();
+        const double missing = double(workspace) * (double(whole) / double(chunk) - 1.0);
         if (movable > missing + kept) {
             throw NarrowedChunk("its memory narrowed the prompt chunks to " +
                                 std::to_string(chunk) + " tokens");
@@ -1358,6 +1371,30 @@ public:
         throw DraftsOutgrowCache("the expert cache beside the drafter holds " +
                                  std::to_string(experts.cache_slots) + " of " +
                                  std::to_string(experts.experts) + " experts");
+    }
+
+    // Once the core's cache has its size, refuses Qwen4-35B-A3B with disk experts and the drafts
+    // the Engine chose where the cache holds less than kAutomaticDiskDraftCachePercent of them:
+    // a verification routes to more experts than a step, and each one the cache lacks is read. On
+    // an RTX 3090 six drafts of the UD-IQ4_XS file decoded six texts 1.01 to 1.75 times as fast as
+    // plain steps with a cache of 12,000 MiB, 0.78 to 1.39 times with 9,000 and 0.72 to 1.03 with
+    // 6,000, the file in the page cache (docs/qwen4-performance.md#drafts-with-disk-experts).
+    void require_disk_draft_cache() const {
+        const auto& config = flash->model->config();
+        if (!options.speculative.automatic ||
+            options.speculative.backend == SpeculativeBackend::None || config.latent_moe ||
+            options.expert_residency != ExpertResidency::Disk) {
+            return;
+        }
+        const auto& mtp = flash->model->mtp_config();
+        const std::uint64_t experts = std::uint64_t{config.num_experts} * config.num_hidden_layers +
+                                      (mtp ? mtp->num_experts : 0);
+        const std::uint64_t slots = flash->executor->expert_cache_stats().slots;
+        if (slots * 100 >= experts * SpeculativeOptions::kAutomaticDiskDraftCachePercent) {
+            return;
+        }
+        throw DraftsOutgrowCache("the expert cache holds " + std::to_string(slots) + " of " +
+                                 std::to_string(experts) + " experts");
     }
 
     // What the first device needs beside its weights for whole prompt chunks: a start without
@@ -1743,6 +1780,7 @@ public:
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<Qwen4ExpCore>(*flash, device, options);
+            require_disk_draft_cache();
             finalize_phase.complete();
             return;
         }

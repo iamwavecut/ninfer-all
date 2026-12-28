@@ -276,6 +276,30 @@ int run_tests() {
         }
     }
     {
+        // Neutrino-2's EAGLE-3 head: as many drafts as a round takes without --draft-tokens, at
+        // most seven, and a probability floor, no copy drafts unless asked.
+        const auto whole =
+            parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--spec", "eagle3"});
+        const auto set = parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--spec", "eagle3",
+                                "--draft-tokens", "5", "--draft-min-p", "0.4"});
+        failures +=
+            check(whole.speculative.backend == ninfer::SpeculativeBackend::Eagle3 &&
+                      whole.speculative.draft_tokens == 0 &&
+                      whole.speculative.ngram_draft_tokens == 0 && !whole.speculative.draft_min_p &&
+                      set.speculative.draft_tokens == 5 && set.speculative.draft_min_p == 0.4F,
+                  "CLI did not preserve --spec eagle3");
+        for (const std::vector<std::string> tail : {std::vector<std::string>{"--lm-head-draft"},
+                                                    {"--draft-tokens", "8"},
+                                                    {"--draft-min-p", "1.5"},
+                                                    {"--draft-confidence", "0.5"}}) {
+            std::vector<std::string> args{"ninfer-cli", "model.ninfer", "--prompt",
+                                          "x",          "--spec",       "eagle3"};
+            args.insert(args.end(), tail.begin(), tail.end());
+            failures += check(rejects([&] { (void)parse(args); }),
+                              ("CLI accepted " + tail.front() + " beside --spec eagle3").c_str());
+        }
+    }
+    {
         // Hy4-Flash's DFly2 draft model: its whole block without --draft-tokens, at most seven
         // drafts, its confidence head's floor, no copy drafts unless asked, no proposal head.
         const auto block = parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--spec", "dfly2"});
@@ -452,6 +476,15 @@ int run_tests() {
                                        "--embedding-residency", "disk"});
                       }),
                       "CLI accepted an invalid embedding residency");
+    failures += check(
+        parse({"ninfer-cli", "model.ninfer", "--prompt", "x"}).model_io ==
+                ninfer::ModelIo::Automatic &&
+            parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--model-io", "buffered"})
+                    .model_io == ninfer::ModelIo::Buffered &&
+            rejects([] {
+                (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--model-io", "mmap"});
+            }),
+        "CLI did not keep how the model's files are read");
     failures += check(!parse({"ninfer-cli", "model.ninfer", "--prompt", "x"}).kv_host_tier.enabled() &&
                           parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--kv-host-mib",
                                  "2048"})
@@ -823,6 +856,7 @@ int run_tests() {
                                         "--messages",
                                         "--min-p",
                                         "--mlp-a8-decode",
+                                        "--model-io",
                                         "--mtp-attention-window",
                                         "--mtp-experts-q4",
                                         "--ngram-draft-tokens",

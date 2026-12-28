@@ -59,7 +59,7 @@ float row_sum(float (&lane)[32], bool activate) {
             lane[j] = n == 16 ? lane[j] + lane[j + 16] : lane[2 * j] + lane[2 * j + 1];
         }
     }
-    const float sum = activate ? expert_relu2(lane[0]) : lane[0];
+    const float sum = activate ? clamped_relu2(lane[0]) : lane[0];
     const auto bits = std::bit_cast<std::uint32_t>(sum);
     return std::bit_cast<float>((bits + 0x7FFFU + (bits >> 16 & 1U)) & 0xFFFF0000U);
 }
@@ -112,10 +112,10 @@ void cpu_rows_scalar(const CpuRowsCall& call) {
 }
 
 CpuExperts::CpuExperts(int latent, int width, int routes, bool tiled, std::vector<Formats> formats,
-                       ops::GgufCpuBackend backend)
+                       std::vector<StqBank> stq, ops::GgufCpuBackend backend)
     : latent_(latent), width_(width), routes_(routes),
       backend_(ops::gguf_cpu_backend_selected(backend)), tiled_(tiled),
-      formats_(std::move(formats)) {}
+      formats_(std::move(formats)), stq_(std::move(stq)) {}
 
 bool CpuExperts::blocks(std::size_t layer) const {
     return layer < formats_.size() &&
@@ -123,8 +123,120 @@ bool CpuExperts::blocks(std::size_t layer) const {
 }
 
 bool CpuExperts::supports(std::size_t layer) const {
+    if (!stq_.empty()) { return layer < stq_.size() && stq_[layer].up_basis != nullptr; }
     return !blocks(layer) || (ops::gguf_cpu_supported(formats_[layer].up) &&
                               ops::gguf_cpu_supported(formats_[layer].down));
+}
+
+void CpuExperts::open_jobs(const Work& work, std::size_t blobs) {
+    const std::size_t count = work.experts.size();
+    if (jobs_.size() < count) { jobs_.resize(count); }
+    for (std::size_t i = 0; i < count; ++i) {
+        Job& job = jobs_[i];
+        if (work.blobs[i].size() < blobs) {
+            throw std::invalid_argument("Mistral 5 CPU experts: an expert without its blobs");
+        }
+        job.up   = reinterpret_cast<const std::uint8_t*>(work.blobs[i][0]);
+        job.down = reinterpret_cast<const std::uint8_t*>(work.blobs[i][1]);
+        job.pairs.clear();
+        for (int p = 0; p < int(work.ids.size()); ++p) {
+            if (work.ids[std::size_t(p)] == work.experts[i]) { job.pairs.push_back(p); }
+        }
+    }
+}
+
+ExpertCpuProducts::Done CpuExperts::compute_stq(const Work& work) {
+    using Clock         = std::chrono::steady_clock;
+    const auto started  = Clock::now();
+    const StqBank& bank = stq_[work.layer];
+    const int pairs = int(work.ids.size()), latent = latent_, width = width_;
+    const int tokens        = pairs / routes_;
+    const auto* values      = reinterpret_cast<const std::uint16_t*>(work.inputs);
+    const std::size_t count = work.experts.size();
+    open_jobs(work, 4); // the tiles of w1 and w2, then their norms
+    std::vector<RowPart> parts;
+    std::vector<std::pair<std::uint32_t, int>> columns; // of every job
+    std::vector<char> used(std::size_t(tokens), 0);
+    for (std::size_t i = 0; i < count; ++i) {
+        Job& job       = jobs_[i];
+        const auto e   = std::size_t(work.experts[i]);
+        job.up_norms   = reinterpret_cast<const std::uint16_t*>(work.blobs[i][2]);
+        job.down_norms = reinterpret_cast<const std::uint16_t*>(work.blobs[i][3]);
+        job.up_rows    = bank.up.at(e);
+        job.down_rows  = bank.down.at(e);
+        const int own  = int(job.pairs.size());
+        job.stq_input.fit(own, latent);
+        job.stq_middle.fit(own, width);
+        job.rows.resize(std::size_t(own) * std::max(width, latent));
+        job.activated.resize(std::size_t(own) * width);
+        parts.push_back({width, ExpertSplit::cpu_work(1.0, own)});
+        for (int c = 0; c < own; ++c) {
+            columns.emplace_back(std::uint32_t(i), c);
+            used[std::size_t(job.pairs[std::size_t(c)] / routes_)] = 1;
+        }
+    }
+    // The latents of the tokens that these experts read, in the basis of w1.
+    std::vector<std::int8_t> codes(std::size_t(tokens) * latent);
+    std::vector<float> scales(std::size_t(tokens), 0.F);
+    run(work.pool, std::size_t(tokens), [&](std::size_t t) {
+        if (!used[t]) { return; }
+        thread_local std::vector<float> space;
+        scales[t] = bank.up_basis->quantize(values + t * latent, codes.data() + t * latent, space);
+    });
+    for (std::size_t i = 0; i < count; ++i) {
+        Job& job = jobs_[i];
+        for (std::size_t c = 0; c < job.pairs.size(); ++c) {
+            const auto t = std::size_t(job.pairs[c] / routes_);
+            job.stq_input.set(int(c), codes.data() + t * latent, scales[t]);
+        }
+    }
+    const std::uint32_t threads = work.pool ? work.pool->threads() : 1;
+    auto tasks                  = row_tasks(parts, threads, kRowQuantum);
+    run(work.pool, tasks.size(), [&](std::size_t index) {
+        const RowTask& task = tasks[index];
+        Job& job            = jobs_[task.part];
+        ops::stq_cpu_rows({job.up_rows.format, job.up, job.up_norms, latent, job.up_rows.factor},
+                          job.stq_input, task.begin, task.end, job.rows.data(), std::size_t(width),
+                          backend_);
+        for (std::size_t c = 0; c < job.pairs.size(); ++c) {
+            const float* row = job.rows.data() + c * width;
+            auto* out        = job.activated.data() + c * width;
+            for (int r = task.begin; r < task.end; ++r) {
+                out[r] = std::uint16_t(
+                    std::bit_cast<std::uint32_t>(bf16_value(clamped_relu2(row[r]))) >> 16);
+            }
+        }
+    });
+    run(work.pool, columns.size(), [&](std::size_t index) {
+        const auto [i, c] = columns[index];
+        Job& job          = jobs_[i];
+        thread_local std::vector<std::int8_t> column;
+        thread_local std::vector<float> space;
+        column.resize(std::size_t(width));
+        const float scale = bank.down_basis->quantize(job.activated.data() + std::size_t(c) * width,
+                                                      column.data(), space);
+        job.stq_middle.set(c, column.data(), scale);
+    });
+    for (auto& part : parts) { part.rows = latent; }
+    tasks = row_tasks(parts, threads, kRowQuantum);
+    run(work.pool, tasks.size(), [&](std::size_t index) {
+        const RowTask& task = tasks[index];
+        Job& job            = jobs_[task.part];
+        ops::stq_cpu_rows(
+            {job.down_rows.format, job.down, job.down_norms, width, job.down_rows.factor},
+            job.stq_middle, task.begin, task.end, job.rows.data(), std::size_t(latent), backend_);
+        for (std::size_t c = 0; c < job.pairs.size(); ++c) {
+            const float* row = job.rows.data() + c * latent;
+            auto* out        = reinterpret_cast<std::uint16_t*>(work.products) +
+                               std::size_t(job.pairs[c]) * latent;
+            for (int r = task.begin; r < task.end; ++r) {
+                out[r] = std::uint16_t(std::bit_cast<std::uint32_t>(bf16_value(row[r])) >> 16);
+            }
+        }
+    });
+    const auto done = work.pool ? work.pool->finished() : Clock::now();
+    return {product_bytes(latent, tokens, routes_),
+            std::chrono::duration<double, std::micro>(done - started).count()};
 }
 
 ExpertCpuProducts::Done CpuExperts::compute_blocks(const Work& work) {
@@ -138,19 +250,10 @@ ExpertCpuProducts::Done CpuExperts::compute_blocks(const Work& work) {
         return std::int64_t(k) / shape.elements * shape.bytes;
     };
     const std::size_t count = work.experts.size();
-    if (jobs_.size() < count) { jobs_.resize(count); }
+    open_jobs(work, 2);
     std::vector<RowPart> parts;
     for (std::size_t i = 0; i < count; ++i) {
-        Job& job = jobs_[i];
-        if (work.blobs[i].size() < 2) {
-            throw std::invalid_argument("Mistral 5 CPU experts: an expert without its blobs");
-        }
-        job.up   = reinterpret_cast<const std::uint8_t*>(work.blobs[i][0]);
-        job.down = reinterpret_cast<const std::uint8_t*>(work.blobs[i][1]);
-        job.pairs.clear();
-        for (int p = 0; p < pairs; ++p) {
-            if (work.ids[std::size_t(p)] == work.experts[i]) { job.pairs.push_back(p); }
-        }
+        Job& job          = jobs_[i];
         const int columns = int(job.pairs.size());
         job.input.fit(columns, latent);
         job.middle.fit(columns, width);
@@ -178,7 +281,7 @@ ExpertCpuProducts::Done CpuExperts::compute_blocks(const Work& work) {
             auto* out        = job.activated.data() + c * width;
             for (int r = task.begin; r < task.end; ++r) {
                 out[r] = std::uint16_t(
-                    std::bit_cast<std::uint32_t>(bf16_value(expert_relu2(row[r]))) >> 16);
+                    std::bit_cast<std::uint32_t>(bf16_value(clamped_relu2(row[r]))) >> 16);
             }
             job.middle.quantize_bf16(int(c), out, task.begin / 32, task.end / 32);
         }
@@ -224,6 +327,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
     if (pairs == 0 || pairs % routes_ != 0) {
         throw std::invalid_argument("Mistral 5 CPU experts: a call of whole tokens");
     }
+    if (!stq_.empty()) { return compute_stq(work); }
     if (blocks(work.layer)) { return compute_blocks(work); }
     const int latent = latent_, width = width_;
     const auto* values = reinterpret_cast<const std::uint16_t*>(work.inputs);

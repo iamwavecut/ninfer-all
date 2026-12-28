@@ -86,7 +86,7 @@ OperandLayout operand_layout(std::uint32_t k, std::uint32_t rows) {
 // its rows' sampling configs (256 aligned).
 std::size_t staging_bytes(std::uint32_t k, std::uint32_t rows) {
     return aligned(4 * kMaxRows * 4 + 2 * std::size_t(k) * rows * 4) +
-           std::size_t(rows) * sizeof(ops::SamplingConfig);
+           std::size_t(rows) * sizeof(ops::SamplingConfig) + 2 * kMaxRows * 4;
 }
 
 // The commit widths and proposal shape these options reach.
@@ -215,6 +215,37 @@ Runtime::Plan dflash_plan(const dflash::Config& c, const dflash::Operands& p, DT
     return plan;
 }
 
+Runtime::Plan eagle3_plan(const eagle3::Config& c, const eagle3::Operands& p,
+                          const RuntimeOptions& o) {
+    require_options(o, eagle3::kMaximumDrafts + 1);
+    Runtime::Plan plan;
+    plan.geometry = {.hidden            = c.hidden_size,
+                     .vocab             = c.vocab_size,
+                     .layers            = c.num_hidden_layers,
+                     .block_size        = eagle3::kMaximumDrafts + 1,
+                     .num_target_layers = c.num_target_layers,
+                     .kv_heads          = static_cast<std::int32_t>(c.num_key_value_heads),
+                     .head_dim          = static_cast<std::int32_t>(c.head_dim),
+                     .target_layer_ids  = c.target_layer_ids};
+    for (std::uint32_t l = 0; l < c.num_hidden_layers; ++l) {
+        plan.layer_window.push_back(eagle3::layer_capacity(c, l, o.max_context));
+    }
+    plan.window        = *std::max_element(plan.layer_window.begin(), plan.layer_window.end());
+    const Shapes shape = shapes(o, plan.window, narrowest(plan));
+    const auto commits = static_cast<std::int32_t>(o.commit_rows);
+    const auto drafts  = static_cast<std::int32_t>(o.draft_tokens);
+    plan.lane_inputs   = true;
+    plan.passes        = aligned(eagle3::Drafter::passes_bytes(c, shape.rows, drafts));
+    plan.context_piece =
+        eagle3::Drafter::context_workspace_bytes(c, p, static_cast<std::int32_t>(shape.piece), 1);
+    plan.context_rows  = eagle3::Drafter::context_workspace_bytes(c, p, 1, commits);
+    plan.context_round = eagle3::Drafter::context_workspace_bytes(
+        c, p, static_cast<std::int32_t>(shape.round), commits);
+    plan.proposal = eagle3::Drafter::pass_workspace_bytes(c, p, o.max_context, shape.rows, drafts,
+                                                          o.head_bytes);
+    return plan;
+}
+
 // The rings: one per capacity, in the order the layers first read them, with each layer's ring
 // and its index there.
 struct Rings {
@@ -241,7 +272,12 @@ Rings rings(const Runtime::Plan& plan) {
 // The device allocations of a runtime with these options.
 struct Sizes {
     std::uint32_t lanes = 0;
-    std::size_t ring = 0, features = 0, operands = 0, workspace = 0;
+    std::size_t ring = 0, features = 0, operands = 0, workspace = 0, inputs = 0;
+
+    // Of everything the runtime allocates beside the plan's table.
+    [[nodiscard]] std::size_t total(const Runtime::Plan& plan) const {
+        return ring + features + operands + workspace + inputs + plan.passes;
+    }
 };
 
 Sizes sizes(const Runtime::Plan& plan, const RuntimeOptions& o) {
@@ -255,6 +291,7 @@ Sizes sizes(const Runtime::Plan& plan, const RuntimeOptions& o) {
                                    static_cast<std::int32_t>(s.lanes));
         s.ring += builder.finish(kAlign, "drafter context ring");
     }
+    if (plan.lane_inputs) { s.inputs = aligned(std::size_t(s.lanes) * g.hidden * sizeof(float)); }
     s.features = aligned(g.target_layer_ids.size() * std::size_t(g.hidden) * o.feature_columns * 2);
     s.operands = operand_layout(o.draft_tokens, o.draft_rows).bytes;
     if (o.tree) { s.operands += 256 * o.draft_tokens * sizeof(float); }
@@ -325,6 +362,11 @@ void Runtime::allocate(const Plan& plan) {
         views_.push_back(rings_[ring]->layer_view(index));
     }
     if (plan.table != 0) { table_ = DeviceBuffer(plan.table); }
+    if (s.inputs != 0) {
+        lane_inputs_ = DeviceBuffer(s.inputs);
+        lane_inputs_.fill(0);
+    }
+    if (plan.passes != 0) { passes_ = DeviceBuffer(plan.passes); }
     features_ = DeviceBuffer(s.features);
     operands_ = DeviceBuffer(s.operands);
     operands_.fill(0);
@@ -362,6 +404,16 @@ Runtime::Runtime(const dflash::Config& config, dflash::Operands operands, Target
         static_cast<std::int32_t>(options_.draft_tokens + 1));
 }
 
+Runtime::Runtime(const eagle3::Config& config, eagle3::Operands operands, Target target,
+                 RuntimeOptions options)
+    : options_(options) {
+    const Plan plan = eagle3_plan(config, operands, options_);
+    allocate(plan);
+    eagle3_ = std::make_unique<eagle3::Drafter>(config, std::move(operands), std::move(target),
+                                                static_cast<std::int32_t>(options_.draft_rows),
+                                                static_cast<std::int32_t>(options_.draft_tokens));
+}
+
 Runtime::~Runtime() {
     if (round_staged_ != nullptr) { (void)cudaEventDestroy(round_staged_); }
 }
@@ -380,14 +432,15 @@ std::uint32_t Runtime::lane(std::uint32_t sequence, std::uint32_t state) const {
 std::uint64_t Runtime::device_bytes() const noexcept {
     std::uint64_t rings = 0;
     for (const auto& backing : ring_backings_) { rings += backing.bytes; }
-    return rings + table_.bytes + features_.bytes + operands_.bytes + workspace_backing_.bytes;
+    return rings + table_.bytes + features_.bytes + operands_.bytes + workspace_backing_.bytes +
+           lane_inputs_.bytes + passes_.bytes;
 }
 
 std::uint64_t Runtime::planned_bytes(const Model& model, DType logits,
                                      const RuntimeOptions& options) {
     const Plan plan = dspine_plan(model, logits, options);
     const Sizes s   = sizes(plan, options);
-    return s.ring + plan.table + s.features + s.operands + s.workspace;
+    return s.total(plan) + plan.table;
 }
 
 std::uint64_t Runtime::planned_bytes(const dflash2::Config& config,
@@ -395,7 +448,7 @@ std::uint64_t Runtime::planned_bytes(const dflash2::Config& config,
                                      const RuntimeOptions& options) {
     const Plan plan = dflash2_plan(config, operands, logits, options);
     const Sizes s   = sizes(plan, options);
-    return s.ring + s.features + s.operands + s.workspace;
+    return s.total(plan);
 }
 
 std::uint64_t Runtime::planned_bytes(const dflash::Config& config,
@@ -403,7 +456,13 @@ std::uint64_t Runtime::planned_bytes(const dflash::Config& config,
                                      const RuntimeOptions& options) {
     const Plan plan = dflash_plan(config, operands, logits, options);
     const Sizes s   = sizes(plan, options);
-    return s.ring + s.features + s.operands + s.workspace;
+    return s.total(plan);
+}
+
+std::uint64_t Runtime::planned_bytes(const eagle3::Config& config, const eagle3::Operands& operands,
+                                     const RuntimeOptions& options) {
+    const Plan plan = eagle3_plan(config, operands, options);
+    return sizes(plan, options).total(plan);
 }
 
 void Runtime::prepare(cudaStream_t stream) {
@@ -592,6 +651,8 @@ void Runtime::materialize(const ContextCall& call, cudaStream_t stream) {
         dflash2_->materialize(call, views_, *work_, stream);
     } else if (dflash_) {
         dflash_->materialize(call, views_, *work_, stream);
+    } else if (eagle3_) {
+        eagle3_->materialize(call, views_, lane_inputs(), *work_, stream);
     } else {
         drafter_->materialize(call, views_, *work_, stream);
     }
@@ -657,7 +718,9 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
         sampled_configs_ = coupled;
     }
     const auto rows  = static_cast<std::int32_t>(b);
-    const auto steps = static_cast<std::int32_t>(k);
+    // An EAGLE-3 proposal of any length takes the rows of the longest, so that its passes' graphs
+    // serve them all.
+    const auto steps = static_cast<std::int32_t>(eagle3_ ? options_.draft_tokens : k);
     auto* inputs     = reinterpret_cast<std::int32_t*>(operands + o.inputs);
     const Tensor anchor_ids(inputs, DType::I32, {rows});
     const Tensor frontiers(inputs + kMaxRows, DType::I32, {rows});
@@ -685,6 +748,10 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
     const std::uint32_t key = (tree ? 1U << 17 : 0U) | (coupled ? 1U << 16 : 0U) |
                               (static_cast<std::uint32_t>(rows) << 8) |
                               static_cast<std::uint32_t>(steps);
+    if (eagle3_) {
+        chain(call, key, drafts, confidence, stream);
+        return;
+    }
     const auto propose = [&] {
         work_->reset();
         if (dflash2_) {
@@ -727,6 +794,49 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
     std::memcpy(confidence.data(), back + b * k, b * k * 4);
 }
 
+Tensor Runtime::lane_inputs() const {
+    return Tensor(lane_inputs_.p, DType::FP32,
+                  {static_cast<std::int32_t>(geometry_.hidden), rings_.front()->lane_capacity()});
+}
+
+void Runtime::chain(const ProposalCall& call, std::uint32_t key, std::span<std::int32_t> drafts,
+                    std::span<float> confidence, cudaStream_t stream) {
+    const auto rows          = static_cast<std::size_t>(call.batch);
+    const auto k             = confidence.size() / rows;
+    const std::size_t stride = static_cast<std::size_t>(call.width - 1) * 4;
+    std::fill(drafts.begin(), drafts.end(), 0);
+    std::fill(confidence.begin(), confidence.end(), 0.0F);
+    auto* back = static_cast<std::int32_t*>(staging_->data()) + 4 * kMaxRows;
+    std::array<bool, kMaxRows> ended{};
+    for (std::size_t step = 0; step < k; ++step) {
+        replay_graph(draft_graphs_[key | static_cast<std::uint32_t>(step + 1) << 20],
+                     options_.cuda_graphs, stream, [&] {
+                         work_->reset();
+                         eagle3_->pass(call, static_cast<std::int32_t>(step), views_, lane_inputs(),
+                                       passes_.p, *work_, stream);
+                         work_->reset();
+                         const auto fetch = [&](void* to, const Tensor& from) {
+                             CUDA_CHECK(cudaMemcpy2DAsync(
+                                 to, 4, static_cast<const std::uint8_t*>(from.data) + step * 4,
+                                 stride, 4, rows, cudaMemcpyDeviceToHost, stream));
+                         };
+                         fetch(back, call.drafts);
+                         fetch(back + kMaxRows, call.confidence);
+                     });
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        bool live = false;
+        for (std::size_t j = 0; j < rows; ++j) {
+            float p = 0;
+            std::memcpy(&p, back + kMaxRows + j, 4);
+            drafts[j * k + step]     = back[j];
+            confidence[j * k + step] = p;
+            ended[j] = ended[j] || (options_.draft_min_p > 0 && !(p > options_.draft_min_p));
+            live     = live || !ended[j];
+        }
+        if (!live) { return; }
+    }
+}
+
 void Runtime::compact_features(std::span<const std::int32_t> path, cudaStream_t stream) {
     auto* base = static_cast<std::uint8_t*>(features_.p);
     const auto stride = std::size_t(geometry_.hidden) * taps() * 2;
@@ -745,6 +855,12 @@ void Runtime::copy_lane(std::uint32_t from, std::uint32_t to, cudaStream_t strea
     require(from < std::uint32_t(rings_.front()->lane_capacity()) &&
                 to < std::uint32_t(rings_.front()->lane_capacity()),
             "a lane copy names two lanes");
+    if (lane_inputs_.bytes != 0) {
+        const std::size_t row = std::size_t(geometry_.hidden) * sizeof(float);
+        auto* base            = static_cast<std::uint8_t*>(lane_inputs_.p);
+        CUDA_CHECK(cudaMemcpyAsync(base + to * row, base + from * row, row,
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
     for (const auto& ring : rings_) {
         const CyclicKVCacheSlotView source = ring->slot_view(static_cast<std::int32_t>(from));
         const CyclicKVCacheSlotView target = ring->slot_view(static_cast<std::int32_t>(to));
@@ -766,7 +882,9 @@ void Runtime::copy_lane(std::uint32_t from, std::uint32_t to, cudaStream_t strea
 }
 
 std::uint64_t Runtime::image_bytes(std::uint32_t position) const noexcept {
-    std::uint64_t bytes = 0;
+    std::uint64_t bytes = position != 0 && lane_inputs_.bytes != 0
+                              ? std::uint64_t(geometry_.hidden) * sizeof(float)
+                              : 0;
     for (const auto& ring : rings_) {
         const std::uint64_t used = std::min<std::uint64_t>(position, ring->capacity());
         bytes += used * std::uint64_t(ring->head_dim()) * 2 * std::uint64_t(ring->num_kv_heads()) *

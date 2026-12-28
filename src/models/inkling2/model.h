@@ -15,8 +15,10 @@
 #include "core/device.h"
 #include "core/startup.h"
 #include "models/dflash2/drafter.h"
+#include "models/eagle3/drafter.h"
 #include "models/dspine/model.h"
 #include "models/expert_banks.h"
+#include "models/stq_experts.h"
 #include "models/expert_parallel.h"
 #include "models/inkling2/config.h"
 #include "models/qwen3_5/frontend/resources.h"
@@ -65,6 +67,7 @@ struct MoeWeights {
     // Expert parallelism: each rank's rows of the two banks (its experts), by rank.
     std::vector<WeightId> gate_up_shares, down_shares;
     std::optional<WeightId> gate_up_scale, down_scale;
+    std::optional<StqExpertUses> stq;
 };
 
 // The rotation of an input (ops/rotation/hadamard_mix.h): signs [k] and mix [blocks][blocks], FP32.
@@ -120,6 +123,7 @@ struct LayerWeights {
 
 struct TextWeights {
     WeightId token_embedding, output_head; // unset in a rotated model
+    std::optional<qwen3_5::RpbhUse> token_basis; // of an STQ token table
     WeightId embedding_norm, final_norm, output_mix;
     std::optional<RotatedTextWeights> rotated;
     std::vector<LayerWeights> layers;
@@ -187,6 +191,7 @@ struct LoadOptions {
     VisionPlacement vision = VisionPlacement::None;
     bool dspark            = false; // bind the artifact's DSpark drafter
     bool dflash2           = false; // bind the artifact's DFlash2 drafter on rank 0
+    bool eagle3            = false; // bind the artifact's EAGLE-3 drafter on rank 0
     // Loads the standalone DSpine drafter artifact at this path (--spec dspine --draft-model) on
     // rank 0; empty for none. One drafter at most.
     std::filesystem::path dspine;
@@ -250,10 +255,24 @@ public:
     [[nodiscard]] const std::optional<dflash2::Operands>& dflash2() const noexcept {
         return dflash2_;
     }
+
+    // The EAGLE-3 drafter's (LoadOptions::eagle3).
+    [[nodiscard]] const std::optional<eagle3::Config>& eagle3_config() const noexcept {
+        return eagle3_config_;
+    }
+
+    [[nodiscard]] const std::optional<eagle3::Operands>& eagle3() const noexcept { return eagle3_; }
     [[nodiscard]] const dspine::Model* dspine() const noexcept { return dspine_.get(); }
     [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
     [[nodiscard]] ops::WeightInput input(WeightId id) const;
+    [[nodiscard]] Weight token_table() const {
+        return qwen3_5::token_table(bound_, replicas_, weights_.token_embedding,
+                                    weights_.token_basis);
+    }
+    [[nodiscard]] RpbhInput rpbh_input(const qwen3_5::RpbhUse& basis, std::size_t rank) const {
+        return replicas_.rpbh_input(bound_, basis, rank);
+    }
     [[nodiscard]] const FrontendResources& resources() const noexcept { return resources_; }
     [[nodiscard]] const InstanceInfo& info() const noexcept { return info_; }
     [[nodiscard]] const artifact::MaterializationStats& storage_stats() const noexcept {
@@ -270,6 +289,7 @@ private:
     TextConfig config_;
     TextWeights weights_;
     std::vector<BoundWeight> bound_;
+    qwen3_5::AuxiliaryReplicas replicas_; // of the STQ input bases
     FrontendResources resources_;
     InstanceInfo info_;
     ExpertResidency expert_residency_ = ExpertResidency::Device;
@@ -283,15 +303,18 @@ private:
     std::optional<DSparkWeights> dspark_;
     std::optional<dflash2::Config> dflash2_config_;
     std::optional<dflash2::Operands> dflash2_;
+    std::optional<eagle3::Config> eagle3_config_;
+    std::optional<eagle3::Operands> eagle3_;
     std::unique_ptr<dspine::Model> dspine_;
 };
 
 // Whether the artifact's text component is Inkling 2, and whether it carries the vision tower, the
-// DSpark drafter and the DFlash2 drafter.
+// DSpark drafter, the DFlash2 drafter and the EAGLE-3 drafter.
 [[nodiscard]] bool is_inkling2(const artifact::Reader& reader);
 [[nodiscard]] bool has_vision(const artifact::Reader& reader);
 [[nodiscard]] bool has_dspark(const artifact::Reader& reader);
 [[nodiscard]] bool has_dflash2(const artifact::Reader& reader);
+[[nodiscard]] bool has_eagle3(const artifact::Reader& reader);
 
 [[nodiscard]] std::unique_ptr<Model> load_model(const artifact::Reader& reader,
                                                 const LoadOptions& options, DeviceContext& device,

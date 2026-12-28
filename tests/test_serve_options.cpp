@@ -240,6 +240,15 @@ int main() {
         failures += check(rejected, "server accepted an invalid --draft-confidence");
     }
     {
+        // Neutrino-2's EAGLE-3 head takes the floor of its drafts' probabilities.
+        const auto eagle3 =
+            parse({"ninfer-serve", "model.ninfer", "--spec", "eagle3", "--draft-min-p", "0.4"})
+                .speculative;
+        failures += check(eagle3.backend == ninfer::SpeculativeBackend::Eagle3 &&
+                              eagle3.draft_tokens == 0 && eagle3.draft_min_p == 0.4F,
+                          "server did not preserve --spec eagle3");
+    }
+    {
         // Hy4-Flash's DFly2 draft model: its block and its confidence head's floor.
         const auto dfly2 = parse({"ninfer-serve", "model.ninfer", "--spec", "dfly2",
                                   "--draft-confidence", "0.65"}).speculative;
@@ -349,6 +358,21 @@ int main() {
             (void)parse({"ninfer-serve", "model.ninfer", "--embedding-residency", "ram"});
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "server accepted an invalid embedding residency");
+    }
+    {
+        const auto model_io = [](const char* reads) {
+            return parse({"ninfer-serve", "model.ninfer", "--model-io", reads}).model_io;
+        };
+        bool rejected = false;
+        try {
+            (void)model_io("mmap");
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected && model_io("direct") == ninfer::ModelIo::Direct &&
+                              model_io("buffered") == ninfer::ModelIo::Buffered &&
+                              model_io("auto") == ninfer::ModelIo::Automatic &&
+                              parse({"ninfer-serve", "model.ninfer"}).model_io ==
+                                  ninfer::ModelIo::Automatic,
+                          "server did not keep how the model's files are read");
     }
     {
         const ninfer::KvHostTier off = parse({"ninfer-serve", "model.ninfer"}).kv_host_tier;
@@ -1274,6 +1298,11 @@ int main() {
                           disk.context_cache.disk_kv_capacity_bytes == (3ULL << 30U) &&
                           disk.context_cache.disk_kv_restore,
                       "disk tier options did not reach serving options");
+    failures += check(disk.context_cache.disk_kv_write &&
+                          !parse({"ninfer-serve", "model.ninfer", "--disk-kv-path", "/tmp/l3",
+                                  "--disk-kv-restore", "--no-disk-kv-write"})
+                               .context_cache.disk_kv_write,
+                      "--no-disk-kv-write did not reach serving options");
     failures += check(parse({"ninfer-serve", "model.ninfer", "--disk-kv-path", "/tmp/l3",
                              "--disk-kv-directstorage"})
                           .context_cache.disk_kv_directstorage,
@@ -1300,6 +1329,8 @@ int main() {
              {"--release-diverged-checkpoints", "--no-prefix-reuse"},
              {"--chat-template", ""},
              {"--disk-kv-restore"},
+             {"--no-disk-kv-write"},
+             {"--disk-kv-path", "/tmp/l3", "--no-disk-kv-write"},
              {"--disk-kv-directstorage"},
              {"--disk-kv-gib", "8"},
              {"--disk-kv-path", "/tmp/l3", "--disk-kv-gib", "0"},
@@ -1961,6 +1992,7 @@ int main() {
                                         "--min-p",
                                         "--memory-plan",
                                         "--mlp-a8-decode",
+                                        "--model-io",
                                         "--mtp-attention-window",
                                         "--model-id",
                                         "--mtp-experts-q4",

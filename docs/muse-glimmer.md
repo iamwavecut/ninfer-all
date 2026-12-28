@@ -4,19 +4,22 @@
 30-billion-parameter model that reads text, images and video (`MuseGlimmerForConditionalGeneration`,
 released on 2026-12-18 under Apache-2.0). NInfer runs it on one CUDA GPU from Meta's
 [NVFP4 checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4), its weights as
-stored, the text model of a [llama.cpp GGUF](#gguf-blocks) in its own blocks, the
+stored, the text model of a [llama.cpp GGUF](#gguf-blocks) in its own blocks, an
+[OrbitQuant calibration](#from-orbitquant) in STQ tiles, the
 [packed INT4 text checkpoint](#packed-int4), or a [BF16 checkpoint](#bf16-checkpoints) such as a
 fine-tune, quantised to NVFP4. The family has its executor (`src/models/muse_glimmer`) and Engine core
 (`src/runtime/engine/muse_glimmer_core`), with the Qwen3.5 frontend for tokenization, chat
 templates, output parsing and the serving protocols.
 
-Five artifacts carry the text model, the vision tower and the release's
+Seven artifacts carry the text model, the vision tower and the release's
 [DFlash2 drafter](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant):
 
 | Artifact | File | Bytes | Components |
 |---|---|---:|---|
 | [Muse Glimmer 1.5 30B NVFP4](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-NVFP4-NInfer-all) | `Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer` | 19,305,465,860 (17.98 GiB) | `text`, `vision`, `dflash2` |
 | [Muse Glimmer 1.5 30B Uncensored NVFP4](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-Uncensored-NVFP4-NInfer-all) | `Muse-Glimmer-1.5-30B-Uncensored-NVFP4-ninferall-v4.ninfer` | 19,308,251,140 (17.98 GiB) | `text`, `vision`, `dflash2`, `ablation` |
+| [Muse Glimmer 1.5 30B OrbitQuant STQ, 4 bits](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-4bit-NInfer-all) | `Muse-Glimmer-1.5-30B-OrbitQuant-STQ-4bit-ninferall-v4.ninfer` | 17,089,335,552 (15.92 GiB) | `text`, `vision`, `dflash2` |
+| [Muse Glimmer 1.5 30B OrbitQuant STQ, 3.3 bits](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-3.3bit-NInfer-all) | `Muse-Glimmer-1.5-30B-OrbitQuant-STQ-3.3bit-ninferall-v4.ninfer` | 14,497,648,896 (13.50 GiB) | `text`, `vision`, `dflash2` |
 | [Muse Glimmer 1.5 30B GSQ-RCO IQ3_XXS](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-NInfer-all) | `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_XXS-ninferall-v4.ninfer` | 16,247,476,992 (15.13 GiB) | `text`, `vision`, `dflash2` |
 | [Muse Glimmer 1.5 30B GSQ-RCO IQ2_S](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S-NInfer-all) | `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_S-ninferall-v4.ninfer` | 15,425,387,776 (14.37 GiB) | `text`, `vision`, `dflash2` |
 | [Muse Glimmer 1.5 30B GSQ-RCO IQ2_XS](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS-NInfer-all) | `Muse-Glimmer-1.5-30B-GSQ-RCO-IQ2_XS-ninferall-v4.ninfer` | 14,608,936,192 (13.61 GiB) | `text`, `vision`, `dflash2` |
@@ -27,6 +30,7 @@ The Uncensored artifact adds OpenUncensored's
 artifacts take their text model from ISTA-DASLab's
 [GGUFs](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF) of 3.00, 2.75 and 2.50 bits a weight
 ([IQ3_XXS](#gsq-rco-iq3_xxs), [IQ2_S and IQ2_XS](#gsq-rco-iq2_xs-and-iq2_s)), the tower and the drafter from Meta's release.
+The [OrbitQuant STQ](#orbitquant-stq) artifacts were calibrated from Meta's BF16 weights, tower and drafter included.
 
 ## Run
 
@@ -76,6 +80,10 @@ tokens (`configs/muse-glimmer.ini`) 1.90 GiB, and `--kv-dtype sk4v4` at 131,072 
   converts to the NVFP4 weights of the previous item, byte for byte, its factors as their
   multipliers; its Q8_0 token table stays in Q8_0. `--nvfp4-w4a16`, `--nvfp4-w4a8-int`, `--fast-prefill` and
   `--draft-gemv-order` do not apply to these matrices.
+- **STQ tiles.** An OrbitQuant artifact keeps its matrices in trellis tiles of 3 to 5 bits, a format per matrix. Each
+  product rotates its input and rounds it to INT8 with one scale a row; a block's query, key, value and gate share
+  that input, as do its MLP's gate and up. The rows of the token table are decoded and rotated back as they are
+  read, on the device or from mapped host memory. It runs on one device, and the NVFP4 options do not apply.
 - **Attention.** Prompt chunks run llama.cpp's tensor-core flash attention, each tile of query rows
   over the key blocks its rows see, and a kernel of its own applies the gate; decode runs a kernel of
   its own with the gate in its merge. When a prompt pass spans more than 4,096 live key slots,
@@ -83,6 +91,12 @@ tokens (`configs/muse-glimmer.ini`) 1.90 GiB, and `--kv-dtype sk4v4` at 131,072 
   This keeps a long run of similar values from overflowing a half sum before normalization.
   With `int8` KV on one GPU, long verifications of one sequence
   [share a key split across two query rows](#paired-int8-verification).
+- **Weight read-ahead.** On one GPU a decode call of up to two rows, or eight on a Blackwell card, reads the
+  weights its next kernels take into the L2 cache beside its stream
+  ([weight read-ahead](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#weight-read-ahead)): at a
+  block's start those of the attention output and of the MLP's gate and up, then those of the MLP's down and of
+  the next block's queries, keys, values and gate. Of an STQ or NVFP4 matrix that the cache does not hold it reads
+  the first rows. A card whose L2 cache is under 16 MiB, such as the RTX 3090, reads nothing ahead.
 - **KV cache.** The sliding blocks keep a ring of their window, a round's drafts and 64 positions
   more per sequence in F16. The full-attention blocks keep every position in F16 or in a `--kv-dtype` format
   ([below](#kv-cache)).
@@ -658,6 +672,8 @@ with the same tokens for a seed, a thinking budget, plain, strict and forced too
 twice (the same tokens from the prepared-image cache), a video and the Uncensored artifact.
 
 ## Measurements
+
+For the current release in its default settings, see [Muse Glimmer on each GPU](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#muse-glimmer-15-30b).
 
 For one request, compare [document summaries](#document-summaries) or [code, arithmetic and stories](#drafting).
 For a longer reply, see [arithmetic on one RTX 3090](#arithmetic-on-one-rtx-3090).
@@ -1276,6 +1292,86 @@ read 1–4% slower.
 1.9446 for IQ2_S. The engine gave 2.1163 and 1.9457 on the RTX 4090, and 2.1120 and 1.9506 on the RTX 3060: up to 0.006
 from it. IQ3_XXS came within 0.0003 on another passage.
 
+### OrbitQuant STQ
+
+Two [OrbitQuant](https://github.com/iamwavecut/OrbitQuant) artifacts hold every matrix of the text model, the
+vision tower and the drafter in [STQ trellis tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles),
+calibrated on Meta's BF16 weights. Each matrix reads its input rotated and rounded to INT8.
+
+| Artifact | MLPs | Queries, attention outputs | Keys, values, token table, head, tower | Drafter |
+|---|---|---|---|---|
+| 3.3 bits a weight in the text model | 3 bits | 4 bits | 5 bits | 3 bits |
+| 4 bits | 4 bits | 4 bits | 5 bits | 3 bits |
+
+**Accuracy.** KL divergence from the BF16 model on 108 answers that the model wrote (127,849 tokens, contexts of up to
+8,680), December 27, 2026, in PyTorch with each version's own weights. The STQ rows include their INT8 inputs; the other
+versions ran with BF16 inputs. The STQ matrices were calibrated on other answers of the same model, which favours them
+here. Meta's NVFP4 has a loss of 0.4952 nats a token on these answers, below the original's 0.5242, so their provider probably served
+NVFP4. Sizes are those of the text model alone:
+
+| Version | Text model | KL | Same first choice |
+|---|---:|---:|---:|
+| Unsloth UD-IQ2_XXS | 10.7 GB | 0.0770 | 91.3 % |
+| GSQ-RCO IQ2_XS | 11.0 GB | 0.1898 | 86.4 % |
+| Unsloth UD-IQ2_XS | 11.5 GB | 0.0555 | 92.5 % |
+| **OrbitQuant STQ, 3.3 bits** | **11.7 GB** | **0.0352** | **94.4 %** |
+| GSQ-RCO IQ3_XXS | 12.6 GB | 0.1042 | 90.1 % |
+| Unsloth UD-IQ3_XXS | 13.1 GB | 0.0375 | 93.8 % |
+| GSQ-RCO IQ3_S | 13.4 GB | 0.0642 | 92.2 % |
+| Unsloth UD-Q3_K_XL | 14.1 GB | 0.0256 | 94.9 % |
+| **OrbitQuant STQ, 4 bits** | **14.3 GB** | **0.0112** | **96.7 %** |
+| Unsloth UD-Q4_K_XL | 15.7 GB | 0.0426 | 93.4 % |
+| Meta's NVFP4 | 16.4 GB | 0.0288 | 94.6 % |
+
+No other version in the table is both smaller and closer to the original than either of the two. On 81,920 tokens of other
+text (WikiText, a novel, Chinese Wikipedia, C++) the KL is 0.0575 with 3.3 bits, 0.0173 with 4 and 0.0350 for the NVFP4
+checkpoint, with 91.6 %, 95.2 % and 93.2 % of the first choices the original's; the GGUFs were not measured there. NInfer
+gives the answers a loss of 0.5498 and 0.5315 nats a token, PyTorch 0.5497 and 0.5311, and the original 0.5242. No task
+benchmark was run.
+
+**The other parts.** On hidden states of 54 held-out texts the 3-bit drafter has 4.10 of its drafts accepted a round,
+as the BF16 original has, and Meta's NVFP4 drafter 3.96. The tower's output has a cosine similarity of 0.981 to the BF16
+tower's on our test pictures, Meta's NVFP4 tower 0.963.
+
+**Speed.** An RTX 4090 at its default 450 W (PCIe 4.0 x16, driver 620.70.06), `ninfer-serve` with 65,536 tokens of
+context, no `--vision` and greedy requests with 256 new tokens, the slower of two runs, December 28, 2026:
+
+| Build | Drafts | GPU memory | First token, 4,226 tokens | Prompt tok/s | Decode tok/s | First token, 64,130 tokens | Prompt tok/s | Decode tok/s | Story, tok/s | Code, tok/s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| STQ, 3.3 bits | default | 14.9 GiB | 0.86 s | 4,926 | 157.1 | 13.7 s | 4,682 | 86.8 | 107.0 | 182.5 |
+| STQ, 3.3 bits | none | 13.3 GiB | 0.86 s | 4,891 | 78.6 | 13.7 s | 4,683 | 70.2 | 80.3 | 80.3 |
+| STQ, 4 bits | default | 17.3 GiB | 0.86 s | 4,906 | 127.8 | 13.6 s | 4,704 | 82.2 | 110.5 | 171.0 |
+| STQ, 4 bits | none | 15.7 GiB | 0.87 s | 4,851 | 65.8 | 13.7 s | 4,691 | 60.0 | 66.7 | 66.7 |
+| NVFP4 | default | 19.0 GiB | 1.74 s | 2,430 | 119.0 | 25.6 s | 2,509 | 86.6 | 94.5 | 176.1 |
+| NVFP4 | none | 17.1 GiB | 1.76 s | 2,406 | 58.7 | 25.6 s | 2,503 | 54.7 | 58.7 | 58.7 |
+| GSQ-RCO IQ3_XXS | default | 13.7 GiB | 1.21 s | 3,506 | 158.5 | 18.7 s | 3,432 | 102.8 | 122.6 | 185.9 |
+| GSQ-RCO IQ3_XXS | none | 11.8 GiB | 1.20 s | 3,519 | 78.9 | 18.7 s | 3,434 | 71.0 | 81.0 | 81.0 |
+
+STQ reads prompts fastest by default; NVFP4 reads as fast with [`--prefill-cublas`](#nvfp4-prompts-through-cublas), which is lossy.
+Without drafts the 4-bit build writes 10 to 14 % faster than NVFP4 and 16 to 18 % more slowly than IQ3_XXS, whose text model is 12 % smaller;
+the 3.3-bit build writes 28 to 37 % faster than NVFP4 and about 1 % more slowly than IQ3_XXS. With drafts each build writes a text of its own
+and accepts another share of the drafts: the 4-bit build is between 5 % slower and 17 % faster than NVFP4 and 8 to 20 % slower than IQ3_XXS,
+the 3.3-bit one 1 to 16 % slower than IQ3_XXS, which is the fastest after 64,130 tokens.
+Images add 1.3 GiB to the 4-bit build at 65,536 tokens (18.6 GiB).
+
+**Other cards.** The 4-bit build with 16,384 tokens of context, one greedy request at a time, December 27 and 28, 2026:
+
+| Card | Drafts | Story, tok/s | Code, tok/s | After 4,000 tokens, tok/s | Prompt tok/s |
+|---|---|---:|---:|---:|---:|
+| RTX 5090 (575 W) | default | 239.4 | 285.7 | 501.4 | 6,349 |
+| RTX 5090 (575 W) | none | 114.4 | 114.2 | 110.8 | 6,135 |
+| RTX 3090 (350 W) | default | 82.4 | 101.9 | 164.1 | 1,603 |
+| RTX 3090 (350 W) | none | 38.5 | 37.1 | 35.5 | 1,548 |
+
+The RTX 3090 ran at its temperature limit, below its usual clock. Without drafts 2, 4 and 8 requests at once wrote 228, 441 and 823 tok/s together on the RTX 5090,
+and 2 and 4 wrote 71 and 136 on the RTX 3090.
+
+**16 GB cards.** The 3.3-bit build with images and default drafts serves 131,072 tokens in 15.0 GiB with
+`--embedding-residency host` ([`muse-glimmer-stq.ini`](https://github.com/iamwavecut/ninfer-all/blob/master/configs/muse-glimmer-stq.ini)):
+the token table is read from host memory, and the tower's blocks are streamed from it. Without that option the same context runs without drafts.
+At 65,536 tokens the tower stays on the card. Measured on the RTX 4090 with all but 16,076 MiB of its memory taken; the first
+token after 64,130 tokens came in 14.3 s, and decode ran at 79.7 tok/s.
+
 ## Loyal Puli 1.5
 
 Based on Loyal Puli 1.5 by [Loyal](https://loyal.ai). WaveCut makes two text-only NInfer v4 conversions.
@@ -1516,6 +1612,21 @@ recipe moves those whole rows back to the release's order, which changes no bloc
 norms of a layer are FP32 gains 1 + w in the GGUF already. The head and the token table gain 64
 zero rows. The recipe checks the GGUF's metadata against the release's config and refuses a GGUF
 with learned query or key norms or with tensors it would leave out.
+
+### From OrbitQuant
+
+The matrices of an [OrbitQuant](https://github.com/iamwavecut/OrbitQuant) calibration take the place of Meta's
+NVFP4 words ([names and layout of the folder](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#stq-matrices-from-an-orbitquant-calibration)):
+
+```bash
+python3.11 -m tools.convert --model Muse-Glimmer-1.5-30B-NVFP4 --recipe muse_glimmer_nvfp4 --device cpu \
+  --source orbitquant=Muse-Glimmer-1.5-30B-orbitquant \
+  --source dflash2=Muse-Glimmer-1.5-30B-NVFP4-assistant \
+  --components text,vision,dflash2 --name Muse-Glimmer-1.5-30B-OrbitQuant-STQ-3.3bit \
+  --out Muse-Glimmer-1.5-30B-OrbitQuant-STQ-3.3bit-ninferall-v4.ninfer
+```
+
+Such an artifact runs on one device, because the rotation mixes all columns that `--tensor-parallel` would divide.
 
 ### BF16 checkpoints
 

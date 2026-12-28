@@ -139,6 +139,9 @@ public:
     // that are streamed.
     [[nodiscard]] std::optional<RpbhUse> input_basis(const std::string& name,
                                                      const std::string& input, std::uint64_t width);
+    // The basis that the rows of token table `name` leave, `width` values wide: its Use
+    // text/token_row, which only an STQ table has.
+    [[nodiscard]] std::optional<RpbhUse> table_basis(const std::string& name, std::uint64_t width);
 
     // Requests that every stored object behind a parameter be materialized in `target` instead
     // (see artifact/transcode.h). Returns false, leaving the objects alone, when they already
@@ -186,7 +189,8 @@ private:
     std::map<std::string, WeightId, std::less<>> columns_;
     // The tables of the RPBH input bases by object and format, and the pairs of permutation and
     // signs whose values were checked.
-    std::map<std::pair<std::string, QType>, WeightId> tables_;
+    std::map<std::pair<std::string, QType>, WeightId> tables_;         // by object
+    std::map<std::pair<std::string, QType>, WeightId> table_contents_; // by values and shape
     std::set<std::pair<std::size_t, std::size_t>> checked_rotations_;
     std::map<std::string, WeightId, std::less<>> gather_pieces_;
     PolicyTally tally_;

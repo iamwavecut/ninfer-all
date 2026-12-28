@@ -1,5 +1,6 @@
 #pragma once
 
+#include "artifact/file_io.h"
 #include "artifact/framing.h"
 #include "artifact/schema.h"
 #include "core/weight_view.h"
@@ -23,6 +24,13 @@ struct ReadSegment {
 // the binder reads and NVFP4 divisors are the files' either way.
 enum class WeightValues : std::uint8_t { Stored, Zero };
 
+// How a Reader takes the weights from its files: their values, and the reads of the blocks that
+// hold them.
+struct WeightSource {
+    WeightValues values = WeightValues::Stored;
+    BlockReads blocks   = BlockReads::Automatic;
+};
+
 // Shares an immutable directory and owns its lazily opened files. Runtime views borrow
 // materialized storage, never this Reader. Encodings are interpreted only for requested objects.
 //
@@ -34,7 +42,7 @@ class Reader {
 public:
     explicit Reader(const std::filesystem::path& path,
                     std::span<const std::filesystem::path> overlays = {},
-                    WeightValues weights                            = WeightValues::Stored);
+                    WeightSource weights                            = {});
     ~Reader();
     Reader(Reader&&) noexcept;
     Reader& operator=(Reader&&) noexcept;
@@ -46,7 +54,7 @@ public:
     // The base artifact's own identity, whatever overlays are attached.
     [[nodiscard]] const ArtifactId& base_artifact_id() const noexcept;
     [[nodiscard]] std::uint64_t file_bytes() const noexcept;
-    [[nodiscard]] WeightValues weights() const noexcept;
+    [[nodiscard]] WeightSource weights() const noexcept;
     [[nodiscard]] ObjectHandle find(std::string_view id) const;
     [[nodiscard]] const WeightGeometry& geometry(ObjectHandle handle) const;
     void validate_object(ObjectHandle handle) const;
@@ -66,8 +74,8 @@ public:
     [[nodiscard]] std::vector<std::byte> read_object(ObjectHandle handle) const;
     [[nodiscard]] std::size_t read_upload(std::size_t file_index, std::uint64_t file_offset,
                                           std::span<std::byte> destination) const;
-    [[nodiscard]] std::size_t read_direct(std::size_t file_index, std::uint64_t file_offset,
-                                          std::span<std::byte> destination) const;
+    [[nodiscard]] std::size_t read_block(std::size_t file_index, std::uint64_t file_offset,
+                                         std::span<std::byte> destination) const;
 
 private:
     const StorageExtent* extent(std::uint64_t offset) const;

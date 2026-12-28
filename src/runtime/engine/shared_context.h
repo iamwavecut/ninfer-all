@@ -14,6 +14,8 @@
 
 #include "ninfer/request.h"
 
+#include "runtime/engine/cache_ranks.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <optional>
@@ -23,12 +25,12 @@ namespace ninfer::runtime {
 // The bytes sequence `s` holds of the shared room with `positions` of its own: those its caches are
 // backed to, and while a request runs on it, those of the request's grant (`grant(request)`).
 template <class Executor, class Slots, class Grant>
-[[nodiscard]] std::uint64_t shared_context_held(const Executor& executor, const Slots& slots,
-                                                std::uint32_t s, std::uint32_t positions,
-                                                Grant&& grant) {
-    positions = std::max(positions, executor.backed_positions(s));
+[[nodiscard]] std::uint64_t shared_context_held(const CacheRank<Executor>& caches,
+                                                const Slots& slots, std::uint32_t s,
+                                                std::uint32_t positions, Grant&& grant) {
+    positions = std::max(positions, caches.backed_positions(s));
     if (slots[s].request) { positions = std::max(positions, grant(*slots[s].request)); }
-    return executor.context_bytes(positions);
+    return caches.context_bytes(positions);
 }
 
 // Whether sequence `s` can hold `positions` beside the running requests' grants, the idle
@@ -37,14 +39,20 @@ template <class Executor, class Slots, class Grant>
 template <class Executor, class Slots, class Grant>
 [[nodiscard]] bool shared_context_fits(const Executor& executor, const Slots& slots,
                                        std::uint32_t s, std::uint32_t positions, Grant&& grant) {
-    const std::uint64_t room = executor.shared_bytes();
-    if (room == 0) { return true; }
     if (slots[s].request) { positions = std::max(positions, grant(*slots[s].request)); }
-    std::uint64_t held = executor.context_bytes(positions);
-    for (std::uint32_t t = 0; t < slots.size(); ++t) {
-        if (t != s && slots[t].request) { held += shared_context_held(executor, slots, t, 0, grant); }
+    for (std::size_t rank = 0; rank < CacheRank<Executor>::count(executor); ++rank) {
+        const CacheRank<Executor> caches{executor, rank};
+        const std::uint64_t room = caches.shared_bytes();
+        if (room == 0) { continue; }
+        std::uint64_t held = caches.context_bytes(positions);
+        for (std::uint32_t t = 0; t < slots.size(); ++t) {
+            if (t != s && slots[t].request) {
+                held += shared_context_held(caches, slots, t, 0, grant);
+            }
+        }
+        if (held > room) { return false; }
     }
-    return held <= room;
+    return true;
 }
 
 // Gives sequence `s` room for its first `positions` positions, taking it from the idle sequences,
@@ -54,22 +62,27 @@ template <class Executor, class Slots, class Grant>
 template <class Executor, class Slots, class Grant, class Release>
 void hold_shared_context(const Executor& executor, const Slots& slots, std::uint32_t s,
                          std::uint32_t positions, Grant&& grant, Release&& release) {
-    const std::uint64_t room = executor.shared_bytes();
-    if (room == 0) { return; }
-    for (;;) {
-        std::uint64_t held = shared_context_held(executor, slots, s, positions, grant);
+    for (std::size_t rank = 0; rank < CacheRank<Executor>::count(executor);) {
+        const CacheRank<Executor> caches{executor, rank};
+        const std::uint64_t room = caches.shared_bytes();
+        if (room == 0) {
+            ++rank;
+            continue;
+        }
+        std::uint64_t held = shared_context_held(caches, slots, s, positions, grant);
         std::optional<std::uint32_t> victim;
         for (std::uint32_t t = 0; t < slots.size(); ++t) {
             if (t == s) { continue; }
-            const std::uint64_t bytes = shared_context_held(executor, slots, t, 0, grant);
+            const std::uint64_t bytes = shared_context_held(caches, slots, t, 0, grant);
             held += bytes;
             if (slots[t].request || bytes == 0) { continue; }
             if (!victim || slots[t].last_used < slots[*victim].last_used) { victim = t; }
         }
-        if (held <= room) { return; }
-        if (!victim && !slots[s].request && executor.backed_positions(s) > positions) {
-            victim = s;
+        if (held <= room) {
+            ++rank;
+            continue;
         }
+        if (!victim && !slots[s].request && caches.backed_positions(s) > positions) { victim = s; }
         if (!victim) {
             throw RequestError(RequestErrorKind::Overloaded,
                                "the sequences' shared attention caches have no room left");

@@ -15,6 +15,9 @@ ninfer_add_test(ninfer_direction_test
   LIBRARIES ninfer_model_runtime)
 set_tests_properties(ninfer_direction_test PROPERTIES SKIP_RETURN_CODE 77)
 ninfer_op_oracle_options(ninfer_direction_test)
+ninfer_add_op_test(ninfer_stq_products_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/models/test_stq_products.cpp"
+  LIBRARIES ninfer_model_runtime)
 include(models/mistral5/tests.cmake)
 include(models/inkling2/tests.cmake)
 include(models/deepseek_v41/tests.cmake)
@@ -22,6 +25,7 @@ include(models/hy4_flash/tests.cmake)
 include(models/dexter/tests.cmake)
 include(models/dspine/tests.cmake)
 include(models/dflash/tests.cmake)
+include(models/eagle3/tests.cmake)
 include(models/muse_glimmer/tests.cmake)
 include(ops/tests.cmake)
 

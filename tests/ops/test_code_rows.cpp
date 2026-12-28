@@ -1,9 +1,14 @@
 // Products over the TCQ and NF rows of Neutrino-2 and the rotation of their inputs, against FP64
 // (or exact integer) oracles that decode the stored bytes on their own:
 // ops/rotation/hadamard_mix.h, ops/moe_experts/tcq_rows.h, ops/linear/nf/nf_rows.h and
-// ops/linear/nf/rotated_table.h at the model's shapes. A TCQ value has the oracle's bits on every
-// route, for a call and for its first columns alone.
+// ops/linear/nf/rotated_table.h at the model's shapes, and ops::linear over NF rows in the plain
+// basis (ops/linear/nf/nf_linear.h). A TCQ value has the oracle's bits on every route, for a call
+// and for its first columns alone.
 #include "ops/common/device_route.h"
+#include "core/arena.h"
+#include "core/weight_view.h"
+#include "ninfer/ops/linear.h"
+#include "ninfer/ops/linear_policy.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/nf/nf_rows.h"
 #include "ops/linear/nf/rotated_table.h"
@@ -424,10 +429,12 @@ int expert_case(std::mt19937& rng, const ExpertCase& c) {
         cores = ops::tcq_rows_route(1) == ops::TcqRowsRoute::Mma;
     }
     if (cores) {
-        same(product(c.tokens, "mma", false), "the route mma");
-        same(product(part, "mma", false), "the route mma of the first tokens");
+        for (const std::string route : {"octets", "mma"}) {
+            same(product(c.tokens, route, false), "the route " + route);
+            same(product(part, route, false), "the route " + route + " of the first tokens");
+        }
     }
-    std::cout << c.name << ": " << (cores ? "two routes" : "one route") << ", " << failures
+    std::cout << c.name << ": " << (cores ? "three routes" : "one route") << ", " << failures
               << " failures\n";
     return failures;
 }
@@ -448,9 +455,9 @@ int matrix_case(std::mt19937& rng, QType format, int columns) {
     constexpr int kStride = kRows + 20;
     int failures          = 0;
     std::vector<float> first;
-    for (const std::string route : {"simt", "mma"}) {
-        const ops::DeviceRouteForce force("moe_tcq_rows", route);
-        const ops::SplitRows split = ops::tcq_input_at(area.p, columns, kK, columns);
+    for (const ops::TcqRowsRoute route :
+         {ops::TcqRowsRoute::Simt, ops::tcq_matrix_route(columns)}) {
+        const ops::SplitRows split = ops::tcq_input_at(area.p, columns, kK, route);
         ops::hadamard_mix_split(static_cast<const float*>(d_x.p), columns, basis.device, split,
                                 nullptr);
         const DeviceBuffer out =
@@ -477,7 +484,7 @@ int matrix_case(std::mt19937& rng, QType format, int columns) {
             }
             failures += expect(name, error, 5e-4);
         } else if (std::memcmp(got.data(), first.data(), got.size() * sizeof(float)) != 0) {
-            std::cerr << name << ": the route " << route << " differs\n";
+            std::cerr << name << ": the routes differ\n";
             ++failures;
         }
     }
@@ -576,6 +583,110 @@ int nf_case(std::mt19937& rng, int k, int blocks, int columns) {
 }
 
 // A token table of four parts in a random order of tokens.
+// ops::linear and ops::linear_together over plain NF matrices of one BF16 input: an FP32 out, a
+// BF16 one, and one whose rows start inside a wider out.
+int linear_case(std::mt19937& rng, int k, int columns) {
+    const std::string name = "linear over NF rows of " + std::to_string(k) + " values, " +
+                             std::to_string(columns) + " columns";
+    auto x                 = random_inputs(rng, columns, k);
+    std::vector<std::uint16_t> words;
+    for (float& v : x) {
+        std::uint32_t bits = std::bit_cast<std::uint32_t>(v) & 0xFFFF0000U;
+        v                  = std::bit_cast<float>(bits);
+        words.push_back(std::uint16_t(bits >> 16));
+    }
+    const DeviceBuffer d_x = to_device(words);
+    const Tensor input(d_x.p, DType::BF16, {k, columns});
+
+    struct Case {
+        QType format;
+        int rows, row, stride;
+        DType dtype;
+    };
+
+    const Case cases[] = {{QType::NF4_G128_FP16, 200, 0, 200, DType::FP32},
+                          {QType::NF5_G64_FP16, 129, 0, 129, DType::BF16},
+                          {QType::NF3_G128_FP16, 70, 11, 90, DType::FP32},
+                          {QType::NF4_G128_FP16, 33, 2, 40, DType::BF16}};
+    std::vector<Rows> matrices;
+    std::vector<DeviceRows> stored;
+    std::vector<Weight> weights;
+    std::vector<DeviceBuffer> outs;
+    std::vector<Tensor> tensors;
+    std::size_t bytes = 0;
+    for (const Case& c : cases) {
+        matrices.push_back(random_rows(rng, c.format, c.rows, k));
+        stored.emplace_back(matrices.back());
+        Weight w{};
+        w.qtype = c.format, w.layout = QuantLayout::CodeRows, w.ndim = 2;
+        w.qdata = stored.back().codes.p, w.scales = stored.back().scales.p;
+        w.payload = w.qdata, w.payload_bytes = stored.back().codes.bytes;
+        w.shape[0] = w.padded_shape[0] = w.n = c.rows;
+        w.shape[1] = w.padded_shape[1] = w.k = k;
+        weights.push_back(w);
+        const std::size_t cells = std::size_t(columns) * std::size_t(c.stride);
+        outs.push_back(c.dtype == DType::FP32
+                           ? to_device(std::vector<float>(cells, kSentinel))
+                           : to_device(std::vector<std::uint16_t>(cells, 0x4640))); // 12288
+        tensors.emplace_back(outs.back().p, c.dtype,
+                             std::initializer_list<std::int32_t>{c.stride, columns});
+        bytes = std::max(bytes, ops::linear_workspace_capacity_bytes(
+                                    c.format, c.rows, k, ops::LinearPolicy::A16Only, 1, columns));
+    }
+    WorkspaceArena workspace(bytes);
+    int failures = 0;
+    std::vector<std::vector<float>> alone;
+    const auto read = [&](std::size_t i) {
+        const std::size_t cells = std::size_t(columns) * std::size_t(cases[i].stride);
+        if (cases[i].dtype == DType::FP32) { return from_device<float>(outs[i].p, cells); }
+        std::vector<float> values;
+        for (const std::uint16_t v : from_device<std::uint16_t>(outs[i].p, cells)) {
+            values.push_back(std::bit_cast<float>(std::uint32_t(v) << 16));
+        }
+        return values;
+    };
+    for (std::size_t i = 0; i < 2; ++i) {
+        ops::linear(input, weights[i], tensors[i], ops::LinearPolicy::A16Only, workspace, nullptr);
+        cuda_synchronize();
+        alone.push_back(read(i));
+    }
+    std::vector<ops::LinearInto> list;
+    for (std::size_t i = 0; i < weights.size(); ++i) {
+        ops::LinearInto into{};
+        into.weight = &weights[i], into.out = &tensors[i], into.row = cases[i].row;
+        into.policy = ops::LinearPolicy::A16Only;
+        list.push_back(into);
+    }
+    ops::linear_together(input, list, workspace, nullptr);
+    cuda_synchronize();
+    for (std::size_t i = 0; i < weights.size(); ++i) {
+        const Case& c  = cases[i];
+        const auto got = read(i);
+        if (i < alone.size() && got != alone[i]) {
+            std::cerr << name << ": matrix " << i << " differs from its product alone\n";
+            ++failures;
+        }
+        const float untouched = c.dtype == DType::FP32 ? kSentinel : 12288.0F;
+        Error error;
+        for (int t = 0; t < columns; t += 1 + columns / 6) {
+            const auto in = column(x, t, k);
+            for (int r = 0; r < c.stride; ++r) {
+                const float value = got[std::size_t(t) * std::size_t(c.stride) + std::size_t(r)];
+                if (r < c.row || r >= c.row + c.rows) {
+                    failures += value != untouched;
+                } else if (r % 5 == 0) {
+                    const auto w = nf_row(matrices[i], r - c.row);
+                    error.add(value, std::inner_product(w.begin(), w.end(), in.begin(), 0.0));
+                }
+            }
+        }
+        // A BF16 out, and wider calls' BF16 weights, round to eight bits.
+        const bool rounded = c.dtype == DType::BF16 || columns > 64;
+        failures += expect(name + ", matrix " + std::to_string(i), error, rounded ? 4e-3 : 1e-5);
+    }
+    return failures;
+}
+
 int table_case(std::mt19937& rng) {
     constexpr int kK = 2304, kPlain = 5, kGap = 11;
     const Basis basis  = make_basis(rng, kK, 9);
@@ -701,9 +812,16 @@ int main() {
         };
         for (const auto& c : cases) { failures += expert_case(rng, c); }
         failures += matrix_case(rng, QType::TCQ2_ROW_FP16, 1);
+        failures += matrix_case(rng, QType::TCQ1_ROW_FP16, 5);
         failures += matrix_case(rng, QType::TCQ1_75_ROW_FP16, 70);
-        for (const int columns : {1, 2, 7, 16}) { failures += nf_case(rng, 2304, 9, columns); }
+        for (const int columns : {1, 2, 3, 4, 7, 16}) {
+            failures += nf_case(rng, 2304, 9, columns);
+        }
         failures += nf_case(rng, 3072, 3, 3);
+        for (const int columns : {1, 5, 40, 64, 65, 200}) {
+            failures += linear_case(rng, 2304, columns);
+        }
+        failures += linear_case(rng, 3072, 3) + linear_case(rng, 9216, 2);
         failures += table_case(rng);
         failures += low_rank_case(rng, 3072, 32, 70);
         failures += low_rank_case(rng, 100, 64, 3);

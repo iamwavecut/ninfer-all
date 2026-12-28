@@ -165,6 +165,8 @@ struct LoadOptions {
             return "dspine";
         case SpeculativeBackend::DFly2:
             return "dfly2";
+        case SpeculativeBackend::Eagle3:
+            return "eagle3";
         }
         return {};
     }

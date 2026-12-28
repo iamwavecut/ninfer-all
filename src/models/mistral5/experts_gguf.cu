@@ -48,7 +48,7 @@ template <class T>
 __global__ void activate_kernel(const T* in, B* out, std::int64_t values) {
     for (std::int64_t i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < values;
          i += std::int64_t(gridDim.x) * blockDim.x) {
-        out[i] = __float2bfloat16_rn(expert_relu2(float(in[i])));
+        out[i] = __float2bfloat16_rn(clamped_relu2(float(in[i])));
     }
 }
 

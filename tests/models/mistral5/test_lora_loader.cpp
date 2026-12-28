@@ -10,6 +10,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <variant>
@@ -200,6 +202,61 @@ int main() {
                           std::abs(two.edits.factors[two.edits.sites[0][0].first + 3] - 256.0F) <
                               1e-3F,
                       "two adapters: both adapters' directions at a site, owned by each");
+
+    // PP2 keeps the global adapter identities but compacts each rank's sites and direction rows.
+    auto staged = model();
+    const std::array<std::uint32_t, 2> counts{1, 3};
+    staged.stages                   = ninfer::StagePlan::from_layer_counts(4, counts);
+    auto staged_edits               = two.edits;
+    staged_edits.sites[2][1].routed = 2;
+    const m::Lora first             = m::pipeline_view(staged_edits, staged, 0);
+    const m::Lora second            = m::pipeline_view(staged_edits, staged, 1);
+    failures += check(first.adapters == 2 && second.adapters == 2 && first.sites.size() == 1 &&
+                          second.sites.size() == 3,
+                      "pipeline views retain adapter ids and rank-local layer counts");
+    failures +=
+        check(first.factors == std::vector<float>(staged_edits.factors.begin(),
+                                                  staged_edits.factors.begin() + 6) &&
+                  second.factors == std::vector<float>(staged_edits.factors.begin() + 6,
+                                                       staged_edits.factors.end()) &&
+                  first.owners == std::vector<std::int32_t>(staged_edits.owners.begin(),
+                                                            staged_edits.owners.begin() + 6) &&
+                  second.owners == std::vector<std::int32_t>(staged_edits.owners.begin() + 6,
+                                                             staged_edits.owners.end()),
+              "pipeline views preserve factors and adapter owners in site order");
+    failures += check(
+        first.directions == std::vector<float>(staged_edits.directions.begin(),
+                                               staged_edits.directions.begin() + 6 * kHidden) &&
+            second.directions == std::vector<float>(staged_edits.directions.begin() + 6 * kHidden,
+                                                    staged_edits.directions.end()),
+        "pipeline views copy exactly the directions owned by each stage");
+    failures += check(first.sites[0][0].first == 0 && first.sites[0][0].count == 6 &&
+                          first.sites[0][1].count == 0 && second.sites[0][1].first == 0 &&
+                          second.sites[0][1].count == 6 && second.sites[1][1].first == 6 &&
+                          second.sites[1][1].count == 4 && second.sites[1][1].routed == 2 &&
+                          second.sites[2][0].count == 0 && second.sites[2][1].count == 0,
+                      "pipeline views rebase site offsets and preserve empty and routed sites");
+
+    bool refused = false;
+    try {
+        (void)m::pipeline_view(staged_edits, staged, 2);
+    } catch (const std::out_of_range&) { refused = true; }
+    failures += check(refused, "pipeline views reject a rank outside the stage plan");
+    auto malformed = staged_edits;
+    malformed.directions.pop_back();
+    refused = false;
+    try {
+        (void)m::pipeline_view(malformed, staged, 0);
+    } catch (const std::invalid_argument&) { refused = true; }
+    failures += check(refused, "pipeline views reject inconsistent direction storage");
+    auto bad_site              = staged_edits;
+    bad_site.sites[0][0].first = static_cast<std::uint32_t>(bad_site.factors.size());
+    bad_site.sites[0][0].count = 1;
+    refused                    = false;
+    try {
+        (void)m::pipeline_view(bad_site, staged, 0);
+    } catch (const std::invalid_argument&) { refused = true; }
+    failures += check(refused, "pipeline views reject a site outside its direction rows");
 
     Gguf routed = adapter();
     add_site(routed, "blk.1.ffn_down_exps.weight", 512, 1, orthogonal_rows(1, 1.0F));

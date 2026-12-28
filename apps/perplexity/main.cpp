@@ -16,6 +16,7 @@
 #include "product/tensor_split_options.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
+#include "product/model_io_options.h"
 #include "product/rope_yarn_options.h"
 #include "product/prompt_route_options.h"
 #include "product/steering_options.h"
@@ -98,6 +99,7 @@ struct Options {
     bool embedding_q4                   = false;
     bool embedding_q6                   = false;
     ninfer::EmbeddingResidency embedding_residency = ninfer::EmbeddingResidency::Device;
+    ninfer::ModelIo model_io                       = ninfer::ModelIo::Automatic;
     // LoRA adapters (at their scales) and control vectors the scored model runs with.
     ninfer::product::SteeringFlags steering;
     // --iq1m-experts and --bos-expert-guard (scoring computes every row, so the prefill tail does
@@ -161,7 +163,7 @@ std::string usage_text() {
            "       [--qsa-indexer-dtype fp32|bf16|int8|fp8_e4m3] [--output <directory>]\n"
            "       [--lm-head-q4|--lm-head-q6] [--embedding-q4|--embedding-q6] [--mtp-experts-q4] "
            "[--gdn-state-fp16]\n"
-           "       [--embedding-residency device|host]\n"
+           "       [--embedding-residency device|host] [--model-io auto|direct|buffered]\n"
            "       [--lora FNAME[,...]] [--lora-scaled FNAME:SCALE[,...]]\n"
            "       [--control-vector FNAME[,...]] [--control-vector-scaled FNAME:SCALE[,...]]\n"
            "       [--control-vector-layer-range START END]   (Qwen3.5-core models)\n"
@@ -309,6 +311,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                    [&](bool on) { out.embedding_q4 = on; })) {
         } else if (ninfer::product::switch_option(option, "embedding-q6",
                                                    [&](bool on) { out.embedding_q6 = on; })) {
+        } else if (option == "--model-io") {
+            out.model_io = ninfer::product::parse_model_io(value("--model-io"));
         } else if (option == "--embedding-residency") {
             const std::string residency(value("--embedding-residency"));
             if (residency == "device") {
@@ -319,9 +323,9 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 throw std::invalid_argument("--embedding-residency must be device or host");
             }
         } else if (ninfer::product::switch_option(option, "mtp-experts-q4",
-                                                   [&](bool on) { out.mtp_experts_q4 = on; })) {
+                                                  [&](bool on) { out.mtp_experts_q4 = on; })) {
         } else if (ninfer::product::switch_option(option, "gdn-state-fp16",
-                                                   [&](bool on) { out.gdn_state_fp16 = on; })) {
+                                                  [&](bool on) { out.gdn_state_fp16 = on; })) {
         } else if (option == "--devices") {
             const std::string list(value("--devices"));
             std::size_t begin = 0;
@@ -332,7 +336,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 begin = end + 1;
             }
         } else if (ninfer::product::switch_option(option, "tensor-parallel",
-                                                   [&](bool on) { out.tensor_parallel = on; })) {
+                                                  [&](bool on) { out.tensor_parallel = on; })) {
         } else if (option == "--tensor-split") {
             out.tensor_split = ninfer::product::parse_tensor_split(value("--tensor-split"));
         } else if (option == "--tensor-attention") {
@@ -348,7 +352,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             out.tensor_parallel_prompt_partials = ninfer::product::parse_tensor_parallel_partials(
                 value("--tensor-parallel-prompt-partials"));
         } else if (ninfer::product::switch_option(option, "invariant-attention",
-                                                   [&](bool on) { out.invariant_attention = on; })) {
+                                                  [&](bool on) { out.invariant_attention = on; })) {
         } else if (option == "--expert-residency") {
             const std::string residency(value("--expert-residency"));
             if (residency == "device") {
@@ -376,12 +380,12 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                        option, out.prompt_routes, [&] { return value(option.data()); }, false)) {
         } else if (ninfer::product::parse_kv_resident_option(
                        option, out.kv_resident, [&] { return value(option.data()); })) {
-        } else if (ninfer::product::parse_loop_kv_option(
-                       option, out.loop_kv, [&] { return value(option.data()); })) {
-        } else if (ninfer::product::parse_loop_depth_option(
-                       option, out.loop_depth, [&] { return value(option.data()); })) {
+        } else if (ninfer::product::parse_loop_kv_option(option, out.loop_kv,
+                                                         [&] { return value(option.data()); })) {
+        } else if (ninfer::product::parse_loop_depth_option(option, out.loop_depth,
+                                                            [&] { return value(option.data()); })) {
         } else if (ninfer::product::switch_option(option, "rope-yarn",
-                                                   [&](bool on) { out.rope_yarn = on; })) {
+                                                  [&](bool on) { out.rope_yarn = on; })) {
         } else if (option == "--rope-yarn-factor") {
             out.rope_yarn_factor =
                 ninfer::product::parse_rope_yarn_factor(value("--rope-yarn-factor"));
@@ -393,19 +397,20 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 ninfer::product::parse_rope_scaling_original_context(
                     value("--rope-scaling-original-context"));
         } else if (ninfer::product::switch_option(option, "mlp-a8-decode",
-                                                   [&](bool on) { out.mlp_a8_decode = on; })) {
+                                                  [&](bool on) { out.mlp_a8_decode = on; })) {
         } else if (ninfer::product::switch_option(option, "prefill-a8",
-                                                   [&](bool on) { out.prefill_a8 = on; })) {
+                                                  [&](bool on) { out.prefill_a8 = on; })) {
         } else if (ninfer::product::switch_option(option, "prefill-cublas",
-                                                   [&](bool on) { out.prefill_cublas = on; })) {
+                                                  [&](bool on) { out.prefill_cublas = on; })) {
         } else if (ninfer::product::switch_option(option, "fast-prefill",
-                                                   [&](bool on) { out.fast_prefill = on; })) {
+                                                  [&](bool on) { out.fast_prefill = on; })) {
         } else if (ninfer::product::switch_option(option, "int4-w4a8",
-                                                   [&](bool on) { out.int4_w4a8 = on; })) {
+                                                  [&](bool on) { out.int4_w4a8 = on; })) {
         } else if (ninfer::product::switch_option(option, "gguf-shared-scales",
-                                                   [&](bool on) { out.gguf_shared_scales = on; })) {
-        } else if (ninfer::product::switch_option(option, "prefill-cublas-projections",
-                                                   [&](bool on) { out.prefill_cublas_projections = on; })) {
+                                                  [&](bool on) { out.gguf_shared_scales = on; })) {
+        } else if (ninfer::product::switch_option(
+                       option, "prefill-cublas-projections",
+                       [&](bool on) { out.prefill_cublas_projections = on; })) {
         } else if (option == "--log-level") {
             out.log_level = ninfer::product::parse_log_level(value("--log-level"));
         } else {
@@ -590,6 +595,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.embedding_q4     = options.embedding_q4;
     engine_options.embedding_q6     = options.embedding_q6;
     engine_options.embedding_residency = options.embedding_residency;
+    engine_options.model_io                          = options.model_io;
     options.steering.apply(engine_options);
     options.prompt_routes.apply(engine_options);
     engine_options.mtp_experts_q4   = options.mtp_experts_q4;

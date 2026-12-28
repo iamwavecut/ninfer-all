@@ -4,7 +4,8 @@
 // DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next's) past their sequences: images of
 // the prefixes the sequences give up and of the prompt frontiers worth keeping, in pinned host
 // pages within a budget. With a disk tier (--disk-kv-path) cold images go first to
-// files there, where a restart finds them (--disk-kv-restore); without one they are dropped. The
+// files there, where a restart finds them (--disk-kv-restore); without one they are dropped. A
+// thread of the store's own writes those files before the images are evicted (write_ahead). The
 // executor copies a sequence's state into an image's pages and back (image_bytes, save_image,
 // load_image); the core decides what to keep and which image serves a prompt; the store owns the
 // pages, the files and the order of use.
@@ -44,9 +45,12 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <iterator>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -57,6 +61,7 @@
 #include <string_view>
 #include <system_error>
 #include <thread>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -226,6 +231,9 @@ struct ContextImageStoreOptions {
     // Prompts may resume from images only on disk (those a previous run left included); off
     // leaves the tier write-only.
     bool disk_restore = false;
+    // Evicted images go to the disk tier, and a clean stop writes the rest there; off drops them
+    // and leaves the tier read-only.
+    bool disk_write = true;
     // The stable bytes at the start of an image at a position (see above), in which images of one
     // state share pages; without a function, each image has pages of its own.
     std::function<std::uint64_t(std::uint32_t)> stable_bytes;
@@ -287,6 +295,7 @@ context_image_store_options(const ContextCacheOptions& cache, std::uint64_t host
         out.disk_budget  = cache.disk_kv_capacity_bytes != 0 ? cache.disk_kv_capacity_bytes
                                                              : (std::uint64_t(64) << 30);
         out.disk_restore = cache.disk_kv_restore;
+        out.disk_write   = cache.disk_kv_write;
     }
     return out;
 }
@@ -312,6 +321,62 @@ template <class ArtifactId>
     out += extra;
     return out;
 }
+
+// The identity of a state that a loop adapter computed without LoopCD-Hidden: that of its LoRA
+// scales, `lora`, told apart from the state computed with it.
+[[nodiscard]] constexpr ContextImageIdentity without_loop_cd(ContextImageIdentity lora) {
+    return {lora[0] ^ 0x9E3779B97F4A7C15ULL, lora[1] ^ 0xC2B2AE3D27D4EB4FULL};
+}
+
+// The codec of an image that keeps the n-gram history before its next token (`history`: ids and how
+// many of them count), which an Engram table's rows are hashed from; then whether it ran without
+// LoopCD-Hidden (`loop_cd_off`), where a loop adapter can, and the cache identity of its LoRA
+// scales (`lora`), unless every scale was zero.
+template <class Image>
+struct HistoryImageHeader {
+    static constexpr bool kLoopCd = requires(const Image& image) { image.loop_cd_off; };
+    static constexpr bool kLora   = requires(const Image& image) { image.lora; };
+    static constexpr std::size_t kFields = sizeof(Image::history) + (kLoopCd ? 1 : 0);
+
+    static void write(const Image& image, std::vector<std::byte>& extra) {
+        static_assert(std::is_trivially_copyable_v<decltype(image.history)>);
+        extra.resize(kFields);
+        std::memcpy(extra.data(), &image.history, sizeof(image.history));
+        if constexpr (kLoopCd) { extra.back() = std::byte{std::uint8_t(image.loop_cd_off)}; }
+        if constexpr (kLora) {
+            if (image.lora != ContextImageIdentity{}) {
+                extra.resize(kFields + sizeof(image.lora));
+                std::memcpy(extra.data() + kFields, image.lora.data(), sizeof(image.lora));
+            }
+        }
+    }
+
+    static bool read(std::span<const std::byte> extra, Image& image) {
+        if constexpr (kLora) {
+            image.lora = {};
+            if (extra.size() == kFields + sizeof(image.lora)) {
+                std::memcpy(image.lora.data(), extra.data() + kFields, sizeof(image.lora));
+                extra = extra.first(kFields);
+            }
+        }
+        if (extra.size() != kFields) { return false; }
+        if constexpr (kLoopCd) {
+            if (std::to_integer<unsigned>(extra.back()) > 1) { return false; }
+            image.loop_cd_off = std::to_integer<unsigned>(extra.back()) == 1;
+        }
+        std::memcpy(&image.history, extra.data(), sizeof(image.history));
+        return image.history.count <= std::size(image.history.ids);
+    }
+
+    static ContextImageIdentity identity(const Image& image) {
+        ContextImageIdentity out{};
+        if constexpr (kLora) { out = image.lora; }
+        if constexpr (kLoopCd) {
+            if (image.loop_cd_off) { out = without_loop_cd(out); }
+        }
+        return out;
+    }
+};
 
 template <class Header, class Codec = PositionOnlyImageHeader>
 class ContextImageStore {
@@ -354,6 +419,14 @@ public:
     ContextImageStore& operator=(const ContextImageStore&) = delete;
 
     ~ContextImageStore() {
+        if (writer_) {
+            {
+                std::lock_guard lock(writer_->mutex);
+                writer_->stop = true;
+            }
+            writer_->changed.notify_all();
+            writer_->thread.join();
+        }
         if (!behind_) { return; }
         {
             std::lock_guard lock(behind_->mutex);
@@ -363,6 +436,25 @@ public:
         behind_->thread.join();
     }
 
+    // An image's file on its way to the disk tier. The writer's thread reads the image's pages, so
+    // the image keeps them until the write is over (finish_write).
+    struct FileWrite {
+        std::vector<std::uint8_t> fields; // the record up to the image's bytes
+        std::vector<const std::byte*> pages;
+        std::filesystem::path path;
+        std::uint64_t bytes = 0; // the image's
+        std::uint64_t size  = 0; // the record's, part of disk_used_ from the start
+        std::atomic<std::uint64_t> done{0};
+        std::atomic<bool> cancelled{false};
+        // The writer's thread's alone.
+        std::ofstream out;
+        double spent = 0; // seconds
+        // Under Writer::mutex.
+        bool begun   = false;
+        bool over    = false;
+        bool written = false;
+    };
+
     struct Image {
         std::vector<TokenId> tokens;
         std::vector<ContextMediaMark> media;
@@ -370,6 +462,7 @@ public:
         PrefixReusePath path = PrefixReusePath::PrivateEndpoint;
         std::vector<Page> pages;    // empty while only on disk
         std::filesystem::path file; // empty unless on disk
+        std::shared_ptr<FileWrite> write; // while its file is being written
         std::uint64_t bytes     = 0;
         std::uint64_t last_used = 0;
         std::uint64_t last_hit  = 0;
@@ -396,7 +489,8 @@ public:
         disk_dir_     = options.disk_dir;
         disk_budget_  = options.disk_budget;
         disk_restore_ = options.disk_restore;
-        std::filesystem::create_directories(disk_dir_);
+        disk_write_   = options.disk_write;
+        if (disk_write_) { std::filesystem::create_directories(disk_dir_); }
         if (disk_restore_) { scan_disk(); }
     }
 
@@ -449,6 +543,25 @@ public:
         }
         return asked - host_budget_;
     }
+
+    // The part of a budget that a start pins: the pages of two images of a whole context (`image`
+    // bytes each: where a prompt's turn closed and where its sequence ended, what a new request
+    // stores first), within a quarter of the budget.
+    [[nodiscard]] static std::uint64_t start_reserve(std::uint64_t budget, std::uint64_t image) {
+        return std::min<std::uint64_t>(budget / 4, 2 * page_rounded(image));
+    }
+
+    // Raises the reserve to two such images for each of `sequences` running requests, each of
+    // which can displace a turn's end and a sequence's, within the same quarter.
+    void grow_for(std::size_t sequences, std::uint64_t image) {
+        if (sequences > 1) {
+            grow_reserve(
+                std::min<std::uint64_t>(host_budget_ / 4, 2 * sequences * page_rounded(image)));
+        }
+    }
+
+    // How long the worker is without work before it pins ahead.
+    static constexpr auto kPinAheadGrace = std::chrono::milliseconds(50);
 
     // Whether the idle worker pins another chunk: the pinned pages hold less than the budget, so
     // an image stored later takes pinned pages instead of pinning its own while its request
@@ -572,8 +685,9 @@ public:
         }
         const std::size_t first          = held.size();
         const std::uint64_t shared_bytes = std::uint64_t(first) * kPageBytes;
+        const std::uint64_t own_bytes    = page_rounded(bytes) - shared_bytes;
         ++demand_;
-        if (!make_room(page_rounded(bytes) - shared_bytes, admission)) { return std::nullopt; }
+        if (!make_room(own_bytes, admission)) { return std::nullopt; }
         Image image;
         image.tokens = std::move(tokens);
         image.media  = std::move(media);
@@ -581,6 +695,9 @@ public:
         image.bytes  = bytes;
         image.pages  = take_pages(bytes, std::move(held));
         if (image.pages.empty()) { return std::nullopt; }
+        // Before this image's copies are queued, so that nothing waits for them. The next image is
+        // taken to need as much room as this one did past the pages it shares.
+        write_ahead(own_bytes, admission);
         const auto pages = addresses(image);
         try {
             image.header = save(std::span<std::byte* const>(pages), kPageBytes, first);
@@ -624,6 +741,8 @@ public:
                 return std::nullopt;
             }
             if (!read_file(images_[*at])) { return std::nullopt; }
+            write_ahead(page_rounded(images_[*at].bytes), ImageAdmission::Required);
+            at = index(tokens, media, identity);
         }
         Image& image     = images_[*at];
         const auto pages = addresses(image);
@@ -633,9 +752,7 @@ public:
                  kPageBytes);
         } catch (const HostCopyRefused& refused) {
             if (sync_) { sync_(); }
-            write_file(image);
-            give_back(image);
-            drop_dead();
+            evict({*at});
             give_back_pinned();
             throw RequestError(RequestErrorKind::Unavailable,
                                std::string("the prompt's stored prefix could not return to the "
@@ -657,12 +774,13 @@ public:
         return image.bytes;
     }
 
-    // Drops the images `drop(image)` names, their files too.
+    // Drops the images `drop(image)` names, and their files where the tier is written.
     template <class Drop>
     void drop_if(Drop&& drop) {
         for (std::size_t i = images_.size(); i-- > 0;) {
             Image& image = images_[i];
             if (!drop(static_cast<const Image&>(image))) { continue; }
+            finish_write(image, Clock::now());
             remove_file(image);
             give_back(image);
             images_.erase(images_.begin() + static_cast<std::ptrdiff_t>(i));
@@ -671,12 +789,20 @@ public:
 
     [[nodiscard]] bool has_disk_tier() const noexcept { return !disk_dir_.empty(); }
 
+    // Waits for the files being written.
+    void settle_writes() {
+        for (Image& image : images_) { finish_write(image); }
+    }
+
     // A clean stop: the images held only in host pages go to the disk tier, the least recently used
     // first, so that the tier's budget keeps the most recent. A file holds its whole image, so of
-    // images that share pages only the highest priority go, as many as the host budget would hold apart.
-    // Returns how many and their bytes.
+    // images that share pages only the highest priority go, as many as the host budget would hold
+    // apart. Returns how many it wrote besides those written ahead, and their bytes.
     std::pair<std::uint32_t, std::uint64_t> spill_to_disk() {
-        if (disk_dir_.empty()) { return {0, 0}; }
+        std::uint32_t written = 0;
+        std::uint64_t bytes   = 0;
+        if (!disk_write_) { return {written, bytes}; }
+        settle_writes();
         std::vector<std::size_t> order;
         for (std::size_t i = 0; i < images_.size(); ++i) {
             if (!images_[i].pages.empty() && images_[i].file.empty()) { order.push_back(i); }
@@ -691,11 +817,10 @@ public:
         });
         order.erase(past, order.end());
         std::ranges::reverse(order);
-        std::uint32_t written = 0;
-        std::uint64_t bytes   = 0;
+        if (sync_) { sync_(); }
         for (const std::size_t i : order) {
-            write_file(images_[i]);
-            if (!images_[i].file.empty()) {
+            begin_write(images_[i], order);
+            if (finish_write(images_[i])) {
                 ++written;
                 bytes += record_bytes(images_[i]);
             }
@@ -722,21 +847,8 @@ public:
         }
         if (sync_) { sync_(); }
         const Image& image = images_[*at];
-        std::vector<std::byte> extra;
-        const ContextImageRecordHeader head = record_head(image, extra);
-        std::vector<std::uint8_t> fields;
-        fields.reserve(static_cast<std::size_t>(record_bytes(image) - image.bytes));
-        const auto put = [&](const void* data, std::size_t bytes) {
-            const auto* begin = static_cast<const std::uint8_t*>(data);
-            fields.insert(fields.end(), begin, begin + bytes);
-        };
-        put(&head, sizeof(head));
-        put(profile_.data(), profile_.size());
-        put(extra.data(), extra.size());
-        put(image.tokens.data(), 4 * image.tokens.size());
-        put(image.media.data(), sizeof(ContextMediaMark) * image.media.size());
         SnapshotBytes out;
-        out.append(std::move(fields));
+        out.append(record_fields(image));
         const auto& held =
             lent_.emplace_back(std::make_shared<const std::vector<Page>>(image.pages));
         for (std::uint64_t at_byte = 0; at_byte < image.bytes; at_byte += kPageBytes) {
@@ -885,6 +997,8 @@ public:
     }
 
 private:
+    using Clock = std::chrono::steady_clock;
+
     static constexpr std::size_t kPinAheadPages = 8;
     // 1 GiB.
     static constexpr std::size_t kReservePartPages = 128;
@@ -1232,14 +1346,26 @@ private:
         return x != y ? x < y : a.last_used < b.last_used;
     }
 
-    // Before admitting a speculative save, ensure cold victims alone suffice. Count a page
-    // only when the last owner would release it, including pages held by the incoming branch.
-    // A restore already has a reader and may displace a hot image when necessary.
+    // Makes room for `bytes` more in host memory; false when the images that may go do not free
+    // enough.
     bool make_room(std::uint64_t bytes, ImageAdmission admission = ImageAdmission::Required) {
-        if (bytes > host_budget_) { return false; }
         collect_lent();
-        if (host_used_ + bytes <= host_budget_) { return true; }
+        const auto order = victims(bytes, admission);
+        if (!order) { return false; }
+        evict(*order);
+        return true;
+    }
+
+    // The images that leave host memory for `bytes` more, the coldest first: none while they fit,
+    // and nothing when no images make enough room. Before a speculative save is admitted, cold
+    // victims alone have to suffice. A page counts only when the last owner would release it,
+    // including pages held by the incoming branch. A restore already has a reader and may displace
+    // a hot image when necessary.
+    [[nodiscard]] std::optional<std::vector<std::size_t>> victims(std::uint64_t bytes,
+                                                                  ImageAdmission admission) const {
+        if (bytes > host_budget_) { return std::nullopt; }
         std::vector<std::size_t> order;
+        if (host_used_ + bytes <= host_budget_) { return order; }
         for (std::size_t i = 0; i < images_.size(); ++i) {
             const auto& image = images_[i];
             if (image.pages.empty() || image.anchor.use_count() > 1) { continue; }
@@ -1255,20 +1381,80 @@ private:
         std::uint64_t available = host_budget_ - host_used_;
         std::size_t count = 0;
         while (available < bytes) {
-            if (count == order.size()) { return false; }
+            if (count == order.size()) { return std::nullopt; }
             for (const Page& page : images_[order[count++]].pages) {
                 if (page.use_count() == 1 || ++owners[page.get()] == page.use_count()) {
                     available += kPageBytes;
                 }
             }
         }
-        for (std::size_t i = 0; i < count; ++i) {
-            Image& victim = images_[order[i]];
-            write_file(victim);
-            give_back(victim);
+        order.resize(count);
+        return order;
+    }
+
+    // Takes images out of host memory. With a disk tier each keeps its file, which write_ahead()
+    // has usually written. One whose file is not ready is waited for a second, or a second a GiB,
+    // which a write into the system's file cache keeps to; past that the drive holds the write
+    // back, and the image goes without a file rather than hold the worker.
+    void evict(const std::vector<std::size_t>& order) {
+        std::uint64_t left = 0;
+        for (const std::size_t i : order) {
+            if (disk_write_ && images_[i].file.empty()) { left += record_bytes(images_[i]); }
+        }
+        const std::chrono::duration<double> wait(std::max(1.0, double(left) / double(1U << 30)));
+        const auto deadline = Clock::now() + std::chrono::duration_cast<Clock::duration>(wait);
+        begin_writes(order, wait.count());
+        hurry(order);
+        for (const std::size_t i : order) {
+            finish_write(images_[i], deadline);
+            give_back(images_[i]);
         }
         drop_dead();
-        return true;
+    }
+
+    // Starts the files of the images that `bytes` more would evict now, so that the next image of
+    // that size only frees their pages.
+    void write_ahead(std::uint64_t bytes, ImageAdmission admission) {
+        if (!disk_write_) { return; }
+        if (const auto order = victims(bytes, admission)) {
+            begin_writes(*order);
+            drop_dead();
+        }
+    }
+
+    // Starts the files that the images of `order` still lack. With `seconds`, one that would not be
+    // over by then at the last file's rate is not started, so that no older file goes for it.
+    void begin_writes(const std::vector<std::size_t>& order,
+                      std::optional<double> seconds = std::nullopt) {
+        if (!disk_write_) { return; }
+        double room = std::numeric_limits<double>::infinity(); // bytes
+        if (seconds && writer_) {
+            std::lock_guard lock(writer_->mutex);
+            if (writer_->rate > 0) { room = writer_->rate * *seconds; }
+        }
+        bool synced = false;
+        for (const std::size_t i : order) {
+            Image& image = images_[i];
+            if (!image.file.empty()) { continue; }
+            const std::uint64_t done = image.write ? image.write->done.load() : 0;
+            room -= double(record_bytes(image) - done);
+            if (image.write || room < 0) { continue; }
+            if (!std::exchange(synced, true) && sync_) { sync_(); }
+            begin_write(image, order);
+        }
+    }
+
+    // Puts the files of the images of `order` before the others that wait for the writer.
+    void hurry(const std::vector<std::size_t>& order) {
+        if (!writer_) { return; }
+        std::lock_guard lock(writer_->mutex);
+        auto& queue = writer_->queue;
+        auto next   = queue.begin();
+        for (const std::size_t i : order) {
+            if (!images_[i].write) { continue; }
+            const auto at = std::find(next, queue.end(), images_[i].write);
+            if (at != queue.end()) { std::rotate(next++, at, at + 1); }
+        }
     }
 
     void drop_dead() {
@@ -1298,21 +1484,33 @@ private:
         return head;
     }
 
-    // One record of an image in host pages, whose copies have completed, without the first
-    // `shared` pages, which the file's record `record` holds.
-    void write_record(std::ostream& out, const Image& image, std::uint32_t record = 0,
-                      std::uint32_t shared = 0) const {
+    // A record up to its image's bytes; the file's record `record` holds the first `shared` pages.
+    [[nodiscard]] std::vector<std::uint8_t>
+    record_fields(const Image& image, std::uint32_t record = 0, std::uint32_t shared = 0) const {
         std::vector<std::byte> extra;
         ContextImageRecordHeader head = record_head(image, extra);
         head.shared_record            = record;
         head.shared_pages             = shared;
-        out.write(reinterpret_cast<const char*>(&head), sizeof(head));
-        out.write(profile_.data(), std::streamsize(profile_.size()));
-        out.write(reinterpret_cast<const char*>(extra.data()), std::streamsize(extra.size()));
-        out.write(reinterpret_cast<const char*>(image.tokens.data()),
-                  std::streamsize(4 * image.tokens.size()));
-        out.write(reinterpret_cast<const char*>(image.media.data()),
-                  std::streamsize(sizeof(ContextMediaMark) * image.media.size()));
+        std::vector<std::uint8_t> fields;
+        fields.reserve(static_cast<std::size_t>(record_bytes(image) - image.bytes));
+        const auto put = [&](const void* data, std::size_t bytes) {
+            const auto* begin = static_cast<const std::uint8_t*>(data);
+            fields.insert(fields.end(), begin, begin + bytes);
+        };
+        put(&head, sizeof(head));
+        put(profile_.data(), profile_.size());
+        put(extra.data(), extra.size());
+        put(image.tokens.data(), 4 * image.tokens.size());
+        put(image.media.data(), sizeof(ContextMediaMark) * image.media.size());
+        return fields;
+    }
+
+    // One record of an image in host pages, whose copies have completed, without the first
+    // `shared` pages, which the file's record `record` holds.
+    void write_record(std::ostream& out, const Image& image, std::uint32_t record,
+                      std::uint32_t shared) const {
+        const std::vector<std::uint8_t> fields = record_fields(image, record, shared);
+        out.write(reinterpret_cast<const char*>(fields.data()), std::streamsize(fields.size()));
         for (std::uint64_t at = std::uint64_t(shared) * kPageBytes; at < image.bytes;
              at += kPageBytes) {
             out.write(reinterpret_cast<const char*>(image.pages[at / kPageBytes].get()),
@@ -1320,24 +1518,39 @@ private:
         }
     }
 
-    // A record's head up to its bytes, checked against this store's profile and the executor's
-    // image size. False when it is not a record of this profile.
-    bool read_record_head(std::istream& in, Image& image, ContextImageRecordHeader& head) const {
+    // A record's head up to the codec's fields. False when it is not a whole head of this
+    // profile's.
+    bool read_record_start(std::istream& in, ContextImageRecordHeader& head,
+                           std::vector<std::byte>& extra) const {
         if (!in.read(reinterpret_cast<char*>(&head), sizeof(head)) ||
             std::memcmp(head.magic, ContextImageRecordHeader{}.magic, 8) != 0 ||
             head.profile_bytes != profile_.size() || head.extra_bytes > (1U << 20)) {
             return false;
         }
         std::string profile(head.profile_bytes, '\0');
-        std::vector<std::byte> extra(head.extra_bytes);
-        if (!in.read(profile.data(), std::streamsize(profile.size())) || profile != profile_ ||
-            !in.read(reinterpret_cast<char*>(extra.data()), std::streamsize(extra.size())) ||
-            head.bytes != image_bytes_(head.position) ||
+        if (!in.read(profile.data(), std::streamsize(profile.size())) || profile != profile_) {
+            return false;
+        }
+        extra.resize(head.extra_bytes);
+        return static_cast<bool>(
+            in.read(reinterpret_cast<char*>(extra.data()), std::streamsize(extra.size())));
+    }
+
+    // The codec's fields into the image. False when this version writes others.
+    static bool read_record_fields(const ContextImageRecordHeader& head,
+                                   std::span<const std::byte> extra, Image& image) {
+        image.header.position = head.position;
+        return Codec::read(extra, image.header);
+    }
+
+    // The rest of the head, up to the image's bytes, checked against the executor's image size,
+    // which can depend on the run's context.
+    bool read_record_prompt(std::istream& in, const ContextImageRecordHeader& head,
+                            Image& image) const {
+        if (head.bytes != image_bytes_(head.position) ||
             std::uint64_t(head.shared_pages) * kPageBytes > head.bytes) {
             return false;
         }
-        image.header.position = head.position;
-        if (!Codec::read(std::span<const std::byte>(extra), image.header)) { return false; }
         image.tokens.resize(head.prompt_tokens);
         image.media.resize(head.media_units);
         if (!in.read(reinterpret_cast<char*>(image.tokens.data()),
@@ -1349,6 +1562,12 @@ private:
         image.path  = static_cast<PrefixReusePath>(head.path);
         image.bytes = head.bytes;
         return true;
+    }
+
+    bool read_record_head(std::istream& in, Image& image, ContextImageRecordHeader& head) const {
+        std::vector<std::byte> extra;
+        return read_record_start(in, head, extra) && read_record_fields(head, extra, image) &&
+               read_record_prompt(in, head, image);
     }
 
     // A record's bytes into the image's pages from page `first` on, which no copy uses.
@@ -1388,66 +1607,217 @@ private:
         return name;
     }
 
-    // Reads the heads of the images a previous run left in the disk tier.
+    // Reads the heads of the images a previous run left in the disk tier. A file of this profile
+    // with fields of another version is removed: nothing would read it or count its bytes again.
+    // Files of other profiles stay, those a run with another context can still read, and every
+    // file of a read-only tier.
     void scan_disk() {
-        for (const auto& entry : std::filesystem::directory_iterator(disk_dir_)) {
+        std::vector<std::filesystem::path> outdated;
+        std::error_code missing;
+        for (const auto& entry : std::filesystem::directory_iterator(disk_dir_, missing)) {
             if (entry.path().extension() != ".img") { continue; }
             std::ifstream in(entry.path(), std::ios::binary);
             Image image;
             ContextImageRecordHeader head;
-            if (!read_record_head(in, image, head) || head.shared_pages != 0 ||
-                index(image.tokens, image.media, identity_of(image.header))) {
+            std::vector<std::byte> extra;
+            if (!read_record_start(in, head, extra)) { continue; }
+            if (!read_record_fields(head, extra, image)) {
+                if (disk_write_) { outdated.push_back(entry.path()); }
                 continue;
             }
+            if (!read_record_prompt(in, head, image) || head.shared_pages != 0) { continue; }
+            if (index(image.tokens, image.media, identity_of(image.header))) { continue; }
             image.file      = entry.path();
             image.last_used = ++clock_;
             disk_used_ += entry.file_size();
             images_.push_back(std::move(image));
         }
+        for (const auto& file : outdated) {
+            std::error_code ignored;
+            std::filesystem::remove(file, ignored);
+        }
     }
 
-    // Spill cold files first. The caller drops images left with neither copy.
-    void write_file(Image& image) {
-        if (disk_dir_.empty() || !image.file.empty() || image.pages.empty()) { return; }
+    // The thread that writes the files and what it shares with the worker. It writes a page of the
+    // queue's first file at a time, so a file put before the others is the next one it goes on
+    // with.
+    struct Writer {
+        std::mutex mutex;
+        std::condition_variable changed;
+        std::deque<std::shared_ptr<FileWrite>> queue;
+        double rate = 0; // the last file's bytes a second, 0 before the first
+        bool stop   = false;
+        std::thread thread;
+    };
+
+    static void run_writer(Writer& writer) {
+        std::unique_lock lock(writer.mutex);
+        for (;;) {
+            writer.changed.wait(lock, [&] { return writer.stop || !writer.queue.empty(); });
+            if (writer.stop) { break; }
+            const std::shared_ptr<FileWrite> write = writer.queue.front();
+            write->begun                           = true;
+            lock.unlock();
+            const auto began = Clock::now();
+            std::optional<bool> written;
+            try {
+                written = write_page(*write);
+            } catch (const std::exception&) { written = false; }
+            write->spent += std::chrono::duration<double>(Clock::now() - began).count();
+            lock.lock();
+            if (!written) { continue; }
+            std::erase(writer.queue, write);
+            if (write->done != 0 && write->spent > 0) {
+                writer.rate = double(write->done) / write->spent;
+            }
+            write->written = *written;
+            write->over    = true;
+            writer.changed.notify_all();
+        }
+        for (const auto& write : writer.queue) {
+            write->cancelled = true;
+            if (write->begun) { write_page(*write); }
+        }
+    }
+
+    // Writes the next page of a file. Once that ends the write, whether the whole file is there; a
+    // cancelled one leaves nothing.
+    static std::optional<bool> write_page(FileWrite& write) {
+        const auto temporary = std::filesystem::path(write.path).concat(".tmp");
+        if (!write.out.is_open()) {
+            write.out.open(temporary, std::ios::binary | std::ios::trunc);
+            write.out.write(reinterpret_cast<const char*>(write.fields.data()),
+                            std::streamsize(write.fields.size()));
+        }
+        if (const std::uint64_t at = write.done;
+            write.out && !write.cancelled && at < write.bytes) {
+            const std::uint64_t run = std::min<std::uint64_t>(kPageBytes, write.bytes - at);
+            write.out.write(reinterpret_cast<const char*>(write.pages[at / kPageBytes]),
+                            std::streamsize(run));
+            write.done += run;
+            if (write.out && !write.cancelled && write.done < write.bytes) { return std::nullopt; }
+        }
+        write.out.close();
+        std::error_code failed;
+        if (write.out && !write.cancelled) {
+            std::filesystem::rename(temporary, write.path, failed);
+            if (!failed) { return true; }
+        }
+        std::filesystem::remove(temporary, failed);
+        return false;
+    }
+
+    // The image whose file makes room for that of `image`, or none: one that host memory keeps too,
+    // since nothing is lost with its file, and otherwise the coldest one unless it is worth more
+    // than `image`. The images of `leaving` are about to leave host memory, so their files count as
+    // the only copies.
+    [[nodiscard]] Image* gives_way(const Image& image, const std::vector<std::size_t>& leaving) {
+        Image* first = nullptr;
+        bool spare   = false;
+        for (std::size_t i = 0; i < images_.size(); ++i) {
+            Image& other = images_[i];
+            if (&other == &image || (other.file.empty() && !other.write) ||
+                other.anchor.use_count() > 1) {
+                continue;
+            }
+            const bool kept =
+                !other.pages.empty() && std::ranges::find(leaving, i) == leaving.end();
+            if (first == nullptr || (kept != spare ? kept : colder(other, *first))) {
+                first = &other;
+                spare = kept;
+            }
+        }
+        if (first == nullptr || spare) { return first; }
+        const bool worth_more = forks(*first) > forks(image) ||
+                                (forks(*first) == forks(image) && heat(*first) > heat(image));
+        return worth_more ? nullptr : first;
+    }
+
+    // Queues the file of an image in host pages, whose copies have completed, one of `leaving`
+    // (gives_way). Other files go where the tier has no room; the caller drops images left with
+    // neither copy.
+    void begin_write(Image& image, const std::vector<std::size_t>& leaving) {
         const std::uint64_t size = record_bytes(image);
         if (size > disk_budget_) { return; }
         while (disk_used_ + size > disk_budget_) {
-            Image* oldest = nullptr;
-            for (Image& other : images_) {
-                if (!other.file.empty() && other.anchor.use_count() <= 1 &&
-                    (oldest == nullptr || colder(other, *oldest))) {
-                    oldest = &other;
-                }
-            }
-            if (oldest == nullptr || forks(*oldest) > forks(image) ||
-                (forks(*oldest) == forks(image) && heat(*oldest) > heat(image))) { return; }
-            remove_file(*oldest);
+            Image* const other = gives_way(image, leaving);
+            if (other == nullptr) { return; }
+            finish_write(*other, Clock::now());
+            remove_file(*other);
         }
-        if (sync_) { sync_(); }
-        const auto path      = disk_dir_ / file_name(image);
-        const auto temporary = std::filesystem::path(path).concat(".tmp");
+        auto write    = std::make_shared<FileWrite>();
+        write->fields = record_fields(image);
+        write->path   = disk_dir_ / file_name(image);
+        write->bytes  = image.bytes;
+        write->size   = size;
+        for (const Page& page : image.pages) { write->pages.push_back(page.get()); }
+        if (!writer_) {
+            auto writer = std::make_unique<Writer>();
+            try {
+                writer->thread = std::thread([&shared = *writer] { run_writer(shared); });
+            } catch (const std::system_error&) { return; } // no thread, no file
+            writer_ = std::move(writer);
+        }
         {
-            std::ofstream out(temporary, std::ios::binary | std::ios::trunc);
-            write_record(out, image);
-            if (!out) {
-                std::error_code ignored;
-                std::filesystem::remove(temporary, ignored);
-                return;
-            }
+            std::lock_guard lock(writer_->mutex);
+            writer_->queue.push_back(write);
         }
-        std::error_code failed;
-        std::filesystem::rename(temporary, path, failed);
-        if (failed) { return; }
-        image.file = path;
+        image.write = std::move(write);
         disk_used_ += size;
+        writer_->changed.notify_all();
     }
 
+    // Ends the write of an image's file, if there is one, and returns whether it left the file.
+    // With a deadline, a write still going then is abandoned, and one that would not be over by
+    // then at the last file's rate at once.
+    bool finish_write(Image& image, std::optional<Clock::time_point> deadline = std::nullopt) {
+        if (!image.write) { return false; }
+        FileWrite& write = *image.write;
+        {
+            std::unique_lock lock(writer_->mutex);
+            auto& queue     = writer_->queue;
+            const auto over = [&] { return write.over; };
+            const auto late = [&] {
+                std::uint64_t left = 0;
+                for (const auto& queued : queue) {
+                    left += queued->size - std::min(queued->size, queued->done.load());
+                    if (queued == image.write) { break; }
+                }
+                const std::chrono::duration<double> time = *deadline - Clock::now();
+                return double(left) > writer_->rate * time.count() && writer_->rate > 0;
+            };
+            if (deadline && !over() &&
+                (late() || !writer_->changed.wait_until(lock, *deadline, over))) {
+                // The writer takes away what it began; the next page it turns to is this file's.
+                write.cancelled = true;
+                const auto at   = std::ranges::find(queue, image.write);
+                if (write.begun) {
+                    std::rotate(queue.begin(), at, at + 1);
+                } else {
+                    queue.erase(at);
+                    write.over = true;
+                }
+            }
+            writer_->changed.wait(lock, over);
+        }
+        const bool written = write.written;
+        if (written) {
+            image.file = write.path;
+        } else {
+            disk_used_ -= write.size;
+        }
+        image.write.reset();
+        return written;
+    }
+
+    // Takes an image's file from the tier. A tier that is only read keeps the file itself, which
+    // may be another server's too.
     void remove_file(Image& image) {
         if (image.file.empty()) { return; }
         std::error_code ignored;
         const auto bytes = std::filesystem::file_size(image.file, ignored);
         disk_used_ -= std::min<std::uint64_t>(disk_used_, ignored ? 0 : bytes);
-        std::filesystem::remove(image.file, ignored);
+        if (disk_write_) { std::filesystem::remove(image.file, ignored); }
         image.file.clear();
     }
 
@@ -1470,6 +1840,7 @@ private:
     std::uint64_t host_budget_ = 0, host_reserve_ = 0, host_used_ = 0;
     std::uint64_t disk_budget_ = 0, disk_used_ = 0;
     bool disk_restore_      = false;
+    bool disk_write_           = false; // set with a disk tier
     bool pinning_stopped_   = false;
     std::uint64_t publication_ = 0;
     std::uint64_t clock_       = 0;
@@ -1488,6 +1859,7 @@ private:
     // (record()), and the images.
     std::vector<std::shared_ptr<const std::vector<Page>>> lent_;
     std::vector<Image> images_;
+    std::unique_ptr<Writer> writer_;
 };
 
 // The prefix cache file (--prefix-cache-file) of a family's store: read at startup and written at

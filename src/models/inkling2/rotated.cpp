@@ -372,8 +372,9 @@ void RotatedWeights::head(const __nv_bfloat16* x, int n, float* out, std::int64_
             kernels::gemm_f32(part.rows, n, hidden_, part.f32, rotated, out + part.first, split,
                               stream, 0, stride);
         } else if (part.tcq.codes != nullptr) {
-            const ops::SplitRows q = ops::tcq_input_at(
-                work.alloc_bytes(ops::split_rows_bytes(n, hidden_)).data, n, hidden_, n);
+            const ops::SplitRows q =
+                ops::tcq_input_at(work.alloc_bytes(ops::split_rows_bytes(n, hidden_)).data, n,
+                                  hidden_, ops::tcq_matrix_route(n));
             ops::hadamard_mix_split(x, n, head_basis_, q, stream);
             ops::tcq_rows(part.tcq, q, n, out, stride, part.tokens, stream);
         } else {
@@ -424,7 +425,7 @@ void RotatedWeights::experts(std::size_t layer, std::size_t rank, const ExpertCa
                        c.gate_cap, c.up_cap, call.middle, stream);
     const ops::SplitRows middle =
         ops::tcq_input_at(work.alloc_bytes(ops::split_rows_bytes(call.pairs, width_)).data,
-                          call.pairs, width_, call.pairs);
+                          call.pairs, width_, ops::tcq_rows_route(call.pairs));
     ops::hadamard_mix_split(call.middle, call.pairs, own.down, middle, stream);
     ops::tcq_expert_rows({call.tables + 3 * e, call.tables + e, &own.down_rates, table}, hidden_,
                          width_, *call.routing, call.max_active, call.pairs, middle, 1, call.rows,

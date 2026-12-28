@@ -52,7 +52,7 @@
 #include "runtime/engine/score_window.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/prompt_scores.h"
-#include "runtime/engine/weight_values.h"
+#include "runtime/engine/weight_source.h"
 #include "text/structured_output.h"
 
 #include <cuda_bf16.h>
@@ -282,7 +282,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     // artifact's (artifact::Reader).
     std::vector<std::filesystem::path> overlays;
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
-    const artifact::Reader reader(options.artifact_path, overlays, weight_values(options));
+    const artifact::Reader reader(options.artifact_path, overlays, weight_source(options));
     const auto text = models::qwen4_exp::parse_text_config(reader.directory(), options.loop_depth);
     // Qwen3.8-Flash-Next, Qwen4-35B-A3B or dense Qwen4, in messages.
     const std::string family = models::qwen4_exp::family_name(text);
@@ -320,7 +320,8 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     const SpeculativeOptions& speculative = options.speculative;
     if (speculative.backend == SpeculativeBackend::DFlash ||
         speculative.backend == SpeculativeBackend::DSpark ||
-        speculative.backend == SpeculativeBackend::DFly2) {
+        speculative.backend == SpeculativeBackend::DFly2 ||
+        speculative.backend == SpeculativeBackend::Eagle3) {
         throw std::invalid_argument(family + " drafts with its MTP block (--spec mtp), its DFlash2 "
                                     "drafter (--spec dflash2) or a DSpine drafter (--spec dspine)");
     }
@@ -1482,7 +1483,6 @@ struct Qwen4ExpCore::Impl {
     // the idle one leaves the device.
     static constexpr std::size_t kRestTokens      = 32;
     static constexpr auto kRestAfter              = std::chrono::seconds(10);
-    static constexpr auto kPinAheadGrace          = std::chrono::milliseconds(50);
     // --prefix-cache-file: the store written at a clean stop and read at startup.
     std::filesystem::path cache_file;
     std::string cache_identity;
@@ -1622,14 +1622,12 @@ struct Qwen4ExpCore::Impl {
                 device);
             const std::uint64_t budget =
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
-            // The pages of two images of a whole context (where a prompt's turn closed and where
-            // its sequence ended, what a new request stores first), within a quarter of the
-            // budget, pinned now rather than while the request that displaces them waits. Without
-            // the memory, the store pins its pages as it needs them.
-            const std::uint64_t reserve = pin_images_ahead
-                ? std::min<std::uint64_t>(
-                      budget / 4, 2 * Store::page_rounded(i.executor->image_bytes(max_context)))
-                : 0;
+            // Pinned now rather than while the request that displaces them waits. Without the
+            // memory, the store pins its pages as it needs them.
+            const std::uint64_t reserve =
+                pin_images_ahead
+                    ? Store::start_reserve(budget, i.executor->image_bytes(max_context))
+                    : 0;
             const std::string profile = profile_name(options);
             auto* executor            = i.executor.get();
             store.configure(
@@ -1834,7 +1832,7 @@ struct Qwen4ExpCore::Impl {
                     return stopping || !pending.empty() || any_active() || session.tasks.pending();
                 };
                 if (!ready() && pin_images_ahead && store.pins_ahead() &&
-                    !queue_cv.wait_for(lock, kPinAheadGrace, ready)) {
+                    !queue_cv.wait_for(lock, Store::kPinAheadGrace, ready)) {
                     lock.unlock();
                     store.pin_ahead();
                     continue;
@@ -1863,17 +1861,12 @@ struct Qwen4ExpCore::Impl {
                 // can take as long as the whole prompt.
                 if (admit()) {
                     if (pin_images_ahead && reuse_prefixes && slots.size() > 1) {
-                        // Each reusable sequence can displace a turn boundary and an endpoint.
-                        // Grow on demand, within the same quarter of the host budget as at startup.
-                        const auto count = std::ranges::count_if(slots, [](const Slot& slot) {
-                            return slot.request && slot.request->reusable;
-                        });
-                        if (count > 1) {
-                            const auto image =
-                                Store::page_rounded(instance.executor->image_bytes(max_context));
-                            store.grow_reserve(std::min<std::uint64_t>(
-                                store.host_budget() / 4, 2 * count * image));
-                        }
+                        store.grow_for(std::ranges::count_if(slots,
+                                                             [](const Slot& slot) {
+                                                                 return slot.request &&
+                                                                        slot.request->reusable;
+                                                             }),
+                                       instance.executor->image_bytes(max_context));
                     }
                     publish_stats();
                 }

@@ -68,13 +68,14 @@ struct SpeculativeOptions {
     std::uint32_t draft_tokens = 0;
     // Flash-Next and Gemma 4 MTP verify through the first draft whose absolute probability
     // is at or below this floor. Flash-Next DFlash2 verifies through the first draft whose
-    // selector confidence is at or below it. Inkling 2's DSpark drafter (and DSpine on the families
-    // with a core of their own) verifies through the first draft whose drafter probability is at or
-    // below it. Zero keeps the full window. Unset keeps it with --spec, and is kAutomaticDraftMinP
-    // when the Engine chooses Flash-Next MTP (automatic; kAutomaticLongDraftMinP for
-    // Qwen4-35B-A3B and the Gemma 4 26B-A4B), kAutomaticDenseGemmaDraftMinP when it chooses a
-    // drafter of the Gemma 4 31B, kAutomaticDFlash2MinP when it chooses Flash-Next's DFlash2 and
-    // kAutomaticDSparkMinP when it chooses Inkling 2's DSpark.
+    // selector confidence is at or below it. Inkling 2's DSpark and EAGLE-3 drafters (and DSpine on
+    // the families with a core of their own) verify through the first draft whose drafter
+    // probability is at or below it, which also ends an EAGLE-3 proposal. Zero keeps the full
+    // window. Unset keeps it with --spec, and is kAutomaticDraftMinP when the Engine chooses
+    // Flash-Next MTP (automatic; kAutomaticLongDraftMinP for Qwen4-35B-A3B and the Gemma 4
+    // 26B-A4B), kAutomaticDenseGemmaDraftMinP when it chooses a drafter of the Gemma 4 31B,
+    // kAutomaticDFlash2MinP when it chooses Flash-Next's DFlash2 and kAutomaticDSparkMinP when it
+    // chooses Inkling 2's DSpark (kAutomaticEagle3MinP its EAGLE-3 drafter).
     std::optional<float> draft_min_p;
     // Muse DFlash2 can apply a floor to the product of successive edge confidences.
     std::optional<float> draft_min_joint_p;
@@ -159,10 +160,12 @@ struct SpeculativeOptions {
     // parallelism and with its MTP block over pipeline stages, Edge0's form with device experts at
     // max_concurrency 1 and with disk experts at max_concurrency 1 on one device with at least
     // kAutomaticLatentDiskDraftMemory bytes, Qwen4-35B-A3B also with device experts at
-    // max_concurrency up to kMaximumMtpRows, with device or host experts kAutomaticLongDraftTokens
-    // a round ending at the first draft at or below kAutomaticLongDraftMinP, with its MTP block
-    // also where the artifact carries a DFlash2 drafter, its MTP rounds with device experts, or
-    // with host experts at max_concurrency 1 on one device, with a context lookup of
+    // max_concurrency up to kMaximumMtpRows and with disk experts at max_concurrency 1 on one
+    // device whose expert cache holds at least kAutomaticDiskDraftCachePercent of them,
+    // kAutomaticLongDraftTokens a round ending at the first draft at or below
+    // kAutomaticLongDraftMinP, with its MTP block also where the artifact carries a DFlash2
+    // drafter, its MTP rounds with device experts, or
+    // with host or disk experts at max_concurrency 1 on one device, with a context lookup of
     // kAutomaticLookupNgram tokens beside them unless lookup_ngram is set; Flint at max_concurrency
     // up to kMaximumSpeculativeRows by a context lookup of kAutomaticLookupNgram tokens unless
     // lookup_ngram is set, and Hy4-Flash the same with device or host experts, or with its DFly2
@@ -175,28 +178,30 @@ struct SpeculativeOptions {
     // kAutomaticDenseGemmaDraftMinP, or kAutomaticDraftTokens without a floor on Volta and Turing;
     // Inkling 2 at max_concurrency 1 and with device experts up to kMaximumSpeculativeRows, also
     // over tensor parallelism, with its DSpark drafter, kAutomaticDSparkTokens a round adapting
-    // (Adaptive) and ending at the first draft at or below kAutomaticDSparkMinP, a lookup of
-    // kAutomaticCopyNgram tokens beside it unless lookup_ngram is set; Mistral 5 Nano with its MTP
+    // (Adaptive) and ending at the first draft at or below kAutomaticDSparkMinP, or where a
+    // Neutrino-2 artifact carries it with its EAGLE-3 drafter, kAutomaticEagle3Tokens and
+    // kAutomaticEagle3MinP, a lookup of kAutomaticCopyNgram tokens beside it unless lookup_ngram is
+    // set; Mistral 5 Nano with its MTP
     // block, kAutomaticNanoDraftTokens a round, at max_concurrency up to
     // kAutomaticNanoDraftConcurrency with device experts and with host experts on Volta and newer,
     // and at 1 with disk experts on those with at least kAutomaticDiskDraftMemory bytes, ending at
-    // the first draft at or below kAutomaticNanoDraftMinP with host or disk experts (kAutomaticNanoTuringDraftMinP on Turing),
-    // with a context lookup of kAutomaticLookupNgram tokens beside them unless lookup_ngram is set;
-    // a Qwen3.5-core artifact with every device a Volta or newer, with copy proposals of
-    // kDefaultNgramDraftTokens tokens beside its drafts: at max_concurrency 1 the dense model with
-    // its DFlash2 drafter where the artifact keeps the official vocabulary
-    // (kAutomaticDenseDFlash2Tokens a round on Ampere and newer, kAutomaticVoltaDenseDFlash2Tokens
-    // on Volta except for a GGUF's blocks; not on Turing), else with its MTP block
-    // (kAutomaticDraftTokens a round); at max_concurrency 2 to kMaximumSpeculativeRows with its MTP
-    // block, up to kAutomaticDraftTokens a round adapting (Adaptive), unless the drafts leave the
-    // KV pool too small (runtime::drafts_leave_kv); DeepSeek-V4.1 on Volta and newer with its
-    // DSpark drafter, at max_concurrency 1 with device experts and up to
-    // kAutomaticHostDraftConcurrency with host experts that the CPU shares (dma_share below 1) or,
-    // on a head device with at least kAutomaticDiskDraftMemory bytes, with disk experts; Muse
-    // Glimmer with its DFlash2 drafter at max_concurrency up to kMaximumSpeculativeRows: with up to
-    // kAutomaticMuseDFlash2Tokens drafts where every device is a Volta or newer, over a GGUF's text
-    // blocks on a single Ampere or newer GPU with an adaptive width of up to
-    // kAutomaticGgufAdaptiveDFlash2Tokens and on a single older card with
+    // the first draft at or below kAutomaticNanoDraftMinP with host or disk experts
+    // (kAutomaticNanoTuringDraftMinP on Turing), with a context lookup of kAutomaticLookupNgram
+    // tokens beside them unless lookup_ngram is set; a Qwen3.5-core artifact with every device a
+    // Volta or newer, with copy proposals of kDefaultNgramDraftTokens tokens beside its drafts: at
+    // max_concurrency 1 the dense model with its DFlash2 drafter where the artifact keeps the
+    // official vocabulary (kAutomaticDenseDFlash2Tokens a round on Ampere and newer,
+    // kAutomaticVoltaDenseDFlash2Tokens on Volta except for a GGUF's blocks; not on Turing), else
+    // with its MTP block (kAutomaticDraftTokens a round); at max_concurrency 2 to
+    // kMaximumSpeculativeRows with its MTP block, up to kAutomaticDraftTokens a round adapting
+    // (Adaptive), unless the drafts leave the KV pool too small (runtime::drafts_leave_kv);
+    // DeepSeek-V4.1 on Volta and newer with its DSpark drafter, at max_concurrency 1 with device
+    // experts and up to kAutomaticHostDraftConcurrency with host experts that the CPU shares
+    // (dma_share below 1) or, on a head device with at least kAutomaticDiskDraftMemory bytes, with
+    // disk experts; Muse Glimmer with its DFlash2 drafter at max_concurrency up to
+    // kMaximumSpeculativeRows: with up to kAutomaticMuseDFlash2Tokens drafts where every device is
+    // a Volta or newer, over a GGUF's text blocks on a single Ampere or newer GPU with an adaptive
+    // width of up to kAutomaticGgufAdaptiveDFlash2Tokens and on a single older card with
     // kAutomaticGgufDFlash2Tokens, in other cases with up to kAutomaticDFlash2Tokens. A lookup of
     // kAutomaticLookupNgram tokens runs beside the drafter unless lookup_ngram is set, or alone
     // without the drafter. Others run without drafts, and so does Inkling 2 with host or disk
@@ -216,6 +221,7 @@ struct SpeculativeOptions {
     static constexpr std::size_t kAutomaticLatentDiskDraftMemory   = std::size_t{40} << 30;
     static constexpr std::uint32_t kAutomaticHostDraftConcurrency     = 2;
     static constexpr std::uint32_t kAutomaticDraftCacheShare           = 10;
+    static constexpr std::uint32_t kAutomaticDiskDraftCachePercent     = 60;
     static constexpr std::uint32_t kAutomaticNanoDraftConcurrency      = 8;
     static constexpr std::uint32_t kAutomaticDFlash2Tokens            = 4;
     static constexpr std::uint32_t kAutomaticMuseDFlash2Tokens        = 7;
@@ -228,6 +234,8 @@ struct SpeculativeOptions {
     static constexpr float kAutomaticDFlash2MinP               = 0.7F;
     static constexpr std::uint32_t kAutomaticDSparkTokens      = 3;
     static constexpr float kAutomaticDSparkMinP                = 0.5F;
+    static constexpr std::uint32_t kAutomaticEagle3Tokens      = 7;
+    static constexpr float kAutomaticEagle3MinP                = 0.6F;
     static constexpr std::uint32_t kAutomaticLookupDraftTokens = 7;
     static constexpr std::uint32_t kNarrowLookupDraftTokens    = 3;
     static constexpr std::uint32_t kAutomaticLookupNgram       = 8;
@@ -411,6 +419,10 @@ struct ContextCacheOptions {
     // those KV pages and the StateImage at E and prefills only [E, prompt). Off leaves the tier
     // write-only.
     bool disk_kv_restore = false;
+    // What leaves Host memory is written to the disk tier, and a clean stop writes the rest there.
+    // Off keeps the tier read-only: its files still restore, and what leaves Host memory is
+    // dropped.
+    bool disk_kv_write = true;
     // Restore reads go through Microsoft DirectStorage (Windows builds with NINFER_DIRECTSTORAGE);
     // any other build refuses it at load. A failed batch falls back to mapped reads.
     bool disk_kv_directstorage = false;
@@ -701,8 +713,16 @@ inline std::size_t qsa_indexer_row_bytes(QsaIndexerDtype dtype, std::size_t head
     return head_dim * 4;
 }
 
+// How a load reads the weights of the model's files. Direct reads skip the system's file cache,
+// which would hold a second copy of them. Buffered reads go through it. Automatic is Direct, except
+// for files that Windows opens from a network share, where a direct read makes the server skip its
+// cache too. Disk experts always come through the cache; the n-gram table has
+// NgramTableOptions::io.
+enum class ModelIo : std::uint8_t { Automatic, Direct, Buffered };
+
 struct EngineOptions {
     std::filesystem::path artifact_path;
+    ModelIo model_io = ModelIo::Automatic;
     std::filesystem::path chat_template_path;
     // Message the model receives when it hits its thinking budget, before the canonical
     // </think> close the frontend appends when the message lacks it. Empty preserves the

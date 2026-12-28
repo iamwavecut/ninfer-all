@@ -15,7 +15,10 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_swiglu.h"
+#include "ops/common/device_multiprocessors.h"
+#include "ops/linear/stq/orbit_linear.h"
 #include "ops/linear/stq/orbit_long_block.h"
+#include "ops/linear/stq/orbit_long_rows.h"
 #include "ops/linear/stq/orbit_rows.h"
 #include "ops/op_tester.h"
 #include "ops/stq_oracle.h"
@@ -28,6 +31,7 @@
 #include <cstring>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <span>
@@ -400,6 +404,112 @@ int projection_case(const std::string& label, std::mt19937& rng, const Basis& b,
     return failures;
 }
 
+// Matrices of one input in one call, of several widths and bases in a mixed order and more of one
+// width than a launch takes, each into its own rows of a wider output: the bits of each alone in
+// calls of sixteen columns, whose kernels are others. The widest call has more columns than share
+// one quantized input.
+int together_case() {
+    std::mt19937 rng(20261228);
+    constexpr std::int32_t k = 2048, kMost = 2050, kAbove = 16, kStride = 2560;
+    const std::array bases{make_basis(rng, k, 1024, 1, 0), make_basis(rng, k, 512, 2, 0)};
+    const std::array device_bases{DeviceBasis(bases[0]), DeviceBasis(bases[1])};
+
+    struct Part {
+        std::int32_t rows;
+        int rate, basis;
+        DType type;
+    };
+
+    constexpr DType kF = DType::FP32, kB = DType::BF16;
+    const std::vector<Part> parts{{2048, 80, 0, kB}, {256, 80, 0, kF},  {640, 64, 1, kB},
+                                  {1024, 80, 0, kB}, {512, 48, 0, kB},  {256, 80, 0, kB},
+                                  {640, 80, 0, kB},  {768, 80, 0, kF},  {512, 80, 0, kB},
+                                  {1536, 64, 1, kF}, {2048, 48, 0, kF}, {256, 80, 1, kB}};
+    std::vector<DeviceMatrix> matrices;
+    std::vector<WeightView> views;
+    std::vector<ops::SingleProjectionWeight> prepared;
+    matrices.reserve(parts.size());
+    for (const Part& part : parts) {
+        const Basis& b = bases[std::size_t(part.basis)];
+        matrices.emplace_back(make_matrix(rng, part.rows, k, part.rate, {0}));
+        views.push_back(matrices.back().rows(0, part.rows));
+        ops::WeightInput input{views.back(), ops::LinearPolicy::AllowA8};
+        input.basis = device_bases[std::size_t(&b - bases.data())].input;
+        prepared.push_back(ops::prepare_linear_weight(input));
+    }
+    const DeviceBuffer x = to_device_bf16(Input::make(rng, k, kMost));
+    const auto columns   = [&](std::int32_t first, std::int32_t count) {
+        return Tensor(static_cast<std::uint16_t*>(x.p) + std::int64_t(first) * k, kB, {k, count});
+    };
+    const auto capacity = [&](std::int32_t count) {
+        std::size_t bytes = 0;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            bytes = std::max(
+                bytes, ops::linear_workspace_capacity_bytes(prepared[i].weight.qtype, parts[i].rows,
+                                                            k, prepared[i].policy, 1, count) +
+                           std::size_t(parts[i].rows) * std::size_t(count) * 4 + 256);
+        }
+        return bytes;
+    };
+    std::vector<std::vector<std::uint8_t>> alone;
+    Workspace narrow(capacity(16));
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        const std::size_t width = parts[i].type == kB ? 2 : 4, row = parts[i].rows * width;
+        const DeviceBuffer out(row * kMost);
+        for (std::int32_t first = 0; first < kMost; first += 16) {
+            const std::int32_t count = std::min(16, kMost - first), from = first + count - 16;
+            Tensor y(static_cast<std::byte*>(out.p) + std::size_t(from) * row, parts[i].type,
+                     {parts[i].rows, 16});
+            ops::linear(columns(from, 16), prepared[i].weight, y, prepared[i].policy, narrow.arena,
+                        nullptr);
+        }
+        cuda_synchronize();
+        alone.push_back(from_device<std::uint8_t>(out.p, row * kMost));
+    }
+    int failures = 0;
+    for (const std::int32_t t : {1, 2, 5, 8, 9, 100, kMost}) {
+        const std::string at = "together T=" + std::to_string(t);
+        // Qwen4 batches its requests' columns where these say so.
+        if (!std::ranges::all_of(prepared, [&](const ops::SingleProjectionWeight& p) {
+                return ops::linear_columns_together(p.weight, t) &&
+                       ops::linear_columns_alone(p.weight, t);
+            })) {
+            std::cerr << at << ": an STQ matrix does not take its columns in one call\n";
+            ++failures;
+        }
+        std::vector<DeviceBuffer> outs;
+        std::vector<Tensor> y;
+        y.reserve(parts.size());
+        std::vector<ops::LinearInto> list;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const std::size_t bytes =
+                std::size_t(kStride) * std::size_t(t) * (parts[i].type == kB ? 2 : 4);
+            outs.push_back(to_device(std::vector<std::uint8_t>(bytes, 0x5A)));
+            y.emplace_back(outs.back().p, parts[i].type,
+                           std::initializer_list<std::int32_t>{kStride, t});
+            list.push_back({&prepared[i].weight, &y.back(), prepared[i].policy, kAbove});
+        }
+        Workspace workspace(capacity(t));
+        ops::linear_together(columns(0, t), list, workspace.arena, nullptr);
+        cuda_synchronize();
+        failures += workspace.storage.verify_guards(at + " workspace");
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const std::size_t width = parts[i].type == kB ? 2 : 4, row = parts[i].rows * width;
+            const std::size_t stride = kStride * width, above = kAbove * width;
+            auto want = std::vector<std::uint8_t>(stride * std::size_t(t), 0x5A);
+            for (std::size_t c = 0; c < std::size_t(t); ++c) {
+                std::copy_n(alone[i].begin() + std::ptrdiff_t(c * row), row,
+                            want.begin() + std::ptrdiff_t(c * stride + above));
+            }
+            if (from_device<std::uint8_t>(outs[i].p, want.size()) != want) {
+                std::cerr << at << ": matrix " << i << " differs from its rows alone\n";
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
 // --- decoded rows (ops/linear/stq/orbit_rows.h)
 // ---------------------------------------------------
 
@@ -519,6 +629,101 @@ int long_blocks(std::mt19937& rng) {
     return failures;
 }
 
+// A few long columns, whose parts several blocks turn: the codes and scales of the library's
+// kernel, which turns a column in one block, bit for bit, and those of the FP64 oracle. Every
+// fourth column is zero, or has an infinity or a NaN, which the oracle leaves out.
+int long_rows_case(std::mt19937& rng, const Basis& b, std::int32_t columns, bool shared_out) {
+    const Input input(rng, b, columns);
+    const DeviceBasis basis(b);
+    const std::string label = "long rows " + std::to_string(columns) + " x " + std::to_string(b.k) +
+                              "/" + std::to_string(b.block) + " rounds " + std::to_string(b.rounds);
+    const std::size_t k = std::size_t(b.k), values = std::size_t(columns) * k;
+    std::vector<float> x = input.values;
+    for (std::size_t c = 3; c < std::size_t(columns); c += 4) {
+        if (c % 3 == 0) {
+            std::fill_n(x.begin() + std::ptrdiff_t(c * k), k, 0.0F);
+        } else {
+            x[c * k + rng() % k] = c % 3 == 1 ? std::numeric_limits<float>::infinity()
+                                              : std::numeric_limits<float>::quiet_NaN();
+        }
+    }
+    const DeviceBuffer d_x = to_device_bf16(x), rotated(values * 2);
+    GuardedDeviceBuffer turned(ops::detail::orbit_parts_bytes(b.k, columns)), codes(values),
+        scales(std::size_t(columns) * sizeof(float));
+    int failures = 0;
+    // Whether the device shares these columns out at all, asked of the last round alone.
+    if (ops::detail::orbit_quantize_parts(
+            static_cast<const __nv_bfloat16*>(d_x.p), basis.input, b.k, columns, turned.data(),
+            static_cast<std::int8_t*>(codes.data()), static_cast<float*>(scales.data()),
+            nullptr) != shared_out) {
+        std::cerr << label << ": " << (shared_out ? "not " : "") << "shared out\n";
+        ++failures;
+    }
+    cuda_synchronize();
+    std::vector<std::int8_t> got[2];
+    std::vector<std::uint32_t> got_scales[2]; // the words of the FP32 values
+    for (int i = 0; i < 2; ++i) {
+        codes.fill(0x80); // no code
+        scales.fill(0xa5);
+        ops::detail::orbit_quantize(
+            d_x.p, basis.input, b.k, columns, rotated.p, static_cast<std::int8_t*>(codes.data()),
+            static_cast<float*>(scales.data()), nullptr, i == 0 ? nullptr : turned.data());
+        cuda_synchronize();
+        failures +=
+            turned.verify_guards(label) + codes.verify_guards(label) + scales.verify_guards(label);
+        got[i]        = from_device<std::int8_t>(codes.data(), values);
+        got_scales[i] = from_device<std::uint32_t>(scales.data(), std::size_t(columns));
+    }
+    if (got[0] != got[1] || got_scales[0] != got_scales[1]) {
+        std::cerr << label << ": the parts of a column have other codes than the whole\n";
+        ++failures;
+    }
+    std::size_t moved = 0, compared = 0;
+    int furthest = 0;
+    double scale = 0;
+    for (std::size_t c = 0; c < std::size_t(columns); ++c) {
+        if (c % 4 == 3) { continue; }
+        const Activation& want = input.activations[c];
+        scale                  = std::max(
+            scale, std::fabs(double(std::bit_cast<float>(got_scales[1][c])) / want.scale - 1));
+        for (std::size_t i = 0; i < k; ++i) {
+            const int off = std::abs(int(got[1][c * k + i]) - want.codes[i]);
+            moved += off != 0;
+            furthest = std::max(furthest, off);
+        }
+        compared += k;
+    }
+    // As in long_block_case: BF16 rounds a tie between two rounds either way.
+    if (furthest > 1 || double(moved) > (b.rounds == 2 ? 1e-2 : 1e-3) * double(compared) ||
+        scale > (b.rounds == 2 ? 1e-3 : 1e-6)) {
+        std::cerr << label << ": " << moved << " codes moved by up to " << furthest
+                  << ", scale off by " << scale << '\n';
+        ++failures;
+    }
+    return failures;
+}
+
+int long_rows(std::mt19937& rng) {
+    int failures = 0;
+    // 2,048 values keep a multiprocessor busy; more columns than that go to the library.
+    const std::int64_t held = std::int64_t(ops::detail::current_device_multiprocessors(1)) * 2048;
+    for (const auto& [k, block] : {std::pair{19968, 512}, std::pair{17408, 1024},
+                                   std::pair{12288, 4096}, std::pair{36864, 512}}) {
+        for (const int rounds : {1, 2}) {
+            const Basis b = make_basis(rng, k, block, rounds, 0);
+            const int fit = int(std::min<std::int64_t>(held / k, 16));
+            std::cout << "long rows of " << k << ": up to " << fit << " shared out\n";
+            std::vector<int> counts{1, 2, 3, fit, fit + 1};
+            std::sort(counts.begin(), counts.end());
+            counts.erase(std::unique(counts.begin(), counts.end()), counts.end());
+            for (const int columns : counts) {
+                if (columns > 0) { failures += long_rows_case(rng, b, columns, columns <= fit); }
+            }
+        }
+    }
+    return failures;
+}
+
 // Rows of a token table, turned back: the rotation of a result is the stored row.
 int table_case(std::mt19937& rng, int rate, const Basis& b) {
     constexpr std::int32_t kRows = 160, kStride = 4;
@@ -539,6 +744,22 @@ int table_case(std::mt19937& rng, int rate, const Basis& b) {
     cuda_synchronize();
     const auto values = from_device<float>(out.p, filled.size());
     int failures      = 0;
+    if (b.k <= 8192 || basis.input.rounds == 1) { // the BF16 form gives the same rows
+        const DeviceBuffer words = to_device(std::vector<std::uint16_t>(filled.size(), 0x1234));
+        ops::detail::orbit_table_rows(
+            weight, static_cast<const std::int32_t*>(d_ids.p), std::int32_t(ids.size()),
+            static_cast<__nv_bfloat16*>(words.p), std::int64_t(stride), nullptr);
+        cuda_synchronize();
+        const auto held = from_device<std::uint16_t>(words.p, filled.size());
+        for (std::size_t i = 0; i < held.size(); ++i) {
+            const std::uint16_t want =
+                i % stride < std::size_t(b.k) ? f32_to_bf16(values[i]) : std::uint16_t(0x1234);
+            if (held[i] != want) {
+                std::cerr << label << ": the BF16 row differs at value " << i << '\n';
+                return failures + 1;
+            }
+        }
+    }
     for (std::size_t i = 0; i < ids.size(); ++i) {
         const auto* at = values.data() + i * stride;
         std::vector<double> want, got;
@@ -610,6 +831,9 @@ int decoded_rows(std::mt19937& rng) {
     failures += table_case(rng, 80, make_basis(rng, 3072, 1024, 1, 0));
     failures += table_case(rng, 32, make_basis(rng, 1536, 512, 2, 0));
     failures += table_case(rng, 102, make_basis(rng, 1536, 512, 1, 0));
+    // Wider than two copies of a row in 48 KiB of shared memory.
+    failures += table_case(rng, 80, make_basis(rng, 6656, 512, 2, 0));
+    failures += table_case(rng, 64, make_basis(rng, 12288, 4096, 1, 0));
     return failures;
 }
 
@@ -625,6 +849,7 @@ int main() {
                                 make_basis(rng, 6144, 2048, 1, 0), 5120, 64, 2e-3, 0.05);
         failures += swiglu_case("gate_up 34816x5120 4 bits", rng, make_basis(rng, 5120, 1024, 1, 0),
                                 17408, 64, 4e-3, 0.08);
+        failures += together_case();
         failures += decoded_rows(rng);
         failures += long_blocks(rng);
         // Hy4-Flash's matrices: the output of its 64 heads, whose rotation is one Hadamard block,
@@ -645,6 +870,12 @@ int main() {
                                 2048, 40, 4e-3, 0.08);
         failures += add_case("down 2560x2048 1.75 bits", rng, make_basis(rng, 2048, 1024, 1, 64),
                              2560, 28, 1e-2, 0.2);
+        // 97 tiles of a row, which no kernel's group of tiles divides, at the widths with decoders
+        // of their own.
+        for (const int rate : {32, 48, 80}) {
+            failures += linear_case("output 1040x1552 at " + std::to_string(rate) + "/16 bits", rng,
+                                    make_basis(rng, 1552, 16, 2, 0), 1040, rate, 2e-2, 0.05);
+        }
         // Widths that share one decoder.
         failures += linear_case("output 1024x1536 1 bit", rng, make_basis(rng, 1536, 512, 1, 0),
                                 1024, 16, 4e-3, 0.05);
@@ -667,6 +898,7 @@ int main() {
         // Ampere.
         failures += add_case("down 5120x17408 3 bits", rng, make_basis(rng, 17408, 1024, 1, 64),
                              5120, 48, 1e-2, 0.2);
+        failures += long_rows(rng);
         if (failures) { std::cerr << failures << " STQ product check(s) failed\n"; }
         return failures ? 1 : 0;
     } catch (const std::exception& error) {

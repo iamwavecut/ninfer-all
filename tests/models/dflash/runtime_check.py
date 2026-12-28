@@ -126,7 +126,7 @@ def schedule(markov: bool, w, features, anchors) -> tuple[bytes, list]:
 
     def store(seq, first, n, column):
         for tap in range(len(TAPS)):
-            calls.append([1, seq, first, n, tap, column])
+            calls.append([1, seq, first, n, tap, 0, column])
 
     def draft(rows):
         calls.append([7, len(rows), rows[0][4]] + [v for r in rows for v in (r[0], r[2], r[1])])

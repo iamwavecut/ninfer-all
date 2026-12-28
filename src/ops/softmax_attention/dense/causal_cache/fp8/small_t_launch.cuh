@@ -37,15 +37,19 @@ void launch_small_t_fp8(const SmallTPartialLaunch& launch, CacheInput input) {
                 // keeps everything else about the kernel unchanged and fits comfortably (~78KiB
                 // total) at the cost of more, smaller key-tile iterations.
                 constexpr int KeyBlock  = 32;
-                constexpr int MinBlocks = TokenTile == 1 ? 2 : 1;
-                // k_fp8(Bc*D) + k_b16(2*Bc*D) + v_fp8(Bc*D) + v_f16(2*Bc*D) = 6*Bc*D bytes; a
-                // compact stage widens V into k_b16 (kCausalSmallTCompactKV), 4*Bc*D bytes.
+                // Turing measured slower with the smaller stages and keeps the separate ones.
+                constexpr int MinBlocks = (TuringShapes ? TokenTile == 1 : RowTiles <= 2) ? 2 : 1;
+                // k_fp8(Bc*D) + k_b16(2*Bc*D) + v_fp8(Bc*D) + v_f16(2*Bc*D) = 6*Bc*D bytes.
+                // A compact stage shares raw K/V (Bc*D) and widened K/V (2*Bc*D) = 3*Bc*D bytes
+                // (24 KiB at Bc=32), fitting 2 CTAs/SM for RowTiles <= 2 (<= 45.5 KiB/CTA) on
+                // sm_80+ while overlapping V cp.async with QK and K(kb+1) cp.async with PV.
+                constexpr bool Compact =
+                    (!TuringShapes && RowTiles <= 2) ||
+                    kCausalSmallTCompactKV<RowTiles, KeyBlock, 6 * KeyBlock * kCausalHeadDim,
+                                           TuringShapes>;
+                constexpr bool ShareRaw = !TuringShapes && RowTiles == 2;
                 constexpr std::size_t DynamicBytes =
-                    (kCausalSmallTCompactKV<RowTiles, KeyBlock, 6 * KeyBlock * kCausalHeadDim,
-                                            TuringShapes>
-                         ? 4u
-                         : 6u) *
-                    KeyBlock * kCausalHeadDim;
+                    (ShareRaw ? 3u : (Compact ? 4u : 6u)) * KeyBlock * kCausalHeadDim;
                 static_assert(kCausalSmallTQuantizedFixedBytes<RowTiles, KeyBlock> + DynamicBytes <=
                               shape_max_shared_bytes_per_block(TuringShapes));
                 auto kernel = causal_attention_small_t_fp8_tiled_kernel<

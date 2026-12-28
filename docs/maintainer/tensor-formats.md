@@ -517,8 +517,9 @@ FP16 words and every code on import. With INT8 activations (`--int4-w4a8`) a gro
 ### 3.9 STQ trellis tiles
 
 The `stq*_row_bf16` formats are the weights of an [OrbitQuant](https://github.com/iamwavecut/OrbitQuant)
-package, from 1 to 8 bits in steps of 1/8. Dense matrices, token tables and routed experts take every width,
-and the experts of one layer may differ in it. 1.5, 1.75, 2, 2.5, 3, 4 and 5 bits have decoders of their own.
+package, from 1 to 8 bits in steps of 1/8. In every language-model family dense matrices, token tables, heads,
+routed experts, vision towers and block drafters take every width, and the experts of one layer may differ in it
+([conversion](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#stq-matrices-from-an-orbitquant-calibration)). 1.5, 1.75, 2, 2.5, 3, 4 and 5 bits have decoders of their own.
 The other widths share a slower one. On the GPU all experts of a layer that a device holds go through it if
 one of them needs it; the CPU picks the decoder for each expert.
 Both dimensions of `[N,K]` are multiples of 16, and `K * b` is one of 8. A tile of 16 rows and 16 columns is
@@ -564,7 +565,8 @@ input the model already keeps in the rotated basis, as Hy4-Flash keeps its atten
 ### 3.10 Trellis and centroid rows
 
 These formats hold the matrices of Fermion Research's Neutrino-2 as its release stores them. Every
-row stands alone, so a matrix can be divided by rows; its columns are mixed by the rotation below.
+row stands alone, so a matrix can be divided by rows; its columns are mixed by the rotation below, except
+in the matrices of the release's draft head, whose normal-float rows multiply the plain input.
 
 A `tcq*_row_fp16` row is a chain of trellises of 576 columns each: 144 steps of four weights, `R` bits
 a step (4 to 8). The bits are one circular stream, the first in the highest bit of the first byte. The

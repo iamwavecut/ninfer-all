@@ -195,10 +195,34 @@ One A40 (48 GB, 300 W, driver 595.91.07) in a RunPod container with a 7.65-CPU q
 container's disk through the page cache. Each configuration ran once.
 
 The published Edge0-120B files hold the group encoders and decoders that Edge0 released on November
-16, 2026 (`latent_dense_q4.bin`, SHA-256 `9ec1974b…`). The next section and the Edge0-120B rows of
+16, 2026 (`latent_dense_q4.bin`, SHA-256 `9ec1974b…`). The next two sections and the Edge0-120B rows of
 the two perplexity tables measure them. Every other Edge0-120B measurement in these guides ran a
 conversion of the first `latent_dense_q4.bin` (`4824fb68…`), whose matrices have the same shapes and
 formats and other values, so its perplexity, texts and kept drafts differ.
+
+### Speed by card
+
+Edge0-120B-q3k with the FP8 table on disk in the page cache, release
+[2026-12-28.8](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-28.8), December 28, 2026, under the
+[published method](https://iamwavecut.github.io/ninfer-all/docs/performance/methodology.html#published-speeds): one greedy
+request at a time with the release's defaults. Input and output lengths head the decode columns:
+
+| Card | Experts | GPU memory | First token, 1K | 8K | 64K | Prompt, 8K, tok/s | 64K | Decode, 1K/1K, tok/s | 1K/8K | 8K/1K | 64K/1K |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| RTX 5090 | RAM | 31,726 MiB | 0.25 s | 1.06 s | 8.44 s | 7,700 | 7,600 | 211 | 215 | 198 | 206 |
+| RTX 5090 | disk | 31,726 MiB | 0.26 s | 1.64 s | 10.9 s | 5,000 | 5,900 | 116 | 123 | 125 | 114 |
+
+The host has a Ryzen 9 7950X, 124 GB of RAM and PCIe 5.0 x16; it ran nothing else, and the card kept
+its default 600 W and unlocked clocks. With experts in RAM the MTP block drafts three tokens a
+round; with disk experts a card of less than 40 GiB decodes without drafts by default, so the gap of
+the disk row comes from both. RAM and disk experts gave the same answers. The other cards were not
+measured with this method. The command of the RAM row:
+
+```bash
+ninfer-serve Edge0-120B-q3k-ninferall-v4.ninfer \
+  --ngram-table Edge0-ngram-table-FP8-ninfer-v3.ninfer \
+  --expert-residency host --max-context 65536 --max-concurrency 1
+```
 
 ### First token and decode after 4,096 and 64,000 tokens
 

@@ -261,6 +261,11 @@ FP32 reduction even when K is small. The selected weights sum to one unless
 independent. The same choice applies to resident experts, tensor-parallel shares and streamed
 experts, including the CPU share of misses.
 
+A layer whose routed experts are [STQ matrices](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles)
+runs through Flash-Next's operations instead: `moe_route`, then `moe_experts_gguf` over a table of each
+expert's tiles and norms. Its experts may differ in width. The shared expert runs as a dense FFN of any
+format, and the FP32 sum of both rounds to BF16 once, when it joins the residual. These experts stay on
+the device.
 
 #### Routed expert residency
 
@@ -431,11 +436,27 @@ rounds to BF16, and RPBH quantizes the FP32 values, so neither replaces the othe
 The parts of a GDN or attention input projection may differ in bit width but share one basis: the
 input is quantized once for all of them, and contiguous rows of one parent run as one product. FFN
 gate and up are one parent. The product ignores the Use's activation policy, because the format fixes
-its INT8 arithmetic. The input goes through in chunks of 512 columns, which bound the workspace: whole
-calls of 2,048 columns would take 3 % less time on the RTX 4060 Ti, 9 % on the RTX 3090 and 14 % on
-the RTX 4090 and 5090, and four times the workspace. One column runs on integer dot products and more
+its INT8 arithmetic. The input goes through in chunks of 2,048 columns up to 8,192 inputs and of 512 beyond,
+and a product that needs an FP32 plane (an accumulation, a residual, SwiGLU) in chunks of 512, which bound the
+workspace. Against chunks of 512, one product of 2,048 columns takes 3 % less time on the RTX 4060 Ti, 9 % on
+the RTX 3090 and 14 % on the RTX 4090 and 5090. With 2,048 columns for every matrix Muse Glimmer took 118 MiB
+more device memory, 312 with its drafter. One column runs on integer dot products and more
 columns on INT8 tensor cores from Turing on. Volta takes its FP16 tensor cores past 32 columns where
 they are faster and dot products otherwise, and Pascal has dot products only.
+
+Calls of one to eight columns run in blocks of NInfer's own from Turing on
+(`src/ops/linear/stq/orbit_vector.h`), made of the library's decoders and products, so with its bits. One
+launch takes up to six matrices of one width that read one input: queries, keys, values and gates, or the
+two halves of a feed-forward stored apart. Microseconds for one column, a launch each in the library's
+fastest shape and one joined launch:
+
+| Card | {8,192; 4,096} x 2,048, 5 bits | {2,048; 2,048; 256; 256; 640} x 2,048, 5 bits | {6,656; 1,664; 1,664} x 6,656, 4 bits | 39,936 x 6,656, 4 bits |
+|---|---:|---:|---:|---:|
+| GeForce RTX 2080 Ti | 54.1 / 41.6 | 51.2 / 19.9 | 88.4 / 65.8 | 264.2 / 239.6 |
+| GeForce RTX 3090 | 38.9 / 28.7 | 38.7 / 13.9 | 70.7 / 48.1 | 178.2 / 176.1 |
+| GeForce RTX 5090 | 13.3 / 9.2 | 16.4 / 5.3 | 28.7 / 18.4 | 88.1 / 88.1 |
+
+The rented RTX 3090 ran below its usual clock (1,260 to 1,365 MHz, limited by temperature) in both columns.
 
 The kernels round the values `v` of the tiles to INT8. OrbitQuant's CPU layers multiply by the
 unrounded values, so a column of their output differs from the engine's by up to 1.3 % of its norm (13
@@ -444,7 +465,8 @@ projections of two Qwen3.8-27B layers at 2, 3 and 4 bits).
 Time of the four products of one GDN layer of Qwen3.8-27B (input projection, mixer output, FFN gate and
 up, FFN down) by the columns of the call, in microseconds, the mean of two runs with the weights read
 from device memory. The packages have one rotation round and INT8 activations; Q4_0 is the GGUF format
-with the routes of each card's built-in profile. Every card ran at its default power limit:
+with the routes of each card's built-in profile. Every card ran at its default power limit. The rows were
+measured before the joined launches, every product in the library's own:
 
 | Card | Weights | 1 | 4 | 8 | 32 | 128 | 512 | 2,048 |
 |---|---|---:|---:|---:|---:|---:|---:|---:|
@@ -540,9 +562,10 @@ the pass's stream read the mixer's output projection, then the router and shared
 layer or the MLP of a dense one, then the next layer's input projections, as far as the L2 cache
 holds them. A Blackwell card launches in passes of up to four columns and an earlier card in passes
 of one or two; a card whose L2 cache is under 16 MiB, an RTX 3090 among them, launches none. A
-dense layer whose MLP is not ggml blocks launches none either: its kernels stream their rows the
-whole layer long, and Qwen3.8-27B in NVFP4 decoded at 90.8 tok/s without the lanes and 89.7 with
-them on an RTX 5090. The reads change no value. Greedy decode without drafts, the two turns of a
+dense layer whose MLP is not ggml blocks, STQ tiles or NVFP4 launches none either: its kernels stream
+their rows the whole layer long. Of an STQ or NVFP4 matrix that the cache does not hold whole the lanes
+read a part; on an RTX 5090 Qwen3.8-27B in NVFP4 then decodes at 85.0 tok/s, and at 84.7 without the
+lanes (2026-12-28). The reads change no value. Greedy decode without drafts, the two turns of a
 chat, the same tokens in every pair (2026-12-07, each card at its default power limit):
 
 | Card | Model | Before | Now |

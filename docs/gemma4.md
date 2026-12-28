@@ -8,7 +8,8 @@ and the dense 31B,
 [`google/gemma-4-31B-it-qat-q4_0-gguf`](https://huggingface.co/google/gemma-4-31B-it-qat-q4_0-gguf)
 ([below](#gemma-4-31b)). This guide describes the 26B-A4B; the 31B runs the same way except where
 its section says otherwise. It is its own model family next to Qwen3.5 and Flash-Next: its own executor
-(`src/models/gemma4`) and Engine core (`src/runtime/engine/gemma4_core`), sharing the Qwen3.5
+(`src/models/gemma4`), the Engine core it shares with other families
+(`src/runtime/engine/sequence_core`), and the Qwen3.5
 frontend for tokenization, chat templates, output parsing and the serving protocols.
 
 | Reference | Use this page to |
@@ -145,6 +146,12 @@ on 4 bytes only; staged, they copy 4 bytes at a time. Experts need 16-byte align
 experts to the device. The values are those of the synchronous loop. On an RTX 3090 (350 W) a
 3,655-token prompt of the QAT release prefills at 7.61-7.62k instead of 6.43-6.51k tokens/s with
 the synchronous loop, and a 296-token prompt at 3.35k instead of 3.19k, with the same perplexity.
+
+On Ampere and newer the dense Q4_0 products in 128-column tiles are built under
+[ptxas' other schedule](https://iamwavecut.github.io/ninfer-all/docs/maintainer/op-development.html#ptxas-other-schedule),
+with the same bits. A 4,069-token prompt of the 31B's QAT release prefills at 1.68k instead of 1.63k
+tokens/s on an RTX 3090 (390 W), at 3.44-3.46k instead of 3.36-3.38k on an RTX 4090 (450 W) and at
+4.95-4.97k instead of 4.87-4.92k on an RTX 5090 (600 W), three runs of each build in turn.
 
 In decode and verification calls of two to eight tokens the experts of a mixed-format GGUF take the
 columns a pass that the card's profile names for each product
@@ -348,6 +355,8 @@ the full-attention values grow with the sequences, and sequences whose whole con
 share the room there is ([Shared growing caches](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-growing-caches)): eight of 262,144 positions start on an RTX 4090.
 
 ### Quality and speed
+
+For the current release in its default settings, see [Gemma 4 on each GPU](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#gemma-4).
 
 Perplexity of eight disjoint 8,192-token windows of the NInfer source stream (65,528 scored tokens,
 `ninfer-perplexity --context 8192 --disjoint`), for Google's QAT conversion and for HauhauCS's
@@ -675,7 +684,8 @@ processor lays them out:
   whose sides are multiples of 48 pixels and whose 16 x 16 patches pool 3 x 3 into at most its
   budget of soft tokens: 70, 140, 280, 560 or 1120. An image takes 280 (`"detail": "low"` 70,
   `"detail": "high"` the `--vision-max-merged` bound, which is rounded down to a budget and defaults
-  to 1120); a video gives 32 frames sampled evenly over its length, 70 soft tokens each.
+  to 1120; where the memory leaves room for prompt chunks of 1024 or 512 tokens only, to 560 or
+  280); a video gives 32 frames sampled evenly over its length, 70 soft tokens each.
 - **Prompt.** An image becomes `<|image>`, its soft tokens and `<image|>`; a video one such run per
   frame (its tokens `<|video|>`), each after the frame's `mm:ss` timestamp.
 - **Tower.** The patch projection plus learned x and y position rows; 27 blocks (sandwich RMS norms,

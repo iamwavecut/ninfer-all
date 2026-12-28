@@ -257,6 +257,9 @@ struct AttentionCase {
     // output is the mean of the decoded V; a history factor that is not exactly 1 while the maximum
     // holds compounds over the key tiles and weights the two halves apart (KvCacheStorage cases).
     bool flat_scores = false;
+    // The rows that no token has written yet hold infinite V group scales, as memory that never
+    // held a row may (INT8 and packed INT4 V, run_a1_case).
+    bool unwritten_infinite = false;
 };
 
 // AttentionCase::flat_scores: the key element, and the query range [kFlatKey / 2, kFlatKey). The
@@ -2684,6 +2687,22 @@ void write_flat_history(HostCache& cache, std::int32_t base, std::int32_t middle
     append_cache(cache, k, v, positions);
 }
 
+// AttentionCase::unwritten_infinite: the V group scales of the rows from `base` on.
+void poison_unwritten(HostCache& cache, std::int32_t base) {
+    const bool packed         = cache.packed_values();
+    const std::int32_t groups = packed ? kRk8ValueGroups : kQuantGroups;
+    for (std::int32_t head = 0; head < cache.geometry.kv_heads; ++head) {
+        for (std::int32_t row = base; row < cache.logical_capacity; ++row) {
+            for (std::int32_t group = 0; group < groups; ++group) {
+                cache.v_scale[packed ? plane_scale_index(cache.geometry, cache.logical_capacity,
+                                                         head, row, group, cache.v_scale_extent())
+                                     : scale_index(cache.geometry, cache.logical_capacity, head,
+                                                   row, group)] = kF16Infinity;
+            }
+        }
+    }
+}
+
 int run_a1_case(const Geometry& geometry, const CachePlan& plan, const AttentionCase& test_case,
                 MappingPattern mapping) {
     const std::int32_t total       = test_case.base + test_case.tokens;
@@ -2717,6 +2736,7 @@ int run_a1_case(const Geometry& geometry, const CachePlan& plan, const Attention
     const HostCache initial = [&] {
         HostCache history = make_cache(geometry, plan, max_context, test_case.seed + 10u);
         if (test_case.flat_scores) { write_flat_history(history, test_case.base, total / 2, 1.0f); }
+        if (test_case.unwritten_infinite) { poison_unwritten(history, test_case.base); }
         return history;
     }();
     HostCache expected      = initial;
@@ -2827,6 +2847,7 @@ int run_a1_case(const Geometry& geometry, KvCacheStorage storage, const Attentio
         if (test_case.flat_scores) {
             write_flat_history(history, test_case.base, total / 2, test_case.value_scale);
         }
+        if (test_case.unwritten_infinite) { poison_unwritten(history, test_case.base); }
         return history;
     }();
     HostCache expected      = initial;
@@ -4264,6 +4285,25 @@ int run_geometry(const Geometry& geometry) {
 // one run_fp8_cases() wrapped by a single run_case_allowing_arch_skip -- so a still-rejected
 // prompt case can't unwind past (and hide the result of) an already-ported decode case that
 // happened to run first in the same try block.
+// Two to five tokens with FP8 keys: one or two 16-row query tiles, whose blocks widen V in the K
+// tile's bytes, two tiles with one buffer for both raw tiles as well. Ends of 32-key tiles and
+// 128-key pages, and depths where a call splits its keys over many blocks.
+template <class Storage>
+int run_shared_stage_cases(const Storage& storage, std::uint32_t seed) {
+    int failures = 0;
+    for (const Geometry& geometry : kGeometries) {
+        for (const std::int32_t tokens : {2, 3, 4, 5}) {
+            failures += run_a1_case(geometry, storage, {tokens, 126, 192, seed++},
+                                    MappingPattern::Fragmented);
+            failures += run_a3_case(geometry, storage, {tokens, 2047, 2060, seed++},
+                                    MappingPattern::Fragmented);
+        }
+        failures +=
+            run_a3_case(geometry, storage, {4, 16381, 16385, seed++}, MappingPattern::Fragmented);
+    }
+    return failures;
+}
+
 int run_fp8_decode_cases() {
     int failures = 0;
     for (const Geometry& geometry : kGeometries) {
@@ -4278,11 +4318,43 @@ int run_fp8_decode_cases() {
                             MappingPattern::Identity);
     failures += run_a1_case(kGeometries[0], kPlanFp8, {1, 16384, 16385, 607u},
                             MappingPattern::Fragmented);
+    failures += run_shared_stage_cases(kPlanFp8, 830u);
+    return failures;
+}
+
+// The prompt kernels of the FP8, K8V4 and NVFP4 caches around the edges of their tiles: 64 query rows
+// and 64 keys (`rows` "wide") or 32 of each ("narrow", which short calls keep and Turing always
+// takes). The last tile is short by one, whole and over by one, some columns are past the valid
+// ones, and production widths run over a history of thousands of keys.
+int run_quantized_prompt_tile_cases(KvCacheStorage storage, std::uint32_t seed, const char* rows) {
+    const ops::DeviceRouteForce form("attn_prompt_rows", rows);
+    int failures = 0;
+    for (const Geometry& geometry : kGeometries) {
+        for (const auto& [tokens, base] :
+             {std::pair{63, 0}, std::pair{64, 0}, std::pair{65, 0}, std::pair{63, 64},
+              std::pair{64, 65}, std::pair{127, 65}, std::pair{128, 191}, std::pair{129, 895}}) {
+            failures +=
+                run_a1_case(geometry, storage,
+                            {tokens, base, static_cast<std::uint32_t>(tokens + base), seed++},
+                            MappingPattern::Fragmented);
+            failures += run_a3_case(geometry, storage, {tokens, base, 1280u, seed++},
+                                    MappingPattern::Offset);
+        }
+        for (const std::int32_t valid : {1, 64, 65, 129}) {
+            failures += run_batch_case(
+                geometry, storage, {130, {190}, {valid}, {0}, MappingPattern::Fragmented, seed++});
+        }
+        failures += run_a1_case(geometry, storage, {1024, 3072, 4096u, seed++, false, true},
+                                MappingPattern::Fragmented);
+        failures += run_a3_case(geometry, storage, {1000, 7193, 8256u, seed++, false, true},
+                                MappingPattern::Offset);
+    }
     return failures;
 }
 
 int run_fp8_prompt_cases() {
-    int failures = 0;
+    int failures = run_quantized_prompt_tile_cases(KvCacheStorage::Fp8E4M3Row256, 8300u, "wide") +
+                   run_quantized_prompt_tile_cases(KvCacheStorage::Fp8E4M3Row256, 8350u, "narrow");
     for (const Geometry& geometry : kGeometries) {
         failures += run_a1_case(geometry, kPlanFp8, {65, 63, 192, 601u},
                                 MappingPattern::Fragmented);
@@ -4332,6 +4404,26 @@ int run_fp8_fast_prompt_cases() {
 // so the packed value plane (and its shared-memory scale layout in both the prompt and
 // small-T routes) needs direct oracle coverage here. Unlike FP8, INT4 packing needs no
 // arch feature, so these cases run on every build the INT8 cases run on.
+// New tokens over rows that hold no value yet. The rows of a key tile may belong to several splits,
+// each of which appends its own, so a split must not read the others' rows, whatever they hold.
+int run_unwritten_row_cases() {
+    int failures       = 0;
+    std::uint32_t seed = 970u;
+    for (const Geometry& geometry : kGeometries) {
+        for (const auto& [tokens, base] : {std::pair{1, 0}, {5, 0}, {6, 61}, {8, 0}, {12, 32}}) {
+            AttentionCase test_case{tokens, base, static_cast<std::uint32_t>(tokens + base),
+                                    ++seed};
+            test_case.unwritten_infinite = true;
+            failures += run_a1_case(geometry, KvCacheStorage::Int8Group64, test_case,
+                                    MappingPattern::Fragmented);
+            for (const CachePlan& plan : {kPlanRk8v4, kPlanRk4v4}) {
+                failures += run_a1_case(geometry, plan, test_case, MappingPattern::Fragmented);
+            }
+        }
+    }
+    return failures;
+}
+
 int run_rk8v4_cases() {
     std::cout << "  rk8v4 (INT8-G64 rotated keys + packed INT4 G32 values):\n";
     int failures = 0;
@@ -4496,7 +4588,8 @@ int run_nvfp4_decode_cases() {
 }
 
 int run_nvfp4_prompt_cases() {
-    int failures = 0;
+    int failures = run_quantized_prompt_tile_cases(KvCacheStorage::Nvfp4Group16, 8200u, "wide") +
+                   run_quantized_prompt_tile_cases(KvCacheStorage::Nvfp4Group16, 8250u, "narrow");
     for (const Geometry& geometry : kGeometries) {
         failures += run_a1_case(geometry, KvCacheStorage::Nvfp4Group16, {64, 0, 128, 704u},
                                 MappingPattern::Fragmented);
@@ -4579,11 +4672,14 @@ int run_k8v4_decode_cases() {
                             {1, 16383, 16384, 813u}, MappingPattern::Fragmented);
     failures += run_a3_case(kGeometries[1], KvCacheStorage::Fp8KeyNvfp4Value,
                             {1, 65535, 65536, 814u}, MappingPattern::Fragmented);
+    failures += run_shared_stage_cases(KvCacheStorage::Fp8KeyNvfp4Value, 850u);
     return failures;
 }
 
 int run_k8v4_prompt_cases() {
-    int failures = 0;
+    int failures =
+        run_quantized_prompt_tile_cases(KvCacheStorage::Fp8KeyNvfp4Value, 8100u, "wide") +
+        run_quantized_prompt_tile_cases(KvCacheStorage::Fp8KeyNvfp4Value, 8150u, "narrow");
     for (const Geometry& geometry : kGeometries) {
         failures += run_a1_case(geometry, KvCacheStorage::Fp8KeyNvfp4Value, {64, 0, 128, 804u},
                                 MappingPattern::Fragmented);
@@ -5096,6 +5192,13 @@ int run_softmax_attention_small_t_tier_tests() {
     return failures ? 1 : 0;
 }
 
+int run_softmax_attention_fp8_decode_tests() {
+    if (cuda_unavailable()) return 77;
+    const int failures = run_fp8_decode_cases() + run_k8v4_decode_cases();
+    std::cout << (failures ? "FAIL" : "PASS") << " FP8 and K8V4 decode causal attention\n";
+    return failures ? 1 : 0;
+}
+
 int run_softmax_attention_fp8_prompt_tests() {
     if (cuda_unavailable()) return 77;
     // The fast kernel changes the output, and its profile key was measured on the INT8-family
@@ -5212,6 +5315,7 @@ int run_softmax_attention_causal_cache_tests() {
                                             [&] { return run_fp8_decode_cases(); });
     failures += run_case_allowing_arch_skip("causal_softmax_attention FP8 KV cache (prompt)",
                                             [&] { return run_fp8_prompt_cases(); });
+    failures += run_unwritten_row_cases();
     failures += run_rk8v4_cases();
     failures += run_rk4v4_cases();
     failures += run_rk4v4_e8_cases();

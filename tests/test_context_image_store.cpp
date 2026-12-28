@@ -23,7 +23,14 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <unordered_set>
 #include <vector>
+#ifndef _WIN32
+#    include <fcntl.h>
+#    include <sys/stat.h>
+#    include <unistd.h>
+#endif
 
 namespace {
 
@@ -127,6 +134,26 @@ std::size_t on_disk(const std::filesystem::path& dir) {
         n += entry.path().extension() == ".img";
     }
     return n;
+}
+
+// Every file in the tier belongs to an image the store still holds, and the accounting matches
+// the files. Call after settle_writes(): while a write is in flight its file may not exist yet.
+void check_disk_files_match(Store& store, const std::filesystem::path& dir) {
+    std::unordered_set<std::filesystem::path> referenced;
+    std::uint64_t bytes = 0;
+    for (const auto& image : store.images()) {
+        if (image.file.empty()) { continue; }
+        referenced.insert(image.file);
+        std::error_code ec;
+        const auto size = std::filesystem::file_size(image.file, ec);
+        if (!ec) { bytes += size; }
+    }
+    std::unordered_set<std::filesystem::path> files;
+    for (const auto& entry : std::filesystem::directory_iterator(dir)) {
+        if (entry.path().extension() == ".img") { files.insert(entry.path()); }
+    }
+    check(files == referenced, "no disk file is left without an image");
+    check(store.disk_used() == bytes, "disk accounting matches the files on disk");
 }
 
 void check_host_budget() {
@@ -504,8 +531,10 @@ void check_disk_tier(const std::filesystem::path& root) {
         (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
         (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
         (void)store.put(c, {}, PrefixReusePath::PrivateEndpoint, 300, own(), save(300, 3));
-        check(on_disk(dir) == 1 && store.disk_used() > image_bytes(100),
+        check(on_disk(dir) >= 1 && store.disk_used() > image_bytes(100),
               "the least recently used image spills to the disk tier");
+        check(store.host_used() <= 8 * kPage && store.host_pinned() <= 8 * kPage,
+              "the evictions stay within the host budget");
         check(store.images().size() == 3, "a spilled image stays in the store");
         const auto [served, length] = store.best([&](const Store::Image& image) {
             return image.tokens == a ? 100U : 0U;
@@ -513,9 +542,21 @@ void check_disk_tier(const std::filesystem::path& root) {
         check(length == 0, "without restore a prompt does not resume from the disk tier");
         check(loads(store, a, 100, 1), "a spilled image reads back from its file");
         check(store.host_used() <= 8 * kPage, "reading it back stays within the budget");
-        // A clean stop writes what only host pages hold: the third image.
+        (void)store.spill_to_disk();
+        check(on_disk(dir) == 3, "after a clean stop every image has its file");
+    }
+    {
+        // A clean stop writes what only host pages hold.
+        Store store;
+        configure(store, 16, root / "stop", false);
+        for (const auto* tokens : {&a, &b}) {
+            const auto n = static_cast<std::uint32_t>(tokens->size());
+            (void)store.put(*tokens, {}, PrefixReusePath::PrivateEndpoint, n, own(), save(n, n));
+        }
+        check(on_disk(root / "stop") == 0, "with room for the next image nothing is written");
         const auto [written, bytes] = store.spill_to_disk();
-        check(written == 1 && bytes > image_bytes(300) && on_disk(dir) == 3,
+        check(written == 2 && bytes > image_bytes(100) + image_bytes(200) &&
+                  on_disk(root / "stop") == 2,
               "a clean stop writes the images only in host pages");
     }
     {
@@ -534,8 +575,332 @@ void check_disk_tier(const std::filesystem::path& root) {
         Store store;
         configure(store, 8, dir, true, "test-image3-other");
         check(store.images().empty(), "another profile's files are not indexed");
+        check(on_disk(dir) == 3, "and stay for the store of their profile");
+    }
+    {
+        // A run with a smaller context has no size for the longest image, which stays for the next
+        // run that has.
+        Store store;
+        ContextImageStoreOptions options;
+        options.host_budget  = 8 * kPage;
+        options.host_reserve = 4 * kPage;
+        options.disk_dir     = dir;
+        options.disk_budget  = 64 * kPage;
+        options.disk_restore = true;
+        store.configure(
+            options, "test-image3-profile",
+            [](std::uint32_t position) { return position > 250 ? 0 : image_bytes(position); }, {});
+        store.pin_reserve();
+        check(store.images().size() == 2 && on_disk(dir) == 3,
+              "an image past the run's context is not indexed and stays on disk");
     }
 }
+
+// A disk budget of one image, and one of less.
+void check_disk_budget(const std::filesystem::path& root) {
+    const auto dir        = root / "budget";
+    const auto configured = [&](Store& store, std::uint64_t disk_pages) {
+        ContextImageStoreOptions options;
+        options.host_budget  = 8 * kPage;
+        options.host_reserve = 4 * kPage;
+        options.disk_dir     = dir;
+        options.disk_budget  = disk_pages * kPage;
+        options.disk_restore = true;
+        store.configure(options, "test-image3-profile", image_bytes, {});
+        store.pin_reserve();
+    };
+    {
+        Store store;
+        configured(store, 4);
+        for (std::uint32_t i = 0; i < 12; ++i) {
+            const auto tokens = prompt(100 + 10 * i, TokenId(i + 1));
+            const auto n      = static_cast<std::uint32_t>(tokens.size());
+            (void)store.put(tokens, {}, PrefixReusePath::PrivateEndpoint, n, own(), save(n, i + 1));
+        }
+        store.settle_writes();
+        check_disk_files_match(store, dir);
+        check(on_disk(dir) == 1, "the tier keeps the one file it has room for");
+        store.drop_if([](const Store::Image&) { return true; });
+        check(on_disk(dir) == 0 && store.disk_used() == 0 && store.host_used() == 0,
+              "dropping every image leaves no file or accounting behind");
+    }
+    {
+        Store store;
+        configured(store, 1);
+        const auto n = 100U;
+        for (const TokenId first : {99, 98, 97}) {
+            check(store
+                      .put(prompt(n, first), {}, PrefixReusePath::PrivateEndpoint, n, own(),
+                           save(n, std::uint32_t(first)))
+                      .has_value(),
+                  "an image past the disk budget stays in host memory");
+        }
+        store.settle_writes();
+        check_disk_files_match(store, dir);
+        check(on_disk(dir) == 0 && store.disk_used() == 0 && store.images().size() == 2,
+              "an image past the disk budget leaves without a file");
+    }
+}
+
+// The files of the images that the next one evicts are written before it comes.
+void check_write_ahead(const std::filesystem::path& root) {
+    const auto dir = root / "ahead";
+    const auto put = [](Store& store, std::uint32_t n) {
+        (void)store.put(prompt(n), {}, PrefixReusePath::PrivateEndpoint, n, own(), save(n, n));
+    };
+    const auto file = [&](const Store& store, std::uint32_t n) {
+        const auto at = store.index(prompt(n), {});
+        return at ? store.images()[*at].file : std::filesystem::path();
+    };
+    {
+        Store store;
+        configure(store, 8, dir, true);
+        put(store, 100);
+        store.settle_writes();
+        check(on_disk(dir) == 0, "an image is not written while another one has room");
+        put(store, 200);
+        store.settle_writes();
+        const auto first = store.index(prompt(100), {});
+        check(first && store.images()[*first].pages.size() == 4 && !file(store, 100).empty() &&
+                  file(store, 200).empty(),
+              "the image that the next one evicts has its file while host pages hold it");
+        const auto age = std::filesystem::last_write_time(file(store, 100));
+        check(loads(store, prompt(100), 100, 100), "it is still served from its pages");
+        store.settle_writes();
+        put(store, 300);
+        store.settle_writes();
+        check_disk_files_match(store, dir);
+        check(loads(store, prompt(100), 100, 100) && loads(store, prompt(200), 200, 200) &&
+                  loads(store, prompt(300), 300, 300),
+              "every image reads back, from host pages or its file");
+        check(std::filesystem::last_write_time(file(store, 100)) == age,
+              "an image with a file is not written again");
+    }
+    {
+        // Files of an earlier run restore, and nothing is written.
+        const std::size_t files = on_disk(dir);
+        ContextImageStoreOptions options;
+        options.host_budget  = 8 * kPage;
+        options.host_reserve = 4 * kPage;
+        options.disk_dir     = dir;
+        options.disk_budget  = 64 * kPage;
+        options.disk_restore = true;
+        options.disk_write   = false;
+        Store store;
+        store.configure(options, "test-image3-profile", image_bytes, {});
+        store.pin_reserve();
+        for (const std::uint32_t n : {400U, 500U, 600U}) { put(store, n); }
+        check(loads(store, prompt(100), 100, 100), "a read-only tier restores");
+        store.drop_if([](const Store::Image& image) { return image.tokens.size() == 200; });
+        check(!store.index(prompt(200), {}), "a dropped image is gone beside a read-only tier");
+        check(store.spill_to_disk().first == 0 && on_disk(dir) == files,
+              "a read-only tier neither writes nor removes a file");
+        check(!store.index(prompt(400), {}), "an image evicted beside a read-only tier is dropped");
+    }
+    {
+        // One file fits the tier: that of an image which stays in host memory gives way.
+        const auto one = root / "one";
+        ContextImageStoreOptions options;
+        options.host_budget  = 8 * kPage;
+        options.host_reserve = 4 * kPage;
+        options.disk_dir     = one;
+        options.disk_budget  = 4 * kPage;
+        options.disk_restore = true;
+        Store store;
+        store.configure(options, "test-image3-profile", image_bytes, {});
+        store.pin_reserve();
+        put(store, 100);
+        put(store, 200);
+        store.settle_writes();
+        check(!file(store, 100).empty() && loads(store, prompt(100), 100, 100),
+              "an image with a file is used again");
+        put(store, 300);
+        store.settle_writes();
+        check(file(store, 100).empty() && loads(store, prompt(100), 100, 100) &&
+                  loads(store, prompt(200), 200, 200),
+              "the evicted image takes the place of a file whose image host memory keeps");
+        check_disk_files_match(store, one);
+    }
+    {
+        // Two images leave at once and one file fits the tier: the warmer image keeps it.
+        const auto two = root / "two";
+        ContextImageStoreOptions options;
+        options.host_budget  = 8 * kPage;
+        options.host_reserve = 4 * kPage;
+        options.disk_dir     = two;
+        options.disk_budget  = 4 * kPage;
+        options.disk_restore = true;
+        const auto bytes     = [](std::uint32_t n) {
+            return n < 1000 ? image_bytes(n) : 8 * kPage - 4096;
+        };
+        Store store;
+        store.configure(options, "test-image3-profile", bytes, {});
+        store.pin_reserve();
+        put(store, 100);
+        put(store, 200);
+        (void)store.put(prompt(1000), {}, PrefixReusePath::PrivateEndpoint, 1000, own(),
+                        [](auto, auto, auto) { return Header{.position = 1000}; });
+        store.settle_writes();
+        check(!store.index(prompt(100), {}) && !file(store, 200).empty() && on_disk(two) == 1,
+              "of two images that leave together the warmer one keeps the file");
+    }
+    {
+        // A conversation whose images share their pages: while they fit, no file is written, and
+        // those of earlier conversations stay.
+        const auto grown = root / "grown";
+        ContextImageStoreOptions options;
+        options.host_reserve = 4 * kPage;
+        options.disk_dir     = grown;
+        options.disk_budget  = 48 * kPage;
+        options.disk_restore = true;
+        options.stable_bytes = [](std::uint32_t n) { return n * kPage; };
+        const auto bytes     = [](std::uint32_t n) { return (n + 1) * kPage; };
+        const auto turn      = [&](Store& store, Store::Lineage& lineage, std::uint32_t n,
+                                   TokenId first) {
+            return store
+                .put(prompt(n, first), {}, PrefixReusePath::PrivateEndpoint, n, lineage,
+                     [&](std::span<std::byte* const> pages, std::size_t, std::size_t from) {
+                         for (std::size_t k = from; k < pages.size(); ++k) {
+                             std::memset(pages[k], int(n), kPage);
+                         }
+                         return Header{.position = n};
+                     })
+                .has_value();
+        };
+        {
+            Store store;
+            options.host_budget = 64 * kPage;
+            store.configure(options, "test-image3-profile", bytes, {});
+            for (int k = 0; k < 4; ++k) {
+                check(turn(store, own(), 9, TokenId(1000 * (k + 1))), "an earlier conversation");
+            }
+            (void)store.spill_to_disk();
+        }
+        check(on_disk(grown) == 4, "four earlier conversations are in the tier");
+        Store store;
+        options.host_budget = 32 * kPage;
+        store.configure(options, "test-image3-profile", bytes, {});
+        Store::Lineage lineage;
+        for (std::uint32_t n = 5; n < 16; ++n) {
+            check(turn(store, lineage, n, 1), "a turn of the conversation");
+            store.settle_writes();
+        }
+        check(store.host_used() < 32 * kPage && on_disk(grown) == 4 && store.images().size() == 15,
+              "a conversation that fits host memory writes no file ahead");
+    }
+    {
+        // A file that cannot be written: its image leaves without one.
+        const auto gone = root / "gone";
+        Store store;
+        configure(store, 8, gone, true);
+        std::filesystem::remove_all(gone);
+        for (const std::uint32_t n : {100U, 200U, 300U}) { put(store, n); }
+        store.settle_writes();
+        check(store.disk_used() == 0 && store.images().size() == 2 &&
+                  store.host_used() <= 8 * kPage,
+              "a failed write leaves no accounting and no image without a copy");
+    }
+}
+
+#ifndef _WIN32
+// A drive that takes a file at `rate` bytes a second: the file's temporary name is a pipe that a
+// thread empties at that speed.
+class SlowFile {
+public:
+    SlowFile(const std::filesystem::path& file, double rate)
+        : path_(std::filesystem::path(file).concat(".tmp")) {
+        if (::mkfifo(path_.c_str(), 0600) != 0) { throw std::runtime_error("no pipe"); }
+        thread_ = std::thread([this, rate] {
+            const int in = ::open(path_.c_str(), O_RDONLY);
+            std::vector<char> bytes(1U << 16);
+            const auto began = std::chrono::steady_clock::now();
+            double taken     = 0;
+            for (ssize_t n = 0; (n = ::read(in, bytes.data(), bytes.size())) > 0;) {
+                taken += double(n);
+                std::this_thread::sleep_until(
+                    began + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                std::chrono::duration<double>(taken / rate)));
+            }
+            ::close(in);
+        });
+    }
+
+    ~SlowFile() { thread_.join(); }
+
+private:
+    std::filesystem::path path_;
+    std::thread thread_;
+};
+
+// A drive slower than the evictions holds the worker no longer than evict() says, and an image
+// dropped while its file is written leaves nothing.
+void check_slow_drive(const std::filesystem::path& root) {
+    const auto dir     = root / "slow";
+    const auto seconds = [](auto&& work) {
+        const auto began = std::chrono::steady_clock::now();
+        work();
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
+    };
+    const auto put = [](Store& store, std::uint32_t n) {
+        (void)store.put(prompt(n), {}, PrefixReusePath::PrivateEndpoint, n, own(), save(n, n));
+    };
+    const auto name = [&](std::uint32_t n) {
+        // A file's name follows from its tokens: written once at full speed to learn it.
+        Store store;
+        configure(store, 8, root / ("name" + std::to_string(n)), false);
+        put(store, n);
+        (void)store.spill_to_disk();
+        return store.images().front().file.filename();
+    };
+    const auto a = name(100), c = name(300);
+    std::filesystem::create_directories(dir);
+    {
+        // 100's file is written ahead, 1.75 s of it, when 200 has to leave: its file goes first.
+        const auto urgent = root / "urgent";
+        std::filesystem::create_directories(urgent);
+        SlowFile slow_a(urgent / a, 16.0 * double(1U << 20));
+        Store store;
+        configure(store, 8, urgent, true);
+        put(store, 100);
+        put(store, 200);
+        check(loads(store, prompt(100), 100, 100), "an image is used while its file is written");
+        const double evicting = seconds([&] { put(store, 300); });
+        const auto at         = store.index(prompt(200), {});
+        check(evicting < 1.0 && at && !store.images()[*at].file.empty(),
+              "an eviction does not wait for the files written ahead");
+    }
+    Store store;
+    configure(store, 8, dir, true);
+    {
+        SlowFile slow_a(dir / a, 4.0 * double(1U << 20)); // 7 s for an image
+        put(store, 100);
+        const double ahead = seconds([&] { put(store, 200); });
+        check(ahead < 0.9, "starting a file does not wait for the drive");
+        const double evicting = seconds([&] { put(store, 300); });
+        check(evicting > 0.9 && evicting < 4.0,
+              "an eviction waits a second for its file on a slow drive");
+        check(!store.index(prompt(100), {}), "the image leaves without the file");
+    }
+    {
+        // The drive's speed is known now: 200's file, on its way since then, is not waited for.
+        SlowFile slow_c(dir / c, 4.0 * double(1U << 20));
+        store.settle_writes();
+        put(store, 400);
+        check(loads(store, prompt(300), 300, 300), "an image is served while its file is written");
+        const double dropping = seconds([&] {
+            store.drop_if([](const Store::Image& image) { return image.tokens.size() == 300; });
+        });
+        check(dropping < 3.0 && !store.index(prompt(300), {}),
+              "dropping an image ends its write after the page it is at");
+    }
+    store.settle_writes();
+    check_disk_files_match(store, dir);
+    check(!std::filesystem::exists(dir / c) &&
+              !std::filesystem::exists(std::filesystem::path(dir / a).concat(".tmp")) &&
+              !std::filesystem::exists(std::filesystem::path(dir / c).concat(".tmp")),
+          "an abandoned write leaves no file");
+}
+#endif
 
 std::vector<std::uint8_t> flat(const ninfer::SnapshotBytes& bytes) {
     std::vector<std::uint8_t> out;
@@ -1011,6 +1376,138 @@ void check_identity(const std::filesystem::path& root) {
     }
 }
 
+// The history codec's optional fields: whether LoopCD-Hidden was off, and the LoRA scales' identity.
+// Each makes the state another one, and a record of a wrong size or flag is refused.
+void check_history_fields() {
+    struct Image {
+        struct {
+            std::int32_t ids[8] = {};
+            std::uint32_t count = 0;
+        } history;
+
+        bool loop_cd_off = false;
+        ContextImageIdentity lora{};
+    };
+
+    using Codec = ninfer::runtime::HistoryImageHeader<Image>;
+    std::vector<ContextImageIdentity> identities;
+    for (const bool off : {false, true}) {
+        for (const ContextImageIdentity& lora : {ContextImageIdentity{}, ContextImageIdentity{3, 9}}) {
+            Image image{.loop_cd_off = off, .lora = lora};
+            image.history.ids[0] = 41;
+            image.history.count  = 1;
+            std::vector<std::byte> extra;
+            Codec::write(image, extra);
+            // What the reader leaves alone would survive from here.
+            Image back{.loop_cd_off = !off, .lora = {8, 8}};
+            check(Codec::read(extra, back) && back.loop_cd_off == off && back.lora == lora &&
+                      back.history.count == 1 && back.history.ids[0] == 41,
+                  "a history record keeps LoopCD-Hidden's state and the LoRA identity");
+            identities.push_back(Codec::identity(back));
+            extra.pop_back();
+            check(!Codec::read(extra, back), "a short history record is refused");
+        }
+    }
+    for (std::size_t i = 0; i < identities.size(); ++i) {
+        for (std::size_t j = 0; j < i; ++j) {
+            check(identities[i] != identities[j], "each way to run has an identity of its own");
+        }
+    }
+    check(identities.front() == ContextImageIdentity{}, "a plain state has no identity");
+    Image image;
+    std::vector<std::byte> extra;
+    Codec::write(image, extra);
+    extra.back() = std::byte{2};
+    check(!Codec::read(extra, image), "an unknown LoopCD flag is refused");
+}
+
+// An image that keeps an n-gram history comes back with it from the disk tier.
+void check_history(const std::filesystem::path& root) {
+    struct Image {
+        std::uint32_t position = 0;
+
+        struct {
+            std::int32_t ids[8] = {};
+            std::uint32_t count = 0;
+        } history;
+    };
+
+    using Codec           = ninfer::runtime::HistoryImageHeader<Image>;
+    using Histored        = ContextImageStore<Image, Codec>;
+    const auto dir        = root / "history";
+    const auto a          = prompt(100);
+    const auto configured = [&](Histored& store, bool write = true) {
+        ContextImageStoreOptions options;
+        options.host_budget  = 8 * kPage;
+        options.host_reserve = 4 * kPage;
+        options.disk_dir     = dir;
+        options.disk_budget  = 64 * kPage;
+        options.disk_restore = true;
+        options.disk_write   = write;
+        store.configure(options, "test-history-profile", image_bytes, {});
+        store.pin_reserve();
+    };
+    Image saved{.position = 100};
+    for (int i = 0; i < 5; ++i) { saved.history.ids[i] = 7000 + i; }
+    saved.history.count = 5;
+    {
+        Histored store;
+        configured(store);
+        Histored::Lineage lineage;
+        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, lineage,
+                        [&](std::span<std::byte* const> pages, std::size_t bytes, std::size_t at) {
+                            for (; at < pages.size(); ++at) { std::memset(pages[at], 1, bytes); }
+                            return saved;
+                        });
+        (void)store.spill_to_disk();
+    }
+    {
+        // A record of the same profile without a history, as another version wrote it.
+        ContextImageStore<Image> plain;
+        ContextImageStoreOptions options;
+        options.host_budget  = 8 * kPage;
+        options.host_reserve = 4 * kPage;
+        options.disk_dir     = dir;
+        options.disk_budget  = 64 * kPage;
+        plain.configure(options, "test-history-profile", image_bytes, {});
+        plain.pin_reserve();
+        ContextImageStore<Image>::Lineage lineage;
+        (void)plain.put(prompt(200), {}, PrefixReusePath::PrivateEndpoint, 200, lineage,
+                        [&](std::span<std::byte* const> pages, std::size_t bytes, std::size_t at) {
+                            for (; at < pages.size(); ++at) { std::memset(pages[at], 2, bytes); }
+                            return Image{.position = 200};
+                        });
+        (void)plain.spill_to_disk();
+        check(on_disk(dir) == 2, "another version's record lies beside the image");
+    }
+    {
+        Histored store;
+        configured(store, false);
+        check(store.images().size() == 1 && on_disk(dir) == 2, "a read-only tier removes no file");
+    }
+    Histored store;
+    configured(store);
+    check(store.images().size() == 1 && on_disk(dir) == 1,
+          "the scan removes the record it cannot read and keeps the image");
+    Histored::Lineage lineage;
+    std::optional<Image> back;
+    (void)store.load(
+        a, {}, lineage,
+        [&](const Image& image, std::span<std::byte* const>, std::size_t) { back = image; });
+    check(back && back->position == 100 && back->history.count == 5 &&
+              std::memcmp(back->history.ids, saved.history.ids, sizeof(saved.history.ids)) == 0,
+          "an image comes back from the disk tier with its n-gram history");
+
+    std::vector<std::byte> extra;
+    Codec::write(saved, extra);
+    Image image;
+    check(!Codec::read({}, image) && !Codec::read(std::span(extra).first(extra.size() - 1), image),
+          "a record without a whole history is refused");
+    saved.history.count = 9;
+    Codec::write(saved, extra);
+    check(!Codec::read(extra, image), "a history longer than its ids is refused");
+}
+
 int main() {
     int count                   = 0;
     const cudaError_t count_err = cudaGetDeviceCount(&count);
@@ -1030,10 +1527,17 @@ int main() {
         check_refused_queue();
         check_refused_copies(root);
         check_disk_tier(root);
+        check_disk_budget(root);
+        check_write_ahead(root);
+#ifndef _WIN32
+        check_slow_drive(root);
+#endif
         check_records(root);
         check_cache_file(root);
         check_sharing(root);
         check_identity(root);
+        check_history(root);
+        check_history_fields();
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         ++failures;

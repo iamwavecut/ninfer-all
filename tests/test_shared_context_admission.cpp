@@ -5,6 +5,7 @@
 #include "runtime/engine/shared_context.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <optional>
@@ -38,6 +39,41 @@ struct Caches {
 };
 
 // A request is the positions of its grant.
+struct RankedCaches {
+    std::vector<std::uint64_t> rooms;
+    std::vector<std::vector<std::uint32_t>> backed;
+
+    [[nodiscard]] std::size_t cache_ranks() const { return rooms.size(); }
+
+    [[nodiscard]] std::uint64_t shared_bytes() const {
+        return *std::max_element(rooms.begin(), rooms.end());
+    }
+
+    [[nodiscard]] std::uint64_t shared_bytes(std::size_t rank) const { return rooms.at(rank); }
+
+    [[nodiscard]] std::uint64_t context_bytes(std::size_t rank, std::uint32_t positions) const {
+        return std::uint64_t(positions + 255) / 256 * 1000 * (rank == 0 ? 1 : 2);
+    }
+
+    [[nodiscard]] std::uint64_t context_bytes(std::uint32_t positions) const {
+        std::uint64_t out = 0;
+        for (std::size_t r = 0; r < cache_ranks(); ++r) {
+            out = std::max(out, context_bytes(r, positions));
+        }
+        return out;
+    }
+
+    [[nodiscard]] std::uint32_t backed_positions(std::size_t rank, std::uint32_t slot) const {
+        return backed.at(rank).at(slot);
+    }
+
+    [[nodiscard]] std::uint32_t backed_positions(std::uint32_t slot) const {
+        std::uint32_t out = backed[0].at(slot);
+        for (std::size_t r = 1; r < cache_ranks(); ++r) { out = std::min(out, backed[r].at(slot)); }
+        return out;
+    }
+};
+
 struct Slot {
     std::optional<std::uint32_t> request;
     std::uint64_t last_used = 0;
@@ -50,12 +86,15 @@ int test_held() {
     const Caches caches{.room = 10'000, .backed = {512, 300, 0}};
     std::vector<Slot> slots{{.request = 1000}, {}, {}};
     // A busy sequence holds its grant's tiles even before its rows reach them.
-    failures += check(shared_context_held(caches, slots, 0, 0, grant) == 4000,
-                      "a running request holds its whole grant");
+    failures += check(
+        shared_context_held(ninfer::runtime::CacheRank<Caches>{caches}, slots, 0, 0, grant) == 4000,
+        "a running request holds its whole grant");
     // An idle sequence holds what it is backed to.
-    failures += check(shared_context_held(caches, slots, 1, 0, grant) == 2000,
-                      "an idle sequence holds its backed rows");
-    failures += check(shared_context_held(caches, slots, 2, 600, grant) == 3000,
+    failures += check(
+        shared_context_held(ninfer::runtime::CacheRank<Caches>{caches}, slots, 1, 0, grant) == 2000,
+        "an idle sequence holds its backed rows");
+    failures += check(shared_context_held(ninfer::runtime::CacheRank<Caches>{caches}, slots, 2, 600,
+                                          grant) == 3000,
                       "a new grant counts its own tiles");
     return failures;
 }
@@ -122,11 +161,50 @@ int test_overloaded() {
     return check(false, "a grant beyond the running requests' room throws");
 }
 
+int test_ranked_fit_and_release() {
+    int failures = 0;
+    RankedCaches caches{.rooms = {10'000, 6'000}, .backed = {{0, 0}, {0, 0}}};
+    std::vector<Slot> slots{{.request = 256}, {}};
+    failures += check(shared_context_fits(caches, slots, 1, 256, grant),
+                      "a growing grant that fits both ranks is admitted");
+    slots[0].request = 1024;
+    failures += check(!shared_context_fits(caches, slots, 1, 256, grant),
+                      "a growing grant that fits rank zero but not rank one is refused");
+
+    RankedCaches holding{.rooms = {10'000, 6'000}, .backed = {{0, 2000, 0}, {0, 4000, 0}}};
+    std::vector<Slot> holding_slots{{.request = 256}, {.last_used = 1}, {}};
+    std::vector<std::uint32_t> released;
+    const auto release = [&](std::uint32_t i) {
+        released.push_back(i);
+        for (auto& rank : holding.backed) { rank[i] = 0; }
+    };
+    hold_shared_context(holding, holding_slots, 2, 256, grant, release);
+    failures += check(released == std::vector<std::uint32_t>{1},
+                      "a rank-local growing grant releases the over-budget rank's victim");
+    failures += check(holding.backed[0][1] == 0 && holding.backed[1][1] == 0,
+                      "releasing a growing sequence clears it on every rank");
+
+    RankedCaches unlimited{.rooms = {0, 0}, .backed = {{0, 0}, {0, 0}}};
+    failures += check(shared_context_fits(unlimited, slots, 1, 1U << 30, grant),
+                      "ranks without a shared-room limit do not reject a grant");
+
+    RankedCaches full{.rooms = {1000, 1000}, .backed = {{0, 0}, {0, 0}}};
+    std::vector<Slot> full_slots{{.request = 256}, {}};
+    try {
+        hold_shared_context(full, full_slots, 1, 256, grant, [](std::uint32_t) {});
+        failures += check(false, "an overloaded rank-local grant throws");
+    } catch (const RequestError& error) {
+        failures += check(error.kind() == RequestErrorKind::Overloaded,
+                          "an overloaded rank-local grant is Overloaded");
+    }
+    return failures;
+}
+
 } // namespace
 
 int main() {
-    const int failures =
-        test_held() + test_fit() + test_release_least_recently_used() + test_overloaded();
+    const int failures = test_held() + test_fit() + test_release_least_recently_used() +
+                         test_overloaded() + test_ranked_fit_and_release();
     if (failures != 0) {
         std::cerr << failures << " check(s) failed\n";
         return 1;

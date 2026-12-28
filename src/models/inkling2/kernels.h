@@ -394,7 +394,7 @@ inline constexpr int kSortedRouteExperts = 128;
 void route(const RouteArgs& args, cudaStream_t stream);
 
 // The SiTU middles of `pairs` FP32 [gate; up] rows (2 width each, `stride` apart): out[p][r] =
-// bf16(situ(s g, s u)) with s = pair_scale[p] (models/inkling2/situ.h), width % 32 == 0: the
+// bf16(situ(s g, s u)) with s = pair_scale[p] (ops/common/situ.h), width % 32 == 0: the
 // values the CPU's expert products compute (cpu_experts.h).
 void situ_rows(const float* gu, std::int64_t stride, int pairs, int width, const float* pair_scale,
                float gate_cap, float up_cap, __nv_bfloat16* out, cudaStream_t stream);

@@ -1772,6 +1772,8 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
         throw std::invalid_argument("--spec dspark drafts for DeepSeek-V4.1 only");
     case SpeculativeBackend::DFly2:
         throw std::invalid_argument("--spec dfly2 drafts for Hy4-Flash only");
+    case SpeculativeBackend::Eagle3:
+        throw std::invalid_argument("--spec eagle3 drafts for Neutrino-2 only");
     }
     // 12.0 is admitted alongside the qualified capabilities: consumer Blackwell runs the same
     // warp-level mma.sync schedules this family is written against, with the same 100 KiB of shared

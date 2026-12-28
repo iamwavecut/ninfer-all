@@ -1,9 +1,9 @@
 # Tencent Hy4-Flash
 
 NInfer runs Tencent's Hy4-Flash (`HYV4FlashForCausalLM`, 42 layers, 220B parameters with the 64B of its
-Engram table, about 12B active per token) as an explicit model family (`src/models/hy4_flash`,
-`src/runtime/engine/hy4_flash_core`) converted directly from community GGUF releases with their ggml block
-formats kept as stored. Hy4.1-flash, Tencent's release of December 22, 2026, is the same text model with
+Engram table, about 12B active per token) as an explicit model family (`src/models/hy4_flash`, on the
+Engine core it shares, `src/runtime/engine/sequence_core`) converted directly from community GGUF releases
+with their ggml block formats kept as stored. Hy4.1-flash, Tencent's release of December 22, 2026, is the same text model with
 other weights and uses the same family ([Hy4.1-flash](#hy41-flash)).
 
 Hy4-Flash uses the [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families). Before
@@ -124,6 +124,10 @@ layer of one width has the tensors `gate_up_codes` and `down_codes`. A layer of 
 their tiles in that order in `gate_up_codes_nR` and `down_codes_nR`. The norms are every expert's, in
 order. The artifact stores each width of a layer as an object of its own, and an expert keeps its
 number.
+
+In a call of up to eight tokens the activation of a pair's middle, its rotation and its quantization take one launch
+(`src/ops/moe_experts/stq_products.h`). The STQ experts of Gemma 4, Flint, DeepSeek-V4.1-Flash, Inkling 2 and Mistral 5 Nano run
+the same way.
 
 The artifact runs with every placement below: experts on the GPU, in host memory or in the artifact's
 files, a [CPU share](#serving-and-placements) of their misses, and `--tensor-parallel`. The cache of host and disk experts
@@ -383,6 +387,28 @@ Prompt attention and the ranking of the experts have become faster since this ru
 | 4,074 | 5.7 s | 717 tok/s | 22.8 tok/s |
 | 63,807 | 90 s | 707 tok/s | 19.0 tok/s |
 
+### Hy4.1-flash from one and two RTX 4090 cards
+
+[NInfer 2026-12-28.8](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-28.8), December 28, 2026, by the
+[method of the published speeds](https://iamwavecut.github.io/ninfer-all/docs/performance/methodology.html#published-speeds): greedy requests one at a time
+with the release's defaults, one run. The [2.4-bit artifact](#hy41-flash-from-orbitquant-alone) drafts with its
+[DFly2 model](#drafts-by-the-dfly2-draft-model) unless its experts are on disk, the [2-bit one](#hy41-flash-with-stq-experts) by
+[context lookup](#drafts-by-context-lookup), which gains where the answer repeats the prompt, as the code of 1K/1K does:
+
+| Card | Artifact | Experts | GPU memory | First token, 1K | 8K | 64K | Prompt, 8K, tok/s | 64K | Decode, 1K/1K, tok/s | 1K/8K | 8K/1K | 64K/1K |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| RTX 4090 | 2.4 bits | RAM | 23,794 MiB | 1.15 s | 2.64 s | 21.3 s | 3,100 | 3,000 | 69 | 72 | 70 | 68 |
+| RTX 4090 | 2.4 bits | disk | 23,632 MiB | 1.47 s | 2.70 s | 21.5 s | 3,000 | 3,000 | 35 | 36 | 34 | 35 |
+| RTX 4090 | 2 bits | RAM | 23,784 MiB | 0.99 s | 2.60 s | 21.1 s | 3,200 | 3,000 | 64 | 44 | 43 | 43 |
+| RTX 4090 | 2 bits | disk | 23,638 MiB | 1.28 s | 2.64 s | 21.3 s | 3,100 | 3,000 | 30 | 34 | 34 | 34 |
+| Two RTX 4090 | 2.4 bits | RAM | 23,812 + 23,664 MiB | 0.41 s | 2.72 s | 22.3 s | 3,000 | 2,900 | 106 | 100 | 108 | 94 |
+| Two RTX 4090 | 2 bits | GPU | 23,552 + 23,462 MiB | 0.31 s | 2.59 s | 21.2 s | 3,200 | 3,000 | 108 | 55 | 54 | 52 |
+
+Host: RTX 4090 cards (450 W, PCIe 4.0 x16, driver 610.57.04), Threadripper 3970X, 189 GB of RAM. The server took 48 GiB of host memory with the
+2.4-bit experts in RAM and 41 GiB with the 2-bit ones. For the disk rows the file was in the page cache; from a drive they
+[decode more slowly](#drafts-by-the-dfly2-draft-model). Command: `ninfer-serve MODEL --ngram-table TABLE --max-context 65536
+--max-concurrency 1` with `--expert-residency host` or `disk`, on two cards also `--tensor-parallel --devices 0,1`.
+
 ### Hy4.1-flash with STQ experts
 
 The published [Hy4.1-flash OrbitQuant
@@ -407,40 +433,8 @@ The two artifacts do not differ measurably here: the loss by -0.0001 (95 % inter
 to 0.005), the first choice by 0.23 points (-0.01 to 0.45). The calibration read other answers of the same
 model, so these texts favour it.
 
-One greedy request through `ninfer`, 256 tokens, `--max-context 66000 --spec none`, one run a cell. One card
-keeps the experts in host memory (`--expert-residency host`), two divide them (`--tensor-parallel`):
-
-| Cards | Prompt | Experts | First token | Prefill | Decode |
-|---:|---:|---|---:|---:|---:|
-| 1 | 4,089 | STQ, 1.5 to 3 bits | 3.4 s | 1,200 tok/s | 35.9 tok/s |
-| 1 | 4,089 | `IQ2_S`, `IQ3_S` | 4.2 s | 969 tok/s | 34.7 tok/s |
-| 1 | 63,989 | STQ, 1.5 to 3 bits | 37.5 s | 1,710 tok/s | 34.6 tok/s |
-| 1 | 63,989 | `IQ2_S`, `IQ3_S` | 48.8 s | 1,310 tok/s | 35.5 tok/s |
-| 2 | 4,089 | STQ, 1.5 to 3 bits | 1.9 s | 2,100 tok/s | 53.3 tok/s |
-| 2 | 63,989 | STQ, 1.5 to 3 bits | 23.5 s | 2,720 tok/s | 51.4 tok/s |
-
-These one-card prompts ran chunk by chunk, before [prompt spans](#serving-and-placements). Release
-2026-12-26.10 has them. Its `ninfer-serve` with the settings of the [launch
-files](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#hy41-flash), a 65,536-token context and the
-default drafts, on RTX 4090 cards (450 W, PCIe 4.0 x16, driver 595.99.02) with 23 threads of an EPYC 7402,
-one greedy request of up to 256 tokens a cell, one run:
-
-| Cards | Experts | Prompt | First token | Decode |
-|---:|---|---:|---:|---:|
-| 1 | `host` | 4,058 | 1.6 s | 33.9 tok/s |
-| 1 | `host` | 58,324 | 20.9 s | 31.1 tok/s |
-| 1 | `disk`, the file in the page cache | 4,058 | 2.5 s | 24.4 tok/s |
-| 1 | `disk`, the file in the page cache | 58,324 | 20.8 s | 23.7 tok/s |
-| 2 | divided | 4,058 | 1.4 s | 49.2 tok/s |
-| 2 | divided | 58,324 | 21.1 s | 46.7 tok/s |
-
-A file of 45 lines returned with one change decoded at 107 tok/s on one card with `host` and at 185 on two,
-against 50 on two without drafts. The process took 44 GiB of host memory with `host` and 9 GiB with `disk`.
 Six short requests, a tool call and the answer to its result among them, had the same greedy answers in all
 three placements, and on two cards also without drafts.
-
-In the first table the device cache of one card held 6,416 STQ experts in 9.2 GiB and 5,184 of the others in
-8.9 GiB. Two cards run the prompt in chunks of 1,024 tokens; the other artifact does not fit on them.
 
 With the experts divided over two cards, in host memory and on disk, the model returned the same log
 probabilities for 18,672 prompt tokens, bit for bit. So it did for the 288 tokens of three greedy answers to
@@ -470,25 +464,9 @@ NInfer and PyTorch choose the same first token at 97.60 % of the positions, and 
 token in the mean of the absolute values. One card and two gave the same 154,954 log probabilities, bit for
 bit. PyTorch rounds the attention's latents to INT8, NInfer does not.
 
-One greedy request through `ninfer`, 256 tokens, `--max-context 66000 --spec none`; the lower and the higher of
-two runs, or one run:
-
-| Cards | Experts | Prompt | Model | First token | Prefill | Decode |
-|---:|---|---:|---|---:|---:|---:|
-| 1 | `host` | 4,089 | This conversion | 2.4 s | 1,680 to 1,690 tok/s | 40.1 to 40.4 tok/s |
-| 1 | `host` | 4,089 | Published | 2.3 to 2.4 s | 1,680 to 1,740 tok/s | 37.0 to 37.7 tok/s |
-| 1 | `host` | 63,989 | This conversion | 25.4 to 25.5 s | 2,510 to 2,520 tok/s | 35.8 to 37.9 tok/s |
-| 1 | `host` | 63,989 | Published | 24.3 to 25.8 s | 2,480 to 2,630 tok/s | 35.7 to 35.9 tok/s |
-| 2 | `host`, divided | 4,089 | This conversion | 2.5 s | 1,630 tok/s | 39.9 tok/s |
-| 2 | `host`, divided | 63,989 | This conversion | 26.2 s | 2,450 tok/s | 38.7 tok/s |
-| 2 | on the devices, divided | 4,089 | Published | 1.8 s | 2,220 tok/s | 52.8 tok/s |
-| 2 | on the devices, divided | 63,989 | Published | 23.3 s | 2,750 tok/s | 50.3 tok/s |
-
 Two 24 GB cards do not hold every expert of this conversion beside its state: a start with
 `--tensor-parallel` alone fails at 4,096 tokens of context already. With `--expert-residency host` their caches held
-17,992 of the 20,992 experts at 66,000 tokens and 16,543 at 262,144, where a prompt of 63,989 tokens decoded at
-38.5 tok/s. Nearly every block then still waits for a copy, so two cards decode no faster than one. A server's
-repeated request, whose experts the caches had seen, decoded at 39.4 to 41.7 tok/s. The process took 43 GiB of
+17,992 of the 20,992 experts at 66,000 tokens and 16,543 at 262,144. The process took 43 GiB of
 host memory in `ninfer` and 51 GiB in `ninfer-serve`; the table stays on disk.
 
 ## Drafts by the DFly2 draft model

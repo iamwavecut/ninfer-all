@@ -25,7 +25,7 @@
 // them), those rows go into the sequence's lane of the drafter's context ring (a verification's at
 // commit()), and draft() proposes for several sequences at once. Branch passes keep nothing there.
 //
-// With the model's vision tower (vision_max_patches), encode_image() turns an image's patches into
+// With the model's vision tower (image_cells), encode_image() turns an image's patches into
 // its span's rows, and a prompt call's image rows take the place of their tokens' embeddings: they
 // route with the image routing bias, and the Engram neither adds to them nor looks back past them.
 //
@@ -99,6 +99,10 @@ struct ExecutorOptions {
     // Drafts of a context lookup a verification may carry per sequence (--lookup-draft-tokens, 0:
     // no lookup). A verification takes the wider of the two.
     std::uint32_t lookup_tokens = 0;
+    // The rows of a round that several drafting sequences share, anchors included, which the
+    // Engine divides among them (runtime/engine/shared_round_planner.h); 0: a fixed count of
+    // drafts each.
+    std::uint32_t shared_rows = 0;
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
     // compressed rows (0: none; --kv-page-budget).
     std::uint64_t kv_page_budget_bytes = 0;
@@ -106,9 +110,12 @@ struct ExecutorOptions {
     // max_context, they share the room the device has (Executor::shared_bytes) when it holds one
     // whole context; otherwise such a run does not start.
     bool share_context = false;
-    // One checkpoint of every sequence's rings and tails (snapshot/restore) and one held state
-    // (hold/restore_hold), allocated with the caches.
+    // One checkpoint of every sequence's rings and tails (snapshot/restore), allocated with the
+    // caches.
     bool checkpoints = true;
+    // Each sequence can keep the state where a stop string's match or a banned word began, in a
+    // buffer of that state's size, and return there (hold/rewind).
+    bool holds = true;
     std::optional<std::uint64_t> expert_cache_bytes;
     // Host or disk experts: the cache's first contents, the most routed of these counts
     // ([expert layer][expert]) once warm-up is done; none leaves the cache empty then.
@@ -147,9 +154,9 @@ struct ExecutorOptions {
     // A prompt call given its sequence's next prompt call (forward's `next`) reads that call's
     // Engram rows into a second pinned buffer while it computes.
     bool engram_read_ahead = true;
-    // Prompt calls may carry images (a model loaded with its vision tower): the most patches an
-    // image has, which sizes the tower's scratch. 0: text only.
-    std::uint32_t vision_max_patches = 0;
+    // Prompt calls may carry images (a model loaded with its vision tower): the prompt positions
+    // an image's span takes at most, which size the tower's scratch. 0: text only.
+    std::uint32_t image_cells = 0;
     // Expert parallelism (two or more device ranks): each rank's relative share of every block's
     // routed experts, which it serves from host memory or the files through a delivery and device
     // cache of its own; everything else stays on rank 0. Empty with several ranks: shares that give
@@ -203,11 +210,14 @@ struct ExecutorMemory {
     // tower and its image buffers own beside the model's weights.
     std::uint64_t vision_encode_bytes = 0;
     std::uint64_t vision_owned_bytes  = 0;
+    // A tower streamed from pinned memory: the device bytes of its window, and its pinned bytes.
+    std::uint64_t vision_window_bytes = 0;
+    std::uint64_t vision_pinned_bytes = 0;
     // --draft-experts: the device copy of the drafter's kept experts and their router rows.
     std::uint64_t drafter_expert_bytes = 0;
     // A DSpine drafter's ring, table, features, staging and workspace (its weights are the
     // model's).
-    std::uint64_t dspine_bytes = 0;
+    std::uint64_t drafter_bytes = 0;
     ExpertDeliveryMemory experts;
 };
 
@@ -252,7 +262,9 @@ public:
     Executor& operator=(const Executor&) = delete;
 
     [[nodiscard]] const ExecutorOptions& options() const noexcept;
-    [[nodiscard]] ExecutorMemory memory() const noexcept;
+    // The memory of one device of the expert parallelism, and of all of them together.
+    [[nodiscard]] ExecutorMemory rank_memory(std::size_t rank) const;
+    [[nodiscard]] ExecutorMemory memory() const;
     // Position 0; growing caches give the sequence's rows back (ExecutorMemory::kv_grows), and
     // the shared KV page pool takes the sequence's pages back unless `keep_pages`.
     void reset(std::uint32_t sequence, bool keep_pages = false);
@@ -295,6 +307,10 @@ public:
     void warm_up();
     // Check after a stream completion and before output publication.
     void check_experts() const;
+    // After a pass that a failed read of the model's files ended (FileReadError): ends the work
+    // under way and has the next pass read its experts again. The sequences of that pass need a
+    // reset().
+    void recover();
     [[nodiscard]] ExpertDeliveryStats expert_stats() const;
     [[nodiscard]] ExpertRouteCounts expert_totals() const;
     // The Engram reader's counters, or empty without the Engram.
@@ -351,9 +367,9 @@ public:
     [[nodiscard]] bool vision() const noexcept;
     // The span rows of an image of grid_w x grid_h patches (BF16 [grid_h * grid_w][patch features]
     // in host memory, row by row) into `rows` (BF16 [span tokens][hidden]); returns once they are
-    // there.
-    void encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
-                      std::span<std::uint16_t> rows);
+    // there, with the number of them.
+    std::uint32_t encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
+                               std::span<std::uint16_t> rows);
     // Branches of a prompt, each continuing the sequence from its position: branch b runs
     // `lengths[b]` of `tokens` (in branch order, each at most prefill_chunk, at most kMaxLogitRows
     // branches). Leaves the logits of each branch's last token in logits(), one column per branch
@@ -379,21 +395,19 @@ public:
     [[nodiscard]] std::uint32_t draft_tokens() const noexcept;
     // The most drafts a verification takes per sequence: draft_tokens or lookup_tokens, the wider.
     [[nodiscard]] std::uint32_t verify_tokens() const noexcept;
-    // The DSpark drafter's block, the drafts a draft() proposes; 0 without the drafter.
-    [[nodiscard]] std::uint32_t dspark_block() const noexcept;
-    // The drafter's greedy drafts of the dspark_block() positions after the sequence's next token
-    // `anchor` (not yet run), and the confidence of each. The sequence's position and backbone
-    // state do not change. With sampled_drafts and a `sampler` that samples, the chain draws draft
-    // i with it at the key length + i + 1 instead.
-    void draft(std::uint32_t sequence, std::int32_t anchor, std::span<std::int32_t> drafts,
-               std::span<float> confidence, const ops::SamplingConfig* sampler = nullptr,
-               std::int32_t length = 0);
-    // DSpine (ExecutorOptions::dspine): for each of `sequences` (distinct, at most 8), the greedy
-    // drafts of the `k` (1..draft_tokens) positions after its anchor, the token it reads next,
-    // and each draft's probability under the drafter, k a sequence in `drafts` and `confidence`;
-    // returns once they are on the host.
+    // Whether draft() can run for the sequence: its state is complete, and the context has room for
+    // the DSpark drafter's block, which it always computes whole.
+    [[nodiscard]] bool can_draft(std::uint32_t sequence) const;
+    // For each of `sequences` (distinct, at most 8), the drafter's greedy drafts of the `k`
+    // (1..draft_tokens) positions after its anchor, the token it reads next (not yet run), k a
+    // sequence in `drafts`; returns once they are on the host. `confidence`: DSpark's estimate
+    // that each draft is right (it drafts one sequence after another), or each draft's probability
+    // under a DSpine drafter. The sequences' positions and backbone state do not change. With
+    // sampled_drafts, a sampler of `samplers` (one a sequence, or none) that samples draws
+    // DSpark's chain instead, draft i at the key position + i + 1.
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
-               std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence);
+               std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
+               std::span<const ops::SamplingConfig> samplers = {});
     // widths[j] tokens of sequence j (its anchor, then its drafts; without widths, tokens.size() /
     // sequences.size() each) at its next positions, as decode rows: logits one column each,
     // sequence by sequence. The positions advance only with commit(). `single` flags tokens as
@@ -402,25 +416,24 @@ public:
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {},
                 std::span<const std::uint8_t> single  = {});
-    // Keeps the first kept[j] (1..its width) of sequence j's verified tokens.
-    // `hold_after[j]` (0: none; at most kept[j]): `holds[j]` also receives the state after that
-    // many of sequence j's tokens, as hold() keeps it and restore_hold() returns to. Returns the
-    // rows whose state was kept, a bit each (none in an executor without checkpoints).
-    std::uint32_t commit(std::span<const std::uint32_t> sequences,
-                         std::span<const std::uint32_t> kept,
-                         std::span<const std::uint32_t> hold_after = {},
-                         std::span<SequenceSnapshot* const> holds = {});
+    // Keeps the first kept[j] (1..its width) of sequence j's verified tokens, and the state where a
+    // hold() within them began.
+    void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> kept);
     [[nodiscard]] cudaStream_t head_stream() const noexcept;
     void snapshot(std::uint32_t sequence, SequenceSnapshot& out);
     void restore(std::uint32_t sequence, const SequenceSnapshot& from);
-    // A second kept state beside the checkpoint, of an executor with checkpoints: hold() keeps the
-    // sequence's live state (false when it is mid-way through a prefill tail, keeping nothing),
-    // restore_hold() takes the sequence back to it. The engine keeps the state before the token
-    // that begins a stop string's match this way. A DSpine ring keeps no held copy: once it has
-    // wrapped, the slots of its window's oldest positions hold the keys of the positions given
-    // back, which changes later drafts only.
-    bool hold(std::uint32_t sequence, SequenceSnapshot& out);
-    void restore_hold(std::uint32_t sequence, const SequenceSnapshot& from);
+    // Keeps the state after the sequence's first `at` tokens (ExecutorOptions::holds): now, when it
+    // stands there, else from the verification that commit() keeps past it. One a sequence, until
+    // the next hold(), reset(), restore() or load_image(); a state mid-way through a prefill tail
+    // is not kept. A DSpine ring keeps no held copy: once it has wrapped, the slots of its
+    // window's oldest positions hold the keys of the positions given back, which changes later
+    // drafts only.
+    void hold(std::uint32_t sequence, std::uint32_t at);
+    // Takes the sequence back `n` tokens to the state hold() kept; false where it kept none there.
+    bool rewind(std::uint32_t sequence, std::uint32_t n);
+    // Any distance where hold() keeps, is to keep or can keep the state at `position` (the
+    // sequence's position or a later one); 0 elsewhere and without ExecutorOptions::holds.
+    [[nodiscard]] std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t position) const;
     // Bytes of an image at `position`.
     [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const;
     // Copies the sequence's state into `pages`, pinned host memory that holds image_bytes() of its

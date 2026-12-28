@@ -176,6 +176,18 @@ bool causal_attention_prompt_fast_kernel(KvCacheStorage storage, bool requested)
     return device_route_schedule("attn_prompt_fast", 1) == "on";
 }
 
+bool causal_prompt_takes_wide_rows(std::int32_t tokens, std::int32_t heads, std::int32_t narrow,
+                                   std::int32_t wide, std::int64_t percent) {
+    const auto forced = device_route_schedule("attn_prompt_rows", tokens);
+    if (!forced.empty()) { return forced == "wide"; }
+    const std::int64_t multiprocessors = current_device_multiprocessors(80);
+    const auto waves                   = [&](std::int32_t rows) {
+        const std::int64_t blocks = std::int64_t{(tokens + rows - 1) / rows} * heads;
+        return (blocks + multiprocessors - 1) / multiprocessors;
+    };
+    return waves(wide) * percent < waves(narrow) * 100;
+}
+
 CausalPromptI8FastSplitPolicy causal_attention_prompt_fast_split_policy() {
     static const int forced = [] {
         const char* value = std::getenv("NINFER_PROMPT_SPLITS");

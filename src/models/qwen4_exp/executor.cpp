@@ -34,6 +34,8 @@
 #include "models/qwen4_exp/ngram_hash.h"
 #include "models/qwen4_exp/ngram_draft_prefetch.h"
 #include "models/expert_profile.h"
+#include "models/stq_experts.h"
+#include "models/weight_read_ahead.h"
 #include "models/qwen4_exp/expert_misses.h"
 #include "models/qwen4_exp/expert_stream.h"
 #include "models/qwen4_exp/ngram_table.h"
@@ -79,6 +81,7 @@
 #include "ops/common/device_tier.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
+#include "ops/moe_experts/stq_rows.h"
 #include "ops/softmax_attention/dense/sealed/sealed_attention.h"
 #include "ops/sparse_attention/sealed.h"
 
@@ -208,7 +211,15 @@ std::size_t projection_workspace(const Projection& p, std::int32_t tokens, bool 
 
 [[nodiscard]] bool gguf_projection(const Projection& p);
 
-// The most columns of one call of a projection that is not all GGUF which give every column the
+// Whether a projection's columns keep a decode step's bits at any width: GGUF blocks (in an exact
+// wide verification, ops::detail::GgufColumnsAlone) and STQ, whose sums are integers.
+[[nodiscard]] bool any_width(const Projection& p) {
+    return std::ranges::all_of(p.pieces, [](const Projection::Piece& piece) {
+        return is_gguf(piece.weight.weight.qtype) || is_stq(piece.weight.weight.qtype);
+    });
+}
+
+// The most columns of one call of a projection that is not any_width which give every column the
 // bits of a call of that column alone (ops::linear_columns_alone): the head's Q6 takes up to 32,
 // the other formats up to kVectorTokens.
 [[nodiscard]] std::int32_t alone_columns(const Projection& p) {
@@ -223,13 +234,12 @@ std::size_t projection_workspace(const Projection& p, std::int32_t tokens, bool 
 }
 
 // out (BF16 [p.rows, T]) <- the projection of x (BF16 [p.k, T]). In an exact wide verification
-// (ops::detail::GgufColumnsAlone), where a GGUF projection's columns keep a decode step's bits at
-// any width, a projection of another format takes calls of alone_columns.
+// (ops::detail::GgufColumnsAlone) a projection that is not any_width takes calls of alone_columns.
 // `q8` as ops::linear's vector_input, for a projection of one piece.
 void project(const Projection& p, const Tensor& x, Tensor& out, WorkspaceArena& workspace,
              cudaStream_t stream, const void* q8 = nullptr) {
     const std::int32_t t = x.ne[1];
-    if (t > 1 && ops::detail::gguf_columns_alone() && !gguf_projection(p)) {
+    if (t > 1 && ops::detail::gguf_columns_alone() && !any_width(p)) {
         if (const std::int32_t step = alone_columns(p); step < t) {
             for (std::int32_t c = 0; c < t; c += step) {
                 const std::int32_t n = std::min(step, t - c);
@@ -281,22 +291,26 @@ struct ProjectionInto {
 // More than kVectorTokens decode tokens of a pass in a row (a column each) take such a projection
 // in calls of up to this many columns, on the route of that width, instead of kVectorTokens.
 // Measured at 48 requests of Qwen4-35B-A3B on an RTX 5090: a Q8 or BF16 projection 16 of 16, 24
-// and 64 (tok/s 1,245, 829, 952; 1,117 in eights), a GGUF one 64 of 32 and 64.
+// and 64 (tok/s 1,245, 829, 952; 1,117 in eights), a GGUF one 64 of 32 and 64. STQ takes 64 too.
 constexpr std::int32_t kWideColumnsPlain = 16;
 constexpr std::int32_t kWideColumnsGguf  = 64;
+
 [[nodiscard]] std::int32_t wide_columns(const Projection& p) {
-    return gguf_projection(p) ? kWideColumnsGguf : kWideColumnsPlain;
+    return any_width(p) ? kWideColumnsGguf : kWideColumnsPlain;
 }
 
-// Each out <- its projection of x (BF16 [k, T]). The GGUF projections run as one gguf_project,
-// which quantizes x to q8_1 once for all of their parts and gives each part's rows what a call of
-// its own gives them; a projection of another format (a BF16 gate or indexer) takes a call of its
-// own. `q8`, when given, is that activation of x (activation_form).
+// Each out <- its projection of x (BF16 [k, T]). The projections in GGUF blocks and in STQ run as
+// one gguf_project, which quantizes x once for all of a format's parts and gives each part's rows
+// what a call of its own gives them; a projection of another format (a BF16 gate or indexer) takes
+// a call of its own. `q8`, when given, is the q8_1 activation of x (activation_form).
 void project_together(std::span<const ProjectionInto> list, const Tensor& x,
                       WorkspaceArena& workspace, cudaStream_t stream, const void* q8 = nullptr) {
     std::vector<ops::detail::GgufProduct> products;
+    const auto together = [](const Projection::Piece& piece) {
+        return is_gguf(piece.weight.weight.qtype) || is_stq(piece.weight.weight.qtype);
+    };
     for (const ProjectionInto& into : list) {
-        if (!gguf_projection(*into.projection)) {
+        if (!std::ranges::all_of(into.projection->pieces, together)) {
             project(*into.projection, x, *into.out, workspace, stream);
             continue;
         }
@@ -793,6 +807,68 @@ ExpertTable make_located_fp8_table(std::span<const ExpertLocation> locations) {
     return out;
 }
 
+// The table of a layer's STQ experts from their bound weights `ids`, which lie in pinned host
+// memory with `pinned_experts`, or without them from their places in the files, null until the
+// expert cache or stream makes an expert resident. `bank` receives their formats and norms.
+ExpertTable make_stq_table(const Model& model, std::span<const WeightId> ids,
+                           std::span<const ExpertLocation> locations, bool pinned_experts,
+                           StqBank& bank) {
+    ExpertTable out;
+    const auto add = [&](QType format, std::int32_t rows, std::uint64_t norms, const void* host,
+                         const void* on_device) {
+        if (out.pointers.empty()) {
+            out.format = format;
+            out.rows   = rows;
+        }
+        bank.formats.push_back(format);
+        bank.norms.push_back(norms);
+        out.p51.sizes.push_back(std::int64_t(norms) + 2 * std::int64_t(rows));
+        out.pointers.push_back(host);
+        if (pinned_experts || ids.empty()) { out.device_pointers.push_back(on_device); }
+    };
+    for (const WeightId id : ids) {
+        const Weight w = native_weight(model.weight(id).view);
+        if (!is_stq(w.qtype)) {
+            throw std::invalid_argument(model.weight(id).name +
+                                        ": a layer's experts are all STQ matrices or none");
+        }
+        const auto norms  = std::uint64_t(static_cast<const std::byte*>(w.scales) -
+                                          static_cast<const std::byte*>(w.qdata));
+        const void* alias = nullptr;
+        if (pinned_experts) {
+            alias = model.pinned_device_alias(w.qdata, norms + 2 * std::size_t(w.n));
+            if (alias == nullptr) {
+                throw std::runtime_error("host expert is outside the pinned block");
+            }
+        }
+        add(w.qtype, w.n, norms, w.qdata, alias);
+    }
+    for (std::size_t e = 0; ids.empty() && e < locations.size(); ++e) {
+        const ExpertLocation& at = locations[e];
+        add(at.format, at.rows, at.norms, at.pinned,
+            at.pinned_device != nullptr ? at.pinned_device : at.pinned);
+    }
+    const auto& entries = out.device_pointers.empty() ? out.pointers : out.device_pointers;
+    out.table           = std::make_shared<DeviceBuffer>(entries.size() * sizeof(void*));
+    out.table->copy_from_host(entries.data(), entries.size() * sizeof(void*));
+    out.seal();
+    return out;
+}
+
+// The up bank of STQ experts, whose up rows follow the gate rows in the gate bank: its experts have
+// no bytes.
+ExpertTable make_empty_table(const ExpertTable& gate) {
+    ExpertTable out;
+    out.format          = gate.format;
+    out.pointers        = gate.pointers;
+    out.device_pointers = gate.device_pointers;
+    out.p51.sizes.assign(gate.pointers.size(), 0);
+    out.table = std::make_shared<DeviceBuffer>(gate.pointers.size() * sizeof(void*));
+    out.table->fill(0);
+    out.seal();
+    return out;
+}
+
 // A latent MoE's encoder or decoder: the groups [begin, end) of `groups` as one bank of their equal
 // runs of rows (all of them, or a tensor-parallel rank's), as a table of `groups` entries pointing
 // at the runs' first rows, the other groups' null (never read).
@@ -891,6 +967,8 @@ struct MoePlan {
     ExpertTable gate, up, down, shared_gate_table, shared_up_table, shared_down_table;
     std::optional<NativeMoePlan> native;
     std::optional<LatentPlan> latent;
+    // STQ experts: `gate` locates each one's joined gate and up rows, `up` nothing.
+    std::shared_ptr<const StqExpertPlan> stq;
     // Device banks or disk experts' device slots, with zeros after the down banks; host experts
     // are read across the bus.
     bool device_resident = false;
@@ -939,6 +1017,7 @@ struct MoePlan {
         out.input_signs    = rotated_shared ? nullptr : static_cast<const float*>(input_signs.data);
         out.middle_signs = static_cast<const float*>(middle_signs.data);
         out.rotation_block = rotation_block;
+        out.stq            = stq ? &stq->weights : nullptr;
         return out;
     }
     // The latent call over `routed`'s routed and shared tables (banks(), pooled() or cached()).
@@ -1060,7 +1139,8 @@ struct LayerPlan {
     std::optional<SharedExpertPlan> shared_expert;
     // The shared expert's weights are not GGUF blocks (BF16 beside an Unsloth UD-Q8_K_XL
     // release's Q8_0 experts), which the expert kernels do not read: every call runs it through
-    // its projections after the routed experts (add_shared_expert).
+    // its projections after the routed experts (add_shared_expert), but the decode calls that take
+    // it in STQ (fused_shared).
     bool shared_projections = false;
     // A looping run's visit with work of the adapter's.
     std::optional<VisitPlan> loop;
@@ -1070,6 +1150,14 @@ struct LayerPlan {
     }
     [[nodiscard]] bool own_shared() const noexcept {
         return shared_projections || (loop && loop->shared_updates());
+    }
+
+    // Whether a call of `tokens` tokens runs the STQ shared expert in its routed experts' launches,
+    // with the bits of the projections.
+    [[nodiscard]] bool fused_shared(std::int32_t tokens) const {
+        return shared_projections && moe.stq && !(loop && loop->shared_updates()) &&
+               ops::moe_experts_gguf_decode_supported(moe.banks(), tokens) &&
+               ops::moe_experts_stq_shared_supported(moe.banks());
     }
 };
 
@@ -2494,7 +2582,7 @@ struct Executor::Impl {
             if (plan.dense) { return true; }
             const MoePlan& m = plan.moe;
             return !m.native && !m.latent && m.banks().device_resident &&
-                   ops::moe_experts_gguf_decode_supported(m.banks(), kVectorTokens);
+                   (m.stq || ops::moe_experts_gguf_decode_supported(m.banks(), kVectorTokens));
         });
     }
 
@@ -2712,7 +2800,7 @@ struct Executor::Impl {
 
     void plan_weights() {
         const auto& w   = model.weights();
-        embedding_table = native_weight(model.weight(w.token_embedding).view);
+        embedding_table = model.token_table(0);
         {
             RankBinding bind(device, model.head_rank());
             head = make_projection(std::vector{
@@ -2748,7 +2836,7 @@ struct Executor::Impl {
         }
         layers = visit_plans(std::move(stored), 0);
         for (std::size_t r = 1; tensor() && r < device.size(); ++r) {
-            rank_embedding_tables.push_back(native_weight(model.weight(model.embedding(r)).view));
+            rank_embedding_tables.push_back(model.token_table(r));
             std::vector<LayerPlan> plans;
             for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
                 plans.push_back(make_layer_plan(model.layer_weights(r, i), r, config.num_experts,
@@ -3223,6 +3311,30 @@ struct Executor::Impl {
             }
             return plan;
         }
+        if (lw.moe.input_basis) {
+            const bool pinned = model.options().experts == ExpertResidency::Host;
+            StqBank gate_up, down;
+            plan.moe.gate =
+                make_stq_table(model, lw.moe.gate, lw.moe.located_gate, pinned, gate_up);
+            plan.moe.up   = make_empty_table(plan.moe.gate);
+            plan.moe.down = make_stq_table(model, lw.moe.down, lw.moe.located_down, pinned, down);
+            const auto stq = std::make_shared<StqExpertPlan>(
+                gate_up, down, model.rpbh_input(*lw.moe.input_basis, rank),
+                model.rpbh_input(*lw.moe.middle_basis, rank));
+            plan.moe.stq             = stq;
+            plan.moe.device_resident = !pinned;
+            plan_shared_expert(plan, lw.moe);
+            const SharedExpertPlan& shared = *plan.shared_expert;
+            const std::array rows{&shared.gate, &shared.up, &shared.down};
+            if (std::all_of(rows.begin(), rows.end(), [](const Projection* p) {
+                    return p->pieces.size() == 1 && is_stq(p->pieces.front().weight.weight.qtype);
+                })) {
+                stq->share(shared.gate.pieces.front().weight.weight,
+                           shared.up.pieces.front().weight.weight,
+                           shared.down.pieces.front().weight.weight);
+            }
+            return plan;
+        }
         // The native MoE detection reads the first gate expert's format. An expert bank's binding
         // may be a row-range slice of its fused parent, so this expert-bank query carries the flag
         // the compute bindings carry; the dense complete-parent ABI does not apply to it.
@@ -3312,7 +3424,7 @@ struct Executor::Impl {
         const bool blocks = std::all_of(ids.begin(), ids.end(), [&](WeightId id) {
             return is_gguf(native_weight(model.weight(id).view).qtype);
         });
-        if (blocks) {
+        if (blocks && !plan.moe.stq) {
             plan.moe.shared_gate_table = make_table(model, std::span(&moe.shared_gate, 1));
             plan.moe.shared_up_table   = make_table(model, std::span(&moe.shared_up, 1));
             plan.moe.shared_down_table = make_table(model, std::span(&moe.shared_down, 1));
@@ -3426,6 +3538,26 @@ struct Executor::Impl {
         }
     }
 
+    // The workspace of a text layer's expert call of `tokens` tokens (ops::moe_experts_gguf).
+    [[nodiscard]] std::size_t expert_workspace(std::int32_t experts, std::int32_t tokens) const {
+        const auto hidden = static_cast<std::int32_t>(config.hidden_size);
+        const auto top    = static_cast<std::int32_t>(config.num_experts_per_tok);
+        std::size_t bytes = 0;
+        bool blocks       = layers.empty();
+        for (const LayerPlan& plan : layers) {
+            if (plan.moe.stq) {
+                bytes = std::max(bytes, ops::moe_experts_stq_workspace_bytes(
+                                            hidden, experts, tokens, top, plan.moe.stq->weights));
+            } else {
+                blocks = true;
+            }
+        }
+        if (!blocks) { return bytes; }
+        return std::max(bytes, ops::moe_experts_gguf_workspace_bytes(
+                                   hidden, experts, tokens, config.expert_output_scales, top,
+                                   config.expert_rotation));
+    }
+
     // The workspace of `rank`'s calls; without `lent`, of all but what runs while the expert cache
     // has given back what it borrows (lent_workspace): a span's wide expert calls and a streamed
     // Vision item's window.
@@ -3441,10 +3573,7 @@ struct Executor::Impl {
         const auto experts   = static_cast<std::int32_t>(config.num_experts);
         const auto top       = static_cast<std::int32_t>(config.num_experts_per_tok);
         if (!config.dense()) {
-            bytes = std::max({bytes,
-                              ops::moe_experts_gguf_workspace_bytes(
-                                  hidden, experts, t, config.expert_output_scales, top,
-                                  config.expert_rotation),
+            bytes = std::max({bytes, expert_workspace(experts, t),
                               ops::moe_route_workspace_bytes(t, experts, hidden)});
         }
         if (tensor() && !config.dense()) {
@@ -3468,10 +3597,13 @@ struct Executor::Impl {
             planned.push_back(&mtp->layer);
             if (!config.dense()) {
                 const auto drafted = static_cast<std::int32_t>(model.mtp_config()->num_experts);
-                bytes = std::max(
+                bytes              = std::max(
                     {bytes, ops::moe_route_workspace_bytes(t, drafted, hidden),
                      // The MTP block's calls over cached experts only: their kept ids and weights.
-                     ops::moe_experts_gguf_workspace_bytes(hidden, drafted, t, false, top) +
+                     (mtp->layer.moe.stq
+                          ? ops::moe_experts_stq_workspace_bytes(hidden, drafted, t, top,
+                                                                 mtp->layer.moe.stq->weights)
+                          : ops::moe_experts_gguf_workspace_bytes(hidden, drafted, t, false, top)) +
                          2 * ((std::size_t(config.num_experts_per_tok) * t * 4 + 255) / 256 *
                               256)});
             }
@@ -6213,6 +6345,12 @@ struct Executor::Impl {
         MissOptions miss;
         miss.cpu_balance    = !options.hybrid_experts.dma_share && !options.hybrid_experts.mapped_misses;
         miss.cpu_share      = miss.cpu_balance ? 0.0 : 1.0 - double(options.hybrid_experts.dma_share.value_or(1.0F));
+        // The GPU copies every missing STQ expert.
+        if (std::any_of(layers.begin(), layers.end(),
+                        [](const LayerPlan& plan) { return plan.moe.stq != nullptr; })) {
+            miss.cpu_balance = false;
+            miss.cpu_share   = 0.0;
+        }
         miss.cpu_threads    = options.hybrid_experts.cpu_threads;
         miss.staging_bytes  = staging_bytes();
         miss.tail_skip_rank = options.hybrid_experts.tail_skip_rank;
@@ -7070,6 +7208,12 @@ struct Executor::Impl {
 
     [[nodiscard]] static bool gguf_only(const Projection& p) { return gguf_projection(p); }
 
+    [[nodiscard]] static bool stq_only(const Projection& p) {
+        return std::all_of(p.pieces.begin(), p.pieces.end(), [](const Projection::Piece& piece) {
+            return is_stq(piece.weight.weight.qtype);
+        });
+    }
+
     // In an exact wide verification (ops::detail::GgufColumnsAlone), `groups` with each run wider
     // than kVectorTokens cut into runs of `step` columns, which keep a decode step's bits.
     [[nodiscard]] static std::vector<ColumnRun> exact_runs(std::vector<ColumnRun> groups,
@@ -7209,12 +7353,15 @@ struct Executor::Impl {
                 std::all_of(others.begin(), others.end(), [](const ColumnsInto* c) {
                     return columns_together(*c->projection);
                 });
-            std::int32_t alone = kVectorTokens;
+            std::int32_t alone = kWideColumnsGguf, wide = kWideColumnsGguf;
             for (const ColumnsInto* c : others) {
-                alone = std::min(alone, alone_columns(*c->projection));
+                wide = std::min(wide, wide_columns(*c->projection));
+                if (!any_width(*c->projection)) {
+                    alone = std::min({alone, kVectorTokens, alone_columns(*c->projection)});
+                }
             }
             for (const ColumnRun& group :
-                 exact_runs(projection_groups(parts, together, kWideColumnsPlain), alone)) {
+                 exact_runs(projection_groups(parts, together, wide), alone)) {
                 const Tensor in(columns(x, k, group.column, 2), DType::BF16, {k, group.count});
                 outs.clear();
                 into.clear();
@@ -7406,8 +7553,8 @@ struct Executor::Impl {
                                         std::int32_t t, const VisitPlan* loop) const {
         return side_chains() && (t == 1 || verifying) && parts.size() == 1 &&
                branch_capture == nullptr && side_gate_inputs(g, t) && gates_in_convolution(loop) &&
-               !gguf_only(g.qkv) && !gguf_only(g.z) && g.qkv.pieces.size() == 1 &&
-               g.z.pieces.size() == 1;
+               !gguf_only(g.qkv) && !gguf_only(g.z) && !stq_only(g.qkv) &&
+               g.qkv.pieces.size() == 1 && g.z.pieces.size() == 1;
     }
 
     // Whether the graphs that wait on the device for the native host experts' supervisor take
@@ -8703,8 +8850,8 @@ struct Executor::Impl {
         auto scope                = ws.scope();
         Tensor gate               = ws.alloc(DType::FP32, {p.gate.rows, t});
         Tensor up                 = ws.alloc(DType::FP32, {p.up.rows, t});
-        project(p.gate, mixed, gate, ws, s);
-        project(p.up, mixed, up, ws, s);
+        project_together(std::array{ProjectionInto{&p.gate, &gate}, ProjectionInto{&p.up, &up}},
+                         mixed, ws, s);
         const std::array<const LoraPlan*, 2> inputs{plan.update(LoopLoraRole::SharedGate),
                                                     plan.update(LoopLoraRole::SharedUp)};
         if (inputs[0] != nullptr || inputs[1] != nullptr) {
@@ -8733,13 +8880,14 @@ struct Executor::Impl {
         ops::moe_experts_add_scaled(expert, score, y, s);
     }
 
-    // The most columns of a call of `d` that give each of `t` columns the bits of a call of its own:
-    // all of them when its weights are GGUF (ops::detail::GgufColumnsAlone), else as project.
+    // The most columns of a call of `d` that give each of `t` columns the bits of a call of its
+    // own: all of them when its weights are GGUF (ops::detail::GgufColumnsAlone) or STQ, else as
+    // project.
     [[nodiscard]] static std::int32_t dense_columns(const DensePlan& d, std::int32_t t) {
         std::vector<const Weight*> weights{&d.gate_up.weight, &d.down.weight};
         if (d.up) { weights.push_back(&d.up->weight); }
         if (std::all_of(weights.begin(), weights.end(),
-                        [](const Weight* w) { return is_gguf(w->qtype); })) {
+                        [](const Weight* w) { return is_gguf(w->qtype) || is_stq(w->qtype); })) {
             return t;
         }
         for (std::int32_t n = kVectorTokens; n > 1; n /= 2) {
@@ -8788,7 +8936,7 @@ struct Executor::Impl {
             return;
         }
         run_routed(plan, rank, t, index);
-        if (!plan.own_shared()) { return; }
+        if (!plan.own_shared() || plan.fused_shared(t)) { return; }
         const auto h = static_cast<std::int32_t>(config.hidden_size);
         Tensor y(rank.y, DType::FP32, {h, t});
         add_shared_expert(plan, rank, Tensor(rank.mixed, DType::BF16, {h, t}),
@@ -8829,7 +8977,8 @@ struct Executor::Impl {
         Tensor ids(route_records[index], DType::I32, {top, t});
         Tensor weights(rank.route_weights, DType::FP32, {top, t});
         Tensor shared(rank.route_shared, DType::FP32, {t});
-        const Tensor* const with_shared = plan.own_shared() ? nullptr : &shared;
+        const Tensor* const with_shared =
+            plan.own_shared() && !plan.fused_shared(t) ? nullptr : &shared;
         // The experts' layer: the stored layer of a visit, the MTP block's after the text's.
         const std::size_t layer = expert_of(index);
         auto call_scope = ws.scope();
@@ -8898,8 +9047,9 @@ struct Executor::Impl {
                 // As over device banks: the cached experts' slots while the missing experts
                 // cross the bus, then each round of them, and the CPU's products of the few-pair
                 // experts it took (stage_wide).
-                const auto stage = ops::moe_experts_gguf_begin(
-                    mixed, ws, s, top, m.banks().input_signs, rotated, m.rotation_block);
+                const auto stage =
+                    ops::moe_experts_gguf_begin(mixed, ws, s, top, m.banks().input_signs, rotated,
+                                                m.rotation_block, m.banks().stq);
                 ops::moe_experts_gguf_add(stage, mixed, call.cached_ids, weights, with_shared,
                                           m.cached(), ws, s);
                 const std::int32_t computed =
@@ -8925,8 +9075,8 @@ struct Executor::Impl {
                                                     call.products, call.pairs, call.count, y, s);
                 return;
             }
-            const auto stage = ops::moe_experts_gguf_begin(mixed, ws, s, top, m.banks().input_signs,
-                                                           rotated, m.rotation_block);
+            const auto stage = ops::moe_experts_gguf_begin(
+                mixed, ws, s, top, m.banks().input_signs, rotated, m.rotation_block, m.banks().stq);
             ops::moe_experts_gguf_add(stage, mixed, call.cached_ids, weights, with_shared,
                                       m.banks(), ws, s);
             misses->await(layer, s);
@@ -8972,9 +9122,11 @@ struct Executor::Impl {
         // A verification past kVectorTokens, or a step that keeps a decode step's bits, runs the
         // decode kernels: calls of the wide form where the device takes it, else of up to
         // kVectorTokens columns. On an RTX 4090 (Qwen4-35B-A3B GSQ-RCO IQ3_S) a round of 14 columns
-        // took 17.4 ms in the latter and 20.7 ms through one call of the matrix kernels.
+        // took 17.4 ms in the latter and 20.7 ms through one call of the matrix kernels. STQ experts
+        // have a decode step's bits at any width and take one call: 48 requests decoded at 1,322
+        // tok/s, 1,135 in calls of kVectorTokens columns (3 bits, RTX 4090).
         if ((verifying || exact_wide) && t > kVectorTokens && t <= ops::kGgufMoeSplitTokens &&
-            m.banks().device_resident &&
+            m.banks().device_resident && m.banks().stq == nullptr &&
             ops::moe_experts_gguf_decode_supported(m.banks(), kVectorTokens)) {
             const std::int32_t widest =
                 ops::moe_experts_gguf_wide_supported(m.banks(), kVectorTokens + 1)
@@ -9151,18 +9303,18 @@ struct Executor::Impl {
         std::array<bool, 2> ahead_forked{};
         // Whether layer i's launch went out.
         const auto read_ahead = [&](std::size_t i) {
-            std::array<ops::WeightSpan, ops::kWeightReadAheadSpans> spans{};
-            int count = read_ahead_spans(layers[i], false, spans, 0);
+            models::WeightSpans spans;
+            read_ahead_spans(layers[i], false, spans);
             if (i + 1 < layers.size() && layers[i + 1].rank == segment.rank) {
-                count = read_ahead_spans(layers[i + 1], true, spans, count);
+                read_ahead_spans(layers[i + 1], true, spans);
             }
-            const int kept = read_ahead_fits(rank, spans, count);
+            const int kept = read_ahead_fits(rank, spans);
             if (kept == 0) { return false; }
             const unsigned id      = ++rank.ahead_launches;
             const std::size_t lane = id & 1u;
             CUDA_CHECK(cudaEventRecord(rank.ahead_fork, rank.stream));
             CUDA_CHECK(cudaStreamWaitEvent(rank.ahead[lane], rank.ahead_fork));
-            ops::weight_read_ahead(spans.data(), kept, rank.ahead[lane],
+            ops::weight_read_ahead(spans.items.data(), kept, rank.ahead[lane],
                                    static_cast<unsigned*>(rank.ahead_turn.p), id);
             ahead_forked[lane] = true;
             return true;
@@ -9248,51 +9400,27 @@ struct Executor::Impl {
         if (segment.head && logit_rows > 0) { run_head(parts, rank, t, logit_rows); }
     }
 
-    // How many of the first `count` spans one read-ahead launch takes: the cache keeps what was
-    // read last, so the prefix that fits the rank's budget.
-    [[nodiscard]] static int
-    read_ahead_fits(const RankState& rank,
-                    const std::array<ops::WeightSpan, ops::kWeightReadAheadSpans>& spans,
-                    int count) {
+    // How many of the spans one read-ahead launch takes: the cache keeps what was read last, so the
+    // prefix that fits the rank's budget.
+    [[nodiscard]] static int read_ahead_fits(const RankState& rank,
+                                             const models::WeightSpans& spans) {
         std::int64_t bytes = 0;
         int kept           = 0;
-        while (kept < count && bytes + spans[std::size_t(kept)].bytes <= rank.ahead_budget) {
-            bytes += spans[std::size_t(kept++)].bytes;
+        while (kept < spans.count &&
+               bytes + spans.items[std::size_t(kept)].bytes <= rank.ahead_budget) {
+            bytes += spans.items[std::size_t(kept++)].bytes;
         }
         return kept;
     }
 
-    // The device spans of a layer's weights that a read-ahead launch takes (run_segment), appended
-    // to `spans` from `count` on in the order the layer's kernels read them; the new count.
-    // `first`: the attention hyper-connection and the mixer's input projections; otherwise what
-    // follows them, the mixer's output projection, the MoE hyper-connection, the router and a
-    // device-resident shared expert. A projection gives its Q8, BF16 or GGUF operands.
-    [[nodiscard]] int read_ahead_spans(
-        const LayerPlan& plan, bool first,
-        std::array<ops::WeightSpan, ops::kWeightReadAheadSpans>& spans, int count) const {
-        const auto add = [&](const void* data, std::int64_t bytes) {
-            if (data == nullptr || bytes <= 0 || count >= ops::kWeightReadAheadSpans) { return; }
-            spans[std::size_t(count++)] = {data, bytes};
-        };
-        const auto add_weight = [&](const Weight& w) {
-            if (is_gguf(w.qtype)) {
-                if (w.layout == QuantLayout::GgufBlocks) {
-                    const auto block = gguf_block_shape(w.qtype);
-                    add(w.qdata, std::int64_t(w.n) * (w.k / block.elements) * block.bytes);
-                }
-                return;
-            }
-            if (w.layout == QuantLayout::Contiguous) {
-                const std::int64_t word = w.qtype == QType::BF16 ? 2 : w.qtype == QType::FP32 ? 4 : 0;
-                add(w.qdata, std::int64_t(w.n) * w.k * word);
-                return;
-            }
-            if (!is_row_split(w.layout) || w.qtype != QType::Q8_G32_FP16) { return; }
-            add(w.qdata, std::int64_t(w.n) * w.padded_shape[1]);
-            add(w.scales, w.scale_nb[1] * w.n);
-        };
+    // The device spans of a layer's weights that a read-ahead launch takes (run_segment), after
+    // those of `spans`, in the order the layer's kernels read them. `first`: the attention
+    // hyper-connection and the mixer's input projections; otherwise what follows them, the mixer's
+    // output projection, the MoE hyper-connection, the router and a device-resident shared expert.
+    void read_ahead_spans(const LayerPlan& plan, bool first, models::WeightSpans& spans) const {
+        const auto add = [&](const void* data, std::int64_t bytes) { spans.add(data, bytes); };
         const auto add_projection = [&](const Projection& p) {
-            for (const Projection::Piece& piece : p.pieces) { add_weight(piece.weight.weight); }
+            for (const Projection::Piece& piece : p.pieces) { spans.add(piece.weight.weight); }
         };
         const std::int64_t hc_elements =
             std::int64_t(config.hc_count) * config.hidden_size * config.hc_lowrank;
@@ -9329,7 +9457,7 @@ struct Executor::Impl {
                 add_projection(plan.qsa->index);
                 add_projection(plan.qsa->gate);
             }
-            return count;
+            return;
         }
         if (plan.gdn) { add_projection(plan.gdn->output); }
         if (plan.qsa) { add_projection(plan.qsa->output); }
@@ -9347,7 +9475,6 @@ struct Executor::Impl {
                 add_table(plan.moe.shared_down_table);
             }
         }
-        return count;
     }
 
     // Whether the pass captures layer i's DFlash2 features.
@@ -10532,12 +10659,8 @@ struct Executor::Impl {
     // The workspace of a group's wide expert call of `tokens` tokens: none past the other calls'
     // for latent experts, whose calls run in slices.
     [[nodiscard]] std::size_t group_workspace(std::uint32_t tokens) const {
-        return gguf_experts() ? ops::moe_experts_gguf_workspace_bytes(
-                                    static_cast<std::int32_t>(config.hidden_size),
-                                    static_cast<std::int32_t>(config.num_experts),
-                                    static_cast<std::int32_t>(tokens), config.expert_output_scales,
-                                    static_cast<std::int32_t>(config.num_experts_per_tok),
-                                    config.expert_rotation)
+        return gguf_experts() ? expert_workspace(static_cast<std::int32_t>(config.num_experts),
+                                                 static_cast<std::int32_t>(tokens))
                               : 0;
     }
 
@@ -13635,28 +13758,17 @@ struct Executor::Impl {
     bool mtp_read_ahead() {
         RankState& rank = ranks[model.head_rank()];
         if (rank.ahead_budget <= 0) { return false; }
-        std::array<ops::WeightSpan, ops::kWeightReadAheadSpans> spans{};
-        int count                 = 0;
-        const auto add_projection = [&](const Projection& p) {
-            for (const Projection::Piece& piece : p.pieces) {
-                const Weight& w = piece.weight.weight;
-                if (count + 2 > ops::kWeightReadAheadSpans) { return; }
-                if (w.layout == QuantLayout::Contiguous && w.qtype == QType::BF16) {
-                    spans[std::size_t(count++)] = {w.qdata, std::int64_t(w.n) * w.k * 2};
-                } else if (is_row_split(w.layout) && w.qtype == QType::Q8_G32_FP16) {
-                    spans[std::size_t(count++)] = {w.qdata, std::int64_t(w.n) * w.padded_shape[1]};
-                    spans[std::size_t(count++)] = {w.scales, w.scale_nb[1] * w.n};
-                }
-            }
-        };
-        add_projection(mtp->fc_embedding);
-        add_projection(mtp->fc_hidden);
-        count = read_ahead_spans(mtp->layer, true, spans, count);
-        count = read_ahead_fits(rank, spans, read_ahead_spans(mtp->layer, false, spans, count));
+        models::WeightSpans spans;
+        for (const Projection* p : {&mtp->fc_embedding, &mtp->fc_hidden}) {
+            for (const Projection::Piece& piece : p->pieces) { spans.add(piece.weight.weight); }
+        }
+        read_ahead_spans(mtp->layer, true, spans);
+        read_ahead_spans(mtp->layer, false, spans);
+        const int count = read_ahead_fits(rank, spans);
         if (count == 0) { return false; }
         CUDA_CHECK(cudaEventRecord(rank.ahead_fork, rank.stream));
         CUDA_CHECK(cudaStreamWaitEvent(rank.ahead[0], rank.ahead_fork));
-        ops::weight_read_ahead(spans.data(), count, rank.ahead[0],
+        ops::weight_read_ahead(spans.items.data(), count, rank.ahead[0],
                                static_cast<unsigned*>(rank.ahead_turn.p), ++rank.ahead_launches);
         return true;
     }

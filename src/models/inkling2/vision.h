@@ -45,6 +45,15 @@ public:
     [[nodiscard]] bool streamed() const noexcept { return streamed_; }
     // Device bytes the tower owns: the window and, streamed, its resident copies.
     [[nodiscard]] std::size_t owned_bytes() const noexcept { return owned_bytes_; }
+
+    // Streamed: the two device slots its layers pass through, and the layers in pinned memory.
+    [[nodiscard]] std::size_t window_bytes() const noexcept {
+        return streamed_ ? 2 * slot_bytes_ : 0;
+    }
+
+    [[nodiscard]] std::size_t pinned_bytes() const noexcept {
+        return streamed_ ? layers_.size() * slot_bytes_ : 0;
+    }
     // Scratch one encode() of up to max_patches patches takes from its workspace.
     [[nodiscard]] std::size_t workspace_bytes() const;
     // The span rows of an image of grid_w x grid_h patches (both even): one per 2 x 2 cell.
@@ -60,21 +69,10 @@ public:
                 WorkspaceArena& workspace, cudaStream_t stream) const;
 
 private:
-    struct Matrix {
-        // [n][k]: BF16 values or rows of GGUF blocks, on the device or in pinned host memory.
-        const void* data = nullptr;
-        int n = 0, k = 0;
-        QType format = QType::BF16;
-        [[nodiscard]] bool blocks() const noexcept { return is_gguf(format); }
-        [[nodiscard]] std::size_t row_bytes() const noexcept {
-            if (!blocks()) { return std::size_t(k) * 2; }
-            const auto block = gguf_block_shape(format);
-            return std::size_t(k) / block.elements * block.bytes;
-        }
-        [[nodiscard]] std::size_t bytes() const noexcept { return std::size_t(n) * row_bytes(); }
-    };
+    // The matrices are BF16 values, rows of GGUF blocks or STQ rows, on the device or in pinned host
+    // memory.
     struct Layer {
-        Matrix query, key, value, output, up, down;
+        Weight query, key, value, output, up, down;
         const float *attention_norm = nullptr, *attention_norm_bias = nullptr,
                     *query_bias = nullptr, *key_bias = nullptr, *value_bias = nullptr,
                     *output_bias = nullptr, *attention_scale = nullptr, *mlp_norm = nullptr,
@@ -83,16 +81,16 @@ private:
     };
 
     // out[t][j] = sum_k w[j][k] x[t][k] (FP32, row stride ldc) for the w rows.
-    void gemm(const __nv_bfloat16* x, int tokens, const Matrix& w, float* out, int ldc,
+    void gemm(const __nv_bfloat16* x, int tokens, const Weight& w, float* out, int ldc,
               WorkspaceArena& workspace, cudaStream_t stream) const;
     [[nodiscard]] Layer staged(std::size_t i, int slot) const;
     void upload(std::size_t i, int slot) const;
-    [[nodiscard]] const void* own(const Matrix& host);
+    [[nodiscard]] Weight own(const Weight& host);
 
     VisionConfig config_;
     std::uint32_t max_patches_ = 0;
     bool streamed_             = false;
-    Matrix patch_embedding_, projector_up_, projector_out_;
+    Weight patch_embedding_, projector_up_, projector_out_;
     const float *class_embedding_ = nullptr, *class_position_ = nullptr, *positions_ = nullptr,
                 *pre_norm_ = nullptr, *pre_norm_bias_ = nullptr;
     std::vector<Layer> layers_;

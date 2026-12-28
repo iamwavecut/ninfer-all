@@ -842,6 +842,19 @@ WeightId Bindings::rpbh_table(const artifact::Binding& binding, QType format,
     const auto object = binding.parts.front().object;
     const std::pair key{std::string(binder.object_id(object)), format};
     if (const auto found = tables_.find(key); found != tables_.end()) { return found->second; }
+    // Matrices that store equal tables of their own share the first one's: an input that several of
+    // them read is then turned and quantized once (RpbhInput's comparison).
+    const auto stored = binder.values(binding, format).data;
+    std::string content(reinterpret_cast<const char*>(stored.data()), stored.size());
+    for (const auto extent : binder.reader().geometry(object).shape) {
+        content += "|" + std::to_string(extent);
+    }
+    const auto [same, first] =
+        table_contents_.try_emplace({std::move(content), format}, WeightId{weights.size()});
+    if (!first) {
+        tables_.emplace(key, same->second);
+        return same->second;
+    }
     PendingWeight pending;
     pending.reference =
         binder.binding("rpbh/" + std::to_string(tables_.size()), binding,
@@ -858,6 +871,13 @@ std::optional<RpbhUse> Bindings::input_basis(const std::string& name, const std:
     const auto& use = binder.use(name, input);
     if (!use.auxiliaries.contains(kRpbhPermutation)) { return std::nullopt; }
     return rpbh(use, width, name + "@" + input);
+}
+
+std::optional<RpbhUse> Bindings::table_basis(const std::string& name, std::uint64_t width) {
+    if (!binder.reader().directory().uses.contains({name, "text/token_row"})) {
+        return std::nullopt;
+    }
+    return input_basis(name, "text/token_row", width);
 }
 
 RpbhUse Bindings::rpbh(const artifact::Use& stored, std::uint64_t width, const std::string& use) {

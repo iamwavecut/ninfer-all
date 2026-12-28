@@ -5,7 +5,6 @@
 #include "core/pdl_arch.cuh"
 #include "models/inkling2/config.h"
 #include "models/inkling2/kv_codec.cuh"
-#include "models/inkling2/situ.h"
 #include "ops/common/device_multiprocessors.h"
 #include "ops/common/device_tier.h"
 #include "ops/common/f32_tile_gemm.cuh"
@@ -13,6 +12,7 @@
 #include "ops/common/route_order.cuh"
 #include "ops/common/route_rank.cuh"
 #include "ops/common/row_gemv.h"
+#include "ops/common/situ.h"
 #include "ops/linear/gguf/matrix_activation.cuh"
 #include "ops/linear/gguf/q8_1_value.cuh"
 
@@ -2710,7 +2710,7 @@ __global__ void situ_rows_kernel(const float* __restrict__ gu, std::int64_t stri
     const float* row = gu + p * stride;
     const float g    = ops::silu_detail::mul(row[r], s);
     const float u    = ops::silu_detail::mul(row[width + r], s);
-    out[p * width + r] = __float2bfloat16(situ(g, u, gate_cap, up_cap));
+    out[p * width + r] = __float2bfloat16(ops::situ(g, u, gate_cap, up_cap));
 }
 
 // situ_rows_kernel's middle, then its q8_1 numbers: a warp holds one block of 32 values.
@@ -2725,7 +2725,7 @@ __global__ void situ_q8_kernel(const float* __restrict__ gu, std::int64_t stride
     const float* row = gu + std::int64_t(p) * stride;
     const float g    = ops::silu_detail::mul(row[r], s);
     const float u    = ops::silu_detail::mul(row[width + r], s);
-    const float m    = __bfloat162float(__float2bfloat16(situ(g, u, gate_cap, up_cap)));
+    const float m    = __bfloat162float(__float2bfloat16(ops::situ(g, u, gate_cap, up_cap)));
     ops::gguf::quantize_q8_1_value(m, r, p, qs, ds, width);
 }
 
@@ -2738,9 +2738,8 @@ struct SituMiddle {
     float gate_cap, up_cap;
 
     __device__ __forceinline__ float one(float g, float u, float s) const {
-        return __bfloat162float(__float2bfloat16(situ(ops::silu_detail::mul(g, s),
-                                                      ops::silu_detail::mul(u, s), gate_cap,
-                                                      up_cap)));
+        return __bfloat162float(__float2bfloat16(
+            ops::situ(ops::silu_detail::mul(g, s), ops::silu_detail::mul(u, s), gate_cap, up_cap)));
     }
     __device__ __forceinline__ float4 operator()(int p, int i0) const {
         const float s    = pair_scale[p];

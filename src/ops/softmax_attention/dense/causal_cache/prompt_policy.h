@@ -39,6 +39,15 @@ struct CausalPromptI8FastSplitPolicy {
 // NINFER_PROMPT_SPLITS=0 turns splits off, and N > 0 forces N splits wherever a launch may split.
 [[nodiscard]] CausalPromptI8FastSplitPolicy causal_attention_prompt_fast_split_policy();
 
+// Whether a standard prompt launch of the FP8, K8V4 or NVFP4 cache takes blocks of `wide` query
+// rows over blocks of `narrow` rows. A multiprocessor holds one block of either form, every block
+// reads all keys of its head, and a wide block takes `percent` hundredths of a narrow one's time.
+// So a call whose blocks leave multiprocessors idle keeps the narrow form. Both give the same bits.
+// A forced "attn_prompt_rows" (narrow or wide) lets a test choose.
+[[nodiscard]] bool causal_prompt_takes_wide_rows(std::int32_t tokens, std::int32_t heads,
+                                                 std::int32_t narrow, std::int32_t wide,
+                                                 std::int64_t percent);
+
 // Whether the fast INT8-family prompt kernel's eight-warp CTA launches for this storage on the
 // current device's shape set (on Turing, INT8 values leave room for four warps only).
 [[nodiscard]] bool causal_prompt_i8_fast_wide(KvCacheStorage storage);

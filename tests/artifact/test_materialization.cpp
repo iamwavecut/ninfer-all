@@ -90,7 +90,7 @@ void zero_weights(DeviceContext& device) {
     Fixture fixture;
     fixture.write(true);
     const auto load = [&](WeightValues weights) {
-        Reader reader(fixture.entry, {}, weights);
+        Reader reader(fixture.entry, {}, {.values = weights});
         Binder binder(reader);
         (void)binder.parameter("matrix", {2, 130});
         binder.require_pinned(reader.find("divisors"), false);

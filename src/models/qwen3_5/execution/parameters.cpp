@@ -1,5 +1,7 @@
 #include "models/qwen3_5/execution/parameters.h"
 #include "models/qwen3_5/execution/rotation.h"
+#include "models/stq_experts.h"
+#include "core/device.h"
 #include "core/qtype.h"
 
 #include "core/weight_view.h"
@@ -301,10 +303,8 @@ public:
                 } else {
                     out.gate_up = ops::prepare_linear_weight(gate);
                     out.up      = ops::prepare_linear_weight(up);
-                    if (is_stq(out.gate_up.weight.qtype) || is_stq(out.up->weight.qtype)) {
-                        throw std::invalid_argument(
-                            "STQ gate and up projections must be the rows of one stored matrix");
-                    }
+                    // The pair runs under one policy, which an STQ matrix does not read.
+                    if (is_stq(out.gate_up.weight.qtype)) { out.gate_up.policy = out.up->policy; }
                 }
                 out.down = rotated_linear(w.down);
                 // A tensor-parallel rank holds gate and up as two parents: its share of the 17408
@@ -350,12 +350,78 @@ public:
         return out;
     }
 
+    // STQ experts: their pointer tables and the tables of their inputs, on the layer's device.
+    StqMoeParameters stq_moe(const MoeWeights& moe, int top) const {
+        const auto& router = model_.weight(moe.router);
+        const HoldingDeviceBinding bind(memory_device(native_weight(router.view).qdata));
+        const auto& score  = model_.weight(moe.shared_score);
+        const auto bf16    = [](const BoundWeight& weight, std::initializer_list<std::int32_t> shape) {
+            const Weight w = native_weight(weight.view);
+            if (w.qtype != QType::BF16 || w.layout != QuantLayout::Contiguous) {
+                throw std::invalid_argument(weight.name + ": STQ experts need a BF16 router");
+            }
+            return Tensor(const_cast<void*>(w.qdata), DType::BF16, shape);
+        };
+        const auto h = dimension(router.view.shape[1]);
+        StqMoeParameters out;
+        out.router      = bf16(router, {h, dimension(router.view.shape[0])});
+        out.shared_gate = bf16(score, {h});
+        out.shared      = dense(moe.shared);
+        out.top         = top;
+        if (model_.options().expert_token_alpha) { out.trained_top = 8; }
+        StqBank banks[2];
+        std::vector<const void*> tiles[2];
+        for (const auto& expert : moe.experts) {
+            for (const std::size_t at : {std::size_t(0), std::size_t(1)}) {
+                const auto& bound = model_.weight(at == 0 ? expert.gate : expert.down);
+                const Weight w    = native_weight(bound.view);
+                if (!is_stq(w.qtype)) {
+                    throw std::invalid_argument(bound.name +
+                                                ": a layer's experts are all STQ matrices or none");
+                }
+                banks[at].formats.push_back(w.qtype);
+                banks[at].norms.push_back(
+                    std::uint64_t(static_cast<const std::byte*>(w.scales) -
+                                  static_cast<const std::byte*>(w.qdata)));
+                tiles[at].push_back(w.qdata);
+            }
+        }
+        const auto table = [](const std::vector<const void*>& pointers) {
+            auto buffer = std::make_shared<DeviceBuffer>(pointers.size() * sizeof(void*));
+            buffer->copy_from_host(pointers.data(), buffer->bytes);
+            return buffer;
+        };
+        out.format  = banks[0].formats.front();
+        out.gate_up = table(tiles[0]);
+        out.down    = table(tiles[1]);
+        WeightUse input, middle;
+        input.rpbh  = moe.input_basis;
+        middle.rpbh = moe.middle_basis;
+        const auto plan = std::make_shared<StqExpertPlan>(banks[0], banks[1],
+                                                          model_.rpbh_input(input, router.rank),
+                                                          model_.rpbh_input(middle, router.rank));
+        if (out.shared.up && is_stq(out.shared.gate_up.weight.qtype) &&
+            is_stq(out.shared.up->weight.qtype) && is_stq(out.shared.down.weight.qtype)) {
+            plan->share(out.shared.gate_up.weight, out.shared.up->weight, out.shared.down.weight);
+        }
+        out.experts = plan;
+        return out;
+    }
+
     FfnParameters ffn(const std::variant<DenseWeights, MoeWeights>& w) const {
         if (const auto* d = std::get_if<DenseWeights>(&w)) { return dense(*d); }
         const auto& moe = std::get<MoeWeights>(w);
         const int top = int(std::get<MoeConfig>(model_.config().text.ffn).num_experts_per_tok);
         if (top != 8 && !model_.options().experts_per_token) {
             throw std::invalid_argument("SparseMoe expects eight trained routes");
+        }
+        if (moe.input_basis) { return stq_moe(moe, top); }
+        for (const WeightId id : {moe.shared.gate, moe.shared.up, moe.shared.down}) {
+            const auto& stored = model_.weight(id);
+            if (is_stq(contiguous_weight_region(stored.view).parent->geometry.format)) {
+                throw std::invalid_argument(stored.name + ": an STQ shared expert needs STQ routed "
+                                                          "experts in its layer");
+            }
         }
         if (moe.delivery_layer) {
             const auto& source = model_.expert_sources().layers.at(*moe.delivery_layer);
@@ -846,14 +912,16 @@ void read_ahead_projection(WeightSpans& spans, const ops::ProjectionWeights& pro
 }
 
 // BlockParameters::read_ahead of `layer`, which `next` follows on the same device. Nothing for a
-// dense layer whose MLP is not ggml blocks: its kernels stream their rows the whole layer long, and
-// the lanes take that bandwidth from them. One request without drafts on an RTX 5090:
-// Qwen3.8-27B in NVFP4 90.8 tok/s without the lanes and 89.7 with them, where only the mixer's
-// output fits their budget; the same model in IQ3_S blocks 111.6 and 119.4.
+// dense layer whose MLP is not ggml blocks, STQ tiles or NVFP4: its kernels stream their rows the
+// whole layer long, and the lanes take that bandwidth from them where only the mixer's output fits
+// their budget. STQ and NVFP4 matrices may be cut at the budget (WeightSpans::add_payload). One
+// request without drafts on an RTX 5090: Qwen3.8-27B in NVFP4 84.7 tok/s without the lanes and 85.0
+// with them, in IQ3_S blocks 111.6 and 119.4.
 WeightSpans layer_read_ahead(const BlockParameters& layer, const BlockParameters* next) {
     WeightSpans spans;
     if (const auto* dense = std::get_if<DenseParameters>(&layer.ffn);
-        dense != nullptr && !is_gguf(dense->gate_up.weight.qtype)) {
+        dense != nullptr && !is_gguf(dense->gate_up.weight.qtype) &&
+        !is_stq(dense->gate_up.weight.qtype) && dense->gate_up.weight.qtype != QType::NVFP4) {
         return spans;
     }
     std::visit([&](const auto& mixer) { spans.add_payload(mixer.output.weight); }, layer.mixer);
@@ -864,6 +932,10 @@ WeightSpans layer_read_ahead(const BlockParameters& layer, const BlockParameters
                 spans.add_payload(ffn.gate_up.weight);
                 if (ffn.up) { spans.add_payload(ffn.up->weight); }
                 spans.add_payload(ffn.down.weight);
+            } else if constexpr (std::is_same_v<Kind, StqMoeParameters>) {
+                spans.add_payload(ffn.shared.gate_up.weight);
+                if (ffn.shared.up) { spans.add_payload(ffn.shared.up->weight); }
+                spans.add_payload(ffn.shared.down.weight);
             } else {
                 const ops::SparseMoeWeights* moe = nullptr;
                 if constexpr (std::is_same_v<Kind, ops::SparseMoeWeights>) {
@@ -895,7 +967,7 @@ WeightSpans layer_read_ahead(const BlockParameters& layer, const BlockParameters
 Parameters::Parameters(const Model& source) : model(source) {
     const Prepare prepare(model);
     const auto& w        = model.weights();
-    text.token_embedding = native_weight(model.weight(w.text.token_embedding).view);
+    text.token_embedding    = model.token_table();
     text.output_head        = prepare.head(w.text.output_head_use, true);
     text.output_head_shares = prepare.head_shares(w.text.output_head_shares, true);
     if (text.token_embedding.qtype == QType::T2_G128_FP16 ||

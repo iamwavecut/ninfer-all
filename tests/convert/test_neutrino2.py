@@ -17,8 +17,10 @@ import torch
 
 from tools.artifact.codecs import code_rows
 from tools.artifact.formats import CODE_ROW_FORMATS, NF_CENTROIDS
+from tools.convert import eagle3
+from tools.convert.model import Model
 from tools.convert.sources import fermion
-from tools.convert.sources.fermion import FermionSource, rotation
+from tools.convert.sources.fermion import FermionDraftSource, FermionSource, rotation
 
 K = 1152  # two trellises, nine groups of 128
 
@@ -239,3 +241,120 @@ def test_the_known_rotation_is_reproduced_and_another_generator_is_refused(monke
     monkeypatch.setattr(fermion, "rotation", lambda layer, name, k: rotation(layer + 1, name, k))
     with pytest.raises(ValueError, match="does not reproduce"):
         fermion.check_rotation()
+
+
+H, INNER, HEADS, KV_HEADS, TAPS, WINDOWS = 256, 512, 4, 2, [1, 3, 5], [128, 1024]
+DRAFT_CONFIG = eagle3.FIXED | {
+    "hidden_size": H, "intermediate_size": INNER, "num_hidden_layers": len(WINDOWS),
+    "num_attention_heads": HEADS, "num_key_value_heads": KV_HEADS, "head_dim": 128, "vocab_size": 320,
+    "rms_norm_eps": 1e-6, "rope_theta": 1e6, "final_logit_softcapping": 30.0,
+    "target_layer_ids": TAPS, "layer_windows": WINDOWS}
+
+
+def _draft_tensors(rng) -> dict:
+    """Each tensor of a small draft head: (the entry's meta, its bytes)."""
+    out = {}
+
+    def plain(name, *shape, scheme="bf16"):
+        values = rng.normal(size=shape).astype("<f4")
+        data = values if scheme == "fp32" else (values.view("<u4") >> 16).astype("<u2")
+        out[name] = ({"scheme": scheme, "shape": list(shape)}, data.tobytes())
+
+    def codes(name, n, k):
+        words = rng.integers(0, 256, (n, k // 2), dtype=np.uint8).tobytes()
+        scales = rng.uniform(0.01, 1, (n, k // 128)).astype("<f2")
+        out[name] = ({"scheme": "nf4_g128", "bits": 4, "gsize": 128, "rot_mode": "none",
+                      "shape": [n, k], "q_len": len(words), "sc_shape": list(scales.shape)},
+                     words + scales.tobytes())
+
+    for j in range(len(TAPS)):
+        plain(f"tap_norms.{j}.weight", H)
+    plain("fuse_ch_weight", len(WINDOWS) + 1, len(TAPS), H, scheme="fp32")
+    for name in ("input_dflare_norm.weight", "gate_tgt", "gate_rec", "rec_norm.weight", "step_bias",
+                 "norm.weight"):
+        plain(name, H)
+    plain("conf_head.net.0.bias", 8, scheme="fp32")
+    q, kv = HEADS * 128, KV_HEADS * 128
+    for i in range(len(WINDOWS)):
+        g, own = f"layers.{i}.", f"layers.{i}.self_attn."
+        for name in ("dflare_norm", "input_layernorm", "post_attention_layernorm"):
+            plain(g + name + ".weight", H)
+        for name in ("q_norm", "k_norm", "k_norm_ctx"):
+            plain(own + name + ".weight", 128)
+        for name, n, k in (("q_proj", q, H), ("k_proj", kv, H), ("v_proj", kv, H), ("o_proj", H, q),
+                           ("k_proj_ctx", kv, H), ("v_proj_ctx", kv, H)):
+            codes(own + name + ".weight", n, k)
+        for name, n, k in (("gate_proj", INNER, H), ("up_proj", INNER, H), ("down_proj", H, INNER)):
+            codes(g + "mlp." + name + ".weight", n, k)
+    return out
+
+
+def _draft_file(path, tensors, config=DRAFT_CONFIG):
+    header = {"format": "fermion_fspec_v1", "target_fv51_sha256": "00ff", "config": config,
+              "entries": [{"kind": "tensor", "name": name, "meta": meta, "size": len(data),
+                           "sha256": sha256(data).hexdigest()}
+                          for name, (meta, data) in tensors.items()]}
+    packed = zlib.compress(json.dumps(header).encode())
+    path.write_bytes(b"FERMSPC1" + struct.pack("<I", len(packed)) + bytes(32) + packed
+                     + b"".join(data for _, data in tensors.values()))
+    return path
+
+
+def _drafter_record(draft, target=None):
+    return eagle3.drafter_config(draft, target or {"hidden_size": H, "vocab_size": 320},
+                                 architecture="Inkling2Eagle3", model_type="inkling2_eagle3",
+                                 tap_positions=6)
+
+
+def test_a_draft_head_keeps_its_rows_as_stored(tmp_path, rng):
+    tensors = _draft_tensors(rng)
+    draft = FermionDraftSource(_draft_file(tmp_path / "draft.weights", tensors))
+    assert draft.target == "00ff"
+    config = _drafter_record(draft)
+    assert config["num_target_layers"] == 6 and config["layer_windows"] == WINDOWS
+    model = Model({"eagle3": {"config": config, "target": "text"}})
+    eagle3.add_drafter(model, draft)
+
+    def bf16(name):
+        return torch.frombuffer(bytearray(tensors[name][1]), dtype=torch.bfloat16).float()
+
+    parameters = model.parameters
+    fusion = np.frombuffer(tensors["fuse_ch_weight"][1], "<f4")
+    stored = parameters["eagle3/fusion"].source.values(0, fusion.size)
+    assert stored.numpy().tobytes() == fusion.tobytes()
+    norms = parameters["eagle3/context_norms"].source
+    assert norms.shape == (3, H)
+    assert torch.equal(norms.values(0, 3 * H).reshape(3, H), torch.stack(
+        [bf16("layers.0.dflare_norm.weight"), bf16("layers.1.dflare_norm.weight"),
+         bf16("input_dflare_norm.weight")]))
+    for name, stored in (("target_gate", "gate_tgt"), ("draft_gate", "gate_rec")):
+        assert torch.equal(parameters["eagle3/" + name].source.values(0, H), bf16(stored))
+    name = "layers.1.self_attn.k_proj_ctx.weight"
+    matrix = parameters["eagle3/layers/1/attention/context_key"]
+    assert matrix.inputs == ("eagle3/layers/1/context_input",)
+    stored, (meta, data) = matrix.source.read_encoded(0, meta_rows := KV_HEADS * 128), tensors[name]
+    assert stored.format == "nf4_g128_fp16" and meta["shape"][0] == meta_rows
+    assert stored.codes.numpy().tobytes() + stored.scales.numpy().tobytes() == data
+    codes = np.frombuffer(data[: meta["q_len"]], np.uint8).reshape(meta_rows, -1)
+    scales = np.frombuffer(data[meta["q_len"]:], "<f2").reshape(meta_rows, -1)
+    np.testing.assert_allclose(matrix.source.values(3 * H + 5, 4 * H).numpy(),
+                               _nf_row(codes[3], scales[3], 4, 128)[5:], rtol=3e-7, atol=0)
+
+
+def test_a_draft_head_of_another_form_is_refused(tmp_path, rng):
+    tensors = _draft_tensors(rng)
+    path = _draft_file(tmp_path / "draft.weights", tensors)
+    with pytest.raises(ValueError, match="vocab_size is 320, the model's is 640"):
+        _drafter_record(FermionDraftSource(path), {"hidden_size": H, "vocab_size": 640})
+    other = FermionDraftSource(_draft_file(path, tensors, DRAFT_CONFIG | {"tap_fusion_mode": "scalar"}))
+    with pytest.raises(ValueError, match="tap_fusion_mode is 'scalar'"):
+        _drafter_record(other)
+    draft = FermionDraftSource(_draft_file(path, tensors | {"adapter": tensors["gate_tgt"]}))
+    model = Model({"eagle3": {"config": _drafter_record(draft), "target": "text"}})
+    with pytest.raises(ValueError, match="1 tensors have no place here: .'adapter'."):
+        eagle3.add_drafter(model, draft)
+    damaged = bytearray(path.read_bytes())
+    damaged[-1] ^= 1
+    path.write_bytes(damaged)
+    with pytest.raises(ValueError, match="adapter is damaged"):
+        FermionDraftSource(path)

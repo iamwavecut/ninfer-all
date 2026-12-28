@@ -380,6 +380,18 @@ void FastDecodeExchange::cancel() noexcept {
     Flag(static_cast<FastHostHeader*>(host_mem_)->failed).store(1, cuda::memory_order_release);
 }
 
+void FastDecodeExchange::restart() {
+    auto* const header = static_cast<FastHostHeader*>(host_mem_);
+    // The interrupted pass left some devices an epoch ahead of others: all count from zero again.
+    const std::uint64_t timeout = header->timeout_ns;
+    std::memset(static_cast<void*>(header), 0, sizeof(FastHostHeader));
+    header->timeout_ns = timeout;
+    for (std::size_t r = 0; r < ranks_; ++r) {
+        DeviceBinding bind(devices_[r]);
+        CUDA_CHECK(fill_and_wait(epochs_[r].p, 0, epochs_[r].bytes));
+    }
+}
+
 void FastDecodeExchange::check() const {
     if (Flag(static_cast<FastHostHeader*>(host_mem_)->failed).load(cuda::memory_order_acquire)) {
         throw std::runtime_error(

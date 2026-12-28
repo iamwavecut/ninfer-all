@@ -20,9 +20,37 @@
 
 namespace ninfer::runtime {
 
+// --loop-scope thinking: the token that opens a reasoning, and those that end it. The tokens
+// generated outside one take a single pass of the loop.
+struct LoopScopeMarkers {
+    TokenId open = 0;
+    std::vector<TokenId> close;
+};
 
-// A model with a sequence per slot and explicit checkpoints. The two instantiations share
-// admission, caching, verification and publication. Only the executor mutates sequence state.
+// A model with a sequence per slot and explicit checkpoints. The families share admission, caching,
+// verification and publication; only the executor mutates sequence state.
+//
+// An Instance names its Executor, Snapshot, Image and Piece types and holds the model, the frontend
+// and the executor. What a family does beyond the common part, the core finds by what it declares:
+// an executor's optional calls (images, LoRA scales, shared context rows, one of the forms of
+// draft(), can_draft()), and of the Instance
+//   ImageHeader       the codec of an image's fields past its position,
+//   kFloat16Cache     both unquantized KV options store binary16,
+//   kCopyDrafts       the drafts of a context lookup's copy where --lookup-draft-tokens gives none,
+//   draft_confidence  its drafter estimates the chance that a draft is right, and a round verifies
+//                     drafts while that is at least this (--draft-confidence sets another floor),
+//   kDraftsWholeBlock its drafter's pass costs the same however few drafts a round asks for,
+//   most_drafting     with more decoding requests than this, no round drafts,
+//   kImagesInSpans    a prompt step of several chunks may carry images,
+//   forward_units     runs a prompt step with its media units, each of them whole in one step,
+//   unit_key          keys an item's units apart where an item has several,
+//   vision_memory     describes its vision tower in the memory summary,
+//   NextPromptCall    a prompt step also takes the step after it, whose rows the executor reads
+//                     from files meanwhile,
+//   kSmallImages      an image costs little beside the prompt it saves, so the protocol's default
+//                     cache boundary gets one of its own and the anchor stays at the turn's end,
+//   loop_scope        the tokens between which a loop adapter runs every pass,
+//   kScoreBos         the token that scoring puts in front of a window that lacks it.
 template <class Instance>
 class SequenceCore {
 public:

@@ -2,6 +2,7 @@
 
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/qtype.h"
 #include "core/tensor_split.h"
 
 #include <algorithm>
@@ -16,8 +17,9 @@ constexpr std::uint64_t kRowUnit = 256;
 } // namespace
 
 bool DividedHead::divides(const Weight& head, std::size_t ranks) {
-    return ranks >= 2 && head.input_columns == nullptr && head.qdata != nullptr &&
-           std::uint64_t(head.n) > kRowUnit * ranks;
+    // An STQ head's norms and the tables of its input basis stay on the first device.
+    return ranks >= 2 && !is_stq(head.qtype) && head.input_columns == nullptr &&
+           head.qdata != nullptr && std::uint64_t(head.n) > kRowUnit * ranks;
 }
 
 DividedHead::DividedHead(const DeviceContext& device, const Weight& head, std::int64_t row_bytes,

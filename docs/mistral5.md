@@ -69,7 +69,7 @@ miss, and `--expert-cpu-threads N` sets the threads. `--expert-route-bias B` (lo
 `B` to the sigmoid score of each expert the GPU holds when a decode or verification call picks a
 layer's ten experts ([route
 bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)).
-Pipeline stages are unavailable for this model. A long prompt then runs layer by layer. Up to 65,536
+On one GPU a long prompt runs layer by layer. Up to 65,536
 tokens pass one layer in chunks of 8192 before the next, so each layer's 1.6 GiB of experts cross
 the bus once per span, on a copy stream of their own while the previous layer's chunks compute.
 After decode borrows the two layer banks for cache slots, a call that routes all 512 experts without
@@ -328,6 +328,49 @@ run each, December 27, 2026. Up to four clients ran on a server of four slots, m
 
 ## Measurements
 
+Release [2026-12-28.8](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-28.8), December
+28, 2026, under the [published method](https://iamwavecut.github.io/ninfer-all/docs/performance/methodology.html#published-speeds):
+one greedy request at a time with the release's defaults, two MTP drafts beside a context lookup.
+Input and output lengths head the decode columns:
+
+| Card | Experts | GPU memory | First token, 1K | 8K | 64K | Prompt, 8K, tok/s | 64K | Decode, 1K/1K, tok/s | 1K/8K | 8K/1K | 64K/1K |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| RTX PRO 6000 | GPU | 60,468 MiB | 0.12 s | 0.58 s | 4.45 s | 14,000 | 14,400 | 322 | 301 | 290 | 274 |
+| RTX PRO 6000 | disk | 59,210 MiB | 0.14 s | 0.55 s | 4.50 s | 14,800 | 14,200 | 291 | 272 | 284 | 243 |
+| RTX 5090 | RAM | 31,534 MiB | 0.47 s | 0.76 s | 5.85 s | 10,700 | 10,900 | 243 | 250 | 235 | 222 |
+| RTX 5090 | disk | 31,532 MiB | 0.77 s | 1.24 s | 5.88 s | 6,500 | 10,900 | 187 | 180 | 170 | 169 |
+| RTX 4090 | RAM | 23,554 MiB | 1.00 s | 1.51 s | 7.74 s | 5,400 | 8,300 | 135 | 140 | 140 | 131 |
+| RTX 4090 | disk | 23,556 MiB | 1.01 s | 1.56 s | 7.70 s | 5,200 | 8,300 | 91 | 88 | 88 | 87 |
+| RTX 3090 | RAM | 23,602 MiB | 1.05 s | 2.14 s | 16.2 s | 3,800 | 3,900 | 158 | 117 | 120 | 110 |
+| RTX 3090 | disk | 23,602 MiB | 1.62 s | 2.52 s | 16.2 s | 3,200 | 3,900 | 57 | 59 | 57 | 59 |
+
+Each card had its default power limit, unlocked clocks and its full link. Its host ran nothing
+else than the download of the next file:
+
+- RTX PRO 6000 Blackwell Workstation Edition: 600 W, PCIe 5.0 x16, EPYC 9174F, 258 GB of RAM.
+- RTX 5090: 600 W, PCIe 5.0 x16, Ryzen 9 7950X, 124 GB of RAM.
+- RTX 4090: 450 W, PCIe 4.0 x16, Ryzen 9 7950X, 124 GB of RAM.
+- RTX 3090: 350 W, PCIe 4.0 x16, EPYC 7352, 129 GB of RAM.
+
+With disk experts only cards of at least 30 GiB draft by default, so the disk rows of the RTX 4090
+and RTX 3090 ran without drafts. The 1K/1K answers end by themselves after 793 to 828 tokens, except
+the 1,024 of the RTX 3090 with experts in RAM; the 1K/8K answers have 8,192 tokens and the others
+1,024. The RTX 3090's 1K/1K answer from RAM copies more of the module than the others, and its
+context lookup had 400 of 469 drafts accepted against 21 of 98 on the RTX 4090, so that rate stands
+above the rest of its row. With experts in RAM and on disk the greedy answers of a card are equal up
+to the end of the reasoning budget and can part after it; on the RTX PRO 6000 the 8K and 64K answers
+of the two placements differ from their first sentence. The hosts take part in the RAM and disk rows:
+another RTX 4090 machine with the same link and power limit and a Core i9-12900K was slower, for a
+reason that was not isolated. It gave the first token after 1.4 s at 1K from RAM and 3.7 s from
+disk, and decoded at 98 to 104 and at 56 to 62 tok/s. The command of the rows with experts in RAM:
+
+```bash
+ninfer-serve NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer \
+  --expert-residency host --max-context 65536 --max-concurrency 1
+```
+
+### Other cards and earlier releases
+
 Each row is one greedy `ninfer` request with a document of the given length and 128 new tokens, on
 the MXFP4 file with 12-bit dense matrices. The context is 65,536 tokens, and 1,048,576 for the
 million-token document. The CLI summary gives both rates. Every card ran at
@@ -335,29 +378,13 @@ its default power limit.
 
 | Card | Experts | Input tokens | First token | Prompt tok/s | Decode tok/s | Two MTP drafts, tok/s |
 |---|---|---:|---:|---:|---:|---:|
-| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 4,096 | 0.39 s | 10,600 | 221.3 | 300.0 |
-| | | 64,000 | 4.4 s | 14,500 | 212.2 | 318.1 |
-| | | 1,000,000 | 91.7 s | 10,900 | 146.6 | 191.6 |
+| RTX PRO 6000 Blackwell Workstation, 600 W | GPU | 1,000,000 | 91.7 s | 10,900 | 146.6 | 191.6 |
 | | RAM, 44.6 GiB GPU cache | 4,096 | 0.42 s | 9,860 | 184.8 | 245.8 |
 | | | 64,000 | 5.7 s | 11,200 | 174.8 | 272.7 |
-| | Disk | 4,096 | 0.42 s | 9,790 | 182.9 | — |
-| | | 64,000 | 5.7 s | 11,200 | 178.5 | — |
-| RTX 5090, 575 W | RAM | 4,096 | 0.53 s | 7,770 | 175.0 | 225.9 |
-| | | 64,000 | 5.6 s | 11,400 | 169.7 | 214.5 |
-| | Disk | 4,096 | 0.96 s | 4,280 | 127.2 | — |
-| | | 64,000 | 5.6 s | 11,400 | 131.0 | — |
-| RTX 4090, 450 W | RAM | 4,096 | 1.4 s | 2,910 | 101.9 | 119.7 |
-| | | 64,000 | 7.8 s | 8,200 | 100.8 | 114.6 |
-| | Disk | 4,096 | 1.9 s | 2,210 | 70.9 | — |
-| | | 64,000 | 7.9 s | 8,150 | 72.4 | — |
 | A100 PCIe 40 GB, 250 W | RAM | 4,096 | 0.84 s | 4,850 | 103.1 | 126.5 |
 | | | 64,000 | 11.5 s | 5,560 | 99.8 | 142.4 |
 | | Disk | 4,096 | 1.1 s | 3,770 | 86.8 | — |
 | | | 64,000 | 11.6 s | 5,540 | 89.0 | — |
-| RTX 3090, 350 W | RAM | 4,096 | 1.6 s | 2,610 | 81.0 | 95.3 |
-| | | 64,000 | 16.5 s | 3,880 | 79.1 | 95.4 |
-| | Disk | 4,096 | 2.3 s | 1,750 | 48.5 | — |
-| | | 64,000 | 17.0 s | 3,760 | 47.2 | — |
 | RTX 3060 12 GB, 170 W | RAM | 3,676 | 3.3 s | 1,130 | 36.5 | 43.0 |
 | | | 56,955 | 28.8 s | 1,980 | 35.3 | 40.6 |
 | Tesla V100 SXM2 32 GB, 300 W | RAM | 4,096 | 2.4 s | 1,690 | 64.8 | 78.7 |
@@ -373,27 +400,23 @@ its default power limit.
 | | Disk | 4,096 | 8.9 s | 462 | 21.1 | — |
 | | | 64,000 | 157.1 s | 407 | 20.6 | — |
 
-The RTX 5090, RTX 4090 and RTX 3090 rows are from release 2026-12-19.10, the RTX PRO 6000 and A100
-rows from release 2026-12-19.3, the V100 and Quadro RTX 6000 rows from release 2026-12-19.6 and the
-P40 rows from release 2026-12-18.8. The RTX 3060 rows are `ninfer-serve` requests of December 26, 2026
-with `--max-context 70000`, a PCIe 3.0 x16 bus and two Xeon E5-2673 v4. The cache format changes the prompt rate on the V100 and the Quadro RTX 6000, whose
+The RTX PRO 6000 and A100 rows are from release 2026-12-19.3, the V100 and Quadro RTX 6000 rows from
+release 2026-12-19.6 and the P40 rows from release 2026-12-18.8. The RTX 3060 rows are
+`ninfer-serve` requests of December 26, 2026 with `--max-context 70000`, a PCIe 3.0 x16 bus and two
+Xeon E5-2673 v4. The cache format changes the prompt rate on the V100 and the Quadro RTX 6000, whose
 FP16 tensor cores score E4M3 index keys and attend over E4M3 rows: with `--kv-dtype bf16` a
 64,000-token prompt reads at 1,920 tok/s on the V100 against 2,610 with E4M3, and at 1,630 tok/s on
 the Quadro RTX 6000 against 2,410; at 4,096 tokens and in decode the two formats differ by less than
 4%. The time to the first token and the prompt rate are from the request without drafts. With RAM
 experts they depend on the bus, with disk experts on the drive and the system's page cache; a file
 that has to come from the drive reads at the drive's speed. Disk rows vary between runs. The
-4,096-token disk rows are medians of three runs: 0.94 to 1.01 s to the first token and 126.9 to
-128.7 tok/s on the RTX 5090, 1.8 to 2.0 s and 65.5 to 71.0 tok/s on the RTX 4090, 1.1 s and 85.7 to
-89.3 tok/s on the A100, 2.3 to 2.5 s and 47.9 to 49.6 tok/s on the RTX 3090, 2.4 s and 51.7 to 52.7 tok/s
-on the V100, 3.1 to 3.2 s and 34.6 to 36.7 tok/s on the Quadro RTX 6000; the PRO 6000's three runs
-differed by less than 2%. Two drafts decode slower than none on the Tesla P40 (21.4 against 22.0
-tok/s, 59.4% accepted; 21.2 with `--draft-min-p 0.8`). Cards before Ampere have no BF16 tensor
-cores. The V100 and the Quadro RTX 6000 multiply a prompt's dense matrices and routed experts on
-their FP16 tensor cores with FP32 sums; the P40 multiplies them in FP32. The million-token context
-takes 5.18 GiB of GPU memory, 6.48 GiB with MTP (10.1 and 11.4 GiB with `--kv-dtype bf16`). With 256
-new tokens after the 64,000-token prompt, the RTX 3090 with RAM experts decodes at 72.1 tok/s, and
-at 94.6 tok/s with two drafts.
+4,096-token disk rows are medians of three runs: 1.1 s to the first token and 85.7 to 89.3 tok/s on
+the A100, 2.4 s and 51.7 to 52.7 tok/s on the V100, and 3.1 to 3.2 s and 34.6 to 36.7 tok/s on the
+Quadro RTX 6000. Two drafts decode slower than none on the Tesla P40 (21.4 against 22.0 tok/s, 59.4%
+accepted; 21.2 with `--draft-min-p 0.8`). Cards before Ampere have no BF16 tensor cores. The V100
+and the Quadro RTX 6000 multiply a prompt's dense matrices and routed experts on their FP16 tensor
+cores with FP32 sums; the P40 multiplies them in FP32. The million-token context takes 5.18 GiB of
+GPU memory, 6.48 GiB with MTP (10.1 and 11.4 GiB with `--kv-dtype bf16`).
 
 On the RTX 3060 with the default two drafts, the expert cache has 492 MiB beside the draft block and a
 70,000-token context. It lends a [prompt span](#model-execution) its memory: the first token of the
@@ -704,6 +727,57 @@ answers (128 new tokens, one run each):
 | default (even) | 152.7 | 139.9 |
 | `1,4` | 155.6 | 150.5 |
 
+## Pipeline stages
+
+`--devices` with two GPUs and without `--tensor-parallel` gives each GPU whole layers: their
+weights, routed experts, attention caches and recurrent states. The first GPU also holds the token
+table, the output matrix, the MTP block and the vision tower.
+
+```bash
+ninfer-serve "$model" --devices 0,1 --expert-residency device --max-context 98304
+```
+
+The start log names the layers of each GPU. `--stage-layers 20,24` sets them. Without it the engine
+divides the layers by what each GPU must hold:
+
+- **Device experts.** The cut leaves the fuller GPU the most free memory.
+- **RAM or disk experts.** The cut gives each GPU's device cache the same share of its layers'
+  experts.
+
+The GPUs exchange the three residual streams through pinned host memory. The answers are those of
+one GPU with the same chunks. A long prompt runs in steps of up to eight 8,192-token chunks: while
+the second GPU computes one chunk, the first computes the next. A reply uses the GPUs in turn, so it
+decodes about as fast as one GPU that would hold the whole model.
+
+Mistral 5 Nano on two RTX 5090 (PCIe 5.0 x16, one request, MTP 2 with a context lookup of 8, context
+98,304), against `--tensor-parallel` of release 2026-12-28.4. One card with experts in RAM read the
+longest prompt in 5.23 s and wrote the chat reply at 211 to 222 tok/s. With the experts in one
+place, stages and tensor parallelism wrote the same replies.
+
+| | Device experts, tensor parallel | Device experts, stages | RAM experts, tensor parallel | RAM experts, stages |
+|---|---:|---:|---:|---:|
+| First token, 3,676 tokens | 0.33 s | 0.42 s | 0.33 s | 0.38 s |
+| First token, 14,269 tokens | 1.13 s | 1.14 s | 1.16 s | 1.35 s |
+| First token, 26,693 tokens | 2.10 s | 1.78 s | 2.15 s | 2.45 s |
+| First token, 53,390 tokens | 4.23 s | 3.18 s | 4.44 s | 4.90 s |
+| Chat, tok/s | 264.7 | 263.5 | 237.8 | 235.4 |
+| C#, tok/s | 329.1 | 324.8 | 291.6 | 288.1 |
+| Edit of a file, tok/s | 777.6 | 731.1 | 555.2 | 628.7 |
+| JSON, tok/s | 390.1 | 381.0 | 316.6 | 332.2 |
+| Four requests at once, tok/s | 712.5 | 602.5 | | |
+
+Choose stages for long prompts with the experts on the GPUs, and `--tensor-parallel` for several
+requests at once.
+
+Every option of one GPU applies: the KV formats, sealed pages, `--kv-page-budget` (a pool of that
+size on each GPU), prefix reuse, images, LoRA adapters, drafts and up to 64 requests. Three limits
+remain:
+
+- A pipeline has exactly two stages.
+- With RAM or disk experts, prompts take no layer-by-layer spans, so `--tensor-parallel` reads them
+  faster. The GPUs divide the CPU threads that compute experts, though they decode in turn.
+- A sealed cache takes a prompt one chunk at a time, so its GPUs run in turn.
+
 ## Prefix reuse
 
 Continuing a reply requires the same token IDs. Equal token counts can hide different Tekken
@@ -905,9 +979,11 @@ These tests skip without an artifact. The numbers below come from the MXFP4 Prev
   sequence the chunk's state. A prompt on the second sequence equals the first, and a decode step
   of both gives both the same row.
 - **Engine.** `ninfer_mistral5_engine_real_test` (`NINFER_MISTRAL5_PLACEMENTS`,
-  `NINFER_MISTRAL5_IMAGE`) on the RTX PRO 6000: greedy tokens of a 2,600-token prompt and of four
+  `NINFER_MISTRAL5_IMAGE`) on the RTX PRO 6000: greedy tokens of a 1,400-token prompt and of four
   short prompts are the same with device, host and disk experts, each with the automatic cache and
-  with none (`--expert-cache-mib 0`), and the four requests decode 75 rows in 30 rounds. With host
+  with none (`--expert-cache-mib 0`), and the four requests decode 75 rows in 30 rounds. A longer
+  prompt's calls end where its checkpoint lies, which differs by place, and then its reply can
+  differ (see [Prefix reuse](#prefix-reuse)). With host
   experts the automatic cache (45,710 MiB) served 768,053 of 769,720 routes and moved 47.9 GB;
   without a cache 16,859 routes hit the banks and 65.8 GB moved (disk experts: 17,138 and 72.8 GB).
   MTP accepted 49 of 79 drafts in 40 rounds with the plain tokens, and Gumbel sampling with MTP gave
@@ -916,6 +992,13 @@ These tests skip without an artifact. The numbers below come from the MXFP4 Prev
   tokens with the tower resident and streamed from pinned memory (3,120 MiB through a 208 MiB
   window), again from the prepared-image cache; Nano spent all 48 on reasoning that describes the
   image.
+- **Pipeline stages.** The same test with `NINFER_MISTRAL5_DEVICES=0,1` on two RTX 5090 compares
+  the stages with one card (disk experts) and with tensor parallelism (device experts): a
+  5,000-token prompt in 1,024-token chunks, its two continuations from the context cache and two
+  requests at once, with exact rows, `sk4v4` pages, a page budget and MTP drafts. All tokens are
+  equal.
+  `ninfer_mistral5_pp2_concurrency_real_test` runs 19 requests on three slots, one of them
+  cancelled; every other text request gives the tokens that it gives alone.
 - **Engine routes.** `ninfer_engine_logprobs_real_test` (`NINFER_LOGPROBS_EXPERTS=host`) and
   `ninfer_engine_session_digest_real_test` (`NINFER_DIGEST_EXPERTS=host`) pass without drafts and
   with MTP: 201 tokens with 50 log probability records, and every session digest equal to its
@@ -981,6 +1064,48 @@ The start took 1 min 56 s.
 With `--vision` the same two cards described a picture correctly, and the long prompt took 53.5 s,
 because the image encoder takes room from the prompt. Disk experts are not yet tested with Flash. The
 [Convert](#convert) command converts Flash's release folder the same way.
+
+## OrbitQuant STQ
+
+An [OrbitQuant](https://github.com/iamwavecut/OrbitQuant) calibration of Mistral's release puts every matrix of the text model, the
+vision tower and the MTP block in [STQ trellis tiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-formats.html#39-stq-trellis-tiles)
+with rotated INT8 inputs. The release has its routed experts in MXFP4 and no BF16 original of them, so
+the calibration starts from those values. The experts take 1.5 to 4 bits by importance, 2.5 on average, or 2 to 4 bits by importance, 3 on average; the other matrices of the text model take
+5 bits, the tower 6 and the MTP block's experts 2.5. The files are 33.9 GB ([2.5 bits](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-OrbitQuant-STQ-2.5bit-NInfer-all)) and 39.5 GB ([3 bits](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-OrbitQuant-STQ-3bit-NInfer-all)), the MXFP4 one 61.1 GB.
+
+**Accuracy.** KL divergence from the release on 108 answers that the model wrote (139,972 tokens, contexts of up to
+7,704), December 27, 2026, in PyTorch with each version's own weights. The STQ rows include the INT8 inputs; the GGUFs ran with
+unrounded inputs. The STQ matrices were calibrated on other answers of the same model, which favours them here:
+
+| Version | Text model | KL | Same first choice |
+|---|---:|---:|---:|
+| GSQ-RCO IQ2_XS | 31.1 GB | 0.1138 | 88.3 % |
+| **OrbitQuant STQ, 2.5 bits** | **31.5 GB** | **0.0349** | **94.2 %** |
+| GSQ-RCO IQ2_S | 34.0 GB | 0.0717 | 90.9 % |
+| GSQ-RCO IQ3_XXS | 37.0 GB | 0.0519 | 92.2 % |
+| **OrbitQuant STQ, 3 bits** | **37.2 GB** | **0.0199** | **95.4 %** |
+
+NInfer gives the answers a loss of 0.5546 (2.5 bits) and 0.5397 (3 bits) nats a token, PyTorch 0.5537 and 0.5390 and the release 0.5234. Text that the model did not write and task benchmarks were not measured.
+A picture was described correctly, and the perplexity of 38,826 tokens is the same bit for bit with the experts in host memory and on disk, for both files.
+
+**Speed.** One RTX 4090 at its default 450 W (PCIe 4.0 x16, driver 620.70.06) with a Threadripper 9960X, `ninfer-serve` with the experts in host memory,
+65,536 tokens of context, no `--vision` and greedy requests with 256 new tokens, the slower of two runs, December 28, 2026:
+
+| Build | Drafts | GPU memory | First token, 4,100 tokens | Prompt tok/s | Decode tok/s | First token, 64,000 tokens | Prompt tok/s | Decode tok/s | Story, tok/s | Code, tok/s |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| OrbitQuant STQ, 2.5 bits | default | 23.1 GiB | 0.54 s | 7,628 | 197.8 | 6.3 s | 10,104 | 226.1 | 219.4 | 244.3 |
+| OrbitQuant STQ, 2.5 bits | none | 23.0 GiB | 0.51 s | 7,976 | 154.8 | 6.3 s | 10,212 | 149.9 | 159.2 | 157.7 |
+| OrbitQuant STQ, 3 bits | default | 23.1 GiB | 0.70 s | 5,857 | 203.8 | 6.5 s | 9,925 | 226.7 | 188.5 | 223.6 |
+| OrbitQuant STQ, 3 bits | none | 23.0 GiB | 0.66 s | 6,151 | 149.9 | 6.4 s | 10,045 | 145.3 | 155.9 | 151.1 |
+| MXFP4 release | default | 23.1 GiB | 1.20 s | 3,413 | 163.0 | 8.7 s | 7,371 | 173.7 | 159.2 | 194.3 |
+| MXFP4 release | none | 23.0 GiB | 1.13 s | 3,625 | 124.4 | 8.6 s | 7,482 | 120.9 | 127.0 | 126.1 |
+
+With one request at a time the STQ files decode 15 to 38 % faster than the MXFP4 one with drafts and 20 to 25 % faster without: a miss copies fewer bytes and the device cache holds more experts.
+The first token after 64,000 tokens comes in 6.3 to 6.5 s, a quarter sooner than the 8.6 to 8.7 s of MXFP4.
+
+The experts take 26.4 GiB and 31.6 GiB of host memory instead of 44.6. [`nemochonk-nano-stq-host.ini`](https://github.com/iamwavecut/ninfer-all/blob/master/configs/nemochonk-nano-stq-host.ini)
+and [`nemochonk-nano-stq-3bit-host.ini`](https://github.com/iamwavecut/ninfer-all/blob/master/configs/nemochonk-nano-stq-3bit-host.ini)
+start the server that way. `--tensor-parallel` divides the experts by whole experts: two parts on one card gave the same perplexity bit for bit; two cards were not tested.
 
 ## Convert
 
@@ -1063,6 +1188,16 @@ ISTA-DASLab's IQ3_S beside the MXFP4 artifact on RTX 4090 cards (450 W, PCIe 4.0
 The MXFP4 artifact does not fit two cards of 24 GB. A greedy answer to a short prompt was the same with the
 experts of IQ3_S on two cards, in host memory and on disk, with MTP and without it. Over 14,211 tokens
 of Wikipedia text its perplexity is 5.143, that of the MXFP4 artifact 4.941.
+
+### From OrbitQuant
+
+The matrices of an [OrbitQuant](https://github.com/iamwavecut/OrbitQuant) calibration take the place of the recipe's
+([names and layout of the folder](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html#stq-matrices-from-an-orbitquant-calibration)):
+
+```bash
+python3.11 -m tools.convert --model /models/NemoChonk-Nano-95B-A7B-Preview --recipe mistral5_mxfp4 --device cpu \
+  --source orbitquant=/path/to/Nano-orbitquant --name NemoChonk-Nano-95B-A7B-OrbitQuant-STQ-2.5bit --out NemoChonk-Nano-95B-A7B-OrbitQuant-STQ-2.5bit-ninferall-v4.ninfer
+```
 
 ### Edited releases
 

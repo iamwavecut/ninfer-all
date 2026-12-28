@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/mistral5/executor.h"
+#include "models/mistral5/pipeline_cache.h"
 #include "runtime/engine/context_image_store.h"
 #include "runtime/engine/sequence_core.h"
 
@@ -21,7 +22,13 @@ struct Mistral5Instance {
     using Piece                  = models::mistral5::Piece;
     using ImageHeader            = LoraImageHeader<Image>;
 
-    std::string draft_identity() const { return model->mtp ? "mtp" : ""; }
+    // What a kept state depends on beside the target: the drafter, and the cut of a pipeline, whose
+    // stages hold the state in parts.
+    std::string draft_identity() const {
+        std::string out = model->mtp ? "mtp" : "";
+        out += models::mistral5::pipeline_cache_identity(model->stages);
+        return out;
+    }
 
     std::uint64_t draft_bytes() const { return 0; }
 

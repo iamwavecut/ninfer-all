@@ -17,6 +17,7 @@
 #include "ops/linear/sm70/sm70_gemm.h"
 #include "ops/linear/sm70/sm70_integer.h"
 #include "ops/linear/sm70/sm70_project.h"
+#include "ops/linear/nf/nf_linear.h"
 #include "ops/linear/stq/orbit_linear.h"
 #include "ops/linear/t2/t2_a8.h"
 #include "ops/linear/t2/t2_dispatch.h"
@@ -66,8 +67,8 @@ void validate_linear_semantics(const Tensor& x, const Weight& w, const Tensor& o
     if (x.dtype != DType::BF16 ||
         (out.dtype != DType::BF16 && !(out.dtype == DType::FP32 && linear_writes_fp32(w.qtype)))) {
         throw std::invalid_argument("linear: x must be BF16 and out BF16 (or FP32 for BF16, GGUF, "
-                                    "row-split Q4/Q5/Q6/Q8/T2, FP8, NVFP4, STQ and fractional Q4 "
-                                    "weights)");
+                                    "row-split Q4/Q5/Q6/Q8/T2, FP8, NVFP4, STQ, NF and fractional "
+                                    "Q4 weights)");
     }
     (void)checked_numel(x, "x");
     (void)checked_numel(out, "out");
@@ -128,6 +129,14 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
             throw std::invalid_argument("linear: an STQ weight needs the workspace overload");
         }
         detail::orbit_linear(x, w, out, *workspace, stream);
+        return;
+    }
+    if (is_nf(w.qtype)) {
+        if (workspace == nullptr) {
+            throw std::invalid_argument("linear: an NF weight needs the workspace overload");
+        }
+        const detail::NfLinearProduct product{.weight = &w, .out = &out};
+        detail::nf_linear(x, {&product, 1}, *workspace, stream);
         return;
     }
     if (sm70_route(x, w, policy, workspace)) {
@@ -252,6 +261,9 @@ std::size_t linear_workspace_capacity_bytes(QType qtype, std::int32_t output_row
                    : 0;
     }
     if (is_stq(qtype)) { return detail::orbit_workspace_bytes(0, input_rows, max_tokens); }
+    if (is_nf(qtype)) {
+        return detail::nf_linear_workspace_bytes(output_rows, input_rows, max_tokens);
+    }
     if (is_gguf(qtype)) {
         const detail::GgufShape shape{qtype, output_rows, input_rows};
         return detail::gguf_project_workspace_bytes({&shape, 1}, min_tokens, max_tokens);
@@ -280,10 +292,11 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
                      cudaStream_t stream) {
     std::vector<detail::Bf16VectorProduct> vectors;
     std::vector<detail::Q8RowsProduct> q8_rows;
-    // The GGUF problems without an input gather, grouped by block type and by whether their rows
-    // are whole 128-row tiles (the matrix kernels' condition): each group runs as one gguf_project,
-    // which quantizes x once for all of its products and needs no more workspace than the group's
-    // largest problem alone.
+    std::vector<detail::NfLinearProduct> nf; // read x once in the order of their lanes
+    // The GGUF and STQ problems without an input gather, grouped by block type and by whether their
+    // rows are whole 128-row tiles (the matrix kernels' condition): each group runs as one
+    // gguf_project, which quantizes x once for all of its products and needs no more workspace than
+    // the group's largest problem alone.
     std::vector<std::vector<detail::GgufProduct>> gguf;
     const bool sm70_gguf = current_device_volta() && detail::sm70::takes(x.ne[1]);
     for (const LinearInto& into : list) {
@@ -303,10 +316,15 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
             q8_rows.push_back({.weight = into.weight, .out = into.out, .row = into.row});
             continue;
         }
+        if (is_nf(w.qtype)) {
+            nf.push_back({.weight = &w, .out = into.out, .row = into.row});
+            continue;
+        }
         // An output-row gather takes the vector kernels at any width, which a product sharing its
         // call would then take too: it runs alone.
-        if (is_gguf(w.qtype) && w.input_columns == nullptr && w.output_rows == nullptr &&
-            !sm70_gguf && !sm70_route(x, w, into.policy, &workspace)) {
+        const bool stq = is_stq(w.qtype);
+        if ((stq || (is_gguf(w.qtype) && !sm70_gguf)) && w.input_columns == nullptr &&
+            w.output_rows == nullptr && !sm70_route(x, w, into.policy, &workspace)) {
             detail::GgufProduct product{.weight = &w, .out = into.out, .row = into.row};
             if (into.out->dtype == DType::FP32) {
                 product.f32      = static_cast<float*>(into.out->data);
@@ -314,6 +332,8 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
             }
             const auto group = std::find_if(gguf.begin(), gguf.end(), [&](const auto& g) {
                 const Weight& first = *g.front().weight;
+                // STQ matrices of any width share x: it is turned and quantized once a basis.
+                if (stq || is_stq(first.qtype)) { return stq && is_stq(first.qtype); }
                 return first.qtype == w.qtype && (first.n % 128 == 0) == (w.n % 128 == 0);
             });
             if (group == gguf.end()) {
@@ -337,6 +357,7 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
         dispatch_linear(x, w, *into.out, into.policy, &workspace, stream);
     }
     for (const auto& group : gguf) { detail::gguf_project(x, group, workspace, stream); }
+    detail::nf_linear(x, nf, workspace, stream);
     if (q8_rows.size() == 1 && q8_rows.front().out->ne[0] == q8_rows.front().weight->n) {
         dispatch_linear(x, *q8_rows.front().weight, *q8_rows.front().out, LinearPolicy::A16Only,
                         &workspace, stream);
@@ -366,7 +387,7 @@ bool linear_columns_together(const Weight& w, std::int32_t columns) {
     case QType::BF16:
         return detail::bf16_dispatch_vector_columns(w, columns);
     default:
-        return false;
+        return is_stq(w.qtype); // integer sums: a column has its bits at every width
     }
 }
 
@@ -384,7 +405,7 @@ bool linear_writes_fp32(QType format) noexcept {
     case QType::FRACTIONAL_Q4_G256_MMA:
         return true;
     default:
-        return (is_gguf(format) && format != QType::GGUF_TQ1_G) || is_stq(format);
+        return (is_gguf(format) && format != QType::GGUF_TQ1_G) || is_stq(format) || is_nf(format);
     }
 }
 

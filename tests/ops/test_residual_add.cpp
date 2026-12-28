@@ -109,6 +109,32 @@ int run_fp32(std::int32_t rows, std::int32_t columns) {
     return failures;
 }
 
+// An FP32 sum added to a BF16 residual.
+int run_mixed(std::int32_t rows, std::int32_t columns) {
+    const auto count = std::size_t(rows) * columns;
+    std::vector<float> x(count), y(count);
+    fill_uniform(x, 5101, -8.0F, 8.0F);
+    fill_uniform(y, 5102, -8.0F, 8.0F);
+    round_to_bf16(x);
+    for (std::size_t i = 0; i < count; i += 13) { y[i] = -x[i]; }
+    const auto expected = residual_add_oracle(y, x);
+    const auto x_bits   = encode_bf16(x);
+    GuardedDeviceBuffer dx(count * sizeof(std::uint16_t)), dy(count * sizeof(float));
+    dx.copy_from_host(x_bits.data(), dx.bytes());
+    dy.copy_from_host(y.data(), dy.bytes());
+    Tensor xt(dx.data(), DType::BF16, {rows, columns});
+    const Tensor yt(dy.data(), DType::FP32, {rows, columns});
+    ops::residual_add(yt, xt, nullptr);
+    cuda_synchronize();
+    int failures = verify_pointwise("residual_add FP32 to BF16", from_device_bf16(dx.data(), count),
+                                    expected, residual_add_bf16_criterion());
+    failures += verify_exact("residual_add FP32 to BF16 input unchanged",
+                             from_device<float>(dy.data(), count), y);
+    failures += dx.verify_guards("residual_add FP32 to BF16 x");
+    failures += dy.verify_guards("residual_add FP32 to BF16 y");
+    return failures;
+}
+
 } // namespace
 
 int main() {
@@ -127,6 +153,9 @@ int main() {
     failures += run_fp32(2560, 1);
     failures += run_fp32(2560, 16);
     failures += run_fp32(17, 3);
+    failures += run_mixed(2048, 1);
+    failures += run_mixed(2048, 65);
+    failures += run_mixed(17, 3);
     std::cout << (failures ? "FAIL" : "OK") << " residual_add\n";
     return failures ? 1 : 0;
 }

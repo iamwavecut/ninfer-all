@@ -10,14 +10,17 @@
 // route. The converter keeps a row's sum of |code| at or below 2^17, which holds it within INT32.
 //
 // tcq_expert_rows computes the pairs a routing groups by expert (gguf::MoeRouting), each expert of
-// its own width; tcq_rows one matrix for every column. Two routes decode the weights as they
+// its own width; tcq_rows one matrix for every column. Three routes decode the weights as they
 // multiply:
 //  - simt (every card): a warp four rows of an expert, decoded for each pair.
+//  - octets (sm_75 and newer): a warp 16 rows of an expert, decoded once for up to eight pairs, on
+//    tensor cores.
 //  - mma (sm_75 and newer): a block 128 rows for 64 pairs of an expert on tensor cores.
 // The device profile's key "moe_tcq_rows" names the route of a call of `pairs` pairs. Without an
-// answer calls of kTcqRowsMmaPairs pairs or more take mma where the card has tensor cores. Inputs
-// in the order of lanes (SplitRows::by_lanes) take simt whatever their number: tcq_input_at names a
-// call's order.
+// answer cards with tensor cores take octets from kTcqRowsOctetPairs pairs on and mma from
+// kTcqRowsMmaPairs, Turing from half as many. One matrix takes simt for a column, octets for up to
+// eight, on Turing four, and mma past them. Inputs in the order of lanes (SplitRows::by_lanes) take
+// simt whatever their number: tcq_input_at names the order of a route.
 
 #include "core/device_buffer.h"
 #include "core/qtype.h"
@@ -31,14 +34,16 @@
 
 namespace ninfer::ops {
 
-inline constexpr int kTcqRowsMmaPairs = 256;
+inline constexpr int kTcqRowsOctetPairs = 24, kTcqRowsMmaPairs = 2048;
 
-enum class TcqRowsRoute : std::uint8_t { Simt, Mma };
+enum class TcqRowsRoute : std::uint8_t { Simt, Octets, Mma };
 
+// The routes of the current device: the experts' for a call of `pairs` pairs, one matrix's.
 [[nodiscard]] TcqRowsRoute tcq_rows_route(int pairs);
+[[nodiscard]] TcqRowsRoute tcq_matrix_route(int columns);
 
-// Split rows at `memory` for the products of `pairs` pairs on the current device.
-[[nodiscard]] SplitRows tcq_input_at(void* memory, int rows, int k, int pairs);
+// Split rows at `memory` in the order the products of `route` read.
+[[nodiscard]] SplitRows tcq_input_at(void* memory, int rows, int k, TcqRowsRoute route);
 
 // The formats of a layer's experts on the current device: one for all, or a table by expert.
 class TcqExpertRates {

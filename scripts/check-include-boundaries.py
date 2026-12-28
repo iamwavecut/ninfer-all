@@ -23,6 +23,8 @@
   (ggml_bridge_args.h) but not its entry points (ggml_bridge.h), so a new entry point or a new
   block type's value compiles none of them; the vector units reach no matrix launch
   (ggml_bridge_mmq_launch.cuh), the matrix units no vector launch (ggml_bridge_vec_launch.cuh).
+- The units of the GGUF archive (ninfer_ggml_quants) and their headers include only what the archive's
+  own include directories hold (GGUF_INCLUDE_DIRS): src is not one of them.
 - A CUDA translation unit under src/ that reaches ops/common/fp8_device.cuh is named by a pattern of
   ninfer_cuda_fp8_units(): without one, only a build whose sm_86 code serves sm_89 cards fails.
   Units that such a build compiles for other architectures alone are listed in FP8_OTHER_UNITS.
@@ -72,6 +74,8 @@ FP8_OTHER_UNITS = {
     'src/ops/softmax_attention/dense/causal_cache/sm60/prompt.cu',
 }
 GGUF = 'src/ops/linear/gguf'
+GGUF_SOURCES = f'{GGUF}/sources.cmake'
+GGUF_INCLUDE_DIRS = [GGUF, 'third_party/ggml-quants/include', 'third_party/ggml-quants/src']
 GGUF_ENTRY_POINTS = f'{GGUF}/ggml_bridge.h'
 GGUF_VECTOR_LAUNCHES = f'{GGUF}/ggml_bridge_vec_launch.cuh'
 GGUF_MATRIX_LAUNCHES = f'{GGUF}/ggml_bridge_mmq_launch.cuh'
@@ -92,8 +96,8 @@ INCLUDE = re.compile(r'^\s*#\s*include\s*[<"]([^>"]+)[>"]', re.M)
 TYPE = re.compile(r'^(struct|class|enum class)\s+(\w+)\b[^;]*?(\{|;)', re.M)
 
 
-def resolve(source, name, cache):
-    for directory in [os.path.dirname(source)] + INCLUDE_DIRS:
+def resolve(source, name, cache, directories=INCLUDE_DIRS):
+    for directory in [os.path.dirname(source)] + directories:
         candidate = os.path.normpath(os.path.join(directory, name))
         if candidate in cache or os.path.isfile(os.path.join(ROOT, candidate)):
             cache.add(candidate)
@@ -133,6 +137,22 @@ def chain_to(start, targets, memo, cache):
 def read(path):
     with open(os.path.join(ROOT, path), encoding='utf-8') as file:
         return file.read()
+
+
+def gguf_archive_failures(cache):
+    archive = re.search(r'add_library\(ninfer_ggml_quants\b.*?\)', read(GGUF_SOURCES), re.S)[0]
+    queue = [f'{GGUF}/{name}' for name in re.findall(r'/(\w+\.cu)"', archive)]
+    seen, failures = set(queue), []
+    while queue:
+        source = queue.pop()
+        for name in INCLUDE.findall(read(source)):
+            found = resolve(source, name, cache, GGUF_INCLUDE_DIRS)
+            if found is None and resolve(source, name, cache):
+                failures.append(f'{source} includes {name}, which the GGUF archive cannot find')
+            elif found and found not in seen:
+                seen.add(found)
+                queue.append(found)
+    return sorted(failures)
 
 
 def declaration_failures(memo, cache):
@@ -205,6 +225,7 @@ def main():
         chain = chain_to(source, forbidden, memo, cache)
         if chain:
             failures.append(f'{source} reaches {chain[-1]}: ' + ' -> '.join(chain))
+    failures += gguf_archive_failures(cache)
     patterns = []
     for name in FP8_LISTS:
         with open(os.path.join(ROOT, name), encoding='utf-8') as stream:

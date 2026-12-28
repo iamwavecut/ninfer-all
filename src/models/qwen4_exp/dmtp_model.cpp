@@ -12,7 +12,7 @@
 namespace ninfer::models::qwen4_exp {
 
 DmtpModel::DmtpModel(const std::filesystem::path& path, DeviceContext& device,
-                     const StartupObserver* observer, artifact::WeightValues weights) {
+                     const StartupObserver* observer, artifact::WeightSource weights) {
     const artifact::Reader reader(path, {}, weights);
     const auto& components = reader.directory().components;
     if (components.size() != 1 || !components.contains("dmtp")) {

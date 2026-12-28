@@ -6,6 +6,7 @@
 #include "product/option_layers.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
+#include "product/model_io_options.h"
 #include "product/post_thinking_options.h"
 #include "product/reasoning_loop_options.h"
 #include "product/rope_yarn_options.h"
@@ -285,7 +286,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                pinned host memory, read in place; auto (default):\n"
            "                                host where the hybrid cache sizes the KV pool from\n"
            "                                free memory, nothing drafts and the table is\n"
-           "                                untied, on Linux\n"
+           "                                untied, on Linux\n" +
+           std::string(ninfer::product::kModelIoHelp) +
            "  --expert-cache-mib N|auto     persistent GPU cache (default auto); native Qwen,\n"
            "                                Gemma, Flint and DeepSeek-V4.1 allow 0 (layer\n"
            "                                banks only).\n"
@@ -554,6 +556,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --disk-kv-gib N               disk tier budget (default 64)\n"
            "  --disk-kv-restore             seed a new request's matching prefix from the\n"
            "                                disk tier\n"
+           "  --no-disk-kv-write            keep the disk tier read-only: --disk-kv-restore reads\n"
+           "                                its files and nothing is written there\n"
            "  --disk-kv-directstorage       read restores through DirectStorage (Windows\n"
            "                                builds with NINFER_DIRECTSTORAGE)\n"
            "  --slot-save-path DIR          enable POST /slots/{id}?action=save|restore|erase,\n"
@@ -590,7 +594,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                beside the checkpoint catalog's options\n"
            "\n"
            "SPECULATIVE DECODING\n"
-           "  --spec none|mtp|dmtp|dflash|dflash2|dspark|dspine|dfly2\n"
+           "  --spec none|mtp|dmtp|dflash|dflash2|dspark|dspine|dfly2|eagle3\n"
            "                                speculative decoding backend (default, where the\n"
            "                                artifact has the drafter: dflash2 with 4 drafts\n"
            "                                for Flash-Next with host experts, or with device\n"
@@ -603,7 +607,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                Gemma 4 31B (3 on Volta and Turing) and mtp\n"
            "                                with 2 for Mistral 5 Nano (up to 8 slots with\n"
            "                                device or host experts); dspark with 3 adapting\n"
-           "                                for Inkling 2, with device experts up to 8 slots;\n"
+           "                                for Inkling 2, or eagle3 where Neutrino-2 has it,\n"
+           "                                with device experts up to 8 slots;\n"
            "                                dspark for DeepSeek-V4.1 up to 2 slots; dfly2\n"
            "                                for Hy4-Flash with its draft model, with device or\n"
            "                                host experts up to 8 slots; dflash2\n"
@@ -622,7 +627,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                drafter;\n"
            "                                dmtp: Qwen4-35B-A3B MTP and 1..6 more drafts\n"
            "                                (7 total by default); dspine: DSpine; dfly2: the\n"
-           "                                draft model of Hy4.1-flash)\n"
+           "                                draft model of Hy4.1-flash; eagle3: Neutrino-2's\n"
+           "                                own draft head)\n"
            "  --draft-model PATH            DMTP or DSpine drafter artifact trained for\n"
            "                                this model\n"
            "  --draft-tokens N              drafts per round, 1..15 (Flash-Next dflash2: 1..7;\n"
@@ -632,8 +638,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                dspark: up to its block of 5, the default, 7 for\n"
            "                                Inkling 2; Gemma 4 dflash and dspark: 1..7;\n"
            "                                dspine: up to its block less one, 7 for Gemma 4,\n"
-           "                                Flint and DeepSeek-V4.1; dfly2: 1..7, 7 the\n"
-           "                                default)\n"
+           "                                Flint and DeepSeek-V4.1; dfly2 and eagle3: 1..7,\n"
+           "                                7 the default)\n"
            "  --batch-draft-tokens A,B,...  Muse DFlash2: the most drafts a request in a round of\n"
            "                                two requests, of three and so on, the last for more\n"
            "                                (0..15; --draft-tokens by default)\n"
@@ -647,7 +653,7 @@ std::string serve_usage_text(const char* argv0) {
            "  --draft-min-p P               draft probability floor 0..1 for Flash-Next MTP,\n"
            "                                DFlash2 and DSpine; Gemma 4 MTP, DSpark and\n"
            "                                DSpine; Flint and DeepSeek-V4.1 DSpine;\n"
-           "                                Inkling 2 DSpark, DFlash2 and DSpine;\n"
+           "                                Inkling 2 DSpark, DFlash2, EAGLE-3 and DSpine;\n"
            "                                Muse Glimmer DFlash2 and\n"
            "                                Mistral 5 Nano MTP. Verify through the first\n"
            "                                draft at or below P. Default 0 with --spec, 0.5\n"
@@ -1391,6 +1397,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (product::switch_option(arg, "disk-kv-restore", [&](bool on) { options.context_cache.disk_kv_restore = on; })) {
             continue;
         }
+        if (product::switch_option(arg, "disk-kv-write",
+                                   [&](bool on) { options.context_cache.disk_kv_write = on; })) {
+            continue;
+        }
         if (product::switch_option(arg, "disk-kv-directstorage", [&](bool on) { options.context_cache.disk_kv_directstorage = on; })) {
             continue;
         }
@@ -1934,6 +1944,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (product::switch_option(arg, "lm-head-q6", [&](bool on) { options.lm_head_q6 = on; })) {
             continue;
         }
+        if (arg == "--model-io") {
+            options.model_io = product::parse_model_io(require_value("--model-io"));
+            continue;
+        }
         if (arg == "--embedding-residency") {
             const std::string residency = require_value("--embedding-residency");
             if (residency == "auto") {
@@ -2411,10 +2425,18 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     }
     if (options.context_cache.disk_kv_path.empty() &&
         (options.context_cache.disk_kv_restore || options.context_cache.disk_kv_directstorage ||
+         !options.context_cache.disk_kv_write ||
          options.context_cache.disk_kv_capacity_bytes != 0)) {
         throw product::OptionConflict(
-            {"disk-kv-path", "disk-kv-restore", "disk-kv-directstorage", "disk-kv-gib"},
-            "--disk-kv-restore, --disk-kv-directstorage and --disk-kv-gib need --disk-kv-path");
+            {"disk-kv-path", "disk-kv-restore", "disk-kv-write", "disk-kv-directstorage",
+             "disk-kv-gib"},
+            "--disk-kv-restore, --no-disk-kv-write, --disk-kv-directstorage and --disk-kv-gib need "
+            "--disk-kv-path");
+    }
+    if (!options.context_cache.disk_kv_write && !options.context_cache.disk_kv_restore) {
+        throw product::OptionConflict({"disk-kv-write", "disk-kv-restore"},
+                                      "--no-disk-kv-write needs --disk-kv-restore: the disk tier "
+                                      "would neither write nor read");
     }
     if (!options.devices.empty() && device_explicit) {
         throw std::invalid_argument("--device and --devices are mutually exclusive");

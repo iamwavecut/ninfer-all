@@ -3,8 +3,8 @@
 [Neutrino-2](https://huggingface.co/FermionResearch/Neutrino-2) is Fermion Research's quantization of
 [Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html): 26.4 billion parameters in 4.80 GB, its matrices in
 1 to 5 bits a weight. NInfer-all runs the release's codes and scales as stored, through Inkling 2's
-executor, with Inkling 2 Mini's DSpark drafter and vision tower beside them. A card with 8 GB of memory
-holds the whole model.
+executor, with Fermion Research's own draft head or Inkling 2 Mini's DSpark drafter, and Inkling 2 Mini's
+vision tower, beside them. A card with 8 GB of memory holds the whole model.
 
 Powered by Neutrino, Fermion Research.
 
@@ -19,16 +19,15 @@ ninfer-serve models/Neutrino-2-ninferall-v4.ninfer --model-id neutrino-2 --max-c
 ```
 
 [`configs/neutrino-2.ini`](../configs/neutrino-2.ini) starts the same with images. What a card holds, by runs on an
-RTX 2060 Super 8 GB and an RTX 5070 12 GB, for the 6 GB size with part of its memory taken by another
-process:
+RTX 5080 with part of its memory taken by another process, December 28, 2026:
 
 | Free memory | Settings | What runs |
 |---|---|---|
-| 9.0 GiB | `--max-context 70000 --vision` | everything on the GPU: the model, the vision tower and the DSpark drafter, 9,136 MiB in all |
-| 7.6 GiB (RTX 2060 Super 8 GB) | `--max-context 32768 --vision` | the whole model and the drafter on the GPU, 7,468 MiB; the engine keeps the tower in RAM |
-| 7.3 GiB (RTX 5070) | `--max-context 32768 --vision` | the whole model on the GPU, 7,041 MiB; the engine keeps the tower in RAM and leaves the drafter out |
-| 5.3 GiB (a 6 GB card) | `--max-context 32768 --spec none --expert-residency host` | the experts in 3.8 GiB of pinned RAM, the most used cached on the GPU |
-| 5.3 GiB | `--max-context 16384 --spec none --expert-residency disk` | the experts read from the artifact |
+| 9.0 GiB | `--max-context 70000 --vision` | everything on the GPU: the model, the vision tower and the draft head, 8,658 MiB in all |
+| 7.6 GiB (an 8 GB card) | `--max-context 32768 --vision` | the same, 7,570 MiB |
+| 7.3 GiB | `--max-context 32768 --vision` | the whole model on the GPU, 7,054 MiB; the engine keeps the tower in RAM and leaves the head out |
+| 5.3 GiB (a 6 GB card) | `--max-context 32768 --expert-residency host` | the model with the head, 4,882 MiB; the experts in 3.8 GiB of pinned RAM, the most used cached on the GPU |
+| 5.3 GiB | `--max-context 16384 --expert-residency disk` | the same with the experts read from the artifact, 4,890 MiB |
 
 The model takes sampling defaults from its artifact: temperature 0.6 and top-p 0.95, the release's
 server settings. The chat template states a thinking effort: `reasoning_effort` `none`, `minimal`, `low`,
@@ -58,12 +57,13 @@ itself, so each step can be decoded alone. [Tensor formats](https://iamwavecut.g
   them as 15-bit integers, two INT8 planes with one FP32 scale a row.
 - **Experts.** The kernels decode a row's codes while they multiply it. The codes are integers and so
   are the inputs, so a product is an exact integer sum times three scales, the same in every route and
-  for every number of rows in a call. A call of few pairs runs a warp for four rows of an expert. A call
-  of 256 pairs or more multiplies on tensor cores, 64 pairs of an expert to a block of 128 rows. The
-  [device profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#what-is-calibrated) of a card can move that border.
+  for every number of rows in a call. One or two tokens run a warp for four rows of an expert, decoded
+  for each token. Three or more multiply on tensor cores, which decode a row once for up to eight tokens
+  of the expert, or for 64 in a call of 256 tokens (128 on Turing) or more. The
+  [device profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#what-is-calibrated) of a card can move those borders.
 - **Attention.** A call of up to 64 rows, a decode step of every request, reads the normal-float codes:
   the lanes of a warp each hold their own copy of the centroids and add in one order whatever the
-  number of rows. A wider call writes the matrix out in the plain basis as BF16 and multiplies it on
+  number of rows, and one launch takes up to eight rows. A wider call writes the matrix out in the plain basis as BF16 and multiplies it on
   tensor cores; a prompt chunk of 2,048 tokens reads every written matrix 2,048 times.
 - **Head.** Its four parts multiply the same rotated row and scatter their logits to the tokens they
   hold.
@@ -84,6 +84,7 @@ WikiText:
 | NInfer-all, `--kv-dtype bf16` | RTX 3060 | 1.85922 | |
 | NInfer-all, MXFP8 KV | GTX 1080 Ti | 1.86015 | |
 | NInfer-all, `--kv-dtype bf16` | GTX 1080 Ti | 1.85919 | |
+
 The log probabilities of the two engines correlate at 0.9996 to 0.9997 on the RTX 5070. Eight greedy answers of 1,098
 tokens are the same with the experts on the GPU, in host memory and on disk, and with DSpark.
 
@@ -91,6 +92,42 @@ Fermion Research reports an average of 86.97% on nine benchmarks against 88.01% 
 official release. No such benchmark ran on NInfer-all.
 
 ## Measurements
+
+Release [2026-12-28.8](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-28.8), December
+28, 2026, under the [published method](https://iamwavecut.github.io/ninfer-all/docs/performance/methodology.html#published-speeds):
+one greedy request at a time with the release's defaults, the draft head among them.
+The disk rows read the experts from the file in the page cache into a GPU cache of 4 GiB. Input and
+output lengths head the decode columns:
+
+| Card | Experts | GPU memory | First token, 1K | 8K | 64K | Prompt, 8K, tok/s | 64K | Decode, 1K/1K, tok/s | 1K/8K | 8K/1K | 64K/1K |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| RTX PRO 6000 | GPU | 8,576 MiB | 0.12 s | 0.79 s | 6.72 s | 10,400 | 9,500 | 308 | 569† | 313 | 211 |
+| RTX PRO 6000 | disk | 8,998 MiB | 0.13 s | 0.82 s | 6.82 s | 10,000 | 9,300 | 287 | 533† | 268 | 192 |
+| RTX 5090 | GPU | 8,524 MiB | 0.14 s | 0.91 s | 8.13 s | 9,100 | 7,800 | 363 | 324 | 259 | 210 |
+| RTX 4090 | GPU | 8,408 MiB | 0.20 s | 1.35 s | 11.4 s | 6,100 | 5,600 | 284 | 254 | 236 | 177 |
+| RTX 4090 | disk | 8,826 MiB | 0.22 s | 1.36 s | 11.4 s | 6,100 | 5,600 | 270 | 241 | 220 | 165 |
+| RTX 3090 | GPU | 8,276 MiB | 0.39 s | 2.79 s | 25.2 s | 3,000 | 2,500 | 194 | 164 | 150 | 111 |
+
+† This answer fell into a repetition, four fifths of it. Drafts are accepted more often in repeated text, so
+the rate is above that of other text.
+
+Each card had its default power limit, unlocked clocks and its full link. Its host ran nothing
+else than the download of the next file:
+
+- RTX PRO 6000 Blackwell Workstation Edition: 600 W, PCIe 5.0 x16, EPYC 9174F, 258 GB of RAM.
+- RTX 5090: 600 W, PCIe 5.0 x16, Ryzen 9 7950X, 124 GB of RAM.
+- RTX 4090: 450 W, PCIe 4.0 x16, Ryzen 9 7950X, 124 GB of RAM.
+- RTX 3090: 350 W, PCIe 4.0 x16, EPYC 7352, 129 GB of RAM.
+
+```bash
+ninfer-serve Neutrino-2-ninferall-v4.ninfer --max-context 65536 --max-concurrency 1
+```
+
+This command runs the rows with experts on the GPU; `--expert-residency disk` gives the disk rows,
+which draft as well. The RTX 5090 and RTX 3090 have no disk row yet. The 1K/8K answers end by themselves after 5,882 to
+6,233 tokens, except the 8,192 of the RTX PRO 6000; the others have 1,024.
+
+### Other cards
 
 RTX 5070 12 GB at its stock 250 W, PCIe 4.0 x16, Core i7-13700F, December 26, 2026: `ninfer-serve` with one
 request, `--spec none` and MXFP8 keys and values, 128 greedy tokens after each prompt. The second row is
@@ -102,39 +139,88 @@ two chat templates differ.
 | Neutrino-2 | 7,758 MiB | 1.19 s | 20.82 s | 155.4 tok/s | 125.5 tok/s |
 | Inkling 2 Mini UD-IQ1_M | 10,652 MiB | 1.00 s | 17.77 s | 160.5 tok/s | 125.8 tok/s |
 
-Other cards with [`configs/neutrino-2.ini`](../configs/neutrino-2.ini), images and the default DSpark
-drafts, at their stock power limits:
+Release 2026-12-28.1 on December 28, 2026, at stock power limits and PCIe 3.0, with images, a context of
+65,536 tokens and 128 greedy tokens after each prompt. The default is Fermion Research's draft head:
+
+| Card | Drafts | GPU memory | First token, 4,138 tokens | First token, 64,275 tokens | Decode after 4,138 tokens | Decode after 64,275 tokens |
+|---|---|---:|---:|---:|---:|---:|
+| RTX 2080 Ti (22 GB board), x8 | `--spec none` | 8,170 MiB | 3.18 s | 54.16 s | 80 tok/s | 66 tok/s |
+| RTX 2080 Ti (22 GB board), x8 | default | 8,542 MiB | 3.33 s | 55.06 s | 101 tok/s | 78 tok/s |
+| RTX 3060 12 GB, x16 | `--spec none` | 8,125 MiB | 3.73 s | 66.73 s | 63 tok/s | 52 tok/s |
+| RTX 3060 12 GB, x16 | default | 8,477 MiB | 3.85 s | 66.99 s | 84 tok/s | 68 tok/s |
+
+With the head both cards wrote the same answers as without drafts, with the same log probabilities. So did
+an RTX 3070 with 8 GB (220 W, PCIe 4.0 x8), where the model, the tower and the head take 7,429 MiB with
+32,768 tokens of context; a prompt of 20,284 tokens takes 12.4 s without the head and 12.8 s with it.
+
+Older cards on December 26, 2026 with [`configs/neutrino-2.ini`](../configs/neutrino-2.ini), images and
+DSpark drafts:
 
 | Card | GPU memory | First token, 3,735 tokens | First token, 21,607 tokens | Decode after 3,735 tokens | Decode after 21,607 tokens |
 |---|---:|---:|---:|---:|---:|
-| RTX 3060 12 GB, PCIe 3.0 x16 | 8,229 MiB | 3.00 s | 17.29 s | 73.8 tok/s | 69.7 tok/s |
 | RTX 2060 Super 8 GB, PCIe 3.0 x16 | 7,468 MiB | 5.20 s | 30.70 s | 71.6 tok/s | 63.2 tok/s |
 | GTX 1080 Ti 11 GB, PCIe 3.0 x16 | 8,311 MiB | 33.12 s | 215.02 s | 38.2 tok/s | 31.3 tok/s |
 
 The GTX 1080 Ti has no tensor cores: its prompts run through the kernels that a decode step uses, at
 about 100 tokens a second. It suits short prompts.
 
-With part of the experts off the GPU, after the prompt of 3,735 tokens in the free memory of a 6 GB card
-(5.3 GiB):
+With part of the experts off the GPU, on an RTX 5080 (360 W, PCIe 5.0 x16, Ryzen 7 7700X, December 28,
+2026) with 5.3 GiB of free memory, that of a 6 GB card, a context of 32,768 tokens and 200 greedy tokens
+of code after a prompt of 3,880:
 
-| Experts | Context | First token | Decode |
-|---|---:|---:|---:|
-| `--expert-residency host --spec none` | 32,768 | 1.23 s | 94.6 tok/s |
-| `--expert-residency disk --spec none` | 16,384 | 1.35 s | 56.5 tok/s |
+| Experts | Decode, `--spec none` | Decode, default |
+|---|---:|---:|
+| `--expert-residency host` | 125.5 tok/s | 184.7 tok/s |
+| `--expert-residency disk` | 95.9 tok/s | 130.8 tok/s |
 
-**Drafting.** Without `--spec` the DSpark drafter runs while one request decodes and leaves the text as it
-is. Greedy answers of 1,219 to 2,400 tokens, tok/s:
+## Drafting
 
-| Drafting | Chat | Code | Russian | Mathematics |
+Without `--spec` an artifact with Fermion Research's own
+[draft head](https://huggingface.co/FermionResearch/Neutrino-2-Draft) drafts with it: up to seven tokens a round, one a
+pass, until a draft whose probability is 0.6 or less, beside a
+[context lookup](https://iamwavecut.github.io/ninfer-all/docs/ngram.html) for text that repeats what the context holds. The engine measures the
+rounds and shortens them, or takes plain steps, where drafts do not pay. The model verifies every draft,
+so the text stays as it is without drafts. `--spec dspark` takes Inkling 2 Mini's drafter instead, which is
+the default of an artifact without the head.
+
+Greedy answers of 600 tokens on an RTX 5080 (360 W, December 28, 2026), four chats, four programming tasks,
+two Russian and two mathematical questions, tok/s; each text is the same in every row:
+
+| Drafting | GPU memory, 32,768 tokens with images | Chat | Code | Russian | Mathematics |
+|---|---:|---:|---:|---:|---:|
+| `--spec none` | 7,793 MiB | 172.5 | 172.8 | 172.1 | 172.3 |
+| default (`eagle3`) | 8,081 MiB | 201.7 | 292.4 | 206.9 | 279.7 |
+| DSpark, 3 drafts | 8,405 MiB | 178.2 | 298.6 | 161.6 | 280.5 |
+
+The head gains 17% on chat, 20% on Russian, 62% on mathematics and 69% on code. DSpark is 2% faster than it on
+code and slower than plain steps on Russian. An edit that repeats a file of the prompt decodes at 514
+tok/s with the head and 540 with DSpark, against 169 without drafts: the lookup finds most of it.
+
+The head adds 4 to 6 ms to the first token of a prompt of 4,000 tokens, which takes 792 ms without it.
+
+Answers of 300 tokens on slower cards, at stock power limits:
+
+| Card | Drafting | Chat | Code | Russian | Mathematics |
+|---|---|---:|---:|---:|---:|
+| RTX 2080 Ti | `--spec none` | 82.0 | 83.4 | 81.6 | 81.4 |
+| RTX 2080 Ti | default (`eagle3`) | 94.8 | 126.3 | 93.7 | 123.1 |
+| RTX 2080 Ti | `--spec dspark` | 74.4 | 125.3 | 70.0 | 109.4 |
+| RTX 3070 8 GB | `--spec none` | 86.6 | 88.2 | 86.6 | 86.6 |
+| RTX 3070 8 GB | default (`eagle3`) | 102.8 | 140.6 | 102.0 | 136.2 |
+| RTX 3070 8 GB | `--spec dspark` | 80.0 | 139.2 | 75.6 | 123.9 |
+| RTX 3060 12 GB | `--spec none` | 65.8 | 66.9 | 65.6 | 65.7 |
+| RTX 3060 12 GB | default (`eagle3`) | 71.5 | 103.3 | 74.8 | 99.2 |
+| RTX 3060 12 GB | `--spec dspark` | 59.5 | 99.0 | 57.3 | 90.9 |
+
+**Several requests.** A server of eight slots with 8,192 tokens each on the same card, answers of 300 tokens,
+tok/s over all requests:
+
+| Running requests | Chat, `--spec none` | Chat, default | Code, `--spec none` | Code, default |
 |---|---:|---:|---:|---:|
-| `--spec none` | 142.1 | 142.7 | 141.9 | 150.5 |
-| default (DSpark) | 135.9 | 175.5 | 132.6 | 168.9 |
-
-It gains 12 to 23% on code and mathematics and costs 4 to 7% on the other two. `--spec none` also saves
-its 0.7 GiB.
-
-**Several requests.** A server of eight slots with 8,192 tokens each decoded eight answers at 145.7 tok/s one
-after the other, 224.3 four at a time and 269.8 all at once, prompts included.
+| 1 | 174.1 | 210.8 | 174.2 | 300.4 |
+| 2 | 238.3 | 274.8 | 265.2 | 399.3 |
+| 4 | 314.2 | 343.3 | 392.1 | 386.7 |
+| 8 | 409.3 | 432.7 | 573.5 | 567.5 |
 
 ## Differences from Inkling 2
 
@@ -145,14 +231,15 @@ after the other, 224.3 four at a time and 269.8 all at once, prompts included.
   nothing.
 - Several GPUs can divide the experts (`--tensor-parallel`), with the head on the first one. No run on
   several GPUs has been made with this model.
-- The draft model that Fermion Research publishes beside Neutrino-2 is another architecture than Inkling
-  2 Mini's drafters and is not supported.
+- [Fermion Research's draft head](#drafting), an [EAGLE-3 drafter](https://iamwavecut.github.io/ninfer-all/docs/maintainer/eagle3.html), runs beside
+  Inkling 2's drafters.
 
 ## Convert
 
 The converter reads the release's `neutrino-2-server.weights`, checks the SHA-256 of each of its entries
-and writes the codes and scales unchanged. The tower and the drafter come from Inkling 2 Mini's GGUFs,
-with the release's `config.json` that describes them.
+and writes the codes and scales unchanged. The draft head is a file of its own, which names the server
+file it was trained for by its SHA-256; the converter refuses another pair. The tower and DSpark come from
+Inkling 2 Mini's GGUFs, with the release's `config.json` that describes them.
 
 ```bash
 hf download FermionResearch/Neutrino-2 neutrino-2-server.weights config.json tokenizer.json \
@@ -160,16 +247,18 @@ hf download FermionResearch/Neutrino-2 neutrino-2-server.weights config.json tok
 hf download thinkingmachines/Inkling-2-Mini config.json --local-dir models/neutrino2/inkling
 hf download unsloth/Inkling-2-Mini-GGUF dspark-Inkling-2-Mini-Q8_0.gguf --local-dir models/neutrino2
 hf download ggml-org/Inkling-2-Mini-GGUF mmproj-Inkling-2-Mini-Q8_0.gguf --local-dir models/neutrino2
+hf download FermionResearch/Neutrino-2-Draft neutrino-2-draft-server.weights --local-dir models/neutrino2/draft
 
 python -m tools.convert --model models/neutrino2/hf --recipe neutrino2 --name Neutrino-2 \
-  --components text,vision,dspark --source inkling=models/neutrino2/inkling \
+  --components text,vision,dspark,eagle3 --source inkling=models/neutrino2/inkling \
   --source vision=models/neutrino2/mmproj-Inkling-2-Mini-Q8_0.gguf \
   --source dspark=models/neutrino2/dspark-Inkling-2-Mini-Q8_0.gguf \
+  --source eagle3=models/neutrino2/draft/neutrino-2-draft-server.weights \
   --out models/Neutrino-2-ninferall-v4.ninfer --artifact-version 4 --device cpu
 ```
 
-The artifact has 5,785,750,272 bytes and 1,614 objects. The conversion took 48 seconds on a Core
-i7-13700F. `--components text` gives 4,942,478,592 bytes.
+The artifact has 5,921,088,000 bytes and 1,664 objects. The conversion took 151 seconds on an EPYC 7551P.
+`--components text` gives 4,942,478,592 bytes.
 
 `--components text` writes the text model alone and needs no `--source`. `--source weights=FILE` names a
 weights file outside the `--model` folder. The DFlash2 drafter converts with `dflash2` among the

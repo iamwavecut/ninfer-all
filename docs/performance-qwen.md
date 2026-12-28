@@ -1,6 +1,7 @@
 # Qwen results
 
 Compare Qwen3.8 dense weights, loop adapters and Qwen3.6 MoE.
+For the current release in its default settings, see [Qwen3.8-27B on each GPU](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-27b).
 
 [Compare measurement methods](https://iamwavecut.github.io/ninfer-all/docs/performance.html#measurement-methods) · [GPU list](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards)
 
@@ -418,12 +419,12 @@ CUDA 13.1; decode tok/s, prompt time in seconds, acceptance in brackets:
 
 The single-request ranking in October varied by KV format and draft acceptance. Both cards
 have 1.79 TB/s of memory bandwidth. The PRO 6000 led on the 261K prompt and at eight requests.
-The [December tests](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#compare-gpus-without-drafts) use the Server Edition, INT8 KV and one request.
+The [December tests](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#compare-gpus-without-drafts) use the Server Edition, INT8 KV and one request.
 
 ## Qwen3.8-27B GSQ-RCO IQ3_S
 
-[Compare IQ3_S with INT8 KV at each GPU’s default power limit](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-27b) at 512 and 32,768 prompt tokens.
-In the [GeForce sweep](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-iq3_s-draft-settings), the fastest setting for an individual
+[Compare IQ3_S with INT8 KV at each GPU’s default power limit](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen38-27b) at 512 and 32,768 prompt tokens.
+In the [GeForce sweep](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen38-iq3_s-draft-settings), the fastest setting for an individual
 Python answer was DFlash2 7 in all four cases. It led the three-task median only on the RTX 5090
 at 512 tokens.
 

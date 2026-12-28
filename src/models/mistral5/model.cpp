@@ -4,6 +4,7 @@
 #include "core/weight_view.h"
 #include "models/expert_parallel.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
+#include "models/qwen3_5/load/bindings.h"
 
 #include <algorithm>
 #include <array>
@@ -25,13 +26,35 @@ bool is_mistral5(const artifact::Reader& reader) {
 
 namespace {
 
+// The kinds of the layers in order: a pattern without its 'E's, which mark a layer's experts.
+std::string pattern_layers(std::string_view pattern) {
+    std::string out;
+    std::ranges::copy_if(pattern, std::back_inserter(out), [](char kind) { return kind != 'E'; });
+    return out;
+}
+
+// A stage's caches, recurrent states and verification trail exist only with a layer of each kind.
+bool every_stage_complete(std::string_view kinds, const StagePlan& plan) {
+    for (std::size_t rank = 0; rank < plan.stages(); ++rank) {
+        const auto stage = kinds.substr(plan.stage_begin(rank), plan.stage_layers(rank));
+        if (stage.find('*') == stage.npos || stage.find('M') == stage.npos) { return false; }
+    }
+    return true;
+}
+
 // Whether a layer's stored experts have w2 in column tiles, which only w2, only MXFP4 and only the
 // kernels of one geometry read.
 template <class G>
 bool stored_tiles(const artifact::Reader& reader, const std::string& layer,
                   artifact::ObjectHandle w1, artifact::ObjectHandle w2) {
+    if (reader.geometry(w1).layout == QuantLayout::TrellisTiles) {
+        if (reader.geometry(w2).layout != QuantLayout::TrellisTiles) {
+            throw artifact::ArtifactError(layer + "experts/w1 and w2 need STQ rows both");
+        }
+        return false;
+    }
     if (reader.geometry(w1).layout != QuantLayout::GgufBlocks) {
-        throw artifact::ArtifactError(layer + "experts/w1 needs rows of ggml blocks");
+        throw artifact::ArtifactError(layer + "experts/w1 needs rows of ggml blocks or STQ rows");
     }
     if (reader.geometry(w2).layout == QuantLayout::GgufBlocks) { return false; }
     if (reader.geometry(w1).format != QType::GGUF_MXFP4) {
@@ -52,7 +75,7 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
         const ExpertPinning& pinning, bool mtp, bool draft_head, bool vision, bool stream_vision,
         bool host_embedding, DeviceContext& device, const StartupObserver* observer,
         std::span<const double> expert_split, const ExpertRouteCounts& expert_counts,
-        const MatrixRanks& ranks_of) {
+        const MatrixRanks& ranks_of, std::span<const std::uint32_t> stage_layers) {
     constexpr int hidden = G::hidden, latent = G::latent, width = G::width, heads = G::heads;
     constexpr const char* pattern = G::pattern;
     constexpr int count = int(sizeof(G::pattern)) - 1;
@@ -89,8 +112,21 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
         throw artifact::ArtifactError(std::string("Expected the ") + G::name +
                                       " GDP, DSA and shortcut MoE configuration");
     }
+    if (!stage_layers.empty() &&
+        (stage_layers.size() != device.size() || !expert_split.empty() || ranks_of.moved())) {
+        throw std::invalid_argument("Mistral 5's pipeline stages take one layer count a device and "
+                                    "no tensor parallelism");
+    }
     auto model        = std::make_unique<Model>();
     auto& out         = *model;
+    const auto blocks_of = std::uint32_t(count - std::count(pattern, pattern + count, 'E'));
+    out.stages = stage_layers.empty() ? StagePlan(blocks_of)
+                                      : StagePlan::from_layer_counts(blocks_of, stage_layers);
+    if (out.stages.stages() > 1 && !every_stage_complete(pattern_layers(pattern), out.stages)) {
+        throw std::invalid_argument(
+            "Mistral 5: every pipeline stage needs an attention layer and a recurrent layer "
+            "(--stage-layers)");
+    }
     out.flash         = std::is_same_v<G, Flash>;
     out.placement     = placement;
     out.identity.name = reader.directory().metadata.value("name", std::string(G::name));
@@ -116,14 +152,41 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
     std::vector<std::pair<Weight*, artifact::ObjectHandle>> pending, pinned;
     std::vector<std::pair<Matrix*, artifact::ObjectHandle>> mxfp8;
     std::vector<std::pair<Matrix*, artifact::ParameterReference>> blocks;
+    // STQ matrices, whose Uses bring the RPBH tables of their input bases.
+    qwen3_5::loading::Bindings orbit(binder);
+    std::vector<std::pair<Matrix*, qwen3_5::WeightId>> stq;
     std::string component = "text/";
-    // A Matrix takes BF16 words plain, in 12 bits each or as MXFP8 rows, or ggml blocks on the
-    // device, a Weight the one format `type`. `on`: the device rank that holds the next matrices.
-    int on    = 0;
+    // The format of a parameter's first stored part.
+    const auto stored_format = [&](const std::string& name) -> std::optional<QType> {
+        const auto& bindings = reader.directory().bindings;
+        const auto found     = bindings.find(component + name);
+        if (found == bindings.end() || found->second.parts.empty()) { return std::nullopt; }
+        return reader.geometry(found->second.parts.front().object).format;
+    };
+    const auto is_stored_stq = [&](const std::string& name) {
+        const auto format = stored_format(name);
+        return format && is_stq(*format);
+    };
+    // A Matrix takes BF16 words plain, in 12 bits each or as MXFP8 rows, or ggml blocks or STQ rows
+    // on the device, a Weight the one format `type`. `on`: the device rank that holds the next
+    // matrices away from the rest of their layer. `stage`: the rank of the next layers.
+    int on            = 0;
+    std::size_t stage = 0;
     auto bind = [&](auto& slot, const std::string& name, artifact::Shape shape,
                     QType type                = QType::BF16,
                     artifact::Residency where = artifact::Residency::Device) {
         constexpr bool matrix = std::is_same_v<std::remove_reference_t<decltype(slot)>, Matrix>;
+        if constexpr (matrix) {
+            if (is_stored_stq(name)) {
+                const auto id = orbit.parameter(component + name, shape,
+                                                {component + name + "/input"}, {}, where);
+                if (on != 0 || stage != 0) { orbit.place(id, stage + std::size_t(on)); }
+                slot.values = std::int64_t(shape[0]) * shape[1];
+                slot.rank   = on;
+                stq.emplace_back(&slot, id);
+                return artifact::ParameterReference{};
+            }
+        }
         auto ref = binder.parameter(component + name, shape, where,
                                     matrix ? std::nullopt : std::optional(type));
         if (ref.binding.parts.size() != 1 || ref.binding.parts[0].begin != 0) {
@@ -131,7 +194,10 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
                                           " needs a contiguous weight at the start of its object");
         }
         const auto object = ref.binding.parts.front().object;
-        Weight* data      = nullptr;
+        if (stage != 0 && where == artifact::Residency::Device) {
+            binder.device_rank(object, stage);
+        }
+        Weight* data = nullptr;
         if constexpr (matrix) {
             const auto& geometry = reader.geometry(object);
             slot.coded           = geometry.format == QType::BF16_C12_G256;
@@ -153,8 +219,8 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
                 blocks.emplace_back(&slot, ref);
             } else if (!slot.coded && geometry.format != QType::BF16) {
                 throw artifact::ArtifactError(
-                    name + " needs BF16 words, plain, in 12 bits each or as MXFP8 rows, or ggml "
-                           "blocks");
+                    name + " needs BF16 words, plain, in 12 bits each or as MXFP8 rows, ggml "
+                           "blocks or STQ rows");
             }
             if (on != 0) {
                 binder.device_rank(object, std::size_t(on));
@@ -186,15 +252,36 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
         return format;
     };
     const auto table_format = block_format("tok_embeddings/weight");
-    const auto table        = bind(
-        out.embedding, "tok_embeddings/weight", {vocab, hidden}, table_format.value_or(QType::BF16),
-        host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
+    const auto table_where =
+        host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device;
+    artifact::ParameterReference table;
+    std::optional<qwen3_5::WeightId> stq_table;
+    std::optional<qwen3_5::RpbhUse> stq_table_basis;
+    if (is_stored_stq("tok_embeddings/weight")) {
+        const std::string name = component + "tok_embeddings/weight";
+        stq_table              = orbit.parameter(name, {vocab, hidden}, {}, {}, table_where);
+        stq_table_basis        = orbit.table_basis(name, hidden);
+        if (!stq_table_basis) {
+            throw artifact::ArtifactError(name + ": STQ rows need the tables of their basis");
+        }
+    } else {
+        table = bind(out.embedding, "tok_embeddings/weight", {vocab, hidden},
+                     table_format.value_or(QType::BF16), table_where);
+    }
     on = ranks_of.head;
     bind(out.head, "output/weight", {vocab, hidden});
     on = 0;
     bind(out.norm, "norm/weight", {hidden});
     bind(out.readout, "wide_residual_readout/read_logit", {3});
     std::vector<ExpertBankReferences> banks;
+
+    struct StqReferences {
+        int bank;
+        qwen3_5::RpbhUse up, down;
+        std::vector<qwen3_5::WeightId> w1, w2; // by device rank, of experts on the devices
+    };
+
+    std::vector<StqReferences> stq_banks;
     out.layers.reserve(count + 1);
     // Expert parallelism over the devices' own experts: each rank's experts of each MoE layer, the
     // MTP layer's in plain ranges (no profile counts its routes).
@@ -217,6 +304,7 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
     for (int i = 0; i < count + int(mtp); ++i) {
         const bool drafting = i == count;
         if (drafting) {
+            stage              = 0;
             const auto& config = reader.directory().component("mtp").config;
             const bool shortcut =
                 config.contains("shortcut_moe") && config.at("shortcut_moe").is_boolean() &&
@@ -236,7 +324,8 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
             bind(d.linear, "linear/weight", {hidden, hidden * 2});
         }
         if (pattern[i] == 'E') { continue; }
-        auto& l               = drafting ? out.mtp->layer : out.layers.emplace_back();
+        stage   = drafting ? 0 : out.stages.placement(std::uint32_t(out.layers.size())).stage;
+        auto& l = drafting ? out.mtp->layer : out.layers.emplace_back();
         l.kind                = drafting ? '*' : pattern[i];
         const std::string p   = "layers/" + std::to_string(drafting ? 0 : i) + "/";
         const auto connection = [&](Connection& x, const std::string& name) {
@@ -309,7 +398,41 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
                                                                 : artifact::Residency::Values;
         std::array<artifact::ObjectHandle, 2> stored_as;
         if constexpr (G::down_tiles) { binder.read_column_tiles(component + p + "experts/w2"); }
-        if (!out.owners.empty()) {
+        if (is_stored_stq(p + "experts/w1")) {
+            // Experts of several widths lie in several objects.
+            const std::string w1 = component + p + "experts/w1", w2 = component + p + "experts/w2";
+            const auto up   = orbit.input_basis(w1, w1 + "/input", latent),
+                       down = orbit.input_basis(w2, w2 + "/input", width);
+            if (!up || !down) {
+                throw artifact::ArtifactError(w1 + ": STQ experts need the tables of their "
+                                                   "input bases");
+            }
+            auto& bank = stq_banks.emplace_back(StqReferences{l.bank, *up, *down, {}, {}});
+            if (where != artifact::Residency::Device) {
+                banks.push_back({binder.parameter(w1, {experts * width, latent}, where),
+                                 binder.parameter(w2, {experts * latent, width}, where)});
+            } else if (out.owners.empty()) {
+                bank.w1.push_back(orbit.parameter(w1, {experts * width, latent}, {w1 + "/input"}));
+                bank.w2.push_back(orbit.parameter(w2, {experts * latent, width}, {w2 + "/input"}));
+                if (stage != 0) {
+                    orbit.place(bank.w1.back(), stage);
+                    orbit.place(bank.w2.back(), stage);
+                }
+            } else {
+                for (std::size_t r = 0; r < ranks; ++r) {
+                    const auto& held = out.owners[std::size_t(l.bank)][r];
+                    bank.w1.push_back(orbit.piece(w1, {experts * width, latent}, {w1 + "/input"},
+                                                  {}, r,
+                                                  qwen3_5::loading::expert_rows(held, width)));
+                    bank.w2.push_back(orbit.piece(w2, {experts * latent, width}, {w2 + "/input"},
+                                                  {}, r,
+                                                  qwen3_5::loading::expert_rows(held, latent)));
+                }
+            }
+            const auto& bindings = reader.directory().bindings;
+            stored_as            = {bindings.find(w1)->second.parts.front().object,
+                                    bindings.find(w2)->second.parts.front().object};
+        } else if (!out.owners.empty()) {
             // Each rank's rows of the two banks, expert after expert, on its own device.
             for (const auto& [name, rows, columns, second] :
                  {std::tuple{p + "experts/w1", std::uint64_t(width), std::uint64_t(latent), false},
@@ -361,6 +484,7 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
         }
         out.tiled = l.tiled;
     }
+    stage = 0;
     if (vision) {
         const auto& config = reader.directory().component("vision").config;
         if (config.at("num_hidden_layers") != 30 || config.at("num_attention_heads") != 16 ||
@@ -406,6 +530,7 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
                               .input      = latent,
                               .gated      = false,
                               .down_tiles = G::down_tiles});
+    auto orbit_weights = std::move(orbit.weights);
     auto plan = std::move(binder).finish();
     if (placement == ExpertResidency::Host) {
         order_pinned_experts(plan, device, reader, "mistral5", stored.pieces(), pinning);
@@ -425,6 +550,46 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
             &out.blocks.emplace_back(native_weight(artifact::bind_view(reference, out.backing)));
     }
     for (const auto& [slot, id] : pinned) { *slot = out.backing.pinned_parent(id).data; }
+    if (!orbit_weights.empty()) {
+        out.stq_weights  = qwen3_5::loading::resolve_weights(std::move(orbit_weights), out.backing);
+        out.stq_tables   = qwen3_5::AuxiliaryReplicas(out.stq_weights, device);
+        const auto basis = [&](const qwen3_5::RpbhUse& use, std::size_t rank) {
+            return out.stq_tables.rpbh_input(out.stq_weights, use, rank);
+        };
+        const auto weight = [&](qwen3_5::WeightId id, const qwen3_5::RpbhUse& use) {
+            const auto& bound = out.stq_weights[id.index];
+            auto native       = native_weight(bound.view);
+            native.rpbh       = basis(use, bound.rank);
+            return native;
+        };
+        for (const auto& [matrix, id] : stq) {
+            const auto& uses = out.stq_weights[id.index].uses;
+            if (uses.size() != 1 || !uses.front().rpbh) {
+                throw artifact::ArtifactError(out.stq_weights[id.index].name +
+                                              ": STQ rows need the tables of their input's basis");
+            }
+            matrix->blocks = &out.blocks.emplace_back(weight(id, *uses.front().rpbh));
+            matrix->data   = matrix->blocks->qdata;
+        }
+        if (stq_table) { out.table = weight(*stq_table, *stq_table_basis); }
+        if (!stq_banks.empty()) { out.stq.resize(std::size_t(out.routed)); }
+        for (const auto& references : stq_banks) {
+            auto& bank = out.stq[std::size_t(references.bank)];
+            for (std::size_t r = 0; r < device.size(); ++r) {
+                // Every rank may serve host and disk experts, whose banks are bound to none.
+                out.stq_tables.add(out.stq_weights, references.up, r, device);
+                out.stq_tables.add(out.stq_weights, references.down, r, device);
+                bank.up_basis.push_back(basis(references.up, r));
+                bank.down_basis.push_back(basis(references.down, r));
+            }
+            for (const auto id : references.w1) {
+                bank.w1.push_back(out.stq_weights[id.index].view);
+            }
+            for (const auto id : references.w2) {
+                bank.w2.push_back(out.stq_weights[id.index].view);
+            }
+        }
+    }
     if (!out.owners.empty()) {
         out.pieces.assign(ranks, std::vector<Model::Piece>(std::size_t(out.routed)));
         for (const auto& [rank, bank, second, id] : pieces) {
@@ -439,7 +604,7 @@ load_as(const artifact::Reader& reader, const std::filesystem::path& path,
         for (auto& l : out.layers) { own(l); }
         if (out.mtp) { own(out.mtp->layer); }
     }
-    if (host_embedding) {
+    if (host_embedding && !stq_table) {
         out.embedding = out.backing.mapped_parent(table.binding.parts.front().object).data;
     }
     if (table_format) { out.table = native_weight(artifact::bind_view(table, out.backing)); }
@@ -460,6 +625,11 @@ template <class G>
 constexpr std::uint64_t kLeastWorkspace =
     (std::uint64_t(1) << 30) +
     2048 * (3 * std::uint64_t(G::hidden) + G::latent + selected * (G::width + G::latent)) * 2;
+
+// The same on a device of a pipeline for calls of 8192 tokens, with the residual rows of two calls.
+template <class G>
+constexpr std::uint64_t kStageWorkspace = 4 * kLeastWorkspace<G> - 3 * (std::uint64_t(1) << 30) +
+                                          2 * 8192 * 3 * std::uint64_t(G::hidden) * sizeof(float);
 
 // What a prompt's span of eight such calls borrows from the expert cache (Core::plan_span()): its
 // residual rows, and a GiB so that the cache can lend them. Flash over two RTX 4090, experts in
@@ -519,17 +689,164 @@ MatrixRanks place_matrices(const artifact::Reader& reader,
     return out;
 }
 
+std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
+                                                const std::function<bool(std::string_view)>& loaded,
+                                                ExpertResidency placement,
+                                                const StageSizing& sizing,
+                                                std::span<const std::uint64_t> free_bytes) {
+    const bool flash = reader.directory().component("text").config.at("dim") == Flash::hidden;
+    const std::string_view pattern = flash ? Flash::pattern : Nano::pattern;
+    const bool delivered           = placement != ExpertResidency::Device;
+    // Host and disk experts: a unit of the solver is this part of a stage's experts in its cache.
+    constexpr std::uint64_t kParts = 1024;
+    std::vector<LayerCost> layers;
+    std::uint64_t placed = 0, bank = 0;
+    for (std::size_t i = 0; i < pattern.size(); ++i) {
+        if (pattern[i] == 'E') { continue; }
+        const std::string block = "text/layers/" + std::to_string(i) + "/";
+        const auto experts      = stored_bytes(
+            reader, [&](std::string_view name) { return name.starts_with(block + "experts/w"); });
+        LayerCost cost;
+        cost.weight_bytes = stored_bytes(
+            reader, [&](std::string_view name) { return name.starts_with(block) && loaded(name); });
+        placed += cost.weight_bytes;
+        bank = std::max(bank, experts);
+        if (delivered) {
+            cost.kv_bytes_per_page_group = (experts + kParts - 1) / kParts;
+        } else {
+            cost.weight_bytes += experts;
+        }
+        cost.state_bytes = pattern[i] == '*'   ? sizing.attention_bytes
+                           : pattern[i] == 'M' ? sizing.recurrent_bytes
+                                               : 0;
+        layers.push_back(cost);
+    }
+    std::uint64_t first = stored_bytes(reader, loaded) - placed + sizing.first_bytes;
+    if (loaded("mtp/layers/0/gate/weight")) {
+        const auto experts = stored_bytes(reader, [](std::string_view name) {
+            return name.starts_with("mtp/layers/0/experts/w");
+        });
+        // The first device holds the MTP block's experts, or caches them with its layers'.
+        if (delivered) {
+            layers.front().kv_bytes_per_page_group += (experts + kParts - 1) / kParts;
+        } else {
+            first += experts;
+        }
+    }
+    const auto workspaces = flash ? std::array{kStageWorkspace<Flash>, kLeastWorkspace<Flash>}
+                                  : std::array{kStageWorkspace<Nano>, kLeastWorkspace<Nano>};
+    const auto kinds      = pattern_layers(pattern);
+    const StagePlan plan  = [&] {
+        // Whole prompt calls first, then the narrowest that the executor falls back to.
+        for (const std::uint64_t workspace : workspaces) {
+            std::vector<StageBudget> budgets;
+            for (std::size_t rank = 0; rank < free_bytes.size(); ++rank) {
+                // Delivered experts come through a bank of each device.
+                budgets.push_back({.available_bytes = free_bytes[rank],
+                                   .fixed_bytes     = workspace + sizing.every_bytes +
+                                                      (delivered ? bank : 0) + (rank ? 0 : first)});
+            }
+            try {
+                auto solved = solve_stage_plan(layers, budgets).plan;
+                if (every_stage_complete(kinds, solved)) { return solved; }
+            } catch (const std::runtime_error&) {}
+        }
+        // The estimate says that nothing fits: the load reports which device runs out.
+        return StagePlan::even(std::uint32_t(layers.size()), free_bytes.size());
+    }();
+    std::vector<std::uint32_t> counts;
+    for (std::size_t rank = 0; rank < plan.stages(); ++rank) {
+        counts.push_back(plan.stage_layers(rank));
+    }
+    return counts;
+}
+
+Model Model::stage_view(std::size_t rank) const {
+    Model out;
+    out.frontend     = frontend;
+    out.identity     = identity;
+    out.placement    = placement;
+    out.files        = files;
+    out.flash        = flash;
+    out.gguf_experts = gguf_experts;
+    out.tiled        = tiled;
+    out.stages       = stages;
+    const auto count = [&](const Matrix& matrix) {
+        if (!matrix.encoded()) { return; }
+        out.coded        = true;
+        out.coded_values = std::max(out.coded_values, matrix.values);
+    };
+    const auto take = [&](Layer& layer) {
+        for (const Matrix* matrix :
+             {&layer.q, &layer.k, &layer.v, &layer.out, &layer.decay, &layer.beta, &layer.gate,
+              &layer.idx_q, &layer.idx_k, &layer.idx_w, &layer.up, &layer.down, &layer.router,
+              &layer.compress, &layer.expand}) {
+            count(*matrix);
+        }
+        if (layer.state >= 0) {
+            layer.state = layer.kind == 'M' ? out.recurrent++ : out.attention++;
+        }
+        if (layer.bank < 0) { return; }
+        const auto source = std::size_t(layer.bank);
+        layer.bank        = out.routed++;
+        if (!banks.empty()) { out.banks.push_back(banks.at(source)); }
+        if (!stq.empty()) {
+            const StqBank& bank = stq.at(source);
+            StqBank& own        = out.stq.emplace_back();
+            if (!bank.up_basis.empty()) {
+                own = {.up_basis   = {bank.up_basis.at(rank)},
+                       .down_basis = {bank.down_basis.at(rank)},
+                       .w1         = bank.w1,
+                       .w2         = bank.w2};
+            }
+        }
+        out.bank_sources.push_back(source);
+    };
+    for (std::uint32_t i = stages.stage_begin(rank); i < stages.stage_end(rank); ++i) {
+        Layer layer = layers.at(i);
+        take(layer);
+        out.layers.push_back(layer);
+    }
+    if (rank != 0) { return out; }
+    out.embedding = embedding;
+    out.table     = table;
+    out.readout   = readout;
+    out.norm      = norm;
+    out.head      = head;
+    out.coded |= head.encoded();
+    if (mtp) {
+        out.mtp = mtp;
+        count(out.mtp->linear);
+        take(out.mtp->layer);
+    }
+    if (vision) {
+        out.vision = vision;
+        for (const Matrix* matrix :
+             {&vision->patch, &vision->merge, &vision->input, &vision->output}) {
+            count(*matrix);
+        }
+        for (const auto& block : vision->blocks) {
+            for (const Matrix* matrix :
+                 {&block.q, &block.k, &block.v, &block.out, &block.gate, &block.up, &block.down}) {
+                count(*matrix);
+            }
+        }
+    }
+    return out;
+}
+
 std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
                             ExpertResidency placement,
                             const artifact::MaterializeOptions& materialize,
                             const ExpertPinning& pinning, bool mtp, bool draft_head, bool vision,
                             bool stream_vision, bool host_embedding, DeviceContext& device,
                             const StartupObserver* observer, std::span<const double> expert_split,
-                            const ExpertRouteCounts& expert_counts, const MatrixRanks& ranks) {
+                            const ExpertRouteCounts& expert_counts, const MatrixRanks& ranks,
+                            std::span<const std::uint32_t> stage_layers) {
     const auto& c = reader.directory().component("text").config;
     const auto as = c.at("dim") == Flash::hidden ? &load_as<Flash> : &load_as<Nano>;
     return as(reader, path, placement, materialize, pinning, mtp, draft_head, vision, stream_vision,
-              host_embedding, device, observer, expert_split, expert_counts, ranks);
+              host_embedding, device, observer, expert_split, expert_counts, ranks, stage_layers);
 }
 
 } // namespace ninfer::models::mistral5

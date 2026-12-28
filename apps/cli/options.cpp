@@ -7,6 +7,7 @@
 #include "product/option_layers.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
+#include "product/model_io_options.h"
 #include "product/post_thinking_options.h"
 #include "product/reasoning_loop_options.h"
 #include "product/rope_yarn_options.h"
@@ -241,7 +242,8 @@ std::string usage_text(const char* argv0) {
            "  --embedding-residency auto|device|host  token embedding on GPU or in mapped\n"
            "                                pinned host memory, read in place (default auto:\n"
            "                                host beside the host or disk experts of Mistral 5\n"
-           "                                Nano and Hy4-Flash)\n"
+           "                                Nano and Hy4-Flash)\n" +
+           std::string(ninfer::product::kModelIoHelp) +
            "  --expert-cache-mib N|auto     persistent GPU cache (default auto); native Qwen,\n"
            "                                Gemma and Flint allow 0 (layer banks only).\n"
            "                                Flash-Next GGUF caps slots including loans at N MiB.\n"
@@ -281,7 +283,7 @@ std::string usage_text(const char* argv0) {
            std::string(product::kLoopDepthHelp) +
            "\n"
            "SPECULATIVE DECODING\n"
-           "  --spec none|mtp|dmtp|dflash|dflash2|dspark|dspine|dfly2\n"
+           "  --spec none|mtp|dmtp|dflash|dflash2|dspark|dspine|dfly2|eagle3\n"
            "                                speculative decoding backend (default, where the\n"
            "                                artifact has the drafter: dflash2 with 4 drafts\n"
            "                                for Flash-Next with host experts, or with device\n"
@@ -294,7 +296,8 @@ std::string usage_text(const char* argv0) {
            "                                Gemma 4 31B (3 on Volta and Turing) and mtp\n"
            "                                with 2 for Mistral 5 Nano (up to 8 slots with\n"
            "                                device or host experts); dspark with 3 adapting\n"
-           "                                for Inkling 2, with device experts up to 8 slots;\n"
+           "                                for Inkling 2, or eagle3 where Neutrino-2 has it,\n"
+           "                                with device experts up to 8 slots;\n"
            "                                dspark for DeepSeek-V4.1 up to 2 slots; dfly2\n"
            "                                for Hy4-Flash with its draft model, with device or\n"
            "                                host experts up to 8 slots; dflash2\n"
@@ -313,7 +316,8 @@ std::string usage_text(const char* argv0) {
            "                                drafter;\n"
            "                                dmtp: Qwen4-35B-A3B MTP and 1..6 more drafts\n"
            "                                (7 total by default); dspine: DSpine; dfly2: the\n"
-           "                                draft model of Hy4.1-flash)\n"
+           "                                draft model of Hy4.1-flash; eagle3: Neutrino-2's\n"
+           "                                own draft head)\n"
            "  --draft-model PATH            DMTP or DSpine drafter artifact trained for\n"
            "                                this model\n"
            "  --draft-tokens N              drafts per round, 1..15 (Flash-Next dflash2: 1..7;\n"
@@ -324,8 +328,8 @@ std::string usage_text(const char* argv0) {
            "                                dspark: up to its block of 5, the default, 7 for\n"
            "                                Inkling 2; Gemma 4 dflash and dspark: 1..7;\n"
            "                                dspine: up to its block less one, 7 for Gemma 4,\n"
-           "                                Flint and DeepSeek-V4.1; dfly2: 1..7, 7 the\n"
-           "                                default)\n"
+           "                                Flint and DeepSeek-V4.1; dfly2 and eagle3: 1..7,\n"
+           "                                7 the default)\n"
            "  --batch-draft-tokens A,B,...  Muse DFlash2: the most drafts a request in a round of\n"
            "                                two requests, of three and so on, the last for more\n"
            "                                (0..15; --draft-tokens by default)\n"
@@ -339,7 +343,7 @@ std::string usage_text(const char* argv0) {
            "  --draft-min-p P               draft probability floor 0..1 for Flash-Next MTP,\n"
            "                                DFlash2 and DSpine; Gemma 4 MTP, DSpark and\n"
            "                                DSpine; Flint and DeepSeek-V4.1 DSpine;\n"
-           "                                Inkling 2 DSpark, DFlash2 and DSpine; Muse\n"
+           "                                Inkling 2 DSpark, DFlash2, EAGLE-3 and DSpine; Muse\n"
            "                                Glimmer DFlash2; and Mistral 5 Nano MTP. Verify\n"
            "                                through the first draft at or below P. Default 0\n"
            "                                with --spec, 0.5 for automatic Flash-Next MTP,\n"
@@ -646,6 +650,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             } else {
                 throw std::invalid_argument("--expert-residency must be device, host or disk");
             }
+        } else if (arg == "--model-io") {
+            options.model_io = ninfer::product::parse_model_io(value(arg));
         } else if (arg == "--embedding-residency") {
             const std::string residency = value(arg);
             if (residency == "auto") {
@@ -666,7 +672,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                     std::uint64_t(parse_u32(mib.c_str(), "expert-cache-mib", true)) << 20;
             }
         } else if (product::parse_hybrid_expert_option(arg, options.hybrid_experts,
-                                                      [&] { return value(arg); })) {
+                                                       [&] { return value(arg); })) {
         } else if (product::parse_ngram_table_option(arg, options.ngram_table,
                                                      [&] { return value(arg); })) {
         } else if (product::parse_kv_resident_option(arg, options.kv_resident_positions,
@@ -750,8 +756,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                           [&](bool on) { options.fp8_fuse_rmsnorm = on; })) {
         } else if (product::switch_option(arg, "fp8-fuse-gated-norm",
                                           [&](bool on) { options.fp8_fuse_gated_norm = on; })) {
-        } else if (product::switch_option(arg, "ada-fp8",
-                                          [&](bool on) { options.ada_fp8 = on; })) {
+        } else if (product::switch_option(arg, "ada-fp8", [&](bool on) { options.ada_fp8 = on; })) {
         } else if (product::switch_option(arg, "nvfp4-w4a8-int",
                                           [&](bool on) { options.nvfp4_w4a8_int = on; })) {
         } else if (product::switch_option(arg, "nvfp4-w4a16",

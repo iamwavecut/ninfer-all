@@ -25,16 +25,19 @@ __device__ __forceinline__ void load_table(Table& to, const void* table, int thr
     if (thread < kTable / 4) { to.rows[thread] = static_cast<const Table*>(table)->rows[thread]; }
 }
 
-// The codes of the step whose window is the low half of `x`; the upper one may hold anything.
+// The codes of the step whose window is the low half of `x`; the upper one may hold anything. From
+// its first product on the hash, one of 16 bits, is in the upper half of a word over zeros, where
+// it needs no masks.
 __device__ __forceinline__ std::uint32_t codes(const Table& table, std::uint32_t x) {
     x ^= (x >> 8) & 0xFFU;
-    x *= 34997U;
-    x ^= (x >> 7) & 0x1FFU;
+    x *= 34997U << 16;
+    x ^= (x >> 7) & 0x01FF0000U;
     x *= 56109U;
-    x ^= (x >> 9) & 0x7FU;
-    const std::uint32_t row = reinterpret_cast<const std::uint32_t*>(table.rows)[x & (kTable - 1)];
-    const std::uint32_t turned   = __funnelshift_r(row, row, (x >> 11) & 0x18U);
-    const std::uint32_t negative = (((x >> 10) & 0x3FU) * 0x00204081U) & 0x01010101U;
+    const std::uint32_t at  = ((x >> 14) ^ (x >> 23)) & (4U * (kTable - 1U)); // bytes
+    const std::uint32_t row = *reinterpret_cast<const std::uint32_t*>(
+        reinterpret_cast<const std::uint8_t*>(table.rows) + at);
+    const std::uint32_t turned   = __funnelshift_r(row, row, (x >> 27) & 0x18U);
+    const std::uint32_t negative = ((x >> 26) * 0x00204081U) & 0x01010101U;
     // -c is ~c + 1; no code is -128, so in offset binary no carry leaves its byte.
     return ((turned ^ 0x80808080U ^ (negative * 255U)) + negative) ^ 0x80808080U;
 }

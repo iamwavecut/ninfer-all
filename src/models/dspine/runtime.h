@@ -1,15 +1,15 @@
 #pragma once
 
-// A masked drafter beside a family whose engine keeps its own sequences (Gemma 4, Flint,
-// DeepSeek-V4.1, Inkling 2; docs/maintainer/dspine.md): a standalone DSpine drafter, or a DFlash2
-// drafter (models/dflash2/drafter.h) or a DFlash or DSpark drafter (models/dflash/drafter.h) the
-// family's artifact carries. The runtime holds the context rings (one per capacity the drafter's
-// layers read) with a lane per sequence and per state the family keeps of it (a checkpoint, a
-// held state), DSpine's head-write table, the target features a pass leaves for the ring, a proposal's device
-// operands and a workspace of its own. The family stores its taps after each pass, commits the
-// kept columns into a lane, copies lanes with its own snapshots, and carries a lane in its
-// context-cache images. Every call enqueues on the given stream, on the device that was current
-// at construction (the target's head device).
+// A drafter beside a family whose engine keeps its own sequences (Gemma 4, Flint, DeepSeek-V4.1,
+// Inkling 2; docs/maintainer/dspine.md): a standalone DSpine drafter, or a DFlash2 drafter
+// (models/dflash2/drafter.h), a DFlash or DSpark drafter (models/dflash/drafter.h) or an EAGLE-3
+// drafter (models/eagle3/drafter.h) the family's artifact carries. The runtime holds the context
+// rings (one per capacity the drafter's layers read) with a lane per sequence and per state the
+// family keeps of it (a checkpoint, a held state), DSpine's head-write table, the target features a
+// pass leaves for the ring, a proposal's device operands and a workspace of its own. The family
+// stores its taps after each pass, commits the kept columns into a lane, copies lanes with its own
+// snapshots, and carries a lane in its context-cache images. Every call enqueues on the given
+// stream, on the device that was current at construction (the target's head device).
 
 #include "core/arena.h"
 #include "core/decode_graph.h"
@@ -19,6 +19,7 @@
 #include "models/dflash/drafter.h"
 #include "models/dflash2/drafter.h"
 #include "models/dspine/drafter.h"
+#include "models/eagle3/drafter.h"
 
 #include <cuda_runtime.h>
 
@@ -57,6 +58,9 @@ struct RuntimeOptions {
     std::size_t head_bytes = 0;
     // The rows of the head this rank of a divided DFlash2 drafter projects (0: the whole head's).
     std::uint32_t head_rows = 0;
+    // An EAGLE-3 drafter's proposal ends after its first pass that leaves every row at or below
+    // this probability; 0 runs every pass.
+    float draft_min_p = 0;
     // Capture and replay CUDA graphs for draft() and small column-0 commit() calls.
     bool cuda_graphs = true;
 };
@@ -76,18 +80,26 @@ public:
     // dflash::full_window(config, max_context, draft_tokens + 1).
     Runtime(const dflash::Config& config, dflash::Operands operands, Target target,
             RuntimeOptions options);
+    // An EAGLE-3 drafter of the family's artifact; `config` outlives the runtime. Each layer reads
+    // a ring of its own window.
+    Runtime(const eagle3::Config& config, eagle3::Operands operands, Target target,
+            RuntimeOptions options);
     ~Runtime();
     Runtime(const Runtime&)            = delete;
     Runtime& operator=(const Runtime&) = delete;
 
     [[nodiscard]] const RuntimeOptions& options() const noexcept { return options_; }
+
     // The widest ring's capacity: ring_capacity() of a DSpine drafter, a DFlash2 drafter's
-    // trained window, a DFlash drafter's full window (its window without full-attention layers).
+    // trained window, a DFlash drafter's full window (its window without full-attention layers), an
+    // EAGLE-3 drafter's widest window.
     [[nodiscard]] std::uint32_t window() const noexcept { return window_; }
     [[nodiscard]] std::uint32_t taps() const noexcept {
         return static_cast<std::uint32_t>(geometry_.target_layer_ids.size());
     }
-    // The trained block: the anchor and block_size() - 1 masks.
+
+    // The trained block: the anchor and block_size() - 1 masks (an EAGLE-3 drafter's: the anchor
+    // and the most passes of a proposal).
     [[nodiscard]] std::uint32_t block_size() const noexcept { return geometry_.block_size; }
     [[nodiscard]] bool dflash2() const noexcept { return dflash2_ != nullptr; }
     [[nodiscard]] bool dflash() const noexcept { return dflash_ != nullptr; }
@@ -107,6 +119,9 @@ public:
     [[nodiscard]] static std::uint64_t planned_bytes(const dflash::Config& config,
                                                      const dflash::Operands& operands,
                                                      DType logits, const RuntimeOptions& options);
+    [[nodiscard]] static std::uint64_t planned_bytes(const eagle3::Config& config,
+                                                     const eagle3::Operands& operands,
+                                                     const RuntimeOptions& options);
 
     // Derives a DSpine drafter's head-write table from the head (Drafter::prepare): once, before
     // the first draft. A DFlash2 drafter has none.
@@ -143,7 +158,9 @@ public:
     // host. With `samplers` (one a row, runtime/contract/draft_sampling.h), a DFlash2, DFlash or
     // DSpark drafter draws a Gumbel row's drafts instead: its own draws under the noise of the
     // target's decode keys at the positions they fill (candidate_selector_path's `coupled`). A
-    // DSpine drafter's drafts stay greedy. For a single greedy DFlash2 tree, leave
+    // DSpine drafter's drafts stay greedy. A pass that an EAGLE-3 drafter did not run
+    // (RuntimeOptions::draft_min_p) leaves token 0 with confidence 0. For a single greedy DFlash2
+    // tree, leave
     // confidence empty. Pass k draft slots for a copy lookup on the greedy chain,
     // or an empty span if only the tree is needed.
     void draft(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> anchors,
@@ -151,16 +168,20 @@ public:
                std::span<std::int32_t> drafts, std::span<float> confidence, cudaStream_t stream,
                std::span<const ops::SamplingConfig> samplers = {}, ProposalTree* tree = nullptr);
     void compact_features(std::span<const std::int32_t> path, cudaStream_t stream);
-    // Copies one lane's whole ring into another.
+    // Copies one lane's whole rings, and its input row, into another.
     void copy_lane(std::uint32_t from, std::uint32_t to, cudaStream_t stream);
 
     // A lane's part of a context-cache image at `position`: each ring's layers' K and V slots of
-    // the positions before it that the ring holds, head by head.
+    // the positions before it that the ring holds, head by head, and past position 0 its input row.
     [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const noexcept;
     // Calls copy(device, bytes) over the lane's image regions in the order image_bytes() counts
     // them; the family copies each one to or from its pages.
     template <class Copy>
     void copy_image(std::uint32_t lane, std::uint32_t position, Copy&& copy) const {
+        if (position != 0 && lane_inputs_.bytes != 0) {
+            const std::size_t row = std::size_t(geometry_.hidden) * sizeof(float);
+            copy(static_cast<std::uint8_t*>(lane_inputs_.p) + std::size_t(lane) * row, row);
+        }
         for (const auto& ring : rings_) {
             const std::size_t used =
                 std::min<std::size_t>(position, std::size_t(ring->capacity()));
@@ -194,6 +215,9 @@ public:
         // is the window.
         std::vector<std::uint32_t> layer_window;
         std::size_t table = 0, proposal = 0, prepare = 0;
+        // An EAGLE-3 drafter's: an input row a lane (FP32 [hidden]) and the memory of its passes.
+        bool lane_inputs   = false;
+        std::size_t passes = 0;
         // Workspace of a commit's piece, of commit_rows() and of commit_round()'s context call.
         std::size_t context_piece = 0, context_rows = 0, context_round = 0;
     };
@@ -201,6 +225,11 @@ public:
 private:
     void allocate(const Plan& plan);
     void materialize(const ContextCall& call, cudaStream_t stream);
+    // The lanes' input rows, FP32 [hidden, lanes].
+    [[nodiscard]] Tensor lane_inputs() const;
+    // draft() of an EAGLE-3 drafter: a graph and a look at the confidences a pass.
+    void chain(const ProposalCall& call, std::uint32_t key, std::span<std::int32_t> drafts,
+               std::span<float> confidence, cudaStream_t stream);
 
     Geometry geometry_;
     RuntimeOptions options_;
@@ -209,6 +238,7 @@ private:
     std::uint32_t round_columns_ = 0;
     std::vector<int> tap_of_;
     DeviceBuffer table_, features_, operands_, workspace_backing_;
+    DeviceBuffer lane_inputs_, passes_;
     // One ring per capacity, in the order the layers first read them; views_ has a layer each.
     std::vector<DeviceBuffer> ring_backings_;
     std::vector<std::unique_ptr<CyclicKVCache>> rings_;
@@ -219,10 +249,11 @@ private:
     // A round's positions, counts and lanes on their way to the device, and past them.
     std::unique_ptr<PinnedHostBuffer> round_staging_;
     cudaEvent_t round_staged_ = nullptr;
-    // The drafter: DSpine's, DFlash2's or DFlash's.
+    // The drafter: DSpine's, DFlash2's, DFlash's or EAGLE-3's.
     std::unique_ptr<Drafter> drafter_;
     std::unique_ptr<dflash2::Drafter> dflash2_;
     std::unique_ptr<dflash::Drafter> dflash_;
+    std::unique_ptr<eagle3::Drafter> eagle3_;
     struct GraphSlot {
         DecodeGraphExecutable exec;
         bool warmed = false;

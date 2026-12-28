@@ -1,6 +1,7 @@
-"""The server weights of Fermion Research's Neutrino-2: codes and scales as the file stores them.
+"""The server weights of Fermion Research's Neutrino-2 and of its draft head: codes and scales as the
+files store them.
 
-The file is ``FERMV510``, a zlib-compressed JSON list of entries and the entries' bytes one after the
+The server file is ``FERMV510``, a zlib-compressed JSON list of entries and the entries' bytes one after the
 other, each with a SHA-256. Its matrices are of two kinds (``code_rows_v1`` in the artifact):
 
 * centroid codes of 3, 4 and 5 bits with an FP16 scale per group (``v51_nf``): the attention's
@@ -10,12 +11,14 @@ other, each with a SHA-256. Its matrices are of two kinds (``code_rows_v1`` in t
 
 Both lie in a rotated basis of their input: W x = W' R x, where ``rotation`` gives R's tables. The
 token table and the head mix both kinds and a few BF16 rows, a kind per token. Smaller tensors are
-BF16, FP32 or 8-bit codes with an FP16 scale per 64.
+BF16, FP32 or 8-bit codes with an FP16 scale per 64. The draft head's file (``FermionDraftSource``) holds
+4-bit centroid codes in the plain basis.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+import hashlib
 from hashlib import sha256
 import json
 from math import prod
@@ -27,7 +30,7 @@ import zlib
 import numpy as np
 import torch
 
-from tools.artifact.codecs.code_rows import TCQ_TABLE, trellis_states
+from tools.artifact.codecs.code_rows import TCQ_TABLE, decode_nf, trellis_states
 from tools.artifact.formats import CODE_ROW_FORMATS, CodeRowFormat
 
 from .logical import EncodedRows, LogicalSource, array_source
@@ -108,6 +111,11 @@ class FermionSource:
         for key, item in self.entries.items():
             if item.size and sha256(self._bytes(item, 0, item.size)).hexdigest() != item.digest:
                 raise ValueError(f"{self.path}: {'|'.join(key)} is damaged")
+
+    def file_digest(self) -> str:
+        """The SHA-256 of the whole file, by which a draft head names its target."""
+        with self.path.open("rb") as stream:
+            return hashlib.file_digest(stream, "sha256").hexdigest()
 
     def _entry(self, scope: str, name: str, kind: str) -> Entry:
         item = self.entries.get((scope, name))
@@ -371,3 +379,92 @@ def rotation(layer: int, name: str, k: int) -> Rotation:
     q, r = torch.linalg.qr(torch.randn(blocks, blocks, generator=seeds, dtype=torch.float64))
     return Rotation(torch.where(signs < 0.5, -1.0, 1.0),
                     (q * torch.sign(torch.diagonal(r))).to(torch.float32))
+
+
+DRAFT_MAGIC = b"FERMSPC1"
+DRAFT_WIRE = "fermion_fspec_v1"
+
+
+class FermionDraftSource:
+    """The draft head of Neutrino-2 (Neutrino-2-Draft's ``neutrino-2-draft-server.weights``): a
+    zlib-compressed JSON header with the head's config and the SHA-256 of the server file it was
+    trained for, then the tensors, each with a SHA-256. Its matrices are centroid codes of 4 bits
+    with an FP16 scale per 128 weights in the plain basis, its other tensors BF16 or FP32."""
+
+    def __init__(self, path: str | Path) -> None:
+        self.path = Path(path)
+        data = self.path.read_bytes()
+        if len(data) < 44 or data[:8] != DRAFT_MAGIC:
+            raise ValueError(f"{self.path}: not a Fermion draft file ({DRAFT_MAGIC.decode()})")
+        offset = 44 + struct.unpack("<I", data[8:12])[0]
+        header = json.loads(zlib.decompress(data[44:offset]))
+        if header.get("format") != DRAFT_WIRE:
+            raise ValueError(f"{self.path}: format {header.get('format')!r}, not {DRAFT_WIRE!r}")
+        self.config: dict = header["config"]
+        self.target: str = header["target_fv51_sha256"]
+        self._tensors: dict[str, tuple[dict, bytes]] = {}
+        for entry in header["entries"]:
+            stored = data[offset: offset + entry["size"]]
+            offset += entry["size"]
+            if sha256(stored).hexdigest() != entry["sha256"]:
+                raise ValueError(f"{self.path}: {entry['name']} is damaged")
+            self._tensors[entry["name"]] = (entry["meta"], stored)
+        if offset != len(data):
+            raise ValueError(f"{self.path}: its tensors end at {offset}, the file at {len(data)}")
+        self._read: set[str] = set()
+
+    def __enter__(self) -> FermionDraftSource:
+        return self
+
+    def __exit__(self, *_) -> None:
+        pass
+
+    def unread(self) -> list[str]:
+        """The stored tensors that no reader has asked for."""
+        return [name for name in self._tensors if name not in self._read]
+
+    def _stored(self, name: str, shape: tuple[int, ...]) -> tuple[dict, bytes]:
+        if name not in self._tensors:
+            raise ValueError(f"{self.path}: no tensor {name}")
+        self._read.add(name)
+        meta, data = self._tensors[name]
+        if tuple(meta["shape"]) != tuple(shape):
+            raise ValueError(f"{self.path}: {name} is {meta['shape']}, expected {list(shape)}")
+        return meta, data
+
+    def values(self, name: str, shape: tuple[int, ...]) -> torch.Tensor:
+        """A BF16 or FP32 tensor's values in FP32."""
+        meta, data = self._stored(name, shape)
+        dtype = {"bf16": torch.bfloat16, "fp32": torch.float32}.get(meta["scheme"])
+        if dtype is None or len(data) != prod(shape) * dtype.itemsize:
+            raise ValueError(f"{self.path}: {name} is stored as {meta}")
+        out = torch.frombuffer(bytearray(data), dtype=dtype).to(torch.float32).reshape(shape)
+        if not bool(torch.isfinite(out).all()):
+            raise ValueError(f"{self.path}: {name} holds values that are not finite")
+        return out
+
+    def matrix(self, name: str, shape: tuple[int, int]) -> LogicalSource:
+        """A matrix of centroid codes, as stored."""
+        meta, data = self._stored(name, shape)
+        n, k = shape
+        spec = NF.get((meta.get("bits"), meta.get("gsize")))
+        if (spec is None or meta["scheme"] != f"nf{meta['bits']}_g{meta['gsize']}"
+                or meta.get("rot_mode") != "none" or meta["q_len"] != n * spec.row_bytes(k)
+                or tuple(meta["sc_shape"]) != (n, spec.scales(k))
+                or len(data) != meta["q_len"] + 2 * n * spec.scales(k)):
+            raise ValueError(f"{self.path}: {name} is stored as {meta}")
+        codes = torch.frombuffer(bytearray(data[: meta["q_len"]]), dtype=torch.uint8).reshape(n, -1)
+        scales = torch.frombuffer(bytearray(data[meta["q_len"]:]), dtype=torch.float16).reshape(n, -1)
+        values = scales.to(torch.float32)
+        if not bool((torch.isfinite(values) & (values >= SMALLEST_NF_SCALE)).all()):
+            raise ValueError(f"{self.path}: {name}: scales below {SMALLEST_NF_SCALE} have no form here")
+
+        def decoded(begin: int, end: int) -> torch.Tensor:
+            first, last = begin // k, -(-end // k)
+            rows = decode_nf(codes[first:last], scales[first:last], spec.name).reshape(-1)
+            return rows[begin - first * k: end - first * k]
+
+        def encoded(begin: int, end: int) -> EncodedRows:
+            return EncodedRows(spec.name, codes[begin:end], scales[begin:end])
+
+        return LogicalSource(tuple(shape), f"{self.path.name}:{name}", decoded, encoded)

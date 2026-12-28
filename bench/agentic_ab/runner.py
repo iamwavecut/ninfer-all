@@ -82,7 +82,8 @@ CATALOG_ONLY_FLAGS = {
     "--max-private-continuations", "--max-shared-prefixes", "--max-long-anchors-per-continuation",
     "--long-anchor-spacing", "--auto-long-anchors", "--auto-prefix-grid", "--context-cache-policy",
     "--release-diverged-checkpoints", "--thorough-admission-search", "--recency-eviction",
-    "--disk-kv-path", "--disk-kv-gib", "--disk-kv-restore", "--disk-kv-directstorage",
+    "--disk-kv-path", "--disk-kv-gib", "--disk-kv-restore", "--no-disk-kv-write",
+    "--disk-kv-directstorage",
 }
 HOST = os.environ.get("AB_HOST", "127.0.0.1")
 PORT = int(os.environ.get("AB_PORT", "8080"))

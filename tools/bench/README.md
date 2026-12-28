@@ -4,7 +4,7 @@ Maintainer orchestration for the public `ninfer_bench` throughput tool, serving 
 runners, and the external Serve TTFT client. Correctness is owned by the affected suites under
 [`tests/`](https://iamwavecut.github.io/ninfer-all/tests/).
 
-Use `compare_contexts.py` for the [single-GPU comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#reproduce-the-comparison).
+Use `compare_contexts.py` for the [December comparison](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#reproduce-the-comparison).
 From a checkout with the source revision, run `python3.11 tools/bench/compare_contexts.py`
 against a server on port 18431. Use `--url` for another address. Each JSON line records a request,
 including the server timings and hashes of the input IDs and output text. Exclude `rep=0` for both
@@ -46,6 +46,21 @@ Two things it refuses rather than lets you get wrong:
 `--metric-regex` selects what to compare; it defaults to the CLI's `decode speed ... tok/s` summary
 line and needs changing for `ninfer_bench`, which prints CSV. A run where any sample produced no
 number exits 1, because a comparison with a hole in it is not a comparison.
+
+## Published speed rows (`run_speed_rows.py`)
+
+`run_speed_rows.py` measures one row of the speed tables of the model pages against a running
+`ninfer-serve`: greedy requests of 1K/1K, 1K/8K, 8K/1K and 64K/1K input and output tokens, one at a
+time. Its prompts are documents and source of the checkout it runs from, so take the release's tag.
+The [methodology](https://iamwavecut.github.io/ninfer-all/docs/performance/methodology.html#published-speeds)
+owns the lengths, the metrics and the conditions of the host.
+
+```bash
+python3.11 tools/bench/run_speed_rows.py http://localhost:8080 my-card --output rows.json
+```
+
+It prints the input length, the time to the first token, the output length and the decode rate of each
+request. `--output` appends them with the answers as one JSON line.
 
 ## External Serve TTFT
 

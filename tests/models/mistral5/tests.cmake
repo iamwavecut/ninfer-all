@@ -1,9 +1,29 @@
+ninfer_add_test(ninfer_mistral5_stage_plan_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_stage_plan.cpp"
+  LIBRARIES ninfer_model_loading)
+
+ninfer_add_test(ninfer_mistral5_pipeline_graph_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_pipeline_graph.cpp"
+  LIBRARIES ninfer_core)
+
+ninfer_add_test(ninfer_mistral5_pipeline_cache_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_pipeline_cache.cpp"
+  LIBRARIES ninfer_core)
+
+ninfer_add_test(ninfer_mistral5_pipeline_experts_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_pipeline_experts.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_op_test(ninfer_mistral5_kernels_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_kernels.cpp" "${CMAKE_CURRENT_LIST_DIR}/test_fp8_rows.cu"
   LIBRARIES ninfer_model_runtime)
 
 ninfer_add_op_test(ninfer_mistral5_gguf_experts_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gguf_experts.cpp"
+  LIBRARIES ninfer_model_runtime)
+
+ninfer_add_op_test(ninfer_mistral5_stq_experts_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_stq_experts.cpp"
   LIBRARIES ninfer_model_runtime)
 
 ninfer_add_test(ninfer_mistral5_lora_loader_test
@@ -42,3 +62,12 @@ ninfer_add_test(ninfer_mistral5_prompt_span_real_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prompt_span_real.cpp"
   LIBRARIES ninfer_model_runtime)
 set_tests_properties(ninfer_mistral5_prompt_span_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+ninfer_add_test(ninfer_mistral5_pp2_concurrency_real_test STANDALONE
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_pp2_concurrency_real.cpp"
+  LIBRARIES ninfer::engine ninfer_artifact)
+set_tests_properties(ninfer_mistral5_pp2_concurrency_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 TIMEOUT 600)
+add_test(NAME ninfer_mistral5_pp2_concurrency_host_test
+  COMMAND ninfer_mistral5_pp2_concurrency_real_test --self-test)
+set_tests_properties(ninfer_mistral5_pp2_concurrency_host_test PROPERTIES TIMEOUT 30)

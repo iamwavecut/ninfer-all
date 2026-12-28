@@ -1,6 +1,7 @@
 # Ternary Bonsai results
 
 Compare generations 2 and 2.5, and the smaller sizes, by card, context and drafter.
+For the current release in its default settings, see [Bonsai 2 and 2.5 on each GPU](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#ternary-bonsai-25-27b).
 
 [Compare measurement methods](https://iamwavecut.github.io/ninfer-all/docs/performance.html#measurement-methods) · [GPU list](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards)
 
@@ -229,8 +230,8 @@ Against `rk8v4`'s 5.631 the reference measurement gives 5.650 for `rk4v4-e8` and
 
 ## Ternary Bonsai 2.5 27B
 
-With INT8 KV, [PTQ1_0 decoded more slowly after the longer prompt](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#ternary-bonsai-25-27b)
-on all eight cards. On GeForce, [MTP 3](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#bonsai-ptq1_0-draft-settings) raised the median at
+With INT8 KV, [PTQ1_0 decoded more slowly after the longer prompt](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#ternary-bonsai-25-27b)
+on all eight cards. On GeForce, [MTP 3](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#bonsai-ptq1_0-draft-settings) raised the median at
 both lengths. The comparison below also includes PQ2_0.
 
 PrismML's second ternary release in its two artifacts, PTQ1_0 (1.75 bits per weight) and PQ2_0
@@ -368,7 +369,7 @@ With MTP 3:
 
 ### Older cards
 
-For Pascal and Volta at 250 and 300 W, see the [P40 and V100-SXM2 results](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#ternary-bonsai-25-27b).
+For Pascal and Volta at 250 and 300 W, see the [P40 and V100-SXM2 results](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#ternary-bonsai-25-27b).
 The 150 W V100 below has half the memory of the 32 GB SXM2.
 
 Short chat with `rk8v4` over a 32,768-token window, each card on its built-in device profile:

@@ -124,9 +124,10 @@ DiskKVStore::DiskKVStore(Options options) : options_(std::move(options)) {
         throw std::runtime_error(options_.path +
                                  ": disk KV store is smaller than its configured geometry");
     }
-    map_file(!reuse);
     readers_.assign(max_slots_, 0);
     lru_stamps_.assign(max_slots_, kNoStamp);
+    if (options_.read_only && !reuse) { return; }
+    map_file(!reuse);
     if (!load_index()) { rebuild_from_scan(); }
 }
 
@@ -137,8 +138,9 @@ DiskKVStore::~DiskKVStore() { unmap_file(); }
 void DiskKVStore::map_file(bool create) {
     const std::filesystem::path path(options_.path);
     const HANDLE file = ::CreateFileW(
-        path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
-        create ? OPEN_ALWAYS : OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        path.c_str(), options_.read_only ? GENERIC_READ : GENERIC_READ | GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, create ? OPEN_ALWAYS : OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) { throw os_error(options_.path, "CreateFileW"); }
     file_handle_ = reinterpret_cast<std::intptr_t>(file);
     if (create) {
@@ -150,16 +152,18 @@ void DiskKVStore::map_file(bool create) {
             throw error;
         }
     }
-    const HANDLE mapping = ::CreateFileMappingW(
-        file, nullptr, PAGE_READWRITE, static_cast<DWORD>(std::uint64_t{file_bytes_} >> 32U),
-        static_cast<DWORD>(file_bytes_ & 0xFFFFFFFFULL), nullptr);
+    const HANDLE mapping =
+        ::CreateFileMappingW(file, nullptr, options_.read_only ? PAGE_READONLY : PAGE_READWRITE,
+                             static_cast<DWORD>(std::uint64_t{file_bytes_} >> 32U),
+                             static_cast<DWORD>(file_bytes_ & 0xFFFFFFFFULL), nullptr);
     if (mapping == nullptr) {
         const std::runtime_error error = os_error(options_.path, "CreateFileMappingW");
         unmap_file();
         throw error;
     }
     mapping_handle_ = reinterpret_cast<std::intptr_t>(mapping);
-    void* view      = ::MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, file_bytes_);
+    void* view = ::MapViewOfFile(mapping, options_.read_only ? FILE_MAP_READ : FILE_MAP_ALL_ACCESS,
+                                 0, 0, file_bytes_);
     if (view == nullptr) {
         const std::runtime_error error = os_error(options_.path, "MapViewOfFile");
         unmap_file();
@@ -218,7 +222,11 @@ bool DiskKVStore::read_payload(std::uint32_t slot, std::span<std::byte> destinat
 #else
 
 void DiskKVStore::map_file(bool create) {
-    const int fd = ::open(options_.path.c_str(), create ? O_RDWR | O_CREAT : O_RDWR, 0644);
+    const int fd = ::open(options_.path.c_str(),
+                          options_.read_only ? O_RDONLY
+                          : create           ? O_RDWR | O_CREAT
+                                             : O_RDWR,
+                          0644);
     if (fd < 0) { throw os_error(options_.path, "open"); }
     file_handle_ = fd;
     // A fresh file is sparse: disk blocks are allocated as slots are written.
@@ -227,7 +235,9 @@ void DiskKVStore::map_file(bool create) {
         unmap_file();
         throw error;
     }
-    void* mapped = ::mmap(nullptr, file_bytes_, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    void* mapped =
+        ::mmap(nullptr, file_bytes_, options_.read_only ? PROT_READ : PROT_READ | PROT_WRITE,
+               MAP_SHARED, fd, 0);
     if (mapped == MAP_FAILED) {
         const std::runtime_error error = os_error(options_.path, "mmap");
         unmap_file();
@@ -277,6 +287,13 @@ void DiskKVStore::lru_touch_locked(std::uint32_t slot, std::uint64_t stamp) {
     lru_erase_locked(slot);
     lru_.emplace(stamp, slot);
     lru_stamps_[slot] = stamp;
+}
+
+void DiskKVStore::stamp_locked(std::uint32_t slot) {
+    ++clock_;
+    if (!options_.read_only) { header(slot).last_used = clock_; }
+    lru_touch_locked(slot, clock_);
+    index_dirty_ = true;
 }
 
 void DiskKVStore::lru_erase_locked(std::uint32_t slot) noexcept {
@@ -356,7 +373,7 @@ void DiskKVStore::rebuild_from_scan() {
 }
 
 void DiskKVStore::persist_index_locked() {
-    if (!index_dirty_) { return; }
+    if (!index_dirty_ || options_.read_only) { return; }
     const std::string path      = index_path(options_.path);
     const std::string temporary = path + ".tmp";
     std::FILE* file             = std::fopen(temporary.c_str(), "wb");
@@ -387,6 +404,7 @@ void DiskKVStore::persist_index_locked() {
 void DiskKVStore::clear_slot(std::uint32_t slot) noexcept {
     // A slot never written is a hole in the sparse file and reads as zeros: writing its header
     // through the mapping would allocate the block, which faults on a full disk.
+    if (options_.read_only) { return; }
     Header& slot_header = header(slot);
     if (slot_header.magic != 0 || slot_header.last_used != 0) { slot_header = Header{}; }
 }
@@ -421,15 +439,13 @@ std::size_t DiskKVStore::used_bytes() const {
 
 bool DiskKVStore::upsert_page(const DiskKVIdentity& id, std::span<const std::byte> bytes,
                               std::vector<DiskKVIdentity>* evicted) {
-    if (bytes.size() != options_.slot_size) { return false; }
+    if (bytes.size() != options_.slot_size || options_.read_only) { return false; }
     std::uint32_t slot  = 0;
     std::uint64_t stamp = 0;
     {
         std::lock_guard lock(mutex_);
         if (const auto found = index_.find(id); found != index_.end()) {
-            header(found->second).last_used = ++clock_;
-            lru_touch_locked(found->second, clock_);
-            index_dirty_ = true;
+            stamp_locked(found->second);
             return true;
         }
         if (free_slots_.empty()) {
@@ -488,11 +504,7 @@ bool DiskKVStore::read_page(const DiskKVIdentity& id, std::span<std::byte> desti
                         (!options_.verify_crc || crc32(destination) == crc);
     std::lock_guard lock(mutex_);
     --readers_[slot];
-    if (intact) {
-        header(slot).last_used = ++clock_;
-        lru_touch_locked(slot, clock_);
-        index_dirty_ = true;
-    }
+    if (intact) { stamp_locked(slot); }
     return intact;
 }
 
@@ -514,11 +526,7 @@ bool DiskKVStore::claim_intact(const ReadClaim& claim,
 void DiskKVStore::release_read(const ReadClaim& claim, bool intact) {
     std::lock_guard lock(mutex_);
     --readers_[claim.slot];
-    if (intact) {
-        header(claim.slot).last_used = ++clock_;
-        lru_touch_locked(claim.slot, clock_);
-        index_dirty_ = true;
-    }
+    if (intact) { stamp_locked(claim.slot); }
 }
 
 bool DiskKVStore::contains(const DiskKVIdentity& id) const {
@@ -530,9 +538,7 @@ bool DiskKVStore::touch(const DiskKVIdentity& id) {
     std::lock_guard lock(mutex_);
     const auto found = index_.find(id);
     if (found == index_.end()) { return false; }
-    header(found->second).last_used = ++clock_;
-    lru_touch_locked(found->second, clock_);
-    index_dirty_ = true;
+    stamp_locked(found->second);
     return true;
 }
 

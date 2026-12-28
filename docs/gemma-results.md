@@ -6,6 +6,8 @@ Check the measurement setup and numerical tests.
 
 ## Measurements
 
+For the current release in its default settings, see [Gemma 4 on each GPU](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#gemma-4).
+
 An RTX 3090 (24 GB) at its 350 W power limit, CUDA 12.8; three repetitions each; `ninfer_bench`
 over a 65,536-token slice of the perplexity corpus (its first stream, NInfer source text, tokenized
 for Gemma) against `llama-bench` (llama.cpp `23b0202`, `-fa 1 -ngl 99`) on the same GGUF. Prefill is

@@ -64,6 +64,8 @@ public:
         // Total budget, split 65/25/10 across main/backend/state (85/15 without a backend).
         std::size_t capacity_bytes = 0;
         bool verify_crc            = true;
+        // The stores only read their files (DiskKVStore::Options::read_only).
+        bool read_only = false;
         // Restore consecutive pages through DirectStorage (Windows builds with
         // NINFER_DIRECTSTORAGE); a failed batch falls back to mapped reads.
         bool direct_storage = false;
