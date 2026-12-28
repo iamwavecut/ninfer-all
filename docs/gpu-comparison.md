@@ -56,7 +56,7 @@ One row names another format in its first cell.
 
 All speeds are decoded tokens a second with the weights on the GPU. After 64,000 input tokens the fastest file was
 Qwen4-35B-A3B · GSQ-RCO IQ2_S on both cards: 599 tokens/s on the RTX 5090 and 440 on the RTX 4090.
-The fastest row on any card is Muse Glimmer 1.5 30B on the RTX PRO 6000: 803 tokens/s on the code request.
+The fastest row on any card is Muse Glimmer 1.5 30B on the RTX PRO 6000: 908 tokens/s on the code request.
 Changing the weight format changes the answers. These speeds do not rank model quality.
 
 ## Compare GPUs
@@ -66,7 +66,7 @@ Changing the weight format changes the answers. These speeds do not rank model q
 The chart shows the fastest row of each card in the tables below, so the RTX 5080 keeps the experts of Qwen4 and Inkling in RAM.
 The Tesla P40 runs Qwen3.8 without drafts.
 Over these four models and four requests, without the answers marked †, the RTX 5090 decoded 1.52–2.35 times as fast as the RTX 3090,
-and the RTX PRO 6000 0.90–1.22 times as fast as the RTX 5090.
+and the RTX PRO 6000 1.00–1.39 times as fast as the RTX 5090.
 Results describe whole hosts. The driver, the CPU, the load of other tenants and the generated text can differ between rows.
 
 ## Qwen4-35B-A3B
@@ -92,15 +92,15 @@ the choice [for quality](https://iamwavecut.github.io/ninfer-all/docs/qwen4-vali
 | RTX 5080 | disk | 15,457 MiB | 0.47 s | 0.97 s | 6.55 s | 8,300 | 9,800 | 219 | 219 | 208 | 181 |
 | RTX 5090 | GPU | 28,086 MiB | 0.08 s | 0.45 s | 3.45 s | 18,200 | 18,700 | 574 | 588 | 598 | 545 |
 | RTX 5090 | disk | 23,426 MiB | 0.12 s | 0.51 s | 3.97 s | 15,900 | 16,200 | 281 | 300 | 286 | 274 |
-| RTX PRO 6000 | GPU | 28,063 MiB | 0.09 s | 0.41 s | 3.48 s | 19,700 | 18,500 | 699 | 534 | 574 | 521 |
-| RTX PRO 6000 | disk | 50,419 MiB | 0.11 s | 0.51 s | 4.31 s | 15,900 | 14,900 | 302 | 291 | 296 | 274 |
+| RTX PRO 6000 | GPU | 28,064 MiB | 0.08 s | 0.39 s | 3.07 s | 20,800 | 21,000 | 796 | 599 | 636 | 591 |
+| RTX PRO 6000 | disk | 50,418 MiB | 0.10 s | 0.46 s | 3.68 s | 17,700 | 17,500 | 343 | 334 | 337 | 312 |
 
 Answers that ended before their limit: 64K/1K after 966–1,021 tokens in 6 of 14 rows.
 
 For Qwen4 with experts on disk, the server picks no drafts, so these rows compare plain decoding with the drafts of the other rows.
 They were 32–57% slower than the fastest placement on the same card. The disk is only a part of that difference. With `--spec mtp --draft-tokens 6 --draft-min-p 0.9`, the RTX 3090 decoded the four Qwen4 requests from disk at 256, 253, 263 and 224 tokens/s, with the same answers.
 
-On the RTX PRO 6000 with `--max-context 1048576`, a prompt of 1,003,258 tokens took 77.9 s. The answer then came at 340 tokens/s.
+On an RTX PRO 6000 Server Edition with `--max-context 1048576`, a prompt of 1,003,258 tokens took 77.9 s. The answer then came at 340 tokens/s.
 
 The n-gram table must be in memory for these speeds. In a test on an RTX 5090 whose drive took 0.4 ms for a random read, the same
 answer came at 322 tokens/s with a cold table and at 655 after a pass that read every row it needs. The server
@@ -122,8 +122,8 @@ answer came at 322 tokens/s with a cold table and at 655 after a pass that read 
 | RTX 5080 | disk | 15,456 MiB | 0.23 s | 0.76 s | 5.91 s | 10,800 | 10,900 | 261 | 258 | 248 | 220 |
 | RTX 5090 | GPU | 21,248 MiB | 0.09 s | 0.43 s | 3.42 s | 18,800 | 18,900 | 711 | 646 | 658 | 599 |
 | RTX 5090 | disk | 20,276 MiB | 0.10 s | 0.47 s | 3.67 s | 17,400 | 17,600 | 311 | 324 | 324 | 310 |
-| RTX PRO 6000 | GPU | 21,229 MiB | 0.09 s | 0.41 s | 3.39 s | 19,700 | 19,000 | 571 | 586 | 604 | 532 |
-| RTX PRO 6000 | disk | 50,567 MiB | 0.10 s | 0.47 s | 4.01 s | 17,500 | 16,100 | 315 | 303 | 307 | 287 |
+| RTX PRO 6000 | GPU | 21,230 MiB | 0.08 s | 0.39 s | 3.14 s | 20,800 | 20,600 | 660 | 665 | 673 | 592 |
+| RTX PRO 6000 | disk | 50,566 MiB | 0.09 s | 0.43 s | 3.41 s | 18,700 | 18,900 | 358 | 348 | 350 | 327 |
 
 Answers that ended before their limit: 64K/1K after 1,003 tokens in 1 of 12 rows.
 
@@ -148,8 +148,8 @@ With experts on disk and no drafts, decoding was 34–56% slower. The file also 
 | RTX 5080 | disk | 15,332 MiB | 0.52 s | 1.66 s | 13.9 s | 5,000 | 4,600 | 32 | 43 | 39 | 36 |
 | RTX 5090 | GPU | 19,222 MiB | 0.13 s | 0.77 s | 6.90 s | 10,700 | 9,200 | 364 | 325 | 326 | 280 |
 | RTX 5090 | disk | 20,572 MiB | 0.14 s | 0.78 s | 6.93 s | 10,600 | 9,200 | 337 | 302 | 335 | 254 |
-| RTX PRO 6000 | GPU | 19,269 MiB | 0.13 s | 0.77 s | 6.63 s | 10,800 | 9,600 | 340 | 439† | 292 | 252 |
-| RTX PRO 6000 | disk | 20,615 MiB | 0.14 s | 0.80 s | 6.76 s | 10,300 | 9,400 | 327 | 418† | 268 | 236 |
+| RTX PRO 6000 | GPU | 19,268 MiB | 0.12 s | 0.68 s | 5.86 s | 12,100 | 10,800 | 392 | 495† | 326 | 281 |
+| RTX PRO 6000 | disk | 20,616 MiB | 0.12 s | 0.69 s | 5.95 s | 11,900 | 10,700 | 364 | 463† | 297 | 262 |
 
 † A quarter or more of this answer repeats earlier text, and drafts fit such text better. Do not compare this rate with other cards.
 
@@ -170,7 +170,7 @@ part of the experts in GPU memory. On that card, experts on disk cut the code re
 | RTX 4090 | 23,034 MiB | 0.26 s | 2.06 s | 20.7 s | 3,900 | 3,100 | 208 | 160 | 146 | 115 |
 | RTX 5080, `int8` KV | 14,898 MiB | 0.35 s | 2.82 s | 26.3 s | 2,900 | 2,400 | 152 | 135 | 169† | 115 |
 | RTX 5090 | 31,214 MiB | 0.21 s | 1.63 s | 16.8 s | 5,000 | 3,800 | 346 | 248 | 214 | 182 |
-| RTX PRO 6000 | 96,297 MiB | 0.20 s | 1.51 s | 14.8 s | 5,400 | 4,300 | 321 | 226 | 269† | 193 |
+| RTX PRO 6000 | 96,294 MiB | 0.19 s | 1.46 s | 14.2 s | 5,600 | 4,500 | 359 | 249 | 297† | 211 |
 
 † A quarter or more of this answer repeats earlier text, and drafts fit such text better. Do not compare this rate with other cards.
 
@@ -184,7 +184,7 @@ part of the experts in GPU memory. On that card, experts on disk cut the code re
 | RTX 3090 | 23,050 MiB | 0.92 s | 4.99 s | 49.0 s | 1,600 | 1,300 | 123 | 108 | 109 | 82 |
 | RTX 4090 | 23,012 MiB | 0.43 s | 2.98 s | 28.1 s | 2,700 | 2,300 | 127 | 133 | 125 | 99 |
 | RTX 5090 | 31,064 MiB | 0.31 s | 1.67 s | 16.5 s | 4,900 | 3,900 | 230 | 237 | 222 | 167 |
-| RTX PRO 6000 | 96,205 MiB | 0.27 s | 1.69 s | 15.9 s | 4,800 | 4,000 | 253 | 212 | 193 | 149 |
+| RTX PRO 6000 | 96,202 MiB | 0.25 s | 1.56 s | 14.6 s | 5,200 | 4,400 | 228 | 236 | 221 | 169 |
 
 On Ampere and newer cards the server picks five DFlash2 drafts for both files. Where that drafter does not fit beside 65,536 tokens, it takes
 three MTP drafts: for IQ3_S on the RTX 5080 and for the official file on the RTX 3090 and RTX 4090. On the Tesla V100 it picks MTP for IQ3_S and
@@ -205,7 +205,7 @@ exception from the methodology's rule that such formats stay out of these tables
 | RTX 4090 | 23,048 MiB | 0.20 s | 1.73 s | 18.7 s | 4,700 | 3,400 | 214 | 201 | 228 | 161 |
 | RTX 5080 | 14,828 MiB | 0.28 s | 2.35 s | 26.0 s | 3,500 | 2,500 | 304 | 220 | 240 | 157 |
 | RTX 5090 | 31,172 MiB | 0.15 s | 1.32 s | 14.7 s | 6,100 | 4,400 | 387 | 369 | 339 | 249 |
-| RTX PRO 6000 | 96,279 MiB | 0.15 s | 1.21 s | 12.8 s | 6,700 | 5,000 | 408 | 355 | 344 | 238 |
+| RTX PRO 6000 | 96,274 MiB | 0.14 s | 1.20 s | 12.5 s | 6,800 | 5,200 | 451 | 390 | 366 | 262 |
 
 ### Ternary Bonsai 2 27B
 
@@ -218,7 +218,7 @@ exception from the methodology's rule that such formats stay out of these tables
 | RTX 4090 | 22,988 MiB | 0.17 s | 1.33 s | 15.0 s | 6,100 | 4,300 | 293 | 236 | 220 | 204† |
 | RTX 5080 | 14,794 MiB | 0.22 s | 1.75 s | 20.6 s | 4,600 | 3,100 | 274 | 243 | 214 | 191† |
 | RTX 5090 | 31,062 MiB | 0.13 s | 1.05 s | 12.3 s | 7,700 | 5,300 | 435 | 361 | 335 | 321† |
-| RTX PRO 6000 | 96,207 MiB | 0.12 s | 0.94 s | 10.5 s | 8,600 | 6,100 | 419 | 501 | 304 | 287† |
+| RTX PRO 6000 | 96,204 MiB | 0.12 s | 0.96 s | 10.3 s | 8,500 | 6,300 | 488 | 350 | 338 | 317† |
 
 † A quarter or more of this answer repeats earlier text, and drafts fit such text better. Do not compare this rate with other cards.
 
@@ -244,8 +244,8 @@ On the RTX 5090, generation 2.5 answered the coding request at 387 tokens/s and 
 | RTX 5080 | disk | 15,284 MiB | 0.13 s | 0.62 s | 8.22 s | 13,100 | 7,800 | 169 | 232 | 240 | 149 |
 | RTX 5090 | GPU | 17,402 MiB | 0.06 s | 0.36 s | 4.45 s | 22,700 | 14,400 | 692 | 597 | 500 | 366 |
 | RTX 5090 | disk | 18,178 MiB | 0.06 s | 0.35 s | 4.51 s | 23,600 | 14,200 | 596 | 516 | 447 | 323 |
-| RTX PRO 6000 | GPU | 17,445 MiB | 0.06 s | 0.35 s | 3.96 s | 23,100 | 16,100 | 637 | 540 | 484 | 322 |
-| RTX PRO 6000 | disk | 18,253 MiB | 0.07 s | 0.35 s | 4.06 s | 23,300 | 15,700 | 560 | 466 | 426 | 310 |
+| RTX PRO 6000 | GPU | 17,446 MiB | 0.06 s | 0.33 s | 3.75 s | 24,800 | 17,100 | 723 | 608 | 538 | 358 |
+| RTX PRO 6000 | disk | 18,254 MiB | 0.06 s | 0.33 s | 3.80 s | 25,100 | 16,800 | 626 | 523 | 480 | 343 |
 
 Answers that ended before their limit: 1K/8K after 2,513–3,206 tokens; 8K/1K after 903–991 tokens; 64K/1K after 884–1,007 tokens.
 
@@ -259,7 +259,7 @@ Answers that ended before their limit: 1K/8K after 2,513–3,206 tokens; 8K/1K a
 | RTX 3090 | 23,376 MiB | 0.70 s | 5.28 s | 61.8 s | 1,500 | 1,000 | 123 | 90 | 75 | 42 |
 | RTX 4090 | 23,534 MiB | 0.39 s | 2.51 s | 27.5 s | 3,300 | 2,300 | 169 | 123 | 107 | 68 |
 | RTX 5090 | 24,454 MiB | 0.25 s | 1.83 s | 23.0 s | 4,500 | 2,800 | 272 | 187 | 167 | 103 |
-| RTX PRO 6000 | 24,527 MiB | 0.25 s | 1.69 s | 20.0 s | 4,800 | 3,200 | 243 | 173 | 159 | 94 |
+| RTX PRO 6000 | 24,528 MiB | 0.24 s | 1.64 s | 19.6 s | 5,000 | 3,300 | 270 | 192 | 176 | 100 |
 
 Answers that ended before their limit: 1K/8K after 2,535–3,168 tokens; 8K/1K after 872–917 tokens; 64K/1K after 861–925 tokens.
 
@@ -284,8 +284,8 @@ row loses its drafts and decodes at 41, 41, 40 and 32 tokens/s.
 | RTX 5080 | disk | 15,408 MiB | 0.67 s | 0.92 s | 8.90 s | 8,800 | 7,200 | 18 | 13 | 19 | 15 |
 | RTX 5090 | GPU | 27,308 MiB | 0.06 s | 0.39 s | 4.62 s | 20,800 | 13,800 | 455 | 447 | 406 | 268 |
 | RTX 5090 | disk | 28,568 MiB | 0.07 s | 0.37 s | 4.66 s | 21,800 | 13,700 | 292 | 293 | 269 | 211 |
-| RTX PRO 6000 | GPU | 27,353 MiB | 0.07 s | 0.38 s | 4.06 s | 21,200 | 15,800 | 391 | 403 | 381 | 235 |
-| RTX PRO 6000 | disk | 28,625 MiB | 0.07 s | 0.54 s | 4.25 s | 15,100 | 15,100 | 269 | 277 | 266 | 193 |
+| RTX PRO 6000 | GPU | 27,354 MiB | 0.06 s | 0.35 s | 4.03 s | 23,400 | 15,900 | 457 | 460 | 426 | 261 |
+| RTX PRO 6000 | disk | 28,626 MiB | 0.06 s | 0.35 s | 4.15 s | 23,100 | 15,400 | 298 | 307 | 295 | 212 |
 
 Answers that ended before their limit: 1K/8K after 6,531–8,051 tokens in 6 of 12 rows.
 
@@ -303,7 +303,7 @@ On the RTX 5080 it fell from 200 to 18 tokens/s on the code request, so keep the
 | RTX 3090 | 19,328 MiB | 0.94 s | 6.55 s | 54.4 s | 1,200 | 1,200 | 246 | 102 | 97 | 71 |
 | RTX 4090 | 19,476 MiB | 0.46 s | 3.27 s | 26.8 s | 2,500 | 2,400 | 349 | 131 | 135 | 109 |
 | RTX 5090 | 19,634 MiB | 0.14 s | 0.90 s | 8.39 s | 9,000 | 7,600 | 541 | 219 | 222 | 169 |
-| RTX PRO 6000 | 19,683 MiB | 0.13 s | 0.75 s | 6.79 s | 10,800 | 9,400 | 803 | 204 | 216 | 132 |
+| RTX PRO 6000 | 19,684 MiB | 0.11 s | 0.73 s | 6.80 s | 11,200 | 9,400 | 908 | 225 | 237 | 143 |
 
 The file is larger than the memory of the RTX 5080. For 16 GB, see the [IQ3_XXS file](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html).
 
@@ -320,17 +320,17 @@ showed a thermal limit. **Usable threads** and **RAM** are what the server could
 | RTX 4090 | 24 | 450 | 4.0 x16 | AMD Ryzen Threadripper PRO 3975WX | 12 | 93 | 595.112.13 |
 | RTX 5080 | 16 | 360 | 5.0 x16 | Intel Core Ultra 5 250KF Plus | 17 | 62 | 595.91.07 |
 | RTX 5090 | 32 | 600 | 5.0 x16 | AMD EPYC 9115 | 12 | 62 | 580.178.04 |
-| RTX PRO 6000 | 96 | 600 | 5.0 x16 | AMD EPYC 9355 | 14 | 234 | 595.112.07 |
+| RTX PRO 6000 | 96 | 600 | 5.0 x16 | AMD EPYC 9174F | 32 | 251 | 595.112.07 |
 
-The RTX PRO 6000 is the Blackwell Server Edition. The Tesla V100 is the 32 GB SXM2 board, and both Tesla cards have ECC enabled.
+The RTX PRO 6000 is the Blackwell Workstation Edition. The Tesla V100 is the 32 GB SXM2 board, and both Tesla cards have ECC enabled.
 The RTX 3090 and RTX 5090 are boards with a higher default limit than the 350 W and 575 W of the reference cards.
 
-The RTX 4090 and RTX PRO 6000 were parts of machines that other tenants also used. The load average there was 6–14 of 64 threads
-and 8–17 of 128, our server included. The Tesla hosts were parts of machines too, with a load of at most 12.
+The RTX 4090 was part of a machine that other tenants also used. The load average there was 6–14 of 64 threads,
+our server included. The Tesla hosts were parts of machines too, with a load of at most 12.
 On a whole RTX 4090 machine, Bonsai 2.5 and Gemma 4 26B-A4B decoded within 1% of the rows here.
 
 The two requests of 1,024 input tokens show how steady the first token is. In most rows, their times differ by at most 14%.
-The exceptions are Gemma 4 31B, by up to 1.76 times on the RTX 5090, and Inkling 2 with experts on disk on the RTX 5080, by 1.53 times.
+The exceptions are Gemma 4 31B, by up to 1.87 times on the RTX PRO 6000, and Inkling 2 with experts on disk on the RTX 5080, by 1.53 times.
 The tables show the first token of the coding request.
 
 ## Reproduce the comparison
