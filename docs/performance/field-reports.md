@@ -37,6 +37,9 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 5090, 32 GB | Linux | Mistral 5 Nano Preview MXFP4 | experts in host memory, four 262,144-token sequences: prompts to 128K with and without MTP 2, concurrent sessions, a coding eval | [RTX 5090: Mistral 5 Nano](#rtx-5090-mistral-5-nano-with-host-experts) |
 | RTX PRO 6000 Blackwell Workstation Edition, 96 GB | Windows 11, WSL2 | Mistral 5 Nano Uncensored MXFP4 | per-slot and paired CUDA graphs, two concurrent requests and a million-token prompt | [Mistral 5 Nano on RTX PRO 6000](#mistral-5-nano-on-rtx-pro-6000) |
 | RTX 3090, 24 GB | not given | DeepSeek-V4.1-Flash 1214 Q2_K-Fast | host experts and DSpark: no loop adapter, 0xMagnus's, early exit, Jason Titus's | [RTX 3090: DeepSeek-V4.1 loop adapters](#rtx-3090-deepseek-v41-loop-adapters) |
+| GTX 1080, 8 GB | Linux | Neutrino-2 | code, tool calls and an image at 130 W with DSpark | [GTX 1080](#neutrino-2-on-a-gtx-1080) |
+| RTX 3090, 24 GB, two | not given | Mistral 5 Flash 422B-A24B | IQ3_XXS with host experts and MXFP4 with disk experts | [Two RTX 3090 cards](#mistral-5-flash-on-two-rtx-3090-cards) |
+| RTX 4090, 24 GB | Windows 11 | Mistral 5 Nano OrbitQuant STQ 3-bit | 1,598 messages with and without images, a 32-item suite and retrieval at 480K | [RTX 4090 with DDR4](#mistral-5-nano-on-an-rtx-4090-with-ddr4) |
 
 ## RTX 5070 Ti, Windows 11
 
@@ -529,6 +532,22 @@ things that do not exist got a made-up answer in 23 of 197 samples on `758baa4`,
 `8b736a7` and, on 15 December, 29 of 198 on `beb43bf` and 30 of 200 on `f657014`: no difference
 between the releases (Fisher p = 0.46 and 1.0). The reporter's agent benchmark passed 44 of 44 public
 and 42 of 44 sealed tasks on `f657014`, 43 and 42 before.
+
+In [#1246](https://github.com/iamwavecut/ninfer-all/issues/1246), @Vidub2001 repeated the same
+French writing request at temperature zero on the same `f657014` image. Six later starts gave
+186.9–189.3 tok/s with 989 of 4,020 drafts accepted (24.6%). The three faster starts above used
+host scatter up to 16 MiB. The reporter did not record acceptance on those starts.
+
+[Two requests per split](https://github.com/iamwavecut/ninfer-all/issues/1246#issuecomment-8150771531)
+gave the following results on `f657014`.
+
+| `--tensor-split` | Host scatter limit | Decode (tok/s) | Drafts accepted |
+|---|---:|---:|---:|
+| automatic | 8 MiB | 188.7, 188.8 | 24.6% |
+| `120,136` | 16 MiB | 188.1, 189.5 | 24.9–25.0% |
+| `121,135` | 8 MiB | 188.6, 188.7 | 24.6% |
+
+The 16 MiB route alone did not restore the earlier rate. The cause remains open.
 
 ## RTX 5060 Ti: Muse Glimmer on two cards
 
@@ -1225,6 +1244,80 @@ budget of 16,384 tokens:
 Six of the 147 questions differ, two in favour of the adapter and four against it: −1.4 points with a 95%
 interval of −4.6 to +1.9. In three of those four both columns used the whole thinking budget. The 294 long
 answers ran without errors.
+
+## Neutrino-2 on a GTX 1080
+
+[KGoldenboy](https://github.com/iamwavecut/ninfer-all/issues/1552) ran Neutrino-2 v4 with Vision
+and DSpark on a GTX 1080 Founders Edition (8 GB, `sm_61`). The host ran ArcoLinux with driver
+580.196.11, an i7-6700K and 31 GiB of RAM. The card had a 130 W limit.
+The reporter measured 84–89 °C before replacing the thermal paste.
+The release was [2026-12-27.17](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-27.17)
+(`75efa7a`, CUDA 12.9).
+
+```bash
+ninfer-serve Neutrino-2-ninferall-v4.ninfer --model-id neutrino-2 --max-context 32768 --vision
+```
+
+The first start took 119.4 s, including 109 s to calibrate 204 routes. The card used
+7,755 MiB at idle and 7,783 MiB at peak. This calibration applies to the 130 W limit.
+The binary has no built-in profile for this card.
+
+The requests used low reasoning effort, temperature zero and seed 42.
+
+| Task | Prompt / output tokens | First token (s) | Prefill (tok/s) | Decode (tok/s) | DSpark accepted |
+|---|---:|---:|---:|---:|---:|
+| Merge intervals | 118 / 201 | 1.66 | 75.8 | 33.7 | 132/176 |
+| Multi-turn tool call | 152 / 97 | 2.09 | 76.3 | 33.3 | 63/82 |
+| Read text and a chart from a 640 × 360 image | 200 / 160 | 2.87 | 72.8–77.3 | 29.8 | 98/149 |
+
+The code passed the unit tests. The tool call matched the expected JSON.
+The model read the code and all three bar values correctly.
+
+## Mistral 5 Flash on two RTX 3090 cards
+
+[acon96](https://github.com/iamwavecut/ninfer-all/issues/1221#issuecomment-8159642992)
+ran Mistral 5 Flash 422B-A24B on two RTX 3090 cards with 256 GB of system RAM.
+The IQ3_XXS conversion from GGUF occupied about 170 GB. The experts stayed in host memory.
+The reporter used `compare_contexts.py` without drafts and gave medians.
+
+| Prompt tokens | Prefill (tok/s) | Decode (tok/s) |
+|---:|---:|---:|
+| 512 | 229.7 | 28.2 |
+| 32,768 | 1,089.6 | 27.9 |
+
+The 260 GB MXFP4 artifact with Vision and MTP gave 12 tok/s prefill and 7 tok/s decode
+with disk experts. The report gives no prompt length or draft settings for this run.
+The two runs differ in both weight format and expert placement.
+
+## Mistral 5 Nano on an RTX 4090 with DDR4
+
+[ppgsew](https://github.com/iamwavecut/ninfer-all/issues/1574) ran the
+[OrbitQuant STQ 3-bit model](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-OrbitQuant-STQ-3bit-NInfer-all)
+on an RTX 4090 with 96 GiB of DDR4-3200. The host ran Windows 11 with hardware GPU scheduling
+and NInfer-all [2026-12-28.13](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-28.13)
+(`3673d92`, CUDA 13.4).
+
+The 262K window used FP8 KV and Vision. The server took 12.4 s to load with a 15,558 MiB expert cache.
+The reporter used a 1,598-message conversation at temperature 1 and `xhigh` reasoning effort.
+The repeat times are medians of three runs.
+
+| Input | New / cached tokens on first run | First run (s) | Prefill (tok/s) | Repeat (s) | Repeat decode (tok/s) |
+|---|---:|---:|---:|---:|---:|
+| Text | 135,504 / 0 | 17.17 | 8,428.2 | 0.86 | 108.9 |
+| Five WebP images | 113,848 / 26,806 | 21.67 | 5,532.3 | 0.95 | 98.3 |
+
+With `--fast-prefill` and `--wddm-evictable-budget` together, the first text run took 16.59 s
+and the image run took 22.08 s. Repeats took 0.86 and 0.94 s. The startup log reported
+1,008 MiB over the WDDM budget. Free VRAM fell to 548 MiB.
+
+With a 64K window, Vision off, temperature zero and low reasoning effort, a 4,281-token prompt
+took 1.2 s to the first token. The 256-token answer ran at 125.5 tok/s, with 130 of 189 drafts
+accepted. The host differs from the Threadripper reference system in more than memory speed.
+
+The reporter's own suite passed 32 of 32 items at temperature 1, including tool calls, code,
+images and long prompts. The model generated 19,729 tokens in 228.8 s across the suite.
+With a 1,048,576-token window and Vision, it found the requested text in 480,049 tokens in
+63.25 s. Short replies after that test ran at 142.8–163.0 tok/s.
 
 ## Send a report
 
