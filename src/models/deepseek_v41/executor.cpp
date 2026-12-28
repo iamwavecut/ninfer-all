@@ -1689,12 +1689,37 @@ struct Executor::Impl {
     // What the experts of STQ banks take from the workspace of a call of `t` tokens and `pairs`
     // pairs, 0 without any.
     [[nodiscard]] std::size_t stq_expert_scratch(int t, int pairs) const {
-        const auto any = [](const std::vector<LayerPlan>& list) {
-            return std::any_of(list.begin(), list.end(),
-                               [](const LayerPlan& p) { return p.stq_experts(); });
+        int most           = 0;
+        const auto look_in = [&](const std::vector<LayerPlan>& list) {
+            for (const LayerPlan& p : list) {
+                if (p.stq_experts()) { most = std::max(most, p.experts); }
+            }
         };
-        if (!any(layers) && !(drafter && any(drafter->layers))) { return 0; }
-        return round_up(models::StqExperts::scratch_bytes(hidden, width, t, pairs), kAlign);
+        look_in(layers);
+        if (drafter) { look_in(drafter->layers); }
+        if (most == 0) { return 0; }
+        return round_up(models::StqExperts::scratch_bytes(hidden, width, t, pairs, most), kAlign);
+    }
+
+    // Whether device `rank` runs its STQ experts of a call of t tokens as a decode call.
+    [[nodiscard]] bool stq_decodes(const LayerPlan& p, std::size_t rank, int t) const {
+        return p.stq_experts() && p.stq_banks.at(rank).decodes(hidden, width, t, p.top_k);
+    }
+
+    // Such a call over the tables of n experts, `scale` the guard's factors.
+    [[nodiscard]] models::StqExperts::DecodeCall stq_decode_call(const LayerPlan& p,
+                                                                 const void* const* tables, int n,
+                                                                 int t, const float* scale) const {
+        return {.tables     = tables,
+                .experts    = n,
+                .width      = width,
+                .hidden     = hidden,
+                .tokens     = t,
+                .top_k      = p.top_k,
+                .activation = {.kind            = ops::StqActivation::Kind::ClampedSwigluBf16,
+                               .limit           = config.swiglu_limit,
+                               .scales          = scale,
+                               .pairs_per_scale = p.top_k}};
     }
 
     // Device experts: the tables of each expert's gate, up, gate_up and down rows.
@@ -3874,7 +3899,7 @@ struct Executor::Impl {
             auto scope                    = space.scope();
             const models::StqExperts& stq = p.stq_banks.at(rank);
             const models::StqExperts::Call call{tables, n, w, hidden, routing, max_active, pairs};
-            void* scratch = take(models::StqExperts::scratch_bytes(hidden, w, t, pairs));
+            void* scratch = take(models::StqExperts::scratch_bytes(hidden, w, t, pairs, n));
             stq.gate_up_rows(call, xb, k, gu, scratch, on);
             kernels::clamped_swiglu(gu, 2 * w, pairs, w, config.swiglu_limit, scale, k, middle, w,
                                     on, false);
@@ -4028,8 +4053,11 @@ struct Executor::Impl {
         auto* mine      = static_cast<std::int32_t*>(take(std::size_t(pairs) * 4));
         void* routing_space = take(gguf::moe_routing_bytes(n, pairs));
         const bool vector   = vector_call(p, t);
+        const bool decodes  = stq_decodes(p, rank, t);
         gguf::MoeRouting routing;
-        if (vector && pairs <= 64 && n <= 512) {
+        if (decodes) {
+            gguf::moe_local_experts(ids, pairs, int(range.first), int(range.second), mine, on);
+        } else if (vector && pairs <= 64 && n <= 512) {
             routing = gguf::moe_local_sort_vector(ids, pairs, int(range.first), int(range.second),
                                                   mine, routing_space, on);
         } else {
@@ -4060,6 +4088,17 @@ struct Executor::Impl {
         const auto [gate_up_aligned, down_aligned] = delivered_aligned16(p, from);
         const gguf::MoeTable down{tables + 3 * n, p.down_row_bytes, hidden, w, down_aligned,
                                   options.nvfp4_a4};
+        if (decodes) {
+            const auto arrive = [&] {
+                if (call) { from.await(on); }
+            };
+            p.stq_banks.at(rank).decode(stq_decode_call(p, tables, n, t, scale), xb,
+                                        {.ids         = call ? call->cached_ids : mine,
+                                         .missing_ids = call ? call->missing_ids : nullptr,
+                                         .arrive      = arrive},
+                                        {.fixed = fixed, .weights = weights}, space, on);
+            return;
+        }
         const int max_active = std::max(1, std::min(pairs, n));
         auto* gu             = static_cast<float*>(take(std::size_t(pairs) * 2 * w * 4));
         if (vector) {
@@ -4267,8 +4306,10 @@ struct Executor::Impl {
             return;
         }
         void* routing_space = workspace->alloc_bytes(gguf::moe_routing_bytes(e, pairs)).data;
+        const bool decodes  = stq_decodes(p, 0, t);
         const gguf::MoeRouting routing =
-            gguf::moe_sort_routes(ids, pairs, e, routing_space, stream);
+            decodes ? gguf::MoeRouting{}
+                    : gguf::moe_sort_routes(ids, pairs, e, routing_space, stream);
         // A decode or verification call may leave misses to the CPU, which reads the quantized
         // activation, the route weights and the guard's factors.
         const bool cpu = cpu_experts && vector && t <= CpuExperts::kMaxTokens;
@@ -4292,12 +4333,29 @@ struct Executor::Impl {
         const gguf::MoeTable down{tables + 3 * e, p.down_row_bytes, hidden, w, down_aligned,
                                   options.nvfp4_a4};
         const int max_active = std::min(pairs, e);
-        auto* gu             = alloc<float>(std::size_t(pairs) * 2 * w);
-        auto* middle         = alloc<__nv_bfloat16>(std::size_t(pairs) * w);
         kernels::MoeCombineArgs combine;
         combine.y      = y;
         combine.tokens = t;
         combine.hidden = hidden;
+        if (decodes) {
+            auto* rows        = alloc<float>(std::size_t(pairs) * hidden);
+            const auto arrive = [&] {
+                shared(xq);
+                if (call) { delivery->await(stream); }
+            };
+            p.stq_banks.at(0).decode(stq_decode_call(p, tables, e, t, scale), xb,
+                                     {.ids         = call ? call->cached_ids : ids,
+                                      .missing_ids = call ? call->missing_ids : nullptr,
+                                      .arrive      = arrive},
+                                     {.rows = rows}, *workspace, stream);
+            combine.rows    = rows;
+            combine.weights = weights;
+            combine.top_k   = k;
+            kernels::moe_combine(combine, stream);
+            return;
+        }
+        auto* gu     = alloc<float>(std::size_t(pairs) * 2 * w);
+        auto* middle = alloc<__nv_bfloat16>(std::size_t(pairs) * w);
         if (vector) {
             const int chunk = gguf::moe_columns(t);
             void* act2 = workspace->alloc_bytes(gguf::vector_activation_bytes(w, pairs)).data;

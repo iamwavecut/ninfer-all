@@ -3,11 +3,11 @@
 #include "core/cpu_spin_pool.h"
 #include "core/expert_split.h"
 #include "core/qtype.h"
-#include "models/inkling2/situ.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
 // After the bridge, which brings the CUDA host definitions fixed_point.cuh's qualifiers need.
 #include "ops/common/fixed_point.cuh"
+#include "ops/common/situ.h"
 
 #include <algorithm>
 #include <bit>
@@ -152,7 +152,7 @@ ExpertCpuProducts::Done CpuExperts::compute(const Work& work) {
             const float g = ops::silu_detail::mul(job.gate[at + r], s);
             const float u = ops::silu_detail::mul(job.up[at + r], s);
             job.middle_bf16[at + r] =
-                ops::gguf_cpu_detail::float_to_bf16(situ(g, u, gate_cap_, up_cap_));
+                ops::gguf_cpu_detail::float_to_bf16(ops::situ(g, u, gate_cap_, up_cap_));
         }
         job.middle.quantize_bf16(j, job.middle_bf16.data() + at, 0, job.middle.groups());
     });

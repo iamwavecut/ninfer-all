@@ -5,7 +5,7 @@
 #include "core/paged_kv_view.h"
 #include "models/mistral5/kv_rows.h"
 #include "models/mistral5/weights.h"
-#include "ops/moe_experts/stq_rows.h"
+#include "ops/moe_experts/stq_products.h"
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -154,6 +154,13 @@ template <class G>
 void stq_experts(const StqExperts& bank, const void* const* table, int count, const int* ids,
                  const B* input, B* intermediate, B* products, void* workspace, int n, int routes,
                  cudaStream_t stream);
+// Whether a call of n tokens is a decode call (ops/moe_experts/stq_products.h).
+template <class G>
+bool stq_decodes(const StqExperts& bank, int n, int routes);
+template <class G>
+void stq_decode_experts(const StqExperts& bank, const void* const* table, int count,
+                        const ops::StqProductPairs& pairs, const B* input, B* products,
+                        void* workspace, int n, int routes, cudaStream_t stream);
 template <class G>
 std::size_t stq_workspace_bytes(const RpbhInput& up, const RpbhInput& down, int n, int routes);
 // The rows of the pairs whose expert lies in [first, last) from another rank's products.

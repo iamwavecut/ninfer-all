@@ -2117,7 +2117,14 @@ struct Core : Products {
                        const ExpertDelivery::Call& c, int count, const int* ids, const B* x,
                        B* intermediate, B* products, void* workspace, int n, cudaStream_t on) {
         const auto table = from.tables(l.bank);
-        if (staged(n)) {
+        if (staged(n) && l.stq() &&
+            kernels::stq_decodes<G>(stq_banks[r][std::size_t(l.bank)], n, routes)) {
+            kernels::stq_decode_experts<G>(stq_banks[r][std::size_t(l.bank)], table, count,
+                                           {.ids         = c.cached_ids,
+                                            .missing_ids = c.missing_ids,
+                                            .arrive      = [&] { from.await(on); }},
+                                           x, products, workspace, n, routes, on);
+        } else if (staged(n)) {
             const auto stage = [&](const int* which) {
                 if (l.stq()) {
                     products_of(l, r, table, count, which, x, intermediate, products, workspace, n,

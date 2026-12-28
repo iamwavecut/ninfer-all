@@ -940,7 +940,8 @@ struct Executor::Impl {
             return 0;
         }
         return round_up(models::StqExperts::scratch_bytes(hidden, int(config.moe_intermediate_size),
-                                                          t, t * int(config.top_k_experts)),
+                                                          t, t * int(config.top_k_experts),
+                                                          int(config.num_experts)),
                         kAlign);
     }
 
@@ -2577,6 +2578,26 @@ struct Executor::Impl {
             gguf::moe_matrix_activation(down, width, options.nvfp4_a4), routing, act, on);
     }
 
+    // Whether device `rank` runs its STQ experts of a call of t tokens as a decode call.
+    [[nodiscard]] bool stq_decodes(const LayerPlan& p, std::size_t rank, int t) const {
+        return p.stq && p.stq_banks.at(rank).decodes(hidden, int(config.moe_intermediate_size), t,
+                                                     int(config.top_k_experts));
+    }
+
+    [[nodiscard]] models::StqExperts::DecodeCall stq_decode_call(const void* const* tables, int t,
+                                                                 const float* pair_scale) const {
+        return {.tables     = tables,
+                .experts    = int(config.num_experts),
+                .width      = int(config.moe_intermediate_size),
+                .hidden     = hidden,
+                .tokens     = t,
+                .top_k      = int(config.top_k_experts),
+                .activation = {.kind     = ops::StqActivation::Kind::Situ,
+                               .limit    = config.gate_cap,
+                               .up_limit = config.up_cap,
+                               .scales   = pair_scale}};
+    }
+
     // The routed experts of a layer `p` in BF16, MXFP8 or STQ over the pairs of `routing`, on
     // device `rank`: FP32 [gate; up] rows `gu`, their SiTU middles, then each pair's FP32 product
     // row in `rows` ([pairs][hidden]).
@@ -2590,9 +2611,10 @@ struct Executor::Impl {
             auto scope                    = space.scope();
             const models::StqExperts& stq = p.stq_banks.at(rank);
             const models::StqExperts::Call call{tables, e, width, hidden, routing, max_active, pairs};
-            void* scratch =
-                space.alloc_bytes(models::StqExperts::scratch_bytes(hidden, width, pairs / k, pairs))
-                    .data;
+            void* scratch = space
+                                .alloc_bytes(models::StqExperts::scratch_bytes(hidden, width,
+                                                                               pairs / k, pairs, e))
+                                .data;
             stq.gate_up_rows(call, x, k, gu, scratch, on);
             situ(gu, pairs, pair_scale, middle, on);
             stq.down_rows(call, middle, rows, scratch, on);
@@ -2631,6 +2653,12 @@ struct Executor::Impl {
         auto* mine = static_cast<std::int32_t*>(space.alloc_bytes(std::size_t(pairs) * 4).data);
         gguf::moe_keep_experts(ids, pairs, static_cast<const std::int32_t*>(p.expert_held[rank].p), mine,
                                on);
+        if (stq_decodes(p, rank, t)) {
+            p.stq_banks.at(rank).decode(stq_decode_call(tables, t, pair_scale),
+                                        static_cast<const __nv_bfloat16*>(x), {.ids = mine},
+                                        {.fixed = fixed, .weights = weights}, space, on);
+            return;
+        }
         const gguf::MoeRouting routing = gguf::moe_sort_routes(
             mine, pairs, e, space.alloc_bytes(gguf::moe_routing_bytes(e, pairs)).data, on);
         const gguf::MoeTable gate_up{tables + 2 * e, p.gate_up_row_bytes, 2 * width, hidden,
@@ -3959,7 +3987,10 @@ struct Executor::Impl {
             experts_parallel(p, x, act, ids, weights, pair_scale, t, ra);
             return;
         }
-        if (!sorted) { routing = gguf::moe_sort_routes(ids, pairs, e, routing_space, stream); }
+        const bool decodes = stq_decodes(p, 0, t);
+        if (!sorted && !decodes) {
+            routing = gguf::moe_sort_routes(ids, pairs, e, routing_space, stream);
+        }
         const bool cpu = cpu_experts && t <= CpuExperts::kMaxTokens && vector;
         std::optional<ExpertDelivery::Call> call;
         if (delivery) {
@@ -4016,6 +4047,21 @@ struct Executor::Impl {
                 compute(routing);
             }
             ra.fixed = fixed;
+            return;
+        }
+        if (decodes) {
+            const auto arrive = [&] {
+                if (delivery) { delivery->await(stream); }
+            };
+            p.stq_banks.at(0).decode(stq_decode_call(tables, t, pair_scale), c.ffn_bf16,
+                                     {.ids         = call ? call->cached_ids : ids,
+                                      .missing_ids = call ? call->missing_ids : nullptr,
+                                      .arrive      = arrive},
+                                     {.rows = gu}, *workspace, stream);
+            ra.moe_rows    = gu;
+            ra.moe_weights = weights;
+            ra.top_k       = k;
+            combine_rows(c, gu, ra);
             return;
         }
         auto* middle = static_cast<__nv_bfloat16*>(
