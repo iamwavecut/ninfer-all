@@ -5,6 +5,8 @@
 #include "ops/linear_attention/gated_delta_net/common.cuh"
 
 #include <cuda_bf16.h>
+#include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <new>
@@ -56,6 +58,23 @@ cudaError_t launch_qk_inverse_norms(const __nv_bfloat16* q, const __nv_bfloat16*
 }
 
 } // namespace chunked
+
+// Cached per device index: a model split over several GPUs launches each layer on its own device.
+int multiprocessor_count() {
+    constexpr int kCachedDevices = 64;
+    static std::array<std::atomic<int>, kCachedDevices> cache{};
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    const bool cached = device >= 0 && device < kCachedDevices;
+    if (cached) {
+        const int known = cache[static_cast<std::size_t>(device)].load(std::memory_order_relaxed);
+        if (known > 0) { return known; }
+    }
+    int count = 0;
+    CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device));
+    if (cached) { cache[static_cast<std::size_t>(device)].store(count, std::memory_order_relaxed); }
+    return count;
+}
 
 std::size_t chunked_workspace_bytes(std::int32_t qk_heads, std::int32_t value_heads,
                                     std::int32_t tokens, bool normalize_qk) {

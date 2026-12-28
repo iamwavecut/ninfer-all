@@ -168,8 +168,8 @@ __device__ __forceinline__ void issue_load_u_f16(SmemTile<NStrip> u_view,
     constexpr int COPIES         = BT * COPIES_PER_ROW;
 #pragma unroll
     for (int copy = tid; copy < COPIES; copy += THREADS) {
-        const int row    = copy / COPIES_PER_ROW;
-        const int col8   = (copy - row * COPIES_PER_ROW) * 8;
+        const int row  = copy / COPIES_PER_ROW;
+        const int col8 = (copy - row * COPIES_PER_ROW) * 8;
         // Place rows (row & 4) != 0 in the upper 16 bytes (+4 floats) of the warp's
         // 32-byte uvd_smem slot so Phase C's 8-row LDS.32 hits all 32 banks with 0 conflicts.
         const int col_slot = col8 + (row & 4);
@@ -460,18 +460,20 @@ __launch_bounds__(kernel_dims<NStrip>::THREADS, kernel_dims<NStrip>::MIN_BLOCKS)
         // === Phase C: subtract FP16 U (staged in the warp's own uvd_smem slot) ===
 #pragma unroll
         for (int m_mm1 = 0; m_mm1 < M_TILES_MM1_PW; ++m_mm1) {
-            const int row_g0     = s_idx * BT_PER_WARP + m_mm1 * MMA_M + lane_g;
-            const int row_g1     = row_g0 + 8;
-            const int slot_col0  = warp_d_local + (row_g0 & 4);
-            const int slot_col1  = warp_d_local + (row_g1 & 4);
-            const auto* u_top_p  = reinterpret_cast<const __half*>(&U_view.at(row_g0, slot_col0)) + 2 * lane_t;
-            const auto* u_bot_p  = reinterpret_cast<const __half*>(&U_view.at(row_g1, slot_col1)) + 2 * lane_t;
-            const float2 u_top   = __half22float2(load_vec<__half2>(u_top_p));
-            const float2 u_bot   = __half22float2(load_vec<__half2>(u_bot_p));
-            vnew_frag[m_mm1][0]  = u_top.x - vnew_frag[m_mm1][0];
-            vnew_frag[m_mm1][1]  = u_top.y - vnew_frag[m_mm1][1];
-            vnew_frag[m_mm1][2]  = u_bot.x - vnew_frag[m_mm1][2];
-            vnew_frag[m_mm1][3]  = u_bot.y - vnew_frag[m_mm1][3];
+            const int row_g0    = s_idx * BT_PER_WARP + m_mm1 * MMA_M + lane_g;
+            const int row_g1    = row_g0 + 8;
+            const int slot_col0 = warp_d_local + (row_g0 & 4);
+            const int slot_col1 = warp_d_local + (row_g1 & 4);
+            const auto* u_top_p =
+                reinterpret_cast<const __half*>(&U_view.at(row_g0, slot_col0)) + 2 * lane_t;
+            const auto* u_bot_p =
+                reinterpret_cast<const __half*>(&U_view.at(row_g1, slot_col1)) + 2 * lane_t;
+            const float2 u_top  = __half22float2(load_vec<__half2>(u_top_p));
+            const float2 u_bot  = __half22float2(load_vec<__half2>(u_bot_p));
+            vnew_frag[m_mm1][0] = u_top.x - vnew_frag[m_mm1][0];
+            vnew_frag[m_mm1][1] = u_top.y - vnew_frag[m_mm1][1];
+            vnew_frag[m_mm1][2] = u_bot.x - vnew_frag[m_mm1][2];
+            vnew_frag[m_mm1][3] = u_bot.y - vnew_frag[m_mm1][3];
         }
         // Ensure all lanes finish reading FP16 U from the warp's uvd_smem slot before
         // Phase D overwrites the same slot with FP32 decayed v_new.
