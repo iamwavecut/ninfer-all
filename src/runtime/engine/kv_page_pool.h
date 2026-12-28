@@ -8,6 +8,7 @@
 // pages go back, its prefix to the store first, least recently used first, when a grant needs
 // them; and the head of the queue waits while the busy sequences' grants leave too few pages.
 
+#include "runtime/engine/cache_ranks.h"
 #include "runtime/engine/effective_thinking_budget.h"
 
 #include <algorithm>
@@ -33,11 +34,15 @@ namespace ninfer::runtime {
 template <class Executor, class Slots>
 [[nodiscard]] bool kv_pages_fit(const Executor& executor, const Slots& slots, std::uint32_t s,
                                 std::uint32_t tokens) {
-    std::uint64_t needed = executor.pages_for(s, tokens);
-    for (std::uint32_t i = 0; i < slots.size(); ++i) {
-        if (i != s && slots[i].request) { needed += executor.held_pages(i); }
+    for (std::size_t rank = 0; rank < CacheRank<Executor>::count(executor); ++rank) {
+        const CacheRank<Executor> caches{executor, rank};
+        std::uint64_t needed = caches.pages_for(s, tokens);
+        for (std::uint32_t i = 0; i < slots.size(); ++i) {
+            if (i != s && slots[i].request) { needed += caches.held_pages(i); }
+        }
+        if (needed > caches.pool_pages()) { return false; }
     }
-    return needed <= executor.kv_pool_pages();
+    return true;
 }
 
 // Grants `tokens` positions to sequence `s`, giving idle sequences' pages back least recently used

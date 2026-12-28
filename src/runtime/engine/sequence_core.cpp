@@ -1109,8 +1109,10 @@ struct SequenceCore<Instance>::Impl {
                                                     std::span<const ContextMediaMark> media,
                                                     std::uint32_t from) const {
         if (instance.model->expert_residency() == ExpertResidency::Device) { return at; }
-        return MessageCheckpoint::on_steps(at, frontiers, media, instance.executor->prompt_step(),
-                                           from);
+        const auto& executor = *instance.executor;
+        std::uint32_t step   = executor.prompt_step();
+        if constexpr (requires { executor.expert_step(); }) { step = executor.expert_step(); }
+        return MessageCheckpoint::on_steps(at, frontiers, media, step, from);
     }
 
     // Where the prompt departs furthest into what any sequence or stored image read (departure).
