@@ -100,6 +100,11 @@ struct StqMoeWeights {
     const void* const* gate_up_norms = nullptr;
     const void* const* down_norms    = nullptr;
     RpbhInput input, middle;
+    // The shared expert's STQ matrices, whole and on this device, for the decode form, which adds
+    // it as moe_experts_add_scaled does (moe_experts_stq_shared_supported); null elsewhere.
+    const Weight* shared_gate = nullptr;
+    const Weight* shared_up   = nullptr;
+    const Weight* shared_down = nullptr;
 };
 
 struct GgufExpertTable {
@@ -265,9 +270,15 @@ struct GgufMoeDecode {
     // Open ran the shared expert's gate and up on the side stream; begin runs its down rows.
     bool shared_begun = false;
     bool read_ahead   = false; // the call's GgufMoeSide::read_ahead
+    // STQ experts (ops/moe_experts/stq_decode.h): the call's state and the shared expert's gate.
+    void* stq               = nullptr;
+    const float* stq_shared = nullptr;
 };
 [[nodiscard]] bool moe_experts_gguf_decode_supported(const GgufMoeWeights& banks,
                                                      std::int32_t tokens);
+// Whether the decode form of these STQ experts also takes the shared expert of
+// StqMoeWeights::shared_gate, up and down; else the caller adds it (moe_experts_add_scaled).
+[[nodiscard]] bool moe_experts_stq_shared_supported(const GgufMoeWeights& banks);
 [[nodiscard]] std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t hidden,
                                                                   std::int32_t tokens, std::int32_t top = 0,
                                                                   bool rotated = false);

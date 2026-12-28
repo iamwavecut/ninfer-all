@@ -75,4 +75,11 @@ StqExpertPlan::StqExpertPlan(const StqBank& gate_up_bank, const StqBank& down_ba
                .middle        = middle};
 }
 
+void StqExpertPlan::share(const Weight& gate, const Weight& up, const Weight& down_rows) {
+    shared              = {gate, up, down_rows};
+    weights.shared_gate = &shared[0];
+    weights.shared_up   = &shared[1];
+    weights.shared_down = &shared[2];
+}
+
 } // namespace ninfer::models

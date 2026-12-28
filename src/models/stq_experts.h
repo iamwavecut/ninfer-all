@@ -17,6 +17,7 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -85,11 +86,15 @@ struct StqBank {
 struct StqExpertPlan {
     ops::StqExpertWidths gate_up, down;
     DeviceBuffer gate_up_norms, down_norms;
+    std::array<Weight, 3> shared; // gate, up, down
     ops::StqMoeWeights weights;
 
     // Builds the tables on the current device.
     StqExpertPlan(const StqBank& gate_up_bank, const StqBank& down_bank, const RpbhInput& input,
                   const RpbhInput& middle);
+    // The layer's shared expert, whose STQ matrices the decode calls add in the launches of the
+    // routed experts (ops::moe_experts_stq_shared_supported).
+    void share(const Weight& gate, const Weight& up, const Weight& down_rows);
     StqExpertPlan(const StqExpertPlan&)            = delete;
     StqExpertPlan& operator=(const StqExpertPlan&) = delete;
 };
