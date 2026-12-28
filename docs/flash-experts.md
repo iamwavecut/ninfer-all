@@ -471,6 +471,14 @@ on every driver, because the lanes are a branch beside the graph's wait: device 
 submitted there never finished. Latent experts read nothing ahead there and keep the copy engine
 ([Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html#run)).
 
+On native Linux, a CUDA Graph can also stall if its host worker needs a queue that the graph holds.
+When either [CUDA connection limit](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html#cuda-device-max-connections)
+(`CUDA_DEVICE_MAX_CONNECTIONS` or `CUDA_DEVICE_MAX_COPY_CONNECTIONS`) is set below eight,
+the engine uses mapped copies for these expert exchanges. The separate copy limit applies
+only to GPUs with compute capability 8.0 or higher. Ranks that share a service use mapped
+copies if any of them needs that path.
+The same rule applies to host and disk experts in other families that wait for copies inside a graph.
+
 ## The CPU share
 
 Requests that miss the expert cache give priority to experts with more token assignments.

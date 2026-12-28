@@ -985,7 +985,9 @@ struct Core : Products {
             // A graph that also takes rows to the matrices another device holds must not wait for
             // copies of the copy engine: over two RTX 4090 a decode round of Nano's after a prompt
             // of 57,000 tokens once waited for them forever.
-            transport.copy_kernel = copy_kernel_default(options.cuda_graphs, !holders.empty());
+            transport.copy_kernel = copy_kernel_default(
+                options.cuda_graphs, constrained_expert_copies(device.rank(rank).compute_capability()),
+                !holders.empty());
             replay_needs_driver   = !*transport.copy_kernel;
             const float dma_share   = options.expert_dma_share.value_or(0.F);
             if (!(dma_share >= 0 && dma_share <= 1) || options.expert_cpu_threads > 256) {

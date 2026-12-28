@@ -46,6 +46,21 @@ ninfer_add_test(ninfer_expert_delivery_test STANDALONE
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_expert_delivery.cu"
   LIBRARIES ninfer_core)
 
+# Check the graph copy policy before the process opens a CUDA device.
+foreach(mode limited copy normal)
+  add_test(NAME ninfer_expert_connections_${mode}_test
+    COMMAND ninfer_expert_delivery_test --connections ${mode})
+  set_tests_properties(ninfer_expert_connections_${mode}_test PROPERTIES
+    ENVIRONMENT_MODIFICATION "NINFER_MISS_COPY_KERNEL=unset:")
+endforeach()
+set_tests_properties(ninfer_expert_connections_limited_test PROPERTIES
+  ENVIRONMENT "CUDA_DEVICE_MAX_CONNECTIONS=2"
+  ENVIRONMENT_MODIFICATION "NINFER_MISS_COPY_KERNEL=unset:;CUDA_DEVICE_MAX_COPY_CONNECTIONS=unset:")
+set_tests_properties(ninfer_expert_connections_copy_test PROPERTIES
+  ENVIRONMENT "CUDA_DEVICE_MAX_CONNECTIONS=8;CUDA_DEVICE_MAX_COPY_CONNECTIONS=1")
+set_tests_properties(ninfer_expert_connections_normal_test PROPERTIES
+  ENVIRONMENT "CUDA_DEVICE_MAX_CONNECTIONS=8;CUDA_DEVICE_MAX_COPY_CONNECTIONS=8")
+
 ninfer_add_test(ninfer_vmm_graph_remap_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_vmm_graph_remap.cu"
   LIBRARIES ninfer_core CUDA::cuda_driver)

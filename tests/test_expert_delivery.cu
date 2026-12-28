@@ -36,7 +36,8 @@ ExpertDiskReads disk_reads;
 std::optional<bool> copy_kernel;
 
 // Whether a captured call's copies run in its graph.
-bool copies_in_graph() { return copy_kernel.value_or(copy_kernel_default(true)); }
+bool mapped_by_default = false;
+bool copies_in_graph() { return copy_kernel.value_or(mapped_by_default); }
 
 // Staging whose parts are smaller than an expert's blob, so eager calls take each part many times
 // within one blob, and a replayed call's lists of copies take turns in parts of half an expert.
@@ -1843,10 +1844,27 @@ int alignment(DeviceContext& device) {
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string(argv[1]) == "--connections") {
+        const std::string mode(argv[2]);
+        for (const int cc : {60, 75, 80, 120}) {
+            const bool mapped = serialized_copy_queue() || mode == "limited" ||
+                                (mode == "copy" && cc >= 80);
+            const bool constrained = constrained_expert_copies(cc);
+            if (constrained != mapped || copy_kernel_default(true, constrained) != mapped ||
+                copy_kernel_default(false, constrained) ||
+                !copy_kernel_default(true, constrained, true)) {
+                std::fprintf(stderr, "wrong expert copy policy for %s on sm_%d\n", argv[2], cc);
+                return 1;
+            }
+        }
+        return 0;
+    }
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count == 0) { return 77; }
     try {
         DeviceContext device(0);
+        const bool constrained = constrained_expert_copies(device);
+        mapped_by_default      = copy_kernel_default(true, constrained);
         if (argc == 2 && std::string(argv[1]) == "--admission-only") {
             return admission_boundaries(device);
         }
@@ -1858,19 +1876,15 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--no-ready-wait") {
             return failure_control(device, path, true);
         }
-        // Every scenario with the copy engine and with the copy kernel. Where copies queue behind
-        // one another (serialized_copy_queue) the graph replays' engine copies could wait for
-        // ever, so only the kernel runs; NINFER_MISS_COPY_KERNEL=0|1 runs only the copy it names.
+        // Exercise the default when queues are limited. Forcing the copy engine could hang.
         std::vector<std::optional<bool>> copies{false, true};
-        if (std::getenv("NINFER_MISS_COPY_KERNEL") != nullptr) {
+        if (std::getenv("NINFER_MISS_COPY_KERNEL") != nullptr || constrained) {
             copies = {std::nullopt};
-        } else if (serialized_copy_queue()) {
-            copies = {true};
         }
         int failures = 0;
         for (const auto copy : copies) {
             copy_kernel = copy;
-            std::printf("-- %s\n", !copy ? "copies as forced" : *copy ? "copy kernel" : "copy engine");
+            std::printf("-- %s\n", !copy ? "configured copies" : *copy ? "copy kernel" : "copy engine");
             failures += resident_preload(device, false, path);
             failures += preload_error(device, path);
             for (const std::uint64_t cache : {std::uint64_t{0}, std::uint64_t{6} << 20}) {

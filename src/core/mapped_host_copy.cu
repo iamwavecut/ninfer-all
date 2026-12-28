@@ -1,5 +1,6 @@
 #include "core/mapped_host_copy.h"
 
+#include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/device_launch.h"
 #include "core/device_poll.cuh"
@@ -207,12 +208,34 @@ void MappedHostBuffer::copy_to_device(void* destination, std::size_t bytes,
     copy_from_mapped(destination, source, bytes, stream);
 }
 
-bool copy_kernel_default(bool device_waits, bool branches) {
+bool constrained_expert_copies(int compute_capability) noexcept {
+    // At 1, 2 and 4 connections a replay waited for the service's copy event even on native
+    // Linux (RTX 2080 Ti). Keep the service off CUDA queues when the process requests fewer
+    // than CUDA's default eight connections. A team shares one policy across all its ranks.
+    const auto reduced = [](const char* name) {
+        const char* value = std::getenv(name);
+        if (value == nullptr) { return false; }
+        char* end = nullptr;
+        const long count = std::strtol(value, &end, 10);
+        return *end == '\0' && count > 0 && count < 8;
+    };
+    return serialized_copy_queue() || reduced("CUDA_DEVICE_MAX_CONNECTIONS") ||
+           (compute_capability >= 80 && reduced("CUDA_DEVICE_MAX_COPY_CONNECTIONS"));
+}
+
+bool constrained_expert_copies(const DeviceContext& device) {
+    for (std::size_t i = 0; i < device.size(); ++i) {
+        if (constrained_expert_copies(device.rank(i).compute_capability())) { return true; }
+    }
+    return false;
+}
+
+bool copy_kernel_default(bool device_waits, bool constrained, bool branches) {
     const char* value = std::getenv("NINFER_MISS_COPY_KERNEL");
     if (value != nullptr && (value[0] == '0' || value[0] == '1') && value[1] == '\0') {
         return value[0] == '1';
     }
-    return device_waits && (branches || serialized_copy_queue());
+    return device_waits && (branches || constrained);
 }
 
 cudaStream_t create_copy_stream() {

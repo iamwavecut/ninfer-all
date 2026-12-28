@@ -939,7 +939,8 @@ struct ExpertDelivery::Impl {
         CUDA_CHECK(cudaFuncSetAttribute(split_routes, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         int(max_experts * 4)));
         copy_kernel = options.device_waits &&
-                      options.copy_kernel.value_or(copy_kernel_default(options.device_waits));
+                      options.copy_kernel.value_or(copy_kernel_default(
+                          options.device_waits, constrained_expert_copies(rank.compute_capability())));
         copies      = create_copy_stream();
         try {
             rounds       = create_copy_stream();

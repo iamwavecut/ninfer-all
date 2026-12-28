@@ -34,7 +34,7 @@
 // narrow call after a wide one stages experts whose host bytes start 1, 4 and 0 bytes past a
 // 16-byte boundary, and each staged projection must hold its expert's bytes. A replayed call's
 // graph copies to the host after the call's wait, as a decode graph does: where a device's copies
-// queue behind one another (WDDM), a copy-engine service would wait behind that copy, so there
+// queue behind one another, a copy-engine service would wait behind that copy, so there
 // only the copy kernel runs. NINFER_MISS_COPY_KERNEL=0|1 runs only the copy it names. A service
 // whose calls read weights ahead (MissOptions::read_ahead) copies calls of up to
 // kReadAheadMissTokens tokens with the copy kernel and wider narrow calls with the copy engine:
@@ -1161,14 +1161,13 @@ int run() {
     // The copies a narrow call takes: the one the environment forces, else the copy kernel and,
     // where copies do not queue behind one another, the copy engine too.
     std::vector<std::optional<bool>> copies;
-    if (std::getenv("NINFER_MISS_COPY_KERNEL") != nullptr) {
+    if (std::getenv("NINFER_MISS_COPY_KERNEL") != nullptr || constrained_expert_copies(device)) {
         copies.push_back(std::nullopt);
     } else {
-        if (!serialized_copy_queue()) { copies.push_back(false); }
-        copies.push_back(true);
+        copies = {false, true};
     }
     for (const std::optional<bool> copy_kernel : copies) {
-        const std::string copy = !copy_kernel ? "copies as forced"
+        const std::string copy = !copy_kernel ? "configured copies"
                                  : *copy_kernel ? "copy kernel"
                                                 : "copy engine";
         for (const bool cpu : {false, true}) {
@@ -1212,7 +1211,7 @@ int run() {
     }
     // A service beside the weight read-ahead: the copy kernel up to kReadAheadMissTokens tokens,
     // the copy engine in the wider narrow calls, one kind after the other.
-    if (std::getenv("NINFER_MISS_COPY_KERNEL") == nullptr && !serialized_copy_queue()) {
+    if (std::getenv("NINFER_MISS_COPY_KERNEL") == nullptr && !constrained_expert_copies(device)) {
         const int narrow = int(kReadAheadMissTokens);
         for (const bool cpu : {false, true}) {
             const std::string label =

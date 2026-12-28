@@ -146,7 +146,7 @@ struct MissOptions {
     // copies queue behind one another (serialized_copy_queue), the service's copy-engine copies
     // would wait behind the copies a graph queued after a replayed layer's wait for them, and under
     // WDDM a copy kernel the service launched beside that wait never ran either (#357). Unset:
-    // NINFER_MISS_COPY_KERNEL=0|1 for A/B runs and diagnosis, else serialized_copy_queue() or
+    // NINFER_MISS_COPY_KERNEL=0|1 for A/B runs and diagnosis, else constrained_expert_copies() or
     // `read_ahead` (copy_kernel_default). Wide calls copy with the copy engine.
     std::optional<bool> copy_kernel;
     // The graphs of narrow calls up to kReadAheadMissTokens tokens read weights ahead on a lane
