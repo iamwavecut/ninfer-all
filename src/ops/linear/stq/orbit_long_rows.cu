@@ -123,7 +123,12 @@ std::size_t orbit_parts_bytes(std::int32_t k, std::int32_t columns) {
 bool orbit_quantize_parts(const __nv_bfloat16* x, const RpbhInput& basis, std::int32_t k,
                           std::int32_t columns, void* workspace, std::int8_t* codes, float* scales,
                           cudaStream_t stream) {
+    // A thread reads its cell's places and signs as vectors.
+    const auto aligned = [](const void* p, std::size_t to) {
+        return reinterpret_cast<std::uintptr_t>(p) % to == 0;
+    };
     if (workspace == nullptr || k <= kShortest || basis.levels != 0 || basis.block > kLongestPart ||
+        k % kValues != 0 || !aligned(basis.permutation, 16) || !aligned(basis.signs, 8) ||
         !rows_fit(k, columns, current_device_multiprocessors(1))) {
         return false;
     }

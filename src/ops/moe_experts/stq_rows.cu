@@ -144,10 +144,9 @@ using CallOf = std::conditional_t<kBits == kAny, AnyCall, Call>;
 constexpr int kPairs = 4;
 using Partial        = int[kWarps][kPairs][kTile];
 
-// How few_pairs decodes a tile. OrbitQuant's WarpWindow adds the halves of the hashes on tensor
-// cores, its LaneWindow lets every lane decode on its own. From sm_80 on the lanes are the faster
-// ones except at 4 bits: an RTX 4090 takes 6 to 14 % less time at 4 to 64 tokens (2 % at 2 bits).
-// Turing is faster with its tensor cores; older cards have none and decode by lane either way.
+// How few_pairs decodes a tile (narrow_tiles.cuh): the halves of the hashes added on tensor cores,
+// or every lane on its own. From sm_80 on the lanes are the faster ones except at 4 bits, Turing is
+// faster with its tensor cores, and older cards have none and decode by lane either way.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 template <int kBits>
 using FewPairsWindow = detail::NarrowWindow<kBits, true>;

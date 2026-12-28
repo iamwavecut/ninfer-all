@@ -15,6 +15,7 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_swiglu.h"
+#include "ops/common/device_multiprocessors.h"
 #include "ops/linear/stq/orbit_linear.h"
 #include "ops/linear/stq/orbit_long_block.h"
 #include "ops/linear/stq/orbit_long_rows.h"
@@ -30,6 +31,7 @@
 #include <cstring>
 #include <exception>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <span>
@@ -620,32 +622,74 @@ int long_blocks(std::mt19937& rng) {
 }
 
 // A few long columns, whose parts several blocks turn: the codes and scales of the library's
-// kernel, which turns a column in one block, bit for bit.
-int long_rows_case(std::mt19937& rng, const Basis& b, std::int32_t columns) {
+// kernel, which turns a column in one block, bit for bit, and those of the FP64 oracle. Every
+// fourth column is zero, or has an infinity or a NaN, which the oracle leaves out.
+int long_rows_case(std::mt19937& rng, const Basis& b, std::int32_t columns, bool shared_out) {
     const Input input(rng, b, columns);
     const DeviceBasis basis(b);
     const std::string label = "long rows " + std::to_string(columns) + " x " + std::to_string(b.k) +
                               "/" + std::to_string(b.block) + " rounds " + std::to_string(b.rounds);
-    const std::size_t values = std::size_t(columns) * std::size_t(b.k);
-    const DeviceBuffer rotated(values * 2);
+    const std::size_t k = std::size_t(b.k), values = std::size_t(columns) * k;
+    std::vector<float> x = input.values;
+    for (std::size_t c = 3; c < std::size_t(columns); c += 4) {
+        if (c % 3 == 0) {
+            std::fill_n(x.begin() + std::ptrdiff_t(c * k), k, 0.0F);
+        } else {
+            x[c * k + rng() % k] = c % 3 == 1 ? std::numeric_limits<float>::infinity()
+                                              : std::numeric_limits<float>::quiet_NaN();
+        }
+    }
+    const DeviceBuffer d_x = to_device_bf16(x), rotated(values * 2);
     GuardedDeviceBuffer turned(ops::detail::orbit_parts_bytes(b.k, columns)), codes(values),
         scales(std::size_t(columns) * sizeof(float));
-    std::vector<std::int8_t> got[2];
-    std::vector<float> got_scales[2];
     int failures = 0;
+    // Whether the device shares these columns out at all, asked of the last round alone.
+    if (ops::detail::orbit_quantize_parts(
+            static_cast<const __nv_bfloat16*>(d_x.p), basis.input, b.k, columns, turned.data(),
+            static_cast<std::int8_t*>(codes.data()), static_cast<float*>(scales.data()),
+            nullptr) != shared_out) {
+        std::cerr << label << ": " << (shared_out ? "not " : "") << "shared out\n";
+        ++failures;
+    }
+    cuda_synchronize();
+    std::vector<std::int8_t> got[2];
+    std::vector<std::uint32_t> got_scales[2]; // the words of the FP32 values
     for (int i = 0; i < 2; ++i) {
-        ops::detail::orbit_quantize(input.device.p, basis.input, b.k, columns, rotated.p,
-                                    static_cast<std::int8_t*>(codes.data()),
-                                    static_cast<float*>(scales.data()), nullptr,
-                                    i == 0 ? nullptr : turned.data());
+        codes.fill(0x80); // no code
+        scales.fill(0xa5);
+        ops::detail::orbit_quantize(
+            d_x.p, basis.input, b.k, columns, rotated.p, static_cast<std::int8_t*>(codes.data()),
+            static_cast<float*>(scales.data()), nullptr, i == 0 ? nullptr : turned.data());
         cuda_synchronize();
         failures +=
             turned.verify_guards(label) + codes.verify_guards(label) + scales.verify_guards(label);
         got[i]        = from_device<std::int8_t>(codes.data(), values);
-        got_scales[i] = from_device<float>(scales.data(), std::size_t(columns));
+        got_scales[i] = from_device<std::uint32_t>(scales.data(), std::size_t(columns));
     }
     if (got[0] != got[1] || got_scales[0] != got_scales[1]) {
         std::cerr << label << ": the parts of a column have other codes than the whole\n";
+        ++failures;
+    }
+    std::size_t moved = 0, compared = 0;
+    int furthest = 0;
+    double scale = 0;
+    for (std::size_t c = 0; c < std::size_t(columns); ++c) {
+        if (c % 4 == 3) { continue; }
+        const Activation& want = input.activations[c];
+        scale                  = std::max(
+            scale, std::fabs(double(std::bit_cast<float>(got_scales[1][c])) / want.scale - 1));
+        for (std::size_t i = 0; i < k; ++i) {
+            const int off = std::abs(int(got[1][c * k + i]) - want.codes[i]);
+            moved += off != 0;
+            furthest = std::max(furthest, off);
+        }
+        compared += k;
+    }
+    // As in long_block_case: BF16 rounds a tie between two rounds either way.
+    if (furthest > 1 || double(moved) > (b.rounds == 2 ? 1e-2 : 1e-3) * double(compared) ||
+        scale > (b.rounds == 2 ? 1e-3 : 1e-6)) {
+        std::cerr << label << ": " << moved << " codes moved by up to " << furthest
+                  << ", scale off by " << scale << '\n';
         ++failures;
     }
     return failures;
@@ -653,11 +697,20 @@ int long_rows_case(std::mt19937& rng, const Basis& b, std::int32_t columns) {
 
 int long_rows(std::mt19937& rng) {
     int failures = 0;
-    for (const auto& [k, block] :
-         {std::pair{19968, 512}, std::pair{17408, 1024}, std::pair{12288, 4096}}) {
+    // 2,048 values keep a multiprocessor busy; more columns than that go to the library.
+    const std::int64_t held = std::int64_t(ops::detail::current_device_multiprocessors(1)) * 2048;
+    for (const auto& [k, block] : {std::pair{19968, 512}, std::pair{17408, 1024},
+                                   std::pair{12288, 4096}, std::pair{36864, 512}}) {
         for (const int rounds : {1, 2}) {
             const Basis b = make_basis(rng, k, block, rounds, 0);
-            for (const int columns : {1, 3, 16}) { failures += long_rows_case(rng, b, columns); }
+            const int fit = int(std::min<std::int64_t>(held / k, 16));
+            std::cout << "long rows of " << k << ": up to " << fit << " shared out\n";
+            std::vector<int> counts{1, 2, 3, fit, fit + 1};
+            std::sort(counts.begin(), counts.end());
+            counts.erase(std::unique(counts.begin(), counts.end()), counts.end());
+            for (const int columns : counts) {
+                if (columns > 0) { failures += long_rows_case(rng, b, columns, columns <= fit); }
+            }
         }
     }
     return failures;
@@ -809,6 +862,12 @@ int main() {
                                 2048, 40, 4e-3, 0.08);
         failures += add_case("down 2560x2048 1.75 bits", rng, make_basis(rng, 2048, 1024, 1, 64),
                              2560, 28, 1e-2, 0.2);
+        // 97 tiles of a row, which no kernel's group of tiles divides, at the widths with decoders
+        // of their own.
+        for (const int rate : {32, 48, 80}) {
+            failures += linear_case("output 1040x1552 at " + std::to_string(rate) + "/16 bits", rng,
+                                    make_basis(rng, 1552, 16, 2, 0), 1040, rate, 2e-2, 0.05);
+        }
         // Widths that share one decoder.
         failures += linear_case("output 1024x1536 1 bit", rng, make_basis(rng, 1536, 512, 1, 0),
                                 1024, 16, 4e-3, 0.05);
