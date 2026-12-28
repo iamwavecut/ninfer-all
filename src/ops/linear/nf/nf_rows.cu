@@ -3,6 +3,7 @@
 
 #include "core/device_launch.h"
 #include "core/pdl_arch.cuh"
+#include "ops/common/device_tier.h"
 #include "ops/linear/nf/nf_decode.cuh"
 #include "ops/rotation/hadamard_mix.cuh"
 
@@ -10,30 +11,33 @@
 
 #include <algorithm>
 #include <stdexcept>
+#include <type_traits>
 
 namespace ninfer::ops {
 namespace {
 
-// Block (band, matrix): eight lanes share a row, each every eighth chunk of 32 columns, and a lane
-// takes kHeldRows<T> rows of a call of T columns. It loads their inputs once: it holds those of a
-// chunk while it decodes the rows, or with kStream<T> the rows' weights while it reads the columns.
-// A column's sums have one order in every form.
-constexpr int kLanes = 8, kWarps = 4, kThreads = kWarps * 32;
+// Block (band, matrix): eight lanes share a row, each every eighth chunk of 32 columns, for a call
+// of T columns. In the first form a lane holds its chunk of up to four columns while it decodes the
+// weights of its rows, one or two. In the staged one, for two, four or eight columns, the last two
+// also for fewer, it decodes four weights of each of its two rows at a time and multiplies them
+// with every column, whose next chunks the block brings to shared memory meanwhile. A column's sums
+// have one order in every form.
+constexpr int kLanes = 8, kFours = nf::kChunk / 4;
+template <int T, bool kStaged>
+constexpr int kWarps = kStaged && T < 8 ? 2 : 4;
+template <int T, bool kStaged>
+constexpr int kThreads = kWarps<T, kStaged> * 32;
 template <int T>
-constexpr int kHeldRows = T == 1   ? 1
-                          : T == 8 ? 4
-                                   : 2;
-template <int T>
-constexpr bool kStream = T == 8;
-template <int T>
-constexpr int kBlockRows = kWarps * 32 / kLanes * kHeldRows<T>;
+constexpr int kHeldRows = T == 1 ? 1 : 2;
+template <int T, bool kStaged>
+constexpr int kBlockRows = kThreads<T, kStaged> / kLanes * kHeldRows<T>;
 
 struct Batch {
     NfProduct item[kNfMatrices];
 };
 
 // The centroids, a copy for each lane: no two lanes of a warp read one bank.
-template <int B>
+template <int B, int kWarps>
 __device__ __forceinline__ void load_centroids(float* to, int thread) {
 #pragma unroll
     for (int code = 0; code < (1 << B); code += kWarps) {
@@ -53,83 +57,132 @@ __device__ __forceinline__ void load_codes(const std::uint32_t* from, std::uint3
     }
 }
 
-template <int B, int T>
-__device__ __forceinline__ void product_rows(const NfProduct& p, int band, float* centroids) {
+// Weights 4 i on of a chunk.
+template <int B>
+__device__ __forceinline__ void decode_four(const std::uint32_t (&words)[B], int i,
+                                            const float* centroids, int lane, float (&w)[4]) {
+#pragma unroll
+    for (int n = 0; n < 4; ++n) { w[n] = centroids[nf::field<B>(words, 4 * i + n) * 32 + lane]; }
+}
+
+__device__ __forceinline__ float dot(const float (&w)[4], const float4& v, float sum) {
+    sum = __fmaf_rn(w[0], v.x, sum);
+    sum = __fmaf_rn(w[1], v.y, sum);
+    sum = __fmaf_rn(w[2], v.z, sum);
+    return __fmaf_rn(w[3], v.w, sum);
+}
+
+// The next chunks of the T columns, by column, four and lane.
+template <int T>
+using Staged = float4[T][kFours][kLanes];
+
+template <int B, int T, bool kStaged>
+__device__ __forceinline__ void product_rows(const NfProduct& p, int columns, int band,
+                                             float* centroids, Staged<T>& staged) {
     constexpr int kHeld = kHeldRows<T>;
     const int thread = int(threadIdx.x), lane = thread % 32, warp = thread / 32,
               share = lane % kLanes;
-    load_centroids<B>(centroids, thread);
+    load_centroids<B, kWarps<T, kStaged>>(centroids, thread);
     __syncthreads();
     const int k = p.matrix.k, chunks = k / nf::kChunk, group = B == 5 ? 2 : 4; // chunks a scale
-    const int first      = (band * kWarps + warp) * (32 / kLanes) * kHeld + lane / kLanes * kHeld;
-    const auto* codes    = static_cast<const std::uint32_t*>(p.matrix.codes);
+    const int first =
+        (band * kWarps<T, kStaged> + warp) * (32 / kLanes) * kHeld + lane / kLanes * kHeld;
+    const auto* codes = static_cast<const std::uint32_t*>(p.matrix.codes);
     const __half* scales = static_cast<const __half*>(p.matrix.scales);
+    const auto* inputs   = reinterpret_cast<const float4*>(p.x);
     const int held       = max(0, min(kHeld, p.matrix.rows - first)); // every lane joins the sums
-    constexpr int kFours = nf::kChunk / 4;
+    // Whether the call has column t: the staged kernels of four and of eight also take fewer.
+    const auto taken = [&](int t) { return !kStaged || T <= 2 || t < columns; };
     float sums[kHeld][T];
 #pragma unroll
     for (int i = 0; i < kHeld * T; ++i) { sums[i / T][i % T] = 0.0F; }
-    const auto decode = [&](int r, int c, float (&w)[nf::kChunk]) {
-        std::uint32_t words[B];
+    const auto codes_of = [&](int r, int c, std::uint32_t (&words)[B]) {
         load_codes<B>(codes + (std::int64_t(first + r) * chunks + c) * B, words);
-#pragma unroll
-        for (int i = 0; i < nf::kChunk; ++i) {
-            w[i] = centroids[nf::field<B>(words, i) * 32 + lane];
-        }
     };
-    const auto dot = [](const float* w, const float4& v, float sum) {
-        sum = __fmaf_rn(w[0], v.x, sum);
-        sum = __fmaf_rn(w[1], v.y, sum);
-        sum = __fmaf_rn(w[2], v.z, sum);
-        return __fmaf_rn(w[3], v.w, sum);
+    const auto scale_of = [&](int r, int c) {
+        return scales[std::int64_t(first + r) * (chunks / group) + c / group];
     };
-    for (int c = share; c < chunks; c += kLanes) {
-        const float4* x  = reinterpret_cast<const float4*>(p.x) + (c - share) * kFours + share;
-        const int next   = k / 4; // float4 between columns
-        const auto scale = [&](int r) {
-            return __half2float(scales[std::int64_t(first + r) * (chunks / group) + c / group]);
-        };
-        if constexpr (kStream<T>) {
-            float w[kHeld][nf::kChunk], by[kHeld];
-#pragma unroll
-            for (int r = 0; r < kHeld; ++r) {
-                if (r < held) { decode(r, c, w[r]), by[r] = scale(r); }
-            }
-#pragma unroll
-            for (int t = 0; t < T; ++t) {
-                float sum[kHeld];
-#pragma unroll
-                for (int r = 0; r < kHeld; ++r) { sum[r] = 0.0F; }
-#pragma unroll
-                for (int i = 0; i < kFours; ++i) {
-                    const float4 v = x[t * next + i * kLanes];
-#pragma unroll
-                    for (int r = 0; r < kHeld; ++r) { sum[r] = dot(w[r] + 4 * i, v, sum[r]); }
-                }
-#pragma unroll
-                for (int r = 0; r < kHeld; ++r) {
-                    if (r < held) { sums[r][t] = __fmaf_rn(sum[r], by[r], sums[r][t]); }
-                }
-            }
-        } else {
+    if constexpr (!kStaged) {
+        for (int c = share; c < chunks; c += kLanes) {
+            const float4* x = inputs + (c - share) * kFours + share;
             float4 in[T][kFours];
 #pragma unroll
             for (int t = 0; t < T; ++t) {
 #pragma unroll
-                for (int i = 0; i < kFours; ++i) { in[t][i] = x[t * next + i * kLanes]; }
+                for (int i = 0; i < kFours; ++i) { in[t][i] = x[t * (k / 4) + i * kLanes]; }
             }
 #pragma unroll
             for (int r = 0; r < kHeld; ++r) {
                 if (r >= held) { break; }
-                float w[nf::kChunk];
-                decode(r, c, w);
-                const float by = scale(r);
+                std::uint32_t words[B];
+                float w[kFours][4];
+                codes_of(r, c, words);
+#pragma unroll
+                for (int i = 0; i < kFours; ++i) {
+                    decode_four<B>(words, i, centroids, lane, w[i]);
+                }
+                const float by = __half2float(scale_of(r, c));
 #pragma unroll
                 for (int t = 0; t < T; ++t) {
                     float sum = 0.0F;
 #pragma unroll
-                    for (int i = 0; i < kFours; ++i) { sum = dot(w + 4 * i, in[t][i], sum); }
+                    for (int i = 0; i < kFours; ++i) { sum = dot(w[i], in[t][i], sum); }
                     sums[r][t] = __fmaf_rn(sum, by, sums[r][t]);
+                }
+            }
+        }
+    } else {
+        constexpr int kShare =
+            T * kFours * kLanes / kThreads<T, kStaged>; // the fours a thread brings
+        float4 ahead[kShare];
+        const auto bring = [&](int c) {
+            if (c >= chunks) { return; }
+#pragma unroll
+            for (int i = 0; i < kShare; ++i) {
+                const int at = thread + i * kThreads<T, kStaged>;
+                const int t  = min(at / (kFours * kLanes), columns - 1); // past them the last again
+                ahead[i] = inputs[std::int64_t(t) * (k / 4) + c * kFours + at % (kFours * kLanes)];
+            }
+        };
+        bring(0);
+        for (int c = share; c < chunks; c += kLanes) {
+#pragma unroll
+            for (int i = 0; i < kShare; ++i) {
+                staged[0][0][thread + i * kThreads<T, kStaged>] = ahead[i];
+            }
+            bring(c - share + kLanes);
+            std::uint32_t words[kHeld][B];
+            float sum[kHeld][T];
+            __half by[kHeld];
+#pragma unroll
+            for (int r = 0; r < kHeld; ++r) {
+                if (r < held) { codes_of(r, c, words[r]), by[r] = scale_of(r, c); }
+#pragma unroll
+                for (int t = 0; t < T; ++t) { sum[r][t] = 0.0F; }
+            }
+#pragma unroll
+            for (int i = 0; i < kFours; ++i) {
+                float w[kHeld][4];
+#pragma unroll
+                for (int r = 0; r < kHeld; ++r) {
+                    decode_four<B>(words[r], i, centroids, lane, w[r]);
+                }
+                if (i == 0) { __syncthreads(); }
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    const float4 v = staged[t][i][share];
+#pragma unroll
+                    for (int r = 0; r < kHeld; ++r) { sum[r][t] = dot(w[r], v, sum[r][t]); }
+                }
+            }
+            __syncthreads();
+#pragma unroll
+            for (int r = 0; r < kHeld; ++r) {
+                if (r >= held) { break; }
+                const float factor = __half2float(by[r]);
+#pragma unroll
+                for (int t = 0; t < T; ++t) {
+                    sums[r][t] = __fmaf_rn(sum[r][t], factor, sums[r][t]);
                 }
             }
         }
@@ -142,6 +195,7 @@ __device__ __forceinline__ void product_rows(const NfProduct& p, int band, float
             const float left = p.left[std::int64_t(row) * p.rank + i];
 #pragma unroll
             for (int t = 0; t < T; ++t) {
+                if (!taken(t)) { break; }
                 sums[r][t] = __fmaf_rn(left, p.y[t * p.rank + i], sums[r][t]);
             }
         }
@@ -153,7 +207,7 @@ __device__ __forceinline__ void product_rows(const NfProduct& p, int band, float
             float sum = sums[r][t];
 #pragma unroll
             for (int d = 1; d < kLanes; d *= 2) { sum += __shfl_xor_sync(0xFFFFFFFFU, sum, d); }
-            if (share == 0 && r < held) {
+            if (share == 0 && r < held && taken(t)) {
                 p.out[t * p.out_stride + (p.places != nullptr ? p.places[first + r] : first + r)] =
                     sum;
             }
@@ -161,19 +215,21 @@ __device__ __forceinline__ void product_rows(const NfProduct& p, int band, float
     }
 }
 
-template <int T, bool kFive>
-__global__ void __launch_bounds__(kThreads) nf_rows_kernel(Batch batch) {
+template <int T, bool kFive, bool kStaged>
+__global__ void __launch_bounds__(kThreads<T, kStaged>) nf_rows_kernel(Batch batch, int columns) {
     ninfer::pdl::arch_enter();
     const NfProduct& p = batch.item[blockIdx.y];
     const int band     = int(blockIdx.x);
-    if (band * kBlockRows<T> >= p.matrix.rows) { return; }
+    if (band * kBlockRows<T, kStaged> >= p.matrix.rows) { return; }
     __shared__ float centroids[(kFive ? 32 : 16) * 32];
+    __shared__ float4 room[kStaged ? T * kFours * kLanes : 1];
+    auto& staged = reinterpret_cast<Staged<T>&>(room);
     if constexpr (kFive) {
-        product_rows<5, T>(p, band, centroids);
+        product_rows<5, T, kStaged>(p, columns, band, centroids, staged);
     } else if (p.matrix.format == QType::NF4_G128_FP16) {
-        product_rows<4, T>(p, band, centroids);
+        product_rows<4, T, kStaged>(p, columns, band, centroids, staged);
     } else {
-        product_rows<3, T>(p, band, centroids);
+        product_rows<3, T, kStaged>(p, columns, band, centroids, staged);
     }
 }
 
@@ -260,11 +316,27 @@ void check(const NfMatrix& m) {
     }
 }
 
-template <int T>
-void launch(const Batch& batch, int count, bool five, int most_rows, cudaStream_t stream) {
-    const dim3 grid(blocks_for(most_rows, kBlockRows<T>), unsigned(count));
-    five ? pdl::launch_arch(grid, kThreads, 0, stream, nf_rows_kernel<T, true>, batch)
-         : pdl::launch_arch(grid, kThreads, 0, stream, nf_rows_kernel<T, false>, batch);
+// Whether two to four columns take the staged form, by measurement on each generation.
+bool staged(int columns) {
+    switch (current_device_tier()) {
+    case DeviceTier::Pascal:
+    case DeviceTier::Blackwell:
+        return true;
+    case DeviceTier::Ampere:
+        return columns == 2;
+    default:
+        return false;
+    }
+}
+
+template <int T, bool kStaged>
+void launch(const Batch& batch, int count, bool five, int most_rows, int columns,
+            cudaStream_t stream) {
+    const dim3 grid(blocks_for(most_rows, kBlockRows<T, kStaged>), unsigned(count));
+    five ? pdl::launch_arch(grid, kThreads<T, kStaged>, 0, stream, nf_rows_kernel<T, true, kStaged>,
+                            batch, columns)
+         : pdl::launch_arch(grid, kThreads<T, kStaged>, 0, stream,
+                            nf_rows_kernel<T, false, kStaged>, batch, columns);
 }
 
 } // namespace
@@ -280,30 +352,31 @@ void nf_rows(std::span<const NfProduct> products, int columns, cudaStream_t stre
         }
     }
     if (columns == 0) { return; }
-    // Columns in runs of eight and of four or fewer.
     for (int done = 0; done < columns;) {
-        const int left = columns - done, step = left >= 8 ? 8 : std::min(left, 4);
+        const int step = std::min(columns - done, 8);
         for (const bool five : {false, true}) {
             Batch batch;
             int count = 0, most = 0;
             const auto flush = [&] {
                 if (count == 0) { return; }
-                switch (step) {
-                case 1:
-                    launch<1>(batch, count, five, most, stream);
-                    break;
-                case 2:
-                    launch<2>(batch, count, five, most, stream);
-                    break;
-                case 3:
-                    launch<3>(batch, count, five, most, stream);
-                    break;
-                case 4:
-                    launch<4>(batch, count, five, most, stream);
-                    break;
-                default:
-                    launch<8>(batch, count, five, most, stream);
-                    break;
+                const auto run = [&](auto width, auto form) {
+                    launch<width(), form()>(batch, count, five, most, step, stream);
+                };
+                const std::true_type stage;
+                const std::false_type hold;
+                if (step == 1) {
+                    run(std::integral_constant<int, 1>{}, hold);
+                } else if (step > 4) {
+                    run(std::integral_constant<int, 8>{}, stage);
+                } else if (staged(step)) {
+                    step == 2 ? run(std::integral_constant<int, 2>{}, stage)
+                              : run(std::integral_constant<int, 4>{}, stage);
+                } else if (step == 2) {
+                    run(std::integral_constant<int, 2>{}, hold);
+                } else if (step == 3) {
+                    run(std::integral_constant<int, 3>{}, hold);
+                } else {
+                    run(std::integral_constant<int, 4>{}, hold);
                 }
                 CUDA_CHECK(cudaGetLastError());
                 count = most = 0;

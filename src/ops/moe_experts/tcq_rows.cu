@@ -157,6 +157,55 @@ __global__ void __launch_bounds__(kThreads)
     NINFER_TCQ_RATE(held_pairs, c, e, table)
 }
 
+// What the kernels on tensor cores share. A lane has two rows of the 16 of its warp, lane / 4 and
+// lane / 4 + 8; `own` tells whether the matrix has them.
+#if defined(NINFER_SM75_FORMS)
+template <class Fragment>
+__device__ __forceinline__ void load_own(const Fragment& fragment, const std::uint32_t* span,
+                                         int it, bool own, typename Fragment::Bits& bits) {
+    if (own) {
+        fragment.load(span, it, bits);
+        return;
+    }
+#    pragma unroll
+    for (std::uint32_t& word : bits) { word = 0; }
+}
+
+// Rows lane / 4 and 8 on, steps 8 q + lane % 4 and 4 on of the 32.
+template <class Fragment>
+__device__ __forceinline__ void
+decode_eight(const Fragment& fragment, const tcq::Table& table,
+             const std::uint32_t* const (&span)[2], const bool (&own)[2],
+             const typename Fragment::Bits (&bits)[2], int it, int q, std::uint32_t (&a)[4]) {
+#    pragma unroll
+    for (int r = 0; r < 2; ++r) {
+        std::uint32_t begun = Fragment::window(bits[r], 2 * q);
+        if ((q == 0 && it == 0) || (q == 2 && it == 4)) {
+            if (own[r]) { begun = fragment.begins(span[r], q / 2, begun); }
+        }
+        a[r]     = tcq::codes(table, begun);
+        a[r + 2] = tcq::codes(table, Fragment::window(bits[r], 2 * q + 1));
+    }
+}
+
+// The sums of `n` pairs from g on, at most eight. Value i: output lane / 4 + 8 (i / 2) for the pair
+// 2 (lane % 4) + i % 2.
+__device__ __forceinline__ void store_octet(const Call& c, int g, int n, int first, int held,
+                                            const __half* scales, const bool (&own)[2],
+                                            const int (&high)[4], const int (&low)[4]) {
+    const int lane       = int(threadIdx.x) % 32;
+    const float scale[2] = {own[0] ? __half2float(scales[0]) : 0.0F,
+                            own[1] ? __half2float(scales[8]) : 0.0F};
+#    pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int at = lane % 4 * 2 + i % 2, row = lane / 4 + i / 2 * 8;
+        if (at < n && row < held) {
+            c.store(c.pair(g + at), first + row, high[i] * 128 + low[i], scale[i / 2]);
+        }
+    }
+}
+#endif
+
 // Block (128 rows, listed column tile): for 128 values at a time the block puts the inputs of up to
 // 64 pairs of one expert into shared memory, those of the next 128 on their way in registers, and
 // each warp decodes 16 rows, every lane its fragment, and multiplies them, eight pairs a tensor
@@ -203,14 +252,7 @@ __device__ __forceinline__ void tensor_core_rows(const Call& c, int e, int tile,
         const std::uint32_t* span[2] = {from + s * 9 * R, from + 8 * row_words + s * 9 * R};
         typename Fragment::Bits bits[2];
 #    pragma unroll
-        for (int r = 0; r < 2; ++r) {
-            if (own[r]) {
-                fragment.load(span[r], it, bits[r]);
-            } else {
-#    pragma unroll
-                for (std::uint32_t& word : bits[r]) { word = 0; }
-            }
-        }
+        for (int r = 0; r < 2; ++r) { load_own(fragment, span[r], it, own[r], bits[r]); }
         if (x != nullptr) {
 #    pragma unroll
             for (int i = 0; i < kFours; ++i) { placed[i * kShare] = next[i]; }
@@ -220,16 +262,8 @@ __device__ __forceinline__ void tensor_core_rows(const Call& c, int e, int tile,
         if (computes) {
 #    pragma unroll
             for (int q = 0; q < 4; ++q) {
-                std::uint32_t a[4]; // rows lane / 4 and 8 on, steps 8 q + lane % 4 and 4 on
-#    pragma unroll
-                for (int r = 0; r < 2; ++r) {
-                    std::uint32_t begun = Fragment::window(bits[r], 2 * q);
-                    if ((q == 0 && it == 0) || (q == 2 && it == 4)) {
-                        if (own[r]) { begun = fragment.begins(span[r], q / 2, begun); }
-                    }
-                    a[r]     = tcq::codes(table, begun);
-                    a[r + 2] = tcq::codes(table, Fragment::window(bits[r], 2 * q + 1));
-                }
+                std::uint32_t a[4];
+                decode_eight(fragment, table, span, own, bits, it, q, a);
 #    pragma unroll
                 for (int o = 0; o < kOctets; ++o) {
                     if (o >= octets) { break; }
@@ -247,21 +281,80 @@ __device__ __forceinline__ void tensor_core_rows(const Call& c, int e, int tile,
         __syncthreads();
     }
     if (!computes) { return; }
-    // Value i of an octet: output lane / 4 + 8 (i / 2) for its pair 2 (lane % 4) + i % 2.
     const __half* scales = c.scales_of(e) + first + lane / 4;
-    const float scale[2] = {own[0] ? __half2float(scales[0]) : 0.0F,
-                            own[1] ? __half2float(scales[8]) : 0.0F};
 #    pragma unroll
     for (int o = 0; o < kOctets; ++o) {
-#    pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const int at = 8 * o + lane % 4 * 2 + i % 2, row = lane / 4 + i / 2 * 8;
-            if (at < n && row < held) {
-                c.store(c.pair(g + at), first + row, high[o][i] * 128 + low[o][i], scale[i / 2]);
-            }
-        }
+        store_octet(c, g + 8 * o, n - 8 * o, first, held, scales, own, high[o], low[o]);
     }
 #endif
+}
+
+// Block (64 rows, active slot): a warp decodes 16 rows once for up to eight pairs of the expert and
+// multiplies them on tensor cores. A lane reads the inputs of its pair itself, those of 32 steps
+// before it decodes them.
+constexpr int kOctetWarps = 4, kOctetThreads = kOctetWarps * 32;
+
+template <int R>
+__device__ __forceinline__ void octet_rows(const Call& c, int e, const tcq::Table& table) {
+#if defined(NINFER_SM75_FORMS) // Pascal and Volta run the first kernel
+    using Fragment = tcq::Fragment<R>;
+    const int lane = int(threadIdx.x) % 32, warp = int(threadIdx.x) / 32;
+    const int first = (int(blockIdx.x) * kOctetWarps + warp) * 16, held = c.rows - first;
+    if (held <= 0) { return; }
+    const int spans = c.k / (2 * tcq::kColumns), row_words = spans * 9 * R, steps = spans * 9;
+    const auto* from     = reinterpret_cast<const std::uint32_t*>(c.rows_of(e)) +
+                           std::int64_t(first + lane / 4) * row_words;
+    const bool own[2]    = {lane / 4 < held, lane / 4 + 8 < held};
+    const __half* scales = c.scales_of(e) + first + lane / 4;
+    const int end        = c.end(e);
+    const Fragment fragment(lane);
+    for (int g = c.begin(e); g < end; g += 8) {
+        const int n    = min(8, end - g);
+        const uint2* x = nullptr;
+        if (lane / 4 < n) {
+            x = reinterpret_cast<const uint2*>(
+                    c.x.planes + std::int64_t(c.pair(g + lane / 4) / c.x_div) * (c.k / 2)) +
+                lane % 4;
+        }
+        int high[4] = {}, low[4] = {};
+        for (int step = 0; step < steps; ++step) {
+            const int s = step / 9, it = step % 9;
+            uint2 v[8];
+#    pragma unroll
+            for (int m = 0; m < 8; ++m) {
+                v[m] = x != nullptr ? x[32 * step + 4 * m] : make_uint2(0U, 0U);
+            }
+            const std::uint32_t* span[2] = {from + s * 9 * R, from + 8 * row_words + s * 9 * R};
+            typename Fragment::Bits bits[2];
+#    pragma unroll
+            for (int r = 0; r < 2; ++r) { load_own(fragment, span[r], it, own[r], bits[r]); }
+#    pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                std::uint32_t a[4];
+                decode_eight(fragment, table, span, own, bits, it, q, a);
+                const uint2 near = v[2 * q], far = v[2 * q + 1];
+                mma_s8(low[0], low[1], low[2], low[3], a[0], a[1], a[2], a[3], near.x, far.x);
+                mma_s8(high[0], high[1], high[2], high[3], a[0], a[1], a[2], a[3], near.y, far.y);
+            }
+        }
+        store_octet(c, g, n, first, held, scales, own, high, low);
+    }
+#endif
+}
+
+template <int kRate>
+__global__ void __launch_bounds__(kOctetThreads)
+    tcq_rows_octet_kernel(Call c, const std::int32_t* __restrict__ active,
+                          const std::int32_t* __restrict__ active_count) {
+    ninfer::pdl::arch_enter();
+    if (active != nullptr && int(blockIdx.y) >= *active_count) { return; }
+    const int e = active != nullptr ? active[blockIdx.y] : 0;
+    __shared__ tcq::Table table;
+    for (int i = int(threadIdx.x); i < tcq::kTable / 4; i += kOctetThreads) {
+        tcq::load_table(table, c.table, i);
+    }
+    __syncthreads();
+    NINFER_TCQ_RATE(octet_rows, c, e, table)
 }
 
 template <int kRate>
@@ -285,6 +378,11 @@ unsigned blocks_for(std::int64_t n, int each) {
     return static_cast<unsigned>((n + each - 1) / each);
 }
 
+// The width `mma` starts at, by measurement.
+int first_mma_pairs() {
+    return current_device_tier() == DeviceTier::Turing ? kTcqRowsMmaPairs / 2 : kTcqRowsMmaPairs;
+}
+
 bool tensor_cores() {
     const DeviceTier tier = current_device_tier();
     return tier == DeviceTier::Turing || tier == DeviceTier::Ampere ||
@@ -300,6 +398,12 @@ void launch(const Call& c, const gguf::MoeRouting& routing, int max_active, int 
                          routing.active_count);
         return;
     }
+    if (route == TcqRowsRoute::Octets) {
+        const dim3 grid(blocks_for(c.rows, kOctetWarps * 16), unsigned(max_active));
+        pdl::launch_arch(grid, kOctetThreads, 0, stream, tcq_rows_octet_kernel<kRate>, c,
+                         routing.active, routing.active_count);
+        return;
+    }
     const bool listed = routing.tiles != nullptr;
     const auto* tiles =
         listed ? routing.tiles + std::int64_t(kMmaTileList) * routing.tile_capacity : nullptr;
@@ -311,8 +415,8 @@ void launch(const Call& c, const gguf::MoeRouting& routing, int max_active, int 
 }
 
 void run(const Call& c, int rate, const gguf::MoeRouting& routing, int max_active, int pairs,
-         cudaStream_t stream) {
-    const TcqRowsRoute route = c.x.by_lanes ? TcqRowsRoute::Simt : tcq_rows_route(pairs);
+         TcqRowsRoute route, cudaStream_t stream) {
+    if (c.x.by_lanes) { route = TcqRowsRoute::Simt; }
     switch (rate) {
     case 0:
         launch<0>(c, routing, max_active, pairs, route, stream);
@@ -349,12 +453,21 @@ TcqRowsRoute tcq_rows_route(int pairs) {
     const bool cores              = tensor_cores();
     const std::string_view routed = device_route_schedule("moe_tcq_rows", pairs);
     if (routed == "simt" || !cores) { return TcqRowsRoute::Simt; }
+    if (routed == "octets") { return TcqRowsRoute::Octets; }
     if (routed == "mma") { return TcqRowsRoute::Mma; }
-    return pairs < kTcqRowsMmaPairs ? TcqRowsRoute::Simt : TcqRowsRoute::Mma;
+    return pairs < kTcqRowsOctetPairs  ? TcqRowsRoute::Simt
+           : pairs < first_mma_pairs() ? TcqRowsRoute::Octets
+                                       : TcqRowsRoute::Mma;
 }
 
-SplitRows tcq_input_at(void* memory, int rows, int k, int pairs) {
-    return split_rows_at(memory, rows, k, tcq_rows_route(pairs) == TcqRowsRoute::Simt);
+TcqRowsRoute tcq_matrix_route(int columns) {
+    if (columns < 2 || !tensor_cores()) { return TcqRowsRoute::Simt; }
+    const int octets = current_device_tier() == DeviceTier::Turing ? 4 : 8;
+    return columns <= octets ? TcqRowsRoute::Octets : TcqRowsRoute::Mma;
+}
+
+SplitRows tcq_input_at(void* memory, int rows, int k, TcqRowsRoute route) {
+    return split_rows_at(memory, rows, k, route == TcqRowsRoute::Simt);
 }
 
 TcqExpertRates::TcqExpertRates(std::span<const QType> formats) {
@@ -395,7 +508,7 @@ void tcq_expert_rows(const TcqExpertBank& bank, int rows, int k, const gguf::Moe
                  k,
                  x_div,
                  pairs};
-    run(c, bank.rates->rate(), routing, max_active, pairs, stream);
+    run(c, bank.rates->rate(), routing, max_active, pairs, tcq_rows_route(pairs), stream);
 }
 
 void tcq_rows(const TcqMatrix& matrix, const SplitRows& x, int columns, float* out,
@@ -405,7 +518,7 @@ void tcq_rows(const TcqMatrix& matrix, const SplitRows& x, int columns, float* o
     if (columns <= 0) { return; }
     const Call c{nullptr, nullptr, matrix.codes, matrix.scales, matrix.table, nullptr,  x, nullptr,
                  nullptr, places,  out,          out_stride,    matrix.rows,  matrix.k, 1, columns};
-    run(c, tcq_rate(matrix.format), {}, 1, columns, stream);
+    run(c, tcq_rate(matrix.format), {}, 1, columns, tcq_matrix_route(columns), stream);
 }
 
 } // namespace ninfer::ops

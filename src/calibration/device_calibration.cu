@@ -1503,8 +1503,11 @@ void calibrate_stq_rows(ops::DeviceRouteProfile& profile, Timer& timer,
 // The routed-expert products over TCQ rows (ops/moe_experts/tcq_rows.h) of a Neutrino-2 layer: 128
 // experts of 1 to 2 bits a weight in turn, each token routing eight, the [gate; up] product (2304
 // rows over 2304 columns, a token's input) and the down product (2304 rows over 1152, a pair's
-// own), per call width in pairs. Token t routes experts 17 j + 5 t (mod 128), j < 8. The bank
-// stores 40 experts, more than any card's L2 holds.
+// own), per call width in pairs. A call of up to eight tokens is one text's: four of a token's
+// experts are every token's, two repeat after four tokens and two are its own, as many experts a
+// call as measured in rounds of drafts (12, 19 and 27 for 2, 4 and 8 tokens). In a wider one token
+// t routes experts 17 j + 5 t (mod 128), j < 8. The bank stores 40 experts, more than any card's L2
+// holds.
 void calibrate_tcq_rows(ops::DeviceRouteProfile& profile, Timer& timer,
                         const CalibrationOptions& options) {
     constexpr int experts = 128, stored = 40, per_token = 8, hidden = 2304, width = 1152;
@@ -1560,8 +1563,15 @@ void calibrate_tcq_rows(ops::DeviceRouteProfile& profile, Timer& timer,
     for (int p = 0; p < max_pairs; ++p) {
         ids[p] = (17 * (p % per_token) + 5 * (p / per_token)) % experts;
     }
+    std::vector<std::int32_t> text(per_token * per_token);
+    for (int p = 0; p < int(text.size()); ++p) {
+        const int j = p % per_token, t = p / per_token;
+        text[p] = (17 * j + 5 * (j < 4 ? 0 : j < 6 ? t % 4 : t)) % experts;
+    }
     DeviceBuffer ids_device(ids.size() * sizeof(std::int32_t));
     ids_device.copy_from_host(ids.data(), ids_device.bytes);
+    DeviceBuffer text_device(text.size() * sizeof(std::int32_t));
+    text_device.copy_from_host(text.data(), text_device.bytes);
     DeviceBuffer input  = bf16_buffer(static_cast<std::size_t>(hidden) * max_tokens);
     DeviceBuffer middle = bf16_buffer(static_cast<std::size_t>(width) * max_pairs);
     DeviceBuffer space_x(ops::split_rows_bytes(max_tokens, hidden));
@@ -1578,8 +1588,9 @@ void calibrate_tcq_rows(ops::DeviceRouteProfile& profile, Timer& timer,
     std::map<std::int32_t, Prepared> prepared;
     for (const std::int32_t pairs : widths) {
         Prepared entry{DeviceBuffer(ops::gguf::moe_routing_bytes(experts, pairs)), {}};
-        entry.routing = ops::gguf::moe_sort_routes(static_cast<const std::int32_t*>(ids_device.p),
-                                                   pairs, experts, entry.workspace.p, nullptr);
+        const auto& routes = pairs <= int(text.size()) ? text_device : ids_device;
+        entry.routing      = ops::gguf::moe_sort_routes(static_cast<const std::int32_t*>(routes.p),
+                                                        pairs, experts, entry.workspace.p, nullptr);
         prepared.emplace(pairs, std::move(entry));
     }
     CUDA_CHECK(ninfer::wait_for_device());
@@ -1589,8 +1600,9 @@ void calibrate_tcq_rows(ops::DeviceRouteProfile& profile, Timer& timer,
         [&](std::int32_t pairs, cudaStream_t stream) {
             const ops::gguf::MoeRouting& r = prepared.at(pairs).routing;
             const int active = std::min(pairs, experts), tokens = pairs / per_token;
-            const ops::SplitRows x = ops::tcq_input_at(space_x.p, tokens, hidden, pairs);
-            const ops::SplitRows m = ops::tcq_input_at(space_m.p, pairs, width, pairs);
+            const ops::TcqRowsRoute route = ops::tcq_rows_route(pairs);
+            const ops::SplitRows x        = ops::tcq_input_at(space_x.p, tokens, hidden, route);
+            const ops::SplitRows m        = ops::tcq_input_at(space_m.p, pairs, width, route);
             ops::hadamard_mix_split(static_cast<const __nv_bfloat16*>(input.p), tokens, basis, x,
                                     stream);
             ops::tcq_expert_rows({tables, tables + 2 * experts, &formats_here, codebook.p},

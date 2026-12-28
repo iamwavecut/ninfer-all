@@ -58,12 +58,13 @@ itself, so each step can be decoded alone. [Tensor formats](https://iamwavecut.g
   them as 15-bit integers, two INT8 planes with one FP32 scale a row.
 - **Experts.** The kernels decode a row's codes while they multiply it. The codes are integers and so
   are the inputs, so a product is an exact integer sum times three scales, the same in every route and
-  for every number of rows in a call. A call of few pairs runs a warp for four rows of an expert. A call
-  of 256 pairs or more multiplies on tensor cores, 64 pairs of an expert to a block of 128 rows. The
-  [device profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#what-is-calibrated) of a card can move that border.
+  for every number of rows in a call. One or two tokens run a warp for four rows of an expert, decoded
+  for each token. Three or more multiply on tensor cores, which decode a row once for up to eight tokens
+  of the expert, or for 64 in a call of 256 tokens (128 on Turing) or more. The
+  [device profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#what-is-calibrated) of a card can move those borders.
 - **Attention.** A call of up to 64 rows, a decode step of every request, reads the normal-float codes:
   the lanes of a warp each hold their own copy of the centroids and add in one order whatever the
-  number of rows. A wider call writes the matrix out in the plain basis as BF16 and multiplies it on
+  number of rows, and one launch takes up to eight rows. A wider call writes the matrix out in the plain basis as BF16 and multiplies it on
   tensor cores; a prompt chunk of 2,048 tokens reads every written matrix 2,048 times.
 - **Head.** Its four parts multiply the same rotated row and scatter their logits to the tokens they
   hold.

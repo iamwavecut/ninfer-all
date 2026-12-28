@@ -424,10 +424,12 @@ int expert_case(std::mt19937& rng, const ExpertCase& c) {
         cores = ops::tcq_rows_route(1) == ops::TcqRowsRoute::Mma;
     }
     if (cores) {
-        same(product(c.tokens, "mma", false), "the route mma");
-        same(product(part, "mma", false), "the route mma of the first tokens");
+        for (const std::string route : {"octets", "mma"}) {
+            same(product(c.tokens, route, false), "the route " + route);
+            same(product(part, route, false), "the route " + route + " of the first tokens");
+        }
     }
-    std::cout << c.name << ": " << (cores ? "two routes" : "one route") << ", " << failures
+    std::cout << c.name << ": " << (cores ? "three routes" : "one route") << ", " << failures
               << " failures\n";
     return failures;
 }
@@ -448,9 +450,9 @@ int matrix_case(std::mt19937& rng, QType format, int columns) {
     constexpr int kStride = kRows + 20;
     int failures          = 0;
     std::vector<float> first;
-    for (const std::string route : {"simt", "mma"}) {
-        const ops::DeviceRouteForce force("moe_tcq_rows", route);
-        const ops::SplitRows split = ops::tcq_input_at(area.p, columns, kK, columns);
+    for (const ops::TcqRowsRoute route :
+         {ops::TcqRowsRoute::Simt, ops::tcq_matrix_route(columns)}) {
+        const ops::SplitRows split = ops::tcq_input_at(area.p, columns, kK, route);
         ops::hadamard_mix_split(static_cast<const float*>(d_x.p), columns, basis.device, split,
                                 nullptr);
         const DeviceBuffer out =
@@ -477,7 +479,7 @@ int matrix_case(std::mt19937& rng, QType format, int columns) {
             }
             failures += expect(name, error, 5e-4);
         } else if (std::memcmp(got.data(), first.data(), got.size() * sizeof(float)) != 0) {
-            std::cerr << name << ": the route " << route << " differs\n";
+            std::cerr << name << ": the routes differ\n";
             ++failures;
         }
     }
@@ -701,8 +703,11 @@ int main() {
         };
         for (const auto& c : cases) { failures += expert_case(rng, c); }
         failures += matrix_case(rng, QType::TCQ2_ROW_FP16, 1);
+        failures += matrix_case(rng, QType::TCQ1_ROW_FP16, 5);
         failures += matrix_case(rng, QType::TCQ1_75_ROW_FP16, 70);
-        for (const int columns : {1, 2, 7, 16}) { failures += nf_case(rng, 2304, 9, columns); }
+        for (const int columns : {1, 2, 3, 4, 7, 16}) {
+            failures += nf_case(rng, 2304, 9, columns);
+        }
         failures += nf_case(rng, 3072, 3, 3);
         failures += table_case(rng);
         failures += low_rank_case(rng, 3072, 32, 70);
