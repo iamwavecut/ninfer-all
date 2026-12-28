@@ -80,6 +80,8 @@ the choice [for quality](https://iamwavecut.github.io/ninfer-all/docs/qwen4-vali
 
 | Card | Experts | GPU memory | First token, 1K | 8K | 64K | Prompt, 8K, tok/s | 64K | Decode, 1K/1K, tok/s | 1K/8K | 8K/1K | 64K/1K |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Tesla P40 | GPU | 22,685 MiB | 1.00 s | 8.33 s | 68.9 s | 980 | 930 | 47 | 46 | 48 | 44 |
+| Tesla P40 | disk | 22,521 MiB | 1.01 s | 8.14 s | 65.5 s | 1,000 | 980 | 26 | 26 | 26 | 24 |
 | Tesla V100 | GPU | 28,724 MiB | 0.41 s | 2.43 s | 20.0 s | 3,300 | 3,200 | 204 | 169 | 181 | 166 |
 | Tesla V100 | disk | 23,604 MiB | 0.42 s | 2.61 s | 21.1 s | 3,100 | 3,100 | 95 | 94 | 95 | 90 |
 | RTX 3090 | GPU | 23,106 MiB | 0.16 s | 1.13 s | 9.54 s | 7,200 | 6,800 | 378 | 303 | 317 | 287 |
@@ -93,10 +95,10 @@ the choice [for quality](https://iamwavecut.github.io/ninfer-all/docs/qwen4-vali
 | RTX PRO 6000 | GPU | 28,063 MiB | 0.09 s | 0.41 s | 3.48 s | 19,700 | 18,500 | 699 | 534 | 574 | 521 |
 | RTX PRO 6000 | disk | 50,419 MiB | 0.11 s | 0.51 s | 4.31 s | 15,900 | 14,900 | 302 | 291 | 296 | 274 |
 
-Answers that ended before their limit: 64K/1K after 966–1,021 tokens in 6 of 12 rows.
+Answers that ended before their limit: 64K/1K after 966–1,021 tokens in 6 of 14 rows.
 
 For Qwen4 with experts on disk, the server picks no drafts, so these rows compare plain decoding with the drafts of the other rows.
-They were 32–57% slower than the fastest placement on the same card. The disk is only a part of that difference.
+They were 32–57% slower than the fastest placement on the same card. The disk is only a part of that difference. With `--spec mtp --draft-tokens 6 --draft-min-p 0.9`, the RTX 3090 decoded the four Qwen4 requests from disk at 256, 253, 263 and 224 tokens/s, with the same answers.
 
 On the RTX PRO 6000 with `--max-context 1048576`, a prompt of 1,003,258 tokens took 77.9 s. The answer then came at 340 tokens/s.
 
@@ -197,6 +199,7 @@ exception from the methodology's rule that such formats stay out of these tables
 
 | Card | GPU memory | First token, 1K | 8K | 64K | Prompt, 8K, tok/s | 64K | Decode, 1K/1K, tok/s | 1K/8K | 8K/1K | 64K/1K |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Tesla P40 | 21,921 MiB | 3.69 s | 33.5 s | 540.3 s | 240 | 120 | 28 | 26 | 25 | 15 |
 | Tesla V100 | 31,542 MiB | 1.09 s | 9.27 s | 108.6 s | 880 | 590 | 93 | 92 | 85 | 46 |
 | RTX 3090 | 23,076 MiB | 0.46 s | 3.91 s | 43.1 s | 2,100 | 1,500 | 165 | 215 | 158 | 133 |
 | RTX 4090 | 23,048 MiB | 0.20 s | 1.73 s | 18.7 s | 4,700 | 3,400 | 214 | 201 | 228 | 161 |
@@ -229,6 +232,8 @@ On the RTX 5090, generation 2.5 answered the coding request at 387 tokens/s and 
 
 | Card | Experts | GPU memory | First token, 1K | 8K | 64K | Prompt, 8K, tok/s | 64K | Decode, 1K/1K, tok/s | 1K/8K | 8K/1K | 64K/1K |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Tesla P40 | GPU | 16,935 MiB | 0.74 s | 6.87 s | 141.0 s | 1,200 | 450 | 37 | 32 | 26 | 11 |
+| Tesla P40 | disk | 17,737 MiB | 0.74 s | 6.77 s | 141.3 s | 1,200 | 450 | 36 | 31 | 26 | 10 |
 | Tesla V100 | GPU | 17,228 MiB | 0.28 s | 1.89 s | 24.4 s | 4,300 | 2,600 | 230 | 207 | 181 | 126 |
 | Tesla V100 | disk | 18,030 MiB | 0.29 s | 1.86 s | 24.5 s | 4,400 | 2,600 | 213 | 190 | 165 | 114 |
 | RTX 3090 | GPU | 17,096 MiB | 0.15 s | 0.96 s | 11.8 s | 8,600 | 5,400 | 351 | 295 | 269 | 159 |
@@ -242,7 +247,7 @@ On the RTX 5090, generation 2.5 answered the coding request at 387 tokens/s and 
 | RTX PRO 6000 | GPU | 17,445 MiB | 0.06 s | 0.35 s | 3.96 s | 23,100 | 16,100 | 637 | 540 | 484 | 322 |
 | RTX PRO 6000 | disk | 18,253 MiB | 0.07 s | 0.35 s | 4.06 s | 23,300 | 15,700 | 560 | 466 | 426 | 310 |
 
-Answers that ended before their limit: 1K/8K after 2,513–3,206 tokens; 8K/1K after 903–991 tokens; 64K/1K after 893–1,007 tokens.
+Answers that ended before their limit: 1K/8K after 2,513–3,206 tokens; 8K/1K after 903–991 tokens; 64K/1K after 884–1,007 tokens.
 
 ### 31B
 
@@ -251,16 +256,17 @@ Answers that ended before their limit: 1K/8K after 2,513–3,206 tokens; 8K/1K a
 | Card | GPU memory | First token, 1K | 8K | 64K | Prompt, 8K, tok/s | 64K | Decode, 1K/1K, tok/s | 1K/8K | 8K/1K | 64K/1K |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Tesla V100 | 24,202 MiB | 1.50 s | 10.2 s | 122.2 s | 800 | 520 | 81 | 68 | 59 | 35 |
-| RTX 3090 | 23,508 MiB | 0.69 s | 5.18 s | 59.5 s | 1,600 | 1,100 | 41 | 41 | 40 | 32 |
+| RTX 3090 | 23,376 MiB | 0.70 s | 5.28 s | 61.8 s | 1,500 | 1,000 | 123 | 90 | 75 | 42 |
 | RTX 4090 | 23,534 MiB | 0.39 s | 2.51 s | 27.5 s | 3,300 | 2,300 | 169 | 123 | 107 | 68 |
 | RTX 5090 | 24,454 MiB | 0.25 s | 1.83 s | 23.0 s | 4,500 | 2,800 | 272 | 187 | 167 | 103 |
 | RTX PRO 6000 | 24,527 MiB | 0.25 s | 1.69 s | 20.0 s | 4,800 | 3,200 | 243 | 173 | 159 | 94 |
 
-Answers that ended before their limit: 1K/8K after 2,535–3,168 tokens; 8K/1K after 865–917 tokens; 64K/1K after 861–991 tokens.
+Answers that ended before their limit: 1K/8K after 2,535–3,168 tokens; 8K/1K after 872–917 tokens; 64K/1K after 861–925 tokens.
 
 With experts on disk, the 26B-A4B model decoded 2–14% slower on the cards that hold it and 21–61% slower on the RTX 5080.
 The 31B file is larger than the memory of the RTX 5080.
-On the RTX 3090, this release found no room for the 31B model's drafts beside 65,536 tokens and decoded without them.
+The RTX 3090's 31B row ran a build of the fix in [PR 1566](https://github.com/iamwavecut/ninfer-all/pull/1566). In release 2026-12-28.8, this
+row loses its drafts and decodes at 41, 41, 40 and 32 tokens/s.
 
 ## Flint
 
@@ -308,8 +314,8 @@ showed a thermal limit. **Usable threads** and **RAM** are what the server could
 
 | Card | Memory (GB) | Limit (W) | PCIe | CPU | Usable threads | RAM (GiB) | Driver |
 |---|---:|---:|---|---|---:|---:|---|
-| Tesla P40 | 24 | 250 | 3.0 x16 | Intel Xeon E5-2670 v3 | 23 | 125 | 580.178.04 |
-| Tesla V100 | 32 | 300 | 3.0 x16 | Intel Xeon Gold 6130 | 15 | 376 | 580.178.04 |
+| Tesla P40 | 24 | 250 | 3.0 x16 | Intel Xeon E5-2670 v3 | 23 | 85 | 580.178.04 |
+| Tesla V100 | 32 | 300 | 3.0 x16 | Intel Xeon Gold 6130 | 15 | not recorded | 580.178.04 |
 | RTX 3090 | 24 | 390 | 4.0 x16 | AMD Ryzen 9 3900X | 23 | 62 | 595.99.02 |
 | RTX 4090 | 24 | 450 | 4.0 x16 | AMD Ryzen Threadripper PRO 3975WX | 12 | 93 | 595.112.13 |
 | RTX 5080 | 16 | 360 | 5.0 x16 | Intel Core Ultra 5 250KF Plus | 17 | 62 | 595.91.07 |
@@ -320,8 +326,8 @@ The RTX PRO 6000 is the Blackwell Server Edition. The Tesla V100 is the 32 GB SX
 The RTX 3090 and RTX 5090 are boards with a higher default limit than the 350 W and 575 W of the reference cards.
 
 The RTX 4090 and RTX PRO 6000 were parts of machines that other tenants also used. The load average there was 6–14 of 64 threads
-and 8–17 of 128, our server included, so these rows are exceptions from the methodology's
-condition of a host without other load. The Tesla hosts were parts of machines too, with a load of at most 4.
+and 8–17 of 128, our server included. The Tesla hosts were parts of machines too, with a load of at most 12.
+On a whole RTX 4090 machine, Bonsai 2.5 and Gemma 4 26B-A4B decoded within 1% of the rows here.
 
 The two requests of 1,024 input tokens show how steady the first token is. In most rows, their times differ by at most 14%.
 The exceptions are Gemma 4 31B, by up to 1.76 times on the RTX 5090, and Inkling 2 with experts on disk on the RTX 5080, by 1.53 times.
@@ -356,8 +362,8 @@ does not have, and the server read the result through `NINFER_DEVICE_PROFILES`. 
 The first token covers the whole prompt, because no request shares a prefix with an earlier one. One run is not a distribution:
 differences of a few percent between rows carry no meaning.
 
-The RTX 3090 and RTX 5080 hosts have 62 GiB of RAM and could not keep the whole n-gram table in memory. For their Qwen4 rows, a first pass of the
-same requests read the rows it needed, and the server ran with `--no-prefix-reuse`. The RTX 5090 host has as much RAM. It held the table, but not
+On the Tesla P40, RTX 3090 and RTX 5080 hosts, the whole n-gram table did not stay in memory. For their Qwen4 rows, a first pass of the
+same requests read the rows it needed, and the server ran with `--no-prefix-reuse`. The RTX 5090 host held the table, but not
 all of the UD-IQ4_XS file beside it, so its disk row includes reads from the drive.
 
 Speeds at 512 and 32,768 input tokens, with explicit draft settings, are in the [comparison of 16 December](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html).

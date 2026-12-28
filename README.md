@@ -15,7 +15,7 @@ reasoning included. The files are GSQ-RCO IQ2_S and QAT Q4_0.
 [in RAM](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables), which takes 38.15 GiB. See the [quality results](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality).
 
 <details>
-<summary><b>Seven models on RTX 4090 and 5090</b> — decode speed at 1K to 64K input tokens</summary>
+<summary><b>Ten files on RTX 4090 and 5090</b> — decode speed at 1K to 64K input tokens</summary>
 
 ![Default settings on RTX 4090 and 5090. Decode speed of four requests for seven models.](docs/assets/geforce-speeds.svg)
 
@@ -38,6 +38,12 @@ and the other two summarize documents.
 |  | RTX 4090 | 208 | 160 | 146 | 115 |
 | Muse Glimmer 1.5 30B · NVFP4 | RTX 5090 | 541 | 219 | 222 | 169 |
 |  | RTX 4090 | 349 | 131 | 135 | 109 |
+| [Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html) | RTX 5090 | 363 | 324 | 259 | 210 |
+|  | RTX 4090 | 284 | 254 | 236 | 177 |
+| [Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html) · GSQ-RCO Q2_0, experts in RAM | RTX 5090 | 325 | 324 | 309 | 285 |
+|  | RTX 4090 | 223 | 215 | 210 | 189 |
+| [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements) · MXFP4, experts in RAM | RTX 5090 | 243 | 250 | 235 | 222 |
+|  | RTX 4090 | 135 | 140 | 140 | 131 |
 
 † A quarter or more of this answer repeats earlier text, and drafts fit such text better.
 
