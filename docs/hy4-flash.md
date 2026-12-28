@@ -125,6 +125,10 @@ their tiles in that order in `gate_up_codes_nR` and `down_codes_nR`. The norms a
 order. The artifact stores each width of a layer as an object of its own, and an expert keeps its
 number.
 
+In a call of up to eight tokens the activation of a pair's middle, its rotation and its quantization take one launch
+(`src/ops/moe_experts/stq_products.h`). The STQ experts of Gemma 4, Flint, DeepSeek-V4.1-Flash, Inkling 2 and Mistral 5 Nano run
+the same way.
+
 The artifact runs with every placement below: experts on the GPU, in host memory or in the artifact's
 files, a [CPU share](#serving-and-placements) of their misses, and `--tensor-parallel`. The cache of host and disk experts
 gives each width slots for the same share of its experts. `--tensor-parallel` divides the bytes of

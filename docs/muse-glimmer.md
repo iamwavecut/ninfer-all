@@ -1336,20 +1336,20 @@ context, no `--vision` and greedy requests with 256 new tokens, the slower of tw
 
 | Build | Drafts | GPU memory | First token, 4,226 tokens | Prompt tok/s | Decode tok/s | First token, 64,130 tokens | Prompt tok/s | Decode tok/s | Story, tok/s | Code, tok/s |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| STQ, 3.3 bits | default | 14.9 GiB | 0.88 s | 4,781 | 148.6 | 14.2 s | 4,519 | 81.8 | 101.0 | 172.1 |
-| STQ, 3.3 bits | none | 13.3 GiB | 0.89 s | 4,751 | 71.4 | 14.2 s | 4,533 | 64.6 | 73.2 | 73.3 |
-| STQ, 4 bits | default | 17.3 GiB | 0.89 s | 4,747 | 124.2 | 14.1 s | 4,547 | 79.5 | 107.0 | 166.2 |
-| STQ, 4 bits | none | 15.7 GiB | 0.90 s | 4,698 | 61.7 | 14.1 s | 4,543 | 56.4 | 63.4 | 63.4 |
-| NVFP4 | default | 19.0 GiB | 1.77 s | 2,385 | 118.6 | 26.1 s | 2,454 | 85.5 | 94.3 | 175.3 |
-| NVFP4 | none | 17.1 GiB | 1.79 s | 2,355 | 58.5 | 26.2 s | 2,450 | 54.4 | 58.5 | 58.5 |
-| GSQ-RCO IQ3_XXS | default | 13.8 GiB | 1.24 s | 3,422 | 146.6 | 19.2 s | 3,333 | 97.9 | 112.6 | 158.1 |
-| GSQ-RCO IQ3_XXS | none | 11.8 GiB | 1.23 s | 3,434 | 78.6 | 19.2 s | 3,341 | 70.6 | 80.6 | 80.7 |
+| STQ, 3.3 bits | default | 14.9 GiB | 0.86 s | 4,926 | 157.1 | 13.7 s | 4,682 | 86.8 | 107.0 | 182.5 |
+| STQ, 3.3 bits | none | 13.3 GiB | 0.86 s | 4,891 | 78.6 | 13.7 s | 4,683 | 70.2 | 80.3 | 80.3 |
+| STQ, 4 bits | default | 17.3 GiB | 0.86 s | 4,906 | 127.8 | 13.6 s | 4,704 | 82.2 | 110.5 | 171.0 |
+| STQ, 4 bits | none | 15.7 GiB | 0.87 s | 4,851 | 65.8 | 13.7 s | 4,691 | 60.0 | 66.7 | 66.7 |
+| NVFP4 | default | 19.0 GiB | 1.74 s | 2,430 | 119.0 | 25.6 s | 2,509 | 86.6 | 94.5 | 176.1 |
+| NVFP4 | none | 17.1 GiB | 1.76 s | 2,406 | 58.7 | 25.6 s | 2,503 | 54.7 | 58.7 | 58.7 |
+| GSQ-RCO IQ3_XXS | default | 13.7 GiB | 1.21 s | 3,506 | 158.5 | 18.7 s | 3,432 | 102.8 | 122.6 | 185.9 |
+| GSQ-RCO IQ3_XXS | none | 11.8 GiB | 1.20 s | 3,519 | 78.9 | 18.7 s | 3,434 | 71.0 | 81.0 | 81.0 |
 
 STQ reads prompts fastest by default; NVFP4 reads as fast with [`--prefill-cublas`](#nvfp4-prompts-through-cublas), which is lossy.
-Without drafts the 4-bit build writes 4 to 8 % faster than NVFP4 and 20 to 22 % more slowly than IQ3_XXS, whose text model is 12 % smaller;
-the 3.3-bit build writes 19 to 25 % faster than NVFP4 and 9 % more slowly than IQ3_XXS: STQ tiles take the card more
-arithmetic to unpack. With drafts each build writes a text of its own and accepts another share of the drafts: the 4-bit build is
-between 7 % slower and 13 % faster than NVFP4, and between 19 % slower and 5 % faster than IQ3_XXS, which is the fastest after 64,130 tokens.
+Without drafts the 4-bit build writes 10 to 14 % faster than NVFP4 and 16 to 18 % more slowly than IQ3_XXS, whose text model is 12 % smaller;
+the 3.3-bit build writes 28 to 37 % faster than NVFP4 and about 1 % more slowly than IQ3_XXS. With drafts each build writes a text of its own
+and accepts another share of the drafts: the 4-bit build is between 5 % slower and 17 % faster than NVFP4 and 8 to 20 % slower than IQ3_XXS,
+the 3.3-bit one 1 to 16 % slower than IQ3_XXS, which is the fastest after 64,130 tokens.
 Images add 1.3 GiB to the 4-bit build at 65,536 tokens (18.6 GiB).
 
 **Other cards.** The 4-bit build with 16,384 tokens of context, one greedy request at a time, December 27 and 28, 2026:
