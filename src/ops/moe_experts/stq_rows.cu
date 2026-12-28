@@ -141,7 +141,6 @@ using CallOf = std::conditional_t<kBits == kAny, AnyCall, Call>;
 // the rows. A lane decodes the weights of outputs lane / 4 and lane / 4 + 8 for the inputs
 // i, i + 1, i + 8 and i + 9 of a tile, i = 2 (lane % 4).
 constexpr int kPairs = 4;
-constexpr int kAhead = 4;
 using Partial        = int[kWarps][kPairs][kTile];
 
 // How few_pairs decodes a tile. OrbitQuant's WarpWindow adds the halves of the hashes on tensor
@@ -155,6 +154,15 @@ using FewPairsWindow = orbit::cuda::WarpWindow<kBits>;
 template <int kBits>
 using FewPairsWindow = std::conditional_t<kBits == 4, orbit::cuda::WarpWindow<kBits>,
                                           orbit::cuda::LaneWindow<kBits>>;
+#endif
+
+// The tiles whose words and inputs a warp of few_pairs has on their way together. More registers
+// leave fewer blocks on a multiprocessor: with four tiles, rows of 512 and 768 values took up to
+// 48 % more time on a Tesla P40, 32 % on an RTX 4090 and 16 % on an RTX 5090.
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+constexpr int kAhead = 1;
+#else
+constexpr int kAhead = 2;
 #endif
 
 // How the lanes of a warp decode the tiles of expert e of the call: with the code of its width.
@@ -230,7 +238,6 @@ __device__ __forceinline__ void few_pairs(const CallOf<kBits>& c, int e, Partial
             at[p]      = p < n ? c.pair(g + p) / c.x_div * (c.k / 4) + column / 2 : 0;
             sums[p][0] = sums[p][1] = 0;
         }
-        // A warp's reads of four tiles and of their inputs are under way together.
         for (int first = warp * kAhead; first < columns; first += kWarps * kAhead) {
             typename Decoder<kBits, typename RowsWindow<kBits>::few>::Words words[kAhead];
             uint2 x[kPairs][kAhead];

@@ -145,10 +145,11 @@ void run(const Geometry& g, const std::vector<int>& rates, int tokens, std::uint
     banks.hidden = g.hidden;
     banks.top    = g.top;
     banks.stq    = &stq;
-    // The decode form takes the widths with decoders of their own.
+    // The decode form takes the widths with decoders of their own, in calls of up to eight tokens
+    // (three on Pascal).
     const bool own = std::none_of(rates.begin(), rates.end(), [](int rate) { return rate == 36; });
-    const bool fused = own && tokens <= 8;
-    expect(ops::moe_experts_gguf_decode_supported(banks, tokens) == fused &&
+    const bool fused = ops::moe_experts_gguf_decode_supported(banks, tokens);
+    expect((own ? fused || tokens > 3 : !fused) && !(fused && tokens > 8) &&
                !ops::moe_experts_gguf_wide_supported(banks, 16),
            name + "the calls that take the decode form");
 

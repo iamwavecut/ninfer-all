@@ -7,6 +7,7 @@
 #include "core/pdl_arch.cuh"
 #include "core/qtype.h"
 #include "core/weight.h"
+#include "ops/common/device_tier.h"
 #include "ops/common/fixed_point.cuh"
 #include "ops/common/math.cuh"
 #include "ops/common/silu.h"
@@ -143,22 +144,37 @@ struct UpCall {
 constexpr int kUpWarps = 8;
 constexpr int kColumns = 4; // that share a decoded tile
 
+// The tiles of a group of up_rows, and whether the next group is on its way while one is
+// multiplied. Pascal takes 211 us instead of 254 for a call of one token with fewer registers
+// (Tesla P40).
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+template <int kC>
+inline constexpr int kUpGroup = kC == 1 ? 2 : kGroup;
+template <int kC>
+inline constexpr bool kUpAhead = false;
+#else
+template <int kC>
+inline constexpr int kUpGroup = kGroup;
+template <int kC>
+inline constexpr bool kUpAhead = kC == 1;
+#endif
+
 // The words of a group of tiles in kB bands and a lane's halves of their inputs for kC columns.
 template <int kC, int kB>
 struct Group {
-    uint2 words[kB][kGroup];
-    uint2 x[kC][kGroup];
+    uint2 words[kB][kUpGroup<kC>];
+    uint2 x[kC][kUpGroup<kC>];
 };
 
 // kB bands of sixteen rows of one matrix for the columns inputs[0 .. n) of x: out[at[j]][r]. Eight
-// warps share the tiles, each with two groups in flight for one column.
+// warps share the tiles.
 template <int kBits, int kC, int kB>
 __device__ __forceinline__ void
 up_rows(const Matrix& m, int band, int k, const Input& input, const int* inputs, const int* pairs,
         int n, float* out, int out_rows, int first_row, int (&partial)[kUpWarps][kColumns][kTile]) {
-    constexpr int kWords = orbit::format(kBits).tile_words();
+    constexpr int kWords = orbit::format(kBits).tile_words(), kEach = kUpGroup<kC>;
     const int thread = int(threadIdx.x), lane = thread % 32, warp = thread / 32, column = lane % 4;
-    const int tiles = k / kTile, last = tiles - 1, groups = (tiles + kGroup - 1) / kGroup;
+    const int tiles = k / kTile, last = tiles - 1, groups = (tiles + kEach - 1) / kEach;
     const Window<kBits> window(lane);
     const auto* own            = m.tiles + std::int64_t(band) * tiles * kWords;
     const std::uint32_t halves = column % 2 ? 0x7632U : 0x5410U;
@@ -176,25 +192,25 @@ up_rows(const Matrix& m, int band, int k, const Input& input, const int* inputs,
 #pragma unroll
             for (int b = 0; b < kB; ++b) {
 #pragma unroll
-                for (int i = 0; i < kGroup; ++i) {
-                    const int t   = min(group * kGroup + i, last);
+                for (int i = 0; i < kEach; ++i) {
+                    const int t   = min(group * kEach + i, last);
                     g.words[b][i] = window.words(own + (b * tiles + t) * kWords);
                 }
             }
 #pragma unroll
             for (int j = 0; j < kC; ++j) {
 #pragma unroll
-                for (int i = 0; i < kGroup; ++i) {
-                    const int t = min(group * kGroup + i, last);
+                for (int i = 0; i < kEach; ++i) {
+                    const int t = min(group * kEach + i, last);
                     g.x[j][i]   = make_uint2(at[j][4 * t], at[j][4 * t + 2]);
-                    if (group * kGroup + i > last) { g.x[j][i] = make_uint2(0, 0); }
+                    if (group * kEach + i > last) { g.x[j][i] = make_uint2(0, 0); }
                 }
             }
         };
         int sums[kB * kC][2];
 #pragma unroll
         for (int j = 0; j < kB * kC; ++j) { sums[j][0] = sums[j][1] = 0; }
-        constexpr bool kAhead = kC == 1;
+        constexpr bool kAhead = kUpAhead<kC>;
         Group<kC, kB> now, next;
         if constexpr (kAhead) { load(next, min(warp, groups - 1)); }
         for (int g = warp; g < groups; g += kUpWarps) {
@@ -207,7 +223,7 @@ up_rows(const Matrix& m, int band, int k, const Input& input, const int* inputs,
 #pragma unroll
             for (int b = 0; b < kB; ++b) {
 #pragma unroll
-                for (int i = 0; i < kGroup; ++i) {
+                for (int i = 0; i < kEach; ++i) {
                     const uint2 w = window.codes(now.words[b][i]);
 #pragma unroll
                     for (int j = 0; j < kC; ++j) {
@@ -711,11 +727,16 @@ State state_of(const GgufMoeDecode& state) {
     return state_at(state.stq, state.hidden, state.width, state.tokens, state.top);
 }
 
+// The widest call that the decode form takes. A Tesla P40 decoded Qwen4-35B-A3B at 3 bits 7 %
+// faster with it in calls of one token, 2 % in calls of two and 2.5 % slower in calls of eight.
+std::int32_t stq_decode_tokens() {
+    return current_device_tier() == DeviceTier::Pascal ? 3 : kStqDecodeTokens;
+}
 } // namespace
 
 bool stq_decode_supported(const GgufMoeWeights& banks, std::int32_t width, std::int32_t tokens) {
     const StqMoeWeights* stq = banks.stq;
-    return stq != nullptr && tokens > 0 && tokens <= kStqDecodeTokens && banks.top >= 0 &&
+    return stq != nullptr && tokens > 0 && tokens <= stq_decode_tokens() && banks.top >= 0 &&
            banks.top <= kStqDecodeTop && stq->gate_up != nullptr && stq->down != nullptr &&
            stq->gate_up->own_code() && stq->down->own_code() && basis_supported(stq->middle, width);
 }
