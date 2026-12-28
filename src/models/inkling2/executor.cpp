@@ -3919,7 +3919,8 @@ struct Executor::Impl {
         const void* x = c.ffn_bf16;
         if (p.tcq) {
             void* split = workspace->alloc_bytes(ops::split_rows_bytes(t, hidden)).data;
-            const ops::SplitRows rows = ops::tcq_input_at(split, t, hidden, t * k);
+            const ops::SplitRows rows =
+                ops::tcq_input_at(split, t, hidden, ops::tcq_rows_route(t * k));
             split_by_lanes            = rows.by_lanes;
             rotated->expert_input(std::size_t(p.index), c.ffn_f32, t, rows, stream);
             x = split;
