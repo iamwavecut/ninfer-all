@@ -117,6 +117,7 @@ std::vector<double> default_expert_split(const artifact::Reader& reader, const L
         [&](std::string_view name) {
             return name.starts_with("text/") || (options.dspark && name.starts_with("dspark/")) ||
                    (options.dflash2 && name.starts_with("dflash2/")) ||
+                   (options.eagle3 && name.starts_with("eagle3/")) ||
                    (options.vision == VisionPlacement::Device && name.starts_with("vision/"));
         },
         [](std::string_view name) {
@@ -141,6 +142,10 @@ bool has_dflash2(const artifact::Reader& reader) {
     return is_inkling2(reader) && component_is(reader, "dflash2", "Inkling2DFlash2");
 }
 
+bool has_eagle3(const artifact::Reader& reader) {
+    return is_inkling2(reader) && component_is(reader, "eagle3", "Inkling2Eagle3");
+}
+
 std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOptions& options,
                                   DeviceContext& device, const StartupObserver* observer) {
     if (!is_inkling2(reader)) {
@@ -149,9 +154,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     TextConfig config = parse_text_config(reader.directory().component("text").config);
     override_experts_per_token(config.top_k_experts, config.num_experts,
                                options.experts_per_token);
-    if (int(options.dspark) + int(options.dflash2) + int(!options.dspine.empty()) > 1) {
-        throw std::invalid_argument("Inkling 2 drafts with one drafter: its DSpark or DFlash2 "
-                                    "drafter or a DSpine drafter");
+    if (int(options.dspark) + int(options.dflash2) + int(options.eagle3) +
+            int(!options.dspine.empty()) >
+        1) {
+        throw std::invalid_argument("Inkling 2 drafts with one drafter: its DSpark, DFlash2 or "
+                                    "EAGLE-3 drafter or a DSpine drafter");
     }
     if (!options.dspine.empty()) {
         dspine::check_target(dspine::read_config(options.dspine), config.hidden_size,
@@ -169,6 +176,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     if (options.dflash2 && !has_dflash2(reader)) {
         throw artifact::ArtifactError("the artifact carries no Inkling 2 DFlash2 drafter (convert "
                                       "with --components text,dflash2)");
+    }
+    if (options.eagle3 && !has_eagle3(reader)) {
+        throw artifact::ArtifactError("the artifact carries no Inkling 2 EAGLE-3 drafter (convert "
+                                      "with --components text,eagle3)");
     }
     artifact::Binder binder(reader);
     FrontendResources resources = bind_resources(binder, config, vision);
@@ -502,6 +513,62 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             ids.layers.push_back(layer);
         }
     }
+    // The EAGLE-3 drafter on rank 0: its projections as stored, the norms the shared Ops read BF16
+    // and its own kernels' tensors FP32.
+    std::optional<eagle3::Config> eagle3_config;
+
+    struct Eagle3LayerIds {
+        WeightId input_norm, post_attention_norm, query_norm, key_norm, context_key_norm;
+        WeightId query, key, value, output, context_key, context_value, gate, up, down;
+    };
+
+    struct Eagle3Ids {
+        WeightId tap_norms, fusion, context_norms, target_gate, draft_gate, draft_norm, step_bias,
+            final_norm;
+        std::vector<Eagle3LayerIds> layers;
+    };
+
+    std::optional<Eagle3Ids> eagle3_ids;
+    if (options.eagle3) {
+        const eagle3::Config& ec = eagle3_config.emplace(
+            parse_eagle3_config(reader.directory().component("eagle3").config, config));
+        const std::uint64_t taps = ec.taps(), rows = ec.num_hidden_layers + 1ULL;
+        const std::uint64_t eq = ec.query_width(), ekv = ec.key_width();
+        const std::uint64_t inner = ec.intermediate_size, width = ec.head_dim;
+        const auto bf16 = [&](const std::string& name, artifact::Shape shape) {
+            return b.direct(name, std::move(shape), QType::BF16);
+        };
+        const std::string n = "eagle3/";
+        Eagle3Ids& ids      = eagle3_ids.emplace();
+        ids.tap_norms       = vector(n + "tap_norms", {taps, h});
+        ids.fusion          = vector(n + "fusion", {rows, taps, h});
+        ids.context_norms   = vector(n + "context_norms", {rows, h});
+        ids.target_gate     = vector(n + "target_gate", {h});
+        ids.draft_gate      = vector(n + "draft_gate", {h});
+        ids.draft_norm      = vector(n + "draft_norm", {h});
+        ids.step_bias       = vector(n + "step_bias", {h});
+        ids.final_norm      = bf16(n + "final_norm", {h});
+        for (std::uint32_t i = 0; i < ec.num_hidden_layers; ++i) {
+            const std::string p = n + "layers/" + std::to_string(i) + "/";
+            const std::string a = p + "attention/";
+            Eagle3LayerIds layer;
+            layer.input_norm          = bf16(p + "input_norm", {h});
+            layer.post_attention_norm = bf16(p + "post_attention_norm", {h});
+            layer.query_norm          = bf16(a + "query_norm", {width});
+            layer.key_norm            = bf16(a + "key_norm", {width});
+            layer.context_key_norm    = bf16(a + "context_key_norm", {width});
+            layer.query               = b.parameter(a + "query", {eq, h}, {p + "attention_input"});
+            layer.key                 = b.parameter(a + "key", {ekv, h}, {p + "attention_input"});
+            layer.value               = b.parameter(a + "value", {ekv, h}, {p + "attention_input"});
+            layer.output              = b.parameter(a + "output", {h, eq}, {a + "output_input"});
+            layer.context_key   = b.parameter(a + "context_key", {ekv, h}, {p + "context_input"});
+            layer.context_value = b.parameter(a + "context_value", {ekv, h}, {p + "context_input"});
+            layer.gate          = b.parameter(p + "mlp/gate", {inner, h}, {p + "mlp_input"});
+            layer.up            = b.parameter(p + "mlp/up", {inner, h}, {p + "mlp_input"});
+            layer.down          = b.parameter(p + "mlp/down", {h, inner}, {p + "mlp_product"});
+            ids.layers.push_back(layer);
+        }
+    }
     InstanceInfo info;
     info.name            = reader.directory().metadata.value("name", std::string("Inkling-2-Mini"));
     info.metadata_json   = reader.directory().metadata.dump();
@@ -579,6 +646,51 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
         model->dflash2_config_ = std::move(dflash2_config);
         model->dflash2_        = std::move(p);
+    }
+    if (eagle3_ids) {
+        const auto tensor = [&](WeightId id, std::initializer_list<std::int32_t> extents,
+                                DType dtype) {
+            const Tensor t = weight_tensor(model->weight(id).view, extents);
+            if (t.dtype != dtype) {
+                throw artifact::ArtifactError(model->weight(id).name + ": another number format");
+            }
+            return t;
+        };
+        const auto linear = [&](WeightId id) {
+            return ops::prepare_linear_weight(model->input(id));
+        };
+        const eagle3::Config& ec = *eagle3_config;
+        const auto hh = std::int32_t(h), d = std::int32_t(ec.head_dim);
+        const auto taps = std::int32_t(ec.taps()), rows = std::int32_t(ec.num_hidden_layers) + 1;
+        eagle3::Operands p;
+        p.tap_norms     = tensor(eagle3_ids->tap_norms, {hh, taps}, DType::FP32);
+        p.fusion        = tensor(eagle3_ids->fusion, {hh, taps, rows}, DType::FP32);
+        p.context_norms = tensor(eagle3_ids->context_norms, {hh, rows}, DType::FP32);
+        p.target_gate   = tensor(eagle3_ids->target_gate, {hh}, DType::FP32);
+        p.draft_gate    = tensor(eagle3_ids->draft_gate, {hh}, DType::FP32);
+        p.draft_norm    = tensor(eagle3_ids->draft_norm, {hh}, DType::FP32);
+        p.step_bias     = tensor(eagle3_ids->step_bias, {hh}, DType::FP32);
+        p.final_norm    = tensor(eagle3_ids->final_norm, {hh}, DType::BF16);
+        for (const auto& lw : eagle3_ids->layers) {
+            eagle3::LayerOperands l;
+            l.input_norm          = tensor(lw.input_norm, {hh}, DType::BF16);
+            l.post_attention_norm = tensor(lw.post_attention_norm, {hh}, DType::BF16);
+            l.query_norm          = tensor(lw.query_norm, {d}, DType::BF16);
+            l.key_norm            = tensor(lw.key_norm, {d}, DType::BF16);
+            l.context_key_norm    = tensor(lw.context_key_norm, {d}, DType::BF16);
+            l.query               = linear(lw.query);
+            l.key                 = linear(lw.key);
+            l.value               = linear(lw.value);
+            l.output              = linear(lw.output);
+            l.context_key         = linear(lw.context_key);
+            l.context_value       = linear(lw.context_value);
+            l.gate                = linear(lw.gate);
+            l.up                  = linear(lw.up);
+            l.down                = linear(lw.down);
+            p.layers.push_back(std::move(l));
+        }
+        model->eagle3_config_ = std::move(eagle3_config);
+        model->eagle3_        = std::move(p);
     }
     if (options.experts == ExpertResidency::Disk || model->expert_file_bytes() > 0) {
         for (const auto& file : reader.directory().files) {

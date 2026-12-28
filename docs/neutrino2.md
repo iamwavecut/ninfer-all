@@ -3,8 +3,8 @@
 [Neutrino-2](https://huggingface.co/FermionResearch/Neutrino-2) is Fermion Research's quantization of
 [Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html): 26.4 billion parameters in 4.80 GB, its matrices in
 1 to 5 bits a weight. NInfer-all runs the release's codes and scales as stored, through Inkling 2's
-executor, with Inkling 2 Mini's DSpark drafter and vision tower beside them. A card with 8 GB of memory
-holds the whole model.
+executor, with Fermion Research's own draft head or Inkling 2 Mini's DSpark drafter, and Inkling 2 Mini's
+vision tower, beside them. A card with 8 GB of memory holds the whole model.
 
 Powered by Neutrino, Fermion Research.
 
@@ -123,19 +123,43 @@ With part of the experts off the GPU, after the prompt of 3,735 tokens in the fr
 | `--expert-residency host --spec none` | 32,768 | 1.23 s | 94.6 tok/s |
 | `--expert-residency disk --spec none` | 16,384 | 1.35 s | 56.5 tok/s |
 
-**Drafting.** Without `--spec` the DSpark drafter runs while one request decodes and leaves the text as it
-is. Greedy answers of 1,219 to 2,400 tokens, tok/s:
+## Drafting
 
-| Drafting | Chat | Code | Russian | Mathematics |
+Without `--spec` an artifact with Fermion Research's own
+[draft head](https://huggingface.co/FermionResearch/Neutrino-2-Draft) drafts with it: up to seven tokens a round, one a
+pass, until a draft whose probability is 0.6 or less, beside a
+[context lookup](https://iamwavecut.github.io/ninfer-all/docs/ngram.html) for text that repeats what the context holds. The engine measures the
+rounds and shortens them, or takes plain steps, where drafts do not pay. The model verifies every draft,
+so the text stays as it is without drafts. `--spec dspark` takes Inkling 2 Mini's drafter instead, which is
+the default of an artifact without the head.
+
+Greedy answers of 600 tokens on an RTX 5080 (360 W, December 28, 2026), four chats, four programming tasks,
+two Russian and two mathematical questions, tok/s; each text is the same in every row:
+
+| Drafting | GPU memory, 32,768 tokens with images | Chat | Code | Russian | Mathematics |
+|---|---:|---:|---:|---:|---:|
+| `--spec none` | 7,793 MiB | 172.5 | 172.8 | 172.1 | 172.3 |
+| default (`eagle3`) | 8,081 MiB | 201.7 | 292.4 | 206.9 | 279.7 |
+| DSpark, 3 drafts | 8,405 MiB | 178.2 | 298.6 | 161.6 | 280.5 |
+
+The head gains 17% on chat, 20% on Russian, 62% on mathematics and 69% on code. DSpark is 2% faster than it on
+code and slower than plain steps on Russian. An edit that repeats a file of the prompt decodes at 514
+tok/s with the head and 540 with DSpark, against 169 without drafts: the lookup finds most of it.
+
+The head adds 4 to 6 ms to the first token of a prompt of 4,000 tokens, which takes 792 ms without it.
+With a cache of 1 GiB for experts in [RAM or on disk](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#expert-residency), code
+after a prompt of 3,880 tokens decodes at 168 tok/s from RAM and 116 from disk, against 115 and 83
+without drafts.
+
+**Several requests.** A server of eight slots with 8,192 tokens each on the same card, answers of 300 tokens,
+tok/s over all requests:
+
+| Running requests | Chat, `--spec none` | Chat, default | Code, `--spec none` | Code, default |
 |---|---:|---:|---:|---:|
-| `--spec none` | 142.1 | 142.7 | 141.9 | 150.5 |
-| default (DSpark) | 135.9 | 175.5 | 132.6 | 168.9 |
-
-It gains 12 to 23% on code and mathematics and costs 4 to 7% on the other two. `--spec none` also saves
-its 0.7 GiB.
-
-**Several requests.** A server of eight slots with 8,192 tokens each decoded eight answers at 145.7 tok/s one
-after the other, 224.3 four at a time and 269.8 all at once, prompts included.
+| 1 | 174.1 | 210.8 | 174.2 | 300.4 |
+| 2 | 238.3 | 274.8 | 265.2 | 399.3 |
+| 4 | 314.2 | 343.3 | 392.1 | 386.7 |
+| 8 | 409.3 | 432.7 | 573.5 | 567.5 |
 
 ## Differences from Inkling 2
 
@@ -146,14 +170,15 @@ after the other, 224.3 four at a time and 269.8 all at once, prompts included.
   nothing.
 - Several GPUs can divide the experts (`--tensor-parallel`), with the head on the first one. No run on
   several GPUs has been made with this model.
-- The draft model that Fermion Research publishes beside Neutrino-2 is another architecture than Inkling
-  2 Mini's drafters and is not supported.
+- [Fermion Research's draft head](#drafting), an [EAGLE-3 drafter](https://iamwavecut.github.io/ninfer-all/docs/maintainer/eagle3.html), runs beside
+  Inkling 2's drafters.
 
 ## Convert
 
 The converter reads the release's `neutrino-2-server.weights`, checks the SHA-256 of each of its entries
-and writes the codes and scales unchanged. The tower and the drafter come from Inkling 2 Mini's GGUFs,
-with the release's `config.json` that describes them.
+and writes the codes and scales unchanged. The draft head is a file of its own, which names the server
+file it was trained for by its SHA-256; the converter refuses another pair. The tower and DSpark come from
+Inkling 2 Mini's GGUFs, with the release's `config.json` that describes them.
 
 ```bash
 hf download FermionResearch/Neutrino-2 neutrino-2-server.weights config.json tokenizer.json \
@@ -161,15 +186,18 @@ hf download FermionResearch/Neutrino-2 neutrino-2-server.weights config.json tok
 hf download thinkingmachines/Inkling-2-Mini config.json --local-dir models/neutrino2/inkling
 hf download unsloth/Inkling-2-Mini-GGUF dspark-Inkling-2-Mini-Q8_0.gguf --local-dir models/neutrino2
 hf download ggml-org/Inkling-2-Mini-GGUF mmproj-Inkling-2-Mini-Q8_0.gguf --local-dir models/neutrino2
+hf download FermionResearch/Neutrino-2-Draft neutrino-2-draft-server.weights --local-dir models/neutrino2/draft
 
 python -m tools.convert --model models/neutrino2/hf --recipe neutrino2 --name Neutrino-2 \
-  --components text,vision,dspark --source inkling=models/neutrino2/inkling \
+  --components text,vision,dspark,eagle3 --source inkling=models/neutrino2/inkling \
   --source vision=models/neutrino2/mmproj-Inkling-2-Mini-Q8_0.gguf \
   --source dspark=models/neutrino2/dspark-Inkling-2-Mini-Q8_0.gguf \
+  --source eagle3=models/neutrino2/draft/neutrino-2-draft-server.weights \
   --out models/Neutrino-2-ninferall-v4.ninfer --artifact-version 4 --device cpu
 ```
 
-The artifact has 5,785,750,272 bytes and 1,614 objects. The conversion took 48 seconds on a Core
+The artifact has 5,921,088,000 bytes and 1,664 objects; the published one, of 5,785,750,272 bytes, has no
+draft head. The conversion took 48 seconds on a Core
 i7-13700F. `--components text` gives 4,942,478,592 bytes.
 
 `--components text` writes the text model alone and needs no `--source`. `--source weights=FILE` names a

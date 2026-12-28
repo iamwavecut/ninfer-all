@@ -22,6 +22,7 @@ include(models/hy4_flash/tests.cmake)
 include(models/dexter/tests.cmake)
 include(models/dspine/tests.cmake)
 include(models/dflash/tests.cmake)
+include(models/eagle3/tests.cmake)
 include(models/muse_glimmer/tests.cmake)
 include(ops/tests.cmake)
 

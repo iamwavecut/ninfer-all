@@ -606,17 +606,22 @@ EngineOptions with_family_speculation(EngineOptions options) {
         // did as well for one request and lost 6% on the JSON lists of three and four, which 24
         // changed by -4 and +10%.
         const bool device = options.expert_residency == ExpertResidency::Device;
+        const artifact::Reader reader(options.artifact_path);
+        const auto& components = reader.directory().components;
+        const bool eagle3      = components.contains("eagle3");
         if (options.max_concurrency > (device ? kMaximumSpeculativeRows : 1) ||
-            !artifact::Reader(options.artifact_path).directory().components.contains("dspark")) {
+            (!eagle3 && !components.contains("dspark"))) {
             return options;
         }
-        speculative.backend      = SpeculativeBackend::DSpark;
-        speculative.draft_tokens = SpeculativeOptions::kAutomaticDSparkTokens;
+        speculative.backend      = eagle3 ? SpeculativeBackend::Eagle3 : SpeculativeBackend::DSpark;
+        speculative.draft_tokens = eagle3 ? SpeculativeOptions::kAutomaticEagle3Tokens
+                                          : SpeculativeOptions::kAutomaticDSparkTokens;
         if (options.expert_residency != ExpertResidency::Host) {
             speculative.mtp_policy = MtpDraftPolicy::Adaptive;
         }
         if (!speculative.draft_min_p) {
-            speculative.draft_min_p = SpeculativeOptions::kAutomaticDSparkMinP;
+            speculative.draft_min_p = eagle3 ? SpeculativeOptions::kAutomaticEagle3MinP
+                                             : SpeculativeOptions::kAutomaticDSparkMinP;
         }
         if (speculative.lookup_ngram == 0) {
             speculative.lookup_ngram = SpeculativeOptions::kAutomaticCopyNgram;

@@ -100,18 +100,22 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     }
     // A speculative round verifies what a context lookup, the release's DSpark drafter (--spec
     // dspark, the artifact's `dspark` component), incoai's DFlash2 drafter (--spec dflash2, the
-    // artifact's `dflash2` component) or a standalone DSpine drafter (--spec dspine
+    // artifact's `dflash2` component), Fermion Research's EAGLE-3 drafter of Neutrino-2 (--spec
+    // eagle3, the artifact's `eagle3` component) or a standalone DSpine drafter (--spec dspine
     // --draft-model) proposes. DSpark and DFlash2 are block drafters: a block of drafts a round
-    // for one decoding request.
+    // for one decoding request. An EAGLE-3 drafter runs a pass a draft and stops at an unlikely
+    // one.
     const SpeculativeOptions& speculative = options.speculative;
     const bool dspine  = speculative.backend == SpeculativeBackend::DSpine;
     const bool dspark  = speculative.backend == SpeculativeBackend::DSpark;
     const bool dflash2 = speculative.backend == SpeculativeBackend::DFlash2;
-    const bool block   = dspark || dflash2;
+    const bool eagle3                     = speculative.backend == SpeculativeBackend::Eagle3;
+    const bool block                      = dspark || dflash2 || eagle3;
     if (speculative.backend != SpeculativeBackend::None && !dspine && !block) {
         throw std::invalid_argument("Inkling 2 drafts with its DSpark drafter (--spec dspark), its "
-                                    "DFlash2 drafter (--spec dflash2), a DSpine drafter (--spec "
-                                    "dspine --draft-model) or by context lookup (--lookup-ngram)");
+                                    "DFlash2 drafter (--spec dflash2), its EAGLE-3 drafter (--spec "
+                                    "eagle3), a DSpine drafter (--spec dspine --draft-model) or by "
+                                    "context lookup (--lookup-ngram)");
     }
     // A context lookup's drafts a round, apart from the drafter's: a verification takes at most
     // eight rows, the anchor and seven drafts.
@@ -133,8 +137,9 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
         (speculative.mtp_policy == MtpDraftPolicy::Adaptive && !block)) {
         throw std::invalid_argument("Inkling 2 has no --draft-confidence, n-gram copy proposals or "
                                     "archive, --mtp-attention-window or proposal head, "
-                                    "--adaptive-mtp only with --spec dspark or dflash2 and "
-                                    "--draft-min-p only with --spec dspine, dspark or dflash2");
+                                    "--adaptive-mtp only with --spec dspark, dflash2 or eagle3 and "
+                                    "--draft-min-p only with --spec dspine, dspark, dflash2 or "
+                                    "eagle3");
     }
     (void)models::inkling2::kv_format(options.kv_cache); // refuses, by name, one it does not store
     const auto& hybrid = options.hybrid_experts;
@@ -173,18 +178,24 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
         throw std::invalid_argument("--spec dflash2: the artifact holds no Inkling 2 DFlash2 "
                                     "drafter (convert with --components text,dflash2)");
     }
+    if (eagle3 && !models::inkling2::has_eagle3(reader)) {
+        throw std::invalid_argument(
+            "--spec eagle3: the artifact holds no Inkling 2 EAGLE-3 drafter "
+            "(convert with --components text,eagle3)");
+    }
     inspect.complete();
     install_device_route_profile_for(options, device);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
-    models::inkling2::LoadOptions load{.artifact          = options.artifact_path,
-                                    .experts_per_token = hybrid.experts_per_token,
-                                    .experts           = options.expert_residency,
-                                    .expert_host_bytes = options.hybrid_experts.host_bytes,
-                                    .expert_locked_bytes = options.hybrid_experts.locked_bytes,
-                                    .expert_pinning = models::expert_pinning(options),
-                                    .vision            = vision,
-                                    .dspark   = dspark,
-                                    .dflash2  = dflash2};
+    models::inkling2::LoadOptions load{.artifact            = options.artifact_path,
+                                       .experts_per_token   = hybrid.experts_per_token,
+                                       .experts             = options.expert_residency,
+                                       .expert_host_bytes   = options.hybrid_experts.host_bytes,
+                                       .expert_locked_bytes = options.hybrid_experts.locked_bytes,
+                                       .expert_pinning      = models::expert_pinning(options),
+                                       .vision              = vision,
+                                       .dspark              = dspark,
+                                       .dflash2             = dflash2,
+                                       .eagle3              = eagle3};
     if (dspine) { load.dspine = speculative.draft_model; }
     // Expert parallelism: the routed experts divided over the devices, everything else on the
     // first. Without --tensor-split each device takes a share of its speed that fits beside what
@@ -279,19 +290,24 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     executor.dspine        = dspine;
     executor.dspark        = dspark;
     executor.dflash2       = dflash2;
+    executor.eagle3         = eagle3;
+    executor.draft_min_p    = eagle3 ? speculative.draft_min_p.value_or(0.0F) : 0.0F;
     executor.sampled_drafts = dspark && options.gumbel_sampling;
     if (block) {
         // The drafter's block less its anchor a round, or fewer with --draft-tokens.
-        const std::uint32_t size   = dspark ? model->dspark_config()->block_size
-                                            : model->dflash2_config()->block_size;
+        // An EAGLE-3 drafter's rounds are as wide as a verification.
+        const std::uint32_t size   = dspark    ? model->dspark_config()->block_size
+                                     : dflash2 ? model->dflash2_config()->block_size
+                                               : models::inkling2::Executor::kMaxSharedRows;
         const std::uint32_t drafts = speculative.draft_tokens != 0 ? speculative.draft_tokens
                                                                    : size - 1;
         if (drafts > size - 1) {
             throw std::invalid_argument(std::string("Inkling 2: --spec ") +
-                                        (dspark ? "dspark" : "dflash2") + " verifies 1 to " +
-                                        std::to_string(size - 1) +
-                                        " drafts a round (--draft-tokens), its block less the "
-                                        "anchor");
+                                        (dspark    ? "dspark"
+                                         : dflash2 ? "dflash2"
+                                                   : "eagle3") +
+                                        " verifies 1 to " + std::to_string(size - 1) +
+                                        " drafts a round (--draft-tokens)");
         }
         executor.draft_tokens = drafts;
     }
@@ -511,6 +527,17 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                            : lookups.rows != 0 ? " outside a table's rows"
                                                : "",
                            dc.sliding_window,
+                           double(instance->executor->memory().drafter_bytes) / 1048576.0);
+    }
+    if (eagle3) {
+        const auto& dc = *model->eagle3_config();
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Inkling 2: EAGLE-3 drafter, %u layers, up to %u drafts a round for one "
+                           "decoding request%s; its contexts and workspace %.1f MiB",
+                           dc.num_hidden_layers, instance->executor->draft_tokens(),
+                           lookups.copies != 0 ? " where no context lookup matches"
+                           : lookups.rows != 0 ? " outside a table's rows"
+                                               : "",
                            double(instance->executor->memory().drafter_bytes) / 1048576.0);
     }
     if (dspark) {

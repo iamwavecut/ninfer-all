@@ -101,6 +101,11 @@ Hy4.1-flash's own draft model, DFly2.1, is the `dfly2` component of its artifact
 seven drafts from one pass over what the target's sparse attention layers already keep, verified while
 their confidence holds `--draft-confidence` ([DFly2](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#drafts-by-the-dfly2-draft-model)).
 
+Neutrino-2's own draft head, an EAGLE-3 drafter, is the optional `eagle3` component of its artifact and
+the default where the artifact has it: a pass drafts one token, and the passes end at a draft whose
+probability is at or below `--draft-min-p`
+([Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html#drafting)).
+
 A request that samples (temperature above zero) verifies MTP and DFlash drafts with coupled
 draws: the model draws each verified position with the request's seed and that position as the key,
 exactly as plain decoding does, and keeps a draft only while it equals that draw. Every emitted
@@ -116,7 +121,8 @@ Drafts from an MTP block (Qwen3.5-core models, Qwen3.8-Flash-Next), from Gemma 4
 from the DSpark drafters of Inkling 2 and DeepSeek-V4.1 and from Hy4.1-flash's DFly2 then are the
 drafter's own draws under the same noise (Inkling 2's among each draft row's 16,384 candidates), so a draft and the target's draw
 agree wherever the two distributions agree. So are the drafts of the DFlash2 drafters of Muse
-Glimmer, Inkling 2 and Qwen3.8-Flash-Next and of the Gemma 4 31B's DSpark drafter: each is drawn
+Glimmer, Inkling 2 and Qwen3.8-Flash-Next, of Neutrino-2's EAGLE-3 drafter and of the Gemma 4 31B's
+DSpark drafter: each is drawn
 among its 16 candidates after the request's top-k, min-p and top-p cut them as they cut the target's
 own candidates, since a draw outside the target's cut is never kept. Whether the target keeps more
 of these drafts than of greedy ones depends on the drafter and the temperature: Qwen3.6-35B-A3B's
