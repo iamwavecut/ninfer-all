@@ -230,7 +230,8 @@ void orbit_project(const Tensor& x, std::span<const OrbitProduct> products,
                 together.push_back({other->weight,
                                     out.bf16 != nullptr ? static_cast<void*>(out.bf16)
                                                         : static_cast<void*>(out.f32),
-                                    out.column_stride, out.bf16 != nullptr});
+                                    static_cast<std::int32_t>(out.column_stride),
+                                    out.bf16 != nullptr});
                 return true;
             });
             if (!stores(p) ||
