@@ -75,8 +75,6 @@ WikiText:
 
 | Engine | Card | Mean NLL of 2,999 tokens | Mean difference of a token's log probability |
 |---|---|---:|---:|
-| RTX PRO 6000 | GPU | 8,576 MiB | 0.12 s | 0.79 s | 6.72 s | 10,400 | 9,500 | 308 | 569† | 313 | 211 |
-| RTX PRO 6000 | disk | 8,998 MiB | 0.13 s | 0.82 s | 6.82 s | 10,000 | 9,300 | 287 | 533† | 268 | 192 |
 | fermion-research | RTX 5070 | 1.85991 | |
 | NInfer-all, MXFP8 KV (default) | RTX 5070 | 1.86054 | 0.038 |
 | NInfer-all, `--kv-dtype bf16` | RTX 5070 | 1.85943 | 0.035 |
@@ -103,6 +101,8 @@ output lengths head the decode columns:
 
 | Card | Experts | GPU memory | First token, 1K | 8K | 64K | Prompt, 8K, tok/s | 64K | Decode, 1K/1K, tok/s | 1K/8K | 8K/1K | 64K/1K |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| RTX PRO 6000 | GPU | 8,576 MiB | 0.12 s | 0.79 s | 6.72 s | 10,400 | 9,500 | 308 | 569† | 313 | 211 |
+| RTX PRO 6000 | disk | 8,998 MiB | 0.13 s | 0.82 s | 6.82 s | 10,000 | 9,300 | 287 | 533† | 268 | 192 |
 | RTX 5090 | GPU | 8,524 MiB | 0.14 s | 0.91 s | 8.13 s | 9,100 | 7,800 | 363 | 324 | 259 | 210 |
 | RTX 4090 | GPU | 8,408 MiB | 0.20 s | 1.35 s | 11.4 s | 6,100 | 5,600 | 284 | 254 | 236 | 177 |
 | RTX 4090 | disk | 8,826 MiB | 0.22 s | 1.36 s | 11.4 s | 6,100 | 5,600 | 270 | 241 | 220 | 165 |
