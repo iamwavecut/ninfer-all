@@ -469,6 +469,14 @@ int together_case() {
     int failures = 0;
     for (const std::int32_t t : {1, 2, 5, 8, 9, 100, kMost}) {
         const std::string at = "together T=" + std::to_string(t);
+        // Qwen4 batches its requests' columns where these say so.
+        if (!std::ranges::all_of(prepared, [&](const ops::SingleProjectionWeight& p) {
+                return ops::linear_columns_together(p.weight, t) &&
+                       ops::linear_columns_alone(p.weight, t);
+            })) {
+            std::cerr << at << ": an STQ matrix does not take its columns in one call\n";
+            ++failures;
+        }
         std::vector<DeviceBuffer> outs;
         std::vector<Tensor> y;
         y.reserve(parts.size());

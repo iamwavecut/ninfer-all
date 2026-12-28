@@ -211,7 +211,15 @@ std::size_t projection_workspace(const Projection& p, std::int32_t tokens, bool 
 
 [[nodiscard]] bool gguf_projection(const Projection& p);
 
-// The most columns of one call of a projection that is not all GGUF which give every column the
+// Whether a projection's columns keep a decode step's bits at any width: GGUF blocks (in an exact
+// wide verification, ops::detail::GgufColumnsAlone) and STQ, whose sums are integers.
+[[nodiscard]] bool any_width(const Projection& p) {
+    return std::ranges::all_of(p.pieces, [](const Projection::Piece& piece) {
+        return is_gguf(piece.weight.weight.qtype) || is_stq(piece.weight.weight.qtype);
+    });
+}
+
+// The most columns of one call of a projection that is not any_width which give every column the
 // bits of a call of that column alone (ops::linear_columns_alone): the head's Q6 takes up to 32,
 // the other formats up to kVectorTokens.
 [[nodiscard]] std::int32_t alone_columns(const Projection& p) {
@@ -226,13 +234,12 @@ std::size_t projection_workspace(const Projection& p, std::int32_t tokens, bool 
 }
 
 // out (BF16 [p.rows, T]) <- the projection of x (BF16 [p.k, T]). In an exact wide verification
-// (ops::detail::GgufColumnsAlone), where a GGUF projection's columns keep a decode step's bits at
-// any width, a projection of another format takes calls of alone_columns.
+// (ops::detail::GgufColumnsAlone) a projection that is not any_width takes calls of alone_columns.
 // `q8` as ops::linear's vector_input, for a projection of one piece.
 void project(const Projection& p, const Tensor& x, Tensor& out, WorkspaceArena& workspace,
              cudaStream_t stream, const void* q8 = nullptr) {
     const std::int32_t t = x.ne[1];
-    if (t > 1 && ops::detail::gguf_columns_alone() && !gguf_projection(p)) {
+    if (t > 1 && ops::detail::gguf_columns_alone() && !any_width(p)) {
         if (const std::int32_t step = alone_columns(p); step < t) {
             for (std::int32_t c = 0; c < t; c += step) {
                 const std::int32_t n = std::min(step, t - c);
@@ -284,11 +291,12 @@ struct ProjectionInto {
 // More than kVectorTokens decode tokens of a pass in a row (a column each) take such a projection
 // in calls of up to this many columns, on the route of that width, instead of kVectorTokens.
 // Measured at 48 requests of Qwen4-35B-A3B on an RTX 5090: a Q8 or BF16 projection 16 of 16, 24
-// and 64 (tok/s 1,245, 829, 952; 1,117 in eights), a GGUF one 64 of 32 and 64.
+// and 64 (tok/s 1,245, 829, 952; 1,117 in eights), a GGUF one 64 of 32 and 64. STQ takes 64 too.
 constexpr std::int32_t kWideColumnsPlain = 16;
 constexpr std::int32_t kWideColumnsGguf  = 64;
+
 [[nodiscard]] std::int32_t wide_columns(const Projection& p) {
-    return gguf_projection(p) ? kWideColumnsGguf : kWideColumnsPlain;
+    return any_width(p) ? kWideColumnsGguf : kWideColumnsPlain;
 }
 
 // Each out <- its projection of x (BF16 [k, T]). The projections in GGUF blocks and in STQ run as
@@ -7345,12 +7353,15 @@ struct Executor::Impl {
                 std::all_of(others.begin(), others.end(), [](const ColumnsInto* c) {
                     return columns_together(*c->projection);
                 });
-            std::int32_t alone = kVectorTokens;
+            std::int32_t alone = kWideColumnsGguf, wide = kWideColumnsGguf;
             for (const ColumnsInto* c : others) {
-                alone = std::min(alone, alone_columns(*c->projection));
+                wide = std::min(wide, wide_columns(*c->projection));
+                if (!any_width(*c->projection)) {
+                    alone = std::min({alone, kVectorTokens, alone_columns(*c->projection)});
+                }
             }
             for (const ColumnRun& group :
-                 exact_runs(projection_groups(parts, together, kWideColumnsPlain), alone)) {
+                 exact_runs(projection_groups(parts, together, wide), alone)) {
                 const Tensor in(columns(x, k, group.column, 2), DType::BF16, {k, group.count});
                 outs.clear();
                 into.clear();
@@ -8869,13 +8880,14 @@ struct Executor::Impl {
         ops::moe_experts_add_scaled(expert, score, y, s);
     }
 
-    // The most columns of a call of `d` that give each of `t` columns the bits of a call of its own:
-    // all of them when its weights are GGUF (ops::detail::GgufColumnsAlone), else as project.
+    // The most columns of a call of `d` that give each of `t` columns the bits of a call of its
+    // own: all of them when its weights are GGUF (ops::detail::GgufColumnsAlone) or STQ, else as
+    // project.
     [[nodiscard]] static std::int32_t dense_columns(const DensePlan& d, std::int32_t t) {
         std::vector<const Weight*> weights{&d.gate_up.weight, &d.down.weight};
         if (d.up) { weights.push_back(&d.up->weight); }
         if (std::all_of(weights.begin(), weights.end(),
-                        [](const Weight* w) { return is_gguf(w->qtype); })) {
+                        [](const Weight* w) { return is_gguf(w->qtype) || is_stq(w->qtype); })) {
             return t;
         }
         for (std::int32_t n = kVectorTokens; n > 1; n /= 2) {
@@ -9110,9 +9122,11 @@ struct Executor::Impl {
         // A verification past kVectorTokens, or a step that keeps a decode step's bits, runs the
         // decode kernels: calls of the wide form where the device takes it, else of up to
         // kVectorTokens columns. On an RTX 4090 (Qwen4-35B-A3B GSQ-RCO IQ3_S) a round of 14 columns
-        // took 17.4 ms in the latter and 20.7 ms through one call of the matrix kernels.
+        // took 17.4 ms in the latter and 20.7 ms through one call of the matrix kernels. STQ experts
+        // have a decode step's bits at any width and take one call: 48 requests decoded at 1,322
+        // tok/s, 1,135 in calls of kVectorTokens columns (3 bits, RTX 4090).
         if ((verifying || exact_wide) && t > kVectorTokens && t <= ops::kGgufMoeSplitTokens &&
-            m.banks().device_resident &&
+            m.banks().device_resident && m.banks().stq == nullptr &&
             ops::moe_experts_gguf_decode_supported(m.banks(), kVectorTokens)) {
             const std::int32_t widest =
                 ops::moe_experts_gguf_wide_supported(m.banks(), kVectorTokens + 1)

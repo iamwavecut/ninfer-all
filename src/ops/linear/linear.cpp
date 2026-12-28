@@ -387,7 +387,7 @@ bool linear_columns_together(const Weight& w, std::int32_t columns) {
     case QType::BF16:
         return detail::bf16_dispatch_vector_columns(w, columns);
     default:
-        return false;
+        return is_stq(w.qtype); // integer sums: a column has its bits at every width
     }
 }
 
