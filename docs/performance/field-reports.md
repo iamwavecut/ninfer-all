@@ -1334,6 +1334,27 @@ images and long prompts. The model generated 19,729 tokens in 228.8 s across the
 With a 1,048,576-token window and Vision, it found the requested text in 480,049 tokens in
 63.25 s. Short replies after that test ran at 142.8–163.0 tok/s.
 
+In a [second run](https://github.com/iamwavecut/ninfer-all/issues/1574#issuecomment-8167814319)
+on [2026-12-28.15](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-28.15),
+ppgsew repeated the 262K conversation. The 32-item suite above ran only on .13.
+
+| Input | First run (s) | Prefill (tok/s) | Repeat (s) | Repeat decode (tok/s) |
+|---|---:|---:|---:|---:|
+| Text | 16.11 | 9,002.1 | 0.67 | 163.8 |
+| Five WebP images | 19.74 | 6,059.2 | 0.82 | 112.4 |
+
+Free VRAM fell to 1,054 MiB. The process exceeded its WDDM budget by 188–203 MiB at startup.
+The measurements compare the two builds without isolating the effect of any one change.
+
+In a separate restart test, the server used `--admin-token`, `--prefix-cache-file`,
+`--disk-kv-path` and `--disk-kv-restore`. The first run on .13 had omitted
+`--admin-token`, so `POST /shutdown` could not stop the server.
+On .15 the request returned HTTP 202. The server saved three images in the prefix file
+(936.7 MiB) and three on the disk tier (1,936.7 MiB). It exited in about 5.5 s.
+After restart, the server restored the prefix file and reused 135,503 of 135,504 tokens.
+The first token took 378 ms. At the second stop the disk tier retained all 1,936.7 MiB
+and wrote no new images. This test used both stores together.
+
 ## Send a report
 
 Open an [issue](https://github.com/iamwavecut/ninfer-all/issues) with:
