@@ -1331,24 +1331,38 @@ benchmark was run.
 as the BF16 original has, and Meta's NVFP4 drafter 3.96. The tower's output has a cosine similarity of 0.981 to the BF16
 tower's on our test pictures, Meta's NVFP4 tower 0.963.
 
-**Speed.** An RTX 4090 at its default 450 W (PCIe 4.0 x16, driver 615.71.09), `ninfer-serve` with 65,536 tokens of
-context, no `--vision` and greedy requests with 256 new tokens, the slower of two runs, December 27, 2026:
+**Speed.** An RTX 4090 at its default 450 W (PCIe 4.0 x16, driver 620.70.06), `ninfer-serve` with 65,536 tokens of
+context, no `--vision` and greedy requests with 256 new tokens, the slower of two runs, December 28, 2026:
 
 | Build | Drafts | GPU memory | First token, 4,226 tokens | Prompt tok/s | Decode tok/s | First token, 64,130 tokens | Prompt tok/s | Decode tok/s | Story, tok/s | Code, tok/s |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| STQ, 3.3 bits | default | 14.9 GiB | 0.88 s | 4,786 | 132.6 | 14.5 s | 4,431 | 79.8 | 106.2 | 180.1 |
-| STQ, 3.3 bits | none | 13.3 GiB | 0.90 s | 4,711 | 63.6 | 14.5 s | 4,425 | 60.3 | 65.7 | 65.7 |
-| STQ, 4 bits | default | 17.3 GiB | 0.88 s | 4,813 | 111.7 | 14.3 s | 4,489 | 77.1 | 81.1 | 136.0 |
-| STQ, 4 bits | none | 15.7 GiB | 0.90 s | 4,694 | 52.5 | 14.3 s | 4,470 | 50.3 | 54.0 | 54.0 |
-| NVFP4 | default | 19.0 GiB | 1.83 s | 2,309 | 115.3 | 27.0 s | 2,376 | 82.9 | 92.2 | 181.3 |
-| NVFP4 | none | 17.1 GiB | 1.82 s | 2,318 | 54.8 | 26.9 s | 2,384 | 52.6 | 56.6 | 56.5 |
-| GSQ-RCO IQ3_XXS | default | 13.8 GiB | 1.25 s | 3,379 | 123.7 | 19.8 s | 3,240 | 95.8 | 109.0 | 160.7 |
-| GSQ-RCO IQ3_XXS | none | 11.8 GiB | 1.26 s | 3,352 | 74.6 | 19.9 s | 3,231 | 70.0 | 77.2 | 77.1 |
+| STQ, 3.3 bits | default | 14.9 GiB | 0.88 s | 4,781 | 148.6 | 14.2 s | 4,519 | 81.8 | 101.0 | 172.1 |
+| STQ, 3.3 bits | none | 13.3 GiB | 0.89 s | 4,751 | 71.4 | 14.2 s | 4,533 | 64.6 | 73.2 | 73.3 |
+| STQ, 4 bits | default | 17.3 GiB | 0.89 s | 4,747 | 124.2 | 14.1 s | 4,547 | 79.5 | 107.0 | 166.2 |
+| STQ, 4 bits | none | 15.7 GiB | 0.90 s | 4,698 | 61.7 | 14.1 s | 4,543 | 56.4 | 63.4 | 63.4 |
+| NVFP4 | default | 19.0 GiB | 1.77 s | 2,385 | 118.6 | 26.1 s | 2,454 | 85.5 | 94.3 | 175.3 |
+| NVFP4 | none | 17.1 GiB | 1.79 s | 2,355 | 58.5 | 26.2 s | 2,450 | 54.4 | 58.5 | 58.5 |
+| GSQ-RCO IQ3_XXS | default | 13.8 GiB | 1.24 s | 3,422 | 146.6 | 19.2 s | 3,333 | 97.9 | 112.6 | 158.1 |
+| GSQ-RCO IQ3_XXS | none | 11.8 GiB | 1.23 s | 3,434 | 78.6 | 19.2 s | 3,341 | 70.6 | 80.6 | 80.7 |
 
-STQ reads prompts fastest by default; NVFP4 reads as fast with [`--prefill-cublas`](#nvfp4-prompts-through-cublas), which is lossy. Without drafts IQ3_XXS decodes 16 to 18 % faster than the 3.3-bit build, whose tiles take the
-card more arithmetic to unpack, and NVFP4 13 to 14 % slower; the 4-bit build is 4 to 5 % slower than NVFP4. With drafts
-the 4-bit build is 3 to 25 % slower than NVFP4 and 10 to 26 % slower than IQ3_XXS, and after 64,130 tokens IQ3_XXS is the fastest.
+STQ reads prompts fastest by default; NVFP4 reads as fast with [`--prefill-cublas`](#nvfp4-prompts-through-cublas), which is lossy.
+Without drafts the 4-bit build writes 4 to 8 % faster than NVFP4 and 20 to 22 % more slowly than IQ3_XXS, whose text model is 12 % smaller;
+the 3.3-bit build writes 19 to 25 % faster than NVFP4 and 9 % more slowly than IQ3_XXS: STQ tiles take the card more
+arithmetic to unpack. With drafts each build writes a text of its own and accepts another share of the drafts: the 4-bit build is
+between 7 % slower and 13 % faster than NVFP4, and between 19 % slower and 5 % faster than IQ3_XXS, which is the fastest after 64,130 tokens.
 Images add 1.3 GiB to the 4-bit build at 65,536 tokens (18.6 GiB).
+
+**Other cards.** The 4-bit build with 16,384 tokens of context, one greedy request at a time, December 27 and 28, 2026:
+
+| Card | Drafts | Story, tok/s | Code, tok/s | After 4,000 tokens, tok/s | Prompt tok/s |
+|---|---|---:|---:|---:|---:|
+| RTX 5090 (575 W) | default | 239.4 | 285.7 | 501.4 | 6,349 |
+| RTX 5090 (575 W) | none | 114.4 | 114.2 | 110.8 | 6,135 |
+| RTX 3090 (350 W) | default | 82.4 | 101.9 | 164.1 | 1,603 |
+| RTX 3090 (350 W) | none | 38.5 | 37.1 | 35.5 | 1,548 |
+
+The RTX 3090 ran at its temperature limit, below its usual clock. Without drafts 2, 4 and 8 requests at once wrote 228, 441 and 823 tok/s together on the RTX 5090,
+and 2 and 4 wrote 71 and 136 on the RTX 3090.
 
 **16 GB cards.** The 3.3-bit build with images and default drafts serves 131,072 tokens in 15.0 GiB with
 `--embedding-residency host` ([`muse-glimmer-stq.ini`](https://github.com/iamwavecut/ninfer-all/blob/master/configs/muse-glimmer-stq.ini)):

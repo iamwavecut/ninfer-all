@@ -533,7 +533,7 @@ For the model with [OpenUncensored's runtime ablation](https://huggingface.co/Wa
 
 The calibrated [OrbitQuant STQ build of 4 bits](https://huggingface.co/WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-4bit-NInfer-all)
 is smaller than NVFP4 and closer to Meta's BF16 weights ([accuracy, speed and memory](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#orbitquant-stq)).
-It reads prompts faster, and with the default drafts it writes 3 to 25 % slower:
+It reads prompts twice as fast by default, and with the default drafts it writes between 7 % slower and 13 % faster, by the text:
 
 ```bash
 hf download WaveCut/Muse-Glimmer-1.5-30B-OrbitQuant-STQ-4bit-NInfer-all Muse-Glimmer-1.5-30B-OrbitQuant-STQ-4bit-ninferall-v4.ninfer \
