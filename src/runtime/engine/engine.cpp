@@ -827,12 +827,13 @@ EngineOptions with_family_speculation(EngineOptions options) {
         gemma_slots || (single && gemma_dense) || (few && a3b) || (lone && latent) || flash;
     const bool device = options.expert_residency == ExpertResidency::Device;
     const bool disk   = options.expert_residency == ExpertResidency::Disk;
-    if ((device && !device_drafts) ||
-        (flash_next && disk &&
-         !(single && latent &&
-           drafts_disk_experts(options, SpeculativeOptions::kAutomaticLatentDiskDraftMemory)))) {
-        return options;
-    }
+    // With disk experts Qwen4-35B-A3B drafts where the cache holds most of the experts
+    // (Engine::Impl::require_disk_draft_cache).
+    const bool disk_drafts =
+        single &&
+        (a3b || (latent && drafts_disk_experts(
+                               options, SpeculativeOptions::kAutomaticLatentDiskDraftMemory)));
+    if ((device && !device_drafts) || (flash_next && disk && !disk_drafts)) { return options; }
     // Beside Qwen3.8-Flash-Next's drafter a context lookup proposes the rows of tables alone, for
     // one request on one device. The GSQ-RCO Q2_0 with host experts on an RTX 5090 decoded 7,230
     // greedy tokens of a numbered JSON array at 602 tok/s with a lookup against 486, the same text;
@@ -893,8 +894,9 @@ EngineOptions with_family_speculation(EngineOptions options) {
     // Qwen4-35B-A3B also verifies a context lookup, up to kAutomaticLookupDraftTokens: a copy of
     // the context then commits several tokens a round, where the MTP block's chain stops at its
     // first unlikely draft. With device experts it does for several requests and over several
-    // devices too, and so does Gemma 4 26B-A4B; with host experts for one request on one device. KV
-    // streamed from the host over tensor parallelism takes no lookup (validate_tensor_streaming).
+    // devices too, and so does Gemma 4 26B-A4B; with host or disk experts for one request on one
+    // device. KV streamed from the host over tensor parallelism takes no lookup
+    // (validate_tensor_streaming).
     const bool streams = options.tensor_parallel && options.kv_resident_positions.value_or(0) != 0;
     const bool lookup  = !streams && ((single && a3b) || (device && (gemma_slots || (few && a3b))));
     if (lookup && speculative.lookup_ngram == 0) {
@@ -1371,6 +1373,30 @@ public:
                                  std::to_string(experts.experts) + " experts");
     }
 
+    // Once the core's cache has its size, refuses Qwen4-35B-A3B with disk experts and the drafts
+    // the Engine chose where the cache holds less than kAutomaticDiskDraftCachePercent of them:
+    // a verification routes to more experts than a step, and each one the cache lacks is read. On
+    // an RTX 3090 six drafts of the UD-IQ4_XS file decoded six texts 1.01 to 1.75 times as fast as
+    // plain steps with a cache of 12,000 MiB, 0.78 to 1.39 times with 9,000 and 0.72 to 1.03 with
+    // 6,000, the file in the page cache (docs/qwen4-performance.md#drafts-with-disk-experts).
+    void require_disk_draft_cache() const {
+        const auto& config = flash->model->config();
+        if (!options.speculative.automatic ||
+            options.speculative.backend == SpeculativeBackend::None || config.latent_moe ||
+            options.expert_residency != ExpertResidency::Disk) {
+            return;
+        }
+        const auto& mtp = flash->model->mtp_config();
+        const std::uint64_t experts = std::uint64_t{config.num_experts} * config.num_hidden_layers +
+                                      (mtp ? mtp->num_experts : 0);
+        const std::uint64_t slots = flash->executor->expert_cache_stats().slots;
+        if (slots * 100 >= experts * SpeculativeOptions::kAutomaticDiskDraftCachePercent) {
+            return;
+        }
+        throw DraftsOutgrowCache("the expert cache holds " + std::to_string(slots) + " of " +
+                                 std::to_string(experts) + " experts");
+    }
+
     // What the first device needs beside its weights for whole prompt chunks: a start without
     // reading the weights (EngineOptions::memory_plan), with as few experts there as the other
     // devices' memory allows, and 1 GiB for the kernels' code and the buffers of a request. Empty
@@ -1754,6 +1780,7 @@ public:
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<Qwen4ExpCore>(*flash, device, options);
+            require_disk_draft_cache();
             finalize_phase.complete();
             return;
         }

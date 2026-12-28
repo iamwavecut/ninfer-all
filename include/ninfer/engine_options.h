@@ -160,10 +160,12 @@ struct SpeculativeOptions {
     // parallelism and with its MTP block over pipeline stages, Edge0's form with device experts at
     // max_concurrency 1 and with disk experts at max_concurrency 1 on one device with at least
     // kAutomaticLatentDiskDraftMemory bytes, Qwen4-35B-A3B also with device experts at
-    // max_concurrency up to kMaximumMtpRows, with device or host experts kAutomaticLongDraftTokens
-    // a round ending at the first draft at or below kAutomaticLongDraftMinP, with its MTP block
-    // also where the artifact carries a DFlash2 drafter, its MTP rounds with device experts, or
-    // with host experts at max_concurrency 1 on one device, with a context lookup of
+    // max_concurrency up to kMaximumMtpRows and with disk experts at max_concurrency 1 on one
+    // device whose expert cache holds at least kAutomaticDiskDraftCachePercent of them,
+    // kAutomaticLongDraftTokens a round ending at the first draft at or below
+    // kAutomaticLongDraftMinP, with its MTP block also where the artifact carries a DFlash2
+    // drafter, its MTP rounds with device experts, or
+    // with host or disk experts at max_concurrency 1 on one device, with a context lookup of
     // kAutomaticLookupNgram tokens beside them unless lookup_ngram is set; Flint at max_concurrency
     // up to kMaximumSpeculativeRows by a context lookup of kAutomaticLookupNgram tokens unless
     // lookup_ngram is set, and Hy4-Flash the same with device or host experts, or with its DFly2
@@ -219,6 +221,7 @@ struct SpeculativeOptions {
     static constexpr std::size_t kAutomaticLatentDiskDraftMemory   = std::size_t{40} << 30;
     static constexpr std::uint32_t kAutomaticHostDraftConcurrency     = 2;
     static constexpr std::uint32_t kAutomaticDraftCacheShare           = 10;
+    static constexpr std::uint32_t kAutomaticDiskDraftCachePercent     = 60;
     static constexpr std::uint32_t kAutomaticNanoDraftConcurrency      = 8;
     static constexpr std::uint32_t kAutomaticDFlash2Tokens            = 4;
     static constexpr std::uint32_t kAutomaticMuseDFlash2Tokens        = 7;
