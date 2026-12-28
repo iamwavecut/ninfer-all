@@ -59,7 +59,7 @@ float row_sum(float (&lane)[32], bool activate) {
             lane[j] = n == 16 ? lane[j] + lane[j + 16] : lane[2 * j] + lane[2 * j + 1];
         }
     }
-    const float sum = activate ? expert_relu2(lane[0]) : lane[0];
+    const float sum = activate ? clamped_relu2(lane[0]) : lane[0];
     const auto bits = std::bit_cast<std::uint32_t>(sum);
     return std::bit_cast<float>((bits + 0x7FFFU + (bits >> 16 & 1U)) & 0xFFFF0000U);
 }
@@ -203,7 +203,7 @@ ExpertCpuProducts::Done CpuExperts::compute_stq(const Work& work) {
             auto* out        = job.activated.data() + c * width;
             for (int r = task.begin; r < task.end; ++r) {
                 out[r] = std::uint16_t(
-                    std::bit_cast<std::uint32_t>(bf16_value(expert_relu2(row[r]))) >> 16);
+                    std::bit_cast<std::uint32_t>(bf16_value(clamped_relu2(row[r]))) >> 16);
             }
         }
     });
@@ -281,7 +281,7 @@ ExpertCpuProducts::Done CpuExperts::compute_blocks(const Work& work) {
             auto* out        = job.activated.data() + c * width;
             for (int r = task.begin; r < task.end; ++r) {
                 out[r] = std::uint16_t(
-                    std::bit_cast<std::uint32_t>(bf16_value(expert_relu2(row[r]))) >> 16);
+                    std::bit_cast<std::uint32_t>(bf16_value(clamped_relu2(row[r]))) >> 16);
             }
             job.middle.quantize_bf16(int(c), out, task.begin / 32, task.end / 32);
         }

@@ -12,50 +12,17 @@
 namespace ninfer::models::mistral5::kernels {
 namespace {
 
-// Calls of more tokens run in slices whose FP32 sums and activations fit past their own rows in
+// Calls of more tokens run in slices whose rotated inputs fit past their own rows in
 // `intermediate`, which holds the whole call's; the workspace serves the smaller ones.
 constexpr int kOwnTokens = 256;
 
 std::size_t round256(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
-// The rotated inputs of an up product, then of a down product, with the FP32 sums past each.
-struct Space {
-    std::size_t up = 0, down = 0, bytes = 0;
-};
-
+// The rotated inputs of an up product, then of a down product.
 template <class G>
-Space space_of(const RpbhInput& up, const RpbhInput& down, int tokens, int routes) {
-    const int pairs = tokens * routes;
-    Space space;
-    space.up    = ops::stq_expert_input_bytes(tokens, G::latent, up);
-    space.down  = ops::stq_expert_input_bytes(pairs, G::width, down);
-    space.bytes = std::max(space.up + std::size_t(pairs) * G::width * sizeof(float),
-                           space.down + std::size_t(pairs) * G::latent * sizeof(float));
-    return space;
-}
-
-// The up products of the pairs that have an expert, through the experts' activation.
-template <int rows>
-__global__ void activate_pairs(const float* sums, const int* ids, B* out, int pairs) {
-    const int p = blockIdx.x;
-    if (p >= pairs || ids[p] < 0) { return; }
-    sums += std::int64_t(p) * rows;
-    out += std::int64_t(p) * rows;
-    for (int i = int(threadIdx.x); i < rows; i += int(blockDim.x)) {
-        out[i] = __float2bfloat16_rn(expert_relu2(sums[i]));
-    }
-}
-
-// The product rows of the pairs that have an expert, in BF16.
-template <int rows>
-__global__ void store_pairs(const float* sums, const int* ids, B* out, int pairs) {
-    const int p = blockIdx.x;
-    if (p >= pairs || ids[p] < 0) { return; }
-    sums += std::int64_t(p) * rows;
-    out += std::int64_t(p) * rows;
-    for (int i = int(threadIdx.x); i < rows; i += int(blockDim.x)) {
-        out[i] = __float2bfloat16_rn(sums[i]);
-    }
+std::size_t input_bytes(const RpbhInput& up, const RpbhInput& down, int tokens, int routes) {
+    return std::max(ops::stq_expert_input_bytes(tokens, G::latent, up),
+                    ops::stq_expert_input_bytes(tokens * routes, G::width, down));
 }
 
 } // namespace
@@ -63,7 +30,7 @@ __global__ void store_pairs(const float* sums, const int* ids, B* out, int pairs
 template <class G>
 std::size_t stq_workspace_bytes(const RpbhInput& up, const RpbhInput& down, int n, int routes) {
     return round256(ops::gguf::moe_routing_bytes(experts, n * routes)) +
-           space_of<G>(up, down, std::min(n, kOwnTokens), routes).bytes;
+           input_bytes<G>(up, down, std::min(n, kOwnTokens), routes);
 }
 
 template <class G>
@@ -74,17 +41,17 @@ void stq_experts(const StqExperts& bank, const void* const* table, int count, co
     if (!table) { throw std::logic_error("Mistral 5: STQ experts are reached through a table"); }
     auto* own = static_cast<std::byte*>(workspace) +
                 round256(ops::gguf::moe_routing_bytes(experts, n * routes));
-    // The most tokens whose rows, sums and inputs the call's `intermediate` holds.
+    // The most tokens whose rows and inputs the call's `intermediate` holds, in even slices.
     int slice = n;
     if (n > kOwnTokens) {
         const std::size_t held = std::size_t(n) * routes * width * sizeof(B);
-        slice                  = n / 3 / 32 * 32;
-        while (slice > kOwnTokens &&
-               round256(std::size_t(slice) * routes * width * sizeof(B)) +
-                       space_of<G>(bank.up_basis, bank.down_basis, slice, routes).bytes >
-                   held) {
-            slice -= 32;
-        }
+        const auto fits        = [&](int tokens) {
+            return round256(std::size_t(tokens) * routes * width * sizeof(B)) +
+                       input_bytes<G>(bank.up_basis, bank.down_basis, tokens, routes) <=
+                   held;
+        };
+        int parts = 2;
+        while (!fits(slice = (n + parts - 1) / parts) && slice > kOwnTokens) { ++parts; }
         slice = std::max(slice, kOwnTokens);
     }
     // The table's lists: the up and the down rows' norms, then their tiles.
@@ -95,25 +62,18 @@ void stq_experts(const StqExperts& bank, const void* const* table, int count, co
         const int slots    = std::min(pairs, count);
         const int* own_ids = ids + std::int64_t(first) * routes;
         const auto routing = ops::gguf::moe_sort_routes(own_ids, pairs, count, workspace, stream);
-        const Space space  = space_of<G>(bank.up_basis, bank.down_basis, tokens, routes);
-        auto* scratch = tokens <= kOwnTokens ? own
-                                             : reinterpret_cast<std::byte*>(intermediate) +
+        auto* scratch      = tokens <= kOwnTokens ? own
+                                                  : reinterpret_cast<std::byte*>(intermediate) +
                                                    round256(std::size_t(pairs) * width * sizeof(B));
-        auto* sums    = reinterpret_cast<float*>(scratch + space.up);
         const auto rotated = ops::stq_expert_input(input + std::int64_t(first) * latent, tokens,
                                                    latent, bank.up_basis, scratch, stream);
         ops::stq_expert_rows(up, width, latent, bank.up_basis, routing, slots, pairs, rotated,
-                             routes, sums, stream);
-        activate_pairs<width><<<pairs, 256, 0, stream>>>(sums, own_ids, intermediate, pairs);
-        CUDA_CHECK(cudaGetLastError());
-        sums = reinterpret_cast<float*>(scratch + space.down);
+                             routes, intermediate, ops::StqRowsOut::ClampedRelu2, stream);
         const auto middle =
             ops::stq_expert_input(intermediate, pairs, width, bank.down_basis, scratch, stream);
         ops::stq_expert_rows(down, latent, width, bank.down_basis, routing, slots, pairs, middle, 1,
-                             sums, stream);
-        store_pairs<latent><<<pairs, 256, 0, stream>>>(
-            sums, own_ids, products + std::int64_t(first) * routes * latent, pairs);
-        CUDA_CHECK(cudaGetLastError());
+                             products + std::int64_t(first) * routes * latent,
+                             ops::StqRowsOut::Bf16, stream);
     }
 }
 

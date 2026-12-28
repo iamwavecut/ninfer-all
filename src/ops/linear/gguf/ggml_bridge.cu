@@ -1093,22 +1093,22 @@ __global__ void keep_held_kernel(const std::int32_t* __restrict__ ids, int pairs
     out[p]      = held[e] != 0 ? e : -1;
 }
 
-// Block x takes token x; each thread a run of its values over every pair of the token.
+// Block (x, y) takes blockDim.x values of token y, a thread one of them over every pair of the
+// token.
 __global__ void weighted_rows_kernel(const float* __restrict__ rows,
                                      const std::int32_t* __restrict__ ids,
                                      const float* __restrict__ weights, int per_token,
                                      int row_values, unsigned long long* __restrict__ fixed) {
-    const std::int64_t first = std::int64_t(blockIdx.x) * per_token;
-    for (int r = threadIdx.x; r < row_values; r += blockDim.x) {
-        unsigned long long sum = 0;
-        for (int k = 0; k < per_token; ++k) {
-            const std::int64_t p = first + k;
-            if (ids[p] < 0) { continue; }
-            sum += static_cast<unsigned long long>(
-                fixed_product(rows[p * row_values + r], weights[p]));
-        }
-        fixed[std::int64_t(blockIdx.x) * row_values + r] = sum;
+    const std::int64_t first = std::int64_t(blockIdx.y) * per_token;
+    const int r              = int(blockIdx.x * blockDim.x + threadIdx.x);
+    if (r >= row_values) { return; }
+    unsigned long long sum = 0;
+    for (int k = 0; k < per_token; ++k) {
+        const std::int64_t p = first + k;
+        if (ids[p] < 0) { continue; }
+        sum += static_cast<unsigned long long>(fixed_product(rows[p * row_values + r], weights[p]));
     }
+    fixed[std::int64_t(blockIdx.y) * row_values + r] = sum;
 }
 
 __global__ void add_fixed_parts_kernel(unsigned long long* __restrict__ sums, FixedParts parts,
@@ -1162,11 +1162,11 @@ MoeRouting moe_local_sort_vector(const std::int32_t* ids, int pairs, int begin, 
 void moe_weighted_rows(const float* rows, const std::int32_t* ids, const float* weights, int tokens,
                        int per_token, int row_values, unsigned long long* fixed,
                        cudaStream_t stream) {
-    if (tokens <= 0 || per_token <= 0 || row_values <= 0) {
+    if (tokens <= 0 || tokens > 65535 || per_token <= 0 || row_values <= 0) {
         throw std::invalid_argument("gguf moe_weighted_rows: invalid shape");
     }
-    weighted_rows_kernel<<<tokens, 256, 0, stream>>>(rows, ids, weights, per_token, row_values,
-                                                     fixed);
+    weighted_rows_kernel<<<dim3(unsigned(row_values + 255) / 256, unsigned(tokens)), 256, 0,
+                           stream>>>(rows, ids, weights, per_token, row_values, fixed);
     detail::check(cudaGetLastError(), "moe_weighted_rows launch");
 }
 

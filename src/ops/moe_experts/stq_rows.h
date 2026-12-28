@@ -13,7 +13,8 @@
 //
 // in FP32, factor = int8_scale(width of e) / sqrt(K) * code_scale: the arithmetic and the bits of
 // ops::detail::orbit_linear on that expert. The sum is an integer, so a pair's row does not depend
-// on the call's other pairs or on the route. Other pairs' rows of out are left as they are.
+// on the call's other pairs or on the route. Other pairs' rows of out are left as they are. The
+// call says whether out holds that value or a function of it in BF16 (StqRowsOut).
 //
 // Every width of the format runs. 1.5, 1.75, 2, 2.5, 3, 4 and 5 bits have decoders of their own;
 // the others, and all experts of a layer that has one of them, share a slower decoder that takes
@@ -51,6 +52,10 @@ inline constexpr int kStqRowsWidePairs = 2048;
 inline constexpr int kStqMatrixSimtColumns = 8;
 
 enum class StqRowsRoute : std::uint8_t { Simt, Wide, Mma };
+
+// What a product's value becomes in its output: itself in FP32, rounded to BF16, or clamped_relu2
+// of it (ops/common/clamped_relu2.h) rounded to BF16.
+enum class StqRowsOut : std::uint8_t { Fp32, Bf16, ClampedRelu2 };
 
 // The route a call of `pairs` pairs takes on the current device.
 [[nodiscard]] StqRowsRoute stq_rows_route(int pairs);
@@ -110,7 +115,8 @@ struct StqExpertInput {
 // `rows` rows an expert over k values, both whole tiles.
 void stq_expert_rows(const StqExpertBank& bank, int rows, int k, const RpbhInput& basis,
                      const gguf::MoeRouting& routing, int max_active, int pairs,
-                     const StqExpertInput& x, int x_div, float* out, cudaStream_t stream);
+                     const StqExpertInput& x, int x_div, void* out, StqRowsOut form,
+                     cudaStream_t stream);
 
 // The rows of one matrix of any STQ width for `columns` columns of its basis, out [columns][w.n]
 // BF16 or FP32: the kernels above with the matrix as the only expert. ops::detail::orbit_linear

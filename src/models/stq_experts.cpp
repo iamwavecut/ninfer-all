@@ -45,7 +45,8 @@ void StqExperts::gate_up_rows(const Call& call, const __nv_bfloat16* x, int top_
     const auto input = ops::stq_expert_input(x, call.pairs / top_k, call.hidden, gate_up_basis_,
                                              scratch, stream);
     ops::stq_expert_rows(bank, 2 * call.width, call.hidden, gate_up_basis_, call.routing,
-                         call.max_active, call.pairs, input, top_k, out, stream);
+                         call.max_active, call.pairs, input, top_k, out, ops::StqRowsOut::Fp32,
+                         stream);
 }
 
 void StqExperts::down_rows(const Call& call, const __nv_bfloat16* middle, float* out,
@@ -55,7 +56,7 @@ void StqExperts::down_rows(const Call& call, const __nv_bfloat16* middle, float*
     const auto input =
         ops::stq_expert_input(middle, call.pairs, call.width, down_basis_, scratch, stream);
     ops::stq_expert_rows(bank, call.hidden, call.width, down_basis_, call.routing, call.max_active,
-                         call.pairs, input, 1, out, stream);
+                         call.pairs, input, 1, out, ops::StqRowsOut::Fp32, stream);
 }
 
 StqExpertPlan::StqExpertPlan(const StqBank& gate_up_bank, const StqBank& down_bank,

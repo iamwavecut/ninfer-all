@@ -1545,7 +1545,7 @@ struct Executor::Impl {
         const ops::StqExpertBank down_bank{tables + 3 * E, tables + E, &widths.down};
         const auto multiply_gate_up = [&](const gguf::MoeRouting& routing) {
             ops::stq_expert_rows(gate_up_bank, 2 * width, lat, up_basis, routing, max_a, pairs,
-                                 input, K, gate_up, st);
+                                 input, K, gate_up, ops::StqRowsOut::Fp32, st);
         };
         const auto multiply_down = [&](const gguf::MoeRouting& routing) {
             kernels::clamped_swiglu(gate_up, 2 * width, pairs, width, cfg.swiglu_limit, nullptr, K,
@@ -1553,7 +1553,7 @@ struct Executor::Impl {
             const auto rotated =
                 ops::stq_expert_input(middle, pairs, width, down_basis, middle_space, st);
             ops::stq_expert_rows(down_bank, lat, width, down_basis, routing, max_a, pairs, rotated,
-                                 1, static_cast<float*>(dn_buf.p), st);
+                                 1, dn_buf.p, ops::StqRowsOut::Fp32, st);
         };
         if (split == nullptr) {
             const auto routing = route(ids);
