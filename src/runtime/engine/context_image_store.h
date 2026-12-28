@@ -837,6 +837,27 @@ public:
 
     [[nodiscard]] bool has_disk_tier() const noexcept { return !disk_dir_.empty(); }
 
+    // An existing, compatible checkpoint already saves almost all of this prompt's prefill.
+    // Do not spend another whole-image write on a small extension of that prefix.
+    [[nodiscard]] bool covered_on_disk(const Image& image) const {
+        constexpr std::size_t kMinLongPrefix = 65536;
+        constexpr std::size_t kMaxReplay = 8192;
+        if (image.tokens.size() < kMinLongPrefix) { return false; }
+        return std::ranges::any_of(images_, [&](const Image& stored) {
+            if (&stored == &image || stored.file.empty() || stored.read_failed ||
+                stored.tokens.size() >= image.tokens.size() ||
+                image.tokens.size() - stored.tokens.size() > kMaxReplay ||
+                identity_of(stored.header) != identity_of(image.header)) {
+                return false;
+            }
+            const auto end = std::ranges::find_if(image.media, [&](const auto& mark) {
+                return mark.begin >= stored.tokens.size();
+            });
+            return std::equal(stored.tokens.begin(), stored.tokens.end(), image.tokens.begin()) &&
+                   std::ranges::equal(stored.media, std::ranges::subrange(image.media.begin(), end));
+        });
+    }
+
     // Selective write-ahead for a retained turn that may not otherwise be evicted.
     bool checkpoint(std::span<const TokenId> tokens, std::span<const ContextMediaMark> media,
                     const ContextImageIdentity& identity) {
@@ -844,7 +865,7 @@ public:
         const auto at = index(tokens, media, identity);
         if (!at) { return false; }
         Image& image = images_[*at];
-        if (image.pages.empty() || !image.file.empty() || image.write ||
+        if (image.pages.empty() || !image.file.empty() || image.write || covered_on_disk(image) ||
             page_rounded(image.bytes) > std::min(host_budget_ / 4, std::uint64_t{5} << 30)) {
             return false;
         }
@@ -887,6 +908,7 @@ public:
         std::ranges::reverse(order);
         if (sync_) { sync_(); }
         for (const std::size_t i : order) {
+            if (covered_on_disk(images_[i])) { continue; }
             begin_write(images_[i], order);
             if (finish_write(images_[i])) {
                 ++written;
@@ -1503,7 +1525,7 @@ private:
         bool synced = false;
         for (const std::size_t i : order) {
             Image& image = images_[i];
-            if (!image.file.empty()) { continue; }
+            if (!image.file.empty() || covered_on_disk(image)) { continue; }
             const std::uint64_t done = image.write ? image.write->done.load() : 0;
             room -= double(record_bytes(image) - done);
             if (image.write || room < 0) { continue; }

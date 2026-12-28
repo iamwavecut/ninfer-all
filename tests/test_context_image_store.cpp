@@ -599,6 +599,27 @@ void check_disk_tier(const std::filesystem::path& root) {
 }
 
 // A disk budget of one image, and one of less.
+void check_selective_disk_write(const std::filesystem::path& root) {
+    const auto dir = root / "selective";
+    const auto prefix = prompt(65536);
+    auto next = prefix;
+    next.push_back(42);
+    {
+        Store store;
+        configure(store, 16, dir, true);
+        check(store.put(prefix, {}, PrefixReusePath::PrivateEndpoint, 65536, own(), save(65536, 1)) &&
+                  store.checkpoint(prefix, {}, {}), "a long prefix gets a durable checkpoint");
+        store.settle_writes();
+        check(store.put(next, {}, PrefixReusePath::PrivateEndpoint, 65537, own(), save(65537, 2)) &&
+                  !store.checkpoint(next, {}, {}), "a one-token continuation does not duplicate the file");
+        (void)store.spill_to_disk();
+        check(on_disk(dir) == 1, "a clean stop does not write a covered long prefix again");
+    }
+    Store reopened;
+    configure(reopened, 8, dir, true);
+    check(loads(reopened, prefix, 65536, 1), "the original checkpoint still restores bit for bit");
+}
+
 void check_disk_budget(const std::filesystem::path& root) {
     const auto dir        = root / "budget";
     const auto configured = [&](Store& store, std::uint64_t disk_pages) {
@@ -1529,6 +1550,7 @@ int main() {
         check_refused_queue();
         check_refused_copies(root);
         check_disk_tier(root);
+        check_selective_disk_write(root);
         check_disk_budget(root);
         check_write_ahead(root);
 #ifndef _WIN32
