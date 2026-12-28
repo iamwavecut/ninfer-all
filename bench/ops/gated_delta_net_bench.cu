@@ -881,6 +881,15 @@ int main(int argc, char** argv) {
             print_help(argv[0]);
             return 0;
         }
+        if (options.mode == Mode::ChunkedOnly) {
+            // This mode and its breakdown time the WY/state-passing/output pipeline, whichever
+            // prefill the engine takes. Read once, at first use.
+#ifdef _WIN32
+            _putenv_s("NINFER_GDN_TWO_STAGE", "0");
+#else
+            setenv("NINFER_GDN_TWO_STAGE", "0", 1);
+#endif
+        }
 
         int device_count = 0;
         if (cudaGetDeviceCount(&device_count) != cudaSuccess || device_count == 0) {
