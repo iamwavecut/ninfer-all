@@ -188,7 +188,7 @@ The [FP8 A8 measurements](https://iamwavecut.github.io/ninfer-all/docs/performan
 | | GPU | Memory | Line | Profile | Models run |
 |:-:|---|---:|---|---|---|
 | ✅ | TITAN RTX | 24 GB | GeForce | ✓ | Bonsai 2, Qwen3.8-27B, IQ3_S, MXFP8, Gemma 4, Flash-Next; 35B-A3B over two cards |
-| ✅ | RTX 2080 Ti | 11 GB | GeForce | ✓ | Bonsai 2, Edge0 (three-layer slices); Mistral 5 Nano with experts in host memory on a 22 GB board ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-2080-ti-mistral-5-nano)) |
+| ✅ | RTX 2080 Ti | 11 GB | GeForce | ✓ | [Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html), Bonsai 2, Edge0 (three-layer slices); Mistral 5 Nano with experts in host memory on a 22 GB board ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-2080-ti-mistral-5-nano)) |
 | ⬜ | RTX 2080 Super | 8 GB | GeForce | | |
 | ⬜ | RTX 2080 | 8 GB | GeForce | | |
 | ⬜ | RTX 2070 Super | 8 GB | GeForce | ✓ | |
