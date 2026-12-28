@@ -152,6 +152,31 @@ public:
         return count;
     }
 
+    // A restore keeps the resident prefix and writes the rest of the grant. The caller has
+    // reserved the grant, but some of its pages can still belong to another reader. Count the
+    // private pages the remap will release before it detaches the shared tail.
+    bool can_restore(std::uint32_t slot, const KvPrefix& prefix, std::size_t grant) const {
+        if (capacity_ == 0) { return true; }
+        const auto& table = rows_[slot];
+        if (grant > table.size()) { return false; }
+        const auto keep = resident(prefix);
+        auto available  = free_.size();
+        for (std::size_t i = 0; i < keep; ++i) {
+            const auto page = table[i];
+            if (page != spare_ && physical_[page].refs == 1 && page != *prefix[i].lock()) {
+                ++available;
+            }
+        }
+        for (std::size_t i = keep; i < grant; ++i) {
+            const auto page = table[i];
+            if (page == spare_) { return false; }
+            if (physical_[page].refs == 1) { continue; }
+            if (!available) { return false; }
+            --available;
+        }
+        return true;
+    }
+
     // Keep the first 'keep' pages as they are on rewind, or take them from
     // the image. Every other page becomes writable. Only a rewind into the
     // middle of a shared page needs a copy, before its first new write.

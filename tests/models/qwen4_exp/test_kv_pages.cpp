@@ -97,6 +97,48 @@ int main() {
     }
     store.release(1);
     check(store.free_pages() == 12 && store.shared() == 0);
+    // The full pool can promise six pages by reclaiming slot 2. A plain reservation succeeds
+    // before that because slot 1 shares all six with a live peer. A cold image needs private
+    // pages, even if it fills only four of them before generation resumes.
+    KvPages full;
+    full.allocate(3, 8, 12);
+    check(full.reserve(0, 6));
+    auto live = full.capture(0, 6);
+    check(full.reserve(1, 6));
+    full.remap(1, 6, &live, false, no_copy);
+    check(full.reserve(2, 6));
+    const auto peer = full.row(0);
+    const auto before = full.row(1);
+    const std::vector<std::uint32_t> idle{1, 2};
+    check(full.attainable(idle) == 6 && full.reserve(1, 6));
+    check(full.can_restore(1, live, 6));
+    check(!full.can_restore(1, {}, 4) && !full.can_restore(1, {}, 6));
+    check(full.row(1) == before && full.row(0) == peer && full.free_pages() == 0);
+    auto stale = full.capture(2, 6);
+    check(full.can_restore(1, stale, 6));
+    full.release(2);
+    check(full.resident(stale) == 0 && full.can_restore(1, stale, 6));
+    full.remap(1, full.resident(stale), &stale, false, no_copy);
+    check(full.reserve(1, 4) && full.leading(1) == 6 && full.row(0) == peer);
+
+    // Replacing two private pages with a different resident prefix frees exactly the two
+    // pages needed to detach a shared tail. A shorter prefix leaves the grant one page short.
+    KvPages mixed;
+    mixed.allocate(3, 4, 6);
+    check(mixed.reserve(0, 4) && mixed.reserve(2, 2));
+    auto source = mixed.capture(0, 4);
+    auto replacement = mixed.capture(2, 2);
+    auto reader = replacement;
+    reader.insert(reader.end(), source.begin() + 2, source.end());
+    mixed.remap(1, 4, &reader, false, no_copy);
+    const auto reading = mixed.row(1);
+    check(mixed.free_pages() == 0 && !mixed.can_restore(0, {}, 4));
+    check(mixed.can_restore(0, replacement, 4));
+    auto shorter = replacement;
+    shorter.resize(1);
+    check(!mixed.can_restore(0, shorter, 4));
+    mixed.remap(0, 2, &replacement, false, no_copy);
+    check(mixed.leading(0) == 4 && mixed.resident(replacement) == 2 && mixed.row(1) == reading);
     std::puts("Qwen4 KV pages passed");
     return 0;
 }
