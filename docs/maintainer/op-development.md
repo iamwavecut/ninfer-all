@@ -372,6 +372,37 @@ reads first. Two tensor-parallel ranks on one RTX 5090 showed the race as wrong 
 rows of an FP8 share; `ninfer_tma_shared_card_test` runs two ranks' FP8 and NVFP4 shares on two
 streams of one card and compares each output with the same call run alone.
 
+#### ptxas' other schedule
+
+ptxas runs another scheduling pass over a kernel whose mangled name holds `cutlass`. The PTX and the
+bits of the results stay the same; the registers and the order of the instructions change. A kernel
+takes the pass through a last template parameter that is `ops::cutlass_schedule`
+(`src/ops/common/ptxas_schedule.h`).
+
+One name serves every architecture of a build, so a kernel takes the tag where it measured faster on
+each of them. Where the generations disagree, build both names, leave each empty on the
+architectures that do not launch it, and choose at the launch, as `mul_mat_q` does
+(`ggml_cuda_mmq_two_schedules`). Time both names in one binary, on the shapes, KV formats and tile
+loops that production launches: with the tag, Q4_K's synchronous matrix loop is 1-5% faster on an
+RTX 3090, 4090 and 5090, but the asynchronous one, which wide prompts run, is 1-4% slower.
+
+These kernels take it. The table gives the range over shapes of the change of a launch's time
+against the ordinary name: nine rounds of at least ten launches of each name in turn, at stock power,
+CUDA 13.4.
+
+| Kernel | Quadro RTX 8000 | RTX 3090 | RTX 4090 | RTX 5090 |
+|---|---:|---:|---:|---:|
+| Mistral 5, down product of the routed experts | -20.1 to -2.0% | -12.3 to -2.8% | -26.2 to -10.3% | -29.1 to -12.8% |
+| Mistral 5, attention on tensor cores, E4M3 rows | not launched | -7.6 to -2.7% | -18.5 to -11.3% | -5.7 to -3.2% |
+| The same, BF16, K8V4, NVFP4, rk8v4 and rk4v4 rows | not launched | -8.6 to +0.7% | -9.1 to +0.8% | -20.3 to -0.6% |
+| Sparse attention on tensor cores, FP16 rows | -3.8 to -0.8% | -2.1 to -0.6% | -2.1 to -0.5% | -4.8 to -2.1% |
+| The same, BF16 rows | not launched | -5.8 to -0.6% | -1.4 to -0.3% | -3.1 to -0.7% |
+| Q4_0 matrix product, 128-column tiles, asynchronous loop | ordinary name | -6.6 to -3.1% | -6.7 to -3.9% | -2.3 to +0.6% |
+
+Most kernels lose by the tag. With every kernel of the engine renamed, the kernels of a request took
+2.1% longer on an RTX 3090 with Qwen3.8-27B IQ3_S and with Mistral 5 Nano; causal attention over INT8
+rows took up to 132% longer.
+
 #### cuBLAS
 
 Take cuBLAS through `ops/common/cublas_call.h`. A process keeps one handle a device, and a handle

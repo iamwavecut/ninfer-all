@@ -28,6 +28,7 @@
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/common/ptxas_schedule.h"
 #include "ops/kv_cache/bf16p_codec.cuh"
 #include "ops/kv_cache/fp8_e4m3_row_codec.cuh"
 #include "ops/kv_cache/hadamard_d256.cuh"
@@ -591,8 +592,13 @@ __device__ __forceinline__ void tc_mma(float (&c)[4], unsigned a0, unsigned a1, 
 // BF16 tiles name the two blocks a multiprocessor that their shared memory allows: without that
 // bound ptxas held the sm_86 kernel to 96 registers and spilled in the tile loop. FP16 tiles of
 // groups up to 8 name the one block theirs allows, for the same reason on sm_80, sm_86 and sm_89.
-// 0 leaves the other kernels as without a bound.
-template <int Group, KvCacheStorage Storage, int Shift>
+// 0 leaves the other kernels as without a bound. Tiles that copy the cache's rows take ptxas' other
+// schedule: 0.3-5.8% less time in every group on an RTX 3090, 4090 and 5090. The rows that a tile
+// decodes take up to 5% more.
+template <int Group, KvCacheStorage Storage, int Shift,
+          class Schedule = std::conditional_t<Storage == KvCacheStorage::BFloat16 ||
+                                                  Storage == KvCacheStorage::Float16,
+                                              cutlass_schedule, void>>
 __global__ void __launch_bounds__(kTcThreads,
                                   Storage == KvCacheStorage::BFloat16                ? 2
                                   : Storage == KvCacheStorage::Float16 && Group <= 8 ? 1

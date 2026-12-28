@@ -7,10 +7,12 @@
 #include "ops/common/device_tier.h"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/common/ptxas_schedule.h"
 
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::models::mistral5::kernels {
 namespace {
@@ -798,8 +800,12 @@ __global__ void __launch_bounds__(256)
 constexpr int kTile = 32, kPitch = 256 + 8, kProbPitch = kTile + 8, kPart = 256 + 2;
 
 // Coded rows (all but BF16) pass through registers as in index_tc_kernel: tile c + 1's keys load
-// while tile c's values multiply, and its values while its keys score.
-template <class G, KvForm F>
+// while tile c's values multiply, and its values while its keys score. ptxas' other schedule takes up
+// to 20% less time (E4M3 rows 3-8% on an RTX 3090, 11-18% on an RTX 4090 and 3-6% on an RTX 5090),
+// but not for the two forms with E8 keys, which an RTX 5090 runs up to 11% slower.
+template <class G, KvForm F,
+          class Schedule = std::conditional_t<F == KvForm::Rk4v4E8 || F == KvForm::Rk2v4E8, void,
+                                              ops::cutlass_schedule>>
 __global__ void __launch_bounds__(128, 2)
     attention_tc_kernel(Attention a, const void* __restrict__ cache, const int* position,
                         float* __restrict__ parts) {
