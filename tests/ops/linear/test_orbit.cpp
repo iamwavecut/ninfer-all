@@ -15,7 +15,9 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_swiglu.h"
+#include "ops/linear/stq/orbit_linear.h"
 #include "ops/linear/stq/orbit_long_block.h"
+#include "ops/linear/stq/orbit_long_rows.h"
 #include "ops/linear/stq/orbit_rows.h"
 #include "ops/op_tester.h"
 #include "ops/stq_oracle.h"
@@ -617,6 +619,50 @@ int long_blocks(std::mt19937& rng) {
     return failures;
 }
 
+// A few long columns, whose parts several blocks turn: the codes and scales of the library's
+// kernel, which turns a column in one block, bit for bit.
+int long_rows_case(std::mt19937& rng, const Basis& b, std::int32_t columns) {
+    const Input input(rng, b, columns);
+    const DeviceBasis basis(b);
+    const std::string label = "long rows " + std::to_string(columns) + " x " + std::to_string(b.k) +
+                              "/" + std::to_string(b.block) + " rounds " + std::to_string(b.rounds);
+    const std::size_t values = std::size_t(columns) * std::size_t(b.k);
+    const DeviceBuffer rotated(values * 2);
+    GuardedDeviceBuffer turned(ops::detail::orbit_parts_bytes(b.k, columns)), codes(values),
+        scales(std::size_t(columns) * sizeof(float));
+    std::vector<std::int8_t> got[2];
+    std::vector<float> got_scales[2];
+    int failures = 0;
+    for (int i = 0; i < 2; ++i) {
+        ops::detail::orbit_quantize(input.device.p, basis.input, b.k, columns, rotated.p,
+                                    static_cast<std::int8_t*>(codes.data()),
+                                    static_cast<float*>(scales.data()), nullptr,
+                                    i == 0 ? nullptr : turned.data());
+        cuda_synchronize();
+        failures +=
+            turned.verify_guards(label) + codes.verify_guards(label) + scales.verify_guards(label);
+        got[i]        = from_device<std::int8_t>(codes.data(), values);
+        got_scales[i] = from_device<float>(scales.data(), std::size_t(columns));
+    }
+    if (got[0] != got[1] || got_scales[0] != got_scales[1]) {
+        std::cerr << label << ": the parts of a column have other codes than the whole\n";
+        ++failures;
+    }
+    return failures;
+}
+
+int long_rows(std::mt19937& rng) {
+    int failures = 0;
+    for (const auto& [k, block] :
+         {std::pair{19968, 512}, std::pair{17408, 1024}, std::pair{12288, 4096}}) {
+        for (const int rounds : {1, 2}) {
+            const Basis b = make_basis(rng, k, block, rounds, 0);
+            for (const int columns : {1, 3, 16}) { failures += long_rows_case(rng, b, columns); }
+        }
+    }
+    return failures;
+}
+
 // Rows of a token table, turned back: the rotation of a result is the stored row.
 int table_case(std::mt19937& rng, int rate, const Basis& b) {
     constexpr std::int32_t kRows = 160, kStride = 4;
@@ -785,6 +831,7 @@ int main() {
         // Ampere.
         failures += add_case("down 5120x17408 3 bits", rng, make_basis(rng, 17408, 1024, 1, 64),
                              5120, 48, 1e-2, 0.2);
+        failures += long_rows(rng);
         if (failures) { std::cerr << failures << " STQ product check(s) failed\n"; }
         return failures ? 1 : 0;
     } catch (const std::exception& error) {

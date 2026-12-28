@@ -11,6 +11,8 @@
 #include "ops/common/fixed_point.cuh"
 #include "ops/common/math.cuh"
 #include "ops/common/silu.h"
+#include "ops/linear/stq/narrow_tiles.cuh"
+#include "ops/linear/stq/orbit_codes.cuh"
 #include "ops/linear/stq/orbit_linear.h"
 #include "ops/moe_experts/stq_rows.h"
 
@@ -78,11 +80,10 @@ __host__ __device__ constexpr int width_index(int bits) {
 // bits.
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
 template <int kBits>
-using Window = orbit::cuda::WarpWindow<kBits>;
+using Window = NarrowWindow<kBits, true>;
 #else
 template <int kBits>
-using Window =
-    std::conditional_t<kBits == 4, orbit::cuda::WarpWindow<kBits>, orbit::cuda::LaneWindow<kBits>>;
+using Window = NarrowWindow<kBits, kBits == 4>;
 #endif
 
 // One matrix, or one expert's.
@@ -175,6 +176,7 @@ up_rows(const Matrix& m, int band, int k, const Input& input, const int* inputs,
     constexpr int kWords = orbit::format(kBits).tile_words(), kEach = kUpGroup<kC>;
     const int thread = int(threadIdx.x), lane = thread % 32, warp = thread / 32, column = lane % 4;
     const int tiles = k / kTile, last = tiles - 1, groups = (tiles + kEach - 1) / kEach;
+    const int whole = tiles / kEach; // groups without a tile past the end
     const Window<kBits> window(lane);
     const auto* own            = m.tiles + std::int64_t(band) * tiles * kWords;
     const std::uint32_t halves = column % 2 ? 0x7632U : 0x5410U;
@@ -182,41 +184,61 @@ up_rows(const Matrix& m, int band, int k, const Input& input, const int* inputs,
     const float norm = __bfloat162float(m.norms[band * kTile + thread % (kB * kTile)]);
     for (int first = 0; first < n; first += kC) {
         const int some = min(kC, n - first);
+        // Where the warp's next group is.
+        TileCursor<kBits, Window<kBits>> from[kB];
         const std::uint32_t* at[kC];
 #pragma unroll
+        for (int b = 0; b < kB; ++b) {
+            from[b] = {window, own + (std::int64_t(b) * tiles + warp * kEach) * kWords};
+        }
+#pragma unroll
         for (int j = 0; j < kC; ++j) {
-            at[j] =
-                input.codes + std::int64_t(inputs[first + min(j, some - 1)]) * (k / 4) + column / 2;
+            at[j] = input.codes + std::int64_t(inputs[first + min(j, some - 1)]) * (k / 4) +
+                    column / 2 + warp * kEach * 4;
         }
         const auto load = [&](Group<kC, kB>& g, int group) {
-#pragma unroll
-            for (int b = 0; b < kB; ++b) {
+            if (group < whole) {
 #pragma unroll
                 for (int i = 0; i < kEach; ++i) {
-                    const int t   = min(group * kEach + i, last);
-                    g.words[b][i] = window.words(own + (b * tiles + t) * kWords);
+#pragma unroll
+                    for (int b = 0; b < kB; ++b) { g.words[b][i] = from[b].words(window, i); }
+#pragma unroll
+                    for (int j = 0; j < kC; ++j) {
+                        g.x[j][i] = make_uint2(at[j][4 * i], at[j][4 * i + 2]);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < kEach; ++i) {
+                    const int t = min(i, last - group * kEach);
+#pragma unroll
+                    for (int b = 0; b < kB; ++b) {
+                        g.words[b][i] = from[b].words_at(window, t * kWords);
+                    }
+#pragma unroll
+                    for (int j = 0; j < kC; ++j) {
+                        g.x[j][i] =
+                            t == i ? make_uint2(at[j][4 * i], at[j][4 * i + 2]) : make_uint2(0, 0);
+                    }
                 }
             }
 #pragma unroll
-            for (int j = 0; j < kC; ++j) {
+            for (int b = 0; b < kB; ++b) { from[b].move(kUpWarps * kEach); }
 #pragma unroll
-                for (int i = 0; i < kEach; ++i) {
-                    const int t = min(group * kEach + i, last);
-                    g.x[j][i]   = make_uint2(at[j][4 * t], at[j][4 * t + 2]);
-                    if (group * kEach + i > last) { g.x[j][i] = make_uint2(0, 0); }
-                }
-            }
+            for (int j = 0; j < kC; ++j) { at[j] += kUpWarps * kEach * 4; }
         };
         int sums[kB * kC][2];
 #pragma unroll
         for (int j = 0; j < kB * kC; ++j) { sums[j][0] = sums[j][1] = 0; }
         constexpr bool kAhead = kUpAhead<kC>;
         Group<kC, kB> now, next;
-        if constexpr (kAhead) { load(next, min(warp, groups - 1)); }
+        if constexpr (kAhead) {
+            if (warp < groups) { load(next, warp); }
+        }
         for (int g = warp; g < groups; g += kUpWarps) {
             if constexpr (kAhead) {
                 now = next;
-                load(next, min(g + kUpWarps, groups - 1));
+                if (g + kUpWarps < groups) { load(next, g + kUpWarps); }
             } else {
                 load(now, g);
             }
@@ -357,17 +379,6 @@ struct MiddleCall {
     int width = 0, pairs = 0;
 };
 
-// a / b with the bits of __fdiv_rn for the finite numbers below, `inverse` being 1 / b rounded, as
-// OrbitQuant's own quantization divides (orbitquant/rpbh.cuh).
-__device__ __forceinline__ float divide(float a, float b, float inverse) {
-    float quotient = a * inverse;
-    if (inverse > 0.0F) {
-        quotient = __fmaf_rn(__fmaf_rn(-quotient, b, a), inverse, quotient);
-        quotient = __fmaf_rn(__fmaf_rn(-quotient, b, a), inverse, quotient);
-    }
-    return quotient;
-}
-
 // Block p: pair p's middle BF16(silu(gate) * up), rotated and quantized to INT8 with one scale, as
 // swiglu and OrbitQuant's register_quantize_kernel do it one after the other. A thread holds eight
 // values.
@@ -453,17 +464,11 @@ __global__ void stq_decode_middle_kernel(MiddleCall c) {
     // Positive floats have the order of their bits.
     if (lane == 0) { atomicMax(reinterpret_cast<unsigned*>(scratch), __float_as_uint(peak)); }
     __syncthreads();
-    peak              = fmaxf(scratch[0] * basis.normalization, 1e-12F);
-    const bool finite = peak < __uint_as_float(0x7F800000U);
-    const float scale = finite ? divide(peak, 127.0F, 1.0F / 127.0F) : peak;
-    if (thread == 0) { c.scales[p] = scale; }
-    const float inverse = __frcp_rn(scale);
+    const PeakCodes codes(scratch[0] * basis.normalization);
+    if (thread == 0) { c.scales[p] = codes.scale; }
     int code[kValues];
 #pragma unroll
-    for (int i = 0; i < kValues; ++i) {
-        const float at = fmaxf(divide(v[i] * basis.normalization, scale, inverse), -127.0F);
-        code[i]        = __float_as_int(at + 12582912.0F);
-    }
+    for (int i = 0; i < kValues; ++i) { code[i] = codes(v[i] * basis.normalization); }
     std::uint32_t* const row = c.codes + std::int64_t(p) * (c.width / 4);
     orbit::cuda::store_codes<kCell>(code, shift, [&](int at, std::uint32_t word) {
         if (at < c.width) { row[at / 4] = word; }
@@ -529,12 +534,12 @@ __global__ void __launch_bounds__(kDownWarps * 32) stq_decode_down_kernel(DownCa
     const int items            = count * groups;
     const std::uint32_t halves = column % 2 ? 0x7632U : 0x5410U;
     const auto inputs_of       = [&](int pair, int group, uint2(&x)[kGroup]) {
-        const std::uint32_t* at = c.input.codes + std::int64_t(pair) * (c.k / 4) + column / 2;
+        const std::uint32_t* at = c.input.codes + std::int64_t(pair) * (c.k / 4) + column / 2 +
+                                  std::int64_t(group) * kGroup * 4;
+        const int end = last - group * kGroup; // the last tile there is
 #pragma unroll
         for (int i = 0; i < kGroup; ++i) {
-            const int t = min(group * kGroup + i, last);
-            x[i]        = make_uint2(at[4 * t], at[4 * t + 2]);
-            if (group * kGroup + i > last) { x[i] = make_uint2(0, 0); }
+            x[i] = i <= end ? make_uint2(at[4 * i], at[4 * i + 2]) : make_uint2(0, 0);
         }
     };
     const auto load = [&](int item, uint2(&words)[kGroup], uint2(&x)[kGroup]) {
@@ -544,9 +549,16 @@ __global__ void __launch_bounds__(kDownWarps * 32) stq_decode_down_kernel(DownCa
     {                                                                                              \
         constexpr int kWords = orbit::format(kBits).tile_words();                                  \
         const Window<kBits> window(lane);                                                          \
-        const auto* own = r.down.tiles + std::int64_t(band) * tiles * kWords;                      \
-        _Pragma("unroll") for (int i = 0; i < kGroup; ++i) {                                       \
-            words[i] = window.words(own + min(group * kGroup + i, last) * kWords);                 \
+        const TileCursor<kBits, Window<kBits>> from(                                               \
+            window, r.down.tiles + (std::int64_t(band) * tiles + group * kGroup) * kWords);        \
+        if (group < tiles / kGroup) {                                                              \
+            _Pragma("unroll") for (int i = 0; i < kGroup; ++i) {                                   \
+                words[i] = from.words(window, i);                                                  \
+            }                                                                                      \
+        } else {                                                                                   \
+            _Pragma("unroll") for (int i = 0; i < kGroup; ++i) {                                   \
+                words[i] = from.words_at(window, min(i, last - group * kGroup) * kWords);          \
+            }                                                                                      \
         }                                                                                          \
     }
         NINFER_STQ_SWITCH(r.down.bits, NINFER_STQ_WORDS)
