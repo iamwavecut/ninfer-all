@@ -42,9 +42,9 @@ cudaError_t launch_prepare_wy_wu(const prepare_wy_wu_config& cfg) {
     NINFER_GATED_DELTA_NET_PROPAGATE(v.check_grid(NT, cfg.H_v));
 
     const dim3 grid(static_cast<unsigned>(NT), static_cast<unsigned>(cfg.H_v), 1);
-    // Ampere and newer run four warps a block fastest at every width. Turing's tensor cores and the
-    // emulated ones before it want eight; past one wave of those (two blocks an SM), Pascal and
-    // Volta run more chunks at once with the narrow panels' smaller shared memory.
+    // Ampere and newer run four warps a block fastest at nearly every width. Turing's tensor cores
+    // and the emulated ones before it want eight; past one wave of those (two blocks an SM), Pascal
+    // and Volta run more chunks at once with the narrow panels' smaller shared memory.
     const DeviceTier tier = current_device_tier();
     if (tier == DeviceTier::Ampere || tier == DeviceTier::Blackwell) {
         return launch_fixed<64, 32, 4>(cfg, grid, qk_map);
