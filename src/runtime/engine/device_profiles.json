@@ -1620,7 +1620,7 @@
         "unified/q8_linear_pair": [[4, "unified"], [5, ""], [7, "unified"], [20, ""], [36, "unified"], [128, ""]],
         "unified/q8_linear_swiglu": [[1, ""], [2, "unified"], [3, ""], [4, "unified"], [80, ""], [96, "unified"], [128, ""]]
      }},
-    {"hardware_class": "nvidia-rtx-pro-6000-blackwell-workstation-edition-sm120", "multiprocessors": 188, "origin": "built in: RTX PRO 6000 Blackwell Workstation Edition at 600 W, 2026-11-23; MoE vector columns at 600 W, 2026-11-24; PTQ1_0 matrix async tiles at 600 W, 2026-11-24; ternary small-T 33-64 columns at 600 W, 2026-11-28; gguf_grouped_columns, gguf_projection, hyper_connection, moe_dense_rows, moe_route, q6_head keys at 600 W, 2026-12-17; fractional_q4, gguf_matrix, gguf_moe_columns, gguf_moe_matrix, gguf_vector, nvfp4_general_mid, nvfp4_general_prefill keys at 600 W, 2026-12-23; two full calibrations at 600 W, 2026-12-24, without the stored gguf_moe_columns and gguf_moe_vector bands; gguf_moe_columns, gguf_moe_vector keys at 600 W, 2026-12-25; gguf_moe_columns keys at 600 W, December 26, 2026; moe_stq_rows keys at 600 W, 2026-12-26",
+    {"hardware_class": "nvidia-rtx-pro-6000-blackwell-workstation-edition-sm120", "multiprocessors": 188, "origin": "built in: RTX PRO 6000 Blackwell Workstation Edition at 600 W, 2026-11-23; MoE vector columns at 600 W, 2026-11-24; PTQ1_0 matrix async tiles at 600 W, 2026-11-24; ternary small-T 33-64 columns at 600 W, 2026-11-28; gguf_grouped_columns, gguf_projection, hyper_connection, moe_dense_rows, moe_route, q6_head keys at 600 W, 2026-12-17; fractional_q4, gguf_matrix, gguf_moe_columns, gguf_moe_matrix, gguf_vector, nvfp4_general_mid, nvfp4_general_prefill keys at 600 W, 2026-12-23; two full calibrations at 600 W, 2026-12-24, without the stored gguf_moe_columns and gguf_moe_vector bands; gguf_moe_columns, gguf_moe_vector keys at 600 W, 2026-12-25; gguf_moe_columns keys at 600 W, December 26, 2026; moe_stq_rows keys at 600 W, 2026-12-26; moe_tcq_rows, unified keys at 600 W, 2026-12-28",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[65536, "16x1x32"], [1048576, ""]],
         "attn_i8_small/h24/int8/w3": [[8192, "8x2x32qe"], [65536, "8x2x32q"], [1048576, ""]],
@@ -1969,7 +1969,13 @@
         "gguf_moe_columns/t3_2/whole/down": [[4, "one"], [8, ""]],
         "gguf_moe_columns/t3_2/whole/fused": [[8, "one"]],
         "gguf_moe_columns/t3_2/whole/up": [[8, "one"]],
-        "moe_stq_rows": [[32768, ""]]
+        "moe_stq_rows": [[32768, ""]],
+        "moe_tcq_rows": [[16, ""], [24, "simt"], [64, ""], [128, "simt"], [16384, ""]],
+        "unified/q8_attn_input": [[2, ""], [6, "unified"], [7, ""], [8, "unified"], [128, ""]],
+        "unified/q8_gdn_input": [[1, ""], [4, "unified"], [24, ""], [28, "unified"], [128, ""]],
+        "unified/q8_linear_add": [[5, ""], [7, "unified"], [10, ""], [12, "unified"], [28, ""], [128, "unified"]],
+        "unified/q8_linear_pair": [[12, "unified"], [20, ""], [32, "unified"], [128, ""]],
+        "unified/q8_linear_swiglu": [[1, ""], [2, "unified"], [3, ""], [4, "unified"], [80, ""], [96, "unified"], [128, ""]]
      }},
     {"hardware_class": "nvidia-tesla-v100-sxm2-32gb-sm70", "multiprocessors": 80, "origin": "built in: Tesla V100-SXM2-32GB at 300 W, 2026-10-15; GDN routes measured at 300 W, 2026-10-16; GGUF routes at 300 W, 2026-11-19; calibrated route catalog at 300 W, 2026-11-23; MoE vector columns at 300 W, 2026-11-24; gguf_grouped_columns, gguf_projection, gguf_vector, moe_route keys at 300 W, 2026-12-19; full catalog re-measured at 300 W, 2026-12-19; two full catalog runs at 300 W, 2026-12-22; gguf_moe_columns, gguf_vector keys at 300 W, 2026-12-24; gguf_moe_columns, gguf_moe_vector keys at 300 W, December 26, 2026; gguf_vector, moe_stq_rows keys at 300 W, 2026-12-28",
      "routes": {
