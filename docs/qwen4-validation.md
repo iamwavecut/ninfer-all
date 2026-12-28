@@ -367,6 +367,10 @@ file holds 262,144 tokens of context with images and drafts (23,254 MiB) and the
 from host memory). `--tensor-parallel` refuses STQ matrices,
 and CPU threads compute no share of their missing experts.
 
+**Decoding.** A call of up to eight tokens multiplies its routed experts and the shared expert in the same launches, one for
+gates and ups and one for downs, and adds them in one sum, with the bits of the separate products
+(`src/ops/moe_experts/stq_decode.h`).
+
 **Speed.** An RTX 4090 at its default 450 W (PCIe 4.0 x16, driver 615.71.09), `ninfer-serve` with every expert on the GPU,
 65,536 tokens of context, the BF16 table read from its file, greedy requests with 256 new tokens, no `--vision`, the slowest of two runs (of four for the 3-bit file),
 December 27, 2026:

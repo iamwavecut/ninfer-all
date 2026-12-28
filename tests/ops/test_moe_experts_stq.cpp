@@ -2,9 +2,14 @@
 // over random tiles of one or several widths at both geometries: whole outputs against the FP64
 // oracle of tests/ops/stq_oracle.h, and the same bits from one call, from the two stages around a
 // transfer of missing experts, from two devices' parts and from a call of the first tokens alone.
+// The decode form of up to eight tokens, with its shared expert, a second stage and rows computed
+// elsewhere, against the separate kernels.
 #include "core/arena.h"
+#include "core/device_launch.h"
 #include "cuda_availability.h"
+#include "ninfer/ops/linear.h"
 #include "ninfer/ops/moe_experts.h"
+#include "ninfer/ops/silu_mul.h"
 #include "ops/moe_experts/stq_rows.h"
 #include "ops/op_tester.h"
 #include "ops/stq_oracle.h"
@@ -87,6 +92,32 @@ struct Bank {
     const void* const* norm_table() const { return static_cast<const void* const*>(d_norms.p); }
 };
 
+// A matrix of the shared expert as the dense products take it.
+struct SharedMatrix {
+    const ts::Matrix& host;
+    DeviceBuffer data;
+
+    SharedMatrix(int rows, int columns, int rate, int e)
+        : host(matrix(e, rate, rows, columns)), data(to_device(host.payload)) {}
+
+    Weight weight(const RpbhInput& basis) const {
+        Weight w;
+        w.payload       = data.p;
+        w.payload_bytes = host.payload.size();
+        w.qtype         = stq_format(host.rate);
+        w.layout        = QuantLayout::TrellisTiles;
+        w.qdata         = data.p;
+        w.scales        = static_cast<const std::byte*>(data.p) + host.geometry.scale_offset;
+        w.n             = host.n;
+        w.k             = host.k;
+        w.shape[0]      = w.k;
+        w.shape[1]      = w.n;
+        w.ndim          = 2;
+        w.rpbh          = basis;
+        return w;
+    }
+};
+
 void run(const Geometry& g, const std::vector<int>& rates, int tokens, std::uint32_t seed) {
     std::mt19937 rng(seed);
     const std::string name = "hidden " + std::to_string(g.hidden) + ", " +
@@ -114,9 +145,12 @@ void run(const Geometry& g, const std::vector<int>& rates, int tokens, std::uint
     banks.hidden = g.hidden;
     banks.top    = g.top;
     banks.stq    = &stq;
-    expect(!ops::moe_experts_gguf_decode_supported(banks, 1) &&
+    // The decode form takes the widths with decoders of their own.
+    const bool own = std::none_of(rates.begin(), rates.end(), [](int rate) { return rate == 36; });
+    const bool fused = own && tokens <= 8;
+    expect(ops::moe_experts_gguf_decode_supported(banks, tokens) == fused &&
                !ops::moe_experts_gguf_wide_supported(banks, 16),
-           name + "STQ experts have no fused decode kernels");
+           name + "the calls that take the decode form");
 
     std::vector<float> x(std::size_t(tokens) * g.hidden), weights(std::size_t(tokens) * g.top);
     std::normal_distribution<float> normal;
@@ -200,6 +234,114 @@ void run(const Geometry& g, const std::vector<int>& rates, int tokens, std::uint
         same(from_device<float>(out.p, std::size_t(tokens) * g.hidden), "the sum of two parts");
     }
 
+    if (fused) {
+        // The shared expert in a basis of its own for the down rows, then in one for its inputs
+        // too.
+        const ts::DeviceBasis d_shared(basis_of(g.width)), d_other(basis_of(g.hidden));
+        const SharedMatrix gate(g.width, g.hidden, 80, 0), up(g.width, g.hidden, 80, 1),
+            down_rows(g.hidden, g.width, 80, 2);
+        const Tensor w = tensor(d_weights, DType::FP32, g.top, tokens);
+        std::vector<float> gates(static_cast<std::size_t>(tokens));
+        for (float& v : gates) { v = share(rng); }
+        // Every seventh pair comes from elsewhere.
+        std::vector<std::int32_t> here(ids), late(ids), elsewhere;
+        for (std::size_t p = 0; p < ids.size(); ++p) {
+            if (p % 7 == 3) {
+                here[p] = late[p] = -1;
+                elsewhere.push_back(std::int32_t(p));
+            } else {
+                (ids[p] % 3 ? late : here)[p] = -1;
+            }
+        }
+        const auto count = std::int32_t(elsewhere.size());
+        std::vector<float> rows(std::size_t(std::max(count, 1)) * g.hidden);
+        for (float& v : rows) { v = normal(rng); }
+        const DeviceBuffer d_gates = to_device(gates), d_here = to_device(here),
+                           d_late = to_device(late), d_rows = to_device(rows),
+                           d_pairs = to_device(elsewhere.empty() ? std::vector{0} : elsewhere),
+                           d_count = to_device(std::vector{count});
+        const Tensor score(d_gates.p, DType::FP32, {tokens}),
+            first         = tensor(d_here, DType::I32, g.top, tokens),
+            second        = tensor(d_late, DType::I32, g.top, tokens);
+        cudaStream_t side = nullptr;
+        cudaEvent_t fork = nullptr, join = nullptr;
+        CUDA_CHECK(cudaStreamCreate(&side));
+        CUDA_CHECK(cudaEventCreate(&fork));
+        CUDA_CHECK(cudaEventCreate(&join));
+        for (const RpbhInput& input : {d_input.input, d_other.input}) {
+            const Weight wg = gate.weight(input), wu = up.weight(input),
+                         wd         = down_rows.weight(d_shared.input);
+            ops::StqMoeWeights with = stq;
+            with.shared_gate        = &wg;
+            with.shared_up          = &wu;
+            with.shared_down        = &wd;
+            ops::GgufMoeWeights all = banks;
+            all.stq                 = &with;
+            expect(ops::moe_experts_stq_shared_supported(all), name + "a shared expert of 5 bits");
+            const DeviceBuffer separate(std::size_t(tokens) * g.hidden * sizeof(float)),
+                together(std::size_t(tokens) * g.hidden * sizeof(float));
+            const auto compare = [&](const Tensor& m) {
+                {
+                    WorkspaceArena arena(std::size_t{64} << 20);
+                    Tensor y         = tensor(separate, DType::FP32, g.hidden, tokens);
+                    const auto stage = ops::moe_experts_gguf_begin(m, arena, nullptr, g.top,
+                                                                   nullptr, nullptr, 128, &with);
+                    ops::moe_experts_gguf_add(stage, m, first, w, nullptr, all, arena, nullptr);
+                    ops::moe_experts_gguf_add(stage, m, second, w, nullptr, all, arena, nullptr);
+                    ops::moe_experts_gguf_add_products(stage, static_cast<const float*>(d_rows.p),
+                                                       static_cast<const std::int32_t*>(d_pairs.p),
+                                                       static_cast<const std::int32_t*>(d_count.p),
+                                                       count, w, nullptr);
+                    ops::moe_experts_gguf_finish(stage, y, nullptr);
+                    Tensor a = arena.alloc(DType::FP32, {g.width, tokens}),
+                           b = arena.alloc(DType::FP32, {g.width, tokens}),
+                           c = arena.alloc(DType::BF16, {g.width, tokens}),
+                           d = arena.alloc(DType::FP32, {g.hidden, tokens});
+                    ops::linear(m, wg, a, ops::LinearPolicy::A16Only, arena, nullptr);
+                    ops::linear(m, wu, b, ops::LinearPolicy::A16Only, arena, nullptr);
+                    ops::silu_mul(a, b, c, nullptr);
+                    ops::linear(c, wd, d, ops::LinearPolicy::A16Only, arena, nullptr);
+                    ops::moe_experts_add_scaled(d, score, y, nullptr);
+                    cuda_synchronize();
+                }
+                {
+                    WorkspaceArena arena(DeviceSpan{space.data(), space.bytes()});
+                    Tensor y = tensor(together, DType::FP32, g.hidden, tokens);
+                    const ops::GgufMoeSide beside{side, fork, join};
+                    const auto opened =
+                        ops::moe_experts_gguf_decode_open(m, all, arena, nullptr, beside, true);
+                    const auto state = ops::moe_experts_gguf_decode_begin(
+                        m, first, &score, all, arena, nullptr, &beside, &opened);
+                    ops::moe_experts_gguf_decode_missing(state, m, second, all, nullptr);
+                    ops::moe_experts_gguf_decode_finish(
+                        state, first, &second, w, all, &all, static_cast<const float*>(d_rows.p),
+                        static_cast<const std::int32_t*>(d_pairs.p),
+                        static_cast<const std::int32_t*>(d_count.p), y, nullptr);
+                    cuda_synchronize();
+                    expect(space.verify_guards(name + "decode form") == 0,
+                           name + "the decode form overran its workspace");
+                }
+                const std::size_t values = std::size_t(tokens) * g.hidden;
+                const auto a             = from_device<float>(separate.p, values),
+                           b             = from_device<float>(together.p, values);
+                expect(std::memcmp(a.data(), b.data(), values * sizeof(float)) == 0,
+                       name + "the decode form differs from the separate kernels");
+            };
+            compare(tensor(d_x, DType::BF16, g.hidden, tokens));
+            // A last bit of an FP32 activation shows in a BF16 one once in tens of thousands of
+            // values: two million of the shared expert's.
+            for (int more = 0; tokens == 8 && more < 2000000 / (tokens * g.width); ++more) {
+                std::vector<float> fresh(x.size());
+                for (float& v : fresh) { v = normal(rng); }
+                const DeviceBuffer d_fresh = to_device_bf16(fresh);
+                compare(tensor(d_fresh, DType::BF16, g.hidden, tokens));
+            }
+        }
+        CUDA_CHECK(cudaEventDestroy(fork));
+        CUDA_CHECK(cudaEventDestroy(join));
+        CUDA_CHECK(cudaStreamDestroy(side));
+    }
+
     // The first and the last token against the oracle. A sum next to a boundary of BF16 rounds to
     // either neighbor, and a value next to one of INT8 moves its code by one.
     for (const int t : {0, tokens - 1}) {
@@ -240,13 +382,18 @@ int main() {
     if (cuda_unavailable(err) || (err == cudaSuccess && !devices)) { return 77; }
     try {
         const Geometry a3b{2048, 512, 8}, flash{2560, 640, 10};
-        const std::vector<int> one{40}, several{32, 36, 40, 48, 64};
+        // One of 2.25 bits has no decoder of its own: a layer with it takes the separate kernels.
+        const std::vector<int> one{40}, several{32, 36, 40, 48, 64}, own{28, 32, 40, 48, 64};
         std::uint32_t seed = 1;
         for (const int tokens : {1, 5, 40, 700, 2200}) {
             run(a3b, several, tokens, seed++);
             run(a3b, one, tokens, seed++);
         }
         for (const int tokens : {1, 40, 300}) { run(flash, several, tokens, seed++); }
+        for (const int tokens : {1, 2, 8}) {
+            run(a3b, own, tokens, seed++);
+            run(flash, own, tokens, seed++);
+        }
         std::cout << "STQ experts of Qwen4's MoE passed\n";
         return 0;
     } catch (const std::exception& e) {
