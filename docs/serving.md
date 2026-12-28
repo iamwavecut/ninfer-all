@@ -1,5 +1,11 @@
 # HTTP serving
 
+With pipeline stages and multiple slots, the shared sequence engine keeps the last slot
+available when every other slot is processing a prompt with more than four prefill chunks
+remaining. A short prompt or a continuation with a reusable prefix can use that slot. A
+long prompt becomes eligible again as soon as another lane finishes prefill or has no
+more than four chunks remaining. The configured slot count and context limits stay the same.
+
 Start `ninfer-serve` with a [launch recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html) for your model.
 The default address is `http://127.0.0.1:8080`. [Check readiness](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#startup-readiness) before sending a request.
 For [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html), use `configs/nemochonk-nano-host.ini`. Enable `--vision` for image input. Requests can select low, high or max reasoning effort, call tools and, with `--structured-output`, ask for a JSON response format. Video is unavailable.

@@ -1475,6 +1475,7 @@ struct SequenceCore<Instance>::Impl {
     bool admit() {
         store.finish_prefetch();
         bool moved = false;
+        const auto chunk = instance.executor->options().prefill_chunk;
         for (;;) {
             std::optional<std::uint32_t> best;
             std::shared_ptr<Request> request;
@@ -1482,6 +1483,17 @@ struct SequenceCore<Instance>::Impl {
             {
                 std::lock_guard lock(queue_mutex);
                 candidates.assign(pending.begin(), pending.end());
+            }
+            bool reserve_short = false;
+            if constexpr (requires { instance.executor->cache_ranks(); }) {
+                if (!candidates.empty() && instance.executor->cache_ranks() > 1) {
+                    const auto long_prefills = std::ranges::count_if(slots, [&](const Slot& slot) {
+                        const auto& active = slot.request;
+                        return active && !active->decoding &&
+                               is_long_prefill(active->prompt_tokens.size(), active->prefilled, chunk);
+                    });
+                    reserve_short = reserve_short_prefill_lane(slots.size(), long_prefills);
+                }
             }
             for (const auto& queued : candidates) {
                 best.reset();
@@ -1504,12 +1516,25 @@ struct SequenceCore<Instance>::Impl {
                     }
                 }
                 if (!best) { return moved; }
+                const auto resident = reuse(slots[*best], prompt);
                 // Where the sequences share their caches' room, the oldest request waits for its
-                // rows, which the running requests give back as they finish, until its deadline.
-                if (!context_fits(prompt, *best)) { return moved; }
-                if (reuse_prefixes && prompt.reusable) {
-                    const auto [image, matched] = find_stored(prompt, true);
-                    if (matched > reuse(slots[*best], prompt) && store.prefetch(image)) { continue; }
+                // rows, except when looking for a request that can use the interactive lane.
+                if (!context_fits(prompt, *best)) {
+                    if (reserve_short) { continue; }
+                    return moved;
+                }
+                const auto [image, matched] = reuse_prefixes && prompt.reusable
+                                                  ? find_stored(prompt, true)
+                                                  : std::pair<std::size_t, std::uint32_t>{};
+                if (reserve_short &&
+                    is_long_prefill(prompt.prompt_tokens.size(), std::max(resident, matched), chunk)) {
+                    continue;
+                }
+                if (matched > resident && store.prefetch(image)) { continue; }
+                if (reserve_short && is_long_prefill(prompt.prompt_tokens.size(), resident, chunk) &&
+                    is_long_prefill(prompt.prompt_tokens.size(), find_stored(prompt).second, chunk)) {
+                    // Disk match found, but there were no safe pages to restore it into.
+                    continue;
                 }
                 request = queued;
                 break;
