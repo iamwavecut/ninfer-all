@@ -389,10 +389,12 @@ struct ExpertMisses::Impl {
             throw std::invalid_argument("expert misses: invalid capacity, CPU share or tail skip");
         }
         std::uint32_t max_top = 0;
-        copy_kernel   = options.copy_kernel.value_or(copy_kernel_default(true, options.read_ahead));
+        const bool constrained = constrained_expert_copies(d);
+        copy_kernel = options.copy_kernel.value_or(
+            copy_kernel_default(true, constrained, options.read_ahead));
         narrow_tokens = std::min(options.token_capacity, kNarrowMissTokens);
         kernel_tokens = !copy_kernel ? 0
-                        : options.copy_kernel.value_or(copy_kernel_default(true, false))
+                        : options.copy_kernel.value_or(copy_kernel_default(true, constrained))
                               ? narrow_tokens
                               : std::min(narrow_tokens, kReadAheadMissTokens);
         cpu_tokens    = std::min(options.token_capacity, kCpuMissTokens);

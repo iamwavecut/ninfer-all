@@ -145,7 +145,7 @@ struct ExpertDeliveryOptions {
     // the device has copied a list whose memory it fills again.
     // Under WDDM work it submitted while the replay waited on the device for it never ran, neither
     // the copy engine's nor a kernel (#357, #444). Eager calls copy with the copy engine: only the
-    // host waits for those. Unset: copy_kernel_default(device_waits).
+    // host waits for those. The default follows copy_kernel_default for this rank.
     std::optional<bool> copy_kernel;
     // With it, the pinned memory that a replayed call's file reads (and experts in ordinary host
     // memory) pass through, in four parts, a list of copies each; direct reads take the direct

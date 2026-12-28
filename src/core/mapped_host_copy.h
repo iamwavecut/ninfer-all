@@ -9,6 +9,7 @@
 namespace ninfer {
 
 class DeviceBuffer;
+struct DeviceContext;
 class PinnedHostBuffer;
 
 // Whether the driver model queues a device's memory copies behind one another whatever their
@@ -18,6 +19,11 @@ class PinnedHostBuffer;
 // host-to-device copy behind such a wait uses MappedHostBuffer instead where this is true. The
 // device layer defines it (device_wait.cu): its watch asks too, and that archive links alone.
 [[nodiscard]] bool serialized_copy_queue() noexcept;
+
+// Expert graphs must not wait for work on a stream that can share their queue. This also covers
+// explicit limits on CUDA connections. Those limits do not change the driver's memory model.
+[[nodiscard]] bool constrained_expert_copies(int compute_capability) noexcept;
+[[nodiscard]] bool constrained_expert_copies(const DeviceContext& device);
 
 // Copies `bytes` to `destination`, memory of the current device, with a kernel on `stream`.
 // `source` is pinned host memory at its device address (cudaHostGetDevicePointer). The kernel reads
@@ -53,13 +59,14 @@ private:
 // Whether a host service's copies for a replayed graph run in that graph (SegmentCopies) instead of
 // on the copy engine:
 // NINFER_MISS_COPY_KERNEL=0|1 forces either copy for A/B runs and diagnosis; else where a replayed
-// graph may wait on the device for the service (`device_waits`) and either serialized_copy_queue()
-// holds or that graph has a branch beside its wait (`branches`): the device work the service
+// graph may wait on the device for the service (`device_waits`) and either its queues are constrained
+// or that graph has a branch beside its wait (`branches`): the device work the service
 // submitted for an expert's admission then never finished, with its table patch as a kernel and as
 // copy-engine copies alike (Qwen3.8-Flash-Next and Qwen4-35B-A3B host experts beside the weight
 // read-ahead, RTX 5090, Linux, CUDA 13.4). Without CUDA Graphs only the host waits for the
 // service, so no copy-engine copy can sit behind a device-side wait.
-[[nodiscard]] bool copy_kernel_default(bool device_waits, bool branches = false);
+[[nodiscard]] bool copy_kernel_default(bool device_waits, bool constrained,
+                                       bool branches = false);
 
 // A non-blocking stream of the least priority for such a service's copies on the current device.
 [[nodiscard]] cudaStream_t create_copy_stream();
