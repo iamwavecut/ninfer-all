@@ -13,8 +13,9 @@ Drafts go through the artifact's optimized proposal head when it stores one: a v
 (131,072 rows of the 27B's 248,320) that is cheaper to project at every draft step. Where those rows
 are the output head's own GGUF rows (any block type but PTQ1_0, as in the 27B GSQ-RCO IQ3_S and
 Qwen4-35B-A3B's GGUF conversions), the drafts read them from the output head and the copy stays in
-the file (0.3 GiB of the 27B's); otherwise the copy takes the memory of that matrix (Bonsai 2's
-PTQ1_0 rows, and on a Qwen3.5-core model `--lm-head-q4`, `--lm-head-q6` or `--tensor-parallel`). The
+the file (0.3 GiB of the 27B's); otherwise the copy takes the memory of that matrix (the 3-bit rows
+beside an STQ head, Bonsai 2's PTQ1_0 rows, and on a Qwen3.5-core model `--lm-head-q4`, `--lm-head-q6`
+or `--tensor-parallel`). The
 converter takes the most frequent tokens of its ranking and 1,024 Russian ones that ranking holds
 too few of (`tools/freq_corpus/fixtures/ranking/proposal.include.ru.json`): the shortlist then holds
 99.61% of the tokens of held-out Russian answers (98.42% without them) and 99.70% of English chat
