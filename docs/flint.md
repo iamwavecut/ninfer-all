@@ -337,6 +337,8 @@ the checkpoint at the last user turn whatever ended the reply.
 
 ## Measurements
 
+For the current release in its default settings, see [Flint on each GPU](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#flint).
+
 `ninfer_bench` against llama.cpp b11804's `llama-bench` on the same UD-Q4_K_XL GGUF (flash
 attention on, F16 KV), one sequence, three repetitions each. NInfer's prompts are Flint-tokenized
 source code, llama-bench's its own tokens; the experts a prompt reaches depend on its tokens. Decode

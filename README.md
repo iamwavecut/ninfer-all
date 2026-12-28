@@ -7,23 +7,43 @@ On Linux and Windows, you can split supported models across up to eight GPUs.
 
 [Documentation](https://iamwavecut.github.io/ninfer-all/docs/) · [Quick start](#quick-start) · [Choose a model](https://iamwavecut.github.io/ninfer-all/docs/choose.html) · [HTTP API](https://iamwavecut.github.io/ninfer-all/docs/serving.html) · [Troubleshooting](https://iamwavecut.github.io/ninfer-all/docs/troubleshooting.html)
 
-**Qwen4-35B-A3B reached 921.6 tokens/s on one RTX 5090 and 672.7 on one RTX 4090.**\*
-Both peaks came from writing Python tests after a 512-token prompt with GSQ-RCO IQ2_S weights,
-INT8 KV and six DFlash2 drafts. The best [three-task medians](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks)
-were **873.6** and **589.6 tokens/s**, respectively.
+**On one RTX 5090, Qwen4-35B-A3B answers a coding request at 711 tokens/s and Gemma 4 26B-A4B at 692. On one RTX 4090 they reach 530 and 478.**
+Both use the release's default settings with drafts and keep all weights on the GPU. The request has 1,024 input tokens and up to 1,024 output tokens,
+reasoning included. The files are GSQ-RCO IQ2_S and QAT Q4_0.
 
-\* The RTX 4090 used IQ4_NL in RAM for this speed test. The RTX 5090 used BF16 on disk.
-**Use the BF16 n-gram table for quality.** [Load it into system RAM](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables)
-if you can spare 38.15 GiB. Otherwise, keep the default disk mode. See the [quality results](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality).
+**Use the BF16 n-gram table for the quality of Qwen4.** These speeds need the table in the page cache or
+[in RAM](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables), which takes 38.15 GiB. See the [quality results](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality).
 
 <details>
-<summary><b>Qwen4 and Qwen3.8 on RTX 4090 and 5090</b> — peak and median decode speed with drafting on</summary>
+<summary><b>Seven models on RTX 4090 and 5090</b> — decode speed at 1K to 64K input tokens</summary>
 
-![Drafter on. Best medians and single-request peaks after 512 and 32,768 prompt tokens on RTX 4090 and 5090.](docs/assets/geforce-peaks.svg)
+![Default settings on RTX 4090 and 5090. Decode speed of four requests for seven models.](docs/assets/geforce-speeds.svg)
 
-[Compare settings and tasks](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks) · [Compare GPUs from Pascal to Blackwell](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#compare-gpus-without-drafts)
+Columns give the input length and the output limit, and cells decoded tokens a second. 1K/1K writes tests for a Python module, 1K/8K a long guide,
+and the other two summarize documents.
+
+| Model | Card | 1K/1K | 1K/8K | 8K/1K | 64K/1K |
+|---|---|---:|---:|---:|---:|
+| Qwen4-35B-A3B · GSQ-RCO IQ2_S | RTX 5090 | 711 | 646 | 658 | 599 |
+|  | RTX 4090 | 530 | 461 | 472 | 440 |
+| Qwen4-35B-A3B · UD-IQ4_XS | RTX 5090 | 574 | 588 | 598 | 545 |
+|  | RTX 4090 | 421 | 375 | 380 | 363 |
+| Gemma 4 26B-A4B · QAT Q4_0 | RTX 5090 | 692 | 597 | 500 | 366 |
+|  | RTX 4090 | 478 | 401 | 356 | 253 |
+| Inkling 2 Mini · UD-IQ4_XS | RTX 5090 | 364 | 325 | 326 | 280 |
+|  | RTX 4090 | 303 | 411† | 252 | 208 |
+| Ternary Bonsai 2.5 27B · PTQ1_0 | RTX 5090 | 387 | 369 | 339 | 249 |
+|  | RTX 4090 | 214 | 201 | 228 | 161 |
+| Qwen3.8-27B · GSQ-RCO IQ3_S | RTX 5090 | 346 | 248 | 214 | 182 |
+|  | RTX 4090 | 208 | 160 | 146 | 115 |
+| Muse Glimmer 1.5 30B · NVFP4 | RTX 5090 | 541 | 219 | 222 | 169 |
+|  | RTX 4090 | 349 | 131 | 135 | 109 |
+
+† A quarter or more of this answer repeats earlier text, and drafts fit such text better.
 
 </details>
+
+See the [first-token times and seven GPUs from Pascal to Blackwell](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html).
 
 ## What's New
 
@@ -147,16 +167,16 @@ with the model. The server reads table rows from disk by default.
 
 ## Highlights
 
-Compare [eight GPUs on the same prompts](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html). The tables separate time to first token from decode speed at 512 and 32,768 tokens.
+Compare [seven GPUs on the same prompts](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html). The tables separate time to first token from decode speed for prompts of 1K to 64K tokens.
 
 <details>
 <summary>Decode speed by GPU and prompt length</summary>
 
-![Short and long prompt decode rates for Qwen4, Inkling 2, Qwen3.8 and Ternary Bonsai 2.5 with weights on the GPU and drafting off.](docs/assets/gpu-comparison.svg)
+![Decode rates of Qwen4, Inkling 2, Qwen3.8 and Ternary Bonsai 2.5 for a code request and after 64,000 input tokens, in the default settings.](docs/assets/gpu-comparison.svg)
 
 </details>
 
-- For Ternary Bonsai 2.5, compare [PTQ1_0 at 512 and 32,768 tokens](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#ternary-bonsai-25-27b) or [larger windows and other KV formats](https://iamwavecut.github.io/ninfer-all/docs/performance-bonsai.html#ternary-bonsai-25-27b).
+- For Ternary Bonsai 2.5, compare [PTQ1_0 on each GPU](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#ternary-bonsai-25-27b) or [larger windows and other KV formats](https://iamwavecut.github.io/ninfer-all/docs/performance-bonsai.html#ternary-bonsai-25-27b).
 - [Expert storage](https://iamwavecut.github.io/ninfer-all/docs/recipes.html#where-to-keep-moe-experts). Keep routed weights on the GPU, in system memory or on disk.
 - [Multiple GPUs](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html). Split layers or divide work inside each layer.
 

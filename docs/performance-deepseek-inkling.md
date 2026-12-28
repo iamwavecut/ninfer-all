@@ -1,6 +1,7 @@
 # DeepSeek and Inkling results
 
 Compare server and Engine measurements under the stated conditions.
+For the current release in its default settings, see [Inkling 2 Mini on each GPU](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini).
 
 [Compare measurement methods](https://iamwavecut.github.io/ninfer-all/docs/performance.html#measurement-methods) · [GPU list](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards)
 
@@ -111,7 +112,7 @@ the tests and memory are in [the guide's measurements](https://iamwavecut.github
 
 ## Inkling 2 Mini
 
-With [INT8 KV and three DSpark drafts](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini), all eight cards decoded faster
+With [INT8 KV and three DSpark drafts](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#inkling-2-mini), all eight cards decoded faster
 at both prompt lengths. The first token arrived within 1% of the time without drafts.
 The following F16 results use a separate Engine workload.
 

@@ -16,7 +16,7 @@ Inkling dialect for tokenization, the chat template, output parsing and the serv
 
 | Reference | Use this page to |
 |---|---|
-| [GPU comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini) | Compare short and long prompts with and without DSpark. |
+| [GPU comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini) | Compare GPUs on the current release with four requests of 1K to 64K input tokens. |
 | [Inkling 2 results](https://iamwavecut.github.io/ninfer-all/docs/inkling-results.html) | Compare measured rates, quality and numerical checks. |
 
 Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-OpenUncensored-LoRA-NInfer-all) with an unedited Inkling 2 Mini base for [per-request control](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters).
@@ -379,8 +379,8 @@ selector settings and refuses a tensor stored other than BF16.
 
 The server selects DSpark automatically when it fits: with one slot, and with up to eight where the
 experts are on one GPU. To reproduce the
-[INT8 KV measurements](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini), select `--spec dspark --draft-tokens 3`
-or `--spec none` and use the [comparison settings](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#reproduce-the-comparison).
+[INT8 KV measurements](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#inkling-2-mini), select `--spec dspark --draft-tokens 3`
+or `--spec none` and use the [comparison settings](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#reproduce-the-comparison).
 
 To change the number of routed experts per token, see
 [experimental MoE routing](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing).

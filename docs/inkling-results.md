@@ -1,11 +1,13 @@
 # Inkling 2 results
 
-[Compare UD-IQ4_XS with and without DSpark](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini) on fixed prompts.
+[Compare UD-IQ4_XS with and without DSpark](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#inkling-2-mini) on fixed prompts.
 Use the tests below for comparisons with llama.cpp, quality and numerical checks.
 
 [Return to Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html)
 
 ## Measurements
+
+For the current release in its default settings, see [Inkling 2 Mini on each GPU](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini).
 
 `ninfer_bench` against `llama-bench` from Unsloth's llama.cpp prebuilt
 [`b12588-mix-c0c3de8`](https://github.com/unslothai/llama.cpp/releases/tag/b12588-mix-c0c3de8)
@@ -613,7 +615,7 @@ checkpoint's NVFP4 experts, and layers 20-23 hold its MXFP8 experts as Q8_0. On 
 
 ### Across cards
 
-For server latency use the [three-task comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini). It measures 128 decode
+For server latency use the [three-task comparison](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#inkling-2-mini). It measures 128 decode
 steps after the first token. The CLI rates below cover a single essay.
 
 The release packages of master on cards rented from RunPod and Vast.ai, November 21, 2026:

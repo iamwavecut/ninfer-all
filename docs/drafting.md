@@ -173,7 +173,7 @@ back to the backward scan.
 With a fixed count of K drafts, each round verifies K+1 columns. A larger K helps when the
 drafter predicts enough of the continuation to cover that cost.
 
-- On [Qwen4 GSQ-RCO IQ2_S](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-iq2_s-draft-settings) with the recommended BF16 table,
+- On [Qwen4 GSQ-RCO IQ2_S](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen4-iq2_s-draft-settings) with the recommended BF16 table,
   six DFlash2 drafts led the three-task median at 512 tokens on both GeForce cards.
   At 32,768 tokens six MTP drafts led instead.
 - **MTP** on the official Qwen3.8-27B weights favored three drafts for stories on the RTX 3090.
@@ -181,7 +181,7 @@ drafter predicts enough of the continuation to cover that cost.
   story throughput by 38% in the [content test](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#mtp-draft-count-by-content).
 - **DFlash2** with seven drafts led on short chat for the official weights on the RTX 3090,
   4090 and 5090. At 131,072 tokens the [best count](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#best-draft-count)
-  fell to four on the RTX 3090 and 5090. On [IQ3_S with INT8 KV](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-iq3_s-draft-settings),
+  fell to four on the RTX 3090 and 5090. On [IQ3_S with INT8 KV](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen38-iq3_s-draft-settings),
   compare MTP as well. MTP 3 led the RTX 4090 median at 32,768 tokens.
   The optimized proposal head is within noise of the full head for DFlash2 in the count sweep,
   so `--full-draft-head` can save its memory there.

@@ -125,7 +125,7 @@ ninfer-serve --config configs/bonsai2.5-27b-mtp.ini --max-context 32768 --kv-cap
 - **Which artifact.** In the [November comparison](https://iamwavecut.github.io/ninfer-all/docs/performance/bonsai-2-5-2026-11.html),
   PTQ1_0 decoded a single request faster without drafts and held longer contexts. PQ2_0 led on
   prefill and with MTP on the four main cards. For PTQ1_0 with INT8 KV on RTX 4090 and 5090,
-  [three MTP drafts](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#bonsai-ptq1_0-draft-settings) raised median decode speed at both lengths.
+  [three MTP drafts](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#bonsai-ptq1_0-draft-settings) raised median decode speed at both lengths.
 - **Past 1,019,904 tokens.** 1,019,904 is the RTX 4090's window; the RTX 3090 holds 1,032,192, and
   the RTX 5090 and the PRO 6000 the 1,048,576-token maximum with `rk4v4` and either artifact, MTP
   included.
@@ -180,7 +180,7 @@ ninfer-serve --config configs/qwen3.8-27b-iq3s.ini
   cards, MTP on older ones. On an RTX A5000 it took 20.3 GiB and answered a prompt of 255,067 tokens.
   With `--spec mtp --draft-tokens 3` it holds 413,696 tokens of `rk8v4` on an RTX 4090, and
   `--vision` adds images.
-  With [INT8 KV and one request](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-iq3_s-draft-settings), DFlash2 led at 512 tokens
+  With [INT8 KV and one request](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen38-iq3_s-draft-settings), DFlash2 led at 512 tokens
   with five drafts on the RTX 4090 and seven on the RTX 5090. At 32,768 tokens the highest
   medians came from MTP 3 on the RTX 4090 and DFlash2 5 on the RTX 5090.
 
@@ -368,9 +368,9 @@ For the Q8_0 model on a 24 GB GPU, keep the experts in RAM.
   in addition to the memory for the server and host experts. Otherwise, keep BF16 on disk (the default).
   See [table choices](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables) if disk space is short.
 - **One request on GeForce.** With the BF16 table on disk and INT8 KV, the
-  [UD-IQ4_XS test](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-ud-iq4_xs-draft-settings) favored
+  [UD-IQ4_XS test](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen4-ud-iq4_xs-draft-settings) favored
   `--spec mtp --draft-tokens 6 --draft-min-p 0.9` on both cards. With
-  [GSQ-RCO IQ2_S](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-iq2_s-draft-settings), DFlash2 led at 512 prompt tokens
+  [GSQ-RCO IQ2_S](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen4-iq2_s-draft-settings), DFlash2 led at 512 prompt tokens
   and MTP at 32,768 by median decode speed. With six drafts, use a 0.5 floor for DFlash2.
   The best MTP floor with BF16 was 0.65 on the RTX 4090 and 0.9 on the RTX 5090.
   These explicit settings omit automatic context lookup.
@@ -746,7 +746,7 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
 Unsloth's UD-IQ4_XS GGUF with the release's vision tower, its DSpark drafter and incoai's DFlash2
 drafter as one artifact ([Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html)); 15.0 GiB of weights with DSpark, which
 these configs draft with.
-For one request, [compare DSpark with plain decoding](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#inkling-2-mini) using INT8 KV.
+For one request, [compare DSpark with plain decoding](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#inkling-2-mini) using INT8 KV.
 The RTX 5080 test places experts in host memory. The RTX 3090 test keeps them on the GPU.
 
 ```bash

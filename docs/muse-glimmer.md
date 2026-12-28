@@ -673,6 +673,8 @@ twice (the same tokens from the prepared-image cache), a video and the Uncensore
 
 ## Measurements
 
+For the current release in its default settings, see [Muse Glimmer on each GPU](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#muse-glimmer-15-30b).
+
 For one request, compare [document summaries](#document-summaries) or [code, arithmetic and stories](#drafting).
 For a longer reply, see [arithmetic on one RTX 3090](#arithmetic-on-one-rtx-3090).
 For a shared server, compare [parallel requests](#parallel-requests). The [matrix formats](#matrix-formats)
