@@ -18,11 +18,13 @@ from tests.convert import test_flint, test_gemma4, test_muse_glimmer
 from tests.convert.test_qwen4_exp import _tiny_config
 from tools.artifact.formats import TRELLIS_FORMATS
 from tools.artifact.reader import Artifact
-from tools.artifact.schema import binding_parts
+from tools.artifact.schema import TensorSpec, binding_parts
 from tools.convert import qwen3_5
 from tools.convert.__main__ import main
+from tools.convert.methods import MethodInput, PrepareRequest
 from tools.convert.model import Model, Parameter
 from tools.convert.orbitquant import add_orbitquant
+from tools.convert.proposal import add_official_proposal
 from tools.convert.qwen4_exp import build_model
 from tools.convert.recipe import Recipe
 from tools.convert.sources.logical import array_source
@@ -286,6 +288,65 @@ def test_padding_groups_and_the_drafting_head(tmp_path, capsys):
     # Neighbours of one width stay one object; a head this narrow drafts without its copy.
     assert recipe.explicit_groups == [(("text/layers/0/key", "text/layers/0/value"), None)]
     assert "proposal/head" not in model.parameters and "proposal" not in model.components["text"]
+
+
+@pytest.mark.parametrize("head_rate,rate", [(80, 48), (32, 32)])
+def test_an_stq_head_drafts_with_rows_of_its_own(tmp_path, head_rate, rate):
+    """--proposal beside an STQ head: the original rows of the listed tokens in tiles of at most 3
+    bits, in the basis of the head's inputs."""
+    pytest.importorskip("orbitquant")
+    from orbitquant.codebooks.stq import decode_stq
+    from orbitquant.rotations import get_rpbh_rotation
+
+    vocab, k, rows = 64, 64, 32
+    head = torch.randn(vocab, k, generator=torch.Generator().manual_seed(3)).bfloat16()
+    model = Model({"text": {"config": {"vocab_size": vocab}}, "mtp": {"config": {}, "target": "text"}},
+                  token_count=vocab)
+    model.add(Parameter("text/output_head", (vocab, k), array_source(head, "head"),
+                        inputs=("text/final_hidden", "mtp/final_hidden")))
+    recipe = Recipe(model)
+    stq_folder(tmp_path / "stq", {"text/output_head": (vocab, k, head_rate)}, {})
+    ranking = tmp_path / "ranking.i64"
+    np.random.default_rng(5).permutation(vocab).astype("<i8").tofile(ranking)
+    with StqFolder(tmp_path / "stq") as folder:
+        add_orbitquant(recipe, folder)
+        add_official_proposal(recipe, ranking=ranking, rows=rows)
+    ids = model.parameters["proposal/token_ids"].source.values().tolist()
+    selection, = recipe.selections["proposal/head"]
+    use = ("proposal/head", "mtp/final_hidden")
+    assert selection.format == FORMATS[rate].name and recipe.policies[use] == "AllowA8"
+    tables = {key: value for key, value in recipe.auxiliary_overrides.items() if key[:2] == use}
+    assert {key[2]: value for key, value in tables.items()} == {
+        key[2]: value for key, value in recipe.auxiliary_overrides.items()
+        if key[:2] == ("text/output_head", "mtp/final_hidden")}
+
+    class Output:
+        tiles, norms = [], []
+
+        def note_error(self, *_):
+            pass
+
+        def write_codes(self, begin, codes, norms):
+            assert begin == 16 * len(self.tiles) and codes.shape == (16, FORMATS[rate].row_bytes(k))
+            self.tiles.append(codes.reshape(-1))
+            self.norms.append(norms)
+
+    output = Output()
+    source = model.parameters["proposal/head"].source
+    selection.method(PrepareRequest(
+        TensorSpec("proposal", (rows, k), selection.format, "trellis_tiles_m16_v1"),
+        (MethodInput("proposal/head", source, (use,)),), {use: "AllowA8"}, {}, "cpu", 16, tables,
+    )).produce(output)
+    bits = rate // 16
+    codes = decode_stq(torch.cat(output.tiles), bits=bits, out_features=rows, in_features=k)
+    stored = codes.float() * torch.cat(output.norms).float()[:, None] * k**-0.5
+    rotation = get_rpbh_rotation(k, seed=0, block_size=16)
+    wanted = head[ids].float()[:, rotation.permutation] * rotation.signs
+    block = torch.ones(1, 1)
+    while len(block) < 16:
+        block = torch.cat((torch.cat((block, block), 1), torch.cat((block, -block), 1)))
+    wanted = (wanted.reshape(-1, 4, 16) @ block / 4).reshape(rows, k)
+    assert ((stored - wanted).norm() / wanted.norm()) ** 2 < {2: 0.1, 3: 0.03}[bits]
 
 
 def test_what_stands_beside_stq_is_an_object_a_matrix(tmp_path):

@@ -119,7 +119,10 @@ The profile changes residency selection, not table bytes or the table digest.
 `--proposal` adds the indexed proposal head used by speculative decoding; it uses the repository's
 token ranking and defaults to 131,072 rows. The ordinary full-vocabulary output head is retained;
 a proposal head in that head's own GGUF blocks is read from it at run time and its copy stays in the
-file.
+file. Beside a head of [STQ tiles](#stq-matrices-from-an-orbitquant-calibration), whose sixteen rows
+cannot be taken apart, the proposal head is a matrix of its own: the converter rounds the original rows of
+the listed tokens to 3 bits a weight with OrbitQuant's search. For the 131,072 rows of Qwen4-35B-A3B that
+takes 15 seconds with `--device cuda` on an RTX 4090 and adds 101 MB.
 
 The built-in recipes are ordinary Python functions in
 [`official_recipes.py`](../tools/convert/official_recipes.py):
