@@ -400,6 +400,104 @@ int projection_case(const std::string& label, std::mt19937& rng, const Basis& b,
     return failures;
 }
 
+// Matrices of one input in one call, of several widths and bases in a mixed order and more of one
+// width than a launch takes, each into its own rows of a wider output: the bits of each alone in
+// calls of sixteen columns, whose kernels are others. The widest call has more columns than share
+// one quantized input.
+int together_case() {
+    std::mt19937 rng(20261228);
+    constexpr std::int32_t k = 2048, kMost = 2050, kAbove = 16, kStride = 2560;
+    const std::array bases{make_basis(rng, k, 1024, 1, 0), make_basis(rng, k, 512, 2, 0)};
+    const std::array device_bases{DeviceBasis(bases[0]), DeviceBasis(bases[1])};
+
+    struct Part {
+        std::int32_t rows;
+        int rate, basis;
+        DType type;
+    };
+
+    constexpr DType kF = DType::FP32, kB = DType::BF16;
+    const std::vector<Part> parts{{2048, 80, 0, kB}, {256, 80, 0, kF},  {640, 64, 1, kB},
+                                  {1024, 80, 0, kB}, {512, 48, 0, kB},  {256, 80, 0, kB},
+                                  {640, 80, 0, kB},  {768, 80, 0, kF},  {512, 80, 0, kB},
+                                  {1536, 64, 1, kF}, {2048, 48, 0, kF}, {256, 80, 1, kB}};
+    std::vector<DeviceMatrix> matrices;
+    std::vector<WeightView> views;
+    std::vector<ops::SingleProjectionWeight> prepared;
+    matrices.reserve(parts.size());
+    for (const Part& part : parts) {
+        const Basis& b = bases[std::size_t(part.basis)];
+        matrices.emplace_back(make_matrix(rng, part.rows, k, part.rate, {0}));
+        views.push_back(matrices.back().rows(0, part.rows));
+        ops::WeightInput input{views.back(), ops::LinearPolicy::AllowA8};
+        input.basis = device_bases[std::size_t(&b - bases.data())].input;
+        prepared.push_back(ops::prepare_linear_weight(input));
+    }
+    const DeviceBuffer x = to_device_bf16(Input::make(rng, k, kMost));
+    const auto columns   = [&](std::int32_t first, std::int32_t count) {
+        return Tensor(static_cast<std::uint16_t*>(x.p) + std::int64_t(first) * k, kB, {k, count});
+    };
+    const auto capacity = [&](std::int32_t count) {
+        std::size_t bytes = 0;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            bytes = std::max(
+                bytes, ops::linear_workspace_capacity_bytes(prepared[i].weight.qtype, parts[i].rows,
+                                                            k, prepared[i].policy, 1, count) +
+                           std::size_t(parts[i].rows) * std::size_t(count) * 4 + 256);
+        }
+        return bytes;
+    };
+    std::vector<std::vector<std::uint8_t>> alone;
+    Workspace narrow(capacity(16));
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        const std::size_t width = parts[i].type == kB ? 2 : 4, row = parts[i].rows * width;
+        const DeviceBuffer out(row * kMost);
+        for (std::int32_t first = 0; first < kMost; first += 16) {
+            const std::int32_t count = std::min(16, kMost - first), from = first + count - 16;
+            Tensor y(static_cast<std::byte*>(out.p) + std::size_t(from) * row, parts[i].type,
+                     {parts[i].rows, 16});
+            ops::linear(columns(from, 16), prepared[i].weight, y, prepared[i].policy, narrow.arena,
+                        nullptr);
+        }
+        cuda_synchronize();
+        alone.push_back(from_device<std::uint8_t>(out.p, row * kMost));
+    }
+    int failures = 0;
+    for (const std::int32_t t : {1, 2, 5, 8, 9, 100, kMost}) {
+        const std::string at = "together T=" + std::to_string(t);
+        std::vector<DeviceBuffer> outs;
+        std::vector<Tensor> y;
+        y.reserve(parts.size());
+        std::vector<ops::LinearInto> list;
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const std::size_t bytes =
+                std::size_t(kStride) * std::size_t(t) * (parts[i].type == kB ? 2 : 4);
+            outs.push_back(to_device(std::vector<std::uint8_t>(bytes, 0x5A)));
+            y.emplace_back(outs.back().p, parts[i].type,
+                           std::initializer_list<std::int32_t>{kStride, t});
+            list.push_back({&prepared[i].weight, &y.back(), prepared[i].policy, kAbove});
+        }
+        Workspace workspace(capacity(t));
+        ops::linear_together(columns(0, t), list, workspace.arena, nullptr);
+        cuda_synchronize();
+        failures += workspace.storage.verify_guards(at + " workspace");
+        for (std::size_t i = 0; i < parts.size(); ++i) {
+            const std::size_t width = parts[i].type == kB ? 2 : 4, row = parts[i].rows * width;
+            const std::size_t stride = kStride * width, above = kAbove * width;
+            auto want = std::vector<std::uint8_t>(stride * std::size_t(t), 0x5A);
+            for (std::size_t c = 0; c < std::size_t(t); ++c) {
+                std::copy_n(alone[i].begin() + std::ptrdiff_t(c * row), row,
+                            want.begin() + std::ptrdiff_t(c * stride + above));
+            }
+            if (from_device<std::uint8_t>(outs[i].p, want.size()) != want) {
+                std::cerr << at << ": matrix " << i << " differs from its rows alone\n";
+                ++failures;
+            }
+        }
+    }
+    return failures;
+}
+
 // --- decoded rows (ops/linear/stq/orbit_rows.h)
 // ---------------------------------------------------
 
@@ -644,6 +742,7 @@ int main() {
                                 make_basis(rng, 6144, 2048, 1, 0), 5120, 64, 2e-3, 0.05);
         failures += swiglu_case("gate_up 34816x5120 4 bits", rng, make_basis(rng, 5120, 1024, 1, 0),
                                 17408, 64, 4e-3, 0.08);
+        failures += together_case();
         failures += decoded_rows(rng);
         failures += long_blocks(rng);
         // Hy4-Flash's matrices: the output of its 64 heads, whose rotation is one Hadamard block,

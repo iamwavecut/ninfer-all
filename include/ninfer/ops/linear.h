@@ -144,7 +144,8 @@ struct LinearInto {
  * The Q8 rows route groups BF16 outputs and the Q8 tile route groups outputs of one type. The GGUF
  * problems without an input gather (off the sm_70 routes) of one block type,
  * whose rows are all whole 128-row tiles or all not, quantize x once together and share the vector
- * kernel's launches; every other problem takes a call of its own. The rows written must not overlap
+ * kernel's launches; the STQ problems rotate and quantize x once a basis, and those of one width
+ * share launches up to 8 columns from Turing on; every other problem takes a call of its own. The rows written must not overlap
  * each other, `x` or any weight plane. `workspace` is sized for the largest problem's
  * linear_workspace_capacity_bytes(), plus, for a problem that writes part of its `out`'s rows, those
  * rows over every column (aligned to 256 bytes): a problem that takes a call of its own writes them

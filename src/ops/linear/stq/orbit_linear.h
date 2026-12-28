@@ -30,9 +30,14 @@
 
 namespace ninfer::ops::detail {
 
-// Columns that share one quantized activation and, where the epilogue needs one, one FP32 plane.
-// The workspace of a call stops growing there.
-inline constexpr std::int32_t kOrbitColumns = 512;
+// Columns that are rotated at a time and share one FP32 plane where the epilogue needs one, and
+// those that share one quantized activation: four times as many up to 8,192 inputs, whose buffers
+// then take 40 MiB at most. The workspace of a call stops growing there.
+inline constexpr std::int32_t kOrbitPlaneColumns = 512;
+
+[[nodiscard]] constexpr std::int32_t orbit_columns(std::int32_t k) {
+    return k <= 8192 ? 4 * kOrbitPlaneColumns : kOrbitPlaneColumns;
+}
 
 // One matrix and where its rows land. `out` names column 0; its `scale` and gate are not read.
 struct OrbitProduct {

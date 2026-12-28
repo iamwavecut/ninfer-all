@@ -35,6 +35,7 @@
 #include "models/qwen4_exp/ngram_draft_prefetch.h"
 #include "models/expert_profile.h"
 #include "models/stq_experts.h"
+#include "models/weight_read_ahead.h"
 #include "models/qwen4_exp/expert_misses.h"
 #include "models/qwen4_exp/expert_stream.h"
 #include "models/qwen4_exp/ngram_table.h"
@@ -7180,6 +7181,12 @@ struct Executor::Impl {
 
     [[nodiscard]] static bool gguf_only(const Projection& p) { return gguf_projection(p); }
 
+    [[nodiscard]] static bool stq_only(const Projection& p) {
+        return std::all_of(p.pieces.begin(), p.pieces.end(), [](const Projection::Piece& piece) {
+            return is_stq(piece.weight.weight.qtype);
+        });
+    }
+
     // In an exact wide verification (ops::detail::GgufColumnsAlone), `groups` with each run wider
     // than kVectorTokens cut into runs of `step` columns, which keep a decode step's bits.
     [[nodiscard]] static std::vector<ColumnRun> exact_runs(std::vector<ColumnRun> groups,
@@ -7516,8 +7523,8 @@ struct Executor::Impl {
                                         std::int32_t t, const VisitPlan* loop) const {
         return side_chains() && (t == 1 || verifying) && parts.size() == 1 &&
                branch_capture == nullptr && side_gate_inputs(g, t) && gates_in_convolution(loop) &&
-               !gguf_only(g.qkv) && !gguf_only(g.z) && g.qkv.pieces.size() == 1 &&
-               g.z.pieces.size() == 1;
+               !gguf_only(g.qkv) && !gguf_only(g.z) && !stq_only(g.qkv) &&
+               g.qkv.pieces.size() == 1 && g.z.pieces.size() == 1;
     }
 
     // Whether the graphs that wait on the device for the native host experts' supervisor take
@@ -9262,18 +9269,18 @@ struct Executor::Impl {
         std::array<bool, 2> ahead_forked{};
         // Whether layer i's launch went out.
         const auto read_ahead = [&](std::size_t i) {
-            std::array<ops::WeightSpan, ops::kWeightReadAheadSpans> spans{};
-            int count = read_ahead_spans(layers[i], false, spans, 0);
+            models::WeightSpans spans;
+            read_ahead_spans(layers[i], false, spans);
             if (i + 1 < layers.size() && layers[i + 1].rank == segment.rank) {
-                count = read_ahead_spans(layers[i + 1], true, spans, count);
+                read_ahead_spans(layers[i + 1], true, spans);
             }
-            const int kept = read_ahead_fits(rank, spans, count);
+            const int kept = read_ahead_fits(rank, spans);
             if (kept == 0) { return false; }
             const unsigned id      = ++rank.ahead_launches;
             const std::size_t lane = id & 1u;
             CUDA_CHECK(cudaEventRecord(rank.ahead_fork, rank.stream));
             CUDA_CHECK(cudaStreamWaitEvent(rank.ahead[lane], rank.ahead_fork));
-            ops::weight_read_ahead(spans.data(), kept, rank.ahead[lane],
+            ops::weight_read_ahead(spans.items.data(), kept, rank.ahead[lane],
                                    static_cast<unsigned*>(rank.ahead_turn.p), id);
             ahead_forked[lane] = true;
             return true;
@@ -9359,51 +9366,27 @@ struct Executor::Impl {
         if (segment.head && logit_rows > 0) { run_head(parts, rank, t, logit_rows); }
     }
 
-    // How many of the first `count` spans one read-ahead launch takes: the cache keeps what was
-    // read last, so the prefix that fits the rank's budget.
-    [[nodiscard]] static int
-    read_ahead_fits(const RankState& rank,
-                    const std::array<ops::WeightSpan, ops::kWeightReadAheadSpans>& spans,
-                    int count) {
+    // How many of the spans one read-ahead launch takes: the cache keeps what was read last, so the
+    // prefix that fits the rank's budget.
+    [[nodiscard]] static int read_ahead_fits(const RankState& rank,
+                                             const models::WeightSpans& spans) {
         std::int64_t bytes = 0;
         int kept           = 0;
-        while (kept < count && bytes + spans[std::size_t(kept)].bytes <= rank.ahead_budget) {
-            bytes += spans[std::size_t(kept++)].bytes;
+        while (kept < spans.count &&
+               bytes + spans.items[std::size_t(kept)].bytes <= rank.ahead_budget) {
+            bytes += spans.items[std::size_t(kept++)].bytes;
         }
         return kept;
     }
 
-    // The device spans of a layer's weights that a read-ahead launch takes (run_segment), appended
-    // to `spans` from `count` on in the order the layer's kernels read them; the new count.
-    // `first`: the attention hyper-connection and the mixer's input projections; otherwise what
-    // follows them, the mixer's output projection, the MoE hyper-connection, the router and a
-    // device-resident shared expert. A projection gives its Q8, BF16 or GGUF operands.
-    [[nodiscard]] int read_ahead_spans(
-        const LayerPlan& plan, bool first,
-        std::array<ops::WeightSpan, ops::kWeightReadAheadSpans>& spans, int count) const {
-        const auto add = [&](const void* data, std::int64_t bytes) {
-            if (data == nullptr || bytes <= 0 || count >= ops::kWeightReadAheadSpans) { return; }
-            spans[std::size_t(count++)] = {data, bytes};
-        };
-        const auto add_weight = [&](const Weight& w) {
-            if (is_gguf(w.qtype)) {
-                if (w.layout == QuantLayout::GgufBlocks) {
-                    const auto block = gguf_block_shape(w.qtype);
-                    add(w.qdata, std::int64_t(w.n) * (w.k / block.elements) * block.bytes);
-                }
-                return;
-            }
-            if (w.layout == QuantLayout::Contiguous) {
-                const std::int64_t word = w.qtype == QType::BF16 ? 2 : w.qtype == QType::FP32 ? 4 : 0;
-                add(w.qdata, std::int64_t(w.n) * w.k * word);
-                return;
-            }
-            if (!is_row_split(w.layout) || w.qtype != QType::Q8_G32_FP16) { return; }
-            add(w.qdata, std::int64_t(w.n) * w.padded_shape[1]);
-            add(w.scales, w.scale_nb[1] * w.n);
-        };
+    // The device spans of a layer's weights that a read-ahead launch takes (run_segment), after
+    // those of `spans`, in the order the layer's kernels read them. `first`: the attention
+    // hyper-connection and the mixer's input projections; otherwise what follows them, the mixer's
+    // output projection, the MoE hyper-connection, the router and a device-resident shared expert.
+    void read_ahead_spans(const LayerPlan& plan, bool first, models::WeightSpans& spans) const {
+        const auto add = [&](const void* data, std::int64_t bytes) { spans.add(data, bytes); };
         const auto add_projection = [&](const Projection& p) {
-            for (const Projection::Piece& piece : p.pieces) { add_weight(piece.weight.weight); }
+            for (const Projection::Piece& piece : p.pieces) { spans.add(piece.weight.weight); }
         };
         const std::int64_t hc_elements =
             std::int64_t(config.hc_count) * config.hidden_size * config.hc_lowrank;
@@ -9440,7 +9423,7 @@ struct Executor::Impl {
                 add_projection(plan.qsa->index);
                 add_projection(plan.qsa->gate);
             }
-            return count;
+            return;
         }
         if (plan.gdn) { add_projection(plan.gdn->output); }
         if (plan.qsa) { add_projection(plan.qsa->output); }
@@ -9458,7 +9441,6 @@ struct Executor::Impl {
                 add_table(plan.moe.shared_down_table);
             }
         }
-        return count;
     }
 
     // Whether the pass captures layer i's DFlash2 features.
@@ -13742,28 +13724,17 @@ struct Executor::Impl {
     bool mtp_read_ahead() {
         RankState& rank = ranks[model.head_rank()];
         if (rank.ahead_budget <= 0) { return false; }
-        std::array<ops::WeightSpan, ops::kWeightReadAheadSpans> spans{};
-        int count                 = 0;
-        const auto add_projection = [&](const Projection& p) {
-            for (const Projection::Piece& piece : p.pieces) {
-                const Weight& w = piece.weight.weight;
-                if (count + 2 > ops::kWeightReadAheadSpans) { return; }
-                if (w.layout == QuantLayout::Contiguous && w.qtype == QType::BF16) {
-                    spans[std::size_t(count++)] = {w.qdata, std::int64_t(w.n) * w.k * 2};
-                } else if (is_row_split(w.layout) && w.qtype == QType::Q8_G32_FP16) {
-                    spans[std::size_t(count++)] = {w.qdata, std::int64_t(w.n) * w.padded_shape[1]};
-                    spans[std::size_t(count++)] = {w.scales, w.scale_nb[1] * w.n};
-                }
-            }
-        };
-        add_projection(mtp->fc_embedding);
-        add_projection(mtp->fc_hidden);
-        count = read_ahead_spans(mtp->layer, true, spans, count);
-        count = read_ahead_fits(rank, spans, read_ahead_spans(mtp->layer, false, spans, count));
+        models::WeightSpans spans;
+        for (const Projection* p : {&mtp->fc_embedding, &mtp->fc_hidden}) {
+            for (const Projection::Piece& piece : p->pieces) { spans.add(piece.weight.weight); }
+        }
+        read_ahead_spans(mtp->layer, true, spans);
+        read_ahead_spans(mtp->layer, false, spans);
+        const int count = read_ahead_fits(rank, spans);
         if (count == 0) { return false; }
         CUDA_CHECK(cudaEventRecord(rank.ahead_fork, rank.stream));
         CUDA_CHECK(cudaStreamWaitEvent(rank.ahead[0], rank.ahead_fork));
-        ops::weight_read_ahead(spans.data(), count, rank.ahead[0],
+        ops::weight_read_ahead(spans.items.data(), count, rank.ahead[0],
                                static_cast<unsigned*>(rank.ahead_turn.p), ++rank.ahead_launches);
         return true;
     }

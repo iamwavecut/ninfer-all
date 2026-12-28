@@ -292,7 +292,7 @@ void bf16_project(const Tensor& x, const GgufProduct& p, WorkspaceArena& workspa
 std::size_t stq_project_bytes(std::int32_t rows, std::int32_t k, std::int32_t max_tokens) {
     if (rows == 0) { return orbit_workspace_bytes(0, k, max_tokens); }
     WorkspaceLayoutBuilder layout;
-    (void)layout.alloc_bytes(std::size_t(rows) * std::min(max_tokens, kOrbitColumns) *
+    (void)layout.alloc_bytes(std::size_t(rows) * std::min(max_tokens, kOrbitPlaneColumns) *
                              sizeof(float));
     (void)layout.alloc_bytes(orbit_workspace_bytes(0, k, max_tokens));
     return std::max(layout.peak_bytes(1), orbit_workspace_bytes(rows, k, max_tokens));
@@ -317,7 +317,7 @@ void stq_project(const Tensor& x, std::span<const GgufProduct> products, Workspa
         const GgufProduct& p = products[at++];
         const Weight& w      = *p.weight;
         auto scope           = workspace.scope();
-        const auto columns   = std::min<std::int32_t>(x.ne[1], kOrbitColumns);
+        const auto columns   = std::min<std::int32_t>(x.ne[1], kOrbitPlaneColumns);
         auto* plane          = static_cast<float*>(
             workspace.alloc_bytes(std::size_t(w.n) * columns * sizeof(float)).data);
         for (std::int32_t first = 0; first < x.ne[1]; first += columns) {

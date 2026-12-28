@@ -4,13 +4,15 @@
 #include "core/qtype.h"
 #include "core/weight_view.h"
 
+#include <algorithm>
 #include <cstddef>
 
 namespace ninfer::models {
 
-void WeightSpans::add(const void* data, std::int64_t bytes) {
+void WeightSpans::add(const void* data, std::int64_t bytes, bool in_part) {
     if (data == nullptr || bytes <= 0 || count >= ops::kWeightReadAheadSpans) { return; }
-    items[std::size_t(count++)] = {data, bytes};
+    divisible[std::size_t(count)] = in_part;
+    items[std::size_t(count++)]   = {data, bytes};
 }
 
 void WeightSpans::add(const Weight& w) {
@@ -18,6 +20,13 @@ void WeightSpans::add(const Weight& w) {
         if (w.layout == QuantLayout::GgufBlocks) {
             const auto block = gguf_block_shape(w.qtype);
             add(w.qdata, std::int64_t(w.n) * (w.k / block.elements) * block.bytes);
+        }
+        return;
+    }
+    if (is_stq(w.qtype)) {
+        // One span: the BF16 norms follow the tiles of whole objects, a few bytes a row.
+        if (w.layout == QuantLayout::TrellisTiles) {
+            add(w.qdata, std::int64_t(w.n) * stq_row_bytes(w.qtype, w.k), true);
         }
         return;
     }
@@ -35,12 +44,13 @@ void WeightSpans::add_payload(const Weight& w) {
     for (int i = 0; i < count; ++i) {
         if (items[std::size_t(i)].data == w.payload) { return; }
     }
-    add(w.payload, std::int64_t(w.payload_bytes));
+    add(w.payload, std::int64_t(w.payload_bytes), is_stq(w.qtype) || w.qtype == QType::NVFP4);
 }
 
 void WeightSpans::add(const WeightSpans& other) {
     for (int i = 0; i < other.count; ++i) {
-        add(other.items[std::size_t(i)].data, other.items[std::size_t(i)].bytes);
+        const auto [data, size] = other.items[std::size_t(i)];
+        add(data, size, other.divisible[std::size_t(i)]);
     }
 }
 
@@ -81,10 +91,14 @@ WeightReadAhead::~WeightReadAhead() {
 bool WeightReadAhead::launch(const WeightSpans& spans, cudaStream_t stream) {
     if (budget_ <= 0) { return false; }
     // The cache keeps what was read last: the spans' prefix that fits the launch's budget.
-    std::int64_t bytes = 0;
-    int kept           = 0;
-    while (kept < spans.count && bytes + spans.items[std::size_t(kept)].bytes <= budget_) {
-        bytes += spans.items[std::size_t(kept++)].bytes;
+    auto items        = spans.items;
+    std::int64_t left = budget_;
+    int kept          = 0;
+    for (; kept < spans.count && left > 0; ++kept) {
+        std::int64_t& bytes = items[std::size_t(kept)].bytes;
+        if (bytes > left && !spans.divisible[std::size_t(kept)]) { break; }
+        bytes = std::min(bytes, left);
+        left -= bytes;
     }
     if (kept == 0) { return false; }
     const unsigned id      = ++launches_;
@@ -95,8 +109,7 @@ bool WeightReadAhead::launch(const WeightSpans& spans, cudaStream_t stream) {
     }
     CUDA_CHECK(cudaEventRecord(fork_, stream));
     CUDA_CHECK(cudaStreamWaitEvent(lanes_[lane], fork_));
-    ops::weight_read_ahead(spans.items.data(), kept, lanes_[lane],
-                           static_cast<unsigned*>(turn_.p), id);
+    ops::weight_read_ahead(items.data(), kept, lanes_[lane], static_cast<unsigned*>(turn_.p), id);
     forked_[lane] = true;
     return true;
 }

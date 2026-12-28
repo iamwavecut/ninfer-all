@@ -907,14 +907,16 @@ void read_ahead_projection(WeightSpans& spans, const ops::ProjectionWeights& pro
 }
 
 // BlockParameters::read_ahead of `layer`, which `next` follows on the same device. Nothing for a
-// dense layer whose MLP is not ggml blocks: its kernels stream their rows the whole layer long, and
-// the lanes take that bandwidth from them. One request without drafts on an RTX 5090:
-// Qwen3.8-27B in NVFP4 90.8 tok/s without the lanes and 89.7 with them, where only the mixer's
-// output fits their budget; the same model in IQ3_S blocks 111.6 and 119.4.
+// dense layer whose MLP is not ggml blocks, STQ tiles or NVFP4: its kernels stream their rows the
+// whole layer long, and the lanes take that bandwidth from them where only the mixer's output fits
+// their budget. STQ and NVFP4 matrices may be cut at the budget (WeightSpans::add_payload). One
+// request without drafts on an RTX 5090: Qwen3.8-27B in NVFP4 84.7 tok/s without the lanes and 85.0
+// with them, in IQ3_S blocks 111.6 and 119.4.
 WeightSpans layer_read_ahead(const BlockParameters& layer, const BlockParameters* next) {
     WeightSpans spans;
     if (const auto* dense = std::get_if<DenseParameters>(&layer.ffn);
-        dense != nullptr && !is_gguf(dense->gate_up.weight.qtype)) {
+        dense != nullptr && !is_gguf(dense->gate_up.weight.qtype) &&
+        !is_stq(dense->gate_up.weight.qtype) && dense->gate_up.weight.qtype != QType::NVFP4) {
         return spans;
     }
     std::visit([&](const auto& mixer) { spans.add_payload(mixer.output.weight); }, layer.mixer);
