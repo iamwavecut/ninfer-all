@@ -64,7 +64,7 @@ conditions.
 **Reproduce.** With a server running and a checkout of the release's tag:
 
 ```bash
-python3.11 tools/bench/run_speed_rows.py http://localhost:8000 my-card --output rows.json
+python3.11 tools/bench/run_speed_rows.py http://localhost:8080 my-card --output rows.json
 ```
 
 ## Serving corpus
@@ -74,7 +74,7 @@ The workloads, measurement boundaries and metrics of the serving corpus runners
 benchmarks have their own contracts in [bench/README.md](https://iamwavecut.github.io/ninfer-all/bench/); their rates do not
 establish HTTP serving performance.
 
-For paired 512- and 32,768-token inputs, use the [GPU comparison client](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#reproduce-the-comparison).
+For paired 512- and 32,768-token inputs, use the [December comparison client](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#reproduce-the-comparison).
 It checks the token IDs after chat formatting and disables prefix reuse. Its three-task medians
 are separate from the serving corpus aggregates below.
 

@@ -15,7 +15,7 @@ attaches Jason Titus's loop adapter, which runs layers 12-27 three times a token
 |---|---|
 | [Qwen4 conversion](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html) | Convert GGUF or safetensors weights and attach the correct table. |
 | [Qwen4 validation](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html) | Check release artifacts and compare them with synthetic checkpoints. |
-| [GPU comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-35b-a3b) | Compare short and long prompts with and without MTP. |
+| [GPU comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-35b-a3b) | Compare GPUs on the current release with four requests of 1K to 64K input tokens. |
 | [Qwen4 performance](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html) | Compare context depths on the RTX 3090, RTX 5090 and Tesla V100. |
 | [Qwen4 execution](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html) | Trace weight transfers, attention kernels and streamed KV across GPUs. |
 | [Qwen4 drafting](https://iamwavecut.github.io/ninfer-all/docs/qwen4-drafting.html) | Compare MTP, DMTP and DFlash2 at the same workload. |
@@ -118,7 +118,7 @@ Do not use IQ4_NL with GSQ-RCO builds. ISTA-DASLab quantized them against the BF
 [warns](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/discussions/14) that
 Q8_0 may degrade the output and does not recommend 4-bit tables under any circumstances.
 
-The [GeForce speed tests](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks) include IQ4_NL in RAM for comparison only.
+The [GeForce speed tests](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#geforce-peaks) include IQ4_NL in RAM for comparison only.
 For the same UD-IQ4_XS and GSQ-RCO IQ2_S weights, see the [four-domain quality results](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality)
 with INT8 KV. The following test uses different weights, BF16 KV and the full corpus.
 
@@ -141,8 +141,8 @@ the recommendation rests on how the authors quantized the models.
 UD-Q8_K_XL.
 
 With the file already in the OS page cache, file reads came within 1.7% of RAM in this RTX 3090 test.
-The [multi-card measurements](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-35b-a3b) compare IQ4_NL in RAM with BF16 rows read on demand. The latter has no
-requirement that the full file stay in memory. On the [RTX 3090 Ti](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#file-cache-and-run-order-on-the-rtx-3090-ti),
+The [multi-card measurements](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen4-35b-a3b) compare IQ4_NL in RAM with BF16 rows read on demand. The latter has no
+requirement that the full file stay in memory. On the [RTX 3090 Ti](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#file-cache-and-run-order-on-the-rtx-3090-ti),
 launch order changed storage reads and the time to first token even after warmup.
 UD-IQ4_XS on an RTX 3090 (350 W, driver 595.112.13, EPYC 7763, 2026-12-12), every expert on the GPU,
 INT8 KV, a context of 32,768, the automatic drafting, greedy, one run each: a five-sentence summary
@@ -288,7 +288,7 @@ to seven tokens, and drafts as with device experts, also where the artifact carr
 DFlash2 drafter, which `--spec dflash2` selects ([DFlash2 drafting](https://iamwavecut.github.io/ninfer-all/docs/qwen4-drafting.html#dflash2-drafting)). The drafts
 go through the artifact's proposal head when it stores one, beside the rare tokens of the text
 itself ([Drafted rounds](https://iamwavecut.github.io/ninfer-all/docs/qwen4-drafting.html#drafted-rounds)); `--full-draft-head` drafts through the whole head, and
-`--spec none` decodes without drafts. Compare [explicit MTP and DFlash2 settings](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-iq2_s-draft-settings)
+`--spec none` decodes without drafts. Compare [explicit MTP and DFlash2 settings](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen4-iq2_s-draft-settings)
 on GSQ-RCO IQ2_S. The [RTX 3090 test](https://iamwavecut.github.io/ninfer-all/docs/qwen4-performance.html#speed-on-an-rtx-3090) measures automatic drafting.
 Where the MTP block and its rounds' buffers leave the requests' state, KV and workspace too little
 device memory, the engine warns and loads again without drafts: two requests of 524,288 positions

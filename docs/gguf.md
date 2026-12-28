@@ -363,8 +363,8 @@ official artifact was scored with (EvalScope, temperature 1.0, one sampled run e
 The GSQ-RCO card reports 100 on AIME 2025 and 89.39 on GPQA-Diamond with its own protocol (BF16:
 100 and 89.90). One run of GPQA-Diamond's 198 questions varies by about two points.
 
-For GSQ-RCO IQ3_S, compare [eight GPUs with INT8 KV](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-27b)
-or [draft settings on GeForce](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen38-iq3_s-draft-settings).
+For GSQ-RCO IQ3_S, compare [eight GPUs with INT8 KV](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen38-27b)
+or [draft settings on GeForce](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen38-iq3_s-draft-settings).
 The [paired IQ3_S and official weights test](https://iamwavecut.github.io/ninfer-all/docs/performance-qwen.html#qwen38-27b-gsq-rco-iq3_s)
 uses `rk8v4`, one request and the reference client.
 

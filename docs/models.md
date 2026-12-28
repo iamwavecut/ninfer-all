@@ -264,7 +264,7 @@ Perplexity: the first 40 KB of WikiText, INT8 KV; Flash-Next on one A40, Edge0 o
 | [IQ4_NL](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-ngram-table-NInfer-all), only when disk space is short | 26.92 | IQ4_NL blocks, 90 bytes a row: the GSQ-RCO and Unsloth releases' table byte for byte | ✓ | Flash-Next builds, Coder | 2.542153 · 4.312284 |
 
 Qwen4-35B-A3B models read any of its three tables, 128 values a row; Flash-Next's and Edge0's
-tables do not fit them. The [Qwen4 speed tests](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-35b-a3b) compare IQ4_NL in RAM with BF16 on disk.
+tables do not fit them. The [Qwen4 speed tests](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen4-35b-a3b) compare IQ4_NL in RAM with BF16 on disk.
 Use BF16 for quality. [Load it into RAM](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables) if you can spare 38.15 GiB.
 Otherwise, let the OS cache pages from the BF16 file.
 See [perplexity by domain](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#n-gram-table-quality) for UD-IQ4_XS and GSQ-RCO IQ2_S with INT8 KV.

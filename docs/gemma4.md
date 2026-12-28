@@ -356,6 +356,8 @@ share the room there is ([Shared growing caches](https://iamwavecut.github.io/ni
 
 ### Quality and speed
 
+For the current release in its default settings, see [Gemma 4 on each GPU](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#gemma-4).
+
 Perplexity of eight disjoint 8,192-token windows of the NInfer source stream (65,528 scored tokens,
 `ninfer-perplexity --context 8192 --disjoint`), for Google's QAT conversion and for HauhauCS's
 Balanced tune of it:

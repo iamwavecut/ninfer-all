@@ -4,7 +4,7 @@ Maintainer orchestration for the public `ninfer_bench` throughput tool, serving 
 runners, and the external Serve TTFT client. Correctness is owned by the affected suites under
 [`tests/`](https://iamwavecut.github.io/ninfer-all/tests/).
 
-Use `compare_contexts.py` for the [single-GPU comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#reproduce-the-comparison).
+Use `compare_contexts.py` for the [December comparison](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#reproduce-the-comparison).
 From a checkout with the source revision, run `python3.11 tools/bench/compare_contexts.py`
 against a server on port 18431. Use `--url` for another address. Each JSON line records a request,
 including the server timings and hashes of the input IDs and output text. Exclude `rep=0` for both
@@ -56,7 +56,7 @@ The [methodology](https://iamwavecut.github.io/ninfer-all/docs/performance/metho
 owns the lengths, the metrics and the conditions of the host.
 
 ```bash
-python3.11 tools/bench/run_speed_rows.py http://localhost:8000 my-card --output rows.json
+python3.11 tools/bench/run_speed_rows.py http://localhost:8080 my-card --output rows.json
 ```
 
 It prints the input length, the time to the first token, the output length and the decode rate of each

@@ -6,7 +6,7 @@ Check release artifacts and compare them with synthetic checkpoints.
 
 ## N-gram table quality
 
-**Use BF16 for Qwen4.** The [GeForce charts](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks)
+**Use BF16 for Qwen4.** The [GeForce charts](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#geforce-peaks)
 include IQ4_NL for speed tests. GSQ-RCO used BF16 during quantization, and its authors
 [advise against 4-bit tables](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables).
 [Load BF16 into RAM](https://iamwavecut.github.io/ninfer-all/docs/qwen4-35b-a3b.html#the-n-gram-tables) if you can spare 38.15 GiB.
@@ -52,7 +52,7 @@ tests or whether a long conversation stays on track. The evaluator runs the main
 <details>
 <summary>Reproduce the four scores</summary>
 
-Set `WEIGHTS` to each [artifact](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#geforce-peaks) in turn.
+Set `WEIGHTS` to each [artifact](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#geforce-peaks) in turn.
 Run the command once per [table](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-35b-a3b).
 Set `TABLE` to its path and `OUT` to a separate empty directory for each run.
 
@@ -99,7 +99,7 @@ them).
 
 ### The GSQ-RCO builds
 
-For the current [IQ2_S draft settings](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#qwen4-iq2_s-draft-settings) and
+For the current [IQ2_S draft settings](https://iamwavecut.github.io/ninfer-all/docs/performance/gpu-comparison-2026-12.html#qwen4-iq2_s-draft-settings) and
 [table quality](#n-gram-table-quality) with INT8 KV, use the matched tests.
 The release checks below used Q8_0 and different prompts.
 

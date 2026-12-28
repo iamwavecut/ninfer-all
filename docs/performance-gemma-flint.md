@@ -1,6 +1,7 @@
 # Gemma and Flint results
 
 Compare GPU throughput and context settings.
+For the current release in its default settings, see [Gemma 4 and Flint on each GPU](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html#gemma-4).
 
 [Compare measurement methods](https://iamwavecut.github.io/ninfer-all/docs/performance.html#measurement-methods) · [GPU list](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards)
 

@@ -123,7 +123,7 @@ def fitted(client: Client, name: str, text: str, task: str, tokens: int) -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("url", help="address of a running ninfer-serve, such as http://localhost:8000")
+    parser.add_argument("url", help="address of a running ninfer-serve, such as http://localhost:8080")
     parser.add_argument("name", help="label of the row")
     parser.add_argument("--root", type=pathlib.Path, default=pathlib.Path(__file__).parents[2],
                         help="a checkout of the release's tag, whose documents are the prompts")

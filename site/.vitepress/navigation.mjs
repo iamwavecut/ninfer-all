@@ -122,7 +122,8 @@ export const sidebar = [
     ['TITAN RTX', 'performance/titan-rtx-2026-10'],
     ['RTX 4090 FP8', 'performance/rtx-4090-fp8-a8-2026-11'],
     ['GGUF across GPUs', 'performance/gguf-cards-2026-11'],
-    ['Bonsai 2.5 context', 'performance/bonsai-2-5-2026-11']
+    ['Bonsai 2.5 context', 'performance/bonsai-2-5-2026-11'],
+    ['Four models, December', 'performance/gpu-comparison-2026-12']
   ]),
   group('Engine architecture', [
     ['Maintainer guide', 'maintainer/'],
