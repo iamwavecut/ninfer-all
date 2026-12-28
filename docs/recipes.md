@@ -715,9 +715,9 @@ ninfer-serve --config configs/hy4.1-flash-2.4bit-host.ini
 ninfer-serve --config configs/hy4.1-flash-2.4bit-two-gpus.ini
 ```
 
-On RTX 4090 cards one GPU decoded 60.8 to 97.2 tok/s and two 66.4 to 168.9, against 40.0 to 46.3 without
-drafts ([measurements](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#drafts-by-the-dfly2-draft-model)). The server takes 51 GiB of host
-memory. `--spec none` turns the drafts off.
+On RTX 4090 cards one GPU decoded 68 to 72 tok/s and two 94 to 108
+([measurements](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#hy41-flash-from-one-and-two-rtx-4090-cards)). The server takes 48 GiB of host
+memory; with less, add `--expert-residency disk`: 34 to 36 tok/s with the file in the page cache. `--spec none` turns the drafts off.
 
 The older [OrbitQuant STQ](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all) artifact holds
 the text model with its routed experts at 2 bits on average (34.8 GiB of them). Its repository also has
@@ -734,9 +734,9 @@ ninfer-serve --config configs/hy4.1-flash-host.ini
 ninfer-serve --config configs/hy4.1-flash-two-gpus.ini
 ```
 
-On RTX 4090 cards one GPU decoded 33.9 tok/s after 4,058 tokens and two 49.2
-([measurements](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#hy41-flash-with-stq-experts)). The first command takes 44 GiB
-of host memory in all. With less, add `--expert-residency disk`: 9 GiB and 24.4 tok/s with
+On RTX 4090 cards one GPU decoded 43 to 64 tok/s and two 52 to 108
+([measurements](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#hy41-flash-from-one-and-two-rtx-4090-cards)). The first command takes 41 GiB
+of host memory in all. With less, add `--expert-residency disk`: 30 to 34 tok/s with
 the file in the page cache.
 
 ## Inkling 2 Mini
