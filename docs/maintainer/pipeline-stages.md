@@ -139,9 +139,15 @@ tokens and log probabilities are those of one chunk at a time, byte for byte.
 - **Where the stages take turns.** Routed experts in host memory or in the artifact's files are
   copied layer by layer as the host sees each layer's routes, so a Qwen3.5-core model's step with
   such experts stays one chunk. Scoring (`ninfer-perplexity`) reads a window at a time.
+- **Mistral 5** has exactly two stages, each a `Core` of its own over the model's `stage_view`
+  (`src/models/mistral5/executor.cpp`). A decode call is three graphs, one for each stage's layers
+  and one for the head, with the link's events between their launches. A prompt step queues up to
+  eight chunks (`run_overlapped`): the head part of a chunk, which feeds the MTP block, runs on the
+  first device after its layers of the next chunk. See
+  [Mistral 5](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#pipeline-stages).
 
-Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 Nano, Muse Glimmer and Dexter-1 have
-no pipeline stages, so there is nothing to overlap.
+Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, Muse Glimmer and Dexter-1 have no pipeline
+stages, so there is nothing to overlap.
 
 ## Vision, drafters and the context cache
 

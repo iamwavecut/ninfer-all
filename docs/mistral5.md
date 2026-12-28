@@ -69,7 +69,7 @@ miss, and `--expert-cpu-threads N` sets the threads. `--expert-route-bias B` (lo
 `B` to the sigmoid score of each expert the GPU holds when a decode or verification call picks a
 layer's ten experts ([route
 bias](https://iamwavecut.github.io/ninfer-all/docs/options.html#route-bias-toward-held-experts)).
-Pipeline stages are unavailable for this model. A long prompt then runs layer by layer. Up to 65,536
+On one GPU a long prompt runs layer by layer. Up to 65,536
 tokens pass one layer in chunks of 8192 before the next, so each layer's 1.6 GiB of experts cross
 the bus once per span, on a copy stream of their own while the previous layer's chunks compute.
 After decode borrows the two layer banks for cache slots, a call that routes all 512 experts without
@@ -704,6 +704,57 @@ answers (128 new tokens, one run each):
 | default (even) | 152.7 | 139.9 |
 | `1,4` | 155.6 | 150.5 |
 
+## Pipeline stages
+
+`--devices` with two GPUs and without `--tensor-parallel` gives each GPU whole layers: their
+weights, routed experts, attention caches and recurrent states. The first GPU also holds the token
+table, the output matrix, the MTP block and the vision tower.
+
+```bash
+ninfer-serve "$model" --devices 0,1 --expert-residency device --max-context 98304
+```
+
+The start log names the layers of each GPU. `--stage-layers 20,24` sets them. Without it the engine
+divides the layers by what each GPU must hold:
+
+- **Device experts.** The cut leaves the fuller GPU the most free memory.
+- **RAM or disk experts.** The cut gives each GPU's device cache the same share of its layers'
+  experts.
+
+The GPUs exchange the three residual streams through pinned host memory. The answers are those of
+one GPU with the same chunks. A long prompt runs in steps of up to eight 8,192-token chunks: while
+the second GPU computes one chunk, the first computes the next. A reply uses the GPUs in turn, so it
+decodes about as fast as one GPU that would hold the whole model.
+
+Mistral 5 Nano on two RTX 5090 (PCIe 5.0 x16, one request, MTP 2 with a context lookup of 8, context
+98,304), against `--tensor-parallel` of release 2026-12-28.4. One card with experts in RAM read the
+longest prompt in 5.23 s and wrote the chat reply at 211 to 222 tok/s. With the experts in one
+place, stages and tensor parallelism wrote the same replies.
+
+| | Device experts, tensor parallel | Device experts, stages | RAM experts, tensor parallel | RAM experts, stages |
+|---|---:|---:|---:|---:|
+| First token, 3,676 tokens | 0.33 s | 0.42 s | 0.33 s | 0.38 s |
+| First token, 14,269 tokens | 1.13 s | 1.14 s | 1.16 s | 1.35 s |
+| First token, 26,693 tokens | 2.10 s | 1.78 s | 2.15 s | 2.45 s |
+| First token, 53,390 tokens | 4.23 s | 3.18 s | 4.44 s | 4.90 s |
+| Chat, tok/s | 264.7 | 263.5 | 237.8 | 235.4 |
+| C#, tok/s | 329.1 | 324.8 | 291.6 | 288.1 |
+| Edit of a file, tok/s | 777.6 | 731.1 | 555.2 | 628.7 |
+| JSON, tok/s | 390.1 | 381.0 | 316.6 | 332.2 |
+| Four requests at once, tok/s | 712.5 | 602.5 | | |
+
+Choose stages for long prompts with the experts on the GPUs, and `--tensor-parallel` for several
+requests at once.
+
+Every option of one GPU applies: the KV formats, sealed pages, `--kv-page-budget` (a pool of that
+size on each GPU), prefix reuse, images, LoRA adapters, drafts and up to 64 requests. Three limits
+remain:
+
+- A pipeline has exactly two stages.
+- With RAM or disk experts, prompts take no layer-by-layer spans, so `--tensor-parallel` reads them
+  faster. The GPUs divide the CPU threads that compute experts, though they decode in turn.
+- A sealed cache takes a prompt one chunk at a time, so its GPUs run in turn.
+
 ## Prefix reuse
 
 Continuing a reply requires the same token IDs. Equal token counts can hide different Tekken
@@ -905,9 +956,11 @@ These tests skip without an artifact. The numbers below come from the MXFP4 Prev
   sequence the chunk's state. A prompt on the second sequence equals the first, and a decode step
   of both gives both the same row.
 - **Engine.** `ninfer_mistral5_engine_real_test` (`NINFER_MISTRAL5_PLACEMENTS`,
-  `NINFER_MISTRAL5_IMAGE`) on the RTX PRO 6000: greedy tokens of a 2,600-token prompt and of four
+  `NINFER_MISTRAL5_IMAGE`) on the RTX PRO 6000: greedy tokens of a 1,400-token prompt and of four
   short prompts are the same with device, host and disk experts, each with the automatic cache and
-  with none (`--expert-cache-mib 0`), and the four requests decode 75 rows in 30 rounds. With host
+  with none (`--expert-cache-mib 0`), and the four requests decode 75 rows in 30 rounds. A longer
+  prompt's calls end where its checkpoint lies, which differs by place, and then its reply can
+  differ (see [Prefix reuse](#prefix-reuse)). With host
   experts the automatic cache (45,710 MiB) served 768,053 of 769,720 routes and moved 47.9 GB;
   without a cache 16,859 routes hit the banks and 65.8 GB moved (disk experts: 17,138 and 72.8 GB).
   MTP accepted 49 of 79 drafts in 40 rounds with the plain tokens, and Gumbel sampling with MTP gave
@@ -916,6 +969,13 @@ These tests skip without an artifact. The numbers below come from the MXFP4 Prev
   tokens with the tower resident and streamed from pinned memory (3,120 MiB through a 208 MiB
   window), again from the prepared-image cache; Nano spent all 48 on reasoning that describes the
   image.
+- **Pipeline stages.** The same test with `NINFER_MISTRAL5_DEVICES=0,1` on two RTX 5090 compares
+  the stages with one card (disk experts) and with tensor parallelism (device experts): a
+  5,000-token prompt in 1,024-token chunks, its two continuations from the context cache and two
+  requests at once, with exact rows, `sk4v4` pages, a page budget and MTP drafts. All tokens are
+  equal.
+  `ninfer_mistral5_pp2_concurrency_real_test` runs 19 requests on three slots, one of them
+  cancelled; every other text request gives the tokens that it gives alone.
 - **Engine routes.** `ninfer_engine_logprobs_real_test` (`NINFER_LOGPROBS_EXPERTS=host`) and
   `ninfer_engine_session_digest_real_test` (`NINFER_DIGEST_EXPERTS=host`) pass without drafts and
   with MTP: 201 tokens with 50 log probability records, and every session digest equal to its
