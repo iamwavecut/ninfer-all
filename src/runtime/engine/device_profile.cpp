@@ -250,7 +250,10 @@ std::vector<DeviceProfileEntry> expand_profiles(const Json& document, std::strin
                                                  std::string_view hardware_class = {}) {
     std::vector<DeviceProfileEntry> entries;
     for (const Json& entry : document.at("devices")) {
-        if (!hardware_class.empty() && entry.at("hardware_class") != hardware_class) { continue; }
+        if (!hardware_class.empty()) {
+            const auto& name = entry.at("hardware_class").get_ref<const std::string&>();
+            if (std::string_view(name) != hardware_class) { continue; }
+        }
         if (!entry.contains("template")) {
             entries.push_back(parse_device(entry, source_name));
             continue;
