@@ -209,6 +209,11 @@ tok/s with host experts and 341 with disk experts ([per card](#per-card)).
 
 ### Per card
 
+This section measures the 1017 release with an October build. The 1214 release ran on five cards on
+December 23 and 24 ([its
+table](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#gsq-rco-iq1_m)); the two
+tables differ in the checkpoint and the build.
+
 October 26, 2026, one rented host per card ran the native release build of `ed8338c52` (the CUDA
 13.4 Linux archive) with the same prompts and `ninfer-serve --max-context 16384 --max-concurrency 1`
 on one GPU: host experts first, then disk experts with the model file read into the page cache. The

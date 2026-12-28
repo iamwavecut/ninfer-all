@@ -93,6 +93,35 @@ official release. No such benchmark ran on NInfer-all.
 
 ## Measurements
 
+Release [2026-12-28.8](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-28.8), December
+28, 2026, under the [published method](https://iamwavecut.github.io/ninfer-all/docs/performance/methodology.html#published-speeds):
+one greedy request at a time with the release's defaults, the draft head among them.
+The disk row reads the experts from the file in the page cache into a GPU cache of 4 GiB. Input and
+output lengths head the decode columns:
+
+| Card | Experts | GPU memory | First token, 1K | 8K | 64K | Prompt, 8K, tok/s | 64K | Decode, 1K/1K, tok/s | 1K/8K | 8K/1K | 64K/1K |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| RTX 5090 | GPU | 8,524 MiB | 0.14 s | 0.91 s | 8.13 s | 9,100 | 7,800 | 363 | 324 | 259 | 210 |
+| RTX 4090 | GPU | 8,408 MiB | 0.20 s | 1.35 s | 11.4 s | 6,100 | 5,600 | 284 | 254 | 236 | 177 |
+| RTX 4090 | disk | 8,826 MiB | 0.22 s | 1.36 s | 11.4 s | 6,100 | 5,600 | 270 | 241 | 220 | 165 |
+| RTX 3090 | GPU | 8,276 MiB | 0.39 s | 2.79 s | 25.2 s | 3,000 | 2,500 | 194 | 164 | 150 | 111 |
+
+Each card had its default power limit, unlocked clocks and its full link, and no host ran other
+work:
+
+- RTX 5090: 600 W, PCIe 5.0 x16, Ryzen 9 7950X, 124 GB of RAM.
+- RTX 4090: 450 W, PCIe 4.0 x16, Ryzen 9 7950X, 124 GB of RAM.
+- RTX 3090: 350 W, PCIe 4.0 x16, EPYC 7352, 129 GB of RAM.
+
+```bash
+ninfer-serve Neutrino-2-ninferall-v4.ninfer --max-context 65536 --max-concurrency 1
+```
+
+This command runs the rows with experts on the GPU; `--expert-residency disk` gives the disk row,
+which drafts as well. The other cards have no disk row yet. The 1K/8K answers end by themselves after 5,882 to 6,233 tokens; the others have 1,024.
+
+### Other cards
+
 RTX 5070 12 GB at its stock 250 W, PCIe 4.0 x16, Core i7-13700F, December 26, 2026: `ninfer-serve` with one
 request, `--spec none` and MXFP8 keys and values, 128 greedy tokens after each prompt. The second row is
 the smallest Inkling 2 Mini artifact on the same card. Its prompts have 3,716 and 57,469 tokens, since the

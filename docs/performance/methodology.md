@@ -45,7 +45,8 @@ interactivity of InferenceX for one user, and excludes the prompt. The tables gi
 - no other process uses the GPU, and no build, download or other load runs on the host;
 - clocks, power, link, temperature and the reasons for lower clocks are sampled once a second.
 
-A row that breaks one of these conditions is not published.
+A row that breaks one of these conditions is not published. The one exception is a rented server on
+which other tenants use a small part of the CPU: its rows state that load.
 
 **Table.** Every page uses the same columns; a model without experts drops the second one, and a table
 of several artifacts names them after the card:

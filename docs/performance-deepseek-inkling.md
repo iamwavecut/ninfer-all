@@ -49,20 +49,30 @@ Strata 0.2.6 exited with an error in every configuration tried on the RTX PRO 60
 since October 27, which keeps Unsloth's acceptance with half its device memory
 ([the STQ drafter](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#the-stq-drafter)).
 
-NInfer's native release build of `b3402a6fd` on one GPU of a rented host per card, the same prompts:
+### DeepSeek-V4.1-Flash-1214 by card
 
-| Card | Experts | Decode, short answer | after 8,086 tokens | Prefill of 8,086 tokens |
-|---|---|---:|---:|---:|
-| RTX PRO 6000 (600 W) | host | 48.0 | 45.3 | 1,310 |
-| RTX PRO 6000 (600 W) | disk, page cache warm | 37.4 | 33.4 | 431 |
-| RTX 5090 (575 W) | host | 29.2 | 22.5 | 499 |
-| RTX 5090 (575 W) | disk, page cache warm | 12.5 | 10.5 | 181 |
-| RTX 4090 (450 W) | host | 25.9 | 22.2 | 490 |
-| RTX 4090 (450 W) | disk, page cache warm | 8.5 | 7.3 | 123 |
+The GSQ-RCO IQ1_M artifact of the 1214 release with its Engram rows read from the file, one greedy
+request at a time, thinking off, stock power limits, one run a row, December 23 and 24, 2026
+([releases, output lengths and hosts](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#gsq-rco-iq1_m)):
 
-That build ran prompts chunk by chunk. [Prompt spans](https://iamwavecut.github.io/ninfer-all/docs/deepseek-execution.html#prompt-spans) prefill the
-8,086 tokens at 906 tok/s with host experts and 390 with disk experts on an RTX 4090 host of the
-same type (EPYC 7K62), with the same decode rates.
+| Card and host | Input tokens | Experts in RAM: first token | With DSpark | Without drafts | Experts on disk: first token | With DSpark | Without drafts |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| RTX PRO 6000 Server Edition (600 W, PCIe 5.0), two EPYC 9554 | 4,086 | 1.6 s | 144.1 tok/s | 82.0 tok/s | 1.7 s | 129.6 tok/s | 74.6 tok/s |
+|  | 63,986 | 16.5 s | 145.8 tok/s | 81.5 tok/s | 16.8 s | 136.3 tok/s | 77.3 tok/s |
+| RTX PRO 6000 Workstation Edition (600 W, PCIe 5.0), Threadripper PRO 9975WX | 4,086 | 1.4 s | 138.8 tok/s | 90.0 tok/s | 4.5 s | not run | 88.4 tok/s |
+|  | 63,986 | 14.7 s | 128.7 tok/s | 88.3 tok/s | 15.2 s | not run | 89.6 tok/s |
+| RTX 5090 (575 W, PCIe 5.0), EPYC 9554 | 4,086 | 2.0 s | 92.3 tok/s | 65.3 tok/s | 4.0 s | 39.4 tok/s | 34.9 tok/s |
+|  | 63,986 | 16.5 s | 81.4 tok/s | 62.2 tok/s | 20.3 s | 35.1 tok/s | 33.0 tok/s |
+| RTX 4090 (500 W, PCIe 4.0), EPYC 7B13 | 4,086 | 4.8 s | 48.7 tok/s | 37.9 tok/s | 12.5 s | 9.3 tok/s | 14.4 tok/s |
+|  | 63,986 | 23.5 s | 42.8 tok/s | 36.0 tok/s | 40.1 s | 11.2 tok/s | 9.9 tok/s |
+| RTX 3090 (350 W, PCIe 4.0), Threadripper PRO 5995WX | 4,086 | 4.4 s | 51.1 tok/s | 38.9 tok/s | 12.0 s | not run | 25.8 tok/s |
+|  | 63,986 | 41.9 s | 43.3 tok/s | 37.8 tok/s | 49.2 s | not run | 24.7 tok/s |
+
+These rows predate the [published method](https://iamwavecut.github.io/ninfer-all/docs/performance/methodology.html#published-speeds)
+and keep their own input and output lengths. Compare the configurations of one card, not the cards:
+each had a host of its own, whose CPU threads and bus take part in the rate.
+
+### Coder build
 
 ISTA-DASLab's expert-pruned Coder build
 ([artifact](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-Coder-IQ2_XXS-NInfer-all)),
