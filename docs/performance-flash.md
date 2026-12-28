@@ -6,7 +6,59 @@ Compare expert placements and prompt lengths.
 
 ## Qwen3.8-Flash-Next
 
+### Speed by card
+
+Release [2026-12-28.8](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-28.8), December
+28, 2026, under the [published
+method](https://iamwavecut.github.io/ninfer-all/docs/performance/methodology.html#published-speeds):
+one greedy request at a time, the release's defaults and the IQ4_NL n-gram table on disk in the page
+cache. Input and output lengths head the decode columns:
+
+| Card | Release | Experts | GPU memory | First token, 1K | 8K | 64K | Prompt, 8K, tok/s | 64K | Decode, 1K/1K, tok/s | 1K/8K | 8K/1K | 64K/1K |
+|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| RTX PRO 6000 | Q2_0 | GPU | 46,827 MiB | 0.15 s | 0.74 s | 5.67 s | 11,000 | 11,400 | 388 | 344 | 332 | 312 |
+| RTX PRO 6000 | Q2_0 | disk | 51,387 MiB | 0.19 s | 0.83 s | 6.72 s | 9,800 | 9,600 | 215 | 209 | 211 | 201 |
+| RTX PRO 6000 | IQ3_S | GPU | 63,219 MiB | 0.17 s | 0.79 s | 5.98 s | 10,300 | 10,800 | 299 | 296 | 298 | 272 |
+| RTX PRO 6000 | IQ3_S | disk | 71,989 MiB | 0.20 s | 0.87 s | 7.02 s | 9,300 | 9,200 | 180 | 174 | 177 | 170 |
+| RTX 5090 | Q2_0 | RAM | 31,726 MiB | 0.32 s | 0.76 s | 5.87 s | 10,700 | 11,000 | 325 | 324 | 309 | 285 |
+| RTX 5090 | Q2_0 | disk | 31,726 MiB | 0.85 s | 1.04 s | 6.46 s | 7,800 | 10,000 | 215 | 219 | 201 | 186 |
+| RTX 5090 | IQ3_S | RAM | 31,726 MiB | 0.70 s | 0.94 s | 6.41 s | 8,600 | 10,100 | 253 | 255 | 233 | 224 |
+| RTX 5090 | IQ3_S | disk | 31,726 MiB | 2.83 s | 2.94 s | 6.80 s | 2,800 | 9,500 | 106 | 115 | 111 | 111 |
+| RTX 5090 | Coder IQ1_M | RAM | 31,726 MiB | 0.15 s | 0.79 s | 6.14 s | 10,300 | 10,500 | 303 | 294 | 294 | 257 |
+| RTX 5090 | Coder IQ1_M | disk | 31,726 MiB | 0.69 s | 0.96 s | 6.55 s | 8,500 | 9,800 | 162 | 171 | 156 | 144 |
+| RTX 4090 | Q2_0 | RAM | 23,748 MiB | 0.88 s | 1.17 s | 8.21 s | 6,900 | 7,800 | 223 | 215 | 210 | 189 |
+| RTX 4090 | Q2_0 | disk | 23,748 MiB | 1.62 s | 1.78 s | 8.78 s | 4,600 | 7,300 | 141 | 136 | 131 | 124 |
+| RTX 4090 | IQ3_S | RAM | 23,748 MiB | 1.57 s | 1.79 s | 8.77 s | 4,500 | 7,300 | 143 | 143 | 148 | 140 |
+| RTX 4090 | IQ3_S | disk | 23,748 MiB | 3.31 s | 3.54 s | 9.04 s | 2,300 | 7,100 | 70 | 74 | 68 | 68 |
+| RTX 3090 | Q2_0 | RAM | 23,796 MiB | 0.88 s | 2.42 s | 17.9 s | 3,400 | 3,600 | 173 | 225† | 159 | 142 |
+| RTX 3090 | Q2_0 | disk | 23,794 MiB | 1.40 s | 2.79 s | 18.8 s | 2,900 | 3,400 | 72 | 79 | 66 | 63 |
+| RTX 3090 | IQ3_S | RAM | 23,792 MiB | 1.59 s | 2.61 s | 18.9 s | 3,100 | 3,400 | 116 | 120 | 113 | 107 |
+| RTX 3090 | IQ3_S | disk | 23,794 MiB | 2.94 s | 3.27 s | 19.4 s | 2,500 | 3,300 | 34 | 40 | 34 | 33 |
+
+† More than a quarter of the 12-word windows of this answer had already occurred in it. Drafts are
+accepted more often in repeated text, so the rate is above that of other text.
+
+Each card had its default power limit, unlocked clocks and its full link, and only the first host
+ran other work:
+
+- RTX PRO 6000 Blackwell Server Edition: 600 W, PCIe 5.0 x16, EPYC 9355, 2 TB of RAM. Other
+  tenants kept about ten of its CPU threads busy, which can reach the disk rows.
+- RTX 5090: 600 W, PCIe 5.0 x16, Ryzen 9 7950X, 124 GB of RAM.
+- RTX 4090: 450 W, PCIe 4.0 x16, Ryzen 9 7950X, 124 GB of RAM.
+- RTX 3090: 350 W, PCIe 4.0 x16, EPYC 7352, 129 GB of RAM.
+
+With experts on the GPU or in RAM the DFlash2 drafter drafts four tokens a round. With disk experts
+this model decodes without drafts by default, so the gap of the disk rows comes from both the
+placement and the missing drafts. The 1K/8K answers have 8,192 tokens, the others 1,024. RAM and
+disk experts gave the same answers on each card; on the RTX PRO 6000 the answers with experts on the
+GPU and on disk differ. The hosts take part in the RAM and disk rows: another RTX 4090 machine with
+the same link and power limit and a Core i9-12900K was slower, for a reason that was not isolated.
+Q2_0 with experts in RAM gave its first token after 1.85 s at 1K and decoded at 174 to 192 tok/s,
+IQ3_S after 3.1 s and at 93 to 104 tok/s; from disk they decoded at 100 to 120 and 42 to 50 tok/s.
+
 ### Expert placements
+
+Earlier builds without drafts, kept for the placements that the table above does not have.
 
 Greedy, one request. Decode is measured over a short answer (78 tokens for Q2_0, 81 to 87 for
 IQ3_S) and over the first tokens after a 4,463-token prompt; prefill is that prompt. Host memory
@@ -19,44 +71,31 @@ the others come from builds of October 5 and 6, where a range is two runs
 
 | Card | Release | Experts | Device memory | Host memory | Decode, short answer | Decode after 4,463 tokens | Prefill |
 |---|---|---|---:|---:|---:|---:|---:|
-| RTX PRO 6000 | Q2_0 | on the GPU | 37.7 GiB | 0.8 GiB | 136.0-139.7 | 160.7-162.6 | 2,925-2,952 |
-| RTX PRO 6000 | IQ3_S | on the GPU | 53.7 GiB | 1.0 GiB | 123.8-125.9 | 146.8-146.9 | 2,540-2,541 |
 | RTX PRO 6000 | Q2_0 | pinned host memory | 38.5 GiB | 34.0 GB | 54.8-55.0 | 67.7-70.0 | 1,296-1,297 |
 | RTX PRO 6000 | IQ3_S | pinned host memory | 55.0 GiB | 50.3 GB | 29.3 | 31.2 | 803 |
-| RTX PRO 6000 | Q2_0 | disk, in the page cache | 93.6 GiB | 1.0 GiB | 75.9 | 115.8 | 2,024 |
-| RTX PRO 6000 | IQ3_S | disk, in the page cache | 93.5 GiB | 1.2 GiB | 65.6 | 106.0 | 1,661 |
 | RTX PRO 6000 | Q2_0 | disk, pages evicted every second | 93.5 GiB | 1.0 GiB | 35.1 | 87.1 | 1,000 |
 | RTX PRO 6000 | IQ3_S | disk, pages evicted every second | 93.5 GiB | 1.2 GiB | 28.7 | 78.6 | 773 |
 | 2× RTX 5090 | Q2_0 | on the GPUs | 18.8 + 19.6 GiB | 0.9 GiB | 136.1-136.3 | 157.0-157.2 | 3,807-3,811 |
 | 2× RTX 5090 | IQ3_S | on the GPUs | 26.5 + 27.8 GiB | 1.0 GiB | 121.6-121.9 | 141.8-142.0 | 3,310-3,341 |
-| RTX 5090 | Q2_0 | pinned host memory | 30.1 GiB | 33.3 GiB | 97.8 | 83.2 | 3,290 |
-| RTX 5090 | IQ3_S | pinned host memory | 30.1 GiB | 48.7 GiB | 82.5 | 70.7 | 2,451 |
-| RTX 5090 | Q2_0 | disk, in the page cache | 30.1 GiB | 1.7 GiB | 72.1 | 102.9 | 1,827 |
-| RTX 5090 | IQ3_S | disk, in the page cache | 30.1 GiB | 2.0 GiB | 56.4 | 35.5 | 770 |
 | RTX 5090 | Q2_0 | disk, pages evicted every second | 30.1 GiB | 1.7 GiB | 37.7 | 66.4 | 1,108 |
 | RTX 5090 | IQ3_S | disk, pages evicted every second | 30.1 GiB | 2.0 GiB | 28.5 | 16.7 | 399 |
 | 2× RTX 4090 | Q2_0 | on the GPUs | 18.5 + 19.4 GiB | 0.8 GiB | 92.6-100.7 | 116-120 | 3,482-3,734 |
-| RTX 4090 | Q2_0 | pinned host memory | 22.1 GiB | 33.1 GiB | 73.9 | 66.9 | 1,801 |
-| RTX 4090 | Q2_0 | disk, in the page cache | 22.1 GiB | 1.5 GiB | 46.5 | 42.5 | 1,144 |
 | RTX 4090 | Q2_0 | disk, pages evicted every second | 22.1 GiB | 1.5 GiB | 21.0 | 14.6 | 558 |
 | 2× RTX 3090 Ti | Q2_0 | on the GPUs | 18.4 + 19.4 GB | 0.7 GB | 90.2 | 107 | 1,504 |
-| RTX 3090 | Q2_0 | pinned host memory | 22.2 GiB | 33.1 GiB | 39.1 | 45.7 | 663 |
-| RTX 3090 | IQ3_S | pinned host memory | 22.2 GiB | 48.5 GiB | 27.1 | 33.1 | 438 |
-| RTX 3090 | Q2_0 | disk, in the page cache | 22.1 GiB | 1.5 GiB | 27.8 | 27.5 | 503 |
-| RTX 3090 | IQ3_S | disk, in the page cache | 22.1 GiB | 1.7 GiB | 17.4 | 13.7 | 256 |
 | RTX 3090 | Q2_0 | disk, pages evicted every second | 22.1 GiB | 1.5 GiB | 19.7 | 14.4 | 474 |
 | RTX 3090 | IQ3_S | disk, pages evicted every second | 22.1 GiB | 1.7 GiB | 12.3 | 6.0 | 179 |
 | L40S (48 GB) | Coder IQ1_M | pinned host memory | | | 35 | | 1,648 |
 | L40S (48 GB) | Coder IQ1_M | disk, in the page cache | | | 42 | | 1,938 |
 
-The Coder IQ1_M rows are the 28.4 GiB model beside the shared n-gram table on one NVIDIA L40S (48 GB).
-The host link carries host and disk experts: PCIe 5.0 x16 on the RTX 5090 hosts, 4.0 x16 on the
-RTX PRO 6000 and RTX 4090 hosts, 3.0 x16 on the two-socket RTX 3090 host, whose rows ran pinned to
-the GPU's NUMA node. With host or disk experts a prompt prefills in spans of up to eight chunks, so
-a layer's missing experts cross the link once per span. From the CLI with its defaults, Q2_0 disk
-experts in the page cache and a 7,680-token prompt, the RTX 5090 prefilled at 1,830 tok/s and
-decoded the 16 tokens after it at 115 tok/s, against 450 and 32 when disk experts ran chunk by
-chunk ([all three cards](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#expert-placements)).
+The Coder IQ1_M rows are the 28.4 GiB model beside the shared n-gram table on one NVIDIA L40S (48
+GB). In this table the host link carries host and disk experts: PCIe 5.0 x16 on the RTX 5090 hosts,
+4.0 x16 on the RTX PRO 6000 and RTX 4090 hosts, 3.0 x16 on the two-socket RTX 3090 host, whose rows
+ran pinned to the GPU's NUMA node. With host or disk experts these builds prefilled a prompt in
+spans of up to eight chunks, so a layer's missing experts cross the link once per span. From the CLI
+with its defaults, Q2_0 disk experts in the page cache and a 7,680-token prompt, the RTX 5090
+prefilled at 1,830 tok/s and decoded the 16 tokens after it at 115 tok/s, against 450 and 32 when
+disk experts ran chunk by chunk ([all three
+cards](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#expert-placements)).
 
 Other cards ran the Q2_0 release from the CLI with other prompts, 128 generated tokens, a cold
 expert cache, the files in the page cache (most or all of them on the 8 and 12 GB cards); prefill /

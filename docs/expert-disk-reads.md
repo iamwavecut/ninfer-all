@@ -90,9 +90,9 @@ Gemma 4, which hold most of their experts on these cards otherwise:
 | Gemma 4 26B-A4B QAT Q4_0 | RTX 3090, 350 W | 2.0 GiB | 4,782 | 1.3 s | 27.6 |
 | | | | 72,014 | 15.3 s | 27.4 |
 
-The Mistral 5 Nano rows are from release 2026-12-19.10;
-[its table](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements) has the same
-requests with the experts in RAM.
+The Mistral 5 Nano rows are from release 2026-12-19.10, without drafts. [Its
+page](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#measurements) has the current rates
+with the experts in RAM and on disk.
 
 ## The CPU threads and the processor's caches
 
