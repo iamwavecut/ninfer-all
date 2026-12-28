@@ -335,8 +335,8 @@ Input and output lengths head the decode columns:
 
 | Card | Experts | GPU memory | First token, 1K | 8K | 64K | Prompt, 8K, tok/s | 64K | Decode, 1K/1K, tok/s | 1K/8K | 8K/1K | 64K/1K |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| RTX PRO 6000 | GPU | 60,467 MiB | 0.14 s | 0.63 s | 4.72 s | 12,900 | 13,600 | 292 | 274 | 264 | 250 |
-| RTX PRO 6000 | disk | 59,209 MiB | 0.15 s | 0.59 s | 4.76 s | 13,800 | 13,400 | 266 | 248 | 258 | 221 |
+| RTX PRO 6000 | GPU | 60,468 MiB | 0.12 s | 0.58 s | 4.45 s | 14,000 | 14,400 | 322 | 301 | 290 | 274 |
+| RTX PRO 6000 | disk | 59,210 MiB | 0.14 s | 0.55 s | 4.50 s | 14,800 | 14,200 | 291 | 272 | 284 | 243 |
 | RTX 5090 | RAM | 31,534 MiB | 0.47 s | 0.76 s | 5.85 s | 10,700 | 10,900 | 243 | 250 | 235 | 222 |
 | RTX 5090 | disk | 31,532 MiB | 0.77 s | 1.24 s | 5.88 s | 6,500 | 10,900 | 187 | 180 | 170 | 169 |
 | RTX 4090 | RAM | 23,554 MiB | 1.00 s | 1.51 s | 7.74 s | 5,400 | 8,300 | 135 | 140 | 140 | 131 |
@@ -344,11 +344,10 @@ Input and output lengths head the decode columns:
 | RTX 3090 | RAM | 23,602 MiB | 1.05 s | 2.14 s | 16.2 s | 3,800 | 3,900 | 158 | 117 | 120 | 110 |
 | RTX 3090 | disk | 23,602 MiB | 1.62 s | 2.52 s | 16.2 s | 3,200 | 3,900 | 57 | 59 | 57 | 59 |
 
-Each card had its default power limit, unlocked clocks and its full link, and only the first host
-ran other work:
+Each card had its default power limit, unlocked clocks and its full link. Its host ran nothing
+else than the download of the next file:
 
-- RTX PRO 6000 Blackwell Server Edition: 600 W, PCIe 5.0 x16, EPYC 9355, 2 TB of RAM. Other
-  tenants kept about ten of its CPU threads busy, which can reach the disk rows.
+- RTX PRO 6000 Blackwell Workstation Edition: 600 W, PCIe 5.0 x16, EPYC 9174F, 258 GB of RAM.
 - RTX 5090: 600 W, PCIe 5.0 x16, Ryzen 9 7950X, 124 GB of RAM.
 - RTX 4090: 450 W, PCIe 4.0 x16, Ryzen 9 7950X, 124 GB of RAM.
 - RTX 3090: 350 W, PCIe 4.0 x16, EPYC 7352, 129 GB of RAM.
@@ -360,7 +359,7 @@ the 1,024 of the RTX 3090 with experts in RAM; the 1K/8K answers have 8,192 toke
 context lookup had 400 of 469 drafts accepted against 21 of 98 on the RTX 4090, so that rate stands
 above the rest of its row. With experts in RAM and on disk the greedy answers of a card are equal up
 to the end of the reasoning budget and can part after it; on the RTX PRO 6000 the 8K and 64K answers
-of the two placements differ from their first words. The hosts take part in the RAM and disk rows:
+of the two placements differ from their first sentence. The hosts take part in the RAM and disk rows:
 another RTX 4090 machine with the same link and power limit and a Core i9-12900K was slower, for a
 reason that was not isolated. It gave the first token after 1.4 s at 1K from RAM and 3.7 s from
 disk, and decoded at 98 to 104 and at 56 to 62 tok/s. The command of the rows with experts in RAM:

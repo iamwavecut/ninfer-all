@@ -75,6 +75,8 @@ WikiText:
 
 | Engine | Card | Mean NLL of 2,999 tokens | Mean difference of a token's log probability |
 |---|---|---:|---:|
+| RTX PRO 6000 | GPU | 8,576 MiB | 0.12 s | 0.79 s | 6.72 s | 10,400 | 9,500 | 308 | 569† | 313 | 211 |
+| RTX PRO 6000 | disk | 8,998 MiB | 0.13 s | 0.82 s | 6.82 s | 10,000 | 9,300 | 287 | 533† | 268 | 192 |
 | fermion-research | RTX 5070 | 1.85991 | |
 | NInfer-all, MXFP8 KV (default) | RTX 5070 | 1.86054 | 0.038 |
 | NInfer-all, `--kv-dtype bf16` | RTX 5070 | 1.85943 | 0.035 |
@@ -96,7 +98,7 @@ official release. No such benchmark ran on NInfer-all.
 Release [2026-12-28.8](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-28.8), December
 28, 2026, under the [published method](https://iamwavecut.github.io/ninfer-all/docs/performance/methodology.html#published-speeds):
 one greedy request at a time with the release's defaults, the draft head among them.
-The disk row reads the experts from the file in the page cache into a GPU cache of 4 GiB. Input and
+The disk rows read the experts from the file in the page cache into a GPU cache of 4 GiB. Input and
 output lengths head the decode columns:
 
 | Card | Experts | GPU memory | First token, 1K | 8K | 64K | Prompt, 8K, tok/s | 64K | Decode, 1K/1K, tok/s | 1K/8K | 8K/1K | 64K/1K |
@@ -106,9 +108,13 @@ output lengths head the decode columns:
 | RTX 4090 | disk | 8,826 MiB | 0.22 s | 1.36 s | 11.4 s | 6,100 | 5,600 | 270 | 241 | 220 | 165 |
 | RTX 3090 | GPU | 8,276 MiB | 0.39 s | 2.79 s | 25.2 s | 3,000 | 2,500 | 194 | 164 | 150 | 111 |
 
-Each card had its default power limit, unlocked clocks and its full link, and no host ran other
-work:
+† This answer fell into a repetition, four fifths of it. Drafts are accepted more often in repeated text, so
+the rate is above that of other text.
 
+Each card had its default power limit, unlocked clocks and its full link. Its host ran nothing
+else than the download of the next file:
+
+- RTX PRO 6000 Blackwell Workstation Edition: 600 W, PCIe 5.0 x16, EPYC 9174F, 258 GB of RAM.
 - RTX 5090: 600 W, PCIe 5.0 x16, Ryzen 9 7950X, 124 GB of RAM.
 - RTX 4090: 450 W, PCIe 4.0 x16, Ryzen 9 7950X, 124 GB of RAM.
 - RTX 3090: 350 W, PCIe 4.0 x16, EPYC 7352, 129 GB of RAM.
@@ -117,8 +123,9 @@ work:
 ninfer-serve Neutrino-2-ninferall-v4.ninfer --max-context 65536 --max-concurrency 1
 ```
 
-This command runs the rows with experts on the GPU; `--expert-residency disk` gives the disk row,
-which drafts as well. The other cards have no disk row yet. The 1K/8K answers end by themselves after 5,882 to 6,233 tokens; the others have 1,024.
+This command runs the rows with experts on the GPU; `--expert-residency disk` gives the disk rows,
+which draft as well. The RTX 5090 and RTX 3090 have no disk row yet. The 1K/8K answers end by themselves after 5,882 to
+6,233 tokens, except the 8,192 of the RTX PRO 6000; the others have 1,024.
 
 ### Other cards
 

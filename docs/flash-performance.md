@@ -16,10 +16,10 @@ cache. Input and output lengths head the decode columns:
 
 | Card | Release | Experts | GPU memory | First token, 1K | 8K | 64K | Prompt, 8K, tok/s | 64K | Decode, 1K/1K, tok/s | 1K/8K | 8K/1K | 64K/1K |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| RTX PRO 6000 | Q2_0 | GPU | 46,827 MiB | 0.15 s | 0.74 s | 5.67 s | 11,000 | 11,400 | 388 | 344 | 332 | 312 |
-| RTX PRO 6000 | Q2_0 | disk | 51,387 MiB | 0.19 s | 0.83 s | 6.72 s | 9,800 | 9,600 | 215 | 209 | 211 | 201 |
-| RTX PRO 6000 | IQ3_S | GPU | 63,219 MiB | 0.17 s | 0.79 s | 5.98 s | 10,300 | 10,800 | 299 | 296 | 298 | 272 |
-| RTX PRO 6000 | IQ3_S | disk | 71,989 MiB | 0.20 s | 0.87 s | 7.02 s | 9,300 | 9,200 | 180 | 174 | 177 | 170 |
+| RTX PRO 6000 | Q2_0 | GPU | 46,828 MiB | 0.13 s | 0.69 s | 5.21 s | 11,800 | 12,400 | 455 | 392 | 372 | 351 |
+| RTX PRO 6000 | Q2_0 | disk | 51,388 MiB | 0.17 s | 0.76 s | 5.93 s | 10,700 | 10,900 | 246 | 239 | 240 | 229 |
+| RTX PRO 6000 | IQ3_S | GPU | 63,220 MiB | 0.15 s | 0.73 s | 5.54 s | 11,100 | 11,600 | 345 | 330 | 332 | 305 |
+| RTX PRO 6000 | IQ3_S | disk | 71,990 MiB | 0.18 s | 0.80 s | 6.21 s | 10,200 | 10,400 | 206 | 200 | 202 | 193 |
 | RTX 5090 | Q2_0 | RAM | 31,726 MiB | 0.32 s | 0.76 s | 5.87 s | 10,700 | 11,000 | 325 | 324 | 309 | 285 |
 | RTX 5090 | Q2_0 | disk | 31,726 MiB | 0.85 s | 1.04 s | 6.46 s | 7,800 | 10,000 | 215 | 219 | 201 | 186 |
 | RTX 5090 | IQ3_S | RAM | 31,726 MiB | 0.70 s | 0.94 s | 6.41 s | 8,600 | 10,100 | 253 | 255 | 233 | 224 |
@@ -38,11 +38,10 @@ cache. Input and output lengths head the decode columns:
 † More than a quarter of the 12-word windows of this answer had already occurred in it. Drafts are
 accepted more often in repeated text, so the rate is above that of other text.
 
-Each card had its default power limit, unlocked clocks and its full link, and only the first host
-ran other work:
+Each card had its default power limit, unlocked clocks and its full link. Its host ran nothing
+else than the download of the next file:
 
-- RTX PRO 6000 Blackwell Server Edition: 600 W, PCIe 5.0 x16, EPYC 9355, 2 TB of RAM. Other
-  tenants kept about ten of its CPU threads busy, which can reach the disk rows.
+- RTX PRO 6000 Blackwell Workstation Edition: 600 W, PCIe 5.0 x16, EPYC 9174F, 258 GB of RAM.
 - RTX 5090: 600 W, PCIe 5.0 x16, Ryzen 9 7950X, 124 GB of RAM.
 - RTX 4090: 450 W, PCIe 4.0 x16, Ryzen 9 7950X, 124 GB of RAM.
 - RTX 3090: 350 W, PCIe 4.0 x16, EPYC 7352, 129 GB of RAM.
