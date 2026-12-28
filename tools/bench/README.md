@@ -47,6 +47,21 @@ Two things it refuses rather than lets you get wrong:
 line and needs changing for `ninfer_bench`, which prints CSV. A run where any sample produced no
 number exits 1, because a comparison with a hole in it is not a comparison.
 
+## Published speed rows (`run_speed_rows.py`)
+
+`run_speed_rows.py` measures one row of the speed tables of the model pages against a running
+`ninfer-serve`: greedy requests of 1K/1K, 1K/8K, 8K/1K and 64K/1K input and output tokens, one at a
+time. Its prompts are documents and source of the checkout it runs from, so take the release's tag.
+The [methodology](https://iamwavecut.github.io/ninfer-all/docs/performance/methodology.html#published-speeds)
+owns the lengths, the metrics and the conditions of the host.
+
+```bash
+python3.11 tools/bench/run_speed_rows.py http://localhost:8000 my-card --output rows.json
+```
+
+It prints the input length, the time to the first token, the output length and the decode rate of each
+request. `--output` appends them with the answers as one JSON line.
+
 ## External Serve TTFT
 
 [`ttft/README.md`](https://iamwavecut.github.io/ninfer-all/tools/bench/ttft/) defines the black-box latency benchmark. The measurement runner

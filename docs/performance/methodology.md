@@ -1,6 +1,73 @@
-# Serving corpus methodology
+# Performance methodology
 
 [Performance](https://iamwavecut.github.io/ninfer-all/docs/performance.html) · [Runner usage](https://iamwavecut.github.io/ninfer-all/tools/bench/#serving-corpus-benchmark)
+
+The [published speeds](#published-speeds) of the model pages and the README follow the first section.
+The other sections are the contract of the serving corpus runners.
+
+## Published speeds
+
+One row is one run of one model on one card, in the fastest setup that changes no result: the
+release's defaults with their drafts, routed experts on the card where they fit and in host memory
+otherwise. A mixture-of-experts model gets a second row with `--expert-residency disk`, its file read
+into the page cache beforehand, for machines without the memory to pin the experts. An n-gram table
+that stays on disk is read into the page cache as well. No option is swept, and lossy formats stay
+out of these tables.
+
+**Requests.** The lengths are the fixed sequences of
+[InferenceX](https://inferencex.semianalysis.com/about) and one long prompt of our own. A fresh
+`ninfer-serve --max-context 65536 --max-concurrency 1` answers a short warm-up request and then four
+greedy requests, one at a time:
+
+| Profile | Input tokens | Output tokens, at most | Task |
+|---|---:|---:|---|
+| 1K/1K | 1,024 | 1,024 | write tests for a Python module and refactor it |
+| 1K/8K | 1,024 | 8,192 | write a long guide on the subject of a text |
+| 8K/1K | 8,192 | 1,024 | summarize documents |
+| 64K/1K | 64,000 | 1,024 | summarize documents |
+
+The prompts are this repository's documents and source, because drafts depend on what is written:
+random tokens would hide them. The client fits each prompt to its length with probes of one output
+token, so the lengths differ from the table by up to 2%. An answer may end before its limit. InferenceX sweeps the number of
+concurrent requests on servers; these tables measure one request, the usual load of a local machine,
+so the two sets of numbers share the lengths and are not a comparison.
+
+**Metrics.** The time to the first token is measured at the client, from sending the request to the
+first streamed text. The prompt rate is the input length divided by that time, so it includes the
+request's preparation and the first output token. The decode rate is `(completion_tokens - 1) / (last text - first text)`, the
+interactivity of InferenceX for one user, and excludes the prompt. The tables give the first token of
+1K, 8K and 64K inputs, the prompt rate of 8K and 64K inputs and the decode rate of all four requests.
+
+**Environment.** The host must not shape the number:
+
+- the card's power limit is its default one, and its clocks are not locked;
+- under load the PCIe link runs at the highest generation and width of the card;
+- no other process uses the GPU, and no build, download or other load runs on the host;
+- clocks, power, link, temperature and the reasons for lower clocks are sampled once a second.
+
+A row that breaks one of these conditions is not published.
+
+**Table.** Every page uses the same columns; a model without experts drops the second one, and a table
+of several artifacts names them after the card:
+
+| Card | Experts | GPU memory | First token, 1K | 8K | 64K | Prompt, 8K, tok/s | 64K | Decode, 1K/1K, tok/s | 1K/8K | 8K/1K | 64K/1K |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+
+Experts are on the `GPU`, in `RAM` or on `disk`. GPU memory is what `nvidia-smi` shows after the four
+requests.
+
+**Publication.** A table names the release, the date, the host, the artifact and the command. A new
+row replaces the old one whether it is faster or slower. One run is not a distribution: differences
+of a few percent between rows carry no meaning. Dated before and after comparisons keep their own
+conditions.
+
+**Reproduce.** With a server running and a checkout of the release's tag:
+
+```bash
+python3.11 tools/bench/run_speed_rows.py http://localhost:8000 my-card --output rows.json
+```
+
+## Serving corpus
 
 The workloads, measurement boundaries and metrics of the serving corpus runners
 (`tools/bench/run_serve_corpus.py`, `tools/bench/run_serve_concurrency.py`). Engine and Op
