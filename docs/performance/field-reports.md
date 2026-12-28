@@ -39,6 +39,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 3090, 24 GB | not given | DeepSeek-V4.1-Flash 1214 Q2_K-Fast | host experts and DSpark: no loop adapter, 0xMagnus's, early exit, Jason Titus's | [RTX 3090: DeepSeek-V4.1 loop adapters](#rtx-3090-deepseek-v41-loop-adapters) |
 | GTX 1080, 8 GB | Linux | Neutrino-2 | code, tool calls and an image at 130 W with DSpark | [GTX 1080](#neutrino-2-on-a-gtx-1080) |
 | RTX 3090, 24 GB, two | not given | Mistral 5 Flash 422B-A24B | IQ3_XXS with host experts and MXFP4 with disk experts | [Two RTX 3090 cards](#mistral-5-flash-on-two-rtx-3090-cards) |
+| RTX 4090, 24 GB | Windows 11 | Mistral 5 Nano OrbitQuant STQ 3-bit | 1,598 messages with and without images, a 32-item suite and retrieval at 480K | [RTX 4090 with DDR4](#mistral-5-nano-on-an-rtx-4090-with-ddr4) |
 
 ## RTX 5070 Ti, Windows 11
 
@@ -1287,6 +1288,36 @@ The reporter used `compare_contexts.py` without drafts and gave medians.
 The 260 GB MXFP4 artifact with Vision and MTP gave 12 tok/s prefill and 7 tok/s decode
 with disk experts. The report gives no prompt length or draft settings for this run.
 The two runs differ in both weight format and expert placement.
+
+## Mistral 5 Nano on an RTX 4090 with DDR4
+
+[ppgsew](https://github.com/iamwavecut/ninfer-all/issues/1574) ran the
+[OrbitQuant STQ 3-bit model](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-OrbitQuant-STQ-3bit-NInfer-all)
+on an RTX 4090 with 96 GiB of DDR4-3200. The host ran Windows 11 with hardware GPU scheduling
+and NInfer-all [2026-12-28.13](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-28.13)
+(`3673d92`, CUDA 13.4).
+
+The 262K window used FP8 KV and Vision. The server took 12.4 s to load with a 15,558 MiB expert cache.
+The reporter used a 1,598-message conversation at temperature 1 and `xhigh` reasoning effort.
+The repeat times are medians of three runs.
+
+| Input | New / cached tokens on first run | First run (s) | Prefill (tok/s) | Repeat (s) | Repeat decode (tok/s) |
+|---|---:|---:|---:|---:|---:|
+| Text | 135,504 / 0 | 17.17 | 8,428.2 | 0.86 | 108.9 |
+| Five WebP images | 113,848 / 26,806 | 21.67 | 5,532.3 | 0.95 | 98.3 |
+
+With `--fast-prefill` and `--wddm-evictable-budget` together, the first text run took 16.59 s
+and the image run took 22.08 s. Repeats took 0.86 and 0.94 s. The startup log reported
+1,008 MiB over the WDDM budget. Free VRAM fell to 548 MiB.
+
+With a 64K window, Vision off, temperature zero and low reasoning effort, a 4,281-token prompt
+took 1.2 s to the first token. The 256-token answer ran at 125.5 tok/s, with 130 of 189 drafts
+accepted. The host differs from the Threadripper reference system in more than memory speed.
+
+The reporter's own suite passed 32 of 32 items at temperature 1, including tool calls, code,
+images and long prompts. The model generated 19,729 tokens in 228.8 s across the suite.
+With a 1,048,576-token window and Vision, it found the requested text in 480,049 tokens in
+63.25 s. Short replies after that test ran at 142.8–163.0 tok/s.
 
 ## Send a report
 
