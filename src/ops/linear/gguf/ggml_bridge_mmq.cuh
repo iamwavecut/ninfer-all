@@ -7,6 +7,7 @@
 #include "mmq_limits.h"
 #include "../../../core/device_shared_memory.h"
 #include "../../common/device_route_lookup.h"
+#include "../../common/ptxas_schedule.h"
 
 #include <algorithm>
 #include <climits>
@@ -199,7 +200,8 @@ std::size_t matrix_fixup_bytes_impl(int rows, int columns, int k) {
 template <ggml_type type, int J>
 inline constexpr bool kSharedScaleTiles = J == 128 && ggml_cuda_mmq_shares_scales(type);
 
-template <ggml_type type, int J, typename Dst, bool accumulate, int async = 0, bool shared = false>
+template <ggml_type type, int J, typename Dst, bool accumulate, int async = 0, bool shared = false,
+          class Schedule = void>
 void launch_matrix(const MatrixLaunch& launch, const char* weight, int stride_row_blocks, int rows,
                    int k, const int* activation, int activation_columns, int columns, Dst* out,
                    std::int64_t out_column_stride, float* fixup, cudaStream_t stream, float* partial,
@@ -207,10 +209,10 @@ void launch_matrix(const MatrixLaunch& launch, const char* weight, int stride_ro
     constexpr int qk = ggml_cuda_type_traits<type>::qk;
     const std::int64_t work = matrix_work_blocks(launch.row_tiles, launch.column_tiles, k / qk);
     if (launch.shared > 48 * 1024) {
-        raise_dynamic_shared_memory(mul_mat_q<type, J, false, GGML_PREC_Q8, Dst, accumulate, async, shared>,
+        raise_dynamic_shared_memory(mul_mat_q<type, J, false, GGML_PREC_Q8, Dst, accumulate, async, shared, Schedule>,
                                     static_cast<int>(launch.shared));
         if constexpr (!std::is_same_v<Dst, float>) {
-            raise_dynamic_shared_memory(mul_mat_q<type, J, false, GGML_PREC_Q8, float, false, async, shared>,
+            raise_dynamic_shared_memory(mul_mat_q<type, J, false, GGML_PREC_Q8, float, false, async, shared, Schedule>,
                                         static_cast<int>(launch.shared));
         }
     }
@@ -220,7 +222,7 @@ void launch_matrix(const MatrixLaunch& launch, const char* weight, int stride_ro
     const dim3 block_dims(WARP_SIZE, launch.threads / WARP_SIZE, 1);
     const int stride        = static_cast<int>(out_column_stride);
     if (!launch.stream_k) {
-        mul_mat_q<type, J, false, GGML_PREC_Q8, Dst, accumulate, async, shared>
+        mul_mat_q<type, J, false, GGML_PREC_Q8, Dst, accumulate, async, shared, Schedule>
             <<<dim3(launch.row_tiles, launch.column_tiles, 1), block_dims, launch.shared, stream>>>(
                 weight, activation, nullptr, nullptr, out, nullptr, y_scale, blocks_fd, rows,
                 columns, stride_row_blocks, activation_columns, stride, one_fd, one_fd, 0, 0, 0,
@@ -238,13 +240,13 @@ void launch_matrix(const MatrixLaunch& launch, const char* weight, int stride_ro
         partials_only = launch.fixup && segment < k / qk;
     }
     if (partials_only) {
-        mul_mat_q<type, J, false, GGML_PREC_Q8, float, false, async, shared>
+        mul_mat_q<type, J, false, GGML_PREC_Q8, float, false, async, shared, Schedule>
             <<<dim3(launch.blocks, 1, 1), block_dims, launch.shared, stream>>>(
             weight, activation, nullptr, nullptr, partial, fixup, y_scale,
             blocks_fd, rows, columns, stride_row_blocks, activation_columns, rows, one_fd, one_fd,
             0, 0, 0, one_fd, one_fd, 0, 0, 0, ntx_fd);
     } else {
-        mul_mat_q<type, J, false, GGML_PREC_Q8, Dst, accumulate, async, shared>
+        mul_mat_q<type, J, false, GGML_PREC_Q8, Dst, accumulate, async, shared, Schedule>
             <<<dim3(launch.blocks, 1, 1), block_dims, launch.shared, stream>>>(
             weight, activation, nullptr, nullptr, out, launch.fixup ? fixup : nullptr, y_scale,
             blocks_fd, rows, columns, stride_row_blocks, activation_columns, stride, one_fd, one_fd,
@@ -288,9 +290,18 @@ void matrix_product_impl(const void* weight, std::int64_t row_bytes, int rows, i
         Dst* part        = out + first * out_column_stride;
         float* part_fp32 = partial != nullptr ? partial + std::int64_t(first) * rows : nullptr;
         const auto start = [&](auto copy, auto shared) {
-            launch_matrix<type, J, Dst, accumulate, decltype(copy)::value, decltype(shared)::value>(
-                launch, x, stride_row, rows, k, y, columns, count, part, out_column_stride, f,
-                stream, part_fp32, column_scales != nullptr ? column_scales + first : nullptr);
+            const auto go = [&](auto schedule) {
+                launch_matrix<type, J, Dst, accumulate, decltype(copy)::value,
+                              decltype(shared)::value, typename decltype(schedule)::type>(
+                    launch, x, stride_row, rows, k, y, columns, count, part, out_column_stride, f,
+                    stream, part_fp32, column_scales != nullptr ? column_scales + first : nullptr);
+            };
+            if constexpr (ggml_cuda_mmq_two_schedules(type, J)) {
+                if (device_facts().cc >= GGML_CUDA_CC_AMPERE) {
+                    return go(std::type_identity<cutlass_schedule>{});
+                }
+            }
+            go(std::type_identity<void>{});
         };
         // The rows that copy 4 bytes at a time have no shared-scale form of the asynchronous loop.
         const auto choose = [&](auto shared) {

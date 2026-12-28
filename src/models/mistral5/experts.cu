@@ -11,12 +11,14 @@
 #include "ops/common/device_tier.h"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/common/ptxas_schedule.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 
 #include <cuda_fp16.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <type_traits>
 
 namespace ninfer::models::mistral5::kernels {
 namespace {
@@ -657,8 +659,11 @@ __global__ void __launch_bounds__(128)
 // 256 greedy tokens with two drafts and host experts spent 270 instead of 315 ms here on an RTX
 // 3090 and 599 instead of 795 ms on a Quadro RTX 6000, the same answers; an up product's whole row
 // and 16 blocks of a down product's at a time took 283 ms on the 3090. The CPU's rows (cpu_rows.h)
-// are these bit for bit: every weight is exact, and each sum one fused operation a column.
-template <int K, int N, bool Up>
+// are these bit for bit: every weight is exact, and each sum one fused operation a column. The down
+// product takes ptxas' other schedule: 5.3% less time on an RTX 3090, 4.5% on an RTX 4090 and 16.7%
+// on an RTX 5090, where the up product takes 3% more on the first and the last.
+template <int K, int N, bool Up,
+          class Schedule = std::conditional_t<Up, void, ops::cutlass_schedule>>
 __global__ void __launch_bounds__(128)
     narrow_kernel(Weight base, const void* const* table, int count, const int* __restrict__ ids,
                   const B* __restrict__ x, B* __restrict__ y, int routes) {

@@ -147,6 +147,12 @@ experts to the device. The values are those of the synchronous loop. On an RTX 3
 3,655-token prompt of the QAT release prefills at 7.61-7.62k instead of 6.43-6.51k tokens/s with
 the synchronous loop, and a 296-token prompt at 3.35k instead of 3.19k, with the same perplexity.
 
+On Ampere and newer the dense Q4_0 products in 128-column tiles are built under
+[ptxas' other schedule](https://iamwavecut.github.io/ninfer-all/docs/maintainer/op-development.html#ptxas-other-schedule),
+with the same bits. A 4,069-token prompt of the 31B's QAT release prefills at 1.68k instead of 1.63k
+tokens/s on an RTX 3090 (390 W), at 3.44-3.46k instead of 3.36-3.38k on an RTX 4090 (450 W) and at
+4.95-4.97k instead of 4.87-4.92k on an RTX 5090 (600 W), three runs of each build in turn.
+
 In decode and verification calls of two to eight tokens the experts of a mixed-format GGUF take the
 columns a pass that the card's profile names for each product
 ([`gguf_moe_columns`](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#what-is-calibrated)). On an RTX 5090 (600 W, Linux, CUDA 13.4, December 24, 2026) the
