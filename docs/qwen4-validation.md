@@ -406,7 +406,8 @@ runs (one run on the RTX 3090 and the RTX 2080 Ti), December 27 and 28, 2026. Th
 | RTX 2080 Ti (260 W) | host memory | none | 106.2 | 99.4 | 89.8 | 2,537 |
 | Tesla V100 PCIe 32 GB (250 W) | GPU | default | 91.3 | 106.1 | 108.2 | 2,325 |
 | Tesla V100 PCIe 32 GB (250 W) | GPU | none | 79.7 | 78.8 | 78.0 | 2,411 |
-| Tesla P40 (250 W) | GPU | none | 16.8 | 16.6 | 16.2 | 295 |
+| Tesla P40 (250 W) | GPU | default | 20.1 | 19.4 | 20.3 | 285 |
+| Tesla P40 (250 W) | GPU | none | 17.4 | 17.2 | 16.8 | 295 |
 
 The RTX 3090 ran at its temperature limit, below its usual clock. Drafts were not measured on the RTX 2080 Ti.
 
@@ -418,6 +419,7 @@ The RTX 3090 ran at its temperature limit, below its usual clock. Drafts were no
 | RTX 3090 | 173 | 204 | 222 | – | 188 | – | 184 | 175 |
 | Quadro RTX 8000 | – | – | 192 | – | 165 | – | 166 | 166 |
 | Tesla V100 PCIe 32 GB | – | – | 140 | – | – | – | – | – |
+| Tesla P40 | – | – | 28 | – | – | – | – | – |
 
 Past eight requests a decode step takes the experts in groups of up to eight requests.
 
