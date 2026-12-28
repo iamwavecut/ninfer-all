@@ -320,7 +320,8 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     const SpeculativeOptions& speculative = options.speculative;
     if (speculative.backend == SpeculativeBackend::DFlash ||
         speculative.backend == SpeculativeBackend::DSpark ||
-        speculative.backend == SpeculativeBackend::DFly2) {
+        speculative.backend == SpeculativeBackend::DFly2 ||
+        speculative.backend == SpeculativeBackend::Eagle3) {
         throw std::invalid_argument(family + " drafts with its MTP block (--spec mtp), its DFlash2 "
                                     "drafter (--spec dflash2) or a DSpine drafter (--spec dspine)");
     }

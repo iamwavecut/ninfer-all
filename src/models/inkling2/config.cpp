@@ -268,4 +268,12 @@ dflash2::Config parse_dflash2_config(const Json& value, const TextConfig& text) 
     return out;
 }
 
+eagle3::Config parse_eagle3_config(const Json& value, const TextConfig& text) {
+    architecture(value, "Inkling2Eagle3", "inkling2_eagle3");
+    eagle3::Config out = eagle3::parse_config(value);
+    eagle3::check_target(out, text.hidden_size, text.vocab_size, text.visit_count() + 1,
+                         "Inkling 2");
+    return out;
+}
+
 } // namespace ninfer::models::inkling2

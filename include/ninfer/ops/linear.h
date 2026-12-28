@@ -67,10 +67,14 @@ namespace ninfer::ops {
  * registers `[5120,25600]` at every positive T. BF16 registers `[14336,5120]`,
  * `[5120,6144]`, and `[256,5120]` at every positive T; any other BF16 `[N,K]` (the Gemma 4 vision
  * tower's projections, for instance), and every BF16 problem with an FP32 `out`, runs a
- * runtime-shape GEMM, cuBLAS's tensor-core BF16 GEMM with an FP32 accumulator from T=64 on. Text and MTP packed-weight problems accept every positive
- * column extent T. Registered Vision problems accept raw-patch P in
+ * runtime-shape GEMM, cuBLAS's tensor-core BF16 GEMM with an FP32 accumulator from T=64 on. Text
+ * and MTP packed-weight problems accept every positive column extent T. Registered Vision problems
+ * accept raw-patch P in
  * `{4,8,...,131072}` or merged-token V in `[1,32768]`; a matrix column does not inherently
- * represent a text token. FP32 `x`, and FP32 `out` with another weight format, are unsupported.
+ * represent a text token. The normal-float rows of NF3_G128_FP16, NF4_G128_FP16 and NF5_G64_FP16
+ * (CodeRows, in the plain basis of their input, K a multiple of 256) take any N and an FP32 or BF16
+ * `out`: up to 64 columns multiply the stored codes in FP32, wider calls a BF16 copy of the matrix
+ * that the workspace holds. FP32 `x`, and FP32 `out` with another weight format, are unsupported.
  *
  * @par Numerical contract
  * Test fixture code materializes the persistent weight as its logical FP32 dequantized matrix.
@@ -139,17 +143,18 @@ struct LinearInto {
  *
  * @details Every `out` receives the bytes that `linear(x, *weight, *out, policy, workspace,
  * stream)` writes, under the same requirements on each problem. The BF16 problems whose own call
- * runs the runtime-shape GEMV (up to 16 columns) share one launch per four products, including mixed BF16
- * and FP32 outputs. The GEMV writes directly to the given row interval of each output.
- * The Q8 rows route groups BF16 outputs and the Q8 tile route groups outputs of one type. The GGUF
+ * runs the runtime-shape GEMV (up to 16 columns) share one launch per four products, including
+ * mixed BF16 and FP32 outputs. The GEMV writes directly to the given row interval of each output.
+ * The Q8 rows route groups BF16 outputs and the Q8 tile route groups outputs of one type. The
+ * normal-float problems read x once and those with an FP32 output share their launches. The GGUF
  * problems without an input gather (off the sm_70 routes) of one block type,
  * whose rows are all whole 128-row tiles or all not, quantize x once together and share the vector
  * kernel's launches; the STQ problems rotate and quantize x once a basis, and those of one width
  * share launches up to 8 columns from Turing on; every other problem takes a call of its own. The rows written must not overlap
  * each other, `x` or any weight plane. `workspace` is sized for the largest problem's
- * linear_workspace_capacity_bytes(), plus, for a problem that writes part of its `out`'s rows, those
- * rows over every column (aligned to 256 bytes): a problem that takes a call of its own writes them
- * there first.
+ * linear_workspace_capacity_bytes(), plus, for a problem that writes part of its `out`'s rows,
+ * those rows over every column (aligned to 256 bytes): a problem that takes a call of its own
+ * writes them there first.
  */
 void linear_together(const Tensor& x, std::span<const LinearInto> list, WorkspaceArena& workspace,
                      cudaStream_t stream);
@@ -167,8 +172,9 @@ void linear_together(const Tensor& x, std::span<const LinearInto> list, Workspac
 // one-column route.
 [[nodiscard]] bool linear_columns_alone(const Weight& w, std::int32_t columns);
 
-// Whether Linear writes an FP32 `out` for `format` and takes it at runtime shapes: BF16, GGUF and
-// the RowSplit, FP8 and NVFP4 formats; a tensor-parallel rank's piece of a projection is one.
+// Whether Linear writes an FP32 `out` for `format` and takes it at runtime shapes: BF16, GGUF, STQ,
+// normal-float and the RowSplit, FP8 and NVFP4 formats; a tensor-parallel rank's piece of a
+// projection is one.
 [[nodiscard]] bool linear_writes_fp32(QType format) noexcept;
 
 // LinearShareUnits (ninfer/ops/linear_policy.h) of a `format` matrix.

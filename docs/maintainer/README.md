@@ -9,7 +9,7 @@ for request flow and ownership. Follow the [engineering rules](https://iamwavecu
 |---|---|
 | Which layers and weights belong to a model? | [Qwen3.5](https://iamwavecut.github.io/ninfer-all/docs/maintainer/qwen3_5-model.html) · [Flash-Next and Qwen4](https://iamwavecut.github.io/ninfer-all/docs/maintainer/qwen4-exp-model.html) |
 | How can a model use multiple GPUs? | [Layer pipelines](https://iamwavecut.github.io/ninfer-all/docs/maintainer/pipeline-stages.html) · [Tensor parallelism](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html) |
-| How does the engine draft and verify tokens? | [DFlash and DFlash2](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html) · [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html) · [ReplaySSM](https://iamwavecut.github.io/ninfer-all/docs/maintainer/replayssm-gdn.html) |
+| How does the engine draft and verify tokens? | [DFlash and DFlash2](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html) · [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html) · [EAGLE-3](https://iamwavecut.github.io/ninfer-all/docs/maintainer/eagle3.html) · [ReplaySSM](https://iamwavecut.github.io/ninfer-all/docs/maintainer/replayssm-gdn.html) |
 | How do I qualify a kernel? | [Op development](https://iamwavecut.github.io/ninfer-all/docs/maintainer/op-development.html) · [Precision options](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html) |
 
 ## Storage and memory

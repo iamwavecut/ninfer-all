@@ -565,7 +565,8 @@ input the model already keeps in the rotated basis, as Hy4-Flash keeps its atten
 ### 3.10 Trellis and centroid rows
 
 These formats hold the matrices of Fermion Research's Neutrino-2 as its release stores them. Every
-row stands alone, so a matrix can be divided by rows; its columns are mixed by the rotation below.
+row stands alone, so a matrix can be divided by rows; its columns are mixed by the rotation below, except
+in the matrices of the release's draft head, whose normal-float rows multiply the plain input.
 
 A `tcq*_row_fp16` row is a chain of trellises of 576 columns each: 144 steps of four weights, `R` bits
 a step (4 to 8). The bits are one circular stream, the first in the highest bit of the first byte. The

@@ -120,6 +120,10 @@ struct ExecutorOptions {
     // Drafts with the model's DFlash2 drafter (Model::dflash2(); draft_tokens of them at most, its
     // block less one).
     bool dflash2 = false;
+    // Drafts with the model's EAGLE-3 drafter (Model::eagle3(); draft_tokens passes at most), whose
+    // proposal ends after its first draft at or below draft_min_p.
+    bool eagle3       = false;
+    float draft_min_p = 0.0F;
     // --gumbel-sampling: draft() may take samplers, whose rows' DSpark drafter then draws its
     // drafts (runtime/contract/draft_sampling.h).
     bool sampled_drafts = false;
@@ -312,8 +316,8 @@ public:
     // one block per sequence. A block needs a committed token before it. With sampled_drafts and
     // `configs`, a DSpark row whose config samples draws its draft i among its candidates with
     // that config at the key of the sequence's position + i + 1 instead. With `configs`, a DFlash2
-    // row whose config draws by Gumbel takes the drafter's own draws under the noise of the
-    // target's decode keys at the positions they fill; a DSpine drafter's drafts stay greedy.
+    // or EAGLE-3 row whose config draws by Gumbel takes the drafter's own draws under the noise of
+    // the target's decode keys at the positions they fill; a DSpine drafter's drafts stay greedy.
     void draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
                std::uint32_t k, std::span<std::int32_t> drafts, std::span<float> confidence,
                std::span<const ops::SamplingConfig> configs = {});

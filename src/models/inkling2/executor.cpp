@@ -447,6 +447,12 @@ struct Executor::Impl {
             throw std::invalid_argument("inkling2 executor: DFlash2 drafting needs the model's "
                                         "drafter and 1 to its block less one drafts a round");
         }
+        if (options.eagle3 &&
+            (!model.eagle3() || options.dspine || options.dspark || options.dflash2 ||
+             options.draft_tokens == 0 || options.draft_tokens > eagle3::kMaximumDrafts)) {
+            throw std::invalid_argument("inkling2 executor: EAGLE-3 drafting needs the model's "
+                                        "drafter and 1 to 15 drafts a round");
+        }
         if (options.loop_cd_omega != 0.0F &&
             (config.num_passes < 2 || options.loop_cd_reference + 1 >= config.num_passes)) {
             throw std::invalid_argument(
@@ -566,6 +572,10 @@ struct Executor::Impl {
             if (options.dflash2) {
                 needed += dspine::Runtime::planned_bytes(*model.dflash2_config(), *model.dflash2(),
                                                          DType::FP32, spine_options());
+            }
+            if (options.eagle3) {
+                needed += dspine::Runtime::planned_bytes(*model.eagle3_config(), *model.eagle3(),
+                                                         spine_options());
             }
             if (options.dspark) { needed += spark_planned_bytes(); }
             if (cd_logits) { needed += std::size_t(vocab) * kHeadRows * 2; }
@@ -734,10 +744,10 @@ struct Executor::Impl {
         decode_splits_full = pre_turing ? std::clamp((32 * sms + kv_divisor - 1) / kv_divisor, 1, 512)
                                         : std::clamp(2 * sms / kv_divisor, 1, 512);
         decode_splits_sliding = pre_turing ? 16 : kernels::window_decode_splits(sms, kv_heads, window);
-        // Visit-by-visit prompt spans with host or disk experts (forward_span), unless a drafter
-        // keeps a chunk's taps or a visit stores into another's caches (--loop-kv: a chunk's
-        // earlier pass reads keys a later pass of the chunk before it writes).
-        if (!model.expert_banks().empty() && !options.dspine && !options.dflash2 &&
+        // Visit-by-visit prompt spans with host or disk experts (forward_span), unless a visit
+        // stores into another's caches (--loop-kv: a chunk's earlier pass reads keys a later pass
+        // of the chunk before it writes).
+        if (!model.expert_banks().empty() &&
             options.prefill_chunk > std::uint32_t(gguf::kMaxVectorColumns) &&
             std::none_of(visits.begin(), visits.end(),
                          [](const VisitPlan& p) { return p.store >= 0; })) {
@@ -806,7 +816,7 @@ struct Executor::Impl {
             }
         }
         workspace = std::make_unique<WorkspaceArena>(workspace_bytes);
-        if (options.dspine || options.dflash2) { make_spine(); }
+        if (options.dspine || options.dflash2 || options.eagle3) { make_spine(); }
         allocate_expert_peers();
         if (!model.expert_banks().empty()) { plan_delivery(); }
         plan_guess();
@@ -1134,14 +1144,20 @@ struct Executor::Impl {
     // ---- Drafters --------------------------------------------------------------------------------
 
     [[nodiscard]] dspine::RuntimeOptions spine_options() const {
+        const auto widest = [&] {
+            const auto& windows = model.eagle3_config()->layer_windows;
+            return *std::max_element(windows.begin(), windows.end());
+        };
         const std::uint32_t window =
-            options.dflash2 ? model.dflash2_config()->sliding_window
-                            : dspine::ring_capacity(model.dspine()->config(), options.max_context);
+            options.dflash2  ? model.dflash2_config()->sliding_window
+            : options.eagle3 ? widest()
+                             : dspine::ring_capacity(model.dspine()->config(), options.max_context);
         dspine::RuntimeOptions o;
         o.sequences       = options.sequences;
         o.kept_states     = options.checkpoints ? 1 : 0;
         o.max_context     = options.max_context;
         o.draft_tokens    = options.draft_tokens;
+        o.draft_min_p     = options.draft_min_p;
         o.draft_rows      = std::min(options.sequences, kSpineRows);
         o.commit_rows     = std::min(options.sequences, kSpineRows);
         // A prompt chunk's last window of rows; with several sequences, every row of a shared
@@ -1149,7 +1165,9 @@ struct Executor::Impl {
         o.feature_columns = std::max<std::uint32_t>(
             options.sequences > 1 ? options.prefill_chunk : std::min(options.prefill_chunk, window),
             std::uint32_t(decode_rows()));
-        const auto columns = static_cast<std::int32_t>(o.draft_tokens * o.draft_rows);
+        // An EAGLE-3 pass reads the head at one column a row, the others at every draft's.
+        const auto columns = static_cast<std::int32_t>(
+            options.eagle3 ? o.draft_rows : o.draft_tokens * o.draft_rows);
         if (rotated) {
             o.head_bytes = rotated->workspace_bytes(0, columns) +
                            round_up(kernels::gemm_split_floats(1, hidden) * 4, 256);
@@ -1170,7 +1188,8 @@ struct Executor::Impl {
     // padding rows past them are zero. No token of a sequence reaches those, since the
     // tokenizer's domain lies within the scored rows. A DSpine drafter's target layer v is visit
     // v's output; DFlash2's (as the release captures them) is visit v's input, the output of the
-    // visit before it, and the last one, visit_count(), the final norm's rows.
+    // visit before it, and the last one, visit_count(), the final norm's rows; an EAGLE-3
+    // drafter's is visit v's output, visit_count() the final norm's rows.
     void make_spine() {
         dspine::Target target;
         target.hidden = std::uint32_t(hidden);
@@ -1243,8 +1262,14 @@ struct Executor::Impl {
             spine_final_tap = spine->tap_of(std::uint32_t(main_visits));
             return;
         }
-        spine = std::make_unique<dspine::Runtime>(*model.dspine(), std::move(target),
-                                                  spine_options());
+        if (options.eagle3) {
+            spine = std::make_unique<dspine::Runtime>(*model.eagle3_config(), *model.eagle3(),
+                                                      std::move(target), spine_options());
+            spine_final_tap = spine->tap_of(std::uint32_t(main_visits));
+        } else {
+            spine = std::make_unique<dspine::Runtime>(*model.dspine(), std::move(target),
+                                                      spine_options());
+        }
         for (std::size_t v = 0; v < main_visits; ++v) {
             spine_tap_after[v] = spine->tap_of(std::uint32_t(v));
         }
@@ -1427,7 +1452,9 @@ struct Executor::Impl {
         auto scope             = workspace->scope();
         kernels::SparkMixArgs ma;
         ma.rows = c.rows;
-        for (int j = 0; j + 1 < d.taps; ++j) { ma.taps[j] = c.spark_taps + std::int64_t(j) * c.plane; }
+        for (int j = 0; j + 1 < d.taps; ++j) {
+            ma.taps[j] = c.kept_taps + std::int64_t(j) * c.plane;
+        }
         ma.taps[d.taps - 1] = c.ffn_f32;
         ma.tap_count        = d.taps;
         ma.mix              = d.mix;
@@ -1753,12 +1780,13 @@ struct Executor::Impl {
         return std::max<std::size_t>({options.prefill_chunk, span_capacity, options.sequences});
     }
 
-    // The bytes of the buffers a call of `t` rows keeps across its visits (place_call).
+    // The bytes of the buffers a span's call of `t` rows keeps across its visits (place_call).
     [[nodiscard]] std::size_t call_bytes(int t) const {
         Call c;
-        c.t     = t;
-        c.q8    = t <= gguf::kMaxVectorColumns && !bf16_rows;
-        c.plane = std::int64_t(t) * hidden;
+        c.t               = t;
+        c.q8              = t <= gguf::kMaxVectorColumns && !bf16_rows;
+        c.in_span         = true;
+        c.plane           = std::int64_t(t) * hidden;
         std::size_t bytes = 0;
         // Only sizes: the addresses handed out are never written.
         place_call(c, [&](std::size_t n) -> void* {
@@ -2915,10 +2943,12 @@ struct Executor::Impl {
         float* ffn_f32 = nullptr;
         float* ffn_raw = nullptr;
         std::int64_t plane = 0; // elements of one [T][H] plane
-        // DSpark: the stored taps ([taps - 1] planes; the last tap is the final hidden, in ffn_f32)
-        // and the rows [0, spark_rows) whose drafter caches the call writes.
-        float* spark_taps = nullptr;
-        int spark_rows    = 0;
+        // The drafter's taps that the call keeps, one plane each (keep_tap): DSpark's, and in a
+        // span of chunks any drafter's. A tap of the final state is in ffn_f32 instead. DSpark
+        // writes its caches for the rows [0, spark_rows).
+        float* kept_taps = nullptr;
+        int spark_rows   = 0;
+        bool in_span     = false;
         // A call of at most kernels::kSplitRows rows: the split depth mixes' scratch.
         float* split = nullptr;
         // A visit of more than kernels::kGemvRows rows: its FP32 products' k-slice sums.
@@ -3001,8 +3031,8 @@ struct Executor::Impl {
     }
 
     // The output's mix: the final norm into the MoE input's BF16 or q8_1 rows.
-    // With the DSpark or DFlash2 drafter its FP32 rows too (the drafter's last tap), in the MoE
-    // input's.
+    // With the DSpark, DFlash2 or EAGLE-3 drafter its FP32 rows too (the drafter's last tap), in
+    // the MoE input's.
     kernels::MixArgs output_mix_args(Call& c) {
         kernels::MixArgs m = mix_args(c, output_mix, 1);
         m.norm[0]          = final_norm;
@@ -3257,7 +3287,7 @@ struct Executor::Impl {
         p.ffn_bf16   = slice(c.ffn_bf16);
         p.ffn_f32    = slice(c.ffn_f32);
         p.ffn_raw    = slice(c.ffn_raw);
-        p.spark_taps = slice(c.spark_taps);
+        p.kept_taps  = slice(c.kept_taps);
         p.spark_rows = pc.t;
         p.split      = c.split;
         return p;
@@ -4320,6 +4350,7 @@ struct Executor::Impl {
             call.t           = std::min(c, n - row);
             call.q8          = call.t <= gguf::kMaxVectorColumns && !bf16_rows;
             call.chunk       = true;
+            call.in_span        = true;
             call.sequence    = sequence;
             call.first       = int(start) + row;
             call.kept        = call.t;
@@ -4336,16 +4367,12 @@ struct Executor::Impl {
         for (std::size_t v = 0; v < main_visits; ++v) {
             for (Call& call : calls) {
                 visit(call, v);
-                if (spark && spark->tap_after[v] >= 0) {
-                    CUDA_CHECK(cudaMemcpyAsync(
-                        call.spark_taps + std::int64_t(spark->tap_after[v]) * call.plane,
-                        call.states.buffers[call.states.cur], std::size_t(call.plane) * 4,
-                        cudaMemcpyDeviceToDevice, stream));
-                }
+                keep_tap(call, v);
             }
         }
-        if (spark) {
-            for (Call& call : calls) { spark_inject(call); }
+        for (Call& call : calls) {
+            if (spark) { spark_inject(call); }
+            if (spine) { commit_span_taps(call, std::int64_t(start) + n); }
         }
         finish_logits(calls, int(logit_rows));
         for (std::size_t k = 0; k < calls.size(); ++k) {
@@ -4494,8 +4521,42 @@ struct Executor::Impl {
         }
     }
 
-    // run() with the DSpine drafter's taps of rows [tap_first, tap_first + tap_rows): each
-    // visit's output state.
+    // The planes of taps that call c keeps: a call by itself hands a spine drafter's taps to its
+    // runtime at once (run_with_taps).
+    [[nodiscard]] int kept_planes(const Call& c) const {
+        if (spark) { return spark->taps - 1; }
+        if (!spine || !c.in_span) { return 0; }
+        return 1 + *std::max_element(spine_tap_after.begin(), spine_tap_after.end());
+    }
+
+    // Visit v's output state into the plane of the tap it is, where the call keeps it.
+    void keep_tap(const Call& c, std::size_t v) {
+        const int tap = c.kept_taps == nullptr ? -1
+                        : spark                ? spark->tap_after[v]
+                                               : spine_tap_after[v];
+        if (tap < 0) { return; }
+        CUDA_CHECK(cudaMemcpyAsync(c.kept_taps + std::int64_t(tap) * c.plane,
+                                   c.states.buffers[c.states.cur], std::size_t(c.plane) * 4,
+                                   cudaMemcpyDeviceToDevice, stream));
+    }
+
+    // The spine drafter's context of a span's call, once its last visit ran: the rows within the
+    // drafter's window before position `end`, the span's.
+    void commit_span_taps(const Call& c, std::int64_t end) {
+        const int first = int(std::clamp<std::int64_t>(
+            end - std::int64_t(spine->window()) - std::int64_t(c.first), 0, c.t));
+        const int rows  = c.t - first;
+        if (rows == 0) { return; }
+        for (const int tap : spine_tap_after) {
+            if (tap >= 0) {
+                store_tap(tap, c.kept_taps + std::int64_t(tap) * c.plane, first, rows);
+            }
+        }
+        store_tap(spine_final_tap, c.ffn_f32, first, rows);
+        spine->commit(spine->lane(c.sequence), std::uint32_t(c.first + first), 0,
+                      std::uint32_t(rows), stream);
+    }
+
     // The buffers call c (its t, q8 and plane set) keeps across its visits, from `take`, which
     // hands out `bytes` at a time.
     template <typename Take>
@@ -4520,14 +4581,16 @@ struct Executor::Impl {
         c.messages = static_cast<float*>(take(std::size_t(4) * c.plane * 4));
         c.ffn_f32  = static_cast<float*>(take(std::size_t(c.plane) * 4));
         c.ffn_raw  = static_cast<float*>(take(std::size_t(c.plane) * 4));
-        if (spark) {
-            c.spark_taps = static_cast<float*>(take(std::size_t(spark->taps - 1) * c.plane * 4));
+        if (const int planes = kept_planes(c); planes > 0) {
+            c.kept_taps = static_cast<float*>(take(std::size_t(planes) * c.plane * 4));
         }
         if (t <= kernels::kSplitRows) {
             c.split = static_cast<float*>(take(kernels::mix_split_floats(t, hidden) * 4));
         }
     }
 
+    // The visits of a call, whose spine drafter gets its taps of rows [tap_first, tap_first +
+    // tap_rows) as the visits end.
     void run_with_taps(Call& c, std::span<const ImageRows> images, int tap_first, int tap_rows) {
         place_call(c, [&](std::size_t bytes) { return workspace->alloc_bytes(bytes).data; });
         embed(c, images);
@@ -4539,12 +4602,7 @@ struct Executor::Impl {
             if (spine) {
                 store_tap(spine_tap_after[v], c.states.buffers[c.states.cur], tap_first, tap_rows);
             }
-            if (spark && spark->tap_after[v] >= 0) {
-                CUDA_CHECK(cudaMemcpyAsync(c.spark_taps + std::int64_t(spark->tap_after[v]) * c.plane,
-                                           c.states.buffers[c.states.cur],
-                                           std::size_t(c.plane) * 4, cudaMemcpyDeviceToDevice,
-                                           stream));
-            }
+            keep_tap(c, v);
         }
         join_guesses(c);
         if (ahead_call) { ahead->join(stream); }
@@ -5327,6 +5385,8 @@ void Executor::draft(std::span<const std::uint32_t> sequences,
 }
 
 bool Executor::can_draft(std::uint32_t sequence) const {
+    // An EAGLE-3 proposal needs a committed token before its anchor.
+    if (impl_->options.eagle3) { return impl_->positions.at(sequence) != 0; }
     const std::uint32_t block = impl_->spark ? std::uint32_t(impl_->spark->block)
                                 : impl_->spine && impl_->spine->dflash2()
                                     ? impl_->spine->block_size()

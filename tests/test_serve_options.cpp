@@ -240,6 +240,15 @@ int main() {
         failures += check(rejected, "server accepted an invalid --draft-confidence");
     }
     {
+        // Neutrino-2's EAGLE-3 head takes the floor of its drafts' probabilities.
+        const auto eagle3 =
+            parse({"ninfer-serve", "model.ninfer", "--spec", "eagle3", "--draft-min-p", "0.4"})
+                .speculative;
+        failures += check(eagle3.backend == ninfer::SpeculativeBackend::Eagle3 &&
+                              eagle3.draft_tokens == 0 && eagle3.draft_min_p == 0.4F,
+                          "server did not preserve --spec eagle3");
+    }
+    {
         // Hy4-Flash's DFly2 draft model: its block and its confidence head's floor.
         const auto dfly2 = parse({"ninfer-serve", "model.ninfer", "--spec", "dfly2",
                                   "--draft-confidence", "0.65"}).speculative;

@@ -15,6 +15,7 @@
 #include "core/device.h"
 #include "core/startup.h"
 #include "models/dflash2/drafter.h"
+#include "models/eagle3/drafter.h"
 #include "models/dspine/model.h"
 #include "models/expert_banks.h"
 #include "models/stq_experts.h"
@@ -190,6 +191,7 @@ struct LoadOptions {
     VisionPlacement vision = VisionPlacement::None;
     bool dspark            = false; // bind the artifact's DSpark drafter
     bool dflash2           = false; // bind the artifact's DFlash2 drafter on rank 0
+    bool eagle3            = false; // bind the artifact's EAGLE-3 drafter on rank 0
     // Loads the standalone DSpine drafter artifact at this path (--spec dspine --draft-model) on
     // rank 0; empty for none. One drafter at most.
     std::filesystem::path dspine;
@@ -253,6 +255,13 @@ public:
     [[nodiscard]] const std::optional<dflash2::Operands>& dflash2() const noexcept {
         return dflash2_;
     }
+
+    // The EAGLE-3 drafter's (LoadOptions::eagle3).
+    [[nodiscard]] const std::optional<eagle3::Config>& eagle3_config() const noexcept {
+        return eagle3_config_;
+    }
+
+    [[nodiscard]] const std::optional<eagle3::Operands>& eagle3() const noexcept { return eagle3_; }
     [[nodiscard]] const dspine::Model* dspine() const noexcept { return dspine_.get(); }
     [[nodiscard]] const BoundWeight& weight(WeightId id) const { return bound_.at(id.index); }
     [[nodiscard]] std::span<const BoundWeight> weight_data() const noexcept { return bound_; }
@@ -294,15 +303,18 @@ private:
     std::optional<DSparkWeights> dspark_;
     std::optional<dflash2::Config> dflash2_config_;
     std::optional<dflash2::Operands> dflash2_;
+    std::optional<eagle3::Config> eagle3_config_;
+    std::optional<eagle3::Operands> eagle3_;
     std::unique_ptr<dspine::Model> dspine_;
 };
 
 // Whether the artifact's text component is Inkling 2, and whether it carries the vision tower, the
-// DSpark drafter and the DFlash2 drafter.
+// DSpark drafter, the DFlash2 drafter and the EAGLE-3 drafter.
 [[nodiscard]] bool is_inkling2(const artifact::Reader& reader);
 [[nodiscard]] bool has_vision(const artifact::Reader& reader);
 [[nodiscard]] bool has_dspark(const artifact::Reader& reader);
 [[nodiscard]] bool has_dflash2(const artifact::Reader& reader);
+[[nodiscard]] bool has_eagle3(const artifact::Reader& reader);
 
 [[nodiscard]] std::unique_ptr<Model> load_model(const artifact::Reader& reader,
                                                 const LoadOptions& options, DeviceContext& device,

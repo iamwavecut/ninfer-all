@@ -136,6 +136,7 @@ export const sidebar = [
     ['Tensor parallelism', 'maintainer/tensor-parallelism'],
     ['DFlash and DFlash2', 'maintainer/dflash'],
     ['DSpine', 'maintainer/dspine'],
+    ['EAGLE-3', 'maintainer/eagle3'],
     ['ReplaySSM', 'maintainer/replayssm-gdn'],
     ['Precision tradeoffs', 'maintainer/quality-trade-experiments']
   ]),

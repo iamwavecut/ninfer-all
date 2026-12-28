@@ -53,7 +53,7 @@ from .neutrino2 import ARCHITECTURES as NEUTRINO2_ARCHITECTURES
 from .neutrino2 import RECIPES as NEUTRINO2_RECIPES
 from .neutrino2 import WEIGHTS as NEUTRINO2_WEIGHTS
 from .neutrino2 import build_model as build_neutrino2
-from .sources.fermion import FermionSource
+from .sources.fermion import FermionDraftSource, FermionSource
 from .muse_glimmer import ARCHITECTURES as MUSE_GLIMMER_ARCHITECTURES
 from .muse_glimmer import RECIPES as MUSE_GLIMMER_RECIPES
 from .muse_glimmer import build_model as build_muse_glimmer
@@ -575,7 +575,7 @@ def main(argv=None):
             wanted = (args.components or "text").split(",")
             extras = set(wanted) - {"text"}
             if (args.layers or wanted[0] != "text" or len(set(wanted)) != len(wanted)
-                    or not extras <= {"vision", "dspark", "dflash2"}
+                    or not extras <= {"vision", "dspark", "dflash2", "eagle3"}
                     or set(paths) - {"weights", "inkling"} != extras
                     or ("inkling" in paths) != bool(extras & {"vision", "dspark"})):
                 raise ValueError(f"Neutrino-2 converts its text component from {NEUTRINO2_WEIGHTS} in "
@@ -583,15 +583,16 @@ def main(argv=None):
                                  "adds Inkling 2 Mini's vision tower from --source "
                                  "vision=MMPROJ.gguf, text,dspark its DSpark drafter from --source "
                                  "dspark=DRAFTER.gguf, both with --source inkling=DIR, the folder of "
-                                 "its config.json, and text,dflash2 its DFlash2 drafter from "
-                                 "--source dflash2=DIR")
+                                 "its config.json, text,dflash2 its DFlash2 drafter from --source "
+                                 "dflash2=DIR and text,eagle3 Neutrino-2's own draft head from "
+                                 "--source eagle3=neutrino-2-draft-server.weights")
             stored = Path(paths.get("weights", Path(args.model) / NEUTRINO2_WEIGHTS))
             weights = stack.enter_context(FermionSource(stored))
             print(f"checking {stored}", flush=True)
             weights.verify()
-            opened = {name: stack.enter_context(
-                (SafetensorsSource if name == "dflash2" else GGUFFile)(paths[name]))
-                for name in sorted(extras)}
+            readers = {"dflash2": SafetensorsSource, "eagle3": FermionDraftSource}
+            opened = {name: stack.enter_context(readers.get(name, GGUFFile)(paths[name]))
+                      for name in sorted(extras)}
             release = (json.loads((Path(paths["inkling"]) / "config.json").read_text())
                        if "inkling" in paths else None)
             model = build_neutrino2(base, weights, release=release, resource_overrides=overrides,

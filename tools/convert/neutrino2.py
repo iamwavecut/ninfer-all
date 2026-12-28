@@ -30,7 +30,9 @@ release's own server.
 The release quantizes the text model of Inkling 2 Mini and keeps its hidden states and tokens, so that
 release's vision tower, DSpark drafter and DFlash2 drafter (``--source dflash2=DIR``) run beside it, as
 tools/convert/inkling2.py converts them. ``INKLING_DIR`` holds Inkling 2 Mini's ``config.json``, which
-describes the tower and the DSpark drafter.
+describes the tower and the DSpark drafter. ``--components text,eagle3`` with ``--source
+eagle3=neutrino-2-draft-server.weights`` adds Fermion Research's own draft head
+(tools/convert/eagle3.py), which names the server file it drafts for by its SHA-256.
 """
 
 from __future__ import annotations
@@ -41,8 +43,10 @@ from pathlib import Path
 
 import torch
 
+from .eagle3 import COMPONENT as EAGLE3
+from .eagle3 import add_drafter, assign_drafter, drafter_config
 from .inkling2 import (CONTROLLERS, RESOURCES, TEXT_ARCHITECTURE, add_extras, assign_stored,
-                       extra_records, group_drafter)
+                       extra_records, group_drafter, visits)
 from .methods import cast_direct, import_encoded
 from .model import Model, Parameter
 from .resources import _dump_json, token_domain
@@ -111,7 +115,7 @@ def _resources(root: Path, config: dict, overrides: dict):
 
 
 def build_model(base, weights: FermionSource, *, release: dict | None = None, vision=None,
-                dspark=None, dflash2=None, resource_overrides=None) -> Model:
+                dspark=None, dflash2=None, eagle3=None, resource_overrides=None) -> Model:
     """`release` is Inkling 2 Mini's config.json for its `vision` tower and `dspark` drafter."""
 
     check_rotation()
@@ -131,6 +135,13 @@ def build_model(base, weights: FermionSource, *, release: dict | None = None, vi
     extras = {"vision": vision, "dspark": dspark, "dflash2": dflash2}
     records = {"text": {"config": config, "resources": references}}
     records |= extra_records(release or {}, config, payloads, **extras)
+    if eagle3 is not None:
+        if eagle3.target != weights.file_digest():
+            raise ValueError(f"{eagle3.path} drafts for the server file {eagle3.target}, which "
+                             f"{weights.path} is not")
+        records[EAGLE3] = {"target": "text", "config": drafter_config(
+            eagle3, config, architecture="Inkling2Eagle3", model_type="inkling2_eagle3",
+            tap_positions=len(visits(config)) + 1)}
     model = Model(records, resources=payloads, token_count=count, special_token_ids=special)
 
     def add(name, source, *inputs, format="fp32"):
@@ -236,6 +247,8 @@ def build_model(base, weights: FermionSource, *, release: dict | None = None, vi
         raise ValueError(f"{weights.path}: {len(left)} entries have no place here: {left[:4]}")
     # A few values of the norm lie up to two BF16 steps from the release's.
     add_extras(model, config, embedding_norm, **extras, norm_tolerance=2**-6)
+    if eagle3 is not None:
+        add_drafter(model, eagle3)
     return model
 
 
@@ -248,6 +261,9 @@ def neutrino2(model, recipe, sources):
     e, h, w = config["n_routed_experts"], config["hidden_size"], config["intermediate_size"]
     formats = {}
     for name, parameter in model.parameters.items():
+        if name.startswith(EAGLE3 + "/"):
+            assign_drafter(recipe, name, parameter)
+            continue
         if not name.startswith("text/"):
             formats[name] = assign_stored(recipe, name, parameter)
             continue
