@@ -208,6 +208,10 @@ Decode rounds that run before each prefill chunk while other requests generate, 
 
 While other requests generate, cut each prefill step to the largest multiple of 128 tokens, at least 512, that the prefill cost model predicts to take at most N ms; the model's costs are scaled by the ratio of observed to predicted step times. Every token of the other streams then waits about N ms instead of a whole chunk, and the new prompt prefills slower; a lone prompt keeps the whole chunk. `round` takes the decode rounds' measured time as the budget and cuts down to 256 tokens, so a stream waits for one decode round and one step of at least 256 prompt tokens ([measured](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#execution-behavior)). Qwen3.5-family models only.
 
+On Mistral 5 with two pipeline stages, an explicit numeric budget limits text-only prefill spans
+while another request streams. The executor keeps at least one whole chunk, so the budget
+is a target and can be exceeded. This path is disabled at `0` and does not use `round`.
+
 #### `--peer-prefill-span-chunks`
 
 `--peer-prefill-span-chunks N` · **Default** `0` (off), maximum `8`

@@ -9,6 +9,7 @@
 #include "runtime/engine/kv_page_pool.h"
 #include "runtime/engine/shared_context.h"
 #include "runtime/engine/prefill_policy.h"
+#include "runtime/engine/prefill_pacing.h"
 
 #include "artifact/formats.h"
 #include "artifact/reader.h"
@@ -395,6 +396,8 @@ struct SequenceCore<Instance>::Impl {
     RuntimeStats stats;
 
     std::vector<Slot> slots;
+    PrefillPacing prefill_pacing;
+    bool pace_prefill = false;
     std::uint64_t use_clock                 = 0;
 
     // The context cache past the sequences (context_image_store.h): images of the prefixes they
@@ -482,6 +485,7 @@ struct SequenceCore<Instance>::Impl {
           draft_floor(automatic_draft_floor(i, options.speculative)),
           floors_confidence(confidence_floor(i).has_value()),
           diagnostics(options.diagnostic_observer), slots(i.executor->options().sequences),
+          prefill_pacing(options.prefill_stall_budget_ms, false, generic_context_machine_cost_model()),
           decode_rounds_per_prefill(
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
@@ -1714,9 +1718,12 @@ struct SequenceCore<Instance>::Impl {
     bool step() {
         std::shared_ptr<Request> prefilling;
         bool decoding = false;
+        pace_prefill = false;
         for (const Slot& slot : slots) {
             if (!slot.request) { continue; }
             if (slot.request->decoding) {
+                pace_prefill = pace_prefill ||
+                               slot.request->consumer_mode == OutputConsumerMode::Streaming;
                 // A request runs a decode step unless its kept logits still wait for their mask.
                 decoding = decoding || !slot.request->awaiting_sample || mask_ready(*slot.request);
             } else if (!prefilling || prefills_before(*slot.request, *prefilling)) {
@@ -1739,7 +1746,15 @@ struct SequenceCore<Instance>::Impl {
         if (prefilling && (!decoding || decode_run >= decode_rounds_before(*prefilling))) {
             decode_run = 0;
             try {
+                const auto from = prefilling->prefilled;
+                const auto started = Clock::now();
                 shared_prefill_step(prefilling);
+                if (prefill_pacing.enabled() && prefilling->prefilled > from) {
+                    CUDA_CHECK(ninfer::wait_for_stream(instance.executor->head_stream()));
+                    const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        Clock::now() - started).count();
+                    prefill_pacing.step_done(from, prefilling->prefilled - from, elapsed);
+                }
             } catch (...) { fail(prefilling, std::current_exception()); }
             return true;
         }
@@ -1780,6 +1795,13 @@ struct SequenceCore<Instance>::Impl {
             }
         }
         std::uint32_t end = from + std::min(step, prefill_state_at(r, from) - from);
+        if (pace_prefill && prefill_pacing.enabled() && !r.branches && !r.scores_prompt &&
+            r.media.empty()) {
+            const auto chunk = instance.executor->options().prefill_chunk;
+            const auto cap = prefill_pacing.step_cap(from, end - from);
+            // Keep at least one whole chunk: pipeline overlap works on chunk boundaries.
+            end = from + pipeline_prefill_span(end - from, chunk, cap);
+        }
         if constexpr (kWholeUnits) {
             for (const MediaMark& mark : r.media) {
                 if (from < mark.begin && mark.begin < end && end < mark.begin + mark.count) {

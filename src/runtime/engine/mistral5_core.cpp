@@ -61,11 +61,10 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     const auto& hybrid = options.hybrid_experts;
     const auto& spec   = options.speculative;
     const bool mtp     = spec.backend == SpeculativeBackend::Mtp;
-    if (options.prefill_stall_budget_ms != 0) {
-        throw std::invalid_argument("Mistral 5 sizes its own prefill steps; "
-                                    "--prefill-stall-budget-ms applies to Qwen3.5-family models");
-    }
     const bool pipeline = !options.tensor_parallel && device.size() > 1;
+    if (options.prefill_stall_budget_ms != 0 && !pipeline) {
+        throw std::invalid_argument("Mistral 5 requires two pipeline stages for a prefill stall budget");
+    }
     if (options.tensor_parallel ? device.size() < 2 : device.size() > 2) {
         throw std::invalid_argument("Mistral 5 runs on one GPU, in pipeline stages on two, or "
                                     "divides its routed experts over several with "

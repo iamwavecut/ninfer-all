@@ -36,6 +36,13 @@ ContextMachineCostModel costs() {
 
 int main() {
     int failures = 0;
+    using ninfer::runtime::pipeline_prefill_span;
+    failures += check(pipeline_prefill_span(65536, 8192, 0) == 65536 &&
+                          pipeline_prefill_span(65536, 8192, 24000) == 16384 &&
+                          pipeline_prefill_span(65536, 8192, 1024) == 8192 &&
+                          pipeline_prefill_span(2000, 8192, 512) == 2000 &&
+                          pipeline_prefill_span(65536, 0, 1024) == 65536,
+                      "pipeline caps keep whole chunks without extending a short tail");
     const ContextMachineCostModel model = costs();
 
     // A step of overlapped chunks: a quantum for each whole chunk its tokens and the carry hold,

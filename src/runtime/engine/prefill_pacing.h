@@ -29,6 +29,12 @@ inline constexpr std::uint32_t kMinimumPacedPrefillTokens = 512;
 inline constexpr std::uint32_t kMinimumRoundPacedPrefillTokens = 256;
 inline constexpr std::uint32_t kMaximumPrefillStallBudgetMs = 60'000;
 
+[[nodiscard]] constexpr std::uint32_t pipeline_prefill_span(
+    std::uint32_t planned, std::uint32_t chunk, std::uint32_t cap) noexcept {
+    if (cap == 0 || chunk == 0) { return planned; }
+    return std::min(planned, std::max(chunk, cap / chunk * chunk));
+}
+
 // Predicted time of one prefill step of `tokens` after `prefix` tokens.
 [[nodiscard]] inline std::uint64_t predicted_prefill_step_ns(const ContextMachineCostModel& costs,
                                                              std::uint64_t prefix,
