@@ -2969,22 +2969,21 @@ struct Executor::Impl {
         } else {
             m.norm[0] = lp.input_norm;
         }
-        set_outputs(c, m.out, m.out_q, m.f32, m.q8_stride, c.in_bf16, c.in_q, c.in_q_stride,
-                    c.in_f32);
+        set_outputs(c, m, c.in_bf16, c.in_q, c.in_q_stride, c.in_f32);
         return m;
     }
 
     // A call of BF16 rows writes them; a call of q8_1 rows writes those, and the BF16 rows where it
     // holds them (`bf16` null otherwise: its attention inputs with attention_bf16).
-    void set_outputs(const Call& c, __nv_bfloat16*& out, kernels::Q8Rows& out_q, float*& f32,
-                     std::int64_t& q8_stride, __nv_bfloat16* bf16, const Q8Act& q,
+    template <class Args>
+    void set_outputs(const Call& c, Args& args, __nv_bfloat16* bf16, const Q8Act& q,
                      std::size_t q_stride, float* rows) const {
         if (c.q8) {
-            out_q     = q.rows;
-            q8_stride = std::int64_t(q_stride);
+            args.out_q     = q.rows;
+            args.q8_stride = std::int64_t(q_stride);
         }
-        out = bf16;
-        f32 = rows;
+        args.out = bf16;
+        args.f32 = rows;
     }
 
     // The FFN input of visit v's MoE: normed, or raw for its controller.
@@ -2997,8 +2996,7 @@ struct Executor::Impl {
             return m;
         }
         m.norm[0] = lp.ffn_norm;
-        std::int64_t unused = 0;
-        set_outputs(c, m.out, m.out_q, m.f32, unused, c.ffn_bf16, c.ffn_q, 0, c.ffn_f32);
+        set_outputs(c, m, c.ffn_bf16, c.ffn_q, 0, c.ffn_f32);
         return m;
     }
 
@@ -3008,9 +3006,7 @@ struct Executor::Impl {
     kernels::MixArgs output_mix_args(Call& c) {
         kernels::MixArgs m = mix_args(c, output_mix, 1);
         m.norm[0]          = final_norm;
-        std::int64_t unused = 0;
-        float* none         = nullptr;
-        set_outputs(c, m.out, m.out_q, none, unused, c.ffn_bf16, c.ffn_q, 0,
+        set_outputs(c, m, c.ffn_bf16, c.ffn_q, 0,
                     spark || spine_final_tap >= 0 ? c.ffn_f32 : nullptr);
         return m;
     }
@@ -3084,7 +3080,7 @@ struct Executor::Impl {
         kernels::gemm_f32_batch(hidden, t, r, up, c.product_split, stream);
         ca.eps          = eps;
         ca.query_stride = c.plane;
-        set_outputs(c, ca.out, ca.out_q, ca.f32, ca.q8_stride, out_bf16, out_q, q_stride, out_f32);
+        set_outputs(c, ca, out_bf16, out_q, q_stride, out_f32);
         kernels::control_apply(ca, stream);
     }
 
