@@ -1,3 +1,5 @@
+#include "ops/common/device_route.h"
+#include "ops/common/device_tier.h"
 #include "core/qtype.h"
 #include "core/weight.h"
 #include "ops/common/device_tier.h"
@@ -92,6 +94,14 @@ int main() {
                                       32,  33,  48,  63,  64,  65,  96,  127, 128,  129,  191,
                                       192, 193, 255, 256, 257, 511, 512, 513, 1023, 1024, 1025};
         int failures = 0;
+        if (ops::current_device_fp8_mma()) {
+            ops::DeviceRouteForce force("fp8_a8/swiglu/34816x5120",
+                                        ops::current_device_blackwell() ? "tiled" : "default");
+            failures += run_profile(
+                "LinearSwiGLU FP8_A8 alternate",
+                {QType::FP8_E4M3FN_ROW_BF16, 34816, 5120, 17408, 1823U, ActivationCompute::A8},
+                std::array{65, 193, 257}, std::array{65, 193, 257});
+        }
         failures += check_negative_gate();
         failures += run_profile(
             "LinearSwiGLU FP8_A16",

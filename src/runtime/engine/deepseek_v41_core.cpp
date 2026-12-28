@@ -258,7 +258,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
         engram_format = source.row_format;
     }
     inspect.complete();
-    install_device_route_profile_for(options, device);
+    install_device_route_profile_for(options, device, reader.directory());
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     auto model = models::deepseek_v41::load_model(
         reader,

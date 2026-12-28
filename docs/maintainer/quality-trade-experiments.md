@@ -344,7 +344,7 @@ A mixture-of-experts model runs few dense products of that width. Qwen4-35B-A3B 
 4090, first token by default and with the option: 4,063 tokens 0.332 and 0.331 s, 63,987 tokens 5.11 and
 5.11 s.
 
-A calibration at startup (`--device-profile calibrate`, or a card without a profile) times the default
+A calibration at startup (`--device-profile calibrate` or the bounded automatic sweep) times the default
 kernels, so its saved routes serve runs with and without the option.
 
 Qualification: `ninfer_linear_gguf_test` checks every format at 9 to 257 columns against the FP64

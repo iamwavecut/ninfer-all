@@ -159,7 +159,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path, {}, weight_source(options));
     inspect.complete();
-    install_device_route_profile_for(options, device);
+    install_device_route_profile_for(options, device, reader.directory());
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     if (mtp && !models::gemma4::has_assistant(reader)) {
         throw std::invalid_argument("--spec mtp: the artifact holds no Gemma 4 assistant "

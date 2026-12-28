@@ -1,0 +1,212 @@
+#include "runtime/engine/startup_profile.h"
+
+#include "calibration/route_catalog.h"
+#include "core/device_launch.h"
+#include "core/gpu_telemetry.h"
+#include "ops/softmax_attention/dense/causal_cache/pv_route.h"
+#include "ops/softmax_attention/dense/causal_cache/geometry.cuh"
+#include "runtime/engine/context_cache/context_cost.h"
+#include "runtime/engine/device_profile.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <stdexcept>
+
+namespace ninfer::runtime {
+namespace {
+using Clock = std::chrono::steady_clock;
+
+bool pending(calibration::StartupWork& work) {
+    if (ops::current_device_pre_turing() || !ops::detail::pv_coding_name(work.storage) ||
+        !ops::causal_attention_geometry_supported(work.query_heads, work.kv_heads)) {
+        work.kv_heads = 0;
+    }
+    if (!ops::current_device_fp8_mma()) { work.fp8.clear(); }
+    if (ops::turing_shapes_here() || ops::current_device_pre_turing()) { work.nvfp4.clear(); }
+    const int maximum = std::min(work.chunk, 2048);
+    if (work.kv_heads) {
+        auto check = [&](bool prompt) {
+            const auto key = ops::detail::pv_key(prompt, work.storage, work.query_heads, work.kv_heads);
+            return work.needs(key);
+        };
+        if (check(false) || (!ops::turing_shapes_here() && ops::detail::prompt_pv_supported(work.storage) &&
+                            check(true))) { return true; }
+        work.kv_heads = 0;
+    }
+    for (const auto& [n, k] : work.nvfp4) {
+        const auto key = "nvfp4_general_prefill/" + std::to_string(n) + "x" + std::to_string(k);
+        if (maximum >= 256 && work.needs(key, std::min(work.chunk, 4096))) { return true; }
+    }
+    for (const auto& [n, k] : work.fp8) {
+        const auto shape = std::to_string(n) + "x" + std::to_string(k);
+        if (maximum >= 32 && (work.needs("fp8_a8/linear/" + shape, maximum) ||
+            (n == 34816 && work.needs("fp8_a8/swiglu/" + shape, maximum)) ||
+            (n == 5120 && work.needs("fp8_a8/add/" + shape, maximum)))) { return true; }
+    }
+    for (const auto& [n, k] : work.bf16) {
+        if (ops::current_device_pre_turing() || maximum < 17) { break; }
+        for (const bool fp32 : {false, true}) {
+            const auto shape = (fp32 ? "fp32/" : "bf16/") + std::to_string(n) + "x" + std::to_string(k);
+            const auto wide = "bf16_projection/" + shape + "/" + std::to_string(n) +
+                              "/m" + std::to_string(maximum);
+            if (work.needs_bf16_product("bf16_product/" + shape, n, k, fp32) ||
+                work.needs_bf16_projection(wide, maximum)) {
+                return true;
+            }
+        }
+    }
+    for (const auto& fmt : work.gguf) {
+        if (work.needs("gguf_vector/" + fmt)) { return true; }
+    }
+    return false;
+}
+} // namespace
+
+DeviceRates install_startup_profile(int device, std::string_view mode,
+                                   const std::filesystem::path& path,
+                                   calibration::StartupWork work, bool transfers,
+                                   const std::function<void(bool, const std::string&)>& log) {
+    if (mode == "off") {
+        ops::install_device_route_profile(device, nullptr);
+        return {};
+    }
+    if (mode != "auto" && mode != "calibrate") {
+        throw std::invalid_argument("device_profile must be auto, off or calibrate");
+    }
+    const auto start = Clock::now();
+    // An override wins over the route selector, including DeviceRouteForce. Never record
+    // such timings as the outcome of an automatic comparison.
+    if (ops::detail::pv_coding_name(work.storage)) {
+        if (std::getenv("NINFER_PROMPT_PV_F16") || std::getenv("NINFER_PROMPT_FAST") ||
+            std::getenv("NINFER_PROMPT_PACK_GQA")) {
+            work.covered[ops::detail::pv_key(true, work.storage, work.query_heads, work.kv_heads)] = 1;
+        }
+        if (std::getenv("NINFER_SMALLT_PV_F16")) {
+            work.covered[ops::detail::pv_key(false, work.storage, work.query_heads, work.kv_heads)] = 1;
+        }
+    }
+    if (std::getenv("NINFER_LINEAR_ROUTES")) {
+        work.fp8.clear();
+        work.nvfp4.clear();
+    }
+    cudaDeviceProp p{};
+    CUDA_CHECK(cudaGetDeviceProperties(&p, device));
+    const auto hardware = context_cost_hardware_class(p.name, p.major, p.minor);
+    const auto tier = ops::device_tier(device);
+    const auto rates = probe_device_rates(transfers);
+    GpuReading reading;
+    for (const auto& gpu : read_gpu_telemetry()) {
+        if (gpu.device == device) { reading = gpu; }
+    }
+    const auto env = calibration::route_environment(tier, rates, reading.power_limit_watts.value_or(0));
+    const auto compiled = compiled_device_route_profile(hardware, p.multiProcessorCount, p.memoryBusWidth);
+    auto profile = compiled.value_or(ops::DeviceRouteProfile{});
+    profile.hardware_class = hardware;
+    profile.multiprocessors = p.multiProcessorCount;
+    profile.memory_bus_bits = p.memoryBusWidth;
+    if (!compiled) { profile.origin = "compiled kernels"; }
+    const auto warn = [&](const std::string& line) { if (log) { log(true, line); } };
+    const bool manual = mode == "calibrate";
+    // The pipeline fixture deliberately compares different cards' routes. This is a separate
+    // read-only input. A foreign calibration can never enter the user's cache through it.
+    if (const char* diagnostic = std::getenv("NINFER_DIAGNOSTIC_ROUTES");
+        !manual && diagnostic && *diagnostic) {
+        auto forced = diagnostic_device_route_profile(hardware, p.multiProcessorCount,
+                                                       p.memoryBusWidth, diagnostic);
+        warn("using diagnostic device routes from " + std::string(diagnostic));
+        ops::install_device_route_profile(device,
+            std::make_shared<const ops::DeviceRouteProfile>(std::move(forced)));
+        return rates;
+    }
+    std::size_t reused = 0, measured = 0;
+    const bool drift = consume_gpu_drift(device);
+    if (!manual && !drift) {
+        const auto local = local_device_route_profile(hardware, p.multiProcessorCount,
+                                                       p.memoryBusWidth, path, env, warn);
+        if (local) {
+            for (const auto& [key, bands] : local->routes) { work.covered[key] = bands.back().last; }
+            reused = local->routes.size();
+            profile = layer_device_route_profiles(*local, profile);
+        }
+    }
+    // Compare the actual built-in BF16 path with this card's alternatives, including
+    // after a power or thermal change. Only the local layer can cover that measurement.
+    if (compiled) {
+        const auto library = "lt/" + std::to_string(env.lt) + "/";
+        const int width = std::min(work.chunk, 2048);
+        for (const auto& [key, bands] : compiled->routes) {
+            if (key.starts_with("gguf_vector/") && !drift) { work.covered[key] = INT32_MAX; }
+            constexpr std::string_view split = "bf16_split/";
+            if (!key.starts_with("bf16_projection/") && !key.starts_with(split)) { continue; }
+            work.bf16_defaults.routes.emplace(key, bands);
+            for (const auto& band : bands) {
+                if (width > band.last) { continue; }
+                if (band.schedule.find(library) != std::string::npos) {
+                    auto projection = key;
+                    if (key.starts_with(split)) {
+                        const auto shape = key.substr(split.size());
+                        projection = "bf16_projection/bf16/" + shape + "/" +
+                                     shape.substr(0, shape.find('x'));
+                    }
+                    work.bf16_plans.insert(projection + "/m" + std::to_string(width));
+                }
+                break;
+            }
+        }
+    }
+    const auto probe_end = Clock::now();
+    const bool stable = rates.simt > 0 && rates.d2d > 0 && rates.spread <= 0.30 &&
+                        !reading.thermal_slowdown();
+    if (manual || (stable && rates.free_bytes >= (1536ULL << 20) && pending(work))) {
+        calibration::CalibrationOptions options;
+        if (!manual) {
+            options.startup = &work;
+            options.warmup = 1;
+            options.repeat = 3;
+            options.margin = 0.05;
+            options.deadline = start + std::chrono::seconds(compiled ? 3 : 10);
+        }
+        try {
+            auto result = calibration::calibrate_device_routes(options);
+            result.hardware_class = hardware;
+            measured = result.routes.size();
+            if (measured) {
+                profile = layer_device_route_profiles(result, profile);
+                const auto& catalog = calibration::calibration_route_catalog_digest(
+                    tier, p.major * 10 + p.minor);
+                try {
+                    upsert_device_route_profile_atomic(path, calibrated_device_profile_entry(
+                        std::move(result), catalog, env));
+                } catch (const std::exception& e) {
+                    warn("device profile not saved to " + path.string() + ": " + e.what());
+                }
+            }
+        } catch (const std::exception& e) {
+            if (manual) { throw; }
+            warn(std::string("startup calibration skipped: ") + e.what());
+        }
+    }
+    if (log) {
+        char line[768];
+        std::snprintf(line, sizeof(line),
+            "device profile %s: %zu keys, %zu local, %zu measured, image sm%d, "
+            "%zu/%zu MiB free, SM/memory %u/%u MHz, limit %.0f W, PCIe gen%u x%u, "
+            "FP32/F16/F16-F32/BF16/I8/FP8 %.2f/%.2f/%.2f/%.2f/%.2f/%.2f TOP/s, "
+            "D2D/H2D/D2H %.1f/%.1f/%.1f GB/s, spread %.2f%s%s, probe %.1f ms, total %.1f ms",
+            hardware.c_str(), profile.routes.size(), reused, measured, rates.image,
+            rates.free_bytes >> 20, p.totalGlobalMem >> 20, reading.sm_clock_mhz.value_or(0),
+            reading.memory_clock_mhz.value_or(0), env.power_limit, reading.pcie_generation.value_or(0),
+            reading.pcie_width.value_or(0), rates.simt, rates.half, rates.mixed, rates.bf16,
+            rates.int8, rates.fp8, rates.d2d, rates.h2d, rates.d2h, rates.spread,
+            drift ? ", sustained change" : "", stable ? "" : ", unstable",
+            std::chrono::duration<double, std::milli>(probe_end - start).count(),
+            std::chrono::duration<double, std::milli>(Clock::now() - start).count());
+        log(false, line);
+    }
+    ops::install_device_route_profile(device,
+        std::make_shared<const ops::DeviceRouteProfile>(std::move(profile)));
+    return rates;
+}
+} // namespace ninfer::runtime

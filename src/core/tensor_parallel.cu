@@ -1194,15 +1194,14 @@ namespace {
 bool same_card_model(const DeviceContext& context, std::size_t a, std::size_t b) {
     const cudaDeviceProp& x = context.rank(a).props;
     const cudaDeviceProp& y = context.rank(b).props;
-    const auto [less, more] = std::minmax(x.totalGlobalMem, y.totalGlobalMem);
-    return std::strncmp(x.name, y.name, sizeof(x.name)) == 0 && more - less <= more / 100 &&
+    return std::strncmp(x.name, y.name, sizeof(x.name)) == 0 && x.memoryBusWidth == y.memoryBusWidth &&
            x.multiProcessorCount == y.multiProcessorCount && x.major == y.major &&
            x.minor == y.minor;
 }
 
 // Each rank's copy bandwidth from a buffer on its card (from_host false: the card's memory) or in
 // pinned host memory (from_host true: its bus), shared evenly by the ranks one card holds. Cards of
-// one model have one memory system, so their memory bandwidths are the mean of their measurements:
+// one geometry with comparable bandwidth share a mean, regardless of memory capacity:
 // a share that followed the noise between them would move from start to start, and with it the
 // partial sums the ranks add, so the same request would not give the same numbers. Bus speeds stay
 // measured per card, since one model of card can sit in slots with different links.
@@ -1285,7 +1284,8 @@ std::vector<double> measured_copy_bandwidth(const DeviceContext& context, bool f
         for (std::size_t rank = 0; rank < context.size(); ++rank) {
             std::size_t cards = 0;
             for (std::size_t other = 0; other < context.size(); ++other) {
-                if (same_card_model(context, rank, other)) {
+                if (same_card_model(context, rank, other) &&
+                    std::min(out[rank], out[other]) >= 0.80 * std::max(out[rank], out[other])) {
                     mean[rank] += out[other];
                     ++cards;
                 }

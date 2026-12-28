@@ -2,29 +2,11 @@
 
 // Device route profiles on disk and in the binary, and their installation at Engine startup.
 //
-// A profile file holds one entry per hardware class (context_cost_hardware_class of the GPU):
-//
-//   {"schema": "ninfer.device-route-profiles", "schema_version": 2,
-//    "devices": [{"hardware_class": "nvidia-geforce-rtx-3090-sm86", "multiprocessors": 82,
-//                 "origin": "...",
-//                 "calibration": {"route_catalog": "<digest>", "ninfer_build": "...",
-//                                 "cuda_driver": 12080, "cuda_runtime": 12080,
-//                                 "date": "2026-10-02T09:30:00Z"},
-//                 "routes": {"<key>": [[last, "<schedule>"], ...], ...}}]}
-//
-// An empty schedule string keeps the compiled route for its band. Entries whose multiprocessor
-// count differs from the device's are not applied: a laptop part can share a desktop part's name
-// and not its SM count. "memory_bus_bits" (cudaDeviceProp::memoryBusWidth), where an entry has it,
-// must equal the device's too: the RTX 3060 of 8 GB shares name and SM count with the one of 12 GB
-// and has two thirds of its memory bus. An entry of the device's width goes before one without.
-// "calibration" is the provenance of a measured entry; an entry in the user's file is applied only
-// when its route_catalog equals the running binary's
-// (calibration::calibration_route_catalog_digest()). Another schema_version is refused whole.
-//
-// Profiles layer per route key: the user file's entry over the compiled table's entry over the
-// Op's compiled route. For a key both name, the user entry's bands answer up to its last band and
-// the compiled table's bands past it.
+// Built-ins expand a shared template and apply explicit overrides (null removes a key).
+// Local results belong to a physical UUID and carry a separate validity stamp per key.
+// An empty schedule is a measured choice of the compiled route.
 
+#include "calibration/route_environment.h"
 #include "ops/common/device_route.h"
 
 #include <filesystem>
@@ -45,6 +27,8 @@ struct DeviceProfileCalibration {
     int cuda_driver  = 0;      // cudaDriverGetVersion, e.g. 12080
     int cuda_runtime = 0;      // cudaRuntimeGetVersion
     std::string date;          // UTC, ISO 8601
+    std::string uuid;
+    std::map<std::string, calibration::RouteStamp, std::less<>> stamps;
 };
 
 struct DeviceProfileEntry {
@@ -67,7 +51,8 @@ serialize_device_route_profiles(const std::vector<DeviceProfileEntry>& entries);
 // A calibrated entry for the routes calibration just measured on the current device: their
 // provenance is this binary's build id, the CUDA driver and runtime versions, and the current date.
 [[nodiscard]] DeviceProfileEntry calibrated_device_profile_entry(ops::DeviceRouteProfile measured,
-                                                                 std::string route_catalog);
+                                                                 std::string route_catalog,
+                                                                 const calibration::RouteEnvironment& env);
 
 // `upper` over `lower`, per route key: a key only one names keeps its bands; for a key both name,
 // `upper`'s bands answer up to their last width and `lower`'s past it. The hardware class, SM
@@ -81,20 +66,18 @@ layer_device_route_profiles(const ops::DeviceRouteProfile& upper,
 compiled_device_route_profile(std::string_view hardware_class, int multiprocessors,
                               int memory_bus_bits);
 
-// The profile for this hardware class, SM count and memory bus width: the file's calibrated entry
-// layered over the compiled table's, or whichever of the two exists. A file entry measured against
-// another route catalog than `route_catalog`, and a file this build cannot read, are skipped with a
-// line to `log`; the compiled table's entry still applies.
-[[nodiscard]] std::optional<ops::DeviceRouteProfile>
-find_device_route_profile(std::string_view hardware_class, int multiprocessors, int memory_bus_bits,
-                          const std::filesystem::path& path, std::string_view route_catalog,
-                          const std::function<void(const std::string&)>& log = {});
+// A diagnostic file explicitly names a complete schedule for a target geometry.
+[[nodiscard]] ops::DeviceRouteProfile
+diagnostic_device_route_profile(std::string_view hardware_class, int multiprocessors,
+                                int memory_bus_bits, const std::filesystem::path& path);
 
-// Stores the entry in the file, atomically, and returns the entry as stored. An existing entry of
-// the same card (hardware class, SM count and bus width, or no recorded width) measured against the
-// same route catalog keeps the keys the new one did not measure (a calibration limited by --only);
-// any other existing entry for it is replaced. A file of an older schema_version is replaced as a
-// whole: this build cannot use it.
+// Returns only the usable local keys. Missing, stale or unreadable records cannot shadow built-ins.
+[[nodiscard]] std::optional<ops::DeviceRouteProfile>
+local_device_route_profile(std::string_view hardware_class, int multiprocessors, int memory_bus_bits,
+                           const std::filesystem::path& path, const calibration::RouteEnvironment& env,
+                           const std::function<void(const std::string&)>& log = {});
+
+// Save newly measured keys atomically. Untouched keys keep their own measurement stamps.
 DeviceProfileEntry upsert_device_route_profile_atomic(const std::filesystem::path& path,
                                                       const DeviceProfileEntry& entry);
 

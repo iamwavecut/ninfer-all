@@ -108,6 +108,24 @@ std::string read_file(const std::filesystem::path& path) {
     return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
 }
 
+void test_live_bandwidth() {
+    ninfer::runtime::ResolvedContextMachineCost cost;
+    cost.model.transfer = transfer();
+    const ninfer::DeviceRates rates{.d2d = 256, .h2d = 8, .d2h = 16};
+    ninfer::runtime::apply_device_transfer_rates(cost, rates);
+    expect(cost.model.transfer[0].ns_per_byte_q32 == (1ULL << 28) &&
+           cost.model.transfer[1].ns_per_byte_q32 == (1ULL << 29) &&
+           cost.model.transfer[2].ns_per_byte_q32 == (1ULL << 24) &&
+           cost.model.transfer[1].batch_ns == 10 && cost.model.transfer[2].operation_ns == 3,
+           "measured directional rates replace only byte costs");
+    const auto measured = cost.model;
+    ninfer::runtime::apply_device_transfer_rates(cost, {.h2d = 4, .spread = 0.6});
+    expect(cost.model == measured, "unstable measurements leave costs intact");
+    cost.summary.transfer_source = ninfer::ContextCostPresetSource::External;
+    ninfer::runtime::apply_device_transfer_rates(cost, {.h2d = 4});
+    expect(cost.model == measured, "an explicit transfer model has priority");
+}
+
 void test_exact_evaluation() {
     expect(ninfer::runtime::context_cost_hardware_class("NVIDIA GeForce RTX 5090", 12, 0) ==
                "nvidia-geforce-rtx-5090-sm120",
@@ -399,6 +417,7 @@ void test_resolution_and_atomic_upserts() {
 } // namespace
 
 int main() {
+    test_live_bandwidth();
     test_exact_evaluation();
     test_kv_physical_work();
     test_schema_validation();

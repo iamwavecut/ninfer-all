@@ -31,6 +31,7 @@
 #include "ninfer/ops/kv_cache_seal.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/softmax_attention.h"
+#include "ops/common/bf16_lt.h"
 #include "ops/common/device_route_lookup.h"
 #include "ops/common/device_tier.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -1783,6 +1784,10 @@ struct Core : Products {
         if (!tensor_cores) {
             kernels::linear_fp32(w, x, out, stride, rows, cols, n, fp32,
                                  static_cast<float*>(products32.p), blas.handle, stream);
+            return;
+        }
+        if (ops::detail::bf16_lt::try_projection(x, w, out, n, rows, cols, stride,
+                                                 fp32 ? CUDA_R_32F : CUDA_R_16BF, stream)) {
             return;
         }
         const float alpha = 1.f, beta = 0.f;

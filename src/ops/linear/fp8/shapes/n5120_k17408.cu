@@ -58,7 +58,7 @@ bool uses_a8(std::int32_t, std::int32_t max_tokens) { return max_tokens >= 17; }
 // the default at 573.4/1078.3).
 void launch_a8(const Tensor& x, const Weight& weight, Tensor& out, Fp8A8Workspace scratch,
                cudaStream_t stream) {
-    if (current_device_blackwell()) {
+    if (fp8_a8_default("fp8_a8/linear/5120x17408", x.ne[1])) {
         return launch_fp8_a8<Geometry, Fp8A8DefaultSchedule>(x, weight, out, scratch, stream);
     }
     if (x.ne[1] <= 192) {

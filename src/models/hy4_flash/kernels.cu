@@ -1,6 +1,7 @@
 #include "models/hy4_flash/kernels.h"
 
 #include "core/device_launch.h"
+#include "ops/common/bf16_lt.h"
 #include "ops/common/cublas_call.h"
 #include "ops/common/fixed_point.cuh"
 #include "ops/common/rope_angle.cuh"
@@ -1215,6 +1216,9 @@ void gemm_f32(int m, int n, int k, const float* w, const float* x, float* out,
 void gemm_bf16_f32(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloat16* x, float* out,
                    cudaStream_t stream) {
     if (m <= 0 || n <= 0 || k <= 0) { return; }
+    if (ops::detail::bf16_lt::try_projection(x, w, out, n, m, k, m, CUDA_R_32F, stream)) {
+        return;
+    }
     const ops::detail::CublasCall blas(stream);
     const float alpha = 1.0F, beta = 0.0F;
     if (cublasGemmEx(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w,
@@ -1227,6 +1231,9 @@ void gemm_bf16_f32(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloa
 void gemm_bf16_bf16(int m, int n, int k, const __nv_bfloat16* w, const __nv_bfloat16* x,
                     __nv_bfloat16* out, cudaStream_t stream) {
     if (m <= 0 || n <= 0 || k <= 0) { return; }
+    if (ops::detail::bf16_lt::try_projection(x, w, out, n, m, k, m, CUDA_R_16BF, stream)) {
+        return;
+    }
     const ops::detail::CublasCall blas(stream);
     const float alpha = 1.0F, beta = 0.0F;
     if (cublasGemmEx(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, m, n, k, &alpha, w,

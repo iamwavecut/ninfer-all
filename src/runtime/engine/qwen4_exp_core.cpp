@@ -1,3 +1,4 @@
+#include "ops/common/device_route_scope.h"
 #include "runtime/engine/qwen4_exp_core.h"
 #include "runtime/engine/prefill_policy.h"
 
@@ -487,7 +488,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         }
     }
     inspect.complete();
-    install_device_route_profile_for(options, device);
+    install_device_route_profile_for(options, device, reader.directory());
     models::qwen4_exp::LoadOptions load;
     load.artifact     = options.artifact_path;
     load.experts_per_token = options.hybrid_experts.experts_per_token;
@@ -1650,7 +1651,8 @@ struct Qwen4ExpCore::Impl {
         }
         i.executor->set_span_progress(
             [this](std::uint32_t done, std::uint32_t layers) { count_span(done, layers); });
-        worker = std::thread([this, pin_images_ahead] {
+        worker = std::thread([this, pin_images_ahead, profiles = ops::DeviceRouteScope::capture()] {
+            ops::DeviceRouteScope routes(profiles);
             const DeviceWaitWatch watched(device, "Qwen4-family worker");
             device.bind_to_current_thread();
             loop(pin_images_ahead);

@@ -165,7 +165,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                                     "draft model (--source dfly2=FILE --components text,dfly2,engram)");
     }
     inspect.complete();
-    install_device_route_profile_for(options, device);
+    install_device_route_profile_for(options, device, reader.directory());
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     models::hy4_flash::LoadOptions load{.artifact            = options.artifact_path,
                                         .experts_per_token   = hybrid.experts_per_token,

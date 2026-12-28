@@ -20,8 +20,8 @@ Up to three layers answer, per route key:
    Windows). `--device-profile-path` names another file.
 2. **The built-in table.** The binary carries profiles measured on every GPU model that the Profile
    column of the [card tables](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#cards) marks
-   (`src/runtime/engine/device_profiles.json`), as a rule at the card's default power limit. The
-   engine logs an entry's `origin` at startup: its measurements with their dates and, for nearly all
+   (`src/runtime/engine/device_profiles.json`), as a rule at the card's default power limit. Each
+   entry records its measurements in `origin` with dates and, for nearly all
    of them, the power limit (that of the RTX 4080 Laptop GPU is not recorded). An entry holds the
    keys that the calibrations of its card measured, so an entry older than a key lacks it. Where
    whole-model runs contradicted a calibration, the entry holds their choice, as for
@@ -30,8 +30,7 @@ Up to three layers answer, per route key:
    such as the PRO 6000's Workstation (600 W), Max-Q (300 W) and Server editions. The Turing entries
    come from the `75` code, the only code that runs on them; its route catalog lacks the keys a
    Turing build never selects.
-3. **The compiled route** of each operation, for a key neither names. Where a calibration of the card
-   would add such keys, the engine logs their number at startup; `ninfer-calibrate` adds them.
+3. **The compiled route** of each operation, for a key neither names. Use `ninfer-calibrate` for the full sweep.
 
 For a key both the file and the built-in table name, the file's bands answer up to their last width
 and the built-in bands past it. A key the file does not name keeps its built-in bands, so calibrating
@@ -39,12 +38,70 @@ an RTX 3090, 4090 or 5090 replaces the keys calibration measures and keeps every
 (the `unified/*` switches calibration does not measure, below). A key calibration measured and found
 the compiled route best is stored with an empty schedule, which overrides a built-in choice for it.
 
-A GPU with neither a file entry nor a built-in one is calibrated once when the engine starts, before
-the weights are loaded, and the result is written to the profile file for later starts. This takes
-about three to eight minutes on most cards from Turing on (177 seconds on an RTX 5080, 454 on an RTX
-3060) and eleven on a 70 W RTX A2000, two on a Tesla P40 and less than one on a Tesla V100. A `70`
-build runs its own native projection and attention routes, which no profile key steers, so it
-calibrates the two-stage GDN switch, the BF16 router and the GGUF vector and MoE schedules alone.
+## Startup measurements
+
+`--device-profile auto` reads each distinct CUDA device before workspace planning and graph capture.
+The Qwen3.5 and Muse Glimmer tensor-parallel paths use the bound weights on each rank, after
+loading the model. The other paths inspect the artifact directory before loading the weights.
+Each Engine owns its routes. Its workers and Muse Glimmer rank threads inherit the choices
+at startup. Calibration has a separate scope, including on failure.
+The startup log reports the loaded image, free and total memory, throughput of supported instruction
+types, copy rates and elapsed time. The FP16 and FP32 accumulator tests use identical FP16 operands.
+Their relative speed can change on two cards of one model. It does not identify a firmware change.
+Unsupported operations report zero. The engine never changes a power limit or GPU firmware.
+
+The local-memory probe uses two buffers of 16 to 128 MiB each, sized from L2. It releases them
+before the schedule trials. The Qwen3.5 context cache also tests both directions of pinned transfers.
+Its planner updates the cost per byte and keeps the launch and batch costs. An explicit transfer
+preset takes precedence. Tensor parallelism measures rank transfers on the actual links. Cards
+of the same geometry share the mean memory rate when the slower one reaches 80% of the faster one.
+CPU expert work and host or disk delivery retain their runtime measurements.
+
+The engine reads clocks, enforced power limit, PCIe width and generation and slowdown events when
+NVML supplies them. A change in the availability of the power limit invalidates local
+measurements. The cache remains usable when both readings are missing. Every five seconds an Engine with telemetry
+checks for a sustained power limit change or thermal slowdown. Three consecutive samples request a
+fresh check at the next Engine initialization in the same process. Running graphs retain their plans.
+
+An RTX 2080 Ti with 22 GiB can use the same measured kernel geometry as the 11 GiB version.
+Memory planning uses available CUDA memory and the applicable OS budget. Neither capacity nor a
+momentary idle clock determines throughput. GPU name, compute capability, SM count and memory bus
+identify the built-in measurements. CUDA launch and workspace limits still govern each kernel.
+
+The pipeline diagnostic can set `NINFER_DIAGNOSTIC_ROUTES` to a separate file with a complete
+route table for the exact target geometry and no calibration block. In auto mode the engine
+reports the override and bypasses the local cache and schedule trials. It rejects a mismatch.
+
+After the short probes the engine can compare candidate schedules on synthetic inputs selected by
+the artifact's formats, matrix shapes, KV storage and chunk size. It checks outputs, measures three
+samples and confirms a win in a second comparison. A new measurement needs a 5% win in the first
+comparison. A known GPU has a three-second budget and a GPU without a built-in entry has ten
+seconds per device. The budget limits admission of trials. An in-flight kernel, CUDA initialization
+or allocation can extend elapsed time. A noisy probe, thermal slowdown or less than 1536 MiB free
+skips the automatic sweep. Missing decisions retain the previous layer.
+
+| Route | What can change at startup |
+| --- | --- |
+| `attn_pv_f16/prompt`, `attn_pv_f16/decode` | Independent PV accumulation tests for packed KV. Local keys append the coding and query and KV head counts. Both paths test `rk8v4`, `rk4v4` and `rk4v4-e8`. Decode also tests `int8` and `rk2v4-e8`. The prompt check covers every output row. |
+| `fp8_a8/{linear,add,swiglu}/NxK` | Native versus alternate A8 tiles for the registered shapes. The model's activation policy and workspace remain in force. |
+| `bf16_product/{bf16,fp32}/NxK` | Chunked GEMV versus GEMM at 17 to 64 tokens. Each GEMV launch still handles at most 16. |
+| `bf16_projection` | Local keys append `/m<tokens>`. At the prompt chunk width (up to 2048), a trial checks up to three unique zero-workspace plans for widths of at least 256 or a matching built-in plan. A built-in plan, including split K, becomes the reference and the usual product also competes. The trial requires identical bits on the calibration inputs. A local `builtin` result keeps the reference. |
+| `nvfp4_general_prefill` | Packed versus compiled A16 prefill for the exact matrix geometry, with exact FP32 comparisons. When the local measurement is missing the closest built-in shape supplies the default. |
+| `gguf_vector` | Missing Q4_K, Q5_K and Q6_K vector routes. |
+
+The automatic sweep covers the families in this table. It leaves large sweeps such as
+`gguf_matrix`, `moe_dense_rows`, `hyper_connection` and `attn_i8_small` to
+`ninfer-calibrate`. For those keys the built-in measurements remain the fallback when
+a local result expires. The engine cannot infer a new winning schedule from watts or
+instruction throughput alone. A change to the power limit does not retune a running graph.
+
+The general BF16 product requires FP32 sums. Its cuBLAS path disallows reduced-precision
+reductions for BF16 output. The automatic Lt trials exclude split-K plans. A GEMV launch handles at most
+16 columns, including when a measured band calls it several times. A single-column result
+and the corresponding column of a call of up to 16 tokens must agree bit for bit.
+The startup comparison can reject a faster alternative that differs only in the last
+bits. The offline qualification also checks the product against an independent FP64
+reference and can accept different rounding within the Linear tolerance.
 
 An entry applies only to the same hardware class (the GPU name and compute capability) and the same
 SM count, so a laptop part that shares a desktop part's name but not its SM count is calibrated on its
@@ -60,42 +117,27 @@ tables only.
 
 ## Stale and outdated profiles
 
-Each calibrated entry records its provenance in a `calibration` block:
+Schema 3 of `ninfer.device-route-profiles` stores a built-in table as shared `templates` and
+per-device overrides. A null override removes an inherited key. An empty schedule records a
+measured win for the compiled route. A missing key leaves the decision to the next layer.
 
-```json
-{"hardware_class": "nvidia-geforce-rtx-3090-sm86", "multiprocessors": 82, "memory_bus_bits": 384,
- "origin": "ninfer-calibrate on NVIDIA GeForce RTX 3090",
- "calibration": {"route_catalog": "33f546be871d5bec", "ninfer_build": "v0.12.0-41-gabcdef0",
-                 "cuda_driver": 12080, "cuda_runtime": 12080, "date": "2026-10-02T09:30:00Z"},
- "routes": {"...": [[32, "r16c8"]]}}
-```
+Each local `calibration` block names a CUDA UUID, driver, runtime, build, date and route catalog.
+A local entry requires the same UUID, driver and runtime. Each measured key also stores its own
+revision, schedule digest and relevant rates. The revision includes the code tier, image and
+toolkit. Library-dependent keys include the cuBLASLt version. The build hashes groups of kernel
+sources in `src/calibration/route_sources.cmake`. Keep the group lists current. For changes to
+the measurement policy outside those files, update the family revision in
+`src/calibration/route_environment.cpp`. The catalog digest records provenance.
+Writers lock a sibling `.lock` file while they merge the new keys and replace the cache file.
+The operating system releases the lock when the writer closes the file or exits.
 
-`route_catalog` is a digest of every route key calibration measures and of the candidate schedules
-it times for each (`src/calibration/route_catalog.cpp`). When a new build adds, renames or drops a
-key or a schedule, its digest changes, and an entry of the profile file measured against another
-digest is not applied: the engine logs a warning naming both digests and the build that measured
-the entry, and the built-in profile (or, for a GPU without one, a fresh calibration at start)
-takes its place. `--device-profile calibrate` or `ninfer-calibrate` measures it again. An entry in
-the file without a `calibration` block is ignored the same way. The built-in table is compiled with
-the binary and is not checked. A Blackwell card running Ampere code skips the keys that only older
-cards read, such as `gguf_vector/q8_0`, and leaves them out of its digest, as a native Blackwell
-build does.
+A key is stale when its revision changes, a relevant rate differs by more than 25% of the larger
+value or a known power limit differs by more than 12% of the larger limit. Attention includes
+the mixed-to-half throughput ratio. Memory capacity, instantaneous temperature, clock samples
+and PCIe measurements stay out of kernel keys. Each rank uses its own device's records.
 
-The digest covers keys and schedules, not the kernels behind them: a change that makes such a kernel
-faster leaves the digest and every stored band as they are. Such a change has to measure its key
-again or remove the key's built-in bands: without a band a card runs the compiled route.
-
-The CUDA 12.9 and 13.4 backends of the packages compile the same kernels to different machine code,
-and some schedules win with one backend alone, `nvfp4_general_prefill/*` most of all. Measure a
-built-in entry with the backend that the launcher starts under a current driver: CUDA 13.4 from
-Turing on, CUDA 12.9 on Pascal and Volta. Where the `origin` of a newer card names CUDA 12.9, its
-bands come from the other backend, without the choices that an RTX 3090, RTX 4090 or Quadro RTX 6000
-made with that backend alone.
-
-The file's format is `ninfer.device-route-profiles` with `schema_version` 2. A file of another
-version is not read: the engine logs that it was written by another build and asks for a
-recalibration, which replaces a file of an older version as a whole (its entries are unusable by
-this build). A file of a newer version is left untouched.
+The loader skips an unreadable file or a different schema. Saving a measurement replaces an older
+schema. A newer schema remains untouched.
 
 ## Calibrating by hand
 
@@ -108,8 +150,7 @@ where the engine looks for it (`--out PATH` elsewhere); `--print` writes the sto
 `calibration` block, to stdout. `--detail` logs every candidate's time, `--only PREFIX` limits the
 run to route keys with that prefix, and `--no-ternary`, `--no-groupwise`, `--no-attention` and
 `--no-linear-attention` skip whole families. A limited run replaces only the keys it measured: the
-stored entry keeps the others when it was measured against the same route catalog, and is replaced
-whole otherwise. Close other GPU work first: the measurement assumes an idle device.
+other keys retain their stamps for the same device, driver and runtime. Close other GPU work first: the measurement assumes an idle device.
 
 Each candidate is timed through the same dispatch an inference call uses, on synthetic weights and
 caches of the registered model shapes, with the L2 cache flushed before every sample, as the median
@@ -126,7 +167,7 @@ both decides, and neither may take over 3 % longer.
 | `t2_i8_small/<N>x<K>` | row and column tile of the ternary small-T kernel; past 32 columns a single launch of 40, 48, 56 or 64 columns (`r32c40`, `r32c48`, `r32c56`, `r32c64`, `r32c64w1`, `r16c64w1`) instead of the compiled launches of 32 columns and the rest | every ternary projection shape, widths 1 to 32, 40, 48, 56 and 64 |
 | `q4_q5_attn_input/...`, `q4_q5_gdn_input/...`, `q5_linear_add/...`, `q4_linear_swiglu/...` | fused groupwise (Qwen3.6/3.8) projection schedules | the model shapes, widths 1 to 64 |
 | `attn_i8_small/h24/<kv>/w<W>` | warps, CTAs per SM, key block, split QK (`q`) and early fetch (`e`) of the INT8-family small-T attention; for `int8` also `8x2x32p`, the pipelined kernel that keeps V codes INT8 in shared memory and streams the next 32-key tile through two stages | query widths 1 to 8, KV windows 8K, 64K and 262K, for `int8`, `rk8v4`, `rk4v4`, `rk4v4-e8`, `rk2v4-e8`; 16 query heads over 2 KV heads (Qwen3.6-35B-A3B) run the compiled rule: the RTX 3090's tiers for the nearest query row counts changed a verification round of three MTP drafts by +0.4 % after a short prompt and -1.2 % after 45,000 tokens |
-| `attn_pv_f16` | FP16 accumulation of the probability-times-value product per key tile | a 1024-token prompt chunk at 32K and a decode step at 131K |
+| `attn_pv_f16/prompt`, `attn_pv_f16/decode` | FP16 accumulation of the probability-times-value product per key tile | a 1024-token prompt chunk at 32K and a decode step at 131K |
 | `attn_pack_gqa` | the standard INT8 prompt kernel with each KV head's query heads packed into its tiles (PackGQA) | a 1024-token prompt chunk at 32K and 131K |
 | `attn_prompt_fast` | the fast prompt-attention kernel (rows kept in registers, FP16 PV per tile) | a wave-aligned prompt chunk at 32K and 131K |
 | `attn_prompt_split` | whether the fast prompt kernels (the INT8 family and the row-scaled FP8 cache) may split a launch's keys over several CTAs per row block and merge their partial rows (`off`), for calls of more than 64 columns whose row blocks alone would leave SMs idle; the split count comes from a cost model over the SM count | a 256-token continuation at 32K and 131K and a wave-aligned chunk at 131K, where the fast kernel serves prompts |
@@ -238,14 +279,16 @@ Some launch sizes follow the device directly and need no profile:
 
 ## Projection, sparse attention and expert candidates
 
-The following profile entries are available for qualification. The built-in profiles use the
-compiled routes for these entries. Start from an explicit profile file produced by `ninfer-calibrate --out PATH`. Add the candidate
-only after comparing it with the compiled route on the same GPU, shape and workload. Each rank and pipeline
+For qualification, copy the output of `ninfer-calibrate --out PATH` to a separate diagnostic
+file and remove the `calibration` block. Use `NINFER_DIAGNOSTIC_ROUTES` for the experiment.
+Compare the candidate with the compiled route on the same GPU, shape and workload before
+adding it to the built-in table. Each rank and pipeline
 stage reads the profile of the device executing the Op.
 
 | Key | Band axis and schedules |
 | --- | --- |
-| `bf16_projection/<output>/<N>x<K>/<stride>` | Token count. `lt` selects a zero-workspace cuBLASLt algorithm for an aligned BF16 product with FP32 accumulation. The output is `bf16` or `fp32`. The candidate applies to native BF16 projections, GGUF's dequantized projections and wide hyper-connection products on Ampere and newer. Graph capture reuses a plan prepared on the same device by an eager call, or takes the existing GEMM. |
+| `bf16_projection/<output>/<N>x<K>/<stride>` | Token count. A BF16 product accumulates in FP32 and writes `bf16` or `fp32`. For alpha and beta in device memory, use `scaled_bf16` or `scaled_fp32`. The stride is in output elements. See the cuBLASLt schedules below. |
+| `bf16_split/<N>x<K>` | Exact token counts above 16. A native BF16 Linear call with a BF16 result can use its caller's workspace for FP32 partial sums. Only built-in profiles supply these plans. |
 | `gguf_matrix_tile/<type>/<N>x<K>` | Token count. `16`, `32`, `64` or `128` select the number of columns per MMQ tile. `type` is the GGUF block type ID, for example 8 for Q8_0 and 23 for IQ4_XS. The same geometry drives the fixup query and the launch. |
 | `gguf_moe_tile/<type>/<N>x<K>/<active>` | Upper-bound average pairs per expert, rounded up. `active` is the call's upper bound on active experts. The same tile values apply to the routed Q8 activation path. `gguf_moe_tile_fp4` uses the same key suffix for routed FP4 activations on Blackwell. Eligibility depends on the type, row geometry and device. The tile's existing async loader checks also apply. |
 | `gguf_latent_reduce/<width>/<groups>/<scaled-or-unscaled>` | Token count. `vec4` loads four adjacent rows before the per-pair fixed-point addition to the selected latent group. |
@@ -256,6 +299,37 @@ corresponding Ops exist. Dense attention's existing packed INT8 value route shar
 The GGUF tile keys also apply to other model families where their projections reach MMQ. The
 latent reduction key applies to Edge0's GGUF expert banks where the Op materializes the down
 products; decode and CPU expert products keep their own routes.
+
+### BF16 projection schedules
+
+The RTX 3090, RTX 5070 and RTX 5090 profiles select cuBLASLt for specific token counts and library
+versions. A schedule has the form `lt/version/id/tile/stages/swizzle/custom`. The version is
+the integer from `cublasLtGetVersion()`. The other numbers are algorithm configuration
+attributes. Separate entries for different versions with a comma. For example, the RTX 3090
+profile selects `lt/130201/5/20/7/1/0,lt/130800/5/20/7/1/0` for the FP32 output of a
+`3456x1152` projection at 1260 tokens. An empty band keeps the caller's GEMM.
+
+On Ampere, Ada and Blackwell, an eager call checks up to 16 suggestions for a unique matching
+algorithm with no workspace or split K. It checks the matrix layouts and requires 16-byte
+alignment. The host thread caches up to 128 plans per device. A graph capture can reuse an
+existing plan. A missing version, unavailable plan or cold capture uses the caller's GEMM.
+Startup compares up to three unique plans. The diagnostic `lt` schedule tests the first suggestion. A different reduction order can change the low bits.
+
+The RTX 5070 also has measured split-K schedules. A suffix such as `/s8` divides the
+inner dimension into eight parts. The plan must support 2 to 16 parts and FP32 partial
+sums. The lookup checks up to 16 base algorithms and up to 32 suggestions that allow
+workspace. The caller budgets the largest selected plan in its token range. The limit
+is 32 MiB per plan, plus up to 255 bytes to align a borrowed arena. The largest measured allocation was 9.75 MiB at 512 tokens for
+`1664x6656`. A local GEMV choice or exact-width projection measurement takes precedence.
+An unavailable plan or insufficient workspace leaves the usual projection path in place.
+Calls without an arena can still use a zero-workspace plan. The engine never selects a
+reduced-precision reduction to save workspace.
+
+These settings apply where native BF16, dequantized GGUF, hyper-connection, vision, dense
+and router projections already use a compatible GEMM. Exact NVFP4 projections use the scaled
+keys for each decoded slab. The key uses the slab's row count and the full output stride.
+Check both the product and the cost of the first call before adding a schedule. A plan for
+a projection that runs once per image can cost more to prepare than it saves.
 
 ## Qwen4 serving on the RTX PRO 5000
 

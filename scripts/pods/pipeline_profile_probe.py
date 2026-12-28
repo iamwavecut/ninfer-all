@@ -11,15 +11,29 @@ ROOT = Path("/workspace/ninfer-work")
 job = Path(os.environ["NINFER_JOB_DIR"])
 source = json.loads((job / "inputs/device-profiles.json").read_text())
 builtin = json.loads((ROOT / "src/src/runtime/engine/device_profiles.json").read_text())
+
+
+def expand(document, device):
+    if document["schema_version"] != 3:
+        raise ValueError("the pipeline route probe needs device profiles of version 3")
+    result = copy.deepcopy(device)
+    base = document.get("templates", {}).get(result.pop("template", None), {})
+    result["routes"] = {k: v for k, v in (base | result["routes"]).items() if v is not None}
+    result.pop("calibration", None)
+    return result
+
+
 entry, = [d for d in source["devices"] if d["hardware_class"] == "nvidia-rtx-a6000-sm86"]
 target, = [d for d in builtin["devices"] if d["hardware_class"] == "nvidia-geforce-rtx-3090-sm86"]
-forced = copy.deepcopy(entry)
+forced = expand(source, entry)
+target = expand(builtin, target)
 forced["hardware_class"] = target["hardware_class"]
 forced["multiprocessors"] = target["multiprocessors"]
-forced.pop("memory_bus_bits", None)
+# The original 3090 table omits the width. Both target cards report a 384-bit bus.
+forced["memory_bus_bits"] = target.get("memory_bus_bits", 384)
 forced["origin"] = "diagnostic A6000 routes on RTX 3090; not calibrated for this device"
 maximum = 2147483647
-for name in set(target["routes"]) | set(forced["routes"]):
+for name in sorted(set(target["routes"]) | set(forced["routes"])):
     bands = forced["routes"].setdefault(name, [])
     # A6000 has no built-in profile. Empty schedules reproduce its compiled Op defaults
     # beyond measured bands instead of inheriting the RTX 3090's tuned profile there.
@@ -35,5 +49,5 @@ metadata = {"purpose": "route-choice diagnostic, not RTX 3090 calibration",
 (job / "profile-probe.json").write_text(json.dumps(metadata, indent=2) + "\n")
 print(json.dumps(metadata), flush=True)
 completed = subprocess.run([sys.executable, "-m", "scripts.pods.pipeline_run", "--devices", "0,1"],
-                           env={**os.environ, "NINFER_DEVICE_PROFILES": str(profile)})
+                           env={**os.environ, "NINFER_DIAGNOSTIC_ROUTES": str(profile)})
 raise SystemExit(completed.returncode)

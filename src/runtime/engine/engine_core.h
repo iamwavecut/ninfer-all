@@ -2,6 +2,7 @@
 
 // Small fixed-capacity request execution for every backend.
 
+#include "ops/common/device_route_scope.h"
 #include "core/device.h"
 #include "core/device_snapshot.h"
 #include "core/device_wait.h"
@@ -186,7 +187,9 @@ public:
         }
         std::promise<void> startup;
         std::future<void> started = startup.get_future();
-        worker_                   = std::thread([this, startup = std::move(startup)]() mutable {
+        worker_ = std::thread([this, startup = std::move(startup),
+                               profiles = ops::DeviceRouteScope::capture()]() mutable {
+            ops::DeviceRouteScope routes(std::move(profiles));
             std::optional<DeviceWaitWatch> watched;
             try {
                 watched.emplace(device_, "Engine worker");

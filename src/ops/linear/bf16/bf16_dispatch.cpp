@@ -1,4 +1,5 @@
 #include "ops/linear/bf16/bf16_dispatch.h"
+#include "ops/common/bf16_lt.h"
 #include "ops/linear/bf16/bf16_shapes.h"
 #include "ops/linear/bf16/bf16_shapes_unified.h"
 #include "ops/linear/bf16/bf16_vector.h"
@@ -44,11 +45,24 @@ Bf16Launch select_bf16_launch(std::int32_t n, std::int32_t k, std::int32_t t, Li
 }
 
 void bf16_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,
-                   cudaStream_t stream) {
+                   WorkspaceArena* workspace, cudaStream_t stream) {
     // An FP32 result takes the runtime-shape GEMM whatever the shape.
     const Bf16Launch launch = out.dtype == DType::FP32
                                   ? select_bf16_general_launch(x.ne[1])
                                   : select_bf16_launch(weight.n, weight.k, x.ne[1], policy);
+    if (out.dtype == DType::BF16 && x.ne[1] > 16) {
+        if (workspace && bf16_lt::try_split(x.data, weight.qdata, out.data, x.ne[1], weight.n,
+                                             weight.k, *workspace, stream)) {
+            return;
+        }
+        // A registered kernel can also lose to a measured zero-workspace tile.
+        // The general launch checks this after the GEMV crossover.
+        if (launch != select_bf16_general_launch(x.ne[1]) &&
+            bf16_lt::try_projection(x.data, weight.qdata, out.data, x.ne[1], weight.n, weight.k,
+                                    weight.n, CUDA_R_16BF, stream)) {
+            return;
+        }
+    }
     launch(x, weight, out, stream);
 }
 

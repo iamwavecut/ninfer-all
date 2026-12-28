@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <chrono>
 #include <fstream>
 #include <iterator>
@@ -560,6 +561,19 @@ std::vector<ContextCostMachinePreset> parse_context_cost_presets(std::string_vie
     }
     validate_presets(result, source_name);
     return result;
+}
+
+void apply_device_transfer_rates(ResolvedContextMachineCost& cost, const DeviceRates& rates) {
+    if (cost.summary.transfer_source == ContextCostPresetSource::External || rates.spread > 0.30) {
+        return;
+    }
+    const double gbps[] = {rates.d2h, rates.h2d, rates.d2d};
+    for (std::size_t i = 0; i < 3; ++i) {
+        if (!std::isfinite(gbps[i]) || gbps[i] < 0.01 || gbps[i] > 10000) { continue; }
+        cost.model.transfer[i].ns_per_byte_q32 =
+            static_cast<std::uint64_t>(std::round(4294967296.0 / gbps[i]));
+        cost.summary.transfer_source = ContextCostPresetSource::Measured;
+    }
 }
 
 ResolvedContextMachineCost

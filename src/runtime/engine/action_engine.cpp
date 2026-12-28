@@ -1,8 +1,10 @@
+#include "ops/common/device_route_scope.h"
 #include "ninfer/action.h"
 
 #include "artifact/reader.h"
 #include "core/device_wait.h"
 #include "core/gpu_clock_floor.h"
+#include "core/gpu_telemetry.h"
 #include "core/startup.h"
 #include "models/dexter/executor.h"
 #include "models/dexter/jpeg.h"
@@ -76,11 +78,14 @@ public:
         StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
         const artifact::Reader reader(options.artifact_path);
         inspect.complete();
+        ops::DeviceRouteScope routes;
         EngineOptions profile;
         profile.artifact_path       = options.artifact_path;
         profile.device              = options.device;
         profile.diagnostic_observer = options.diagnostic_observer;
-        runtime::install_device_route_profile_for(profile, device_);
+        runtime::install_device_route_profile_for(profile, device_, reader.directory());
+        routes_ = ops::DeviceRouteScope::capture();
+        monitor_ = watch_gpu_conditions(device_.device_ids());
         StartupPhaseScope plan(options.startup_observer, StartupPhase::TargetPlan);
         model_ = dexter::load_model(reader, device_, &options.startup_observer);
         device_.synchronize();
@@ -126,6 +131,8 @@ public:
 
     DeviceContext device_;
     GpuClockFloor clock_floor_;
+    ops::DeviceRouteScope::Snapshot routes_;
+    std::jthread monitor_;
     std::unique_ptr<dexter::Model> model_;
     // Held by the thread that runs a step or sizes the workspace.
     std::mutex execution_;
@@ -204,6 +211,7 @@ public:
             task   = history_.task_at(window.newest_frame_id);
         }
         const std::lock_guard execution(engine_->execution_);
+        ops::DeviceRouteScope routes(engine_->routes_);
         engine_->device_.bind_to_current_thread();
         note_device_use(engine_->device_.device);
         auto& executor = *engine_->executor_;
@@ -300,6 +308,7 @@ ActionSession ActionEngine::begin(int width, int height) {
     std::shared_ptr<const dexter::Capture> capture;
     {
         const std::lock_guard execution(impl_->execution_);
+        ops::DeviceRouteScope routes(impl_->routes_);
         capture = impl_->executor_->capture(width, height);
     }
     return ActionSession(std::make_unique<ActionSession::Impl>(impl_, std::move(capture)));

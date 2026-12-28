@@ -1031,12 +1031,9 @@ struct EngineOptions {
     std::size_t cuda_graph_allowance_bytes = 0;
     ContextCacheOptions context_cache;
     ContextCostOptions context_cost;
-    // Per-GPU route profile (ops/common/device_route.h). "auto" installs the profile measured for
-    // this device -- per route key, the entry at device_profile_path over the table compiled into
-    // the binary; an entry measured against another route catalog is skipped -- and calibrates a
-    // device that has neither once, storing the result at device_profile_path; "off" keeps the
-    // compiled routes; "calibrate" measures anew. An empty path selects the user cache
-    // ($NINFER_DEVICE_PROFILES, else $XDG_CACHE_HOME or ~/.cache, /ninfer/device-profiles.json).
+    // Auto probes each device and times model-relevant candidates within a startup budget.
+    // Local records for this UUID override the built-in bands. Off keeps compiled routes.
+    // Calibrate runs the full sweep. An empty path selects the user cache.
     std::string device_profile = "auto";
     std::filesystem::path device_profile_path;
     // Lowest graphics clock, in MHz, the Engine's GPUs are held at while a generation or scoring

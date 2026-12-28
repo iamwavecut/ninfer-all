@@ -3,6 +3,7 @@
 #include "core/weight.h"
 #include "ninfer/ops/linear.h"
 
+#include "ops/common/bf16_lt.h"
 #include "ops/linear/bf16/bf16_dispatch.h"
 #include "ops/linear/bf16/bf16_vector.h"
 #include "ops/linear/fp8/fp8_dispatch.h"
@@ -185,7 +186,7 @@ void dispatch_linear(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy
         detail::t2_dispatch(x, w, out, policy, stream);
         return;
     case QType::BF16:
-        detail::bf16_dispatch(x, w, out, policy, stream);
+        detail::bf16_dispatch(x, w, out, policy, workspace, stream);
         return;
     case QType::NVFP4:
         detail::nvfp4_dispatch(x, w, out, policy, workspace, stream);
@@ -228,7 +229,7 @@ std::size_t linear_route_workspace_bytes(QType qtype, std::int32_t output_rows,
     case QType::BF16:
         (void)detail::select_bf16_launch(output_rows, input_rows, min_tokens, policy);
         (void)detail::select_bf16_launch(output_rows, input_rows, max_tokens, policy);
-        return 0;
+        return detail::bf16_lt::split_workspace_bytes(output_rows, input_rows, min_tokens, max_tokens);
     case QType::NVFP4:
         return detail::nvfp4_linear_workspace_capacity_bytes(output_rows, input_rows, policy,
                                                              min_tokens, max_tokens);

@@ -75,7 +75,7 @@ void fp8_linear_swiglu_a8_launch(const Tensor& x, const Weight& weight, Tensor& 
     // default's 229.4-236.5), the 256-deep K tile leads T 129-192 (236.5 vs 245.8) and the
     // 128-token tile leads from T=256 (280.4/481.3/889.9/1753.1 at T=256/512/1024/2048, the
     // default at 292.9/518.1/1003.5/1945.6).
-    if (current_device_blackwell()) {
+    if (fp8_a8_default("fp8_a8/swiglu/34816x5120", x.ne[1])) {
         return launch_problem<Fp8A8DefaultSchedule>(weight, out, scratch, x.ne[1], stream);
     }
     if (x.ne[1] <= 128) {
@@ -99,7 +99,7 @@ void fp8_linear_swiglu_fused_norm_launch(const Tensor& residual, const Tensor& n
         allocate_fp8_a8_workspace(workspace, residual.ne[1], Geometry::kInputRows);
     launch_fp8_fused_rmsnorm_quantize(residual, norm_weight, eps, Geometry::kInputRows, scratch,
                                       stream);
-    if (current_device_blackwell()) {
+    if (fp8_a8_default("fp8_a8/swiglu/34816x5120", residual.ne[1])) {
         return launch_problem<Fp8A8DefaultSchedule>(weight, out, scratch, residual.ne[1], stream);
     }
     if (residual.ne[1] <= 128) {

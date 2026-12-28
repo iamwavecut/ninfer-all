@@ -4,6 +4,7 @@
 #include "ops/softmax_attention/dense/causal_cache/int8/small_t_route.h"
 
 #include "ops/common/device_route.h"
+#include "ops/softmax_attention/dense/causal_cache/pv_route.h"
 #include "ops/common/device_tier.h"
 #include "ops/softmax_attention/dense/causal_cache/geometry.cuh"
 #include "ops/softmax_attention/dense/causal_cache/small_t_width.h"
@@ -117,16 +118,16 @@ SmallTI8Tier small_t_i8_select_tier(std::int32_t group_size, std::int32_t model_
 
 namespace {
 
-// Sums each key tile's PV products in FP16 where the device profile's "attn_pv_f16" says "on"
+// Sums each key tile's PV products in FP16 where the device profile's "attn_pv_f16/decode" says "on"
 // (GeForce parts accumulate FP16 at twice their FP32-accumulator rate); NINFER_SMALLT_PV_F16=0|1
 // overrides the profile.
-bool small_t_pv_f16() {
+bool small_t_pv_f16(KvCacheStorage storage, int q, int kv) {
     static const int forced = [] {
         const char* value = std::getenv("NINFER_SMALLT_PV_F16");
         return value == nullptr ? -1 : (value[0] == '1' ? 1 : 0);
     }();
     if (forced >= 0) { return forced == 1; }
-    return device_route_schedule("attn_pv_f16", 1) == "on";
+    return pv_schedule(false, storage, q, kv);
 }
 
 // Calls `f.template operator()<Tier>()` when the geometry has the tier for `TokenTile` columns. The
@@ -175,7 +176,7 @@ void small_t_i8_partial_launch(std::int32_t width, KvCacheStorage storage, std::
         const SmallTI8Tier tier = small_t_i8_select_tier(Geometry::GroupSize, Geometry::ModelQHeads,
                                                          width, storage, launch.partition, window);
         // Invariant reductions keep the products of every key tile in FP32.
-        launch.pv_f16 = small_t_pv_f16() &&
+        launch.pv_f16 = small_t_pv_f16(storage, launch.q_heads, launch.q_heads / Geometry::GroupSize) &&
                         (tier == SmallTI8Tier::Pipelined || !launch.partition.segmented());
         with_small_t_width<Geometry>(width, [&]<int TokenTile>() {
             if constexpr (kSmallTI8TierBuilt<Geometry, TokenTile, SmallTI8Tier::Pipelined>) {

@@ -11,6 +11,8 @@ ninfer-serve --config configs/bonsai2.5-27b-mtp.ini
 
 [Send a first request](https://iamwavecut.github.io/ninfer-all/#quick-start) · [Troubleshoot startup](https://iamwavecut.github.io/ninfer-all/docs/troubleshooting.html)
 
+By default, the server [checks each GPU](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#startup-measurements) and measures missing kernel choices for the model before it accepts requests. Use `--device-profile calibrate` for a full calibration or `--device-profile off` to keep the compiled routes.
+
 ## Interfaces and server settings
 
 | Reference | Use this page to |

@@ -1,6 +1,8 @@
 #include "calibration/device_calibration.h"
 
 #include "calibration/route_catalog.h"
+#include "ops/common/device_route_scope.h"
+#include "ops/softmax_attention/dense/causal_cache/pv_route.h"
 
 #include "core/arena.h"
 #include "core/device_buffer.h"
@@ -48,6 +50,13 @@
 #include "ops/moe_experts/tcq_rows.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_policy.h"
 
+#include "ops/linear/bf16/bf16_dispatch.h"
+#include "ops/linear/bf16/bf16_shapes.h"
+#include "ops/common/bf16_lt.h"
+#include "ops/linear/fp8/fp8_shapes.h"
+#include "ops/linear_add/fp8/fp8_linear_add_plan.h"
+#include "ops/linear_swiglu/fp8/fp8_linear_swiglu_plan.h"
+
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -68,6 +77,20 @@
 #include <vector>
 
 namespace ninfer::calibration {
+
+bool StartupWork::needs_bf16_projection(std::string_view key, int width) const {
+    return !ops::turing_shapes_here() && (width >= 256 || bf16_plans.contains(key)) &&
+           needs(key, width);
+}
+
+bool StartupWork::needs_bf16_product(std::string_view key, int n, int k, bool fp32) const {
+    const int width = std::min(chunk, 64);
+    // The GEMV crossover only affects the runtime-shape launch.
+    return width > 16 && needs(key, width) &&
+           (fp32 || ops::detail::select_bf16_a16_launch(n, k, width) ==
+                        ops::detail::select_bf16_general_launch(width));
+}
+
 namespace {
 
 __global__ void fill_u16_kernel(std::uint16_t* values, std::uint64_t count, std::uint16_t bits) {
@@ -351,6 +374,7 @@ struct Family {
     bool exact_bf16 = false;
     bool near_f32   = false; // FP32 values, within the tolerance of BF16 ones
     bool exact_i64  = false; // 64-bit integers (fixed-point sums)
+    std::vector<std::string> candidates{}; // Shape-specific alternatives to catalog candidates.
 };
 
 std::vector<float> checked_output(const Family& family, std::int32_t width) {
@@ -449,8 +473,10 @@ std::vector<ops::DeviceRouteBand> sweep_together(const std::vector<const Family*
         return std::accumulate(us.begin(), us.end(), 0.0);
     };
     for (const std::int32_t width : families.front()->widths) {
+        if (options.expired()) { break; }
         std::vector<double> compiled(families.size());
         time_all(width, compiled);
+        if (options.startup && !std::isfinite(total(compiled))) { return bands; }
         std::vector<std::vector<float>> references(families.size());
         for (std::size_t i = 0; i < families.size(); ++i) {
             if (!families[i]->output) { continue; }
@@ -460,7 +486,10 @@ std::vector<ops::DeviceRouteBand> sweep_together(const std::vector<const Family*
         std::vector<double> best_us = compiled;
         std::string best;
         for (const std::string& candidate :
-             calibration_candidates(key, ops::current_device_tier())) {
+             (families.front()->candidates.empty()
+                  ? calibration_candidates(key, ops::current_device_tier())
+                  : families.front()->candidates)) {
+            if (options.expired()) { return bands; }
             const ops::DeviceRouteForce force(key, candidate);
             bool valid = true;
             for (std::size_t i = 0; valid && i < families.size(); ++i) {
@@ -2464,14 +2493,31 @@ void calibrate_nvfp4_fused(ops::DeviceRouteProfile& profile, Timer& timer,
 void calibrate_nvfp4_general(ops::DeviceRouteProfile& profile, Timer& timer,
                              const CalibrationOptions& options) {
     const auto wanted = [&](std::string_view key) { return key.starts_with(options.only); };
-    for (const auto& shape : ops::detail::kNvfp4GeneralShapes) {
+    std::vector<ops::detail::Nvfp4GeneralShape> shapes;
+    std::vector<std::string> keys;
+    if (options.startup) {
+        keys.reserve(options.startup->nvfp4.size());
+        for (auto [n, k] : options.startup->nvfp4) {
+            keys.push_back("nvfp4_general_prefill/" + std::to_string(n) + "x" + std::to_string(k));
+            if (options.startup->needs(keys.back(), std::min(options.startup->chunk, 4096))) {
+                shapes.push_back({n, k, {}, keys.back(), {}, {}});
+            }
+        }
+    } else {
+        const auto& table = ops::detail::kNvfp4GeneralShapes;
+        shapes.assign(table.begin(), table.end());
+    }
+    for (const auto& shape : shapes) {
         const bool prefill = ops::detail::nvfp4_general_measures_prefill(shape);
+        if (options.expired()) { return; }
         const bool cublas  = !shape.cublas.empty();
         if (!wanted(shape.mid) && !(prefill && wanted(shape.prefill)) &&
             !(cublas && wanted(shape.cublas))) {
             continue;
         }
-        const int most           = prefill ? 4096 : 64;
+        const int most = options.startup ? std::min(options.startup->chunk, 4096)
+                                         : (prefill ? 4096 : 64);
+        if (options.startup && most < 256) { continue; }
         SyntheticWeight weight   = block_scale_nvfp4_weight(shape.rows, shape.k);
         const DeviceBuffer input = bf16_buffer(std::size_t(shape.k) * most);
         const DeviceBuffer output(std::size_t(shape.rows) * most * sizeof(float));
@@ -2488,18 +2534,24 @@ void calibrate_nvfp4_general(ops::DeviceRouteProfile& profile, Timer& timer,
         // The profile's own choice among the kernels, then BF16 rows through cuBLAS against it: a
         // sum in another order, so near the kernels' bits and not equal to them.
         WorkspaceArena workspace(
-            cublas ? ops::detail::nvfp4_cublas_exact_bytes(shape.rows, shape.k) : 256);
+            cublas && !options.startup ? ops::detail::nvfp4_cublas_exact_bytes(shape.rows, shape.k) : 256);
         const auto run_linear = [&](std::int32_t cols, cudaStream_t stream) {
             const Tensor x(input.p, DType::BF16, {shape.k, cols});
             Tensor out(output.p, DType::FP32, {shape.rows, cols});
             ops::detail::nvfp4_dispatch(x, weight.weight, out, ops::LinearPolicy::A16Only,
                                         &workspace, stream);
         };
-        if (prefill) {
+        if (options.startup) {
+            families.clear();
+            std::vector<int> widths{256};
+            if (most > 256) { widths.push_back(most); }
+            families.push_back({std::string(shape.prefill), widths, run, result, {}, true});
+            families.back().candidates = {"packed"};
+        } else if (prefill) {
             families.push_back({std::string(shape.prefill), {256, 512, 1024, 2048, 4096}, run,
                                 result, {}, true});
         }
-        if (cublas) {
+        if (cublas && !options.startup) {
             families.push_back({std::string(shape.cublas), {256, 512, 1024, 2048, 4096},
                                 run_linear, result, {}, false, false, true});
         }
@@ -2987,10 +3039,10 @@ void calibrate_attention(ops::DeviceRouteProfile& profile, Timer& timer,
                          const char* coding) {
     constexpr std::int32_t kLongestEnvelope = 4 * 262144;
     constexpr std::int32_t head_dim = 256;
-    constexpr std::int32_t q_heads  = 24;
-    constexpr std::int32_t kv_heads = 4;
+    const int q_heads = options.startup ? options.startup->query_heads : 24;
+    const int kv_heads = options.startup ? options.startup->kv_heads : 4;
     const std::vector<std::int32_t> envelopes = {8192, 65536, 262144};
-    const std::int32_t max_window            = envelopes.back();
+    const std::int32_t max_window = options.startup ? 32768 : envelopes.back();
     const PagedKVStorageLayout layout        = paged_kv_storage_layout(storage, head_dim);
     const std::int32_t pages                 = max_window / kPagedKVPageSize;
     const auto plane_bytes = [&](std::int32_t leading, DType dtype) {
@@ -3045,9 +3097,9 @@ void calibrate_attention(ops::DeviceRouteProfile& profile, Timer& timer,
         };
     };
 
-    // FP16-accumulated PV per key tile: one 1024-token prompt chunk at 32K and a decode step at 131K.
-    if (storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64) {
-        constexpr std::int32_t chunk = 1024;
+    // Full calibration measures the common geometry. Startup tests the actual rank and coding.
+    if (storage == KvCacheStorage::RotatedInt8KeyInt4ValueGroup64 || options.startup) {
+        const std::int32_t chunk = options.startup ? std::clamp(options.startup->chunk, 32, 256) : 1024;
         // The fast-kernel comparison runs the chunk the planner aligns to the fast kernel's waves:
         // whole waves of 128-row CTAs are whole waves of the standard kernel's 64-row ones too.
         const std::int32_t wave_chunk =
@@ -3084,22 +3136,30 @@ void calibrate_attention(ops::DeviceRouteProfile& profile, Timer& timer,
                                                  {1, static_cast<std::uint32_t>(max_window)},
                                                  workspace, ot, stream);
         };
-        const Family family{"attn_pv_f16",
-                            {1},
-                            [&](std::int32_t, cudaStream_t stream) {
-                                run(chunk, 32768, stream);
-                                run(1, 131072, stream);
-                            },
-                            [&](std::int32_t) {
-                                return std::pair<const void*, std::size_t>{
-                                    prompt_out.p, static_cast<std::size_t>(head_dim) * q_heads};
-                            },
-                            {}};
-        auto bands = sweep(family, timer, options);
-        if (!bands.empty()) {
-            profile.routes[family.key] = std::move(bands);
-            ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
+        for (const bool prompt : {true, false}) {
+            const std::string key = options.startup
+                ? ops::detail::pv_key(prompt, storage, q_heads, kv_heads)
+                : (prompt ? "attn_pv_f16/prompt" : "attn_pv_f16/decode");
+            if (options.expired()) { return; }
+            if (prompt && (!ops::detail::causal_prompt_i8_standard_here() ||
+                           !ops::detail::prompt_pv_supported(storage))) { continue; }
+            if (options.startup && !options.startup->needs(key)) { continue; }
+            const int tokens = prompt ? chunk : 1;
+            const int depth = std::min(max_window, prompt ? 32768 : 131072);
+            Family family{key, {1},
+                                [&](std::int32_t, cudaStream_t stream) { run(tokens, depth, stream); },
+                                [&](std::int32_t) {
+                                    return std::pair<const void*, std::size_t>{
+                                        prompt_out.p, std::size_t(head_dim) * q_heads * tokens};
+                                }, {}};
+            family.candidates = {"on"};
+            auto bands = sweep(family, timer, options);
+            if (!bands.empty()) {
+                profile.routes[key] = std::move(bands);
+                ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(profile));
+            }
         }
+        if (options.startup) { return; }
         // A card without the standard INT8 prompt kernel (causal_prompt_i8_standard) runs every
         // INT8-family prompt on the fast one and has neither switch.
         if (ops::detail::causal_prompt_i8_standard_here()) {
@@ -3290,6 +3350,164 @@ void calibrate_attention(ops::DeviceRouteProfile& profile, Timer& timer,
     }
 }
 
+__global__ void finite_e4m3(unsigned char* codes, std::size_t count) {
+    for (std::size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < count;
+         i += blockDim.x * gridDim.x) {
+        codes[i] &= 0xbf;
+    }
+}
+
+// Startup measurements never expand an output or workspace domain. A8 candidates only
+// exchange tiles, and the BF16 crossover uses the existing chunked GEMV and GEMM.
+void calibrate_fp8_tiles(ops::DeviceRouteProfile& profile, Timer& timer,
+                         const CalibrationOptions& options) {
+    using namespace ops::detail;
+    if (!ops::current_device_fp8_mma()) { return; }
+    for (const auto* shape : {&kFp8N14336K5120, &kFp8N16384K5120, &kFp8N34816K5120,
+                              &kFp8N5120K6144, &kFp8N5120K17408}) {
+        const int n = shape->n, k = shape->k;
+        if (options.startup && !options.startup->fp8.contains({n, k})) { continue; }
+        const int maximum = options.startup ? std::min(options.startup->chunk, 2048) : 2048;
+        if (maximum < 32) { continue; }
+        for (const std::string op : {"linear", "add", "swiglu"}) {
+            if (op == "add" && n != 5120) { continue; }
+            if (op == "swiglu" && n != 34816) { continue; }
+            const auto key = "fp8_a8/" + op + "/" + std::to_string(n) + "x" + std::to_string(k);
+            if (!key.starts_with(options.only) ||
+                (options.startup && !options.startup->needs(key, maximum))) { continue; }
+            if (options.expired()) { return; }
+            const std::size_t count = std::size_t(n) * k;
+            DeviceBuffer codes(count);
+            // Finite E4M3 codes with both signs and nonuniform per-row BF16 scales.
+            fill_random(codes.p, count, 1701);
+            finite_e4m3<<<fill_grid(count), 256>>>(static_cast<unsigned char*>(codes.p), count);
+            DeviceBuffer scales = bf16_buffer(n);
+            Weight w{};
+            w.qdata = codes.p;
+            w.scales = scales.p;
+            w.qtype = QType::FP8_E4M3FN_ROW_BF16;
+            w.layout = QuantLayout::RowScale;
+            w.scale_dtype = DType::BF16;
+            w.n = n;
+            w.k = w.group = k;
+            const int rows = op == "swiglu" ? n / 2 : n;
+            DeviceBuffer x = bf16_buffer(std::size_t(k) * maximum);
+            DeviceBuffer y = bf16_buffer(std::size_t(rows) * maximum);
+            WorkspaceArena workspace(fp8_a8_workspace_capacity_bytes(maximum, k));
+            auto run = [&](int t, cudaStream_t stream) {
+                Tensor input(x.p, DType::BF16, {k, t});
+                Tensor output(y.p, DType::BF16, {rows, t});
+                auto scope = workspace.scope();
+                if (op == "add") {
+                    fp8_linear_add_a8_launch(input, w, output, workspace, stream);
+                } else if (op == "swiglu") {
+                    fp8_linear_swiglu_a8_launch(input, w, output, workspace, stream);
+                } else {
+                    shape->a8(input, w, output, allocate_fp8_a8_workspace(workspace, t, k), stream);
+                }
+            };
+            std::vector<int> widths;
+            for (const int t : {64, 128, 192, 256, 384, 512, 1024}) {
+                if (t < maximum) { widths.push_back(t); }
+            }
+            widths.push_back(maximum);
+            Family family{key, widths, run,
+                          [&](int t) { return std::pair{y.p, std::size_t(rows) * t}; },
+                          [&] { CUDA_CHECK(cudaMemset(y.p, 0, y.bytes)); }, false, true};
+            family.candidates = {ops::current_device_blackwell() ? "tiled" : "default"};
+            auto bands = sweep(family, timer, options);
+            if (!bands.empty()) { profile.routes[key] = std::move(bands); }
+        }
+    }
+}
+
+void calibrate_bf16_products(ops::DeviceRouteProfile& profile, Timer& timer,
+                              const CalibrationOptions& options, const StartupWork& work) {
+    if (ops::current_device_pre_turing()) { return; }
+    ops::DeviceRouteScope trial;
+    if (!work.bf16_defaults.routes.empty()) {
+        ops::install_device_route_profile(
+            std::make_shared<const ops::DeviceRouteProfile>(work.bf16_defaults));
+    }
+    for (const auto& [n, k] : work.bf16) {
+        if (k % 8 || n % 8 || n < 128 || k < 128 || std::size_t(n) * k > (96ULL << 20)) {
+            continue;
+        }
+        const int maximum = std::min(work.chunk, 2048);
+        if (maximum < 17 || n > 32768 || k > 32768) { continue; }
+        for (const bool fp32 : {false, true}) {
+            if (options.expired()) { return; }
+            const std::string shape = std::string(fp32 ? "fp32/" : "bf16/") +
+                                      std::to_string(n) + "x" + std::to_string(k);
+            const auto small = "bf16_product/" + shape;
+            const auto wide = "bf16_projection/" + shape + "/" + std::to_string(n) +
+                              "/m" + std::to_string(maximum);
+            const bool product = small.starts_with(options.only) &&
+                                 work.needs_bf16_product(small, n, k, fp32);
+            const bool lt = wide.starts_with(options.only) &&
+                            work.needs_bf16_projection(wide, maximum);
+            if (!product && !lt) { continue; }
+            // Give the reference the same split-K scratch as the production Linear call.
+            std::unique_ptr<DeviceArena> arena;
+            if (!fp32) {
+                auto bytes = product ? ops::detail::bf16_lt::split_workspace_bytes(
+                                           n, k, 17, std::min(maximum, 64)) : 0;
+                if (lt) {
+                    bytes = std::max(bytes, ops::detail::bf16_lt::split_workspace_bytes(
+                                               n, k, maximum, maximum));
+                }
+                if (bytes) { arena = std::make_unique<DeviceArena>(bytes); }
+            }
+            DeviceBuffer matrix = bf16_buffer(std::size_t(n) * k);
+            DeviceBuffer inputs = bf16_buffer(std::size_t(k) * maximum);
+            DeviceBuffer outputs(std::size_t(n) * maximum * (fp32 ? 4 : 2));
+            Weight w{};
+            w.qdata = matrix.p;
+            w.n = n;
+            w.k = k;
+            w.qtype = QType::BF16;
+            auto run = [&](int t, cudaStream_t stream) {
+                Tensor input(inputs.p, DType::BF16, {k, t});
+                Tensor output(outputs.p, fp32 ? DType::FP32 : DType::BF16, {n, t});
+                ops::detail::bf16_dispatch(input, w, output, ops::LinearPolicy::A16Only,
+                                           arena.get(), stream);
+            };
+            auto result = [&](int t) { return std::pair{outputs.p, std::size_t(n) * t}; };
+            if (product) {
+                std::vector<int> widths;
+                for (int t : {17, 24, 32, 48}) {
+                    if (t < maximum) { widths.push_back(t); }
+                }
+                widths.push_back(std::min(64, maximum));
+                Family f{small, widths, run, result, {}, fp32, !fp32};
+                // On Turing the compiled crossover is 64. On Ampere and later it is 17.
+                f.candidates = ops::turing_shapes_here() ? std::vector<std::string>{"gemm", "gemv"}
+                                                         : std::vector<std::string>{"gemv"};
+                auto bands = sweep(f, timer, options);
+                if (!bands.empty()) { profile.routes[small] = std::move(bands); }
+            }
+            if (lt && !options.expired()) {
+                Family f{wide, {maximum}, run, result, {}, fp32, !fp32};
+                f.candidates = ops::detail::bf16_lt::projection_candidates(
+                    maximum, n, k, fp32 ? CUDA_R_32F : CUDA_R_16BF);
+                const bool builtin = work.bf16_plans.contains(wide);
+                if (builtin) {
+                    // Forcing the exact key also bypasses the built-in split.
+                    f.candidates.insert(f.candidates.begin(), "gemm");
+                }
+                if (f.candidates.empty()) {
+                    profile.routes[wide] = {{maximum, ""}};
+                    continue;
+                }
+                auto bands = sweep(f, timer, options);
+                if (bands.empty()) { continue; }
+                if (builtin && bands.front().schedule.empty()) { bands.front().schedule = "builtin"; }
+                profile.routes[wide] = std::move(bands);
+            }
+        }
+    }
+}
+
 } // namespace
 
 ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& options) {
@@ -3297,7 +3515,7 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
     ops::DeviceRouteProfile profile;
     int device = 0;
     CUDA_CHECK(cudaGetDevice(&device));
-    ops::install_device_route_profile(device, nullptr);
+    ops::DeviceRouteScope trial;
     cudaDeviceProp properties{};
     CUDA_CHECK(cudaGetDeviceProperties(&properties, device));
     profile.multiprocessors = properties.multiProcessorCount;
@@ -3309,6 +3527,36 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
     const bool projections = !ops::current_device_pre_turing();
     const bool gguf_only   = options.only.rfind("gguf_", 0) == 0;
     const bool attention   = projections && options.attention && !gguf_only;
+    if (options.startup) {
+        const auto& work = *options.startup;
+        if (attention && work.kv_heads > 0 && !options.expired()) {
+            calibrate_attention(profile, timer, options, work.storage, ops::detail::pv_coding_name(work.storage));
+        }
+        if (!ops::turing_shapes_here() && projections && !work.nvfp4.empty()) {
+            calibrate_nvfp4_general(profile, timer, options);
+        }
+        if (!work.fp8.empty()) { calibrate_fp8_tiles(profile, timer, options); }
+        if (!work.bf16.empty()) { calibrate_bf16_products(profile, timer, options, work); }
+        for (const auto& format : work.gguf) {
+            if (options.expired()) { break; }
+            CalibrationOptions one = options;
+            one.only = "gguf_vector/" + format;
+            if (work.needs(one.only)) {
+                calibrate_gguf_vector(profile, timer, one, ops::current_device_compute_capability() < 90);
+            }
+        }
+        profile.origin = "startup calibration";
+        return profile;
+    }
+    if (options.only.empty() || options.only.starts_with("fp8_a8")) {
+        calibrate_fp8_tiles(profile, timer, options);
+    }
+    if (options.only.empty() || options.only.starts_with("bf16_")) {
+        StartupWork work;
+        work.bf16 = {{256, 5120}, {1664, 6656}, {3072, 3072}, {12288, 3072}, {3072, 12288},
+                     {3456, 1152}, {8608, 1152}, {6656, 4096}};
+        calibrate_bf16_products(profile, timer, options, work);
+    }
     if (projections && options.ternary && !gguf_only) {
         calibrate_ternary(profile, timer, options);
     }

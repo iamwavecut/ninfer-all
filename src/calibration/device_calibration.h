@@ -11,8 +11,12 @@
 // only where it is faster by more than `margin`, so a profile records measured wins rather than
 // noise. Where one key steers several products of a model, their summed time decides.
 
+#include "ninfer/kv_cache_storage.h"
 #include "ops/common/device_route.h"
 
+#include <chrono>
+#include <map>
+#include <set>
 #include <cmath>
 #include <cstddef>
 #include <functional>
@@ -21,7 +25,32 @@
 
 namespace ninfer::calibration {
 
+struct StartupWork {
+    using Shapes = std::set<std::pair<int, int>>;
+    Shapes fp8, nvfp4, bf16;
+    ops::DeviceRouteProfile bf16_defaults;
+    std::set<std::string, std::less<>> bf16_plans;
+    std::set<std::string> gguf;
+    KvCacheStorage storage = KvCacheStorage::BFloat16;
+    int query_heads = 0, kv_heads = 0;
+    int chunk = 2048;
+    // The local layer alone can suppress a hardware-sensitive check.
+    std::map<std::string, int, std::less<>> covered;
+
+    [[nodiscard]] bool needs(std::string_view key, int width = 1) const {
+        const auto it = covered.find(key);
+        return it == covered.end() || it->second < width;
+    }
+    [[nodiscard]] bool needs_bf16_projection(std::string_view key, int width) const;
+    [[nodiscard]] bool needs_bf16_product(std::string_view key, int n, int k, bool fp32) const;
+};
+
 struct CalibrationOptions {
+    const StartupWork* startup = nullptr;
+    std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+    [[nodiscard]] bool expired() const {
+        return startup && std::chrono::steady_clock::now() >= deadline;
+    }
     bool ternary   = true; // T2G128 projections (Ternary Bonsai 2)
     bool groupwise = true; // Q4/Q5 fused projections and Q8 K-split tiles (groupwise-int, MTP)
     bool nvfp4     = true; // NVFP4 fused projections, and their switch onto the unified table

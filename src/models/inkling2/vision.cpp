@@ -8,6 +8,7 @@
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/softmax_attention.h"
 #include "ninfer/ops/weight_input.h"
+#include "ops/common/bf16_lt.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
 
@@ -221,6 +222,10 @@ void VisionTower::gemm(const __nv_bfloat16* x, int tokens, const Weight& w, floa
                                    ops::detail::row_bytes(w), w.k, nullptr, w.n, decoded, w.k,
                                    stream);
         rows = decoded;
+    }
+    if (ops::detail::bf16_lt::try_projection(x, rows, out, tokens, w.n, w.k, ldc, CUDA_R_32F,
+                                             stream)) {
+        return;
     }
     check_blas(cublasSetStream(blas_, stream), "cublasSetStream");
     const float alpha = 1.0f, beta = 0.0f;

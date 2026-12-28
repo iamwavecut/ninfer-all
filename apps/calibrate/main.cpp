@@ -1,11 +1,9 @@
-// ninfer-calibrate: measures this GPU's device route profile and stores it where ninfer-serve and
-// ninfer look for it (EngineOptions::device_profile). The engine calibrates an unknown device on
-// its own at first start; this tool refreshes a profile, writes it elsewhere, or prints it for the
-// compiled table.
+// Measure a full device profile or refresh the keys selected by --only.
 
 #include "calibration/device_calibration.h"
 #include "calibration/route_catalog.h"
 #include "core/device_launch.h"
+#include "core/gpu_telemetry.h"
 #include "core/io_priority.h"
 #include "product/launch_config/launch_config.h"
 #include "product/option_layers.h"
@@ -118,11 +116,18 @@ int main(int argc, char** argv) {
         if (!arguments.quiet) {
             options.log = [](const std::string& line) { std::fprintf(stderr, "%s\n", line.c_str()); };
         }
+        const auto rates = ninfer::probe_device_rates(false);
+        double limit = 0;
+        for (const auto& reading : ninfer::read_gpu_telemetry()) {
+            if (reading.device == device) { limit = reading.power_limit_watts.value_or(0); }
+        }
+        const auto tier = ninfer::ops::device_tier(device);
+        const auto env = ninfer::calibration::route_environment(tier, rates, limit);
         ninfer::runtime::DeviceProfileEntry entry =
             ninfer::runtime::calibrated_device_profile_entry(
                 ninfer::calibration::calibrate_device_routes(options),
                 ninfer::calibration::calibration_route_catalog_digest(
-                    ninfer::ops::device_tier(device), properties.major * 10 + properties.minor));
+                    tier, properties.major * 10 + properties.minor), env);
         entry.profile.hardware_class = ninfer::runtime::context_cost_hardware_class(
             properties.name, properties.major, properties.minor);
         entry.profile.origin = std::string("ninfer-calibrate on ") + properties.name;

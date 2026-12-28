@@ -3,6 +3,7 @@
 #include "core/device_launch.h"
 #include "core/qtype.h"
 #include "core/weight_view.h"
+#include "ops/common/bf16_lt.h"
 #include "ops/common/cublas_call.h"
 
 #include <cublas_v2.h>
@@ -990,12 +991,16 @@ void nvfp4_cublas_exact(const Tensor& x, const Weight& weight, std::int32_t firs
         CUDA_CHECK(cudaGetLastError());
         auto* to = static_cast<std::byte*>(out) +
                    static_cast<std::size_t>(row - first) * dtype_size(dtype);
-        const CublasCall blas(stream, {.scalars = CUBLAS_POINTER_MODE_DEVICE});
-        check_blas(cublasGemmEx(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, count, tokens, k, factor,
-                                slab, CUDA_R_16BF, k, x.data, CUDA_R_16BF, k, factor + 1, to,
-                                dtype == DType::FP32 ? CUDA_R_32F : CUDA_R_16BF, leading,
-                                CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-                   "cublasGemmEx");
+        const auto output = dtype == DType::FP32 ? CUDA_R_32F : CUDA_R_16BF;
+        if (!bf16_lt::try_projection(x.data, slab, to, tokens, count, k, leading, output, stream,
+                                     factor)) {
+            const CublasCall blas(stream, {.scalars = CUBLAS_POINTER_MODE_DEVICE});
+            check_blas(cublasGemmEx(blas.handle(), CUBLAS_OP_T, CUBLAS_OP_N, count, tokens, k,
+                                    factor, slab, CUDA_R_16BF, k, x.data, CUDA_R_16BF, k,
+                                    factor + 1, to, output, leading, CUBLAS_COMPUTE_32F,
+                                    CUBLAS_GEMM_DEFAULT),
+                       "cublasGemmEx");
+        }
         row += count;
     }
 }
