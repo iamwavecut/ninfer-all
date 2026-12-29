@@ -5086,7 +5086,7 @@
         "w4_cublas/linear_add/5120x6144/a8": [[256, ""], [384, "on"], [2048, ""]],
         "w4_cublas/q4_q5_gdn_input/a8": [[384, ""], [512, "off"], [2048, ""]]
     }},
-    {"hardware_class": "nvidia-rtx-6000-ada-generation-sm89", "multiprocessors": 142, "origin": "built in: RTX 6000 Ada Generation at 300 W, 2026-11-23; ternary small-T 33-64 columns at 300 W, 2026-11-28; two full calibrations with CUDA 13.4 at 300 W, 2026-12-24; gguf_moe_columns, gguf_vector, moe_stq_rows, nvfp4_cublas_int8, unified keys at 300 W, 2026-12-27", "template": "sm89-full",
+    {"hardware_class": "nvidia-rtx-6000-ada-generation-sm89", "multiprocessors": 142, "origin": "built in: RTX 6000 Ada Generation at 300 W, 2026-11-23; ternary small-T 33-64 columns at 300 W, 2026-11-28; two full calibrations with CUDA 13.4 at 300 W, 2026-12-24; gguf_moe_columns, gguf_vector, moe_stq_rows, nvfp4_cublas_int8, unified keys at 300 W, 2026-12-27; moe_tcq_rows at 300 W, 2026-12-29", "template": "sm89-full",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[65536, "16x1x32"], [1048576, ""]],
         "attn_i8_small/h24/int8/w2": [[65536, "16x1x32"], [1048576, "4x2x32e"]],
@@ -5179,6 +5179,7 @@
         "gguf_vector_fused/q8_0": [[6, ""], [8, "aligned_w1"]],
         "moe_dense_rows/mxfp8": [[512, ""], [2048, "simt"], [16384, ""]],
         "moe_route/bf16/2560": [[5, ""], [6, "two_columns"], [7, ""], [8, "two_columns"]],
+        "moe_tcq_rows": [[16, ""], [32, "simt"], [64, ""], [128, "simt"], [2048, ""], [4096, "mma"], [16384, ""]],
         "nvfp4_cublas/6656x19968": [[512, ""], [1024, "bf16"], [2048, ""], [4096, "bf16"]],
         "nvfp4_cublas/8704x6656": [[2048, ""], [4096, "bf16"]],
         "nvfp4_cublas_int8/39936x6656": [[600, ""], [2048, "on"], [4096, ""]],
