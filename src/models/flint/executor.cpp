@@ -2,6 +2,7 @@
 
 #include "core/decode_graph.h"
 #include "core/device_buffer.h"
+#include "models/kv_prompt_staging.h"
 #include "models/kv_row_transforms.h"
 #include <climits>
 #include "core/device_wait.h"
@@ -212,11 +213,11 @@ struct Executor::Impl {
         global_slots = 0, window = 0;
     // A prompt chunk's sliding-window attention needs the window before it and the chunk itself:
     // a ring of prefill_ring slots that every sequence's chunks share, one block at a time
-    // (staging_k/v), while each sequence keeps only its last `ring` (the window) positions.
+    // (staging.k/v), while each sequence keeps only its last `ring` (the window) positions.
     int prefill_ring = 0;
     // The most drafts a verification takes per sequence: the drafter's or a context lookup's.
     std::uint32_t verify_drafts = 0;
-    DeviceBuffer staging_k, staging_v;
+    models::KvPromptStaging staging;
     KvRowTransforms row_transforms;
     KvArea mask_full; // a prompt chunk's full-attention mask, [rows][full_slots]
     // The full blocks' KV storage. A quantized one's prompt chunk attends over F16 rows: one
@@ -408,6 +409,8 @@ struct Executor::Impl {
         const int sequences = int(options.sequences);
         kv_bytes += row_transforms.prepare(options.kv_transforms, sequences, kv_heads);
         const std::size_t row_f16 = std::size_t(head_dim) * sizeof(__half);
+        const auto stage_bytes    = models::KvPromptStaging::plane_bytes(
+            prefill_ring, kv.quantized() && !growing ? global_slots : 0, kv_heads, row_f16);
         if (kv.sealed()) {
             sealed = models::SealedSequences(kv.storage, geometry(), sequences, global_slots);
         }
@@ -439,9 +442,11 @@ struct Executor::Impl {
                               std::size_t(sequences);
                 }
             }
-            needed += std::size_t(prefill_ring) * 2 * kv_heads * row_f16;
+            needed += 2 * stage_bytes;
             if (!kv.sealed()) { needed += std::size_t(options.prefill_chunk) * global_slots * 2; }
-            if (kv.quantized()) { needed += std::size_t(global_slots) * kv_heads * f16_row; }
+            if (kv.quantized() && growing) {
+                needed += std::size_t(global_slots) * kv_heads * f16_row;
+            }
             if (options.dspine) {
                 needed += dspine::Runtime::planned_bytes(*model.dspine(), DType::FP32,
                                                          spine_options());
@@ -650,17 +655,13 @@ struct Executor::Impl {
             layers.push_back(std::move(p));
         }
         {
-            const std::size_t staging = std::size_t(prefill_ring) * kv_heads * row_f16;
-            staging_k = DeviceBuffer(staging);
-            staging_v = DeviceBuffer(staging);
-            staging_k.fill(0);
-            staging_v.fill(0);
-            kv_bytes += 2 * staging;
+            staging.allocate(stage_bytes);
+            kv_bytes += 2 * stage_bytes;
             if (!kv.sealed()) {
                 mask_full = KvArea(1, 1, std::size_t(options.prefill_chunk) * global_slots * 2,
                                    std::size_t(options.prefill_chunk) * 2, growing, device_id);
             }
-            if (kv.quantized()) {
+            if (kv.quantized() && growing) {
                 for (KvArea* area : {&full_stage_k, &full_stage_v}) {
                     *area = KvArea(1, kv_heads, std::size_t(global_slots) * row_f16, row_f16,
                                    growing, device_id);
@@ -705,7 +706,7 @@ struct Executor::Impl {
             for (KvArea* area : full_areas(p)) { sequence_areas.push_back(area); }
         }
         if (!kv.sealed()) { chunk_areas.push_back(&mask_full); }
-        if (kv.quantized()) {
+        if (kv.quantized() && growing) {
             chunk_areas.push_back(&full_stage_k);
             chunk_areas.push_back(&full_stage_v);
         }
@@ -2730,10 +2731,12 @@ struct Executor::Impl {
             // into its planes.
             const std::int64_t seq_offset =
                 quantized ? 0 : std::int64_t(pc.sequence) * p.seq_stride;
-            const __half* full_k = quantized ? static_cast<const __half*>(full_stage_k.p)
-                                             : static_cast<const __half*>(p.k.p) + seq_offset;
-            const __half* full_v = quantized ? static_cast<const __half*>(full_stage_v.p)
-                                             : static_cast<const __half*>(p.v.p) + seq_offset;
+            const __half* full_k =
+                quantized ? static_cast<const __half*>(growing ? full_stage_k.p : staging.k.p)
+                          : static_cast<const __half*>(p.k.p) + seq_offset;
+            const __half* full_v =
+                quantized ? static_cast<const __half*>(growing ? full_stage_v.p : staging.v.p)
+                          : static_cast<const __half*>(p.v.p) + seq_offset;
             if (seals) {
                 const std::int64_t kv_floats = std::int64_t(kv_heads) * head_dim;
                 __half* k                    = sealed_rows + std::int64_t(pc.row) * kv_floats;
@@ -2755,8 +2758,8 @@ struct Executor::Impl {
             if (!p.full) {
                 keep.src_k           = static_cast<const __half*>(p.k.p) + seq_offset;
                 keep.src_v           = static_cast<const __half*>(p.v.p) + seq_offset;
-                keep.dst_k           = static_cast<__half*>(staging_k.p);
-                keep.dst_v           = static_cast<__half*>(staging_v.p);
+                keep.dst_k           = static_cast<__half*>(staging.k.p);
+                keep.dst_v           = static_cast<__half*>(staging.v.p);
                 keep.src_head_stride = p.head_stride;
                 keep.dst_head_stride = stage_stride;
                 keep.src_ring        = p.ring;
@@ -2764,8 +2767,8 @@ struct Executor::Impl {
                 keep.begin           = std::max(0, first - window);
                 keep.end             = first;
                 kernels::ring_copy(keep, stream);
-                qa.k_cache     = static_cast<__half*>(staging_k.p);
-                qa.v_cache     = static_cast<__half*>(staging_v.p);
+                qa.k_cache     = static_cast<__half*>(staging.k.p);
+                qa.v_cache     = static_cast<__half*>(staging.v.p);
                 qa.head_stride = stage_stride;
                 qa.ring        = prefill_ring;
             } else {
@@ -2810,8 +2813,8 @@ struct Executor::Impl {
             fa.tokens         = pc.t;
             fa.q              = piece_q;
             fa.q_token_stride = q_floats;
-            fa.k = p.full ? full_k : static_cast<const __half*>(staging_k.p);
-            fa.v = p.full ? full_v : static_cast<const __half*>(staging_v.p);
+            fa.k               = p.full ? full_k : static_cast<const __half*>(staging.k.p);
+            fa.v               = p.full ? full_v : static_cast<const __half*>(staging.v.p);
             fa.row_bytes  = std::int64_t(head_dim) * 2;
             fa.head_bytes = (p.full ? p.head_stride : stage_stride) * 2;
             fa.slots      = p.full ? pc.full_slots : prefill_ring;
@@ -2833,8 +2836,8 @@ struct Executor::Impl {
                 kernels::RingCopyArgs back = keep;
                 std::swap(back.src_head_stride, back.dst_head_stride);
                 std::swap(back.src_ring, back.dst_ring);
-                back.src_k = static_cast<const __half*>(staging_k.p);
-                back.src_v = static_cast<const __half*>(staging_v.p);
+                back.src_k = static_cast<const __half*>(staging.k.p);
+                back.src_v = static_cast<const __half*>(staging.v.p);
                 back.dst_k = static_cast<__half*>(p.k.p) + seq_offset;
                 back.dst_v = static_cast<__half*>(p.v.p) + seq_offset;
                 back.begin = std::max(0, kept - window);

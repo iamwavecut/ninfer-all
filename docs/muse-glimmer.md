@@ -99,7 +99,8 @@ tokens (`configs/muse-glimmer.ini`) 1.90 GiB, and `--kv-dtype sk4v4` at 131,072 
   the first rows. A card whose L2 cache is under 16 MiB, such as the RTX 3090, reads nothing ahead.
 - **KV cache.** The sliding blocks keep a ring of their window, a round's drafts and 64 positions
   more per sequence in F16. The full-attention blocks keep every position in F16 or in a `--kv-dtype` format
-  ([below](#kv-cache)).
+  ([below](#kv-cache)). Full and sliding layers use the same fixed F16 prompt buffers in stream order.
+  The larger of the two spans determines their size.
 - **Requests.** One to 64 concurrent sequences (`--max-concurrency`), prompt chunks of 2,048
   tokens (1,024 or 512 on a card without room for them; `--prefill-chunk` up to 4,096), prefix reuse
   across turns and requests, shared prompt passes of several sequences, branched reads for
