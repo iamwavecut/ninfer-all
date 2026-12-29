@@ -46,6 +46,7 @@ struct Catalog {
     std::map<string, Option> options;
     Strings groups;
     Json models, labels, routes, companions;
+    Strings license;
     void setModels(Json);
     Json item(const string&) const;
     Json related(const Json&) const;
@@ -70,7 +71,7 @@ struct Profile {
 struct State {
     fs::path root, server;
     string active = "Default", theme = "system", language = "system", close = "ask";
-    bool hidden = false, daily = true;
+    bool hidden = false, daily = true, neutral = false;
     Args digests;
     std::map<string, Profile> profiles;
     Profile draft;

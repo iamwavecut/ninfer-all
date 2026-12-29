@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <iostream>
 #include <cmath>
+#include <exception>
+#include <utility>
 
 namespace desktop {
 namespace {
@@ -12,6 +14,65 @@ struct Host {
     ~Host() {
         SDL_DestroyWindow(window);
         SDL_Quit();
+    }
+};
+
+// Cocoa and Windows enter a nested native loop while dragging the frame.
+// SDL sends live expose events there, before WaitEventTimeout can return.
+struct WindowFrames {
+    SDL_Window* window;
+    SDL_WindowID id;
+    App& app;
+    Display& display;
+    bool pumping        = false;
+    unsigned liveFrames = 0;
+    std::exception_ptr failure;
+
+    WindowFrames(SDL_Window* win, App& a, Display& d)
+        : window(win), id(SDL_GetWindowID(win)), app(a), display(d) {
+        require(SDL_AddEventWatch(onEvent, this), SDL_GetError());
+    }
+
+    ~WindowFrames() { SDL_RemoveEventWatch(onEvent, this); }
+
+    WindowFrames(const WindowFrames&)            = delete;
+    WindowFrames& operator=(const WindowFrames&) = delete;
+
+    bool draw(const string& file = {}) {
+        int w, h;
+        if (!SDL_GetWindowSizeInPixels(window, &w, &h)) return false;
+        auto dpi = SDL_GetWindowDisplayScale(window);
+        if (w <= 0 || h <= 0 || dpi <= 0) return false;
+        app.render(w / dpi, h / dpi);
+        bool shown = display.present(app.scene, dpi, file);
+        if (!shown) app.dirty = true;
+        return shown;
+    }
+
+    static bool SDLCALL onEvent(void* context, SDL_Event* event) noexcept {
+        if (event->type != SDL_EVENT_WINDOW_EXPOSED || event->window.data1 != 1 ||
+            !SDL_IsMainThread())
+            return true;
+        auto& self = *static_cast<WindowFrames*>(context);
+        if (!self.pumping || self.failure || event->window.windowID != self.id ||
+            SDL_GetWindowFlags(self.window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))
+            return true;
+        // Never run input dispatch, server control or a second frame reentrantly.
+        self.pumping = false;
+        try {
+            if (self.draw()) ++self.liveFrames;
+        } catch (...) { self.failure = std::current_exception(); }
+        self.pumping = true;
+        return true;
+    }
+
+    template <class Pump>
+    bool pump(Pump fn) {
+        pumping              = true;
+        const bool available = fn();
+        pumping              = false;
+        if (failure) std::rethrow_exception(std::exchange(failure, {}));
+        return available;
     }
 };
 
@@ -73,16 +134,8 @@ int run(int argc, char** argv) {
     app.theme();
     if (!app.state.hidden || !app.tray || !pictures.empty()) SDL_ShowWindow(window);
     Display display(window, !cpu);
-    auto draw = [&](string file = {}) {
-        int w, h;
-        SDL_GetWindowSizeInPixels(window, &w, &h);
-        auto dpi = SDL_GetWindowDisplayScale(window);
-        if (w <= 0 || h <= 0 || dpi <= 0) return false;
-        app.render(w / dpi, h / dpi);
-        bool shown = display.present(app.scene, dpi, file);
-        if (!shown) app.dirty = true;
-        return shown;
-    };
+    WindowFrames presenter(window, app, display);
+    auto draw = [&](const string& file = {}) { return presenter.draw(file); };
     if (!pictures.empty()) {
         fs::create_directories(path(pictures));
         for (int i = 0; i < 8; i++) {
@@ -97,11 +150,48 @@ int run(int argc, char** argv) {
             std::cout << name << " " << app.scene.items.size() << " commands\n";
         };
         shot(gpu ? "cui" : "cpui");
+        auto resize = [&] {
+            int initialWidth, initialHeight;
+            SDL_GetWindowSize(window, &initialWidth, &initialHeight);
+            const auto before = presenter.liveFrames;
+            int lastWidth = 0, distinct = 0;
+            for (int step : {3, 2, 1, 0}) {
+                require(SDL_SetWindowSize(window, std::max(1020, initialWidth - 60 * step),
+                                          std::max(660, initialHeight - 36 * step)),
+                        SDL_GetError());
+                SDL_SyncWindow(window);
+                SDL_PumpEvents();
+                SDL_Event expose{};
+                expose.type            = SDL_EVENT_WINDOW_EXPOSED;
+                expose.window.windowID = SDL_GetWindowID(window);
+                expose.window.data1    = 1;
+                // Do not drain the queue. Each frame must be visible inside the pump.
+                require(presenter.pump([&] { return SDL_PushEvent(&expose); }), SDL_GetError());
+                int pw, ph;
+                SDL_GetWindowSizeInPixels(window, &pw, &ph);
+                float scale = SDL_GetWindowDisplayScale(window);
+                require(std::abs(app.w * scale - pw) < 1 && std::abs(app.h * scale - ph) < 1,
+                        "Layout did not follow live window dimensions");
+                if (pw != lastWidth) ++distinct;
+                lastWidth = pw;
+            }
+            std::cout << "Live resize: " << presenter.liveFrames - before << " frames, " << distinct
+                      << " distinct widths\n";
+            require(presenter.liveFrames - before == 4, "Deferred live resize");
+        };
+        resize();
         app.expert                                = true;
         app.state.draft.values["max-concurrency"] = "8";
         app.state.draft.values["vision"]          = "on";
         app.state.draft.values["expert-direct"]   = "auto";
         shot("expert");
+        if (gpu) {
+            app.nav(6);
+            shot("settings-gpu");
+            app.openSheet(App::Sheet::None);
+            app.nav(7);
+            shot("about-gpu");
+        }
         app.nav(2);
         require(draw(), "Cannot present model catalog");
         SDL_Event swipe{};
@@ -147,14 +237,20 @@ int run(int argc, char** argv) {
         accept.key.key = SDLK_RETURN;
         app.event(accept);
         require(app.state.draft.values.at("port") == "9444", "Input lost");
+        if (gpu) resize();
         app.nav(1);
         shot("changes");
         app.nav(4);
         shot("diagnostics");
         app.nav(7);
         shot("about");
+        app.openSheet(App::Sheet::License);
+        shot("license");
+        app.openSheet(App::Sheet::None);
+        app.nav(0);
         app.nav(6);
         shot("settings");
+        app.openSheet(App::Sheet::None);
         app.nav(2);
         shot("catalog");
         SDL_Event wheel{};
@@ -194,12 +290,14 @@ int run(int argc, char** argv) {
     while (!app.quit) {
         SDL_Event event{};
         try {
-            if (SDL_WaitEventTimeout(&event, app.animating ? 7 : app.dirty ? 16 : 100)) {
+            if (presenter.pump([&] {
+                    return SDL_WaitEventTimeout(&event, app.animating ? 7 : app.dirty ? 16 : 100);
+                })) {
                 do {
                     app.event(event);
                     if (event.type != SDL_EVENT_MOUSE_MOTION && event.type != SDL_EVENT_MOUSE_WHEEL)
                         break;
-                } while (SDL_PollEvent(&event));
+                } while (presenter.pump([&] { return SDL_PollEvent(&event); }));
             }
             app.scrollFrame();
             app.tick();

@@ -52,6 +52,16 @@ struct App {
                      Action callback, bool primary = false, bool flat = false);
 
 
+    enum class Sheet { None, Settings, License };
+    Sheet sheet      = Sheet::None;
+    float pageScroll = 0, thumbX = 0;
+    int pressed = -1;
+    string selectedVersion;
+    void openSheet(Sheet next);
+    void panel();
+    void scrollbar(float edge);
+    void logo(float x, float y, float height);
+    bool hover(float x, float pos, float width, float height) const;
     void scrollFrame();
     int catalogTab = 0;
     string baseModel;
@@ -59,6 +69,7 @@ struct App {
     void configure(const Json& item);
     void changeModel(string model);
 
+    string region, decimal = ".", thousands = ",";
     string locale, query, group, editKey, input, version, notice, modal;
     uint64_t noticeEnd = 0;
     bool expert = false, quit = false, dirty = true, selectAll = false;
@@ -97,7 +108,7 @@ struct App {
     void profiles();
     void about();
     void options();
-    void row(const Option& option);
+    void row(const Option& option, bool first = false, bool last = false);
     void heading(const string& label);
     void line(string label, string detail, string action, Action click, bool primary = false);
     void dock();

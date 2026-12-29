@@ -31,6 +31,7 @@ Catalog::Catalog() {
     }
     companions = std::move(all.at("companions"));
     setModels(std::move(all.at("models")));
+    license = split(all.at("license"), '\n');
     labels = std::move(all.at("labels"));
     routes = std::move(all.at("routes"));
 }
@@ -171,6 +172,7 @@ State::State(fs::path folder) : root(std::move(folder)) {
     close    = doc.value("close", "ask");
     hidden   = doc.value("hidden", false);
     daily    = doc.value("daily", true);
+    neutral  = doc.value("neutral", false);
     digests  = doc.value("digests", Args{});
     load(doc.at("active"));
 }
@@ -180,6 +182,7 @@ void State::save() const {
                        {"language", language}, {"server", utf8(server)}, {"close", close},
                        {"hidden", hidden},     {"daily", daily}};
     data["digests"] = digests;
+    data["neutral"] = neutral;
     for (auto& [name, p] : profiles) {
         auto args = p.values;
         args.erase("api-key");

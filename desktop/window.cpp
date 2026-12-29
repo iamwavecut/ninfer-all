@@ -34,9 +34,9 @@ void SDLCALL selected(void* data, const char* const* files, int) {
 void Palette::apply(bool d, Appearance a) {
     back   = d ? 0x14171c : 0xf5f6f8;
     side   = d ? 0x191e25 : 0xeef2f7;
-    panel  = d ? 0x23282f : 0xffffff;
+    panel  = d ? 0x22272e : 0xffffff;
     well   = d ? 0x171b20 : 0xeff2f5;
-    raised = d ? 0x363d47 : 0xffffff;
+    raised = d ? 0x353c46 : 0xe9edf2;
     text   = d ? 0xf0f3f8 : 0x192331;
     muted  = d ? 0xb7bfca : 0x526170;
     edge   = d ? 0x11151c : 0xd9e0e9;
@@ -56,6 +56,19 @@ void Palette::apply(bool d, Appearance a) {
 
 App::App(SDL_Window* win, fs::path folder)
     : window(win), state(std::move(folder)), system(appearance(win)), locale(preferred_language()) {
+    int count    = 0;
+    auto locales = SDL_GetPreferredLocales(&count);
+    region       = count ? locales[0]->language : locale;
+    if (count && locales[0]->country) region += "-" + string(locales[0]->country);
+    SDL_free(locales);
+    auto lang = region.substr(0, 2);
+    if (lang == "ru" || lang == "fr" || lang == "pl" || lang == "uk") {
+        thousands = " ";
+        decimal   = ",";
+    } else if (lang == "de" || lang == "es" || lang == "pt" || lang == "it") {
+        thousands = ".";
+        decimal   = ",";
+    }
     fileEvent = SDL_RegisterEvents(1);
     theme();
     newTray();
@@ -95,7 +108,9 @@ void App::theme() {
     auto lang                  = state.language == "system" ? locale : state.language;
     auto it                    = std::find(langs.begin(), langs.end(), lang);
     language                   = it == langs.end() ? 1 : int(it - langs.begin());
-    p.apply(dark(), system);
+    auto style                 = system;
+    if (state.neutral && !style.contrast) style.accent = dark() ? 0xb9c3cf : 0x455362;
+    p.apply(dark(), style);
     title_theme(window, dark());
     dirty = true;
 }
@@ -108,11 +123,8 @@ string App::t(const string& key) const {
 }
 
 string App::number(uint64_t value) const {
-    auto n           = std::to_string(value);
-    string separator = language == 0 || language == 4                    ? " "
-                       : language == 2 || language == 3 || language == 5 ? "."
-                                                                         : ",";
-    for (int i = int(n.size()) - 3; i > 0; i -= 3) n.insert(i, separator);
+    auto n = std::to_string(value);
+    for (int i = int(n.size()) - 3; i > 0; i -= 3) n.insert(i, thousands);
     return n;
 }
 
@@ -264,59 +276,59 @@ void App::hit(float x, float pos, float width, float height, Action action, stri
         height   = end - pos;
         if (height <= 0) return;
     }
-    if (int(targets.size()) == focus) { scene.box(x, pos + height - 2, width, 2, p.link, 1); }
+    if (int(targets.size()) == focus)
+        scene.box(x + 6, pos + height - 3, std::min(28.f, width - 12), 2, p.link, 1);
     targets.push_back({x, pos, width, height, std::move(action), std::move(id)});
 }
 
+bool App::hover(float x, float pos, float width, float height) const {
+    return mx >= x && mx < x + width && my >= pos && my < pos + height;
+}
+
 void App::raised(float x, float y, float width, float height, Ink color, float radius) {
-    if (!system.contrast) {
-        if (height > 60) {
-            scene.shadow(x, y, width, height, radius, 18, 6, dark() ? .38f : .14f);
-            scene.shadow(x, y, width, height, radius, 4, 1, dark() ? .2f : .08f);
-        } else if (height <= 31) {
-            scene.shadow(x, y, width, height, radius, 2, 1, dark() ? .16f : .10f);
-        } else {
-            scene.shadow(x, y, width, height, radius, 4, 1.5f, dark() ? .20f : .11f);
-            scene.shadow(x, y, width, height, radius, 1, 0.5f, dark() ? .14f : .08f);
-        }
-    }
+    // Only floating surfaces cast a shadow. Inline controls use a change of fill.
+    if (!system.contrast && height > 60)
+        scene.shadow(x, y, width, height, radius, 22, 7, dark() ? .32f : .14f);
     scene.box(x, y, width, height, color, radius);
 }
 
 void App::button(float x, float pos, float width, string label, Action action, bool primary,
                  bool flat, float height) {
-    bool over = mx >= x && mx < x + width && my >= pos && my < pos + height;
-    if (!flat || primary)
-        raised(x, pos, width, height,
-               primary ? (over ? mix(p.accent, p.text, 9) : p.accent)
-               : over  ? mix(p.raised, p.text, 6)
-                       : p.raised);
-    else if (over)
-        scene.box(x, pos, width, height, p.tint, 7);
-    scene.text(x + 11, pos + (height - 17) / 2, width - 20, label,
-               primary ? p.onAccent
-               : flat  ? p.link
-                       : p.text,
-               13, true);
+    const bool over = hover(x, pos, width, height);
+    const bool down = over && pressed == int(targets.size());
+    auto fill       = primary ? p.accent : flat ? p.tint : p.raised;
+    if (!flat || primary || over)
+        scene.box(x, pos, width, height,
+                  mix(fill, primary ? p.onAccent : p.text,
+                      down   ? 12
+                      : over ? 5
+                             : 0),
+                  6);
+    auto ink    = primary ? p.onAccent : flat ? p.link : p.text;
+    auto offset = std::max(8.f, (width - textWidth(label, 13, true)) / 2);
+    scene.text(x + offset, pos + (height - 16) / 2 + down, width - offset - 5, label, ink, 13,
+               true);
     hit(x, pos, width, height, std::move(action), label);
 }
 
 void App::glyphButton(float x, float y, float width, const char* glyph, string label,
                       Action callback, bool primary, bool flat) {
+    const bool down = hover(x, y, width, 34) && pressed == int(targets.size());
     button(x, y, width, "", std::move(callback), primary, flat);
-    auto color = primary ? p.onAccent : flat ? p.link : p.text;
-    scene.icon(x + 11, y + 9, glyph, color, 15);
-    scene.text(x + 34, y + 9, width - 39, label, color, 13, true);
+    auto color   = primary ? p.onAccent : flat ? p.link : p.text;
+    float offset = std::max(8.f, (width - 23 - textWidth(label, 13, true)) / 2);
+    scene.icon(x + offset, y + 9 + down, glyph, color, 15);
+    scene.text(x + offset + 23, y + 9 + down, width - offset - 27, label, color, 13, true);
 }
 
 void App::segment(float x, float y, float width, string label, Action click, bool selected) {
-    bool hover = mx >= x && mx < x + width && my >= y && my < y + 31;
-    if (selected)
-        raised(x, y, width, 30, p.raised, 6);
-    else if (hover)
-        scene.box(x, y, width, 30, p.tint, 6);
-    scene.text(x + 10, y + 7, width - 12, label, selected ? p.link : p.muted, 13, true);
-    hit(x, y, width, 31, std::move(click));
+    const bool accent = inBody && page == 0 && expert;
+    if (selected || hover(x, y, width, 30))
+        scene.box(x, y, width, 30, selected ? (accent ? p.accent : p.raised) : p.tint, 5);
+    float offset = std::max(4.f, (width - textWidth(label, 13, true)) / 2);
+    scene.text(x + offset, y + 7, width - offset - 2, label,
+               selected ? (accent ? p.onAccent : p.link) : p.muted, 13, true);
+    hit(x, y, width, 30, std::move(click));
 }
 
 void App::toggle(float x, float pos, bool on, Action action) {
@@ -334,8 +346,6 @@ void App::toggle(float x, float pos, bool on, Action action) {
     }
     scene.box(x, pos, 42, size, mix(dark() ? 0x454e5a : 0xdce2e9, p.accent, int(100 * progress)),
               size / 2);
-    scene.shadow(x + (42 - size) * progress + pad, pos + pad, size - 2 * pad, size - 2 * pad,
-                 (size - 2 * pad) / 2, 2, 1, .16f);
     scene.box(x + (42 - size) * progress + pad, pos + pad, size - 2 * pad, size - 2 * pad,
               mix(dark() ? 0xffffff : 0x556171, p.onAccent, int(100 * progress)), size / 2);
     hit(x - 5, pos - 5, 56, size + 10, [this, x, pos, action] {
@@ -394,7 +404,7 @@ void App::popup() {
     int i = 0;
     for (auto& text : items) {
         float row = pos + 6 + i * 36;
-        if (mx >= menuX && mx < menuX + menuWidth && my >= row && my < row + 36)
+        if (focus == i + 1 || hover(menuX, row, menuWidth, 36))
             scene.box(menuX + 6, row, menuWidth - 12, 35, p.tint, 6);
         scene.text(menuX + 17, row + 9, menuWidth - 32, text, p.text, 14);
         hit(menuX + 6, row, menuWidth - 12, 36, [this, i] {
@@ -419,6 +429,83 @@ void App::prompt(string title, string value, string label, Action apply, Strings
     focus = -1;
     SDL_StartTextInput(window);
     dirty = true;
+}
+
+void App::openSheet(Sheet next) {
+    if (sheet == Sheet::None) pageScroll = scroll;
+    sheet = next;
+    focus = pressed = -1;
+    selectedVersion.clear();
+    menuItems.clear();
+    scroll = destination = next == Sheet::None ? pageScroll : 0;
+    dragging             = false;
+    transition           = SDL_GetTicks();
+    dirty                = true;
+}
+
+void App::scrollbar(float edge) {
+    thumbX = edge;
+    if (max_scroll <= 0) return;
+    auto track  = bottom - top;
+    thumbHeight = std::max(40.f, track * track / (max_scroll + track));
+    thumbTop    = top + (track - thumbHeight) * scroll / max_scroll;
+    bool over   = dragging || (mx > edge - 18 && mx <= edge);
+    scene.box(edge - (over ? 12 : 9), thumbTop, over ? 8 : 4, thumbHeight,
+              mix(p.panel, p.muted, over ? 82 : 50), 4);
+}
+
+void App::panel() {
+    const bool prefs       = sheet == Sheet::Settings;
+    const float width      = prefs ? 558 : 742;
+    constexpr float header = 64, footer = 68;
+    const float content = prefs ? 538 + (tray ? 65 : 0) : 570;
+    const float height  = std::min(h - 48, header + content + footer);
+    float x = std::round((w - width) / 2), pos = std::round((h - height) / 2);
+    targets.clear();
+    for (auto& item : scene.items) item.color = mix(item.color, 0x06090d, dark() ? 48 : 25);
+    raised(x, pos, width, height, p.panel, 14);
+    left   = x + 26;
+    right  = x + width - 26;
+    top    = pos + header;
+    bottom = pos + height - footer;
+    scene.text(left, pos + 21, width - 104, prefs ? t("Настройки") : "Apache License 2.0", p.text,
+               20, true);
+    auto closePanel = [this] { openSheet(Sheet::None); };
+    if (hover(right - 25, pos + 15, 36, 36)) scene.box(right - 25, pos + 15, 36, 36, p.tint, 6);
+    scene.icon(right - 16, pos + 24, CUI_ICON_X, p.muted, 18);
+    hit(right - 25, pos + 15, 36, 36, closePanel, "close-panel");
+    inBody = true;
+    scene.clip(top, bottom);
+    y = top - scroll;
+    if (prefs)
+        settings();
+    else {
+        for (auto& line : catalog.license) {
+            if (visible(20)) scene.text(left, y, right - left, line, p.text, 14);
+            y += line.empty() ? 12 : 21;
+        }
+    }
+    inBody = false;
+    scene.clip();
+    max_scroll = std::max(0.f, y + scroll - bottom);
+    scrollbar(x + width - 2);
+    const float fy = pos + height - 51;
+    if (prefs)
+        glyphButton(
+            right - 368, fy, 255, CUI_ICON_ROTATE_CCW, t("Вернуть тему и акцент ОС"),
+            [this] {
+                state.theme   = "system";
+                state.neutral = false;
+                theme();
+                state.save();
+            },
+            false, true);
+    else
+        glyphButton(
+            left, fy, 242, CUI_ICON_EXTERNAL_LINK, t("Лицензия на GitHub"),
+            [] { SDL_OpenURL("https://github.com/iamwavecut/ninfer-all/blob/master/LICENSE"); },
+            false, true);
+    button(right - 104, fy, 104, t("Готово"), closePanel, true);
 }
 
 void App::dialog() {
@@ -450,7 +537,6 @@ void App::dialog() {
                         modal == t("Обновить сервер");
     const auto iw     = width - 48 - (folder ? 117 : 0);
     scene.box(x + 24, lineY, iw, 40, p.well, 7);
-    scene.box(x + 26, lineY + 37, iw - 4, 2, p.accent);
     string shown = secret(editKey) ? string(input.size(), '*') : input;
     std::replace(shown.begin(), shown.end(), '\n', ';');
     if (selectAll && !shown.empty()) scene.box(x + 31, lineY + 6, iw - 14, 27, p.tint, 3);
@@ -537,24 +623,38 @@ void App::event(const SDL_Event& e) {
             return;
         }
         if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT) {
-            if (modal.empty() && menuItems.empty() && mx >= w - 18 && my >= thumbTop &&
-                my < thumbTop + thumbHeight && max_scroll > 0) {
+            if (modal.empty() && menuItems.empty() && mx >= thumbX - 18 && mx <= thumbX &&
+                my >= thumbTop && my < thumbTop + thumbHeight && max_scroll > 0) {
                 dragging    = true;
                 thumbOffset = my - thumbTop;
                 return;
             }
-            focus = -1;
+            focus = pressed = -1;
+            selectedVersion.clear();
             for (int i = int(targets.size()) - 1; i >= 0; i--) {
                 const auto& b = targets[i];
                 if (mx >= b.x && mx < b.x + b.w && my >= b.y && my < b.y + b.h) {
-                    invoke(i);
+                    pressed = i;
                     break;
                 }
             }
         }
-    } else if (e.type == SDL_EVENT_MOUSE_BUTTON_UP)
+    } else if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_LEFT) {
         dragging = false;
-    else if (e.type == SDL_EVENT_MOUSE_WHEEL && modal.empty()) {
+        int i    = pressed;
+        pressed  = -1;
+        if (i >= 0 && i < int(targets.size())) {
+            float factor  = SDL_GetWindowPixelDensity(window) / SDL_GetWindowDisplayScale(window);
+            mx            = e.button.x * factor;
+            my            = e.button.y * factor;
+            const auto& b = targets[i];
+            if (hover(b.x, b.y, b.w, b.h)) invoke(i);
+        }
+    } else if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+        dragging = false;
+        pressed  = -1;
+    } else if (e.type == SDL_EVENT_MOUSE_WHEEL && modal.empty()) {
+        pressed = -1;
         if (!menuItems.empty()) {
             menuItems.clear();
             return;
@@ -587,15 +687,26 @@ void App::event(const SDL_Event& e) {
                 input.clear();
                 editKey.clear();
                 SDL_StopTextInput(window);
+            } else if (sheet != Sheet::None) {
+                openSheet(Sheet::None);
             } else {
+                selectedVersion.clear();
                 query.clear();
                 group.clear();
                 scroll = destination = 0;
             }
             focus = -1;
-        } else if (key == SDLK_TAB && !targets.empty()) {
-            int n = int(targets.size());
-            focus = (focus + (e.key.mod & SDL_KMOD_SHIFT ? n - 1 : 1)) % n;
+        } else if (!targets.empty() &&
+                   (key == SDLK_TAB ||
+                    (!menuItems.empty() && (key == SDLK_UP || key == SDLK_DOWN)))) {
+            // The first popup target is its dismissible backdrop.
+            const int first = menuItems.empty() ? 0 : 1;
+            const int end   = int(targets.size());
+            const bool backwards =
+                key == SDLK_UP || (key == SDLK_TAB && (e.key.mod & SDL_KMOD_SHIFT));
+            if (end > first)
+                focus = backwards ? (focus <= first ? end - 1 : focus - 1)
+                                  : (focus < first || focus + 1 >= end ? first : focus + 1);
         } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER ||
                    (key == SDLK_SPACE && focus >= 0)) {
             if (e.key.repeat) return;
@@ -628,7 +739,9 @@ void App::event(const SDL_Event& e) {
                 }
                 selectAll = false;
             }
-        } else if (mod && key == SDLK_S)
+        } else if (mod && key == SDLK_C && !selectedVersion.empty())
+            SDL_SetClipboardText(selectedVersion.c_str());
+        else if (mod && key == SDLK_S && sheet == Sheet::None)
             state.store(state.active);
         else if (key == SDLK_PAGEDOWN || key == SDLK_PAGEUP)
             scrollTo(destination + (key == SDLK_PAGEDOWN ? 1 : -1) * (bottom - top - 50));

@@ -64,7 +64,7 @@ for line in (root / "scripts/model-catalog.txt").read_text(encoding="utf-8").spl
     if Path(file).name != file or not re.fullmatch("[a-f0-9]{64}", digest):
         raise ValueError(file)
     models.append([key, kind, repo, rev, file, int(size), digest, needs, config, title])
-resources = dict(options=options, models=models)
+resources = dict(options=options, models=models, license=(root / "LICENSE").read_text(encoding="utf-8"))
 for key in ["routes", "labels", "companions"]:
     resources[key] = json.loads((here / f"{key}.json").read_text(encoding="utf-8"))
 payload = json.dumps(resources, ensure_ascii=False, separators=(",", ":"))

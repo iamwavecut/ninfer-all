@@ -1582,5 +1582,176 @@
     "Descartar atualização",
     "取消更新",
     "更新を破棄"
+  ],
+  "Локальный сервер для языковых моделей": [
+    "Local server for language models",
+    "Lokaler Server für Sprachmodelle",
+    "Servidor local para modelos de lenguaje",
+    "Serveur local de modèles de langage",
+    "Servidor local para modelos de linguagem",
+    "本地语言模型服务器",
+    "言語モデル用ローカルサーバー"
+  ],
+  "Проект": [
+    "Project",
+    "Projekt",
+    "Proyecto",
+    "Projet",
+    "Projeto",
+    "项目",
+    "プロジェクト"
+  ],
+  "Автор и контакты": [
+    "Author and contact",
+    "Autor und Kontakt",
+    "Autor y contacto",
+    "Auteur et contact",
+    "Autor e contato",
+    "作者与联系方式",
+    "作者と連絡先"
+  ],
+  "Участники проекта": [
+    "Contributors",
+    "Mitwirkende",
+    "Colaboradores",
+    "Contributeurs",
+    "Colaboradores",
+    "贡献者",
+    "貢献者"
+  ],
+  "Лицензия": [
+    "License",
+    "Lizenz",
+    "Licencia",
+    "Licence",
+    "Licença",
+    "许可证",
+    "ライセンス"
+  ],
+  "Лицензия на GitHub": [
+    "License on GitHub",
+    "Lizenz auf GitHub",
+    "Licencia en GitHub",
+    "Licence sur GitHub",
+    "Licença no GitHub",
+    "GitHub 上的许可证",
+    "GitHub でライセンスを表示"
+  ],
+  "Запущен": [
+    "Running",
+    "Läuft",
+    "En ejecución",
+    "En marche",
+    "Em execução",
+    "运行中",
+    "実行中"
+  ],
+  "Остановлен": [
+    "Stopped",
+    "Gestoppt",
+    "Detenido",
+    "Arrêté",
+    "Parado",
+    "已停止",
+    "停止中"
+  ],
+  "Запускается": [
+    "Starting",
+    "Startet",
+    "Iniciando",
+    "Démarrage",
+    "Iniciando",
+    "正在启动",
+    "起動中"
+  ],
+  "Доступно обновление сервера": [
+    "Server update available",
+    "Serverupdate verfügbar",
+    "Actualización del servidor disponible",
+    "Mise à jour du serveur disponible",
+    "Atualização do servidor disponível",
+    "有可用的服务器更新",
+    "サーバーの更新があります"
+  ],
+  "Открыть обновления": [
+    "View updates",
+    "Updates öffnen",
+    "Ver actualizaciones",
+    "Voir les mises à jour",
+    "Ver atualizações",
+    "查看更新",
+    "更新を表示"
+  ],
+  "Вернуть тему и акцент ОС": [
+    "Restore system appearance",
+    "Systemdesign wiederherstellen",
+    "Restaurar tema del sistema",
+    "Rétablir le thème système",
+    "Restaurar tema do sistema",
+    "恢复系统外观",
+    "システムの外観に戻す"
+  ],
+  "Акцентный цвет": [
+    "Accent color",
+    "Akzentfarbe",
+    "Color de acento",
+    "Couleur d’accentuation",
+    "Cor de destaque",
+    "强调色",
+    "アクセントカラー"
+  ],
+  "Системный": [
+    "System",
+    "System",
+    "Del sistema",
+    "Système",
+    "Do sistema",
+    "系统",
+    "システム"
+  ],
+  "Без акцента": [
+    "Neutral",
+    "Neutral",
+    "Neutro",
+    "Neutre",
+    "Neutro",
+    "中性",
+    "ニュートラル"
+  ],
+  "Форматы ОС": [
+    "System formats",
+    "Systemformate",
+    "Formatos del sistema",
+    "Formats du système",
+    "Formatos do sistema",
+    "系统格式",
+    "システム書式"
+  ],
+  "Системный трей недоступен": [
+    "System tray unavailable",
+    "Infobereich nicht verfügbar",
+    "Bandeja del sistema no disponible",
+    "Zone de notification indisponible",
+    "Bandeja do sistema indisponível",
+    "系统托盘不可用",
+    "システムトレイは利用できません"
+  ],
+  "При работающем сервере всегда спрашивать перед выходом.": [
+    "Always ask before quitting while the server is running.",
+    "Bei laufendem Server vor dem Beenden immer nachfragen.",
+    "Preguntar antes de salir si el servidor está activo.",
+    "Demander confirmation avant de quitter si le serveur est actif.",
+    "Confirmar antes de sair se o servidor estiver ativo.",
+    "服务器运行时退出前始终询问。",
+    "サーバーの実行中は終了前に必ず確認します。"
+  ],
+  "Готово": [
+    "Done",
+    "Fertig",
+    "Listo",
+    "Terminé",
+    "Concluído",
+    "完成",
+    "完了"
   ]
 }
