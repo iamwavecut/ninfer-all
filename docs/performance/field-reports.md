@@ -9,6 +9,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 |---|---|---|---|---|
 | RTX 5070 Ti, 16 GB | Windows 11 | Qwen3.8-27B GSQ-RCO IQ3_S, Swift 1.5 IQ3_S | single requests to 104K tokens, against llama.cpp | [RTX 5070 Ti](#rtx-5070-ti-windows-11) |
 | RTX 5070 Ti, 16 GB | Windows | Ternary Bonsai 2.5 27B PQ2_0 | a 9,329-token prompt and a 9,962-token answer with MTP 3 in a 200,000-token window | [RTX 5070 Ti: Bonsai 2.5](#rtx-5070-ti-ternary-bonsai-25) |
+| RTX 5070 Ti and RTX 5060 Ti, 16 GB each | Windows 11 | Mistral 5 Nano MXFP4 | Server startup and generation with host experts and tensor parallelism | [Mistral 5 Nano](#mistral-5-nano-on-an-rtx-5070-ti-and-an-rtx-5060-ti) |
 | RTX 5070 Ti, 16 GB and RTX 3060, 12 GB | Windows | Qwen4-35B-A3B GSQ-RCO Q3_K | a 10,709-token prompt with the layers split 25 and 15, drafts off | [RTX 5070 Ti and RTX 3060](#qwen4-on-an-rtx-5070-ti-and-an-rtx-3060) |
 | RTX 5080, 16 GB | Windows 11, WSL2 | Qwen3.8-27B GSQ-RCO IQ3_S | single requests to 160K tokens, largest windows | [RTX 5080](#rtx-5080-wsl2) |
 | RTX 4090, 24 GB | Windows | Qwen4 Heretic V2 | draft heads in three coding tasks and two power limits | [RTX 4090 Qwen4](#rtx-4090-qwen4-heretic-v2) |
@@ -96,6 +97,28 @@ for the stock model (completion tokens over wall time).
 
 **Conversion without CUDA.** A PyTorch without CUDA converts with `--device cpu`; the converter's
 error message names the option.
+
+## Mistral 5 Nano on an RTX 5070 Ti and an RTX 5060 Ti
+
+kiennl [confirmed](https://github.com/iamwavecut/ninfer-all/issues/968#issuecomment-7957772064)
+that NInfer-all `2026-12-22.6` started on both GPUs and answered prompts with
+[NemoChonk Nano 95B A7B Preview MXFP4](https://huggingface.co/WaveCut/NemoChonk-Nano-95B-A7B-Preview-MXFP4-NInfer-all).
+The server selected the expert cache size and the amount of host memory to pin automatically.
+
+The [Windows 11 machine](https://github.com/iamwavecut/ninfer-all/issues/968) had a Ryzen 9 9950X
+and 128 GB of RAM. Both cards had 16 GB of VRAM and ran under WDDM. They had no peer access,
+so transfers between them went through host memory.
+
+[Run A](https://github.com/iamwavecut/ninfer-all/issues/968#issuecomment-7943292462) used these memory and device settings with the default Vision placement.
+
+```bat
+ninfer-serve.exe NemoChonk-Nano-95B-A7B-Preview-MXFP4-ninferall-v4.ninfer ^
+  --devices 0,1 --tensor-parallel --expert-residency host ^
+  --embedding-residency host --max-context 262144 --max-concurrency 1 ^
+  --vision --host-cache-mib 4096
+```
+
+The configured context limit was 262,144 tokens. The report gives no prompt length for this run.
 
 ## Qwen4 on an RTX 5070 Ti and an RTX 3060
 
