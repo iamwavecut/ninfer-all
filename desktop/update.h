@@ -23,7 +23,7 @@ public:
     void finish();
 };
 
-std::vector<std::pair<string,string>> archiveParts(const string& filename,const string& manifest);
+std::vector<std::pair<string,string>> archiveParts(const string& filename,const Args& hashes);
 void verify_package(const fs::path& folder);
 string releaseTag(const string& version);
 bool newerRelease(const string& version, const string& tag);

@@ -42,7 +42,6 @@ struct Option {
     bool repeat() const;
 };
 
-Json parse_catalog(const string& body);
 
 struct ModelLinks {
     string published, family;
@@ -70,6 +69,7 @@ struct Catalog {
     Strings groups;
     std::vector<size_t> newest;
     Json models, labels, companions;
+    string catalogDigest;
     std::vector<Route> routes;
     Strings license;
     void setModels(Json);

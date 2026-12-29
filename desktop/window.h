@@ -3,6 +3,7 @@
 #include "process.h"
 #include "devices.h"
 #include "update.h"
+#include "metadata.h"
 #include <functional>
 #include <chrono>
 
@@ -200,7 +201,18 @@ struct App {
     void acquire(const Json& files, bool select);
     void transfer(Json bundle, Action apply);
     void prepareModels(const fs::path& stage, const Json& bundle, Action apply);
-    std::future<Json> modelCheck;
+    struct Retry {
+        Json bundle;
+        Action apply;
+        fs::path stage;
+        size_t index = 0;
+        string error;
+    };
+    std::optional<Retry> retry;
+    void retrieve(Retry batch, string source = {});
+    void alternatives();
+    void restartTransfer(const string& source);
+    void cancelRetry();
     std::shared_ptr<Replacement> pending;
     fs::path previous;
     Profile restartProfile;
@@ -214,10 +226,13 @@ struct App {
     bool different(const Json& item) const;
     uint64_t nextProgress = 0, deadline = 0;
     string expectedModel;
-    void check();
-    Json release;
+    void check(bool force = true);
+    void useMetadata(Metadata data, bool startup = false);
+    Json release, desktopRelease;
+    string metadataStatus;
+    bool manualCheck=false;
     uint64_t nextCheck = 0;
-    std::future<Json> checking;
+    std::future<Metadata> checking;
     uint64_t nextTheme = 0;
 };
 } // namespace desktop

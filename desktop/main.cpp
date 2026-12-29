@@ -319,6 +319,7 @@ int run(int argc, char** argv) {
         shot("updates");
         return 0;
     }
+    app.check(false);
     while (!app.quit) {
         SDL_Event event{};
         try {

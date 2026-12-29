@@ -690,7 +690,7 @@ void App::settings() {
         state.save();
         if (state.daily) nextCheck = 0;
     };
-    scene.text(left, y, width - 60, t("Проверка версий"), p.text, 14, true);
+    scene.text(left, y, width - 60, t("Сервер и лаунчер"), p.text, 14, true);
     scene.text(left, y + 23, width - 60, t(state.daily ? "Раз в сутки" : "Только вручную"), p.muted,
                13);
     hit(left, y, width - 48, 42, daily);
@@ -832,7 +832,7 @@ void App::dock() {
         scene.icon(left + 9, base + 24, CUI_ICON_ACTIVITY, color, 20);
     else
         scene.box(left + 13, base + 28, 12, 12, p.muted, 2);
-    const bool wide = right - left > 845 && (page != 0 || expert);
+    const bool wide = right - left > 845 && (page != 0 || expert) && page != 3;
     scene.text(left + 49, base + 13, right - left - 432,
                t(active            ? (s.healthy ? "Сервер запущен" : "Сервер запускается")
                  : version.empty() ? "Сервер не настроен"
@@ -866,6 +866,9 @@ void App::dock() {
         scene.box(right - 175, base + 29, 10, 10, red, 2);
         scene.text(right - 155, base + 25, 150, t("Остановить сервер"), red, 13, true);
         hit(right - 189, base + 16, 189, 36, [this] { start(); });
+    } else if (page == 3 && version.empty()) {
+        glyphButton(right - 205, base + 16, 205, CUI_ICON_SLIDERS_HORIZONTAL,
+                    t("К настройкам запуска"), [this] { nav(0); }, false, true);
     } else
         glyphButton(
             right - 189, base + 16, 189, version.empty() ? CUI_ICON_DOWNLOAD : CUI_ICON_PLAY,

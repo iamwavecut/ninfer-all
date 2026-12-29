@@ -146,6 +146,22 @@ string request(const string& url, const string& token) {
     return result;
 }
 
+Response metadataRequest(const string& url, const string& etag) {
+    string result;
+    io(5, url, etag, collect, &result);
+    if (result.empty() && !etag.empty()) return {etag, {}, true};
+    auto end = result.find('\n');
+    require(end != string::npos && end + 1 < result.size(), "Missing metadata");
+    return {result.substr(0, end), result.substr(end + 1)};
+}
+
+string digestText(const string& text) {
+    require(text.find('\0') == string::npos, "Invalid JSON bytes");
+    string digest;
+    io(6, text, "", collect, &digest);
+    return digest;
+}
+
 void file_io(unsigned op, const fs::path& file, const string& target) {
     io(op, utf8(file), target, collect, nullptr);
 }
@@ -159,6 +175,8 @@ void download(const string& url, const fs::path& dest, const string& hash, uint6
     auto prior = fs::exists(temp) ? fs::file_size(temp) : 0;
     if (prior > size) prior = 0;
     if (prior < size) {
+        require(fs::space(dest.parent_path()).available >= size - prior, "Insufficient disk space");
+
         struct Output {
             std::ofstream stream;
             Job& progress;

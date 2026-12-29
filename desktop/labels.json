@@ -2015,15 +2015,6 @@
     "其他",
     "その他"
   ],
-  "Без даты": [
-    "Undated",
-    "Ohne Datum",
-    "Sin fecha",
-    "Sans date",
-    "Sem data",
-    "无日期",
-    "日付不明"
-  ],
   "Все модели на диске": [
     "All installed models",
     "Alle lokalen Modelle",
@@ -3184,5 +3175,122 @@
     "Padrão",
     "默认",
     "既定"
+  ],
+  "Каталог проверен": [
+    "Catalog checked",
+    "Katalog geprüft",
+    "Catálogo comprobado",
+    "Catalogue vérifié",
+    "Catálogo verificado",
+    "目录已检查",
+    "カタログを確認しました"
+  ],
+  "Обновить каталог": [
+    "Refresh catalog",
+    "Katalog aktualisieren",
+    "Actualizar catálogo",
+    "Actualiser le catalogue",
+    "Atualizar catálogo",
+    "刷新目录",
+    "カタログを更新"
+  ],
+  "Ошибка проверки": [
+    "Check failed",
+    "Prüfung fehlgeschlagen",
+    "Error de comprobación",
+    "Échec de la vérification",
+    "Falha na verificação",
+    "检查失败",
+    "確認に失敗しました"
+  ],
+  "Повторить": [
+    "Retry",
+    "Erneut versuchen",
+    "Reintentar",
+    "Réessayer",
+    "Tentar novamente",
+    "重试",
+    "再試行"
+  ],
+  "Выберите источник в разделе «Обновления»": [
+    "Choose a source in Updates",
+    "Quelle unter Updates auswählen",
+    "Elige un origen en Actualizaciones",
+    "Choisissez une source dans Mises à jour",
+    "Escolha a origem em Atualizações",
+    "在更新中选择来源",
+    "更新で入手先を選択してください"
+  ],
+  "Не удалось скачать файл": [
+    "Download failed",
+    "Download fehlgeschlagen",
+    "Descarga fallida",
+    "Échec du téléchargement",
+    "Falha no download",
+    "下载失败",
+    "ダウンロードに失敗しました"
+  ],
+  "Скачать с зеркала": [
+    "Download from mirror",
+    "Vom Spiegelserver laden",
+    "Descargar de una réplica",
+    "Télécharger depuis le miroir",
+    "Baixar do espelho",
+    "从镜像下载",
+    "ミラーからダウンロード"
+  ],
+  "Найдите файл в браузере и выберите его на диске.": [
+    "Find the file in your browser, then select it on disk.",
+    "Datei im Browser suchen und lokal auswählen.",
+    "Busca el archivo en el navegador y selecciónalo en el disco.",
+    "Recherchez le fichier dans le navigateur, puis sélectionnez-le sur le disque.",
+    "Encontre o arquivo no navegador e selecione-o no disco.",
+    "在浏览器中查找文件，然后从磁盘中选择。",
+    "ブラウザでファイルを探し、ディスクから選択してください。"
+  ],
+  "Искать в браузере": [
+    "Search in browser",
+    "Im Browser suchen",
+    "Buscar en el navegador",
+    "Rechercher dans le navigateur",
+    "Pesquisar no navegador",
+    "在浏览器中搜索",
+    "ブラウザで検索"
+  ],
+  "Сервер и лаунчер": [
+    "Server and launcher",
+    "Server und Launcher",
+    "Servidor y lanzador",
+    "Serveur et lanceur",
+    "Servidor e inicializador",
+    "服务器和启动器",
+    "サーバーとランチャー"
+  ],
+  "Контрольная сумма SHA-256 не совпадает": [
+    "SHA-256 checksum mismatch",
+    "SHA-256-Prüfsumme stimmt nicht überein",
+    "La suma SHA-256 no coincide",
+    "La somme SHA-256 ne correspond pas",
+    "A soma SHA-256 não confere",
+    "SHA-256 校验和不匹配",
+    "SHA-256 チェックサムが一致しません"
+  ],
+  "Размер файла не совпадает": [
+    "File size mismatch",
+    "Dateigröße stimmt nicht überein",
+    "El tamaño del archivo no coincide",
+    "La taille du fichier ne correspond pas",
+    "O tamanho do arquivo não confere",
+    "文件大小不匹配",
+    "ファイルサイズが一致しません"
+  ],
+  "Недостаточно места на диске": [
+    "Insufficient disk space",
+    "Zu wenig Speicherplatz",
+    "Espacio en disco insuficiente",
+    "Espace disque insuffisant",
+    "Espaço em disco insuficiente",
+    "磁盘空间不足",
+    "ディスクの空き容量が不足しています"
   ]
 }

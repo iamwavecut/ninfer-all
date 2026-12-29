@@ -75,13 +75,7 @@ App::App(SDL_Window* win, fs::path folder)
     fileEvent   = SDL_RegisterEvents(1);
     theme();
     newTray();
-    auto cache = state.root / "catalog.txt";
-    if (fs::is_regular_file(cache)) {
-        std::ifstream input(cache);
-        try {
-            catalog.setModels(parse_catalog(string(std::istreambuf_iterator<char>(input), {})));
-        } catch (const std::exception& e) { toast(e.what()); }
-    }
+    useMetadata(readMetadata(state.root),true);
     if (!state.server.empty()) {
         try {
             version = check_server(state.server);
@@ -102,6 +96,10 @@ App::~App() {
     if (prepared) {
         std::error_code ec;
         fs::remove_all(prepared->stage, ec);
+    }
+    if (retry) {
+        std::error_code ec;
+        fs::remove_all(retry->stage,ec);
     }
     if (tray) SDL_DestroyTray(tray);
 }
@@ -242,7 +240,7 @@ void App::close(bool exit) {
 
 void App::choose(int kind) {
     auto* context = new Selection{fileEvent, kind};
-    if (kind == 0 || kind == 2 || kind >= 10)
+    if (kind == 0 || kind == 2 || kind == 6 || kind >= 10)
         SDL_ShowOpenFileDialog(selected, context, window, nullptr, 0, nullptr, false);
     else if (kind == 3)
         SDL_ShowSaveFileDialog(selected, context, window, nullptr, 0, "profile.ini");
@@ -251,6 +249,7 @@ void App::choose(int kind) {
 }
 
 void App::chosen(int kind, const string& value) {
+    if (kind == 6 && retry) restartTransfer(value);
     if (kind == 0) changeModel(value);
     if (kind >= 10) {
         static const Strings types = {

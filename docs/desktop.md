@@ -42,7 +42,7 @@ requires a desktop with indicator support.
 ## Start a server
 
 1. Open **Updates**. Select the directory that contains `ninfer-serve`, or
-   check GitHub Releases and select a directory for the portable package.
+   select **Check for updates** and choose a directory for the portable package.
    Use an empty directory for a new installation. Keep your models outside it.
 2. Open **Select model** in **Server setup**. Choose an installed model
    by name. To get a new one, open **Model catalog**, select **Download model**
@@ -100,11 +100,28 @@ Search includes family names and reveals matches in collapsed groups.
 **By name** sorts all matching variants alphabetically. The launcher
 saves the selected view.
 
-For each new model key, append a `# published YYYY-MM-DD key family` line
-to [the catalog](https://github.com/iamwavecut/ninfer-all/blob/master/scripts/model-catalog.txt).
-For the same date, the last entry appears first. New entries without a date
-appear last, marked **Undated**. The download scripts
-continue to use the ten fields of each artifact row.
+For models with the same date, the last entry in the publication list appears first.
+
+## Catalog and release checks
+
+The launcher checks the [project index](https://ninfer-all.selit.ski/v1/updates.json)
+in the background at startup. **Manual only** disables scheduled release
+checks. The catalog check still runs at startup. The launcher sends no list
+of installed models. It verifies each manifest against the SHA-256 in the index.
+If a request fails, the launcher keeps the last verified copy.
+The application includes a catalog for first use offline.
+
+**Updates** shows the catalog size and the first 12 digits of its SHA-256.
+Select **Refresh catalog** to request a fresh index and download the catalog
+again, even if the digest matches. This also checks the server and launcher
+versions. The launcher checks each channel separately.
+
+Server files come from GitHub Releases. Model downloads start on Hugging Face.
+If a model download fails, open **Updates**. Retry the download, select a local
+file, or choose the public mirror. You can also search Pirate Face in your
+browser and select the downloaded file on disk. Only these explicit actions
+contact the mirror or search service. The launcher checks the file size and
+SHA-256 before installation. It keeps your original local file.
 
 ## Model components
 
@@ -154,10 +171,8 @@ Only one table, one loop adapter and one drafter can be active per model. DMTP
 cannot run with a loop adapter or Vision. A Qwen3.8-27B profile can use
 its loop adapter and its DSpine drafter together.
 
-The launcher reads required tables and loop adapter links from the
-[model catalog](https://github.com/iamwavecut/ninfer-all/blob/master/scripts/model-catalog.txt).
-The [companion list](https://github.com/iamwavecut/ninfer-all/blob/master/desktop/companions.json)
-adds matching drafters, LoRAs, alternative tables and the additional loop
+The [shared catalog](https://github.com/iamwavecut/ninfer-all/blob/master/catalog/models.json)
+lists required tables, replacements, drafters, LoRAs and loop
 adapter targets for [Qwen3.8](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html),
 [Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/looped-flash.html),
 [Qwen4](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen4.html) and
@@ -219,9 +234,8 @@ The launcher does not retain consent.
 
 ## Preview limits
 
-The desktop build has no release channel or self-update package. It uses
-the server's release channel for the runtime only. The catalog can refresh
-independently. The extra companion associations ship with the application.
+The launcher shows a link to the Desktop release when the index lists one.
+This preview cannot install a launcher update.
 Some validation and help text comes from the English server interface.
 The server makes the final decision about model-specific limits.
 Rollback after a failed restart requires the launcher to stay open.

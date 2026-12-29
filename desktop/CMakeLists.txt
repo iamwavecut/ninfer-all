@@ -113,7 +113,7 @@ install(FILES "${cui_SOURCE_DIR}/third_party/LICENSE-Unicode.txt" DESTINATION li
 if(TARGET volk)
   install(FILES "${volk_SOURCE_DIR}/LICENSE.md" DESTINATION licenses RENAME volk.txt)
 endif()
-add_library(desktop_core STATIC model.cpp process.cpp display.cpp update.cpp
+add_library(desktop_core STATIC model.cpp process.cpp display.cpp update.cpp metadata.cpp
   ../src/product/launch_config/launch_config.cpp)
 add_dependencies(desktop_core desktop_bridge)
 target_include_directories(desktop_core PUBLIC ../third_party ../src "${CMAKE_CURRENT_BINARY_DIR}")
@@ -148,7 +148,7 @@ install(FILES "${sdl3_SOURCE_DIR}/LICENSE.txt" DESTINATION licenses RENAME SDL.t
 if(BUILD_TESTING)
   add_executable(desktop_test test.cpp)
   target_link_libraries(desktop_test PRIVATE desktop_core)
-  target_compile_definitions(desktop_test PRIVATE CATALOG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/../scripts/model-catalog.txt")
+  target_compile_definitions(desktop_test PRIVATE CATALOG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/../catalog/models.json")
   add_test(NAME launcher COMMAND desktop_test)
 endif()
 if(APPLE)
@@ -158,7 +158,7 @@ endif()
 file(GLOB option_headers CONFIGURE_DEPENDS ../src/product/*_options.h)
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/resources.inc"
   COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/resources.py" "${CMAKE_CURRENT_BINARY_DIR}/resources.inc"
-  DEPENDS resources.py ../LICENSE routes.json labels.json companions.json ../docs/server-options.md ../scripts/model-catalog.txt
+  DEPENDS resources.py ../LICENSE routes.json labels.json ../docs/server-options.md ../catalog/models.json
     ../src/serve/serve_options.cpp ${option_headers} VERBATIM)
 target_sources(desktop_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/resources.inc")
 target_sources(desktop_core PRIVATE system.cpp)

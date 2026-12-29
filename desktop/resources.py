@@ -1,5 +1,6 @@
 """Embed the checked-out server's options and model catalog. No network access."""
 from pathlib import Path
+import hashlib
 import json
 import re
 import sys
@@ -56,12 +57,12 @@ missing = switches | arguments
 missing -= options.keys() | {"vram-headroom-mib"}
 if missing:
     raise ValueError(f"Missing desktop argument metadata: {sorted(missing)}")
-catalog = (root / "scripts/model-catalog.txt").read_text(encoding="utf-8")
-resources = dict(options=options, catalog=catalog, license=(root / "LICENSE").read_text(encoding="utf-8"))
-for key in ["routes", "labels", "companions"]:
+catalog = (root / "catalog/models.json").read_bytes()
+resources = dict(options=options, catalog=json.loads(catalog), digest=hashlib.sha256(catalog).hexdigest(), license=(root / "LICENSE").read_text(encoding="utf-8"))
+for key in ["routes", "labels"]:
     resources[key] = json.loads((here / f"{key}.json").read_text(encoding="utf-8"))
 payload = json.dumps(resources, ensure_ascii=False, separators=(",", ":"))
-print(f"{len(options)} server options, {catalog.count('|model|')} models")
+print(f"{len(options)} server options, {len(resources['catalog']['published'])} models")
 with Path(sys.argv[1]).open("w", encoding="utf-8") as out:
     print("static constexpr const char *resources[] = {", file=out)
     for start in range(0, len(payload), 3500):

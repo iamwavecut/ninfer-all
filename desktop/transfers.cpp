@@ -8,7 +8,6 @@
 
 namespace desktop {
 namespace {
-constexpr auto releases = "https://api.github.com/repos/iamwavecut/ninfer-all/releases/latest";
 #if defined(_WIN32)
 constexpr auto platform = "windows-x64";
 constexpr auto suffix   = ".7z";
@@ -28,23 +27,22 @@ fs::path fetch(const Json& release, const fs::path& stage, Job& job) {
     std::map<string, string> urls;
     std::map<string, uint64_t> sizes;
     string prefix = string("ninfer-") + platform + "-cuda12.9-13.4-";
-    string manifest;
+    string filename;
+    std::map<string, string> hashes;
     for (auto& asset : release.at("assets")) {
         string name = asset.at("name");
-        string url  = asset.at("browser_download_url");
-        require(url.starts_with("https://github.com/iamwavecut/ninfer-all/releases/download/"),
-                "Unexpected release origin");
-        urls[name]  = url;
-        sizes[name] = asset.at("size");
-        if (name.starts_with("SHA256SUMS-" + prefix) && name.ends_with(".txt")) manifest = name;
+        if (!name.starts_with(prefix)) continue;
+        string base = name.substr(0, prefix.size() + 12);
+        require(std::regex_match(base.substr(prefix.size()), std::regex("[a-f0-9]{12}")) &&
+                    (filename.empty() || filename == base + suffix),
+                "Invalid release name");
+        filename     = base + suffix;
+        urls[name]   = asset.at("browser_download_url");
+        sizes[name]  = asset.at("size");
+        hashes[name] = asset.at("digest").get<string>().substr(7);
     }
-    require(!manifest.empty(), "No compatible server package");
-    string base = manifest.substr(11, manifest.size() - 15);
-    require(base.starts_with(prefix) &&
-                std::regex_match(base.substr(prefix.size()), std::regex("[a-f0-9]{12}")),
-            "Invalid release name");
-    auto filename = base + suffix;
-    auto parts    = archiveParts(filename, request(urls.at(manifest)));
+    require(!filename.empty(), "No compatible server package");
+    auto parts = archiveParts(filename, hashes);
     for (auto& [name, digest] : parts) job.total += sizes.at(name);
     require(fs::space(stage).available / 3 > job.total, "Check free space and release volumes");
     auto archive = stage / filename;
@@ -89,21 +87,55 @@ string App::amount(uint64_t bytes) const {
     return number(tenths / 10) + decimal + std::to_string(tenths % 10) + (large ? " GiB" : " MiB");
 }
 
-void App::check() {
-    if (checking.valid() || modelCheck.valid()) return;
-    modelCheck = std::async(std::launch::async, [] {
-        auto text = request("https://raw.githubusercontent.com/iamwavecut/ninfer-all/master/"
-                            "scripts/model-catalog.txt");
-        return Json::array({parse_catalog(text), text});
-    });
-    nextCheck  = SDL_GetTicks() + 86400000;
-    checking   = std::async(std::launch::async, [] { return Json::parse(request(releases)); });
+void App::check(bool force) {
+    if (checking.valid()) return;
+    nextCheck   = SDL_GetTicks() + 86400000;
+    manualCheck = force;
+    checking =
+        std::async(std::launch::async, [root = state.root, force, versions = force || state.daily] {
+            return readMetadata(root, metadataRequest, force, versions);
+        });
+    dirty = true;
+}
+
+void App::useMetadata(Metadata data, bool startup) {
+    if (data.server) release = std::move(*data.server);
+    if (data.desktop) desktopRelease = std::move(*data.desktop);
+    if (data.catalog) {
+        catalog = std::move(*data.catalog);
+        if (!baseModel.empty()) {
+            if (!catalog.graph.contains(baseModel) || catalog.item(baseModel)[1] != "model")
+                nav(2);
+            else {
+                auto& options = catalog.graph.at(baseModel).optional;
+                std::erase_if(extras, [&](auto& k) {
+                    return std::find(options.begin(), options.end(), k) == options.end();
+                });
+            }
+        }
+    }
+    metadataStatus = data.errors.empty() ? "" : data.errors.front();
+    if (startup) return;
+    if (!metadataStatus.empty() && manualCheck) showError(metadataStatus);
+    if (manualCheck && data.catalog && metadataStatus.empty())
+        toast(t("Каталог проверен") + " · " + catalog.catalogDigest.substr(0, 12));
+    auto tag = release.is_object() ? release.value("tag_name", "") : "";
+    if (data.server && newerRelease(version, tag)) toast(t("Обновления") + " · " + tag);
+    if (data.desktop && desktopRelease.is_object()) {
+        auto next = releaseTag(desktopRelease.at("tag_name"));
+        if (newerRelease(DESKTOP_VERSION, next)) toast(t("Лаунчер") + " · " + next);
+    }
+    if (data.catalog && !state.digests.empty() &&
+        std::any_of(catalog.models.begin(), catalog.models.end(),
+                    [this](auto& row) { return row[1] == "model" && different(row); }))
+        toast(t("Файл отличается от каталога"));
 }
 
 void App::run(string title, std::function<fs::path()> work, Action done) {
     require(!calibrator.active(), t("Идёт калибровка GPU"));
     require(!pending, "Waiting for server readiness");
     require(!prepared, t("Сначала примените или удалите готовое обновление."));
+    require(!retry, t("Выберите источник в разделе «Обновления»"));
     require(!task.valid(), "Another transfer is in progress");
     job.staging.clear();
     job.cancel = false;
@@ -156,39 +188,14 @@ void App::tick() {
         server.stop();
         rollback();
     }
-    if (state.daily && now >= nextCheck) check();
-    if (!task.valid() && !prepared && !pending && modelCheck.valid() &&
-        modelCheck.wait_for(0ms) == std::future_status::ready) {
+    if (state.daily && now >= nextCheck) check(false);
+    if (!task.valid() && !prepared && !pending && !retry && menuItems.empty() && modal.empty() &&
+        checking.valid() && checking.wait_for(0ms) == std::future_status::ready) {
         try {
-            auto data = modelCheck.get();
-            catalog.setModels(std::move(data[0]));
-            if (!baseModel.empty()) {
-                if (!catalog.graph.contains(baseModel) || catalog.item(baseModel)[1] != "model")
-                    nav(2);
-                else {
-                    auto& options = catalog.graph.at(baseModel).optional;
-                    std::erase_if(extras, [&](auto& k) {
-                        return std::find(options.begin(), options.end(), k) == options.end();
-                    });
-                }
-            }
-            atomic_write(state.root / "catalog.txt", data[1].get<string>());
-            if (!state.digests.empty() &&
-                std::any_of(catalog.models.begin(), catalog.models.end(),
-                            [this](auto& row) { return row[1] == "model" && different(row); }))
-                toast(t("Файл отличается от каталога"));
+            useMetadata(checking.get());
         } catch (const std::exception& e) {
-            if (page == 2 || page == 3) toast(e.what());
-        }
-        dirty = true;
-    }
-    if (checking.valid() && checking.wait_for(0ms) == std::future_status::ready) {
-        try {
-            release  = checking.get();
-            auto tag = release.value("tag_name", "");
-            if (newerRelease(version, tag)) toast(t("Обновления") + " · " + tag);
-        } catch (const std::exception& e) {
-            if (page == 3) toast(e.what());
+            metadataStatus = e.what();
+            if (manualCheck) showError(metadataStatus);
         }
         dirty = true;
     }
@@ -511,6 +518,10 @@ void App::activate(const fs::path& from, const fs::path& to, const Profile& resu
 }
 
 void App::manage() {
+    if (retry) {
+        alternatives();
+        return;
+    }
     if (prepared) {
         heading("Готово к установке");
         line(
@@ -520,16 +531,18 @@ void App::manage() {
              t("Отменить обновление"), [this] { discardPrepared(); });
     }
     if (prepared) return;
-    heading("NInfer-all Runtime");
+    heading("Сервер");
     if (task.valid())
         line(status,
              installing ? t("Проверка файлов") : amount(job.bytes) + " / " + amount(job.total),
              t(installing ? "Отмена" : "Отменить загрузку"), [this] { job.cancel = true; });
     if (task.valid()) return;
-    const auto width  = right - left;
-    const auto tag    = release.is_object() ? release.value("tag_name", "") : "";
-    const auto label  = t(version.empty() ? "Установить сервер" : "Обновить сервер");
-    const auto action = tag.empty() ? t("Проверить обновления") : label;
+    const auto width         = right - left;
+    const auto tag           = release.is_object() ? release.value("tag_name", "") : "";
+    const auto label         = t(version.empty() ? "Установить сервер" : "Обновить сервер");
+    const bool offerDownload = !tag.empty() && (version.empty() || releaseTag(version).empty() ||
+                                                newerRelease(version, tag));
+    const auto action        = !offerDownload ? t("Проверить обновления") : label;
     if (visible(84)) {
         const auto bw = std::clamp(textWidth(action, 13, true) + 60, 184.f, width * .45f);
         scene.box(left, y, width, 84, p.panel, 9);
@@ -545,10 +558,10 @@ void App::manage() {
             scene.endText(right - bw - 18, right - 18, y + 33, t("Проверка версий") + "…", p.link);
         } else {
             glyphButton(
-                right - bw - 18, y + 25, bw, tag.empty() ? CUI_ICON_REFRESH_CW : CUI_ICON_DOWNLOAD,
-                action,
-                [this, label, tag] {
-                    if (tag.empty()) {
+                right - bw - 18, y + 25, bw,
+                !offerDownload ? CUI_ICON_REFRESH_CW : CUI_ICON_DOWNLOAD, action,
+                [this, label, offerDownload] {
+                    if (!offerDownload) {
                         check();
                         return;
                     }
@@ -576,11 +589,22 @@ void App::manage() {
     };
     location(CUI_ICON_FOLDER_OPEN, t("Папка сервера"), utf8(state.server),
              t("Подключить из папки…"), [this] { choose(1); });
-    location(CUI_ICON_PACKAGE, t("Каталог моделей"), utf8(state.root / "models"),
-             t("Открыть каталог"), [this] { nav(2); });
-    location(CUI_ICON_CLOCK, t("Проверка версий"),
+    heading("Проверка версий");
+    auto stamp = t("Модели") + " · " + number(catalog.newest.size()) + "   ·   SHA-256 " +
+                 catalog.catalogDigest.substr(0, 12);
+    location(CUI_ICON_PACKAGE, t("Каталог моделей"), stamp,
+             t(checking.valid() ? "Проверка версий" : "Обновить каталог"), [this] { check(); });
+    if (desktopRelease.is_object()) {
+        auto tag = releaseTag(desktopRelease.at("tag_name"));
+        location(CUI_ICON_MONITOR, t("Лаунчер"), string(DESKTOP_VERSION) + "   ·   " + tag,
+                 "GitHub",
+                 [this] { SDL_OpenURL(desktopRelease.at("html_url").get<string>().c_str()); });
+    }
+    location(CUI_ICON_CLOCK, t("Сервер и лаунчер"),
              t(state.daily ? "Раз в сутки" : "Только вручную"), t("Настройки"), [this] { nav(6); });
-    if (!tag.empty() && visible(48))
+    if (!metadataStatus.empty())
+        line(t("Ошибка проверки"), metadataStatus, t("Повторить"), [this] { check(); });
+    else if (offerDownload && !checking.valid() && visible(48))
         glyphButton(
             right - 228, y + 8, 228, CUI_ICON_REFRESH_CW, t("Проверить обновления"),
             [this] { check(); }, false, true);
@@ -666,30 +690,117 @@ void App::transfer(Json bundle, Action apply) {
     auto title = t(changed ? "Обновить модель" : "Скачать модель");
     if (changed) message = t("Файл отличается от каталога") + "\n" + message;
     if (!confirm(title, message + amount(bytes) + "\n" + utf8(folder), title)) return;
+    retrieve({bundle, std::move(apply), {}});
+}
+
+void App::cancelRetry() {
+    if (!retry) return;
+    fs::remove_all(retry->stage);
+    retry.reset();
+    dirty = true;
+}
+
+void App::alternatives() {
+    auto& entry = retry->bundle.at(retry->index);
+    string repo = entry.at(2), filename = entry.at(4);
+    heading("Не удалось скачать файл");
+    auto failure = retry->error;
+    if (failure == "SHA-256 mismatch")
+        failure = t("Контрольная сумма SHA-256 не совпадает");
+    else if (failure == "Wrong checkpoint size" || failure == "Incomplete file")
+        failure = t("Размер файла не совпадает");
+    else if (failure == "Insufficient disk space")
+        failure = t("Недостаточно места на диске");
+    line(filename, failure, t("Повторить"), [this] { restartTransfer({}); });
+    line(
+        t("Локальный файл"), "SHA-256 · " + entry[6].get<string>().substr(0, 16), t("Выбрать файл"),
+        [this] { choose(6); }, true);
+    line("hf-mirror.com", repo, t("Скачать с зеркала"),
+         [this] { restartTransfer("https://hf-mirror.com/"); });
+    line("Pirate Face", t("Найдите файл в браузере и выберите его на диске."),
+         t("Искать в браузере"), [repo] {
+             SDL_OpenURL(("https://pirateface.co/s/" + repo.substr(repo.find('/') + 1)).c_str());
+         });
+    line(t("Отменить загрузку"), t("При выходе подготовленные файлы будут удалены."), t("Отмена"),
+         [this] { cancelRetry(); });
+}
+
+void App::restartTransfer(const string& source) {
+    require(retry && !task.valid() && !pending && !prepared && !calibrator.active(),
+            "Transfer unavailable");
+    auto batch = *retry;
+    retry.reset();
+    try {
+        retrieve(batch, source);
+    } catch (...) {
+        retry = std::move(batch);
+        throw;
+    }
+}
+
+void App::retrieve(Retry batch, string source) {
+    auto folder = state.root / "models";
+    auto work   = std::make_shared<Retry>(std::move(batch));
+    work->error.clear();
     run(
-        title,
-        [this, folder, bundle, bytes] {
-            auto stage  = scratch(folder);
+        t("Скачать модель"),
+        [this, folder, work, source] {
+            if (work->stage.empty()) work->stage = scratch(folder);
+            auto stage  = work->stage;
             job.staging = stage;
             try {
-                require(fs::space(folder).available >= bytes, "Insufficient disk space");
-                job.total = bytes;
-                for (auto& entry : bundle) {
-                    if (job.cancel) throw std::runtime_error("Cancelled");
-                    string file = entry[4];
-                    auto url    = "https://huggingface.co/" + entry[2].get<string>() + "/resolve/" +
-                                  entry[3].get<string>() + "/" + file;
-                    download(url, stage / path(file), entry[6], entry[5].get<uint64_t>(), job);
-                    require(fs::file_size(stage / path(file)) == entry[5].get<uint64_t>(),
-                            "Wrong checkpoint size");
+                for (size_t i = work->index; i < work->bundle.size(); i++)
+                    job.total += work->bundle[i].at(5).get<uint64_t>();
+                auto first = work->index;
+                for (; work->index < work->bundle.size(); ++work->index) {
+                    if (job.cancel) break;
+                    auto& entry = work->bundle[work->index];
+                    auto dest   = stage / path(entry.at(4));
+                    auto size   = entry[5].get<uint64_t>();
+                    auto chosen = first == work->index ? source : string{};
+                    if (!chosen.empty() && chosen != "https://hf-mirror.com/") {
+                        auto from = path(chosen);
+                        require(fs::is_regular_file(from) && fs::file_size(from) == size,
+                                "Wrong checkpoint size");
+                        require(fs::space(stage).available >= size, "Insufficient disk space");
+                        try {
+                            std::ifstream input(from, std::ios::binary);
+                            std::ofstream output(dest, std::ios::binary);
+                            output.exceptions(std::ios::failbit | std::ios::badbit);
+                            std::vector<char> buffer(1024 * 1024);
+                            uint64_t remaining = size;
+                            while (remaining > 0 && !job.cancel) {
+                                auto count = std::min<uint64_t>(remaining, buffer.size());
+                                require(bool(input.read(buffer.data(), count)), "Incomplete file");
+                                output.write(buffer.data(), count);
+                                remaining -= count;
+                                job.bytes += count;
+                            }
+                            output.close();
+                            if (job.cancel) break;
+                            file_io(1, dest, entry[6]);
+                        } catch (...) {
+                            fs::remove(dest);
+                            throw;
+                        }
+                    } else {
+                        auto url = (chosen.empty() ? "https://huggingface.co/" : chosen) +
+                                   entry[2].get<string>() + "/resolve/" + entry[3].get<string>() +
+                                   "/" + entry[4].get<string>();
+                        download(url, dest, entry[6], size, job);
+                    }
                 }
-                return stage;
-            } catch (...) {
-                fs::remove_all(stage);
-                throw;
-            }
+            } catch (const std::exception& e) { work->error = e.what(); }
+            return stage;
         },
-        [this, bundle, apply] { prepareModels(result, bundle, apply); });
+        [this, work] {
+            if (!work->error.empty()) {
+                retry = std::move(*work);
+                nav(3);
+                return;
+            }
+            prepareModels(result, work->bundle, work->apply);
+        });
 }
 
 void App::prepareModels(const fs::path& stage, const Json& bundle, Action apply) {
