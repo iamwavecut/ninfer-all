@@ -15,6 +15,7 @@
 #include "ninfer/request.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/resources.h"
+#include "runtime/engine/idle_profile.h"
 #include "runtime/engine/prefill_pacing.h"
 #include "runtime/engine/request_record.h"
 #include "runtime/engine/context_cache/resource_manager.h"
@@ -188,7 +189,8 @@ public:
         std::promise<void> startup;
         std::future<void> started = startup.get_future();
         worker_ = std::thread([this, startup = std::move(startup),
-                               profiles = ops::DeviceRouteScope::capture()]() mutable {
+                               idle = IdleProfile::bound, profiles = ops::DeviceRouteScope::capture()]() mutable {
+            IdleBinding binding(idle);
             ops::DeviceRouteScope routes(std::move(profiles));
             std::optional<DeviceWaitWatch> watched;
             try {
@@ -3848,7 +3850,9 @@ private:
                         active = active || slots_[lane] != nullptr;
                     }
                     if (!active) {
+                        if (IdleProfile::bound) { IdleProfile::bound->park(true); }
                         queue_cv_.wait(lock, [&] { return stopping_ || !pending_.empty(); });
+                        if (IdleProfile::bound) { IdleProfile::bound->park(false); }
                     }
                 }
                 if (stopping_) {

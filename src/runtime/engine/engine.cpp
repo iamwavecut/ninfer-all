@@ -21,6 +21,7 @@
 #include "core/tensor_parallel.h"
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/request.h"
+#include "runtime/engine/idle_profile.h"
 #include "runtime/engine/causal_score_core.h"
 #include "core/decode_graph.h"
 #include "runtime/engine/cuda_graph_mode.h"
@@ -1299,10 +1300,16 @@ public:
         }
         report_gpu_clock_floor(options, clock_floor);
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
+        idle.enable(device.device_ids(), options.device_profile == "idle" && !options.suspend.enabled,
+                    options.cuda_graph_mode != CudaGraphMode::Off);
+        runtime::IdleBinding binding(idle.observer());
         ops::DeviceRouteScope routes;
         construct(std::move(engine_options));
         profiles = ops::DeviceRouteScope::capture();
-        if (options.device_profile == "auto") { monitor = watch_gpu_conditions(device.device_ids()); }
+        idle.start();
+        if (options.device_profile == "auto" || options.device_profile == "idle") {
+            monitor = watch_gpu_conditions(device.device_ids());
+        }
     }
 
     // Whether the experts' division over the devices is the Engine's own (no --tensor-split) and
@@ -1896,6 +1903,7 @@ public:
 
     void stop() noexcept {
         if (stop_requested.exchange(true)) { return; }
+        idle.stop();
         if (persists_prefix_cache()) {
             runtime::publish_diagnostic(
                 options.diagnostic_observer, DiagnosticLevel::Info, "saving the prefix cache to %s",
@@ -2049,6 +2057,7 @@ public:
     // on the caller's thread, outside the generation worker's scope.
     ops::DeviceRouteScope::Snapshot profiles;
     std::jthread monitor;
+    runtime::IdleProfile idle;
     std::unique_ptr<runtime::ModelInstance> active;
     std::unique_ptr<runtime::Qwen4ExpInstance> flash;
     std::unique_ptr<runtime::Gemma4Instance> gemma;
@@ -2232,9 +2241,15 @@ Engine::~Engine()                            = default;
 Engine::Engine(Engine&&) noexcept            = default;
 Engine& Engine::operator=(Engine&&) noexcept = default;
 
+std::shared_ptr<RequestActivity> Engine::begin_ingress() const {
+    if (!impl_) { throw std::logic_error("Engine is moved from"); }
+    return impl_->idle.begin_ingress();
+}
+
 PreparedPrompt Engine::prepare(PromptInput input, const PreparationControl& control) const {
     nvtx::ScopedRange prepare_range(nvtx::Name::FrontendPrepare, nvtx::Category::Runtime);
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
     auto prepared      = impl_->frontend().prepare(std::move(input), control);
     PromptSummary info = prepared.summary();
     const SamplingMode sampling_mode = info.starts_in_reasoning || info.model_opens_reasoning
@@ -2254,6 +2269,7 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids, bool allow
     nvtx::ScopedRange prepare_range(nvtx::Name::FrontendPrepare, nvtx::Category::Runtime,
                                     static_cast<std::uint64_t>(token_ids.size()));
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
     if (token_ids.size() > impl_->capacity()) {
         throw RequestError(RequestErrorKind::ContextLengthExceeded,
                            context_capacity_error(token_ids.size(), impl_->capacity()));
@@ -2272,6 +2288,7 @@ PreparedPrompt Engine::prepare_tokens(std::vector<TokenId> token_ids, bool allow
 PreparedPrompt Engine::append_read_tokens(PreparedPrompt prompt,
                                           std::span<const TokenId> tokens) const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
     if (prompt.impl_ == nullptr) { throw std::invalid_argument("prepared prompt is empty"); }
     const auto previous = prompt.impl_->summary.prompt_tokens;
     if (previous > impl_->capacity() || tokens.size() > impl_->capacity() - previous) {
@@ -2298,6 +2315,8 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
     nvtx::ScopedRange score_range(nvtx::Name::Score, nvtx::Category::Scoring,
                                   static_cast<std::uint64_t>(tokens.size()));
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
+    runtime::IdleBinding binding(impl_->idle.observer());
     ops::DeviceRouteScope routes(impl_->profiles);
     if (impl_->options.purpose != EnginePurpose::CausalScoring) {
         throw std::logic_error("score_tokens requires a CausalScoring Engine");
@@ -2385,6 +2404,7 @@ struct ImmediateSubmission {
 
 std::vector<GenerationHandle> Engine::submit_group(std::vector<GenerationSubmission> submissions) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
     if (impl_->options.purpose != EnginePurpose::Generation) {
         throw std::logic_error("submit requires a Generation Engine");
     }
@@ -2504,6 +2524,7 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
                                          GenerationObservationOptions observation,
                                          std::chrono::steady_clock::time_point pending_deadline) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
     if (impl_->options.purpose != EnginePurpose::Generation) {
         throw std::logic_error("submit_branches requires a Generation Engine");
     }
@@ -2694,6 +2715,7 @@ MemorySummary Engine::memory_summary() const {
 SlotSaveResult Engine::save_slot(std::uint32_t slot, const std::string& path,
                                  const std::string& expected_digest) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
     ops::DeviceRouteScope routes(impl_->profiles);
     const auto started = std::chrono::steady_clock::now();
     std::scoped_lock io(impl_->slot_io_mutex);
@@ -2723,6 +2745,7 @@ SlotSaveResult Engine::save_slot(std::uint32_t slot, const std::string& path,
 
 SlotRestoreResult Engine::restore_slot(std::uint32_t slot, const std::string& path) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
     ops::DeviceRouteScope routes(impl_->profiles);
     const auto started = std::chrono::steady_clock::now();
     std::scoped_lock io(impl_->slot_io_mutex);
@@ -2755,6 +2778,7 @@ SlotRestoreResult Engine::restore_slot(std::uint32_t slot, const std::string& pa
 
 std::uint32_t Engine::erase_slot(std::uint32_t slot, const std::string& expected_digest) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
     ops::DeviceRouteScope routes(impl_->profiles);
     std::scoped_lock io(impl_->slot_io_mutex);
     std::uint32_t erased = 0;
@@ -2769,6 +2793,7 @@ std::uint32_t Engine::erase_slot(std::uint32_t slot, const std::string& expected
 
 void Engine::clear_context_cache() {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
     ops::DeviceRouteScope routes(impl_->profiles);
     std::scoped_lock io(impl_->slot_io_mutex);
     if (impl_->with_own_core([](auto& core) { core.clear_context_cache(); })) {
@@ -2848,6 +2873,7 @@ bool Engine::has_failed() const {
 
 ResidencyStatus Engine::suspend(std::optional<bool> auto_resume) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
     ops::DeviceRouteScope routes(impl_->profiles);
     return std::visit(
         [&](auto& core) -> ResidencyStatus {
@@ -2864,6 +2890,7 @@ ResidencyStatus Engine::suspend(std::optional<bool> auto_resume) {
 
 ResidencyStatus Engine::resume() {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    runtime::IdleProfile::Admission admission(impl_->idle);
     ops::DeviceRouteScope routes(impl_->profiles);
     return std::visit(
         [&](auto& core) -> ResidencyStatus {

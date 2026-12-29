@@ -1,5 +1,6 @@
 #include "ops/common/device_route_scope.h"
 #include "models/dspine/proposal_tree.h"
+#include "runtime/engine/idle_profile.h"
 #include "runtime/engine/mistral5_core.h"
 #include "runtime/engine/muse_glimmer_core.h"
 #include "runtime/engine/deepseek_v41_core.h"
@@ -621,7 +622,8 @@ struct SequenceCore<Instance>::Impl {
         }
         sample_workspace = std::make_unique<WorkspaceArena>(workspace);
         load_sampling_kernels();
-        worker = std::thread([this, profiles = ops::DeviceRouteScope::capture()] {
+        worker = std::thread([this, idle = IdleProfile::bound, profiles = ops::DeviceRouteScope::capture()] {
+            IdleBinding binding(idle);
             ops::DeviceRouteScope routes(profiles);
             const DeviceWaitWatch watched(device, "sequence worker");
             device.bind_to_current_thread();
@@ -890,7 +892,9 @@ struct SequenceCore<Instance>::Impl {
                     store.pin_ahead();
                     continue;
                 }
+                if (IdleProfile::bound && !ready()) { IdleProfile::bound->park(true); }
                 queue_cv.wait(lock, ready);
+                if (IdleProfile::bound) { IdleProfile::bound->park(false); }
                 if (stopping) {
                     session.tasks.close(lock);
                     auto waiting = std::move(pending);

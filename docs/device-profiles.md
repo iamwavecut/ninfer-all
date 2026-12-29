@@ -112,9 +112,55 @@ built-in profile each. Calibration records the width; an entry without it applie
 no entry names the card's. With several GPUs (`--devices`), every distinct device gets its own
 profile.
 
-`--device-profile auto` (the default) follows the order above, `--device-profile calibrate` measures
-again and stores the result over the file's entry, and `--device-profile off` uses the compiled
-tables only.
+The server uses `--device-profile auto` by default. Select `calibrate` to measure the full
+catalog again. Select `off` to use only the compiled routes. The experimental `idle` mode
+defers some GGUF comparisons until the server has no work.
+
+## Idle measurements
+
+Start `ninfer-serve` with `--device-profile idle` to try this mode. Keep `auto` for
+latency-sensitive service. CUDA can finish an operation that the worker already submitted.
+This can delay a request. The worker never asks a request to wait for a comparison.
+
+The server keeps the startup checks and the usual measurements for other operations.
+It can defer the choice between two load schedules for Q4_K, Q5_K and Q6_K vector products.
+The worker uses a single GPU with a stable probe, a power limit and a temperature reading.
+Suspend mode, several ranks, a shared device in this process or battery operation can prevent trials.
+Other processes can still affect the results. On Blackwell, the worker measures only direct
+launches. Even an unsuccessful graph trial slowed later model replays in tests. Blackwell
+keeps the startup schedules for captured operations.
+
+The worker starts only if at least 1 GiB remains free after model loading. It reserves
+27 MiB on the device and 1 MiB of pinned RAM, plus CUDA resources for at most two trial graphs.
+If it cannot start, deferred products keep their existing routes. No additional model weights
+or user data enter the trial buffers.
+
+1. The Engine counts actual calls, including launches of captured graphs. Capture alone does
+   not count. The trace omits conditional child graphs because the host cannot observe the branch.
+   Each graph records at most 32 distinct shapes. The Engine tracks up to 64.
+2. The worker waits for 1.5 seconds of inactivity after the scheduler parks. Cache preparation
+   can extend this interval. A new request interrupts the trial at the next operation boundary.
+   The worker retains complete comparison blocks in RAM and waits for another idle interval.
+3. At least four calls with the same shape qualify a product for a trial. The worker gives
+   priority to frequent, large products. It tests individual matrices and fused SiLU products
+   with up to eight columns. Trial weights must fit in 24 MiB.
+4. The worker compares both schedules on synthetic data. It requires identical output bytes.
+   Seven blocks alternate the launch order. The median gain must reach 5% with low dispersion.
+   At least six blocks must reach 2%. With input quantization included, the median
+   gain must reach 10%.
+   This test measures the product and its preparation. It cannot guarantee a faster model.
+5. The worker saves a winner in the local profile. The key includes dimensions, width, output
+   type, stride, fusion and graph or eager execution. A later eager launch or a new capture
+   can use the result. Existing graphs keep their original schedules. To bypass the learned
+   choices, restart with `auto`.
+
+Trials stop after 12 attempts, 48 interruptions, 2,048 submitted units or 50 ms of timed GPU
+samples. A sample longer than 0.5 ms also stops trials. These limits exclude host time.
+A sustained change in active clocks or the power limit invalidates the worker's choices.
+Within the remaining budget it can measure again. Those results stay in memory until restart.
+
+Idle mode never submits a report. Only [the calibration utility](#optional-calibration-reports)
+can send one with your consent.
 
 ## Stale and outdated profiles
 

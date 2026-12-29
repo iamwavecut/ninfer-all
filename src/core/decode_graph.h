@@ -5,8 +5,11 @@
 #include <cuda_runtime.h>
 
 #include <functional>
+#include <memory>
 
 namespace ninfer {
+
+struct WorkTrace;
 
 // Only a graph allocation before submission can be retried as eager work.
 struct GraphMemoryExhausted : DeviceMemoryExhausted {
@@ -32,6 +35,7 @@ public:
 
 private:
     friend class DecodeGraphExecutable;
+    std::shared_ptr<WorkTrace> work_;
     cudaGraph_t graph_ = nullptr;
 };
 
@@ -57,6 +61,7 @@ public:
     void reset() noexcept;
 
 private:
+    std::shared_ptr<WorkTrace> work_;
     cudaGraphExec_t exec_ = nullptr;
 };
 

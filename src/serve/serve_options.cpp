@@ -307,9 +307,11 @@ std::string serve_usage_text(const char* argv0) {
            "  --gpu-clock-floor MHZ         hold the GPUs' graphics clock at MHZ or more while\n"
            "                                requests run, so pipeline stages do not wait at\n"
            "                                idle clocks (needs administrator or root rights)\n"
-           "  --device-profile auto|off|calibrate\n"
+           "  --device-profile auto|idle|off|calibrate\n"
            "                                auto checks the GPU and measures missing routes\n"
            "                                for this model within a time budget (default)\n"
+           "                                idle tests observed GGUF shapes between requests\n"
+           "                                (direct launches only on Blackwell)\n"
            "                                off keeps compiled routes, calibrate runs the\n"
            "                                full sweep\n"
            "  --device-profile-path FILE    profile file instead of the user cache\n"
@@ -1172,8 +1174,8 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (arg == "--device-profile") {
             options.device_profile = require_value("--device-profile");
             if (options.device_profile != "auto" && options.device_profile != "off" &&
-                options.device_profile != "calibrate") {
-                throw std::invalid_argument("--device-profile must be auto, off or calibrate");
+                options.device_profile != "idle" && options.device_profile != "calibrate") {
+                throw std::invalid_argument("--device-profile must be auto, idle, off or calibrate");
             }
             continue;
         }

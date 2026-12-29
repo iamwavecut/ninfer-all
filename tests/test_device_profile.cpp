@@ -9,6 +9,8 @@
 #include "ops/linear/common/wave_tiles.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/engine/device_profile.h"
+#include "runtime/engine/idle_policy.h"
+#include "core/work_observer.h"
 #include "runtime/engine/device_profiles_builtin.h"
 
 #include <algorithm>
@@ -979,9 +981,61 @@ void test_spans() {
     expect(!device_route_takes("span", "bf16", 1, 4096), "no profile, no schedule");
 }
 
+void test_idle_policy() {
+    using namespace ninfer::runtime;
+    IdleGate gate;
+    expect(!gate.open(0), "worker must park first");
+    gate.park(true);
+    const auto ticket = gate.epoch.load();
+    expect(gate.open(ticket), "quiet worker");
+    gate.enter();
+    gate.enter();
+    gate.leave();
+    expect(!gate.open(gate.epoch.load()), "second admission still active");
+    gate.leave();
+    expect(!gate.open(ticket), "short request invalidates an interrupted pair");
+    const auto quiet = gate.epoch.load();
+    gate.park(false);
+    gate.park(true);
+    expect(!gate.open(quiet), "new worker epoch needs a new grace period");
+    gate.stopped = true;
+    expect(!gate.open(gate.epoch.load()), "shutdown cannot resume");
+
+    OperatingPoint point{.power = 300};
+    expect(!point.observe(300, 2400, 10000, true) &&
+           !point.observe(300, 200, 400, false), "idle clocks do not indicate drift");
+    expect(!point.observe(330, 200, 400, false) && !point.observe(330, 200, 400, false) &&
+           point.observe(330, 200, 400, false) && point.power == 330,
+           "persistent cap change reopens trials at the new cap");
+    expect(!point.observe(330, 1800, 10000, true) && !point.observe(330, 1850, 10000, true) &&
+           point.observe(330, 1800, 10000, true), "sustained loaded clock change");
+
+    IdleComparison stable, material, spike, lost_step, invalid, tie;
+    for (int i = 0; i < IdleComparison::blocks; ++i) {
+        expect(!stable.wins(), "partial comparison cannot select a route");
+        stable.add(100, 91, 90, 100);
+        material.add(100, 86, 85, 100);
+        spike.add(100, i ? 99 : 1, i ? 99 : 1, 100);
+        lost_step.add(100, 102, 102, 100);
+        invalid.add(100, 80, i ? 80 : std::numeric_limits<double>::quiet_NaN(), 100);
+        tie.add(100, 100, 100, 100);
+    }
+    expect(!stable.wins(true) && material.wins(true), "require a material pipeline win");
+    expect(stable.wins() && !spike.wins() && !lost_step.wins() && !invalid.wins() && !tie.wins(),
+           "repeatable wins only, at each level");
+
+    ninfer::WorkTrace trace;
+    trace.add({12, 256, 4096, 1, false});
+    trace.add({12, 256, 4096, 1, false});
+    for (int i = 2; i < 80; ++i) { trace.add({12, 256, 4096, i, false}); }
+    expect(trace.size == trace.entries.size() && trace.entries[0].count == 2,
+           "trace is bounded and keeps repeated shapes");
+}
+
 } // namespace
 
 int main() {
+    test_idle_policy();
     test_round_trip();
     test_rejects_other_documents();
     test_compiled_table_parses();
