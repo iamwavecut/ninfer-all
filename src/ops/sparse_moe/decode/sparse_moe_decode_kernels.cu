@@ -20,7 +20,9 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <array>
 #include <cstdint>
+#include <mutex>
 #include <stdexcept>
 #include <type_traits>
 
@@ -490,7 +492,7 @@ __global__ void sparse_moe_d3_path_tiled_kernel(
     const std::uint8_t* __restrict__ routed_scales, const std::uint8_t* __restrict__ shared_codes,
     const std::uint8_t* __restrict__ shared_scales, float* __restrict__ token_activations,
     int tokens, const int* __restrict__ adaptive_route_jobs, Nvfp4RowDivisors routed_divisors,
-    Nvfp4RowDivisors shared_divisors, SparseMoeShareArgs share, int routes) {
+    Nvfp4RowDivisors shared_divisors, SparseMoeShareArgs share, int routes, bool token_major) {
     // Three path CTAs per token/output row expose enough blocks for the 170-SM target and keep the
     // heavier shared Q8 path from holding eight completed routed warps resident.
     static_assert(PathsPerBlock > 0 && (kTopK + 1) % PathsPerBlock == 0);
@@ -505,14 +507,18 @@ __global__ void sparse_moe_d3_path_tiled_kernel(
         if (*adaptive_route_jobs >= 0) { return; }
     }
     constexpr int intermediate = Intermediate;
-    const int total_work       = tokens * kPathBlocks * intermediate;
+    const int token_paths      = tokens * kPathBlocks;
+    const int total_work       = token_paths * intermediate;
     const int first_work =
         Adaptive ? static_cast<int>(blockIdx.x)
-                 : static_cast<int>(blockIdx.y) * intermediate + static_cast<int>(blockIdx.x);
+                 : (token_major
+                        ? static_cast<int>(blockIdx.y) * token_paths + static_cast<int>(blockIdx.x)
+                        : static_cast<int>(blockIdx.y) * intermediate +
+                              static_cast<int>(blockIdx.x));
     const int work_stride = Adaptive ? static_cast<int>(gridDim.x) : total_work;
     for (int work = first_work; work < total_work; work += work_stride) {
-        const int token_path = work / intermediate;
-        const int j          = work - token_path * intermediate;
+        const int j          = token_major ? (work / token_paths) : (work % intermediate);
+        const int token_path = token_major ? (work - j * token_paths) : (work / intermediate);
         const int token      = token_path / kPathBlocks;
         const int path_block = token_path - token * kPathBlocks;
         const int path       = path_block * PathsPerBlock + warp;
@@ -728,7 +734,7 @@ void sparse_moe_d4_token_kernel(
     const std::uint8_t* __restrict__ routed_scales, const std::uint8_t* __restrict__ shared_codes,
     const std::uint8_t* __restrict__ shared_scales, __nv_bfloat16* __restrict__ destination,
     int tokens, const int* __restrict__ adaptive_route_jobs, Nvfp4RowDivisors routed_divisors,
-    Nvfp4RowDivisors shared_divisors, SparseMoeShareArgs share) {
+    Nvfp4RowDivisors shared_divisors, SparseMoeShareArgs share, bool token_major) {
     // Token is a grid dimension rather than an in-CTA serial loop. Rows lets one routed-weight
     // stream serve adjacent outputs while retaining the deterministic rank-order FP32 epilogue.
     __shared__ float paths[Variable ? kMaxExpertsPerToken + 1 : 9][Rows];
@@ -742,11 +748,13 @@ void sparse_moe_d4_token_kernel(
     const int total_work     = tokens * kRowBlocks;
     const int first_work =
         Adaptive ? static_cast<int>(blockIdx.x)
-                 : static_cast<int>(blockIdx.y) * kRowBlocks + static_cast<int>(blockIdx.x);
+                 : (token_major
+                        ? static_cast<int>(blockIdx.y) * tokens + static_cast<int>(blockIdx.x)
+                        : static_cast<int>(blockIdx.y) * kRowBlocks + static_cast<int>(blockIdx.x));
     const int work_stride = Adaptive ? static_cast<int>(gridDim.x) : total_work;
     for (int work = first_work; work < total_work; work += work_stride) {
-        const int token     = work / kRowBlocks;
-        const int row_block = work - token * kRowBlocks;
+        const int row_block = token_major ? (work / tokens) : (work % kRowBlocks);
+        const int token     = token_major ? (work - row_block * tokens) : (work / kRowBlocks);
         const int row_base  = row_block * Rows;
         const float* act =
             token_activations + static_cast<std::int64_t>(token) * (top + 1) * Intermediate;
@@ -1086,6 +1094,27 @@ void launch_d4_dependent(const SparseMoeWeights& weights, Tensor& destination,
     }
 }
 
+// Token-major small-T decode ordering helps L2 weight reuse on small-L2 GPUs (e.g. RTX 3060 3 MiB,
+// RTX 3090 6 MiB) for non-NVFP4 codecs with intermediate != 256, while large-L2 GPUs (RTX 4090
+// 72 MiB, RTX 5090 96 MiB) keep the original order.
+bool small_l2_device() {
+    constexpr int kMaxDevices = 64;
+    static std::array<int, kMaxDevices> l2_bytes{};
+    static std::array<std::once_flag, kMaxDevices> once;
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || device < 0 || device >= kMaxDevices) {
+        return false;
+    }
+    std::call_once(once[static_cast<std::size_t>(device)], [&] {
+        int bytes = 0;
+        if (cudaDeviceGetAttribute(&bytes, cudaDevAttrL2CacheSize, device) == cudaSuccess) {
+            l2_bytes[static_cast<std::size_t>(device)] = bytes;
+        }
+    });
+    const int bytes = l2_bytes[static_cast<std::size_t>(device)];
+    return bytes > 0 && bytes <= 16 * 1024 * 1024;
+}
+
 template <class Codec, int PathsPerBlock, bool Adaptive, class SharedCodec = Q8Codec, bool Variable = false>
 void launch_d3_small_t_paths(const Tensor& x, const SparseMoeWeights& weights, const int* token_ids,
                              float* token_activations, std::int32_t tokens, cudaStream_t stream,
@@ -1099,23 +1128,27 @@ void launch_d3_small_t_paths(const Tensor& x, const SparseMoeWeights& weights, c
     const auto* shared_scales = static_cast<const std::uint8_t*>(weights.shared_gate_up.scales);
     const Nvfp4RowDivisors routed_divisors = row_divisors(weights.routed_gate_up);
     const Nvfp4RowDivisors shared_divisors = row_divisors(weights.shared_gate_up);
+    const bool small_l2                    = !kNvfp4Codec<Codec> && small_l2_device();
     with_intermediate(share, [&](auto width) {
         constexpr int intermediate = decltype(width)::value;
+        const bool token_major     = small_l2 && (intermediate != 256);
         if constexpr (Adaptive) {
             sparse_moe_d3_path_tiled_kernel<Codec, PathsPerBlock, true, intermediate, SharedCodec>
                 <<<kAdaptiveD3Blocks, PathsPerBlock * 32, 0, stream>>>(
                     input, token_ids, routed_codes, routed_high, routed_scales, shared_codes,
                     shared_scales, token_activations, tokens, adaptive_route_jobs,
-                    routed_divisors, shared_divisors, share, weights.top);
+                    routed_divisors, shared_divisors, share, weights.top, token_major);
             CUDA_CHECK(cudaGetLastError());
         } else {
+            const dim3 grid = token_major ? dim3(tokens * kPathBlocks, intermediate)
+                                          : dim3(intermediate, tokens * kPathBlocks);
             CUDA_CHECK(pdl::launch_dependent(
-                {dim3(intermediate, tokens * kPathBlocks), dim3(PathsPerBlock * 32), 0, stream},
+                {grid, dim3(PathsPerBlock * 32), 0, stream},
                 sparse_moe_d3_path_tiled_kernel<Codec, PathsPerBlock, false, intermediate,
                                                 SharedCodec, Variable>,
                 input, token_ids, routed_codes, routed_high, routed_scales, shared_codes,
                 shared_scales, token_activations, tokens, nullptr, routed_divisors,
-                shared_divisors, share, weights.top));
+                shared_divisors, share, weights.top, token_major));
         }
     });
 }
@@ -1155,9 +1188,14 @@ void launch_d4_small_t_rows(const SparseMoeWeights& weights, Tensor& destination
                             const float* shared_scale, const float* token_activations,
                             std::int32_t tokens, cudaStream_t stream,
                             const int* adaptive_route_jobs, const SparseMoeShareArgs& share) {
-    const dim3 grid = Adaptive ? dim3(kAdaptiveD4Blocks) : dim3(kHidden / Rows, tokens);
+    const bool small_l2 = !kNvfp4Codec<Codec> && small_l2_device();
     with_intermediate(share, [&](auto width) {
         constexpr int intermediate = decltype(width)::value;
+        const bool token_major     = small_l2 && (intermediate != 256);
+        const dim3 grid = Adaptive
+                              ? dim3(kAdaptiveD4Blocks)
+                              : (token_major ? dim3(tokens, kHidden / Rows)
+                                             : dim3(kHidden / Rows, tokens));
         sparse_moe_d4_token_kernel<Codec, Rows, Adaptive, intermediate, SharedCodec, Variable>
             <<<grid, (weights.top + 1) * 32, 0, stream>>>(
                 token_ids, token_alpha, shared_scale, token_activations,
@@ -1167,7 +1205,8 @@ void launch_d4_small_t_rows(const SparseMoeWeights& weights, Tensor& destination
                 static_cast<const std::uint8_t*>(weights.shared_down.qdata),
                 static_cast<const std::uint8_t*>(weights.shared_down.scales),
                 static_cast<__nv_bfloat16*>(destination.data), tokens, adaptive_route_jobs,
-                row_divisors(weights.routed_down), row_divisors(weights.shared_down), share);
+                row_divisors(weights.routed_down), row_divisors(weights.shared_down), share,
+                token_major);
         CUDA_CHECK(cudaGetLastError());
     });
 }
