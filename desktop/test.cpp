@@ -227,21 +227,109 @@ void exerciseUpdates(App& app, const fs::path& archive, const std::function<void
     file_io(1, root / "models" / cat.file(draft), draft[6]);
 }
 
+void metadataTests(const fs::path& root, const string& catalog) {
+    auto entry = [](const string& body, string version = "") {
+        auto digest = digestText(body);
+        Json ref    = {{"manifest", string("/v1/") + (version.empty() ? "catalog/" : "releases/") +
+                                        digest + ".json"}};
+        if (version.empty())
+            ref["sha256"] = digest;
+        else
+            ref["version"] = version;
+        return ref;
+    };
+    auto manifest = [](string tag) {
+        string prefix = "https://github.com/iamwavecut/ninfer-all/releases/";
+        auto asset    = Json{{"name", "sample.7z"},
+                             {"size", 3},
+                             {"digest", "sha256:" + digestText("abc")},
+                             {"browser_download_url", prefix + "download/" + tag + "/sample.7z"}};
+        return Json{{"schema", 1},
+                    {"tag_name", tag},
+                    {"html_url", prefix + "tag/" + tag},
+                    {"assets", Json::array({asset})}}
+            .dump();
+    };
+    string tag = "2026-12-29.10", server = manifest(tag), desktop = manifest("desktop-" + tag);
+    Json updates = {{"schema", 1},
+                    {"server", entry(server, tag)},
+                    {"desktop", nullptr},
+                    {"catalog", entry(catalog)}};
+    int calls    = 0;
+    string sent, body = catalog;
+    auto get = [&](const string& url, const string& etag) -> Response {
+        ++calls;
+        string host = "https://ninfer-all.selit.ski";
+        if (url == host + "/v1/updates.json") {
+            sent = etag;
+            if (etag == "v1") return {etag, {}, true};
+            return {"v1", updates.dump()};
+        }
+        require(etag.empty(), "Unexpected manifest validator");
+        if (url == host + updates["catalog"]["manifest"].get<string>()) return {{}, body};
+        if (url == host + updates["server"]["manifest"].get<string>()) return {{}, server};
+        if (url == host + updates["desktop"]["manifest"].get<string>()) return {{}, desktop};
+        throw std::runtime_error("Unexpected host");
+    };
+    auto cold = readMetadata(root, get);
+    require(calls == 3 && sent.empty() && cold.catalog && cold.server && cold.desktop &&
+                cold.desktop->is_null() && cold.errors.empty(),
+            "Cold metadata load");
+    auto restored = readMetadata(root);
+    require(restored.desktop && restored.desktop->is_null() && restored.catalog && restored.server,
+            "Missing null Desktop marker offline");
+    auto warm = readMetadata(root, get);
+    require(calls == 4 && warm.unchanged && sent == "v1" && warm.catalog && warm.server,
+            "Conditional refresh");
+    auto forced = readMetadata(root, get, true, false);
+    require(calls == 6 && sent.empty() && forced.catalog && !forced.server,
+            "Forced catalog refresh");
+    updates["desktop"] = entry(desktop, tag);
+    body += " ";
+    auto broken = readMetadata(root, get, true);
+    require(!broken.catalog && broken.errors.size() == 1 && broken.desktop && broken.server &&
+                broken.desktop->at("tag_name") == "desktop-" + tag,
+            "Digest or independent channel failure");
+    auto offline = readMetadata(root);
+    require(offline.catalog && offline.server && offline.desktop && offline.errors.empty(),
+            "Lost verified cache");
+    body = catalog;
+    server += " ";
+    updates["desktop"] = entry(desktop, "2026-12-29.9");
+    auto invalid       = readMetadata(root, get, true);
+    require(invalid.catalog && !invalid.server && !invalid.desktop && invalid.errors.size() == 2,
+            "Release hash or tag ignored");
+    atomic_write(root / "catalog-manifest.json", "broken");
+    require(!readMetadata(root).catalog && readMetadata(root).server, "Corrupt offline cache used");
+    require(readMetadata(root, get).catalog.has_value(), "304 prevented manifest recovery");
+    updates.erase("server");
+    auto incomplete = readMetadata(root, get, true);
+    require(incomplete.catalog && !incomplete.server && !incomplete.errors.empty(),
+            "Missing release blocked catalog");
+    updates["server"]       = entry(server, tag);
+    auto bad                = Json::parse(body);
+    bad["links"]["unknown"] = {{"models", Json::array({"qwen38-27b"})}};
+    body                    = bad.dump();
+    updates["catalog"]      = entry(body);
+    require(!readMetadata(root, get, true).catalog && readMetadata(root).catalog,
+            "Invalid graph replaced cache");
+}
+
 void exercise(const fs::path& dir, const fs::path& self, const string& shots,
               const fs::path& archive) {
     require(newerRelease("ninfer-serve 2026-12-29.9+build", "2026-12-29.10") &&
                 !newerRelease("ninfer-serve 2026-12-29.11+build", "2026-12-29.9"),
             "Release ordering");
     for (string extension : {".7z", ".tar.zst"}) {
-        auto file  = "ninfer-0123456789ab" + extension;
-        auto entry = string(64, 'a') + "  " + file;
-        require(archiveParts(file, entry + "\n").front().first == file &&
-                    archiveParts(file, entry + ".001\n").front().first == file + ".001" &&
-                    archiveParts(file, entry + ".001\n" + entry + ".002\n").size() == 2,
+        auto file = "ninfer-0123456789ab" + extension;
+        auto hash = string(64, 'a');
+        require(archiveParts(file, {{file, hash}}).front().first == file &&
+                    archiveParts(file, {{file + ".001", hash}}).front().first == file + ".001" &&
+                    archiveParts(file, {{file + ".002", hash}, {file + ".001", hash}}).size() == 2,
                 "Archive layout");
-        rejects([&] { archiveParts(file, entry + "\n" + entry + ".002"); });
-        rejects([&] { archiveParts(file, entry + ".002"); });
-        rejects([&] { archiveParts(file, entry + ".001\n" + entry); });
+        rejects([&] { archiveParts(file, {{file, hash}, {file + ".002", hash}}); });
+        rejects([&] { archiveParts(file, {{file + ".002", hash}}); });
+        rejects([&] { archiveParts(file, {{file + ".001", hash}, {file, hash}}); });
     }
     Catalog catalog;
     require(!catalog.models.empty() && !catalog.routes.empty(), "Missing catalog");
@@ -378,9 +466,10 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     atomic_write(dir / "abc", "abc");
     file_io(1, dir / "abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     rejects([&] { file_io(1, dir / "abc", string(64, '0')); });
-    std::ifstream catalog_file(CATALOG_FILE);
+    std::ifstream catalog_file(CATALOG_FILE, std::ios::binary);
     string text((std::istreambuf_iterator<char>(catalog_file)), {});
-    auto parsed = parse_catalog(text);
+    metadataTests(dir / "metadata", text);
+    auto parsed = Json::parse(text);
     Catalog remote;
     remote.setModels(std::move(parsed));
     require(remote.models == catalog.models, "Catalog mismatch");
@@ -393,27 +482,33 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 "Missing publication metadata or wrong order");
         previous = current;
     }
-    const auto sample = text.substr(text.find("qwen38-27b|model|"),
-                                    text.find('\n', text.find("qwen38-27b|model|")) -
-                                        text.find("qwen38-27b|model|"));
-    auto other        = sample;
-    other.replace(0, other.find('|'), "second");
-    other.replace(other.find("qwen3_8_27b.ninfer"), string("qwen3_8_27b.ninfer").size(),
-                  "second.ninfer");
-    const auto pair = sample + "\n" + other + "\n";
-    auto day        = "# published 2026-02-28 qwen38-27b Qwen3.8\n";
-    rejects([&] { parse_catalog(pair + "# published 2026-02-29 second Qwen\n"); });
-    rejects([&] { parse_catalog(pair + day + day); });
-    Catalog undated;
-    undated.setModels(parse_catalog(pair + day));
-    require(undated.models.at(undated.newest.back())[0] == "second" &&
-                undated.graph.at("second").published.empty(),
-            "Unknown date treated as a release");
+    require(digestText(text) == catalog.catalogDigest, "Embedded catalog hash");
+    auto data     = Json::parse(text);
+    auto sample   = data.at("artifacts").front();
+    auto other    = sample;
+    other["id"]   = "second";
+    other["file"] = "second.ninfer";
+    Json day      = {{"id", sample.at("id")}, {"date", "2026-02-28"}, {"family", "Qwen3.8"}};
+    Json pair     = {{"schema", 1},
+                     {"artifacts", Json::array({sample, other})},
+                     {"links", Json::object()},
+                     {"tables", Json::object()},
+                     {"published", Json::array({day})}};
     Catalog sorted;
-    sorted.setModels(parse_catalog(pair + day + "# published 2026-02-28 second Qwen3.8\n"));
+    rejects([&] { sorted.setModels(pair); });
+    pair["published"].push_back(day);
+    rejects([&] { sorted.setModels(pair); });
+    auto& publication   = pair["published"][1];
+    publication["id"]   = "second";
+    publication["date"] = "2026-02-29";
+    rejects([&] { sorted.setModels(pair); });
+    publication["date"] = "2026-02-28";
+    sorted.setModels(pair);
     require(sorted.models.at(sorted.newest.front())[0] == "second", "Same-day release order");
-    sorted.setModels(parse_catalog(pair + day + "# published 2026-02-26 second Qwen3.8\n"));
-    require(sorted.models.at(sorted.newest.front())[0] == "qwen38-27b", "Dates lost after refresh");
+    publication["date"] = "2026-02-26";
+    sorted.setModels(pair);
+    require(sorted.models.at(sorted.newest.front())[0] == sample.at("id"),
+            "Dates lost after refresh");
     for (auto& [key, link] : catalog.companions.at("links").items()) {
         for (auto& model : link.at("models")) {
             auto base   = catalog.item(model);
@@ -444,14 +539,13 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 first.values.at("draft-model") == second.values.at("draft-model") &&
                 first.values.at("loop-adapter") == utf8(dir / catalog.file(loop)),
             "Shared drafter");
-    auto reduced = parse_catalog(text);
-    std::erase_if(reduced.get_ref<Json::array_t&>(),
-                  [](auto& row) { return row[0] == "qwen38-27b-iq3_s"; });
+    auto reduced                                    = Json::parse(text);
+    reduced["links"]["qwen38-27b-dspine"]["models"] = Json::array({"qwen38-27b"});
     remote.setModels(std::move(reduced));
     require(remote.links(drafter).owners.size() == 1 &&
                 remote.file(drafter) == catalog.file(drafter),
             "Reassigned shared file after refresh");
-    remote.setModels(parse_catalog(text));
+    remote.setModels(Json::parse(text));
     State legacy(dir / "old");
     auto flat    = legacy.root / "models";
     auto oldFile = flat / path(qwen[4]), oldDraft = flat / path(drafter[4]);
@@ -492,8 +586,8 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     rejects(
         [&] { catalog.bundle(base, {"qwen4-35b-a3b-ngram-q8_0", "qwen4-35b-a3b-ngram-iq4_nl"}); });
     for (auto invalid : {"../test", "qwen38-27b", "QWEN38-27B"}) {
-        auto bad  = parse_catalog(text);
-        bad[1][0] = invalid;
+        auto bad                  = Json::parse(text);
+        bad["artifacts"][1]["id"] = invalid;
         rejects([&] { remote.setModels(bad); });
         require(remote.models == catalog.models, "Lost catalog after invalid refresh");
     }
@@ -549,8 +643,9 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     require(combo.values.empty(), "Stale file references");
     rejects([&] { catalog.bundle(base, {"qwen38-27b-dspine"}); });
     rejects([&] {
-        parse_catalog("foo|model|example/test|main|../foo.ninfer|1|" + string(64, 'a') +
-                      "|-|-|file");
+        auto bad                    = data;
+        bad["artifacts"][0]["file"] = "../foo.ninfer";
+        remote.setModels(bad);
     });
     auto stage = dir / ".ninfer-stage-test";
     atomic_write(stage / "new", "v2");
@@ -1046,6 +1141,39 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 fs::remove(path(launch.values.at("ngram-table")));
                 rejects([&] { app.start(); });
                 require(!app.server.active(), "Incomplete bundle launched");
+                app.nav(3);
+                app.release     = {{"tag_name", "2026-12-29.6"}};
+                app.version     = "ninfer-serve 2026-12-29.5";
+                app.state.daily = true;
+                app.nextCheck   = SDL_GetTicks() + 86400000;
+                shot("updates");
+                auto localRow = app.catalog.item("qwen38-27b");
+                fs::remove(root / app.catalog.file(localRow));
+                localRow[5]    = 3;
+                localRow[6]    = digestText("abc");
+                bool installed = false;
+                auto source    = dir / "test-local-file";
+                atomic_write(source, "xyz");
+                app.retrieve({Json::array({localRow}), [&] { installed = true; }, {}},
+                             utf8(source));
+                auto drain = [&] {
+                    auto deadline = SDL_GetTicks() + 5000;
+                    while (app.task.valid() && SDL_GetTicks() < deadline) {
+                        app.tick();
+                        SDL_Delay(5);
+                    }
+                    require(!app.task.valid(), "Local verification timeout");
+                };
+                drain();
+                require(app.retry && !installed && !fs::exists(root / app.catalog.file(localRow)),
+                        "Accepted damaged local file");
+                shot("source");
+                atomic_write(source, "abc");
+                app.chosen(6, utf8(source));
+                drain();
+                require(!app.retry && installed && fs::exists(source) &&
+                            fs::exists(root / app.catalog.file(localRow)),
+                        "Valid local file not installed");
             }
         }
         SDL_DestroyWindow(window);
@@ -1054,6 +1182,31 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 3 && string(argv[1]) == "--metadata") {
+        try {
+            auto root = path(argv[2]);
+            for (auto mode : {"cold", "warm", "force", "offline"}) {
+                auto set = string(mode) == "offline"
+                               ? readMetadata(root)
+                               : readMetadata(root, metadataRequest, string(mode) == "force");
+                for (auto& error : set.errors) std::cerr << error << "\n";
+                require(set.catalog && set.server && set.desktop && set.errors.empty(),
+                        "Metadata unavailable");
+                std::cout << mode << " " << (set.unchanged ? "304" : "loaded") << " "
+                          << set.catalog->models.size() << " files, " << set.catalog->newest.size()
+                          << " models, " << set.catalog->catalogDigest << " "
+                          << set.server->at("tag_name") << " " << set.server->at("assets").size()
+                          << " assets, desktop "
+                          << (set.desktop->is_null() ? "none"
+                                                     : set.desktop->at("tag_name").get<string>())
+                          << "\n";
+            }
+            return 0;
+        } catch (const std::exception& e) {
+            std::cerr << e.what() << "\n";
+            return 1;
+        }
+    }
     if (argc == 4 && string(argv[1]) == "unpack") {
         fs::create_directories(path(argv[3]));
         file_io(2, path(argv[2]), argv[3]);

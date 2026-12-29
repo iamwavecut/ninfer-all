@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cmath>
+#include <chrono>
 #include <fstream>
 #include <sstream>
 #include <set>
@@ -34,16 +35,45 @@ Catalog::Catalog() {
             groups.push_back(o.group);
         options.emplace(key, std::move(o));
     }
-    companions = std::move(all.at("companions"));
-    setModels(parse_catalog(all.at("catalog")));
-    license = split(all.at("license"), '\n');
-    labels  = std::move(all.at("labels"));
+    setModels(std::move(all.at("catalog")));
+    catalogDigest = all.at("digest");
+    license       = split(all.at("license"), '\n');
+    labels        = std::move(all.at("labels"));
     for (auto& r : all.at("routes"))
         routes.push_back({r.at(0), r.at(1), r.at(2), r.at(3), r.at(4), r.at(5)});
 }
 
-void Catalog::setModels(Json entries) {
-    for (auto& row : companions.at("artifacts")) entries.push_back(row);
+void Catalog::setModels(Json document) {
+    auto& rows         = document.at("artifacts");
+    auto& published    = document.at("published");
+    auto& links        = document.at("links");
+    auto& alternatives = document.at("tables");
+    require(document.at("schema").is_number_integer() && document.at("schema") == 1 &&
+                rows.is_array() && !rows.empty() && published.is_array() && !published.empty() &&
+                links.is_object() && alternatives.is_object(),
+            "Invalid catalog schema");
+    Json entries = Json::array();
+    static const std::regex repo(R"([A-Za-z0-9][A-Za-z0-9_+.-]*/[A-Za-z0-9][A-Za-z0-9_+.-]*)"),
+        hex("[0-9a-f]{64}"), commit("[0-9a-f]{40}"), iso(R"(\d{4}-\d\d-\d\d)");
+    for (auto& r : rows) {
+        string source = r.at("repo"), rev = r.at("revision"), verified = r.at("verified_commit"),
+               file = r.at("file"), kind = r.at("kind"), hash = r.at("sha256"),
+               title = r.at("title");
+        auto& deps   = r.at("needs");
+        require(std::regex_match(source, repo) && std::regex_match(verified, commit) &&
+                    rev == (source.starts_with("WaveCut/") ? "main" : verified) &&
+                    file.ends_with(kind == "lora" ? ".gguf" : ".ninfer") &&
+                    std::regex_match(hash, hex) && r.at("bytes").is_number_unsigned() &&
+                    r.at("bytes").get<uint64_t>() <= INT64_MAX && deps.is_array() &&
+                    deps.size() <= 1 &&
+                    (deps.empty() || (deps[0].is_string() && deps[0] != "-" &&
+                                      deps[0].get<string>().find(',') == string::npos)) &&
+                    (kind != "adapter" || !deps.empty()) && !title.empty() &&
+                    r.at("config").is_string(),
+                "Invalid artifact metadata: " + file);
+        entries.push_back({r.at("id"), kind, source, rev, file, r.at("bytes"), hash,
+                           deps.empty() ? "-" : deps[0].get<string>(), r.at("config"), title});
+    }
     std::map<string, ModelLinks> next;
     std::set<string> names, keys;
     static const std::regex safe("[A-Za-z0-9][A-Za-z0-9_+.-]*");
@@ -62,18 +92,40 @@ void Catalog::setModels(Json entries) {
                 "Unknown component type: " + kind);
         auto& node = next[key];
         node.index = i;
-        if (kind == "model") {
-            if (row.size() > 10) {
-                node.published = row.at(10);
-                node.family    = row.at(11);
-                node.sequence  = row.at(12);
-            } else if (graph.contains(key)) {
-                const auto& prior = graph.at(key);
-                node.published    = prior.published;
-                node.family       = prior.family;
-                node.sequence     = prior.sequence;
-            }
-        }
+        if (kind == "drafter" || kind == "lora")
+            require(links.contains(key), "Missing owners: " + key);
+    }
+    auto kindOf = [&](const string& key) {
+        return entries.at(next.at(key).index).at(1).get<string>();
+    };
+    size_t sequence = 0;
+    for (auto& item : published) {
+        string key = item.at("id"), date = item.at("date"), family = item.at("family");
+        auto& node = next.at(key);
+        require(kindOf(key) == "model" && node.published.empty() && !family.empty() &&
+                    std::regex_match(date, iso),
+                "Invalid model publication: " + key);
+        auto day = std::chrono::year{std::stoi(date.substr(0, 4))} / std::stoi(date.substr(5, 2)) /
+                   std::stoi(date.substr(8, 2));
+        require(day.ok() && int(day.year()) > 0, "Invalid publication date");
+        node.published = date;
+        node.family    = family;
+        node.sequence  = ++sequence;
+    }
+    for (auto& [key, choices] : alternatives.items()) {
+        require(kindOf(key) == "table" && choices.is_array() && !choices.empty(), "Invalid table");
+        std::set<string> seen;
+        for (auto& id : choices)
+            require(id != key && kindOf(id) == "table" && seen.insert(id).second,
+                    "Invalid alternative table");
+    }
+    for (auto& [key, link] : links.items()) {
+        auto kind = kindOf(key);
+        require((kind == "drafter"
+                     ? link.at("spec") == "dmtp" || link.at("spec") == "dspine"
+                     : (kind == "adapter" || kind == "lora") && !link.contains("spec")) &&
+                    link.at("models").is_array() && !link.at("models").empty(),
+                "Invalid component link: " + key);
     }
     auto connect = [&](string model, string component, bool required) {
         require(next.contains(model) && entries[next.at(model).index][1] == "model" &&
@@ -86,9 +138,10 @@ void Catalog::setModels(Json entries) {
         (required ? root.required : root.optional).push_back(component);
         owners.push_back(model);
     };
-    auto& alternatives = companions.at("tables");
     for (const auto& row : entries) {
         string key = row[0];
+        if (row[1] == "model")
+            require(!next.at(key).published.empty(), "Missing publication: " + key);
         if (row[7] != "-") {
             for (auto& dep : split(row[7], ',')) {
                 if (row[1] == "adapter") {
@@ -101,19 +154,11 @@ void Catalog::setModels(Json entries) {
                         "Invalid model dependency: " + dep);
                 connect(key, dep, true);
                 if (alternatives.contains(dep))
-                    for (auto& alt : alternatives.at(dep))
-                        if (next.contains(alt) && entries[next.at(alt).index][1] == "table")
-                            connect(key, alt, false);
+                    for (auto& alt : alternatives.at(dep)) connect(key, alt, false);
             }
         }
-        auto& extra = companions.at("links");
-        if (extra.contains(key))
-            for (auto& model : extra.at(key).at("models")) {
-                auto& owners = next.at(key).owners;
-                if (next.contains(model) &&
-                    std::find(owners.begin(), owners.end(), model.get<string>()) == owners.end())
-                    connect(model, key, false);
-            }
+        if (links.contains(key))
+            for (auto& owner : links.at(key).at("models")) connect(owner, key, false);
     }
     for (auto& [key, node] : next) {
         auto& row = entries[node.index];
@@ -121,7 +166,7 @@ void Catalog::setModels(Json entries) {
         // location even if a catalog refresh adds or removes a compatible model.
         auto dir = path("_shared") / path(key);
         if (row[1] == "model") dir = path(key);
-        if (row[1] == "adapter" && node.owners.size() == 1 && !companions.at("links").contains(key))
+        if (row[1] == "adapter" && node.owners.size() == 1 && !links.contains(key))
             dir = path(node.owners.front());
         node.file = dir / path(row[4]);
     }
@@ -133,9 +178,10 @@ void Catalog::setModels(Json entries) {
         auto& y = next.at(entries[b][0]);
         return std::tie(x.published, x.sequence) > std::tie(y.published, y.sequence);
     });
-    newest = std::move(order);
-    models = std::move(entries);
-    graph  = std::move(next);
+    companions = {{"links", std::move(links)}, {"tables", std::move(alternatives)}};
+    newest     = std::move(order);
+    models     = std::move(entries);
+    graph      = std::move(next);
 }
 
 Json Catalog::item(const string& key) const { return models.at(graph.at(key).index); }

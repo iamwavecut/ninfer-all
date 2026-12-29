@@ -23,6 +23,13 @@ struct Sample {
 
 string request(const string& url, const string& token = {});
 
+struct Response {
+    string etag, body;
+    bool unchanged = false;
+};
+Response metadataRequest(const string& url, const string& etag);
+string digestText(const string& text);
+
 struct Job {
     fs::path staging;
     std::atomic<uint64_t> bytes = 0, total = 0;

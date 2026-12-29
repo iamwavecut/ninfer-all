@@ -8,13 +8,24 @@ use std::time::Duration;
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Callback = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> bool;
 
-fn get(url: &str, key: &str, offset: u64, writer: Callback, user: *mut c_void) -> Result<()> {
+fn get(
+    url: &str,
+    key: &str,
+    offset: u64,
+    etag: Option<&str>,
+    writer: Callback,
+    user: *mut c_void,
+) -> Result<()> {
     let local = url.starts_with("http://");
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(if local { 0 } else { 8 })
         .timeout_connect(Some(Duration::from_secs(if local { 1 } else { 10 })))
-        .timeout_global(local.then_some(Duration::from_millis(900)))
+        .timeout_global(if local {
+            Some(Duration::from_millis(900))
+        } else {
+            etag.map(|_| Duration::from_secs(12))
+        })
         .timeout_per_read(Some(Duration::from_secs(20)))
         .build()
         .into();
@@ -28,7 +39,28 @@ fn get(url: &str, key: &str, offset: u64, writer: Callback, user: *mut c_void) -
     if offset > 0 {
         request = request.header("Range", format!("bytes={offset}-"));
     }
+    if let Some(tag) = etag.filter(|tag| !tag.is_empty()) {
+        request = request.header("If-None-Match", tag);
+    }
     let mut response = request.call()?;
+    if let Some(tag) = etag {
+        // Empty output represents a conditional 304. Prefix 200 bodies with the returned ETag.
+        if response.status().as_u16() == 304 && !tag.is_empty() {
+            return Ok(());
+        }
+        if response.status().as_u16() != 200 {
+            return Err("Unexpected metadata response".into());
+        }
+        let header = response
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        let line = format!("{header}\n");
+        if !unsafe { writer(user, line.as_ptr(), line.len()) } {
+            return Err("Metadata header too large".into());
+        }
+    }
     if offset > 0
         && (response.status().as_u16() != 206
             || !response
@@ -90,8 +122,16 @@ pub unsafe extern "C" fn desktop_io(
         let a = unsafe { CStr::from_ptr(first) }.to_str()?;
         let b = unsafe { CStr::from_ptr(second) }.to_str()?;
         match op {
-            0 => get(a, b, 0, writer, user),
-            4 => get(a, "", b.parse()?, writer, user),
+            0 => get(a, b, 0, None, writer, user),
+            4 => get(a, "", b.parse()?, None, writer, user),
+            5 => get(a, "", 0, Some(b), writer, user),
+            6 => {
+                let digest = format!("{:x}", Sha256::digest(a.as_bytes()));
+                if !unsafe { writer(user, digest.as_ptr(), digest.len()) } {
+                    return Err("Cannot return digest".into());
+                }
+                Ok(())
+            }
             1 => {
                 let mut hash = Sha256::new();
                 let mut file = File::open(a)?;

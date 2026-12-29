@@ -319,16 +319,13 @@ void App::catalogView() {
                 auto tag = type == "adapter" ? "Loop" : type == "lora" ? "LoRA" : t("Драфтер");
                 if (label.find(tag) == string::npos) label += "   ·   " + tag;
             }
-            if (!node.published.empty()) {
-                auto day = node.published.substr(8), month = node.published.substr(5, 2),
-                     year   = node.published.substr(0, 4);
-                string date = dateOrder == SDL_DATE_FORMAT_DDMMYYYY ? day + "." + month + "." + year
-                              : dateOrder == SDL_DATE_FORMAT_MMDDYYYY
-                                  ? month + "/" + day + "/" + year
-                                  : node.published;
-                label       = date + "   ·   " + label;
-            } else
-                label = t("Без даты") + "   ·   " + label;
+            auto day = node.published.substr(8), month = node.published.substr(5, 2),
+                 year   = node.published.substr(0, 4);
+            string date = dateOrder == SDL_DATE_FORMAT_DDMMYYYY ? day + "." + month + "." + year
+                          : dateOrder == SDL_DATE_FORMAT_MMDDYYYY
+                              ? month + "/" + day + "/" + year
+                              : node.published;
+            label       = date + "   ·   " + label;
             scene.box(left, y, span, 76, over ? p.tint : p.panel, 8);
             scene.icon(left + 17, y + 27, ready ? CUI_ICON_FOLDER_OPEN : CUI_ICON_BOX,
                        ready ? p.green : p.link, 22);
