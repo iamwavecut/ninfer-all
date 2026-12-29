@@ -1,4 +1,5 @@
 #include "ops/linear_attention/gated_delta_net/two_stage/launch.h"
+#include "ops/linear_attention/gated_delta_net/launch.h"
 
 #include "core/device_launch.h"
 #include "ops/common/math.cuh"
@@ -16,51 +17,71 @@ struct PrepareShared {
     float lower[kChunkSize * kChunkSize];
 };
 
-template <bool Normalize>
-__global__
-__launch_bounds__(256, 2) void prepare_kernel(Arguments args, QkChunk* __restrict__ qk_workspace,
-                                              ControlChunk* __restrict__ control_workspace) {
+template <bool Normalize, int Threads>
+__global__ __launch_bounds__(Threads, 512 / Threads) void prepare_kernel(
+    Arguments args, QkChunk* __restrict__ qk_workspace,
+    ControlChunk* __restrict__ control_workspace) {
     __shared__ PrepareShared sm;
     const int tid = threadIdx.x, lane = tid & 31;
     const int head = blockIdx.x % args.value_heads, chunk = blockIdx.x / args.value_heads;
     const int start = chunk * kChunkSize, length = min(kChunkSize, args.tokens - start);
     const int group = args.value_heads / args.qk_heads, qh = head / group;
-    const int row = tid / 16, col = (tid & 15) * 8;
-    const auto qo = (static_cast<std::int64_t>(start + row) * args.qk_heads + qh) * kStateDim;
+    const int col = (tid & 15) * 8;
 
-    float q[8]{}, k[8]{};
-    if (row < length) {
-        const uint4 qp = load_vec<uint4>(args.q + qo + col);
-        const uint4 kp = load_vec<uint4>(args.k + qo + col);
-        const auto* qb = reinterpret_cast<const __nv_bfloat16*>(&qp);
-        const auto* kb = reinterpret_cast<const __nv_bfloat16*>(&kp);
+    constexpr int rows  = Threads / 16;
+    constexpr int steps = kChunkSize / rows;
+    static_assert(kChunkSize % rows == 0);
+    uint4 qp_buf[steps], kp_buf[steps];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            q[i] = __bfloat162float(qb[i]);
-            k[i] = __bfloat162float(kb[i]);
-        }
-    }
-    if constexpr (Normalize) {
-        float qs = 0, ks = 0;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            qs = fmaf(q[i], q[i], qs);
-            ks = fmaf(k[i], k[i], ks);
-        }
-        qs             = warp_sum<16>(qs);
-        ks             = warp_sum<16>(ks);
-        const float qi = rsqrtf(qs + kNormEps), ki = rsqrtf(ks + kNormEps);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            q[i] *= qi;
-            k[i] *= ki;
+    for (int step = 0; step < steps; ++step) {
+        const int row = step * rows + (tid >> 4);
+        const auto qo = (static_cast<std::int64_t>(start + row) * args.qk_heads + qh) * kStateDim;
+        if (row < length) {
+            qp_buf[step] = load_vec<uint4>(args.q + qo + col);
+            kp_buf[step] = load_vec<uint4>(args.k + qo + col);
         }
     }
 #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        sm.qk.q[vector_index(row, col + i)] = __float2bfloat16_rn(q[i]);
-        sm.qk.k[vector_index(row, col + i)] = __float2bfloat16_rn(k[i]);
+    for (int step = 0; step < steps; ++step) {
+        const int row = step * rows + (tid >> 4);
+        float q[8]{}, k[8]{};
+        if (row < length) {
+            const auto* qb = reinterpret_cast<const __nv_bfloat16*>(&qp_buf[step]);
+            const auto* kb = reinterpret_cast<const __nv_bfloat16*>(&kp_buf[step]);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                q[i] = __bfloat162float(qb[i]);
+                k[i] = __bfloat162float(kb[i]);
+            }
+        }
+        if constexpr (Normalize) {
+            float qs = 0, ks = 0;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                qs = fmaf(q[i], q[i], qs);
+                ks = fmaf(k[i], k[i], ks);
+            }
+            qs             = warp_sum<16>(qs);
+            ks             = warp_sum<16>(ks);
+            const float qi = rsqrtf(qs + kNormEps), ki = rsqrtf(ks + kNormEps);
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                q[i] *= qi;
+                k[i] *= ki;
+            }
+        }
+        uint4 q_out, k_out;
+        auto* q_out_p = reinterpret_cast<__nv_bfloat162*>(&q_out);
+        auto* k_out_p = reinterpret_cast<__nv_bfloat162*>(&k_out);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            q_out_p[i] = __floats2bfloat162_rn(q[2 * i], q[2 * i + 1]);
+            k_out_p[i] = __floats2bfloat162_rn(k[2 * i], k[2 * i + 1]);
+        }
+        store_vec(sm.qk.q + vector_index(row, col), q_out);
+        store_vec(sm.qk.k + vector_index(row, col), k_out);
     }
+
     if (tid < 32) sm.control.padding[tid] = 0;
     if (tid < kChunkSize) {
         const auto off = static_cast<std::int64_t>(start + tid) * args.value_heads + head;
@@ -78,7 +99,7 @@ __launch_bounds__(256, 2) void prepare_kernel(Arguments args, QkChunk* __restric
     }
     __syncthreads();
 
-    // Both products consume the same represented Q/K that recurrence will load.
+    // Warps 0 and 1 are active: warp 0 computes K @ K^T (lower), warp 1 computes Q @ K^T (mqk).
     if (tid < 64) {
         const auto* a = tid < 32 ? sm.qk.k : sm.qk.q;
         float acc[2][4]{};
@@ -114,29 +135,34 @@ __launch_bounds__(256, 2) void prepare_kernel(Arguments args, QkChunk* __restric
             }
         }
     }
-    __syncthreads();
+    // Only warp 0 reads its lower triangle. Each lane keeps one unscaled column and
+    // publishes the scaled result. Include the zero terms to keep the solve branch-free.
     if (tid < 32) {
-        const int c = lane & 15;
+        __syncwarp();
+        if (lane < kChunkSize) {
+            const int c      = lane;
+            const float beta = sm.beta[c];
+            float s[kChunkSize];
 #pragma unroll
-        for (int r = 0; r < kChunkSize; ++r) {
-            float value = r == c ? 1.0F : 0.0F;
+            for (int r = 0; r < kChunkSize; ++r) {
+                float value = (r == c) ? 1.0F : 0.0F;
 #pragma unroll
-            for (int j = 0; j < r; ++j)
-                value = fmaf(-sm.lower[r * kChunkSize + j], sm.control.solve[square_index(j, c)],
-                             value);
-            if (lane < 16) sm.control.solve[square_index(r, c)] = value;
-            __syncwarp();
+                for (int j = 0; j < r; ++j) {
+                    value = fmaf(-sm.lower[r * kChunkSize + j], s[j], value);
+                }
+                s[r] = value;
+                sm.control.solve[square_index(r, c)] = value * beta;
+            }
         }
     }
-    __syncthreads();
-    sm.control.solve[square_index(row, tid & 15)] *= sm.beta[tid & 15];
     __syncthreads();
 
     const int chunks = chunk_count(args.tokens);
     auto* ctrl       = reinterpret_cast<uint4*>(control_workspace +
                                                 static_cast<std::int64_t>(head) * chunks + chunk);
     const auto* src  = reinterpret_cast<const uint4*>(&sm.control);
-    if (tid < sizeof(ControlChunk) / 16) ctrl[tid] = src[tid];
+#pragma unroll
+    for (int i = tid; i < sizeof(ControlChunk) / 16; i += Threads) ctrl[i] = src[i];
     // Only the first value head in a group publishes Q/K. Other producers never read this
     // workspace; the following kernel supplies the only producer/consumer synchronization.
     if (head % group == 0) {
@@ -144,7 +170,7 @@ __launch_bounds__(256, 2) void prepare_kernel(Arguments args, QkChunk* __restric
             reinterpret_cast<uint4*>(qk_workspace + static_cast<std::int64_t>(qh) * chunks + chunk);
         const auto* data = reinterpret_cast<const uint4*>(&sm.qk);
 #pragma unroll
-        for (int i = tid; i < sizeof(QkChunk) / 16; i += 256) dst[i] = data[i];
+        for (int i = tid; i < sizeof(QkChunk) / 16; i += Threads) dst[i] = data[i];
     }
 }
 } // namespace
@@ -153,10 +179,18 @@ void launch_prepare(const Arguments& args, QkChunk* qk, ControlChunk* control, b
                     cudaStream_t stream) {
     const unsigned blocks = static_cast<unsigned>(static_cast<std::int64_t>(args.value_heads) *
                                                   chunk_count(args.tokens));
-    if (normalize_qk)
-        prepare_kernel<true><<<blocks, 256, 0, stream>>>(args, qk, control);
+    // When the grid is small, give each row its own half-warp. A larger grid
+    // benefits from reusing those lanes for two rows and fitting more blocks per SM.
+    const auto launch = [&]<int Threads>() {
+        if (normalize_qk)
+            prepare_kernel<true, Threads><<<blocks, Threads, 0, stream>>>(args, qk, control);
+        else
+            prepare_kernel<false, Threads><<<blocks, Threads, 0, stream>>>(args, qk, control);
+    };
+    if (blocks <= 2U * multiprocessor_count())
+        launch.template operator()<256>();
     else
-        prepare_kernel<false><<<blocks, 256, 0, stream>>>(args, qk, control);
+        launch.template operator()<128>();
     CUDA_CHECK(cudaGetLastError());
 }
 } // namespace ninfer::ops::detail::gated_delta_net::two_stage

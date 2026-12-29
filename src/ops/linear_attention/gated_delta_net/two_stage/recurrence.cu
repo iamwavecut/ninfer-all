@@ -18,7 +18,24 @@ template <int Width>
 __device__ __forceinline__ int value_index(int row, int col) {
     if constexpr (Width == 8) return row * Width + col;
     if constexpr (Width == 16) return row * Width + (col ^ (((row >> 1) & 1) * 8));
+#if defined(NINFER_SM75_DEVICE)
+    // Turing's emulated products favor the simpler mapping.
     return row * Width + (col ^ ((row & 3) * 8));
+#else
+    // Bijective across all 32 banks for both consecutive-row STS.64/LDS.32 (k+t)
+    // and stride-2 LDS.32 (k+2*t / k+2*t+1).
+    return row * Width + (col ^ ((((row >> 1) ^ (row << 1)) & 3) * 8));
+#endif
+}
+
+template <int Width>
+__device__ __forceinline__ int bf16_value_index(int row, int col) {
+#if !defined(NINFER_SM75_DEVICE)
+    if constexpr (Width == 64) return row * Width + (col ^ ((row & 7) * 8));
+    if constexpr (Width == 32) return row * Width + (col ^ (((row >> 1) & 3) * 8));
+    if constexpr (Width == 16) return row * Width + (col ^ (((row >> 2) & 1) * 8));
+#endif
+    return row * Width + col;
 }
 
 __device__ __forceinline__ void load_vector_tf32_a(const __nv_bfloat16* p, int k, int lane,
@@ -56,14 +73,18 @@ __device__ __forceinline__ void load_bf16_b(const float* p, int k, int n, int la
 
 template <int DV>
 struct RecurrenceShared {
+    static constexpr bool kWarpLocalSnapshot = (DV / 8) >= (kThreads<DV> / 32);
+
     struct alignas(256) Stage {
         QkChunk qk;
         ControlChunk control;
         __nv_bfloat16 value[kChunkSize * DV];
     } stage[2];
 
-    float snapshot[kStateDim * DV];
+    // At DV=64 each warp owns all rows of its value columns. Reuse delta for
+    // one slice so two blocks fit in 64 KiB, including the structure padding.
     float delta[kChunkSize * DV];
+    float snapshot[kWarpLocalSnapshot ? 1 : (kStateDim * DV)];
 };
 
 template <int DV>
@@ -94,7 +115,7 @@ __device__ __forceinline__ void load_stage(typename RecurrenceShared<DV>::Stage&
         const auto off =
             (static_cast<std::int64_t>(valid_token) * args.value_heads + head) * kStateDim +
             value_start + col;
-        cp_async_zfill<16, Cache::cg>(stage.value + row * DV + col, args.v + off,
+        cp_async_zfill<16, Cache::cg>(stage.value + bf16_value_index<DV>(row, col), args.v + off,
                                       token < args.tokens ? 16 : 0);
     }
     cp_commit();
@@ -105,8 +126,10 @@ __device__ __forceinline__ void store_residual(float* delta, const __nv_bfloat16
                                                const float (&prediction)[4], const float* prefix,
                                                int n, int lane) {
     const int row = lane / 4, col = n * 8 + (lane & 3) * 2;
-    const float2 v0 = __bfloat1622float2(load_vec<__nv_bfloat162>(value + row * DV + col));
-    const float2 v1 = __bfloat1622float2(load_vec<__nv_bfloat162>(value + (row + 8) * DV + col));
+    const float2 v0 =
+        __bfloat1622float2(load_vec<__nv_bfloat162>(value + bf16_value_index<DV>(row, col)));
+    const float2 v1 =
+        __bfloat1622float2(load_vec<__nv_bfloat162>(value + bf16_value_index<DV>(row + 8, col)));
     store_vec(delta + value_index<DV>(row, col),
               make_float2(v0.x - prefix[row] * prediction[0], v0.y - prefix[row] * prediction[1]));
     store_vec(delta + value_index<DV>(row + 8, col),
@@ -207,17 +230,19 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
             cp_wait<1>();
         else
             cp_wait<0>();
+        if constexpr (!RecurrenceShared<DV>::kWarpLocalSnapshot) {
 #pragma unroll
-        for (int ni = 0; ni < NPW; ++ni) {
-            const int n = n_start + ni * kWarps;
+            for (int ni = 0; ni < NPW; ++ni) {
+                const int n = n_start + ni * kWarps;
 #pragma unroll
-            for (int mi = 0; mi < MPW; ++mi) {
-                const int key = (m_start + mi * MW) * 16 + g;
-                const int col = n * 8 + t * 2;
-                store_vec(sm.snapshot + value_index<DV>(key, col),
-                          make_float2(state[ni][mi][0], state[ni][mi][1]));
-                store_vec(sm.snapshot + value_index<DV>(key + 8, col),
-                          make_float2(state[ni][mi][2], state[ni][mi][3]));
+                for (int mi = 0; mi < MPW; ++mi) {
+                    const int key = (m_start + mi * MW) * 16 + g;
+                    const int col = n * 8 + t * 2;
+                    store_vec(sm.snapshot + value_index<DV>(key, col),
+                              make_float2(state[ni][mi][0], state[ni][mi][1]));
+                    store_vec(sm.snapshot + value_index<DV>(key + 8, col),
+                              make_float2(state[ni][mi][2], state[ni][mi][3]));
+                }
             }
         }
         __syncthreads();
@@ -228,8 +253,20 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
 
         if constexpr (NT >= kWarps) {
             float prediction[NPW][4]{};
+            // Each warp owns all MPW=8 slices of its own value columns (n = warp + ni * kWarps),
+            // so we stage one 16-row slice at a time in sm.delta with warp-only synchronization.
 #pragma unroll
-            for (int k = 0; k < kStateDim; k += 16) {
+            for (int mi = 0; mi < MPW; ++mi) {
+                const int k = mi * 16;
+#pragma unroll
+                for (int ni = 0; ni < NPW; ++ni) {
+                    const int col = (warp + ni * kWarps) * 8 + t * 2;
+                    store_vec(sm.delta + value_index<DV>(g, col),
+                              make_float2(state[ni][mi][0], state[ni][mi][1]));
+                    store_vec(sm.delta + value_index<DV>(g + 8, col),
+                              make_float2(state[ni][mi][2], state[ni][mi][3]));
+                }
+                __syncwarp();
                 unsigned ka0[4], ka1[4], qa[4];
                 load_vector_tf32_a(qk.k, k, lane, ka0);
                 load_vector_tf32_a(qk.k, k + 8, lane, ka1);
@@ -237,10 +274,10 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
 #pragma unroll
                 for (int ni = 0; ni < NPW; ++ni) {
                     const int n    = warp + ni * kWarps;
-                    const float b0 = sm.snapshot[value_index<DV>(k + 2 * t, n * 8 + g)];
-                    const float b1 = sm.snapshot[value_index<DV>(k + 2 * t + 1, n * 8 + g)];
-                    const float b2 = sm.snapshot[value_index<DV>(k + 2 * t + 8, n * 8 + g)];
-                    const float b3 = sm.snapshot[value_index<DV>(k + 2 * t + 9, n * 8 + g)];
+                    const float b0 = sm.delta[value_index<DV>(2 * t, n * 8 + g)];
+                    const float b1 = sm.delta[value_index<DV>(2 * t + 1, n * 8 + g)];
+                    const float b2 = sm.delta[value_index<DV>(2 * t + 8, n * 8 + g)];
+                    const float b3 = sm.delta[value_index<DV>(2 * t + 9, n * 8 + g)];
                     mma_tf32_bits(prediction[ni][0], prediction[ni][1], prediction[ni][2],
                                   prediction[ni][3], ka0[0], ka0[1], ka0[2], ka0[3],
                                   __float_as_uint(b0), __float_as_uint(b1));
@@ -250,6 +287,7 @@ __global__ __launch_bounds__(kThreads<DV>, (DV >= 32 ? 2 : 4)) void chunk_recurr
                     mma_bf16(history[ni][0], history[ni][1], history[ni][2], history[ni][3], qa[0],
                              qa[1], qa[2], qa[3], pack_bf16x2(b0, b1), pack_bf16x2(b2, b3));
                 }
+                __syncwarp();
             }
 #pragma unroll
             for (int ni = 0; ni < NPW; ++ni) {
