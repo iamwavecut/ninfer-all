@@ -88,6 +88,8 @@ jobs:
       CCACHE_COMPILERCHECK: content
       CCACHE_DEPEND: "true"
       CCACHE_COMPRESSLEVEL: "5"
+      # Only request more diagnostics. Old hits lack ptxas data until the unit next compiles.
+      CCACHE_IGNOREOPTIONS: "-Xptxas=-v"
       DEBIAN_FRONTEND: noninteractive
       LANG: C.UTF-8
       LC_ALL: C.UTF-8
@@ -295,6 +297,41 @@ jobs:
           path: .cache/public-objects
           # A cancelled upload can leave its key reserved.
           key: ${{ steps.public-key.outputs.key }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Read master kernel resources
+        if: inputs.phase != 'objects' && steps.build.outcome == 'success'
+        uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          path: .cache/cuda-resources.json
+          key: cuda-resources-v1-${{ inputs.cuda }}-${{ github.sha }}
+          restore-keys: cuda-resources-v1-${{ inputs.cuda }}-
+      - name: Report CUDA registers and spills
+        id: resources
+        if: inputs.phase != 'objects' && steps.build.outcome == 'success'
+        continue-on-error: true
+        run: |
+          python3.11 .github/scripts/cuda-resources.py build-release/build.log build-release/resources.json \
+            --baseline .cache/cuda-resources.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve kernel resources
+        if: steps.resources.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: native-resources-cuda-${{ inputs.cuda }}
+          path: build-release/resources.json
+          retention-days: 7
+      - name: Prepare master kernel resources
+        if: github.ref == 'refs/heads/master' && steps.resources.outcome == 'success'
+        id: resource-baseline
+        continue-on-error: true
+        run: cp build-release/resources.json .cache/cuda-resources.json
+      - name: Save master kernel resources
+        if: steps.resource-baseline.outcome == 'success'
+        uses: actions/cache/save@v6
+        continue-on-error: true
+        with:
+          path: .cache/cuda-resources.json
+          key: cuda-resources-v1-${{ inputs.cuda }}-${{ github.sha }}
       - name: Preserve build diagnostics
         if: always() && github.event_name == 'workflow_dispatch' && github.event.inputs.diagnostics == 'true'
         uses: actions/upload-artifact@v7

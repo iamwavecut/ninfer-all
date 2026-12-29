@@ -211,6 +211,13 @@ kernel that one architecture never launches may leave its body out of that image
 vector products unrolled for a fixed width do from `sm_90` on (`kVecStaticUnused` in
 `src/ops/linear/gguf/ggml_bridge_vec.cuh`).
 
+Linux CI and native builds set `NINFER_PTXAS_VERBOSE=ON`. The job summary compares registers,
+stack bytes, spill stores and spill loads by image and kernel symbol with the available master
+snapshot for that Toolkit. The resources artifact contains the full table. For repeated symbols,
+each column shows its maximum. The values come from the compiler. They do not measure traffic
+at run time. The report does not gate the build. The compiler cache ignores the diagnostic flag.
+Objects cached without the flag have no data until they compile again.
+
 Most objects carry machine code for each listed architecture. A card of `sm_89`
 runs `sm_86` code, and the compiler emits the same instructions for both except where a kernel
 converts FP8 values: one instruction on `sm_89`, a software routine on `sm_86` that makes an FP8

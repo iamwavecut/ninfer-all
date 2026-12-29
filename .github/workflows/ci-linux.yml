@@ -64,6 +64,8 @@ jobs:
       CCACHE_COMPILERCHECK: content
       CCACHE_DEPEND: "true"
       CCACHE_COMPRESSLEVEL: "5"
+      # Only request more diagnostics. Old hits lack ptxas data until the unit next compiles.
+      CCACHE_IGNOREOPTIONS: "-Xptxas=-v"
       DEBIAN_FRONTEND: noninteractive
       LANG: C.UTF-8
       LC_ALL: C.UTF-8
@@ -265,6 +267,29 @@ jobs:
           python3.11 .github/scripts/hf-build-cache.py save --directory .cache/objects
           --family "$CI_CACHE_FAMILY" --exclude-baseline build-cache-baseline.tsv
           --completed-head "${{ steps.tests.outcome == 'success' && github.event.pull_request.head.sha || '' }}"
+      - name: Read master kernel resources
+        if: inputs.phase != 'objects' && steps.build.outcome == 'success'
+        uses: actions/cache/restore@v6
+        continue-on-error: true
+        with:
+          path: .cache/cuda-resources.json
+          key: cuda-resources-v1-${{ inputs.cuda }}-${{ github.sha }}
+          restore-keys: cuda-resources-v1-${{ inputs.cuda }}-
+      - name: Report CUDA registers and spills
+        id: resources
+        if: inputs.phase != 'objects' && steps.build.outcome == 'success'
+        continue-on-error: true
+        run: |
+          python3.11 .github/scripts/cuda-resources.py build-release/build.log build-release/resources.json \
+            --baseline .cache/cuda-resources.json >> "$GITHUB_STEP_SUMMARY"
+      - name: Preserve kernel resources
+        if: steps.resources.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        continue-on-error: true
+        with:
+          name: ci-resources-cuda-${{ inputs.cuda }}
+          path: build-release/resources.json
+          retention-days: 7
       - name: Preserve build diagnostics
         if: always() && github.event_name == 'workflow_dispatch' && github.event.inputs.diagnostics == 'true'
         uses: actions/upload-artifact@v7
