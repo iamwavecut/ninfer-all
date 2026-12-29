@@ -17,6 +17,10 @@ inline constexpr int kPackedAttentionBr      = 64;
 inline constexpr int kPackedAttentionBc      = 64;
 inline constexpr int kPackedAttentionPaddedD = 128;
 
+constexpr int packed_attention_padded_d(int d) {
+    return ((d + 15) / 16) * 16;
+}
+
 struct alignas(16) PackedAttentionTile {
     std::int32_t q0;
     std::int32_t begin;
@@ -42,8 +46,20 @@ packed_attention_ptr(const __nv_bfloat16* data, std::int64_t stride_d, std::int6
            static_cast<std::int64_t>(h) * stride_h + static_cast<std::int64_t>(t) * stride_t;
 }
 
+template <int Dp>
+__device__ __forceinline__ int packed_attention_swz_xor(int row) {
+    if constexpr (Dp == 80) {
+        return (row >> 2) & 1;
+    } else if constexpr (Dp == 96) {
+        return (row >> 1) & 3;
+    } else {
+        return row & 7;
+    }
+}
+
+template <int Dp>
 __device__ __forceinline__ int packed_attention_swz(int row, int col) {
-    return (((col >> 3) ^ (row & 7)) << 3) | (col & 7);
+    return (((col >> 3) ^ packed_attention_swz_xor<Dp>(row)) << 3) | (col & 7);
 }
 
 __device__ __forceinline__ unsigned packed_attention_swz_addr(unsigned lane_base, unsigned ck,
@@ -78,12 +94,13 @@ __device__ __forceinline__ void
 packed_attention_stage_q(__nv_bfloat16* dst, const __nv_bfloat16* q, int q0, int end, int head,
                          int tid, std::int64_t stride_d, std::int64_t stride_h,
                          std::int64_t stride_t) {
-    constexpr int VecsPerRow = kPackedAttentionPaddedD / 8;
+    constexpr int Dp         = packed_attention_padded_d(D);
+    constexpr int VecsPerRow = Dp / 8;
     for (int chunk = tid; chunk < Br * VecsPerRow; chunk += Threads) {
         const int row       = chunk / VecsPerRow;
         const int d         = (chunk % VecsPerRow) * 8;
         const bool in_range = q0 + row < end && d < D;
-        __nv_bfloat16* smem = &dst[row * kPackedAttentionPaddedD + packed_attention_swz(row, d)];
+        __nv_bfloat16* smem = &dst[row * Dp + packed_attention_swz<Dp>(row, d)];
         const __nv_bfloat16* global = packed_attention_ptr(
             q, stride_d, stride_h, stride_t, in_range ? d : 0, head, in_range ? q0 + row : q0);
         cp_async_zfill<16, Cache::cg>(smem, global, in_range ? 16 : 0);
@@ -95,12 +112,13 @@ __device__ __forceinline__ void
 packed_attention_stage_kv(__nv_bfloat16* dst, const __nv_bfloat16* src, int key0, int end, int head,
                           int tid, std::int64_t stride_d, std::int64_t stride_h,
                           std::int64_t stride_t) {
-    constexpr int VecsPerRow = kPackedAttentionPaddedD / 8;
+    constexpr int Dp         = packed_attention_padded_d(D);
+    constexpr int VecsPerRow = Dp / 8;
     for (int chunk = tid; chunk < Bc * VecsPerRow; chunk += Threads) {
         const int row       = chunk / VecsPerRow;
         const int d         = (chunk % VecsPerRow) * 8;
         const bool in_range = key0 + row < end && d < D;
-        __nv_bfloat16* smem = &dst[row * kPackedAttentionPaddedD + packed_attention_swz(row, d)];
+        __nv_bfloat16* smem = &dst[row * Dp + packed_attention_swz<Dp>(row, d)];
         const __nv_bfloat16* global =
             packed_attention_ptr(src, stride_d, stride_h, stride_t, in_range ? d : 0, head,
                                  in_range ? key0 + row : key0);
@@ -119,7 +137,7 @@ __launch_bounds__(Br * 2, 128 / Br) __global__ void packed_attention_flash_kerne
     static_assert(Br == 16 || Br == 32 || Br == 64);
     static_assert(Bc == 16 || Bc == 32 || Bc == 64);
     static_assert(D == 64 || D == 72 || D == 96 || D == 128);
-    constexpr int Dp            = kPackedAttentionPaddedD;
+    constexpr int Dp            = packed_attention_padded_d(D);
     constexpr int Threads       = Br * 2;
     constexpr int QKNt          = Bc / 8;
     constexpr int QKKs          = (D + 15) / 16;
@@ -167,15 +185,15 @@ __launch_bounds__(Br * 2, 128 / Br) __global__ void packed_attention_flash_kerne
     const unsigned v_sbase     = smem_addr(v_s);
     const unsigned q_lane_base = q_sbase + static_cast<unsigned>((warp_row0 + a_rowoff) * RowBytes);
     const unsigned q_as        = static_cast<unsigned>((a_mat >> 1) << 4);
-    const unsigned q_r         = static_cast<unsigned>(a_rin << 4);
+    const unsigned q_r         = static_cast<unsigned>(packed_attention_swz_xor<Dp>(a_rin) << 4);
     const unsigned k_lane_base = k_sbase + static_cast<unsigned>(b_rin * RowBytes) +
                                  static_cast<unsigned>((lane >> 4) * 8 * RowBytes);
     const unsigned k_as        = static_cast<unsigned>((b_koff >> 3) << 4);
-    const unsigned k_r         = static_cast<unsigned>(b_rin << 4);
+    const unsigned k_r         = static_cast<unsigned>(packed_attention_swz_xor<Dp>(b_rin) << 4);
     const unsigned v_lane_base = v_sbase + static_cast<unsigned>(((lane >> 3) & 1) * 8 * RowBytes) +
                                  static_cast<unsigned>(b_rin * RowBytes);
     const unsigned v_as = static_cast<unsigned>((lane >> 4) << 4);
-    const unsigned v_r  = static_cast<unsigned>(b_rin << 4);
+    const unsigned v_r  = static_cast<unsigned>(packed_attention_swz_xor<Dp>(b_rin) << 4);
 
     packed_attention_stage_q<D, Br, Threads>(q_s, q, tile.q0, tile.end, head, tid, q_stride_d,
                                           q_stride_h, q_stride_t);
