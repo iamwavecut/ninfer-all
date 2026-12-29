@@ -14,7 +14,8 @@
 //    boundary.
 //  - spark_step: the recurrent head's joint projection, the soft-capped logits over the head's
 //    table for the row's candidates, the first maximum (an exact tie included), its probability
-//    over the candidates and the state update, three steps chained; silu_mul and add_rows.
+//    over the candidates and the state update, three steps chained.
+//  - silu_mul and the residual update and RMS norm at the FFN input.
 //  - a sampled step (spark_score with a vocabulary row, spark_take with a draw): the row holds
 //    exactly the candidates' logits and -inf elsewhere; a drawn candidate becomes the draft with
 //    its probability over the candidates; a draw outside the candidates keeps the first maximum.
@@ -673,26 +674,40 @@ void elementwise_case(std::mt19937& rng) {
     DeviceBuffer dgu = upload(gu), out(std::size_t(rows) * width * 2);
     k::silu_mul(as<float>(dgu), width, rows, as<bf16>(out), nullptr);
     const auto h0 = normal(std::size_t(rows) * kHidden, 1.0f, rng);
-    const auto y  = normal(std::size_t(rows) * (kHidden + 16), 1.0f, rng);
-    DeviceBuffer dh = upload(h0), dy = upload(y);
-    k::add_rows(as<float>(dh), as<float>(dy), kHidden + 16, kHidden, rows, nullptr);
+    const auto y = normal(h0.size(), 1.0f, rng);
+    const auto w = normal(kHidden, 1.0f, rng);
+    DeviceBuffer dh = upload(h0), dy = upload(y), dw = upload(w), norm(h0.size() * sizeof(bf16));
+    // The FFN consumes only the packed rows. The next residual still reads the FP32 sum.
+    k::add_rms_norm(as<float>(dh), as<float>(dy), as<float>(dw), kHidden, rows, kEps,
+                    as<bf16>(norm), {}, nullptr, nullptr, 0, rows);
     sync("elementwise");
     const auto got = download<bf16>(out, std::size_t(rows) * width);
     const auto gh  = download<float>(dh, h0.size());
-    Error es;
+    const auto packed = download<bf16>(norm, h0.size());
+    Error es, en;
     std::size_t wrong = 0;
     for (int t = 0; t < rows; ++t) {
         for (int c = 0; c < width; ++c) {
             const double g = gu[std::size_t(t) * 2 * width + c], u = gu[std::size_t(t) * 2 * width + width + c];
             es.add(__bfloat162float(got[std::size_t(t) * width + c]), g * sigmoid(g) * u);
         }
+        const std::size_t start = std::size_t(t) * kHidden;
+        double ss = 0;
         for (int c = 0; c < kHidden; ++c) {
-            wrong += gh[std::size_t(t) * kHidden + c] !=
-                     h0[std::size_t(t) * kHidden + c] + y[std::size_t(t) * (kHidden + 16) + c];
+            const float sum = h0[start + c] + y[start + c];
+            wrong += gh[start + c] != sum;
+            ss += double(sum) * sum;
+        }
+        const double inv = 1.0 / std::sqrt(ss / kHidden + kEps);
+        for (int c = 0; c < kHidden; ++c) {
+            const float sum = h0[start + c] + y[start + c];
+            en.add(__bfloat162float(packed[start + c]), sum * inv * w[c]);
         }
     }
-    report(es.rel() < 4e-3 && wrong == 0,
-           "silu_mul " + num(es.rel()) + ", add_rows " + std::to_string(wrong) + " values differ");
+    report(es.rel() < 4e-3, "silu_mul " + num(es.rel()));
+    report(en.rel() < 3e-3 && wrong == 0,
+           "add_rms_norm bf16 " + num(en.rel()) + ", residual " + std::to_string(wrong) +
+               " values differ");
 }
 
 } // namespace
