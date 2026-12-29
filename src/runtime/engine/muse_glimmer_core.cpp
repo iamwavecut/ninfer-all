@@ -132,7 +132,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     if (options.enable_vision && !mg::has_vision(reader)) {
         throw std::invalid_argument("--vision: the artifact carries no vision tower");
     }
-    const bool rank_profiles = options.tensor_parallel && options.device_profile == "auto";
+    const bool rank_profiles = options.tensor_parallel && (options.device_profile == "auto" || options.device_profile == "idle");
     if (!rank_profiles) { install_device_route_profile_for(options, device, reader.directory()); }
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     mg::LoadOptions load{.artifact       = options.artifact_path,

@@ -11,6 +11,7 @@ add_library(ninfer_runtime_support STATIC
   engine/context_cache/context_cost_defaults.cpp
   engine/device_profile.cpp
   engine/startup_profile.cpp
+  engine/idle_profile.cpp
   engine/device_profile_build_id.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/engine/device_profiles_builtin.cpp
   engine/host_memory.cpp

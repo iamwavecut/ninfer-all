@@ -1,6 +1,7 @@
 #include "ops/common/device_route.h"
 
 #include "ops/common/device_route_scope.h"
+#include "core/work_observer.h"
 
 #include <cuda_runtime.h>
 
@@ -71,6 +72,10 @@ const DeviceRouteProfile* lookup(int device) {
 }
 
 } // namespace
+
+void bind_kernel_work_observer(WorkObserver* target) noexcept {
+    WorkObserver::current = target;
+}
 
 DeviceRouteScope::DeviceRouteScope() : DeviceRouteScope(std::make_shared<Profiles>()) {}
 

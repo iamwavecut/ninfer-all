@@ -86,6 +86,8 @@ RouteStamp RouteEnvironment::stamp(std::string_view key) const {
     std::string candidates;
     if (found != revisions.end()) {
         candidates = found->second;
+    } else if (key.starts_with("gguf_vector/idle/")) {
+        candidates = "scalar-cooperative-2";
     } else if (name == "attn_pv_f16") {
         candidates = "on";
     } else if (name == "nvfp4_general_prefill") {

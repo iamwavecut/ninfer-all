@@ -9,6 +9,7 @@
 #include "models/dexter/executor.h"
 #include "models/dexter/jpeg.h"
 #include "models/dexter/view.h"
+#include "runtime/engine/idle_profile.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/model_instance.h"
 
@@ -68,6 +69,7 @@ public:
     explicit Impl(const ActionEngineOptions& options)
         : device_(open_device(options)),
           clock_floor_(device_.device_ids(), options.gpu_clock_floor_mhz) {
+        reservation_.enable(device_.device_ids(), false, false);
         for (const std::string& line : clock_floor_.report()) {
             runtime::publish_diagnostic(options.diagnostic_observer,
                                         clock_floor_.complete() ? DiagnosticLevel::Info
@@ -130,6 +132,7 @@ public:
     ~Impl() { device_.bind_to_current_thread_noexcept(); }
 
     DeviceContext device_;
+    runtime::IdleProfile reservation_;
     GpuClockFloor clock_floor_;
     ops::DeviceRouteScope::Snapshot routes_;
     std::jthread monitor_;

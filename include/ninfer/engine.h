@@ -83,6 +83,8 @@ struct GenerationBranch {
 // The most prompts one Engine::submit_branches request reads.
 inline constexpr std::size_t kMaximumGenerationBranches = 1024;
 
+class RequestActivity;
+
 class Engine {
 public:
     explicit Engine(EngineOptions options);
@@ -93,6 +95,11 @@ public:
 
     Engine(const Engine&)            = delete;
     Engine& operator=(const Engine&) = delete;
+
+    // Hold while acquiring media, staging, queueing or streaming a request.
+    // Defers idle measurements for the lifetime of the last copy. Empty
+    // when the Engine has no idle worker.
+    [[nodiscard]] std::shared_ptr<RequestActivity> begin_ingress() const;
 
     [[nodiscard]] PreparedPrompt prepare(PromptInput input,
                                          const PreparationControl& control = {}) const;

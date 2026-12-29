@@ -23,8 +23,9 @@ namespace ninfer::serve {
 struct RequestLifetime {
     RequestLifetime(std::shared_ptr<RequestCapacity> owner,
                     std::chrono::steady_clock::time_point begin,
-                    std::chrono::steady_clock::time_point limit)
-        : capacity(std::move(owner)), started(begin), deadline(limit) {}
+                    std::chrono::steady_clock::time_point limit,
+                    std::shared_ptr<RequestActivity> ingress)
+        : capacity(std::move(owner)), started(begin), deadline(limit), activity(std::move(ingress)) {}
 
     ~RequestLifetime() {
         capacity->release(
@@ -34,6 +35,7 @@ struct RequestLifetime {
     std::shared_ptr<RequestCapacity> capacity;
     std::chrono::steady_clock::time_point started;
     std::chrono::steady_clock::time_point deadline;
+    std::shared_ptr<RequestActivity> activity;
 };
 
 ApiError request_error_to_api_error(const ninfer::RequestError& exception) {
@@ -478,6 +480,7 @@ GenerationService::acquire_lifetime(const std::shared_ptr<RequestCapacity>& capa
                                     DeadlinePolicy deadline_policy,
                                     const char* full_message) const {
     const auto started = Clock::now();
+    auto ingress = engine_->begin_ingress();
     if (!capacity->acquire()) {
         ApiError error = request_error_to_api_error(
             ninfer::RequestError(RequestErrorKind::Overloaded, full_message));
@@ -489,7 +492,7 @@ GenerationService::acquire_lifetime(const std::shared_ptr<RequestCapacity>& capa
             ? Clock::time_point::max()
             : started + std::chrono::milliseconds(options_.pending_timeout_ms);
     try {
-        return std::make_shared<RequestLifetime>(capacity, started, deadline);
+        return std::make_shared<RequestLifetime>(capacity, started, deadline, std::move(ingress));
     } catch (...) {
         capacity->release(0);
         throw;

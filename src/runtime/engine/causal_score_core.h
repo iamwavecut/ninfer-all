@@ -6,6 +6,7 @@
 #include "ninfer/observability/resources.h"
 #include "ninfer/observability/snapshot.h"
 #include "runtime/engine/kv_capacity.h"
+#include "runtime/engine/idle_profile.h"
 
 #include <condition_variable>
 #include <cstdint>
@@ -34,7 +35,8 @@ public:
         std::promise<void> startup;
         std::future<void> started = startup.get_future();
         worker_ = std::thread([this, startup = std::move(startup),
-                               profiles = ops::DeviceRouteScope::capture()]() mutable {
+                               idle = IdleProfile::bound, profiles = ops::DeviceRouteScope::capture()]() mutable {
+            IdleBinding binding(idle);
             ops::DeviceRouteScope routes(std::move(profiles));
             std::optional<DeviceWaitWatch> watched;
             try {
@@ -143,7 +145,9 @@ private:
             std::unique_ptr<Job> job;
             {
                 std::unique_lock lock(queue_mutex_);
+                if (IdleProfile::bound && !job_) { IdleProfile::bound->park(true); }
                 queue_cv_.wait(lock, [&] { return stopping_ || job_ != nullptr; });
+                if (IdleProfile::bound) { IdleProfile::bound->park(false); }
                 if (job_ == nullptr) {
                     if (stopping_) { return; }
                     continue;

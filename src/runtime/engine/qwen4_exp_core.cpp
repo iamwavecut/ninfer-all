@@ -1,4 +1,5 @@
 #include "ops/common/device_route_scope.h"
+#include "runtime/engine/idle_profile.h"
 #include "runtime/engine/qwen4_exp_core.h"
 #include "runtime/engine/prefill_policy.h"
 
@@ -1658,7 +1659,8 @@ struct Qwen4ExpCore::Impl {
         }
         i.executor->set_span_progress(
             [this](std::uint32_t done, std::uint32_t layers) { count_span(done, layers); });
-        worker = std::thread([this, pin_images_ahead, profiles = ops::DeviceRouteScope::capture()] {
+        worker = std::thread([this, pin_images_ahead, idle = IdleProfile::bound, profiles = ops::DeviceRouteScope::capture()] {
+            IdleBinding binding(idle);
             ops::DeviceRouteScope routes(profiles);
             const DeviceWaitWatch watched(device, "Qwen4-family worker");
             device.bind_to_current_thread();
@@ -1846,7 +1848,9 @@ struct Qwen4ExpCore::Impl {
                     store.pin_ahead();
                     continue;
                 }
+                if (IdleProfile::bound && !ready()) { IdleProfile::bound->park(true); }
                 queue_cv.wait(lock, ready);
+                if (IdleProfile::bound) { IdleProfile::bound->park(false); }
                 if (stopping) {
                     session.tasks.close(lock);
                     auto waiting = std::move(pending);

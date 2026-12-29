@@ -1,6 +1,8 @@
 #include "core/arena.h"
 #include "core/decode_graph.h"
 #include "core/device.h"
+#include "core/work_observer.h"
+#include "core/replay_observation.h"
 #include "cuda_availability.h"
 
 #include <cuda_runtime.h>
@@ -46,12 +48,24 @@ int main() {
         CUDA_CHECK(cudaMemsetAsync(storage.base(), 0x33, sizeof(std::uint32_t), device.stream));
         device.synchronize();
 
+        struct Observer final : ninfer::WorkObserver {
+            unsigned calls[3]{};
+            int select(ninfer::WorkShape shape, unsigned count) noexcept override {
+                if (count && !ninfer::observing_replay) { calls[0]++; }
+                calls[shape.width] += count;
+                return -1;
+            }
+        } observer;
+        ninfer::WorkScope scope(&observer);
         ninfer::DecodeGraphDefinition first;
         first.capture(device.stream, [&] {
+            ninfer::WorkObserver::choose({12, 4096, 2048, 1, false});
+            ninfer::WorkObserver::choose({12, 4096, 2048, 1, false});
             CUDA_CHECK(cudaMemsetAsync(storage.base(), 0x11, sizeof(std::uint32_t), device.stream));
         });
         ninfer::DecodeGraphDefinition second;
         second.capture(device.stream, [&] {
+            ninfer::WorkObserver::choose({12, 4096, 2048, 2, false});
             CUDA_CHECK(cudaMemsetAsync(storage.base(), 0x22, sizeof(std::uint32_t), device.stream));
         });
 
@@ -86,6 +100,10 @@ int main() {
         device.synchronize();
         failures += expect_value(storage.base(), 0x33333333U, "initial graph upload");
 
+        if (observer.calls[1] || observer.calls[2]) {
+            std::cerr << "capture or upload counted as an execution\n";
+            return 1;
+        }
         executable.launch(device.stream);
         device.synchronize();
         failures += expect_value(storage.base(), 0x11111111U, "first graph launch");
@@ -111,6 +129,25 @@ int main() {
         executable.launch(device.stream);
         device.synchronize();
         failures += expect_value(storage.base(), 0x44445555U, "graph of another topology");
+        if (observer.calls[1] != 2 || observer.calls[2] != 1) {
+            std::cerr << "replay did not track the installed definition\n";
+            return 1;
+        }
+        // Reinstall the first definition after a topology change.
+        if (!executable.install(first, false)) { return 1; }
+        auto restored = std::move(executable);
+        restored.launch(device.stream);
+        device.synchronize();
+        failures += expect_value(storage.base(), 0x11111111U, "restored graph");
+        if (observer.calls[0] || observer.calls[1] != 4 || observer.calls[2] != 1 ||
+            ninfer::observing_replay) { return 1; }
+        std::atomic<bool> recording{false};
+        ninfer::replay_enabled = &recording;
+        restored.launch(device.stream);
+        device.synchronize();
+        ninfer::replay_enabled = nullptr;
+        failures += expect_value(storage.base(), 0x11111111U, "retired observer");
+        if (observer.calls[1] != 4 || observer.calls[2] != 1) { return 1; }
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << "decode graph test failed: " << error.what() << '\n';
