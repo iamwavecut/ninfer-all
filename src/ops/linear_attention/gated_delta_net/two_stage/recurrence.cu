@@ -18,16 +18,23 @@ template <int Width>
 __device__ __forceinline__ int value_index(int row, int col) {
     if constexpr (Width == 8) return row * Width + col;
     if constexpr (Width == 16) return row * Width + (col ^ (((row >> 1) & 1) * 8));
+#if defined(NINFER_SM75_DEVICE)
+    // Turing's emulated products favor the simpler mapping.
+    return row * Width + (col ^ ((row & 3) * 8));
+#else
     // Bijective across all 32 banks for both consecutive-row STS.64/LDS.32 (k+t)
     // and stride-2 LDS.32 (k+2*t / k+2*t+1).
-    return row * Width + (col ^ ((((row >> 1) + ((row & 1) << 1)) & 3) * 8));
+    return row * Width + (col ^ ((((row >> 1) ^ (row << 1)) & 3) * 8));
+#endif
 }
 
 template <int Width>
 __device__ __forceinline__ int bf16_value_index(int row, int col) {
+#if !defined(NINFER_SM75_DEVICE)
     if constexpr (Width == 64) return row * Width + (col ^ ((row & 7) * 8));
     if constexpr (Width == 32) return row * Width + (col ^ (((row >> 1) & 3) * 8));
     if constexpr (Width == 16) return row * Width + (col ^ (((row >> 2) & 1) * 8));
+#endif
     return row * Width + col;
 }
 
@@ -74,9 +81,8 @@ struct RecurrenceShared {
         __nv_bfloat16 value[kChunkSize * DV];
     } stage[2];
 
-    // When each warp owns all kStateDim rows of its own value columns (DV == 64),
-    // the 16-row state snapshot is warp-local and aliases delta (saving 32 KiB SMEM
-    // so DV == 64 drops from 60.5 KiB -> 28.5 KiB and admits 2 CTAs/SM).
+    // At DV=64 each warp owns all rows of its value columns. Reuse delta for
+    // one slice so two blocks fit in 64 KiB, including the structure padding.
     float delta[kChunkSize * DV];
     float snapshot[kWarpLocalSnapshot ? 1 : (kStateDim * DV)];
 };

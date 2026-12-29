@@ -604,6 +604,13 @@ int main() {
     }
 
     failures += check_gdn_stops();
+    // A grouped call and its short prefixes can use different preparation grids.
+    // The packet boundaries, output and states must agree even with a one-token tail.
+    for (const bool normalize : {false, true}) {
+        GdnStops grouped(16, 32, 257, normalize);
+        failures += grouped.check({16, 64, 256});
+        failures += grouped.check_chunk(64);
+    }
 
     print_summaries();
     std::cout << (failures == 0 ? "OK" : "FAIL") << " gated_delta_net two-stage correctness\n";
