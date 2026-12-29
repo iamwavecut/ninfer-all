@@ -548,12 +548,15 @@ void State::load(const string& name) {
     active = name;
 }
 
-Args Profile::effectiveNetwork(const Catalog& schema) const {
+Args Profile::effectiveSettings(const Catalog& schema) const {
     Args result;
     auto merge = [&](const Args& source) {
-        for (auto key :
-             {"port", "stats-port", "host", "api-key", "admin-token", "models-dir", "models-preset",
-              "model-suspend", "slot-save-path", "webui", "webui-mcp-proxy", "request-log-jsonl"})
+        if (source.contains("device") || source.contains("devices") || source.contains("copies"))
+            for (auto key : {"device", "devices", "copies"}) result.erase(key);
+        for (auto key : {"port", "stats-port", "host", "api-key", "admin-token", "models-dir",
+                         "models-preset", "model-suspend", "slot-save-path", "webui",
+                         "webui-mcp-proxy", "request-log-jsonl", "device", "devices", "copies",
+                         "device-profile", "device-profile-path", "cuda-backend"})
             if (source.contains(key)) result[key] = source.at(key);
     };
     for (auto& file : split(get(values, "config"), '\n')) {

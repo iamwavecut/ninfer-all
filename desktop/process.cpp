@@ -226,21 +226,30 @@ string check_server(const fs::path& folder) {
     throw std::runtime_error("Server version check timed out");
 }
 
-void Server::calibrate(const fs::path& dir, const string& device, bool report) {
+fs::path calibrationTool(const fs::path& dir) {
+    return dir /
+#ifdef _WIN32
+           "ninfer-calibrate.exe";
+#else
+           "ninfer-calibrate";
+#endif
+}
+
+void Server::calibrate(const fs::path& dir, const string& device, bool report, const string& output,
+                       const string& backend) {
     require(!child, "Already running");
     require(!device.empty() && device.size() <= 9 &&
                 device.find_first_not_of("0123456789") == string::npos,
             "Invalid device number");
-    auto exe = dir /
-#ifdef _WIN32
-               "ninfer-calibrate.exe";
-#else
-               "ninfer-calibrate";
-#endif
+    auto exe = calibrationTool(dir);
     require(dir.is_absolute() && fs::is_regular_file(exe), "ninfer-calibrate not found");
-    child       = spawn({utf8(exe), "--device", device, report ? "--report" : "--no-report"});
+    Strings args = {utf8(exe), "--device", device, report ? "--report" : "--no-report"};
+    if (!output.empty()) args.insert(args.end(), {"--out", output});
+    if (backend != "auto") args.insert(args.end(), {"--cuda-backend", backend});
+    child       = spawn(args);
     calibrating = true;
-    started     = SDL_GetTicks();
+    calibrationExit.reset();
+    started = SDL_GetTicks();
     log = "ninfer-calibrate --device " + device + (report ? " --report" : " --no-report") + "\n";
     pending.clear();
 }
@@ -250,7 +259,7 @@ void Server::start(const fs::path& dir, const Catalog& catalog, const Profile& p
     require(!child, "Server already running");
     require(!dir.empty() && fs::is_regular_file(executable(dir)),
             "Select the folder containing ninfer-serve");
-    auto a = profile.effectiveNetwork(catalog);
+    auto a = profile.effectiveSettings(catalog);
     require(!profile.model.empty() || profile.values.contains("config") ||
                 a.contains("models-dir") || a.contains("models-preset"),
             "Select a model");
@@ -309,6 +318,7 @@ bool Server::poll() {
         read();
         SDL_DestroyProcess(child);
         child = nullptr;
+        if (calibrating) calibrationExit = status;
         log += "\nExit " + std::to_string(status);
         sample = {};
         launch = {};

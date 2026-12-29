@@ -17,6 +17,10 @@ void rejects(auto f) {
 
 int fixture(const Strings& args) {
     if (args.at(0) == "--device") {
+        if (args.size() > 3)
+            require(args == Strings{"--device", "12", "--no-report", "--out",
+                                    "cache directory/profile.json", "--cuda-backend", "12"},
+                    "Calibration options");
         std::cout << "profile " << args.at(1) << " " << args.at(2) << std::endl;
         return 0;
     }
@@ -230,6 +234,36 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             "Release ordering");
     Catalog catalog;
     require(!catalog.models.empty() && !catalog.routes.empty(), "Missing catalog");
+    Inventory cards{13000,
+                    {{12, "NVIDIA GeForce RTX 5090", 120},
+                     {1, "Old card", 52},
+                     {2, "NVIDIA GeForce RTX 3090", 86},
+                     {0, "NVIDIA Tesla P40", 61}}};
+    auto supported = compatibleDevices(cards, {}, "auto");
+    require(supported.devices.size() == 3 && supported.devices[0].ordinal == 0 &&
+                supported.devices[1].ordinal == 2 && supported.devices[2].ordinal == 12,
+            "CUDA ordering and filter");
+    require(compatibleDevices(cards, {}, "12").devices.size() == 2 &&
+                compatibleDevices(cards, {}, "13").devices.front().ordinal == 2,
+            "Forced backend");
+    auto older   = cards;
+    older.driver = 12090;
+    require(compatibleDevices(older, {}, "13").devices.empty() &&
+                compatibleDevices(older, {}, "auto").devices.size() == 2,
+            "Driver compatibility");
+    auto rootDir = dir / "portable";
+    auto backend = rootDir / "backends" / "cuda12";
+    fs::create_directories(backend);
+#ifdef _WIN32
+    atomic_write(backend / "ninfer-runtime.dll", "fixture");
+#else
+    atomic_write(backend / "libninfer-runtime.so", "fixture");
+#endif
+    require(compatibleDevices(cards, rootDir, "auto").devices.empty(), "Missing manifest");
+    atomic_write(backend / "architectures.txt", "86 89");
+    auto subset = compatibleDevices(cards, rootDir, "auto");
+    require(subset.devices.size() == 1 && subset.devices[0].ordinal == 2, "Packaged architectures");
+    require(compatibleDevices(cards, rootDir, "13").devices.empty(), "Missing runtime");
     State state(dir);
     auto& p     = state.draft;
     p.model     = utf8(dir / "fixture.ninfer");
@@ -314,9 +348,22 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             "JSON options");
     Profile layered;
     layered.values["config"] = utf8(dir / "options.json");
-    require(layered.effectiveNetwork(catalog).at("port") == "9001", "Config network");
+    require(layered.effectiveSettings(catalog).at("port") == "9001", "Config network");
     layered.values["port"] = "9100";
-    require(layered.effectiveNetwork(catalog).at("port") == "9100", "Network precedence");
+    require(layered.effectiveSettings(catalog).at("port") == "9100", "Network precedence");
+    atomic_write(dir / "gpu.ini", "device-profile = startup\ndevice = 2\ndevice-profile-path = "
+                                  "custom.json\ncuda-backend = 12\n");
+    layered.values["config"] += "\n" + utf8(dir / "gpu.ini");
+    auto settings = layered.effectiveSettings(catalog);
+    require(settings.at("device-profile") == "startup" && settings.at("device") == "2" &&
+                settings.at("device-profile-path") == "custom.json" &&
+                settings.at("cuda-backend") == "12",
+            "GPU configuration layers");
+    layered.values["device-profile"] = "off";
+    layered.values["devices"]        = "2,0";
+    settings                         = layered.effectiveSettings(catalog);
+    require(settings.at("device-profile") == "off" && !settings.contains("device"),
+            "GPU overrides");
     atomic_write(dir / "abc", "abc");
     file_io(1, dir / "abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     rejects([&] { file_io(1, dir / "abc", string(64, '0')); });
@@ -528,6 +575,15 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     }
     require(!calibration.active() && calibration.log.find("profile 2 --no-report") != string::npos,
             "Local-only calibration");
+    calibration.calibrate(dir, "12", false, "cache directory/profile.json", "12");
+    timeout = SDL_GetTicks() + 5000;
+    while (calibration.active() && SDL_GetTicks() < timeout) {
+        calibration.poll();
+        SDL_Delay(10);
+    }
+    require(calibration.calibrationExit == 0 && !calibration.active() &&
+                calibration.log.find("profile 12 --no-report") != string::npos,
+            "Custom profile cache");
     httplib::Server reserved;
     auto port = reserved.bind_to_any_port("127.0.0.1");
     require(port > 0, "Cannot reserve port");
@@ -655,6 +711,10 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             shot("logs-running");
             click("diag-3");
             click("diag-4");
+            require(!hasTarget("measure-start"), "Calibration while running");
+            click("mode-startup");
+            require(app.server.active() && !app.server.network.contains("device-profile"),
+                    "Changed active profiling mode");
             app.state.draft = p;
             app.nav(2);
             shot("recent");
@@ -765,6 +825,104 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 app.state.draft.values["host"] = "bad host";
                 app.render(1020, 660);
                 require(!hasTarget("GET /health"), "Invalid host copied");
+                app.state.draft   = p;
+                app.state.theme   = "dark";
+                app.state.neutral = false;
+                app.theme();
+                app.notice.clear();
+                app.diagnosticsTab(App::Tab::GPU);
+                app.hardware = {0, {}, "Драйвер NVIDIA не найден"};
+                app.gpuCacheKey.clear();
+                app.render(1280, 864);
+                require(!hasTarget("measure-start") && !hasTarget("measure-device"),
+                        "No driver actions");
+                app.hardware = cards;
+                app.gpuCacheKey.clear();
+                app.render(1280, 864);
+                for (string mode : {"auto", "off", "calibrate", "startup"}) {
+                    click("mode-" + mode);
+                    require(app.state.draft.values.at("device-profile") == mode, "Mode mismatch");
+                    auto arguments = app.state.draft.argv(catalog);
+                    auto it = std::find(arguments.begin(), arguments.end(), "--device-profile");
+                    require(it != arguments.end() && it + 1 != arguments.end() && it[1] == mode,
+                            "Profile argument");
+                }
+                click("measure-send");
+                require(app.sendReport, "Report opt-in");
+                click("diag-3");
+                click("diag-4");
+                require(!app.sendReport, "Consent survived navigation");
+                click("measure-device");
+                require(app.menuItems.size() == 3 && app.menuItems[1].starts_with("GPU 2") &&
+                            app.menuItems[2].ends_with("NVIDIA GeForce RTX 5090"),
+                        "Visible device names");
+                SDL_Delay(145);
+                shot("gpu-menu");
+                key(SDLK_DOWN);
+                key(SDLK_DOWN);
+                key(SDLK_RETURN);
+                require(app.measureId == "2" && !app.sendReport &&
+                            !app.state.draft.values.contains("device"),
+                        "One-shot device leaked to profile");
+                shot("gpu-selected");
+                click("mode-reset");
+                require(!app.state.draft.values.contains("device-profile"), "Mode reset");
+                for (string lang : {"ru", "en", "de", "fr", "es", "pt", "zh", "ja"}) {
+                    app.state.language = lang;
+                    app.theme();
+                    app.render(1020, 660);
+                    for (string mode : {"auto", "startup", "off", "calibrate"})
+                        require(app.modeTitle(mode) != mode, "CLI mode leaked");
+                    require(hasTarget("mode-startup"), "Missing GPU controls");
+                }
+                app.state.language = "ru";
+                app.theme();
+                app.nav(0);
+                app.expert = false;
+                app.render(1280, 864);
+                click("device");
+                key(SDLK_UP);
+                key(SDLK_RETURN);
+                require(app.state.draft.values.at("device") == "12" && app.measureId == "2",
+                        "Incorrect CUDA ordinal");
+                shot("gpu-setup");
+                app.expert = true;
+                app.state.draft.values.erase("device");
+                app.query = "--devices";
+                app.render(1280, 864);
+                click("devices");
+                key(SDLK_DOWN);
+                key(SDLK_RETURN);
+                require(std::none_of(app.menuItems.begin(), app.menuItems.end(),
+                                     [](auto& label) { return label.starts_with("GPU 12"); }),
+                        "No common CUDA backend");
+                key(SDLK_DOWN);
+                key(SDLK_DOWN);
+                key(SDLK_RETURN);
+                key(SDLK_UP);
+                key(SDLK_RETURN);
+                require(app.state.draft.values.at("devices") == "0,2", "Ordered devices");
+                app.state.draft.values.erase("devices");
+                app.query = "--copies";
+                app.render(1280, 864);
+                click("copies");
+                key(SDLK_DOWN);
+                key(SDLK_RETURN);
+                require(app.menuItems.front().starts_with("GPU 2"), "Duplicate card in copies");
+                key(SDLK_DOWN);
+                key(SDLK_DOWN);
+                key(SDLK_RETURN);
+                key(SDLK_DOWN);
+                key(SDLK_RETURN);
+                key(SDLK_UP);
+                key(SDLK_RETURN);
+                require(app.state.draft.values.at("copies") == "0;2", "Replica groups");
+                app.state.draft.values.erase("copies");
+                app.query = "профиль видеокарты";
+                app.render(1280, 864);
+                click("device-profile");
+                require(app.tab == App::Tab::GPU && app.page == 4, "Profile help from expert");
+                app.expert = false;
                 app.nav(0);
                 app.state.draft = p;
                 app.notice.clear();

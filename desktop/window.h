@@ -1,6 +1,7 @@
 #pragma once
 #include "system.h"
 #include "process.h"
+#include "devices.h"
 #include "update.h"
 #include <functional>
 #include <chrono>
@@ -28,6 +29,17 @@ struct App {
     State state;
     Server server, calibrator;
     void calibration();
+    Inventory hardware{0,{},"Поиск видеокарт…"},compatible;
+    std::future<Inventory> deviceProbe;
+    string gpuCacheKey, measureId, calibrationLabel;
+    bool previewFailed=false;
+    void refreshDevices();
+    const Inventory& devices();
+    string modeTitle(const string&) const;
+    void deviceMenu(bool measurement,float anchor,size_t offset=0);
+    void deviceGroup(string key,float anchor,string selection={},size_t offset=0);
+    void gpuSetting(const string& key,float mid);
+    const Args& draftSettings();
     Appearance system;
     Palette p;
     SDL_Tray* tray = nullptr;
