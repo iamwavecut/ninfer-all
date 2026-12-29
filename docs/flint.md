@@ -30,7 +30,9 @@ the Qwen3.5 frontend for tokenization, chat templates, output parsing and the se
   eight warps are the eight query heads of a KV head reading each key tile once, merged with the
   sinks in a second pass. The sliding blocks keep a ring of 768 positions per sequence in F16, the
   full-attention blocks every position, in F16 or in a quantized `--kv-dtype` format
-  ([below](#kv-cache)).
+  ([below](#kv-cache)). Full and sliding layers use the same fixed F16 prompt buffers in stream order.
+  The larger of the two spans determines their size. A full buffer that grows with the
+  context keeps separate storage because the window needs all its slots from the first chunk.
 - **Requests.** One to 64 concurrent sequences (`--max-concurrency`), prompt chunks of 2048
   tokens (1024 or 512 on a card without room for them), prefix reuse across turns and requests
   with host-memory images ([below](#prefix-reuse)), branched reads for
