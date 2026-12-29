@@ -93,6 +93,7 @@ struct ExecutorOptions {
     bool iq1m_matrix = true;
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
+    bool allow_eager_on_oom = false;
     // Drafts a drafter (DSpine or DSpark) proposes per sequence a round (0: no drafter); a
     // verification holds at most Executor::kMaximumVerifiedRows rows.
     std::uint32_t draft_tokens = 0;

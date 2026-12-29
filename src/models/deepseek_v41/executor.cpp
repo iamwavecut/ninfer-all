@@ -268,6 +268,7 @@ struct LayerPlan : models::ExpertBankFormats {
 };
 
 struct GraphEntry {
+    bool eager = false;
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
     bool warmed = false; // ran once eagerly, so every kernel is loaded before the capture
@@ -992,6 +993,7 @@ struct Executor::Impl {
                            {&shape, 1}, 1, static_cast<std::int32_t>(o.draft_tokens * o.draft_rows)) +
                        kAlign;
         o.cuda_graphs = options.cuda_graphs;
+        o.allow_eager_on_oom = options.allow_eager_on_oom;
         return o;
     }
 
@@ -5521,14 +5523,23 @@ struct Executor::Impl {
             return;
         }
         GraphEntry& entry = graphs[key];
+        if (entry.eager) {
+            body();
+            return;
+        }
         if (!entry.warmed) {
             body();
             entry.warmed = true;
             return;
         }
         if (!entry.executable.ready()) {
-            entry.definition.capture(stream, [&] { body(); });
-            entry.executable.instantiate(entry.definition);
+            const auto capture = [&] { entry.definition.capture(stream, [&] { body(); }); };
+            if (!entry.executable.install(entry.definition, options.allow_eager_on_oom, capture)) {
+                entry.definition.reset();
+                entry.eager = true;
+                body();
+                return;
+            }
         }
         if (fast_exchange) { fast_exchange->check(); }
         if (delivery) { delivery->settle(); }

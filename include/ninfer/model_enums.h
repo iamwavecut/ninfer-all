@@ -88,9 +88,10 @@ enum class ExpertResidency : std::uint8_t {
 
 // Whether decode replays CUDA Graphs.
 enum class CudaGraphMode : std::uint8_t {
-    // Graphs. Startup resolves it to On, or to Off where the model runs none (Engine::options()).
+    // Prefer graphs. An allocation failure before submission can leave a shape eager.
+    // Engine::options() reports Off for a startup retry without graphs.
     Auto,
-    // As Auto, and Qwen4-35B-A3B's experts split between the GPU and the host keep their per-layer
+    // Report failed graph allocations. Qwen4-35B-A3B's experts split across GPU and host keep per-layer
     // staging, whatever the cache holds.
     On,
     // Eager decode.

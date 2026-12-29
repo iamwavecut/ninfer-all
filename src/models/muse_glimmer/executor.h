@@ -67,6 +67,7 @@ struct ExecutorOptions {
     std::uint32_t prefill_chunk = 2048; // prompt tokens per forward()
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
+    bool allow_eager_on_oom = false;
     // Drafts the DFlash2 drafter proposes per sequence a round (0: none), at most its block less
     // one.
     std::uint32_t draft_tokens = 0;

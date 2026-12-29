@@ -237,6 +237,7 @@ constexpr std::uint32_t kSpineRows = Executor::kMaxDraftedSequences;
 constexpr int kHeadRows = 64;
 
 struct GraphEntry {
+    bool eager = false;
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
     bool warmed   = false; // ran once eagerly, so every kernel is loaded before the capture
@@ -1059,6 +1060,7 @@ struct Executor::Impl {
         o.head_bytes       = linear_bytes(head, std::max(columns, 1));
         o.head_rows        = model.head_divided() ? std::uint32_t(head_rows) : 0;
         o.cuda_graphs = options.cuda_graphs;
+        o.allow_eager_on_oom = options.allow_eager_on_oom;
         return o;
     }
 
@@ -2683,6 +2685,10 @@ struct Executor::Impl {
             return;
         }
         GraphEntry& entry = graphs[key];
+        if (entry.eager) {
+            body();
+            return;
+        }
         if (!entry.warmed) {
             body();
             entry.warmed = true;
@@ -2695,11 +2701,18 @@ struct Executor::Impl {
         if (!entry.executable.ready()) {
             // Its kernels release their dependents early (pdl::arch_enter_glue), so the captured
             // launches become programmatic dependents on an sm_90+ device.
-            entry.definition.capture(stream, [&] {
-                const pdl::ArchScope dependents;
+            const auto capture = [&] {
+                entry.definition.capture(stream, [&] {
+                    const pdl::ArchScope dependents;
+                    body();
+                });
+            };
+            if (!entry.executable.install(entry.definition, options.allow_eager_on_oom, capture)) {
+                entry.definition.reset();
+                entry.eager = true;
                 body();
-            });
-            entry.executable.instantiate(entry.definition);
+                return;
+            }
         }
         entry.executable.launch(stream);
     }
@@ -2711,7 +2724,10 @@ struct Executor::Impl {
     template <typename Body>
     void run_team_graph(GraphEntry& entry, Body&& body) {
         if (!entry.captured) {
+            bool entered      = false;
             const auto ranked = [&] {
+                entered = true;
+                if (!team->all(rank, true)) { return; }
                 // Its kernels release their dependents early (pdl::arch_enter_glue), so the
                 // captured launches become programmatic dependents on an sm_90+ device.
                 const pdl::ArchScope dependents;
@@ -2722,14 +2738,23 @@ struct Executor::Impl {
                 });
             };
             if (root()) {
-                entry.definition.capture(stream, ranked);
-                entry.executable.instantiate(entry.definition);
+                entry.eager =
+                    !entry.executable.install(entry.definition, options.allow_eager_on_oom,
+                                              [&] { entry.definition.capture(stream, ranked); });
+                // A failed BeginCapture must also release peers waiting to fork.
+                if (!entered) { (void)team->all(rank, false); }
+                if (entry.eager) { entry.definition.reset(); }
             } else {
                 ranked();
             }
             // Other streams remain in capture until rank 0 ends it. Keep the replay's
             // join events outside the graph.
-            team->meet(rank);
+            // All ranks must leave capture and agree before any rank issues the eager body.
+            if (!team->all(rank, !entry.eager)) {
+                entry.eager = true;
+                body();
+                return;
+            }
             entry.captured = true;
         }
         team->join(rank);

@@ -46,6 +46,7 @@ struct ExecutorOptions {
     std::uint32_t prefill_chunk = 2048;
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
+    bool allow_eager_on_oom = false;
     // Drafts a round of the draft model and of a context lookup at most: a verification takes the
     // wider of the two per sequence.
     std::uint32_t draft_tokens  = 0;

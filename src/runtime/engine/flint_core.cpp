@@ -198,6 +198,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     executor.max_context   = options.max_context;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs   = resolve_cuda_graphs(options);
+    executor.allow_eager_on_oom = options.cuda_graph_mode == CudaGraphMode::Auto;
     executor.draft_tokens  = dspine ? speculative.draft_tokens : 0;
     executor.lookup_tokens = lookups.rows;
     // Several requests verify their drafts in one pass while its rows are few; the Engine plans how

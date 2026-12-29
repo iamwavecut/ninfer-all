@@ -79,6 +79,7 @@ struct ExecutorOptions {
     // one whole context; otherwise such a run does not start.
     bool share_context = false;
     bool cuda_graphs            = true;
+    bool allow_eager_on_oom = false;
     // The KV cache's storage (kv_format.h): F16 (bf16, the default, or fp16), or the quantized
     // full-attention visits of rk8v4 / rk4v4 — the windowed visits' rings stay F16 whatever this
     // says.

@@ -472,6 +472,7 @@ struct Executor::Impl {
 
     // CUDA graphs of decode and verification calls, keyed by their rows (1..kMaxDecodeGraphT).
     struct GraphEntry {
+        bool eager = false;
         DecodeGraphDefinition def;
         DecodeGraphExecutable exec;
         bool warmed = false; // the calls ran once without it
@@ -1879,10 +1880,20 @@ struct Executor::Impl {
             entry.warmed = true;
             return;
         }
+        if (entry.eager) {
+            settle_graph();
+            body();
+            return;
+        }
         if (!entry.exec.ready()) {
             settle_graph();
-            entry.def.capture(stream, body);
-            entry.exec.instantiate(entry.def);
+            const auto capture = [&] { entry.def.capture(stream, body); };
+            if (!entry.exec.install(entry.def, options.allow_eager_on_oom, capture)) {
+                entry.def.reset();
+                entry.eager = true;
+                body();
+                return;
+            }
         }
         for_deliveries([](auto, ExpertDelivery& from, auto, auto) { from.settle(); });
         entry.exec.launch(stream);
@@ -2893,10 +2904,22 @@ struct Executor::Impl {
             return;
         }
         GraphEntry& entry = drafter->graphs[sampled ? -n : n];
+        if (entry.eager) {
+            settle_graph();
+            draft_pass(n, sampled);
+            return;
+        }
         if (!entry.exec.ready()) {
             settle_graph();
-            entry.def.capture(stream, [&] { draft_pass(n, sampled); });
-            entry.exec.instantiate(entry.def);
+            const auto capture = [&] {
+                entry.def.capture(stream, [&] { draft_pass(n, sampled); });
+            };
+            if (!entry.exec.install(entry.def, options.allow_eager_on_oom, capture)) {
+                entry.def.reset();
+                entry.eager = true;
+                draft_pass(n, sampled);
+                return;
+            }
         }
         entry.exec.launch(stream);
     }

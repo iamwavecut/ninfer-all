@@ -734,15 +734,20 @@ Opt-in native adaptive video geometry for Qwen4/Flash-Next; bounded by the Visio
 
 #### `--no-cuda-graph`
 
-**Default** graphs on
+**Default** automatic
 
-Disable CUDA Graph decode; Gemma 4, Flint, DeepSeek-V4.1, Inkling 2, Mistral 5 Nano, Muse Glimmer and Hy4-Flash with every expert on the GPU then keep 256 MiB free for kernel loading instead of their 320 MiB graph reserve.
+The engine tries CUDA Graphs. If graph installation runs out of device memory before a launch,
+the affected shape runs eagerly. If a fixed graph family fails during startup, the engine can
+release the unpublished instance and load it once more with graphs off. It reports this retry.
+A failed launch never triggers eager replay.
+
+Disable CUDA Graph decode. Gemma 4, Flint, DeepSeek-V4.1, Inkling 2, Mistral 5 Nano, Muse Glimmer and Hy4-Flash with every expert on the GPU then keep 256 MiB free for kernel loading instead of their 320 MiB graph reserve.
 
 #### `--cuda-graph`
 
 **Default** see `--no-cuda-graph`
 
-Decode in CUDA Graphs, as by default: undoes a configuration file's `cuda-graph = false`. Qwen4-35B-A3B's experts split between the GPU and the host then also keep their per-layer staging, whatever the cache holds.
+Enable graphs and report graph allocation failures. This overrides `cuda-graph = false` in a configuration file. Qwen4-35B-A3B's experts split between the GPU and the host then also keep their per-layer staging, whatever the cache holds.
 
 #### `--gpu-clock-floor`
 

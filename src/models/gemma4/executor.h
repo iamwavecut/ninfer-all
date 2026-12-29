@@ -62,6 +62,7 @@ struct ExecutorOptions {
     std::uint32_t prefill_chunk = 1024; // prompt tokens per forward()
     std::uint32_t sequences     = 1;
     bool cuda_graphs            = true;
+    bool allow_eager_on_oom = false;
     // Drafts a speculative round may propose per sequence (0: no assistant); a verification's rows,
     // the anchors and drafts of all its sequences, are at most 8.
     std::uint32_t draft_tokens = 0;

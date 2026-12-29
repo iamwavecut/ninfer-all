@@ -87,6 +87,7 @@ struct ExecutorOptions {
     // experts replay CUDA Graphs, a graph per segment of consecutive layers on one device, which
     // the sequences share.
     bool cuda_graphs = true;
+    bool allow_eager_on_oom = false;
     // A model loaded with its Vision tower: the most merged tokens of the media one prompt encodes
     // (those past the prefix it resumes from), which sizes the encoder's workspace and the
     // embeddings a prefill reads.
