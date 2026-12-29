@@ -517,6 +517,63 @@ void check_pinnable_room() {
     }
 }
 
+void check_prefetch_after_queued_load(const std::filesystem::path& root) {
+    const auto dir = root / "prefetch-queued-load";
+    const auto a = prompt(100);
+    const auto b = prompt(200);
+    {
+        Store writer;
+        configure(writer, 8, dir, false);
+        (void)writer.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 300));
+        (void)writer.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 1000));
+        writer.spill_to_disk();
+        check(on_disk(dir) == 2, "both images are restorable");
+    }
+    const auto exercise = [&](int budget, bool drop) {
+        // Model a queued host-to-device copy. The engine completes it at the next sync.
+        const std::byte* queued = nullptr;
+        int observed = -1;
+        const auto complete = [&] {
+            if (queued) {
+                observed = std::to_integer<int>(*queued);
+                queued = nullptr;
+            }
+        };
+        Store store;
+        ContextImageStoreOptions options;
+        options.host_budget = options.host_reserve = budget * kPage;
+        options.disk_budget = 64 * kPage;
+        options.disk_dir = dir;
+        options.disk_restore = true;
+        store.configure(options, "test-image3-profile", image_bytes, complete);
+        store.pin_reserve();
+        const auto source = store.load(a, {}, own(), [&](const Header&, std::span<std::byte* const> pages,
+                                                        std::size_t) { queued = pages[0]; });
+        check(source && queued && *queued == pattern(300, 0), "the first image supplies the queued copy");
+        if (drop) { store.drop_if([&](const auto& image) { return image.tokens == a; }); }
+        const auto at = store.index(b, {});
+        const bool started = at && store.prefetch(*at);
+        if (budget == 8) { check(queued != nullptr, "fresh pages need no wait for a queued copy"); }
+        const auto resident = [&] {
+            const auto index = store.index(b, {});
+            return index && !store.images()[*index].pages.empty();
+        };
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (started && !resident() && std::chrono::steady_clock::now() < deadline) {
+            store.finish_prefetch();
+            std::this_thread::yield();
+        }
+        check(started && resident(), "prefetch restores the second image within the host budget");
+        if (!resident()) { return; }
+        complete();
+        check(observed == std::to_integer<int>(pattern(300, 0)), "prefetch preserves the queued copy");
+        check(loads(store, b, 200, 1000), "the prefetched image restores exactly");
+    };
+    exercise(8, false); // A free reserve can hold both images.
+    exercise(4, false); // Prefetch evicts the source.
+    exercise(4, true);  // The source left the catalog before prefetch.
+}
+
 void check_disk_tier(const std::filesystem::path& root) {
     const auto dir = root / "disk";
     const auto a = prompt(100), b = prompt(200), c = prompt(300);
@@ -642,63 +699,6 @@ void check_disk_budget(const std::filesystem::path& root) {
         check(on_disk(dir) == 0 && store.disk_used() == 0 && store.images().size() == 2,
               "an image past the disk budget leaves without a file");
     }
-}
-
-void check_prefetch_after_queued_load(const std::filesystem::path& root) {
-    const auto dir = root / "prefetch-queued-load";
-    const auto a = prompt(100);
-    const auto b = prompt(200);
-    {
-        Store writer;
-        configure(writer, 8, dir, false);
-        (void)writer.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 300));
-        (void)writer.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 1000));
-        writer.spill_to_disk();
-        check(on_disk(dir) == 2, "both images are restorable");
-    }
-    const auto exercise = [&](int budget, bool drop) {
-        // Model a queued host-to-device copy. The engine completes it at the next sync.
-        const std::byte* queued = nullptr;
-        int observed = -1;
-        const auto complete = [&] {
-            if (queued) {
-                observed = std::to_integer<int>(*queued);
-                queued = nullptr;
-            }
-        };
-        Store store;
-        ContextImageStoreOptions options;
-        options.host_budget = options.host_reserve = budget * kPage;
-        options.disk_budget = 64 * kPage;
-        options.disk_dir = dir;
-        options.disk_restore = true;
-        store.configure(options, "test-image3-profile", image_bytes, complete);
-        store.pin_reserve();
-        const auto source = store.load(a, {}, own(), [&](const Header&, std::span<std::byte* const> pages,
-                                                        std::size_t) { queued = pages[0]; });
-        check(source && queued && *queued == pattern(300, 0), "the first image supplies the queued copy");
-        if (drop) { store.drop_if([&](const auto& image) { return image.tokens == a; }); }
-        const auto at = store.index(b, {});
-        const bool started = at && store.prefetch(*at);
-        if (budget == 8) { check(queued != nullptr, "fresh pages need no wait for a queued copy"); }
-        const auto resident = [&] {
-            const auto index = store.index(b, {});
-            return index && !store.images()[*index].pages.empty();
-        };
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-        while (started && !resident() && std::chrono::steady_clock::now() < deadline) {
-            store.finish_prefetch();
-            std::this_thread::yield();
-        }
-        check(started && resident(), "prefetch restores the second image within the host budget");
-        if (!resident()) { return; }
-        complete();
-        check(observed == std::to_integer<int>(pattern(300, 0)), "prefetch preserves the queued copy");
-        check(loads(store, b, 200, 1000), "the prefetched image restores exactly");
-    };
-    exercise(8, false); // A free reserve can hold both images.
-    exercise(4, false); // Prefetch evicts the source.
-    exercise(4, true);  // The source left the catalog before prefetch.
 }
 
 // The files of the images that the next one evicts are written before it comes.
@@ -1585,9 +1585,9 @@ int main() {
         check_pinnable_room();
         check_refused_queue();
         check_refused_copies(root);
+        check_prefetch_after_queued_load(root);
         check_disk_tier(root);
         check_disk_budget(root);
-        check_prefetch_after_queued_load(root);
         check_write_ahead(root);
 #ifndef _WIN32
         check_slow_drive(root);
