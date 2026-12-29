@@ -316,7 +316,7 @@ void App::options() {
                          [this, key, v] { state.draft.values[key] = v; });
             if (saved.model != state.draft.model)
                 line(t("Файл модели"), state.draft.model, t("Отменить правки?"),
-                     [this] { state.draft.model = state.profiles.at(state.active).model; });
+                     [this] { changeModel(state.profiles.at(state.active).model); });
         }
         heading("Команда запуска");
         try {
@@ -476,31 +476,7 @@ void App::options() {
 }
 
 void App::setup() {
-    if (!expert) {
-        auto& model = state.draft.model;
-        if (visible(70)) {
-            scene.box(left, y, right - left, 70, p.panel, 9);
-            scene.box(left, y, 57, 70, p.tint, 9);
-            scene.icon(left + 13, y + 20, CUI_ICON_PACKAGE, p.link, 29);
-            scene.text(left + 68, y + 13, right - left - 414,
-                       model.empty() ? t("Файл модели") : utf8(path(model).filename()), p.text, 16,
-                       true);
-            scene.text(left + 68, y + 39, right - left - 412,
-                       model.empty() ? ".ninfer   ·   Hugging Face" : model, p.muted, 12);
-            glyphButton(
-                right - 330, y + 18, 153,
-                model.empty() ? CUI_ICON_BOX : CUI_ICON_SLIDERS_HORIZONTAL,
-                t(model.empty() ? "Открыть каталог" : "Компоненты"),
-                [this] { nav(state.draft.model.empty() ? 2 : 8); }, false, true);
-            glyphButton(right - 169, y + 18, 155, CUI_ICON_FOLDER_OPEN, t("Выбрать модель"),
-                        [this] { choose(0); });
-            hit(left, y, right - left - 335, 70, [this] {
-                prompt(t("Выбрать модель"), state.draft.model, "OK",
-                       [this] { changeModel(input); });
-            });
-        }
-        y += 70;
-    }
+    launchModel();
     options();
 }
 
@@ -919,8 +895,11 @@ void App::start() {
         if (pending) rollback(false);
     } else if (version.empty())
         nav(3);
-    else
+    else {
+        require(!task.valid(), t("Проверка файлов"));
+        state.draft.validateBundle(catalog, state.root / "models");
         server.start(state.server, catalog, state.draft, state.active);
+    }
 }
 
 void App::dock() {
@@ -1015,6 +994,8 @@ void App::dock() {
             button(
                 left + 3 * (width + 21), base + 93, width, t("Нужен перезапуск"),
                 [this] {
+                    require(!task.valid(), t("Проверка файлов"));
+                    state.draft.validateBundle(catalog, state.root / "models");
                     state.draft.argv(catalog);
                     require(!pending, "Waiting for server readiness");
                     if (!confirm("NInfer-all",

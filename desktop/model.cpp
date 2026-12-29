@@ -103,8 +103,12 @@ void Catalog::setModels(Json entries) {
         }
         auto& extra = companions.at("links");
         if (extra.contains(key))
-            for (auto& model : extra.at(key).at("models"))
-                if (next.contains(model)) connect(model, key, false);
+            for (auto& model : extra.at(key).at("models")) {
+                auto& owners = next.at(key).owners;
+                if (next.contains(model) &&
+                    std::find(owners.begin(), owners.end(), model.get<string>()) == owners.end())
+                    connect(model, key, false);
+            }
     }
     for (auto& [key, node] : next) {
         auto& row = entries[node.index];
@@ -112,7 +116,8 @@ void Catalog::setModels(Json entries) {
         // location even if a catalog refresh adds or removes a compatible model.
         auto dir = path("_shared") / path(key);
         if (row[1] == "model") dir = path(key);
-        if (row[1] == "adapter" && node.owners.size() == 1) dir = path(node.owners.front());
+        if (row[1] == "adapter" && node.owners.size() == 1 && !companions.at("links").contains(key))
+            dir = path(node.owners.front());
         node.file = dir / path(row[4]);
     }
     std::vector<size_t> order;
@@ -166,6 +171,30 @@ Json Catalog::bundle(const Json& model, const Strings& extras) const {
     return result;
 }
 
+namespace {
+void clearLoop(Args& values) {
+    for (auto key : {"loop-passes", "loop-cd-mode", "loop-cd-omega", "loop-cd-ref", "loop-scope",
+                     "loop-halt-threshold", "loop-early-exit"})
+        values.erase(key);
+}
+} // namespace
+
+string Profile::loopConflict(const Catalog& c, const string& owner) const {
+    // The Qwen3.5 engine excludes general LoRA steering with a loop. The
+    // Qwen4 and DeepSeek engines load their own direction adapters.
+    auto loop = c.graph.find("looped-qwen38-27b");
+    if (loop != c.graph.end()) {
+        auto& targets = loop->second.owners;
+        if (std::find(targets.begin(), targets.end(), owner) != targets.end() &&
+            (values.contains("lora") || values.contains("lora-scaled")))
+            return "--lora";
+    }
+    if (values.contains("control-vector") || values.contains("control-vector-scaled"))
+        return "--control-vector";
+    if (values.contains("graft")) return "--graft";
+    return {};
+}
+
 void Profile::replaceModel(string file) {
     if (model == file) return;
     for (auto key :
@@ -173,47 +202,177 @@ void Profile::replaceModel(string file) {
           "control-vector", "control-vector-scaled", "control-vector-layer-range", "graft",
           "default-graft", "lora-init-without-apply"})
         values.erase(key);
-    if (get(values, "spec") == "dmtp" || get(values, "spec") == "dspine") values.erase("spec");
+    clearLoop(values);
+    if (get(values, "spec") == "dmtp" || get(values, "spec") == "dspine") {
+        values.erase("spec");
+        values.erase("draft-tokens");
+    }
     model = std::move(file);
 }
 
-void Profile::attach(const Catalog& c, const Json& files, const fs::path& dir) {
-    replaceModel(utf8(dir / c.file(files[0])));
-    auto linked = c.related(files[0]);
-    for (auto& entry : linked) {
-        auto filename = utf8(dir / c.file(entry));
-        if (get(values, "loop-adapter") == filename) values.erase("loop-adapter");
-        if (get(values, "draft-model") == filename) {
-            values.erase("draft-model");
-            values.erase("spec");
+string Catalog::identify(const fs::path& dir, const string& filename) const {
+    if (filename.empty()) return {};
+    auto file    = path(filename).lexically_normal();
+    auto key     = utf8(file.parent_path().filename());
+    auto matches = [&](const string& id) {
+        return graph.contains(id) && dir / graph.at(id).file == file;
+    };
+    if (matches(key)) return key;
+    // Private overlays live next to their owner rather than in a folder named after the overlay.
+    if (graph.contains(key))
+        for (auto& id : graph.at(key).optional)
+            if (matches(id)) return id;
+    return {};
+}
+
+std::vector<Binding> Profile::bindings(const Catalog& c, const fs::path& dir) const {
+    std::vector<Binding> result;
+    for (auto option : {"ngram-table", "loop-adapter", "draft-model", "lora", "lora-scaled",
+                        "control-vector", "control-vector-scaled", "graft"}) {
+        string name = option;
+        for (auto& line : split(get(values, name), '\n')) {
+            for (auto file : name.starts_with("lora") || name.starts_with("control-vector")
+                                 ? split(line, ',')
+                                 : Strings{line}) {
+                string scale;
+                if (name.ends_with("-scaled")) {
+                    if (auto pos = file.rfind(':'); pos != string::npos) {
+                        scale = file.substr(pos + 1);
+                        file.resize(pos);
+                    }
+                }
+                if (name == "graft") {
+                    if (auto pos = file.find('='); pos != string::npos) file.erase(0, pos + 1);
+                }
+                result.push_back({name, file, scale, c.identify(dir, file)});
+            }
         }
-        auto loras = split(get(values, "lora"), '\n');
-        std::erase(loras, filename);
-        values.erase("lora");
-        for (auto& v : loras) {
+    }
+    return result;
+}
+
+void Profile::setPart(const Catalog& c, const fs::path& dir, const Json& part, bool enable) {
+    auto file         = utf8(dir / c.file(part));
+    const string kind = part.at(1);
+    if (kind == "lora") {
+        for (string opt : {"lora", "lora-scaled"}) {
+            string keep;
+            for (auto& line : split(get(values, opt), '\n')) {
+                string row;
+                for (auto& value : split(line, ',')) {
+                    auto name = opt == "lora-scaled" ? value.substr(0, value.rfind(':')) : value;
+                    if (c.identify(dir, name) == part[0].get<string>()) {
+                        if (enable) return;
+                        continue;
+                    }
+                    if (!row.empty()) row += ",";
+                    row += value;
+                }
+                if (row.empty()) continue;
+                if (!keep.empty()) keep += "\n";
+                keep += row;
+            }
+            if (keep.empty())
+                values.erase(opt);
+            else
+                values[opt] = keep;
+        }
+        if (enable) {
             auto& list = values["lora"];
             if (!list.empty()) list += "\n";
-            list += v;
+            list += file;
+        }
+        return;
+    }
+    string opt = kind == "table"     ? "ngram-table"
+                 : kind == "adapter" ? "loop-adapter"
+                                     : "draft-model";
+    if (!enable && c.identify(dir, get(values, opt)) != part[0].get<string>()) return;
+    if (enable)
+        values[opt] = file;
+    else
+        values.erase(opt);
+    if (kind == "adapter" && !enable) clearLoop(values);
+    if (kind == "table" && enable) values.erase("no-ngram-table");
+    if (kind == "drafter") {
+        string spec = c.companions.at("links").at(part[0].get<string>()).at("spec");
+        if (enable) {
+            values["spec"] = spec;
+            // DSpine has no default proposal width in ninfer-serve.
+            if (spec == "dspine") values.try_emplace("draft-tokens", "7");
+        } else if (get(values, "spec") == spec) {
+            values.erase("spec");
+            values.erase("draft-tokens");
         }
     }
-    for (auto& part : files) {
-        auto file = utf8(dir / c.file(part));
-        if (part[1] == "table") {
-            values.erase("no-ngram-table");
-            values["ngram-table"] = file;
-        }
-        if (part[1] == "adapter") values["loop-adapter"] = file;
-        if (part[1] == "drafter") {
-            values["draft-model"] = file;
-            values["spec"]        = c.companions.at("links").at(part[0].get<string>()).at("spec");
-        }
-        if (part[1] == "lora") {
-            auto& v = values["lora"];
-            if (!v.empty()) v += "\n";
-            v += file;
-        }
+}
+
+void Profile::attach(const Catalog& c, const Json& files, const fs::path& dir) {
+    auto& base = files.at(0);
+    replaceModel(utf8(dir / c.file(base)));
+    for (auto& row : c.related(base))
+        if (std::none_of(files.begin(), files.end(), [&](auto& part) { return part[0] == row[0]; }))
+            setPart(c, dir, row, false);
+    for (auto& row : files)
+        if (row[1] != "model") setPart(c, dir, row, true);
+    if (values.contains("loop-adapter")) {
+        auto conflict = loopConflict(c, base[0]);
+        require(conflict.empty(), "--loop-adapter conflicts with " + conflict);
     }
     argv(c);
+}
+
+void Profile::validateBundle(const Catalog& c, const fs::path& dir) const {
+    auto key = c.identify(dir, model);
+    if (key.empty()) return;
+    auto& base = c.graph.at(key);
+    require(c.item(key)[1] == "model", "Select a base model");
+    auto present = [](const string& file) {
+        require(fs::is_regular_file(path(file)), "Missing file: " + file);
+    };
+    present(model);
+    if (!values.contains("config") && !base.required.empty())
+        require(values.contains("ngram-table") || values.contains("no-ngram-table"),
+                "Select an n-gram table");
+    if (values.contains("loop-adapter")) {
+        auto conflict = loopConflict(c, key);
+        require(conflict.empty(), "--loop-adapter conflicts with " + conflict);
+    }
+    if (!values.contains("config")) {
+        auto spec = get(values, "spec");
+        require((spec == "dmtp" || spec == "dspine") == values.contains("draft-model"),
+                "--draft-model requires --spec dspine or dmtp and vice versa");
+        require(!values.contains("control-vector-layer-range") ||
+                    values.contains("control-vector") || values.contains("control-vector-scaled"),
+                "Select a control vector");
+    }
+    Strings selected;
+    for (auto& part : bindings(c, dir)) {
+        if (part.key.empty()) {
+            // Loop overlays also accept an OWNER/REPO[:FILE] reference.
+            if (part.option != "loop-adapter" || path(part.file).is_absolute() ||
+                part.file.starts_with("."))
+                present(part.file);
+            continue;
+        }
+        auto row      = c.item(part.key);
+        string kind   = row[1];
+        string option = kind == "table"     ? "ngram-table"
+                        : kind == "adapter" ? "loop-adapter"
+                        : kind == "drafter" ? "draft-model"
+                                            : "lora";
+        require(kind != "model" &&
+                    (option == part.option || (kind == "lora" && part.option == "lora-scaled")),
+                "Incorrect component option: --" + part.option);
+        if (kind == "drafter") {
+            string spec = c.companions.at("links").at(part.key).at("spec");
+            require(get(values, "spec") == spec, "Expected --spec " + spec);
+        }
+        if (std::find(base.required.begin(), base.required.end(), part.key) == base.required.end())
+            selected.push_back(part.key);
+        present(part.file);
+    }
+    c.bundle(c.item(key), selected);
 }
 
 bool Option::repeat() const {
@@ -285,35 +444,43 @@ void State::save() const {
     atomic_write(root / "settings.json", data.dump(2));
 }
 
-Strings State::flatFiles(const Catalog& catalog) const {
-    Strings keys;
-    if (digests.empty()) return keys;
-    for (const auto& [key, node] : catalog.graph) {
-        auto name = utf8(node.file.filename());
-        if (!digests.contains(name)) continue;
-        auto src = root / "models" / node.file.filename();
-        std::error_code ec;
-        if (fs::is_regular_file(src, ec) && !fs::is_symlink(src, ec) &&
-            !fs::exists(root / "models" / node.file, ec) && !ec)
-            keys.push_back(key);
+Args State::unorganized(const Catalog& catalog) const {
+    Args sources;
+    if (digests.empty()) return sources;
+    for (auto& [key, node] : catalog.graph) {
+        auto name  = node.file.filename();
+        auto check = [&](fs::path candidate) {
+            if (candidate == node.file || !digests.contains(utf8(candidate))) return;
+            std::error_code ec;
+            auto src = root / "models" / candidate;
+            if (fs::is_regular_file(src, ec) && !fs::is_symlink(src, ec) &&
+                !fs::is_symlink(src.parent_path(), ec) &&
+                !fs::exists(root / "models" / node.file, ec) && !ec)
+                sources.try_emplace(key, utf8(candidate));
+        };
+        if (catalog.models[node.index][1] == "adapter" && !node.owners.empty())
+            check(path(node.owners.front()) / name);
+        check(name);
     }
-    return keys;
+    return sources;
 }
 
-void State::organize(const Catalog& catalog, const Strings& keys) {
+void State::organize(const Catalog& catalog, const Args& sources) {
     auto dir   = root / "models";
     State next = *this;
     Args moves;
     require(!fs::is_symlink(dir), "Unexpected model folder");
-    for (auto& key : keys) {
+    auto available = unorganized(catalog);
+    for (auto& [key, source] : sources) {
+        require(available.contains(key) && available.at(key) == source, "Model paths changed");
         auto file = catalog.graph.at(key).file;
-        auto from = dir / file.filename(), to = dir / file;
+        auto from = dir / path(source), to = dir / file;
         require(fs::is_regular_file(from) && !fs::is_symlink(from) && !fs::exists(to) &&
                     !fs::is_symlink(to) && !fs::is_symlink(to.parent_path()) &&
                     !fs::is_symlink(to.parent_path().parent_path()),
                 "Unexpected model path");
-        next.digests[utf8(file)] = next.digests.at(utf8(file.filename()));
-        next.digests.erase(utf8(file.filename()));
+        next.digests[utf8(file)] = next.digests.at(source);
+        next.digests.erase(source);
         moves[utf8(from)] = utf8(to);
     }
     auto rewrite = [&](Profile& profile) {
@@ -508,6 +675,10 @@ Strings Profile::argv(const Catalog& schema, bool masked) const {
                     args.push_back(masked && secret(key) ? "<redacted>" : item);
             }
         }
+    }
+    if (get(values, "spec") == "dspine" && values.contains("draft-model") &&
+        !values.contains("draft-tokens") && !values.contains("config")) {
+        args.insert(args.end(), {"--draft-tokens", "7"});
     }
     if (get(values, "spec") == "dmtp") {
         require(!values.contains("loop-adapter"), "DMTP does not support loop adapters");

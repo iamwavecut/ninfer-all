@@ -81,6 +81,59 @@
         "deepseek-v41-flash-1214-gsq-rco-iq1_m",
         "deepseek-v41-flash-1214-gsq-rco-iq2_xxs"
       ]
+    },
+    "looped-qwen38-27b": {
+      "models": [
+        "qwen38-27b-iq3_s",
+        "bonsai2-27b",
+        "bonsai2.5-27b-ptq1_0",
+        "bonsai2.5-27b-pq2_0"
+      ]
+    },
+    "looped-flash-next": {
+      "models": [
+        "flash-next-ud-iq2_xs",
+        "flash-next-iq3_s",
+        "flash-next-ud-iq3_xxs"
+      ]
+    },
+    "looped-qwen4-35b-a3b": {
+      "models": [
+        "qwen4-35b-a3b-ud-iq1_s",
+        "qwen4-35b-a3b-macaq-r-3bit",
+        "qwen4-35b-a3b-iq2_s",
+        "qwen4-35b-a3b-quasar-iq2_s",
+        "qwen4-35b-a3b-orbitquant-stq-3bit",
+        "qwen4-35b-a3b-iq3_xxs-uncensored",
+        "qwen4-35b-a3b-swift-iq3_xxs",
+        "qwen4-35b-a3b-iq3_s",
+        "qwen4-35b-a3b-q3_k",
+        "qwen4-35b-a3b-swift-iq4_xs",
+        "qwen4-35b-a3b-orbitquant-stq-4.5bit",
+        "qwen4-35b-a3b-q4_k_s",
+        "qwen4-35b-a3b-nvfp4-abliterated",
+        "qwen4-35b-a3b-nvfp4-abliterated-hc8",
+        "qwen4-35b-a3b-nvfp4",
+        "qwen4-35b-a3b-nvfp4-hc8",
+        "qwen4-35b-a3b-ud-q4_k_m",
+        "qwen4-35b-a3b-dealignai-q4_k_m",
+        "qwen4-35b-a3b-q8_0"
+      ]
+    },
+    "looped-deepseek-v41-flash": {
+      "models": [
+        "deepseek-v41-flash-coder-iq2_xxs"
+      ]
+    },
+    "looped-deepseek-v41-flash-1214-0xmagnus": {
+      "models": [
+        "deepseek-v41-flash-1214-gsq-rco-iq1_m"
+      ]
+    },
+    "looped-deepseek-v41-flash-1214-titus": {
+      "models": [
+        "deepseek-v41-flash-1214-gsq-rco-iq1_m"
+      ]
     }
   },
   "artifacts": [

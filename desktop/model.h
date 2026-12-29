@@ -68,10 +68,16 @@ struct Catalog {
     Strings license;
     void setModels(Json);
     Json item(const string&) const;
+    string identify(const fs::path& dir, const string& filename) const;
     Json related(const Json&) const;
     bool conflict(const string& first, const string& second) const;
     Json bundle(const Json&, const Strings&) const;
     Catalog();
+};
+
+struct Binding {
+    string option, file, scale, key;
+    bool operator==(const Binding&) const = default;
 };
 
 struct Profile {
@@ -83,6 +89,10 @@ struct Profile {
     void export_to(const Catalog&, const fs::path&) const;
     int lanes() const;
     void replaceModel(string file);
+    std::vector<Binding> bindings(const Catalog&, const fs::path& dir) const;
+    void setPart(const Catalog&, const fs::path& dir, const Json& part, bool enable);
+    string loopConflict(const Catalog&, const string& owner) const;
+    void validateBundle(const Catalog&, const fs::path& dir) const;
     void attach(const Catalog&, const Json&, const fs::path&);
     Args effectiveNetwork(const Catalog&) const;
     string limits(const Option&) const;
@@ -98,8 +108,8 @@ struct State {
     Profile draft;
     explicit State(fs::path);
     void save() const;
-    void organize(const Catalog&, const Strings& keys);
-    Strings flatFiles(const Catalog&) const;
+    void organize(const Catalog&, const Args& sources);
+    Args unorganized(const Catalog&) const;
     void store(const string& name);
     void load(const string& name);
 

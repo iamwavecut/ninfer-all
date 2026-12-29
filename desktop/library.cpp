@@ -9,7 +9,9 @@ string fold(string text) {
     return text;
 }
 
-string title(const Json& item) {
+} // namespace
+
+string modelTitle(const Json& item) {
     auto name = item.at(9).get<string>();
     if (auto pos = name.find(", the official artifact"); pos != string::npos) name.resize(pos);
     if (item[1] == "adapter" || item[1] == "drafter" || item[1] == "table") {
@@ -20,7 +22,7 @@ string title(const Json& item) {
     return name;
 }
 
-string fit(string text, float width, float size, bool bold = false) {
+string fit(string text, float width, float size, bool bold) {
     if (textWidth(text, size, bold) <= width) return text;
     const auto suffix = textWidth("…", size, bold);
     while (!text.empty() && textWidth(text, size, bold) + suffix > width) {
@@ -31,6 +33,7 @@ string fit(string text, float width, float size, bool bold = false) {
     return text + "…";
 }
 
+namespace {
 bool changed(const App& app, const Json& item) {
     auto key    = utf8(app.catalog.file(item));
     auto digest = get(app.state.digests, key);
@@ -64,18 +67,28 @@ bool App::different(const Json& item) const {
 
 Strings App::selectedExtras(const Json& model) const {
     Strings keys;
-    auto root = state.root / "models";
-    if (state.draft.model != utf8(root / catalog.file(model))) return keys;
-    auto& args = state.draft.values;
-    auto loras = split(get(args, "lora"), '\n');
-    for (auto& part : catalog.related(model)) {
-        auto file = utf8(root / catalog.file(part));
-        if (file == get(args, "draft-model") || file == get(args, "loop-adapter") ||
-            file == get(args, "ngram-table") ||
-            std::find(loras.begin(), loras.end(), file) != loras.end())
-            if (std::none_of(keys.begin(), keys.end(),
-                             [&](auto& other) { return catalog.conflict(other, part[0]); }))
-                keys.push_back(part[0]);
+    auto root  = state.root / "models";
+    auto& node = catalog.links(model);
+    if (catalog.identify(root, state.draft.model) == model[0].get<string>()) {
+        for (auto& part : state.draft.bindings(catalog, root)) {
+            if (std::find(node.optional.begin(), node.optional.end(), part.key) ==
+                node.optional.end())
+                continue;
+            if (std::none_of(keys.begin(), keys.end(), [&](auto& k) {
+                    auto kind = catalog.item(k)[1];
+                    return catalog.conflict(k, part.key) ||
+                           (kind != "lora" && catalog.item(part.key)[1] == kind);
+                }))
+                keys.push_back(part.key);
+        }
+    } else if (!node.required.empty() && !stored(catalog.item(node.required.front()))) {
+        for (auto& key : node.optional) {
+            auto row = catalog.item(key);
+            if (row[1] == "table" && stored(row)) {
+                keys.push_back(key);
+                break;
+            }
+        }
     }
     return keys;
 }
@@ -110,7 +123,7 @@ void App::progress() {
     y += 12;
 }
 
-void App::organize(const Strings& keys) {
+void App::organize(const Args& sources) {
     require(!server.active(), t("Сначала остановите сервер"));
     if (!confirm(t("Разложить по папкам"),
                  utf8(state.root / "models") + "\n" +
@@ -118,10 +131,8 @@ void App::organize(const Strings& keys) {
                  t("Разложить по папкам")))
         return;
     std::map<fs::path, string> checks;
-    for (auto& key : keys) {
-        auto name                            = catalog.graph.at(key).file.filename();
-        checks[state.root / "models" / name] = state.digests.at(utf8(name));
-    }
+    for (auto& [key, name] : sources)
+        checks[state.root / "models" / path(name)] = state.digests.at(name);
     run(
         t("Проверка файлов"),
         [this, checks] {
@@ -131,9 +142,9 @@ void App::organize(const Strings& keys) {
             }
             return fs::path{};
         },
-        [this, keys] {
+        [this, sources] {
             require(!server.active(), t("Сначала остановите сервер"));
-            state.organize(catalog, keys);
+            state.organize(catalog, sources);
             toast(t("Файлы готовы"));
         });
 }
@@ -142,9 +153,9 @@ void App::catalogView() {
     y = top;
     progress();
     if (!task.valid()) {
-        auto flat = state.flatFiles(catalog);
+        auto flat = state.unorganized(catalog);
         if (!flat.empty())
-            line(t("Файлы без папок") + "   ·   " + number(flat.size()),
+            line(t("Файлы для переноса") + "   ·   " + number(flat.size()),
                  utf8(state.root / "models"), t("Разложить по папкам"),
                  [this, flat] { organize(flat); });
     }
@@ -228,8 +239,9 @@ void App::catalogView() {
     scene.clip(top, bottom);
     y = top - scroll;
     if (alpha)
-        std::stable_sort(rows.begin(), rows.end(),
-                         [](auto* a, auto* b) { return fold(title(*a)) < fold(title(*b)); });
+        std::stable_sort(rows.begin(), rows.end(), [](auto* a, auto* b) {
+            return fold(modelTitle(*a)) < fold(modelTitle(*b));
+        });
     // Families follow their newest visible release. Keep the date order inside each family.
     std::map<string, size_t> rank, counts;
     auto family = [&](const Json* row) -> const string& { return catalog.links(*row).family; };
@@ -322,7 +334,7 @@ void App::catalogView() {
                        ready ? p.green : p.link, 22);
             const float details    = right - 335;
             const float labelWidth = details - left - 34;
-            const auto name        = title(item);
+            const auto name        = modelTitle(item);
             const auto font        = textWidth(name, 15, true) > labelWidth ? 14.f : 15.f;
             if (textWidth(label, 13) > labelWidth) {
                 for (size_t pos = 0; (pos = label.find("   ·   ", pos)) != string::npos;)
@@ -366,7 +378,7 @@ void App::modelDetails(const Json& model) {
     if (visible(96)) {
         scene.box(left, y, span, 94, p.panel, 10);
         scene.icon(left + 18, y + 20, CUI_ICON_FOLDER, p.link, 21);
-        const auto name = title(model);
+        const auto name = modelTitle(model);
         const auto font = textWidth(name, 18, true) > span - 312 ? 15.f : 18.f;
         scene.text(left + 52, y + 15, span - 304, fit(name, span - 312, font, true), p.text, font,
                    true);
@@ -408,7 +420,7 @@ void App::modelDetails(const Json& model) {
                                  : kind == "drafter" ? t("Драфтер")
                                  : kind == "adapter" ? "Loop"
                                                      : "LoRA";
-            string description = kind == "model" ? part[4].get<string>() : title(part);
+            string description = kind == "model" ? part[4].get<string>() : modelTitle(part);
             auto tint          = on && optional ? p.tint : p.panel;
             scene.box(left, y, span, 74, tint, 7);
             scene.icon(left + 17, y + 26,
@@ -455,7 +467,7 @@ void App::modelDetails(const Json& model) {
                                     if (catalog.item(k)[1] == "table") keys.push_back(k);
                                 for (auto& k : keys) {
                                     auto row = catalog.item(k);
-                                    labels.push_back(amount(row[5]) + "   ·   " + title(row));
+                                    labels.push_back(amount(row[5]) + "   ·   " + modelTitle(row));
                                 }
                                 menu(right - 490, anchor, 490, labels, [this, keys](int i) {
                                     std::erase_if(extras, [this](auto& k) {
@@ -497,7 +509,7 @@ void App::modelDetails(const Json& model) {
                     bool current = base[0] == model[0];
                     scene.icon(left + 52, y + 4, current ? CUI_ICON_CHECK : CUI_ICON_DOT,
                                current ? p.link : p.muted, 14);
-                    scene.text(left + 78, y + 2, span - 207, title(base),
+                    scene.text(left + 78, y + 2, span - 207, modelTitle(base),
                                current ? p.text : p.muted, 13, current);
                     if (stored(base))
                         scene.endText(right - 121, right - 16, y + 3, t("На диске"), p.green, 12,

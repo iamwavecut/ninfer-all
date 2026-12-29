@@ -7,6 +7,8 @@
 
 namespace desktop {
 using Action = std::function<void()>;
+string modelTitle(const Json& item);
+string fit(string text, float width, float size, bool bold = false);
 
 struct Target {
     float x, y, w, h;
@@ -72,7 +74,7 @@ struct App {
     void backToLibrary();
     Strings selectedExtras(const Json& model) const;
     void progress();
-    void organize(const Strings& keys);
+    void organize(const Args& sources);
     void modelDetails(const Json& model);
     bool stored(const Json& entry) const;
     uint64_t missingBytes(const Json& files) const;
@@ -115,6 +117,10 @@ struct App {
     void dialog();
     void nav(int next);
     void setup();
+    void launchModel();
+    void modelMenu(float anchor);
+    void choosePart(const Json& part, bool enable);
+    void ensureFiles(const Json& files, std::optional<Profile> selection, bool returnToSetup);
     void settings();
     void diagnostic();
     void profiles();

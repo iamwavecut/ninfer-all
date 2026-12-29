@@ -1952,7 +1952,7 @@
     "DMTP 与 Loop 不兼容",
     "DMTP と Loop は併用できません"
   ],
-  "Файлы без папок": [
+  "Файлы для переноса": [
     "Unsorted files",
     "Unsortierte Dateien",
     "Archivos sin organizar",
@@ -2023,5 +2023,212 @@
     "Sem data",
     "无日期",
     "日付不明"
+  ],
+  "Все модели на диске": [
+    "All installed models",
+    "Alle lokalen Modelle",
+    "Todos los modelos locales",
+    "Tous les modèles locaux",
+    "Todos os modelos locais",
+    "所有已安装的模型",
+    "インストール済みモデル一覧"
+  ],
+  "Ввести путь…": [
+    "Enter path…",
+    "Pfad eingeben…",
+    "Introducir ruta…",
+    "Saisir le chemin…",
+    "Inserir caminho…",
+    "输入路径…",
+    "パスを入力…"
+  ],
+  "Выберите основную модель": [
+    "Choose a base model",
+    "Basismodell wählen",
+    "Elige un modelo base",
+    "Choisir un modèle de base",
+    "Escolha um modelo base",
+    "请选择基础模型",
+    "ベースモデルを選択"
+  ],
+  "Заменить": [
+    "Replace",
+    "Ersetzen",
+    "Reemplazar",
+    "Remplacer",
+    "Substituir",
+    "替换",
+    "置き換える"
+  ],
+  "Файл отсутствует": [
+    "Missing file",
+    "Datei fehlt",
+    "Falta el archivo",
+    "Fichier absent",
+    "Arquivo ausente",
+    "文件缺失",
+    "ファイルなし"
+  ],
+  "Модели из каталога или локальный файл": [
+    "Catalog models or a local file",
+    "Katalogmodelle oder lokale Datei",
+    "Modelos del catálogo o archivo local",
+    "Catalogue ou fichier local",
+    "Modelos do catálogo ou arquivo local",
+    "目录中的模型或本地文件",
+    "カタログのモデルまたはローカルファイル"
+  ],
+  "Сейчас запущено": [
+    "Running now",
+    "Aktiv",
+    "En ejecución",
+    "En cours",
+    "Em execução",
+    "当前运行",
+    "実行中"
+  ],
+  "Компоненты запуска": [
+    "Launch components",
+    "Startkomponenten",
+    "Componentes de inicio",
+    "Composants au démarrage",
+    "Componentes de início",
+    "启动组件",
+    "起動時のコンポーネント"
+  ],
+  "Настроить файлы": [
+    "Configure files",
+    "Dateien einrichten",
+    "Configurar archivos",
+    "Gérer les fichiers",
+    "Configurar arquivos",
+    "配置文件",
+    "ファイル設定"
+  ],
+  "Отключено": [
+    "Disabled",
+    "Deaktiviert",
+    "Desactivado",
+    "Désactivé",
+    "Desativado",
+    "已禁用",
+    "無効"
+  ],
+  "Выберите формат": [
+    "Choose format",
+    "Format wählen",
+    "Elegir formato",
+    "Choisir le format",
+    "Escolher formato",
+    "选择格式",
+    "形式を選択"
+  ],
+  "Обязательно": [
+    "Required",
+    "Erforderlich",
+    "Obligatorio",
+    "Obligatoire",
+    "Obrigatório",
+    "必需",
+    "必須"
+  ],
+  "Нужен файл": [
+    "File required",
+    "Datei benötigt",
+    "Falta el archivo",
+    "Fichier requis",
+    "Exige arquivo",
+    "需要文件",
+    "ファイルが必要"
+  ],
+  "Адаптер Loop": [
+    "Loop adapter",
+    "Loop-Adapter",
+    "Adaptador Loop",
+    "Adaptateur Loop",
+    "Adaptador Loop",
+    "Loop 适配器",
+    "Loop アダプター"
+  ],
+  "Без применения": [
+    "Loaded only",
+    "Nur geladen",
+    "Solo cargar",
+    "Chargement seul",
+    "Apenas carregar",
+    "仅加载",
+    "読み込みのみ"
+  ],
+  "DMTP и Vision несовместимы": [
+    "DMTP cannot run with Vision",
+    "DMTP und Vision sind inkompatibel",
+    "DMTP es incompatible con Vision",
+    "DMTP est incompatible avec Vision",
+    "DMTP é incompatível com Vision",
+    "DMTP 与 Vision 不兼容",
+    "DMTP と Vision は併用できません"
+  ],
+  "Подключено": [
+    "Selected",
+    "Ausgewählt",
+    "Seleccionado",
+    "Sélectionné",
+    "Selecionado",
+    "已选择",
+    "選択中"
+  ],
+  "Скачать и включить": [
+    "Download and enable",
+    "Laden und aktivieren",
+    "Descargar y activar",
+    "Télécharger et activer",
+    "Baixar e ativar",
+    "下载并启用",
+    "取得して有効化"
+  ],
+  "Вектор управления": [
+    "Control vector",
+    "Steuervektor",
+    "Vector de control",
+    "Vecteur de contrôle",
+    "Vetor de controle",
+    "控制向量",
+    "制御ベクトル"
+  ],
+  "Локальный файл": [
+    "Local file",
+    "Lokale Datei",
+    "Archivo local",
+    "Fichier local",
+    "Arquivo local",
+    "本地文件",
+    "ローカルファイル"
+  ],
+  "Изменить": [
+    "Edit",
+    "Bearbeiten",
+    "Editar",
+    "Modifier",
+    "Editar",
+    "编辑",
+    "編集"
+  ],
+  "Без дополнительных файлов": [
+    "No additional files",
+    "Keine weiteren Dateien",
+    "Sin archivos adicionales",
+    "Aucun fichier supplémentaire",
+    "Sem arquivos adicionais",
+    "无附加文件",
+    "追加ファイルなし"
+  ],
+  "Конфликт": [
+    "Conflict",
+    "Konflikt",
+    "Conflicto",
+    "Conflit",
+    "Conflito",
+    "冲突",
+    "競合"
   ]
 }

@@ -282,6 +282,13 @@ int run(int argc, char** argv) {
         shot("components");
         app.nav(0);
         app.expert = false;
+        auto draft = app.state.draft;
+        app.state.draft.attach(app.catalog,
+                               app.catalog.bundle(app.catalog.item("qwen38-27b"),
+                                                  {"qwen38-27b-dspine", "looped-qwen38-27b"}),
+                               app.state.root / "models");
+        shot("launch-missing");
+        app.state.draft = draft;
         draw();
         for (auto& t : app.targets)
             if (t.id == "port") {
