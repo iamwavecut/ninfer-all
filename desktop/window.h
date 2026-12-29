@@ -1,0 +1,145 @@
+#pragma once
+#include "system.h"
+#include "process.h"
+#include "update.h"
+#include <functional>
+#include <chrono>
+
+namespace desktop {
+using Action = std::function<void()>;
+
+struct Target {
+    float x, y, w, h;
+    Action click;
+    string id;
+};
+
+struct Palette {
+    Ink back, side, panel, well, raised, text, muted, edge, accent, onAccent, tint, link, green,
+        warning;
+    void apply(bool dark, Appearance system);
+};
+
+struct App {
+    SDL_Window* window;
+    Catalog catalog;
+    State state;
+    Server server, calibrator;
+    void calibration();
+    Appearance system;
+    Palette p;
+    SDL_Tray* tray = nullptr;
+    Scene scene;
+    std::vector<Target> targets;
+    float w = 0, h = 0, scroll = 0, max_scroll = 0, mx = -1, my = -1, side = 212, left = 242,
+          right = 0, top = 0, bottom = 0, y = 0;
+    int page = 0, focus = -1, language = 0;
+    float destination = 0, thumbOffset = 0, thumbHeight = 0, thumbTop = 0;
+    bool dragging = false, animating = false;
+    uint64_t frameTime = 0, transition = 0;
+    float toggleX = 0, toggleY = 0;
+    uint64_t toggleTime = 0;
+    bool inBody = false, sendReport = false;
+    void scrollTo(float value);
+    void menu(float x, float y, float width, Strings labels, std::function<void(int)> callback);
+    std::function<void(int)> selectItem;
+    Strings menuItems;
+    float menuX = 0, menuY = 0, menuWidth = 0;
+    void popup();
+    void segment(float x, float y, float width, string label, Action callback, bool selected);
+    void raised(float x, float y, float width, float height, Ink color, float radius = 7);
+    void glyphButton(float x, float y, float width, const char* glyph, string label,
+                     Action callback, bool primary = false, bool flat = false);
+
+
+    void scrollFrame();
+    int catalogTab = 0;
+    string baseModel;
+    Strings extras;
+    void configure(const Json& item);
+    void changeModel(string model);
+
+    string locale, query, group, editKey, input, version, notice, modal;
+    uint64_t noticeEnd = 0;
+    bool expert = false, quit = false, dirty = true, selectAll = false;
+    int filterDiff = 0;
+    string amount(uint64_t bytes) const;
+    string number(uint64_t value) const;
+    Action submit;
+    string submitText;
+    Strings choices;
+    uint32_t fileEvent;
+    explicit App(SDL_Window* win, fs::path folder);
+    ~App();
+    string t(const string&) const;
+    void theme();
+    void render(float width, float height);
+    void event(const SDL_Event&);
+    void tick();
+    void close(bool exit);
+    void show();
+    void showError(const string&);
+    void toast(string text);
+    bool confirm(const string& title, const string& question, const string& yes);
+    void choose(int kind);
+    void chosen(int kind, const string& value);
+    void button(float x, float y, float width, string label, Action action, bool primary = false,
+                bool flat = false, float height = 34);
+    void hit(float x, float y, float width, float height, Action action, string id = {});
+    void toggle(float x, float y, bool on, Action action);
+    void prompt(string title, string text, string label, Action apply, Strings items = {});
+    void editor(const string& key);
+    void dialog();
+    void nav(int next);
+    void setup();
+    void settings();
+    void diagnostic();
+    void profiles();
+    void about();
+    void options();
+    void row(const Option& option);
+    void heading(const string& label);
+    void line(string label, string detail, string action, Action click, bool primary = false);
+    void dock();
+    void start();
+    void manage();
+    void catalogView();
+    void components();
+    void connect(const fs::path& dir);
+    void newTray();
+
+    bool visible(float height) const { return y < bottom && y + height > scene.top; }
+
+    bool dark() const { return state.theme == "system" ? system.dark : state.theme == "dark"; }
+
+    std::future<fs::path> task;
+    Job job;
+    Action complete;
+    string status;
+    fs::path result;
+    void run(string title, std::function<fs::path()> work, Action done);
+    void install(const fs::path& dir, bool moving);
+    void activate(const fs::path& from, const fs::path& to, bool running);
+    void acquire(const Json& item);
+    void transfer(Json bundle, Action apply);
+    std::future<Json> modelCheck;
+    std::shared_ptr<Replacement> pending;
+    fs::path previous;
+    Profile restartProfile;
+    string restartName;
+    void monitor(std::shared_ptr<Replacement> files, fs::path old, Profile snapshot, string name);
+    void rollback(bool restart = true);
+    fs::path moveSource;
+    void finishMove();
+    void accept();
+    Action afterReady;
+    bool different(const Json& item) const;
+    uint64_t nextProgress = 0, deadline = 0;
+    string expectedModel;
+    void check();
+    Json release;
+    uint64_t nextCheck = 0;
+    std::future<Json> checking;
+    uint64_t nextTheme = 0;
+};
+} // namespace desktop

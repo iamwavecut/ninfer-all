@@ -1,0 +1,93 @@
+#pragma once
+#include <SDL3/SDL.h>
+#include <cui/cui.h>
+#include <cui/cui_render.h>
+#include <cstdint>
+#ifdef __linux__
+#    include <wayland-client.h>
+#endif
+#include <string>
+#include <deque>
+#include <vector>
+
+namespace desktop {
+using Ink = std::uint32_t;
+
+struct Item {
+    float x, y, w, h, radius;
+    Ink color;
+    const char* text;
+    float size;
+    bool bold, icon;
+    float top, bottom;
+    float blur = 0, offset = 0, opacity = 1;
+};
+
+struct Scene {
+    std::deque<std::string> strings;
+    std::vector<Item> items;
+    float top = 0, bottom = 65536;
+
+    void clip(float start = 0, float end = 65536) {
+        top    = start;
+        bottom = end;
+    }
+
+    void icon(float x, float y, const char* glyph, Ink color, float size = 16) {
+        if (glyph)
+            items.push_back(
+                {x, y, size + 4, size * 1.5f, 0, color, glyph, size, false, true, top, bottom});
+    }
+
+    void shadow(float x, float y, float width, float height, float radius, float blur, float offset,
+                float opacity) {
+        items.push_back({x, y, width, height, radius, 0, nullptr, 0, false, false, top, bottom,
+                         blur, offset, opacity});
+    }
+
+    void box(float x, float y, float w, float h, Ink color, float radius = 0) {
+        if (w > 0 && h > 0)
+            items.push_back({x, y, w, h, radius, color, nullptr, 0, false, false, top, bottom});
+    }
+
+    void text(float x, float y, float w, std::string label, Ink color, float size = 14,
+              bool bold = false) {
+        if (w <= 0 || label.empty()) return;
+        items.push_back({x, y, w, size * 1.65f, 0, color,
+                         strings.emplace_back(std::move(label)).c_str(), size, bold, false, top,
+                         bottom});
+    }
+};
+#ifdef __linux__
+class WaylandPresenter {
+    struct wl_shm* shm = nullptr;
+    void bind(wl_display*);
+public:
+    ~WaylandPresenter();
+    bool present(SDL_Window*, const uint32_t*, int, int);
+};
+#endif
+class Display {
+#ifdef __linux__
+    WaylandPresenter wayland;
+#endif
+    SDL_Window* window;
+    cui_x11_window linux_window{};
+    cui_ctx* ui           = nullptr;
+    cui_gpu_renderer* gpu = nullptr;
+    void* cpu             = nullptr;
+    int pw = 0, ph = 0;
+    float scale = 0;
+    bool first  = true;
+public:
+    explicit Display(SDL_Window* window, bool allow_gpu);
+    ~Display();
+    Display(const Display&)            = delete;
+    Display& operator=(const Display&) = delete;
+
+    bool accelerated() const { return gpu != nullptr; }
+
+    void fallback();
+    bool present(const Scene& scene, float dpi, const std::string& capture = {});
+};
+} // namespace desktop

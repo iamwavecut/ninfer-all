@@ -1,0 +1,20 @@
+[package]
+name = "desktop_bridge"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+cpui-render = "=0.4.3"
+sha2 = "0.10"
+ureq = { version = "3", features = ["rustls"] }
+zstd = "0.13"
+tar = "0.4"
+sevenz-rust2 = { version = "0.20", default-features = false, features = ["util"] }
+
+[profile.release]
+opt-level = 2
+debug = false

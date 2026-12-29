@@ -1,0 +1,312 @@
+#include "process.h"
+#include <fstream>
+#include <chrono>
+#include <memory>
+#include <charconv>
+#include <cmath>
+#ifdef _WIN32
+#    include <windows.h>
+#endif
+
+namespace desktop {
+namespace {
+using Sink = bool (*)(void*, const uint8_t*, size_t);
+extern "C" bool desktop_io(unsigned, const char*, const char*, Sink, void*, char*);
+
+void io(unsigned op, const string& a, const string& b, Sink callback, void* context) {
+    char error[512] = {};
+    if (!desktop_io(op, a.c_str(), b.c_str(), callback, context, error))
+        throw std::runtime_error(error);
+}
+
+bool collect(void* user, const uint8_t* bytes, size_t count) {
+    auto& result = *static_cast<string*>(user);
+    if (result.size() + count > 8 * 1024 * 1024) return false;
+    result.append(reinterpret_cast<const char*>(bytes), count);
+    return true;
+}
+
+SDL_Process* spawn(const Strings& args) {
+    std::vector<const char*> ptrs;
+    for (auto& s : args) ptrs.push_back(s.c_str());
+    ptrs.push_back(nullptr);
+    auto props = SDL_CreateProperties();
+    SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, ptrs.data());
+    SDL_SetNumberProperty(props, SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER, SDL_PROCESS_STDIO_APP);
+    SDL_SetBooleanProperty(props, SDL_PROP_PROCESS_CREATE_STDERR_TO_STDOUT_BOOLEAN, true);
+    auto process = SDL_CreateProcessWithProperties(props);
+    SDL_DestroyProperties(props);
+    if (!process) throw std::runtime_error(SDL_GetError());
+    return process;
+}
+
+void metrics(Sample& sample, const string& body) {
+    for (auto& line : split(body, '\n')) {
+        if (!line.starts_with("ninfer:gpu_")) continue;
+        auto at = line.find("{device=\""), end = line.rfind("\"} ");
+        if (at == string::npos || end == string::npos || end <= at + 9) continue;
+        auto metric = line.substr(0, at), device = line.substr(at + 9, end - at - 9);
+        if (device.find_first_not_of("0123456789") != string::npos) continue;
+        double value;
+        auto last    = line.data() + line.size();
+        auto [p, ec] = std::from_chars(line.data() + end + 3, last, value);
+        if (ec != std::errc{} || p != last || !std::isfinite(value) || value < 0) continue;
+        if (metric == "ninfer:gpu_utilization_percent") sample.gpus[device].utilization = value;
+        if (metric == "ninfer:gpu_memory_used_bytes") sample.gpus[device].used = value;
+        if (metric == "ninfer:gpu_memory_total_bytes") sample.gpus[device].total = value;
+    }
+}
+
+Sample measure(const Args& a) {
+    Sample state;
+    try {
+        const auto addr   = endpoint(a, true);
+        const auto health = Json::parse(request(addr + "/health"));
+        state.version     = health.at("version");
+        state.healthy     = health.value("status", "") == "ok";
+        if (!state.healthy) return state;
+        try {
+            metrics(state, request(addr + "/metrics", get(a, "api-key")));
+        } catch (const std::exception&) { /* The metrics endpoint is optional. */
+        }
+        auto data = Json::parse(request(addr + "/v1/load", get(a, "api-key")));
+        require(data.at("object") == "ninfer.load", "Invalid load response");
+        state.capacity = data.at("capacity").at("max_concurrency");
+        state.queue    = data.at("capacity").at("max_pending_requests");
+        state.running  = data.at("requests").at("running");
+        state.waiting  = data.at("requests").at("waiting");
+        state.model    = data.at("model");
+        state.rate     = data.at("throughput_tokens_per_second").at("decode");
+    } catch (const std::exception& e) {
+        state.error   = e.what();
+        state.running = -1;
+    }
+    return state;
+}
+} // namespace
+
+string request(const string& url, const string& token) {
+    string result;
+    io(0, url, token, collect, &result);
+    return result;
+}
+
+void file_io(unsigned op, const fs::path& file, const string& target) {
+    io(op, utf8(file), target, collect, nullptr);
+}
+
+void download(const string& url, const fs::path& dest, const string& hash, uint64_t size,
+              Job& progress) {
+    require(hash.size() == 64 && hash.find_first_not_of("0123456789abcdef") == string::npos,
+            "Invalid digest");
+    const auto temp = dest.parent_path().parent_path() / (".ninfer-" + hash + ".part");
+    require(!fs::is_symlink(temp), "Invalid partial file");
+    auto prior = fs::exists(temp) ? fs::file_size(temp) : 0;
+    if (prior > size) prior = 0;
+    if (prior < size) {
+        struct Output {
+            std::ofstream stream;
+            Job& progress;
+        };
+
+        Output out{
+            std::ofstream(temp, std::ios::binary | (prior ? std::ios::app : std::ios::trunc)),
+            progress};
+        require(out.stream.good(), "Cannot create download file");
+        auto write = [](void* user, const uint8_t* bytes, size_t count) {
+            auto& sink = *static_cast<Output*>(user);
+            if (sink.progress.cancel) return false;
+            sink.stream.write(reinterpret_cast<const char*>(bytes), count);
+            sink.progress.bytes += count;
+            return sink.stream.good();
+        };
+        try {
+            io(4, url, std::to_string(prior), write, &out);
+        } catch (const std::exception& e) {
+            if (!prior || string(e.what()) != "Range unavailable") throw;
+            out.stream.close();
+            out.stream.open(temp, std::ios::binary | std::ios::trunc);
+            prior = 0;
+            io(4, url, "0", write, &out);
+        }
+        out.stream.close();
+        require(out.stream.good(), "Download write failed");
+    }
+    progress.bytes += prior;
+    require(fs::file_size(temp) == size, "Incomplete file");
+    try {
+        file_io(1, temp, hash);
+    } catch (...) {
+        fs::remove(temp);
+        throw;
+    }
+    if (progress.cancel) throw std::runtime_error("Cancelled");
+    fs::rename(temp, dest);
+}
+
+string check_server(const fs::path& folder) {
+    auto exe = executable(folder);
+    require(!folder.empty() && fs::is_regular_file(exe), "ninfer-serve not found");
+    std::unique_ptr<SDL_Process, decltype(&SDL_DestroyProcess)> proc(
+        spawn({utf8(exe), "--version"}), SDL_DestroyProcess);
+    string result;
+    auto until = SDL_GetTicks() + 5000;
+    while (SDL_GetTicks() < until) {
+        char b[4096];
+        auto count = SDL_ReadIO(SDL_GetProcessOutput(proc.get()), b, sizeof b);
+        result.append(b, count);
+        int status = 0;
+        if (SDL_WaitProcess(proc.get(), false, &status)) {
+            count = SDL_ReadIO(SDL_GetProcessOutput(proc.get()), b, sizeof b);
+            result.append(b, count);
+            result.resize(result.find_first_of("\r\n") == string::npos
+                              ? result.size()
+                              : result.find_first_of("\r\n"));
+            require(status == 0 && !result.empty(), "Server version check failed");
+            return result;
+        }
+        SDL_Delay(10);
+    }
+    SDL_KillProcess(proc.get(), true);
+    throw std::runtime_error("Server version check timed out");
+}
+
+void Server::calibrate(const fs::path& dir, const string& device, bool report) {
+    require(!child, "Already running");
+    require(!device.empty() && device.size() <= 9 &&
+                device.find_first_not_of("0123456789") == string::npos,
+            "Invalid device number");
+    auto exe = dir /
+#ifdef _WIN32
+               "ninfer-calibrate.exe";
+#else
+               "ninfer-calibrate";
+#endif
+    require(dir.is_absolute() && fs::is_regular_file(exe), "ninfer-calibrate not found");
+    child       = spawn({utf8(exe), "--device", device, report ? "--report" : "--no-report"});
+    calibrating = true;
+    started     = SDL_GetTicks();
+    log = "ninfer-calibrate --device " + device + (report ? " --report" : " --no-report") + "\n";
+    pending.clear();
+}
+
+void Server::start(const fs::path& dir, const Catalog& catalog, const Profile& profile,
+                   string profile_name) {
+    require(!child, "Server already running");
+    require(!dir.empty() && fs::is_regular_file(executable(dir)),
+            "Select the folder containing ninfer-serve");
+    auto a = profile.effectiveNetwork(catalog);
+    require(!profile.model.empty() || profile.values.contains("config") ||
+                a.contains("models-dir") || a.contains("models-preset"),
+            "Select a model");
+    auto args = profile.argv(catalog);
+    require(!profile.model.starts_with('-'), "Use an absolute model path");
+    require(get(a, "host").find_first_of(" /?#@\\\r\n") == string::npos, "Invalid host");
+    for (bool stats : {false, true}) {
+        if (stats && get(a, "stats-port", "0") == "0") continue;
+        io(3, endpoint(a, stats).substr(7), "", collect, nullptr);
+    }
+    args.insert(args.begin(), utf8(executable(dir)));
+    child       = spawn(args);
+    calibrating = false;
+    started     = SDL_GetTicks();
+    network     = std::move(a);
+    launch      = profile;
+    name        = std::move(profile_name);
+    log.clear();
+    pending.clear();
+    next   = SDL_GetTicks() + 300;
+    sample = {};
+    ++generation;
+}
+
+void Server::read() {
+    char buf[8192];
+    auto stream = SDL_GetProcessOutput(child);
+    for (int i = 0; stream && i < 32; ++i) {
+        auto n = SDL_ReadIO(stream, buf, sizeof buf);
+        if (!n) break;
+        pending.append(buf, n);
+    }
+    auto pos = pending.rfind('\n');
+    if (pos != string::npos) {
+        string lines = pending.substr(0, pos + 1);
+        pending.erase(0, pos + 1);
+        for (auto key : {"api-key", "admin-token"}) {
+            auto value = get(network, key);
+            if (value.empty()) continue;
+            for (size_t i = 0; (i = lines.find(value, i)) != string::npos; i += 10)
+                lines.replace(i, value.size(), "<redacted>");
+        }
+        log += lines;
+        if (log.size() > 65536) log.erase(0, log.size() - 65536);
+    }
+    if (pending.size() > 65536) pending.clear();
+}
+
+bool Server::poll() {
+    if (!child) return false;
+    read();
+    int status = 0;
+    if (SDL_WaitProcess(child, false, &status)) {
+        read();
+        SDL_DestroyProcess(child);
+        child = nullptr;
+        log += "\nExit " + std::to_string(status);
+        sample = {};
+        launch = {};
+        network.clear();
+        return true;
+    }
+    if (calibrating) return true;
+    bool changed = false;
+    if (probe.valid() && probe.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+        auto result = probe.get();
+        if (generation == probe_generation) {
+            sample  = std::move(result);
+            changed = true;
+        }
+    }
+    if (!probe.valid() && SDL_GetTicks() >= next) {
+        next             = SDL_GetTicks() + 1000;
+        probe_generation = generation;
+        probe            = std::async(std::launch::async, measure, network);
+    }
+    return changed;
+}
+
+void Server::stop() {
+    if (!child) return;
+#ifdef _WIN32
+    auto id = DWORD(
+        SDL_GetNumberProperty(SDL_GetProcessProperties(child), SDL_PROP_PROCESS_PID_NUMBER, 0));
+    if (id && AttachConsole(id)) {
+        GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, id);
+        FreeConsole();
+    }
+#else
+    SDL_KillProcess(child, false);
+#endif
+    auto end   = SDL_GetTicks() + 8000;
+    int status = 0;
+    while (!SDL_WaitProcess(child, false, &status) && SDL_GetTicks() < end) {
+        read();
+        SDL_Delay(10);
+    }
+    if (!SDL_WaitProcess(child, false, &status)) {
+        throw std::runtime_error("Server is still shutting down. No files have been replaced.");
+    }
+    read();
+    SDL_DestroyProcess(child);
+    child  = nullptr;
+    sample = {};
+    launch = {};
+    network.clear();
+}
+
+Server::~Server() {
+    try {
+        stop();
+    } catch (const std::exception& e) { SDL_Log("%s", e.what()); }
+}
+} // namespace desktop
