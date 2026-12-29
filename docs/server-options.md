@@ -1253,6 +1253,12 @@ Qwen4 and Flash-Next text generation: compute each prompt chunk independently an
 
 Every family but Qwen3.5's core: later host images of a conversation share the pages of the prefix an earlier one saved ([Shared pages](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#shared-pages)); a Qwen3.5-core model refuses it, since its cache shares KV blocks already; `--no-host-cache-sharing` keeps whole copies everywhere.
 
+#### `--keep-forks`
+
+**Default** off
+
+Every family but Qwen3.5's core: a user's message that continues a conversation first keeps the state before it in the host cache, so that another request can continue the conversation from the same place ([Forks of a conversation](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#forks-of-a-conversation)). A Qwen3.5-core model refuses it. It needs a host cache: `--no-prefix-reuse` or a budget of 0 is an error.
+
 ### Continuations and anchors
 
 #### `--max-private-continuations`

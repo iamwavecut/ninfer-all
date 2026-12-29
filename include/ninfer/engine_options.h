@@ -401,6 +401,10 @@ struct ContextCacheOptions {
     // shares its KV blocks already): a later image of one conversation takes the host pages of the
     // prefix an earlier one saved and copies only the rest. Unset: on for those families.
     std::optional<bool> host_cache_sharing;
+    // The same families: a user's message that continues a sequence first keeps an image of the
+    // state it continues, within the host budget, so that another request can continue the same
+    // conversation from there. Off by default: every such turn copies an image.
+    bool keep_forks = false;
     // Qwen4 family: reuse only whole, independently computed text prompt chunks.
     bool stable_prefill = false;
     // Bounded private/shared logical catalogs and per-continuation long-anchor count. An engaged

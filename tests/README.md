@@ -333,6 +333,21 @@ after a long reply and checks how many tokens the next request reuses. Exit 77 m
 the model did not produce the required conversation. Use `--spec none` on the server
 to check ordinary decoding.
 
+`tests/test_keep_forks_live.py` starts its own loopback servers and checks
+[`--keep-forks`](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#forks-of-a-conversation) on any
+artifact whose family keeps whole state images. `forks` continues each reply twice and compares both
+replies with a fresh server's ordinary next turn; `evict` fills a 1 GiB host budget with forked
+chats and needs more of them (`--chats`) or longer ones (`--lines`) on a family with small images,
+and a larger budget (`--budget-mib`) where three chats do not fit, as on Qwen4-35B.
+With `--without`, which leaves the option off, it must fail; `forks` alone can still pass then on a
+family that can take a sequence back. Server options follow `--`:
+
+```bash
+python3.11 tests/test_keep_forks_live.py \
+  --server build/apps/ninfer-serve --artifact /absolute/path/model.ninfer \
+  --output-dir work/keep-forks-live -- --max-context 65536 --expert-residency host
+```
+
 `tests/test_structured_output_live.py` runs a temporary loopback server and validates completed
 outputs with the independent Python `jsonschema` validator. Use Python 3.11 with `requests` and
 `jsonschema` installed in a test environment. Supply an explicit v3 artifact containing the

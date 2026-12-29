@@ -115,9 +115,12 @@ int main() {
     // A disabled context cache still normalizes to a root-only zero capacity.
     {
         EngineOptions options;
-        options.max_concurrency        = 1;
-        options.context_cache.enabled  = false;
-        const EngineOptions normalized = normalize_engine_options(options);
+        options.max_concurrency          = 1;
+        options.context_cache.enabled    = false;
+        options.context_cache.keep_forks = true;
+        const EngineOptions normalized   = normalize_engine_options(options);
+        failures += check(!normalized.context_cache.keep_forks,
+                          "disabled context cache still kept conversation forks");
         failures += check(*normalized.context_cache.max_shared_prefixes == 0,
                           "disabled context cache did not normalize shared-prefix capacity to zero");
         failures += check(!normalized.context_cache.endpoint_anchors,

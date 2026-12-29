@@ -1919,6 +1919,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     PreparedPromptData& result = *prepared;
     result.digits              = impl_->digits;
     result.tool_call_output    = tool_call_output;
+    result.user_turn = !message_roles.empty() && message_roles.back() == ChatRole::User;
     impl_->assign_lora(result, options.lora);
     // A request that does not draft reads one token: it needs no proposal sources or index.
     const bool drafts_ngrams = impl_->ngram_sources_enabled && options.speculative_drafting;
@@ -2277,6 +2278,7 @@ PreparedPrompt Frontend::append_read_tokens(PreparedPrompt prompt,
     data.ngram_snapshot.reset();
     data.ngram_index.reset();
     data.reply_keeper = {}; // the reply no longer follows the rendered text
+    data.user_turn    = data.user_turn && tokens.empty();
     data.token_ids.insert(data.token_ids.end(), tokens.begin(), tokens.end());
     data.token_types.resize(count, 0);
     data.positions = std::move(positions);
@@ -2329,6 +2331,7 @@ PreparedPrompt Frontend::continue_prompt(const PreparedPrompt& prompt,
     data.identity              = source.identity;
     data.context_cache         = source.context_cache;
     data.tap_hints             = source.tap_hints;
+    data.user_turn             = source.user_turn && generated.empty();
     data.tool_call_output      = source.tool_call_output;
     data.starts_in_reasoning   = source.starts_in_reasoning;
     data.model_opens_reasoning = source.model_opens_reasoning;

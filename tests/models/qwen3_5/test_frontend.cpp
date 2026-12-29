@@ -1458,6 +1458,47 @@ int test_assistant_continuation() {
     return failures;
 }
 
+// A user's message may be answered twice (ContextCacheOptions::keep_forks); a tool's result, an
+// answer to go on with and bare tokens continue one run.
+int test_user_turn() {
+    using enum ninfer::ChatRole;
+    const Frontend frontend = make_frontend(resources(), false);
+    const auto prepared     = [&](std::initializer_list<ninfer::ChatRole> roles) {
+        ninfer::PromptInput input;
+        input.options.enable_thinking = false;
+        if (*std::prev(roles.end()) == Assistant) {
+            input.options.continuation = ninfer::PromptContinuationMode::ContinueFinalAssistant;
+        }
+        for (const ninfer::ChatRole role : roles) {
+            ninfer::ChatMessage message;
+            message.role = role;
+            message.parts.push_back(ninfer::MessagePart{
+                    .kind = ninfer::MessagePartKind::Text, .text = "text", .media = {}});
+            input.messages.push_back(std::move(message));
+        }
+        return frontend.prepare(std::move(input));
+    };
+    const auto question = prepared({User, Assistant, User});
+    int failures        = check(FrontendFactory::inspect(question).user_turn,
+                                "a prompt that ends with a user's message is not a user's turn");
+    failures += check(!FrontendFactory::inspect(prepared({User, Assistant, Tool})).user_turn,
+                      "a tool's result counts as a user's turn");
+    failures += check(!FrontendFactory::inspect(prepared({User, Assistant})).user_turn,
+                      "an answer to go on with counts as a user's turn");
+    const std::vector<ninfer::TokenId> tokens(8, 0);
+    failures += check(!FrontendFactory::inspect(frontend.prepare_tokens(tokens)).user_turn,
+                      "bare tokens count as a user's turn");
+    failures += check(
+        FrontendFactory::inspect(frontend.continue_prompt(question, {}, nullptr)).user_turn &&
+            !FrontendFactory::inspect(frontend.continue_prompt(question, tokens, nullptr)).user_turn,
+        "a prompt with a part of its answer counts as a user's turn");
+    failures += check(!FrontendFactory::inspect(
+                           frontend.append_read_tokens(prepared({User, Assistant, User}), tokens))
+                           .user_turn,
+                      "a read that goes on counts as a user's turn");
+    return failures;
+}
+
 int test_rewrite_checkpoint_trace() {
     const std::string assistant_header = "<|im_start|>assistant\n";
     fi::ChatMessage first              = chat_message(ninfer::ChatRole::Assistant, "");
@@ -6560,6 +6601,7 @@ int main() {
     failures += test_context_capacity_guard();
     failures += test_selected_template_instruction_prefix();
     failures += test_assistant_continuation();
+    failures += test_user_turn();
     failures += test_rewrite_checkpoint_trace();
     failures += test_open_turn_rewrite_checkpoint();
     failures += test_gemma_text_before_calls();

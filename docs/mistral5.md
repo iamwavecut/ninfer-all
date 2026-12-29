@@ -808,6 +808,11 @@ grid) fill the same token spans; a resumed sequence skips the images its state a
 an image the [vision embedding cache](https://iamwavecut.github.io/ninfer-all/docs/media.html#vision-embedding-cache)
 holds is copied in, not encoded again.
 
+A Mistral 5 sequence cannot go back to an earlier position, so of two requests that continue the
+same reply the second reads the conversation again, or from an earlier checkpoint, unless
+[`--keep-forks`](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#forks-of-a-conversation)
+keeps the state between them.
+
 A prompt read whole from its start keeps a checkpoint only where one of its prompt steps ends (with
 host or disk experts a step is a span of several 8,192-token chunks), so a short conversation read
 whole keeps none. The next request that departs from it keeps one at the departure, rounded down to

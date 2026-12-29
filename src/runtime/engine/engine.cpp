@@ -87,6 +87,12 @@ EngineOptions with_family_context_cache(EngineOptions options) {
                 "Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM share their KV blocks already");
         }
         options.context_cache.host_cache_sharing = false;
+        if (options.context_cache.keep_forks) {
+            throw std::invalid_argument(
+                "--keep-forks applies to the families that keep whole state images; "
+                "Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM resume from snapshots kept apart "
+                "from the running sequence");
+        }
         return options;
     }
     const char* option = nullptr;

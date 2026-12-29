@@ -1241,6 +1241,7 @@ struct Qwen4ExpCore::Request {
     // CacheRetentionHint::Disposable: no request continues where this one ends (a decision read),
     // so the store keeps no image of its end.
     bool disposable = false;
+    bool user_turn  = false; // PreparedPromptData::user_turn
     // A chat prompt with thinking off runs without the loop adapter's LoopCD-Hidden
     // (PreparedPromptData::loop_cd_off); it resumes only from states computed so.
     bool loop_cd_off = false;
@@ -1376,6 +1377,7 @@ struct Qwen4ExpCore::Impl {
     const bool structured_output;
     const models::qwen3_5::VisionEmbeddings encoded_media;
     const bool reuse_prefixes;
+    const bool keep_forks; // ContextCacheOptions::keep_forks
     // Nonzero fixes the text prefill grid for this Engine, including requests that bypass reuse.
     const std::uint32_t stable_chunk;
     bool holds_ready = false; // every slot's hold snapshot has its buffers
@@ -1507,6 +1509,7 @@ struct Qwen4ExpCore::Impl {
           structured_output(options.structured_output),
           encoded_media(i.frontend.vision_embedding_cache(), options),
           reuse_prefixes(options.context_cache.enabled),
+          keep_forks(options.context_cache.keep_forks),
           stable_chunk(options.context_cache.stable_prefill ? i.executor->options().prefill_chunk
                                                             : 0),
           backend(options.speculative.backend), drafts(i.executor->draft_tokens()),
@@ -2558,6 +2561,12 @@ struct Qwen4ExpCore::Impl {
             } else if (live > 0) {
                 reused       = live;
                 r.reuse_path = PrefixReusePath::PrivateEndpoint;
+            }
+            // The prompt is about to overwrite the state it continues. An image it resumed from
+            // is in the store already; the end of a disposable request is not kept (retire).
+            if (keep_forks && r.user_turn && reused > from_store &&
+                (!slot.disposable || slot.fed == slot.anchor)) {
+                store_image(s, slot.fed, slot.media, nullptr, r.reuse_path);
             }
         }
         if (reused == 0) {
@@ -5237,6 +5246,7 @@ Qwen4ExpCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
             }
         }
         request->disposable = data.tap_hints.disposable;
+        request->user_turn  = data.user_turn;
         // Shared prefixes worth an image of their own: a structural or declared boundary, not one
         // the engine merely observed (the prompt's end, a grid point). A branched read's prompt
         // ends at its declared boundary, the state its branches and the next reads of that state

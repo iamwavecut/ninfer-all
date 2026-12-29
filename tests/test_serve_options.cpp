@@ -1247,6 +1247,26 @@ int main() {
             !parse({"ninfer-serve", "model.ninfer", "--stable-prefill", "--no-stable-prefill"})
                  .context_cache.stable_prefill,
         "--stable-prefill did not reach serving options");
+    failures += check(
+        !host_cache_budget.context_cache.keep_forks &&
+            parse({"ninfer-serve", "model.ninfer", "--keep-forks"}).context_cache.keep_forks &&
+            parse({"ninfer-serve", "model.ninfer", "--keep-forks", "--host-cache-mib", "auto"})
+                .context_cache.keep_forks &&
+            !parse({"ninfer-serve", "model.ninfer", "--keep-forks", "--no-keep-forks"})
+                 .context_cache.keep_forks,
+        "--keep-forks did not reach serving options");
+    for (const std::vector<std::string>& without_images :
+         {std::vector<std::string>{"--no-prefix-reuse"}, {"--host-kv-mib", "0"},
+          {"--host-cache-mib", "0"},
+          {"--host-cache-mib", "auto", "--host-cache-max-mib", "0"}}) {
+        std::vector<std::string> arguments{"ninfer-serve", "model.ninfer", "--keep-forks"};
+        arguments.insert(arguments.end(), without_images.begin(), without_images.end());
+        bool rejected = false;
+        try {
+            (void)parse(arguments);
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "--keep-forks was accepted without host images");
+    }
     bool disabled_sharing_rejected = false;
     try {
         (void)parse({"ninfer-serve", "model.ninfer", "--no-prefix-reuse", "--host-cache-sharing"});
@@ -1963,6 +1983,7 @@ int main() {
                                         "--host-cache-sharing",
                                         "--host-kv-mib",
                                         "--host-state-slots",
+                                        "--keep-forks",
                                         "--kv-capacity",
                                         "--kv-dtype",
                                         "--kv-headroom-mib",

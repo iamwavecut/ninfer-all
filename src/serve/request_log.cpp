@@ -900,6 +900,7 @@ std::string format_server_start_json(
              {"host_state_slots", cache.host_state_slots},
              {"host_kv_capacity_bytes", cache.host_kv_capacity_bytes},
              {"host_cache_sharing", cache.host_cache_sharing.value_or(false)},
+             {"keep_forks", cache.keep_forks},
              {"stable_prefill", cache.stable_prefill},
              {"max_private_continuations", cache.max_private_continuations.value()},
              {"max_shared_prefixes", cache.max_shared_prefixes.value()},

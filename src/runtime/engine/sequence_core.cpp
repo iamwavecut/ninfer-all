@@ -223,6 +223,7 @@ struct SequenceCore<Instance>::Request {
     // CacheRetentionHint::Disposable: no request continues where this one ends (a decision read),
     // so the store keeps no image of its end.
     bool disposable = false;
+    bool user_turn  = false; // PreparedPromptData::user_turn
     bool saw_tool_call = false;
     // Engine::submit_branches: the prompt is the branches' shared prefix, and once it is in, each
     // branch runs from the snapshot at its end and its first token is read. branch_fed counts the
@@ -351,6 +352,7 @@ struct SequenceCore<Instance>::Impl {
     // The cache of encoded images, where the core encodes them (kCarriesImages).
     const models::qwen3_5::VisionEmbeddings encoded_media;
     const bool reuse_prefixes;
+    const bool keep_forks; // ContextCacheOptions::keep_forks
     // Whether the image pages past the start's reserve are pinned while requests run or none does.
     const bool pin_images_ahead = !serialized_copy_queue();
     // The most drafts a round verifies per row, the drafter's or a context lookup's; 0 without
@@ -467,7 +469,8 @@ struct SequenceCore<Instance>::Impl {
           domain(i.model->resources().public_token_count),
           structured_output(options.structured_output),
           encoded_media(i.frontend.vision_embedding_cache(), options),
-          reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->verify_tokens()),
+          reuse_prefixes(i.executor->options().checkpoints),
+          keep_forks(options.context_cache.keep_forks), drafts(i.executor->verify_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
           copy_drafts(runtime::copy_drafts(options.speculative, lookup_drafts,
@@ -1583,6 +1586,12 @@ struct SequenceCore<Instance>::Impl {
             } else if (live > 0) {
                 reused       = live;
                 r.reuse_path = PrefixReusePath::PrivateEndpoint;
+            }
+            // The prompt is about to overwrite the state it continues. An image it resumed from
+            // is in the store already; the end of a disposable request is not kept (retire).
+            if (keep_forks && r.user_turn && reused > from_store &&
+                (!slot.disposable || slot.fed == slot.anchor)) {
+                store_image(s, slot.fed, slot.media, nullptr, r.reuse_path);
             }
         }
         if (reused == 0) {
@@ -4112,6 +4121,7 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
         request->reusable   = options.execution.allow_prefix_reuse && identity.reusable &&
                               !request->scores_prompt;
         request->disposable = data.tap_hints.disposable;
+        request->user_turn  = data.user_turn;
         request->lora_scales = data.lora_scales;
         request->lora_key    = data.lora_key;
         request->identity    = data.lora_key;

@@ -180,6 +180,9 @@ struct PreparedPromptData {
     PromptIdentity identity;
     PreparedContextCache context_cache;
     PreparedTapHints tap_hints;
+    // The conversation's last message is the user's, not a tool's result: another request may
+    // continue the conversation from the same place (ContextCacheOptions::keep_forks).
+    bool user_turn = false;
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output;
     bool starts_in_reasoning   = false;
     bool model_opens_reasoning = false;

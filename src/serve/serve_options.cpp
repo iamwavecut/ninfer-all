@@ -492,6 +492,10 @@ std::string serve_usage_text(const char* argv0) {
            "                                later host images take the pages an earlier one\n"
            "                                saved and copy only the rest (default on;\n"
            "                                --no-host-cache-sharing keeps whole copies)\n"
+           "  --keep-forks                  the same families: a user's message that continues a\n"
+           "                                conversation keeps the state before it in the host\n"
+           "                                cache, so another request can continue from the\n"
+           "                                same place (default off)\n"
            "  --max-private-continuations N private continuation catalog (default 2x\n"
            "                                max-concurrency)\n"
            "  --max-shared-prefixes N       shared stable-prefix catalog (default\n"
@@ -1381,6 +1385,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::switch_option(arg, "host-cache-sharing", [&](bool on) {
                 options.context_cache.host_cache_sharing = on;
+            })) {
+            continue;
+        }
+        if (product::switch_option(arg, "keep-forks", [&](bool on) {
+                options.context_cache.keep_forks = on;
             })) {
             continue;
         }
@@ -2413,6 +2422,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 {"prefix-reuse", "host-cache-sharing"},
                 "--no-prefix-reuse cannot be combined with --host-cache-sharing");
         }
+        if (options.context_cache.keep_forks) {
+            throw product::OptionConflict({"prefix-reuse", "keep-forks"},
+                                          "--no-prefix-reuse cannot be combined with --keep-forks");
+        }
         if (options.auto_prefix_grid) {
             throw product::OptionConflict(
                 {"prefix-reuse", "auto-prefix-grid"},
@@ -2436,6 +2449,16 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         options.context_cache.enabled                = false;
         options.context_cache.host_state_slots       = 0;
         options.context_cache.host_kv_capacity_bytes = 0;
+    }
+    const bool no_host_cache =
+        options.context_cache.host_cache_auto
+            ? options.context_cache.host_cache_max_bytes == std::size_t{0}
+            : options.context_cache.host_cache_budget_bytes.value_or(
+                  options.context_cache.host_kv_capacity_bytes) == 0;
+    if (options.context_cache.keep_forks && no_host_cache) {
+        throw product::OptionConflict(
+            {"keep-forks", "host-cache-mib", "host-cache-max-mib", "host-kv-mib"},
+            "--keep-forks needs a host cache to keep them in");
     }
     if (options.context_cache.disk_kv_path.empty() &&
         (options.context_cache.disk_kv_restore || options.context_cache.disk_kv_directstorage ||

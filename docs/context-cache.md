@@ -192,6 +192,44 @@ image where the last message ends and its snapshot where the prompt ends. Beyond
 - **Session slots.** `POST /slots/{id}` saves and restores a sequence's session through the same
   images ([Slots](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#slots)).
 
+### Forks of a conversation
+
+Two requests can continue the same conversation: a background review beside the chat, a second
+answer to compare, a client that goes back to an earlier turn. The first of them runs on the
+sequence that holds the conversation and overwrites the state where its message begins. Unless that
+state is also in the store, the second one reads the conversation again, or from an earlier
+checkpoint.
+
+With `--keep-forks` a user's message that continues a sequence first saves an image of the state it
+continues, whether it resumes from the sequence's live end, from its snapshot or from where the
+prompt departs. The image is an ordinary one: it takes its pages from the same budget, shares the
+pages an earlier image of the conversation saved, and leaves under the same rules, with a prefix
+that two requests continued kept longer than one that a single request did. A tool's result
+continues only its own run and saves none, nor does a prompt without messages (`/v1/completions`).
+The end of a request that the cache expects none to continue is not saved either: a decision read,
+or an unstored Response without a `prompt_cache_key`.
+Conversations too short for an image (1,024 tokens, 128 on Qwen4 and Flash-Next) are read again.
+
+The option changes which prefix a request resumes from. The second request computes what an ordinary
+next turn would compute from the same state, so at temperature 0 without drafts it gives the reply
+that the message would get as the conversation's only next turn. As with every resumed prompt, that
+can differ from the reply to the same prompt read whole.
+
+Measured on an RTX 3090 with the experts in host memory: one conversation of six turns, then a
+second continuation of its first reply; three conversations per row, each on a fresh server:
+
+| Model, first prompt | Next turn's first token, median: off / on | Second continuation's first token: off / on | Host images at the end: off / on |
+|---|---:|---:|---:|
+| Mistral 5 Nano, 20K-21K tokens | 99 / 105 ms | 5.0-5.6 / 0.11-0.16 s | 0-168 / 328-336 MiB |
+| Mistral 5 Nano, 100K-102K tokens | 107 / 116 ms | 9.0-9.5 / 0.16-0.18 s | 440-696 / 840-880 MiB |
+| Qwen4-35B, 22K-24K tokens | 76 / 84 ms | 1.04-1.13 / 0.13-0.15 s | 592-632 / 896-912 MiB |
+| Qwen4-35B, 110K-114K tokens | 126 / 133 ms | 1.25-1.42 / 0.27-0.33 s | 1,680-1,736 / 1,968-2,032 MiB |
+
+The option is off by default because every user turn then copies an image, also in conversations
+that never fork. The Qwen3.5 core refuses it: a request there resumes from a snapshot kept apart
+from the running sequence, so the conversation's earlier end stays in its cache until the budget
+needs the room.
+
 ### Stable prefill
 
 On Qwen4 and Flash-Next, a concurrent request can introduce a cache checkpoint in the
