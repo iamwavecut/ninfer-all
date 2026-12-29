@@ -16,6 +16,7 @@ struct LocalAddress {
 std::vector<LocalAddress> addresses(bool ipv6);
 
 Appearance appearance(SDL_Window* window);
+bool trayHost(SDL_Window* window);
 void title_theme(SDL_Window* window, bool dark);
 std::string preferred_language();
 } // namespace desktop

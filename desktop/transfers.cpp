@@ -152,6 +152,7 @@ void App::tick() {
     if (now > nextTheme) {
         auto a    = appearance(window);
         nextTheme = now + 3000;
+        refreshTray();
         if (a != system) {
             system = a;
             theme();

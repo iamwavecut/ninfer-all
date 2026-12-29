@@ -7,6 +7,18 @@
 
 namespace desktop {
 namespace {
+#ifdef _WIN32
+extern "C" bool desktop_tray_registered(SDL_Tray* tray);
+#endif
+
+bool registered(SDL_Tray* tray) {
+#ifdef _WIN32
+    return desktop_tray_registered(tray);
+#else
+    return tray != nullptr;
+#endif
+}
+
 Ink mix(Ink a, Ink b, int amount) {
     Ink result = 0;
     for (int shift : {0, 8, 16})
@@ -55,7 +67,7 @@ void Palette::apply(bool d, Appearance a) {
     warning  = d ? 0xffba57 : 0x994504;
 }
 
-App::App(SDL_Window* win, fs::path folder)
+App::App(SDL_Window* win, fs::path folder, const string& languageOverride)
     : window(win), directoryLock(folder), state(std::move(folder)), system(appearance(win)),
       locale(preferred_language()) {
     int count    = 0;
@@ -74,6 +86,7 @@ App::App(SDL_Window* win, fs::path folder)
     }
     deviceProbe = std::async(std::launch::async, detectDevices);
     fileEvent   = SDL_RegisterEvents(1);
+    if (!languageOverride.empty()) state.language = languageOverride;
     theme();
     try {
         if (Replacement::recover(state)) toast(t("Восстановлена предыдущая версия"));
@@ -140,7 +153,8 @@ string App::number(uint64_t value) const {
 
 void App::newTray() {
     if (tray) SDL_DestroyTray(tray);
-    tray      = nullptr;
+    tray        = nullptr;
+    hasTrayHost = trayHost(window);
     auto icon = SDL_CreateSurface(32, 32, SDL_PIXELFORMAT_RGBA32);
     if (!icon) return;
     SDL_ClearSurface(icon, 0, 0, 0, 0);
@@ -150,10 +164,10 @@ void App::newTray() {
             SDL_FillSurfaceRect(icon, &r, SDL_MapSurfaceRGB(icon, 34, 105 + i * 29, 228 - i * 40));
         }
     SDL_SetWindowIcon(window, icon);
-    tray = SDL_CreateTray(icon, "NInfer-all");
+    if (hasTrayHost) tray = SDL_CreateTray(icon, "NInfer-all");
     SDL_DestroySurface(icon);
     if (!tray) return;
-    auto menu = SDL_CreateTrayMenu(tray);
+    auto menu = registered(tray) ? SDL_CreateTrayMenu(tray) : nullptr;
     if (!menu) {
         SDL_DestroyTray(tray);
         tray = nullptr;
@@ -162,8 +176,13 @@ void App::newTray() {
     auto add = [&](string text, SDL_TrayCallback cb) {
         auto entry = SDL_InsertTrayEntryAt(menu, -1, text.c_str(), SDL_TRAYENTRY_BUTTON);
         if (entry) SDL_SetTrayEntryCallback(entry, cb, this);
+        return entry != nullptr;
     };
-    add("NInfer-all", [](void* self, SDL_TrayEntry*) { static_cast<App*>(self)->show(); });
+    if (!add(t("Показать окно"), [](void* self, SDL_TrayEntry*) { static_cast<App*>(self)->show(); })) {
+        SDL_DestroyTray(tray);
+        tray = nullptr;
+        return;
+    }
     add(t("Адреса API"), [](void* self, SDL_TrayEntry*) {
         auto& app = *static_cast<App*>(self);
         app.show();
@@ -174,6 +193,26 @@ void App::newTray() {
         event.type = SDL_EVENT_QUIT;
         SDL_PushEvent(&event);
     });
+}
+
+void App::refreshTray() {
+    // When the panel starts after GTK, the old indicator may appear with
+    // no usable menu. Bind a fresh indicator to the new host.
+    if (hasTrayHost == trayHost(window) && (!tray || registered(tray))) return;
+    newTray();
+    dirty = true;
+    if (!tray && (SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN)) {
+        show();
+        toast(t("Системный трей недоступен"));
+    }
+}
+
+void App::hideToTray() {
+    // The host may have disappeared while the confirmation was open.
+    refreshTray();
+    if (tray && SDL_HideWindow(window)) return;
+    show();
+    toast(t("Системный трей недоступен"));
 }
 
 void App::show() {
@@ -190,9 +229,11 @@ void App::toast(string text) {
 }
 
 void App::close(bool exit) {
-    if (!server.active() && !exit && tray && state.close == "tray") {
-        SDL_HideWindow(window);
-        return;
+    refreshTray();
+    if (!server.active() && !exit && state.close == "tray") {
+        if (tray) return hideToTray();
+        if (!confirm("NInfer-all", t("Системный трей недоступен"), t("Выйти из приложения")))
+            return;
     }
     if (server.active() || (!exit && tray && state.close == "ask")) {
         Strings actions{t("Отмена"),
@@ -202,10 +243,7 @@ void App::close(bool exit) {
                                       : t("Свернуть в трей") + "?";
         int id = prompt("NInfer-all", body, actions, server.active());
         if (id < 1) return;
-        if (id == 2) {
-            SDL_HideWindow(window);
-            return;
-        }
+        if (id == 2) return hideToTray();
     }
     if (task.valid() &&
         !confirm("NInfer-all", t(installing ? "Отменить обновление" : "Отменить загрузку") + "?",

@@ -46,6 +46,9 @@ struct App {
     Appearance system;
     Palette p;
     SDL_Tray* tray = nullptr;
+    bool hasTrayHost = false;
+    void refreshTray();
+    void hideToTray();
     Scene scene;
     std::vector<Target> targets;
     float w = 0, h = 0, scroll = 0, max_scroll = 0, mx = -1, my = -1, side = 212, left = 242,
@@ -109,7 +112,7 @@ struct App {
     string submitText;
     Strings choices;
     uint32_t fileEvent;
-    explicit App(SDL_Window* win, fs::path folder);
+    explicit App(SDL_Window* win, fs::path folder, const string& languageOverride = {});
     ~App();
     string t(const string&) const;
     string profileTitle(const string& key) const {return key=="Default"?t("Базовый"):key;}
