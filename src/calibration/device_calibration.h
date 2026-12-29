@@ -7,7 +7,7 @@
 //
 // Each family is timed through the same dispatch an inference call uses, with the family's route
 // forced to one candidate at a time (ops::DeviceRouteForce), on synthetic weights of the registered
-// model shapes and with L2 flushed before every sample. A candidate replaces the compiled choice
+// model shapes. Time cold reads and, for shares that fit in L2, immediate reuse. A candidate wins
 // only where it is faster by more than `margin`, so a profile records measured wins rather than
 // noise. Where one key steers several products of a model, their summed time decides.
 
@@ -28,6 +28,10 @@ namespace ninfer::calibration {
 struct StartupWork {
     using Shapes = std::set<std::pair<int, int>>;
     Shapes fp8, nvfp4, bf16;
+    Shapes fp8_shares, nvfp4_shares;
+    [[nodiscard]] bool rank_shares() const {
+        return !fp8_shares.empty() || !nvfp4_shares.empty();
+    }
     ops::DeviceRouteProfile bf16_defaults;
     std::set<std::string, std::less<>> bf16_plans;
     std::set<std::string> gguf;

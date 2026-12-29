@@ -34,6 +34,8 @@ constexpr Family families[] = {
     {"bf16_projection", Mixed | Memory | Lt, kBf16},
     {"bf16_product", Scalar | Mixed | Memory | Lt, kBf16},
     {"fp8_a8", Fp8 | Memory, kFp8},
+    {"fp8_share", Fp8 | Memory, kWaveFp8},
+    {"nvfp4_share", Fp8 | Mixed | Memory, kWaveNvfp4},
     {"dexter_int8_product", Integer | Memory, kDexter},
     {"fractional_q4", Integer | Scalar | Memory, kInteger},
     {"gdn_two_stage", Mixed | Scalar | Memory, kGdn},
@@ -92,6 +94,8 @@ RouteStamp RouteEnvironment::stamp(std::string_view key) const {
         candidates = "lt-builtin-vs-gemm-and-top3-zero-workspace";
     } else if (name == "bf16_product") {
         candidates = "gemv16-gemm-17-64";
+    } else if (name == "fp8_share" || name == "nvfp4_share") {
+        candidates = "exact-width-cold-and-reuse/l2-" + std::to_string(l2_bytes);
     } else if (name == "fp8_a8") {
         candidates = "default-tiled";
     } else {
@@ -152,6 +156,7 @@ RouteEnvironment route_environment(ops::DeviceTier tier, DeviceRates rates, doub
         env.uuid += digits[c & 15];
     }
     if (!valid) { env.uuid.clear(); }
+    env.l2_bytes = p.l2CacheSize;
     env.lt = static_cast<int>(cublasLtGetVersion());
     for (const auto& entry : calibration_route_catalog(tier)) {
         std::uint64_t hash = 14695981039346656037ULL;

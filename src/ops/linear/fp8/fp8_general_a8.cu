@@ -48,7 +48,7 @@ void launch_schedule(const Weight& w, Output output, Fp8A8Workspace scratch, std
 template <class Output>
 void launch(const Weight& w, Output output, Fp8A8Workspace scratch, std::int32_t tokens,
             cudaStream_t stream) {
-    switch (static_cast<Tile>(cheapest_wave_tile(kTiles, w.n, tokens))) {
+    switch (static_cast<Tile>(selected_wave_tile(WaveFormat::Fp8, kTiles, w.n, w.k, tokens))) {
     case Tile::T32x64:
         return launch_schedule<Tma32x64>(w, output, scratch, tokens, stream);
     case Tile::T64x64:

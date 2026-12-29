@@ -1,5 +1,7 @@
 #include "core/qtype.h"
 #include "core/weight.h"
+#include "ops/common/device_route.h"
+#include "ops/linear/common/wave_tiles.h"
 #include "ops/linear/linear_test_common.h"
 
 #include <vector>
@@ -85,6 +87,19 @@ int run_nvfp4_a4_shares() {
         failures += run_shape(
             "NVFP4_A4 share", ActivationCompute::A4, make_nvfp4_weight,
             {384, 768, 741U, Comparison::Full, true, invocations, ActivationSigns::Centered, out});
+    }
+    // Exercise every selectable tile on the final, partly occupied token block.
+    using namespace ops::detail;
+    const Invocation tail[] = {{33, CallForm::Policy, ops::LinearPolicy::AllowA4},
+                               {33, CallForm::Policy, ops::LinearPolicy::AllowA4, true}};
+    for (const auto& candidate : wave_candidates(WaveFormat::Nvfp4)) {
+        const WaveKey key(WaveFormat::Nvfp4, 384, 512, 33);
+        const ops::DeviceRouteForce force(std::string(key.view()), candidate.name);
+        for (const DType out : {DType::BF16, DType::FP32}) {
+            failures += run_shape(
+                "NVFP4_A4 measured share", ActivationCompute::A4, make_nvfp4_weight,
+                {384, 512, 967U, Comparison::Full, true, tail, ActivationSigns::Centered, out});
+        }
     }
     return failures;
 }
