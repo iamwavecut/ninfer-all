@@ -37,7 +37,15 @@ runtime statically. Distribute the `licenses` directory with the executable.
 For a Debian 13 amd64 build, `sh desktop/package-debian.sh build/desktop-dist build/ninfer-desktop.deb`
 adds a desktop entry. The package uses the system C and C++ libraries, D-Bus
 and the Wayland client library. It does not require FUSE. The notification area
-requires a desktop with indicator support.
+requires a desktop with indicator support. On Debian, install
+`libayatana-appindicator3-1` for the native tray menu. The desktop must
+provide a StatusNotifier host or an X11 system tray.
+
+If no tray is available, the launcher opens the window even when you selected
+a hidden start. If the panel disappears while the window is hidden, the
+launcher shows the window at the next desktop check. Your preferences and
+the running server stay intact. Use **Show window** in the tray menu to
+restore the window yourself.
 
 ## Start a server
 

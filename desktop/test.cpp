@@ -122,6 +122,28 @@ void exercisePrompts(App& app) {
     require(prompt({SDLK_PAGEDOWN, SDLK_END, SDLK_TAB, SDLK_ESCAPE}) == 0, "Prompt escape");
     require(prompt({SDLK_RIGHT, SDLK_RETURN}) == 1, "Explicit stop choice");
     require(prompt({SDLK_LEFT, SDLK_RETURN}) == 2, "Tray choice");
+
+    auto instance = app.server.instance();
+    auto close = [&](std::vector<SDL_Keycode> script) {
+        require(SDL_AddEventWatch(keys, &script), SDL_GetError());
+        app.close(false);
+        SDL_RemoveEventWatch(keys, &script);
+        require(script.empty() && !app.quit && app.server.instance() == instance,
+                "Window close skipped confirmation or stopped the running server");
+    };
+    close({SDLK_ESCAPE});
+    require(!(SDL_GetWindowFlags(app.window) & SDL_WINDOW_HIDDEN), "Cancel hid the window");
+    if (app.tray) {
+        close({SDLK_TAB, SDLK_TAB, SDLK_RETURN});
+        SDL_SyncWindow(app.window);
+        require(SDL_GetWindowFlags(app.window) & SDL_WINDOW_HIDDEN, "Tray action did not hide");
+        app.show();
+        SDL_SyncWindow(app.window);
+    } else {
+        // With only two choices, two tabs return to Cancel.
+        close({SDLK_TAB, SDLK_TAB, SDLK_RETURN});
+    }
+    require(!(SDL_GetWindowFlags(app.window) & SDL_WINDOW_HIDDEN), "Window not accessible");
 }
 #endif
 

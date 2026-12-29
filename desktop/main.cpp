@@ -128,8 +128,7 @@ int run(int argc, char** argv) {
     SDL_Rect bounds;
     if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window), &bounds))
         SDL_SetWindowSize(window, std::min(1280, bounds.w), std::min(864, bounds.h - 56));
-    App app(window, home);
-    if (!language.empty()) app.state.language = language;
+    App app(window, home, language);
     if (!theme.empty()) app.state.theme = theme;
     app.theme();
     if (!app.state.hidden || !app.tray || !pictures.empty()) SDL_ShowWindow(window);
