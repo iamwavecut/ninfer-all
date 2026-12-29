@@ -614,6 +614,17 @@ Total local Response envelope/Item/context budget.
 
 KV-cache storage. `fp16` is [native FP16 for Flash-Next and Edge0](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#native-fp16-kv), with FP32 K/V production and one FP16 rounding; for Gemma 4, Flint, Inkling 2, Muse Glimmer and Hy4-Flash it names the F16 cache that `bf16` selects; Qwen3.5-core models and DeepSeek-V4.1 refuse it. `rk8v4` is opt-in RotorQuant, `rk4v4` opt-in Lloyd-Max 4-bit keys, `rk4v4-e8` opt-in E8-lattice INT4 keys and `rk2v4-e8` opt-in E8 root-code keys; those nine are accepted on every build target; `bf16p` is opt-in BF16 packed losslessly into 23% fewer bytes, for Qwen3.5 and Qwen3.8-Flash-Next from sm_75, without `--tensor-attention positions` (see [Context and memory](https://iamwavecut.github.io/ninfer-all/docs/memory.html#context-and-memory)); for Qwen3.8-Flash-Next it is the storage of the sparse-attention layers' KV; Flint stores its 14 full-attention blocks and Muse Glimmer its 13 full-attention layers in `int8`, `rk8v4`, `rk4v4`, `fp8`, `nvfp4`, `k8v4`, `mxfp8`, `rk4v4-e8` or `rk2v4-e8` (the rk4v4 and E8 keys Hadamard-rotated), or keep F16 (`bf16`, `fp16`), their sliding rings F16 in each, and refuse `bf16p` ([Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache), [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#kv-cache)); Inkling 2 stores its full-attention visits in `mxfp8` (its default), `int8`, `rk8v4`, `rk4v4`, `fp8`, `nvfp4`, `k8v4`, `rk4v4-e8` or `rk2v4-e8`, all unrotated, or keeps F16 (`bf16`, `fp16`), its windowed rings F16 in each, and refuses `bf16p` ([Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#kv-cache)). Mistral 5 Nano keeps its target layers' keys, values and index keys in E4M3 rows (`fp8`, its default; `int8`, `mxfp8` and `bf16p` select them too) or BF16 rows (`bf16`, `fp16`), or codes the keys and values in `k8v4`, `nvfp4`, `rk8v4`, `rk4v4`, `rk4v4-e8` or `rk2v4-e8` with the index keys exact ([Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#model-execution)). `sk4v4`, `sk4v2` and `sk2v2` are opt-in [sealed pages](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv): four or two bits a key and a value, trellis-coded a 64-token page at a time, for every family but Gemma 4, DeepSeek-V4.1 and Hy4-Flash, on every build target (Mistral 5 Nano: its keys and values, the index keys exact).
 
+#### `--kv-hadamard`
+
+[`--kv-hadamard off|64|128`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--kv-hadamard) applies a signed transform to queries and keys
+with `--kv-dtype int8`. The default is `off`.
+
+#### `--kv-center`
+
+[`--kv-center off|k|v|kv`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--kv-center) centers FP8 keys, values or both with `--kv-dtype fp8`.
+The default is `off`. Both experiments apply to full attention in Flint, Inkling 2 and Muse Glimmer.
+Set them at server startup. Each setting uses a separate disk cache.
+
 #### `--qsa-indexer-dtype`
 
 `--qsa-indexer-dtype fp32|bf16|int8|fp8_e4m3` · **Default** `fp32`

@@ -523,7 +523,8 @@ struct SequenceCore<Instance>::Impl {
                                            executor->image_bytes(executor->options().max_context))
                     : budget;
             const std::string profile = context_image_profile(
-                Instance::family, i.model->info().artifact_id, kv_cache, executor->image_bytes(0),
+                Instance::family, i.model->info().artifact_id, kv_cache, options.kv_transforms,
+                executor->image_bytes(0),
                 executor->image_bytes(1),
                 i.draft_identity(),
                 cache.host_cache_sharing.value());

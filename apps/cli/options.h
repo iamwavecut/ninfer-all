@@ -3,6 +3,7 @@
 #include "ninfer/base.h"
 #include "ninfer/engine_options.h"
 #include "ninfer/kv_cache_storage.h"
+#include "ninfer/kv_transforms.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/request.h"
 #include "product/logging/logging.h"
@@ -56,6 +57,7 @@ struct Options {
     ninfer::NgramTableOptions ngram_table;
     std::optional<std::uint32_t> kv_resident_positions; // Flash-Next: --kv-resident
 
+    KvTransforms kv_transforms;
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     bool kv_cache_automatic = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)
     LoopKvCache loop_kv     = LoopKvCache::PerPass; // Inkling 2: --loop-kv

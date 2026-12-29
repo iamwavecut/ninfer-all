@@ -1,3 +1,4 @@
+#include "ops/kv_cache/row128_rotate.h"
 // Inkling 2's quantized KV planes: kv_store (kernels.h, kv_planes.h). One warp encodes one row of
 // one head; the codings are the engine's D128 variants of its KV codecs (kv_codec.cuh).
 
@@ -76,6 +77,13 @@ __launch_bounds__(kWarps * 32) __global__ void kv_store_pair_kernel(KvStoreArgs 
 } // namespace
 
 void kv_store(const KvStoreArgs& args, cudaStream_t stream) {
+    if (args.dst.hadamard || args.dst.center) {
+        ops::kv128::store_transformed(args.dst,
+            {args.src, args.src_head_stride, args.rows_count, args.heads,
+             args.rows.chunk ? nullptr : args.rows.positions, args.rows.first,
+             args.rows.sequences, args.rows.sequence}, stream);
+        return;
+    }
     const int units = args.rows_count * args.heads;
     if (units <= 0) { return; }
     const dim3 grid((units + kWarps - 1) / kWarps), block(kWarps * 32);
@@ -104,7 +112,7 @@ void kv_store_pair(const KvStoreArgs& key, const KvStoreArgs& value, cudaStream_
     const auto fuses = [](KvCoding c) {
         return c == KvCoding::Int8G64 || c == KvCoding::Int4G32;
     };
-    if (units_k != units_v || units_k <= 0 || key.dst.coding == KvCoding::F16 ||
+    if (key.dst.hadamard || units_k != units_v || units_k <= 0 || key.dst.coding == KvCoding::F16 ||
         value.dst.coding == KvCoding::F16 || !fuses(key.dst.coding) || !fuses(value.dst.coding)) {
         kv_store(key, stream);
         kv_store(value, stream);

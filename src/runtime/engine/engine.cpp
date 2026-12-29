@@ -239,6 +239,24 @@ EngineOptions with_family_attention(EngineOptions options) {
     // cache of their own, which a caller's quantized default (ninfer-perplexity's int8) must not
     // refuse.
     const bool inkling2 = runtime::is_inkling2_artifact(options.artifact_path);
+    const auto transforms = options.kv_transforms;
+    if (transforms.hadamard || transforms.center != KvCenter::Off) {
+        if (!inkling2 && !runtime::is_flint_artifact(options.artifact_path) &&
+            !runtime::is_muse_glimmer_artifact(options.artifact_path)) {
+            throw std::invalid_argument("KV transforms require unrotated 128-wide KV planes "
+                                        "(Flint, Inkling 2 or Muse Glimmer)");
+        }
+        if (transforms.hadamard && (options.kv_cache_automatic ||
+            options.kv_cache != KvCacheStorage::Int8Group64 ||
+            (transforms.hadamard != 64 && transforms.hadamard != 128))) {
+            throw std::invalid_argument("--kv-hadamard 64 or 128 requires --kv-dtype int8");
+        }
+        if (transforms.center != KvCenter::Off && (options.kv_cache_automatic ||
+            options.kv_cache != KvCacheStorage::Fp8E4M3Row256 ||
+            (!transforms.keys() && !transforms.values()))) {
+            throw std::invalid_argument("--kv-center k, v or kv requires --kv-dtype fp8");
+        }
+    }
     if (inkling2 && options.kv_cache_automatic) {
         options.kv_cache = KvCacheStorage::Mxfp8;
     }

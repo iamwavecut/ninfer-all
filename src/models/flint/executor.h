@@ -20,6 +20,7 @@
 #include "models/flint/model.h"
 #include "models/score_rows.h"
 #include "ninfer/kv_cache_storage.h"
+#include "ninfer/kv_transforms.h"
 
 #include <cuda_runtime.h>
 
@@ -82,6 +83,7 @@ struct ExecutorOptions {
     ExpertDiskReads expert_disk{};
     // The full-attention blocks' KV storage (kv_format.h); BFloat16 and Float16 select the F16
     // cache.
+    KvTransforms kv_transforms;
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
     // full-attention rows (0: none; --kv-page-budget).

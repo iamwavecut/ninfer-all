@@ -1067,7 +1067,12 @@ struct Plane {
     KvCoding coding;
     int sequences, slots;
     bool rotated;
-    DeviceBuffer codes, scales;
+    DeviceBuffer codes, scales, center;
+    int prefix = 0, width = 0;
+    void enable_center(int n) {
+        prefix = n;
+        center = DeviceBuffer(std::size_t(sequences) * kKv * kD * 2);
+    }
     Plane(KvCoding c, int s, int n, bool r = false)
         : coding(c), sequences(s), slots(n), rotated(r),
           codes(std::size_t(s) * kKv * n * mg::kv_code_bytes(c)),
@@ -1085,6 +1090,11 @@ struct Plane {
         v.scale_seq  = v.scale_head * kKv;
         v.coding     = coding;
         v.rotated    = rotated;
+        v.hadamard   = width;
+        v.center     = center.p;
+        v.heads      = kKv;
+        v.sequences  = sequences;
+        v.prefix     = prefix;
         return v;
     }
     [[nodiscard]] std::size_t row(int sequence, int head, int slot) const {
@@ -1105,6 +1115,7 @@ struct HostPlane {
                                       scales.data() + r * mg::kv_scale_bytes(p.coding));
             std::copy(x.begin(), x.end(), values.begin() + std::ptrdiff_t(r * kD));
         }
+        test::restore_prefix_mean(values, p.slots, p.prefix);
     }
     // The value as the planes' readers see it: the decode rounded to FP16.
     [[nodiscard]] double half(std::size_t row, int d) const {
@@ -1203,8 +1214,9 @@ void store_case(const char* name, KvCoding coding, bool rotated, double bound, s
                std::to_string(untouched) + " of " + std::to_string(unwritten));
 }
 
-void load_case(const char* name, KvCoding coding, std::mt19937& rng) {
+void load_case(const char* name, KvCoding coding, std::mt19937& rng, int prefix = 0) {
     Plane plane(coding, 2, 300);
+    if (prefix) { plane.enable_center(prefix); }
     std::vector<bool> written;
     (void)fill_plane(plane, 1.0f, 0, rng, written);
     const HostPlane host(plane);
@@ -1240,11 +1252,15 @@ void load_case(const char* name, KvCoding coding, std::mt19937& rng) {
 
 void plane_attention_case(const char* name, KvCoding key, KvCoding value, bool rotated,
                           const std::vector<int>& positions, const std::vector<int>& sequences,
-                          int splits, std::mt19937& rng) {
+                          int splits, std::mt19937& rng, bool centered = false) {
     const int b = int(positions.size());
     Plane kp(key, 2, *std::max_element(positions.begin(), positions.end()) + 1, rotated),
         vp(value, 2, kp.slots);
     std::vector<bool> written;
+    if (centered) {
+        kp.enable_center(32);
+        vp.enable_center(64);
+    }
     (void)fill_plane(kp, 1.5f, 0, rng, written);
     (void)fill_plane(vp, 1.0f, 0, rng, written);
     const HostPlane hk(kp), hv(vp);
@@ -1380,6 +1396,10 @@ int main() {
         }
         // A pair across a split-size change, an equal-position pair from different
         // sequences and an unpaired row. The next case has a shared prefix and causal tails.
+        load_case("centered K", KvCoding::Fp8Row, rng, 32);
+        load_case("centered V", KvCoding::Fp8Row, rng, 64);
+        plane_attention_case("centered", KvCoding::Fp8Row, KvCoding::Fp8Row, false,
+                       {31, 32, 63, 64, 128, 130}, {0, 0, 1, 1, 0, 1}, 4, rng, true);
         constexpr auto i8 = KvCoding::Int8G64;
         plane_attention_case("int8", i8, i8, false, {2047, 2048, 2050, 2050, 2051},
                              {0, 0, 0, 1, 1}, 128, rng);

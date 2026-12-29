@@ -376,6 +376,35 @@ Qwen3.8-Flash-Next: run without the n-gram table, a non-standard experimental mo
 
 KV-cache storage. `fp16` is [native FP16 for Flash-Next and Edge0](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#native-fp16-kv), with FP32 K/V production and one FP16 rounding; for Gemma 4, Flint, Inkling 2 and Muse Glimmer it names the F16 cache that `bf16` selects; Qwen3.5-core models and DeepSeek-V4.1 refuse it. `rk8v4` is opt-in RotorQuant, `rk4v4` opt-in Lloyd-Max 4-bit keys, `rk4v4-e8` opt-in E8-lattice INT4 keys and `rk2v4-e8` opt-in E8 root-code keys; those nine are accepted on every build target; `bf16p` is opt-in BF16 packed losslessly into 23% fewer bytes, for Qwen3.5 and Qwen3.8-Flash-Next from sm_75, without `--tensor-attention positions` (see [Context and memory](https://iamwavecut.github.io/ninfer-all/docs/memory.html#context-and-memory)); for Qwen3.8-Flash-Next it is the storage of the sparse-attention layers' KV; for Gemma 4 the sliding-window blocks' K and V, with the full-attention blocks' one value plane in an unrotated coding (see [Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#kv-cache-formats)); for Inkling 2 the eight full-attention visits' planes, `int8` (int8 G64 keys and values) or int8 G64 (`rk8v4`) or Lloyd-Max 4-bit (`rk4v4`) keys over packed int4 values, `fp8` (E4M3 keys and values, one FP16 scale a row), `nvfp4` (NVFP4 keys and values), `k8v4` (those E4M3 keys over NVFP4 values), `rk4v4-e8` (E8-lattice INT4 keys over packed int4 values) or `rk2v4-e8` (E8 root-code keys over the same values), all unrotated, with the sliding visits' rings F16, and `bf16p` refused; `mxfp8`, E4M3 values over a power-of-two scale per 32, stores those planes for Inkling 2, its default (see [Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#kv-cache)); for Flint the 14 full-attention blocks' planes, in the same formats as Muse Glimmer's below (see [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache)); for Muse Glimmer the 13 full-attention layers' planes, `int8` (int8 G64 keys and values), `rk8v4` (int8 G64 keys over packed int4 values), `rk4v4` (Hadamard-rotated Lloyd-Max 4-bit keys over the same values), `fp8` (E4M3 keys and values, one FP16 scale a row), `nvfp4` (NVFP4 keys and values), `k8v4` (those E4M3 keys over NVFP4 values), `mxfp8` (E4M3 over a power of two per 32), `rk4v4-e8` (rotated E8-lattice INT4 keys over packed int4 values) or `rk2v4-e8` (rotated E8 root-code keys over the same values), with the sliding layers' rings F16, and `bf16p` refused, as its F16 values do not pack into BF16 without loss (see [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#kv-cache)); DeepSeek-V4.1 keeps the release's FP8/FP4 caches (`bf16` only). Mistral 5 Nano keeps its target layers' keys, values and index keys in E4M3 rows (`fp8`, its default; `int8`, `mxfp8` and `bf16p` select them too) or BF16 rows (`bf16`, `fp16`), or codes the keys and values in `k8v4`, `nvfp4`, `rk8v4`, `rk4v4`, `rk4v4-e8` or `rk2v4-e8` with the index keys exact ([Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#model-execution)). `sk4v4`, `sk4v2` and `sk2v2` are opt-in [sealed pages](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv): four or two bits a key and a value, trellis-coded a 64-token page at a time, for every family but Gemma 4, DeepSeek-V4.1 and Hy4-Flash, on every build target (Mistral 5 Nano: its keys and values, the index keys exact).
 
+#### `--kv-hadamard`
+
+`--kv-dtype int8 --kv-hadamard off|64|128` · **Default** `off`
+
+This experiment applies a fixed sign pattern and a Walsh-Hadamard transform to each query
+and key in the 128-wide full-attention layers of Flint, Inkling 2 (including Neutrino-2)
+and Muse Glimmer. Width 64 transforms two halves independently. Width 128 transforms
+the whole row. The key and query scale factors preserve the dot product before quantization.
+The INT8 group size stays 64. Values and windowed layers keep their usual encoding.
+
+#### `--kv-center`
+
+`--kv-dtype fp8 --kv-center off|k|v|kv` · **Default** `off`
+
+On the same models, keep the first 32 keys or 64 values of each full-attention head
+in the usual E4M3 format. Compute a separate mean for each coordinate of the decoded
+prefix. Subtract it before encoding each later row and add it back after decoding.
+`k` selects keys, `v` selects values and `kv` selects both. A short sequence keeps its usual
+encoding. Branches use a center only when the shared history contains the entire prefix.
+
+The engine recomputes each mean from the stored rows so that chunk boundaries and
+checkpoint restores use the same reference. Each selected plane uses 256 bytes of scratch
+per sequence and local KV head. Layers reuse the scratch.
+
+Both options require the indicated explicit storage format. They apply to the unrotated
+128-wide planes only. The engine rejects an incompatible model or format. Disk caches are
+separate for each setting. Either experiment can change generated tokens, perplexity and
+speed. Compare each setting with `off` on your own workload.
+
 #### `--kv-resident`
 
 `--kv-resident N|all|auto` · **Default** `auto`: all with tensor parallelism, otherwise 32,768 with host or disk experts; with device experts all, or on one GPU, where every position's KV would leave less than 320 MiB beside the sequences' snapshots once the rest is allocated, as many as leave that room beside a layer's staging copy and the prompt span, at least 32,768 (16,384 for a drafter when the indexer needs over half the free memory or the streamed prompt budget exceeds it)

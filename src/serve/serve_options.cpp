@@ -4,6 +4,7 @@
 #include "product/loop_depth_options.h"
 #include "product/loop_kv_options.h"
 #include "product/option_layers.h"
+#include "product/kv_transform_options.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
 #include "product/model_io_options.h"
@@ -443,6 +444,9 @@ std::string serve_usage_text(const char* argv0) {
            "                                of its KV cache and the N older ones nearest to\n"
            "                                the step's queries; prompts read all of it. Lossy\n"
            "                                (default 0, off)\n"
+           "  --kv-hadamard off|64|128     Experimental INT8 Q/K rotation (default off)\n"
+           "  --kv-center off|k|v|kv       Experimental FP8 prefix centering (default off)\n"
+           "                               Flint, Inkling 2 and Muse Glimmer full attention only\n"
            "  --kv-dtype T                  KV storage: bf16 (default), int8, fp8, rk8v4,\n"
            "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
            "                                sk4v4, sk4v2 or sk2v2;\n"
@@ -1656,6 +1660,14 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "invariant-attention", [&](bool on) { options.invariant_attention = on; })) {
+            continue;
+        }
+        if (arg == "--kv-hadamard") {
+            options.kv_transforms.hadamard = ninfer::product::parse_kv_hadamard(require_value("--kv-hadamard"));
+            continue;
+        }
+        if (arg == "--kv-center") {
+            options.kv_transforms.center = ninfer::product::parse_kv_center(require_value("--kv-center"));
             continue;
         }
         if (arg == "--kv-dtype") {

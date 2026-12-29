@@ -23,6 +23,29 @@ using kv_row::hadamard128;
 using kv_row::mxfp8_code;
 using kv_row::mxfp8_exponent;
 
+// The initial rows are ordinary E4M3. Restore only subsequent rows, after the
+// normal decoder's FP16 rounding and before either the score or the value product.
+__device__ __forceinline__ uint4 restore_center(uint4 word, const KvPlaneView& plane,
+                                                int sequence, int head, int slot, int chunk) {
+    if (plane.center && slot >= plane.prefix) {
+        const auto* offset = static_cast<const __half2*>(plane.center) +
+                             (sequence * plane.heads + head) * 64 + chunk * 4;
+        auto* pair = reinterpret_cast<__half2*>(&word);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { pair[i] = __hadd2(pair[i], offset[i]); }
+    }
+    return word;
+}
+
+template <KvCoding C>
+__device__ __forceinline__ uint4 restore_row(uint4 word, const KvPlaneView& plane, int sequence,
+                                             int head, int slot, int chunk) {
+    if constexpr (C == KvCoding::Fp8Row) {
+        return restore_center(word, plane, sequence, head, slot, chunk);
+    }
+    return word;
+}
+
 // One 128-wide row per warp: lane l holds dimensions l + 32 r of the row in x[r]. Encodes x into
 // the row's codes and scales; reading rows back happens in an attention's tile loader, which
 // decodes eight-value chunks as it needs them. `scratch` is the warp's 128 floats of shared memory,
