@@ -247,7 +247,8 @@ public:
     // one, oldest supersession first, and retained snapshots are valued against their nearest
     // retained ancestor. A branch point is never superseded, a Boundary snapshot only while no
     // other conversation has continued from it (the tree below it is a single chain), and only an
-    // endpoint by Supersession::Endpoint. Returns the hits the superseded snapshot still counted,
+    // endpoint by Supersession::Endpoint. Keep an endpoint with distinct continuations
+    // in the first block after its saved tokens. Returns the hits the superseded snapshot counted,
     // which the lineage carries on to the snapshots it publishes next (0 when nothing was
     // superseded).
     std::uint32_t supersede(SnapshotRef snapshot, Supersession cause);

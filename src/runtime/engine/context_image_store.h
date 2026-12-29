@@ -505,6 +505,42 @@ public:
     // Looking up or evicting an image cannot improve that match.
     [[nodiscard]] std::uint64_t publication() const noexcept { return publication_; }
 
+    // Before extending a live prefix, keep the state that the next suffix will overwrite.
+    // The chosen image, if any, already owns this state. A disposable endpoint belongs to
+    // this request alone, but its prompt checkpoint can still serve another continuation.
+    [[nodiscard]] bool keep_branch_base(std::uint32_t resumed, std::uint32_t stored,
+                                        bool disposable, bool at_anchor) const {
+        return enabled() && resumed > stored && (!disposable || at_anchor);
+    }
+
+    // Leave sparse restart points for edits inside long prompts. Only use steps already
+    // computed by the executor: an extra split can change rounding or fetch every expert
+    // twice. Spread at most eight points over the suffix, as in the hybrid tap ladder.
+    // Always leave room for the rest of the prefix and a second private state.
+    [[nodiscard]] bool keep_branch_step(std::uint32_t from, std::uint32_t before,
+                                        std::uint32_t at, std::uint32_t end, std::uint32_t chunk,
+                                        std::span<const std::uint32_t> planned,
+                                        std::span<const ContextMediaMark> media) const {
+        if (!enabled() || !stable_bytes_ || before < from || at <= before || at >= end ||
+            end - at < chunk) {
+            return false;
+        }
+        const auto stride = std::max<std::uint64_t>({4096, 2ULL * chunk,
+                                      (std::uint64_t{end - from} + 7ULL) / 8ULL});
+        if ((at - from) / stride == (before - from) / stride) { return false; }
+        for (auto cut : planned) {
+            if (std::max(cut, at) - std::min(cut, at) < chunk) { return false; }
+        }
+        for (const auto& mark : media) {
+            if (mark.begin < at && at - mark.begin < mark.count) { return false; }
+        }
+        const auto shared = stable_pages(at) * kPageBytes;
+        if (!shared) { return false; }
+        const auto whole = page_rounded(image_bytes_(end));
+        return whole <= host_budget_ &&
+               page_rounded(image_bytes_(at)) - shared <= host_budget_ - whole;
+    }
+
     // Only a prompt that has yet to compute its first token can wait for a peer.
     // Skip boundaries already restored at admission.
     [[nodiscard]] std::uint32_t next_frontier(std::span<const std::uint32_t> boundaries,
@@ -768,9 +804,13 @@ public:
         ++demand_;
         follow(lineage, image, stable_pages(image.header.position));
         if (!image.anchor) { image.anchor = std::make_shared<Anchor>(image.header.position); }
+        // Resuming a descendant continues the same branch of each ancestor. Only this
+        // image gains another child. Repeated reads of one leaf must not manufacture
+        // siblings at every level of the tree.
         for (const auto& vote : image.ancestors) {
-            if (auto at = vote->anchor.lock()) {
-                lineage.votes.push_back(branch(at));
+            if (!vote->anchor.expired()) {
+                vote->used = demand_;
+                lineage.votes.push_back(vote);
             }
         }
         lineage.votes.push_back(branch(image.anchor));

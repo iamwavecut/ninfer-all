@@ -2559,6 +2559,10 @@ struct Qwen4ExpCore::Impl {
                 reused       = live;
                 r.reuse_path = PrefixReusePath::PrivateEndpoint;
             }
+            if (store.keep_branch_base(reused, from_store, slot.disposable,
+                                       slot.fed == slot.anchor)) {
+                store_image(s, slot.fed, slot.media, nullptr, r.reuse_path);
+            }
         }
         if (reused == 0) {
             if (reuse_prefixes) { retire(s); }
@@ -3295,6 +3299,10 @@ struct Qwen4ExpCore::Impl {
                         r.prefilled == r.checkpoint_at || r.prefilled == r.departure_at
                             ? PrefixReusePath::PrivateLongAnchor
                             : PrefixReusePath::SharedStablePrefix);
+        } else if (reuse_prefixes && r.reusable && !r.branches && !r.disposable &&
+                   store.keep_branch_step(r.reused, r.prefilled - n, r.prefilled, r.anchor_at,
+                                          executor.options().prefill_chunk, r.shared_at, r.media)) {
+            store_image(r.slot, slot.fed, slot.media, nullptr, PrefixReusePath::PrivateLongAnchor);
         }
         // The last full chunk before the logits token also serves a repeat in the same slot.
         const bool anchor = stable_chunk

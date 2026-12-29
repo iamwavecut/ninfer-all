@@ -1156,6 +1156,60 @@ struct Chat {
     }
 };
 
+void check_conversation_tree() {
+    Store store;
+    ContextImageStoreOptions options;
+    options.host_budget  = 8 * kPage;
+    options.stable_bytes = Chat::stable;
+    store.configure(options, "conversation", Chat::bytes, {});
+    check(store.keep_branch_base(200, 100, false, false) &&
+              !store.keep_branch_base(200, 200, false, false) &&
+              !store.keep_branch_base(200, 0, true, false) &&
+              store.keep_branch_base(200, 0, true, true),
+          "keep the end being extended unless stored or disposable");
+    const auto common = prompt(200);
+    const auto a = prompt(300);
+    auto b = a;
+    b[200] += 1;
+    Chat chat{.pages = {1, 2, 3}, .lineage = {}};
+    Chat sibling{.pages = {1, 2, 4}, .lineage = {}};
+    check(chat.save(store, common, 200) == Chat::bytes(200), "publish common endpoint");
+    check(chat.save(store, a, 300) == kPage + kPage / 2, "pay only for the first suffix");
+    check(sibling.load(store, common, 200, chat), "a late question restores the old end");
+    check(sibling.save(store, b, 300) == kPage + kPage / 2 && store.host_used() == 7 * kPage,
+          "two siblings hold two shared pages, two suffixes and three mutable states");
+    Chat reader, another;
+    check(reader.load(store, b, 300, sibling) && another.load(store, b, 300, sibling),
+          "a branch can have children");
+    auto c = b;
+    c.push_back(3001);
+    check(sibling.save(store, c, 301) == kPage / 2, "a short follow-up shares all full pages");
+    auto d = c;
+    d.push_back(3002);
+    check(sibling.save(store, d, 302) == kPage / 2 && !store.index(a, {}) &&
+              store.index(common, {}) && store.index(b, {}),
+          "making room drops a cold leaf and keeps the hot branch and its parent");
+    check(reader.load(store, common, 200, chat) && another.load(store, b, 300, sibling),
+          "both common states still hold their own bytes after eviction");
+}
+
+void check_edit_steps() {
+    Store store;
+    ContextImageStoreOptions options;
+    options.host_budget = 20 * kPage;
+    options.stable_bytes = [](std::uint32_t n) { return n / 1024 * kPage; };
+    store.configure(options, "edits", [](std::uint32_t n) { return (1 + n / 1024) * kPage; }, {});
+    const std::uint32_t planned[] = {8300};
+    const ContextMediaMark media[] = {{12000, 512, 1}};
+    check(store.keep_branch_step(0, 2048, 4096, 16384, 2048, {}, {}) &&
+              !store.keep_branch_step(0, 4096, 6144, 16384, 2048, {}, {}) &&
+              !store.keep_branch_step(0, 6144, 8192, 16384, 2048, planned, {}) &&
+              !store.keep_branch_step(0, 10240, 12288, 16384, 2048, {}, media) &&
+              !store.keep_branch_step(0, 2048, 4096, 20480, 2048, {}, {}) &&
+              store.keep_branch_step(131, 2179, 4227, 16384, 2048, {}, {}),
+          "branch checkpoints follow computed steps, image boundaries and the page budget");
+}
+
 void check_sharing(const std::filesystem::path& root) {
     const auto configure_sharing = [](Store& store, std::uint64_t pages,
                                       const std::filesystem::path& disk = {}) {
@@ -1602,6 +1656,8 @@ int main() {
 #endif
         check_records(root);
         check_cache_file(root);
+        check_edit_steps();
+        check_conversation_tree();
         check_sharing(root);
         check_identity(root);
         check_history(root);

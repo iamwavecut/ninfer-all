@@ -1361,6 +1361,7 @@ struct SequenceCore<Instance>::Impl {
     // Sequence `s` holds nothing.
     void clear_session(std::uint32_t s) {
         instance.executor->reset(s);
+        if (store.enabled()) { lineages[s] = {}; }
         forget(slots[s]);
     }
 
@@ -1584,10 +1585,15 @@ struct SequenceCore<Instance>::Impl {
                 reused       = live;
                 r.reuse_path = PrefixReusePath::PrivateEndpoint;
             }
+            if (store.keep_branch_base(reused, from_store, slot.disposable,
+                                       slot.fed == slot.anchor)) {
+                store_image(s, slot.fed, slot.media, nullptr, r.reuse_path);
+            }
         }
         if (reused == 0) {
             if (reuse_prefixes) { retire(s); }
             executor.reset(s, /*keep_pages=*/executor.paged_kv());
+            if (store.enabled()) { lineages[s] = {}; }
             forget(slot);
         }
         // retire() and restore_stored() have read the former prefix: what the grant does not
@@ -2391,6 +2397,10 @@ struct SequenceCore<Instance>::Impl {
                         r.prefilled == r.checkpoint_at || r.prefilled == r.departure_at
                             ? PrefixReusePath::PrivateLongAnchor
                             : PrefixReusePath::SharedStablePrefix);
+        } else if (reuse_prefixes && r.reusable && !r.branches && !r.disposable &&
+                   store.keep_branch_step(r.reused, r.prefilled - n, r.prefilled, r.anchor_at,
+                                          executor.options().prefill_chunk, r.shared_at, r.media)) {
+            store_image(r.slot, slot.fed, slot.media, nullptr, PrefixReusePath::PrivateLongAnchor);
         }
         if (reuse_prefixes && r.reusable && r.prefilled == r.anchor_at) {
             executor.snapshot(r.slot, slot.snapshot);

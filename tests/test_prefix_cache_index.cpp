@@ -835,6 +835,33 @@ void test_host_write_admission() {
 
 // A boundary no other conversation continued from is just its lineage's snapshot: superseded
 // when the lineage moves past it, and retained again by a later hit.
+// Two prompts part inside a block. While both paths exist, finishing one of them
+// must not nominate the common state for immediate eviction.
+void test_shared_endpoint() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(0, 3), backend);
+    auto first = make_tokens(8 * kBlockTokens, 1521);
+    auto second = first;
+    const auto at = 5 * kBlockTokens + 7;
+    second[at] += 1;
+    const auto a = insert_sequence(index, backend, first);
+    const auto base = publish_at(index, backend, a, first, at, SnapshotKind::Endpoint);
+    index.release_path(a);
+    const auto b = insert_sequence(index, backend, second);
+    index.release_path(b);
+    require(index.stats().nodes == 11, "the five common blocks must be stored once");
+    index.note_hit(base);
+    index.supersede(base, Supersession::Endpoint);
+    require(!index.snapshot(base).superseded, "a sibling still needs the old endpoint");
+    for (const auto& prompt : {first, second}) {
+        const auto match = index.match(prompt, block_lookup_hashes(prompt, {}), {},
+                                       static_cast<std::uint32_t>(prompt.size()));
+        require(match.candidates.size() == 1 && match.candidates.front().frontier == at,
+                "both suffixes must resume from the unaligned endpoint");
+    }
+    index.check_invariants();
+}
+
 void test_unshared_boundary() {
     RecordingBackend backend;
     PrefixCacheIndex index(small_config(20, 4), backend);
@@ -1900,6 +1927,7 @@ int main() {
         test_unbacked_slot_values();
         test_refusals_age_owners();
         test_host_write_admission();
+        test_shared_endpoint();
         test_unshared_boundary();
         test_hits_expire();
         test_lineage_hits();
