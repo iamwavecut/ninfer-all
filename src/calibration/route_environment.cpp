@@ -107,6 +107,7 @@ RouteStamp RouteEnvironment::stamp(std::string_view key) const {
                       std::to_string(family->revision) + "/" + std::string(family->sources) +
                       "/" + candidates;
     if (mask & Lt) { result.revision += "/" + std::to_string(lt); }
+    result.dependencies = mask & (Memory | Scalar | Half | Mixed | Integer | Fp8);
     auto& values = result.rates;
     values.push_back(power_limit);
     if (mask & Memory) { values.push_back(rates.d2d); }

@@ -95,7 +95,17 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
     CUDA_CHECK(cudaGetDeviceProperties(&p, device));
     const auto hardware = context_cost_hardware_class(p.name, p.major, p.minor);
     const auto tier = ops::device_tier(device);
-    const auto rates = probe_device_rates(transfers);
+    const bool manual = mode == "calibrate";
+    calibration::CalibrationMonitor monitor;
+    if (manual) { monitor.check(device); }
+    auto rates = manual && !transfers ? monitor.baseline : probe_device_rates(transfers);
+    if (manual) {
+        monitor.baseline.h2d = rates.h2d;
+        monitor.baseline.d2h = rates.d2h;
+        rates = monitor.baseline;
+    } else if (rates.d2d > 0 && rates.spread > 0.30) {
+        rates = probe_device_rates(transfers);
+    }
     GpuReading reading;
     for (const auto& gpu : read_gpu_telemetry()) {
         if (gpu.device == device) { reading = gpu; }
@@ -108,7 +118,6 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
     profile.memory_bus_bits = p.memoryBusWidth;
     if (!compiled) { profile.origin = "compiled kernels"; }
     const auto warn = [&](const std::string& line) { if (log) { log(true, line); } };
-    const bool manual = mode == "calibrate";
     // A full calibration runs before the weights consume memory. Only then can
     // the model supply its actual tensor-parallel cuts. Keep the first pass.
     const bool supplement = manual && work.rank_shares();
@@ -168,10 +177,11 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
         }
     }
     const auto probe_end = Clock::now();
-    const bool stable = rates.simt > 0 && rates.d2d > 0 && rates.spread <= 0.30 &&
+    const bool stable = calibration::usable_probe(rates) &&
                         !reading.thermal_slowdown();
     if (manual || (stable && rates.free_bytes >= (1536ULL << 20) && pending(work))) {
         calibration::CalibrationOptions options;
+        if (manual && !supplement) { options.monitor = &monitor; }
         if (supplement) { options.startup = &work; }
         if (!manual) {
             options.startup = &work;
@@ -182,6 +192,7 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
         }
         try {
             auto result = calibration::calibrate_device_routes(options);
+            if (manual) { monitor.check(device); }
             result.hardware_class = hardware;
             measured = result.routes.size();
             if (measured) {

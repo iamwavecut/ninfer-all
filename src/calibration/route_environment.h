@@ -15,6 +15,7 @@ namespace ninfer::calibration {
 struct RouteStamp {
     std::string revision;
     std::vector<double> rates;
+    unsigned dependencies = 0; // Wire mask for the measured rates. Recompute from the family.
 };
 
 struct RouteEnvironment {

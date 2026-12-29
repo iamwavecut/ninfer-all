@@ -3770,6 +3770,7 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
                      {3456, 1152}, {8608, 1152}, {6656, 4096}};
         calibrate_bf16_products(profile, timer, options, work);
     }
+    if (options.monitor) { options.monitor->check(device); }
     if (projections && options.ternary && !gguf_only) {
         calibrate_ternary(profile, timer, options);
     }
@@ -3807,6 +3808,7 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
                                         std::string("gguf_moe_vector/") + format.name, format,
                                         {2560, 640, 640, 1536, 1536}, {1, 2, 4, 8});
         }
+        if (options.monitor && options.only.empty()) { options.monitor->check(device); }
         calibrate_gguf_moe_up(profile, timer, options);
         // Inkling 2's widths (2304 hidden; 1280 per expert, whole K-quant blocks) leave a remainder
         // of 32-value slices past whole warps (`spread`), 2048 and 1024 do not (`whole`). T3_2's

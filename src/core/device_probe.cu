@@ -158,6 +158,16 @@ DeviceRates probe_device_rates(bool host_transfers) {
     if (r.image >= 75) { r.int8 = compute.operator()<Integer>(); }
     if (r.image >= 80) { r.bf16 = compute.operator()<Bfloat>(); }
     if (r.image >= 89) { r.fp8 = compute.operator()<E4m3>(); }
+    // INT8 can straddle the transition to boost clocks even after the scalar warmup.
+    // Revisit it after the other tensor products, and resolve a split with a third pass.
+    if (r.image >= 75) {
+        const double later = compute.operator()<Integer>();
+        if (std::abs(later - r.int8) > 0.12 * std::max(later, r.int8)) {
+            const double last = compute.operator()<Integer>();
+            if (std::abs(last - later) > 0.12 * std::max(last, later)) { r.spread = 1; }
+            r.int8 = std::clamp(last, std::min(later, r.int8), std::max(later, r.int8));
+        }
+    }
     const auto copy = [&](void* dst, const void* src, std::size_t n, cudaMemcpyKind kind) {
         double spread = 0;
         const double gbps = s.rate([&] { return cudaMemcpyAsync(dst, src, n, kind, s.stream); },
