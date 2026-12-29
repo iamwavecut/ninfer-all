@@ -177,6 +177,8 @@ struct SequencePlanningInputs {
     // distribution at the keys of the columns they fill (runtime::draft_sampling).
     bool gumbel_sampling   = false;
     int device             = 0;
+    // The workspace plan visits each rank under the device that owns its launches.
+    std::vector<int> rank_devices;
     ContextCacheOptions context_cache;
     // Main KV pages that stay allocated for the life of the Engine (injected graft prefixes). The
     // pool grows by this many so requests keep the capacity that was asked for.

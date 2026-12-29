@@ -537,7 +537,10 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     return out;
 }
 
-WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t prefill_chunk) {
+WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t prefill_chunk,
+                                   const std::vector<int>& rank_devices) {
+    std::optional<DeviceBinding> primary;
+    if (rank_devices.size() > 1) { primary.emplace(rank_devices.front()); }
     const auto& parameters   = *plan.parameters;
     const auto& config       = parameters.model.config().text;
     const DType logits_dtype = execution::target_logits_dtype(parameters.text.output_head);
@@ -843,15 +846,27 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
                 (void)layout.alloc(DType::FP32, {columns});
             }
         }
-        for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {
-            plan_block(parameters.text.layers[layer], holds_attention(0),
-                       shares.empty() ? config : shares[0],
-                       loop != nullptr ? &loop->visits[layer] : nullptr);
-            // Every rank's scratch has rank 0's size, so it holds the largest share's needs.
-            for (std::size_t rank = 1; rank <= parameters.text.rank_layers.size(); ++rank) {
+        // All ranks reserve the same peak. A secondary GPU may choose more splits
+        // than the primary for the same geometry. Visit each stage or rank on its
+        // own device and change the binding only at stage boundaries.
+        {
+            std::optional<DeviceBinding> binding;
+            std::size_t active_rank = 0;
+            for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {
+                const auto& block = parameters.text.layers[layer];
+                if (shares.empty() && block.rank != active_rank) {
+                    binding.emplace(rank_devices.at(block.rank));
+                    active_rank = block.rank;
+                }
+                plan_block(block, holds_attention(0), shares.empty() ? config : shares[0],
+                           loop != nullptr ? &loop->visits[layer] : nullptr);
+            }
+        }
+        for (std::size_t rank = 1; rank <= parameters.text.rank_layers.size(); ++rank) {
+            DeviceBinding binding(rank_devices.at(rank));
+            for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {
                 plan_block(parameters.text.rank_layers[rank - 1][layer], holds_attention(rank),
-                           shares[rank],
-                           loop != nullptr ? &loop->visit(rank, layer) : nullptr);
+                           shares[rank], loop != nullptr ? &loop->visit(rank, layer) : nullptr);
             }
         }
         // A prompt chunk projects only its last column through the head; a verify round projects
@@ -945,6 +960,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
             auto step = layout.scope();
             matrix(layout, DType::BF16, dimension(config.hidden_size), tokens);
             for (std::size_t rank = 0; rank < parameters.mtp->rank_attention.size(); ++rank) {
+                DeviceBinding binding(rank_devices.at(rank));
                 auto share = layout.scope();
                 const execution::AttentionParameters& p = parameters.mtp->rank_attention[rank];
                 attend(layout, mtp_shares.at(rank), p);
@@ -1900,9 +1916,10 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                                   impl->persistent.state_images.host.image_bytes,
                                   impl->persistent.host_kv_text_page_stride);
     }
-    impl->workspace = build_workspace_plan(*impl, impl->prefill_chunk);
+    impl->workspace = build_workspace_plan(*impl, impl->prefill_chunk, inputs.rank_devices);
     if (impl->prompt_piece != 0) {
-        const WorkspacePlan narrow     = build_workspace_plan(*impl, impl->prompt_piece);
+        const WorkspacePlan narrow =
+            build_workspace_plan(*impl, impl->prompt_piece, inputs.rank_devices);
         impl->workspace.piece_capacity = std::max(
             narrow.general_capacity, impl->workspace.vision && impl->workspace.vision_resident
                                          ? impl->workspace.vision->encode_peak_bytes
@@ -2345,6 +2362,9 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .steering_adapters          = static_cast<std::uint32_t>(options.lora_adapters.size()),
         .steering_vectors           = !options.control_vectors.empty(),
     };
+    for (std::size_t rank = 0; rank < device.size(); ++rank) {
+        inputs.rank_devices.push_back(device.rank(rank).device);
+    }
     const std::uint32_t logical_pages = page_count(inputs.capacity);
     // Injected graft prefixes hold their Main pages for good, on top of what requests use.
     const std::uint64_t minimum_pages64 =
