@@ -17,6 +17,7 @@
 #include "core/host_memory.h"
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
+#include "core/thread_batch.h"
 #include "core/vmm.h"
 
 #include <algorithm>
@@ -3298,7 +3299,7 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
 void ExpertDelivery::preload_ranks(std::span<ExpertDelivery* const> ranks) {
     std::vector<std::exception_ptr> failures(ranks.size());
     {
-        std::vector<std::jthread> workers;
+        ThreadBatch workers;
         workers.reserve(ranks.size());
         for (std::size_t r = 0; r < ranks.size(); ++r) {
             auto* target       = ranks[r];
@@ -3307,7 +3308,7 @@ void ExpertDelivery::preload_ranks(std::span<ExpertDelivery* const> ranks) {
                 !target->impl_->can_preload_all()) {
                 continue;
             }
-            workers.emplace_back([target, r, &failures] {
+            workers.start([target, r, &failures] {
                 try {
                     (void)target->preload_all();
                 } catch (...) { failures[r] = std::current_exception(); }

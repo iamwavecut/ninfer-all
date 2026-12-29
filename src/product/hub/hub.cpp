@@ -1,5 +1,6 @@
 #include "product/hub/hub.h"
 
+#include "core/thread_batch.h"
 #include "product/https_client.h"
 
 #include <nlohmann/json.hpp>
@@ -521,8 +522,8 @@ void download(const Reference& reference, const std::string& commit, const std::
         throw std::runtime_error("cannot start a SHA-256 hash");
     }
 
-    std::vector<std::jthread> workers;
-    // Cancel in-flight pieces before the worker vector joins on a partial launch.
+    ThreadBatch workers;
+    // Cancel in-flight pieces before the batch joins on a partial launch.
     struct Cancel {
         std::atomic<bool>& stopped;
         psa_hash_operation_t& hash;
@@ -535,7 +536,7 @@ void download(const Reference& reference, const std::string& commit, const std::
     report("downloading " + reference.repository + ":" + file + " (" + gigabytes(remote.size) +
            (resumed != 0 ? ", " + gigabytes(resumed) + " from an earlier attempt" : "") + ")");
     const auto connections = static_cast<unsigned>(std::min<std::uint64_t>(kConnections, count));
-    for (unsigned c = 0; c < connections; ++c) { workers.emplace_back(worker); }
+    for (unsigned c = 0; c < connections; ++c) { workers.start(worker); }
 
     // Hash the pieces in order as they land, and report progress meanwhile.
     std::ifstream in(partial, std::ios::binary);
@@ -583,7 +584,7 @@ void download(const Reference& reference, const std::string& commit, const std::
             break;
         }
     }
-    for (auto& thread : workers) { thread.join(); }
+    workers.join();
     log.close();
     if (!failure.empty()) {
         throw std::runtime_error("download stopped (run again to resume): " + failure);
