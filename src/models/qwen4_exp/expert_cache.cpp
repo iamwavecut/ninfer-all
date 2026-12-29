@@ -477,9 +477,13 @@ void ExpertCache::upload(Layer& layer, cudaStream_t stream) {
     layer.dirty = false;
 }
 
-void ExpertCache::land() {
+void ExpertCache::land(std::optional<std::size_t> rank) {
     std::vector<std::pair<cudaEvent_t, std::size_t>> landed; // with the rank it was made on
     for (auto it = copies_.begin(); it != copies_.end();) {
+        if (rank && layers_[it->layer].banks.rank != *rank) {
+            ++it;
+            continue;
+        }
         const auto loaded = it->load ? it->load->state.load(std::memory_order_acquire)
                                      : Load::State::Queued;
         if (loaded == Load::State::Reading) {
@@ -510,10 +514,16 @@ void ExpertCache::land() {
         if (std::find(landed.begin(), landed.end(), event) == landed.end()) { landed.push_back(event); }
         it = copies_.erase(it);
     }
-    for (const auto& [event, rank] : landed) {
+    for (const auto& [event, on] : landed) {
         const bool used = std::any_of(copies_.begin(), copies_.end(),
                                       [&](const Copy& copy) { return copy.done == event; });
-        if (!used) { spare_[rank].push_back(event); }
+        if (!used) { spare_[on].push_back(event); }
+    }
+}
+
+void ExpertCache::upload_landed(std::size_t rank) {
+    for (Layer& layer : layers_) {
+        if (layer.dirty && layer.banks.rank == rank) { upload(layer, layer.banks.stream); }
     }
 }
 
@@ -1220,7 +1230,7 @@ std::uint64_t ExpertCache::shrink(std::size_t rank, std::uint64_t bytes) {
     const std::uint64_t before = own.region.mapped_bytes();
     // A round's copies may be writing the slots, and the draft may be reading its block's.
     wait_side(rank);
-    land();
+    land(rank);
     cudaStream_t compute = nullptr;
     for (std::size_t index = 0; index < layers_.size(); ++index) {
         Layer& layer = layers_[index];
@@ -1231,6 +1241,7 @@ std::uint64_t ExpertCache::shrink(std::size_t rank, std::uint64_t bytes) {
         layer.extra_live -= less[index];
         stats_.slots -= less[index];
     }
+    upload_landed(rank);
     CUDA_CHECK(ninfer::wait_for_stream(compute));
     for (std::size_t index = 0; index < layers_.size(); ++index) {
         const Layer& layer = layers_[index];
@@ -1247,7 +1258,7 @@ void ExpertCache::reclaim(std::size_t rank, cudaStream_t transfer) {
     RankBinding bind(device_, rank);
     // A round's copies may be writing lent slots: they land first.
     wait_side(rank);
-    land();
+    land(rank);
     cudaStream_t compute = nullptr;
     for (std::size_t index = 0; index < layers_.size(); ++index) {
         Layer& layer = layers_[index];
@@ -1255,6 +1266,7 @@ void ExpertCache::reclaim(std::size_t rank, cudaStream_t transfer) {
         compute = layer.banks.stream;
         vacate(index, layer.lent_first, layer.lent_end(), layer.base_slots + layer.extra_live);
     }
+    upload_landed(rank);
     if (compute != nullptr) {
         CUDA_CHECK(cudaEventRecord(handover_[rank], compute));
         CUDA_CHECK(cudaStreamWaitEvent(transfer, handover_[rank], 0));

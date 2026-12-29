@@ -49,6 +49,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -226,8 +227,13 @@ public:
 private:
     struct Layer;
     void upload(Layer& layer, cudaStream_t stream);
-    // Moves the candidates of landed round copies into their slots' table entries.
-    void land();
+    // Moves the candidates of landed round copies into their slots' table entries: every rank's, or
+    // only those of `rank`, whose side stream the caller has waited for.
+    void land(std::optional<std::size_t> rank = std::nullopt);
+    // After land(rank) between passes, with `rank` bound: the tables it changed go up on the rank's
+    // compute stream, so that the next pass finds on the device every expert that observe() counts
+    // as a hit.
+    void upload_landed(std::size_t rank);
     // admit's and admit_free's bookkeeping once `slot` of `layer` takes `expert`.
     void place(Layer& layer, std::size_t index, std::int32_t expert, std::int32_t slot,
                Admitted& out);

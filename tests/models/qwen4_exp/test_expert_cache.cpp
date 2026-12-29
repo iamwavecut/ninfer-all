@@ -1059,6 +1059,68 @@ void two_ranks(int devices) {
 
 } // namespace
 
+// Giving memory back lands a round's copies in every layer, also in one that gives nothing: the
+// device's tables name them before the next pass, whose routes to them observe() counts as hits.
+// Another rank's copies wait for that rank's own turn: its streams may still read its tables.
+void landed_by_giving_back(DeviceContext& device, bool elastic) {
+    const bool two = device.size() > 1;
+    const std::uint64_t granule = vmm::granularity(device.rank(0).device);
+    if (elastic && granule == 0) { return; }
+    const std::string label =
+        std::string(elastic ? "shrink" : "reclaim") + (two ? ", two ranks" : "");
+    Model model;
+    for (Bank* bank : {&model.g1, &model.u1, &model.d1}) { bank->settle(); }
+    // Layer 1 has a slot for each expert that moves, so the added slots all go to layer 0.
+    auto layers = model.layers(device);
+    std::vector<std::uint64_t> bytes{56 * 16384};
+    if (two) {
+        layers[1].rank   = 1;
+        layers[1].stream = device.rank(1).stream;
+        bytes            = {12 * 10496, 12 * 5888};
+    }
+    ExpertCache cache(device, std::move(layers), bytes, nullptr, false,
+                      ExpertTierOptions{.every = 4, .swaps = 256});
+    DeviceBuffer buffer(4 * 16384);
+    const auto slots = cache.stats().slots;
+    if (elastic) {
+        cache.make_elastic();
+        require(cache.expand(0, granule, false) == granule, "the cache grows by a granule");
+    } else {
+        cache.lend(
+            std::vector<ExpertCache::Loan>{{.rank = 0, .base = buffer.p, .bytes = buffer.bytes}});
+        const auto lent = cache.storage(1)[2];
+        require(lent.first == lent.second, "only layer 0 borrows");
+    }
+    require(cache.stats().slots > slots, label + ": the added memory holds slots");
+    const std::vector<std::int32_t> routes(40, 5);
+    for (int p = 0; p < 4; ++p) {
+        cache.observe(1, routes, true);
+        cache.adapt();
+    }
+    require(model.cached(1, "copies in flight").empty(), "the round's copy has not landed");
+    if (elastic) {
+        require(cache.shrink(0, granule) == granule && cache.stats().slots == slots,
+                "the cache gives the granule back");
+    } else {
+        cudaStream_t transfer = nullptr;
+        require(cudaStreamCreateWithFlags(&transfer, cudaStreamNonBlocking) == cudaSuccess,
+                "a stream");
+        cache.reclaim(0, transfer);
+        require(cudaStreamDestroy(transfer) == cudaSuccess, "the stream");
+    }
+    const auto hits = cache.stats().hits;
+    if (two) {
+        cache.observe(1, routes, false);
+        require(cache.stats().hits == hits && model.cached(1, "the other rank's copy").empty(),
+                label + ": the other rank's copy is neither a hit nor in its table");
+        cache.adapt();
+    }
+    cache.observe(1, routes, false);
+    require(cache.stats().hits == hits + routes.size(), label + " lands the copy");
+    require(holds(model.cached(1, "landed by " + label), 5),
+            label + ": a hit's table entry points at its slot on the device");
+}
+
 int main() {
     int devices = 0;
     if (cudaGetDeviceCount(&devices) != cudaSuccess || devices == 0) {
@@ -1068,6 +1130,13 @@ int main() {
     try {
         DeviceContext device;
         rounds(device);
+        landed_by_giving_back(device, false);
+        landed_by_giving_back(device, true);
+        {
+            DeviceContext pair(std::vector<int>(2, 0)); // two ranks on one device
+            landed_by_giving_back(pair, false);
+            landed_by_giving_back(pair, true);
+        }
         draft_block(device);
         paced(device);
         admissions(device);
