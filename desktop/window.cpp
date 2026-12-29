@@ -49,6 +49,7 @@ void Palette::apply(bool d, Appearance a) {
         ((accent >> 16) * 299 + ((accent >> 8) & 255) * 587 + (accent & 255) * 114) / 1000;
     onAccent = luma > 150 ? 0x101419 : 0xffffff;
     tint     = mix(panel, accent, d ? 17 : 10);
+    edited   = mix(panel, accent, d ? 6 : 4);
     link     = mix(accent, text, d ? 47 : 38);
     green    = d ? 0x52dca4 : 0x077454;
     warning  = d ? 0xffba57 : 0x994504;

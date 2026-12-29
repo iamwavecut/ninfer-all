@@ -3130,5 +3130,59 @@
     "Falha na calibração",
     "校准失败",
     "測定に失敗しました"
+  ],
+  "Добавить компоненты": [
+    "Add components",
+    "Komponenten hinzufügen",
+    "Añadir componentes",
+    "Ajouter des composants",
+    "Adicionar componentes",
+    "添加组件",
+    "コンポーネントを追加"
+  ],
+  "Предлагает токены для проверки основной моделью.": [
+    "Proposes tokens for the main model to verify.",
+    "Schlägt Token zur Prüfung durch das Hauptmodell vor.",
+    "Propone tokens que verifica el modelo principal.",
+    "Propose des jetons que le modèle principal vérifie.",
+    "Propõe tokens para o modelo principal verificar.",
+    "提出候选词元供主模型验证。",
+    "メインモデルが検証するトークンを提案します。"
+  ],
+  "Повторяет часть слоёв модели.": [
+    "Runs some model layers more than once.",
+    "Führt einige Modellschichten mehrfach aus.",
+    "Ejecuta varias veces algunas capas del modelo.",
+    "Exécute plusieurs fois certaines couches du modèle.",
+    "Executa algumas camadas do modelo várias vezes.",
+    "重复运行模型的部分层。",
+    "モデルの一部の層を繰り返し実行します。"
+  ],
+  "Изменяет поведение модели.": [
+    "Changes the model’s behavior.",
+    "Ändert das Modellverhalten.",
+    "Cambia el comportamiento del modelo.",
+    "Modifie le comportement du modèle.",
+    "Altera o comportamento do modelo.",
+    "调整模型的行为。",
+    "モデルの動作を変更します。"
+  ],
+  "Глубина": [
+    "Depth",
+    "Tiefe",
+    "Profundidad",
+    "Profondeur",
+    "Profundidade",
+    "深度",
+    "深さ"
+  ],
+  "Базовый": [
+    "Default",
+    "Standard",
+    "Base",
+    "Par défaut",
+    "Padrão",
+    "默认",
+    "既定"
   ]
 }

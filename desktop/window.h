@@ -20,6 +20,7 @@ struct Target {
 struct Palette {
     Ink back, side, panel, well, raised, text, muted, edge, accent, onAccent, tint, link, green,
         warning;
+    Ink edited;
     void apply(bool dark, Appearance system);
 };
 
@@ -109,6 +110,7 @@ struct App {
     explicit App(SDL_Window* win, fs::path folder);
     ~App();
     string t(const string&) const;
+    string profileTitle(const string& key) const {return key=="Default"?t("Базовый"):key;}
     void theme();
     void render(float width, float height);
     void event(const SDL_Event&);

@@ -189,10 +189,18 @@ void App::gpuSetting(const string& key, float mid) {
     }
     float width = std::min(356.f, (right - left) * .45f);
     float x     = right - width - 52;
+    if (!profile && devices().devices.empty()) {
+        if (expert || page == 1)
+            scene.text(x, mid - 20, width, fit(t(devices().issue), width - 2, 12), p.muted, 12);
+        float pos = mid + (expert || page == 1 ? 3 : -8);
+        scene.endText(x, right - 74, pos, t("Диагностика") + " GPU", p.link, 13, true);
+        scene.icon(right - 67, pos + 2, CUI_ICON_ARROW_RIGHT, p.link, 14);
+        hit(x, mid - 20, width, 40, [this] { diagnosticsTab(Tab::GPU); }, key);
+        return;
+    }
     scene.box(x, mid - 18, width, 36, hover(x, mid - 18, width, 36) ? p.tint : p.raised, 7);
     scene.text(x + 12, mid - 9, width - 42, fit(label, width - 44, 13, true), p.text, 13, true);
-    scene.icon(x + width - 24, mid - 7,
-               profile || devices().devices.empty() ? CUI_ICON_ARROW_RIGHT : CUI_ICON_CHEVRON_DOWN,
+    scene.icon(x + width - 24, mid - 7, profile ? CUI_ICON_ARROW_RIGHT : CUI_ICON_CHEVRON_DOWN,
                p.link, 14);
     hit(
         x, mid - 18, width, 36,

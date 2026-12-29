@@ -140,7 +140,7 @@ void App::editor(const string& key) {
 
 void App::row(const Option& o, bool first, bool last) {
     const bool full    = expert || page == 1;
-    const float height = full ? 76 : 64;
+    const float height = full ? 72 : 55;
     if (!visible(height)) {
         y += height + 1;
         return;
@@ -156,13 +156,13 @@ void App::row(const Option& o, bool first, bool last) {
     const auto mid = y + height / 2;
     bool over      = mx >= left && mx < right && my >= y && my < y + height && modal.empty() &&
                      menuItems.empty();
-    auto fill      = changed ? p.tint : over ? (dark() ? 0x2a3038 : 0xf9fbfe) : p.panel;
+    auto fill      = over ? (changed ? p.tint : p.raised) : changed ? p.edited : p.panel;
     scene.box(left, y, right - left, height, fill, first || last ? 9 : 0);
     if (first && !last) scene.box(left, y + height - 9, right - left, 9, fill);
     if (last && !first) scene.box(left, y, right - left, 9, fill);
-    if (changed) scene.box(left, y + 9, 4, height - 18, p.accent, 2);
+    if (changed) scene.box(left, y + 11, 3, height - 22, p.accent, 2);
     auto name = t(displayName(k));
-    scene.text(left + 17, y + 11, x - left - 24, name, changed ? p.link : p.text, 14, true);
+    scene.text(left + 17, y + (full ? 9 : 8), x - left - 24, name, p.text, 14, true);
     auto pretty = [&](string v) {
         if (k == "device-profile") return modeTitle(v);
         if (k == "device") return "GPU " + v;
@@ -196,9 +196,19 @@ void App::row(const Option& o, bool first, bool last) {
             {"host", "127.0.0.1 доступен только на этом компьютере."},
             {"port", "Порт для подключения клиентов к API."}};
         string desc = t(help.at(k));
-        float last  = x - std::min(176.f, std::max(120.f, (x - left) * .26f));
-        scene.text(left + 17, y + 33, last - left - 24, desc, p.muted, 12);
-        scene.endText(last, x - 18, mid - 8, original, p.muted, 12);
+        if (k == "max-context") desc = t("От 1") + " · " + t("максимум зависит от модели");
+        bool unavailable = k == "device" && devices().devices.empty();
+        if (unavailable) desc = t(devices().issue);
+        bool showDefault = changed || (over && !unavailable);
+        if (pinned) original = t("Закреплено") + "   ·   " + pretty(o.base);
+        if (k == "host" && value != "127.0.0.1") desc = t("Адрес сервера");
+        float room      = x - left - 36;
+        float hintWidth = showDefault ? std::min(room * .45f, textWidth(original, 12) + 8) : 0;
+        scene.text(left + 17, y + 30, room - hintWidth, fit(desc, room - hintWidth - 4, 12),
+                   p.muted, 12);
+        if (showDefault)
+            scene.endText(x - 18 - hintWidth, x - 18, mid - 8, fit(original, hintWidth - 1, 12),
+                          p.muted, 12);
 
         hit(left, y, x - left, height, [this, k] { editor(k); });
     }
@@ -207,10 +217,10 @@ void App::row(const Option& o, bool first, bool last) {
     else if (o.binary() && (value == "on" || value == "off")) {
         bool on     = value == "on";
         auto change = [this, k, on] { state.draft.values[k] = on ? "off" : "on"; };
-        toggle(right - 154, mid - 12, on, change);
-        hit(right - 103, mid - 18, 54, 36, change);
-        scene.text(right - 103, mid - 8, 54, t(on ? "Вкл." : "Выкл."), on ? p.link : p.text, 13,
-                   true);
+        toggle(right - 94, mid - 12, on, change);
+        scene.endText(right - 186, right - 106, mid - 8, t(on ? "Вкл." : "Выкл."),
+                      on ? p.link : p.muted, 13);
+        hit(right - 186, mid - 18, 90, 36, change);
     } else if (o.kind == "flag") {
         auto toggleFlag = [this, k, changed] {
             auto& args = state.draft.values;
@@ -246,11 +256,12 @@ void App::row(const Option& o, bool first, bool last) {
         auto limits = state.draft.limits(o);
         if (k == "max-context") limits = t("От 1") + " · " + t("максимум зависит от модели");
         if (k == "kv-capacity") limits = "≥ " + get(values, "max-context", "8192") + " / auto";
-        if (k == "max-concurrency" && state.draft.lanes() == 64) limits = t("1–64 или авто");
-        if (k == "port") limits = "1–" + number(65535);
+        if (k == "max-concurrency")
+            limits = "1–" + std::to_string(state.draft.lanes()) + "   ·   " + t("Авто");
+        if (k == "port") limits = "1–65535";
         if (o.kind == "N" && limits == "0–2147483647") limits = "≥ 0";
         bool hint = !limits.empty() && limits.size() < 65;
-        float fy  = mid - (hint ? 25 : 17);
+        float fy  = mid - (hint && full ? 25 : 17);
         const bool automatic =
             full && o.kind.find("auto") != string::npos && o.kind.starts_with("N");
 
@@ -262,11 +273,14 @@ void App::row(const Option& o, bool first, bool last) {
             hit(x, fy, 60, 34, [this, k] { state.draft.values[k] = "auto"; });
         }
         auto offset = automatic ? 70 : 11;
-        scene.text(x + offset, fy + 9, 176 - offset,
-                   value == "auto" && automatic ? t("Своё значение…") : pretty(value),
+        auto shown  = value == "auto" && automatic ? t("Своё значение…") : pretty(value);
+        scene.text(x + offset, fy + 9, 176 - offset, fit(shown, 173 - offset, 13, true),
                    value == "auto" && automatic ? p.muted : p.text, 13, true);
         scene.icon(x + 180, fy + 10, CUI_ICON_CHEVRON_DOWN, p.muted, 13);
-        if (hint) scene.endText(x, x + 202, fy + 38, limits, p.muted, 11);
+        if (hint && full)
+            scene.endText(x, x + 202, fy + 38, limits, p.muted, 11);
+        else if (hint && k != "max-context")
+            scene.endText(x + 85, x + 166, fy + 10, limits, p.muted, 11);
         hit(
             x + (automatic ? 61 : 0), fy, automatic ? 141 : 202, 34,
             [this, k, x, fy] {
@@ -358,23 +372,26 @@ void App::options() {
     }
     if (!expert) {
         auto section = [&](string title, const char* glyph, Strings keys) {
-            if (visible(48)) {
-                scene.icon(left, y + 16, glyph, p.link, 16);
-                scene.text(left + 25, y + 15, 300, t(title), p.text, 14, true);
-                glyphButton(
-                    right - 156, y + 7, 156, CUI_ICON_ROTATE_CCW, t("Сбросить раздел"),
-                    [this, keys] {
-                        for (auto& k : keys) state.draft.values.erase(k);
-                    },
-                    false, true);
+            if (visible(40)) {
+                scene.icon(left + 1, y + 12, glyph, p.muted, 16);
+                scene.text(left + 25, y + 11, 300, t(title), p.text, 14, true);
+                if (std::any_of(keys.begin(), keys.end(),
+                                [&](const auto& k) { return args.contains(k); }))
+                    glyphButton(
+                        right - 156, y + 3, 156, CUI_ICON_ROTATE_CCW, t("Сбросить раздел"),
+                        [this, keys] {
+                            for (auto& k : keys) state.draft.values.erase(k);
+                        },
+                        false, true);
             }
-            y += 48;
+            y += 40;
             for (size_t i = 0; i < keys.size(); ++i)
                 row(catalog.options.at(keys[i]), i == 0, i + 1 == keys.size());
         };
         section("Вычисления", CUI_ICON_CPU,
                 {"device", "max-context", "max-concurrency", "thinking", "vision"});
         section("Подключение", CUI_ICON_GLOBE, {"host", "port"});
+        if (args.empty()) return;
         if (visible(49)) {
             glyphButton(
                 left, y + 9, 243, CUI_ICON_ARROW_RIGHT,
@@ -527,11 +544,11 @@ void App::profiles() {
     y += 51;
     for (auto& [name, profile] : state.profiles)
         line(
-            name, profile.model, t("Выбрать профиль"),
+            profileTitle(name), profile.model, t("Выбрать профиль"),
             [this, name] {
                 if (name != state.active) {
                     if (state.dirty() &&
-                        !confirm(name, t("Отменить правки?"), t("Выбрать профиль")))
+                        !confirm(profileTitle(name), t("Отменить правки?"), t("Выбрать профиль")))
                         return;
                     state.load(name);
                     state.save();
@@ -815,7 +832,7 @@ void App::dock() {
         scene.icon(left + 9, base + 24, CUI_ICON_ACTIVITY, color, 20);
     else
         scene.box(left + 13, base + 28, 12, 12, p.muted, 2);
-    const bool wide = right - left > 845;
+    const bool wide = right - left > 845 && (page != 0 || expert);
     scene.text(left + 49, base + 13, right - left - 432,
                t(active            ? (s.healthy ? "Сервер запущен" : "Сервер запускается")
                  : version.empty() ? "Сервер не настроен"
@@ -833,8 +850,8 @@ void App::dock() {
     auto api         = t("Адреса API");
     float target     = std::min(room * .45f, textWidth(api, 13, true) + 28);
     auto bind        = address.empty() ? t("Неверный адрес") : address;
-    if (active && textWidth(bind + "   ·   " + server.name, 13) < room - target - 8)
-        bind += "   ·   " + server.name;
+    if (active && textWidth(bind + "   ·   " + profileTitle(server.name), 13) < room - target - 8)
+        bind += "   ·   " + profileTitle(server.name);
     bind = fit(bind, room - target - 8, 13);
     scene.text(left + 49, base + 36, room - target, bind, p.muted, 13);
     float apiX = left + 65 + textWidth(bind, 13);
@@ -854,16 +871,18 @@ void App::dock() {
             right - 189, base + 16, 189, version.empty() ? CUI_ICON_DOWNLOAD : CUI_ICON_PLAY,
             t(version.empty() ? "Установить сервер" : "Запустить сервер"), [this] { start(); },
             true);
-    glyphButton(right - 325, base + 16, 124, CUI_ICON_ACTIVITY, t("Монитор"),
-                [this] { diagnosticsTab(Tab::Monitor); });
+    if (active)
+        glyphButton(right - 325, base + 16, 124, CUI_ICON_ACTIVITY, t("Монитор"),
+                    [this] { diagnosticsTab(Tab::Monitor); });
     if (wide)
-        glyphButton(right - 518, base + 16, 181, CUI_ICON_TERMINAL, t("Команда запуска"), [this] {
-            prompt(t("Команда запуска"), joined(state.draft.argv(catalog, true)), t("Копировать"),
-                   [this] {
-                       SDL_SetClipboardText(input.c_str());
-                       toast(t("Скопировано"));
-                   });
-        });
+        glyphButton(right - (active ? 518 : 382), base + 16, 181, CUI_ICON_TERMINAL,
+                    t("Команда запуска"), [this] {
+                        prompt(t("Команда запуска"), joined(state.draft.argv(catalog, true)),
+                               t("Копировать"), [this] {
+                                   SDL_SetClipboardText(input.c_str());
+                                   toast(t("Скопировано"));
+                               });
+                    });
     if (active) {
         float width = (right - left - 63) / 4;
         auto bar    = [&](int i, string label, int count, int limit, Ink color) {
@@ -911,7 +930,8 @@ void App::dock() {
                     state.draft.argv(catalog);
                     require(!pending, "Waiting for server readiness");
                     if (!confirm("NInfer-all",
-                                 t("Активные запросы прервутся.") + "\n" + state.active,
+                                 t("Активные запросы прервутся.") + "\n" +
+                                     profileTitle(state.active),
                                  t("Остановить и перезапустить")))
                         return;
                     auto before = server.launch;
@@ -966,20 +986,24 @@ void App::render(float width, float height) {
         hit(10, pos, side - 20, 38, [this, i] { nav(i); });
     }
     const bool launch = page == 0 || page == 1;
-    scene.text(left, launch ? 10 : 21, right - left, t(pages.at(page)), p.text, 22, true);
-    if (launch) {
-        auto changes = state.dirty();
-        scene.icon(left, 44, changes ? CUI_ICON_PENCIL : CUI_ICON_CHECK,
-                   changes ? p.warning : p.muted, 14);
-        scene.text(left + 20, 42, 196, t(changes ? "Правки в профиле" : "Профиль сохранён"),
-                   changes ? p.warning : p.muted, 12);
+    auto title        = t(pages.at(page));
+    float titleWidth =
+        launch ? std::min(std::max(204.f, textWidth(title, 21, true) + 25), right - left - 520)
+        : page == 2 || page == 8 ? 211
+                                 : right - left - 218;
+    scene.text(left, launch && state.dirty() ? 11 : 21, titleWidth,
+               fit(title, titleWidth - 12, 21, true), p.text, 21, true);
+    if (launch && state.dirty()) {
+        scene.text(left, 39, titleWidth - 8, t("Правки в профиле"), p.warning, 12);
     }
     if (launch || page == 2 || page == 8) {
-        float px = left + (page == 2 ? 211 : 184), pw = std::min(194.f, right - px - 407);
+        float px = left + titleWidth, pw = std::min(194.f, right - px - (page == 0 ? 417 : 222));
         if (pw > 92) {
             raised(px, 18, pw, 34, p.raised);
             scene.icon(px + 11, 27, CUI_ICON_FILE_TEXT, p.link, 15);
-            scene.text(px + 34, 27, pw - 61, (pw > 168 ? t("Профиль") + "   " : "") + state.active,
+            scene.text(px + 34, 27, pw - 61,
+                       fit((pw > 168 ? t("Профиль") + "   " : "") + profileTitle(state.active),
+                           pw - 64, 13, true),
                        p.text, 13, true);
             scene.icon(px + pw - 22, 28, CUI_ICON_CHEVRON_DOWN, p.text, 14);
             hit(px, 18, pw, 34, [this, px] {
@@ -989,14 +1013,16 @@ void App::render(float width, float height) {
                     names.push_back(key);
                 }
                 names.push_back(t("Профили") + "…");
-                menu(px, 58, 264, names, [this, names](int i) {
+                auto labels = names;
+                for (auto& label : labels) label = profileTitle(label);
+                menu(px, 58, 264, labels, [this, names](int i) {
                     if (i == int(names.size()) - 1) {
                         nav(5);
                         return;
                     }
                     if (state.active != names[i] &&
-                        (!state.dirty() ||
-                         confirm(names[i], t("Отменить правки?"), t("Выбрать профиль")))) {
+                        (!state.dirty() || confirm(profileTitle(names[i]), t("Отменить правки?"),
+                                                   t("Выбрать профиль")))) {
                         state.load(names[i]);
                         state.save();
                         nav(0);
