@@ -38,6 +38,7 @@ export const sidebar = [
     ['N-gram proposals', 'ngram']
   ]),
   group('HTTP API', [
+    ['Desktop preview', 'desktop'],
     ['Start the server', 'serving'],
     ['Endpoints', 'server-endpoints'],
     ['Chat Completions', 'chat-completions'],

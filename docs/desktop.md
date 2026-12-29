@@ -1,0 +1,104 @@
+# NInfer-all desktop preview
+
+The desktop launcher controls one local `ninfer-serve` process. The
+[desktop source](https://github.com/iamwavecut/ninfer-all/tree/master/desktop)
+builds separately from the inference engine. The launcher includes its interface,
+fonts, option descriptions and model catalog. You can edit profiles offline.
+The server package, model files and GPU driver are separate.
+
+## Build the application
+
+Use CMake 3.25 or later, Git, a C++20 toolchain, Python 3.11 or later and
+stable Rust with Cargo. The first build fetches pinned source dependencies.
+The executable uses the system window manager. It does not need a browser,
+Python, Rust or the CUDA Toolkit on the user's computer.
+
+On Debian 13, install the development packages for D-Bus, X11, Wayland and Vulkan.
+For example, with the compiler and Rust toolchain already available, run the following
+commands from the repository root.
+
+```bash
+sudo apt install ninja-build pkg-config libdbus-1-dev libvulkan-dev libwayland-dev \
+  wayland-protocols libxkbcommon-dev libegl-dev libdecor-0-dev libx11-dev \
+  libxext-dev libxrandr-dev libxfixes-dev libxi-dev libxss-dev libxcursor-dev \
+  libxtst-dev libfontconfig1-dev
+cmake -S desktop -B build/desktop -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build/desktop -j
+ctest --test-dir build/desktop --output-on-failure
+cmake --install build/desktop --prefix build/desktop-dist
+build/desktop-dist/ninfer-desktop
+```
+
+On Windows x64, run the same CMake and CTest commands in a developer shell
+with Ninja, the Windows SDK and a matching Rust target. Start
+`build\desktop-dist\ninfer-desktop.exe`. The Windows build links the compiler
+runtime statically. Distribute the `licenses` directory with the executable.
+
+For a Debian 13 amd64 build, `sh desktop/package-debian.sh build/desktop-dist build/ninfer-desktop.deb`
+adds a desktop entry. The package uses the system C and C++ libraries, D-Bus
+and the Wayland client library. It does not require FUSE. The notification area
+requires a desktop with indicator support.
+
+## Start a server
+
+1. Open **Updates**. Select the directory that contains `ninfer-serve`, or
+   check GitHub Releases and select a directory for the portable package.
+   Use an empty directory for a new installation. Keep your models outside it.
+2. Select a local model or open **Model catalog**. Open a model to review
+   its required files and optional components. Select the components, check the
+   download size, then confirm the download. The launcher checks each file
+   against its catalog digest.
+3. Choose **Basic** for common settings or **Expert** to search the
+   [startup flags](https://iamwavecut.github.io/ninfer-all/docs/server-options.html).
+   Select an option label to edit its value. Use Shift+Enter between repeated
+   arguments. Reset an option to omit it from the command line. An explicit
+   value can match the default and still override a configuration file.
+4. Save the profile. Start the server and open **Diagnostics** for the log,
+   client URLs, request slots and GPU readings when available.
+   The launcher polls the child over HTTP once per second. A dash means that
+   there is no sample.
+5. The window close action offers to stop the server or keep it in the tray
+   when a tray is available. The launcher requests a graceful stop before
+   replacing a running server or a checkpoint it uses.
+
+The profile menu imports an INI or JSON launch configuration and exports INI.
+Use absolute paths. API keys and admin tokens are session values. Enter them
+again after loading a profile. They are omitted from the profile file and
+masked in the command preview. A process inspector can still see the child
+arguments.
+
+## Model components
+
+The launcher reads required tables and loop adapter links from the
+[model catalog](https://github.com/iamwavecut/ninfer-all/blob/master/scripts/model-catalog.txt).
+The [companion list](https://github.com/iamwavecut/ninfer-all/blob/master/desktop/companions.json)
+adds explicit drafter and LoRA associations. It does not infer a match from
+a similar file name. A DMTP target needs its MTP block. Check the
+[drafting requirements](https://iamwavecut.github.io/ninfer-all/docs/qwen4-drafting.html#dmtp-drafting)
+and the [adapter restrictions](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters)
+before combining components. The server validates the actual artifacts.
+You can also select local overlays, LoRAs, control vectors and grafts.
+
+## GPU measurements
+
+Stop GPU work before starting a measurement in **Diagnostics**. The launcher
+runs `ninfer-calibrate --device N --no-report` by default. To submit the
+[optional calibration report](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#optional-calibration-reports),
+select the report option and confirm that run. The utility handles submission.
+The launcher does not retain consent.
+
+## Preview limits
+
+The desktop build has no release channel or self-update package. It uses
+the server's release channel for the runtime only. The catalog can refresh
+independently. The extra companion associations ship with the application.
+Some validation and help text comes from the English server interface.
+The server makes the final decision about model-specific limits.
+Rollback after a failed restart requires the launcher to stay open.
+Do not interrupt file replacement. A process restart loses active requests.
+
+Run `ninfer-desktop --help` for diagnostic switches. Use a separate directory
+for window captures, for example
+`ninfer-desktop --data-dir build/ui-test --capture build/shots --language en --theme dark`.
+The capture checks rendering, scroll motion, the option menu and draft
+retention across a switch to software drawing. It does not start inference.

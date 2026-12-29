@@ -1,0 +1,93 @@
+#pragma once
+#include <nlohmann/json.hpp>
+#include <filesystem>
+#include <map>
+#include <vector>
+#include <string>
+#include <optional>
+#include <stdexcept>
+
+namespace desktop {
+namespace fs = std::filesystem;
+using Json   = nlohmann::json;
+using std::string;
+using Args    = std::map<string, string>;
+using Strings = std::vector<string>;
+
+inline string utf8(const fs::path& path) {
+    auto s = path.u8string();
+    return {s.begin(), s.end()};
+}
+
+inline fs::path path(const string& s) { return fs::path(std::u8string(s.begin(), s.end())); }
+
+inline bool secret(const string& k) { return k == "admin-token" || k == "api-key"; }
+
+inline string get(const Args& a, const string& k, string fallback = {}) {
+    auto it = a.find(k);
+    return it == a.end() ? fallback : it->second;
+}
+
+inline void require(bool test, const string& reason) {
+    if (!test) throw std::runtime_error(reason);
+}
+
+Strings split(const string&, char separator);
+
+struct Option {
+    string name, group, kind, base, help;
+
+    bool binary() const { return kind == "switch" || kind == "on|off" || kind == "off|on"; }
+
+    bool repeat() const;
+};
+
+struct Catalog {
+    std::map<string, Option> options;
+    Strings groups;
+    Json models, labels, routes, companions;
+    void setModels(Json);
+    Json item(const string&) const;
+    Json related(const Json&) const;
+    Json bundle(const Json&, const Strings&) const;
+    Catalog();
+};
+
+struct Profile {
+    string model;
+    Args values;
+    bool operator==(const Profile&) const = default;
+    Strings argv(const Catalog& schema, bool masked = false) const;
+    void import(const Catalog&, const fs::path&);
+    void export_to(const Catalog&, const fs::path&) const;
+    int lanes() const;
+    void replaceModel(string file);
+    void attach(const Catalog&, const Json&, const fs::path&);
+    Args effectiveNetwork(const Catalog&) const;
+    string limits(const Option&) const;
+};
+
+struct State {
+    fs::path root, server;
+    string active = "Default", theme = "system", language = "system", close = "ask";
+    bool hidden = false, daily = true;
+    Args digests;
+    std::map<string, Profile> profiles;
+    Profile draft;
+    explicit State(fs::path);
+    void save() const;
+    void store(const string& name);
+    void load(const string& name);
+
+    bool dirty() const {
+        auto copy = draft;
+        copy.values.erase("api-key");
+        copy.values.erase("admin-token");
+        return copy != profiles.at(active);
+    }
+};
+
+string endpoint(const Args&, bool stats = false);
+fs::path executable(const fs::path&);
+void atomic_write(const fs::path&, const string&);
+} // namespace desktop

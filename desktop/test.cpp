@@ -1,0 +1,299 @@
+#include "window.h"
+#include "process.h"
+#include "update.h"
+#include <cpp-httplib/httplib.h>
+#include <algorithm>
+#include <iostream>
+#include <fstream>
+using namespace desktop;
+
+namespace {
+void rejects(auto f) {
+    try {
+        f();
+    } catch (const std::exception&) { return; }
+    throw std::runtime_error("Expected failure");
+}
+
+int fixture(const Strings& args) {
+    if (args.at(0) == "--device") {
+        std::cout << "profile " << args.at(1) << " " << args.at(2) << std::endl;
+        return 0;
+    }
+    if (args.at(0) == "--version") {
+        std::cout << "ninfer-serve local fixture\n";
+        return 0;
+    }
+    require(args.at(0).ends_with("fixture.ninfer"), "Model argument split");
+    auto port = std::find(args.begin(), args.end(), "--port");
+    require(port != args.end() &&
+                std::find(args.begin(), args.end(), "--no-thinking") != args.end(),
+            "Missing arguments");
+    httplib::Server server;
+    server.Get("/health", [](auto&, httplib::Response& out) {
+        out.set_content(R"({"status":"ok","version":"fixture"})", "application/json");
+    });
+    server.Get("/file", [](const httplib::Request&, httplib::Response& out) {
+        out.set_content("abc", "application/octet-stream");
+    });
+    server.Get("/metrics", [](const httplib::Request&, httplib::Response& out) {
+        out.set_content("ninfer:gpu_memory_used_bytes{device=\"0\"} "
+                        "1073741824\nninfer:gpu_memory_total_bytes{device=\"0\"} "
+                        "8589934592\nninfer:gpu_utilization_percent{device=\"0\"} 37\n",
+                        "text/plain");
+    });
+    server.Get("/v1/load", [](const httplib::Request& req, httplib::Response& out) {
+        if (req.get_header_value("Authorization") != "Bearer test-only") {
+            out.status = 401;
+            return;
+        }
+        out.set_content(
+            R"({"object":"ninfer.load","model":"fixture","capacity":{"max_concurrency":8,"max_pending_requests":16},"requests":{"running":3,"waiting":2},"throughput_tokens_per_second":{"decode":42.25}})",
+            "application/json");
+    });
+    std::cout << "Serving test-only" << std::endl;
+    return server.listen("127.0.0.1", std::stoi(*++port)) ? 0 : 1;
+}
+
+void exercise(const fs::path& dir, const fs::path& self, const string& shots) {
+    require(newerRelease("ninfer-serve 2026-12-29.9+build", "2026-12-29.10") &&
+                !newerRelease("ninfer-serve 2026-12-29.11+build", "2026-12-29.9"),
+            "Release ordering");
+    Catalog catalog;
+    require(!catalog.models.empty() && !catalog.routes.empty(), "Missing catalog");
+    State state(dir);
+    auto& p     = state.draft;
+    p.model     = utf8(dir / "fixture.ninfer");
+    p.values    = {{"thinking", "off"}, {"no-ngram-table", "on"}, {"max-concurrency", "8"},
+                   {"port", "65535"},   {"api-key", "test-only"}, {"admin-token", "other-secret"}};
+    auto masked = p.argv(catalog, true);
+    for (auto k : {"--no-thinking", "--no-ngram-table", "<redacted>"})
+        require(std::count(masked.begin(), masked.end(), k) > 0, k);
+    require(std::find(masked.begin(), masked.end(), "test-only") == masked.end(),
+            "Secret in preview");
+    for (auto value : {"0", "65536", "1.5", "8080 "})
+        rejects([&] {
+            auto copy           = p;
+            copy.values["port"] = value;
+            copy.argv(catalog);
+        });
+    for (auto value : {"auto", "1", "64"}) {
+        auto copy                      = p;
+        copy.values["max-concurrency"] = value;
+        copy.argv(catalog);
+    }
+    rejects([&] {
+        auto copy                      = p;
+        copy.values["max-concurrency"] = "65";
+        copy.argv(catalog);
+    });
+    rejects([&] {
+        auto copy                  = p;
+        copy.values["ngram-table"] = "table";
+        copy.argv(catalog);
+    });
+    require(endpoint({{"host", "::"}, {"stats-port", "9100"}}, true) == "http://[::1]:9100",
+            "IPv6 URL");
+    state.theme    = "dark";
+    state.language = "ru";
+    state.server   = dir;
+    state.store("Local 1");
+    State loaded(dir);
+    require(!state.dirty() && loaded.theme == "dark" && loaded.language == "ru" &&
+                loaded.active == "Local 1" && loaded.server == dir,
+            "Preferences");
+    require(!loaded.draft.values.contains("api-key") &&
+                !loaded.draft.values.contains("admin-token"),
+            "Persisted credentials");
+    auto ini = dir / "config.ini";
+    p.export_to(catalog, ini);
+    Profile imported;
+    imported.import(catalog, ini);
+    require(imported == loaded.draft, "INI round trip");
+    atomic_write(dir / "options.json", R"({"port":9001,"thinking":false})");
+    imported.import(catalog, dir / "options.json");
+    require(imported.values.at("thinking") == "off" && imported.values.at("port") == "9001",
+            "JSON options");
+    Profile layered;
+    layered.values["config"] = utf8(dir / "options.json");
+    require(layered.effectiveNetwork(catalog).at("port") == "9001", "Config network");
+    layered.values["port"] = "9100";
+    require(layered.effectiveNetwork(catalog).at("port") == "9100", "Network precedence");
+    atomic_write(dir / "abc", "abc");
+    file_io(1, dir / "abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    rejects([&] { file_io(1, dir / "abc", string(64, '0')); });
+    std::ifstream catalog_file(CATALOG_FILE);
+    string text((std::istreambuf_iterator<char>(catalog_file)), {});
+    auto parsed = parse_catalog(text);
+    Catalog remote;
+    remote.setModels(std::move(parsed));
+    require(remote.models == catalog.models, "Catalog mismatch");
+    for (auto& [key, link] : catalog.companions.at("links").items()) {
+        for (auto& model : link.at("models")) {
+            auto base   = catalog.item(model);
+            auto bundle = catalog.bundle(base, {key});
+            Profile combo;
+            combo.attach(catalog, bundle, dir);
+            require(combo.values.contains(link.contains("spec") ? "draft-model" : "lora"),
+                    "Missing linked file");
+        }
+    }
+    auto base = catalog.item("qwen4-35b-a3b-ud-iq4_xs");
+    Profile combo;
+    combo.attach(catalog,
+                 catalog.bundle(base, {"looped-qwen4-35b-a3b", "qwen4-35b-a3b-dmtp",
+                                       "qwen4-35b-a3b-openuncensored"}),
+                 dir);
+    require(combo.values.contains("ngram-table") && combo.values.contains("loop-adapter") &&
+                combo.values.contains("lora") && combo.values.at("spec") == "dmtp",
+            "Overlay and table set");
+    combo.replaceModel("different.ninfer");
+    require(combo.values.empty(), "Stale file references");
+    rejects([&] { catalog.bundle(base, {"qwen38-27b-dspine"}); });
+    rejects([&] {
+        parse_catalog("foo|model|example/test|main|../foo.ninfer|1|" + string(64, 'a') +
+                      "|-|-|file");
+    });
+    auto stage = dir / ".ninfer-stage-test";
+    atomic_write(stage / "new", "v2");
+    atomic_write(dir / "original", "v1");
+    Replacement update(stage);
+    update.place(stage / "new", dir / "original");
+    require(in_use(Profile{utf8(dir / "original"), {}}, dir / "original") &&
+                !in_use(p, dir / "original"),
+            "Active checkpoint");
+    rejects([&] { update.place(stage / "missing", dir / "other"); });
+    update.undo();
+    string old;
+    std::ifstream(dir / "original") >> old;
+    require(old == "v1" && fs::exists(stage / "new"), "Failed rollback");
+    update.finish();
+    auto package = dir / "package";
+    atomic_write(executable(package), "abc");
+    atomic_write(package / "SHA256SUMS.txt",
+                 "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  " +
+                     utf8(executable(package).filename()) + "\n");
+    verify_package(package);
+    atomic_write(package / "user-file", "keep");
+    rejects([&] { verify_package(package); });
+    fs::copy_file(self, executable(dir));
+    require(check_server(dir) == "ninfer-serve local fixture", "Version query");
+    fs::copy_file(self, dir / ("ninfer-calibrate" + executable(dir).extension().string()));
+    Server calibration;
+    calibration.calibrate(dir, "2", false);
+    auto timeout = SDL_GetTicks() + 5000;
+    while (calibration.active() && SDL_GetTicks() < timeout) {
+        calibration.poll();
+        SDL_Delay(10);
+    }
+    require(!calibration.active() && calibration.log.find("profile 2 --no-report") != string::npos,
+            "Local-only calibration");
+    httplib::Server reserved;
+    auto port = reserved.bind_to_any_port("127.0.0.1");
+    require(port > 0, "Cannot reserve port");
+    p.values["port"] = std::to_string(port);
+    Server child;
+    rejects([&] { child.start(dir, catalog, p, "Local 1"); });
+    reserved.stop();
+    for (int round = 0; round < 2; round++) {
+        child.start(dir, catalog, p, "Local 1");
+        auto end = SDL_GetTicks() + 6000;
+        while (child.active() && child.sample.running < 0 && SDL_GetTicks() < end) {
+            child.poll();
+            SDL_Delay(10);
+        }
+        auto s = child.sample;
+        require(s.healthy && s.running == 3 && s.capacity == 8 && s.waiting == 2 && s.queue == 16 &&
+                    s.rate == 42.25,
+                "Load probe " + s.error + " " + child.log);
+        require(s.gpus.at("0").used == 1073741824 && s.gpus.at("0").total == 8589934592. &&
+                    s.gpus.at("0").utilization == 37,
+                "GPU telemetry");
+        require(child.log.find("Serving <redacted>") != string::npos, "Log masking");
+        if (!round) {
+            const string digest =
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+            atomic_write(dir / (".ninfer-" + digest + ".part"), "a");
+            fs::create_directory(stage);
+            Job job;
+            download(endpoint(p.values) + "/file", stage / "out", digest, 3, job);
+            require(job.bytes == 3 && fs::file_size(stage / "out") == 3, "Resume download");
+        }
+        require(child.name == "Local 1" && child.launch == p, "Launch snapshot");
+        child.stop();
+        require(!child.active(), "Child still alive");
+    }
+    if (!shots.empty()) {
+        require(SDL_InitSubSystem(SDL_INIT_VIDEO), SDL_GetError());
+        auto* window = SDL_CreateWindow("Launcher fixture", 1280, 864, 0);
+        require(window != nullptr, SDL_GetError());
+        {
+            App app(window, dir);
+            app.state.daily = false;
+            app.state.draft = p;
+            app.state.store("Local 1");
+            app.start();
+            auto until = SDL_GetTicks() + 5000;
+            while (SDL_GetTicks() < until && app.server.sample.running < 0) {
+                app.tick();
+                SDL_Delay(10);
+            }
+            require(app.server.sample.running == 3, "UI load did not arrive");
+            Display display(window, false);
+            auto shot = [&](string file) {
+                app.render(1280, 864);
+                require(display.present(app.scene, 1, shots + "/" + file + ".png"),
+                        "Cannot draw scenario");
+            };
+            shot("running");
+            app.nav(4);
+            shot("monitor");
+            auto part = catalog.item("qwen4-35b-a3b-openuncensored");
+            auto file = part[4].get<string>();
+            atomic_write(dir / "models" / path(file), "local fixture");
+            app.state.digests[file] = part[6];
+            require(!app.different(part), "False checkpoint notification");
+            app.state.digests[file] = "old";
+            require(app.different(part), "Missing checkpoint notification");
+            auto original     = app.server.launch;
+            app.expectedModel = app.server.sample.model;
+            app.monitor(std::make_shared<Replacement>(fs::path{}), dir, original, "Local 1");
+            app.deadline = 0;
+            app.tick();
+            require(!app.pending && app.server.active() && app.server.launch == original,
+                    "Health timeout recovery");
+            app.server.stop();
+        }
+        SDL_DestroyWindow(window);
+    }
+}
+} // namespace
+
+int main(int argc, char** argv) {
+    if (argc == 4 && string(argv[1]) == "unpack") {
+        fs::create_directories(path(argv[3]));
+        file_io(2, path(argv[2]), argv[3]);
+        return 0;
+    }
+    string shots;
+    if (argc == 3 && string(argv[1]) == "--window")
+        shots = argv[2];
+    else if (argc > 1)
+        return fixture(Strings(argv + 1, argv + argc));
+    if (!SDL_Init(0)) return 2;
+    auto dir =
+        fs::temp_directory_path() / path("NInfer проверка " + std::to_string(SDL_GetTicksNS()) +
+                                         " " + std::to_string(SDL_GetPerformanceCounter()));
+    try {
+        require(fs::create_directory(dir), "Cannot create test folder");
+        exercise(dir, fs::absolute(argv[0]), shots);
+        fs::remove_all(dir);
+        SDL_Quit();
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << "\n";
+        fs::remove_all(dir);
+        SDL_Quit();
+        return 1;
+    }
+}
