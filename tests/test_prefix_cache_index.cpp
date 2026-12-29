@@ -862,6 +862,25 @@ void test_shared_endpoint() {
     index.check_invariants();
 }
 
+void test_endpoint_tails() {
+    for (bool split : {false, true}) {
+        RecordingBackend backend;
+        PrefixCacheIndex index(small_config(0, 3), backend);
+        auto tokens = make_tokens(2 * kBlockTokens + 31, 1522);
+        const auto path = insert_sequence(index, backend, tokens);
+        const auto at = 2 * kBlockTokens + 10;
+        const auto base = publish_at(index, backend, path, tokens, at, SnapshotKind::Endpoint);
+        publish_at(index, backend, path, tokens, at + 5, SnapshotKind::Endpoint);
+        if (split) { tokens[at] += 1; }
+        publish_at(index, backend, path, tokens, at + 15, SnapshotKind::Endpoint);
+        index.release_path(path);
+        index.supersede(base, Supersession::Endpoint);
+        require(index.snapshot(base).superseded != split,
+                "only different partial tails protect the old endpoint");
+        index.check_invariants();
+    }
+}
+
 void test_unshared_boundary() {
     RecordingBackend backend;
     PrefixCacheIndex index(small_config(20, 4), backend);
@@ -1927,6 +1946,7 @@ int main() {
         test_unbacked_slot_values();
         test_refusals_age_owners();
         test_host_write_admission();
+        test_endpoint_tails();
         test_shared_endpoint();
         test_unshared_boundary();
         test_hits_expire();

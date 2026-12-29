@@ -399,6 +399,7 @@ public:
         explicit Anchor(std::uint32_t at) : position(at) {}
         std::uint32_t position;
         std::vector<std::weak_ptr<Vote>> branches;
+        std::uint64_t last_child = 0;
     };
     struct Vote {
         std::weak_ptr<Anchor> anchor;
@@ -751,14 +752,20 @@ public:
         }
         if (stable > first) { follow(lineage, image, stable); }
         image.anchor = std::make_shared<Anchor>(position);
+        std::shared_ptr<Anchor> parent;
         for (const auto& vote : lineage.votes) {
             if (auto at = vote->anchor.lock(); at && at->position < position) {
                 vote->used = demand_;
                 image.ancestors.push_back(vote);
+                if (!parent || parent->position < at->position) { parent = std::move(at); }
             }
         }
         lineage.votes.push_back(branch(image.anchor));
         image.last_used = ++clock_;
+        // The next sibling can arrive after this first child has retired. In the host
+        // pool break an LRU tie in favour of the immediate parent. A linear conversation
+        // does not refresh the whole chain or count this publication as a cache hit.
+        if (parent) { parent->last_child = ++clock_; }
         images_.push_back(std::move(image));
         ++publication_;
         return bytes - shared_bytes;
@@ -1394,11 +1401,16 @@ private:
         return active > 1 ? active - 1 : 0;
     }
 
-    [[nodiscard]] bool colder(const Image& a, const Image& b) const {
+    [[nodiscard]] bool colder(const Image& a, const Image& b, bool host = false) const {
         const auto left = forks(a), right = forks(b);
         if (left != right) { return left < right; }
         const auto x = heat(a), y = heat(b);
-        return x != y ? x < y : a.last_used < b.last_used;
+        if (x != y) { return x < y; }
+        const auto recent = [host](const Image& image) {
+            return host && image.anchor ? std::max(image.last_used, image.anchor->last_child)
+                                        : image.last_used;
+        };
+        return recent(a) < recent(b);
     }
 
     // Makes room for `bytes` more in host memory; false when the images that may go do not free
@@ -1430,7 +1442,7 @@ private:
             order.push_back(i);
         }
         std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-            return colder(images_[a], images_[b]);
+            return colder(images_[a], images_[b], /*host=*/true);
         });
         std::unordered_map<const std::byte*, long> owners;
         std::uint64_t available = host_budget_ - host_used_;

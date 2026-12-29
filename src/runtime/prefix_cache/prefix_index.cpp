@@ -276,7 +276,30 @@ bool PrefixCacheIndex::shared_below(const Snapshot& snapshot) const noexcept {
     }
     // A turn endpoint protects a split in its own next block. A later split
     // must not keep every obsolete endpoint along a long conversation.
-    if (snapshot.kind == SnapshotKind::Endpoint) { return false; }
+    if (snapshot.kind == SnapshotKind::Endpoint) {
+        // One or both continuations may end before a full child block exists. A
+        // shorter prefix of the same continuation does not make another branch.
+        std::span<const TokenId> longest;
+        if (chain != kNoId) { longest = nodes_[chain].tokens; }
+        const auto& anchored = snapshot.anchor == kNoId ? root_snapshots_
+                                                        : nodes_[snapshot.anchor].snapshots;
+        for (const auto i : anchored) {
+            const auto& other = snapshots_[i];
+            if (other.tail_len <= snapshot.tail_len ||
+                !std::equal(snapshot.tail.begin(), snapshot.tail.begin() + snapshot.tail_len,
+                            other.tail.begin())) {
+                continue;
+            }
+            const auto n = std::min<std::size_t>(longest.size(), other.tail_len);
+            if (n && !std::equal(longest.begin(), longest.begin() + n, other.tail.begin())) {
+                return true;
+            }
+            if (other.tail_len > longest.size()) {
+                longest = std::span<const TokenId>(other.tail.data(), other.tail_len);
+            }
+        }
+        return false;
+    }
     while (chain != kNoId) {
         const std::vector<std::uint32_t>& children = nodes_[chain].children;
         if (children.size() > 1) { return true; }

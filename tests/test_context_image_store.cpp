@@ -1171,6 +1171,22 @@ void check_conversation_tree() {
     const auto a = prompt(300);
     auto b = a;
     b[200] += 1;
+    {
+        // The second continuation is not known when the first ends. The next unrelated
+        // image needs one page. Losing the shared state now would force a full replay.
+        Store tight;
+        options.host_budget = 5 * kPage;
+        tight.configure(options, "tight", Chat::bytes, {});
+        Chat first{.pages = {1, 2, 3}, .lineage = {}};
+        Chat late{.pages = {1, 2, 4}, .lineage = {}};
+        check(first.save(tight, common, 200) && first.save(tight, a, 300) &&
+                  Chat{}.save(tight, prompt(50, 7), 50) && !tight.index(a, {}) &&
+                  late.load(tight, common, 200, first),
+              "the first cold leaf gives way before its recent parent");
+        check(late.save(tight, b, 300) == kPage + kPage / 2 &&
+                  Chat{}.load(tight, b, 300, late) && tight.host_used() == 5 * kPage,
+              "a late sibling pays only for its own tail after eviction");
+    }
     Chat chat{.pages = {1, 2, 3}, .lineage = {}};
     Chat sibling{.pages = {1, 2, 4}, .lineage = {}};
     check(chat.save(store, common, 200) == Chat::bytes(200), "publish common endpoint");

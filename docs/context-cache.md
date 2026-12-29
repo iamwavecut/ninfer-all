@@ -231,8 +231,8 @@ rendered tokens, media and execution settings must match through the point of re
   for both during the first read. See [shared pages](#shared-pages).
 
 The [Qwen3.5 hybrid cache](https://iamwavecut.github.io/ninfer-all/docs/maintainer/hybrid-prefix-cache-spec.html)
-indexes blocks of 64 tokens and sparse snapshots. An endpoint with two different next blocks
-stays eligible for reuse when either branch advances. The optional checkpoint catalog keeps
+indexes blocks of 64 tokens and sparse snapshots. When two continuations differ in the next
+block, even if they end inside it, the shared endpoint stays eligible for reuse. The optional checkpoint catalog keeps
 [endpoint anchors](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#--no-endpoint-anchors).
 
 The other families use [sequence images](#context-cache-of-the-other-families). For a long prompt
@@ -241,6 +241,11 @@ inside media, near another planned checkpoint, or without room for a full image 
 private state. Each extra state costs a copy, even if the chat never branches. A full tier can
 evict earlier states. A branch that finds none reads the prompt from the start. As with other
 cache hits, resuming a shorter prompt can change rounding and the generated text.
+
+Host eviction compares active branches, then recent hits, then recency. Saving a child refreshes
+its immediate parent just after the child. Thus a cold leaf can leave first while another request
+can still use the parent. A long conversation does not refresh every earlier turn this way.
+New cache demand ages the votes and halves the weight of older hits. Idle time does not.
 
 ### Shared pages
 
