@@ -90,6 +90,19 @@ independently of the interface language. The launcher saves each selection.
 Use **Restore system appearance** to follow the system theme and accent again.
 Press Escape to close a menu or return from Settings to the previous view.
 
+The launcher includes the Chinese and Japanese characters in its translations
+and the language menu. You can change the language while the window is open.
+Other characters in custom file names and server output can still require
+system fonts.
+
+If you change a translation, use Python 3.11 with `fonttools==4.69.1` to run
+`python3.11 desktop/fonts/subset.py`. If it reports missing characters, follow
+the source and checksum instructions in
+[subset.py](https://github.com/iamwavecut/ninfer-all/blob/master/desktop/fonts/subset.py).
+Run the script again with the directory of the two source fonts as its
+argument. Include the updated subsets with the translations. Ordinary builds
+use the checked-in subsets and do not require fonttools.
+
 On Linux, the launcher uses its own fonts for confirmation and error messages
 in a separate window. Press Escape to cancel. Enter selects Cancel until
 you move the selection with Tab or the arrow keys. Use the mouse wheel,

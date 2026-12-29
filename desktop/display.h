@@ -30,6 +30,7 @@ struct Scene {
     std::deque<std::string> strings;
     std::vector<Item> items;
     float top = 0, bottom = 65536;
+    bool japanese = false;
 
     void clip(float start = 0, float end = 65536) {
         top    = start;
@@ -88,6 +89,8 @@ class Display {
     int pw = 0, ph = 0;
     float scale = 0;
     bool first  = true;
+    bool cpuJapanese = false;
+    cui_font japaneseBody = -1, japaneseBold = -1;
 public:
     explicit Display(SDL_Window* window, bool allow_gpu);
     ~Display();

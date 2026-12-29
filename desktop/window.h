@@ -114,6 +114,7 @@ struct App {
     uint32_t fileEvent;
     explicit App(SDL_Window* win, fs::path folder, const string& languageOverride = {});
     ~App();
+    const string& interfaceLanguage() const { return state.language == "system" ? locale : state.language; }
     string t(const string&) const;
     string profileTitle(const string& key) const {return key=="Default"?t("Базовый"):key;}
     void theme();

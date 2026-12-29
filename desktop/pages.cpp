@@ -956,6 +956,7 @@ void App::render(float width, float height) {
     h = height;
     targets.clear();
     scene  = {};
+    scene.japanese = interfaceLanguage() == "ja";
     side   = 204;
     left   = side + 38;
     right  = w - 38;

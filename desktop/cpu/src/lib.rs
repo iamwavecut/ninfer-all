@@ -1,6 +1,8 @@
 use cpui_render::{Color, Font, FontKind, FontSet, FontSpec, FontStack, Rect, Renderer};
 use std::ffi::c_char;
 
+const CHINESE: &[u8] = include_bytes!("../../fonts/UI-SC.ttf");
+const JAPANESE: &[u8] = include_bytes!("../../fonts/UI-JP.ttf");
 const ICONS: &[u8] = include_bytes!(concat!(env!("CUI_FONTS"), "/Lucide-CUI.ttf"));
 const INTER: &[u8] = include_bytes!(concat!(env!("DESKTOP_FONTS"), "/Inter-Regular.ttf"));
 const STRONG: &[u8] = include_bytes!(concat!(env!("DESKTOP_FONTS"), "/Inter-SemiBold.ttf"));
@@ -10,6 +12,8 @@ pub extern "C" fn desktop_font(role: u8, size: &mut usize) -> *const u8 {
     let bytes = match role {
         1 => STRONG,
         2 => ICONS,
+        3 => CHINESE,
+        4 => JAPANESE,
         _ => INTER,
     };
     *size = bytes.len();
@@ -36,9 +40,20 @@ pub struct Item {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn cpu_create(width: f32, height: f32, scale: f32) -> *mut Renderer {
+pub extern "C" fn cpu_create(width: f32, height: f32, scale: f32, japanese: bool) -> *mut Renderer {
     let mut fonts = FontSet::default();
-    fonts.ui = vec![FontSpec::Bytes(INTER), FontSpec::Bytes(STRONG)];
+    // A shared code point can have different simplified Chinese and Japanese forms.
+    // Keep the other face accessible for the language picker.
+    let pair = if japanese {
+        fonts.cjk_language = Some("ja".into());
+        [JAPANESE, CHINESE]
+    } else {
+        [CHINESE, JAPANESE]
+    };
+    fonts.ui = [INTER, STRONG, pair[0], pair[1]]
+        .into_iter()
+        .map(FontSpec::Bytes)
+        .collect();
     fonts.add(FontStack::proportional(vec![FontSpec::Bytes(ICONS)]));
     match Renderer::offscreen_with(width, height, scale, Color::hex(0xffffff), &fonts) {
         Ok(renderer) => Box::into_raw(Box::new(renderer)),
