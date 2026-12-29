@@ -4,12 +4,12 @@
 // to construct, its destructor does not run. This member still wakes and joins
 // all the threads that started, while their queues and stop flag are alive.
 
+#include "core/thread_batch.h"
+
 #include <condition_variable>
 #include <cstddef>
 #include <mutex>
-#include <thread>
 #include <utility>
-#include <vector>
 
 namespace ninfer {
 
@@ -29,20 +29,19 @@ public:
 
     template<class Task>
     void start(Task&& task) {
-        threads_.emplace_back(std::forward<Task>(task));
+        threads_.start(std::forward<Task>(task));
     }
 
     // Some owners must drain their workers before publishing the final state.
     void stop() noexcept {
-        if (threads_.empty()) { return; }
+        if (threads_.size() == 0) { return; }
         {
             const std::lock_guard lock(mutex_);
             stopping_ = true;
         }
         ready_.notify_all();
         if (extra_) { extra_->notify_all(); }
-        for (auto& thread : threads_) { thread.join(); }
-        threads_.clear();
+        threads_.join();
     }
 
 private:
@@ -50,7 +49,7 @@ private:
     Flag& stopping_;
     std::condition_variable& ready_;
     std::condition_variable* extra_;
-    std::vector<std::thread> threads_;
+    ThreadBatch threads_;
 };
 
 } // namespace ninfer

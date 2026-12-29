@@ -1,5 +1,7 @@
 #include "core/disk_kv_bridge.h"
 
+#include "core/thread_batch.h"
+
 #include <algorithm>
 #include <filesystem>
 #include <stdexcept>
@@ -293,11 +295,11 @@ bool DiskKVBridge::restore_pages(std::span<const DiskKVIdentity> ids, DiskKVKind
         }
     };
     const std::size_t helpers = std::min(kReaders, ids.size()) - (ids.empty() ? 0 : 1);
-    std::vector<std::jthread> readers;
+    ThreadBatch readers;
     readers.reserve(helpers);
-    for (std::size_t i = 0; i < helpers; ++i) { readers.emplace_back(read); }
+    for (std::size_t i = 0; i < helpers; ++i) { readers.start(read); }
     read();
-    for (auto& reader : readers) { reader.join(); }
+    readers.join();
     std::lock_guard lock(stats_mutex_);
     if (intact.load()) {
         stats_.restores += ids.size();

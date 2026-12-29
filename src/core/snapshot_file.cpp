@@ -1,5 +1,7 @@
 #include "core/snapshot_file.h"
 
+#include "core/thread_batch.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -87,14 +89,14 @@ void for_each_block(std::size_t count, std::size_t threads,
             if (!failure) { failure = std::current_exception(); }
         }
     };
-    std::vector<std::jthread> helpers;
+    ThreadBatch helpers;
     try {
-        for (std::size_t i = 1; i < std::min(threads, count); ++i) { helpers.emplace_back(run); }
+        for (std::size_t i = 1; i < std::min(threads, count); ++i) { helpers.start(run); }
     } catch (const std::system_error&) {
         // With fewer threads the rest take more blocks.
     }
     run();
-    for (auto& helper : helpers) { helper.join(); }
+    helpers.join();
     if (failure) { std::rethrow_exception(failure); }
 }
 

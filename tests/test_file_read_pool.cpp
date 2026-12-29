@@ -1,4 +1,5 @@
 #include "core/file_read_pool.h"
+#include "core/thread_batch.h"
 #include "core/worker_group.h"
 
 #include <algorithm>
@@ -53,15 +54,31 @@ struct Fixture {
     }
 };
 
+struct Refused {
+    Refused() = default;
+    Refused(const Refused&) {
+        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+    }
+    void operator()() const {}
+};
+
+void partial_batch() {
+    int result = 0;
+    try {
+        ninfer::ThreadBatch batch;
+        batch.start([&] { result = 23; });
+        const Refused refused;
+        batch.start(refused);
+        throw std::runtime_error("second task unexpectedly started");
+    } catch (const std::system_error& error) {
+        require(error.code() == std::errc::resource_unavailable_try_again && result == 23,
+                "a partial batch lost a task or the startup error");
+    }
+}
+
 // A worker can fail to start after both the ordinary and extra readers have
 // gone to sleep. Throw while copying the next task, without exhausting the OS.
 void partial_start() {
-    struct Refused {
-        Refused() = default;
-        Refused(const Refused&) { throw std::system_error(std::make_error_code(
-            std::errc::resource_unavailable_try_again)); }
-        void operator()() const {}
-    };
     std::mutex mutex;
     std::condition_variable ready, more, changed;
     bool stop = false;
@@ -268,6 +285,7 @@ void run() {
 
 int main() {
     try {
+        partial_batch();
         partial_start();
         widening();
         run();
