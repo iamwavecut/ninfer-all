@@ -286,7 +286,8 @@ __global__ void tail_kernel(TailArgs a) {
 // (i, i + 64).
 constexpr int kD = 128;
 
-__global__ void qkv_post_kernel(QkvArgs a) {
+template <class Args>
+__global__ void qkv_post_kernel(Args a) {
     ninfer::pdl::arch_enter_glue();
     const int t      = blockIdx.x;
     const int head   = blockIdx.y;
@@ -317,12 +318,20 @@ __global__ void qkv_post_kernel(QkvArgs a) {
     const int sequence = a.sequences != nullptr ? a.sequences[t] : a.sequence;
     const int stored   = a.slots != nullptr ? a.slots[t] : a.positions[t];
     const int slot     = a.ring != 0 ? stored % a.ring : stored;
-    const std::int64_t at = std::int64_t(sequence) * a.seq_stride +
-                            std::int64_t(kh) * a.head_stride + std::int64_t(slot) * kD;
-    a.k_cache[at + i]        = __float2half(n0 * c - n1 * s);
-    a.k_cache[at + i + half] = __float2half(n1 * c + n0 * s);
-    a.v_cache[at + i]        = __float2half(v[i]);
-    a.v_cache[at + i + half] = __float2half(v[i + half]);
+    if constexpr (requires {
+                      a.k;
+                      a.v;
+                  }) {
+        ops::kv128::store_mxfp8_pair(a.k, sequence, kh, slot, i, n0 * c - n1 * s, n1 * c + n0 * s);
+        ops::kv128::store_mxfp8_pair(a.v, sequence, kh, slot, i, v[i], v[i + half]);
+    } else {
+        const std::int64_t at    = std::int64_t(sequence) * a.seq_stride +
+                                   std::int64_t(kh) * a.head_stride + std::int64_t(slot) * kD;
+        a.k_cache[at + i]        = __float2half(n0 * c - n1 * s);
+        a.k_cache[at + i + half] = __float2half(n1 * c + n0 * s);
+        a.v_cache[at + i]        = __float2half(v[i]);
+        a.v_cache[at + i + half] = __float2half(v[i + half]);
+    }
 }
 
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
@@ -777,7 +786,17 @@ void tail(const TailArgs& args, cudaStream_t stream) {
 void qkv_post(const QkvArgs& args, cudaStream_t stream) {
     if (args.tokens <= 0) { return; }
     const dim3 grid(args.tokens, args.query_heads + args.kv_heads, 1);
-    ninfer::pdl::launch_arch(grid, kD / 2, 0, stream, qkv_post_kernel, args);
+    ninfer::pdl::launch_arch(grid, kD / 2, 0, stream, qkv_post_kernel<QkvArgs>, args);
+    check_launch("qkv_post");
+}
+
+void qkv_post_mxfp8(const QkvArgs& args, const KvPlaneView& k, const KvPlaneView& v,
+                    cudaStream_t stream) {
+    if (args.tokens <= 0) { return; }
+    const dim3 grid(args.tokens, args.query_heads + args.kv_heads, 1);
+    ninfer::pdl::launch_arch(grid, kD / 2, 0, stream,
+                             qkv_post_kernel<ops::kv128::Mxfp8Post<QkvArgs>>,
+                             ops::kv128::Mxfp8Post<QkvArgs>{args, k, v});
     check_launch("qkv_post");
 }
 

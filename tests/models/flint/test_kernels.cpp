@@ -28,6 +28,7 @@
 //    and their weights untouched, a second stage's pass changing nothing) and q8_1 rows equal to
 //    ggml's quantization of the rows it leaves, F16 sums finite.
 
+#include "../../ops/kv_mxfp8_post.h"
 #include "core/device_buffer.h"
 #include "models/flint/kernels.h"
 
@@ -257,6 +258,13 @@ void qkv(bool rotate, int ring, const std::vector<int>& positions, std::mt19937&
     d_v.copy_to_host(vv.data(), cache * 2);
     double worst_q = 0.0, worst_k = 0.0;
     int wrong_v = 0;
+    if (!rotate && !ring) {
+        for (bool paged : {false, true}) {
+            report(
+                test::mxfp8_post(a, k::qkv_post_mxfp8, sequences, slots, at_slot, q, kk, vv, paged),
+                paged ? "paged MXFP8 QKV bytes" : "linear MXFP8 QKV bytes");
+        }
+    }
     // One head of `x` normalized with `gamma` and rotated at `position`: element i.
     const auto expect = [&](const float* x, const std::vector<float>& gamma, int position, int i) {
         double sum = 0.0;
@@ -1163,6 +1171,10 @@ int main() {
         attention({32, 4, 0, 0, 16, {3, 300}, 1, 10.0f}, rng);
 
         qkv(true, 768, {0, 1, 700, 4000, 4001}, rng);
+        {
+            std::mt19937 mx_rng(909);
+            qkv(false, 0, {63, 63, 64, 64, 147}, mx_rng, {}, 2);
+        }
         qkv(false, 0, {0, 1, 700, 4000, 4001}, rng);
         qkv(true, 768, {10, 10, 11, 11}, rng, {}, 2);
         // A branch pass: rows rotate at their branch positions and store at their own slots.
