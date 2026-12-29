@@ -1302,7 +1302,7 @@ __device__ __forceinline__ unsigned half2_bits(float x, float y) {
 // Two groups: one block a multiprocessor, three warps to each scheduler; its 34 KiB of shared
 // memory fits Turing's 64 KiB too. One group (Volta's small calls, far_attention): two blocks a
 // multiprocessor.
-template <int Group, int Groups, PlaneRead Read = PlaneRead::Common>
+template <int Group, int Groups, PlaneRead Read = PlaneRead::Common, bool Mxfp8 = false>
 __global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
     far_attention_kernel(AttentionArgs a) {
     static_assert(Groups == 1 || Groups == 2);
@@ -1342,15 +1342,20 @@ __global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
             const int p    = tile * kFarKeys + r;
             const int slot = a.ring != 0 ? p % a.ring : p;
             const KvPlaneView& plane = matrix == 0 ? a.k_plane : a.v_plane;
-            if (plane.coding != KvCoding::F16) {
+            if (Mxfp8 || plane.coding != KvCoding::F16) {
                 const std::int64_t codes_row =
                     kv_plane_offset(plane, sequence, kv_head, slot, plane.code_seq, plane.code_head,
                                     plane.code_row, plane.code_page);
                 const std::int64_t scales_row =
                     kv_plane_offset(plane, sequence, kv_head, slot, plane.scale_seq,
                                     plane.scale_head, plane.scale_row, plane.scale_page);
-                words[i] =
-                    plane_bits<Read>(plane, plane.codes + codes_row, plane.scales + scales_row, c);
+                const auto* codes = plane.codes + codes_row;
+                const auto* scales = plane.scales + scales_row;
+                if constexpr (Mxfp8) {
+                    words[i] = chunk_bits<KvCoding::Mxfp8>(codes, scales, c);
+                } else {
+                    words[i] = plane_bits<Read>(plane, codes, scales, c);
+                }
             } else {
                 const __half* cache = matrix == 0 ? a.k_cache : a.v_cache;
                 words[i] = *reinterpret_cast<const uint4*>(cache + base +
@@ -1368,8 +1373,12 @@ __global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
             const int r = rest / (kD / 8), c = rest % (kD / 8);
             const KvPlaneView& plane = matrix == 0 ? a.k_plane : a.v_plane;
             __half* to = matrix == 0 ? &k_s[buffer][r][c * 8] : &v_s[buffer][r][c * 8];
-            uint4 word =
-                plane.coding != KvCoding::F16 ? plane_decode<Read>(plane, words[i]) : words[i];
+            uint4 word;
+            if constexpr (Mxfp8) {
+                word = chunk_decode<KvCoding::Mxfp8>(words[i]);
+            } else {
+                word = plane.coding != KvCoding::F16 ? plane_decode<Read>(plane, words[i]) : words[i];
+            }
             if constexpr (Read != PlaneRead::Common) {
                 word = kv::restore_center(word, plane, sequence, kv_head, tile * kFarKeys + r, c);
             }
@@ -3547,6 +3556,17 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
             const dim3 grid(blocks_for(t, groups * kFarRows), unsigned(args.kv_heads));
             const unsigned threads = unsigned(64 * group * groups);
             const auto launch      = [&]<int Groups>() {
+                // Three query heads and two row groups leave 168 registers per thread. Keep the
+                // next tile's MXFP8 codes and scales out of the general decoder's live ranges.
+                if constexpr (Groups == 2) {
+                    if (group == 3 && args.k_plane.coding == KvCoding::Mxfp8 &&
+                        args.v_plane.coding == KvCoding::Mxfp8) {
+                        ninfer::pdl::launch_arch(grid, threads, 0, stream,
+                                                 far_attention_kernel<3, 2, PlaneRead::Common, true>,
+                                                 args);
+                        return;
+                    }
+                }
                 const auto kernel = select_kernel([&]<PlaneRead Read>() {
                     return group == 1   ? far_attention_kernel<1, Groups, Read>
                            : group == 2 ? far_attention_kernel<2, Groups, Read>

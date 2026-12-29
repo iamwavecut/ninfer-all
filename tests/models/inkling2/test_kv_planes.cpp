@@ -583,6 +583,13 @@ int main() {
             case_run(name, key, value, branches, 1, key_bound, value_bound, attention_bound, rng);
             case_run(name, key, value, far_chunk, 1, key_bound, value_bound, attention_bound, rng, true);
         }
+        // A full block and a tail shorter than one group. The last block must not
+        // read a second group's positions. Keep the two blocks' far ends distinct.
+        RowsCase tail = far_chunk;
+        for (int i = 40; i < 73; ++i) { tail.positions.push_back(1600 + i); }
+        std::mt19937 tail_rng(128);
+        case_run("mxfp8 tail", C::Mxfp8, C::Mxfp8, tail, 1, 4.0e-2, 4.0e-2, 2.5e-2, tail_rng,
+                 true);
         RowsCase prompt;
         prompt.chunk = true;
         for (int i = 0; i < 96; ++i) { prompt.positions.push_back(i); }

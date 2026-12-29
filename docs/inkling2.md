@@ -164,7 +164,9 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   multiprocessor: the groups share each tile's loads and decoding, and each computes only the keys
   of its own far field, so a row's bits do not depend on the other group; on Volta a call with
   fewer such blocks than multiprocessors (a 256-row scoring call) runs one group a block, two
-  blocks a multiprocessor. A plane's next tile waits in registers as its stored bits and is decoded
+  blocks a multiprocessor. With three query heads per KV head and two groups per block, a
+  dedicated MXFP8 reader decodes both planes without a format switch. A plane's next tile
+  waits in registers as its stored bits and is decoded
   as it enters shared memory, so its loads overlap the current tile's products. Every visit's
   prompt chunk then reads the nearer keys on tensor cores too (a full visit's rows starting from
   that state, a sliding-window visit's over its window), 32 rows to a block: each query enters the
