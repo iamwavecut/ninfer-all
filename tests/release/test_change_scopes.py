@@ -53,6 +53,12 @@ class ChangeScopesTest(unittest.TestCase):
                 result = SCOPES.classify([path])
                 self.assertTrue(result['native'] and result['changed'] and result['host'])
 
+    def test_catalog_metadata_only_checks_the_generated_export(self):
+        for name in ('catalog/models.json', 'scripts/catalog.py'):
+            result = SCOPES.classify([name])
+            self.assertTrue(result['release_tools'])
+            self.assertFalse(result['native'])
+
     def test_shipped_files_select_packaging(self):
         for path in ['docs/release-archive-linux.md', 'docs/release-archive-windows.md', 'LICENSE',
                      'configs/model.json', 'scripts/nvidia-application-profile.json', 'scripts/package-release.sh']:

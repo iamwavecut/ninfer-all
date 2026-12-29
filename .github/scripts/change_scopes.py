@@ -125,7 +125,7 @@ def classify(paths):
                              or path.startswith(('src/artifact/', 'include/ninfer/artifact')))
         result['docker'] |= path in ('Dockerfile', '.dockerignore', 'tests/test_docker_build_cache.sh', '.github/scripts/toolchain-image.sh')
         result['release_tools'] |= (path.startswith(('.github/scripts/', 'tests/release/'))
-                                   or path == 'scripts/check-nvcc-constexpr.py'
+                                   or path in ('scripts/check-nvcc-constexpr.py', 'scripts/catalog.py', 'catalog/models.json')
                                    or path in RUNTIME_INPUTS or path.startswith('.github/workflows/'))
     return result
 

@@ -12,6 +12,8 @@ on:
       - '.github/workflows/native-linux.yml'
       - '.github/workflows/linux-cache-bootstrap.yml'
       - 'scripts/check-nvcc-constexpr.py'
+      - 'catalog/models.json'
+      - 'scripts/catalog.py'
       - 'scripts/package-release.ps1'
       - 'scripts/package-linux-release.py'
       - 'scripts/release_archive.py'

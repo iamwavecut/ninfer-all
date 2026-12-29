@@ -33,3 +33,7 @@ tests/fixtures/** text eol=lf
 # The media fixtures are binary files that tests/test_media_decode.cpp decodes as they are.
 tests/fixtures/media/** binary -eol
 tests/fixtures/media/*.sh text eol=lf diff merge
+
+# The update index identifies these exact bytes on both platforms.
+/catalog/models.json text eol=lf
+/scripts/model-catalog.txt text eol=lf
