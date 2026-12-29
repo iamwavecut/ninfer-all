@@ -3,6 +3,7 @@
 #include <cui/cui.h>
 #include <cui/cui_render.h>
 #include <cstdint>
+#include <algorithm>
 #ifdef __linux__
 #    include <wayland-client.h>
 #endif
@@ -22,6 +23,8 @@ struct Item {
     float top, bottom;
     float blur = 0, offset = 0, opacity = 1;
 };
+
+float textWidth(const std::string& value, float size, bool bold = false);
 
 struct Scene {
     std::deque<std::string> strings;
@@ -48,6 +51,12 @@ struct Scene {
     void box(float x, float y, float w, float h, Ink color, float radius = 0) {
         if (w > 0 && h > 0)
             items.push_back({x, y, w, h, radius, color, nullptr, 0, false, false, top, bottom});
+    }
+
+    void endText(float left, float end, float y, const std::string& label, Ink color,
+                 float size = 13, bool bold = false) {
+        float x = std::max(left, end - textWidth(label, size, bold));
+        text(x, y, end - x + 2, label, color, size, bold);
     }
 
     void text(float x, float y, float w, std::string label, Ink color, float size = 14,

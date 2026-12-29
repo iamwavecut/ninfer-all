@@ -74,6 +74,19 @@ again after loading a profile. They are omitted from the profile file and
 masked in the command preview. A process inspector can still see the child
 arguments.
 
+## Window and preferences
+
+Open **Settings** to choose a language, theme or neutral accent. The system
+language and theme are the defaults. The number separators use the region
+independently of the interface language. The launcher saves each selection.
+Use **Restore system appearance** to follow the system theme and accent again.
+Press Escape to close a menu or return from Settings to the previous view.
+
+**About** shows the launcher version and the state of the local server.
+Select a version and press Ctrl+C to copy it. Open **License** to read the
+bundled Apache license offline. The project and contact links open in your
+default browser.
+
 ## Model components
 
 The launcher reads required tables and loop adapter links from the
@@ -107,5 +120,5 @@ Do not interrupt file replacement. A process restart loses active requests.
 Run `ninfer-desktop --help` for diagnostic switches. Use a separate directory
 for window captures, for example
 `ninfer-desktop --data-dir build/ui-test --capture build/shots --language en --theme dark`.
-The capture checks rendering, scroll motion, the option menu and draft
+The capture checks rendering during resize, scroll motion, the option menu and draft
 retention across a switch to software drawing. It does not start inference.

@@ -46,6 +46,12 @@ string joined(const Strings& args) {
 } // namespace
 
 void App::nav(int next) {
+    if (next == 6) {
+        openSheet(Sheet::Settings);
+        return;
+    }
+    if (sheet != Sheet::None) openSheet(Sheet::None);
+    selectedVersion.clear();
     baseModel.clear();
     extras.clear();
     page   = next;
@@ -63,10 +69,11 @@ void App::heading(const string& label) {
 
 void App::line(string label, string detail, string action, Action click, bool primary) {
     if (visible(63)) {
-        float bw = std::min(230.f, (right - left) * .36f);
+        float bw = std::clamp(textWidth(action, 13, true) + 32, 112.f, (right - left) * .45f);
         scene.box(left, y, right - left, 62, p.panel, 7);
-        scene.text(left + 16, y + 10, right - left - bw - 42, std::move(label), p.text, 14, true);
-        scene.text(left + 16, y + 33, right - left - bw - 42, std::move(detail), p.muted, 12);
+        scene.text(left + 16, y + (detail.empty() ? 22 : 10), right - left - bw - 42,
+                   std::move(label), p.text, 14, true);
+        scene.text(left + 16, y + 34, right - left - bw - 42, std::move(detail), p.muted, 12);
         if (click)
             button(right - bw - 14, y + 14, bw, std::move(action), std::move(click), primary);
         else {
@@ -112,9 +119,9 @@ void App::editor(const string& key) {
     editKey = key;
 }
 
-void App::row(const Option& o) {
+void App::row(const Option& o, bool first, bool last) {
     const bool full    = expert || page == 1;
-    const float height = full ? 76 : 61;
+    const float height = full ? 76 : 64;
     if (!visible(height)) {
         y += height + 1;
         return;
@@ -125,15 +132,14 @@ void App::row(const Option& o) {
     auto value   = get(values, k, o.base);
     if (secret(k)) value = changed ? "••••••" : "—";
     bool pinned    = changed && value == o.base;
-    const auto x   = right - 250;
+    const auto x   = right - 254;
     const auto mid = y + height / 2;
     bool over      = mx >= left && mx < right && my >= y && my < y + height && modal.empty() &&
                      menuItems.empty();
-    scene.box(left, y, right - left, height,
-              changed ? p.tint
-              : over  ? (dark() ? 0x2a3038 : 0xf9fbfe)
-                      : p.panel,
-              1);
+    auto fill      = changed ? p.tint : over ? (dark() ? 0x2a3038 : 0xf9fbfe) : p.panel;
+    scene.box(left, y, right - left, height, fill, first || last ? 9 : 0);
+    if (first && !last) scene.box(left, y + height - 9, right - left, 9, fill);
+    if (last && !first) scene.box(left, y, right - left, 9, fill);
     if (changed) scene.box(left, y + 9, 4, height - 18, p.accent, 2);
     auto name = t(displayName(k));
     scene.text(left + 17, y + 11, x - left - 24, name, changed ? p.link : p.text, 14, true);
@@ -168,15 +174,16 @@ void App::row(const Option& o) {
         string desc = t(help.at(k));
         float last  = x - std::min(176.f, std::max(120.f, (x - left) * .26f));
         scene.text(left + 17, y + 33, last - left - 24, desc, p.muted, 12);
-        scene.text(last, mid - 8, x - last - 6, original, p.muted, 12);
+        scene.endText(last, x - 18, mid - 8, original, p.muted, 12);
 
         hit(left, y, x - left, height, [this, k] { editor(k); });
     }
     if (o.binary() && (value == "on" || value == "off")) {
         bool on     = value == "on";
         auto change = [this, k, on] { state.draft.values[k] = on ? "off" : "on"; };
-        toggle(right - 151, mid - 12, on, change);
-        scene.text(right - 101, mid - 9, 54, t(on ? "Вкл." : "Выкл."), on ? p.link : p.text, 13,
+        toggle(right - 154, mid - 12, on, change);
+        hit(right - 103, mid - 18, 54, 36, change);
+        scene.text(right - 103, mid - 8, 54, t(on ? "Вкл." : "Выкл."), on ? p.link : p.text, 13,
                    true);
     } else if (o.kind == "flag") {
         auto toggleFlag = [this, k, changed] {
@@ -193,15 +200,15 @@ void App::row(const Option& o) {
             }
             args[k] = "on";
         };
-        if (!dark()) scene.box(x + 7, mid - 11, 22, 22, p.edge, 6);
-        scene.box(x + 8, mid - 10, 20, 20, changed ? p.accent : dark() ? p.raised : p.well, 5);
-        if (changed) scene.icon(x + 11, mid - 7, CUI_ICON_CHECK, p.onAccent, 15);
-        scene.text(x + 35, mid - 8, 166,
+
+        scene.box(x, mid - 10, 20, 20, changed ? p.accent : dark() ? 0x48515d : 0xd7dfe9, 5);
+        if (changed) scene.icon(x + 3, mid - 7, CUI_ICON_CHECK, p.onAccent, 15);
+        scene.text(x + 29, mid - 8, 173,
                    k == "no-ngram-table" ? t("Отключить при запуске") : "--" + k, p.text, 13);
         hit(x, y, 202, height, toggleFlag);
     } else if (o.kind == "auto|on|off" || o.binary()) {
         float bx = x + 3;
-        scene.box(x, mid - 18, 201, 36, p.well, 7);
+        scene.box(x, mid - 18, 202, 36, p.well, 7);
         for (string v : {"auto", "on", "off"}) {
             if (v == "auto" && o.binary()) continue;
             segment(
@@ -221,8 +228,8 @@ void App::row(const Option& o) {
         float fy  = mid - (hint ? 25 : 17);
         const bool automatic =
             full && o.kind.find("auto") != string::npos && o.kind.starts_with("N");
-        if (!dark()) scene.box(x - .5f, fy - .5f, 195, 35, p.edge, 5.5f);
-        scene.box(x, fy, 194, 34, p.well, 5);
+
+        scene.box(x, fy, 202, 34, p.well, 6);
         if (automatic) {
             scene.box(x, fy, 60, 34, value == "auto" ? p.accent : p.tint, 5);
             scene.text(x + 10, fy + 8, 47, t("Авто"), value == "auto" ? p.onAccent : p.link, 13,
@@ -230,13 +237,13 @@ void App::row(const Option& o) {
             hit(x, fy, 60, 34, [this, k] { state.draft.values[k] = "auto"; });
         }
         auto offset = automatic ? 70 : 11;
-        scene.text(x + offset, fy + 8, 169 - offset,
+        scene.text(x + offset, fy + 9, 176 - offset,
                    value == "auto" && automatic ? t("Своё значение…") : pretty(value),
                    value == "auto" && automatic ? p.muted : p.text, 13, true);
-        scene.icon(x + 171, fy + 10, CUI_ICON_CHEVRON_DOWN, p.muted, 13);
-        if (hint) { scene.text(x, fy + 38, 202, limits, p.muted, 11); }
+        scene.icon(x + 180, fy + 10, CUI_ICON_CHEVRON_DOWN, p.muted, 13);
+        if (hint) scene.endText(x, x + 202, fy + 38, limits, p.muted, 11);
         hit(
-            x + (automatic ? 61 : 0), fy, automatic ? 133 : 194, 34,
+            x + (automatic ? 61 : 0), fy, automatic ? 141 : 202, 34,
             [this, k, x, fy] {
                 editor(k);
                 if (choices.empty()) return;
@@ -337,9 +344,8 @@ void App::options() {
                     false, true);
             }
             y += 48;
-            float height = 62 * keys.size();
-            scene.shadow(left, y, right - left, height, 8, 3, 1, dark() ? .12f : .07f);
-            for (auto& k : keys) row(catalog.options.at(k));
+            for (size_t i = 0; i < keys.size(); ++i)
+                row(catalog.options.at(keys[i]), i == 0, i + 1 == keys.size());
         };
         section("Вычисления", CUI_ICON_CPU,
                 {"device", "max-context", "max-concurrency", "thinking", "vision"});
@@ -463,7 +469,8 @@ void App::options() {
             false, true);
     }
     y += 43;
-    for (auto& key : keys) row(catalog.options.at(key));
+    for (size_t i = 0; i < keys.size(); ++i)
+        row(catalog.options.at(keys[i]), i == 0, i + 1 == keys.size());
     left = start;
 }
 
@@ -536,70 +543,140 @@ void App::profiles() {
 }
 
 void App::settings() {
-    heading("Тема окна");
-    if (visible(40)) {
-        float x = left;
-        for (string mode : {"system", "dark", "light"}) {
-            button(
-                x, y, 154,
-                t(mode == "system" ? "Как в системе"
-                  : mode == "dark" ? "Тёмная"
-                                   : "Светлая"),
-                [this, mode] {
-                    state.theme = mode;
-                    theme();
-                    state.save();
-                },
-                state.theme == mode);
-            x += 162;
-        }
-    }
-    y += 48;
-    line(t("Язык приложения"), state.language == "system" ? locale : state.language,
-         state.language == "system" ? t("Как в системе") : state.language, [this] {
-             prompt(t("Язык приложения"), state.language, "OK",
-                    [this] {
-                        require(std::find(choices.begin(), choices.end(), input) != choices.end(),
-                                "Unknown language");
-                        state.language = input;
-                        theme();
-                        state.save();
-                        newTray();
-                    },
-                    {"system", "ru", "en", "de", "es", "fr", "pt", "zh", "ja"});
-         });
-    heading("Папка сервера");
-    line(version.empty() ? "ninfer-serve" : version, utf8(state.server), t("Подключить из папки…"),
-         [this] { choose(1); });
-    if (!state.server.empty())
-        line(t("Перенести сервер"), utf8(state.server), t("Перенести сервер…"), [this] {
+    const float width = right - left;
+    auto separator    = [&] {
+        y += 14;
+        scene.box(left, y, width, 1, p.back);
+        y += 16;
+    };
+    auto label = [&](const string& text) { scene.text(left, y, width, t(text), p.text, 14, true); };
+    auto select = [&](string key, float bw, string value, Strings labels,
+                      std::function<void(int)> set) {
+        float x   = right - bw;
+        bool over = hover(left, y, width, 38);
+        scene.text(left, y + 10, width - bw - 12, t(key), p.text, 14, true);
+        scene.box(x, y + 1, bw, 36, over ? p.tint : p.well, 6);
+        scene.text(x + 12, y + 10, bw - 40, value, p.text, 14);
+        scene.icon(right - 26, y + 11, CUI_ICON_CHEVRON_DOWN, p.muted, 15);
+        hit(
+            left, y, width, 38,
+            [this, x, bw, pos = y + 40, labels, set] { menu(x, pos, bw, labels, set); }, key);
+        y += 38;
+    };
+    static const Strings codes = {"system", "ru", "en", "de", "es", "fr", "pt", "zh", "ja"};
+    Strings languages          = {t("Как в системе"), "Русский",   "English", "Deutsch", "Español",
+                                  "Français",         "Português", "中文",    "日本語"};
+    auto code                  = [](const string& selected) {
+        auto it = std::find(codes.begin(), codes.end(), selected);
+        return it == codes.end() ? 0 : int(it - codes.begin());
+    };
+    languages[0] += " · " + languages[code(locale)];
+    select("Язык приложения", 272, languages[code(state.language)], languages, [this](int i) {
+        state.language = codes.at(i);
+        theme();
+        state.save();
+        newTray();
+    });
+    y += 12;
+    scene.box(left, y, width, 42, p.well, 6);
+    scene.text(left + 12, y + 13, width / 2, t("Форматы ОС") + "   ·   " + region, p.muted, 13,
+               true);
+    scene.endText(left + width / 2, right - 12, y + 13,
+                  number(12345) + decimal + "67   ·   " + number(1234567), p.muted);
+    y += 62;
+    auto radio = [&](float x, float bw, string text, bool active, Action choose) {
+        if (hover(x, y, bw, 34)) scene.box(x - 6, y, bw, 34, p.tint, 6);
+        scene.box(x, y + 9, 16, 16, active ? p.accent : p.muted, 8);
+        if (active)
+            scene.box(x + 5, y + 14, 6, 6, p.onAccent, 3);
+        else
+            scene.box(x + 1, y + 10, 14, 14, p.panel, 7);
+        scene.text(x + 24, y + 8, bw - 27, t(text), p.text, 14, active);
+        hit(x - 6, y, bw, 34, std::move(choose), text);
+    };
+    label("Тема окна");
+    scene.endText(left + 214, right, y + 1, t(dark() ? "Тёмная" : "Светлая"), p.muted);
+    y += 25;
+    auto mode = [&](float x, float bw, string text, string value) {
+        radio(x, bw, text, state.theme == value, [this, value] {
+            state.theme = value;
+            theme();
+            state.save();
+        });
+    };
+    mode(left, 186, "Как в системе", "system");
+    mode(left + 186, 152, "Светлая", "light");
+    mode(left + 338, width - 338, "Тёмная", "dark");
+    y += 44;
+    label("Акцентный цвет");
+    y += 24;
+    auto accent = [this](bool neutral) {
+        state.neutral = neutral;
+        theme();
+        state.save();
+    };
+    radio(left, 186, "Системный", !state.neutral, [accent] { accent(false); });
+    radio(left + 186, width - 186, "Без акцента", state.neutral, [accent] { accent(true); });
+    y += 34;
+    separator();
+    label("Папка сервера");
+    y += 24;
+    auto folder = state.server.empty() ? t("Сервер не настроен") : utf8(state.server);
+    scene.text(left, y, width, folder, p.muted, 13);
+    y += 26;
+    glyphButton(left, y, 237, CUI_ICON_FOLDER_OPEN, t("Подключить из папки…"),
+                [this] { choose(1); });
+    if (state.server.empty())
+        glyphButton(
+            left + 247, y, width - 247, CUI_ICON_DOWNLOAD, t("Установить сервер"),
+            [this] { nav(3); }, false, true);
+    else
+        glyphButton(left + 247, y, width - 247, CUI_ICON_MOVE, t("Перенести сервер…"), [this] {
             prompt(t("Перенести сервер"), "", t("Перенести сервер"),
                    [this] { install(path(input), true); });
         });
-    heading("Окно и системный трей");
-    line(t("Если сервер остановлен"), tray ? "" : "Tray unavailable",
-         t(state.close == "ask"    ? "Спрашивать"
-           : state.close == "tray" ? "Свернуть в трей"
-                                   : "Выйти из приложения"),
-         [this] {
-             state.close = state.close == "ask" ? "tray" : state.close == "tray" ? "exit" : "ask";
-             state.save();
-         });
+    y += 36;
+    separator();
+    label("Окно и системный трей");
+    y += 28;
     if (tray) {
-        if (visible(46)) {
-            scene.text(left, y + 8, right - left - 96, t("Запускать сразу в трее"), p.text);
-            toggle(right - 60, y + 4, state.hidden, [this] {
-                state.hidden = !state.hidden;
-                state.save();
-            });
-        }
-        y += 48;
+        Strings actions = {t("Спрашивать"), t("Свернуть в трей"), t("Выйти из приложения")};
+        select("Если сервер остановлен", 232,
+               actions[state.close == "ask"    ? 0
+                       : state.close == "tray" ? 1
+                                               : 2],
+               actions, [this](int i) {
+                   state.close = i == 0 ? "ask" : i == 1 ? "tray" : "exit";
+                   state.save();
+               });
+        y += 7;
+        Action hidden = [this] {
+            state.hidden = !state.hidden;
+            state.save();
+        };
+        toggle(left, y + 6, state.hidden, hidden);
+        scene.text(left + 54, y + 9, width - 54, t("Запускать сразу в трее"), p.text, 14);
+        hit(left + 52, y, width - 52, 36, hidden);
+        y += 42;
+    } else {
+        scene.text(left, y, width, t("Системный трей недоступен"), p.muted, 13);
+        y += 22;
     }
-    line(t("Проверка версий"), "GitHub Releases", t(state.daily ? "Раз в сутки" : "Только вручную"),
-         [this] {
-             state.daily = !state.daily;
-             state.save();
-         });
+    scene.text(left, y, width, t("При работающем сервере всегда спрашивать перед выходом."),
+               p.muted, 13);
+    y += 18;
+    separator();
+    auto daily = [this] {
+        state.daily = !state.daily;
+        state.save();
+        if (state.daily) nextCheck = 0;
+    };
+    scene.text(left, y, width - 60, t("Проверка версий"), p.text, 14, true);
+    scene.text(left, y + 23, width - 60, t(state.daily ? "Раз в сутки" : "Только вручную"), p.muted,
+               13);
+    hit(left, y, width - 48, 42, daily);
+    toggle(right - 42, y + 9, state.daily, daily);
+    y += 52;
 }
 
 void App::calibration() {
@@ -682,7 +759,15 @@ void App::diagnostic() {
     y += 110;
     heading("Клиенты");
     auto address = [&](string name, string value) {
-        line(std::move(name), value, t("Копировать URL"), [this, copy, value] {
+        if (visible(54)) {
+            const bool over = hover(left, y, right - left, 54);
+            scene.box(left, y, right - left, 53, over ? p.tint : p.panel, 4);
+            scene.text(left + 16, y + 8, right - left - 194, name, p.text, 14, true);
+            scene.text(left + 16, y + 28, right - left - 194, value, p.muted, 13);
+            scene.endText(right - 184, right - 46, y + 18, t("Копировать URL"), p.link, 13, true);
+            scene.icon(right - 34, y + 18, CUI_ICON_COPY, p.link, 16);
+        }
+        hit(left, y, right - left, 54, [this, copy, value] {
             auto begin = value.find('{'), end = value.find('}');
             if (begin == string::npos || end == string::npos) {
                 copy(value);
@@ -705,6 +790,7 @@ void App::diagnostic() {
                        copy(value.substr(0, begin) + id + value.substr(end + 1));
                    });
         });
+        y += 54;
     };
     address("OpenAI", root + "/v1");
     address("Anthropic", root);
@@ -717,21 +803,111 @@ void App::diagnostic() {
     }
 }
 
+void App::logo(float x, float pos, float height) {
+    // The three paths in site/logo.svg use a 47 × 24 view box after cropping.
+    const float unit = height / 24;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < height; ++j)
+            scene.box(x + (14 * i + 10) * unit - (j + .5f) * 10 / 24, pos + j, 9 * unit, 1,
+                      i == 2 ? 0x007d72 : 0x2059d7);
+}
+
 void App::about() {
-    heading("NInfer-all");
-    line(t("Лаунчер"), DESKTOP_VERSION, "GitHub",
-         [] { SDL_OpenURL("https://github.com/iamwavecut/ninfer-all"); });
-    line(t("Сервер"), server.sample.version.empty() ? version : server.sample.version,
-         t("Документация"), [] { SDL_OpenURL("https://iamwavecut.github.io/ninfer-all/docs/"); });
-    for (auto& [name, url] : std::map<string, string>{
-             {"WaveCut", "https://selit.ski/"},
-             {"Telegram", "https://t.me/WaveCut"},
-             {"LinkedIn", "https://www.linkedin.com/in/wavecut/"},
-             {"Contributors",
-              "https://github.com/iamwavecut/ninfer-all/blob/master/CONTRIBUTORS.md"},
-             {"Apache License 2.0",
-              "https://github.com/iamwavecut/ninfer-all/blob/master/LICENSE"}})
-        line(name, url, t("Открыть"), [link = url] { SDL_OpenURL(link.c_str()); });
+    const float span = right - left;
+    logo(left, y + 20, 40);
+    scene.text(left + 96, y + 8, span - 96, "NInfer-all", p.text, 30, true);
+    scene.text(left + 96, y + 50, span - 96, t("Локальный сервер для языковых моделей"), p.muted);
+    y += 92;
+    const string tag = release.is_object() ? release.value("tag_name", "") : "";
+    const bool newer = newerRelease(version, tag);
+    auto versionRow  = [&](const char* glyph, string title, string hint, string value, Ink color) {
+        float width   = std::min(span * .46f, textWidth(value, 14, true));
+        const float x = right - 20 - width;
+        scene.icon(left + 20, y + 18, glyph, p.link);
+        scene.text(left + 50, y + 17, 176, t(title), p.text, 14, true);
+        scene.endText(left + 234, std::min(right - 205, x - 28), y + 18, hint, color, 13, true);
+        if (!value.empty()) {
+            if (value == selectedVersion || hover(x - 6, y + 5, width + 14, 42))
+                scene.box(x - 6, y + 10, width + 12, 31, p.tint, 5);
+            scene.endText(x, right - 20, y + 17, value, p.text, 14, true);
+            hit(
+                x - 6, y + 5, width + 14, 42, [this, value] { selectedVersion = value; },
+                "version");
+        }
+        y += 52;
+    };
+    scene.box(left, y, span, 156, p.panel, 9);
+    versionRow(CUI_ICON_MONITOR, "Лаунчер", "", DESKTOP_VERSION, p.muted);
+    scene.box(left + 18, y, span - 36, 1, p.back);
+    string build = server.sample.version.empty() ? version : server.sample.version;
+    if (build.starts_with("ninfer-serve ")) build.erase(0, 13);
+    const bool live = server.active() && server.sample.healthy;
+    versionRow(CUI_ICON_SERVER, "Сервер",
+               t(live              ? "Запущен"
+                 : server.active() ? "Запускается"
+                 : version.empty() ? "Сервер не настроен"
+                                   : "Остановлен"),
+               build.empty() ? "—" : build, live ? p.green : p.muted);
+    const bool over = hover(left, y, span, 52);
+    scene.box(left, y, span, 52, over ? p.raised : p.tint, 8);
+    scene.box(left, y, span, 8, over ? p.raised : p.tint);
+    scene.icon(left + 20, y + 18, CUI_ICON_DOWNLOAD, p.link);
+    scene.text(left + 50, y + 17, span - 310,
+               prepared          ? t("Готово к установке")
+               : newer           ? t("Доступно обновление сервера") + " · " + tag
+               : version.empty() ? t("Установить сервер")
+                                 : t("Проверка версий"),
+               p.link, 14, true);
+    scene.endText(right - 265, right - 48, y + 18, t("Открыть обновления"), p.link, 13, true);
+    scene.icon(right - 35, y + 18, CUI_ICON_ARROW_RIGHT, p.link);
+    hit(left, y, span, 52, [this] { nav(3); }, "open-updates");
+    y += 80;
+    const float col   = std::floor((span - 22) / 2);
+    const float start = y;
+    auto section      = [&](float x, const string& title) {
+        y = start;
+        scene.text(x, y, col, t(title), p.text, 16, true);
+        y += 32;
+        scene.box(x, y, col, 208, p.panel, 9);
+    };
+    auto link = [&](float x, const char* icon, string label, string detail, string url) {
+        if (y > start + 32) scene.box(x + 18, y, col - 36, 1, p.back);
+        const bool over = hover(x, y, col, 52);
+        if (over) scene.box(x + 4, y + 3, col - 8, 46, p.tint, 6);
+        scene.icon(x + 20, y + 18, icon, p.link);
+        const float labelWidth = textWidth(label, 14, true);
+        scene.text(x + 50, y + 17, col - 96, label, over ? p.link : p.text, 14, true);
+        if (labelWidth + 114 + textWidth(detail, 13) <= col)
+            scene.endText(x + 60 + labelWidth, x + col - 49, y + 18, detail, p.muted);
+        scene.icon(x + col - 34, y + 18,
+                   url.empty() ? CUI_ICON_ARROW_RIGHT : CUI_ICON_ARROW_UP_RIGHT,
+                   over ? p.link : p.muted);
+        hit(
+            x, y, col, 52,
+            [this, url] {
+                if (url.empty())
+                    openSheet(Sheet::License);
+                else if (!SDL_OpenURL(url.c_str()))
+                    showError(SDL_GetError());
+            },
+            url.empty() ? "license" : url);
+        y += 52;
+    };
+    section(left, "Проект");
+    const string project = "https://github.com/iamwavecut/ninfer-all";
+    link(left, CUI_ICON_CODE, "GitHub", "iamwavecut/ninfer-all", project);
+    link(left, CUI_ICON_BOOKMARK, t("Документация"), "",
+         "https://iamwavecut.github.io/ninfer-all/docs/");
+    link(left, CUI_ICON_USERS, t("Участники проекта"), "",
+         project + "/blob/master/CONTRIBUTORS.md");
+    link(left, CUI_ICON_FILE_TEXT, t("Лицензия"), "Apache 2.0", "");
+    auto x = right - col;
+    section(x, "Автор и контакты");
+    link(x, CUI_ICON_GLOBE, "Valeriy Selitskiy", "selit.ski", "https://selit.ski/");
+    link(x, CUI_ICON_SEND, "Telegram", "@WaveCut", "https://t.me/WaveCut");
+    link(x, CUI_ICON_BRIEFCASE, "LinkedIn", "/in/wavecut", "https://www.linkedin.com/in/wavecut/");
+    link(x, CUI_ICON_CODE, "GitHub", "@iamwavecut", "https://github.com/iamwavecut");
+    y += 18;
 }
 
 void App::start() {
@@ -750,7 +926,7 @@ void App::dock() {
     auto& s     = server.sample;
     auto active = server.active();
     float base  = bottom + 8;
-    scene.box(side, base - 3, w - side, 3, dark() ? 0x121519 : 0xe9edf2);
+
     scene.box(side, base, w - side, h - base, p.panel);
     auto color = active ? (s.healthy ? p.green : p.warning) : p.muted;
     scene.box(left, base + 15, 38, 38, active ? p.tint : p.well, 12);
@@ -799,13 +975,15 @@ void App::dock() {
     if (active) {
         float width = (right - left - 63) / 4;
         auto bar    = [&](int i, string label, int count, int limit, Ink color) {
-            auto x = left + i * (width + 21);
-            scene.text(x, base + 73, width,
-                       label + "   " +
-                           (count < 0
-                                ? "—"
-                                : number(count) + (limit == 100 ? " %" : " / " + number(limit))),
-                       p.text, 13, true);
+            auto x               = left + i * (width + 21);
+            const string reading = count < 0
+                                       ? "—"
+                                       : number(count) + (limit == 100 && i == 1 && !s.gpus.empty()
+                                                              ? " %"
+                                                              : " / " + number(limit));
+            auto available       = width - textWidth(reading, 13, true) - 8;
+            scene.text(x, base + 73, available, label, p.muted, 13);
+            scene.endText(x, x + width, base + 73, reading, p.text, 13, true);
             scene.box(x, base + 100, width, 6, p.well, 3);
             if (limit > 0 && count > 0)
                 scene.box(x, base + 100, width * std::min(1.f, float(count) / limit), 6, color, 3);
@@ -827,10 +1005,11 @@ void App::dock() {
             bar(1, t("Очередь"), s.running < 0 ? -1 : s.waiting, s.queue, p.green);
         bar(2, "VRAM · MiB", total ? int(used / 1048576) : -1, int(total / 1048576),
             dark() ? 0x4abde4 : 0x0076a7);
-        scene.text(left + 3 * (width + 21), base + 73, width,
-                   t("Генерация") + "   " +
-                       (s.running < 0 ? "—" : std::to_string(int(std::round(s.rate))) + " tok/s"),
-                   p.text, 13, true);
+        auto rate =
+            s.running < 0 ? "—" : number(uint64_t(std::max(0., std::round(s.rate)))) + " tok/s";
+        scene.text(right - width, base + 73, width - textWidth(rate, 13, true) - 8, t("Генерация"),
+                   p.muted, 13);
+        scene.endText(right - width, right, base + 73, rate, p.text, 13, true);
         if (server.launch != state.draft)
             button(
                 left + 3 * (width + 21), base + 93, width, t("Нужен перезапуск"),
@@ -868,9 +1047,7 @@ void App::render(float width, float height) {
     scene.box(0, 0, w, h, p.back);
     scene.box(0, 0, side, h, p.side);
     scene.box(side - 1, 0, 1, h, p.edge);
-    for (int i = 0; i < 3; i++)
-        for (int j = 0; j < 20; j++)
-            scene.box(29 + i * 10 - j * .4f, 27 + j, 7, 1, i == 2 ? 0x007d72 : 0x2059d7);
+    logo(23, 27, 19);
     scene.text(67, 22, 131, "NInfer-all", p.text, 20, true);
     const char* icons[] = {CUI_ICON_SERVER,   CUI_ICON_GIT_BRANCH, CUI_ICON_PACKAGE,
                            CUI_ICON_DOWNLOAD, CUI_ICON_ACTIVITY,   CUI_ICON_FILE_TEXT,
@@ -886,8 +1063,7 @@ void App::render(float width, float height) {
         if (active) scene.box(10, pos + 8, 3, 22, p.accent, 2);
         scene.icon(23, pos + 11, icons[i], active ? p.link : p.muted, 16);
         scene.text(49, pos + 10, side - 63, t(title), active ? p.link : p.text, 13, active);
-        if (i == 3 && prepared)
-            scene.box(side - 30, pos + 15, 8, 8, p.accent, 4);
+        if (i == 3 && prepared) scene.box(side - 30, pos + 15, 8, 8, p.accent, 4);
         if (i == 1 && !state.draft.values.empty()) {
             scene.box(side - 43, pos + 9, 22, 20, p.tint, 6);
             scene.text(side - 38, pos + 11, 20, std::to_string(state.draft.values.size()), p.link,
@@ -952,7 +1128,8 @@ void App::render(float width, float height) {
                 expert);
         }
         if (launch) {
-            glyphButton(right - 208, 18, 208, CUI_ICON_SAVE, t("Сохранить профиль"), [this] {
+            scene.box(right - 208, 18, 208, 34, p.raised, 7);
+            glyphButton(right - 208, 18, 174, CUI_ICON_SAVE, t("Сохранить профиль"), [this] {
                 state.store(state.active);
                 toast(t("Профиль сохранён"));
             });
@@ -988,6 +1165,12 @@ void App::render(float width, float height) {
                 right - 200, 18, 200, CUI_ICON_SLIDERS_HORIZONTAL, t("К настройкам запуска"),
                 [this] { nav(0); }, false, true);
     }
+    if (page == 7)
+        glyphButton(
+            right - 200, 18, 200, CUI_ICON_SLIDERS_HORIZONTAL, t("К настройкам запуска"),
+            [this] { nav(0); }, false, true);
+    const float viewScroll = scroll;
+    if (sheet != Sheet::None) scroll = pageScroll;
     y      = top - scroll;
     inBody = true;
     scene.clip(top, bottom);
@@ -1010,9 +1193,6 @@ void App::render(float width, float height) {
     case 5:
         profiles();
         break;
-    case 6:
-        settings();
-        break;
     case 7:
         about();
         break;
@@ -1022,22 +1202,19 @@ void App::render(float width, float height) {
     }
     inBody = false;
     scene.clip();
-    max_scroll  = std::max(0.f, y + scroll - bottom);
+    max_scroll = std::max(0.f, y + scroll - bottom);
+    if (sheet == Sheet::None) scrollbar(w);
+    dock();
+    if (sheet != Sheet::None) {
+        scroll = viewScroll;
+        panel();
+    }
     destination = std::clamp(destination, 0.f, max_scroll);
-    if (scroll > max_scroll + 0.1f) {
+    if (scroll > max_scroll + .1f) {
         scroll = max_scroll;
         render(width, height);
         return;
     }
-    if (max_scroll > 0) {
-        auto track  = bottom - top;
-        thumbHeight = std::max(40.f, track * track / (max_scroll + track));
-        thumbTop    = top + (track - thumbHeight) * scroll / max_scroll;
-        bool over   = dragging || mx > w - 22;
-        scene.box(w - (over ? 13 : 9), thumbTop, over ? 9 : 5, thumbHeight, over ? p.link : p.muted,
-                  4);
-    }
-    dock();
     if (!notice.empty()) {
         raised(left, bottom - 41, right - left, 40, p.raised);
         scene.text(left + 12, bottom - 31, right - left - 24, notice, p.text, 13, true);

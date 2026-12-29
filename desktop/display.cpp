@@ -1,5 +1,6 @@
 #include "display.h"
 #include <stdexcept>
+#include <memory>
 #ifdef _WIN32
 #    include <windows.h>
 #endif
@@ -17,6 +18,24 @@ bool cocoa_pixels(void*, const void*, int, int);
 }
 
 namespace {
+cui_ctx* fontContext() {
+    cui_ctx_desc desc{};
+    desc.no_default_fonts = true;
+    auto* ui              = cui_create(&desc);
+    if (!ui) throw std::bad_alloc();
+    for (uint8_t role : {0, 1, 2}) {
+        size_t length = 0;
+        auto font     = desktop_font(role, &length);
+        cui_font_set_role(ui,
+                          role == 2 ? CUI_FONT_ICONS
+                          : role    ? CUI_FONT_MEDIUM
+                                    : CUI_FONT_BODY,
+                          cui_font_load_memory(ui, font, length, false));
+    }
+    cui_font_add_system_fallback(ui);
+    return ui;
+}
+
 void draw(cui_ctx* ui, cui_rect area, void* data) {
     const auto& scene = **static_cast<const Scene**>(data);
     for (const auto& item : scene.items) {
@@ -54,6 +73,14 @@ void save(const std::string& path, const void* pixels, int w, int h, SDL_PixelFo
 }
 } // namespace
 
+float textWidth(const std::string& value, float size, bool bold) {
+    // Layout and hit testing use the embedded fonts even on software-only hosts.
+    static const std::unique_ptr<cui_ctx, decltype(&cui_destroy)> fonts(fontContext(), cui_destroy);
+    return cui_measure_text(fonts.get(), bold ? CUI_FONT_MEDIUM : CUI_FONT_BODY, size,
+                            value.c_str(), static_cast<int>(value.size()))
+        .width;
+}
+
 Display::Display(SDL_Window* win, bool allow_gpu) : window(win) {
     if (!allow_gpu) return;
     const auto props = SDL_GetWindowProperties(win);
@@ -76,20 +103,7 @@ Display::Display(SDL_Window* win, bool allow_gpu) : window(win) {
         handle = &linux_window;
 #endif
     if (!handle) return;
-    cui_ctx_desc desc{};
-    desc.no_default_fonts = true;
-    ui                    = cui_create(&desc);
-    if (!ui) return;
-    for (uint8_t role : {0, 1, 2}) {
-        size_t length = 0;
-        auto font     = desktop_font(role, &length);
-        cui_font_set_role(ui,
-                          role == 2 ? CUI_FONT_ICONS
-                          : role    ? CUI_FONT_MEDIUM
-                                    : CUI_FONT_BODY,
-                          cui_font_load_memory(ui, font, length, false));
-    }
-    cui_font_add_system_fallback(ui);
+    ui  = fontContext();
     gpu = cui_gpu_create(handle, true);
     if (!gpu) {
         fallback();

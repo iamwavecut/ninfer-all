@@ -87,8 +87,7 @@ fs::path unpack(const fs::path& archive) {
 string App::amount(uint64_t bytes) const {
     const bool large = bytes >= 1073741824;
     auto tenths      = uint64_t(std::round(bytes * 10. / (large ? 1073741824. : 1048576.)));
-    return number(tenths / 10) + (language == 1 || language >= 6 ? "." : ",") +
-           std::to_string(tenths % 10) + (large ? " GiB" : " MiB");
+    return number(tenths / 10) + decimal + std::to_string(tenths % 10) + (large ? " GiB" : " MiB");
 }
 
 void App::check() {
@@ -519,25 +518,65 @@ void App::manage() {
              installing ? t("Проверка файлов") : amount(job.bytes) + " / " + amount(job.total),
              t(installing ? "Отмена" : "Отменить загрузку"), [this] { job.cancel = true; });
     if (task.valid()) return;
-    line(t("Папка сервера"), utf8(state.server), t("Подключить из папки…"), [this] { choose(1); });
-    string label = t(version.empty() ? "Установить сервер" : "Обновить сервер");
-    line(
-        version.empty() ? "ninfer-serve" : version,
-        release.empty() ? "GitHub Releases" : release.value("tag_name", ""), label,
-        [this, label] {
-            if (release.empty()) {
-                check();
-                toast(t("Проверка версий"));
-                return;
-            }
-            prompt(label, utf8(state.server.empty() ? state.root / "server" : state.server), label,
-                   [this] { install(path(input), false); });
-        },
-        true);
-    line(t("Проверка версий"), checking.valid() ? "…" : string(platform) + " · CUDA 12.9 / 13.4",
-         t("Проверить обновления"), [this] { check(); });
-    heading("Каталог моделей");
-    line(".ninfer", utf8(state.root / "models"), t("Каталог моделей"), [this] { nav(2); });
+    const auto width  = right - left;
+    const auto tag    = release.is_object() ? release.value("tag_name", "") : "";
+    const auto label  = t(version.empty() ? "Установить сервер" : "Обновить сервер");
+    const auto action = tag.empty() ? t("Проверить обновления") : label;
+    if (visible(84)) {
+        const auto bw = std::clamp(textWidth(action, 13, true) + 60, 184.f, width * .45f);
+        scene.box(left, y, width, 84, p.panel, 9);
+        scene.box(left + 18, y + 20, 44, 44, p.tint, 10);
+        scene.icon(left + 29, y + 31, CUI_ICON_SERVER, p.link, 22);
+        scene.text(left + 78, y + 19, width - bw - 116,
+                   version.empty() ? t("Сервер не настроен") : version, p.text, 16, true);
+        scene.text(left + 78, y + 47, width - bw - 116,
+                   string(platform) + "   ·   CUDA 12.9 / 13.4" +
+                       (tag.empty() ? "" : "   ·   " + tag),
+                   p.muted, 13);
+        if (checking.valid()) {
+            scene.endText(right - bw - 18, right - 18, y + 33, t("Проверка версий") + "…", p.link);
+        } else {
+            glyphButton(
+                right - bw - 18, y + 25, bw, tag.empty() ? CUI_ICON_REFRESH_CW : CUI_ICON_DOWNLOAD,
+                action,
+                [this, label, tag] {
+                    if (tag.empty()) {
+                        check();
+                        return;
+                    }
+                    prompt(label, utf8(state.server.empty() ? state.root / "server" : state.server),
+                           label, [this] { install(path(input), false); });
+                },
+                true);
+        }
+    }
+    y += 96;
+    auto location = [&](const char* glyph, string title, string detail, string action,
+                        Action click) {
+        if (visible(62)) {
+            const bool over = hover(left, y, width, 62);
+            scene.box(left, y, width, 61, over ? p.tint : p.panel, 6);
+            scene.icon(left + 18, y + 22, glyph, p.link, 17);
+            scene.text(left + 50, y + (detail.empty() ? 22 : 10), width - 312, title, p.text, 14,
+                       true);
+            scene.text(left + 50, y + 33, width - 312, detail, p.muted, 13);
+            scene.endText(right - 248, right - 46, y + 22, action, p.link, 13, true);
+            scene.icon(right - 32, y + 23, CUI_ICON_CHEVRON_RIGHT, p.link, 15);
+            hit(left, y, width, 61, std::move(click));
+        }
+        y += 62;
+    };
+    location(CUI_ICON_FOLDER_OPEN, t("Папка сервера"), utf8(state.server),
+             t("Подключить из папки…"), [this] { choose(1); });
+    location(CUI_ICON_PACKAGE, t("Каталог моделей"), utf8(state.root / "models"),
+             t("Открыть каталог"), [this] { nav(2); });
+    location(CUI_ICON_CLOCK, t("Проверка версий"),
+             t(state.daily ? "Раз в сутки" : "Только вручную"), t("Настройки"), [this] { nav(6); });
+    if (!tag.empty() && visible(48))
+        glyphButton(
+            right - 228, y + 8, 228, CUI_ICON_REFRESH_CW, t("Проверить обновления"),
+            [this] { check(); }, false, true);
+    y += 48;
 }
 
 void App::acquire(const Json& item) {

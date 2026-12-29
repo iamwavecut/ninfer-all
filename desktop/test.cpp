@@ -342,6 +342,61 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         "Cannot draw scenario");
             };
             shot("running");
+            auto target = [&](const string& id) {
+                for (auto& item : app.targets)
+                    if (item.id == id) return item;
+                throw std::runtime_error("Missing action: " + id);
+            };
+            auto click = [&](const string& id, bool releaseOutside = false) {
+                auto button = target(id);
+                const auto scale =
+                    SDL_GetWindowDisplayScale(window) / SDL_GetWindowPixelDensity(window);
+                SDL_Event e{};
+                e.type          = SDL_EVENT_MOUSE_BUTTON_DOWN;
+                e.button.button = SDL_BUTTON_LEFT;
+                e.button.x      = (button.x + 8) * scale;
+                e.button.y      = (button.y + button.h / 2) * scale;
+                app.event(e);
+                app.render(1280, 864);
+                e.type = SDL_EVENT_MOUSE_BUTTON_UP;
+                if (releaseOutside) e.button.x = 0;
+                app.event(e);
+                app.render(1280, 864);
+            };
+            auto key = [&](SDL_Keycode code) {
+                SDL_Event e{};
+                e.type    = SDL_EVENT_KEY_DOWN;
+                e.key.key = code;
+                app.event(e);
+                app.render(1280, 864);
+            };
+            app.nav(7);
+            shot("about-running");
+            click("license", true);
+            require(app.sheet == App::Sheet::None, "Drag outside activated a link");
+            click("license");
+            require(app.sheet == App::Sheet::License && app.max_scroll > 0, "Missing license");
+            key(SDLK_ESCAPE);
+            click("version");
+            require(app.selectedVersion == DESKTOP_VERSION, "Version selection");
+            app.nav(6);
+            app.render(1280, 864);
+            click("Язык приложения");
+            key(SDLK_TAB);
+            key(SDLK_DOWN);
+            key(SDLK_RETURN);
+            require(app.state.language == "ru" && app.menuItems.empty(), "Dropdown navigation");
+            click("Без акцента");
+            click("Светлая");
+            require(!app.dark() && State(dir).neutral, "Appearance not applied");
+            app.render(1020, 660);
+            require(app.max_scroll > 0, "Short settings sheet cannot scroll");
+            key(SDLK_ESCAPE);
+            require(app.page == 7 && app.sheet == App::Sheet::None && app.server.active() &&
+                        app.state.draft == p,
+                    "Lost context under settings");
+            click("open-updates");
+            require(app.page == 3, "About link missed");
             app.nav(4);
             shot("monitor");
             auto part = catalog.item("qwen4-35b-a3b-openuncensored");
