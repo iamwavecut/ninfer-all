@@ -3,6 +3,7 @@ import importlib.util
 import json
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SPEC = importlib.util.spec_from_file_location('catalog', ROOT / 'scripts/catalog.py')
@@ -45,6 +46,19 @@ class CatalogTest(unittest.TestCase):
                              ('id', self.rows[1]['id'].upper())]:
             with self.subTest(field=field), self.assertRaises(ValueError):
                 catalog.validate(dict(self.data, artifacts=[dict(row, **{field: value}), *self.rows[1:]]))
+
+    def test_external_pin_requires_explicit_promotion(self):
+        row = dict(self.rows[0], revision='1' * 40, verified_commit='1' * 40)
+        data = dict(artifacts=[row])
+        hub = dict(sha='2' * 40, siblings=[dict(rfilename=row['file'], size=row['bytes'],
+                                                lfs=dict(sha256=row['sha256']))])
+        with patch.object(catalog, 'fetch', return_value=hub) as fetch, patch('builtins.print'):
+            catalog.remote(data, None, False, latest=True)
+            fetch.assert_called_once_with((row['repo'], 'main'))
+            self.assertEqual(row['revision'], '1' * 40)
+            catalog.remote(data, row['id'], False, latest=True)
+            self.assertEqual(row['revision'], hub['sha'])
+            self.assertEqual(row['verified_commit'], hub['sha'])
 
     def test_links(self):
         for key, value in [('links', {'missing': {'models': ['invalid']}}),
