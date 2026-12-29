@@ -51,11 +51,19 @@ struct Spans {
     std::int64_t bytes[ExpertPrefetch::kMaxProjections];
 };
 
+// Never read. One word in the module keeps both kernels' loads live without allocating
+// memory when a graph first queries the device's L2 budget. Concurrent writers can coincide.
+__device__ unsigned read_sink;
+
+__device__ __forceinline__ void keep_reads(unsigned acc) {
+    if (acc == 0x9E3779B9u) { atomicExch(&read_sink, acc); }
+}
+
 // Each block lists the distinct experts, then the grid reads every listed expert's spans as
 // 16-byte words, kInFlight loads a thread at a time, through L2 only (ld.global.cg).
 __global__ void __launch_bounds__(kReadThreads)
     read_kernel(Spans s, int projections, int experts, const std::int32_t* __restrict__ ids,
-                int count, unsigned* __restrict__ sink) {
+                int count) {
     __shared__ const unsigned char* begin[kMaxIds * ExpertPrefetch::kMaxProjections];
     __shared__ std::int64_t words[kMaxIds * ExpertPrefetch::kMaxProjections + 1];
     __shared__ int spans;
@@ -109,8 +117,7 @@ __global__ void __launch_bounds__(kReadThreads)
 #pragma unroll
         for (int u = 0; u < kInFlight; ++u) { acc ^= v[u].x ^ v[u].y ^ v[u].z ^ v[u].w; }
     }
-    // A data-dependent store the compiler cannot prove dead keeps the loads.
-    if (acc == 0x9E3779B9u) { *sink = acc; }
+    keep_reads(acc);
 }
 
 constexpr int kAheadThreads = 128;
@@ -145,8 +152,7 @@ __device__ __forceinline__ unsigned ahead_read(const unsigned char* line, int se
 // the memory's request queue to the kernels that run beside it: four slowed a streaming read
 // beside it 2.8 times on an RTX 5090, one 1.4 times, at the same read-ahead rate.
 __global__ void __launch_bounds__(kAheadThreads)
-    read_ahead_kernel(AheadSpans s, int count, unsigned* turn, unsigned id,
-                      unsigned* __restrict__ sink) {
+    read_ahead_kernel(AheadSpans s, int count, unsigned* turn, unsigned id) {
     const std::int64_t step = std::int64_t(gridDim.x) * blockDim.x;
     const std::int64_t self = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     if (turn != nullptr && self == 0) { *turn = id; }
@@ -169,18 +175,15 @@ __global__ void __launch_bounds__(kAheadThreads)
             for (int r = 0; r < kAheadReads; ++r) { acc ^= ahead_read(s.data[i] + w * 128, r); }
         }
     }
-    // A data-dependent store the compiler cannot prove dead keeps the loads.
-    if (acc == 0x9E3779B9u) { *sink = acc; }
+    keep_reads(acc);
 }
 
 struct DeviceFacts {
     int multiprocessors = 0;
     int l2_bytes        = 0;
-    unsigned* sink      = nullptr;
 };
 
-// Per device: its multiprocessors, its L2 size and a word for read_kernel's sink, kept for the
-// process's life.
+// STQ can first query these attributes during graph capture, even with read-ahead disabled.
 const DeviceFacts& facts(int device) {
     static std::mutex mutex;
     static std::array<DeviceFacts, 64> table{};
@@ -189,17 +192,10 @@ const DeviceFacts& facts(int device) {
     }
     const std::lock_guard<std::mutex> lock(mutex);
     DeviceFacts& f = table[std::size_t(device)];
-    if (f.sink == nullptr) {
+    if (f.multiprocessors == 0) {
+        CUDA_CHECK(cudaDeviceGetAttribute(&f.l2_bytes, cudaDevAttrL2CacheSize, device));
         CUDA_CHECK(
             cudaDeviceGetAttribute(&f.multiprocessors, cudaDevAttrMultiProcessorCount, device));
-        CUDA_CHECK(cudaDeviceGetAttribute(&f.l2_bytes, cudaDevAttrL2CacheSize, device));
-        int current = 0;
-        CUDA_CHECK(cudaGetDevice(&current));
-        CUDA_CHECK(cudaSetDevice(device));
-        void* p = nullptr;
-        CUDA_CHECK(cudaMalloc(&p, 256));
-        CUDA_CHECK(cudaSetDevice(current));
-        f.sink = static_cast<unsigned*>(p);
     }
     return f;
 }
@@ -240,7 +236,7 @@ void moe_expert_prefetch(const ExpertPrefetch& args, cudaStream_t stream) {
     CUDA_CHECK(cudaGetDevice(&device));
     const DeviceFacts& f = facts(device);
     read_kernel<<<f.multiprocessors, kReadThreads, 0, stream>>>(s, args.projections, args.experts,
-                                                                args.ids, args.count, f.sink);
+                                                                args.ids, args.count);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -267,7 +263,7 @@ void weight_read_ahead(const WeightSpan* spans, int count, cudaStream_t stream, 
     CUDA_CHECK(cudaGetDevice(&device));
     const DeviceFacts& f = facts(device);
     const int blocks = std::max(1, (f.multiprocessors + kAheadGridShare - 1) / kAheadGridShare);
-    read_ahead_kernel<<<blocks, kAheadThreads, 0, stream>>>(s, n, turn, id & 63u, f.sink);
+    read_ahead_kernel<<<blocks, kAheadThreads, 0, stream>>>(s, n, turn, id & 63u);
     CUDA_CHECK(cudaGetLastError());
 }
 
