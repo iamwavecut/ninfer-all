@@ -9,7 +9,11 @@
 #include <set>
 #include <regex>
 #ifdef _WIN32
+#    include <winsock2.h>
+#    include <ws2tcpip.h>
 #    include <windows.h>
+#else
+#    include <arpa/inet.h>
 #endif
 
 namespace desktop {
@@ -34,7 +38,8 @@ Catalog::Catalog() {
     setModels(parse_catalog(all.at("catalog")));
     license = split(all.at("license"), '\n');
     labels  = std::move(all.at("labels"));
-    routes  = std::move(all.at("routes"));
+    for (auto& r : all.at("routes"))
+        routes.push_back({r.at(0), r.at(1), r.at(2), r.at(3), r.at(4), r.at(5)});
 }
 
 void Catalog::setModels(Json entries) {
@@ -546,8 +551,9 @@ void State::load(const string& name) {
 Args Profile::effectiveNetwork(const Catalog& schema) const {
     Args result;
     auto merge = [&](const Args& source) {
-        for (auto key : {"port", "stats-port", "host", "api-key", "admin-token", "models-dir",
-                         "models-preset"})
+        for (auto key :
+             {"port", "stats-port", "host", "api-key", "admin-token", "models-dir", "models-preset",
+              "model-suspend", "slot-save-path", "webui", "webui-mcp-proxy", "request-log-jsonl"})
             if (source.contains(key)) result[key] = source.at(key);
     };
     for (auto& file : split(get(values, "config"), '\n')) {
@@ -742,14 +748,115 @@ void Profile::export_to(const Catalog& schema, const fs::path& file) const {
     atomic_write(file, text.str());
 }
 
+bool Route::advertised(const Strings& index) const {
+    auto has = [&](const string& path) {
+        return std::find(index.begin(), index.end(), method + " " + path) != index.end();
+    };
+    if (has(pattern)) return true;
+    if (pattern == "/models/load" || pattern == "/models/unload" || pattern == "/models/sleep")
+        return has("/models/load|unload|sleep");
+    if (pattern.starts_with("/slots/") && has("/slots/{id}?action=save|restore|erase")) return true;
+    auto first = pattern.find('{'), last = pattern.find('}');
+    return first != string::npos && last != string::npos &&
+           has(pattern.substr(0, first) + "{id}" + pattern.substr(last + 1));
+}
+
+string routeUrl(const string& pattern, const string& id) {
+    auto begin = pattern.find('{'), end = pattern.find('}');
+    if (begin == string::npos) return pattern;
+    if (end == string::npos || id.find_first_not_of(" ") == string::npos || id == "." || id == "..")
+        return {};
+    auto key = pattern.substr(begin + 1, end - begin - 1);
+    if (key == "slot") {
+        uint32_t slot;
+        auto [p, ec] = std::from_chars(id.data(), id.data() + id.size(), slot);
+        if (ec != std::errc{} || p != id.data() + id.size()) return {};
+    }
+    if (key == "response" && id.find('/') != string::npos) return {};
+    string encoded;
+    constexpr char hex[] = "0123456789ABCDEF";
+    for (unsigned char c : id) {
+        if (c < 32 || c == 127) return {};
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '-' || c == '_' || c == '.' || c == '~')
+            encoded += char(c);
+        else {
+            encoded += '%';
+            encoded += hex[c >> 4];
+            encoded += hex[c & 15];
+        }
+    }
+    return pattern.substr(0, begin) + encoded + pattern.substr(end + 1);
+}
+
+string routeBlock(const Args& a, const string& condition) {
+    if (condition.empty() || condition == "stats") return {};
+    if (condition == "unsupported") return "Не поддерживается";
+    if (condition == "webui") return get(a, "webui", "on") == "off" ? "--no-webui" : "";
+    if (condition == "model-suspend") {
+        return get(a, "model-suspend") == "on" ? "" : "--model-suspend";
+    }
+    if (condition == "webui-mcp-proxy") return get(a, condition) == "on" ? "" : "--" + condition;
+    return get(a, condition).empty() ? "--" + condition : "";
+}
+
+string routePath(string path, bool doublePrefix) {
+    if (doublePrefix && path.starts_with("/v1/") && path.size() > 4) path = "/v1" + path;
+    return path;
+}
+
+namespace {
+int portNumber(const string& s, int low) {
+    int value;
+    auto [end, error] = std::from_chars(s.data(), s.data() + s.size(), value);
+    return error == std::errc{} && end == s.data() + s.size() && value >= low && value <= 65535
+               ? value
+               : -1;
+}
+
+string authority(const Args& a, bool stats, bool connect) {
+    auto host  = get(a, "host", "127.0.0.1");
+    auto port  = portNumber(get(a, "port", "8080"), 1);
+    auto extra = portNumber(get(a, "stats-port", "0"), 0);
+    if (host.empty() || host.size() > 253 || port < 0 || extra < 0 || port == extra) return {};
+    if (host.starts_with("[") && host.ends_with("]") && host.find(':') != string::npos)
+        host = host.substr(1, host.size() - 2);
+    constexpr auto safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._";
+    if (host.find(':') != string::npos) {
+        auto zone = host.find('%');
+        in6_addr ip{};
+        if (host.find('\0') != string::npos ||
+            inet_pton(AF_INET6, host.substr(0, zone).c_str(), &ip) != 1)
+            return {};
+        if (zone != string::npos) {
+            if (zone + 1 == host.size() || host.find_first_not_of(safe, zone + 1) != string::npos)
+                return {};
+            if (connect) host.replace(zone, 1, "%25");
+        }
+        if (IN6_IS_ADDR_UNSPECIFIED(&ip)) host = connect ? "::1" : "::";
+        host = "[" + host + "]";
+    } else {
+        if (host == "*") host = "0.0.0.0";
+        if (host.find_first_not_of(safe) != string::npos || host.starts_with(".") ||
+            host.find("..") != string::npos)
+            return {};
+        if (host.find_first_not_of("0123456789.") == string::npos) {
+            in_addr ip{};
+            if (inet_pton(AF_INET, host.c_str(), &ip) != 1) return {};
+        }
+        for (auto& part : split(host, '.'))
+            if (part.size() > 63 || part.starts_with("-") || part.ends_with("-")) return {};
+        if (connect && host == "0.0.0.0") host = "127.0.0.1";
+    }
+    return host + ":" + std::to_string(stats && extra ? extra : port);
+}
+} // namespace
+
+string listener(const Args& a, bool stats) { return authority(a, stats, false); }
+
 string endpoint(const Args& a, bool stats) {
-    auto host = get(a, "host", "127.0.0.1");
-    if (host == "0.0.0.0" || host == "*") host = "127.0.0.1";
-    if (host == "::" || host == "[::]") host = "::1";
-    if (!host.starts_with("[") && host.find(':') != string::npos) host = "[" + host + "]";
-    auto port = get(a, "port", "8080");
-    if (stats && get(a, "stats-port", "0") != "0") port = a.at("stats-port");
-    return "http://" + host + ":" + port;
+    auto addr = authority(a, stats, true);
+    return addr.empty() ? "" : "http://" + addr;
 }
 
 fs::path executable(const fs::path& root) {

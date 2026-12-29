@@ -5,11 +5,14 @@
 #include <atomic>
 
 namespace desktop {
+Strings requestEvents(const fs::path& file);
+
 struct Gpu {
     double utilization = -1, used = -1, total = -1;
 };
 
 struct Sample {
+    Strings advertised;
     std::map<string, Gpu> gpus;
     int running = -1, capacity = 0, waiting = 0, queue = 0;
     double rate = 0;

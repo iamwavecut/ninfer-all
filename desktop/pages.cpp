@@ -56,6 +56,12 @@ void App::nav(int next) {
     extras.clear();
     fromLibrary = false;
     page        = next;
+    if (next == 4) {
+        tab = Tab::Clients;
+        routeGroup.clear();
+        doublePrefix = statsPort = false;
+        nextInterfaces = nextPreview = nextLog = 0;
+    }
     scroll = destination = 0;
     focus                = -1;
     query.clear();
@@ -689,97 +695,6 @@ void App::calibration() {
     }
 }
 
-void App::diagnostic() {
-    auto& a     = server.active() ? server.network : state.draft.values;
-    string root = endpoint(a);
-    auto copy   = [this](const string& value) {
-        SDL_SetClipboardText(value.c_str());
-        toast(t("Скопировано"));
-    };
-    if (server.active()) {
-        const auto& sample = server.sample;
-        if (sample.running >= 0)
-            heading(t("Очередь") + "   " + number(sample.waiting) + " / " + number(sample.queue));
-        heading("GPU · VRAM");
-        for (auto& [id, gpu] : sample.gpus) {
-            if (visible(60)) {
-                const auto load =
-                    gpu.utilization < 0 ? "—" : std::to_string(int(gpu.utilization)) + " %";
-                const auto memory =
-                    gpu.used < 0 || gpu.total <= 0
-                        ? "—"
-                        : amount(uint64_t(gpu.used)) + " / " + amount(uint64_t(gpu.total));
-                scene.text(left, y, right - left,
-                           "GPU " + id + "    " + load + "     ·     VRAM    " + memory, p.text, 14,
-                           true);
-                scene.box(left, y + 29, right - left, 6, p.raised, 3);
-                if (gpu.used > 0 && gpu.total > 0)
-                    scene.box(left, y + 29, (right - left) * std::min(1., gpu.used / gpu.total), 6,
-                              p.accent, 3);
-            }
-            y += 60;
-        }
-        if (sample.gpus.empty()) heading("—");
-        if (!sample.error.empty()) heading(sample.error);
-    }
-    calibration();
-    heading("Журнал");
-    auto lines = split(server.log + "\n" + calibrator.log, '\n');
-    if (visible(105)) {
-        scene.box(left, y, right - left, 100, p.well, 7);
-        for (int i = 0; i < 4 && i < int(lines.size()); i++)
-            scene.text(left + 12, y + 10 + i * 20, right - left - 168,
-                       lines[std::max(0, int(lines.size()) - 4) + i], p.text, 12);
-        button(right - 150, y + 32, 135, t("Копировать"),
-               [this, copy] { copy(server.log + "\n" + calibrator.log); });
-    }
-    y += 110;
-    heading("Клиенты");
-    auto address = [&](string name, string value) {
-        if (visible(54)) {
-            const bool over = hover(left, y, right - left, 54);
-            scene.box(left, y, right - left, 53, over ? p.tint : p.panel, 4);
-            scene.text(left + 16, y + 8, right - left - 194, name, p.text, 14, true);
-            scene.text(left + 16, y + 28, right - left - 194, value, p.muted, 13);
-            scene.endText(right - 184, right - 46, y + 18, t("Копировать URL"), p.link, 13, true);
-            scene.icon(right - 34, y + 18, CUI_ICON_COPY, p.link, 16);
-        }
-        hit(left, y, right - left, 54, [this, copy, value] {
-            auto begin = value.find('{'), end = value.find('}');
-            if (begin == string::npos || end == string::npos) {
-                copy(value);
-                return;
-            }
-            prompt(value.substr(begin + 1, end - begin - 1), "", t("Копировать URL"),
-                   [this, copy, value, begin, end] {
-                       require(!input.empty(), "Enter an identifier");
-                       string id;
-                       constexpr char hex[] = "0123456789ABCDEF";
-                       for (unsigned char c : input) {
-                           if (std::isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~')
-                               id += char(c);
-                           else {
-                               id += '%';
-                               id += hex[c >> 4];
-                               id += hex[c & 15];
-                           }
-                       }
-                       copy(value.substr(0, begin) + id + value.substr(end + 1));
-                   });
-        });
-        y += 54;
-    };
-    address("OpenAI", root + "/v1");
-    address("Anthropic", root);
-    heading("Все маршруты");
-    for (auto& item : catalog.routes) {
-        string url = item[1], condition = item[2];
-        if (condition == "stats" && endpoint(a, true) != root)
-            address("Stats  ·  " + url, endpoint(a, true) + url);
-        address(item[0].get<string>() + "  " + url, root + url);
-    }
-}
-
 void App::logo(float x, float pos, float height) {
     // The three paths in site/logo.svg use a 47 × 24 view box after cropping.
     const float unit = height / 24;
@@ -927,11 +842,21 @@ void App::dock() {
                    time(seconds / 3600) + ":" + time(seconds / 60 % 60) + ":" + time(seconds % 60),
                    p.muted, 13, true);
     }
-    scene.text(left + 49, base + 36, right - left - (wide ? 565 : 403),
-               active            ? endpoint(server.network) + "   ·   " + server.name
-               : version.empty() ? "NInfer-all Runtime"
-                                 : endpoint(state.draft.values),
-               p.muted, 13);
+    auto address     = listener(network());
+    const float room = right - left - (wide ? 572 : 383);
+    auto api         = t("Адреса API");
+    float target     = std::min(room * .45f, textWidth(api, 13, true) + 28);
+    auto bind        = address.empty() ? t("Неверный адрес") : address;
+    if (active && textWidth(bind + "   ·   " + server.name, 13) < room - target - 8)
+        bind += "   ·   " + server.name;
+    bind = fit(bind, room - target - 8, 13);
+    scene.text(left + 49, base + 36, room - target, bind, p.muted, 13);
+    float apiX = left + 65 + textWidth(bind, 13);
+    scene.text(apiX, base + 36, target - 17, api, p.link, 13, true);
+    scene.icon(apiX + target - 18, base + 38, CUI_ICON_ARROW_RIGHT, p.link, 13);
+    hit(
+        apiX - 4, base + 31, target + 6, 30, [this] { diagnosticsTab(Tab::Clients); },
+        "api-addresses");
     if (active) {
         scene.box(right - 189, base + 16, 189, 36, dark() ? 0x493438 : 0xf9e4e6, 7);
         auto red = dark() ? 0xff9a9b : 0xaf2833;
@@ -943,7 +868,8 @@ void App::dock() {
             right - 189, base + 16, 189, version.empty() ? CUI_ICON_DOWNLOAD : CUI_ICON_PLAY,
             t(version.empty() ? "Установить сервер" : "Запустить сервер"), [this] { start(); },
             true);
-    glyphButton(right - 325, base + 16, 124, CUI_ICON_ACTIVITY, t("Монитор"), [this] { nav(4); });
+    glyphButton(right - 325, base + 16, 124, CUI_ICON_ACTIVITY, t("Монитор"),
+                [this] { diagnosticsTab(Tab::Monitor); });
     if (wide)
         glyphButton(right - 518, base + 16, 181, CUI_ICON_TERMINAL, t("Команда запуска"), [this] {
             prompt(t("Команда запуска"), joined(state.draft.argv(catalog, true)), t("Копировать"),
@@ -1151,7 +1077,7 @@ void App::render(float width, float height) {
         glyphButton(
             right - 203, 18, 203, CUI_ICON_ARROW_LEFT, t("В каталог"), [this] { backToLibrary(); },
             false, true);
-    if (page == 7)
+    if (page == 7 || page == 4)
         glyphButton(
             right - 200, 18, 200, CUI_ICON_SLIDERS_HORIZONTAL, t("К настройкам запуска"),
             [this] { nav(0); }, false, true);

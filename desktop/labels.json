@@ -2230,5 +2230,518 @@
     "Conflito",
     "冲突",
     "競合"
+  ],
+  "ID модели": [
+    "Model ID",
+    "Modell-ID",
+    "ID del modelo",
+    "ID du modèle",
+    "ID do modelo",
+    "模型 ID",
+    "モデル ID"
+  ],
+  "ID ответа": [
+    "Response ID",
+    "Antwort-ID",
+    "ID de respuesta",
+    "ID de réponse",
+    "ID da resposta",
+    "响应 ID",
+    "応答 ID"
+  ],
+  "ID слота": [
+    "Slot ID",
+    "Slot-ID",
+    "ID de ranura",
+    "ID du slot",
+    "ID do slot",
+    "槽位 ID",
+    "スロット ID"
+  ],
+  "Адреса API": [
+    "API URLs",
+    "API-URLs",
+    "URLs API",
+    "URL API",
+    "URLs API",
+    "API 地址",
+    "API URL"
+  ],
+  "Базовый URL клиента": [
+    "Client base URL",
+    "Basis-URL des Clients",
+    "URL base del cliente",
+    "URL de base du client",
+    "URL base do cliente",
+    "客户端基础 URL",
+    "クライアントのベース URL"
+  ],
+  "Введите корректный ID": [
+    "Enter a valid ID",
+    "Gültige ID eingeben",
+    "Escribe un ID válido",
+    "Saisir un ID valide",
+    "Insira um ID válido",
+    "请输入有效 ID",
+    "有効な ID を入力してください"
+  ],
+  "Возобновить": [
+    "Resume",
+    "Fortsetzen",
+    "Reanudar",
+    "Reprendre",
+    "Retomar",
+    "恢复",
+    "再開"
+  ],
+  "Восстановить слот": [
+    "Restore slot",
+    "Slot laden",
+    "Restaurar ranura",
+    "Restaurer le slot",
+    "Restaurar slot",
+    "恢复槽位",
+    "スロット復元"
+  ],
+  "Все группы": [
+    "All groups",
+    "Alle Gruppen",
+    "Todos los grupos",
+    "Tous les groupes",
+    "Todos os grupos",
+    "所有分组",
+    "すべてのグループ"
+  ],
+  "Входные данные": [
+    "Input items",
+    "Eingaben",
+    "Entradas",
+    "Entrées",
+    "Entradas",
+    "输入项",
+    "入力項目"
+  ],
+  "Выгрузить модель": [
+    "Unload model",
+    "Modell entladen",
+    "Liberar modelo",
+    "Décharger le modèle",
+    "Descarregar modelo",
+    "卸载模型",
+    "モデルを解放"
+  ],
+  "Готовность": [
+    "Health",
+    "Status",
+    "Estado",
+    "État",
+    "Estado",
+    "健康状态",
+    "稼働状況"
+  ],
+  "Ещё интерфейсы…": [
+    "More interfaces…",
+    "Weitere Schnittstellen…",
+    "Más interfaces…",
+    "Autres interfaces…",
+    "Mais interfaces…",
+    "更多接口…",
+    "他のインターフェース…"
+  ],
+  "Журнал запросов": [
+    "Request log",
+    "Anfrageprotokoll",
+    "Registro de solicitudes",
+    "Journal des requêtes",
+    "Registro de solicitações",
+    "请求日志",
+    "リクエストログ"
+  ],
+  "Журнал сервера": [
+    "Server log",
+    "Serverprotokoll",
+    "Registro del servidor",
+    "Journal du serveur",
+    "Registro do servidor",
+    "服务器日志",
+    "サーバーログ"
+  ],
+  "Загрузить модель": [
+    "Load model",
+    "Modell laden",
+    "Cargar modelo",
+    "Charger le modèle",
+    "Carregar modelo",
+    "加载模型",
+    "モデルを読み込む"
+  ],
+  "Индекс API": [
+    "API index",
+    "API-Index",
+    "Índice de API",
+    "Index API",
+    "Índice da API",
+    "API 索引",
+    "API 一覧"
+  ],
+  "Копировать базовый URL": [
+    "Copy base URL",
+    "Basis-URL kopieren",
+    "Copiar URL base",
+    "Copier l’URL de base",
+    "Copiar URL base",
+    "复制基础 URL",
+    "ベース URL をコピー"
+  ],
+  "Кэш": [
+    "Cache",
+    "Cache",
+    "Caché",
+    "Cache",
+    "Cache",
+    "缓存",
+    "キャッシュ"
+  ],
+  "Метод, путь или название API": [
+    "Method, path or API name",
+    "Methode, Pfad oder API",
+    "Método, ruta o API",
+    "Méthode, chemin ou API",
+    "Método, caminho ou API",
+    "方法、路径或 API 名称",
+    "メソッド、パス、API 名"
+  ],
+  "Нагрузка": [
+    "Load",
+    "Auslastung",
+    "Carga",
+    "Charge",
+    "Carga",
+    "负载",
+    "負荷"
+  ],
+  "Найти": [
+    "Search",
+    "Suchen",
+    "Buscar",
+    "Rechercher",
+    "Buscar",
+    "搜索",
+    "検索"
+  ],
+  "Найти модель": [
+    "Find model",
+    "Modell suchen",
+    "Buscar modelo",
+    "Trouver le modèle",
+    "Buscar modelo",
+    "查找模型",
+    "モデル検索"
+  ],
+  "Настроить журнал": [
+    "Configure log",
+    "Protokoll einrichten",
+    "Configurar registro",
+    "Configurer le journal",
+    "Configurar registro",
+    "配置日志",
+    "ログ設定"
+  ],
+  "Не поддерживается": [
+    "Unsupported",
+    "Nicht unterstützt",
+    "No compatible",
+    "Non pris en charge",
+    "Não compatível",
+    "不支持",
+    "未対応"
+  ],
+  "Не подтверждено": [
+    "Unconfirmed",
+    "Unbestätigt",
+    "Sin confirmar",
+    "Non confirmé",
+    "Não confirmado",
+    "未确认",
+    "未確認"
+  ],
+  "Неверный адрес": [
+    "Invalid address",
+    "Ungültige Adresse",
+    "Dirección no válida",
+    "Adresse non valide",
+    "Endereço inválido",
+    "地址无效",
+    "無効なアドレス"
+  ],
+  "Ничего не найдено": [
+    "No results",
+    "Keine Treffer",
+    "Sin resultados",
+    "Aucun résultat",
+    "Nenhum resultado",
+    "没有结果",
+    "該当なし"
+  ],
+  "Нужен ключ API": [
+    "API key required",
+    "API-Schlüssel nötig",
+    "Se requiere clave API",
+    "Clé API requise",
+    "Chave de API necessária",
+    "需要 API 密钥",
+    "API キーが必要"
+  ],
+  "Очистить кэш": [
+    "Clear cache",
+    "Cache leeren",
+    "Borrar caché",
+    "Vider le cache",
+    "Limpar cache",
+    "清空缓存",
+    "キャッシュを消去"
+  ],
+  "Очистить слот": [
+    "Erase slot",
+    "Slot leeren",
+    "Borrar ranura",
+    "Effacer le slot",
+    "Limpar slot",
+    "清空槽位",
+    "スロットを消去"
+  ],
+  "Параметры запущенного сервера": [
+    "Running server arguments",
+    "Aktive Serverparameter",
+    "Parámetros del servidor en ejecución",
+    "Paramètres du serveur actif",
+    "Parâmetros do servidor ativo",
+    "运行中的服务器参数",
+    "実行中のサーバー引数"
+  ],
+  "Подсчёт токенов": [
+    "Count tokens",
+    "Tokens zählen",
+    "Contar tokens",
+    "Compter les tokens",
+    "Contar tokens",
+    "令牌计数",
+    "トークン数"
+  ],
+  "Полный URL запроса": [
+    "Full request URL",
+    "Vollständige Anfrage-URL",
+    "URL completa de solicitud",
+    "URL complète de la requête",
+    "URL completa da solicitação",
+    "完整请求 URL",
+    "リクエスト URL"
+  ],
+  "Получить ответ": [
+    "Get response",
+    "Antwort abrufen",
+    "Obtener respuesta",
+    "Obtenir la réponse",
+    "Obter resposta",
+    "获取响应",
+    "応答を取得"
+  ],
+  "Последние события": [
+    "Recent events",
+    "Letzte Ereignisse",
+    "Últimos eventos",
+    "Événements récents",
+    "Eventos recentes",
+    "最近事件",
+    "最近のイベント"
+  ],
+  "Предпросмотр": [
+    "Preview",
+    "Vorschau",
+    "Vista previa",
+    "Aperçu",
+    "Prévia",
+    "预览",
+    "プレビュー"
+  ],
+  "Приостановить": [
+    "Suspend",
+    "Anhalten",
+    "Suspender",
+    "Suspendre",
+    "Suspender",
+    "暂停",
+    "一時停止"
+  ],
+  "Проверьте параметры запуска": [
+    "Check startup settings",
+    "Startparameter prüfen",
+    "Revisa los ajustes de inicio",
+    "Vérifier les paramètres de démarrage",
+    "Confira os parâmetros de início",
+    "检查启动参数",
+    "起動設定を確認してください"
+  ],
+  "Режим сна": [
+    "Sleep",
+    "Ruhezustand",
+    "Reposo",
+    "Veille",
+    "Suspender",
+    "休眠",
+    "スリープ"
+  ],
+  "Свойства": [
+    "Properties",
+    "Eigenschaften",
+    "Propiedades",
+    "Propriétés",
+    "Propriedades",
+    "属性",
+    "プロパティ"
+  ],
+  "Слоты": [
+    "Slots",
+    "Slots",
+    "Ranuras",
+    "Slots",
+    "Slots",
+    "槽位",
+    "スロット"
+  ],
+  "Слушает": [
+    "Listening on",
+    "Gebunden an",
+    "Escucha en",
+    "Écoute sur",
+    "Escutando em",
+    "监听",
+    "待ち受け"
+  ],
+  "События SSE": [
+    "SSE events",
+    "SSE-Ereignisse",
+    "Eventos SSE",
+    "Événements SSE",
+    "Eventos SSE",
+    "SSE 事件",
+    "SSE イベント"
+  ],
+  "Состояние модели": [
+    "Model state",
+    "Modellstatus",
+    "Estado del modelo",
+    "État du modèle",
+    "Estado do modelo",
+    "模型状态",
+    "モデル状態"
+  ],
+  "Сохранить слот": [
+    "Save slot",
+    "Slot speichern",
+    "Guardar ranura",
+    "Enregistrer le slot",
+    "Salvar slot",
+    "保存槽位",
+    "スロットを保存"
+  ],
+  "Статистика": [
+    "Statistics",
+    "Statistik",
+    "Estadísticas",
+    "Statistiques",
+    "Estatísticas",
+    "统计",
+    "統計"
+  ],
+  "Текущий запуск": [
+    "Current session",
+    "Aktuelle Sitzung",
+    "Sesión actual",
+    "Session en cours",
+    "Sessão atual",
+    "当前会话",
+    "現在のセッション"
+  ],
+  "Удалить ответ": [
+    "Delete response",
+    "Antwort löschen",
+    "Eliminar respuesta",
+    "Supprimer la réponse",
+    "Excluir resposta",
+    "删除响应",
+    "応答を削除"
+  ],
+  "Указать ID": [
+    "Enter ID",
+    "ID angeben",
+    "Introducir ID",
+    "Saisir l’ID",
+    "Inserir ID",
+    "输入 ID",
+    "ID を入力"
+  ],
+  "Файл JSONL не задан": [
+    "No JSONL file configured",
+    "Keine JSONL-Datei festgelegt",
+    "Sin archivo JSONL configurado",
+    "Aucun fichier JSONL défini",
+    "Nenhum arquivo JSONL configurado",
+    "未设置 JSONL 文件",
+    "JSONL ファイル未設定"
+  ],
+  "Этот компьютер": [
+    "This computer",
+    "Dieser Computer",
+    "Este equipo",
+    "Cet ordinateur",
+    "Este computador",
+    "此计算机",
+    "このコンピューター"
+  ],
+  "Запрос принят": [
+    "Request started",
+    "Anfrage gestartet",
+    "Solicitud iniciada",
+    "Requête lancée",
+    "Solicitação iniciada",
+    "请求已开始",
+    "リクエスト開始"
+  ],
+  "Запрос отклонён": [
+    "Request rejected",
+    "Anfrage abgelehnt",
+    "Solicitud rechazada",
+    "Requête refusée",
+    "Solicitação rejeitada",
+    "请求已拒绝",
+    "リクエスト拒否"
+  ],
+  "Запрос выполнен": [
+    "Request completed",
+    "Anfrage abgeschlossen",
+    "Solicitud completada",
+    "Requête terminée",
+    "Solicitação concluída",
+    "请求已完成",
+    "リクエスト完了"
+  ],
+  "Ошибка запроса": [
+    "Request failed",
+    "Anfrage fehlgeschlagen",
+    "Error de solicitud",
+    "Échec de la requête",
+    "Falha na solicitação",
+    "请求失败",
+    "リクエスト失敗"
+  ],
+  "Пропускная способность": [
+    "Throughput",
+    "Durchsatz",
+    "Rendimiento",
+    "Débit",
+    "Vazão",
+    "吞吐量",
+    "スループット"
   ]
 }

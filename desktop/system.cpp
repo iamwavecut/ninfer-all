@@ -1,3 +1,12 @@
+#ifdef _WIN32
+#    include <winsock2.h>
+#    include <ws2tcpip.h>
+#    include <iphlpapi.h>
+#else
+#    include <arpa/inet.h>
+#    include <ifaddrs.h>
+#    include <net/if.h>
+#endif
 #include "system.h"
 #include <array>
 #ifdef _WIN32
@@ -15,6 +24,71 @@ extern "C" bool cocoa_motion();
 #endif
 
 namespace desktop {
+std::vector<LocalAddress> addresses(bool ipv6) {
+    std::vector<LocalAddress> result;
+    const auto family = ipv6 ? AF_INET6 : AF_INET;
+    auto add          = [&](const sockaddr* sa, const std::string& name, unsigned index) {
+        if (!sa || sa->sa_family != family) return;
+        char buf[INET6_ADDRSTRLEN]{};
+        unsigned zone = 0;
+        if (ipv6) {
+            auto& addr = *reinterpret_cast<const sockaddr_in6*>(sa);
+            if (IN6_IS_ADDR_UNSPECIFIED(&addr.sin6_addr) || IN6_IS_ADDR_LOOPBACK(&addr.sin6_addr) ||
+                IN6_IS_ADDR_MULTICAST(&addr.sin6_addr) ||
+                !inet_ntop(family, &addr.sin6_addr, buf, sizeof(buf)))
+                return;
+            if (IN6_IS_ADDR_LINKLOCAL(&addr.sin6_addr)) {
+                zone = addr.sin6_scope_id ? addr.sin6_scope_id : index;
+                if (!zone) return;
+            }
+        } else {
+            auto& addr = reinterpret_cast<const sockaddr_in*>(sa)->sin_addr;
+            if (!inet_ntop(family, &addr, buf, sizeof(buf)) || !addr.s_addr ||
+                std::string(buf).starts_with("127."))
+                return;
+        }
+        auto host = std::string(buf) + (zone ? "%" + std::to_string(zone) : "");
+        if (std::none_of(result.begin(), result.end(),
+                         [&](auto& entry) { return entry.host == host; }))
+            result.push_back({name, host});
+    };
+#ifdef _WIN32
+    ULONG bytes = 16384;
+    for (int tries = 0; tries < 3; tries++) {
+        std::vector<unsigned char> data(bytes);
+        auto list   = reinterpret_cast<IP_ADAPTER_ADDRESSES*>(data.data());
+        auto status = GetAdaptersAddresses(
+            family, GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER,
+            nullptr, list, &bytes);
+        if (status == ERROR_BUFFER_OVERFLOW) continue;
+        if (status != NO_ERROR) break;
+        for (auto* adapter = list; adapter; adapter = adapter->Next) {
+            if (adapter->OperStatus != IfOperStatusUp ||
+                adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK)
+                continue;
+            char label[1024]{};
+            if (adapter->FriendlyName)
+                WideCharToMultiByte(CP_UTF8, 0, adapter->FriendlyName, -1, label, sizeof(label),
+                                    nullptr, nullptr);
+            for (auto* a = adapter->FirstUnicastAddress; a; a = a->Next)
+                if (a->DadState == IpDadStatePreferred)
+                    add(a->Address.lpSockaddr, label, adapter->Ipv6IfIndex);
+        }
+        break;
+    }
+#else
+    ifaddrs* list = nullptr;
+    if (!getifaddrs(&list)) {
+        for (auto* a = list; a; a = a->ifa_next)
+            if ((a->ifa_flags & IFF_UP) && (a->ifa_flags & IFF_RUNNING) &&
+                !(a->ifa_flags & IFF_LOOPBACK))
+                add(a->ifa_addr, a->ifa_name, ipv6 ? if_nametoindex(a->ifa_name) : 0);
+        freeifaddrs(list);
+    }
+#endif
+    return result;
+}
+
 std::string preferred_language() {
     int count        = 0;
     auto list        = SDL_GetPreferredLocales(&count);

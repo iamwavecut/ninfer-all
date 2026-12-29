@@ -49,6 +49,15 @@ int fixture(const Strings& args) {
     server.Get("/health", [](auto&, httplib::Response& out) {
         out.set_content(R"({"status":"ok","version":"fixture"})", "application/json");
     });
+    server.Get("/v1", [](const httplib::Request& req, httplib::Response& out) {
+        if (req.get_header_value("Authorization") != "Bearer test-only") {
+            out.status = 401;
+            return;
+        }
+        out.set_content(
+            R"({"object":"api_base","service":"ninfer-serve","endpoints":[{"method":"POST","path":"/v1/responses"}]})",
+            "application/json");
+    });
     server.Get("/file", [](const httplib::Request&, httplib::Response& out) {
         out.set_content("abc", "application/octet-stream");
     });
@@ -254,6 +263,35 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     });
     require(endpoint({{"host", "::"}, {"stats-port", "9100"}}, true) == "http://[::1]:9100",
             "IPv6 URL");
+    require(listener({{"host", "0.0.0.0"}}) == "0.0.0.0:8080" &&
+                endpoint({{"host", "0.0.0.0"}}) == "http://127.0.0.1:8080" &&
+                endpoint({{"host", "fe80::a%en0"}}) == "http://[fe80::a%25en0]:8080",
+            "Listener vs client");
+    require(endpoint({{"host", "user@localhost"}}).empty() &&
+                endpoint({{"port", "08080"}, {"stats-port", "8080"}}).empty() &&
+                endpoint({{"port", "65536"}}).empty() && endpoint({{"host", ":::"}}).empty(),
+            "Invalid address");
+    require(routeUrl("/{response}", "  ").empty() && routeUrl("/{response}", "a/b").empty() &&
+                routeUrl("/{slot}?action=save", "-1").empty() &&
+                routeUrl("/{slot}?action=save", "0") == "/0?action=save" &&
+                routeUrl("/{model}", "a/b?") == "/a%2Fb%3F",
+            "Route arguments");
+    for (string flag : {"admin-token", "slot-save-path", "model-suspend", "webui-mcp-proxy"})
+        require(!routeBlock({}, flag).empty() && routeBlock({{flag, "on"}}, flag).empty(),
+                "Availability: " + flag);
+    require(!routeBlock({{"webui", "off"}}, "webui").empty() &&
+                !routeBlock({}, "unsupported").empty(),
+            "Disabled actions");
+    auto logFile = dir / "events.jsonl";
+    string event =
+        R"({"artifact_type":"ninfer_serve_request_log","event":"request_done","request":{"request_id":123},"result":{"prompt_tokens":12,"completion_tokens":9,"secret":"omit"}})";
+    atomic_write(logFile, string(140000, 'x') + "\n" + event + "\n{bad}\n" +
+                              R"({"artifact_type":"ninfer_serve_request_log","event":"omit"})" +
+                              "\n" + event);
+    auto events = requestEvents(logFile);
+    require(events.size() == 1 && events[0].find("#123") != string::npos &&
+                events[0].find("omit") == string::npos,
+            "Request log tail");
     state.theme    = "dark";
     state.language = "ru";
     state.server   = dir;
@@ -508,6 +546,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         require(s.healthy && s.running == 3 && s.capacity == 8 && s.waiting == 2 && s.queue == 16 &&
                     s.rate == 42.25,
                 "Load probe " + s.error + " " + child.log);
+        require(s.advertised == Strings{"POST /v1/responses"}, "Authenticated index");
         require(s.gpus.at("0").used == 1073741824 && s.gpus.at("0").total == 8589934592. &&
                     s.gpus.at("0").utilization == 37,
                 "GPU telemetry");
@@ -576,6 +615,47 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 app.event(e);
                 app.render(1280, 864);
             };
+            auto copied = [&](string expected) {
+                char* data   = SDL_GetClipboardText();
+                string value = data ? data : "";
+                SDL_free(data);
+                require(value == expected,
+                        "Unexpected clipboard: " + value + " expected " + expected);
+            };
+            auto hasTarget = [&](string id) {
+                return std::any_of(app.targets.begin(), app.targets.end(),
+                                   [&](auto& t) { return t.id == id; });
+            };
+            app.state.draft.values["port"] = "9999";
+            click("api-addresses");
+            shot("clients-running");
+            click("openai-base");
+            copied(endpoint(p.values) + "/v1");
+            click("anthropic-base");
+            copied(endpoint(p.values));
+            click("diag-1");
+            click("double-prefix");
+            click("route-search");
+            app.input = "responses";
+            key(SDLK_RETURN);
+            require(!hasTarget("POST /v1/responses/compact") &&
+                        !hasTarget("POST /v1/responses/{response}/cancel"),
+                    "Unsupported method");
+            click("GET /v1/responses/{response}");
+            app.input = "abc #?%";
+            shot("identifier");
+            key(SDLK_RETURN);
+            copied(endpoint(p.values) + "/v1/v1/responses/abc%20%23%3F%25");
+            click("route-search");
+            app.input = "shutdown";
+            key(SDLK_RETURN);
+            click("POST /shutdown");
+            copied(endpoint(p.values) + "/shutdown");
+            click("diag-2");
+            shot("logs-running");
+            click("diag-3");
+            click("diag-4");
+            app.state.draft = p;
             app.nav(2);
             shot("recent");
             click("catalog-order");
@@ -636,7 +716,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     "Lost context under settings");
             click("open-updates");
             require(app.page == 3, "About link missed");
-            app.nav(4);
+            app.diagnosticsTab(App::Tab::Monitor);
             shot("monitor");
             auto part = catalog.item("qwen4-35b-a3b-openuncensored");
             auto file = utf8(catalog.file(part));
@@ -655,6 +735,36 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             if (!archive.empty()) exerciseUpdates(app, archive, shot);
             app.server.stop();
             if (archive.empty()) {
+                app.state.draft.values = {{"host", "::"}, {"port", "9321"}, {"stats-port", "9100"}};
+                app.nav(4);
+                app.render(1280, 864);
+                click("diag-1");
+                click("route-port");
+                key(SDLK_DOWN);
+                key(SDLK_DOWN);
+                key(SDLK_RETURN);
+                click("GET /v1/load");
+                copied("http://[::1]:9100/v1/load");
+                require(hasTarget("GET /health") && hasTarget("GET /metrics") &&
+                            hasTarget("GET /stats") && !hasTarget("GET /v1/stats") &&
+                            !hasTarget("POST /v1/responses"),
+                        "Statistics port");
+                app.interfaces     = {{"Test", "::1"}, {"Extra", "fd00::7"}};
+                app.nextInterfaces = SDL_GetTicks() + 30000;
+                app.render(1280, 864);
+                click("interfaces");
+                key(SDLK_DOWN);
+                key(SDLK_DOWN);
+                key(SDLK_RETURN);
+                click("GET /health");
+                copied("http://[fd00::7]:9100/health");
+                app.interfaces.pop_back();
+                app.render(1280, 864);
+                click("GET /health");
+                copied("http://[::1]:9100/health");
+                app.state.draft.values["host"] = "bad host";
+                app.render(1020, 660);
+                require(!hasTarget("GET /health"), "Invalid host copied");
                 app.nav(0);
                 app.state.draft = p;
                 app.notice.clear();

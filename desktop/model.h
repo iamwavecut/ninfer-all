@@ -52,6 +52,11 @@ struct ModelLinks {
     fs::path file;
 };
 
+struct Route {
+    string method, pattern, condition, title, group, since;
+    bool advertised(const Strings& index) const;
+};
+
 struct Catalog {
     std::map<string, ModelLinks> graph;
 
@@ -64,7 +69,8 @@ struct Catalog {
     std::map<string, Option> options;
     Strings groups;
     std::vector<size_t> newest;
-    Json models, labels, routes, companions;
+    Json models, labels, companions;
+    std::vector<Route> routes;
     Strings license;
     void setModels(Json);
     Json item(const string&) const;
@@ -121,6 +127,10 @@ struct State {
     }
 };
 
+string routeUrl(const string& pattern, const string& id);
+string routeBlock(const Args&, const string& condition);
+string routePath(string path, bool doublePrefix);
+string listener(const Args&, bool stats = false);
 string endpoint(const Args&, bool stats = false);
 fs::path executable(const fs::path&);
 void atomic_write(const fs::path&, const string&);

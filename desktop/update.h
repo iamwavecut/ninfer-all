@@ -24,6 +24,7 @@ public:
 };
 
 void verify_package(const fs::path& folder);
+string releaseTag(const string& version);
 bool newerRelease(const string& version, const string& tag);
 bool in_use(const Profile& profile, const fs::path& file);
 } // namespace desktop

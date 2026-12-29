@@ -54,6 +54,12 @@ void verify_package(const fs::path& dir) {
     require(in.eof() && expected.empty(), "Unlisted files in package. Choose a separate folder.");
 }
 
+string releaseTag(const string& version) {
+    static const std::regex stamp(R"(\d{4}-\d\d-\d\d\.\d{1,8})");
+    std::smatch current;
+    return std::regex_search(version, current, stamp) ? current.str() : string{};
+}
+
 bool newerRelease(const string& version, const string& tag) {
     static const std::regex stamp(R"((\d{4}-\d\d-\d\d)\.(\d{1,8}))");
     std::smatch current, next;

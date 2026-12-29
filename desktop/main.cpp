@@ -242,6 +242,18 @@ int run(int argc, char** argv) {
         shot("changes");
         app.nav(4);
         shot("diagnostics");
+        app.diagnosticsTab(App::Tab::Routes);
+        app.query = "responses";
+        shot("routes");
+        app.query.clear();
+        auto snapshot                        = app.state.draft;
+        app.state.draft.values["stats-port"] = "9100";
+        app.render(app.w, app.h);
+        app.statsPort = true;
+        shot("stats");
+        app.state.draft = snapshot;
+        app.diagnosticsTab(App::Tab::Log);
+        shot("logs");
         app.nav(7);
         shot("about");
         app.openSheet(App::Sheet::License);
