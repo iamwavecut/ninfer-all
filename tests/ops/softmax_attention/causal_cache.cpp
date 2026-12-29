@@ -10,6 +10,7 @@
 #include "ops/op_tester.h"
 #include "ops/softmax_attention/dense/causal_cache/prompt_policy.h"
 #include "ops/softmax_attention/dense/causal_cache/int8/small_t_route.h"
+#include "ops/softmax_attention/dense/causal_cache/nvfp4/prompt_fast_plan.h"
 #include "ops/softmax_attention/oracle.h"
 
 #include <algorithm>
@@ -4848,6 +4849,16 @@ int run_softmax_attention_nvfp4_tests() {
     if (cuda_unavailable()) {
         std::cout << "SKIP: no usable CUDA device\n";
         return 77;
+    }
+    // One 48-CTA wave fills a smaller rank. A larger rank has room for key splits.
+    // Revisit each geometry after the other, as an interleaved pipeline would.
+    for (const int sms : {48, 170, 48, 170}) {
+        const auto plan = ops::detail::rotated_fast_prompt_plan(24, 256, 8192, sms);
+        const auto bytes = ops::detail::rotated_fast_prompt_split_bytes(24, 256, plan.splits);
+        if ((sms == 48 ? plan.splits != 1 : plan.splits <= 1) || bytes > (64U << 20)) {
+            std::cerr << "invalid NVFP4 prompt split for " << sms << " SMs\n";
+            return 1;
+        }
     }
     int failures = run_case_allowing_arch_skip(
         "causal_softmax_attention nvfp4 independent correctness (decode)", [] {

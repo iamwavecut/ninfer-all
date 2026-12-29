@@ -742,6 +742,7 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
         }
     }
     if (prompt_nvfp4_fast(cache_storage, envelope, batch_size)) {
+        const int multiprocessors = detail::current_device_multiprocessors(170);
         // The fast NVFP4 prompt kernel's split partials. A launch plans its split count from the
         // visible keys it passes, and fewer keys never select more splits, so each width reserves
         // its plan at the most keys within the envelope at which it still runs the kernel: a width
@@ -775,7 +776,7 @@ static std::size_t workspace_capacity_bytes(AttentionHeadGeometry geometry,
                 continue;
             }
             const detail::RotatedFastPromptPlan plan =
-                detail::rotated_fast_prompt_plan(q_heads, width, keys);
+                detail::rotated_fast_prompt_plan(q_heads, width, keys, multiprocessors);
             maximum = std::max(
                 maximum, detail::rotated_fast_prompt_split_bytes(q_heads, width, plan.splits));
         }

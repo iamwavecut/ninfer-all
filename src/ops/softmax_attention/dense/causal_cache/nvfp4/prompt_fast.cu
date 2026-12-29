@@ -32,7 +32,8 @@ void launch_fast_for(const Tensor& q, const Tensor& positions, const Tensor* val
     const auto* value_scales =
         static_cast<const KvValueScaleT<kStorage>*>(cache.v_scale_pages.data);
     const auto width = static_cast<std::int32_t>(q.ne[2]);
-    const RotatedFastPromptPlan plan = rotated_fast_prompt_plan(q.ne[1], width, max_visible_keys);
+    const RotatedFastPromptPlan plan = rotated_fast_prompt_plan(
+        q.ne[1], width, max_visible_keys, current_device_multiprocessors(170));
     auto scope                       = workspace.scope();
     RotatedFastPromptPartials partials{};
     if (plan.splits > 1)

@@ -12,6 +12,7 @@
 // Both mainloops quantise the same activations and the two layouts cost the same bytes per token
 // (K + K/8), so a switch costs no extra scratch; only the quantiser that fills the plane differs.
 
+#include "core/device_shared_memory.h"
 #include "ops/linear/nvfp4/nvfp4_int8_route.h"
 #include "ops/linear/nvfp4/nvfp4_mmq_mma.cuh"
 #include "ops/linear/nvfp4/nvfp4_mmvq_host.h"
@@ -70,13 +71,7 @@ inline void launch_j(const std::uint8_t* weight_codes, const std::uint8_t* weigh
                      const std::int8_t* x_tile, float alpha_half, Output output, std::int32_t k,
                      std::int32_t tokens, std::int32_t rows, cudaStream_t stream) {
     if constexpr (smem_bytes(J) > 48 * 1024) {
-        static const bool smem_opted_in = [] {
-            cudaFuncSetAttribute(reinterpret_cast<const void*>(&nvfp4_mmq_kernel<J, Output>),
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                 static_cast<int>(smem_bytes(J)));
-            return true;
-        }();
-        (void)smem_opted_in;
+        raise_dynamic_shared_memory(nvfp4_mmq_kernel<J, Output>, static_cast<int>(smem_bytes(J)));
     }
     // The grid and the plane layout run over the padded width; the kernel stores only the tokens
     // the caller asked for. Passing one number for both is what would make a narrow forced run
