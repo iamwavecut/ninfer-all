@@ -163,6 +163,8 @@ What differs from Flash-Next:
   releases share the router), not from Flash-Next's: a layer's 64 most routed experts in the two
   profiles have a third in common on average. `--expert-profile` replaces it with counts recorded
   by `--expert-profile-out`. Disk experts fill their cache as the layers route, as for Flash-Next.
+  The [expert map](https://iamwavecut.github.io/ninfer-all/docs/expert-map.html) does not cover
+  them: their caches are Flash-Next's, not the delivery that the map counts.
 - **Drafting**: MTP also by default with device experts and one request at a time, and with disk
   experts on a card with at least 40 GiB of memory ([below](#drafting)). The releases have no DFlash2
   drafter.

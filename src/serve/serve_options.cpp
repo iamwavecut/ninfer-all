@@ -2686,7 +2686,8 @@ ServeOptions copy_options(const ServeOptions& options, std::size_t index) {
     if (index != 0) {
         const std::string suffix = ".copy" + std::to_string(index + 1);
         for (std::filesystem::path* path :
-             {&copy.context_cache.hybrid.persistent_file, &copy.context_cache.disk_kv_path}) {
+             {&copy.context_cache.hybrid.persistent_file, &copy.context_cache.disk_kv_path,
+              &copy.hybrid_experts.map}) {
             if (!path->empty()) { *path += suffix; }
         }
     }

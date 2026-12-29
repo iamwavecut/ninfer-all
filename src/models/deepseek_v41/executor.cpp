@@ -1968,6 +1968,7 @@ struct Executor::Impl {
         transport.keep_free_bytes = launch_reserve() + (growing ? kKvHeadroom : 0);
         transport.elastic         = growing;
         transport.disk            = options.expert_disk;
+        transport.map             = options.expert_map;
         transport.device_waits    = options.cuda_graphs;
         const float dma_share     = options.expert_dma_share.value_or(0.0F);
         if (!(dma_share >= 0 && dma_share <= 1) || options.expert_cpu_threads > 256) {
@@ -2065,6 +2066,7 @@ struct Executor::Impl {
             // cache gives memory back only to a prompt chunk's workspace (lend_peers()).
             peer.elastic         = expert_peers[r].elastic;
             peer.disk            = options.expert_disk;
+            peer.map             = options.expert_map;
             peer.device_waits    = options.cuda_graphs;
             // The delivery serves the calls on the rank's expert-parallel stream.
             RankContext rank         = device.rank(r);

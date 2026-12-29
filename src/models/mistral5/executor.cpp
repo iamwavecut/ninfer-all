@@ -981,6 +981,7 @@ struct Core : Products {
                                                    memory.workspace_bytes);
             transport.elastic = growing;
             transport.disk          = options.disk;
+            transport.map           = options.expert_map;
             transport.device_waits  = options.cuda_graphs;
             // A graph that also takes rows to the matrices another device holds must not wait for
             // copies of the copy engine: over two RTX 4090 a decode round of Nano's after a prompt

@@ -1456,7 +1456,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                 models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,
                                                             options.hybrid_experts.cpu_threads},
                 ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct},
-                resolve_cuda_graphs(options));
+                resolve_cuda_graphs(options), options.hybrid_experts.map);
         };
         try {
             experts = deliver();

@@ -1179,6 +1179,7 @@ struct Executor::Impl {
         common.top_k           = cfg.top_k_experts;
         common.cache_bytes     = options.expert_cache_bytes;
         common.disk            = options.expert_disk;
+        common.map             = options.expert_map;
         common.keep_free_bytes = kKeepFree;
         common.device_waits    = options.cuda_graphs;
         for (std::size_t r = 1; r < ranks; ++r) {
