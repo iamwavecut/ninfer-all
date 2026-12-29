@@ -346,6 +346,9 @@ int run(int argc, char** argv) {
 int main(int argc, char** argv) {
     try {
         return desktop::run(argc, argv);
+    } catch (const desktop::DataLockError& e) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "NInfer-all", e.what(), nullptr);
+        return 1;
     } catch (const std::exception& e) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "%s", e.what());
         return 1;

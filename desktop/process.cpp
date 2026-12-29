@@ -26,12 +26,20 @@ bool collect(void* user, const uint8_t* bytes, size_t count) {
     return true;
 }
 
-SDL_Process* spawn(const Strings& args) {
+SDL_Process* spawn(const Strings& args, SDL_IOStream* lease = nullptr) {
     std::vector<const char*> ptrs;
     for (auto& s : args) ptrs.push_back(s.c_str());
     ptrs.push_back(nullptr);
     auto props = SDL_CreateProperties();
     SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, ptrs.data());
+    if (lease) {
+        if (!SDL_SetNumberProperty(props, SDL_PROP_PROCESS_CREATE_STDIN_NUMBER,
+                                   SDL_PROCESS_STDIO_REDIRECT) ||
+            !SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_STDIN_POINTER, lease)) {
+            SDL_DestroyProperties(props);
+            throw std::runtime_error(SDL_GetError());
+        }
+    }
     SDL_SetNumberProperty(props, SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER, SDL_PROCESS_STDIO_APP);
     SDL_SetBooleanProperty(props, SDL_PROP_PROCESS_CREATE_STDERR_TO_STDOUT_BOOLEAN, true);
     auto process = SDL_CreateProcessWithProperties(props);
@@ -264,7 +272,7 @@ void Server::calibrate(const fs::path& dir, const string& device, bool report, c
     Strings args = {utf8(exe), "--device", device, report ? "--report" : "--no-report"};
     if (!output.empty()) args.insert(args.end(), {"--out", output});
     if (backend != "auto") args.insert(args.end(), {"--cuda-backend", backend});
-    child       = spawn(args);
+    child       = spawn(args, lease);
     calibrating = true;
     calibrationExit.reset();
     started = SDL_GetTicks();
@@ -291,7 +299,7 @@ void Server::start(const fs::path& dir, const Catalog& catalog, const Profile& p
         io(3, address.substr(7), "", collect, nullptr);
     }
     args.insert(args.begin(), utf8(executable(dir)));
-    child       = spawn(args);
+    child       = spawn(args, lease);
     calibrating = false;
     started     = SDL_GetTicks();
     network     = std::move(a);

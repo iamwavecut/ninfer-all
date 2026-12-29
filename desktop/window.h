@@ -28,8 +28,9 @@ struct Palette {
 struct App {
     SDL_Window* window;
     Catalog catalog;
+    DataLock directoryLock;
     State state;
-    Server server, calibrator;
+    Server server{directoryLock.input()}, calibrator{directoryLock.input()};
     void calibration();
     Inventory hardware{0,{},"Поиск видеокарт…"},compatible;
     std::future<Inventory> deviceProbe;
@@ -214,10 +215,9 @@ struct App {
     void restartTransfer(const string& source);
     void cancelRetry();
     std::shared_ptr<Replacement> pending;
-    fs::path previous;
     Profile restartProfile;
     string restartName;
-    void monitor(std::shared_ptr<Replacement> files, fs::path old, Profile snapshot, string name);
+    void monitor(std::shared_ptr<Replacement> files, Profile snapshot, string name);
     void rollback(bool restart = true);
     fs::path moveSource;
     void finishMove();

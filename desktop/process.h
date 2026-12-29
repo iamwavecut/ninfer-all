@@ -43,6 +43,7 @@ string check_server(const fs::path& folder);
 
 class Server {
     SDL_Process* child = nullptr;
+    SDL_IOStream* lease;
     std::future<Sample> probe;
     uint64_t next = 0, generation = 0, probe_generation = 0;
     string pending;
@@ -52,7 +53,7 @@ public:
     Args network;
     string name, log;
     Sample sample;
-    Server()              = default;
+    explicit Server(SDL_IOStream* lease = nullptr) : lease(lease) {}
     Server(const Server&) = delete;
     ~Server();
 

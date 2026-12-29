@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <iostream>
 #include <fstream>
+#include <cstdlib>
 using namespace desktop;
 
 namespace {
@@ -225,6 +226,133 @@ void exerciseUpdates(App& app, const fs::path& archive, const std::function<void
                 app.state.draft == edited && !app.different(base),
             "Active shared component update");
     file_io(1, root / "models" / cat.file(draft), draft[6]);
+}
+
+// Leave the filesystem as it was when the launcher vanished. The parent starts a
+// new session after each abrupt exit. No destructor in the child can repair it.
+void interruptUpdate(const fs::path& root, const string& point) {
+    DataLock guard(root);
+    State state(root);
+    auto stage                    = root / ".ninfer-stage-interrupted";
+    auto dest                     = root / "runtime";
+    auto component                = root / "model" / "draft.ninfer";
+    state.server                  = root / "previous-runtime";
+    state.digests["draft.ninfer"] = "old";
+    state.draft.values["api-key"] = "transient";
+    state.store("Original");
+    atomic_write(dest / "version", "old");
+    atomic_write(stage / "new" / "version", "new");
+    atomic_write(component, "old");
+    atomic_write(stage / "draft", "new");
+    atomic_write(stage / "table", "new");
+    Replacement update(state);
+    update.prepare(stage, {{stage / "new", dest},
+                           {stage / "draft", component},
+                           {stage / "table", root / "table.ninfer"}});
+    if (point == "planned") std::_Exit(42);
+    if (point == "gap" || point == "partial") {
+        fs::rename(dest, stage / "previous-0");
+        if (point == "gap") std::_Exit(42);
+        fs::rename(stage / "new", dest);
+        fs::rename(component, stage / "previous-1");
+        std::_Exit(42);
+    }
+    update.apply();
+    state.server = dest;
+    state.theme  = "dark";
+    state.store("Edited");
+    if (point == "checking") std::_Exit(42);
+    if (point == "reversing") {
+        fs::rename(root / "table.ninfer", stage / "table");
+        fs::rename(component, stage / "draft");
+        std::_Exit(42);
+    }
+    if (point == "undone") {
+        update.undo();
+        std::_Exit(42);
+    }
+    update.verified["draft.ninfer"] = "new";
+    update.commit();
+    if (point == "cleaning") fs::remove_all(stage / "previous-0");
+    std::_Exit(42);
+}
+
+void exerciseRecovery(const fs::path& dir, const fs::path& self) {
+    auto read = [](const fs::path& file) {
+        std::ifstream input(file, std::ios::binary);
+        require(input.good(), "Missing file: " + utf8(file));
+        return string(std::istreambuf_iterator<char>(input), {});
+    };
+    for (string point : {"planned", "gap", "partial", "checking", "reversing", "undone",
+                         "committed", "cleaning"}) {
+        auto root = dir / path(point);
+        auto exe = utf8(self), folder = utf8(root);
+        const char* args[] = {exe.c_str(), "--interrupt-update", folder.c_str(), point.c_str(),
+                              nullptr};
+        std::unique_ptr<SDL_Process, decltype(&SDL_DestroyProcess)> proc(
+            SDL_CreateProcess(args, false), SDL_DestroyProcess);
+        int status = -1;
+        require(proc && SDL_WaitProcess(proc.get(), true, &status) && status == 42,
+                "Crash fixture: " + point);
+        DataLock guard(root);
+        State state(root);
+        require(read(root / "settings.json").find("transient") == string::npos,
+                "Saved a session secret");
+        bool committed = point == "committed" || point == "cleaning";
+        auto expected  = committed ? "new" : "old";
+        require(Replacement::recover(state) == (!committed && point != "undone"),
+                "Recovery phase: " + point);
+        State opened(root);
+        require(opened.replacement.is_null() && !Replacement::recover(opened) &&
+                    !fs::exists(root / ".ninfer-stage-interrupted") &&
+                    read(root / "runtime" / "version") == expected &&
+                    read(root / "model" / "draft.ninfer") == expected &&
+                    fs::exists(root / "table.ninfer") == committed &&
+                    opened.server == root / (committed ? "runtime" : "previous-runtime") &&
+                    opened.digests.at("draft.ninfer") == expected,
+                "Inconsistent files and settings after " + point);
+        if (point == "checking")
+            require(opened.theme == "dark" && opened.active == "Edited", "Lost unrelated settings");
+    }
+
+    auto root = dir / "conflict";
+    DataLock guard(root);
+    rejects([&] { DataLock duplicate(root); });
+    State state(root);
+    auto stage = root / ".ninfer-stage-conflict";
+    auto dest  = root / "model";
+    atomic_write(dest, "old");
+    atomic_write(stage / "model", "new");
+    Replacement update(state);
+    update.prepare(stage, {{stage / "model", dest}});
+    update.apply();
+    fs::rename(dest, root / "elsewhere");
+    atomic_write(dest, "own");
+    State reopened(root);
+    rejects([&] { Replacement::recover(reopened); });
+    require(read(dest) == "own" && read(stage / "previous-0") == "old",
+            "Overwrote external changes");
+    fs::remove(dest);
+    fs::rename(root / "elsewhere", dest);
+    require(Replacement::recover(reopened) && read(dest) == "old", "Recovery not retryable");
+
+    atomic_write(root / "runtime" / "old", "old");
+    atomic_write(stage / "new" / "server", "new");
+    Replacement commit(reopened);
+    commit.prepare(stage, {{stage / "new", root / "runtime"}});
+    commit.apply();
+    commit.commit();
+    auto extra = stage / "previous-0" / "private";
+    atomic_write(extra, "keep");
+    State cleanup(root);
+    rejects([&] { Replacement::recover(cleanup); });
+    require(read(extra) == "keep" && read(stage / "previous-0" / "old") == "old" &&
+                read(root / "runtime" / "server") == "new",
+            "Removed an unrecorded file");
+    fs::rename(extra, root / "rescued");
+    require(!Replacement::recover(cleanup) && read(root / "rescued") == "keep" &&
+                !fs::exists(stage),
+            "Failed to resume cleanup");
 }
 
 void metadataTests(const fs::path& root, const string& catalog) {
@@ -468,6 +596,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     rejects([&] { file_io(1, dir / "abc", string(64, '0')); });
     std::ifstream catalog_file(CATALOG_FILE, std::ios::binary);
     string text((std::istreambuf_iterator<char>(catalog_file)), {});
+    exerciseRecovery(dir / "recovery", self);
     metadataTests(dir / "metadata", text);
     auto parsed = Json::parse(text);
     Catalog remote;
@@ -650,17 +779,19 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     auto stage = dir / ".ninfer-stage-test";
     atomic_write(stage / "new", "v2");
     atomic_write(dir / "original", "v1");
-    Replacement update(stage);
-    update.place(stage / "new", dir / "original");
+    State replacementOwner(dir / "replace-owner");
+    Replacement update(replacementOwner);
+    update.prepare(stage, {{stage / "new", dir / "original"}});
+    update.apply();
     require(in_use(Profile{utf8(dir / "original"), {}}, dir / "original") &&
                 !in_use(p, dir / "original"),
             "Active checkpoint");
-    rejects([&] { update.place(stage / "missing", dir / "other"); });
+    rejects([&] { update.prepare(stage, {{stage / "missing", dir / "other"}}); });
     update.undo();
     string old;
     std::ifstream(dir / "original") >> old;
     require(old == "v1" && fs::exists(stage / "new"), "Failed rollback");
-    update.finish();
+    update.retire();
     auto package = dir / "package";
     atomic_write(executable(package), "abc");
     atomic_write(package / "SHA256SUMS.txt",
@@ -694,11 +825,14 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     auto port = reserved.bind_to_any_port("127.0.0.1");
     require(port > 0, "Cannot reserve port");
     p.values["port"] = std::to_string(port);
-    Server child;
-    rejects([&] { child.start(dir, catalog, p, "Local 1"); });
+    rejects([&] { Server{}.start(dir, catalog, p, "Local 1"); });
     reserved.stop();
     for (int round = 0; round < 2; round++) {
+        auto lease = std::make_unique<DataLock>(dir);
+        Server child(lease->input());
         child.start(dir, catalog, p, "Local 1");
+        lease.reset(); // Simulate the launcher disappearing before the first probe.
+        rejects([&] { DataLock duplicate(dir); });
         auto end = SDL_GetTicks() + 6000;
         while (child.active() && child.sample.running < 0 && SDL_GetTicks() < end) {
             child.poll();
@@ -725,6 +859,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         require(child.name == "Local 1" && child.launch == p, "Launch snapshot");
         child.stop();
         require(!child.active(), "Child still alive");
+        DataLock released(dir);
     }
     if (!shots.empty()) {
         require(SDL_InitSubSystem(SDL_INIT_VIDEO), SDL_GetError());
@@ -893,7 +1028,9 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             require(app.different(part), "Missing checkpoint notification");
             auto original     = app.server.launch;
             app.expectedModel = app.server.sample.model;
-            app.monitor(std::make_shared<Replacement>(fs::path{}), dir, original, "Local 1");
+            auto pending      = std::make_shared<Replacement>(app.state);
+            pending->prepare({}, {});
+            app.monitor(pending, original, "Local 1");
             app.deadline = 0;
             app.tick();
             require(!app.pending && app.server.active() && app.server.launch == original,
@@ -1182,6 +1319,10 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
 } // namespace
 
 int main(int argc, char** argv) {
+    if (argc == 4 && string(argv[1]) == "--interrupt-update") {
+        interruptUpdate(path(argv[2]), argv[3]);
+        return 2;
+    }
     if (argc == 3 && string(argv[1]) == "--metadata") {
         try {
             auto root = path(argv[2]);

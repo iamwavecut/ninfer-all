@@ -476,6 +476,7 @@ State::State(fs::path folder) : root(std::move(folder)) {
     neutral      = doc.value("neutral", false);
     catalogOrder = doc.value("catalog-order", "recent");
     digests      = doc.value("digests", Args{});
+    if (doc.contains("replacement")) replacement = doc.at("replacement");
     load(doc.at("active"));
 }
 
@@ -485,6 +486,7 @@ void State::save() const {
                              {"hidden", hidden},     {"daily", daily}};
     data["catalog-order"] = catalogOrder;
     data["digests"]       = digests;
+    if (!replacement.is_null()) data["replacement"] = replacement;
     data["neutral"]       = neutral;
     for (auto& [name, p] : profiles) {
         auto args = p.values;
