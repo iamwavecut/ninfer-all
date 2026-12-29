@@ -212,8 +212,9 @@ vector products unrolled for a fixed width do from `sm_90` on (`kVecStaticUnused
 `src/ops/linear/gguf/ggml_bridge_vec.cuh`).
 
 Linux CI and native builds set `NINFER_PTXAS_VERBOSE=ON`. The job summary compares registers,
-stack bytes, spill stores and spill loads by image and kernel symbol with the available master
-snapshot for that Toolkit. The resources artifact contains the full table. For repeated symbols,
+stack bytes, spill stores and spill loads by image and kernel symbol with the last value that
+a master build observed for that Toolkit and symbol. A cache hit can leave an older value in
+the snapshot. The resources artifact contains only entries observed in this build. For repeated symbols,
 each column shows its maximum. The values come from the compiler. They do not measure traffic
 at run time. The report does not gate the build. The compiler cache ignores the diagnostic flag.
 Objects cached without the flag have no data until they compile again.

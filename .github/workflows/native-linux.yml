@@ -311,7 +311,7 @@ jobs:
         continue-on-error: true
         run: |
           python3.11 .github/scripts/cuda-resources.py build-release/build.log build-release/resources.json \
-            --baseline .cache/cuda-resources.json >> "$GITHUB_STEP_SUMMARY"
+            --baseline .cache/cuda-resources.json --snapshot build-release/baseline.json >> "$GITHUB_STEP_SUMMARY"
       - name: Preserve kernel resources
         if: steps.resources.outcome == 'success'
         uses: actions/upload-artifact@v7
@@ -324,7 +324,7 @@ jobs:
         if: github.ref == 'refs/heads/master' && steps.resources.outcome == 'success'
         id: resource-baseline
         continue-on-error: true
-        run: cp build-release/resources.json .cache/cuda-resources.json
+        run: cp build-release/baseline.json .cache/cuda-resources.json
       - name: Save master kernel resources
         if: steps.resource-baseline.outcome == 'success'
         uses: actions/cache/save@v6
