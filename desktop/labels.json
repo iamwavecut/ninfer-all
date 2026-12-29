@@ -3292,5 +3292,14 @@
     "Espaço em disco insuficiente",
     "磁盘空间不足",
     "ディスクの空き容量が不足しています"
+  ],
+  "Не удалось завершить восстановление. Проверьте файлы и закройте запущенный сервер.": [
+    "Recovery could not finish. Check the files and close any running server.",
+    "Wiederherstellung fehlgeschlagen. Prüfen Sie die Dateien und beenden Sie den laufenden Server.",
+    "No se pudo completar la recuperación. Revisa los archivos y cierra el servidor si está en ejecución.",
+    "Restauration impossible. Vérifiez les fichiers et arrêtez le serveur en cours.",
+    "A recuperação não foi concluída. Verifique os arquivos e feche o servidor em execução.",
+    "无法完成恢复。请检查文件并关闭正在运行的服务器。",
+    "復元を完了できません。ファイルを確認し、実行中のサーバーを終了してください。"
   ]
 }

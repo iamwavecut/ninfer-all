@@ -249,24 +249,32 @@ void App::connect(const fs::path& dir) {
                             t("Остановить, сменить папку и запустить")))
         return;
     auto originalDir = state.server;
-    State changed    = state;
-    changed.server   = dir;
-    if (running) {
-        expectedModel = server.sample.model;
-        server.stop();
-    }
-    try {
-        if (running) server.start(dir, catalog, restore, original);
+    auto files       = std::make_shared<Replacement>(state);
+    if (!running) {
+        State changed  = state;
+        changed.server = dir;
         changed.save();
         state   = std::move(changed);
         version = next;
-        if (running)
-            monitor(std::make_shared<Replacement>(fs::path{}), originalDir, restore, original);
+        return;
+    }
+    expectedModel = server.sample.model;
+    server.stop();
+    bool planned = false;
+    try {
+        files->prepare({}, {});
+        planned = true;
+        server.start(dir, catalog, restore, original);
+        state.server = dir;
+        monitor(files, restore, original);
+        version = next;
     } catch (...) {
-        if (running) {
-            server.stop();
-            server.start(state.server, catalog, restore, original);
+        server.stop();
+        if (planned) {
+            files->undo();
+            files->retire();
         }
+        server.start(originalDir, catalog, restore, original);
         throw;
     }
 }
@@ -425,10 +433,9 @@ void App::prepareRuntime(const fs::path& archive, const fs::path& target, bool m
            }});
 }
 
-void App::monitor(std::shared_ptr<Replacement> files, fs::path old, Profile snapshot, string name) {
+void App::monitor(std::shared_ptr<Replacement> files, Profile snapshot, string name) {
     deadline       = SDL_GetTicks() + 600000;
     pending        = std::move(files);
-    previous       = std::move(old);
     restartProfile = std::move(snapshot);
     restartName    = std::move(name);
 }
@@ -462,9 +469,16 @@ void App::finishMove() {
 }
 
 void App::accept() {
-    auto files     = std::move(pending);
+    try {
+        pending->commit();
+    } catch (...) {
+        server.stop();
+        rollback();
+        throw;
+    }
+    pending->retire();
+    pending.reset();
     restartProfile = {};
-    if (files) files->finish();
     finishMove();
     if (afterReady) {
         auto action = std::move(afterReady);
@@ -476,44 +490,41 @@ void App::accept() {
 void App::rollback(bool restart) {
     afterReady = {};
     moveSource.clear();
-    auto files = std::move(pending);
-    files->undo();
-    state.server = previous;
-    state.save();
-    version = check_server(previous);
-    if (restart) server.start(previous, catalog, restartProfile, restartName);
+    pending->undo();
+    pending->retire();
+    pending.reset();
+    version = check_server(state.server);
+    if (restart) server.start(state.server, catalog, restartProfile, restartName);
     restartProfile = {};
-    files->finish();
     toast(t("Восстановлена предыдущая версия"));
 }
 
 void App::activate(const fs::path& from, const fs::path& to, const Profile& resume,
                    const string& name) {
-    auto original      = state.server;
-    auto files         = std::make_shared<Replacement>(from.parent_path());
+    auto files         = std::make_shared<Replacement>(state);
     const bool running = !name.empty();
+    auto next          = check_server(from);
+    if (fs::exists(to) && !fs::is_empty(to))
+        require(!state.server.empty() && fs::equivalent(state.server, to), "Destination changed");
+    files->prepare(from.parent_path(), {{from, to}});
     try {
-        auto next = check_server(from);
-        if (fs::exists(to) && !fs::is_empty(to))
-            require(!original.empty() && fs::equivalent(original, to), "Destination changed");
-        files->place(from, to);
+        files->apply();
         require(check_server(to) == next, "Server version changed");
-        if (running) server.start(to, catalog, resume, name);
-        State updated  = state;
-        updated.server = to;
-        updated.save();
-        state   = std::move(updated);
-        version = std::move(next);
+        state.server = to;
+        if (running) {
+            server.start(to, catalog, resume, name);
+            monitor(files, resume, name);
+        } else {
+            files->commit();
+            files->retire();
+        }
     } catch (...) {
         if (running) server.stop();
         files->undo();
-        files->finish();
+        files->retire();
         throw;
     }
-    if (running)
-        monitor(files, original, resume, name);
-    else
-        files->finish();
+    version = std::move(next);
     toast(t("Папка сервера") + " · " + utf8(to));
 }
 
@@ -808,7 +819,7 @@ void App::prepareModels(const fs::path& stage, const Json& bundle, Action apply)
     offer(
         {stage, t("Обновить модель"), bundle.front()[4].get<string>(),
          [this, stage, folder, bundle, apply] {
-             auto files          = std::make_shared<Replacement>(stage);
+             auto files          = std::make_shared<Replacement>(state);
              const auto instance = server.instance();
              auto resume         = server.launch;
              auto name           = server.name;
@@ -830,34 +841,47 @@ void App::prepareModels(const fs::path& stage, const Json& bundle, Action apply)
                                                         : "Обновить модель")))
                  return;
              checkInstance(instance);
+             std::vector<Replacement::Move> moves;
+             for (auto& entry : bundle) {
+                 auto relative = catalog.file(entry);
+                 auto dest     = folder / relative;
+                 require(!fs::is_symlink(folder) && !fs::is_symlink(dest.parent_path()) &&
+                             !fs::is_symlink(dest.parent_path().parent_path()),
+                         "Unexpected model folder");
+                 fs::create_directories(dest.parent_path());
+                 moves.emplace_back(stage / path(entry[4]), dest);
+                 files->verified.emplace(utf8(relative), entry[6]);
+             }
              if (restart) {
                  expectedModel = server.sample.model;
                  server.stop();
              }
-             prepared.reset();
+             bool planned = false;
              try {
-                 for (auto& entry : bundle) {
-                     auto dest = folder / catalog.file(entry);
-                     require(!fs::is_symlink(folder) && !fs::is_symlink(dest.parent_path()) &&
-                                 !fs::is_symlink(dest.parent_path().parent_path()),
-                             "Unexpected model folder");
-                     fs::create_directories(dest.parent_path());
-                     files->place(stage / path(entry[4]), dest);
+                 files->prepare(stage, moves);
+                 planned = true;
+                 prepared.reset();
+                 files->apply();
+                 if (restart) {
+                     server.start(state.server, catalog, resume, name);
+                     monitor(files, resume, name);
+                 } else {
+                     files->commit();
+                     files->retire();
+                 }
+             } catch (...) {
+                 if (restart) server.stop();
+                 if (planned) {
+                     files->undo();
+                     files->retire();
                  }
                  if (restart) server.start(state.server, catalog, resume, name);
-             } catch (...) {
-                 files->undo();
-                 if (restart) server.start(state.server, catalog, resume, name);
-                 files->finish();
                  throw;
              }
-             if (restart) {
-                 monitor(files, state.server, resume, name);
+             if (restart)
                  afterReady = apply;
-             } else {
-                 files->finish();
+             else
                  apply();
-             }
          }});
 }
 

@@ -110,6 +110,7 @@ struct State {
     bool hidden = false, daily = true, neutral = false;
     string catalogOrder = "recent";
     Args digests;
+    Json replacement;
     std::map<string, Profile> profiles;
     Profile draft;
     explicit State(fs::path);

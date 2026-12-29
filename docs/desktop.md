@@ -238,8 +238,31 @@ The launcher shows a link to the Desktop release when the index lists one.
 This preview cannot install a launcher update.
 Some validation and help text comes from the English server interface.
 The server makes the final decision about model-specific limits.
-Rollback after a failed restart requires the launcher to stay open.
-Do not interrupt file replacement. A process restart loses active requests.
+A process restart ends active requests.
+
+## Recovery after an interrupted update
+
+Use one launcher per data directory. The server and calibration utility
+keep the directory lock while they run. If a child process survives a
+launcher crash, stop it before you reopen the launcher. The launcher
+does not kill another process during recovery.
+
+Before it replaces a server folder or model files, the launcher records
+the file names and identities in `settings.json`. It keeps the original
+files until the replacement server reports that it is ready. If the
+server was stopped, it commits the change after file verification.
+
+After a launcher crash, open the launcher with the same data directory.
+It restores an uncommitted set of files and the previous server path.
+For a committed update, it keeps the new files and finishes cleanup.
+If you changed a file in the set or the backup, recovery can stop.
+Keep the staging folder and the settings file. Move any unrelated files
+out of the staging folder and correct the reported conflict before you retry.
+
+Recovery does not start the server or restore unsaved edits after a crash.
+An interruption before replacement can leave a staged download. An interruption
+after a server move can leave the original copy. This procedure covers a
+launcher process exit. It does not guarantee recovery after power loss.
 
 Run `ninfer-desktop --help` for diagnostic switches. Use a separate directory
 for window captures, for example

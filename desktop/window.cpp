@@ -56,7 +56,8 @@ void Palette::apply(bool d, Appearance a) {
 }
 
 App::App(SDL_Window* win, fs::path folder)
-    : window(win), state(std::move(folder)), system(appearance(win)), locale(preferred_language()) {
+    : window(win), directoryLock(folder), state(std::move(folder)), system(appearance(win)),
+      locale(preferred_language()) {
     int count    = 0;
     auto locales = SDL_GetPreferredLocales(&count);
     region       = count ? locales[0]->language : locale;
@@ -74,8 +75,16 @@ App::App(SDL_Window* win, fs::path folder)
     deviceProbe = std::async(std::launch::async, detectDevices);
     fileEvent   = SDL_RegisterEvents(1);
     theme();
+    try {
+        if (Replacement::recover(state)) toast(t("Восстановлена предыдущая версия"));
+    } catch (const std::exception& e) {
+        showError(t("Не удалось завершить восстановление. Проверьте файлы и закройте запущенный "
+                    "сервер.") +
+                  "\n" + e.what() + "\n" + utf8(state.root));
+        throw;
+    }
     newTray();
-    useMetadata(readMetadata(state.root),true);
+    useMetadata(readMetadata(state.root), true);
     if (!state.server.empty()) {
         try {
             version = check_server(state.server);
@@ -99,7 +108,7 @@ App::~App() {
     }
     if (retry) {
         std::error_code ec;
-        fs::remove_all(retry->stage,ec);
+        fs::remove_all(retry->stage, ec);
     }
     if (tray) SDL_DestroyTray(tray);
 }
