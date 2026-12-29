@@ -637,7 +637,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
         auto scope = layout.scope();
         matrix(layout, DType::BF16, dimension(config.hidden_size), last);
         matrix(layout, dtype, static_cast<std::int32_t>(widest), last);
-        for (const auto& share : head.shares) { linear_scratch(layout, share, first, last); }
+        for (std::size_t rank = 0; rank < head.shares.size(); ++rank) {
+            DeviceBinding binding(rank_devices.at(rank));
+            linear_scratch(layout, head.shares[rank], first, last);
+        }
     };
     const auto add_scratch = [&](WorkspaceLayoutBuilder& layout,
                                  const execution::LinearParameters& p, int first, int last,
@@ -881,23 +884,27 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
             }
         }
     };
+    // Every rank gets the same capacity. Resolve each partial projection with the
+    // profile of the device that owns its rows.
+    const auto divided_mtp_ffn_bytes = [&](int first, int last) {
+        std::size_t share = execution::ffn_workspace_bytes(parameters.mtp->ffn, first, last, false,
+                                                           false, false, true);
+        for (std::size_t rank = 1; rank <= parameters.mtp->rank_ffn.size(); ++rank) {
+            DeviceBinding binding(rank_devices.at(rank));
+            share = std::max(share, execution::ffn_workspace_bytes(
+                parameters.mtp->rank_ffn[rank - 1], first, last, false, false, false, true));
+        }
+        return share;
+    };
     const auto mtp_post_mixer = [&](WorkspaceLayoutBuilder& layout, int first, int last) {
         linear_scratch(layout, parameters.mtp->output, first, last);
         if (parameters.mtp->rank_ffn.empty()) {
             scratch(layout, execution::ffn_workspace_bytes(parameters.mtp->ffn, first, last, true));
             return;
         }
-        // A divided FFN: each rank's sum, then its share's partial projection. Every rank's
-        // scratch has rank 0's size, so this holds the largest share's needs.
-        auto scope        = layout.scope();
-        std::size_t share = execution::ffn_workspace_bytes(parameters.mtp->ffn, first, last, false,
-                                                           false, false, true);
-        for (const auto& rank_ffn : parameters.mtp->rank_ffn) {
-            share = std::max(share, execution::ffn_workspace_bytes(rank_ffn, first, last, false,
-                                                                   false, false, true));
-        }
+        auto scope = layout.scope();
         matrix(layout, DType::BF16, dimension(config.hidden_size), last);
-        scratch(layout, share);
+        scratch(layout, divided_mtp_ffn_bytes(first, last));
     };
     // A proposal's logits and the head's scratch; with --gumbel-sampling also the sampler's, after
     // a subset head's logits are spread over the vocabulary beside the sampled rows' draws
@@ -975,13 +982,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
                     execution::ffn_workspace_bytes(parameters.mtp->ffn, columns, columns, true));
             return;
         }
-        std::size_t share = execution::ffn_workspace_bytes(parameters.mtp->ffn, columns, columns,
-                                                           false, false, false, true);
-        for (const auto& rank_ffn : parameters.mtp->rank_ffn) {
-            share = std::max(share, execution::ffn_workspace_bytes(rank_ffn, columns, columns,
-                                                                   false, false, false, true));
-        }
-        scratch(layout, share);
+        scratch(layout, divided_mtp_ffn_bytes(columns, columns));
     };
     // A divided decode attention: a rank's projections, normalized q and k, windowed table and
     // attention, as mtp_full_core's below for its heads.
