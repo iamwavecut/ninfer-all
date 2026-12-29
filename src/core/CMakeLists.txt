@@ -20,6 +20,8 @@ string(REPLACE ";" " " _ninfer_cuda_architectures "${NINFER_ARCHITECTURES}")
 set_source_files_properties(device.cu PROPERTIES
   COMPILE_DEFINITIONS "NINFER_CUDA_ARCHITECTURES=\"${_ninfer_cuda_architectures}\"")
 ninfer_cuda_archive(ninfer_core_device)
+# The rate probe uses E4M3 MMA on Ada. A shared sm_86 image would skip that measurement.
+ninfer_cuda_fp8_units(ninfer_core_device "device_probe\\.cu$")
 # DeviceBinding reads the thread's current context through the driver API (cuCtxGetCurrent).
 target_link_libraries(ninfer_core_device PUBLIC
   ${NINFER_CUDART_TARGET} Threads::Threads CUDA::cuda_driver)
