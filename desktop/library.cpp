@@ -20,6 +20,17 @@ string title(const Json& item) {
     return name;
 }
 
+string fit(string text, float width, float size, bool bold = false) {
+    if (textWidth(text, size, bold) <= width) return text;
+    const auto suffix = textWidth("…", size, bold);
+    while (!text.empty() && textWidth(text, size, bold) + suffix > width) {
+        auto pos = text.size() - 1;
+        while (pos > 0 && (text[pos] & 0xc0) == 0x80) --pos;
+        text.resize(pos);
+    }
+    return text + "…";
+}
+
 bool changed(const App& app, const Json& item) {
     auto key    = utf8(app.catalog.file(item));
     auto digest = get(app.state.digests, key);
@@ -128,6 +139,7 @@ void App::organize(const Strings& keys) {
 }
 
 void App::catalogView() {
+    y = top;
     progress();
     if (!task.valid()) {
         auto flat = state.flatFiles(catalog);
@@ -136,37 +148,59 @@ void App::catalogView() {
                  utf8(state.root / "models"), t("Разложить по папкам"),
                  [this, flat] { organize(flat); });
     }
-    const float span = right - left;
-    if (visible(38)) {
-        scene.box(left, y, span - 222, 36, p.well, 7);
-        scene.icon(left + 12, y + 10, CUI_ICON_SEARCH, p.muted, 16);
-        scene.text(left + 37, y + 9, span - 300,
-                   query.empty() ? t("Название, файл или репозиторий") : query,
-                   query.empty() ? p.muted : p.text, 14);
-        hit(left, y, span - 262, 36, [this] {
-            prompt(t("Каталог моделей"), query, "OK", [this] {
-                query  = input;
-                scroll = destination = 0;
-            });
+    const float span   = right - left;
+    const bool grouped = state.catalogOrder == "family", alpha = state.catalogOrder == "name";
+    const float sortX = right - 418;
+    scene.box(left, y, sortX - left - 12, 36, p.well, 7);
+    scene.icon(left + 12, y + 10, CUI_ICON_SEARCH, p.muted, 16);
+    scene.text(left + 37, y + 9, sortX - left - 80,
+               query.empty() ? t("Название, файл или репозиторий") : query,
+               query.empty() ? p.muted : p.text, 14);
+    hit(left, y, sortX - left - 52, 36, [this] {
+        prompt(t("Каталог моделей"), query, "OK", [this] {
+            query  = input;
+            scroll = destination = 0;
         });
-        if (!query.empty()) {
-            scene.icon(right - 249, y + 11, CUI_ICON_X, p.muted, 14);
-            hit(right - 262, y, 40, 36, [this] {
-                query.clear();
-                scroll = destination = 0;
-            });
-        }
-        glyphButton(right - 210, y, 210, CUI_ICON_REFRESH_CW, t("Проверить обновления"),
-                    [this] { check(); });
+    });
+    if (!query.empty()) {
+        scene.icon(sortX - 39, y + 11, CUI_ICON_X, p.muted, 14);
+        hit(sortX - 52, y, 40, 36, [this] {
+            query.clear();
+            scroll = destination = 0;
+        });
     }
+    const Strings orders = {t("Сначала новые"), t("По семействам"), t("По названию")};
+    const auto sortLabel = orders[grouped ? 1 : alpha ? 2 : 0];
+    scene.box(sortX, y, 196, 35, hover(sortX, y, 196, 35) ? p.tint : p.raised, 7);
+    scene.icon(sortX + 13, y + 10,
+               grouped ? CUI_ICON_LAYERS
+               : alpha ? CUI_ICON_LIST
+                       : CUI_ICON_CALENDAR,
+               p.link, 16);
+    scene.text(sortX + 38, y + 9, 131, sortLabel, p.text, 13, true);
+    scene.icon(sortX + 169, y + 11, CUI_ICON_CHEVRON_DOWN, p.muted, 14);
+    hit(
+        sortX, y, 196, 35,
+        [this, sortX, anchor = y + 41, orders] {
+            menu(sortX, anchor, 220, orders, [this](int i) {
+                state.catalogOrder = i == 1 ? "family" : i == 2 ? "name" : "recent";
+                scroll = destination = 0;
+                collapsed.clear();
+                state.save();
+            });
+        },
+        "catalog-order");
+    glyphButton(right - 210, y, 210, CUI_ICON_REFRESH_CW, t("Проверить обновления"),
+                [this] { check(); });
     y += 49;
     std::vector<const Json*> rows;
     auto needle = fold(query);
-    for (const auto& item : catalog.models) {
-        if (item[1] != "model") continue;
-        if (!needle.empty() && fold(item[9].get<string>() + " " + item[2].get<string>() + " " +
-                                    item[4].get<string>() + " " + item[0].get<string>())
-                                       .find(needle) == string::npos)
+    for (auto index : catalog.newest) {
+        const auto& item = catalog.models[index];
+        if (!needle.empty() &&
+            fold(item[9].get<string>() + " " + item[2].get<string>() + " " + item[4].get<string>() +
+                 " " + item[0].get<string>() + " " + catalog.links(item).family)
+                    .find(needle) == string::npos)
             continue;
         if (catalogTab == 1 && !stored(item)) continue;
         if (catalogTab == 2 && catalog.links(item).optional.empty()) continue;
@@ -190,9 +224,58 @@ void App::catalogView() {
         scene.endText(right - 128, right, y + 10, t("Найдено") + " · " + number(rows.size()),
                       p.muted, 13, true);
     }
-    y += 54;
+    top = y + 54;
+    scene.clip(top, bottom);
+    y = top - scroll;
+    if (alpha)
+        std::stable_sort(rows.begin(), rows.end(),
+                         [](auto* a, auto* b) { return fold(title(*a)) < fold(title(*b)); });
+    // Families follow their newest visible release. Keep the date order inside each family.
+    std::map<string, size_t> rank, counts;
+    auto family = [&](const Json* row) -> const string& { return catalog.links(*row).family; };
+    if (grouped) {
+        for (auto* row : rows) {
+            rank.emplace(family(row), rank.size());
+            ++counts[family(row)];
+        }
+        std::stable_sort(rows.begin(), rows.end(),
+                         [&](auto* a, auto* b) { return rank.at(family(a)) < rank.at(family(b)); });
+    }
     if (rows.empty()) heading(catalogTab == 3 ? "Нет обновлений" : "Модели не найдены");
+    std::optional<string> previous;
     for (auto* ptr : rows) {
+        if (grouped) {
+            auto& name = family(ptr);
+            bool hide  = query.empty() &&
+                         std::find(collapsed.begin(), collapsed.end(), name) != collapsed.end();
+            if (previous != name) {
+                if (previous) y += 7;
+                if (visible(42)) {
+                    if (hover(left, y, span, 39)) scene.box(left, y, span, 39, p.tint, 7);
+                    if (query.empty())
+                        scene.icon(left + 6, y + 11,
+                                   hide ? CUI_ICON_CHEVRON_RIGHT : CUI_ICON_CHEVRON_DOWN, p.link,
+                                   16);
+                    scene.text(left + (query.empty() ? 33 : 5), y + 9, span - 120,
+                               name.empty() ? t("Другие") : name, p.text, 16, true);
+                    scene.endText(right - 83, right - 15, y + 10, number(counts.at(name)), p.link,
+                                  14, true);
+                    if (query.empty())
+                        hit(
+                            left, y, span, 39,
+                            [this, name, hide] {
+                                if (hide)
+                                    std::erase(collapsed, name);
+                                else
+                                    collapsed.push_back(name);
+                            },
+                            "family-" + name);
+                }
+                y += 43;
+                previous = name;
+            }
+            if (hide) continue;
+        }
         if (visible(78)) {
             const auto& item = *ptr;
             const auto& node = catalog.links(item);
@@ -224,13 +307,31 @@ void App::catalogView() {
                 auto tag = type == "adapter" ? "Loop" : type == "lora" ? "LoRA" : t("Драфтер");
                 if (label.find(tag) == string::npos) label += "   ·   " + tag;
             }
+            if (!node.published.empty()) {
+                auto day = node.published.substr(8), month = node.published.substr(5, 2),
+                     year   = node.published.substr(0, 4);
+                string date = dateOrder == SDL_DATE_FORMAT_DDMMYYYY ? day + "." + month + "." + year
+                              : dateOrder == SDL_DATE_FORMAT_MMDDYYYY
+                                  ? month + "/" + day + "/" + year
+                                  : node.published;
+                label       = date + "   ·   " + label;
+            } else
+                label = t("Без даты") + "   ·   " + label;
             scene.box(left, y, span, 76, over ? p.tint : p.panel, 8);
             scene.icon(left + 17, y + 27, ready ? CUI_ICON_FOLDER_OPEN : CUI_ICON_BOX,
                        ready ? p.green : p.link, 22);
-            const float details = right - 335;
-            scene.text(left + 54, y + 15, details - left - 67, title(item), p.text, 15, true);
-            scene.text(left + 54, y + 42, details - left - 67, label, update ? p.warning : p.muted,
-                       13);
+            const float details    = right - 335;
+            const float labelWidth = details - left - 34;
+            const auto name        = title(item);
+            const auto font        = textWidth(name, 15, true) > labelWidth ? 14.f : 15.f;
+            if (textWidth(label, 13) > labelWidth) {
+                for (size_t pos = 0; (pos = label.find("   ·   ", pos)) != string::npos;)
+                    label.replace(pos, string("   ·   ").size(), " · ");
+            }
+            scene.text(left + 54, y + 15, labelWidth, fit(name, labelWidth - 5, font, true), p.text,
+                       font, true);
+            scene.text(left + 54, y + 42, labelWidth, fit(label, labelWidth - 5, 13),
+                       update ? p.warning : p.muted, 13);
             scene.endText(details, details + 119, y + 15,
                           amount(ready ? item[5].get<uint64_t>() : remaining), p.text, 13, true);
             auto caption = t("Состав");
@@ -265,7 +366,10 @@ void App::modelDetails(const Json& model) {
     if (visible(96)) {
         scene.box(left, y, span, 94, p.panel, 10);
         scene.icon(left + 18, y + 20, CUI_ICON_FOLDER, p.link, 21);
-        scene.text(left + 52, y + 15, span - 304, title(model), p.text, 18, true);
+        const auto name = title(model);
+        const auto font = textWidth(name, 18, true) > span - 312 ? 15.f : 18.f;
+        scene.text(left + 52, y + 15, span - 304, fit(name, span - 312, font, true), p.text, font,
+                   true);
         scene.text(left + 52, y + 48, span - 304, utf8(path("models") / root.file.parent_path()),
                    p.muted, 13);
         scene.endText(right - 240, right - 18, y + 14, t("Всего") + "   " + amount(total), p.text,

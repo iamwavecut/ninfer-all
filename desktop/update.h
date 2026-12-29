@@ -25,6 +25,5 @@ public:
 
 void verify_package(const fs::path& folder);
 bool newerRelease(const string& version, const string& tag);
-Json parse_catalog(const string& body);
 bool in_use(const Profile& profile, const fs::path& file);
 } // namespace desktop

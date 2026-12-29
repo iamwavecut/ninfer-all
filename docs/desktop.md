@@ -87,6 +87,25 @@ Select a version and press Ctrl+C to copy it. Open **License** to read the
 bundled Apache license offline. The project and contact links open in your
 default browser.
 
+## Catalog order
+
+**Newest first** uses the first date each model variant appeared in the
+project's published model lists. A new checksum for the same key keeps
+the original date. This date can differ from the upstream model release.
+The launcher uses the system date order.
+
+Select **By family** to group related models. The family with the newest
+matching release comes first. Select a heading to collapse that family.
+Search includes family names and reveals matches in collapsed groups.
+**By name** sorts all matching variants alphabetically. The launcher
+saves the selected view.
+
+For each new model key, append a `# published YYYY-MM-DD key family` line
+to [the catalog](https://github.com/iamwavecut/ninfer-all/blob/master/scripts/model-catalog.txt).
+For the same date, the last entry appears first. New entries without a date
+appear last, marked **Undated**. The download scripts
+continue to use the ten fields of each artifact row.
+
 ## Model components
 
 The catalog keeps each model and its private files under

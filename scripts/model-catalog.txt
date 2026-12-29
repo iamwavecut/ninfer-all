@@ -111,3 +111,87 @@ deepseek-v41-flash-engram|table|WaveCut/DeepSeek-V4.1-Flash-Engram-IQ4_NL-NInfer
 deepseek-v41-flash-1214-engram|table|WaveCut/DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-NInfer-all|main|DeepSeek-V4.1-Flash-1214-Engram-IQ4_NL-ninfer-v3.ninfer|110940717600|acfc764f4dfd7a56b853c21f7d3868dbd49f13fdda5d5d1e61560bba752bd590|-|-|Engram table for DeepSeek-V4.1-Flash-1214
 hy41-flash-engram|table|WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all|main|Hy4.1-flash-Engram-IQ4_NL-ninferall-v4.ninfer|35640350560|275e361f0e13eb7399af57722c355c304c4ff28e59ad28120ba9083e7d47da05|-|-|Engram table for Hy4.1-flash
 hy41-flash-engram-orbitquant|table|WaveCut/Hy4.1-flash-OrbitQuant-STQ-2.4bit-NInfer-all|main|Hy4.1-flash-Engram-OrbitQuant-ninferall-v4.ninfer|24975967776|bb2a3911ef166ebe4e1dde31482a438af8f795c34574f41fa524e8e36395c384|-|-|Engram table for Hy4.1-flash OrbitQuant STQ, 2.4 bits
+
+# Model publication order, oldest first. Append a line for each new model key.
+# Use its first listing in this project. A refresh of the same key keeps its place.
+# Format: published YYYY-MM-DD key family
+# published 2026-07-19 qwen36-27b Qwen3.6
+# published 2026-07-19 qwen36-35b-a3b Qwen3.6
+# published 2026-08-15 qwen38-27b Qwen3.8-27B
+# published 2026-09-25 bonsai2-27b Ternary Bonsai
+# published 2026-09-25 qwen38-27b-abliterated Qwen3.8-27B
+# published 2026-09-25 qwen38-27b-iq3_s Qwen3.8-27B
+# published 2026-09-26 qwen36-35b-a3b-nvfp4 Qwen3.6
+# published 2026-10-05 flash-next-q2_0 Qwen3.8-Flash-Next
+# published 2026-10-05 flash-next-iq3_s Qwen3.8-Flash-Next
+# published 2026-10-05 flash-next-coder-iq1_m Qwen3.8-Flash-Next
+# published 2026-10-06 qwen38-27b-hauhaucs Qwen3.8-27B
+# published 2026-10-06 qwen38-27b-mxfp8-crack Qwen3.8-27B
+# published 2026-10-11 gemma4-26b-a4b Gemma 4
+# published 2026-10-24 flint Flint
+# published 2026-10-25 deepseek-v41-flash-iq1_m DeepSeek-V4.1-Flash
+# published 2026-11-04 deepseek-v41-flash-coder-iq2_xxs DeepSeek-V4.1-Flash
+# published 2026-11-10 flash-next-ud-iq2_xs Qwen3.8-Flash-Next
+# published 2026-11-10 flash-next-ud-iq3_xxs Qwen3.8-Flash-Next
+# published 2026-11-13 edge0-145b-nvfp4 Edge0
+# published 2026-11-13 edge0-145b-q3k Edge0
+# published 2026-11-13 edge0-120b-nvfp4 Edge0
+# published 2026-11-13 edge0-120b-q3k Edge0
+# published 2026-11-19 gemma4-31b Gemma 4
+# published 2026-11-21 inkling2-mini-ud-iq4_xs Inkling 2
+# published 2026-11-21 inkling2-mini-apex-i Inkling 2
+# published 2026-11-21 inkling2-mini-ud-q3_k_xl Inkling 2
+# published 2026-11-21 inkling2-mini-ud-q2_k_xl Inkling 2
+# published 2026-11-21 inkling2-mini-ud-iq1_m Inkling 2
+# published 2026-11-21 inkling2-mini-ud-q8_k_xl Inkling 2
+# published 2026-11-25 bonsai2.5-27b-ptq1_0 Ternary Bonsai
+# published 2026-11-25 bonsai2.5-27b-pq2_0 Ternary Bonsai
+# published 2026-11-26 inkling2-mini-iq2_s Inkling 2
+# published 2026-11-26 inkling2-mini-iq3_s Inkling 2
+# published 2026-11-27 tess-4.5-nvfp4 Inkling 2
+# published 2026-11-27 gemma4-31b-heretic Gemma 4
+# published 2026-12-04 qwen4-35b-a3b-ud-iq1_s Qwen4-35B-A3B
+# published 2026-12-04 qwen4-35b-a3b-ud-q4_k_m Qwen4-35B-A3B
+# published 2026-12-04 qwen4-35b-a3b-q8_0 Qwen4-35B-A3B
+# published 2026-12-04 qwen4-35b-a3b-ud-iq4_xs Qwen4-35B-A3B
+# published 2026-12-06 qwen4-35b-a3b-iq2_s Qwen4-35B-A3B
+# published 2026-12-06 qwen4-35b-a3b-iq3_s Qwen4-35B-A3B
+# published 2026-12-06 tess-4.5-prime-heretic-nvfp4 Inkling 2
+# published 2026-12-07 qwen4-35b-a3b-nvfp4-abliterated Qwen4-35B-A3B
+# published 2026-12-07 qwen4-35b-a3b-nvfp4-abliterated-hc8 Qwen4-35B-A3B
+# published 2026-12-07 qwen4-35b-a3b-iq3_xxs-uncensored Qwen4-35B-A3B
+# published 2026-12-14 deepseek-v41-flash-1214-gsq-rco-iq2_xxs DeepSeek-V4.1-Flash
+# published 2026-12-14 deepseek-v41-flash-1214-uncensored-gsq-rco-iq2_xxs DeepSeek-V4.1-Flash
+# published 2026-12-15 qwen4-35b-a3b-quasar-iq2_s Qwen4-35B-A3B
+# published 2026-12-15 dexter-1-int8 Dexter-1
+# published 2026-12-15 dexter-1-bf16 Dexter-1
+# published 2026-12-16 qwen4-35b-a3b-q3_k Qwen4-35B-A3B
+# published 2026-12-16 qwen4-35b-a3b-macaq-r-3bit Qwen4-35B-A3B
+# published 2026-12-16 qwen4-35b-a3b-q4_k_s Qwen4-35B-A3B
+# published 2026-12-16 qwen4-35b-a3b-nvfp4 Qwen4-35B-A3B
+# published 2026-12-16 qwen4-35b-a3b-nvfp4-hc8 Qwen4-35B-A3B
+# published 2026-12-17 qwen4-35b-a3b-swift-iq3_xxs Qwen4-35B-A3B
+# published 2026-12-17 qwen4-35b-a3b-swift-iq4_xs Qwen4-35B-A3B
+# published 2026-12-17 nemochonk-nano Mistral 5
+# published 2026-12-18 nemochonk-nano-uncensored Mistral 5
+# published 2026-12-18 qwen4-35b-a3b-dealignai-q4_k_m Qwen4-35B-A3B
+# published 2026-12-18 nemochonk-flash-uncensored Mistral 5
+# published 2026-12-19 muse-glimmer-1.5-nvfp4 Muse Glimmer 1.5
+# published 2026-12-19 muse-glimmer-1.5-uncensored-nvfp4 Muse Glimmer 1.5
+# published 2026-12-22 muse-glimmer-1.5-gsq-rco-iq3_xxs Muse Glimmer 1.5
+# published 2026-12-23 muse-glimmer-1.5-gsq-rco-iq2_s Muse Glimmer 1.5
+# published 2026-12-23 muse-glimmer-1.5-gsq-rco-iq2_xs Muse Glimmer 1.5
+# published 2026-12-24 deepseek-v41-flash-1214-gsq-rco-iq1_m DeepSeek-V4.1-Flash
+# published 2026-12-25 loyal-puli-1.5-30b-q4_k_m Muse Glimmer 1.5
+# published 2026-12-25 loyal-6gb Qwen3.8-27B
+# published 2026-12-25 loyal-puli-1.5-30b-tq1_g Muse Glimmer 1.5
+# published 2026-12-26 hy41-flash-orbitquant-stq-2bit Hy4.1-flash
+# published 2026-12-26 neutrino-2 Inkling 2
+# published 2026-12-27 hy41-flash-orbitquant-stq-2.4bit Hy4.1-flash
+# published 2026-12-27 flash-next-gyro-coder-tq2_0 Qwen3.8-Flash-Next
+# published 2026-12-27 muse-glimmer-1.5-orbitquant-stq-4bit Muse Glimmer 1.5
+# published 2026-12-27 muse-glimmer-1.5-orbitquant-stq-3.3bit Muse Glimmer 1.5
+# published 2026-12-27 qwen4-35b-a3b-orbitquant-stq-3bit Qwen4-35B-A3B
+# published 2026-12-27 qwen4-35b-a3b-orbitquant-stq-4.5bit Qwen4-35B-A3B
+# published 2026-12-27 nemochonk-nano-orbitquant-stq-2.5bit Mistral 5
+# published 2026-12-27 nemochonk-nano-orbitquant-stq-3bit Mistral 5

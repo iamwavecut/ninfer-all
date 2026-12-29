@@ -273,6 +273,36 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     Catalog remote;
     remote.setModels(std::move(parsed));
     require(remote.models == catalog.models, "Catalog mismatch");
+    std::pair<string, size_t> previous;
+    for (auto i : catalog.newest) {
+        auto& link = catalog.links(catalog.models[i]);
+        std::pair current{link.published, link.sequence};
+        require(!current.first.empty() && !link.family.empty() &&
+                    (previous.first.empty() || current < previous),
+                "Missing publication metadata or wrong order");
+        previous = current;
+    }
+    const auto sample = text.substr(text.find("qwen38-27b|model|"),
+                                    text.find('\n', text.find("qwen38-27b|model|")) -
+                                        text.find("qwen38-27b|model|"));
+    auto other        = sample;
+    other.replace(0, other.find('|'), "second");
+    other.replace(other.find("qwen3_8_27b.ninfer"), string("qwen3_8_27b.ninfer").size(),
+                  "second.ninfer");
+    const auto pair = sample + "\n" + other + "\n";
+    auto day        = "# published 2026-02-28 qwen38-27b Qwen3.8\n";
+    rejects([&] { parse_catalog(pair + "# published 2026-02-29 second Qwen\n"); });
+    rejects([&] { parse_catalog(pair + day + day); });
+    Catalog undated;
+    undated.setModels(parse_catalog(pair + day));
+    require(undated.models.at(undated.newest.back())[0] == "second" &&
+                undated.graph.at("second").published.empty(),
+            "Unknown date treated as a release");
+    Catalog sorted;
+    sorted.setModels(parse_catalog(pair + day + "# published 2026-02-28 second Qwen3.8\n"));
+    require(sorted.models.at(sorted.newest.front())[0] == "second", "Same-day release order");
+    sorted.setModels(parse_catalog(pair + day + "# published 2026-02-26 second Qwen3.8\n"));
+    require(sorted.models.at(sorted.newest.front())[0] == "qwen38-27b", "Dates lost after refresh");
     for (auto& [key, link] : catalog.companions.at("links").items()) {
         for (auto& model : link.at("models")) {
             auto base   = catalog.item(model);
@@ -487,7 +517,26 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 app.render(1280, 864);
             };
             app.nav(2);
-            app.query = "qwen38-27b";
+            shot("recent");
+            click("catalog-order");
+            key(SDLK_DOWN);
+            key(SDLK_DOWN);
+            key(SDLK_RETURN);
+            require(app.state.catalogOrder == "family" && State(dir).catalogOrder == "family",
+                    "Catalog order not saved");
+            auto latest = catalog.models.at(catalog.newest.front());
+            auto family = catalog.links(latest).family;
+            click("family-" + family);
+            require(!app.collapsed.empty(), "Family did not collapse");
+            shot("collapsed");
+            app.query = family;
+            app.render(1280, 864);
+            target("details-" + latest[0].get<string>());
+            app.query.clear();
+            app.render(1280, 864);
+            click("family-" + family);
+            app.catalogTab = 2;
+            app.query      = "qwen38-27b";
             shot("library");
             click("details-qwen38-27b");
             require(app.page == 8 && app.extras.empty(), "Unexpected optional files");
@@ -498,7 +547,8 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             require(app.group == "qwen38-27b-dspine", "Missing shared model list");
             shot("qwen38-options");
             key(SDLK_ESCAPE);
-            require(app.page == 2 && app.query == "qwen38-27b", "Lost catalog filter");
+            require(app.page == 2 && app.catalogTab == 2 && app.query == "qwen38-27b",
+                    "Lost catalog filter");
             app.nav(7);
             shot("about-running");
             click("license", true);

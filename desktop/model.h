@@ -42,8 +42,12 @@ struct Option {
     bool repeat() const;
 };
 
+Json parse_catalog(const string& body);
+
 struct ModelLinks {
-    size_t index = 0;
+    string published, family;
+    size_t sequence = 0;
+    size_t index    = 0;
     Strings required, optional, owners;
     fs::path file;
 };
@@ -59,6 +63,7 @@ struct Catalog {
 
     std::map<string, Option> options;
     Strings groups;
+    std::vector<size_t> newest;
     Json models, labels, routes, companions;
     Strings license;
     void setModels(Json);
@@ -87,6 +92,7 @@ struct State {
     fs::path root, server;
     string active = "Default", theme = "system", language = "system", close = "ask";
     bool hidden = false, daily = true, neutral = false;
+    string catalogOrder = "recent";
     Args digests;
     std::map<string, Profile> profiles;
     Profile draft;

@@ -1978,5 +1978,50 @@
     "Os caminhos dos perfis serão atualizados. Confira as configurações externas.",
     "将更新配置中的路径。请检查外部配置。",
     "プロファイルのパスが変わります。外部設定を確認してください。"
+  ],
+  "Сначала новые": [
+    "Newest first",
+    "Neueste zuerst",
+    "Más recientes",
+    "Plus récents",
+    "Mais recentes",
+    "最新优先",
+    "新しい順"
+  ],
+  "По семействам": [
+    "By family",
+    "Nach Familie",
+    "Por familia",
+    "Par famille",
+    "Por família",
+    "按系列",
+    "系列別"
+  ],
+  "По названию": [
+    "By name",
+    "Nach Name",
+    "Por nombre",
+    "Par nom",
+    "Por nome",
+    "按名称",
+    "名前順"
+  ],
+  "Другие": [
+    "Other",
+    "Sonstige",
+    "Otros",
+    "Autres",
+    "Outros",
+    "其他",
+    "その他"
+  ],
+  "Без даты": [
+    "Undated",
+    "Ohne Datum",
+    "Sin fecha",
+    "Sans date",
+    "Sem data",
+    "无日期",
+    "日付不明"
   ]
 }

@@ -63,7 +63,9 @@ struct App {
     void logo(float x, float y, float height);
     bool hover(float x, float pos, float width, float height) const;
     void scrollFrame();
-    int catalogTab = 0;
+    int catalogTab           = 0;
+    SDL_DateFormat dateOrder = SDL_DATE_FORMAT_YYYYMMDD;
+    Strings collapsed;
     string libraryQuery;
     float libraryOffset = 0;
     bool fromLibrary    = false;

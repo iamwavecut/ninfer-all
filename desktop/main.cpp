@@ -253,6 +253,10 @@ int run(int argc, char** argv) {
         app.openSheet(App::Sheet::None);
         app.nav(2);
         shot("catalog");
+        auto order             = app.state.catalogOrder;
+        app.state.catalogOrder = "family";
+        shot("families");
+        app.state.catalogOrder = order;
         SDL_Event wheel{};
         wheel.type    = SDL_EVENT_MOUSE_WHEEL;
         wheel.wheel.y = -5;

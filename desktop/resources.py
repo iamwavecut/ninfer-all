@@ -56,19 +56,12 @@ missing = switches | arguments
 missing -= options.keys() | {"vram-headroom-mib"}
 if missing:
     raise ValueError(f"Missing desktop argument metadata: {sorted(missing)}")
-models = []
-for line in (root / "scripts/model-catalog.txt").read_text(encoding="utf-8").splitlines():
-    if not line or line.startswith("#"):
-        continue
-    key, kind, repo, rev, file, size, digest, needs, config, title = line.split("|")
-    if Path(file).name != file or not re.fullmatch("[a-f0-9]{64}", digest):
-        raise ValueError(file)
-    models.append([key, kind, repo, rev, file, int(size), digest, needs, config, title])
-resources = dict(options=options, models=models, license=(root / "LICENSE").read_text(encoding="utf-8"))
+catalog = (root / "scripts/model-catalog.txt").read_text(encoding="utf-8")
+resources = dict(options=options, catalog=catalog, license=(root / "LICENSE").read_text(encoding="utf-8"))
 for key in ["routes", "labels", "companions"]:
     resources[key] = json.loads((here / f"{key}.json").read_text(encoding="utf-8"))
 payload = json.dumps(resources, ensure_ascii=False, separators=(",", ":"))
-print(f"{len(options)} server options, {len(models)} artifacts")
+print(f"{len(options)} server options, {catalog.count('|model|')} models")
 with Path(sys.argv[1]).open("w", encoding="utf-8") as out:
     print("static constexpr const char *resources[] = {", file=out)
     for start in range(0, len(payload), 3500):
