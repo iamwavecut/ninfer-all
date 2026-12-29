@@ -32,6 +32,16 @@ inline std::vector<double> signed_hadamard(const double* x, int width) {
     return y;
 }
 
+inline void signed_queries(std::vector<float>& queries, int width) {
+    for (std::size_t row = 0; row < queries.size(); row += 128) {
+        const std::vector<double> x(queries.data() + row, queries.data() + row + 128);
+        const auto y = signed_hadamard(x.data(), width);
+        for (int d = 0; d < 128; ++d) {
+            queries[row + d] = float(y[d] / (width == 64 ? 8.0 : 16.0));
+        }
+    }
+}
+
 inline float kv_half(double value) { return __half2float(__float2half(float(value))); }
 
 // Decode the prefix from the downloaded codes. Round at the same boundaries as

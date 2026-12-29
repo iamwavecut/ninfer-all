@@ -445,7 +445,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                the step's queries; prompts read all of it. Lossy\n"
            "                                (default 0, off)\n"
            "  --kv-hadamard off|64|128     Experimental INT8 Q/K rotation (default off)\n"
-           "  --kv-center off|k|v|kv       Experimental FP8 prefix centering (default off)\n"
+           "  --kv-center off|k|v|kv       Experimental FP8/INT8 centering (default off)\n"
            "                               Flint, Inkling 2 and Muse Glimmer full attention only\n"
            "  --kv-dtype T                  KV storage: bf16 (default), int8, fp8, rk8v4,\n"
            "                                rk4v4, rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"

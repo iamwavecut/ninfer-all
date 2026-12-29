@@ -973,8 +973,8 @@ __device__ __forceinline__ bool split_keys(const AttentionArgs& a, int t0, int t
 // kFar: a prompt chunk whose far field far_attention_kernel computed (a.far): its rows start from
 // those states and read the keys after the far field. A separate instantiation keeps the other
 // calls' kernels free of that code.
-// Wide: the planes of fp8, nvfp4, k8v4, rk4v4-e8 or rk2v4-e8 (kv_codec.cuh's plane_word).
-template <int kRows, bool kFar = false, bool Wide = false>
+// Isolate each family of plane readers to bound register use (kv_codec.cuh).
+template <int kRows, bool kFar = false, PlaneRead Read = PlaneRead::Common>
 __global__ void __launch_bounds__(kRows == 1 ? 128 * kMaxRowGroup : 256)
     attention_kernel(AttentionArgs a) {
     ninfer::pdl::arch_enter();
@@ -1090,9 +1090,9 @@ __global__ void __launch_bounds__(kRows == 1 ? 128 * kMaxRowGroup : 256)
                     const std::int64_t scales_row =
                         kv_plane_offset(plane, sequence, kv_head, slot, plane.scale_seq,
                                         plane.scale_head, plane.scale_row, plane.scale_page);
-                    word = plane_word<Wide>(plane, plane.codes + codes_row,
+                    word = plane_word<Read>(plane, plane.codes + codes_row,
                                             plane.scales + scales_row, c);
-                    if constexpr (Wide) {
+                    if constexpr (Read != PlaneRead::Common) {
                         word = kv::restore_center(word, plane, sequence, kv_head, slot, c);
                     }
                 } else {
@@ -1292,7 +1292,7 @@ __device__ __forceinline__ unsigned half2_bits(float x, float y) {
 // Two groups: one block a multiprocessor, three warps to each scheduler; its 34 KiB of shared
 // memory fits Turing's 64 KiB too. One group (Volta's small calls, far_attention): two blocks a
 // multiprocessor.
-template <int Group, int Groups, bool Wide = false>
+template <int Group, int Groups, PlaneRead Read = PlaneRead::Common>
 __global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
     far_attention_kernel(AttentionArgs a) {
     static_assert(Groups == 1 || Groups == 2);
@@ -1339,7 +1339,8 @@ __global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
                 const std::int64_t scales_row =
                     kv_plane_offset(plane, sequence, kv_head, slot, plane.scale_seq,
                                     plane.scale_head, plane.scale_row, plane.scale_page);
-                words[i] = plane_bits<Wide>(plane, plane.codes + codes_row, plane.scales + scales_row, c);
+                words[i] =
+                    plane_bits<Read>(plane, plane.codes + codes_row, plane.scales + scales_row, c);
             } else {
                 const __half* cache = matrix == 0 ? a.k_cache : a.v_cache;
                 words[i] = *reinterpret_cast<const uint4*>(cache + base +
@@ -1357,8 +1358,9 @@ __global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
             const int r = rest / (kD / 8), c = rest % (kD / 8);
             const KvPlaneView& plane = matrix == 0 ? a.k_plane : a.v_plane;
             __half* to = matrix == 0 ? &k_s[buffer][r][c * 8] : &v_s[buffer][r][c * 8];
-            uint4 word = plane.coding != KvCoding::F16 ? plane_decode<Wide>(plane, words[i]) : words[i];
-            if constexpr (Wide) {
+            uint4 word =
+                plane.coding != KvCoding::F16 ? plane_decode<Read>(plane, words[i]) : words[i];
+            if constexpr (Read != PlaneRead::Common) {
                 word = kv::restore_center(word, plane, sequence, kv_head, tile * kFarKeys + r, c);
             }
             *reinterpret_cast<uint4*>(to) = word;
@@ -1553,7 +1555,7 @@ __device__ __forceinline__ void near_range(const AttentionArgs& a, int g, int fr
     consecutive = __all_sync(0xFFFFFFFFu, p == p0 + lane);
 }
 
-template <int Group, bool kFar, bool Wide = false>
+template <int Group, bool kFar, PlaneRead Read = PlaneRead::Common>
 __global__ void __launch_bounds__(64 * Group) near_attention_kernel(AttentionArgs a) {
     ninfer::pdl::arch_enter();
     if constexpr (kVoltaImage) { return; } // Volta runs attention_kernel<8>
@@ -1601,7 +1603,8 @@ __global__ void __launch_bounds__(64 * Group) near_attention_kernel(AttentionArg
                 const std::int64_t scales_row =
                     kv_plane_offset(plane, sequence, kv_head, slot, plane.scale_seq,
                                     plane.scale_head, plane.scale_row, plane.scale_page);
-                words[i] = plane_bits<Wide>(plane, plane.codes + codes_row, plane.scales + scales_row, c);
+                words[i] =
+                    plane_bits<Read>(plane, plane.codes + codes_row, plane.scales + scales_row, c);
             } else {
                 const __half* cache = matrix == 0 ? a.k_cache : a.v_cache;
                 words[i] = *reinterpret_cast<const uint4*>(cache + base +
@@ -1621,8 +1624,9 @@ __global__ void __launch_bounds__(64 * Group) near_attention_kernel(AttentionArg
             const int r = rest / (kD / 8), c = rest % (kD / 8);
             const KvPlaneView& plane = matrix == 0 ? a.k_plane : a.v_plane;
             __half* to = matrix == 0 ? &sm.k[r][c * 8] : &sm.v[r][c * 8];
-            uint4 word = plane.coding != KvCoding::F16 ? plane_decode<Wide>(plane, words[i]) : words[i];
-            if constexpr (Wide) {
+            uint4 word =
+                plane.coding != KvCoding::F16 ? plane_decode<Read>(plane, words[i]) : words[i];
+            if constexpr (Read != PlaneRead::Common) {
                 word = kv::restore_center(word, plane, sequence, kv_head, k0 + r, c);
             }
             *reinterpret_cast<uint4*>(to) = word;
@@ -2065,7 +2069,7 @@ struct Codings {
     static constexpr KvCoding first = K, second = V;
 };
 
-template <KvCoding KC, KvCoding VC, int kRows>
+template <KvCoding KC, KvCoding VC, int kRows, bool CenterInt8 = false>
 __global__ void __launch_bounds__(32 * kOctetWarps * (kRows == 1 ? 1 : kMaxRowGroup / kRows))
     decode_attention_kernel(AttentionArgs a) {
     ninfer::pdl::arch_enter();
@@ -2224,12 +2228,14 @@ __global__ void __launch_bounds__(32 * kOctetWarps * (kRows == 1 ? 1 : kMaxRowGr
         for (int r = 0; r < kRows; ++r) { sc[r][0] = sc[r][1] = sc[r][2] = sc[r][3] = 0.0f; }
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
-            const uint4 k0 = kok[0] ? kv::restore_row<KC>(
-                KR::halves(kraw[0][c], kscale[0][c / kKeyGroup]), a.k_plane, sequence, kv_head,
-                p0 + gid + 0, 4 * tid4 + c) : zero;
-            const uint4 k1 = kok[1] ? kv::restore_row<KC>(
-                KR::halves(kraw[1][c], kscale[1][c / kKeyGroup]), a.k_plane, sequence, kv_head,
-                p0 + gid + 8, 4 * tid4 + c) : zero;
+            const uint4 k0 = kok[0] ? kv::restore_row<KC, CenterInt8>(
+                                          KR::halves(kraw[0][c], kscale[0][c / kKeyGroup]),
+                                          a.k_plane, sequence, kv_head, p0 + gid + 0, 4 * tid4 + c)
+                                    : zero;
+            const uint4 k1 = kok[1] ? kv::restore_row<KC, CenterInt8>(
+                                          KR::halves(kraw[1][c], kscale[1][c / kKeyGroup]),
+                                          a.k_plane, sequence, kv_head, p0 + gid + 8, 4 * tid4 + c)
+                                    : zero;
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int ks = 2 * c + h;
@@ -2249,8 +2255,11 @@ __global__ void __launch_bounds__(32 * kOctetWarps * (kRows == 1 ? 1 : kMaxRowGr
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int slot = p0 + 2 * tid4 + (i & 1) + 8 * (i >> 1);
-                w[hc][i] = vok[i] ? kv::restore_row<VC>(VR::halves(vraw[i][hc], vscale[i]),
-                    a.v_plane, sequence, kv_head, slot, 2 * gid + hc) : zero;
+                w[hc][i] = vok[i]
+                               ? kv::restore_row<VC, CenterInt8>(VR::halves(vraw[i][hc], vscale[i]),
+                                                                 a.v_plane, sequence, kv_head, slot,
+                                                                 2 * gid + hc)
+                               : zero;
             }
         }
 #pragma unroll
@@ -3469,19 +3478,23 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
     }
     const int t = args.rows.tokens;
     if (t <= 0) { return; }
-    // The planes of a format only the wide run-time reads cover (kv_codec.cuh).
-    const bool wide = wide_coding(args.k_plane.coding) || wide_coding(args.v_plane.coding);
+    const bool centered_int8 = args.k_plane.coding == KvCoding::Int8G64 &&
+                               args.v_plane.coding == KvCoding::Int8G64 &&
+                               (args.k_plane.center || args.v_plane.center);
+    const auto select_kernel = [&](auto pick) {
+        if (centered_int8) { return pick.template operator()<PlaneRead::CenteredInt8>(); }
+        if (wide_coding(args.k_plane.coding) || wide_coding(args.v_plane.coding)) {
+            return pick.template operator()<PlaneRead::Wide>();
+        }
+        return pick.template operator()<PlaneRead::Common>();
+    };
     if (args.uniform) {
         if (args.rows.chunk || t > 8 || (args.splits > 1 && args.partial == nullptr)) {
             throw std::invalid_argument("inkling2 attention: a uniform block of 1..8 decode rows");
         }
-        if (wide) {
-            ninfer::pdl::launch_arch(dim3(1, args.kv_heads, args.splits), 256, 0, stream,
-                                     attention_kernel<8, false, true>, args);
-        } else {
-            ninfer::pdl::launch_arch(dim3(1, args.kv_heads, args.splits), 256, 0, stream,
-                                     attention_kernel<8>, args);
-        }
+        const auto kernel =
+            select_kernel([]<PlaneRead Read>() { return attention_kernel<8, false, Read>; });
+        ninfer::pdl::launch_arch(dim3(1, args.kv_heads, args.splits), 256, 0, stream, kernel, args);
         check_launch("attention");
         if (args.splits > 1) {
             ninfer::pdl::launch_arch(dim3(args.query_heads, t, 1), kCombineThreads, 0, stream,
@@ -3509,18 +3522,13 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
 #endif
             const dim3 grid(blocks_for(t, groups * kFarRows), unsigned(args.kv_heads));
             const unsigned threads = unsigned(64 * group * groups);
-            const auto pick = [&]<int Groups, bool Wide>() {
-                void (*kernel)(AttentionArgs) = group == 1 ? far_attention_kernel<1, Groups, Wide>
-                                                : group == 2
-                                                    ? far_attention_kernel<2, Groups, Wide>
-                                                : group == 3
-                                                    ? far_attention_kernel<3, Groups, Wide>
-                                                    : far_attention_kernel<4, Groups, Wide>;
-                return kernel;
-            };
-            const auto launch = [&]<int Groups>() {
-                void (*kernel)(AttentionArgs) = wide ? pick.template operator()<Groups, true>()
-                                                     : pick.template operator()<Groups, false>();
+            const auto launch      = [&]<int Groups>() {
+                const auto kernel = select_kernel([&]<PlaneRead Read>() {
+                    return group == 1   ? far_attention_kernel<1, Groups, Read>
+                           : group == 2 ? far_attention_kernel<2, Groups, Read>
+                           : group == 3 ? far_attention_kernel<3, Groups, Read>
+                                        : far_attention_kernel<4, Groups, Read>;
+                });
                 ninfer::pdl::launch_arch(grid, threads, 0, stream, kernel, args);
             };
 #if defined(NINFER_TIER_PASCAL) || defined(NINFER_TIER_VOLTA)
@@ -3542,19 +3550,18 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
 #endif
         if (tensor) {
             const dim3 grid(blocks_for(t, kFarRows), unsigned(args.kv_heads));
-            void (*kernel)(AttentionArgs) =
-                args.far != nullptr ? (wide ? near_attention_kernel<3, true, true>
-                                            : near_attention_kernel<3, true>)
-                                    : (wide ? near_attention_kernel<3, false, true>
-                                            : near_attention_kernel<3, false>);
+            const auto kernel = select_kernel([&]<PlaneRead Read>() {
+                return args.far != nullptr ? near_attention_kernel<3, true, Read>
+                                           : near_attention_kernel<3, false, Read>;
+            });
             ninfer::pdl::launch_arch(grid, 192, 0, stream, kernel, args);
             check_launch("near_attention");
             return;
         }
-        void (*kernel)(AttentionArgs) =
-            args.far != nullptr
-                ? (wide ? attention_kernel<8, true, true> : attention_kernel<8, true>)
-                : (wide ? attention_kernel<8, false, true> : attention_kernel<8>);
+        const auto kernel = select_kernel([&]<PlaneRead Read>() {
+            return args.far != nullptr ? attention_kernel<8, true, Read>
+                                       : attention_kernel<8, false, Read>;
+        });
         ninfer::pdl::launch_arch(dim3(blocks_for(t, 8), args.kv_heads, 1), 256, 0, stream, kernel,
                                  args);
         check_launch("attention");
@@ -3567,10 +3574,9 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
     const int groups = args.row_group == 1 || args.row_groups == 0 ? t : std::min(t, args.row_groups);
 #if defined(NINFER_TIER_PASCAL) || defined(NINFER_TIER_VOLTA)
     if (ops::current_device_pre_turing()) {
-        ninfer::pdl::launch_arch(dim3(groups, args.kv_heads, args.splits), 128 * args.row_group, 0,
-                                 stream,
-                                 wide ? attention_kernel<1, false, true> : attention_kernel<1>,
-                                 args);
+        ninfer::pdl::launch_arch(
+            dim3(groups, args.kv_heads, args.splits), 128 * args.row_group, 0, stream,
+            select_kernel([]<PlaneRead Read>() { return attention_kernel<1, false, Read>; }), args);
         check_launch("attention");
         if (args.splits > 1) {
             ninfer::pdl::launch_arch(dim3(args.query_heads, t, 1), kCombineThreads, 0, stream,
@@ -3588,14 +3594,14 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
     const std::size_t fold_bytes = std::size_t(octets) * (kOctetWarps - 1) * rows_per_octet *
                                    kMaxGroup * (kD + 2) * sizeof(float);
     const KvCoding kc = args.k_plane.coding, vc = args.v_plane.coding;
-    const auto launch = [&](auto codings) {
+    const auto launch = [&]<bool CenterInt8 = false>(auto codings) {
         constexpr KvCoding K = decltype(codings)::first, V = decltype(codings)::second;
         if (rows_per_octet == 1) {
             ninfer::pdl::launch_arch(grid, threads, fold_bytes, stream,
-                                     decode_attention_kernel<K, V, 1>, args);
+                                     decode_attention_kernel<K, V, 1, CenterInt8>, args);
         } else {
             ninfer::pdl::launch_arch(grid, threads, fold_bytes, stream,
-                                     decode_attention_kernel<K, V, 2>, args);
+                                     decode_attention_kernel<K, V, 2, CenterInt8>, args);
         }
     };
     if (kc == KvCoding::F16 && vc == KvCoding::F16) {
@@ -3603,7 +3609,12 @@ void attention(const AttentionArgs& args, cudaStream_t stream) {
     } else if (kc == KvCoding::Mxfp8 && vc == KvCoding::Mxfp8) {
         launch(Codings<KvCoding::Mxfp8, KvCoding::Mxfp8>{});
     } else if (kc == KvCoding::Int8G64 && vc == KvCoding::Int8G64) {
-        launch(Codings<KvCoding::Int8G64, KvCoding::Int8G64>{});
+        constexpr Codings<KvCoding::Int8G64, KvCoding::Int8G64> codes{};
+        if (centered_int8) {
+            launch.template operator()<true>(codes);
+        } else {
+            launch(codes);
+        }
     } else if (kc == KvCoding::Int8G64 && vc == KvCoding::Int4G32) {
         launch(Codings<KvCoding::Int8G64, KvCoding::Int4G32>{});
     } else if (kc == KvCoding::Lloyd4 && vc == KvCoding::Int4G32) {

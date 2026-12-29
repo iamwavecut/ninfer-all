@@ -621,7 +621,7 @@ with `--kv-dtype int8`. The default is `off`.
 
 #### `--kv-center`
 
-[`--kv-center off|k|v|kv`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--kv-center) centers FP8 keys, values or both with `--kv-dtype fp8`.
+[`--kv-center off|k|v|kv`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--kv-center) centers keys, values or both with `--kv-dtype fp8` or `--kv-dtype int8`. INT8 also permits `--kv-hadamard` in the same run.
 The default is `off`. Both experiments apply to full attention in Flint, Inkling 2 and Muse Glimmer.
 Set them at server startup. Each setting uses a separate disk cache.
 

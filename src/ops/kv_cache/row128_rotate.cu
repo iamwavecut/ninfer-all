@@ -75,28 +75,29 @@ __global__ void store_kernel(KvPlaneView p, TransformRows rows) {
     const int r = unit / rows.heads, head = unit % rows.heads, lane = threadIdx.x % 32;
     if (r >= rows.count) { return; }
     const int slot = rows.slots ? rows.slots[r] : rows.first + r;
-    if constexpr (C == KvCoding::Fp8Row) {
-        if ((slot < p.prefix) != Prefix) { return; }
-    }
+    if (p.center && (slot < p.prefix) != Prefix) { return; }
     const int seq = rows.sequences ? rows.sequences[r] : rows.sequence;
     const auto* src = rows.src + head * rows.head_stride + r * kKvRowDims;
     float v[4];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int d = lane + 32 * j;
-        v[j] = __half2float(src[d]);
-        if constexpr (C == KvCoding::Fp8Row && !Prefix) {
-            v[j] -= __half2float(static_cast<const __half*>(p.center)[
-                (seq * rows.heads + head) * kKvRowDims + d]);
-        }
+    for (int j = 0; j < 4; ++j) { v[j] = __half2float(src[lane + 32 * j]); }
+    // Compute the mean and the residual in the same basis as the stored prefix.
+    if constexpr (C == KvCoding::Int8G64) {
+        if (p.hadamard) { rotate<false>(v, lane, p.hadamard); }
     }
-    if constexpr (C == KvCoding::Int8G64) { rotate<false>(v, lane, p.hadamard); }
+    if (!Prefix && p.center) {
+        const auto* mean = static_cast<const __half*>(p.center) +
+                           (seq * rows.heads + head) * kKvRowDims;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) { v[j] -= __half2float(mean[lane + 32 * j]); }
+    }
     encode_row<C>(v, codes(p, seq, head, slot), scales(p, seq, head, slot), lane);
 }
 
 // One block per active sequence and head. Never touch a page belonging to an
 // inactive sequence or a short prefix. Read exactly the same decoded rows on
 // prompt chunks, graph replays, batch changes and checkpoint restores.
+template <KvCoding C>
 __global__ void center_kernel(KvPlaneView p, TransformRows rows) {
     const int head = blockIdx.x, seq = rows.sequences ? int(blockIdx.y) : rows.sequence;
     const int lane = threadIdx.x;
@@ -113,7 +114,7 @@ __global__ void center_kernel(KvPlaneView p, TransformRows rows) {
     if (!needed || lane >= 16) { return; }
     float sum[8] = {};
     for (int r = 0; r < p.prefix; ++r) {
-        const uint4 word = chunk_word<KvCoding::Fp8Row>(codes(p, seq, head, r),
+        const uint4 word = chunk_word<C>(codes(p, seq, head, r),
                                                          scales(p, seq, head, r), lane);
         const auto* x = reinterpret_cast<const __half*>(&word);
 #pragma unroll
@@ -144,20 +145,32 @@ void rotate_queries(float* rows, std::int64_t count, cudaStream_t stream, int si
 void store_transformed(KvPlaneView dst, TransformRows rows, cudaStream_t stream) {
     if (rows.count <= 0 || rows.heads <= 0) { return; }
     const int blocks = (rows.count * rows.heads + kWarps - 1) / kWarps;
-    if (dst.coding == KvCoding::Int8G64 && (dst.hadamard == 64 || dst.hadamard == 128)) {
-        store_kernel<KvCoding::Int8G64><<<blocks, kWarps * 32, 0, stream>>>(dst, rows);
-    } else if (dst.coding == KvCoding::Fp8Row && dst.center && dst.heads == rows.heads &&
-               dst.sequences > 0 && (dst.prefix == 32 || dst.prefix == 64)) {
+    const bool rotate = dst.coding == KvCoding::Int8G64 &&
+                        (dst.hadamard == 64 || dst.hadamard == 128);
+    const bool center = dst.center && dst.heads == rows.heads && dst.sequences > 0 &&
+                        (dst.prefix == 32 || dst.prefix == 64);
+    if ((dst.hadamard && !rotate) || (dst.center && !center) || (!center && !rotate) ||
+        (dst.coding != KvCoding::Int8G64 && dst.coding != KvCoding::Fp8Row)) {
+        throw std::invalid_argument("invalid KV plane transform");
+    }
+    const auto store = [&]<KvCoding C>() {
+        if (!center) {
+            store_kernel<C><<<blocks, kWarps * 32, 0, stream>>>(dst, rows);
+            return;
+        }
         if (rows.slots || rows.first < dst.prefix) {
-            store_kernel<KvCoding::Fp8Row, true><<<blocks, kWarps * 32, 0, stream>>>(dst, rows);
+            store_kernel<C, true><<<blocks, kWarps * 32, 0, stream>>>(dst, rows);
         }
         if (rows.slots || rows.first + rows.count > dst.prefix) {
             const dim3 grid(rows.heads, rows.sequences ? dst.sequences : 1);
-            center_kernel<<<grid, 32, 0, stream>>>(dst, rows);
-            store_kernel<KvCoding::Fp8Row><<<blocks, kWarps * 32, 0, stream>>>(dst, rows);
+            center_kernel<C><<<grid, 32, 0, stream>>>(dst, rows);
+            store_kernel<C><<<blocks, kWarps * 32, 0, stream>>>(dst, rows);
         }
+    };
+    if (dst.coding == KvCoding::Int8G64) {
+        store.template operator()<KvCoding::Int8G64>();
     } else {
-        throw std::invalid_argument("invalid KV plane transform");
+        store.template operator()<KvCoding::Fp8Row>();
     }
     const auto status = cudaGetLastError();
     if (status != cudaSuccess) {

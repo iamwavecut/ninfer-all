@@ -456,7 +456,8 @@ __device__ __forceinline__ const std::uint8_t* row_scales(const KvPlaneView& p, 
 // grid handles the two causal tails and pairs that straddle a change of split size.
 enum class SplitRows { Single, Pair, Remainder };
 
-template <KvCoding KC, KvCoding VC, SplitRows Mode = SplitRows::Single, bool Tree = false>
+template <KvCoding KC, KvCoding VC, SplitRows Mode = SplitRows::Single, bool Tree = false,
+          bool CenterInt8 = false>
 __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(DecodeAttentionArgs a) {
     ninfer::pdl::arch_enter();
     constexpr int kRows = Mode == SplitRows::Pair ? 2 : 1;
@@ -563,15 +564,17 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
             if constexpr (KC == KvCoding::F16) {
                 *reinterpret_cast<uint4*>(&k_s[r][c * 8]) = next;
             } else {
-                *reinterpret_cast<uint4*>(&k_s[r][c * 8]) = ops::kv128::restore_row<KC>(
-                    ops::kv128::chunk_decode<KC>(next), a.k_plane, sequence, kv_head, r < count ? tile + r : -1, c);
+                *reinterpret_cast<uint4*>(&k_s[r][c * 8]) = ops::kv128::restore_row<KC, CenterInt8>(
+                    ops::kv128::chunk_decode<KC>(next), a.k_plane, sequence, kv_head,
+                    r < count ? tile + r : -1, c);
             }
         } else {
             if constexpr (VC == KvCoding::F16) {
                 *reinterpret_cast<uint4*>(&v_s[r][c * 8]) = next;
             } else {
-                *reinterpret_cast<uint4*>(&v_s[r][c * 8]) = ops::kv128::restore_row<VC>(
-                    ops::kv128::chunk_decode<VC>(next), a.v_plane, sequence, kv_head, r < count ? tile + r : -1, c);
+                *reinterpret_cast<uint4*>(&v_s[r][c * 8]) = ops::kv128::restore_row<VC, CenterInt8>(
+                    ops::kv128::chunk_decode<VC>(next), a.v_plane, sequence, kv_head,
+                    r < count ? tile + r : -1, c);
             }
         }
         __syncthreads();
@@ -717,7 +720,7 @@ __launch_bounds__(kStoreWarps * 32) __global__ void kv_store_kernel(KvStoreArgs 
                               lane, scratch[warp]);
 }
 
-template <KvCoding C>
+template <KvCoding C, bool CenterInt8 = false>
 __global__ void kv_load_kernel(KvLoadArgs a) {
     ninfer::pdl::arch_enter();
     constexpr int kChunks = kD / 8;
@@ -728,9 +731,9 @@ __global__ void kv_load_kernel(KvLoadArgs a) {
     const int head = int(i / kChunks % a.heads);
     const int slot = a.begin + int(i / kChunks / a.heads);
     *reinterpret_cast<uint4*>(a.dst + head * a.dst_head_stride + std::int64_t(slot) * kD + 8 * c) =
-        ops::kv128::restore_row<C>(
+        ops::kv128::restore_row<C, CenterInt8>(
             ops::kv128::chunk_word<C>(row_codes(a.src, a.sequence, head, slot),
-                                  row_scales(a.src, a.sequence, head, slot), c),
+                                      row_scales(a.src, a.sequence, head, slot), c),
             a.src, a.sequence, head, slot, c);
 }
 
@@ -877,15 +880,20 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
                                     "caches");
     } else if (kc == KvCoding::Int8G64 && vc == KvCoding::Int8G64) {
         constexpr auto code = KvCoding::Int8G64;
+        const auto pick     = [&]<SplitRows Mode>() {
+            return args.k_plane.center || args.v_plane.center
+                       ? decode_attention_kernel<code, code, Mode, false, true>
+                       : decode_attention_kernel<code, code, Mode>;
+        };
         if (args.pair_rows && args.batch >= 2) {
             const dim3 pairs(args.batch / 2, args.kv_heads, args.splits);
             ninfer::pdl::launch_arch(pairs, kDecodeThreads, 0, stream,
-                                     decode_attention_kernel<code, code, SplitRows::Pair>, args);
+                                     pick.template operator()<SplitRows::Pair>(), args);
             ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                     decode_attention_kernel<code, code, SplitRows::Remainder>, args);
+                                     pick.template operator()<SplitRows::Remainder>(), args);
         } else {
             ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                     decode_attention_kernel<code, code>, args);
+                                     pick.template operator()<SplitRows::Single>(), args);
         }
     } else if (kc == KvCoding::Int8G64 && vc == KvCoding::Int4G32) {
         ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
@@ -975,7 +983,10 @@ void kv_load(const KvLoadArgs& args, cudaStream_t stream) {
     const unsigned grid = blocks_for(n, 256);
     switch (args.src.coding) {
     case KvCoding::Int8G64:
-        ninfer::pdl::launch_arch(grid, 256, 0, stream, kv_load_kernel<KvCoding::Int8G64>, args);
+        ninfer::pdl::launch_arch(grid, 256, 0, stream,
+                                 args.src.center ? kv_load_kernel<KvCoding::Int8G64, true>
+                                                 : kv_load_kernel<KvCoding::Int8G64>,
+                                 args);
         break;
     case KvCoding::Int4G32:
         ninfer::pdl::launch_arch(grid, 256, 0, stream, kv_load_kernel<KvCoding::Int4G32>, args);

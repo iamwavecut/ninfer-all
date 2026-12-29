@@ -384,14 +384,14 @@ This experiment applies a fixed sign pattern and a Walsh-Hadamard transform to e
 and key in the 128-wide full-attention layers of Flint, Inkling 2 (including Neutrino-2)
 and Muse Glimmer. Width 64 transforms two halves independently. Width 128 transforms
 the whole row. The key and query scale factors preserve the dot product before quantization.
-The INT8 group size stays 64. Values and windowed layers keep their usual encoding.
+The INT8 group size stays 64. Rotation leaves values and windowed layers unchanged.
 
 #### `--kv-center`
 
-`--kv-dtype fp8 --kv-center off|k|v|kv` · **Default** `off`
+`--kv-center off|k|v|kv` with `--kv-dtype int8` or `--kv-dtype fp8` · **Default** `off`
 
 On the same models, keep the first 32 keys or 64 values of each full-attention head
-in the usual E4M3 format. Compute a separate mean for each coordinate of the decoded
+in the selected format without centering. Compute a separate mean for each coordinate of the decoded
 prefix. Subtract it before encoding each later row and add it back after decoding.
 `k` selects keys, `v` selects values and `kv` selects both. A short sequence keeps its usual
 encoding. Branches use a center only when the shared history contains the entire prefix.
@@ -399,6 +399,11 @@ encoding. Branches use a center only when the shared history contains the entire
 The engine recomputes each mean from the stored rows so that chunk boundaries and
 checkpoint restores use the same reference. Each selected plane uses 256 bytes of scratch
 per sequence and local KV head. Layers reuse the scratch.
+
+With INT8, you can combine both options. For example, `--kv-dtype int8 --kv-hadamard 128
+--kv-center kv` rotates the keys before it computes their mean. It centers the values in their
+original coordinates. The attention kernel adds the means after it decodes the INT8 groups.
+The rotation alone does not change how the engine stores values.
 
 Both options require the indicated explicit storage format. They apply to the unrotated
 128-wide planes only. The engine rejects an incompatible model or format. Disk caches are

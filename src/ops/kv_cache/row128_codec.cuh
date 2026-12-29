@@ -23,7 +23,7 @@ using kv_row::hadamard128;
 using kv_row::mxfp8_code;
 using kv_row::mxfp8_exponent;
 
-// The initial rows are ordinary E4M3. Restore only subsequent rows, after the
+// The prefix uses the selected coding without centering. Restore only subsequent rows, after the
 // normal decoder's FP16 rounding and before either the score or the value product.
 __device__ __forceinline__ uint4 restore_center(uint4 word, const KvPlaneView& plane,
                                                 int sequence, int head, int slot, int chunk) {
@@ -37,10 +37,10 @@ __device__ __forceinline__ uint4 restore_center(uint4 word, const KvPlaneView& p
     return word;
 }
 
-template <KvCoding C>
+template <KvCoding C, bool CenterInt8 = false>
 __device__ __forceinline__ uint4 restore_row(uint4 word, const KvPlaneView& plane, int sequence,
                                              int head, int slot, int chunk) {
-    if constexpr (C == KvCoding::Fp8Row) {
+    if constexpr (C == KvCoding::Fp8Row || (C == KvCoding::Int8G64 && CenterInt8)) {
         return restore_center(word, plane, sequence, head, slot, chunk);
     }
     return word;

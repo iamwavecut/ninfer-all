@@ -23,6 +23,8 @@
 #include "../../ops/kv_cache_e8_root_host.h"
 #include "../../ops/kv_cache_lloyd4_oracle.h"
 #include "../../ops/kv_row128_hadamard_oracle.h"
+#include "ops/kv_cache/row128_rotate.h"
+#include "ninfer/kv_transforms.h"
 #include "core/arena.h"
 #include "core/device_buffer.h"
 #include "core/qtype.h"
@@ -1252,15 +1254,14 @@ void load_case(const char* name, KvCoding coding, std::mt19937& rng, int prefix 
 
 void plane_attention_case(const char* name, KvCoding key, KvCoding value, bool rotated,
                           const std::vector<int>& positions, const std::vector<int>& sequences,
-                          int splits, std::mt19937& rng, bool centered = false) {
+                          int splits, std::mt19937& rng, KvTransforms transform = {}) {
     const int b = int(positions.size());
     Plane kp(key, 2, *std::max_element(positions.begin(), positions.end()) + 1, rotated),
         vp(value, 2, kp.slots);
     std::vector<bool> written;
-    if (centered) {
-        kp.enable_center(32);
-        vp.enable_center(64);
-    }
+    kp.width = transform.hadamard;
+    if (transform.keys()) { kp.enable_center(32); }
+    if (transform.values()) { vp.enable_center(64); }
     (void)fill_plane(kp, 1.5f, 0, rng, written);
     (void)fill_plane(vp, 1.0f, 0, rng, written);
     const HostPlane hk(kp), hv(vp);
@@ -1288,6 +1289,11 @@ void plane_attention_case(const char* name, KvCoding key, KvCoding value, bool r
     a.out         = ptr<__nv_bfloat16>(out);
     const bool paired = key == KvCoding::Int8G64 && value == KvCoding::Int8G64;
     if (paired) { partial.fill(); } // inactive splits are untouched
+    if (kp.width) {
+        ops::kv128::rotate_queries(static_cast<float*>(dq.p), std::int64_t(b) * kQuery, nullptr,
+                                   kp.width);
+        test::signed_queries(q, kp.width);
+    }
     k::decode_attention(a, nullptr);
     check(cudaDeviceSynchronize(), "decode_attention planes");
     const auto got = download<__nv_bfloat16>(out, std::size_t(b) * kQuery * kD);
@@ -1399,7 +1405,20 @@ int main() {
         load_case("centered K", KvCoding::Fp8Row, rng, 32);
         load_case("centered V", KvCoding::Fp8Row, rng, 64);
         plane_attention_case("centered", KvCoding::Fp8Row, KvCoding::Fp8Row, false,
-                       {31, 32, 63, 64, 128, 130}, {0, 0, 1, 1, 0, 1}, 4, rng, true);
+                             {31, 32, 63, 64, 128, 130}, {0, 0, 1, 1, 0, 1}, 4, rng,
+                             {0, KvCenter::Both});
+        load_case("INT8 centered K", KvCoding::Int8G64, rng, 32);
+        load_case("INT8 centered V", KvCoding::Int8G64, rng, 64);
+        plane_attention_case("INT8 centered", KvCoding::Int8G64, KvCoding::Int8G64, false,
+                             {31, 32, 63, 64, 128, 130}, {0, 0, 1, 1, 0, 1}, 4, rng,
+                             {0, KvCenter::Both});
+        for (const int width : {64, 128}) {
+            for (const auto center : {KvCenter::Keys, KvCenter::Values, KvCenter::Both}) {
+                plane_attention_case("signed centered INT8", KvCoding::Int8G64, KvCoding::Int8G64,
+                                     false, {31, 32, 63, 64, 128, 129, 130}, {0, 0, 1, 1, 0, 0, 1},
+                                     4, rng, {width, center});
+            }
+        }
         constexpr auto i8 = KvCoding::Int8G64;
         plane_attention_case("int8", i8, i8, false, {2047, 2048, 2050, 2050, 2051},
                              {0, 0, 0, 1, 1}, 128, rng);
