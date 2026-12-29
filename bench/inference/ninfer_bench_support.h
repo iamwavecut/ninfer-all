@@ -13,6 +13,7 @@
 #include "ninfer/observability/snapshot.h"
 
 #include <cstddef>
+#include <filesystem>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -79,6 +80,8 @@ struct BenchOptions {
     std::optional<std::uint64_t> expert_cache_bytes;
     HybridExpertOptions hybrid_experts; // --expert-dma-share, --expert-cpu-threads
     int device            = 0;
+    std::string device_profile = "auto";
+    std::filesystem::path device_profile_path;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     bool prefill_a8       = true;
     bool prefill_cublas   = false;

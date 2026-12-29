@@ -188,7 +188,7 @@ __global__ void __launch_bounds__(kGemvWarps * 32)
     bf16_general_gemv_kernel(const __nv_bfloat16* __restrict__ x,
                              const __nv_bfloat16* __restrict__ weight,
                              Out* __restrict__ out, std::int32_t N, std::int32_t K) {
-    const std::int32_t row  = static_cast<std::int32_t>(blockIdx.x) * kGemvWarps +
+    const std::int32_t row  = static_cast<std::int32_t>(blockIdx.x * (blockDim.x / 32)) +
                               static_cast<std::int32_t>(threadIdx.x >> 5);
     const std::int32_t lane = static_cast<std::int32_t>(threadIdx.x & 31);
     if (row >= N) { return; }

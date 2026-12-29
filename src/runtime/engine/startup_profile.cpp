@@ -73,8 +73,8 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
         ops::install_device_route_profile(device, nullptr);
         return {};
     }
-    if (mode != "auto" && mode != "idle" && mode != "calibrate") {
-        throw std::invalid_argument("device_profile must be auto, idle, off or calibrate");
+    if (mode != "auto" && mode != "startup" && mode != "calibrate") {
+        throw std::invalid_argument("device_profile must be auto, startup, off or calibrate");
     }
     const auto start = Clock::now();
     // An override wins over the route selector, including DeviceRouteForce. Never record
@@ -180,12 +180,8 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
     const auto probe_end = Clock::now();
     const bool stable = calibration::usable_probe(rates) &&
                         !reading.thermal_slowdown();
-    // Defer only formats with an idle trial. All other startup work,
-    // including the tensor-parallel cuts, stays on its normal path.
-    const bool defer = mode == "idle" && IdleProfile::bound && !work.gguf.empty() && stable &&
-                       reading.power_limit_watts && reading.temperature_celsius &&
-                       *reading.temperature_celsius < 84 && rates.free_bytes >= (1536ULL << 20);
-    if (defer) { work.gguf.clear(); }
+    // Keep the ordinary startup pass even when the background worker
+    // cannot run or the scheduler never has a quiet interval.
     if (manual || (stable && rates.free_bytes >= (1536ULL << 20) && pending(work))) {
         calibration::CalibrationOptions options;
         if (manual && !supplement) { options.monitor = &monitor; }
@@ -237,7 +233,9 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
     }
     ops::install_device_route_profile(device,
         std::make_shared<const ops::DeviceRouteProfile>(std::move(profile)));
-    if (defer) {
+    if (mode == "auto" && IdleProfile::bound && stable &&
+        reading.power_limit_watts && reading.temperature_celsius &&
+        *reading.temperature_celsius < 84 && rates.free_bytes >= (1536ULL << 20)) {
         IdleProfile::bound->configure(env, path, stable);
     }
     return rates;

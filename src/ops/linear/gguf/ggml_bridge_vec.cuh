@@ -13,7 +13,6 @@
 #include "ggml_bridge_vec_launch.cuh"
 #include "projection_shapes.h"
 #include "../../../core/pdl_arch.cuh"
-#include "../../../core/work_observer.h"
 #include "../../common/fixed_point.cuh"
 #include "../../common/device_route_lookup.h"
 #include "../../common/device_multiprocessors.h"
@@ -1592,8 +1591,13 @@ void launch(const VecArgs& args, cudaStream_t stream) {
         device, reinterpret_cast<const void*>(&kernel<type, T, Fused, KS, Cooperative, Rows, D, Wide, Warps, Gather>), Warps * 32);
     const int per_block = Warps * (Fused ? 1 : Rows);
     const int groups    = (args.rows + per_block - 1) / per_block;
-    const int blocks    = std::min(groups, resident * device.sm_count);
-    VecArgs a           = args;
+    int blocks = std::min(groups, resident * device.sm_count);
+    if constexpr (type != GGML_TYPE_Q4_K && type != GGML_TYPE_Q5_K && type != GGML_TYPE_Q6_K) {
+        // vec_rows strides by gridDim.x. A shorter grid reuses each block's
+        // decoder tables across more rows with the same per-row arithmetic.
+        if (args.schedule == 1) { blocks = (blocks + 1) / 2; }
+    }
+    VecArgs a = args;
     a.prefetch          = prefetch_dependent(stream);
     ninfer::pdl::launch_arch(
         blocks, Warps * 32, 0, stream,
@@ -3985,16 +3989,7 @@ void vec_launch(const VecJobs& args, int columns, bool fused, cudaStream_t strea
         }
     };
     if constexpr (type == GGML_TYPE_Q4_K || type == GGML_TYPE_Q5_K || type == GGML_TYPE_Q6_K) {
-        const VecArgs& a = args.job[0];
-        int choice = -1;
-        if (WorkObserver::current && args.count == 1 && !a.row_map && columns <= 8 &&
-            a.row_bytes == std::int64_t(a.k / D::kBlockElems) * D::kBlockBytes &&
-            a.out.epilogue == Epilogue::Store && a.out.column_stride >= a.rows &&
-            a.out.column_stride <= 16384 &&
-            (!fused || a.out.activation == static_cast<int>(GateActivation::Silu))) {
-            choice = WorkObserver::choose({int(type), a.rows, a.k, columns, fused,
-                                           a.out.f32 != nullptr, int(a.out.column_stride)});
-        }
+        const int choice = args.job[0].schedule;
         if (choice >= 0 ? choice == 1 : vec::cooperative_loads<type>(std::min(columns, 8))) {
             return launch.template operator()<true>();
         }

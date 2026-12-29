@@ -526,12 +526,12 @@ Qwen3.8-Flash-Next: run without the n-gram table, a non-standard experimental mo
 
 #### `--device-profile`
 
-`--device-profile auto|idle|off|calibrate` · **Default** `auto`
+`--device-profile auto|startup|off|calibrate` · **Default** `auto`
 
 The [route profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html) selects kernel schedules for each GPU.
 
-- `auto` checks the device and measures missing model routes within a time budget.
-- `idle` defers [selected GGUF measurements](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#idle-measurements) until the server has no work. On Blackwell it tests only direct launches. A GPU operation already in progress can delay a request.
+- `auto` checks the device and measures missing model routes within a time budget. It also [tests observed products between requests](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#idle-measurements). On Blackwell it tests only direct launches in the background. A GPU operation already in progress can delay a request.
+- `startup` keeps the startup checks and skips background trials and their saved choices.
 - `off` keeps the compiled routes.
 - `calibrate` measures the full catalog again.
 

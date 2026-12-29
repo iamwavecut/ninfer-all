@@ -1035,7 +1035,7 @@ struct EngineOptions {
     ContextCostOptions context_cost;
     // Auto probes each device and times model-relevant candidates within a startup budget.
     // Local records for this UUID override the built-in bands. Off keeps compiled routes.
-    // Idle defers optional GGUF measurements to gaps in generation.
+    // Auto also measures observed products between requests. Startup skips that part.
     // Calibrate runs the full sweep. An empty path selects the user cache.
     std::string device_profile = "auto";
     std::filesystem::path device_profile_path;

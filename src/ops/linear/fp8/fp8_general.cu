@@ -1,7 +1,9 @@
+#include "core/work_observer.h"
 #include "ops/linear/fp8/fp8_dispatch.h"
 #include "ops/linear/fp8/fp8_launch_unified.cuh"
 
 #include <stdexcept>
+#include <type_traits>
 
 namespace ninfer::ops::detail {
 namespace {
@@ -32,6 +34,19 @@ void launch(const Tensor& x, const Weight& w, Output output, cudaStream_t stream
     const auto p     = fp8_a16_operands(x, w);
     const int tokens = x.ne[1];
     const LinearIdentityEpilogue epilogue{};
+    const bool alternate = tokens <= 8 && WorkObserver::current &&
+        WorkObserver::choose({WorkShape::fp8, w.n, w.k, tokens, false,
+                              std::is_same_v<Output, LinearFp32Output>, w.n}) == 1;
+    // Change the CTA size or staging depth, never the number of
+    // K warps, accumulator chains, or the order of the reduction.
+    if (alternate) {
+        if (tokens == 1) {
+            using Small = Fp8A16GemvSchedule<4, 2, 8, 4, Fp8CodeCache::Default, 2, 2>;
+            return launch_fp8_a16_gemv<Small>(p, output, epilogue, stream);
+        }
+        return launch_fp8_a16_sliced_k_mma<Fp8SlicedInstance<8, 8, 1>>(
+            p, output, epilogue, stream);
+    }
     if (tokens == 1) return launch_fp8_a16_gemv<Gemv>(p, output, epilogue, stream);
     if (tokens <= 8) return launch_fp8_a16_sliced_k_mma<Sliced8>(p, output, epilogue, stream);
     if (tokens <= 16) return launch_fp8_a16_sliced_k_mma<Sliced16>(p, output, epilogue, stream);

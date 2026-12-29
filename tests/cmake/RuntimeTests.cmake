@@ -37,6 +37,9 @@ ninfer_add_test(ninfer_kv_capacity_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../te
 ninfer_add_test(ninfer_device_profile_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_device_profile.cpp"
   LIBRARIES ninfer_runtime_support ninfer_calibration)
 
+ninfer_add_op_test(ninfer_idle_products_test SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_idle_products.cpp"
+  LIBRARIES ninfer_runtime_support ninfer_calibration)
+
 ninfer_add_test(ninfer_context_cache_defaults_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_context_cache_defaults.cpp"
   LIBRARIES ninfer_engine ninfer_core ninfer::json)

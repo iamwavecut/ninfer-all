@@ -9,14 +9,19 @@
 #include "ops/common/device_route_scope.h"
 #include "ops/common/device_tier.h"
 #include "ops/linear/gguf/ggml_bridge.h"
+#include "ops/linear/bf16/bf16_shapes.h"
+#include "ops/linear/fp8/fp8_dispatch.h"
+#include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "runtime/engine/device_profile.h"
 #include "runtime/engine/idle_policy.h"
 
 #include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <mutex>
 #include <thread>
 
 #ifdef _WIN32
@@ -49,8 +54,8 @@ namespace gg = ops::gguf;
 using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 constexpr std::size_t MiB = 1U << 20;
-constexpr std::size_t matrix_limit = 24 * MiB;
-constexpr int maximum = 16384;
+constexpr int maximum = 40960;
+constexpr std::size_t result_bytes = 2 * maximum * 8 * sizeof(float);
 std::array<std::atomic<unsigned>, 64> engines{};
 
 bool on_mains() {
@@ -71,23 +76,83 @@ bool on_mains() {
 #endif
 }
 
-std::string route(WorkShape s) {
+// A pair is tied to the exact operation. It never replaces a general
+// catalog band, a different output type, or a wider call.
+std::string_view alternate(WorkShape s) {
+    if (s.format == WorkShape::bf16) { return "four_warps"; }
+    if (s.format == WorkShape::fp8) { return s.width == 1 ? "four_warps" : "one_stage"; }
+    if (s.format == WorkShape::nvfp4) {
+        if (s.inner == 4096 || s.inner == 6656 || s.inner == 19968) {
+            return s.width <= 2 ? "cached" : "one_tile";
+        }
+        return "one_stage";
+    }
     switch (gg::GgmlType(s.format)) {
-    case gg::GgmlType::Q4_K: return "gguf_vector/q4_k";
-    case gg::GgmlType::Q5_K: return "gguf_vector/q5_k";
-    case gg::GgmlType::Q6_K: return "gguf_vector/q6_k";
-    default: throw std::invalid_argument("unsupported idle product");
+    case gg::GgmlType::Q4_K:
+    case gg::GgmlType::Q5_K:
+    case gg::GgmlType::Q6_K: return "cooperative";
+    case gg::GgmlType::PTQ1_0: return "staged";
+    default: return "half_grid";
     }
 }
 
+std::string format_name(WorkShape s) {
+    if (s.format == WorkShape::bf16) { return "bf16"; }
+    if (s.format == WorkShape::fp8) { return "fp8"; }
+    if (s.format == WorkShape::nvfp4) { return "nvfp4"; }
+    switch (gg::GgmlType(s.format)) {
+    case gg::GgmlType::Q1_0: return "q1_0";
+    case gg::GgmlType::Q2_0: return "q2_0";
+    case gg::GgmlType::Q4_0: return "q4_0";
+    case gg::GgmlType::Q4_1: return "q4_1";
+    case gg::GgmlType::Q5_0: return "q5_0";
+    case gg::GgmlType::Q5_1: return "q5_1";
+    case gg::GgmlType::Q8_0: return "q8_0";
+    case gg::GgmlType::Q2_K: return "q2_k";
+    case gg::GgmlType::Q3_K: return "q3_k";
+    case gg::GgmlType::Q4_K: return "q4_k";
+    case gg::GgmlType::Q5_K: return "q5_k";
+    case gg::GgmlType::Q6_K: return "q6_k";
+    case gg::GgmlType::IQ2_XXS: return "iq2_xxs";
+    case gg::GgmlType::IQ2_XS: return "iq2_xs";
+    case gg::GgmlType::IQ2_S: return "iq2_s";
+    case gg::GgmlType::IQ3_XXS: return "iq3_xxs";
+    case gg::GgmlType::IQ3_S: return "iq3_s";
+    case gg::GgmlType::IQ1_S: return "iq1_s";
+    case gg::GgmlType::IQ1_M: return "iq1_m";
+    case gg::GgmlType::IQ4_NL: return "iq4_nl";
+    case gg::GgmlType::IQ4_XS: return "iq4_xs";
+    case gg::GgmlType::MXFP4: return "mxfp4";
+    case gg::GgmlType::NVFP4: return "nvfp4";
+    case gg::GgmlType::PTQ1_0: return "ptq1_0";
+    default: throw std::invalid_argument("unsupported dense product");
+    }
+}
+
+int baseline_arm(WorkShape s) {
+    const auto name = alternate(s);
+    if (name != "cooperative" && name != "staged") { return 0; }
+    return ops::device_route_schedule("gguf_vector/" + format_name(s), s.width) == name;
+}
+
 std::string key(WorkShape s) {
-    return "gguf_vector/idle/" + route(s).substr(12) + "/" + std::to_string(s.rows) + "x" +
+    const char* prefix = s.format == WorkShape::bf16 ? "bf16_product/idle/"
+                         : s.format == WorkShape::fp8 ? "fp8_vector/idle/"
+                         : s.format == WorkShape::nvfp4 ? "nvfp4_vector/idle/"
+                                                        : "gguf_vector/idle/";
+    return prefix + format_name(s) + "/" + std::to_string(s.rows) + "x" +
            std::to_string(s.inner) + (s.fused ? "/fused/" : "/plain/") + std::to_string(s.width) +
            (s.fp32 ? "/fp32/" : "/bf16/") + std::to_string(s.stride);
 }
 
 std::size_t row_bytes(WorkShape shape) {
+    if (shape.format == WorkShape::bf16) { return std::size_t(shape.inner) * 2; }
+    if (shape.format == WorkShape::fp8) { return shape.inner + 2; }
+    if (shape.format == WorkShape::nvfp4) { return shape.inner / 2 + shape.inner / 16; }
     const auto block = gg::block_shape(gg::GgmlType(shape.format));
+    if (block.elements < 1 || shape.inner % block.elements != 0) {
+        throw std::invalid_argument("incomplete vector block");
+    }
     return std::size_t(shape.inner / block.elements) * block.bytes;
 }
 
@@ -95,8 +160,16 @@ std::size_t footprint(WorkShape s) {
     return row_bytes(s) * s.rows * (s.fused ? 2 : 1);
 }
 
+// The worker owns a dedicated thread. Override only its own synthetic
+// product, through the same call site that applies a cached decision.
+struct TrialArm final : WorkObserver {
+    int selected = 0;
+    int select(WorkShape, unsigned) noexcept override { return selected; }
+};
+
 struct Demand {
     WorkShape shape{};
+    std::size_t bytes = 0;
     std::atomic<std::uint64_t> calls{0};
     std::atomic<int> selected{-1};
     bool tested = false;
@@ -106,12 +179,14 @@ struct Demand {
 // Capture and time entire vector operations on private storage. No model
 // pointer, allocation from the Program, or request data enters either graph.
 struct Trial {
-    DeviceBuffer weights{matrix_limit}, input{MiB}, activation{MiB}, output{MiB};
-    PinnedHostBuffer staging{MiB};
+    explicit Trial(std::size_t capacity) : weights(capacity) {}
+    DeviceBuffer weights, input{MiB}, activation{MiB}, output{result_bytes};
+    PinnedHostBuffer staging{result_bytes};
     cudaStream_t stream{};
     cudaEvent_t begin{}, end{};
     DecodeGraphDefinition definition[2];
     DecodeGraphExecutable executable[2];
+    TrialArm arm;
     std::size_t prepared = 0;
     double device_ms = 0;
     int submitted = 0;
@@ -143,20 +218,44 @@ struct Trial {
         std::uint32_t x = 611;
         for (std::size_t i = 0; i < MiB / 2; ++i) {
             x = x * 1664525u + 1013904223u;
-            words[i] = std::uint16_t(0x3900u + ((x >> 16) % 1200u));
+            // Either byte can be an NVFP4 or MXFP4 scale. Keep both
+            // positive, finite, and valid also as PTQ1_0 trits. IQ1_M
+            // reconstructs its half scale from four high nibbles.
+            words[i] = std::uint16_t(0x3860u + ((x >> 16) & 0x030fu));
         }
     }
 
-    void product(WorkShape s, bool cooperative, bool whole, int slot) {
+    void product(WorkShape s, int selected, bool whole, int slot) {
+        arm.selected = selected;
+        auto* out = static_cast<__nv_bfloat16*>(output.p) + slot * maximum * 16;
+        if (s.format < 0) {
+            Tensor x(input.p, DType::BF16, {s.inner, s.width});
+            Tensor y(out, s.fp32 ? DType::FP32 : DType::BF16, {s.rows, s.width});
+            Weight w{};
+            w.qdata = weights.p;
+            w.n = s.rows;
+            w.k = s.inner;
+            const auto count = std::size_t(w.n) * w.k;
+            const auto* base = static_cast<const std::uint8_t*>(w.qdata);
+            if (s.format == WorkShape::fp8) {
+                w.scales = base + count;
+                ops::detail::fp8_general_a16(x, w, y, stream);
+            } else if (s.format == WorkShape::nvfp4) {
+                w.scales = base + count / 2;
+                w.weight_scale_divisor = 1.0f;
+                ops::detail::nvfp4_general_a16(x, w, y, stream);
+            } else {
+                ops::detail::select_bf16_general_launch(s.width)(x, w, y, stream);
+            }
+            return;
+        }
         const auto type = gg::GgmlType(s.format);
         if (whole) {
             gg::quantize_vector_activation(static_cast<const __nv_bfloat16*>(input.p),
                 s.inner, s.width, nullptr, activation.p, stream,
                 gg::vector_activation_transposed(type, s.width));
         }
-        auto* out = static_cast<__nv_bfloat16*>(output.p) + slot * maximum * 16;
         const int stride = s.stride ? s.stride : s.rows;
-        ops::DeviceRouteForce force(route(s), cooperative ? "cooperative" : "");
         if (s.fused) {
             gg::vector_swiglu(type, weights.p, row_bytes(s), s.rows, s.inner, activation.p,
                               s.width, out, stride, stream);
@@ -194,14 +293,18 @@ struct IdleProfile::Impl {
     OperatingPoint point;
     bool drifted = false;
     const char* stage = "start";
+    const bool detail = std::getenv("NINFER_PROFILE_DETAIL") != nullptr;
 
     std::string local_key(WorkShape s, bool captured) const {
         return key(s) + (captured ? "/graph" : "/eager");
     }
 
     int observe(WorkShape shape, unsigned calls) noexcept {
-        if (!original || shape.rows < 1 || shape.rows > maximum || shape.inner < 256 ||
-            shape.inner > maximum || shape.stride > maximum || (shape.stride && shape.stride < shape.rows) ||
+        if (!original || shape.rows < 1 || shape.rows > maximum || shape.inner < 8 ||
+            shape.inner > maximum ||
+            shape.stride > maximum || (shape.stride && shape.stride < shape.rows) ||
+            (shape.format < 0 &&
+             (shape.fused || shape.inner % 8 || shape.stride != shape.rows)) ||
             shape.width < 1 || shape.width > 8) { return -1; }
         const bool captured = WorkObserver::capture || observing_replay;
         if (captured && !graphs) { return -1; }
@@ -220,15 +323,17 @@ struct IdleProfile::Impl {
         if (n >= demand.size() || inserting.test_and_set()) { return -1; }
         int choice = -1;
         try {
-            if (used == n && !index[bucket] && footprint(shape) <= matrix_limit) {
+            const auto bytes = footprint(shape);
+            if (used == n && !index[bucket] && bytes <= kMaxIdleMatrix) {
                 auto& d = demand[n];
                 d.shape = shape;
+                d.bytes = bytes;
                 d.captured = captured;
                 const auto it = original->routes.find(local_key(shape, d.captured));
-                if (it != original->routes.end() && it->second.size() == 1 &&
+                if (!drifted && it != original->routes.end() && it->second.size() == 1 &&
                     it->second[0].last == 1) {
                     const auto& value = it->second[0].schedule;
-                    if (value.empty() || value == "cooperative") {
+                    if (value.empty() || value == alternate(shape)) {
                         choice = value.empty() ? 0 : 1;
                         d.cached = true;
                     }
@@ -249,7 +354,8 @@ struct IdleProfile::Impl {
         for (unsigned i = 0, n = used.load(); i < n; ++i) {
             auto& d = demand[i];
             const auto calls = d.calls.load();
-            if (calls < 4 || d.tested || (d.cached && !drifted)) { continue; }
+            if (calls < 4 || d.tested || d.bytes > buffers->weights.bytes ||
+                (d.cached && !drifted)) { continue; }
             const double cost = double(d.shape.inner) * d.shape.rows * (d.shape.fused ? 2 : 1);
             const double benefit = cost * calls * (d.shape.width + 2);
             if (benefit > priority) { best = &d; priority = benefit; }
@@ -287,6 +393,7 @@ struct IdleProfile::Impl {
         CUDA_CHECK(cudaMemcpyAsync(t.input.p, t.staging.data(), 2ULL * s.inner * s.width,
                                    cudaMemcpyHostToDevice, t.stream));
         wait();
+        if (s.format < 0) { return; }
         check("quantize");
         gg::quantize_vector_activation(static_cast<const __nv_bfloat16*>(t.input.p), s.inner,
             s.width, nullptr, t.activation.p, t.stream,
@@ -395,12 +502,14 @@ struct IdleProfile::Impl {
                 if (b) { score.add(x[1], x[0], x[3], x[2]); }
                 else { score.add(x[0], x[1], x[2], x[3]); }
             }
-            auto sorted = score.gains;
-            std::sort(sorted.begin(), sorted.end());
-            std::fprintf(stderr, "idle profile: %s %s calls=%llu median=%+.2f%% %s\n",
-                         local_key(shape, d.captured).c_str(), p.whole ? "pipeline" : "product",
-                         static_cast<unsigned long long>(d.calls.load()), sorted[score.blocks / 2] * 100,
-                         score.wins(p.whole) ? "passed" : "kept baseline");
+            if (detail) {
+                auto sorted = score.gains;
+                std::sort(sorted.begin(), sorted.end());
+                std::fprintf(stderr, "idle profile: %s %s calls=%llu median=%+.2f%% %s\n",
+                             local_key(shape, d.captured).c_str(), p.whole ? "pipeline" : "product",
+                             static_cast<unsigned long long>(d.calls.load()), sorted[score.blocks / 2] * 100,
+                             score.wins(p.whole) ? "passed" : "kept baseline");
+            }
             if (!score.wins(p.whole)) { return; }
             if (p.whole) { break; }
             p.whole = true;
@@ -420,24 +529,39 @@ struct IdleProfile::Impl {
         profile.multiprocessors = original->multiprocessors;
         profile.memory_bus_bits = original->memory_bus_bits;
         profile.origin = "idle";
-        profile.routes[local_key(shape, d.captured)] = {{1, chosen ? "cooperative" : ""}};
+        profile.routes[local_key(shape, d.captured)] = {{1, chosen ? std::string(alternate(shape)) : ""}};
         const auto entry = calibrated_device_profile_entry(std::move(profile), catalog, env);
         if (!quiet()) { return; }
         upsert_device_route_profile_atomic(path, entry, env);
     }
 
-    void run() {
+    void run(std::stop_token stop) {
         auto& t = *buffers;
         Progress p;
         auto since = Clock::now();
         auto poll = since;
         point.power = env.power_limit;
         bool retired = false;
+        std::condition_variable_any wake;
+        std::mutex mutex;
+        std::unique_lock lock(mutex);
         while (!gate->stopped) {
             if (retired) {
-                for (int i = 0; i < 10 && !gate->stopped; ++i) { std::this_thread::sleep_for(20ms); }
+                // Keep watching for drift only if a decision can still be used.
+                bool live = false;
+                for (unsigned i = 0, n = used.load(); i < n; ++i) {
+                    if (demand[i].selected >= 0) { live = true; break; }
+                }
+                if (!live && (drifted || std::ranges::none_of(original->routes, [](const auto& route) {
+                        return route.first.find("/idle/") != std::string::npos;
+                    }))) { break; }
+                wake.wait_for(lock, stop, 2s, [] { return false; });
+            } else if (!used.load(std::memory_order_relaxed)) {
+                wake.wait_for(lock, stop, 200ms, [] { return false; });
+            } else {
+                std::this_thread::sleep_for(20ms);
             }
-            std::this_thread::sleep_for(20ms);
+            if (gate->stopped) { break; }
             auto now = Clock::now();
             if (now >= poll && used.load()) {
                 poll = now + 2s;
@@ -452,11 +576,15 @@ struct IdleProfile::Impl {
                                   r.memory_clock_mhz.value_or(0), loaded)) {
                     // The initial rate vector no longer describes this point.
                     // Remeasure locally. A fresh Engine can stamp the new point.
+                    // A concurrent first encounter must not import an old
+                    // cached decision after this reset. Only the worker waits.
+                    while (inserting.test_and_set()) { std::this_thread::yield(); }
                     drifted = true;
                     for (unsigned i = 0, n = used.load(); i < n; ++i) {
                         demand[i].selected = -1;
                         demand[i].tested = false;
                     }
+                    inserting.clear();
                     p = {};
                     since = now;
                 }
@@ -477,8 +605,7 @@ struct IdleProfile::Impl {
                 auto* d = next();
                 if (!d) { continue; }
                 p.target = d;
-                p.baseline = ops::device_route_schedule(route(d->shape), d->shape.width)
-                             == "cooperative";
+                p.baseline = baseline_arm(d->shape);
                 ++attempts;
             }
             try {
@@ -491,14 +618,17 @@ struct IdleProfile::Impl {
                 since = now;
             } catch (const Interrupted&) {
                 ++interruptions;
-                std::fprintf(stderr, "idle profile: interrupted at %s, retained %d blocks\n",
-                             stage, p.comparison.count);
+                if (detail) {
+                    std::fprintf(stderr, "idle profile: interrupted at %s, retained %d blocks\n",
+                                 stage, p.comparison.count);
+                }
                 since = Clock::now();
             } catch (const Limit&) {
                 retired = true;
                 armed = false;
             }
         }
+        if (!detail) { return; }
         std::uint64_t calls = 0;
         for (unsigned i = 0; i < used.load(); ++i) { calls += demand[i].calls.load(); }
         std::fprintf(stderr, "idle profile: observed %u shapes, %llu calls, %u registered engines, "
@@ -563,17 +693,22 @@ void IdleProfile::start() noexcept {
         CUDA_CHECK(cudaMemGetInfo(&free, &total));
         if (free < 1024 * MiB || engines[i.device] != 1) {
             std::fprintf(stderr, "idle profile: GPU shared or less than 1 GiB free after load, "
-                                 "keeping existing GGUF routes\n");
+                                 "keeping existing routes\n");
             return;
         }
-        i.buffers = std::make_unique<Trial>();
+        const auto capacity = idle_matrix_capacity(free, i.env.rates.d2d);
+        if (!capacity) { return; }
+        i.buffers = std::make_unique<Trial>(capacity);
         i.buffers->init();
         i.armed = true;
-        i.worker = std::jthread([&i, profiles = ops::DeviceRouteScope::capture()] {
+        i.worker = std::jthread([&i, profiles = ops::DeviceRouteScope::capture()](std::stop_token stop) {
             try {
                 DeviceBinding device(i.device);
                 ops::DeviceRouteScope routes(profiles);
-                i.run();
+                WorkScope scope(&i.buffers->arm);
+                ops::bind_kernel_work_observer(&i.buffers->arm);
+                i.run(stop);
+                ops::bind_kernel_work_observer(nullptr);
             } catch (const std::exception& e) {
                 std::fprintf(stderr, "idle profile stopped: %s\n", e.what());
             } catch (...) {}
@@ -597,7 +732,10 @@ std::shared_ptr<RequestActivity> IdleProfile::begin_ingress() const {
 }
 
 void IdleProfile::stop() noexcept {
-    if (impl_) { impl_->gate->stopped = true; }
+    if (impl_) {
+        impl_->gate->stopped = true;
+        impl_->worker.request_stop();
+    }
 }
 
 int IdleProfile::select(WorkShape s, unsigned calls) noexcept {

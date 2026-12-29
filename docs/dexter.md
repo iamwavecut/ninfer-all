@@ -24,8 +24,10 @@ The server listens on port 8765, the one the release's client looks for:
 `DEXTER_API_KEY`.
 
 An action model takes `--host`, `--port`, `--api-key`, `--model-id`, `--device`,
-`--max-concurrency` (the clients at once, one by default), `--log-level`, `--log-colours` and
-`--gpu-clock-floor`; the server names any other option and stops. KV formats, drafting, text
+`--max-concurrency` (the clients at once, one by default), `--log-level`, `--log-colours`,
+`--gpu-clock-floor`, `--device-profile` and `--device-profile-path`. The server names other
+options and stops. Dexter uses [startup profiling](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#startup-measurements).
+Its action kernels have no background trials. KV formats, drafting, text
 endpoints, pipeline stages and tensor parallelism have no meaning for one forward pass of an 0.8B
 model on one GPU.
 

@@ -90,6 +90,10 @@ int test_cli_contract() {
         "--lm-head-draft",
         "--device",
         "1",
+        "--device-profile",
+        "startup",
+        "--device-profile-path",
+        "custom.json",
         "--no-cuda-graph",
         "--profile-measured",
         "--output",
@@ -103,6 +107,8 @@ int test_cli_contract() {
     failures += expect(parsed.n_gen == std::vector<int>({64}), "generation list");
     failures += expect(parsed.prompt_gen == std::vector<std::pair<int, int>>({{2048, 128}}),
                        "combined list");
+    failures += expect(parsed.device_profile == "startup" &&
+                           parsed.device_profile_path == "custom.json", "device profiling policy");
     failures += expect(parsed.repetitions == 3 && parsed.warmup == 2, "repetition settings");
     failures += expect(parsed.max_context == std::optional<std::uint32_t>(4096), "max context");
     failures += expect(parsed.prefill_chunk == 128, "prefill chunk");

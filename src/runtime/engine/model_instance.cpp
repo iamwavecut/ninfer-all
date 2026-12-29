@@ -784,7 +784,7 @@ DeviceRates install_device_route_profile_for(const EngineOptions& options, const
         const int id = device.rank(rank).device;
         if (!installed.insert(id).second) { continue; }
         const bool supplement = options.device_profile == "calibrate" && !bound.empty();
-        auto work = (options.device_profile == "auto" || options.device_profile == "idle") || supplement
+        auto work = (options.device_profile == "auto" || options.device_profile == "startup") || supplement
             ? startup_work(options, directory, context_transfers, bound, shares, device, rank)
             : calibration::StartupWork{};
         DeviceBinding bind(id);
@@ -932,7 +932,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     const artifact::Reader& reader = *retained_reader;
     inspect.complete();
     DeviceRates rates;
-    const bool rank_profiles = options.tensor_parallel && (options.device_profile == "auto" || options.device_profile == "idle");
+    const bool rank_profiles = options.tensor_parallel && (options.device_profile == "auto" || options.device_profile == "startup");
     if (!rank_profiles) {
         rates = install_device_route_profile_for(options, device, reader.directory(), true);
     }

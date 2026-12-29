@@ -1300,14 +1300,14 @@ public:
         }
         report_gpu_clock_floor(options, clock_floor);
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
-        idle.enable(device.device_ids(), options.device_profile == "idle" && !options.suspend.enabled,
+        idle.enable(device.device_ids(), options.device_profile == "auto" && !options.suspend.enabled,
                     options.cuda_graph_mode != CudaGraphMode::Off);
         runtime::IdleBinding binding(idle.observer());
         ops::DeviceRouteScope routes;
         construct(std::move(engine_options));
         profiles = ops::DeviceRouteScope::capture();
         idle.start();
-        if (options.device_profile == "auto" || options.device_profile == "idle") {
+        if (options.device_profile == "auto" || options.device_profile == "startup") {
             monitor = watch_gpu_conditions(device.device_ids());
         }
     }

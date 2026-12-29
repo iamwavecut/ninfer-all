@@ -31,6 +31,8 @@ constexpr Family families[] = {
     {"attn_parallel_tiles", Half | Mixed | Memory, kAttention},
     {"attn_prompt_fast", Half | Mixed | Memory, kAttention},
     {"attn_prompt_split", Half | Mixed | Memory, kAttention},
+    {"fp8_vector", Scalar | Mixed | Memory, kFp8},
+    {"nvfp4_vector", Scalar | Mixed | Memory, kNvfp4},
     {"bf16_projection", Mixed | Memory | Lt, kBf16},
     {"bf16_product", Scalar | Mixed | Memory | Lt, kBf16},
     {"fp8_a8", Fp8 | Memory, kFp8},
@@ -87,7 +89,11 @@ RouteStamp RouteEnvironment::stamp(std::string_view key) const {
     if (found != revisions.end()) {
         candidates = found->second;
     } else if (key.starts_with("gguf_vector/idle/")) {
-        candidates = "scalar-cooperative-2";
+        candidates = "dense-vector-3";
+    } else if (key.starts_with("fp8_vector/idle/") || key.starts_with("nvfp4_vector/idle/")) {
+        candidates = "a16-decode-1";
+    } else if (key.starts_with("bf16_product/idle/")) {
+        candidates = "eight-four-warps-1";
     } else if (name == "attn_pv_f16") {
         candidates = "on";
     } else if (name == "nvfp4_general_prefill") {

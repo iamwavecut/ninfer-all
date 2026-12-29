@@ -83,6 +83,9 @@ struct VecArgs {
     // Set by the launch: the launch is a programmatic dependent (core/pdl_arch.cuh), whose blocks
     // read their first rows' weight into L2 before they wait.
     bool prefetch = false;
+    // -1 uses the ordinary route. An exact-width trial can override it
+    // for a single dense product. The device never consults this field.
+    std::int8_t schedule = -1;
     // Set by a launch of more than 8 columns (vec_rows' wide form, ggml_bridge_vec.cuh): the
     // product's columns.
     int columns = 0;

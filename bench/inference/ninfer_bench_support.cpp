@@ -2,6 +2,7 @@
 #include "product/hybrid_expert_options.h"
 #include "product/launch_config/launch_config.h"
 #include "product/option_layers.h"
+#include "product/device_profile_options.h"
 #include "product/kv_transform_options.h"
 #include "product/rope_yarn_options.h"
 #include "product/speculative_options.h"
@@ -357,6 +358,7 @@ std::string usage_text(std::string_view program) {
            "artifact stores one); requires a speculative backend\n"
         << "  --full-draft-head           use the full output head for drafts\n"
         << "  --device <id>               CUDA device ordinal (default: 0)\n"
+        << product::kDeviceProfileHelp
         << "  --no-cuda-graph             use eager decode\n"
         << "  --cuda-graph                graph decode also for host or disk experts on Windows "
            "and WSL2, which decode eagerly by default\n"
@@ -510,6 +512,8 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
         } else if (product::switch_option(arg, "full-draft-head", [&](bool on) {
                        options.speculative.proposal_head = on ? ProposalHead::Full : ProposalHead::Auto;
                    })) {
+        } else if (product::device_profile_option(arg, value, options.device_profile,
+                                                  options.device_profile_path)) {
         } else if (arg == "--device") {
             options.device = parse_nonnegative(value("--device"), "device");
         } else if (product::switch_option(arg, "cuda-graph", [&](bool on) {

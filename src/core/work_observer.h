@@ -10,6 +10,8 @@ namespace ninfer {
 // The producer defines the format and the two equivalent schedules. A trace
 // holds only dimensions and multiplicities, never operands or graph handles.
 struct WorkShape {
+    // Nonnegative values are the producer's GGML block numbers.
+    static constexpr int bf16 = -1, fp8 = -2, nvfp4 = -3;
     int format, rows, inner, width;
     bool fused;
     bool fp32 = false;

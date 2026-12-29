@@ -101,6 +101,7 @@ ninfer_bench --weights <artifact.ninfer>
           [--expert-dma-share <F|auto>] [--expert-cpu-threads <n>]
           [--spec <mtp|dmtp|dflash|dflash2|dspine> --draft-tokens <n>] [--draft-model <path>]
           [--lm-head-draft|--full-draft-head]
+          [--device-profile <auto|startup|off|calibrate>] [--device-profile-path <file>]
           [--device <id>] [--no-cuda-graph] [--profile-measured]
           [-o, --output <table|json|csv>] [--output-file <path>]
           [--config <file>]...
@@ -108,6 +109,10 @@ ninfer_bench --weights <artifact.ninfer>
 
 `--config` reads options from a [launch configuration file](https://iamwavecut.github.io/ninfer-all/docs/configuration.html#launch-configuration-files);
 the artifact is its `weights` entry, and the command line overrides the file.
+
+Use `--device-profile auto` (default) for startup checks and [idle measurements](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#idle-measurements).
+Use `startup` for startup checks only, `off` for compiled routes only, or `calibrate` for
+a full calibration. Use `--device-profile-path FILE` to select a local cache.
 
 With no `-p`, `-n`, or `-pg`, the matrix is `pp512` and `tg128`.
 

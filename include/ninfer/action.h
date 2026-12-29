@@ -34,6 +34,8 @@ struct ActionRect {
 struct ActionEngineOptions {
     std::filesystem::path artifact_path;
     int device = 0;
+    std::string device_profile = "auto";
+    std::filesystem::path device_profile_path;
     // EngineOptions::gpu_clock_floor_mhz: held while a session is open.
     std::uint32_t gpu_clock_floor_mhz = 0;
     StartupObserver startup_observer;

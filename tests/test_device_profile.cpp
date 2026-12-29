@@ -983,6 +983,11 @@ void test_spans() {
 
 void test_idle_policy() {
     using namespace ninfer::runtime;
+    constexpr std::size_t mib = 1U << 20;
+    expect(idle_matrix_capacity(1024 * mib, 800) == 32 * mib &&
+           idle_matrix_capacity(8192 * mib, 800) == 190 * mib &&
+           idle_matrix_capacity(8192 * mib, 1000) == kMaxIdleMatrix &&
+           !idle_matrix_capacity(8192 * mib, 0), "idle storage must respect free memory and rate");
     IdleGate gate;
     expect(!gate.open(0), "worker must park first");
     gate.park(true);
@@ -1024,6 +1029,24 @@ void test_idle_policy() {
     expect(stable.wins() && !spike.wins() && !lost_step.wins() && !invalid.wins() && !tie.wins(),
            "repeatable wins only, at each level");
 
+    auto env = environment();
+    for (const auto* key : {"gguf_vector/idle/iq1_m/1024x2048/plain/1/bf16/1024/eager",
+                            "gguf_vector/idle/q8_0/1024x2048/plain/1/bf16/1024/eager",
+                            "bf16_product/idle/bf16/1024x2048/plain/1/bf16/1024/eager",
+                            "fp8_vector/idle/fp8/1024x2048/plain/1/bf16/1024/eager",
+                            "nvfp4_vector/idle/nvfp4/1024x2048/plain/1/bf16/1024/eager"}) {
+        const auto stamp = env.stamp(key);
+        expect(env.accepts(key, stamp), "same environment must reuse an idle decision");
+        auto changed = env;
+        changed.rates.d2d *= 0.4;
+        expect(!changed.accepts(key, stamp), "idle decisions cannot cross bandwidth modes");
+    }
+    ninfer::WorkTrace formats;
+    for (int format : {ninfer::WorkShape::bf16, ninfer::WorkShape::fp8,
+                       ninfer::WorkShape::nvfp4, 8, 29}) {
+        formats.add({format, 1024, 2048, 1, false, false, 1024});
+    }
+    expect(formats.size == 5, "equal shapes with different weights must not share demand");
     ninfer::WorkTrace trace;
     trace.add({12, 256, 4096, 1, false});
     trace.add({12, 256, 4096, 1, false});

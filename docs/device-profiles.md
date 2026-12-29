@@ -112,18 +112,31 @@ built-in profile each. Calibration records the width; an entry without it applie
 no entry names the card's. With several GPUs (`--devices`), every distinct device gets its own
 profile.
 
-The server uses `--device-profile auto` by default. Select `calibrate` to measure the full
-catalog again. Select `off` to use only the compiled routes. The experimental `idle` mode
-defers some GGUF comparisons until the server has no work.
+The CLI, server, perplexity evaluator and inference benchmark default to
+`--device-profile auto`. To keep startup measurements and skip all background choices,
+use `--device-profile startup`. For compiled routes only, use `--device-profile off`.
+Select `calibrate` to measure the full catalog at startup. Only `auto` runs idle trials.
+Set `--device-profile-path FILE` to select the local profile file.
 
 ## Idle measurements
 
-Start `ninfer-serve` with `--device-profile idle` to try this mode. Keep `auto` for
-latency-sensitive service. CUDA can finish an operation that the worker already submitted.
-This can delay a request. The worker never asks a request to wait for a comparison.
+In `auto`, the text Engine also checks products that it actually runs. It can compare
+two schedules when the scheduler parks. Use `startup` for latency-sensitive service.
+The worker checks for new requests between operations. CUDA can finish an operation
+that the worker already submitted. This can delay a request.
 
-The server keeps the startup checks and the usual measurements for other operations.
-It can defer the choice between two load schedules for Q4_K, Q5_K and Q6_K vector products.
+| Product | What the worker compares |
+| --- | --- |
+| Dense GGUF Q4_K, Q5_K and Q6_K | Scalar and cooperative loads |
+| Dense GGUF PTQ1_0 on Ampere and later | Direct and staged loads |
+| Other dense GGUF vector formats, including IQ, Q4_0, Q8_0 and MXFP4 | Full and half grids with the same per-row arithmetic |
+| General BF16 matrix-vector product | Eight and four warps per block |
+| General FP8 and NVFP4 products with BF16 input | Warp count, staging, row tiles or cache policy, according to the shape |
+
+The table applies to individual projections, including eligible GGUF fused SiLU products.
+Grouped experts, row gathers, specialized kernels and wide prompts do not use these trials.
+A model can use several of the listed products, or none. The startup checks remain in effect.
+
 The worker uses a single GPU with a stable probe, a power limit and a temperature reading.
 Suspend mode, several ranks, a shared device in this process or battery operation can prevent trials.
 Other processes can still affect the results. On Blackwell, the worker measures only direct
@@ -131,8 +144,11 @@ launches. Even an unsuccessful graph trial slowed later model replays in tests. 
 keeps the startup schedules for captured operations.
 
 The worker starts only if at least 1 GiB remains free after model loading. It reserves
-27 MiB on the device and 1 MiB of pinned RAM, plus CUDA resources for at most two trial graphs.
-If it cannot start, deferred products keep their existing routes. No additional model weights
+4.5 MiB of device workspace and 2.5 MiB of pinned RAM, plus CUDA resources for at most
+two trial graphs. Its separate weight buffer takes at most 1/32 of free memory or 192 MiB,
+whichever is smaller. It also limits the buffer to the payload of 0.25 ms of measured
+device copies and rounds down to whole MiB.
+If it cannot start, products keep their existing routes. No additional model weights
 or user data enter the trial buffers.
 
 1. The Engine counts actual calls, including launches of captured graphs. Capture alone does
@@ -143,20 +159,22 @@ or user data enter the trial buffers.
    The worker retains complete comparison blocks in RAM and waits for another idle interval.
 3. At least four calls with the same shape qualify a product for a trial. The worker gives
    priority to frequent, large products. It tests individual matrices and fused SiLU products
-   with up to eight columns. Trial weights must fit in 24 MiB.
+   with up to eight columns. The row count, inner dimension and output stride cannot exceed
+   40,960. The full weights must fit in the buffer. The worker never times a smaller matrix.
 4. The worker compares both schedules on synthetic data. It requires identical output bytes.
    Seven blocks alternate the launch order. The median gain must reach 5% with low dispersion.
-   At least six blocks must reach 2%. With input quantization included, the median
-   gain must reach 10%.
+   At least six blocks must reach 2%. A second comparison must reach a median gain of 10%. It includes
+   input quantization for GGUF and repeats the whole product for native weights.
    This test measures the product and its preparation. It cannot guarantee a faster model.
 5. The worker saves a winner in the local profile. The key includes dimensions, width, output
    type, stride, fusion and graph or eager execution. A later eager launch or a new capture
    can use the result. Existing graphs keep their original schedules. To bypass the learned
-   choices, restart with `auto`.
+   choices, restart with `startup`. Set `NINFER_PROFILE_DETAIL=1` for per-trial logs.
 
 Trials stop after 12 attempts, 48 interruptions, 2,048 submitted units or 50 ms of timed GPU
 samples. A sample longer than 0.5 ms also stops trials. These limits exclude host time.
-A sustained change in active clocks or the power limit invalidates the worker's choices.
+A sustained change in active clocks or the power limit clears the worker's choices for
+future launches and captures. Graphs already in use keep their schedules until recapture.
 Within the remaining budget it can measure again. Those results stay in memory until restart.
 
 Idle mode never submits a report. Only [the calibration utility](#optional-calibration-reports)
