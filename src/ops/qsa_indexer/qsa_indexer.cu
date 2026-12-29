@@ -902,27 +902,27 @@ __device__ __forceinline__ unsigned row_bound(const unsigned* __restrict__ keys,
     return keep_equal > 0 ? threshold : threshold + 1u;
 }
 
-// Part x of query t: its keys of at least `bound`, its 512 best where more are, go to the query's
-// entries in increasing block order, at the place `table` records. A place past the entries is
-// recorded and not written, and the query's last CTA reads the whole row instead.
-__device__ __forceinline__ void keep_part(const unsigned* __restrict__ keys, int blocks, int t,
-                                          int x, unsigned bound, const SplitRows& rows,
-                                          unsigned* cache, RadixSelectStorage& storage) {
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int lo     = x * kPartBlocks;
-    const int length = min(blocks - lo, kPartBlocks);
-    for (int i = tid; i < length; i += kThreads) cache[i] = keys[lo + i];
-    if (tid == 0) { storage.remaining = 0; }
-    __syncthreads();
-    int reached = 0;
-    for (int base = warp * 32; base < length; base += kThreads) {
-        reached +=
-            __popc(__ballot_sync(0xffffffffu, base + lane < length && cache[base + lane] >= bound));
+// Reserve the same contiguous range for the keys and their block indices.
+__device__ __forceinline__ int reserve_part(const SplitRows& rows, int t, int x, int kept,
+                                            RadixSelectStorage& storage) {
+    if (threadIdx.x == 0) {
+        const int at =
+            kept > 0
+                ? static_cast<int>(atomicAdd(&rows.state[2 * t + 1], static_cast<unsigned>(kept)))
+                : 0;
+        int* place        = rows.part(t, x);
+        place[0]          = at;
+        place[1]          = kept;
+        storage.remaining = at;
     }
-    if (lane == 0 && reached > 0) { atomicAdd(&storage.remaining, reached); }
     __syncthreads();
-    int kept = storage.remaining;
-    __syncthreads();
+    return storage.remaining;
+}
+
+// The cached path also handles a register pass that found more than kTopBlocks candidates.
+__device__ __forceinline__ void keep_cached_part(unsigned* cache, int length, int lo, unsigned bound,
+                                                 int kept, int t, int x, const SplitRows& rows,
+                                                 RadixSelectStorage& storage) {
     const auto key_at = [cache](int i, bool& valid) {
         valid = true;
         return cache[i];
@@ -935,18 +935,7 @@ __device__ __forceinline__ void keep_part(const unsigned* __restrict__ keys, int
                                          keep_equal);
         __syncthreads();
     }
-    if (tid == 0) {
-        const int at =
-            kept > 0
-                ? static_cast<int>(atomicAdd(&rows.state[2 * t + 1], static_cast<unsigned>(kept)))
-                : 0;
-        int* place        = rows.part(t, x);
-        place[0]          = at;
-        place[1]          = kept;
-        storage.remaining = at;
-    }
-    __syncthreads();
-    const int at = storage.remaining;
+    const int at = reserve_part(rows, t, x, kept, storage);
     if (kept == 0 || at + kept > rows.per_row) { return; }
     unsigned* const row_keys = rows.keys(t) + at;
     unsigned* const row_ids  = row_keys + rows.per_row;
@@ -955,6 +944,93 @@ __device__ __forceinline__ void keep_part(const unsigned* __restrict__ keys, int
                                              row_keys[slot] = cache[i];
                                              row_ids[slot]  = static_cast<unsigned>(lo + i);
                                          });
+}
+
+// Part x of query t: its keys of at least `bound`, its 512 best where more are, go to the query's
+// entries in increasing block order, at the place `table` records. A place past the entries is
+// recorded and not written, and the query's last CTA reads the whole row instead.
+template <bool RegisterKeys>
+__device__ __forceinline__ void keep_part(const unsigned* __restrict__ keys, int blocks, int t,
+                                          int x, unsigned bound, const SplitRows& rows,
+                                          unsigned* cache, RadixSelectStorage& storage) {
+    constexpr int kWarps      = kThreads / 32;
+    constexpr int kWarpSteps  = kPartBlocks / kThreads; // 8 steps of 32 lanes per warp = 256 keys
+    static_assert(kPartBlocks == kWarps * kWarpSteps * 32 && kWarpSteps <= 32);
+    const int tid    = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int lo     = x * kPartBlocks;
+    const int length = min(blocks - lo, kPartBlocks);
+    if constexpr (!RegisterKeys) {
+        for (int i = tid; i < length; i += kThreads) cache[i] = keys[lo + i];
+        if (tid == 0) { storage.remaining = 0; }
+        __syncthreads();
+        int reached = 0;
+        for (int base = warp * 32; base < length; base += kThreads) {
+            const bool take = base + lane < length && cache[base + lane] >= bound;
+            reached += __popc(__ballot_sync(0xffffffffu, take));
+        }
+        if (lane == 0 && reached > 0) { atomicAdd(&storage.remaining, reached); }
+        __syncthreads();
+        const int kept = storage.remaining;
+        __syncthreads();
+        keep_cached_part(cache, length, lo, bound, kept, t, x, rows, storage);
+        return;
+    }
+    const int seg_lo = warp * (kWarpSteps * 32);
+
+    // Load each warp's contiguous 256-key segment once into registers and count keys >= bound.
+    unsigned local_keys[kWarpSteps];
+    unsigned take_mask = 0u;
+    int warp_reached   = 0;
+#pragma unroll
+    for (int s = 0; s < kWarpSteps; ++s) {
+        const int idx = seg_lo + s * 32 + lane;
+        const bool in = idx < length;
+        const unsigned val = in ? keys[lo + idx] : 0u;
+        local_keys[s]      = val;
+        const bool ok      = in && val >= bound;
+        if (ok) take_mask |= (1u << s);
+        warp_reached += __popc(__ballot_sync(0xffffffffu, ok));
+    }
+    if (lane == 0) { storage.warp_counts[warp][0] = warp_reached; }
+    __syncthreads();
+
+    int slot = 0, kept = 0;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+        const int c = storage.warp_counts[w][0];
+        if (w < warp) slot += c;
+        kept += c;
+    }
+
+    if (kept <= kTopBlocks) {
+        // Emit in block order. Only counts and the row offset pass through shared memory.
+        const int at = reserve_part(rows, t, x, kept, storage);
+        if (kept == 0 || at + kept > rows.per_row) { return; }
+        unsigned* const row_keys = rows.keys(t) + at;
+        unsigned* const row_ids  = row_keys + rows.per_row;
+        const unsigned lower     = (1u << lane) - 1u;
+#pragma unroll
+        for (int s = 0; s < kWarpSteps; ++s) {
+            const bool take     = (take_mask & (1u << s)) != 0u;
+            const unsigned mask = __ballot_sync(0xffffffffu, take);
+            if (take) {
+                const int out_slot = slot + __popc(mask & lower);
+                row_keys[out_slot] = local_keys[s];
+                row_ids[out_slot]  = static_cast<unsigned>(lo + seg_lo + s * 32 + lane);
+            }
+            slot += __popc(mask);
+        }
+        return;
+    }
+
+    // Fallback when > 512 keys in this part reach `bound`: spill to cache and run exact radix top-512.
+#pragma unroll
+    for (int s = 0; s < kWarpSteps; ++s) {
+        const int idx = seg_lo + s * 32 + lane;
+        if (idx < length) cache[idx] = local_keys[s];
+    }
+    __syncthreads();
+    keep_cached_part(cache, length, lo, bound, kept, t, x, rows, storage);
 }
 
 // Query t's 512 best of its parts' entries, taken in block order, so that ties keep the lower block
@@ -1033,7 +1109,14 @@ __global__ void __launch_bounds__(kThreads)
     const int parts = (blocks + kPartBlocks - 1) / kPartBlocks;
     if (part >= parts) return;
     const unsigned bound = row_bound(keys, blocks, cache, storage);
-    keep_part(keys, blocks, t, part, bound, rows, cache, storage);
+    // With pre-Volta warp primitives, the fused selection regressed at low query counts.
+    // The separate part kernel below benefits from register compaction on both paths.
+#if defined(NINFER_PASCAL_DEVICE)
+    constexpr bool register_keys = false;
+#else
+    constexpr bool register_keys = true;
+#endif
+    keep_part<register_keys>(keys, blocks, t, part, bound, rows, cache, storage);
     // Every thread's entries before thread 0's release; its acquire before every thread's reads.
     __syncthreads();
     if (tid == 0) {
@@ -1077,8 +1160,8 @@ __global__ void __launch_bounds__(kThreads)
     const int part = blockIdx.x, t = blockIdx.y;
     const int blocks = min((*first + t + 1) / kBlock, capacity);
     if (blocks <= kWholeBlocks || part * kPartBlocks >= blocks) return;
-    keep_part(keys_workspace + static_cast<std::int64_t>(t) * capacity, blocks, t, part,
-              __ldcg(rows.state + 2 * t), rows, cache, storage);
+    keep_part<true>(keys_workspace + static_cast<std::int64_t>(t) * capacity, blocks, t, part,
+                    __ldcg(rows.state + 2 * t), rows, cache, storage);
 }
 
 __global__ void __launch_bounds__(kThreads)
