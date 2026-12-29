@@ -10,7 +10,10 @@ crate-type = ["staticlib"]
 [dependencies]
 cpui-render = "=0.4.3"
 sha2 = "0.10"
-ureq = { version = "3", features = ["rustls"] }
+# The resolver uses ureq's unversioned API. Match its TLS dependency to
+# recognize certificate errors wrapped in a socket read or write.
+ureq = { version = "=3.6.1", features = ["rustls"] }
+rustls = { version = "0.23", default-features = false }
 zstd = "0.13"
 tar = "0.4"
 sevenz-rust2 = { version = "0.20", default-features = false, features = ["util"] }

@@ -143,10 +143,18 @@ Select **Refresh catalog** to request a fresh index and download the catalog
 again, even if the digest matches. This also checks the server and launcher
 versions. The launcher checks each channel separately.
 
+If a check fails, **Updates** shows which data the launcher could not
+verify. A failed index request affects the entire check. You can still
+use the last verified data. For a DNS error, check the network connection.
+For HTTP 429 or a temporary service error, wait before you select
+**Check again**. If the launcher cannot save the update data, check
+the permissions and free space in the data directory.
+
 Server files come from GitHub Releases. Model downloads start on Hugging Face.
-If a model download fails, open **Updates**. Retry the download, select a local
-file, or choose the public mirror. You can also search Pirate Face in your
-browser and select the downloaded file on disk. Only these explicit actions
+If a model download fails, **Updates** shows the file, the source and the
+reason. Select **Download from Hugging Face** to try the original source.
+You can also select a local file or choose the public mirror. To search
+Pirate Face, open it in your browser and select the downloaded file on disk. Only these explicit actions
 contact the mirror or search service. The launcher checks the file size and
 SHA-256 before installation. It keeps your original local file.
 

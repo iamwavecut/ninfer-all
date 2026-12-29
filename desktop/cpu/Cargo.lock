@@ -384,6 +384,7 @@ name = "desktop_bridge"
 version = "0.1.0"
 dependencies = [
  "cpui-render",
+ "rustls",
  "sevenz-rust2",
  "sha2",
  "tar",

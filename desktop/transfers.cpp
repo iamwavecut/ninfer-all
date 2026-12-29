@@ -44,7 +44,8 @@ fs::path fetch(const Json& release, const fs::path& stage, Job& job) {
     require(!filename.empty(), "No compatible server package");
     auto parts = archiveParts(filename, hashes);
     for (auto& [name, digest] : parts) job.total += sizes.at(name);
-    require(fs::space(stage).available / 3 > job.total, "Check free space and release volumes");
+    if (fs::space(stage).available / 3 <= job.total)
+        throw TransferError(TransferError::Space, "Insufficient disk space");
     auto archive = stage / filename;
     if (parts.size() == 1) {
         auto& [name, digest] = parts.front();
@@ -87,6 +88,81 @@ string App::amount(uint64_t bytes) const {
     return number(tenths / 10) + decimal + std::to_string(tenths % 10) + (large ? " GiB" : " MiB");
 }
 
+string App::failureText(const TransferError& error) const {
+    const auto code = error.code;
+    if (code >= 400 && code <= 599) {
+        const auto reason = code == 401                  ? "Требуется авторизация"
+                            : code == 403                ? "Доступ запрещён"
+                            : code == 404 || code == 410 ? "Ресурс не найден"
+                            : code == 429 ? "Слишком много запросов. Повторите позже."
+                            : code >= 500 ? "Сервис недоступен. Повторите позже."
+                                          : "Ошибка запроса";
+        return "HTTP " + std::to_string(code) + " · " + t(reason);
+    }
+    switch (code) {
+    case TransferError::Dns:
+        return t("Не удалось найти адрес через DNS. Проверьте сеть.");
+    case TransferError::Timeout:
+        return t("Время ожидания ответа истекло");
+    case TransferError::Connection:
+        return t("Нет соединения с сервером");
+    case TransferError::Tls:
+        return t("Не удалось установить защищённое соединение (TLS)");
+    case TransferError::Redirect:
+        return t("Ошибка перенаправления");
+    case TransferError::Write:
+        return t("Не удалось записать файл. Проверьте папку и место на диске.");
+    case TransferError::Checksum:
+        return t("Контрольная сумма SHA-256 не совпадает");
+    case TransferError::Size:
+        return t("Размер файла не совпадает");
+    case TransferError::Space:
+        return t("Недостаточно места на диске");
+    case TransferError::LocalFile:
+        return t("Проверьте доступ к файлу и папке");
+    case TransferError::Metadata:
+        return t("Не удалось проверить данные обновления");
+    case TransferError::Cache:
+        return t("Не удалось сохранить данные обновления на диске");
+    case TransferError::Response:
+        return t("Сервер вернул некорректный ответ");
+    default:
+        return t("Ошибка запроса");
+    }
+}
+
+string App::checkDetails() const {
+    string report;
+    for (auto& issue : metadataIssues) {
+        if (!report.empty()) report += "\n";
+        if (!issue.channel.empty()) {
+            report += t(issue.channel == "catalog"  ? "Каталог моделей"
+                        : issue.channel == "server" ? "Сервер"
+                                                    : "Лаунчер") +
+                      " · ";
+        }
+        report += failureText(issue.error);
+    }
+    return report;
+}
+
+void App::transferNotice(string title, string detail, string action, Action click, bool primary) {
+    const auto width   = right - left;
+    const auto bw      = textWidth(action, 13, true) + 36;
+    const auto room    = width - bw - 85;
+    auto lines         = wrapText(detail, room, 13, false);
+    const float height = 50 + 20 * lines.size();
+    if (visible(height)) {
+        scene.box(left, y, width, height, p.panel, 8);
+        scene.icon(left + 17, y + 15, CUI_ICON_CIRCLE_ALERT, p.warning, 18);
+        scene.text(left + 49, y + 15, room, fit(title, room, 14, true), p.text, 14, true);
+        for (size_t i = 0; i < lines.size(); ++i)
+            scene.text(left + 49, y + 38 + 20 * i, room, std::move(lines[i]), p.muted, 13);
+        button(right - bw - 16, y + (height - 34) / 2, bw, action, std::move(click), primary);
+    }
+    y += height + 12;
+}
+
 void App::check(bool force) {
     if (checking.valid()) return;
     nextCheck   = SDL_GetTicks() + 86400000;
@@ -114,10 +190,11 @@ void App::useMetadata(Metadata data, bool startup) {
             }
         }
     }
-    metadataStatus = data.errors.empty() ? "" : data.errors.front();
+    metadataIssues = std::move(data.errors);
     if (startup) return;
-    if (!metadataStatus.empty() && manualCheck) showError(metadataStatus);
-    if (manualCheck && data.catalog && metadataStatus.empty())
+    if (!metadataIssues.empty() && manualCheck && page != 3)
+        showError(t("Ошибка проверки") + "\n" + checkDetails());
+    if (manualCheck && data.catalog && metadataIssues.empty())
         toast(t("Каталог проверен") + " · " + catalog.catalogDigest.substr(0, 12));
     auto tag = release.is_object() ? release.value("tag_name", "") : "";
     if (data.server && newerRelease(version, tag)) toast(t("Обновления") + " · " + tag);
@@ -195,8 +272,8 @@ void App::tick() {
         try {
             useMetadata(checking.get());
         } catch (const std::exception& e) {
-            metadataStatus = e.what();
-            if (manualCheck) showError(metadataStatus);
+            metadataIssues = {{"", TransferError::capture(e, TransferError::Metadata)}};
+            if (manualCheck && page != 3) showError(t("Ошибка проверки") + "\n" + checkDetails());
         }
         dirty = true;
     }
@@ -217,7 +294,10 @@ void App::tick() {
                     fs::remove_all(job.staging);
                 }
             } catch (const std::exception& e) {
-                if (!job.cancel) error = e.what();
+                if (!job.cancel) {
+                    auto* cause = dynamic_cast<const TransferError*>(&e);
+                    error       = cause ? failureText(*cause) : e.what();
+                }
             }
             if (recover) {
                 try {
@@ -546,6 +626,9 @@ void App::manage() {
              t("Отменить обновление"), [this] { discardPrepared(); });
     }
     if (prepared) return;
+    if (!metadataIssues.empty() && !checking.valid() && !task.valid())
+        transferNotice(t("Ошибка проверки"), checkDetails(), t("Повторить проверку"),
+                       [this] { check(); });
     heading("Сервер");
     if (task.valid())
         line(status,
@@ -571,7 +654,7 @@ void App::manage() {
                    p.muted, 13);
         if (checking.valid()) {
             scene.endText(right - bw - 18, right - 18, y + 33, t("Проверка версий") + "…", p.link);
-        } else {
+        } else if (offerDownload || metadataIssues.empty()) {
             glyphButton(
                 right - bw - 18, y + 25, bw,
                 !offerDownload ? CUI_ICON_REFRESH_CW : CUI_ICON_DOWNLOAD, action,
@@ -617,9 +700,7 @@ void App::manage() {
     }
     location(CUI_ICON_CLOCK, t("Сервер и лаунчер"),
              t(state.daily ? "Раз в сутки" : "Только вручную"), t("Настройки"), [this] { nav(6); });
-    if (!metadataStatus.empty())
-        line(t("Ошибка проверки"), metadataStatus, t("Повторить"), [this] { check(); });
-    else if (offerDownload && !checking.valid() && visible(48))
+    if (metadataIssues.empty() && offerDownload && !checking.valid() && visible(48))
         glyphButton(
             right - 228, y + 8, 228, CUI_ICON_REFRESH_CW, t("Проверить обновления"),
             [this] { check(); }, false, true);
@@ -676,8 +757,8 @@ void App::ensureFiles(const Json& bundle, std::optional<Profile> selection, bool
                     try {
                         file_io(1, dest, entry[6]);
                         continue;
-                    } catch (const std::exception& e) {
-                        if (string(e.what()) != "SHA-256 mismatch") throw;
+                    } catch (const TransferError& e) {
+                        if (e.code != TransferError::Checksum) throw;
                     }
                 }
                 needed->push_back(entry);
@@ -718,26 +799,42 @@ void App::cancelRetry() {
 void App::alternatives() {
     auto& entry = retry->bundle.at(retry->index);
     string repo = entry.at(2), filename = entry.at(4);
-    heading("Не удалось скачать файл");
-    auto failure = retry->error;
-    if (failure == "SHA-256 mismatch")
-        failure = t("Контрольная сумма SHA-256 не совпадает");
-    else if (failure == "Wrong checkpoint size" || failure == "Incomplete file")
-        failure = t("Размер файла не совпадает");
-    else if (failure == "Insufficient disk space")
-        failure = t("Недостаточно места на диске");
-    line(filename, failure, t("Повторить"), [this] { restartTransfer({}); });
+    auto source            = retry->source == Retry::Local    ? t("Локальный файл")
+                             : retry->source == Retry::Mirror ? "hf-mirror.com"
+                                                              : "Hugging Face";
+    const auto code        = retry->error->code;
+    const bool preferLocal = retry->source == Retry::Original &&
+                             (code == TransferError::Dns || code == 401 || code == 403 ||
+                              code == 404 || code == 410 || code == 429);
+    transferNotice(
+        filename, source + " · " + failureText(*retry->error), t("Скачать с Hugging Face"),
+        [this] { restartTransfer({}); }, !preferLocal);
+    heading("Другие источники");
     line(
         t("Локальный файл"), "SHA-256 · " + entry[6].get<string>().substr(0, 16), t("Выбрать файл"),
-        [this] { choose(6); }, true);
+        [this] { choose(6); }, preferLocal);
     line("hf-mirror.com", repo, t("Скачать с зеркала"),
          [this] { restartTransfer("https://hf-mirror.com/"); });
     line("Pirate Face", t("Найдите файл в браузере и выберите его на диске."),
          t("Искать в браузере"), [repo] {
              SDL_OpenURL(("https://pirateface.co/s/" + repo.substr(repo.find('/') + 1)).c_str());
          });
-    line(t("Отменить загрузку"), t("При выходе подготовленные файлы будут удалены."), t("Отмена"),
-         [this] { cancelRetry(); });
+    y += 12;
+    auto cancel = t("Отменить загрузку");
+    auto bw     = textWidth(cancel, 13, true) + 32;
+    auto hint   = wrapText(t("При выходе подготовленные файлы будут удалены."),
+                           right - left - bw - 40, 12, false);
+    auto height = std::max(34.f, float(hint.size()) * 18);
+    if (visible(height)) {
+        auto top = y + (height - hint.size() * 18) / 2;
+        for (auto& line : hint) {
+            scene.text(left + 16, top, right - left - bw - 40, line, p.muted, 12);
+            top += 18;
+        }
+        button(
+            right - bw, y + (height - 34) / 2, bw, cancel, [this] { cancelRetry(); }, false, true);
+    }
+    y += height;
 }
 
 void App::restartTransfer(const string& source) {
@@ -756,7 +853,7 @@ void App::restartTransfer(const string& source) {
 void App::retrieve(Retry batch, string source) {
     auto folder = state.root / "models";
     auto work   = std::make_shared<Retry>(std::move(batch));
-    work->error.clear();
+    work->error.reset();
     run(
         t("Скачать модель"),
         [this, folder, work, source] {
@@ -773,11 +870,17 @@ void App::retrieve(Retry batch, string source) {
                     auto dest   = stage / path(entry.at(4));
                     auto size   = entry[5].get<uint64_t>();
                     auto chosen = first == work->index ? source : string{};
-                    if (!chosen.empty() && chosen != "https://hf-mirror.com/") {
+                    work->source = chosen.empty()                       ? Retry::Original
+                                   : chosen == "https://hf-mirror.com/" ? Retry::Mirror
+                                                                        : Retry::Local;
+                    if (work->source == Retry::Local) {
                         auto from = path(chosen);
-                        require(fs::is_regular_file(from) && fs::file_size(from) == size,
-                                "Wrong checkpoint size");
-                        require(fs::space(stage).available >= size, "Insufficient disk space");
+                        if (!fs::is_regular_file(from))
+                            throw TransferError(TransferError::LocalFile, "Cannot open file");
+                        if (fs::file_size(from) != size)
+                            throw TransferError(TransferError::Size, "Wrong checkpoint size");
+                        if (fs::space(stage).available < size)
+                            throw TransferError(TransferError::Space, "Insufficient disk space");
                         try {
                             std::ifstream input(from, std::ios::binary);
                             std::ofstream output(dest, std::ios::binary);
@@ -805,11 +908,13 @@ void App::retrieve(Retry batch, string source) {
                         download(url, dest, entry[6], size, job);
                     }
                 }
-            } catch (const std::exception& e) { work->error = e.what(); }
+            } catch (const std::exception& e) {
+                work->error = TransferError::capture(e, TransferError::LocalFile);
+            }
             return stage;
         },
         [this, work] {
-            if (!work->error.empty()) {
+            if (work->error) {
                 retry = std::move(*work);
                 nav(3);
                 return;

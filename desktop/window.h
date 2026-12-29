@@ -11,6 +11,7 @@ namespace desktop {
 using Action = std::function<void()>;
 string modelTitle(const Json& item);
 string fit(string text, float width, float size, bool bold = false);
+Strings wrapText(const string& body, float width, float size, bool bold);
 
 struct Target {
     float x, y, w, h;
@@ -214,7 +215,9 @@ struct App {
         Action apply;
         fs::path stage;
         size_t index = 0;
-        string error;
+        std::optional<TransferError> error;
+
+        enum Source { Original, Mirror, Local } source = Original;
     };
     std::optional<Retry> retry;
     void retrieve(Retry batch, string source = {});
@@ -236,7 +239,11 @@ struct App {
     void check(bool force = true);
     void useMetadata(Metadata data, bool startup = false);
     Json release, desktopRelease;
-    string metadataStatus;
+    std::vector<MetadataIssue> metadataIssues;
+    string failureText(const TransferError& error) const;
+    string checkDetails() const;
+    void transferNotice(string title, string detail, string action, Action click,
+                        bool primary = false);
     bool manualCheck=false;
     uint64_t nextCheck = 0;
     std::future<Metadata> checking;

@@ -11,12 +11,15 @@
 namespace desktop {
 namespace {
 using Sink = bool (*)(void*, const uint8_t*, size_t);
-extern "C" bool desktop_io(unsigned, const char*, const char*, Sink, void*, char*);
+extern "C" uint32_t desktop_io(unsigned, const char*, const char*, Sink, void*, char*);
 
 void io(unsigned op, const string& a, const string& b, Sink callback, void* context) {
     char error[512] = {};
-    if (!desktop_io(op, a.c_str(), b.c_str(), callback, context, error))
-        throw std::runtime_error(error);
+    auto code       = desktop_io(op, a.c_str(), b.c_str(), callback, context, error);
+    if (!code) return;
+    if (op == 0 || op == 4 || op == 5 || code == TransferError::Checksum)
+        throw TransferError(code, error);
+    throw std::runtime_error(error);
 }
 
 bool collect(void* user, const uint8_t* bytes, size_t count) {
@@ -97,7 +100,7 @@ Sample measure(const Args& a, bool readIndex) {
         state.model    = data.at("model");
         state.rate     = data.at("throughput_tokens_per_second").at("decode");
     } catch (const std::exception& e) {
-        state.error   = e.what();
+        state.error   = TransferError::capture(e, TransferError::Response);
         state.running = -1;
     }
     return state;
@@ -183,38 +186,59 @@ void download(const string& url, const fs::path& dest, const string& hash, uint6
     auto prior = fs::exists(temp) ? fs::file_size(temp) : 0;
     if (prior > size) prior = 0;
     if (prior < size) {
-        require(fs::space(dest.parent_path()).available >= size - prior, "Insufficient disk space");
+        if (fs::space(dest.parent_path()).available < size - prior)
+            throw TransferError(TransferError::Space, "Insufficient disk space");
 
         struct Output {
             std::ofstream stream;
             Job& progress;
+            const fs::path& file;
+            uint64_t remaining;
+            bool append, tooLarge = false;
         };
 
-        Output out{
-            std::ofstream(temp, std::ios::binary | (prior ? std::ios::app : std::ios::trunc)),
-            progress};
-        require(out.stream.good(), "Cannot create download file");
-        auto write = [](void* user, const uint8_t* bytes, size_t count) {
-            auto& sink = *static_cast<Output*>(user);
-            if (sink.progress.cancel) return false;
-            sink.stream.write(reinterpret_cast<const char*>(bytes), count);
-            sink.progress.bytes += count;
-            return sink.stream.good();
+        auto receive = [&](uint64_t offset) {
+            Output out{{}, progress, temp, size - offset, offset > 0};
+            auto write = [](void* user, const uint8_t* bytes, size_t count) {
+                auto& sink = *static_cast<Output*>(user);
+                if (sink.progress.cancel) return false;
+                if (count > sink.remaining) {
+                    sink.tooLarge = true;
+                    return false;
+                }
+                // A failed full retry must not truncate the partial download.
+                try {
+                    if (!sink.stream.is_open())
+                        sink.stream.open(sink.file,
+                                         std::ios::binary |
+                                             (sink.append ? std::ios::app : std::ios::trunc));
+                    sink.stream.write(reinterpret_cast<const char*>(bytes), count);
+                } catch (...) { return false; }
+                if (!sink.stream) return false;
+                sink.remaining -= count;
+                sink.progress.bytes += count;
+                return true;
+            };
+            try {
+                io(4, url, std::to_string(offset), write, &out);
+            } catch (const TransferError&) {
+                if (out.tooLarge) throw TransferError(TransferError::Size, "File too large");
+                throw;
+            }
+            if (!out.stream.is_open()) throw TransferError(TransferError::Size, "Empty file");
+            out.stream.close();
+            if (!out.stream) throw TransferError(TransferError::Write, "Download write failed");
         };
         try {
-            io(4, url, std::to_string(prior), write, &out);
-        } catch (const std::exception& e) {
-            if (!prior || string(e.what()) != "Range unavailable") throw;
-            out.stream.close();
-            out.stream.open(temp, std::ios::binary | std::ios::trunc);
+            receive(prior);
+        } catch (const TransferError& e) {
+            if (!prior || e.code != TransferError::Range || progress.cancel) throw;
             prior = 0;
-            io(4, url, "0", write, &out);
+            receive(0);
         }
-        out.stream.close();
-        require(out.stream.good(), "Download write failed");
     }
     progress.bytes += prior;
-    require(fs::file_size(temp) == size, "Incomplete file");
+    if (fs::file_size(temp) != size) throw TransferError(TransferError::Size, "Incomplete file");
     try {
         file_io(1, temp, hash);
     } catch (...) {

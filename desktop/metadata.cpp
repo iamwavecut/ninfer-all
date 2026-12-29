@@ -8,6 +8,12 @@ namespace {
 constexpr auto origin = "https://ninfer-all.selit.ski";
 constexpr auto github = "https://github.com/iamwavecut/ninfer-all/releases/";
 
+void save(const fs::path& file, const string& text) {
+    try {
+        atomic_write(file, text);
+    } catch (const std::exception& e) { throw TransferError(TransferError::Cache, e.what()); }
+}
+
 Json read(const fs::path& file) {
     std::ifstream input(file, std::ios::binary);
     if (!input) return {};
@@ -79,7 +85,7 @@ Json index(const fs::path& file, const MetadataGet& get, bool force, bool& uncha
         return data; // Do not cache an incomplete index. Still process available channels.
     auto envelope =
         Json{{"index", data}, {"etag", response.etag}, {"digest", digestText(data.dump())}};
-    atomic_write(file, envelope.dump());
+    save(file, envelope.dump());
     return data;
 }
 } // namespace
@@ -87,7 +93,14 @@ Json index(const fs::path& file, const MetadataGet& get, bool force, bool& uncha
 Metadata readMetadata(const fs::path& root, MetadataGet get, bool force, bool releases) {
     Metadata result;
     Json updates;
-    if (get) updates = index(root / "updates.json", get, force, result.unchanged);
+    if (get) {
+        try {
+            updates = index(root / "updates.json", get, force, result.unchanged);
+        } catch (const std::exception& e) {
+            result.errors.push_back({"", TransferError::capture(e, TransferError::Metadata)});
+            return result;
+        }
+    }
     for (const string channel : {"catalog", "server", "desktop"}) {
         if (channel != "catalog" && !releases) continue;
         try {
@@ -98,7 +111,7 @@ Metadata readMetadata(const fs::path& root, MetadataGet get, bool force, bool re
             if (channel == "desktop" && item.is_null()) {
                 if (get && (!cached.is_object() || !cached.contains("entry") ||
                             !cached.at("entry").is_null()))
-                    atomic_write(file, Json{{"entry", nullptr}}.dump());
+                    save(file, Json{{"entry", nullptr}}.dump());
                 result.desktop = Json(nullptr);
                 continue;
             }
@@ -114,7 +127,8 @@ Metadata readMetadata(const fs::path& root, MetadataGet get, bool force, bool re
             if (downloaded) {
                 require(bool(get), "Corrupt cached manifest");
                 body = get(origin + item.at("manifest").get<string>(), {}).body;
-                require(digestText(body) == digest, "Manifest SHA-256 mismatch");
+                if (digestText(body) != digest)
+                    throw TransferError(TransferError::Checksum, "Manifest SHA-256 mismatch");
             }
             if (channel == "catalog") {
                 Catalog next;
@@ -125,8 +139,10 @@ Metadata readMetadata(const fs::path& root, MetadataGet get, bool force, bool re
                 auto data = release(channel, item, body);
                 (channel == "server" ? result.server : result.desktop) = std::move(data);
             }
-            if (downloaded) atomic_write(file, Json{{"entry", item}, {"body", body}}.dump());
-        } catch (const std::exception& e) { result.errors.push_back(channel + ": " + e.what()); }
+            if (downloaded) save(file, Json{{"entry", item}, {"body", body}}.dump());
+        } catch (const std::exception& e) {
+            result.errors.push_back({channel, TransferError::capture(e, TransferError::Metadata)});
+        }
     }
     return result;
 }

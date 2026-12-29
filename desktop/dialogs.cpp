@@ -4,13 +4,7 @@
 #include <memory>
 
 namespace desktop {
-#ifdef __linux__
-namespace {
-// SDL's X11 message box may fall back to drawing UTF-8 bytes as Latin-1.
-// Keep the system frame and render the contents with the launcher's fonts.
-constexpr float pad = 20, line = 23, gap = 9, button = 36;
-
-Strings wrap(const string& body, float width, float size, bool bold) {
+Strings wrapText(const string& body, float width, float size, bool bold) {
     Strings lines;
     auto* start = body.c_str();
     while (*start) {
@@ -30,6 +24,12 @@ Strings wrap(const string& body, float width, float size, bool bold) {
     }
     return lines;
 }
+
+#ifdef __linux__
+namespace {
+// SDL's X11 message box may fall back to drawing UTF-8 bytes as Latin-1.
+// Keep the system frame and render the contents with the launcher's fonts.
+constexpr float pad = 20, line = 23, gap = 9, button = 36;
 
 struct ActionButton {
     float x, y, w, h;
@@ -63,7 +63,7 @@ struct Dialog {
         if (total > available) {
             footer = 2 * pad - gap;
             for (auto& b : buttons) {
-                b.lines = wrap(b.lines.front(), available - 28, 13, true);
+                b.lines = wrapText(b.lines.front(), available - 28, 13, true);
                 b.h += 18 * std::max(0, int(b.lines.size()) - 1);
                 b.x = pad;
                 b.w = available;
@@ -78,8 +78,8 @@ struct Dialog {
                 x += b.w + gap;
             }
         }
-        lines             = wrap(body, available - 44, 14, false);
-        alert             = wrap(caution, available - 44, 14, true);
+        lines             = wrapText(body, available - 44, 14, false);
+        alert             = wrapText(caution, available - 44, 14, true);
         float alertHeight = alert.size() * line;
         float limit       = std::min(500.f, bounds.h / scale - 90) - alertHeight;
         rows =

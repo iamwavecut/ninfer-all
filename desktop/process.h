@@ -12,12 +12,44 @@ struct Gpu {
     double utilization = -1, used = -1, total = -1;
 };
 
+// Values 1..10 match Fault in cpu/src/files.rs. 400..599 are HTTP statuses.
+// Keep the technical detail for diagnostics and translate the code at draw time.
+struct TransferError : std::runtime_error {
+    enum : uint32_t {
+        Other = 1,
+        Dns,
+        Connection,
+        Timeout,
+        Tls,
+        Redirect,
+        Range,
+        Write,
+        Checksum,
+        Response,
+        Size,
+        Space,
+        LocalFile,
+        Metadata,
+        Cache
+    };
+
+    uint32_t code;
+
+    TransferError(uint32_t code, const string& detail) : std::runtime_error(detail), code(code) {}
+
+    static TransferError capture(const std::exception& e, uint32_t fallback) {
+        if (auto* cause = dynamic_cast<const TransferError*>(&e)) return *cause;
+        return {fallback, e.what()};
+    }
+};
+
 struct Sample {
     Strings advertised;
     std::map<string, Gpu> gpus;
     int running = -1, capacity = 0, waiting = 0, queue = 0;
     double rate = 0;
-    string model, error, version;
+    string model, version;
+    std::optional<TransferError> error;
     bool healthy = false;
 };
 

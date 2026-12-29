@@ -5,10 +5,15 @@
 namespace desktop {
 using MetadataGet = std::function<Response(const string&, const string&)>;
 
+struct MetadataIssue {
+    string channel;
+    TransferError error;
+};
+
 struct Metadata {
     std::optional<Catalog> catalog;
     std::optional<Json> server, desktop;
-    Strings errors;
+    std::vector<MetadataIssue> errors;
     bool unchanged = false;
 };
 
