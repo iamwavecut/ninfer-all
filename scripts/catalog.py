@@ -135,15 +135,21 @@ def compare(row, hub):
     return {k: v for k, v in values.items() if v != row[k]}
 
 
-def remote(data, target, strict):
+def remote(data, target, strict, latest=False):
     rows = [r for r in data['artifacts'] if not target or r['id'] == target]
     require(rows, f'Unknown key {target}')
     failed = False
     with concurrent.futures.ThreadPoolExecutor(5) as pool:
-        jobs = {src: pool.submit(fetch, src) for src in {(r['repo'], r['revision']) for r in rows}}
+        def source(row):
+            return row['repo'], 'main' if latest else row['revision']
+
+        jobs = {src: pool.submit(fetch, src) for src in {source(r) for r in rows}}
         for row in rows:
             try:
-                changes = compare(row, jobs[row['repo'], row['revision']].result())
+                hub = jobs[source(row)].result()
+                changes = compare(row, hub)
+                if latest and row['revision'] not in ('main', hub['sha']):
+                    changes['revision'] = hub['sha']
             except (OSError, KeyError, ValueError, TypeError) as exc:
                 print(f"{row['id']}: {exc}", file=sys.stderr)
                 failed = True
@@ -162,13 +168,16 @@ def main():
     commands = parser.add_subparsers(dest='action', required=True)
     commands.add_parser('check').add_argument('--remote', action='store_true')
     commands.add_parser('export')
-    commands.add_parser('diff')
-    commands.add_parser('refresh').add_argument('id')
+    commands.add_parser('diff', help='Compare files with the latest Hub main commits, including pins')
+    refresh = commands.add_parser('refresh')
+    refresh.add_argument('id')
+    refresh.add_argument('--latest', action='store_true', help='Advance an external pin to its main commit')
     args = parser.parse_args()
     data = json.loads(SOURCE.read_bytes(), object_pairs_hook=unique)
     validate(data)
     if args.action in ('diff', 'refresh') or getattr(args, 'remote', False):
-        remote(data, getattr(args, 'id', None), args.action == 'check')
+        remote(data, getattr(args, 'id', None), args.action == 'check',
+               args.action == 'diff' or getattr(args, 'latest', False))
     if args.action == 'refresh':
         validate(data)
         SOURCE.write_text(json.dumps(data, ensure_ascii=False, indent=2) + '\n', encoding='utf-8', newline='\n')

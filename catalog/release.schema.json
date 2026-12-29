@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NInfer-all release",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": 1
+    },
+    "tag_name": {
+      "type": "string",
+      "pattern": "^(desktop-)?[0-9]{4}-[0-9]{2}-[0-9]{2}\\.[1-9][0-9]{0,7}$"
+    },
+    "html_url": {
+      "type": "string",
+      "pattern": "^https://github[.]com/iamwavecut/ninfer-all/releases/tag/(desktop-)?[0-9]{4}-[0-9]{2}-[0-9]{2}\\.[1-9][0-9]{0,7}$"
+    },
+    "assets": {
+      "type": "array",
+      "minItems": 1,
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_+.-]*$"
+          },
+          "size": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "digest": {
+            "type": "string",
+            "pattern": "^sha256:[0-9a-f]{64}$"
+          },
+          "browser_download_url": {
+            "type": "string",
+            "pattern": "^https://github[.]com/iamwavecut/ninfer-all/releases/download/(desktop-)?[0-9]{4}-[0-9]{2}-[0-9]{2}\\.[1-9][0-9]{0,7}/[A-Za-z0-9][A-Za-z0-9_+.-]*$"
+          }
+        },
+        "required": [
+          "name",
+          "size",
+          "digest",
+          "browser_download_url"
+        ]
+      }
+    }
+  },
+  "required": [
+    "schema",
+    "tag_name",
+    "html_url",
+    "assets"
+  ]
+}

@@ -20,7 +20,9 @@ The export supplies the ten fields that the Windows and Linux launchers, Docker 
 The CLI accepts native artifacts. The JSON catalog also includes GGUF LoRAs.
 Keep the measured memory recommendations in `scripts/chat-models.txt` keyed by model ID.
 
-Use `python3.11 scripts/catalog.py diff` to report remote changes without writing files.
+Use `python3.11 scripts/catalog.py diff` to compare against Hub main without writing files.
+This includes repositories pinned to an earlier commit. The remote check uses the published pin.
+To advance one external pin, review the diff and run `python3.11 scripts/catalog.py refresh ID --latest`.
 Use `python3.11 scripts/catalog.py refresh ID` to accept one file's size, SHA-256 and commit locally.
 Review changes before publication. A new commit with identical file bytes does not require a new download.
 The remote check fails for changed bytes or missing files. Release tests check the export and references offline.
@@ -33,6 +35,9 @@ for adapters and all compatible models for drafters and LoRAs. A drafter link in
 The inference engine checks the actual operands when it loads the files.
 
 ## Desktop metadata API
+
+See the JSON Schemas for the [index](updates.schema.json), [release](release.schema.json)
+and [catalog](models.schema.json). The exporter also checks the relationships between records.
 
 Read `https://ninfer-all.selit.ski/v1/updates.json` with GET. Keep the ETag for conditional requests.
 A 304 retains the cached index. A manual refresh requests the index and catalog unconditionally.

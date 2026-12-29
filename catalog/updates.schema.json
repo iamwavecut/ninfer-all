@@ -1,0 +1,68 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "NInfer-all updates",
+  "$defs": {
+    "channel": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": {
+          "type": "string",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}\\.[1-9][0-9]{0,7}$"
+        },
+        "manifest": {
+          "type": "string",
+          "pattern": "^/v1/releases/[0-9a-f]{64}[.]json$"
+        }
+      },
+      "required": [
+        "version",
+        "manifest"
+      ]
+    }
+  },
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schema": {
+      "const": 1
+    },
+    "server": {
+      "$ref": "#/$defs/channel"
+    },
+    "desktop": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/channel"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "catalog": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "manifest": {
+          "type": "string",
+          "pattern": "^/v1/catalog/[0-9a-f]{64}[.]json$"
+        }
+      },
+      "required": [
+        "sha256",
+        "manifest"
+      ]
+    }
+  },
+  "required": [
+    "schema",
+    "server",
+    "desktop",
+    "catalog"
+  ]
+}
