@@ -127,7 +127,7 @@ When proposing a change, requesting code or reviewing a PR, identify every model
 variant and GPU architecture that uses the affected mechanism. Cover them in the implementation
 and tests, including equivalent paths with separate owners. Select behavior by capability, geometry
 and measured resources. Do not special-case the reporting checkpoint, model or GPU. Shared
-mechanisms include KV formats, rotary scaling, prompt chunking, CUDA Graphs, concurrency,
+mechanisms include KV formats, branching prefix reuse, rotary scaling, prompt chunking, CUDA Graphs, concurrency,
 speculative decoding, sampling, expert residency and the CPU share, pipeline stages, tensor
 parallelism, serving features, and kernels that several families call.
 
@@ -136,6 +136,10 @@ parallelism, serving features, and kernels that several families call.
 - A dense change names its MoE counterpart and covers it in the same pull request, and the reverse.
 - A family that does not get the change is named in the pull request and in its guide, with the
   reason.
+- Every text generation family supports [branching prefix reuse](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#branching-conversations).
+  Test concurrent readers, a late second continuation, and an edit within a block. Check that
+  siblings share immutable pages, writes stay private, and cold leaves give way before an active
+  common prefix. Show that old hits lose weight as other requests use the cache.
 - A new family brings the shared features of the other families: the `--kv-dtype` formats it can
   store, concurrency above one, CUDA Graphs, 2048-token prompt chunks, grouped Q/K/V projections,
   `--tensor-parallel`, YaRN, and the serving features in [docs/serving.md](https://iamwavecut.github.io/ninfer-all/docs/serving.html).

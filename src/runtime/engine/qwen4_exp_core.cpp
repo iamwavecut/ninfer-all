@@ -2142,11 +2142,7 @@ struct Qwen4ExpCore::Impl {
             r.loop_cd_off != peer.loop_cd_off || (drafts_for(r) && !drafts_for(peer))) {
             return false;
         }
-        const auto cut = store.next_frontier(r.shared_at, r.prefilled, r.reused);
-        return cut != 0 && peer.prefilled < cut &&
-               std::binary_search(peer.shared_at.begin(), peer.shared_at.end(), cut) &&
-               std::equal(r.prompt_tokens.begin(), r.prompt_tokens.begin() + cut,
-                          peer.prompt_tokens.begin());
+        return store.waiting_for_prefix(r, peer);
     }
 
     // The reuse path of an anchor at the request's anchor_at: its turn closure before the prompt's
@@ -2559,6 +2555,10 @@ struct Qwen4ExpCore::Impl {
                 reused       = live;
                 r.reuse_path = PrefixReusePath::PrivateEndpoint;
             }
+            if (store.keep_branch_base(reused, from_store, slot.disposable,
+                                       slot.fed == slot.anchor)) {
+                store_image(s, slot.fed, slot.media, nullptr, r.reuse_path);
+            }
         }
         if (reused == 0) {
             if (reuse_prefixes) { retire(s); }
@@ -2581,6 +2581,13 @@ struct Qwen4ExpCore::Impl {
         place_departure(r, reused);
         skip_drafter(r);
         share_prompt(r);
+        if (reuse_prefixes && r.reusable && !r.branches && !r.disposable && !r.scores_prompt) {
+            const auto step = stable_chunk ? stable_chunk
+                              : instance.model->options().experts == ExpertResidency::Device
+                                  ? executor.options().prefill_chunk
+                                  : executor.prompt_step();
+            store.plan_branch_steps(reused, r.anchor_at, step, r.shared_at, r.media);
+        }
         if (drafts_for(r)) {
             r.speculative.backend      = backend;
             r.speculative.enabled      = true;

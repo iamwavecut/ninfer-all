@@ -161,10 +161,24 @@ void check_host_budget() {
     Store store;
     configure(store, 8, {}, false);
     const auto a = prompt(100), b = prompt(200), c = prompt(300);
-    const std::uint32_t cuts[] = {100, 200};
-    check(store.next_frontier(cuts, 0, 0) == 100 && store.next_frontier(cuts, 100, 100) == 200 &&
-              store.next_frontier(cuts, 101, 100) == 0 && store.next_frontier(cuts, 200, 200) == 0,
-          "only a waiting prompt can advance to an unprocessed boundary");
+    struct Reader {
+        const std::vector<TokenId>& prompt_tokens;
+        std::vector<std::uint32_t> shared_at;
+        std::uint32_t prefilled = 0, reused = 0;
+    };
+    Reader reader{c, {100, 200}}, peer{c, {100, 200}};
+    peer.prefilled = 100;
+    check(store.waiting_for_prefix(reader, peer), "wait through an earlier checkpoint");
+    reader.prefilled = 1;
+    check(!store.waiting_for_prefix(reader, peer), "never replace a started suffix");
+    reader.prefilled = reader.reused = 100;
+    auto edited = c;
+    edited[150] += 1;
+    check(store.waiting_for_prefix(reader, peer) &&
+              !store.waiting_for_prefix(reader, Reader{edited, {100, 200}}),
+          "wait only through matching tokens");
+    peer.prefilled = 200;
+    check(!store.waiting_for_prefix(reader, peer), "the deepest common checkpoint is ready");
     check(store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1)).has_value(),
           "first image stored");
     const auto admission = store.publication();
@@ -1156,6 +1170,83 @@ struct Chat {
     }
 };
 
+void check_conversation_tree() {
+    Store store;
+    ContextImageStoreOptions options;
+    options.host_budget  = 8 * kPage;
+    options.stable_bytes = Chat::stable;
+    store.configure(options, "conversation", Chat::bytes, {});
+    check(store.keep_branch_base(200, 100, false, false) &&
+              !store.keep_branch_base(200, 200, false, false) &&
+              !store.keep_branch_base(200, 0, true, false) &&
+              store.keep_branch_base(200, 0, true, true),
+          "keep the end being extended unless stored or disposable");
+    const auto common = prompt(200);
+    const auto a = prompt(300);
+    auto b = a;
+    b[200] += 1;
+    {
+        // The second continuation is not known when the first ends. The next unrelated
+        // image needs one page. Losing the shared state now would force a full replay.
+        Store tight;
+        options.host_budget = 5 * kPage;
+        tight.configure(options, "tight", Chat::bytes, {});
+        Chat first{.pages = {1, 2, 3}, .lineage = {}};
+        Chat late{.pages = {1, 2, 4}, .lineage = {}};
+        check(first.save(tight, common, 200) && first.save(tight, a, 300) &&
+                  Chat{}.save(tight, prompt(50, 7), 50) && !tight.index(a, {}) &&
+                  late.load(tight, common, 200, first),
+              "the first cold leaf gives way before its recent parent");
+        check(late.save(tight, b, 300) == kPage + kPage / 2 &&
+                  Chat{}.load(tight, b, 300, late) && tight.host_used() == 5 * kPage,
+              "a late sibling pays only for its own tail after eviction");
+    }
+    Chat chat{.pages = {1, 2, 3}, .lineage = {}};
+    Chat sibling{.pages = {1, 2, 4}, .lineage = {}};
+    check(chat.save(store, common, 200) == Chat::bytes(200), "publish common endpoint");
+    check(chat.save(store, a, 300) == kPage + kPage / 2, "pay only for the first suffix");
+    check(sibling.load(store, common, 200, chat), "a late question restores the old end");
+    check(sibling.save(store, b, 300) == kPage + kPage / 2 && store.host_used() == 7 * kPage,
+          "two siblings hold two shared pages, two suffixes and three mutable states");
+    Chat reader, another;
+    check(reader.load(store, b, 300, sibling) && another.load(store, b, 300, sibling),
+          "a branch can have children");
+    auto c = b;
+    c.push_back(3001);
+    check(sibling.save(store, c, 301) == kPage / 2, "a short follow-up shares all full pages");
+    auto d = c;
+    d.push_back(3002);
+    check(sibling.save(store, d, 302) == kPage / 2 && !store.index(a, {}) &&
+              store.index(common, {}) && store.index(b, {}),
+          "making room drops a cold leaf and keeps the hot branch and its parent");
+    check(reader.load(store, common, 200, chat) && another.load(store, b, 300, sibling),
+          "both common states still hold their own bytes after eviction");
+}
+
+void check_edit_steps() {
+    Store store;
+    ContextImageStoreOptions options;
+    options.host_budget = 20 * kPage;
+    options.stable_bytes = [](std::uint32_t n) { return n / 1024 * kPage; };
+    store.configure(options, "edits", [](std::uint32_t n) { return (1 + n / 1024) * kPage; }, {});
+    const ContextMediaMark media[] = {{12000, 512, 1}};
+    std::vector<std::uint32_t> cuts{8192};
+    store.plan_branch_steps(0, 16384, 2048, cuts, media);
+    check(cuts == std::vector<std::uint32_t>{4096, 8192},
+          "avoid nearby checkpoints and incomplete media");
+    cuts = {11264};
+    store.plan_branch_steps(0, 11834, 4096, cuts, {});
+    check(cuts == std::vector<std::uint32_t>{4096, 8192, 11264},
+          "a single wide span can keep states for a first edit");
+    cuts.clear();
+    store.plan_branch_steps(131, 18563, 2048, cuts, {});
+    check(cuts == std::vector<std::uint32_t>{4227},
+          "charge private states cumulatively and align to the resumed chunk grid");
+    cuts.clear();
+    store.plan_branch_steps(0, 20480, 2048, cuts, {});
+    check(cuts.empty(), "skip when the complete image cannot fit");
+}
+
 void check_sharing(const std::filesystem::path& root) {
     const auto configure_sharing = [](Store& store, std::uint64_t pages,
                                       const std::filesystem::path& disk = {}) {
@@ -1602,6 +1693,8 @@ int main() {
 #endif
         check_records(root);
         check_cache_file(root);
+        check_edit_steps();
+        check_conversation_tree();
         check_sharing(root);
         check_identity(root);
         check_history(root);

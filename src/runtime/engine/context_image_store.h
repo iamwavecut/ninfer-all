@@ -399,6 +399,7 @@ public:
         explicit Anchor(std::uint32_t at) : position(at) {}
         std::uint32_t position;
         std::vector<std::weak_ptr<Vote>> branches;
+        std::uint64_t last_child = 0;
     };
     struct Vote {
         std::weak_ptr<Anchor> anchor;
@@ -505,13 +506,60 @@ public:
     // Looking up or evicting an image cannot improve that match.
     [[nodiscard]] std::uint64_t publication() const noexcept { return publication_; }
 
-    // Only a prompt that has yet to compute its first token can wait for a peer.
-    // Skip boundaries already restored at admission.
-    [[nodiscard]] std::uint32_t next_frontier(std::span<const std::uint32_t> boundaries,
-                                              std::uint32_t prefilled, std::uint32_t reused) const {
-        if (!enabled() || prefilled != reused) { return 0; }
-        const auto next = std::upper_bound(boundaries.begin(), boundaries.end(), prefilled);
-        return next == boundaries.end() ? 0 : *next;
+    // Before extending a live prefix, keep the state that the next suffix will overwrite.
+    // The chosen image, if any, already owns this state. A disposable endpoint belongs to
+    // this request alone, but its prompt checkpoint can still serve another continuation.
+    [[nodiscard]] bool keep_branch_base(std::uint32_t resumed, std::uint32_t stored,
+                                        bool disposable, bool at_anchor) const {
+        return enabled() && resumed > stored && (!disposable || at_anchor);
+    }
+
+    // A prompt call can span many chunks, and a tail executor may omit rows unless
+    // it knows its next checkpoint in advance. Choose existing chunk ends before the
+    // first call. For offloaded experts stay on whole steps to avoid extra transfers.
+    // Charge each additional private state against the space left by the full image.
+    void plan_branch_steps(std::uint32_t from, std::uint32_t end, std::uint32_t step,
+                           std::vector<std::uint32_t>& planned,
+                           std::span<const ContextMediaMark> media) const {
+        if (!enabled() || !stable_bytes_ || !step || from >= end) { return; }
+        const auto length = std::uint64_t{end - from};
+        const auto stride = std::max<std::uint64_t>({4096, step, (length + 7) / 8});
+        if (stride >= length) { return; }
+        const auto whole = page_rounded(image_bytes_(end));
+        if (whole >= host_budget_) { return; }
+        auto left = host_budget_ - whole;
+        const auto gap = std::min(step, 2048U);
+        for (auto target = from + stride; target < end; target += stride) {
+            const auto at = MessageCheckpoint::on_steps(static_cast<std::uint32_t>(target),
+                                                        planned, media, step, from);
+            if (!at || end - at < gap) { continue; }
+            const auto next = std::lower_bound(planned.begin(), planned.end(), at);
+            if ((next != planned.end() && *next - at < gap) ||
+                (next != planned.begin() && at - *(next - 1) < gap)) {
+                continue;
+            }
+            const auto shared = stable_pages(at) * kPageBytes;
+            if (!shared) { continue; }
+            const auto extra = page_rounded(image_bytes_(at)) - shared;
+            if (extra > left) { continue; }
+            left -= extra;
+            planned.insert(next, at);
+        }
+    }
+
+    // Only an untouched suffix can wait. A peer can have passed the first checkpoint
+    // and still be computing a longer shared one. Both prompts have sorted frontiers.
+    template <class Request>
+    [[nodiscard]] bool waiting_for_prefix(const Request& r, const Request& peer) const {
+        if (!enabled() || r.prefilled != r.reused) { return false; }
+        const auto after = std::max(r.prefilled, peer.prefilled);
+        for (const auto cut : r.shared_at) {
+            if (cut > after && std::binary_search(peer.shared_at.begin(), peer.shared_at.end(), cut)) {
+                return std::equal(r.prompt_tokens.begin(), r.prompt_tokens.begin() + cut,
+                                  peer.prompt_tokens.begin());
+            }
+        }
+        return false;
     }
 
     [[nodiscard]] std::uint64_t host_budget() const noexcept { return host_budget_; }
@@ -715,14 +763,20 @@ public:
         }
         if (stable > first) { follow(lineage, image, stable); }
         image.anchor = std::make_shared<Anchor>(position);
+        std::shared_ptr<Anchor> parent;
         for (const auto& vote : lineage.votes) {
             if (auto at = vote->anchor.lock(); at && at->position < position) {
                 vote->used = demand_;
                 image.ancestors.push_back(vote);
+                if (!parent || parent->position < at->position) { parent = std::move(at); }
             }
         }
         lineage.votes.push_back(branch(image.anchor));
         image.last_used = ++clock_;
+        // The next sibling can arrive after this first child has retired. In the host
+        // pool break an LRU tie in favour of the immediate parent. A linear conversation
+        // does not refresh the whole chain or count this publication as a cache hit.
+        if (parent) { parent->last_child = ++clock_; }
         images_.push_back(std::move(image));
         ++publication_;
         return bytes - shared_bytes;
@@ -768,9 +822,13 @@ public:
         ++demand_;
         follow(lineage, image, stable_pages(image.header.position));
         if (!image.anchor) { image.anchor = std::make_shared<Anchor>(image.header.position); }
+        // Resuming a descendant continues the same branch of each ancestor. Only this
+        // image gains another child. Repeated reads of one leaf must not manufacture
+        // siblings at every level of the tree.
         for (const auto& vote : image.ancestors) {
-            if (auto at = vote->anchor.lock()) {
-                lineage.votes.push_back(branch(at));
+            if (!vote->anchor.expired()) {
+                vote->used = demand_;
+                lineage.votes.push_back(vote);
             }
         }
         lineage.votes.push_back(branch(image.anchor));
@@ -1354,11 +1412,16 @@ private:
         return active > 1 ? active - 1 : 0;
     }
 
-    [[nodiscard]] bool colder(const Image& a, const Image& b) const {
+    [[nodiscard]] bool colder(const Image& a, const Image& b, bool host = false) const {
         const auto left = forks(a), right = forks(b);
         if (left != right) { return left < right; }
         const auto x = heat(a), y = heat(b);
-        return x != y ? x < y : a.last_used < b.last_used;
+        if (x != y) { return x < y; }
+        const auto recent = [host](const Image& image) {
+            return host && image.anchor ? std::max(image.last_used, image.anchor->last_child)
+                                        : image.last_used;
+        };
+        return recent(a) < recent(b);
     }
 
     // Makes room for `bytes` more in host memory; false when the images that may go do not free
@@ -1390,7 +1453,7 @@ private:
             order.push_back(i);
         }
         std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {
-            return colder(images_[a], images_[b]);
+            return colder(images_[a], images_[b], /*host=*/true);
         });
         std::unordered_map<const std::byte*, long> owners;
         std::uint64_t available = host_budget_ - host_used_;

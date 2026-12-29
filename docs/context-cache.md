@@ -113,7 +113,8 @@ sequence's [complete KV pages](#shared-pages).
 
 When space runs out, the store keeps prefixes with more recent branches first, then those with
 more successful restores, then the most recently used. Several checkpoints along one branch
-count once. A lookup or a duplicate save gives no hit. A new tail can be skipped if it would
+count once. A restore of a descendant refreshes its branch in each ancestor. Only the restored
+state gains a new child. A lookup or a duplicate save gives no hit. A new tail can be skipped if it would
 displace a reused prefix. A requested restore or explicit session save can still make room.
 
 The store ages this history as it handles new images and restores. One window is the number of
@@ -214,16 +215,58 @@ For comparisons, keep the same weights, device split, chunk size, KV format and 
 settings. This option controls prompt boundaries. It does not fix a sampling seed or make
 different GPU kernels, model builds or speculative decoders numerically identical.
 
+## Branching conversations
+
+Prefix reuse is on by default. A chat, an agent that reviews it, and a request that edits an
+earlier message can continue the same history. They need no branch ID or extra switch. The
+rendered tokens, media and execution settings must match through the point of reuse.
+
+- **A second continuation.** Before a new suffix changes a live state, the image cache tries to
+  save that state in the existing host budget. If the state is already in the store, the new
+  branch takes its immutable pages by reference. Disposable requests leave no private endpoint.
+- **An edit.** The server restores the deepest compatible state it can use before the edit and
+  reads the remaining tokens. It can split the conversation inside a page. A branch owns its
+  changed tail and mutable state. A recurrent layer needs a saved state in addition to KV.
+- **Concurrent requests.** When both prompts are known in time, the server can save a checkpoint
+  for both during the first read. See [shared pages](#shared-pages).
+
+The [Qwen3.5 hybrid cache](https://iamwavecut.github.io/ninfer-all/docs/maintainer/hybrid-prefix-cache-spec.html)
+indexes blocks of 64 tokens and sparse snapshots. When two continuations differ in the next
+block, even if they end inside it, the shared endpoint stays eligible for reuse. The optional checkpoint catalog keeps
+[endpoint anchors](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#--no-endpoint-anchors).
+
+The other families use [sequence images](#context-cache-of-the-other-families). For a long prompt
+the server plans up to eight intermediate states before the first prompt step. It uses chunk
+boundaries with resident weights and whole steps with offloaded experts. A call that spans
+several chunks may need an extra step. The server skips points inside media or near another
+checkpoint and budgets the private states together with the complete image. Each extra state
+costs a copy, even if the chat never branches. A full tier can
+evict earlier states. A branch that finds none reads the prompt from the start. As with other
+cache hits, resuming a shorter prompt can change rounding and the generated text.
+
+Host eviction compares active branches, then recent hits, then recency. Saving a child refreshes
+its immediate parent just after the child. Thus a cold leaf can leave first while another request
+can still use the parent. A long conversation does not refresh every earlier turn this way.
+New cache demand ages the votes and halves the weight of older hits. Idle time does not.
+
 ### Shared pages
 
-Concurrent text requests of every family but Qwen3.5's core can share a prefix even inside an
-unmarked message: two prompts that wait at the same time and part after a whole prompt chunk or
-more both get a boundary at the last chunk's end before their fork. The first request saves the
-state there and the other goes on from it. Both compute in the same chunks as they would alone, so
-the sharing changes no text.
+Two text requests can share a prefix inside an unmarked message. The server must see both
+requests before either has read past the point where it can save their common state.
 
-Qwen4 and Flash-Next do this with `--host-cache-sharing` (the default), from 1,024 tokens on and at
-the fork itself. The option also shares the restored pages there. While those pages are live, other
+- On Qwen4 and Flash-Next, `--host-cache-sharing` (on by default) lets the server save the state
+  where the prompts first differ if they share at least 128 tokens. With
+  [stable prefill](#stable-prefill), it rounds that position down to a full chunk first.
+- The other families that store whole sequence images use the last prompt chunk boundary that
+  both requests can share. It must be at least 1,024 tokens into the prompt and the estimated
+  cost of copying the image must be less than the cost of reading that prefix again.
+
+For example, suppose the first 10,387 tokens match and both requests start at zero with
+2,048-token chunks. If no other checkpoint intervenes, Qwen4 can save the state at token 10,387.
+With stable prefill it can save at 10,240. The second request then reads the remaining 147 common
+tokens before its own question.
+
+Qwen4 and Flash-Next also share restored pages. While those pages are live, other
 sequences that restore the image refer to the same complete 64-token KV pages, their scales and the
 target indexer's 16 [pooled
 keys](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#pooled-index-keys) per page.

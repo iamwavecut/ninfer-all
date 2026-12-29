@@ -1195,17 +1195,13 @@ struct SequenceCore<Instance>::Impl {
         }
     }
 
-    // Whether `peer`, whose prompt is running, will store a state that `r` can go on from: the one
-    // at r's next boundary, which `peer` has not reached yet.
+    // Whether `peer`, whose prompt is running, will store a state that `r` can go on from: a common
+    // checkpoint that `peer` has not reached yet.
     [[nodiscard]] bool waiting_for(const Request& r, const Request& peer) const {
         if (!reuse_prefixes || !r.reusable || !peer.reusable || r.identity != peer.identity) {
             return false;
         }
-        const std::uint32_t cut = store.next_frontier(r.shared_at, r.prefilled, r.reused);
-        return cut != 0 && peer.prefilled < cut &&
-               std::binary_search(peer.shared_at.begin(), peer.shared_at.end(), cut) &&
-               std::equal(r.prompt_tokens.begin(), r.prompt_tokens.begin() + cut,
-                          peer.prompt_tokens.begin());
+        return store.waiting_for_prefix(r, peer);
     }
 
     // The states a request keeps besides its checkpoint: the shared prefixes, and the anchor when
@@ -1361,6 +1357,7 @@ struct SequenceCore<Instance>::Impl {
     // Sequence `s` holds nothing.
     void clear_session(std::uint32_t s) {
         instance.executor->reset(s);
+        if (store.enabled()) { lineages[s] = {}; }
         forget(slots[s]);
     }
 
@@ -1584,10 +1581,15 @@ struct SequenceCore<Instance>::Impl {
                 reused       = live;
                 r.reuse_path = PrefixReusePath::PrivateEndpoint;
             }
+            if (store.keep_branch_base(reused, from_store, slot.disposable,
+                                       slot.fed == slot.anchor)) {
+                store_image(s, slot.fed, slot.media, nullptr, r.reuse_path);
+            }
         }
         if (reused == 0) {
             if (reuse_prefixes) { retire(s); }
             executor.reset(s, /*keep_pages=*/executor.paged_kv());
+            if (store.enabled()) { lineages[s] = {}; }
             forget(slot);
         }
         // retire() and restore_stored() have read the former prefix: what the grant does not
@@ -1610,6 +1612,12 @@ struct SequenceCore<Instance>::Impl {
         place_departure(r, reused);
         if (reused > 0 || r.departure_at != 0) { place_checkpoint(r, reused); }
         share_fork(r);
+        if (reuse_prefixes && r.reusable && !r.branches && !r.disposable && !r.scores_prompt) {
+            const auto step = instance.model->expert_residency() == ExpertResidency::Device
+                                  ? executor.options().prefill_chunk
+                                  : executor.prompt_step();
+            store.plan_branch_steps(reused, r.anchor_at, step, r.shared_at, r.media);
+        }
         if (drafts > 0) {
             r.speculative.enabled      = true;
             r.speculative.backend      = backend;
