@@ -3,6 +3,8 @@
 #include <fstream>
 #include <set>
 #include <regex>
+#include <chrono>
+#include <sstream>
 
 namespace desktop {
 void Replacement::place(const fs::path& staged, const fs::path& dest) {
@@ -63,10 +65,34 @@ bool newerRelease(const string& version, const string& tag) {
 
 Json parse_catalog(const string& body) {
     Json models = Json::array();
+
+    struct Publication {
+        string date, family;
+        size_t sequence;
+    };
+
+    std::map<string, Publication> releases;
     std::set<string> names, keys;
     static const std::regex safe("[A-Za-z0-9][A-Za-z0-9_+.-]*"), hex("[0-9a-f]{64}");
     for (auto& line : split(body, '\n')) {
         if (line.ends_with('\r')) line.pop_back();
+        if (line.starts_with("# published ")) {
+            std::istringstream input(line.substr(12));
+            string date, key, family;
+            input >> date >> key;
+            std::getline(input >> std::ws, family);
+            static const std::regex iso(R"(\d{4}-\d\d-\d\d)");
+            require(std::regex_match(date, iso) && !key.empty() && !family.empty(),
+                    "Invalid model release");
+            using namespace std::chrono;
+            auto published = year{std::stoi(date.substr(0, 4))} / std::stoi(date.substr(5, 2)) /
+                             std::stoi(date.substr(8, 2));
+            require(
+                published.ok() &&
+                    releases.emplace(key, Publication{date, family, releases.size() + 1}).second,
+                "Invalid or duplicate release: " + key);
+            continue;
+        }
         if (line.empty() || line[0] == '#') continue;
         auto f = split(line, '|');
         require(f.size() == 10, "Invalid model entry");
@@ -84,9 +110,18 @@ Json parse_catalog(const string& body) {
         models.push_back(std::move(item));
     }
     require(!models.empty(), "Empty catalog");
-    for (auto& entry : models)
+    for (auto& entry : models) {
+        if (auto it = releases.find(entry[0]); it != releases.end()) {
+            require(entry[1] == "model", "Release without a base model");
+            entry.push_back(it->second.date);
+            entry.push_back(it->second.family);
+            entry.push_back(it->second.sequence);
+            releases.erase(it);
+        }
         for (auto& key : split(entry[7], ','))
             require(key == "-" || keys.contains(key), "Missing model dependency");
+    }
+    require(releases.empty(), "Release for unknown model");
     return models;
 }
 

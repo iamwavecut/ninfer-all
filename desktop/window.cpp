@@ -61,6 +61,7 @@ App::App(SDL_Window* win, fs::path folder)
     region       = count ? locales[0]->language : locale;
     if (count && locales[0]->country) region += "-" + string(locales[0]->country);
     SDL_free(locales);
+    SDL_GetDateTimeLocalePreferences(&dateOrder, nullptr);
     auto lang = region.substr(0, 2);
     if (lang == "ru" || lang == "fr" || lang == "pl" || lang == "uk") {
         thousands = " ";

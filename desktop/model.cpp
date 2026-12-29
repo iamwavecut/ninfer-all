@@ -31,7 +31,7 @@ Catalog::Catalog() {
         options.emplace(key, std::move(o));
     }
     companions = std::move(all.at("companions"));
-    setModels(std::move(all.at("models")));
+    setModels(parse_catalog(all.at("catalog")));
     license = split(all.at("license"), '\n');
     labels  = std::move(all.at("labels"));
     routes  = std::move(all.at("routes"));
@@ -55,7 +55,20 @@ void Catalog::setModels(Json entries) {
         require(kind == "model" || kind == "table" || kind == "adapter" || kind == "drafter" ||
                     kind == "lora",
                 "Unknown component type: " + kind);
-        next[key].index = i;
+        auto& node = next[key];
+        node.index = i;
+        if (kind == "model") {
+            if (row.size() > 10) {
+                node.published = row.at(10);
+                node.family    = row.at(11);
+                node.sequence  = row.at(12);
+            } else if (graph.contains(key)) {
+                const auto& prior = graph.at(key);
+                node.published    = prior.published;
+                node.family       = prior.family;
+                node.sequence     = prior.sequence;
+            }
+        }
     }
     auto connect = [&](string model, string component, bool required) {
         require(next.contains(model) && entries[next.at(model).index][1] == "model" &&
@@ -102,6 +115,15 @@ void Catalog::setModels(Json entries) {
         if (row[1] == "adapter" && node.owners.size() == 1) dir = path(node.owners.front());
         node.file = dir / path(row[4]);
     }
+    std::vector<size_t> order;
+    for (size_t i = 0; i < entries.size(); i++)
+        if (entries[i][1] == "model") order.push_back(i);
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+        auto& x = next.at(entries[a][0]);
+        auto& y = next.at(entries[b][0]);
+        return std::tie(x.published, x.sequence) > std::tie(y.published, y.sequence);
+    });
+    newest = std::move(order);
     models = std::move(entries);
     graph  = std::move(next);
 }
@@ -235,23 +257,25 @@ State::State(fs::path folder) : root(std::move(folder)) {
         profile.values.erase("api-key");
         profile.values.erase("admin-token");
     }
-    theme    = doc.value("theme", "system");
-    language = doc.value("language", "system");
-    server   = path(doc.value("server", ""));
-    close    = doc.value("close", "ask");
-    hidden   = doc.value("hidden", false);
-    daily    = doc.value("daily", true);
-    neutral  = doc.value("neutral", false);
-    digests  = doc.value("digests", Args{});
+    theme        = doc.value("theme", "system");
+    language     = doc.value("language", "system");
+    server       = path(doc.value("server", ""));
+    close        = doc.value("close", "ask");
+    hidden       = doc.value("hidden", false);
+    daily        = doc.value("daily", true);
+    neutral      = doc.value("neutral", false);
+    catalogOrder = doc.value("catalog-order", "recent");
+    digests      = doc.value("digests", Args{});
     load(doc.at("active"));
 }
 
 void State::save() const {
-    Json data       = {{"format", 1},          {"active", active},       {"theme", theme},
-                       {"language", language}, {"server", utf8(server)}, {"close", close},
-                       {"hidden", hidden},     {"daily", daily}};
-    data["digests"] = digests;
-    data["neutral"] = neutral;
+    Json data             = {{"format", 1},          {"active", active},       {"theme", theme},
+                             {"language", language}, {"server", utf8(server)}, {"close", close},
+                             {"hidden", hidden},     {"daily", daily}};
+    data["catalog-order"] = catalogOrder;
+    data["digests"]       = digests;
+    data["neutral"]       = neutral;
     for (auto& [name, p] : profiles) {
         auto args = p.values;
         args.erase("api-key");
