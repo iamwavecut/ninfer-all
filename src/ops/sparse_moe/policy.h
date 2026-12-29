@@ -17,8 +17,15 @@ namespace ninfer::ops::detail {
     return result >= 2 && result <= 47 ? result : 0;
 }
 
+inline constexpr std::string_view kSparseMoeSpreadKey = "sparse_moe/prefill-spread/q4";
+
+[[nodiscard]] constexpr int sparse_moe_spread_stages(std::string_view schedule) noexcept {
+    return schedule == "3" ? 3 : 6;
+}
+
 [[nodiscard]] constexpr bool sparse_moe_policy_candidate_valid(std::string_view key,
                                                                std::string_view schedule) noexcept {
+    if (key == kSparseMoeSpreadKey) { return schedule == "3" || schedule == "6"; }
     if (key == "sparse_moe/prefill/q8-q8") { return parse_sparse_moe_frontier(schedule) != 0; }
     if (key == "sparse_moe/prefill-tiles/q4-q5" || key == "sparse_moe/prefill-tiles/q4-q6") {
         return schedule == "narrow" || schedule == "wide";

@@ -504,7 +504,7 @@ See the [request measurements](https://iamwavecut.github.io/ninfer-all/docs/flas
 
 ## SparseMoe policy keys
 
-SparseMoe, with resident or streamed experts, reads two optional keys outside automatic
+SparseMoe, with resident or streamed experts, reads three kinds of optional keys outside automatic
 calibration:
 
 - `sparse_moe/prefill/<codec>` (`q4-q5`, `q4-q6`, `q8-q8`, `nvfp4`): a band ending at 1 stores the
@@ -513,8 +513,17 @@ calibration:
   launch read the same value.
 - `sparse_moe/prefill-tiles/q4-q5` and `/q4-q6`, with T as the axis: `narrow` or `wide` forces the
   prefill tile width; an empty schedule keeps the automatic choice.
+- `sparse_moe/prefill-spread/q4` uses a band ending at 1. The value `3` selects three pipeline
+  stages for the narrow Q4 gate and up projections when the jobs spread over experts. The value
+  `6`, a missing entry or an unrecognized value selects six. Packed jobs and wide tiles keep two
+  stages. The setting applies to both Q5 and Q6 down projections.
 
-The built-in profiles use two of them. The V100-SXM2-32GB takes Small-T up to T=32 for Q8 experts
+The 192-bit RTX 3060 profile uses three stages. With 64 experts, seven columns and an intermediate
+width of 512, the three-stage kernel took 369 µs on a 170 W RTX 3060 and 215 µs on a 350 W
+RTX 3090. The six-stage kernel with the same scale layout took 485 and 185 µs respectively.
+These are warm kernel times, with each card running at its default power limit.
+
+The V100-SXM2-32GB takes Small-T up to T=32 for Q8 experts
 (frontier 33): eight Qwen3.6-35B-A3B requests with three MTP drafts and 512-token prompts produced
 2.2% more tokens per second with identical outputs. The RTX 5090 takes the narrow Q4+Q5 tile at
 T=1024 (the default prompt chunk): whole generation ran 0.5% faster with identical outputs.
