@@ -660,7 +660,7 @@ template <int T, bool Fused>
 void launch(const VecArgs& args, cudaStream_t stream) {
     const int group = group_lanes(args.k, row_sets(args.rows, Fused));
     if constexpr (T == 1) {
-        if (use_staged(T)) {
+        if (args.schedule >= 0 ? args.schedule == 1 : use_staged(T)) {
             switch (group) {
             case 8: return launch_staged_group<Fused, 8>(args, stream);
             case 16: return launch_staged_group<Fused, 16>(args, stream);

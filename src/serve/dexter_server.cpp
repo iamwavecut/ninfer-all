@@ -558,10 +558,11 @@ bool DexterServer::listen(ActionEngine& engine, std::string model_id) {
 void DexterServer::stop() { impl_->stop(); }
 
 void require_action_options(const ServeOptions& options) {
-    constexpr std::array<std::string_view, 9> kTaken = {
+    constexpr std::array<std::string_view, 11> kTaken = {
         "--host",      "--port",        "--api-key",
         "--model-id",  "--device",      "--max-concurrency",
-        "--log-level", "--log-colours", "--gpu-clock-floor"};
+        "--log-level", "--log-colours", "--gpu-clock-floor",
+        "--device-profile", "--device-profile-path"};
     for (const std::string& argument : options.effective_arguments) {
         if (argument.starts_with("--") && std::ranges::find(kTaken, argument) == kTaken.end()) {
             throw std::invalid_argument(argument +

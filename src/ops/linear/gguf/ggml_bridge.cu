@@ -2,6 +2,7 @@
 // activation quantizers follow ggml's q8_1, reading BF16 and optionally gathering the input columns.
 
 #include "ggml_bridge.h"
+#include "../../../core/work_observer.h"
 #include "ggml_bridge_mmq_launch.cuh"
 #include "ggml_bridge_vec_launch.cuh"
 #include "matrix_activation.cuh"
@@ -946,6 +947,28 @@ detail::VecStore vector_store(GgmlType type, const VectorOutput& out) {
                             static_cast<int>(out.activation), out.scale};
 }
 
+// All single dense calls pass here, including a one-job batch. Row
+// gathers and epilogues with external operands need different trials.
+void launch_product(GgmlType type, detail::VecJobs& jobs, int columns, bool fused,
+                    cudaStream_t stream) {
+    auto& a = jobs.job[0];
+    if (WorkObserver::current && jobs.count == 1 && !a.row_map &&
+        columns >= 1 && columns <= kMaxVectorColumns &&
+        a.out.epilogue == Epilogue::Store && a.out.column_stride >= a.rows &&
+        a.out.column_stride <= INT32_MAX &&
+        (!fused || a.out.activation == static_cast<int>(GateActivation::Silu)) &&
+        (type != GgmlType::PTQ1_0 || (!current_device_pre_turing() && !turing_shapes_here()))) {
+        const auto block = block_shape(type);
+        if (block.elements > 0 && a.k % block.elements == 0 &&
+            a.row_bytes == std::int64_t(a.k / block.elements) * block.bytes) {
+            a.schedule = static_cast<std::int8_t>(WorkObserver::choose(
+                {int(type), a.rows, a.k, columns, fused, a.out.f32 != nullptr,
+                 int(a.out.column_stride)}));
+        }
+    }
+    detail::vector_launch(type)(jobs, columns, fused, stream);
+}
+
 } // namespace
 
 void vector_product(GgmlType type, const void* weight, std::int64_t row_bytes, int rows, int k,
@@ -956,7 +979,7 @@ void vector_product(GgmlType type, const void* weight, std::int64_t row_bytes, i
         detail::vector_args(weight, row_bytes, rows, k, activation, columns,
                             vector_store(type, out));
     jobs.count = 1;
-    detail::vector_launch(type)(jobs, columns, false, stream);
+    launch_product(type, jobs, columns, false, stream);
 }
 
 void vector_products(GgmlType type, std::int64_t row_bytes, int k,
@@ -970,7 +993,7 @@ void vector_products(GgmlType type, std::int64_t row_bytes, int k,
                                                    columns, vector_store(type, p.out));
         jobs.job[jobs.count++].row_map = p.row_map;
     }
-    detail::vector_launch(type)(jobs, columns, false, stream);
+    launch_product(type, jobs, columns, false, stream);
 }
 
 void vector_swiglu(GgmlType type, const void* weight, std::int64_t row_bytes, int rows, int k,
@@ -984,7 +1007,7 @@ void vector_swiglu(GgmlType type, const void* weight, std::int64_t row_bytes, in
     detail::VecJobs jobs{};
     jobs.job[0] = detail::vector_args(weight, row_bytes, rows, k, activation, columns, store);
     jobs.count  = 1;
-    detail::vector_launch(type)(jobs, columns, true, stream);
+    launch_product(type, jobs, columns, true, stream);
 }
 
 std::size_t moe_routing_bytes(int experts, int pairs) {

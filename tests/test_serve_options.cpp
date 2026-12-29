@@ -151,6 +151,20 @@ int launch_configuration_tests() {
 
 int main() {
     int failures = 0;
+    failures += check(parse({"ninfer-serve", "model.ninfer"}).device_profile == "auto",
+                      "automatic profiling must be the default");
+    for (const char* mode : {"off", "auto", "startup", "calibrate"}) {
+        const auto profiled = parse({"ninfer-serve", "model.ninfer", "--device-profile", mode,
+                                     "--device-profile-path", "profiles.json"});
+        failures += check(profiled.device_profile == mode &&
+                              profiled.device_profile_path == "profiles.json",
+                          "device profile policy or path was lost");
+    }
+    bool bad_profile = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--device-profile", "unknown"});
+    } catch (const std::invalid_argument&) { bad_profile = true; }
+    failures += check(bad_profile, "an unknown profile mode was accepted");
     failures += check(!parse({"ninfer-serve", "model.ninfer"}).speculative.draft_min_p,
                       "draft confidence must be opt-in");
     // Without --spec the floor is kept for the MTP the Engine chooses, zero included.

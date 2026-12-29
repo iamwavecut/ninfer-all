@@ -4,6 +4,7 @@
 #include "product/loop_depth_options.h"
 #include "product/loop_kv_options.h"
 #include "product/option_layers.h"
+#include "product/device_profile_options.h"
 #include "product/kv_transform_options.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
@@ -306,15 +307,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                and the host, without reading the weights, and exit\n"
            "  --gpu-clock-floor MHZ         hold the GPUs' graphics clock at MHZ or more while\n"
            "                                requests run, so pipeline stages do not wait at\n"
-           "                                idle clocks (needs administrator or root rights)\n"
-           "  --device-profile auto|idle|off|calibrate\n"
-           "                                auto checks the GPU and measures missing routes\n"
-           "                                for this model within a time budget (default)\n"
-           "                                idle tests observed GGUF shapes between requests\n"
-           "                                (direct launches only on Blackwell)\n"
-           "                                off keeps compiled routes, calibrate runs the\n"
-           "                                full sweep\n"
-           "  --device-profile-path FILE    profile file instead of the user cache\n"
+           "                                idle clocks (needs administrator or root rights)\n" +
+           std::string(ninfer::product::kDeviceProfileHelp) +
            "  --context-cost-presets FILE   runtime context-cost presets over the\n"
            "                                compiled-in values\n"
            "\n"
@@ -1171,19 +1165,8 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                    [&](bool on) { options.fast_prefill_kernel = on; })) {
             continue;
         }
-        if (arg == "--device-profile") {
-            options.device_profile = require_value("--device-profile");
-            if (options.device_profile != "auto" && options.device_profile != "off" &&
-                options.device_profile != "idle" && options.device_profile != "calibrate") {
-                throw std::invalid_argument("--device-profile must be auto, idle, off or calibrate");
-            }
-            continue;
-        }
-        if (arg == "--device-profile-path") {
-            options.device_profile_path = require_value("--device-profile-path");
-            if (options.device_profile_path.empty()) {
-                throw std::invalid_argument("--device-profile-path must not be empty");
-            }
+        if (product::device_profile_option(arg, require_value, options.device_profile,
+                                           options.device_profile_path)) {
             continue;
         }
         if (arg == "--context-cost-presets") {

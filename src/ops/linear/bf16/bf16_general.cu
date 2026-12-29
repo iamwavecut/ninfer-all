@@ -1,5 +1,6 @@
 #include "ops/linear/bf16/bf16_general.cuh"
 #include "core/device_launch.h"
+#include "core/work_observer.h"
 #include "ops/linear/bf16/bf16_dispatch.h"
 #include "ops/linear/bf16/bf16_vector.h"
 #include "ops/common/bf16_lt.h"
@@ -63,8 +64,15 @@ bool bf16_cublas_gemm(const Tensor& x, const Weight& weight, Tensor& out, cudaSt
 template <int T, class Out>
 void launch_gemv(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     const std::int32_t N = weight.n;
+    int warps = kGemvWarps;
+    if constexpr (T <= 8) {
+        if (WorkObserver::current && WorkObserver::choose(
+                {WorkShape::bf16, N, weight.k, T, false, out.dtype == DType::FP32, N}) == 1) {
+            warps /= 2;
+        }
+    }
     bf16_general_gemv_kernel<T, Out>
-        <<<static_cast<unsigned>((N + kGemvWarps - 1) / kGemvWarps), kGemvWarps * 32, 0, stream>>>(
+        <<<static_cast<unsigned>((N + warps - 1) / warps), warps * 32, 0, stream>>>(
             static_cast<const __nv_bfloat16*>(x.data),
             static_cast<const __nv_bfloat16*>(weight.qdata), static_cast<Out*>(out.data), N,
             weight.k);

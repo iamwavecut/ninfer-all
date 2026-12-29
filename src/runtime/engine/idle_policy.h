@@ -4,9 +4,22 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 
 namespace ninfer::runtime {
+
+// A D2D probe reports payload GB/s. Budget a quarter millisecond of
+// copies for a matrix read. Admission is conservative, not a time bound.
+// Round down to the size of one interruptible staging transfer.
+inline constexpr std::size_t kMaxIdleMatrix = 192ULL << 20;
+inline std::size_t idle_matrix_capacity(std::size_t free_bytes, double d2d) noexcept {
+    if (!(d2d > 0) || !std::isfinite(d2d)) { return 0; }
+    const auto cap = std::min(kMaxIdleMatrix, free_bytes / 32);
+    const auto bytes = static_cast<std::size_t>(std::min(double(cap), d2d * 250000.0));
+    return (bytes >> 20) << 20;
+}
+
 
 // Only one scheduler parks the worker. Multiple callers may be preparing
 // or admitting work. A request that arrives and finishes inside one sample

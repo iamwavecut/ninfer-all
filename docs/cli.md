@@ -117,7 +117,9 @@ output capacity for the inserted suffix and the answer:
   --lm-head-draft
 ```
 
-At startup the Engine [checks each GPU](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#startup-measurements) and measures missing kernel choices for the model. It reuses measurements from the local cache when you run the CLI again. Set `NINFER_DEVICE_PROFILES` to choose another cache file.
+Use `--device-profile auto` (default) for startup checks and [idle measurements](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#idle-measurements).
+Use `startup` for startup checks only, `off` for compiled routes only, or `calibrate` for
+a full calibration. Use `--device-profile-path FILE` to select a local cache. The Engine reuses matching local measurements across runs.
 
 ## Startup memory profile
 

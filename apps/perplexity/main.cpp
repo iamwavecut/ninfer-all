@@ -13,6 +13,7 @@
 #include "product/loop_kv_options.h"
 #include "product/launch_config/launch_config.h"
 #include "product/option_layers.h"
+#include "product/device_profile_options.h"
 #include "product/kv_transform_options.h"
 #include "product/tensor_split_options.h"
 #include "product/ngram_table_options.h"
@@ -64,6 +65,8 @@ struct Options {
     std::uint32_t stride      = 2048;
     bool disjoint             = false;
     int device                = 0;
+    std::string device_profile = "auto";
+    std::filesystem::path device_profile_path;
     // Qwen3.8-Flash-Next: a pipeline over several devices, host-resident experts and their
     // device cache, and where the n-gram table comes from.
     std::vector<int> devices;
@@ -139,6 +142,7 @@ std::string usage_text() {
            "       (<model.ninfer> may also be OWNER/REPO or OWNER/REPO:FILE, a Hugging Face\n"
            "        repository's artifact, fetched once into the Hub's cache)\n"
            "       [--context N] [--stride N | --disjoint] [--device N | --devices A,B,...]\n"
+           "       [--device-profile auto|startup|off|calibrate] [--device-profile-path FILE]\n"
            "       [--tensor-parallel] [--tensor-split A,B,...]\n"
            "       [--tensor-attention heads|positions] [--invariant-attention]\n"
            "       [--expert-placement contiguous|hot]\n"
@@ -251,6 +255,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             out.stride = parse_integer<std::uint32_t>(value("--stride"), "stride");
         } else if (ninfer::product::switch_option(option, "disjoint",
                                                    [&](bool on) { out.disjoint = on; })) {
+        } else if (ninfer::product::device_profile_option(option, value, out.device_profile,
+                                                           out.device_profile_path)) {
         } else if (option == "--device") {
             out.device = parse_integer<int>(value("--device"), "device");
         } else if (ninfer::product::switch_option(option, "fast-prefill-kernel",
@@ -577,6 +583,8 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.artifact_path    = options.artifact;
     engine_options.purpose          = ninfer::EnginePurpose::CausalScoring;
     engine_options.device           = options.device;
+    engine_options.device_profile   = options.device_profile;
+    engine_options.device_profile_path = options.device_profile_path;
     engine_options.devices                       = options.devices;
     engine_options.tensor_parallel               = options.tensor_parallel;
     engine_options.tensor_split                  = options.tensor_split;

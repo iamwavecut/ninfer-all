@@ -1,3 +1,4 @@
+#include "core/work_observer.h"
 #include "ninfer/ops/nvfp4_decode.h"
 #include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
@@ -77,11 +78,26 @@ using K6656  = StaticK<6656, Nvfp4A16GemvSchedule<8, 2, 16, 4, Nvfp4ScaleAccess:
 using K19968 = StaticK<19968, Nvfp4A16GemvSchedule<4, 1, 16, 4, Nvfp4ScaleAccess::StagedRaw,
                                                    Nvfp4CodeCache::Streaming, 8>>;
 
+// Vary only the cache hint on the decode paths. The sliced-K
+// alternative holds one row tile per block with the same K partition.
+template <class Route>
+struct Cached : Route {
+    static constexpr auto kCodeCache = Nvfp4CodeCache::Default;
+};
+
 template <class Routes, class Output>
-bool launch_static_k(const Nvfp4A16Operands& p, Output output, cudaStream_t stream) {
+bool launch_static_k(const Nvfp4A16Operands& p, Output output, cudaStream_t stream,
+                     bool alternate) {
     if (p.k != Routes::kK || p.tokens > 16) return false;
     const LinearIdentityEpilogue epilogue{};
-    if (p.tokens == 1) {
+    if (alternate && p.tokens == 1) {
+        launch_nvfp4_a16_gemv<Cached<typename Routes::GemvRoute>>(p, output, epilogue, stream);
+    } else if (alternate && p.tokens == 2) {
+        launch_nvfp4_a16_simt<Cached<typename Routes::Simt2Route>>(p, output, epilogue, stream);
+    } else if (alternate) {
+        using Single = Nvfp4ScheduleInstance<Nvfp4SlicedInstance<8, 8, 2, 1, 2>, Routes::kK>;
+        launch_nvfp4_a16_sliced_k_mma<Single>(p, output, epilogue, stream);
+    } else if (p.tokens == 1) {
         launch_nvfp4_a16_gemv<typename Routes::GemvRoute>(p, output, epilogue, stream);
     } else if (p.tokens == 2) {
         launch_nvfp4_a16_simt<typename Routes::Simt2Route>(p, output, epilogue, stream);
@@ -142,9 +158,17 @@ void launch(const Tensor& x, const Weight& w, Output output, cudaStream_t stream
     const auto p     = nvfp4_a16_operands(x, w);
     const int tokens = x.ne[1];
     const LinearIdentityEpilogue epilogue{};
-    if (launch_static_k<K6656>(p, output, stream) || launch_static_k<K4096>(p, output, stream) ||
-        launch_static_k<K19968>(p, output, stream)) {
+    const bool alternate = tokens <= 8 && WorkObserver::current &&
+        WorkObserver::choose({WorkShape::nvfp4, w.n, w.k, tokens, false,
+                              std::is_same_v<Output, LinearFp32Output>, w.n}) == 1;
+    if (launch_static_k<K6656>(p, output, stream, alternate) ||
+        launch_static_k<K4096>(p, output, stream, alternate) ||
+        launch_static_k<K19968>(p, output, stream, alternate)) {
         return;
+    }
+    if (alternate) {
+        return launch_nvfp4_a16_sliced_k_mma<Nvfp4SlicedInstance<8, 4, 1>>(
+            p, output, epilogue, stream);
     }
     if (tokens <= 8) return launch_nvfp4_a16_sliced_k_mma<Sliced8>(p, output, epilogue, stream);
     if (tokens <= 16) return launch_nvfp4_a16_sliced_k_mma<Sliced16>(p, output, epilogue, stream);

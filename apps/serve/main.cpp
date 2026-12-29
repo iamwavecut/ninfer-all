@@ -240,6 +240,8 @@ int serve_actions(const ninfer::serve::ServeOptions& options,
             engine.emplace(ninfer::ActionEngineOptions{
                 .artifact_path       = options.artifact_path,
                 .device              = options.device,
+                .device_profile      = options.device_profile,
+                .device_profile_path = options.device_profile_path,
                 .gpu_clock_floor_mhz = options.gpu_clock_floor_mhz,
                 .startup_observer    = startup_log.observer(),
                 .diagnostic_observer = ninfer::product::engine_diagnostic_observer(logger)});

@@ -84,10 +84,14 @@ public:
         EngineOptions profile;
         profile.artifact_path       = options.artifact_path;
         profile.device              = options.device;
+        profile.device_profile      = options.device_profile;
+        profile.device_profile_path = options.device_profile_path;
         profile.diagnostic_observer = options.diagnostic_observer;
         runtime::install_device_route_profile_for(profile, device_, reader.directory());
         routes_ = ops::DeviceRouteScope::capture();
-        monitor_ = watch_gpu_conditions(device_.device_ids());
+        if (profile.device_profile == "auto" || profile.device_profile == "startup") {
+            monitor_ = watch_gpu_conditions(device_.device_ids());
+        }
         StartupPhaseScope plan(options.startup_observer, StartupPhase::TargetPlan);
         model_ = dexter::load_model(reader, device_, &options.startup_observer);
         device_.synchronize();

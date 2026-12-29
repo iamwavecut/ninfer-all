@@ -65,6 +65,10 @@ Use the [experimental MoE routing options](https://iamwavecut.github.io/ninfer-a
 counts on the same corpus. The report's `prefill_signature` and default output path include
 the override, for example `-k16` or `-k16-token-alpha`.
 
+Use `--device-profile auto` (default) for startup checks and [idle measurements](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#idle-measurements).
+Use `startup` for startup checks only, `off` for compiled routes only, or `calibrate` for
+a full calibration. Use `--device-profile-path FILE` to select a local cache.
+
 The evaluator also takes the server's `--devices` (one pipeline stage per GPU, or with
 `--tensor-parallel`, `--tensor-split`, `--expert-placement`, `--tensor-attention`,
 `--tensor-parallel-transport` and `--tensor-parallel-prompt-partials` a share of every layer per

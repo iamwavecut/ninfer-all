@@ -34,6 +34,8 @@ struct Options {
     KvRecallOptions kv_recall;   // --kv-recall
     std::uint32_t prefill_chunk  = 0; // 0: the Engine's automatic chunk
     int device                   = 0;
+    std::string device_profile = "auto";
+    std::filesystem::path device_profile_path;
     // Several ids split the model's layers into one pipeline stage per device, the first also
     // holding the embedding, head and round state. Empty means use `device`.
     std::vector<int> devices;

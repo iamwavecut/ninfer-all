@@ -5,6 +5,7 @@
 #include "product/loop_kv_options.h"
 #include "product/launch_config/launch_config.h"
 #include "product/option_layers.h"
+#include "product/device_profile_options.h"
 #include "product/kv_transform_options.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
@@ -216,7 +217,8 @@ std::string usage_text(const char* argv0) {
            std::string(ninfer::product::kIq1mExpertsHelp) +
            std::string(ninfer::product::kBosExpertGuardHelp) +
            "  --max-new N                   cap on generated tokens (default 128)\n"
-           "  --device N                    CUDA device index (default 0)\n"
+           "  --device N                    CUDA device index (default 0)\n" +
+           std::string(ninfer::product::kDeviceProfileHelp) +
            "  --devices A,B,...             one pipeline stage per listed GPU, each owning\n"
            "                                its layers' weights, KV cache and state, the\n"
            "                                first also the embedding, head and round state;\n"
@@ -623,6 +625,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
         } else if (arg == "--device") {
             options.device  = parse_device(value(arg));
             device_explicit = true;
+        } else if (product::device_profile_option(arg, value, options.device_profile,
+                                                  options.device_profile_path)) {
         } else if (arg == "--devices") {
             options.devices = parse_device_list(value(arg));
         } else if (arg == "--stage-layers") {
