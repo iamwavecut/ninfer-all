@@ -27,11 +27,15 @@ std::string report_body(const runtime::DeviceProfileEntry& measured,
     Json checks    = Json::object();
     Json routes    = Json::object();
     Json revisions = Json::object();
+    Json dependencies = Json::object();
     for (const auto& [key, bands] : p.routes) {
         for (const auto& band : bands) {
             routes[key].push_back(Json::array({band.last, band.schedule}));
         }
-        revisions[key] = c.stamps.at(key).revision;
+        const auto& stamp = c.stamps.at(key);
+        if (stamp.dependencies == 0) { throw std::invalid_argument("Unknown report route"); }
+        dependencies[key] = stamp.dependencies;
+        revisions[key] = stamp.revision;
         if (options.confirmations) {
             const auto it = options.confirmations->find(key);
             if (it != options.confirmations->end()) {
@@ -49,9 +53,15 @@ std::string report_body(const runtime::DeviceProfileEntry& measured,
     static const std::regex build(
         R"((([0-9]{4}-[0-9]{2}-[0-9]{2}(\.[0-9]{1,6})?)(-[0-9]{1,9}-g[0-9a-f]{7,40})?|[0-9a-f]{7,40})(-dirty)?)");
     const auto& r = env.rates;
+    if (!options.monitor || options.monitor->quality.checks < 3) {
+        throw std::invalid_argument("Missing GPU stability checks");
+    }
+    const auto& q = options.monitor->quality;
     return Json{
         {"schema", "ninfer.calibration-report"},
-        {"version", 1},
+        {"version", 2},
+        {"quality", Json::array({q.windows, q.checks, q.drift_bp})},
+        {"dependencies", std::move(dependencies)},
         {"ninfer_version", std::regex_match(version.begin(), version.end(), release)
                                ? std::string(version)
                                : "untagged"},
@@ -84,7 +94,7 @@ std::string report_body(const runtime::DeviceProfileEntry& measured,
 
 void submit_report(const std::string& body) {
     using namespace std::chrono_literals;
-    auto client = product::verifying_https_client("ninfer.selit.ski", 443);
+    auto client = product::verifying_https_client("ninfer-all.selit.ski", 443);
     client->set_follow_location(false);
     client->set_decompress(false);
     client->set_connection_timeout(5s);

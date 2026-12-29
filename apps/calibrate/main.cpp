@@ -35,12 +35,13 @@
 namespace {
 
 constexpr char kDisclosure[] =
-    "Optional report to the NInfer maintainer at https://ninfer.selit.ski/v1/ninfer/profiles\n"
+    "Optional report to the NInfer-all maintainer at https://ninfer-all.selit.ski/v1/ninfer/profiles\n"
     "for review and possible inclusion in built-in profiles. This run only.\n"
     "Sends GPU model, SM count, VRAM size, bus width, power limit, GPU math and\n"
-    "memory rates and their spread, CUDA driver and runtime versions, NInfer version and\n"
+    "memory rates and their spread, CUDA driver and runtime versions, NInfer-all version and\n"
     "build, full or partial scope, repeats, margin, route catalog, measured bands,\n"
-    "schedules, revisions, confirmation counts, rejections, disagreements, minimum\n"
+    "schedules, revisions, rate dependencies, stability window and check counts,\n"
+    "maximum throughput drift, confirmation counts, rejections, disagreements, minimum\n"
     "gain and maximum spread. No personal data, GPU UUID, host name, paths or local\n"
     "files in the report. The service uses the network address for rate limits only.\n";
 
@@ -164,16 +165,22 @@ int main(int argc, char** argv) {
         }
         ninfer::calibration::Confirmations confirmations;
         if (arguments.report.value_or(true)) { options.confirmations = &confirmations; }
-        const auto rates = ninfer::probe_device_rates(false);
-        double limit = 0;
-        for (const auto& reading : ninfer::read_gpu_telemetry()) {
-            if (reading.device == device) { limit = reading.power_limit_watts.value_or(0); }
-        }
+        ninfer::calibration::CalibrationMonitor monitor;
+        monitor.check(device);
+        options.monitor = &monitor;
         const auto tier = ninfer::ops::device_tier(device);
-        const auto env = ninfer::calibration::route_environment(tier, rates, limit);
+        const auto env = ninfer::calibration::route_environment(
+            tier, monitor.baseline, monitor.power_limit);
+        auto routes = ninfer::calibration::calibrate_device_routes(options);
+        monitor.check(device);
+        if (!arguments.quiet) {
+            const auto& q = monitor.quality;
+            std::fprintf(stderr, "GPU stability: %d windows, %d checks, maximum drift %.2f%%\n",
+                         q.windows, q.checks, q.drift_bp / 100.0);
+        }
         ninfer::runtime::DeviceProfileEntry entry =
             ninfer::runtime::calibrated_device_profile_entry(
-                ninfer::calibration::calibrate_device_routes(options),
+                std::move(routes),
                 ninfer::calibration::calibration_route_catalog_digest(
                     tier, properties.major * 10 + properties.minor), env);
         entry.profile.hardware_class = ninfer::runtime::context_cost_hardware_class(
@@ -197,7 +204,7 @@ int main(int argc, char** argv) {
             try {
                 ninfer::calibrate::submit_report(ninfer::calibrate::report_body(
                     entry, env, options, properties.totalGlobalMem, NINFER_VERSION));
-                std::fprintf(stderr, "ninfer.selit.ski accepted %zu measured keys.\n",
+                std::fprintf(stderr, "ninfer-all.selit.ski accepted %zu measured keys.\n",
                              entry.profile.routes.size());
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "Profile saved locally. Report failed: %s\n", error.what());

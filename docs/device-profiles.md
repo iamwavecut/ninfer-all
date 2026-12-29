@@ -165,6 +165,12 @@ survives a second interleaved measurement, and its output matches the compiled r
 5 %. Where one key steers the plain and the fused form of a dense GGUF product, the summed time of
 both decides, and neither may take over 3 % longer.
 
+The offline utility checks three consecutive windows of compute and local copy rates.
+It allows 16 attempts and two seconds to start them per check. Each rate must agree within
+12% across the windows. The utility checks again during the run and before the save. Thermal
+slowdown, a power cap change over 12% or throughput drift over 15% stops the save and upload.
+The original file remains available. Close competing GPU applications before a retry.
+
 ### Optional calibration reports
 
 Only `ninfer-calibrate` can submit a report. The engine, server and automatic startup checks never submit one.
@@ -183,7 +189,8 @@ The report includes only these fields.
 
 - GPU model and compute capability, SM count, total VRAM, bus width and power limit.
 - GPU compute rates, local memory copy rate and probe spread.
-- CUDA driver and runtime versions, NInfer release and build ID. Custom labels outside the release and commit formats become generic labels.
+- Stability window and check counts, maximum rate drift and the rate dependencies of each key.
+- CUDA driver and runtime versions, NInfer-all release and build ID. Custom labels outside the release and commit formats become generic labels.
 - Full or partial run, repeat count, margin, route catalog digest, measured keys, width bands, schedules and revisions.
 - Confirmation statistics for keys that had a candidate in a paired comparison. These include the
   number of comparisons, rejections and disagreements between passes, the minimum gain and the
@@ -194,7 +201,7 @@ times decide the result. The detail log shows the gain and the difference betwee
 in basis points (100 basis points equal one percentage point). The statistics include rejected candidates. They do not cover searches with a different
 timing method. An absent key has no paired comparison. The local profile stores only the decisions.
 
-The utility sends the report digest and then the report over HTTPS to `ninfer.selit.ski`.
+The utility sends the report digest and then the report over HTTPS to `ninfer-all.selit.ski`.
 The receiver signs a short-lived ticket for the digest. The upload uses `POST /v1/ninfer/profiles`.
 The service uses the network address in memory for rate limiting. It stores no address with a report.
 Repeated identical submissions have one stored copy. The ticket does not verify the hardware or the measurements.
@@ -520,3 +527,17 @@ The built-in profiles use two of them. The V100-SXM2-32GB takes Small-T up to T=
 T=1024 (the default prompt chunk): whole generation ran 0.5% faster with identical outputs.
 `ninfer_sparse_moe_bench --candidate` and `ninfer_sparse_moe_test --candidates-only` compare and
 qualify the candidates a profile may name.
+
+### Reviewing contributions
+
+Maintainers can compare the private aggregate with a fresh, single-device calibration.
+Use a separate output file for that run. Keep both inputs private.
+
+```bash
+python3.11 scripts/review-device-defaults.py review.jsonl calibration.json
+```
+
+The tool prints only local schedules with complete matching recommendations.
+It checks geometry, CUDA versions, per-key revision, operating point and width coverage.
+It omits conflicts and incomplete evidence. It does not update the built-in table.
+Check the candidates on the target hardware with representative models before release.

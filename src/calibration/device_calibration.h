@@ -11,6 +11,7 @@
 // only where it is faster by more than `margin`, so a profile records measured wins rather than
 // noise. Where one key steers several products of a model, their summed time decides.
 
+#include "calibration/probe_stability.h"
 #include "ninfer/kv_cache_storage.h"
 #include "ops/common/device_route.h"
 
@@ -77,6 +78,7 @@ struct CalibrationOptions {
     bool detail    = false; // log every candidate's time, not only the winner
     std::string only;       // calibrate only the families whose key starts with this
     std::function<void(const std::string&)> log;
+    CalibrationMonitor* monitor = nullptr;
     Confirmations* confirmations = nullptr; // separate utility only
 };
 
