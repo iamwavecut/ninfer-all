@@ -1,3 +1,4 @@
+#include "ops/kv_cache/row128_rotate.h"
 #include "ninfer/expert_limits.h"
 #include "models/flint/kernels.h"
 
@@ -377,12 +378,14 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
         if constexpr (KC == KvCoding::F16) {
             *reinterpret_cast<uint4*>(&k_s[r][c * 8]) = k_next;
         } else {
-            *reinterpret_cast<uint4*>(&k_s[r][c * 8]) = ops::kv128::chunk_decode<KC>(k_next);
+            *reinterpret_cast<uint4*>(&k_s[r][c * 8]) = ops::kv128::restore_row<KC>(
+                    ops::kv128::chunk_decode<KC>(k_next), a.k_plane, sequence, kv_head, r < count ? tile + r : -1, c);
         }
         if constexpr (VC == KvCoding::F16) {
             *reinterpret_cast<uint4*>(&v_s[r][c * 8]) = v_next;
         } else {
-            *reinterpret_cast<uint4*>(&v_s[r][c * 8]) = ops::kv128::chunk_decode<VC>(v_next);
+            *reinterpret_cast<uint4*>(&v_s[r][c * 8]) = ops::kv128::restore_row<VC>(
+                    ops::kv128::chunk_decode<VC>(v_next), a.v_plane, sequence, kv_head, r < count ? tile + r : -1, c);
         }
         __syncthreads();
         if (tile + kTile < hi) { fetch(tile + kTile, min(kTile, hi - tile - kTile)); }
@@ -539,8 +542,10 @@ __global__ void kv_load_kernel(KvLoadArgs a) {
     const int head = int(i / kChunks % a.heads);
     const int slot = a.begin + int(i / kChunks / a.heads);
     *reinterpret_cast<uint4*>(a.dst + head * a.dst_head_stride + std::int64_t(slot) * kD + 8 * c) =
-        ops::kv128::chunk_word<C>(row_codes(a.src, a.sequence, head, slot),
-                                  row_scales(a.src, a.sequence, head, slot), c);
+        ops::kv128::restore_row<C>(
+            ops::kv128::chunk_word<C>(row_codes(a.src, a.sequence, head, slot),
+                                  row_scales(a.src, a.sequence, head, slot), c),
+            a.src, a.sequence, head, slot, c);
 }
 
 // ---- Routing ------------------------------------------------------------------------------------
@@ -1142,6 +1147,13 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
 }
 
 void kv_store(const KvStoreArgs& args, cudaStream_t stream) {
+    if (args.dst.hadamard || args.dst.center) {
+        ops::kv128::store_transformed(args.dst,
+            {args.src + std::int64_t(args.src_first) * kD, args.src_head_stride,
+             args.rows, args.heads, args.dst_slots, args.dst_first, args.sequences, args.sequence},
+            stream);
+        return;
+    }
     const int units = args.rows * args.heads;
     if (units <= 0) { return; }
     const dim3 grid((units + kStoreWarps - 1) / kStoreWarps), block(kStoreWarps * 32);

@@ -82,6 +82,7 @@ struct ExecutorOptions {
     // The KV cache's storage (kv_format.h): F16 (bf16, the default, or fp16), or the quantized
     // full-attention visits of rk8v4 / rk4v4 — the windowed visits' rings stay F16 whatever this
     // says.
+    KvTransforms kv_transforms;
     KvCacheStorage kv_cache     = KvCacheStorage::BFloat16;
     // Which keys and values the core's passes keep (--loop-kv). LastFull: an earlier pass's
     // full-attention visit of a core layer owns no store; it writes its rows of a call into the

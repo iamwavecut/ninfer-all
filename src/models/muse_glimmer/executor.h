@@ -34,6 +34,7 @@
 #include "models/qwen3_5/program/vision_embedding_key.h"
 #include "models/score_rows.h"
 #include "ninfer/kv_cache_storage.h"
+#include "ninfer/kv_transforms.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/ops/sampling.h"
 
@@ -101,6 +102,7 @@ struct ExecutorOptions {
     // (--fast-prefill on Ada).
     bool fast_prefill_int8_cores = false;
     // The full-attention blocks' KV storage (kv_format.h).
+    KvTransforms kv_transforms;
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     // Device bytes of the shared KV page pool (models/kv_page_pool.h) that holds every sequence's
     // full-attention rows (0: each sequence owns rows for its whole context; --kv-page-budget).

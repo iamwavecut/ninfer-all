@@ -5,6 +5,7 @@
 
 #include "ninfer/base.h"
 #include "ninfer/kv_cache_storage.h"
+#include "ninfer/kv_transforms.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/startup.h"
 
@@ -911,6 +912,7 @@ struct EngineOptions {
     // Float16 is native Flash-Next/Edge0 K/V: FP32 projections, key norm and rotation, then one
     // binary16 store. Gemma 4 and Flint keep their F16 caches under either name; the Qwen3.5
     // Program and DeepSeek-V4.1 refuse it. BF16 stays the default.
+    KvTransforms kv_transforms;
     KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
     // The storage was left to the Engine (no --kv-dtype): Inkling 2 then stores MXFP8 (Mxfp8),
     // the KV format its release trained with, Flint its F16 cache and DeepSeek-V4.1 its only one

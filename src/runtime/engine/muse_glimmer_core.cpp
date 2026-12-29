@@ -289,6 +289,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     // kernels take nine: with fixed widths of 4, 5, 7 and 8 drafts an RTX 3090 decoded code at
     // 102.1, 94.9, 92.1 and 105.1 tok/s and a story at 66.2, 57.5, 50.7 and 55.3.
     if (gguf_text && device.compute_capability() < 89) { instance->costly_drafts = {5, 7}; }
+    executor.kv_transforms = options.kv_transforms;
     executor.kv_cache      = options.kv_cache;
     executor.tensor_transport       = options.tensor_parallel_transport;
     executor.tensor_prompt_partials = options.tensor_parallel_prompt_partials;

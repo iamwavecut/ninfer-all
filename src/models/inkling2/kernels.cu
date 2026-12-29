@@ -1092,6 +1092,9 @@ __global__ void __launch_bounds__(kRows == 1 ? 128 * kMaxRowGroup : 256)
                                         plane.scale_head, plane.scale_row, plane.scale_page);
                     word = plane_word<Wide>(plane, plane.codes + codes_row,
                                             plane.scales + scales_row, c);
+                    if constexpr (Wide) {
+                        word = kv::restore_center(word, plane, sequence, kv_head, slot, c);
+                    }
                 } else {
                     const __half* cache = matrix == 0 ? a.k_cache : a.v_cache;
                     word = *reinterpret_cast<const uint4*>(cache + base + std::int64_t(slot) * kD + c * 8);
@@ -1344,7 +1347,7 @@ __global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
             }
         }
     };
-    const auto put = [&](int buffer) {
+    const auto put = [&](int buffer, int tile) {
 #pragma unroll
         for (int i = 0; i < kPer; ++i) {
             const int w = int(threadIdx.x) + i * kThreads;
@@ -1354,8 +1357,11 @@ __global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
             const int r = rest / (kD / 8), c = rest % (kD / 8);
             const KvPlaneView& plane = matrix == 0 ? a.k_plane : a.v_plane;
             __half* to = matrix == 0 ? &k_s[buffer][r][c * 8] : &v_s[buffer][r][c * 8];
-            *reinterpret_cast<uint4*>(to) =
-                plane.coding != KvCoding::F16 ? plane_decode<Wide>(plane, words[i]) : words[i];
+            uint4 word = plane.coding != KvCoding::F16 ? plane_decode<Wide>(plane, words[i]) : words[i];
+            if constexpr (Wide) {
+                word = kv::restore_center(word, plane, sequence, kv_head, tile * kFarKeys + r, c);
+            }
+            *reinterpret_cast<uint4*>(to) = word;
         }
     };
 
@@ -1382,7 +1388,7 @@ __global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
 
     const int tiles = end / kFarKeys;
     fetch(0);
-    put(0);
+    put(0, 0);
     __syncthreads();
     for (int tile = 0; tile < tiles; ++tile) {
         const int buffer = tile & 1;
@@ -1463,7 +1469,7 @@ __global__ void __launch_bounds__(64 * Group * Groups, 2 / Groups)
                 }
             }
         }
-        if (tile + 1 < tiles) { put(buffer ^ 1); }
+        if (tile + 1 < tiles) { put(buffer ^ 1, tile + 1); }
         __syncthreads();
     }
 #pragma unroll
@@ -1615,8 +1621,11 @@ __global__ void __launch_bounds__(64 * Group) near_attention_kernel(AttentionArg
             const int r = rest / (kD / 8), c = rest % (kD / 8);
             const KvPlaneView& plane = matrix == 0 ? a.k_plane : a.v_plane;
             __half* to = matrix == 0 ? &sm.k[r][c * 8] : &sm.v[r][c * 8];
-            *reinterpret_cast<uint4*>(to) =
-                plane.coding != KvCoding::F16 ? plane_decode<Wide>(plane, words[i]) : words[i];
+            uint4 word = plane.coding != KvCoding::F16 ? plane_decode<Wide>(plane, words[i]) : words[i];
+            if constexpr (Wide) {
+                word = kv::restore_center(word, plane, sequence, kv_head, k0 + r, c);
+            }
+            *reinterpret_cast<uint4*>(to) = word;
         }
         const Rows& rows = a.rows;
         const int l0 = k0 >= rows.first ? rows.positions[k0 - rows.first] : k0;
@@ -2215,8 +2224,12 @@ __global__ void __launch_bounds__(32 * kOctetWarps * (kRows == 1 ? 1 : kMaxRowGr
         for (int r = 0; r < kRows; ++r) { sc[r][0] = sc[r][1] = sc[r][2] = sc[r][3] = 0.0f; }
 #pragma unroll
         for (int c = 0; c < 4; ++c) {
-            const uint4 k0 = kok[0] ? KR::halves(kraw[0][c], kscale[0][c / kKeyGroup]) : zero;
-            const uint4 k1 = kok[1] ? KR::halves(kraw[1][c], kscale[1][c / kKeyGroup]) : zero;
+            const uint4 k0 = kok[0] ? kv::restore_row<KC>(
+                KR::halves(kraw[0][c], kscale[0][c / kKeyGroup]), a.k_plane, sequence, kv_head,
+                p0 + gid + 0, 4 * tid4 + c) : zero;
+            const uint4 k1 = kok[1] ? kv::restore_row<KC>(
+                KR::halves(kraw[1][c], kscale[1][c / kKeyGroup]), a.k_plane, sequence, kv_head,
+                p0 + gid + 8, 4 * tid4 + c) : zero;
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
                 const int ks = 2 * c + h;
@@ -2234,7 +2247,11 @@ __global__ void __launch_bounds__(32 * kOctetWarps * (kRows == 1 ? 1 : kMaxRowGr
 #pragma unroll
         for (int hc = 0; hc < 2; ++hc) {
 #pragma unroll
-            for (int i = 0; i < 4; ++i) { w[hc][i] = vok[i] ? VR::halves(vraw[i][hc], vscale[i]) : zero; }
+            for (int i = 0; i < 4; ++i) {
+                const int slot = p0 + 2 * tid4 + (i & 1) + 8 * (i >> 1);
+                w[hc][i] = vok[i] ? kv::restore_row<VC>(VR::halves(vraw[i][hc], vscale[i]),
+                    a.v_plane, sequence, kv_head, slot, 2 * gid + hc) : zero;
+            }
         }
 #pragma unroll
         for (int r = 0; r < kRows; ++r) {

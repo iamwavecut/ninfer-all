@@ -13,6 +13,7 @@
 #include "product/loop_kv_options.h"
 #include "product/launch_config/launch_config.h"
 #include "product/option_layers.h"
+#include "product/kv_transform_options.h"
 #include "product/tensor_split_options.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
@@ -91,6 +92,7 @@ struct Options {
     ninfer::KvCacheStorage kv = ninfer::KvCacheStorage::Fp8E4M3Row256;
 #endif
     // --kv-dtype given: without it Inkling 2 scores its MXFP8 default (EngineOptions).
+    ninfer::KvTransforms kv_transforms;
     bool kv_explicit = false;
     ninfer::QsaIndexerDtype qsa_indexer_dtype = ninfer::QsaIndexerDtype::Fp32; // --qsa-indexer-dtype
     bool quick                          = false;
@@ -158,6 +160,9 @@ std::string usage_text() {
            "       [--loop-halt-threshold X|auto]   (LoopCD and the halting head score every "
            "token;\n"
            "       --loop-early-exit and --loop-scope change decode steps only and do not apply)\n"
+           "  --kv-hadamard off|64|128     Experimental INT8 Q/K rotation (default off)\n"
+           "  --kv-center off|k|v|kv       Experimental FP8 prefix centering (default off)\n"
+           "                               Flint, Inkling 2 and Muse Glimmer full attention only\n"
            "       [--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|"
            "sk4v4|sk4v2|sk2v2|mxfp8]\n"
            "       [--qsa-indexer-dtype fp32|bf16|int8|fp8_e4m3] [--output <directory>]\n"
@@ -256,6 +261,10 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                    [&](bool on) { out.nvfp4_w4a16 = on; })) {
         } else if (ninfer::product::switch_option(option, "ada-fp8",
                                                    [&](bool on) { out.ada_fp8 = on; })) {
+        } else if (option == "--kv-hadamard") {
+            out.kv_transforms.hadamard = ninfer::product::parse_kv_hadamard(value("--kv-hadamard"));
+        } else if (option == "--kv-center") {
+            out.kv_transforms.center = ninfer::product::parse_kv_center(value("--kv-center"));
         } else if (option == "--kv-dtype") {
             const std::string_view dtype = value("--kv-dtype");
             out.kv_explicit              = true;
@@ -586,6 +595,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.kv_resident_positions         = options.kv_resident;
     engine_options.max_context      = options.context;
     engine_options.qsa_indexer_dtype = options.qsa_indexer_dtype;
+    engine_options.kv_transforms = options.kv_transforms;
     engine_options.kv_cache         = options.kv;
     engine_options.kv_cache_automatic = !options.kv_explicit;
     engine_options.loop_kv          = options.loop_kv;
@@ -807,6 +817,8 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"prefill_chunk_tokens", 1024},
           {"score_tile_tokens", 1024},
           {"kv_dtype", kv_name(kv)},
+          {"kv_hadamard", options.kv_transforms.hadamard},
+          {"kv_center", ninfer::product::kv_center_name(options.kv_transforms.center)},
           {"qsa_indexer_dtype", ninfer::qsa_indexer_dtype_name(options.qsa_indexer_dtype)},
           {"loop_kv", ninfer::product::loop_kv_name(options.loop_kv)},
           {"loop_adapter", options.loop_depth.adapter.empty()

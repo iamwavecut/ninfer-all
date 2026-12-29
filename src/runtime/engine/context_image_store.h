@@ -31,6 +31,7 @@
 #include "ninfer/base.h"
 #include "ninfer/engine_options.h"
 #include "ninfer/kv_cache_storage.h"
+#include "ninfer/kv_transforms.h"
 #include "ninfer/observability/execution.h"
 #include "ninfer/request.h"
 #include "runtime/engine/diagnostics.h"
@@ -306,7 +307,8 @@ context_image_store_options(const ContextCacheOptions& cache, std::uint64_t host
 // start with whole blocks (--host-cache-sharing).
 template <class ArtifactId>
 [[nodiscard]] std::string context_image_profile(std::string_view family, const ArtifactId& id,
-                                                KvCacheStorage kv, std::uint64_t bytes_at_0,
+                                                KvCacheStorage kv, KvTransforms transforms,
+                                                std::uint64_t bytes_at_0,
                                                 std::uint64_t bytes_at_1, std::string_view extra,
                                                 bool blocks) {
     std::string out(family);
@@ -318,6 +320,10 @@ template <class ArtifactId>
     }
     out += "-kv" + std::to_string(static_cast<int>(kv)) + "-" + std::to_string(bytes_at_0) + "-" +
            std::to_string(bytes_at_1 - bytes_at_0);
+    // Transforms preserve plane sizes but change the interpretation of their bytes.
+    if (transforms.hadamard) { out += "-h" + std::to_string(transforms.hadamard); }
+    if (transforms.keys()) { out += "-kc32"; }
+    if (transforms.values()) { out += "-vc64"; }
     out += extra;
     return out;
 }

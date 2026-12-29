@@ -2,6 +2,7 @@
 #include "product/hybrid_expert_options.h"
 #include "product/launch_config/launch_config.h"
 #include "product/option_layers.h"
+#include "product/kv_transform_options.h"
 #include "product/rope_yarn_options.h"
 #include "product/speculative_options.h"
 
@@ -337,6 +338,9 @@ std::string usage_text(std::string_view program) {
            "                              cache misses, the CPU computing the rest (default: "
            "auto)\n"
         << "  --expert-cpu-threads <N>    host or disk experts: CPU workers (default: automatic)\n"
+        << "  --kv-hadamard off|64|128     Experimental INT8 Q/K rotation (default off)\n"
+        << "  --kv-center off|k|v|kv       Experimental FP8 prefix centering (default off)\n"
+        << "                               Flint, Inkling 2 and Muse Glimmer full attention only\n"
         << "  --kv-dtype <bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|sk4v4|"
            "sk4v2|sk2v2|mxfp8>  "
            "KV cache storage (default: bf16; mxfp8 for Inkling 2)\n"
@@ -432,6 +436,10 @@ BenchOptions parse_arguments(const std::vector<std::string>& arguments,
             options.rope_yarn_factor = product::parse_rope_yarn_factor(value("--rope-yarn-factor"));
         } else if (arg == "--prefill-chunk") {
             options.prefill_chunk = parse_u32(value("--prefill-chunk"), "prefill-chunk");
+        } else if (arg == "--kv-hadamard") {
+            options.kv_transforms.hadamard = ninfer::product::parse_kv_hadamard(value("--kv-hadamard"));
+        } else if (arg == "--kv-center") {
+            options.kv_transforms.center = ninfer::product::parse_kv_center(value("--kv-center"));
         } else if (arg == "--kv-dtype") {
             options.kv_cache          = parse_kv_cache(value("--kv-dtype"));
             options.kv_cache_explicit = true;
@@ -766,6 +774,8 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << " rope_yarn_factor=" << env.rope_yarn_factor << " prefill_chunk=" << env.prefill_chunk
         << " fast_prefill_kernel=" << (env.fast_prefill_kernel ? "on" : "off")
         << " kv_cache=" << kv_cache_name(env.kv_cache)
+        << " kv_hadamard=" << env.kv_transforms.hadamard
+        << " kv_center=" << product::kv_center_name(env.kv_transforms.center)
         << " experts=" << expert_residency_name(env.expert_residency)
         << " embedding=" << (env.embedding_residency == EmbeddingResidency::Host ? "host" : "device")
         << " spec=" << product::speculative_backend_name(env.speculative.backend)
@@ -892,6 +902,8 @@ std::string format_json(const BenchEnvironment& env, const std::string& command,
         << "    \"prefill_chunk\": " << env.prefill_chunk << ",\n"
         << "    \"fast_prefill_kernel\": " << (env.fast_prefill_kernel ? "true" : "false") << ",\n"
         << "    \"kv_cache\": \"" << kv_cache_name(env.kv_cache) << "\",\n"
+        << "    \"kv_hadamard\": " << env.kv_transforms.hadamard << ",\n"
+        << "    \"kv_center\": \"" << product::kv_center_name(env.kv_transforms.center) << "\",\n"
         << "    \"expert_residency\": \"" << expert_residency_name(env.expert_residency) << "\",\n"
         << "    \"embedding_residency\": \""
         << (env.embedding_residency == EmbeddingResidency::Host ? "host" : "device") << "\",\n"
@@ -986,7 +998,7 @@ std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult
            "context,rope_yarn_factor,prefill_chunk,"
            "speculative_"
            "backend,draft_tokens,ngram_draft_tokens,ngram_min_match,"
-           "proposal_head,decode_path,kv_cache,kv_payload_bytes,load_host_to_device_bytes,"
+           "proposal_head,decode_path,kv_cache,kv_hadamard,kv_center,kv_payload_bytes,load_host_to_device_bytes,"
            "weights_capacity_bytes,sequence_capacity_bytes,workspace_capacity_bytes,"
            "workspace_general_capacity_bytes,vision_handoff_capacity_bytes,"
            "cuda_graph_allowance_bytes,"
@@ -1018,7 +1030,8 @@ std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult
             << env.speculative.ngram_min_match << ','
             << proposal_head_name(env.speculative.proposal_head) << ','
             << decode_path_name(env.use_cuda_graph, env.speculative) << ','
-            << kv_cache_name(env.kv_cache) << ',' << env.memory.kv_payload_bytes << ','
+            << kv_cache_name(env.kv_cache) << ',' << env.kv_transforms.hadamard << ','
+            << product::kv_center_name(env.kv_transforms.center) << ',' << env.memory.kv_payload_bytes << ','
             << env.load.host_to_device_bytes << ',' << env.memory.weights.capacity_bytes << ','
             << env.memory.sequence.capacity_bytes << ',' << env.memory.workspace.capacity_bytes
             << ','

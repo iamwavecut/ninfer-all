@@ -777,6 +777,10 @@ int main() {
     failures += check(!defaults.default_reasoning_effort,
                       "a reasoning effort is unexpectedly configured by default");
     const ServeOptions fp16 = parse({"ninfer-serve", "model.ninfer", "--kv-dtype", "fp16"});
+    const auto centered = make_engine_options(parse({"ninfer-serve", "model.ninfer", "--kv-dtype",
+                                                      "fp8", "--kv-center", "v"}));
+    failures += check(centered.kv_transforms.values() && !centered.kv_transforms.keys() &&
+                      !centered.kv_transforms.hadamard, "FP8 V centering did not reach the engine");
     failures += check(make_engine_options(fp16).kv_cache == ninfer::KvCacheStorage::Float16,
                       "--kv-dtype fp16 did not reach the Engine as native FP16 KV");
     const ServeOptions fp8 = parse({"ninfer-serve", "model.ninfer", "--kv-dtype", "fp8"});

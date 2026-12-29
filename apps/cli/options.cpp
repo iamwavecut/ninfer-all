@@ -5,6 +5,7 @@
 #include "product/loop_kv_options.h"
 #include "product/launch_config/launch_config.h"
 #include "product/option_layers.h"
+#include "product/kv_transform_options.h"
 #include "product/ngram_table_options.h"
 #include "product/hybrid_expert_options.h"
 #include "product/model_io_options.h"
@@ -273,6 +274,9 @@ std::string usage_text(const char* argv0) {
            "                                of its KV cache and the N older ones nearest to\n"
            "                                the step's queries; prompts read all of it. Lossy\n"
            "                                (default 0, off)\n"
+           "  --kv-hadamard off|64|128     Experimental INT8 Q/K rotation (default off)\n"
+           "  --kv-center off|k|v|kv       Experimental FP8 prefix centering (default off)\n"
+           "                               Flint, Inkling 2 and Muse Glimmer full attention only\n"
            "  --kv-dtype T                  bf16 (default), int8, fp8, rk8v4, rk4v4,\n"
            "                                rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p,\n"
            "                                sk4v4, sk4v2 or sk2v2;\n"
@@ -681,6 +685,10 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                  [&] { return value(arg); })) {
         } else if (product::parse_loop_depth_option(arg, options.loop_depth,
                                                     [&] { return value(arg); })) {
+        } else if (arg == "--kv-hadamard") {
+            options.kv_transforms.hadamard = ninfer::product::parse_kv_hadamard(value(arg));
+        } else if (arg == "--kv-center") {
+            options.kv_transforms.center = ninfer::product::parse_kv_center(value(arg));
         } else if (arg == "--kv-dtype") {
             options.kv_cache   = parse_kv_cache(value(arg));
             kv_dtype_explicit  = true;

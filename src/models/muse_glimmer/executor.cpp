@@ -4,6 +4,8 @@
 
 #include "core/decode_graph.h"
 #include "core/device_buffer.h"
+#include "models/kv_row_transforms.h"
+#include <climits>
 #include "core/device_wait.h"
 #include "core/host_copy.h"
 #include "core/image_blocks.h"
@@ -328,6 +330,7 @@ struct Executor::Impl {
     // The most drafts a verification takes per sequence: the drafter's or a context lookup's.
     std::uint32_t verify_drafts = 0;
     DeviceBuffer staging_k, staging_v;
+    KvRowTransforms row_transforms;
     KvArea mask_full; // a prompt chunk's full-attention mask, [rows][full_slots]
     // The full blocks' KV storage. A quantized one's prompt chunk attends over F16 rows: one
     // sequence's full-attention keys and values, [kv heads][global_slots][D], decoded from a
@@ -559,6 +562,7 @@ struct Executor::Impl {
             inv_freq.copy_from_host(freq.data(), freq.size() * 4);
         }
         const int sequences       = int(options.sequences);
+        kv_bytes += row_transforms.prepare(options.kv_transforms, sequences, kv_heads);
         const std::size_t row_f16 = std::size_t(head_dim) * sizeof(__half);
         if (kv.sealed() && kv_heads > 0) {
             sealed = models::SealedSequences(kv.storage, geometry(), sequences, global_slots);
@@ -716,6 +720,7 @@ struct Executor::Impl {
                 };
                 p.k_plane = plane(p.k_codes, p.k_scales, kv.key, kv.rotated_keys);
                 p.v_plane = plane(p.v_codes, p.v_scales, kv.value, false);
+                row_transforms.bind(p.k_plane, p.v_plane);
             } else if (p.full && kv.sealed()) {
                 for (const bool values : {false, true}) {
                     KvArea& area = values ? p.v_codes : p.k_codes;
@@ -1411,7 +1416,8 @@ struct Executor::Impl {
     // `sequences` (a decode call) row r's.
     void store_rows(const LayerPlan& p, const __half* k, const __half* v,
                     std::int64_t src_head_stride, int src_first, int rows, int dst_first,
-                    int sequence, const std::int32_t* slots, const std::int32_t* sequences) {
+                    int sequence, const std::int32_t* slots, const std::int32_t* sequences,
+                    int common = INT_MAX) {
         for (const auto& [src, plane] : {std::pair{k, p.k_plane}, std::pair{v, p.v_plane}}) {
             kernels::KvStoreArgs store;
             store.src             = src;
@@ -1423,7 +1429,7 @@ struct Executor::Impl {
             store.sequence        = sequence;
             store.rows            = rows;
             store.heads           = kv_heads;
-            store.dst             = plane;
+            store.dst             = KvRowTransforms::for_history(plane, common);
             kernels::kv_store(store, stream);
         }
     }
@@ -2207,13 +2213,14 @@ struct Executor::Impl {
             if (quantized) {
                 // The piece's rows into the planes (slot = position, a branch pass's too), then
                 // every row up to the piece's end back into the staging as the planes hold them.
+                const int common = branching ? first + int(shared) : INT_MAX;
                 store_rows(p, full_k, full_v, p.head_stride, first, pc.t, first,
-                           int(pc.sequence), nullptr, nullptr);
+                           int(pc.sequence), nullptr, nullptr, common);
                 for (const auto& [plane, dst] :
                      {std::pair{p.k_plane, full_k}, std::pair{p.v_plane, full_v}}) {
                     if (!attends) { break; }
                     kernels::KvLoadArgs load;
-                    load.src             = plane;
+                    load.src             = KvRowTransforms::for_history(plane, common);
                     load.sequence        = int(pc.sequence);
                     load.begin           = 0;
                     load.end             = first + pc.t;
@@ -2225,8 +2232,8 @@ struct Executor::Impl {
             }
             if (!attends) { continue; }
             float* piece_q = q + std::int64_t(pc.row) * q_floats;
-            if (quantized && p.k_plane.rotated) {
-                ops::kv128::rotate_queries(piece_q, std::int64_t(pc.t) * query_heads, stream);
+            if (quantized && (p.k_plane.rotated || p.k_plane.hadamard)) {
+                ops::kv128::rotate_queries(piece_q, std::int64_t(pc.t) * query_heads, stream, p.k_plane.hadamard);
             }
             gguf::FlashAttentionArgs fa;
             fa.head_dim       = head_dim;
@@ -2632,8 +2639,8 @@ struct Executor::Impl {
                 store_rows(p, qa.k_cache, qa.v_cache, qa.head_stride, 0, b, 0, 0,
                            static_cast<const std::int32_t*>(d_positions.p),
                            static_cast<const std::int32_t*>(d_sequences.p));
-                if (p.k_plane.rotated) {
-                    ops::kv128::rotate_queries(q, std::int64_t(b) * query_heads, stream);
+                if (p.k_plane.rotated || p.k_plane.hadamard) {
+                    ops::kv128::rotate_queries(q, std::int64_t(b) * query_heads, stream, p.k_plane.hadamard);
                 }
             }
             auto* gated = static_cast<__nv_bfloat16*>(

@@ -1,7 +1,10 @@
+#include "ops/kv_cache/row128_rotate.h"
 #include "models/inkling2/executor.h"
 
 #include "core/decode_graph.h"
 #include "core/device_buffer.h"
+#include "models/kv_row_transforms.h"
+#include <climits>
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
 #include "core/growable_region.h"
@@ -294,6 +297,7 @@ struct Executor::Impl {
     KvFormat kvfmt;                 // the full-attention visits' storage
     models::SealedSequences sealed; // a sealed run's full visits' calls (kvfmt.sealed())
     DeviceBuffer staging_k, staging_v;
+    KvRowTransforms row_transforms;
     bool growing = false;
     // Visit-by-visit prompt spans (forward_span): with host or disk experts, every chunk of a span
     // passes a visit before any passes the next, so the visit's missing experts cross the bus once
@@ -539,6 +543,7 @@ struct Executor::Impl {
             }
         }
         const int sequences  = int(options.sequences);
+        kv_bytes += row_transforms.prepare(options.kv_transforms, sequences, kv_heads);
         const std::vector<int> stores = loop_stores(schedule);
         const std::size_t row_f16 = std::size_t(kD) * sizeof(__half);
         const std::size_t full_slot_bytes = full_position_bytes() * std::size_t(sequences);
@@ -3500,6 +3505,12 @@ struct Executor::Impl {
             };
             k_view = view(kvp.k_codes, kvp.k_scales, kvfmt.key.coding, kvp.pool_plane);
             v_view = view(kvp.v_codes, kvp.v_scales, kvfmt.value.coding, kvp.pool_plane + 2);
+            row_transforms.bind(k_view, v_view);
+            if (c.rows.starts) {
+                const int common = c.rows.first + c.rows.shared;
+                k_view = KvRowTransforms::for_history(k_view, common);
+                v_view = KvRowTransforms::for_history(v_view, common);
+            }
         }
         // The pieces of a shared pass, else the call itself (row 0).
         std::vector<std::pair<Call, int>> parts;
@@ -3619,6 +3630,10 @@ struct Executor::Impl {
                     stores[i].dst             = *planes[i];
                 }
                 kernels::kv_store_pair(stores[0], stores[1], stream);
+                if (k_view.hadamard) {
+                    ops::kv128::rotate_queries(qa.q_out, std::int64_t(pt) * query_heads, stream,
+                                               k_view.hadamard);
+                }
             }
             if (part.chunk) {
                 const auto [begin, end] = kept_history(part);

@@ -270,6 +270,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     executor.max_context   = options.max_context;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs           = resolve_cuda_graphs(options);
+    executor.kv_transforms = options.kv_transforms;
     executor.kv_cache      = options.kv_cache;
     executor.paged_kv_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;
     executor.loop_kv       = options.loop_kv;

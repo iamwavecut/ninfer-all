@@ -6,6 +6,7 @@
 #include "ninfer/base.h"
 #include "ninfer/engine_options.h"
 #include "ninfer/kv_cache_storage.h"
+#include "ninfer/kv_transforms.h"
 #include "ninfer/model_enums.h"
 #include "ninfer/observability/execution.h"
 #include "ninfer/observability/resources.h"
@@ -69,6 +70,7 @@ struct BenchOptions {
     float rope_yarn_factor      = 1.0F;
     bool fast_prefill_kernel    = false;
     std::uint32_t prefill_chunk = 0; // 0: the Engine's automatic chunk
+    KvTransforms kv_transforms;
     KvCacheStorage kv_cache     = KvCacheStorage::BFloat16;
     bool kv_cache_explicit      = false; // --kv-dtype given (else Inkling 2 stores MXFP8)
     SpeculativeOptions speculative;
@@ -121,6 +123,7 @@ struct BenchEnvironment {
     float rope_yarn_factor      = 1.0F;
     std::uint32_t prefill_chunk = 0;
     bool fast_prefill_kernel    = false;
+    KvTransforms kv_transforms;
     KvCacheStorage kv_cache     = KvCacheStorage::BFloat16;
     SpeculativeOptions speculative;
     ExpertResidency expert_residency = ExpertResidency::Device;

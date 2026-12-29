@@ -149,7 +149,12 @@ struct Plane {
     KvCoding coding;
     int sequences, slots;
     bool rotated;
-    DeviceBuffer codes, scales;
+    DeviceBuffer codes, scales, center;
+    int prefix = 0, width = 0;
+    void enable_center(int n) {
+        prefix = n;
+        center = DeviceBuffer(std::size_t(sequences) * kKv * kD * 2);
+    }
     Plane(KvCoding c, int s, int n, bool r = false)
         : coding(c), sequences(s), slots(n), rotated(r),
           codes(std::size_t(s) * kKv * n * mf::kv_code_bytes(c)),
@@ -167,6 +172,11 @@ struct Plane {
         v.scale_seq  = v.scale_head * kKv;
         v.coding     = coding;
         v.rotated    = rotated;
+        v.hadamard   = width;
+        v.center     = center.p;
+        v.heads      = kKv;
+        v.sequences  = sequences;
+        v.prefix     = prefix;
         return v;
     }
     [[nodiscard]] std::size_t row(int sequence, int head, int slot) const {
@@ -188,6 +198,7 @@ struct HostPlane {
                                       scales.data() + r * mf::kv_scale_bytes(p.coding));
             std::copy(x.begin(), x.end(), values.begin() + std::ptrdiff_t(r * kD));
         }
+        test::restore_prefix_mean(values, p.slots, p.prefix);
     }
     // The value as the planes' readers see it: the decode rounded to FP16.
     [[nodiscard]] float half(std::size_t row, int d) const {
@@ -263,8 +274,9 @@ const __half* stored_row(const Stored& s, int slots, int sequence, int head, int
 
 // kv_store's round trip: the decoded rows against the halves they encode (rotated: against
 // H x / 8); unwritten rows zero.
-void store_case(const char* name, KvCoding coding, bool rotated, double bound, std::mt19937& rng) {
+void store_case(const char* name, KvCoding coding, bool rotated, double bound, std::mt19937& rng, int width = 0) {
     Plane plane(coding, 2, 300, rotated);
+    plane.width = width;
     const Stored s = store(plane, rotated ? 1.5f : 1.0f, 40, rng);
     const HostPlane host(plane);
     Error e;
@@ -289,8 +301,8 @@ void store_case(const char* name, KvCoding coding, bool rotated, double bound, s
                 }
                 std::vector<double> x(kD);
                 for (int d = 0; d < kD; ++d) { x[d] = __half2float(want[d]); }
-                if (rotated) {
-                    x = test::hadamard128(x.data());
+                if (rotated || width) {
+                    x = width ? test::signed_hadamard(x.data(), width) : test::hadamard128(x.data());
                     for (auto& v : x) { v *= 0.125; }
                 }
                 for (int d = 0; d < kD; ++d) {
@@ -308,8 +320,9 @@ void store_case(const char* name, KvCoding coding, bool rotated, double bound, s
 
 // kv_load of slots [begin, end) of each sequence: the host decode rounded to FP16, exactly; the
 // other slots keep the sentinel.
-void load_case(const char* name, KvCoding coding, std::mt19937& rng) {
+void load_case(const char* name, KvCoding coding, std::mt19937& rng, int prefix = 0) {
     Plane plane(coding, 2, 300);
+    if (prefix) { plane.enable_center(prefix); }
     (void)store(plane, 1.0f, 0, rng);
     const HostPlane host(plane);
     const int begin = 17, end = 251;
@@ -352,23 +365,23 @@ void load_case(const char* name, KvCoding coding, std::mt19937& rng) {
 }
 
 // rotate_queries against the FP64 H q / 16.
-void rotate_case(std::mt19937& rng) {
+void rotate_case(std::mt19937& rng, int width = 0) {
     const int rows = 5;
     std::normal_distribution<float> normal(0.0f, 1.0f);
     std::vector<float> q(std::size_t(rows) * kQuery * kD);
     for (auto& v : q) { v = normal(rng); }
     DeviceBuffer dq = upload(q);
-    ops::kv128::rotate_queries(static_cast<float*>(dq.p), std::int64_t(rows) * kQuery, nullptr);
+    ops::kv128::rotate_queries(static_cast<float*>(dq.p), std::int64_t(rows) * kQuery, nullptr, width);
     check(cudaDeviceSynchronize(), "rotate_queries");
     const auto got = download<float>(dq, q.size());
     Error e;
     for (std::size_t row = 0; row < std::size_t(rows) * kQuery; ++row) {
         const std::vector<double> x(q.begin() + std::ptrdiff_t(row * kD),
                                     q.begin() + std::ptrdiff_t((row + 1) * kD));
-        const auto y = test::hadamard128(x.data());
-        for (int d = 0; d < kD; ++d) { e.add(got[row * kD + std::size_t(d)], y[d] / 16.0); }
+        const auto y = width ? test::signed_hadamard(x.data(), width) : test::hadamard128(x.data());
+        for (int d = 0; d < kD; ++d) { e.add(got[row * kD + std::size_t(d)], y[d] / (width == 64 ? 8.0 : 16.0)); }
     }
-    report(e.rel() < 1e-6, "rotate_queries H q / 16, " + std::to_string(rows * kQuery) +
+    report(e.rel() < 1e-6, "rotate_queries width " + std::to_string(width) + ", " + std::to_string(rows * kQuery) +
                                " rows: rms " + num(e.rel()));
 }
 
@@ -377,10 +390,14 @@ void rotate_case(std::mt19937& rng) {
 // FP64.
 void attention_case(const char* name, KvCoding key, KvCoding value, bool rotated,
                     const std::vector<int>& positions, const std::vector<int>& sequences,
-                    int splits, std::mt19937& rng) {
+                    int splits, std::mt19937& rng, bool centered = false) {
     const int b     = int(positions.size());
     const int slots = *std::max_element(positions.begin(), positions.end()) + 1;
     Plane kp(key, 2, slots, rotated), vp(value, 2, slots);
+    if (centered) {
+        kp.enable_center(32);
+        vp.enable_center(64);
+    }
     (void)store(kp, 1.5f, 0, rng);
     (void)store(vp, 1.0f, 0, rng);
     const HostPlane kh(kp), vh(vp);
@@ -516,6 +533,14 @@ int main() {
             attention_case(name, key, value, rotated, {1200, 1201, 1202, 1203}, {0, 0, 0, 0}, 16,
                            rng);
         }
+        for (int width : {64, 128}) {
+            rotate_case(rng, width);
+            store_case("signed INT8", KvCoding::Int8G64, false, 8.0e-3, rng, width);
+        }
+        load_case("centered K", KvCoding::Fp8Row, rng, 32);
+        load_case("centered V", KvCoding::Fp8Row, rng, 64);
+        attention_case("centered", KvCoding::Fp8Row, KvCoding::Fp8Row, false,
+                       {31, 32, 63, 64, 128, 130}, {0, 0, 1, 1, 0, 1}, 4, rng, true);
         ring_refused();
         std::cout << (failures == 0 ? "OK" : "FAIL") << " Flint KV planes\n";
         return failures == 0 ? 0 : 1;

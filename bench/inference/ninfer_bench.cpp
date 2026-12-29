@@ -149,6 +149,7 @@ int main(int argc, char** argv) {
         engine_options.kv_capacity   = ninfer::KvCapacityPolicy::explicit_capacity(max_context);
         engine_options.prefill_chunk = options.prefill_chunk;
         engine_options.fast_prefill_kernel        = options.fast_prefill_kernel;
+        engine_options.kv_transforms = options.kv_transforms;
         engine_options.kv_cache      = options.kv_cache;
         engine_options.kv_cache_automatic = !options.kv_cache_explicit;
         engine_options.context_cache.enabled = false;
@@ -170,6 +171,7 @@ int main(int argc, char** argv) {
         env.expert_residency         = options.expert_residency;
         env.embedding_residency      = options.embedding_residency;
         env.fast_prefill_kernel      = options.fast_prefill_kernel;
+        env.kv_transforms = options.kv_transforms;
         env.kv_cache                 = options.kv_cache;
         env.speculative              = options.speculative;
         env.repetitions              = options.repetitions;

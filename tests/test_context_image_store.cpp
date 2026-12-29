@@ -1563,6 +1563,25 @@ int main() {
         std::cout << "SKIP: no usable CUDA device to pin host pages with\n";
         return 77;
     }
+    const auto image_name = [](ninfer::KvCacheStorage kv, ninfer::KvTransforms transforms) {
+        return ninfer::runtime::context_image_profile("family", std::array<unsigned, 1>{42},
+                                                     kv, transforms, 16, 512, "", true);
+    };
+    using Storage = ninfer::KvCacheStorage;
+    using Center = ninfer::KvCenter;
+    const auto plain = image_name(Storage::Int8Group64, {});
+    const auto h64 = image_name(Storage::Int8Group64, {.hadamard = 64});
+    const auto h128 = image_name(Storage::Int8Group64, {.hadamard = 128});
+    check(plain != h64 && plain != h128 && h64 != h128, "disk KV distinguishes INT8 bases");
+    for (auto x : {Center::Off, Center::Keys, Center::Values, Center::Both}) {
+        for (auto y : {Center::Off, Center::Keys, Center::Values, Center::Both}) {
+            if (x != y) {
+                check(image_name(Storage::Fp8E4M3Row256, {.center = x}) !=
+                      image_name(Storage::Fp8E4M3Row256, {.center = y}),
+                      "disk KV distinguishes centered FP8 planes");
+            }
+        }
+    }
     const auto root = scratch();
     try {
         check_message_checkpoint();

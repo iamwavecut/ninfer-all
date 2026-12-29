@@ -1,3 +1,4 @@
+#include "product/kv_transform_options.h"
 #include "serve/request_log.h"
 #include "product/logging/pretty_format.h"
 #include "product/reasoning_loop_options.h"
@@ -826,6 +827,8 @@ std::string format_server_start_json(
         {"fast_prefill_kernel", engine_options.fast_prefill_kernel},
         {"log_stats_interval_ms", options.log_stats_interval_ms},
         {"kv_cache", kv_cache_name(engine_options.kv_cache)},
+        {"kv_hadamard", engine_options.kv_transforms.hadamard},
+        {"kv_center", ninfer::product::kv_center_name(engine_options.kv_transforms.center)},
         {"vision", engine_options.enable_vision},
         {"cuda_graph", engine_options.cuda_graph_mode == ninfer::CudaGraphMode::On},
         {"lm_head_q4", engine_options.lm_head_q4},
