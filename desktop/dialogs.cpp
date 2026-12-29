@@ -1,0 +1,267 @@
+#include "window.h"
+#include <algorithm>
+#include <cmath>
+#include <memory>
+
+namespace desktop {
+#ifdef __linux__
+namespace {
+// SDL's X11 message box may fall back to drawing UTF-8 bytes as Latin-1.
+// Keep the system frame and render the contents with the launcher's fonts.
+constexpr float pad = 20, line = 23, gap = 9, button = 36;
+
+Strings wrap(const string& body, float width, float size, bool bold) {
+    Strings lines;
+    auto* start = body.c_str();
+    while (*start) {
+        const char *end = start, *split = nullptr;
+        while (*end && *end != '\n') {
+            auto* next = end;
+            SDL_StepUTF8(&next, nullptr);
+            if (end != start && textWidth(string(start, next), size, bold) > width) {
+                if (split) end = split;
+                break;
+            }
+            if (*end == ' ' || *end == '/' || *end == '\\') split = next;
+            end = next;
+        }
+        lines.emplace_back(start, end);
+        start = *end == '\n' ? end + 1 : end;
+    }
+    return lines;
+}
+
+struct ActionButton {
+    float x, y, w, h;
+    Strings lines;
+};
+
+struct Dialog {
+    const App& app;
+    float width, height, scale, area;
+    Strings lines, alert;
+    std::vector<ActionButton> buttons;
+    int offset = 0, focus = 0, over = -1, down = -1, rows;
+    bool warning;
+
+    Dialog(const App& owner, const string& body, const Strings& options, const string& caution)
+        : app(owner) {
+        auto display = SDL_GetDisplayForWindow(app.window);
+        SDL_Rect bounds{};
+        if (!SDL_GetDisplayUsableBounds(display, &bounds)) bounds = {0, 0, 1024, 768};
+        scale = SDL_GetWindowDisplayScale(app.window) / SDL_GetWindowPixelDensity(app.window);
+        if (!(scale > 0)) scale = 1;
+        width           = std::clamp(bounds.w / scale - 48, 300.f, 570.f);
+        float available = width - 2 * pad;
+        float total     = -gap;
+        for (auto& text : options) {
+            float w = std::max(98.f, std::ceil(textWidth(text, 13, true)) + 36);
+            total += w + gap;
+            buttons.push_back({0, 0, w, button, {text}});
+        }
+        float footer = button + 2 * pad;
+        if (total > available) {
+            footer = 2 * pad - gap;
+            for (auto& b : buttons) {
+                b.lines = wrap(b.lines.front(), available - 28, 13, true);
+                b.h += 18 * std::max(0, int(b.lines.size()) - 1);
+                b.x = pad;
+                b.w = available;
+                b.y = footer - pad + gap;
+                footer += b.h + gap;
+            }
+        } else {
+            float x = width - pad - total;
+            for (auto& b : buttons) {
+                b.x = x;
+                b.y = pad;
+                x += b.w + gap;
+            }
+        }
+        lines             = wrap(body, available - 44, 14, false);
+        alert             = wrap(caution, available - 44, 14, true);
+        float alertHeight = alert.size() * line;
+        float limit       = std::min(500.f, bounds.h / scale - 90) - alertHeight;
+        rows =
+            std::clamp(int((limit - 2 * pad - footer) / line), 1, std::max(1, int(lines.size())));
+        area   = rows * line + 2 * pad + alertHeight;
+        height = area + footer;
+        for (auto& b : buttons) b.y += area;
+        warning = options.size() == 1 || !alert.empty();
+    }
+
+    int hit(float x, float y) const {
+        for (int i = 0; i < int(buttons.size()); ++i) {
+            auto& b = buttons[i];
+            if (x >= b.x && y >= b.y && x < b.x + b.w && y < b.y + b.h) return i;
+        }
+        return -1;
+    }
+
+    int last() const { return std::max(0, int(lines.size()) - rows); }
+
+    void draw(Scene& s) const {
+        auto& p = app.p;
+        s.box(0, 0, width + 1, height + 1, p.panel);
+        s.icon(pad, pad + 1, warning ? CUI_ICON_TRIANGLE_ALERT : CUI_ICON_INFO,
+               warning ? p.warning : p.link, 19);
+        for (int i = 0; i < rows && offset + i < int(lines.size()); ++i) {
+            s.text(pad + 32, pad + 2 + i * line, width - 2 * pad - 32, lines[offset + i], p.text);
+        }
+        for (size_t i = 0; i < alert.size(); ++i) {
+            s.text(pad + 32, pad + 2 + (rows + i) * line, width - 2 * pad - 32, alert[i], p.warning,
+                   14, true);
+        }
+        if (last()) {
+            float track = rows * line;
+            float size  = std::max(14.f, track * rows / lines.size());
+            s.box(width - 10, pad + (track - size) * offset / last(), 4, size, p.muted, 2);
+        }
+        s.box(0, area, width + 1, height - area + 1, p.back);
+        for (int i = 0; i < int(buttons.size()); ++i) {
+            auto& b        = buttons[i];
+            bool highlight = focus == i;
+            Ink fill       = highlight ? p.accent : over == i ? p.tint : p.raised;
+            Ink ink        = highlight ? p.onAccent : over == i ? p.link : p.text;
+            float press    = (over == i && down == i) ? 1 : 0;
+            s.box(b.x, b.y + press, b.w, b.h - press, fill, 7);
+            float y = b.y + 10 + press;
+            for (auto& text : b.lines) {
+                float dx = std::max(4.f, (b.w - textWidth(text, 13, true)) / 2);
+                s.text(b.x + dx, y, b.w - dx - 2, text, ink, 13, true);
+                y += 18;
+            }
+        }
+    }
+
+    int run(SDL_Window* child, const string& body) {
+        Display display(child, false);
+        bool dirty      = true;
+        const int count = int(buttons.size());
+        for (;;) {
+            if (dirty) {
+                Scene s;
+                draw(s);
+                int pw = 0, ph = 0;
+                SDL_GetWindowSizeInPixels(child, &pw, &ph);
+                if (pw > 0 && ph > 0)
+                    dirty = !display.present(s, std::min(pw / width, ph / height));
+            }
+            SDL_Event e{};
+            if (!SDL_WaitEventTimeout(&e, dirty ? 32 : 250)) continue;
+            if (e.type == SDL_EVENT_QUIT) {
+                SDL_PushEvent(&e);
+                return 0;
+            }
+            if (e.type == app.fileEvent || e.type == SDL_EVENT_SYSTEM_THEME_CHANGED) {
+                pending.push_back(e);
+                continue;
+            }
+            if (SDL_GetWindowFromEvent(&e) != child) continue;
+            const int previous = over;
+            if (e.type != SDL_EVENT_MOUSE_MOTION) dirty = true;
+            if (e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED) return 0;
+            if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) down = over = -1;
+            if (e.type == SDL_EVENT_WINDOW_MOUSE_LEAVE) over = -1;
+            if (e.type == SDL_EVENT_KEY_DOWN) {
+                auto k = e.key.key;
+                if (k == SDLK_ESCAPE) return 0;
+                if (k == SDLK_PAGEDOWN) offset += rows;
+                if (k == SDLK_PAGEUP) offset -= rows;
+                if (k == SDLK_HOME) offset = 0;
+                if (k == SDLK_END) offset = last();
+                if (k == SDLK_C && (e.key.mod & SDL_KMOD_CTRL)) SDL_SetClipboardText(body.c_str());
+                if (k == SDLK_TAB || k == SDLK_LEFT || k == SDLK_RIGHT || k == SDLK_UP ||
+                    k == SDLK_DOWN) {
+                    bool back = k == SDLK_LEFT || k == SDLK_UP ||
+                                (k == SDLK_TAB && (e.key.mod & SDL_KMOD_SHIFT));
+                    focus     = (focus + count + (back ? -1 : 1)) % count;
+                }
+                if (!e.key.repeat && (k == SDLK_RETURN || k == SDLK_KP_ENTER || k == SDLK_SPACE))
+                    return focus;
+            } else if (e.type == SDL_EVENT_MOUSE_WHEEL) {
+                float delta = e.wheel.direction == SDL_MOUSEWHEEL_FLIPPED ? -e.wheel.y : e.wheel.y;
+                offset -= int(std::copysign(std::ceil(std::abs(delta * 3)), delta));
+            } else if (e.type == SDL_EVENT_MOUSE_MOTION ||
+                       ((e.type == SDL_EVENT_MOUSE_BUTTON_UP ||
+                         e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) &&
+                        e.button.button == SDL_BUTTON_LEFT)) {
+                bool motion = e.type == SDL_EVENT_MOUSE_MOTION;
+                int w = 0, h = 0;
+                if (!SDL_GetWindowSize(child, &w, &h) || w <= 0 || h <= 0) continue;
+                float zoom = std::min(w / width, h / height);
+                over       = hit((motion ? e.motion.x : e.button.x) / zoom,
+                                 (motion ? e.motion.y : e.button.y) / zoom);
+                if (previous != over) dirty = true;
+                if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) down = over;
+                if (e.type == SDL_EVENT_MOUSE_BUTTON_UP) {
+                    if (down >= 0 && down == over) return down;
+                    down = -1;
+                }
+            }
+            offset = std::clamp(offset, 0, last());
+        }
+    }
+
+    // The file picker transfers ownership of the path through the event queue.
+    // Deliver it after the decision, without dispatching parent actions recursively.
+    std::vector<SDL_Event> pending;
+
+    ~Dialog() {
+        for (auto& e : pending)
+            if (!SDL_PushEvent(&e) && e.type == app.fileEvent) SDL_free(e.user.data1);
+    }
+};
+} // namespace
+#endif
+
+int App::prompt(const string& title, const string& message, const Strings& buttons,
+                bool interrupts) {
+    auto caution = interrupts ? t("Активные запросы прервутся.") : string{};
+    auto body    = interrupts ? message + "\n" + caution : message;
+    dirty        = true;
+    dragging     = false;
+    pressed      = -1;
+#ifdef __linux__
+    try {
+        Dialog dialog(*this, message, buttons, caution);
+        std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> child(
+            SDL_CreateWindow(title.c_str(), int(std::ceil(dialog.width * dialog.scale)),
+                             int(std::ceil(dialog.height * dialog.scale)),
+                             SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN),
+            SDL_DestroyWindow);
+        if (child) {
+            if (!(SDL_GetWindowFlags(window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED))) {
+                SDL_SetWindowParent(child.get(), window);
+                SDL_SetWindowModal(child.get(), true);
+            }
+            if (SDL_ShowWindow(child.get())) return dialog.run(child.get(), body);
+        }
+    } catch (const std::exception& e) {
+        SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "%s", e.what());
+    }
+#endif
+    if (buttons.size() == 1) {
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title.c_str(), body.c_str(), window);
+        return 0;
+    }
+    std::vector<SDL_MessageBoxButtonData> actions;
+    for (auto& text : buttons) {
+        SDL_MessageBoxButtonData item{};
+        if (actions.empty()) item.flags = SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT;
+        item.buttonID = int(actions.size());
+        item.text     = text.c_str();
+        actions.push_back(item);
+    }
+    SDL_MessageBoxData box{SDL_MESSAGEBOX_WARNING, window,         title.c_str(), body.c_str(),
+                           int(actions.size()),    actions.data(), nullptr};
+    int id = 0;
+    return SDL_ShowMessageBox(&box, &id) ? id : 0;
+}
+
+void App::showError(const string& message) { prompt("NInfer-all", message, {t("Закрыть")}); }
+
+bool App::confirm(const string& title, const string& question, const string& yes, bool interrupts) {
+    return prompt(title, question, {t("Отмена"), yes}, interrupts) == 1;
+}
+} // namespace desktop

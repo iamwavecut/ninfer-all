@@ -85,8 +85,48 @@ int fixture(const Strings& args) {
     return server.listen("127.0.0.1", std::stoi(*++port)) ? 0 : 1;
 }
 
+#ifdef __linux__
+// Drive the real child window without depending on a particular window manager.
+void exercisePrompts(App& app) {
+    auto keys = [](void* data, SDL_Event* e) -> bool {
+        if (e->type != SDL_EVENT_WINDOW_SHOWN) return true;
+        auto& script = *static_cast<std::vector<SDL_Keycode>*>(data);
+        for (auto k : script) {
+            SDL_Event input{};
+            input.type         = SDL_EVENT_KEY_DOWN;
+            input.key.windowID = e->window.windowID;
+            input.key.key      = k;
+            SDL_PeepEvents(&input, 1, SDL_ADDEVENT, 0, 0);
+        }
+        script.clear();
+        return true;
+    };
+    SDL_Event file{};
+    file.type      = app.fileEvent;
+    file.user.code = 42;
+    require(SDL_PushEvent(&file), "Cannot queue picker event");
+    auto prompt = [&](std::vector<SDL_Keycode> script) {
+        string body;
+        for (int i = 0; i < 32; ++i) body += "Модели/Каталог/" + string(128, 'X') + ".ninfer\n";
+        require(SDL_AddEventWatch(keys, &script), SDL_GetError());
+        int id = app.prompt("NInfer-all", body,
+                            {app.t("Отмена"), app.t("Остановить сервер и выйти"),
+                             app.t("Свернуть в трей")}, true);
+        SDL_RemoveEventWatch(keys, &script);
+        return id;
+    };
+    require(prompt({SDLK_RETURN}) == 0, "Enter must not stop the server");
+    require(SDL_PeepEvents(&file, 1, SDL_GETEVENT, app.fileEvent, app.fileEvent) == 1 &&
+                file.user.code == 42,
+            "Prompt consumed picker result");
+    require(prompt({SDLK_PAGEDOWN, SDLK_END, SDLK_TAB, SDLK_ESCAPE}) == 0, "Prompt escape");
+    require(prompt({SDLK_RIGHT, SDLK_RETURN}) == 1, "Explicit stop choice");
+    require(prompt({SDLK_LEFT, SDLK_RETURN}) == 2, "Tray choice");
+}
+#endif
+
 // Interactive exercise. Decline the first update, then approve the remaining prompts.
-// The supplied archive contains this fixture as ninfer-serve, under a folder named "fixture".
+// The archive contains fixture/{ninfer-serve,help/,backends/,SHA256SUMS.txt}.
 void exerciseUpdates(App& app, const fs::path& archive, const std::function<void(string)>& shot) {
     auto root  = app.state.root;
     auto item  = app.catalog.item("qwen4-35b-a3b-ud-iq4_xs");
@@ -107,6 +147,10 @@ void exerciseUpdates(App& app, const fs::path& archive, const std::function<void
     auto package = root / "fixture";
     file_io(2, archive, utf8(root));
     verify_package(package);
+    // The restarted process can also be the old one after an unpack failure.
+    // Mark only the installed tree so a rollback cannot pass for activation.
+    auto marker = package / "previous-version";
+    require(fs::create_directory(marker), "Cannot mark previous version");
     app.state.server = package;
     app.version      = check_server(package);
     app.state.save();
@@ -141,7 +185,9 @@ void exerciseUpdates(App& app, const fs::path& archive, const std::function<void
                 "Lost launch or draft");
     };
     check();
-    require(app.server.instance() != restarted, "No server restart");
+    require(app.server.instance() != restarted && !fs::exists(marker) &&
+                fs::is_directory(package / "help") && fs::is_directory(package / "backends"),
+            "The new runtime did not replace the previous package");
     std::cout << "Apply a corrupt archive, then dismiss the error" << std::endl;
     atomic_write(incoming, "bad archive");
     app.prepareRuntime(incoming, package, false, "invalid");
@@ -884,6 +930,9 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         "Cannot draw scenario");
             };
             shot("running");
+#ifdef __linux__
+            exercisePrompts(app);
+#endif
             auto target = [&](const string& id) {
                 for (auto& item : app.targets)
                     if (item.id == id) return item;
