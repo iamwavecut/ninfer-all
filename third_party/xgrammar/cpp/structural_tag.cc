@@ -346,7 +346,7 @@ class StructuralTagParser {
   Result<GrammarFormat, ISTError> ParseGrammarFormat(const picojson::object& value);
   Result<RegexFormat, ISTError> ParseRegexFormat(const picojson::object& value);
   Result<SequenceFormat, ISTError> ParseSequenceFormat(const picojson::object& value);
-  Result<OrFormat, ISTError> ParseOrFormat(const picojson::object& value);
+  Result<Format, ISTError> ParseOrFormat(const picojson::object& value);
   /*! \brief ParseTagFormat with extra check for object and the type field. */
   Result<TagFormat, ISTError> ParseTagFormat(const picojson::value& value);
   Result<TagFormat, ISTError> ParseTagFormat(const picojson::object& value);
@@ -434,7 +434,7 @@ Result<Format, ISTError> StructuralTagParser::ParseFormat(const picojson::value&
     } else if (type == "sequence") {
       return Result<Format, ISTError>::Convert(ParseSequenceFormat(obj));
     } else if (type == "or") {
-      return Result<Format, ISTError>::Convert(ParseOrFormat(obj));
+      return ParseOrFormat(obj);
     } else if (type == "tag") {
       return Result<Format, ISTError>::Convert(ParseTagFormat(obj));
     } else if (type == "triggered_tags") {
@@ -696,7 +696,7 @@ Result<SequenceFormat, ISTError> StructuralTagParser::ParseSequenceFormat(
   return ResultOk<SequenceFormat>(std::move(elements));
 }
 
-Result<OrFormat, ISTError> StructuralTagParser::ParseOrFormat(const picojson::object& obj) {
+Result<Format, ISTError> StructuralTagParser::ParseOrFormat(const picojson::object& obj) {
   // elements is required.
   auto elements_it = obj.find("elements");
   if (elements_it == obj.end() || !elements_it->second.is<picojson::array>()) {
@@ -715,7 +715,42 @@ Result<OrFormat, ISTError> StructuralTagParser::ParseOrFormat(const picojson::ob
   if (elements.size() == 0) {
     return ResultErr<ISTError>("Or format must have at least one element");
   }
-  return ResultOk<OrFormat>(std::move(elements));
+  // NInfer: in free text followed by a choice of calls, the parser tries each possible
+  // opener at every byte. Keep one history entry for the common prefix until it matches.
+  auto leading_literal = [](Format& element) -> std::string* {
+    auto* seq = std::get_if<SequenceFormat>(&element);
+    if (!seq || seq->elements.empty()) return nullptr;
+    auto* literal = std::get_if<ConstStringFormat>(&seq->elements.front());
+    return literal ? &literal->value : nullptr;
+  };
+  auto* first = leading_literal(elements.front());
+  if (!first || elements.size() == 1) {
+    return ResultOk<Format>(OrFormat(std::move(elements)));
+  }
+  size_t common = first->size();
+  for (size_t i = 1; i < elements.size() && common; ++i) {
+    auto* text = leading_literal(elements[i]);
+    if (!text) {
+      common = 0;
+      break;
+    }
+    common = std::mismatch(first->begin(), first->begin() + common, text->begin(), text->end())
+                 .first - first->begin();
+  }
+  // Two different Unicode scalars can start with the same bytes.
+  while (common && common < first->size() &&
+         (static_cast<unsigned char>((*first)[common]) & 0xc0) == 0x80) {
+    --common;
+  }
+  if (!common) return ResultOk<Format>(OrFormat(std::move(elements)));
+  auto prefix = first->substr(0, common);
+  for (auto& element : elements) {
+    leading_literal(element)->erase(0, common);
+  }
+  std::vector<Format> factored;
+  factored.emplace_back(ConstStringFormat(std::move(prefix)));
+  factored.emplace_back(OrFormat(std::move(elements)));
+  return ResultOk<Format>(SequenceFormat(std::move(factored)));
 }
 
 Result<TagFormat, ISTError> StructuralTagParser::ParseTagFormat(const picojson::value& value) {

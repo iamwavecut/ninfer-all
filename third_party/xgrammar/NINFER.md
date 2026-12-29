@@ -92,3 +92,8 @@ String format supplement (`JSONFormatToRegexPattern`): `ipv4` and `ipv6` follow 
 zeros, every place of an IPv4 tail), a `uri`'s scheme may have digits, `uri-reference` includes the
 URIs themselves, and the labels of host names may be single or capital letters. Regressions of both
 supplements are in tests/text/test_structured_output.cpp.
+
+Structural tags (`cpp/structural_tag.cc`): when all alternatives start with a literal in a sequence,
+the parser moves their common UTF-8 prefix before the choice. While a request generates free text,
+the matcher can try the shared opener once per byte. Each alternative keeps its own argument grammar.
+`tests/text/test_structured_output.cpp` checks name prefixes, UTF-8 boundaries and speculative masks.

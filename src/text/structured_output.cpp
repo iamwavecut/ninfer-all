@@ -456,12 +456,16 @@ void GrammarState::fill_masks(std::span<std::uint32_t> masks,
     BadWordsFilter::State banned_at = impl_->banned_at;
     for (std::size_t col = 0; col <= drafts.size(); ++col) {
         if (matcher && matcher->IsTerminated()) break;
+        // No later column needs this state after the last draft.
+        if (col == drafts.size()) {
+            columns.push_back({std::move(matcher), std::move(strings), banned_at});
+            break;
+        }
         std::optional<xgrammar::GrammarMatcher> column;
         if (matcher) { column = matcher->Fork(); }
         columns.push_back({std::move(column),
                            strings ? std::make_unique<StringConstraintState>(*strings) : nullptr,
                            banned_at});
-        if (col == drafts.size()) break;
         const TokenId token = drafts[col];
         if (token < 0 || token >= impl_->vocab_size ||
             (impl_->banned_tokens && impl_->banned_tokens->banned(token)) ||
