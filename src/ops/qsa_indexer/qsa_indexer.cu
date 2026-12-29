@@ -908,38 +908,91 @@ __device__ __forceinline__ unsigned row_bound(const unsigned* __restrict__ keys,
 __device__ __forceinline__ void keep_part(const unsigned* __restrict__ keys, int blocks, int t,
                                           int x, unsigned bound, const SplitRows& rows,
                                           unsigned* cache, RadixSelectStorage& storage) {
-    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    constexpr int kWarps      = kThreads / 32;
+    constexpr int kWarpSteps  = kPartBlocks / kThreads; // 8 steps of 32 lanes per warp = 256 keys
+    static_assert(kPartBlocks == kWarps * kWarpSteps * 32);
+    const int tid    = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int lo     = x * kPartBlocks;
     const int length = min(blocks - lo, kPartBlocks);
-    for (int i = tid; i < length; i += kThreads) cache[i] = keys[lo + i];
-    if (tid == 0) { storage.remaining = 0; }
-    __syncthreads();
-    int reached = 0;
-    for (int base = warp * 32; base < length; base += kThreads) {
-        reached +=
-            __popc(__ballot_sync(0xffffffffu, base + lane < length && cache[base + lane] >= bound));
+    const int seg_lo = warp * (kWarpSteps * 32);
+
+    // Load each warp's contiguous 256-key segment once into registers and count keys >= bound.
+    unsigned local_keys[kWarpSteps];
+    unsigned take_mask = 0u;
+    int warp_reached   = 0;
+#pragma unroll
+    for (int s = 0; s < kWarpSteps; ++s) {
+        const int idx = seg_lo + s * 32 + lane;
+        const bool in = idx < length;
+        const unsigned val = in ? keys[lo + idx] : 0u;
+        local_keys[s]      = val;
+        const bool ok      = in && val >= bound;
+        if (ok) take_mask |= (1u << s);
+        warp_reached += __popc(__ballot_sync(0xffffffffu, ok));
     }
-    if (lane == 0 && reached > 0) { atomicAdd(&storage.remaining, reached); }
+    if (lane == 0) { storage.warp_counts[warp][0] = warp_reached; }
     __syncthreads();
-    int kept = storage.remaining;
+
+    int slot = 0, kept = 0;
+#pragma unroll
+    for (int w = 0; w < kWarps; ++w) {
+        const int c = storage.warp_counts[w][0];
+        if (w < warp) slot += c;
+        kept += c;
+    }
+
+    if (kept <= kTopBlocks) {
+        // Common fast path: emit directly from registers in increasing block order with 0 SMEM
+        // traffic and 2 barriers instead of 6.
+        if (tid == 0) {
+            const int at =
+                kept > 0 ? static_cast<int>(
+                               atomicAdd(&rows.state[2 * t + 1], static_cast<unsigned>(kept)))
+                         : 0;
+            int* place        = rows.part(t, x);
+            place[0]          = at;
+            place[1]          = kept;
+            storage.remaining = at;
+        }
+        __syncthreads();
+        const int at = storage.remaining;
+        if (kept == 0 || at + kept > rows.per_row) { return; }
+        unsigned* const row_keys = rows.keys(t) + at;
+        unsigned* const row_ids  = row_keys + rows.per_row;
+        const unsigned lower     = (1u << lane) - 1u;
+#pragma unroll
+        for (int s = 0; s < kWarpSteps; ++s) {
+            const bool take     = (take_mask & (1u << s)) != 0u;
+            const unsigned mask = __ballot_sync(0xffffffffu, take);
+            if (take) {
+                const int out_slot = slot + __popc(mask & lower);
+                row_keys[out_slot] = local_keys[s];
+                row_ids[out_slot]  = static_cast<unsigned>(lo + seg_lo + s * 32 + lane);
+            }
+            slot += __popc(mask);
+        }
+        return;
+    }
+
+    // Fallback when > 512 keys in this part reach `bound`: spill to cache and run exact radix top-512.
+#pragma unroll
+    for (int s = 0; s < kWarpSteps; ++s) {
+        const int idx = seg_lo + s * 32 + lane;
+        if (idx < length) cache[idx] = local_keys[s];
+    }
     __syncthreads();
     const auto key_at = [cache](int i, bool& valid) {
         valid = true;
         return cache[i];
     };
-    unsigned threshold = bound == 0 ? 0u : bound - 1u;
-    int keep_equal     = bound == 0 ? length : 0;
-    if (kept > kTopBlocks) {
-        kept = kTopBlocks;
-        radix_select_threshold<kThreads>(key_at, length, kTopBlocks, storage, threshold,
-                                         keep_equal);
-        __syncthreads();
-    }
+    unsigned threshold = 0;
+    int keep_equal     = 0;
+    kept               = kTopBlocks;
+    radix_select_threshold<kThreads>(key_at, length, kTopBlocks, storage, threshold, keep_equal);
+    __syncthreads();
     if (tid == 0) {
         const int at =
-            kept > 0
-                ? static_cast<int>(atomicAdd(&rows.state[2 * t + 1], static_cast<unsigned>(kept)))
-                : 0;
+            static_cast<int>(atomicAdd(&rows.state[2 * t + 1], static_cast<unsigned>(kept)));
         int* place        = rows.part(t, x);
         place[0]          = at;
         place[1]          = kept;
@@ -947,13 +1000,13 @@ __device__ __forceinline__ void keep_part(const unsigned* __restrict__ keys, int
     }
     __syncthreads();
     const int at = storage.remaining;
-    if (kept == 0 || at + kept > rows.per_row) { return; }
+    if (at + kept > rows.per_row) { return; }
     unsigned* const row_keys = rows.keys(t) + at;
     unsigned* const row_ids  = row_keys + rows.per_row;
     (void)radix_select_compact<kThreads>(key_at, length, threshold, keep_equal, storage,
-                                         [row_keys, row_ids, lo, cache](int i, int slot) {
-                                             row_keys[slot] = cache[i];
-                                             row_ids[slot]  = static_cast<unsigned>(lo + i);
+                                         [row_keys, row_ids, lo, cache](int i, int slot_) {
+                                             row_keys[slot_] = cache[i];
+                                             row_ids[slot_]  = static_cast<unsigned>(lo + i);
                                          });
 }
 
