@@ -70,8 +70,8 @@ class ArtifactBackupTest(unittest.TestCase):
     def test_universal_linux_archive_is_preserved(self):
         name = 'ninfer-linux-x64-cuda12.9-13.4-' + 'a' * 12
         (self.root / self.name).rename(self.root / name)
-        self.volume.rename(self.root / (name + '.tar.zst.001'))
-        volume = self.root / (name + '.tar.zst.001')
+        self.volume.rename(self.root / (name + '.tar.zst'))
+        volume = self.root / (name + '.tar.zst')
         manifest = self.root / ('SHA256SUMS-' + name + '.txt')
         manifest.write_text(f'{BACKUP.digest(volume)}  {volume.name}\n')
         api = Bucket()

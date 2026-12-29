@@ -24,7 +24,7 @@ mode = os.environ.get('MODE', '')
 published = mode.startswith('published')
 source = pathlib.Path(os.environ['GH_RELEASE']) if published else pathlib.Path('.')
 def files():
-    return sorted(p for p in source.iterdir() if '.7z.' in p.name or '.tar.zst.' in p.name or p.name.startswith('SHA256SUMS-'))
+    return sorted(p for p in source.iterdir() if p.name.endswith(('.7z', '.tar.zst')) or '.7z.' in p.name or '.tar.zst.' in p.name or p.name.startswith('SHA256SUMS-'))
 created_path = pathlib.Path(os.environ['GH_NOTES'] + '.created')
 tag = created_path.read_text() if created_path.exists() else os.environ.get('EXISTING_TAG', os.environ['NINFER_VERSION'])
 if '--notes-file' in args:
@@ -178,6 +178,23 @@ class NativePublicationTest(unittest.TestCase):
     def test_publication_requires_the_tag_the_binaries_report(self):
         del self.env['NINFER_VERSION']
         self.assertEqual(self.run_publish(success=False), [])
+
+    def test_single_file_names_and_mixed_layout_rejection(self):
+        for path in self.dist.glob('*.001'):
+            plain = path.with_suffix('')
+            path.rename(plain)
+            base = plain.name.removesuffix('.7z').removesuffix('.tar.zst')
+            manifest = self.dist / f'SHA256SUMS-{base}.txt'
+            manifest.write_text(manifest.read_text().replace(path.name, plain.name))
+        self.run_publish()
+        notes = self.notes.read_text()
+        self.assertIn('Single file', notes)
+        self.assertNotIn('.001', notes)
+        self.assertIn('tar --zstd -xf ninfer-linux-', notes)
+        self.assertIn('7z x ninfer-windows-', notes)
+        with manifest.open('a') as stream:
+            stream.write(f"{'0' * 64}  {plain.name}.002\n")
+        self.run_publish(success=False)
 
     def test_notes_list_every_package_and_its_actual_volumes(self):
         stem = f'ninfer-linux-x64-cuda12.9-13.4-{self.sha[:12]}'

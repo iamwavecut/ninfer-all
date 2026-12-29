@@ -7,7 +7,7 @@ import re
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
-from release_archive import extract_archive
+from release_archive import archive_name, extract_archive
 
 
 VARIANTS = {"12.9": ["60", "61", "70", "75", "80", "86", "89"],
@@ -25,7 +25,7 @@ def extract(source, destination, revision, cuda):
     volumes = []
     for index, line in enumerate(lines, 1):
         match = re.fullmatch(r"([0-9a-f]{64})  (.+)", line)
-        expected = f"{name}.tar.zst.{index:03d}"
+        expected = archive_name(f"{name}.tar.zst", index, len(lines), line.partition("  ")[2])
         if not match or match[2] != expected:
             raise ValueError("Invalid archive volume order or name")
         path = source / expected

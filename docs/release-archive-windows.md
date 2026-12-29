@@ -10,8 +10,8 @@ is the fuller guide. Links here are absolute on purpose: the archive ships no `d
 Check `BUILD-INFO.json` for the version (the release tag), exact source commit, CUDA version and
 device images.
 
-Download **all** `.7z.*` volumes for one package into the same directory. Use 7-Zip to extract
-`.7z.001`. The `cuda12.9-13.4` package contains both backends. Do not flatten or merge their subdirectories. The outer `SHA256SUMS-*.txt`
+Extract the `.7z` archive with 7-Zip. For a split archive, download all numbered volumes
+to one folder and open `.7z.001`. The `cuda12.9-13.4` package contains both backends. Do not flatten or merge their subdirectories. The outer `SHA256SUMS-*.txt`
 checks the downloaded volumes. The inner `SHA256SUMS.txt` checks the extracted files.
 
 ## Requirements

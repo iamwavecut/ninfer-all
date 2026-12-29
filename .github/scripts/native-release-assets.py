@@ -4,7 +4,12 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import sys
 import subprocess
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from release_archive import archive_name
 
 
 def inventory(manifests, read_manifest, volume_info):
@@ -18,8 +23,8 @@ def inventory(manifests, read_manifest, volume_info):
         stem = filename.removeprefix('SHA256SUMS-').removesuffix('.txt')
         extension = '7z' if stem.startswith('ninfer-windows-') else 'tar.zst'
         for index, line in enumerate(lines, 1):
-            name = f'{stem}.{extension}.{index:03d}'
             digest, _, part = line.partition('  ')
+            name = archive_name(f'{stem}.{extension}', index, len(lines), part)
             if part != name or not re.fullmatch('[0-9a-f]{64}', digest):
                 raise SystemExit(f'Invalid volume entry: {line}')
             size, checksum = volume_info(name)
@@ -68,7 +73,7 @@ def main():
         verify_published(json.loads(Path('assets.json').read_text()), *args.published, args.manifests)
     else:
         expected = inventory(args.manifests, lambda name: Path(name).read_bytes(), local_volume)
-        volumes = {p.name for pattern in ('*.7z.*', '*.tar.zst.*') for p in Path('.').glob(pattern)}
+        volumes = {p.name for pattern in ('*.7z', '*.7z.*', '*.tar.zst', '*.tar.zst.*') for p in Path('.').glob(pattern)}
         if volumes != expected.keys() - set(args.manifests):
             raise SystemExit('Archive volumes differ from the checksum manifests')
         Path('expected-assets.json').write_text(json.dumps(expected))

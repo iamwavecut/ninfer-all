@@ -62,7 +62,7 @@ class UniversalPackageTest(unittest.TestCase):
         info = json.loads((self.destination / 'BUILD-INFO.json').read_text())
         self.assertEqual(set(info['backends']), {'12.9', '13.4'})
         PACKAGE.archive(self.destination, 'linux-x64')
-        archive = self.destination.with_name(self.destination.name + '.tar.zst.001')
+        archive = self.destination.with_name(self.destination.name + '.tar.zst')
         with tarfile.open(fileobj=io.BytesIO(subprocess.check_output(['zstd', '-dc', archive]))) as tar:
             self.assertTrue(tar.getmember(self.destination.name + '/backends/cuda12/libninfer-runtime.so').isfile())
         manifest = self.destination.with_name(f'SHA256SUMS-{self.destination.name}.txt')

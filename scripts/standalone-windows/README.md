@@ -43,10 +43,10 @@ What it does:
 2. reads the installed version and flavor from `ninfer-install.json`, or asks for a flavor;
 3. compares the installed release tag with the latest release (or `-Version`) and asks before
    installing;
-4. downloads every `.7z.NNN` part of the flavor's package into `.staging\downloads` (resumable: an
+4. downloads the `.7z` archive or every numbered part of the flavor's package into `.staging\downloads` (resumable: an
    interrupted run continues where it stopped) and verifies each part's size and SHA-256 against the
    release's `SHA256SUMS-*.txt` (or GitHub's asset digest);
-5. extracts the first part with 7-Zip into `.staging\extract` and verifies the files against the
+5. extracts the archive or its first part with 7-Zip into `.staging\extract` and verifies the files against the
    package's internal `SHA256SUMS.txt`;
 6. renames the current `bin` aside and moves the new package into `bin` (restoring the old one if
    the move fails), records the new state, moves the `models` and `grafts` folders of the old `bin`

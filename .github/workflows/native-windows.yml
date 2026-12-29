@@ -321,6 +321,7 @@ jobs:
         with:
           name: native-windows-cuda-${{ inputs.cuda }}
           path: |
+            dist/*.7z
             dist/*.7z.*
             dist/SHA256SUMS-*.txt
           if-no-files-found: error

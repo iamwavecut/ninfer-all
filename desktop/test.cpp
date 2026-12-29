@@ -232,6 +232,17 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     require(newerRelease("ninfer-serve 2026-12-29.9+build", "2026-12-29.10") &&
                 !newerRelease("ninfer-serve 2026-12-29.11+build", "2026-12-29.9"),
             "Release ordering");
+    for (string extension : {".7z", ".tar.zst"}) {
+        auto file  = "ninfer-0123456789ab" + extension;
+        auto entry = string(64, 'a') + "  " + file;
+        require(archiveParts(file, entry + "\n").front().first == file &&
+                    archiveParts(file, entry + ".001\n").front().first == file + ".001" &&
+                    archiveParts(file, entry + ".001\n" + entry + ".002\n").size() == 2,
+                "Archive layout");
+        rejects([&] { archiveParts(file, entry + "\n" + entry + ".002"); });
+        rejects([&] { archiveParts(file, entry + ".002"); });
+        rejects([&] { archiveParts(file, entry + ".001\n" + entry); });
+    }
     Catalog catalog;
     require(!catalog.models.empty() && !catalog.routes.empty(), "Missing catalog");
     Inventory cards{13000,

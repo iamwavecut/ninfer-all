@@ -422,8 +422,8 @@ Set `NINFER_SERVER` to select another executable. Profiles and the measurements 
 [launcher profiles](https://iamwavecut.github.io/ninfer-all/docs/maintainer/launcher-profiles.html).
 
 Install `zstd` to package a Linux build.
-`scripts/package-release.sh` creates split Linux `tar.zst` volumes. `scripts/package-release.ps1`
-creates Windows 7-Zip volumes. Names contain the platform, CUDA minor version, architecture list
+`scripts/package-release.sh` creates Linux `.tar.zst` archives. `scripts/package-release.ps1`
+creates Windows 7-Zip archives. Only split archives have numbered suffixes. Names contain the platform, CUDA minor version, architecture list
 and source commit; `BUILD-INFO.json` records the version. `build.sh --package` and `build.ps1 -Package`
 run the packagers after a build. The Native release workflow builds Debian 13 and Windows packages
 with CUDA 12.9.2 and 13.4.3. See [cutting a release](https://iamwavecut.github.io/ninfer-all/docs/maintainer/release-process.html).

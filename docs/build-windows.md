@@ -292,12 +292,12 @@ with their original assets. See [release process](https://iamwavecut.github.io/n
 For a local build, `scripts\package-release.ps1` (or `.\scripts\build.ps1 -Package`) derives the
 Toolkit and device images from `CMakeCache.txt`. It requires `cuobjdump` in that Toolkit and `7z`
 on `PATH` and `NINFER_SHARED_RUNTIME=ON` in the build. It packages all six command EXEs, their runtime DLLs,
-licences and launchers into `.7z.001` volumes of at most 1900 MiB. Download every volume of one
-package into the same folder and extract the first with 7-Zip. Keep the backend subdirectories intact.
+licences and launchers in a `.7z` archive. Archives above 1900 MiB have numbered volumes.
+Download all volumes to one folder and open `.7z.001` with 7-Zip. Keep the backend subdirectories intact.
 
 `BUILD-INFO.json` records the version, source revision, source modifications, CUDA version and device
 images. Archive names use the platform, CUDA version, GPU architectures and 12-character source commit,
-for example `ninfer-windows-x64-cuda13.4-sm75-80-86-89-120a-0123456789ab.7z.001`.
+for example `ninfer-windows-x64-cuda13.4-sm75-80-86-89-120a-0123456789ab.7z`.
 
 The packager reads each device module's `SizeOfImage` and rejects one above
 `0x77000000`. Archive splitting only addresses GitHub's asset limit.

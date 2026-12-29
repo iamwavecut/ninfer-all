@@ -58,7 +58,7 @@ New-Item -ItemType Directory -Force -Path $DistRoot | Out-Null
 # Only replace this exact build's package, never another variant's assets.
 if (Test-Path -LiteralPath $ProductRoot) { Remove-Item -LiteralPath $ProductRoot -Recurse -Force }
 Get-ChildItem -LiteralPath $DistRoot -File | Where-Object {
-    $_.Name -eq (Split-Path -Leaf $ChecksumPath) -or $_.Name -match "^$([regex]::Escape($ProductName))\.7z\.\d+$"
+    $_.Name -eq (Split-Path -Leaf $ChecksumPath) -or $_.Name -match "^$([regex]::Escape($ProductName))\.7z(?:\.\d{3})?$"
 } | Remove-Item -Force
 New-Item -ItemType Directory -Path $ProductRoot | Out-Null
 foreach ($product in $Products) {
@@ -193,17 +193,21 @@ $innerHashes = Get-ChildItem -LiteralPath $ProductRoot -File -Recurse | Sort-Obj
     "$((Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant())  $([IO.Path]::GetRelativePath($ProductRoot, $_.FullName).Replace('\', '/'))"
 }
 [IO.File]::WriteAllText((Join-Path $ProductRoot 'SHA256SUMS.txt'), (($innerHashes -join "`n") + "`n"), [Text.ASCIIEncoding]::new())
-# Always use volumes. Every asset stays below GitHub's 2 GiB limit, even as the fatbins grow.
+# Limit each asset to 1900 MiB. Keep a plain .7z name for a single file.
 Write-Host "Creating archive: $ArchivePath"
 & $SevenZip a -t7z -mx=3 -bsp1 -v1900m $ArchivePath $ProductRoot
 if ($LASTEXITCODE -ne 0) { throw 'Archive creation failed' }
-Write-Host "Verifying archive: $ArchivePath.001"
-& $SevenZip t -bsp1 "$ArchivePath.001"
-if ($LASTEXITCODE -ne 0) { throw 'Archive verification failed' }
 $volumes = @(Get-ChildItem -LiteralPath $DistRoot -File | Where-Object {
     $_.Name -match "^$([regex]::Escape($ProductName))\.7z\.\d+$"
 } | Sort-Object Name)
 if ($volumes.Count -eq 0) { throw 'No archive volumes were created' }
+if ($volumes.Count -eq 1) {
+    Move-Item -LiteralPath $volumes[0].FullName -Destination $ArchivePath
+    $volumes = @(Get-Item -LiteralPath $ArchivePath)
+}
+Write-Host "Verifying archive: $($volumes[0].FullName)"
+& $SevenZip t -bsp1 $volumes[0].FullName
+if ($LASTEXITCODE -ne 0) { throw 'Archive verification failed' }
 $outerHashes = foreach ($volume in $volumes) {
     if ($volume.Length -ge 2GB) { throw "Release asset is too large: $($volume.Name)" }
     Write-Host "Hashing archive volume: $($volume.Name); bytes: $($volume.Length)"

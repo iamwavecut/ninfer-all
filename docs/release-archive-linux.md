@@ -8,13 +8,17 @@ tag), complete revision, compiler, build system and runtime requirements.
 
 ## Extract and verify
 
-Install `zstd` and GNU tar. Download every numbered volume and the matching `SHA256SUMS-*.txt` for one variant. For example,
+Install `zstd` and GNU tar. Download the archive (all numbered volumes for a split archive) and the matching `SHA256SUMS-*.txt` for one variant. For example,
 replace `<commit12>` below with the commit in the downloaded filenames:
 
 ```bash
 name='ninfer-linux-x64-cuda12.9-13.4-<commit12>'
 sha256sum -c "SHA256SUMS-$name.txt"
-cat "$name".tar.zst.[0-9][0-9][0-9] | tar --zstd -x
+if [ -f "$name.tar.zst" ]; then
+    tar --zstd -xf "$name.tar.zst"
+else
+    cat "$name".tar.zst.[0-9][0-9][0-9] | tar --zstd -x
+fi
 cd "$name"
 sha256sum -c SHA256SUMS.txt
 ```

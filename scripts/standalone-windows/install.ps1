@@ -73,17 +73,17 @@ $Flavors = [ordered]@{
     dual   = @{
         Label   = 'Dual CUDA 12.9 + 13.4'
         Hint    = 'Default. Both backends; picks CUDA 12 or 13 for the GPU and driver.'
-        Pattern = '^ninfer-windows-x64-cuda12\.\d+-13\.\d+-[0-9a-f]{7,40}\.7z\.(?<part>\d{3})$'
+        Pattern = '^ninfer-windows-x64-cuda12\.\d+-13\.\d+-[0-9a-f]{7,40}\.7z(?:\.\d{3})?$'
     }
     cuda12 = @{
         Label   = 'CUDA 12.9'
         Hint    = 'Smaller. Pascal/Volta (GTX 10, P40/P100, V100), or a driver that supports CUDA 12 but not CUDA 13.'
-        Pattern = '^ninfer-windows-x64-cuda12\.\d+-sm\d+a?(?:-\d+a?)*-[0-9a-f]{7,40}\.7z\.(?<part>\d{3})$'
+        Pattern = '^ninfer-windows-x64-cuda12\.\d+-sm\d+a?(?:-\d+a?)*-[0-9a-f]{7,40}\.7z(?:\.\d{3})?$'
     }
     cuda13 = @{
         Label   = 'CUDA 13.4'
         Hint    = 'Smaller. Blackwell/RTX 50, or a CUDA 13 driver on Turing to Ada.'
-        Pattern = '^ninfer-windows-x64-cuda13\.\d+-sm\d+a?(?:-\d+a?)*-[0-9a-f]{7,40}\.7z\.(?<part>\d{3})$'
+        Pattern = '^ninfer-windows-x64-cuda13\.\d+-sm\d+a?(?:-\d+a?)*-[0-9a-f]{7,40}\.7z(?:\.\d{3})?$'
     }
 }
 
@@ -238,13 +238,14 @@ function Resolve-Package($Release, [string]$FlavorKey) {
     if ($parts.Count -eq 0) {
         throw "Release $($Release.tag_name) has no '$($Flavors[$FlavorKey].Label)' Windows x64 package."
     }
-    $bases = @($parts | ForEach-Object { $_.name -replace '\.7z\.\d{3}$', '' } | Sort-Object -Unique)
+    $bases = @($parts | ForEach-Object { $_.name -replace '\.7z(?:\.\d{3})?$', '' } | Sort-Object -Unique)
     if ($bases.Count -ne 1) {
         throw "Release $($Release.tag_name) has several matching packages: $($bases -join ', ')"
     }
     $base = $bases[0]
-    $parts = @($parts | Sort-Object { [int](($_.name -split '\.')[-1]) })
+    $parts = @($parts | Sort-Object name)
     for ($i = 0; $i -lt $parts.Count; $i++) {
+        if ($parts.Count -eq 1 -and $parts[0].name -eq "$base.7z") { break }
         $expected = '{0}.7z.{1:D3}' -f $base, ($i + 1)
         if ($parts[$i].name -ne $expected) {
             throw "Release $($Release.tag_name) is missing archive part $expected."
@@ -507,7 +508,8 @@ Write-Step "Checking releases of $Repo"
 $release = Get-Release
 $package = Resolve-Package $release $selectedFlavor
 Write-Note "Release:   $($release.tag_name) (published $($release.published_at))"
-Write-Note ("Package:   {0} ({1} parts, {2})" -f $package.Base, $package.Parts.Count, (Format-Size $package.Total))
+$layout = if ($package.Parts.Count -eq 1) { 'single file' } else { "$($package.Parts.Count) parts" }
+Write-Note ("Package:   {0} ({1}, {2})" -f $package.Base, $layout, (Format-Size $package.Total))
 
 $cmp = $null
 if ($installedVersion) { $cmp = Compare-Tag $installedVersion $release.tag_name }

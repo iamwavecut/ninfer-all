@@ -5,8 +5,29 @@
 #include <regex>
 #include <chrono>
 #include <sstream>
+#include <iomanip>
 
 namespace desktop {
+std::vector<std::pair<string, string>> archiveParts(const string& filename,
+                                                    const string& manifest) {
+    std::istringstream input(manifest);
+    std::vector<std::pair<string, string>> parts;
+    string hash, file;
+    while (input >> hash) {
+        std::ostringstream numbered;
+        numbered << filename << "." << std::setw(3) << std::setfill('0') << parts.size() + 1;
+        require(
+            (input >> file) && hash.size() == 64 &&
+                hash.find_first_not_of("0123456789abcdef") == string::npos &&
+                ((parts.empty() && file == filename) ||
+                 (file == numbered.str() && (parts.empty() || parts.front().first != filename))),
+            "Missing or invalid archive volume");
+        parts.emplace_back(file, hash);
+    }
+    require(!parts.empty(), "Empty archive manifest");
+    return parts;
+}
+
 void Replacement::place(const fs::path& staged, const fs::path& dest) {
     require(staged.parent_path() == stage && fs::exists(staged) && !fs::is_symlink(staged),
             "Invalid staging path");

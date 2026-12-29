@@ -9,7 +9,7 @@ import re
 import shutil
 import subprocess
 
-from release_archive import extract_archive, write_archive
+from release_archive import archive_name, clear_archive, extract_archive, finish_volumes, write_archive
 
 VARIANTS = {'12.9': ['60', '61', '70', '75', '80', '86', '89'],
             '13.4': ['75', '80', '86', '89', '120a']}
@@ -27,8 +27,9 @@ def extract(source, destination, platform, cuda, revision):
     suffix = '7z' if platform == 'windows-x64' else 'tar.zst'
     manifest = source / f'SHA256SUMS-{name}.txt'
     volumes = []
-    for index, line in enumerate(manifest.read_text().splitlines(), 1):
-        expected = f'{name}.{suffix}.{index:03d}'
+    lines = manifest.read_text().splitlines()
+    for index, line in enumerate(lines, 1):
+        expected = archive_name(f'{name}.{suffix}', index, len(lines), line.partition('  ')[2])
         match = re.fullmatch(r'([a-f0-9]{64})  (.+)', line)
         if not match or match[2] != expected:
             raise ValueError('Invalid archive volume order or name')
@@ -121,9 +122,11 @@ def archive(root, platform):
     suffix = '7z' if platform == 'windows-x64' else 'tar.zst'
     prefix = root.parent / f'{root.name}.{suffix}'
     if suffix == '7z':
+        clear_archive(prefix)
         subprocess.run(['7z', 'a', '-t7z', '-mx=3', '-bsp1', '-v1900m', str(prefix), str(root)], check=True)
-        subprocess.run(['7z', 't', '-bsp1', f'{prefix}.001'], check=True)
-        volumes = sorted(root.parent.glob(f'{prefix.name}.[0-9]*'))
+        volumes = finish_volumes(prefix, sorted(root.parent.glob(f'{prefix.name}.[0-9][0-9][0-9]')))
+        if volumes:
+            subprocess.run(['7z', 't', '-bsp1', str(volumes[0])], check=True)
     else:
         volumes = write_archive(root)
     if not volumes or any(not 0 < p.stat().st_size < 2 * 1024**3 for p in volumes):

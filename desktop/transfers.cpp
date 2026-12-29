@@ -43,19 +43,18 @@ fs::path fetch(const Json& release, const fs::path& stage, Job& job) {
     require(base.starts_with(prefix) &&
                 std::regex_match(base.substr(prefix.size()), std::regex("[a-f0-9]{12}")),
             "Invalid release name");
-    std::istringstream hashes(request(urls.at(manifest)));
-    std::vector<std::pair<string, string>> parts;
-    string hash, file;
-    while (hashes >> hash >> file) {
-        std::ostringstream expected;
-        expected << base << suffix << "." << std::setw(3) << std::setfill('0') << parts.size() + 1;
-        require(file == expected.str() && hash.size() == 64, "Missing or invalid archive volume");
-        job.total += sizes.at(file);
-        parts.emplace_back(file, hash);
+    auto filename = base + suffix;
+    auto parts    = archiveParts(filename, request(urls.at(manifest)));
+    for (auto& [name, digest] : parts) job.total += sizes.at(name);
+    require(fs::space(stage).available / 3 > job.total, "Check free space and release volumes");
+    auto archive = stage / filename;
+    if (parts.size() == 1) {
+        auto& [name, digest] = parts.front();
+        if (job.cancel) throw std::runtime_error("Cancelled");
+        download(urls.at(name), archive, digest, sizes.at(name), job);
+        require(fs::file_size(archive) == sizes.at(name), "Wrong archive size");
+        return archive;
     }
-    require(!parts.empty() && fs::space(stage).available / 3 > job.total,
-            "Check free space and release volumes");
-    auto archive = stage / (base + suffix);
     std::ofstream output(archive, std::ios::binary);
     output.exceptions(std::ios::badbit | std::ios::failbit);
     for (auto& [name, digest] : parts) {

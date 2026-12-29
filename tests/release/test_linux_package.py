@@ -213,9 +213,9 @@ class LinuxPackageTest(unittest.TestCase):
     def test_archive_roundtrip_and_runtime_docker_context(self):
         PACKAGE.main()
         dist = self.repo / 'dist'
-        volume = next(dist.glob('*.tar.zst.001'))
+        volume = next(dist.glob('*.tar.zst'))
         self.assertNotIn('undefined', volume.name)
-        self.assertIn('-aaaaaaaaaaaa.tar.zst.001', volume.name)
+        self.assertIn('-aaaaaaaaaaaa.tar.zst', volume.name)
         manifest = next(dist.glob('SHA256SUMS-*.txt')).read_text()
         self.assertEqual(manifest, f'{hashlib.sha256(volume.read_bytes()).hexdigest()}  {volume.name}\n')
         with tarfile.open(fileobj=io.BytesIO(subprocess.check_output(['zstd', '-dc', volume]))) as archive:
