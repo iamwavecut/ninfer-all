@@ -463,8 +463,9 @@ void App::monitorView() {
     line(status, server.active() ? profileTitle(server.name) + "   ·   " + s.version : version,
          t("Журнал"), [this] { diagnosticsTab(Tab::Log); });
     if (!server.active()) return;
-    if (!s.error.empty()) {
-        if (visible(33)) scene.text(left + 4, y + 6, span - 8, s.error, p.warning, 13);
+    if (s.error) {
+        if (visible(33))
+            scene.text(left + 4, y + 6, span - 8, failureText(*s.error), p.warning, 13);
         y += 33;
     }
     auto bar = [&](string label, double count, double max, string reading, Ink color) {

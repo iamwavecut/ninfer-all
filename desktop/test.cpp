@@ -16,6 +16,17 @@ void rejects(auto f) {
     throw std::runtime_error("Expected failure");
 }
 
+void expectFailure(uint32_t code, auto run) {
+    try {
+        run();
+    } catch (const TransferError& e) {
+        require(e.code == code, "Expected transfer error " + std::to_string(code) + ", got " +
+                                    std::to_string(e.code) + " " + e.what());
+        return;
+    }
+    throw std::runtime_error("Expected transfer error " + std::to_string(code));
+}
+
 int fixture(const Strings& args) {
     if (args.at(0) == "--device") {
         if (args.size() > 3)
@@ -51,6 +62,14 @@ int fixture(const Strings& args) {
                 "Wrong component arguments");
     }
     httplib::Server server;
+#ifdef __linux__
+    // Match configure_http_server_socket for a restart after a response
+    // closed by the server. httplib enables only SO_REUSEPORT by default.
+    server.set_socket_options([](socket_t socket) {
+        httplib::default_socket_options(socket);
+        httplib::set_socket_opt(socket, SOL_SOCKET, SO_REUSEADDR, 1);
+    });
+#endif
     server.Get("/health", [](auto&, httplib::Response& out) {
         out.set_content(R"({"status":"ok","version":"fixture"})", "application/json");
     });
@@ -65,6 +84,20 @@ int fixture(const Strings& args) {
     });
     server.Get("/file", [](const httplib::Request&, httplib::Response& out) {
         out.set_content("abc", "application/octet-stream");
+    });
+    server.Get("/whole", [](const httplib::Request& req, httplib::Response& out) {
+        if (req.has_header("Range"))
+            out.status = 416;
+        else
+            out.set_content("abc", "application/octet-stream");
+    });
+    server.Get("/interrupted", [](const httplib::Request& req, httplib::Response& out) {
+        out.status = req.has_header("Range") ? 416 : 503;
+    });
+    server.Get("/busy", [](auto&, httplib::Response& out) { out.status = 429; });
+    server.Get("/slow", [](auto&, httplib::Response& out) {
+        SDL_Delay(1300);
+        out.set_content("late", "text/plain");
     });
     server.Get("/metrics", [](const httplib::Request&, httplib::Response& out) {
         out.set_content("ninfer:gpu_memory_used_bytes{device=\"0\"} "
@@ -486,6 +519,26 @@ void metadataTests(const fs::path& root, const string& catalog) {
     require(!broken.catalog && broken.errors.size() == 1 && broken.desktop && broken.server &&
                 broken.desktop->at("tag_name") == "desktop-" + tag,
             "Digest or independent channel failure");
+    require(broken.errors[0].channel == "catalog" &&
+                broken.errors[0].error.code == TransferError::Checksum,
+            "Incorrect manifest error");
+    auto unavailable = readMetadata(root, [](auto&, auto&) -> Response {
+        throw TransferError(TransferError::Dns, "test DNS detail");
+    });
+    require(unavailable.errors.size() == 1 && unavailable.errors[0].channel.empty() &&
+                unavailable.errors[0].error.code == TransferError::Dns,
+            "Lost index lookup failure");
+    auto busy = readMetadata(
+        root,
+        [&](const string& url, const string& etag) -> Response {
+            if (url.ends_with(updates.at("server").at("manifest").get<string>()))
+                throw TransferError(503, "test service detail");
+            return get(url, etag);
+        },
+        true);
+    require(!busy.server && busy.desktop && busy.errors.size() == 2 &&
+                busy.errors[1].channel == "server" && busy.errors[1].error.code == 503,
+            "Lost independent channel errors");
     auto offline = readMetadata(root);
     require(offline.catalog && offline.server && offline.desktop && offline.errors.empty(),
             "Lost verified cache");
@@ -909,7 +962,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         auto s = child.sample;
         require(s.healthy && s.running == 3 && s.capacity == 8 && s.waiting == 2 && s.queue == 16 &&
                     s.rate == 42.25,
-                "Load probe " + s.error + " " + child.log);
+                string("Load probe ") + (s.error ? s.error->what() : "") + " " + child.log);
         require(s.advertised == Strings{"POST /v1/responses"}, "Authenticated index");
         require(s.gpus.at("0").used == 1073741824 && s.gpus.at("0").total == 8589934592. &&
                     s.gpus.at("0").utilization == 37,
@@ -923,10 +976,39 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             Job job;
             download(endpoint(p.values) + "/file", stage / "out", digest, 3, job);
             require(job.bytes == 3 && fs::file_size(stage / "out") == 3, "Resume download");
+            const auto base    = endpoint(p.values);
+            const auto partial = dir / (".ninfer-" + digest + ".part");
+            atomic_write(partial, "x");
+            Job restart;
+            expectFailure(
+                404, [&] { download(base + "/missing", stage / "again", digest, 3, restart); });
+            require(fs::file_size(partial) == 1 && restart.bytes == 0,
+                    "HTTP error lost partial file");
+            expectFailure(
+                503, [&] { download(base + "/interrupted", stage / "again", digest, 3, restart); });
+            require(fs::file_size(partial) == 1 && restart.bytes == 0,
+                    "Rejected range and failed retry lost partial file");
+            download(base + "/whole", stage / "again", digest, 3, restart);
+            require(restart.bytes == 3 && fs::file_size(stage / "again") == 3,
+                    "Rejected range did not restart from byte zero");
+            expectFailure(TransferError::Checksum,
+                          [&] { file_io(1, stage / "again", digestText("xyz")); });
+            Job oversized;
+            expectFailure(TransferError::Size, [&] {
+                download(base + "/file", stage / "short", digestText("ab"), 2, oversized);
+            });
+            require(oversized.bytes <= 2 && !fs::exists(stage / "short"),
+                    "Download exceeded the expected size");
+            expectFailure(401, [&] { request(base + "/v1/load"); });
+            expectFailure(429, [&] { metadataRequest(base + "/busy", ""); });
+            expectFailure(TransferError::Timeout, [&] { request(base + "/slow"); });
         }
         require(child.name == "Local 1" && child.launch == p, "Launch snapshot");
         child.stop();
         require(!child.active(), "Child still alive");
+        if (!round)
+            expectFailure(TransferError::Connection,
+                          [&] { request(endpoint(p.values) + "/health"); });
         DataLock released(dir);
     }
     if (!shots.empty()) {
@@ -1377,6 +1459,31 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 app.state.daily = true;
                 app.nextCheck   = SDL_GetTicks() + 86400000;
                 shot("updates");
+                auto previous = app.catalog.catalogDigest;
+                Metadata blocked;
+                blocked.errors = {{"catalog", {TransferError::Dns, "private lookup detail"}},
+                                  {"server", {503, "private service detail"}}};
+                app.useMetadata(std::move(blocked));
+                require(previous == app.catalog.catalogDigest && app.release.is_object(),
+                        "Offline check lost the last catalog or release");
+                string russian = app.checkDetails();
+                for (string lang : {"ru", "en", "de", "fr", "es", "pt", "zh", "ja"}) {
+                    app.state.language = lang;
+                    app.theme();
+                    app.render(1020, 660);
+                    auto message = app.checkDetails();
+                    require(message.find("DNS") != string::npos &&
+                                message.find("HTTP 503") != string::npos &&
+                                message.find("private") == string::npos &&
+                                (lang == "ru" || message != russian),
+                            "Untranslated check failure");
+                    require(hasTarget(app.t("Повторить проверку")), "Missing retry action");
+                    if (lang == "ru" || lang == "zh") shot("offline-" + lang);
+                }
+                app.useMetadata({});
+                require(app.checkDetails().empty(), "Stale failure after refresh");
+                app.state.language = "ru";
+                app.theme();
                 auto localRow = app.catalog.item("qwen38-27b");
                 fs::remove(root / app.catalog.file(localRow));
                 localRow[5]    = 3;
@@ -1397,7 +1504,31 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 drain();
                 require(app.retry && !installed && !fs::exists(root / app.catalog.file(localRow)),
                         "Accepted damaged local file");
+                require(app.retry->error && app.retry->error->code == TransferError::Checksum,
+                        "Lost local checksum error");
                 shot("source");
+                auto failed       = *app.retry;
+                app.retry->source = App::Retry::Original;
+                app.retry->error.emplace(403, "private download detail");
+                for (string lang : {"ru", "en", "de", "fr", "es", "pt", "zh", "ja"}) {
+                    app.state.language = lang;
+                    app.theme();
+                    app.render(1020, 660);
+                    require(hasTarget(app.t("Скачать с Hugging Face")) &&
+                                hasTarget(app.t("Выбрать файл")) &&
+                                hasTarget(app.t("Отменить загрузку")) &&
+                                std::any_of(app.scene.strings.begin(), app.scene.strings.end(),
+                                            [&](const string& line) {
+                                                return line.find("HTTP 403 · " +
+                                                                 app.t("Доступ запрещён")) !=
+                                                       string::npos;
+                                            }),
+                            "Missing localized download recovery");
+                    if (lang == "ru" || lang == "ja") shot("blocked-" + lang);
+                }
+                app.retry          = std::move(failed);
+                app.state.language = "ru";
+                app.theme();
                 atomic_write(source, "abc");
                 app.chosen(6, utf8(source));
                 drain();
@@ -1423,7 +1554,8 @@ int main(int argc, char** argv) {
                 auto set = string(mode) == "offline"
                                ? readMetadata(root)
                                : readMetadata(root, metadataRequest, string(mode) == "force");
-                for (auto& error : set.errors) std::cerr << error << "\n";
+                for (auto& issue : set.errors)
+                    std::cerr << issue.channel << " " << issue.error.what() << "\n";
                 require(set.catalog && set.server && set.desktop && set.errors.empty(),
                         "Metadata unavailable");
                 std::cout << mode << " " << (set.unchanged ? "304" : "loaded") << " "

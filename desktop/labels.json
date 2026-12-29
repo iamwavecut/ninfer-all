@@ -3203,15 +3203,6 @@
     "检查失败",
     "確認に失敗しました"
   ],
-  "Повторить": [
-    "Retry",
-    "Erneut versuchen",
-    "Reintentar",
-    "Réessayer",
-    "Tentar novamente",
-    "重试",
-    "再試行"
-  ],
   "Выберите источник в разделе «Обновления»": [
     "Choose a source in Updates",
     "Quelle unter Updates auswählen",
@@ -3220,15 +3211,6 @@
     "Escolha a origem em Atualizações",
     "在更新中选择来源",
     "更新で入手先を選択してください"
-  ],
-  "Не удалось скачать файл": [
-    "Download failed",
-    "Download fehlgeschlagen",
-    "Descarga fallida",
-    "Échec du téléchargement",
-    "Falha no download",
-    "下载失败",
-    "ダウンロードに失敗しました"
   ],
   "Скачать с зеркала": [
     "Download from mirror",
@@ -3328,5 +3310,167 @@
     "Mostrar janela",
     "显示窗口",
     "ウィンドウを表示"
+  ],
+  "Требуется авторизация": [
+    "Authentication required",
+    "Anmeldung erforderlich",
+    "Se requiere autenticación",
+    "Authentification requise",
+    "Autenticação necessária",
+    "需要身份验证",
+    "認証が必要です"
+  ],
+  "Доступ запрещён": [
+    "Access denied",
+    "Zugriff verweigert",
+    "Acceso denegado",
+    "Accès refusé",
+    "Acesso negado",
+    "访问被拒绝",
+    "アクセスが拒否されました"
+  ],
+  "Ресурс не найден": [
+    "Resource not found",
+    "Ressource nicht gefunden",
+    "Recurso no encontrado",
+    "Ressource introuvable",
+    "Recurso não encontrado",
+    "找不到资源",
+    "リソースが見つかりません"
+  ],
+  "Слишком много запросов. Повторите позже.": [
+    "Too many requests. Try again later.",
+    "Zu viele Anfragen. Versuchen Sie es später erneut.",
+    "Demasiadas solicitudes. Inténtalo más tarde.",
+    "Trop de requêtes. Réessayez plus tard.",
+    "Muitas solicitações. Tente novamente mais tarde.",
+    "请求过多，请稍后重试。",
+    "リクエストが多すぎます。しばらくしてから再試行してください。"
+  ],
+  "Сервис недоступен. Повторите позже.": [
+    "Service unavailable. Try again later.",
+    "Dienst nicht verfügbar. Versuchen Sie es später erneut.",
+    "Servicio no disponible. Inténtalo más tarde.",
+    "Service indisponible. Réessayez plus tard.",
+    "Serviço indisponível. Tente novamente mais tarde.",
+    "服务不可用，请稍后重试。",
+    "サービスを利用できません。しばらくしてから再試行してください。"
+  ],
+  "Не удалось найти адрес через DNS. Проверьте сеть.": [
+    "DNS lookup failed. Check your connection.",
+    "DNS-Auflösung fehlgeschlagen. Prüfen Sie Ihre Verbindung.",
+    "Error de DNS. Comprueba la conexión.",
+    "Échec de la résolution DNS. Vérifiez la connexion.",
+    "Falha na consulta DNS. Verifique a conexão.",
+    "DNS 解析失败，请检查网络连接。",
+    "DNS でアドレスを解決できません。接続を確認してください。"
+  ],
+  "Время ожидания ответа истекло": [
+    "The server did not respond in time",
+    "Zeitüberschreitung beim Warten auf die Antwort",
+    "Se agotó el tiempo de espera",
+    "Délai de réponse dépassé",
+    "Tempo de resposta esgotado",
+    "等待响应超时",
+    "応答がタイムアウトしました"
+  ],
+  "Нет соединения с сервером": [
+    "Cannot connect to the server",
+    "Keine Verbindung zum Server",
+    "No se puede conectar con el servidor",
+    "Connexion au serveur impossible",
+    "Não foi possível conectar ao servidor",
+    "无法连接到服务器",
+    "サーバーに接続できません"
+  ],
+  "Не удалось установить защищённое соединение (TLS)": [
+    "Cannot establish a secure connection (TLS)",
+    "Sichere Verbindung fehlgeschlagen (TLS)",
+    "No se pudo establecer una conexión segura (TLS)",
+    "Impossible d’établir une connexion sécurisée (TLS)",
+    "Não foi possível estabelecer uma conexão segura (TLS)",
+    "无法建立安全连接 (TLS)",
+    "安全な接続を確立できません (TLS)"
+  ],
+  "Ошибка перенаправления": [
+    "Redirect failed",
+    "Weiterleitung fehlgeschlagen",
+    "Error de redirección",
+    "Échec de la redirection",
+    "Falha no redirecionamento",
+    "重定向失败",
+    "リダイレクトに失敗しました"
+  ],
+  "Не удалось записать файл. Проверьте папку и место на диске.": [
+    "Cannot write the file. Check the folder and free space.",
+    "Datei kann nicht geschrieben werden. Prüfen Sie Ordner und Speicherplatz.",
+    "No se pudo guardar el archivo. Comprueba la carpeta y el espacio disponible.",
+    "Écriture impossible. Vérifiez le dossier et l’espace disponible.",
+    "Não foi possível gravar o arquivo. Verifique a pasta e o espaço livre.",
+    "无法写入文件，请检查文件夹和可用空间。",
+    "ファイルを書き込めません。フォルダーと空き容量を確認してください。"
+  ],
+  "Проверьте доступ к файлу и папке": [
+    "Check file and folder permissions",
+    "Prüfen Sie die Zugriffsrechte für Datei und Ordner",
+    "Comprueba los permisos del archivo y de la carpeta",
+    "Vérifiez les droits d’accès au fichier et au dossier",
+    "Verifique as permissões do arquivo e da pasta",
+    "请检查文件和文件夹权限",
+    "ファイルとフォルダーのアクセス権を確認してください"
+  ],
+  "Не удалось проверить данные обновления": [
+    "Cannot verify update data",
+    "Aktualisierungsdaten konnten nicht geprüft werden",
+    "No se pudieron verificar los datos de actualización",
+    "Impossible de vérifier les données de mise à jour",
+    "Não foi possível verificar os dados da atualização",
+    "无法验证更新数据",
+    "更新データを検証できません"
+  ],
+  "Не удалось сохранить данные обновления на диске": [
+    "Cannot save update data to disk",
+    "Aktualisierungsdaten konnten nicht gespeichert werden",
+    "No se pudieron guardar los datos de actualización en el disco",
+    "Impossible d’enregistrer les données de mise à jour sur le disque",
+    "Não foi possível salvar os dados da atualização no disco",
+    "无法将更新数据保存到磁盘",
+    "更新データをディスクに保存できません"
+  ],
+  "Сервер вернул некорректный ответ": [
+    "Invalid server response",
+    "Ungültige Serverantwort",
+    "Respuesta del servidor no válida",
+    "Réponse du serveur incorrecte",
+    "Resposta inválida do servidor",
+    "服务器响应无效",
+    "サーバーの応答が正しくありません"
+  ],
+  "Повторить проверку": [
+    "Check again",
+    "Erneut prüfen",
+    "Volver a comprobar",
+    "Vérifier à nouveau",
+    "Verificar novamente",
+    "重新检查",
+    "再確認"
+  ],
+  "Скачать с Hugging Face": [
+    "Download from Hugging Face",
+    "Von Hugging Face laden",
+    "Descargar de Hugging Face",
+    "Télécharger depuis Hugging Face",
+    "Baixar do Hugging Face",
+    "从 Hugging Face 下载",
+    "Hugging Face から取得"
+  ],
+  "Другие источники": [
+    "Other sources",
+    "Andere Quellen",
+    "Otros orígenes",
+    "Autres sources",
+    "Outras fontes",
+    "其他来源",
+    "他の入手先"
   ]
 }

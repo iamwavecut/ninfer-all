@@ -4,6 +4,72 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration;
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+
+// The system resolver also reports lookup failures as plain I/O errors.
+// Identify those here, while they are distinguishable from socket failures.
+#[derive(Debug)]
+struct Lookup;
+
+impl Resolver for Lookup {
+    fn resolve(
+        &self,
+        uri: &ureq::http::Uri,
+        config: &ureq::config::Config,
+        timeout: NextTimeout,
+    ) -> std::result::Result<ResolvedSocketAddrs, ureq::Error> {
+        DefaultResolver::default()
+            .resolve(uri, config, timeout)
+            .map_err(|error| match error {
+                ureq::Error::Io(_) => ureq::Error::HostNotFound,
+                other => other,
+            })
+    }
+}
+
+// desktop_io returns zero on success, a TransferError code (process.h),
+// or the original HTTP status for 4xx/5xx.
+#[derive(Debug, Clone, Copy)]
+#[repr(u32)]
+enum Fault {
+    Other = 1,
+    Dns = 2,
+    Connection = 3,
+    Timeout = 4,
+    Tls = 5,
+    Redirect = 6,
+    Range = 7,
+    Write = 8,
+    Checksum = 9,
+    Response = 10,
+}
+
+impl std::fmt::Display for Fault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{self:?}")
+    }
+}
+impl std::error::Error for Fault {}
+
+fn code(error: &(dyn std::error::Error + 'static)) -> u32 {
+    use ureq::Error;
+    let fault = match error.downcast_ref::<Error>() {
+        Some(Error::StatusCode(status)) => return u32::from(*status),
+        Some(Error::HostNotFound) => Fault::Dns,
+        Some(Error::Timeout(_)) => Fault::Timeout,
+        Some(Error::Io(e)) if e.kind() == std::io::ErrorKind::TimedOut => Fault::Timeout,
+        Some(Error::Io(e)) if e.get_ref().is_some_and(|inner| inner.is::<rustls::Error>()) => {
+            Fault::Tls
+        }
+        Some(Error::Io(_) | Error::ConnectionFailed | Error::BodyStalled) => Fault::Connection,
+        Some(Error::Tls(_) | Error::Rustls(_) | Error::TlsRequired) => Fault::Tls,
+        Some(Error::RedirectFailed | Error::TooManyRedirects) => Fault::Redirect,
+        Some(_) => Fault::Response,
+        None => *error.downcast_ref::<Fault>().unwrap_or(&Fault::Other),
+    };
+    fault as u32
+}
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Callback = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> bool;
@@ -17,7 +83,7 @@ fn get(
     user: *mut c_void,
 ) -> Result<()> {
     let local = url.starts_with("http://");
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let config = ureq::Agent::config_builder()
         .proxy(None)
         .max_redirects(if local { 0 } else { 8 })
         .timeout_connect(Some(Duration::from_secs(if local { 1 } else { 10 })))
@@ -27,8 +93,9 @@ fn get(
             etag.map(|_| Duration::from_secs(12))
         })
         .timeout_per_read(Some(Duration::from_secs(20)))
-        .build()
-        .into();
+        .timeout_resolve(Some(Duration::from_secs(if local { 1 } else { 10 })))
+        .build();
+    let agent = ureq::Agent::with_parts(config, DefaultConnector::default(), Lookup);
     let mut request = agent.get(url).header("User-Agent", "NInfer-all desktop");
     if !key.is_empty() {
         if !local {
@@ -42,14 +109,17 @@ fn get(
     if let Some(tag) = etag.filter(|tag| !tag.is_empty()) {
         request = request.header("If-None-Match", tag);
     }
-    let mut response = request.call()?;
+    let mut response = match request.call() {
+        Err(ureq::Error::StatusCode(416)) if offset > 0 => return Err(Fault::Range.into()),
+        other => other?,
+    };
     if let Some(tag) = etag {
         // Empty output represents a conditional 304. Prefix 200 bodies with the returned ETag.
         if response.status().as_u16() == 304 && !tag.is_empty() {
             return Ok(());
         }
         if response.status().as_u16() != 200 {
-            return Err("Unexpected metadata response".into());
+            return Err(Fault::Response.into());
         }
         let header = response
             .headers()
@@ -58,7 +128,7 @@ fn get(
             .unwrap_or_default();
         let line = format!("{header}\n");
         if !unsafe { writer(user, line.as_ptr(), line.len()) } {
-            return Err("Metadata header too large".into());
+            return Err(Fault::Response.into());
         }
     }
     if offset > 0
@@ -70,20 +140,20 @@ fn get(
                 .unwrap_or_default()
                 .starts_with(&format!("bytes {offset}-")))
     {
-        return Err("Range unavailable".into());
+        return Err(Fault::Range.into());
     }
     if !response.status().is_success() {
-        return Err("unexpected redirect".into());
+        return Err(Fault::Redirect.into());
     }
     let mut body = response.body_mut().as_reader();
     let mut chunk = vec![0; 128 * 1024];
     loop {
-        let n = body.read(&mut chunk)?;
+        let n = body.read(&mut chunk).map_err(ureq::Error::from)?;
         if n == 0 {
             break;
         }
         if !unsafe { writer(user, chunk.as_ptr(), n) } {
-            return Err("Transfer stopped".into());
+            return Err(Fault::Write.into());
         }
     }
     Ok(())
@@ -117,7 +187,7 @@ pub unsafe extern "C" fn desktop_io(
     writer: Callback,
     user: *mut c_void,
     error: *mut u8,
-) -> bool {
+) -> u32 {
     let run = || -> Result<()> {
         let a = unsafe { CStr::from_ptr(first) }.to_str()?;
         let b = unsafe { CStr::from_ptr(second) }.to_str()?;
@@ -137,7 +207,7 @@ pub unsafe extern "C" fn desktop_io(
                 let mut file = File::open(a)?;
                 std::io::copy(&mut file, &mut hash)?;
                 if format!("{:x}", hash.finalize()) != b.to_ascii_lowercase() {
-                    return Err("SHA-256 mismatch".into());
+                    return Err(Fault::Checksum.into());
                 }
                 Ok(())
             }
@@ -153,7 +223,12 @@ pub unsafe extern "C" fn desktop_io(
         let mut buf = unsafe { std::slice::from_raw_parts_mut(error, 512) };
         let _ = write!(buf, "{e}");
         unsafe { *error.add(511) = 0 };
-        return false;
+        let status = code(e.as_ref());
+        // Only downloads write to disk. Other callbacks enforce a response size limit.
+        if status == Fault::Write as u32 && op != 4 {
+            return Fault::Response as u32;
+        }
+        return status;
     }
-    true
+    0
 }
