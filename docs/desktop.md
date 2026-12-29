@@ -60,6 +60,13 @@ requires a desktop with indicator support.
 5. The window close action offers to stop the server or keep it in the tray
    when a tray is available. The launcher requests a graceful stop before
    replacing a running server or a checkpoint it uses.
+6. You can download and check a server archive while the server runs.
+   The launcher waits for the server to exit before unpacking the archive.
+   Cancel the stop prompt to postpone the change. Open **Updates** to apply
+   or discard the staged files before you quit. When you apply the change,
+   check the current profile, client address and active requests in the prompt.
+   A restart uses the profile from the running process, including its unsaved
+   options. Edits you made after startup stay in the editor.
 
 The profile menu imports an INI or JSON launch configuration and exports INI.
 Use absolute paths. API keys and admin tokens are session values. Enter them

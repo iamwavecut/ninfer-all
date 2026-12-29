@@ -1492,5 +1492,95 @@
     "Rascunhos",
     "草稿",
     "ドラフト"
+  ],
+  "Скачать сервер": [
+    "Download server",
+    "Server herunterladen",
+    "Descargar servidor",
+    "Télécharger le serveur",
+    "Baixar servidor",
+    "下载服务器",
+    "サーバーをダウンロード"
+  ],
+  "Установка сервера": [
+    "Installing server",
+    "Serverinstallation",
+    "Instalando el servidor",
+    "Installation du serveur",
+    "Instalando o servidor",
+    "正在安装服务器",
+    "サーバーのインストール中"
+  ],
+  "Проверка файлов": [
+    "Checking files",
+    "Dateien werden geprüft",
+    "Comprobando archivos",
+    "Vérification des fichiers",
+    "Verificando arquivos",
+    "正在验证文件",
+    "ファイルを確認中"
+  ],
+  "Сначала примените или удалите готовое обновление.": [
+    "Apply or discard the pending update first.",
+    "Wende zuerst das ausstehende Update an oder verwirf es.",
+    "Aplica o descarta primero la actualización pendiente.",
+    "Appliquez ou abandonnez la mise à jour en attente.",
+    "Aplique ou descarte a atualização pendente primeiro.",
+    "请先应用或取消待处理的更新。",
+    "保留中の更新を先に適用または破棄してください。"
+  ],
+  "Состояние сервера изменилось. Повторите действие.": [
+    "Server state changed. Try again.",
+    "Serverstatus geändert. Erneut versuchen.",
+    "El estado del servidor cambió. Vuelve a intentarlo.",
+    "L’état du serveur a changé. Réessayez.",
+    "O estado do servidor mudou. Tente novamente.",
+    "服务器状态已改变，请重试。",
+    "サーバーの状態が変わりました。もう一度お試しください。"
+  ],
+  "Готово к установке": [
+    "Ready to install",
+    "Bereit zur Installation",
+    "Listo para instalar",
+    "Prêt à installer",
+    "Pronto para instalar",
+    "准备安装",
+    "インストールの準備完了"
+  ],
+  "Применить обновление": [
+    "Apply update",
+    "Update anwenden",
+    "Aplicar actualización",
+    "Appliquer la mise à jour",
+    "Aplicar atualização",
+    "应用更新",
+    "更新を適用"
+  ],
+  "Обновление отложено": [
+    "Update postponed",
+    "Update verschoben",
+    "Actualización aplazada",
+    "Mise à jour reportée",
+    "Atualização adiada",
+    "已推迟更新",
+    "更新を保留中"
+  ],
+  "При выходе подготовленные файлы будут удалены.": [
+    "The staged files will be removed when you quit.",
+    "Beim Beenden werden die vorbereiteten Dateien gelöscht.",
+    "Los archivos preparados se borrarán al salir.",
+    "Les fichiers préparés seront supprimés à la fermeture.",
+    "Os arquivos preparados serão removidos ao sair.",
+    "退出时将删除暂存的文件。",
+    "終了時に一時ファイルを削除します。"
+  ],
+  "Отменить обновление": [
+    "Discard update",
+    "Update verwerfen",
+    "Descartar actualización",
+    "Annuler la mise à jour",
+    "Descartar atualização",
+    "取消更新",
+    "更新を破棄"
   ]
 }
