@@ -677,6 +677,12 @@ public:
         drop_dead();
         read.pages = take_pages(read.bytes);
         if (read.pages.empty()) { return false; }
+        // The disk worker can overwrite a returned page while a queued copy still reads it.
+        // Fresh pages need no wait. One fence covers all pages returned so far.
+        if (returned_since_sync_ && sync_) {
+            sync_();
+            returned_since_sync_ = false;
+        }
         reading_.emplace(std::move(read));
         try {
             read_result_ = std::async(std::launch::async, [this] {
@@ -1308,6 +1314,7 @@ private:
             pages.emplace_back(page, [this](std::byte* returned) {
                 host_used_ -= kPageBytes;
                 free_pages_.push_back(returned);
+                returned_since_sync_ = true;
             });
         }
         refill_behind();
@@ -1956,6 +1963,7 @@ private:
     std::unique_ptr<Behind> behind_; // joined in the destructor, before any page goes
     std::vector<std::unique_ptr<HostPages>> chunks_;
     std::vector<std::byte*> free_pages_;
+    bool returned_since_sync_ = false;
     // Last, since their pages go back to the free ones: the pages of records not yet written
     // (record()), and the images.
     std::vector<std::shared_ptr<const std::vector<Page>>> lent_;
