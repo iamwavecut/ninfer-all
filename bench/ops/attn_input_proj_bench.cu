@@ -331,13 +331,14 @@ __global__ void fill_groupwise(std::uint8_t* low, std::uint8_t* high, std::uint1
     for (int i = 0; i < 32; ++i)
         low[group * 32 + i] = (group_code<Five>(group, 2 * i) & 15) |
                               ((group_code<Five>(group, 2 * i + 1) & 15) << 4);
-    if constexpr (Five)
+    if constexpr (Five) {
         for (int i = 0; i < 8; ++i) {
             unsigned byte = 0;
             for (int bit = 0; bit < 8; ++bit)
                 byte |= (group_code<Five>(group, i * 8 + bit) >> 4) << bit;
             high[group * 8 + i] = byte;
         }
+    }
     scales[group] = 0x3000U + (mix_bits(group + 1345U) & 1023U);
 }
 
