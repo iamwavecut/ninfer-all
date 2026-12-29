@@ -17,22 +17,15 @@ DeviceReadback::DeviceReadback(const DeviceContext& device, RankStreams streams,
     threads_.reserve(threads);
     try {
         for (std::size_t i = 0; i < threads; ++i) {
-            threads_.emplace_back([this] { work(); });
+            threads_.start([this] { work(); });
         }
     } catch (const std::system_error&) {
         // With fewer threads the rest take more pieces.
-        if (threads_.empty()) { throw; }
+        if (threads_.size() == 0) { throw; }
     }
 }
 
-DeviceReadback::~DeviceReadback() {
-    {
-        std::scoped_lock lock(mutex_);
-        closing_ = true;
-    }
-    jobs_changed_.notify_all();
-    for (std::thread& thread : threads_) { thread.join(); }
-}
+DeviceReadback::~DeviceReadback() = default;
 
 DeviceReadback::Piece& DeviceReadback::take_piece() {
     {

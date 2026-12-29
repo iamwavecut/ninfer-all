@@ -1,12 +1,12 @@
 #include "core/host_worker_pool.h"
 
+#include "core/worker_group.h"
+
 #include <condition_variable>
 #include <deque>
 #include <mutex>
 #include <stdexcept>
-#include <thread>
 #include <utility>
-#include <vector>
 
 namespace ninfer {
 
@@ -20,32 +20,8 @@ struct HostWorkerPool::Impl {
             throw std::invalid_argument("host worker queue capacity must be nonzero");
         }
         workers.reserve(threads_count);
-        try {
-            for (std::uint32_t index = 0; index < threads_count; ++index) {
-                workers.emplace_back([this] { worker_loop(); });
-            }
-        } catch (...) {
-            {
-                std::lock_guard lock(mutex);
-                stopping = true;
-            }
-            work_available.notify_all();
-            for (std::thread& worker : workers) {
-                if (worker.joinable()) { worker.join(); }
-            }
-            throw;
-        }
-    }
-
-    ~Impl() {
-        {
-            std::lock_guard lock(mutex);
-            stopping = true;
-        }
-        work_available.notify_all();
-        queue_space.notify_all();
-        for (std::thread& worker : workers) {
-            if (worker.joinable()) { worker.join(); }
+        for (std::uint32_t index = 0; index < threads_count; ++index) {
+            workers.start([this] { worker_loop(); });
         }
     }
 
@@ -82,9 +58,9 @@ struct HostWorkerPool::Impl {
     std::condition_variable work_available;
     std::condition_variable queue_space;
     std::deque<std::function<void()>> queue;
-    std::vector<std::thread> workers;
     std::size_t active = 0;
     bool stopping      = false;
+    WorkerGroup<> workers{mutex, stopping, work_available, &queue_space};
 };
 
 HostWorkerPool::HostWorkerPool(std::uint32_t threads, std::size_t queue_capacity)

@@ -3,6 +3,7 @@
 
 #include "core/device_launch.h"
 
+#include <optional>
 #include <stdexcept>
 #include <utility>
 
@@ -15,7 +16,7 @@ RankTeam::RankTeam(const DeviceContext& context, const TensorParallelExchangeOpt
     if (ranks < 2) { throw std::invalid_argument("a rank team needs two ranks or more"); }
     for (std::size_t r = 0; r < ranks; ++r) { streams_.push_back(context.rank(r).stream); }
     exchange_ = std::make_unique<TensorParallelExchange>(context, exchange);
-    for (auto& kind : marks_) {
+    for (auto& kind : events_.marks) {
         kind.resize(ranks);
         for (std::size_t r = 0; r < ranks; ++r) {
             const RankBinding bind(context, r);
@@ -31,33 +32,51 @@ RankTeam::RankTeam(const DeviceContext& context, const TensorParallelExchangeOpt
     for (std::size_t r = 1; gather_bytes != 0 && r < ranks; ++r) {
         gather_links_.emplace_back(context, r, 0, StageLinkOptions{.slot_bytes = gather_bytes});
     }
+    // Rank zero is the caller. Count binding as the team's first job so that a
+    // worker's CUDA startup failure reaches the constructor before any dispatch.
+    done_ = 1;
+    threads_.reserve(ranks - 1);
     for (std::size_t r = 1; r < ranks; ++r) {
-        threads_.emplace_back([this, r, profiles = ops::DeviceRouteScope::capture()] {
-            ops::DeviceRouteScope routes(profiles);
+        threads_.start([this, r, profiles = ops::DeviceRouteScope::capture()] {
+            std::optional<ops::DeviceRouteScope> routes;
+            std::optional<RankBinding> bind;
+            try {
+                routes.emplace(profiles);
+                bind.emplace(context_, r);
+            } catch (...) {
+                finish(std::current_exception());
+                return;
+            }
+            finish(nullptr);
             work_loop(r);
         });
     }
+    std::unique_lock lock(mutex_);
+    finished_.wait(lock, [&] { return done_ == ranks; });
+    if (error_) { std::rethrow_exception(error_); }
 }
 
-RankTeam::~RankTeam() {
-    {
-        const std::lock_guard lock(mutex_);
-        stop_ = true;
-    }
-    jobs_.notify_all();
-    for (std::thread& thread : threads_) { thread.join(); }
-    for (auto& kind : marks_) {
-        for (std::size_t r = 0; r < kind.size(); ++r) {
-            const RankBinding bind(context_, r);
+RankTeam::~RankTeam() = default;
+
+RankTeam::Events::~Events() {
+    for (std::size_t r = 0; r < context.size(); ++r) {
+        if (marks.front().size() <= r) { break; }
+        std::optional<RankBinding> bind;
+        try {
+            bind.emplace(context, r);
+        } catch (...) {
+            // A failed CUDA context must not replace the original startup error.
+        }
+        for (auto& kind : marks) {
+            if (kind.size() <= r) { break; }
             for (cudaEvent_t event : kind[r]) {
-                if (event != nullptr) { cudaEventDestroy(event); }
+                if (event != nullptr) { (void)cudaEventDestroy(event); }
             }
         }
     }
 }
 
 void RankTeam::work_loop(std::size_t rank) {
-    const RankBinding bind(context_, rank);
     std::uint64_t seen = 0;
     for (;;) {
         const std::function<void(std::size_t)>* work = nullptr;
@@ -237,7 +256,7 @@ void RankTeam::take_back(std::size_t rank, std::size_t index) {
 void RankTeam::broadcast(std::size_t rank, void* buffer, std::size_t bytes) {
     const std::size_t copy = broadcasts_ % 2;
     pending_[rank]         = buffer;
-    auto& marks            = marks_[kBroadcast];
+    auto& marks            = events_.marks[kBroadcast];
     if (rank == 0) { CUDA_CHECK(cudaEventRecord(marks[0][copy], stream(0))); }
     meet(rank, [&] { ++broadcasts_; });
     if (rank != 0) {
@@ -272,7 +291,7 @@ void RankTeam::gather(std::size_t rank, const void* part, std::size_t bytes,
 
 void RankTeam::fork(std::size_t rank) {
     const std::size_t copy = forks_ % 2;
-    auto& marks            = marks_[kFork];
+    auto& marks            = events_.marks[kFork];
     if (rank == 0) { CUDA_CHECK(cudaEventRecord(marks[0][copy], stream(0))); }
     meet(rank, [&] { ++forks_; });
     if (rank != 0) { CUDA_CHECK(cudaStreamWaitEvent(stream(rank), marks[0][copy], 0)); }
@@ -280,7 +299,7 @@ void RankTeam::fork(std::size_t rank) {
 
 void RankTeam::join(std::size_t rank) {
     const std::size_t copy = joins_ % 2;
-    auto& marks            = marks_[kJoin];
+    auto& marks            = events_.marks[kJoin];
     if (rank != 0) { CUDA_CHECK(cudaEventRecord(marks[rank][copy], stream(rank))); }
     meet(rank, [&] { ++joins_; });
     if (rank == 0) {
@@ -292,7 +311,7 @@ void RankTeam::join(std::size_t rank) {
 
 void RankTeam::serial_join() {
     const std::size_t copy = serials_++ % 2;
-    auto& marks            = marks_[kSerial];
+    auto& marks            = events_.marks[kSerial];
     for (std::size_t r = 1; r < ranks(); ++r) {
         const RankBinding bind(context_, r);
         CUDA_CHECK(cudaEventRecord(marks[r][copy], stream(r)));

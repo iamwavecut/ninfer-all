@@ -1,5 +1,7 @@
 #include "models/qwen3_5/execution/vision_cpu.h"
 
+#include "core/worker_group.h"
+
 #include <algorithm>
 #include <bit>
 #include <chrono>
@@ -46,17 +48,8 @@ public:
     explicit Team(unsigned threads) : size_(std::max(1U, threads)) {
         workers_.reserve(size_ - 1);
         for (unsigned index = 1; index < size_; ++index) {
-            workers_.emplace_back([this, index] { serve(index); });
+            workers_.start([this, index] { serve(index); });
         }
-    }
-
-    ~Team() {
-        {
-            const std::lock_guard lock(mutex_);
-            stopping_ = true;
-        }
-        wake_.notify_all();
-        for (std::thread& worker : workers_) { worker.join(); }
     }
 
     Team(const Team&)            = delete;
@@ -114,7 +107,6 @@ private:
     }
 
     unsigned size_ = 1;
-    std::vector<std::thread> workers_;
     std::mutex mutex_;
     std::condition_variable wake_;
     std::condition_variable done_;
@@ -123,6 +115,7 @@ private:
     unsigned active_          = 0;
     unsigned remaining_       = 0;
     bool stopping_            = false;
+    WorkerGroup<> workers_{mutex_, stopping_, wake_};
 };
 
 // Activations are feature-major: row r holds feature r across every token, so each op below

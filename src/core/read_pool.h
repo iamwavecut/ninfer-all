@@ -8,13 +8,14 @@
 // read along while widen(true) holds: a drive wants more requests than copies from RAM do. The
 // threads keep to the CPUs `cpus`, where given.
 
+#include "core/worker_group.h"
+
 #include <condition_variable>
 #include <cstddef>
 #include <deque>
 #include <exception>
 #include <functional>
 #include <mutex>
-#include <thread>
 #include <vector>
 
 namespace ninfer {
@@ -56,10 +57,10 @@ private:
     std::condition_variable ready_, more_, done_; // more_: the extra threads' ready_
     std::deque<Batch> batches_; // a batch keeps its address while others come and go
     bool stop_ = false, wide_ = false;
-    std::vector<std::thread> workers_;
     std::size_t threads_; // of the workers, those that are not extra
     const char* name_;
     std::size_t most_;
+    WorkerGroup<> workers_{mutex_, stop_, ready_, &more_};
 };
 
 } // namespace ninfer

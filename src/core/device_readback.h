@@ -8,6 +8,7 @@
 
 #include "core/device.h"
 #include "core/pinned_memory.h"
+#include "core/worker_group.h"
 
 #include <condition_variable>
 #include <cstddef>
@@ -17,7 +18,6 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <thread>
 #include <vector>
 
 namespace ninfer {
@@ -83,7 +83,7 @@ private:
     std::size_t unfinished_ = 0;
     bool closing_           = false;
     std::exception_ptr failure_;
-    std::vector<std::thread> threads_;
+    WorkerGroup<> threads_{mutex_, closing_, jobs_changed_};
 };
 
 } // namespace ninfer

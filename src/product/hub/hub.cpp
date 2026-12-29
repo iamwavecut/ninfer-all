@@ -521,9 +521,19 @@ void download(const Reference& reference, const std::string& commit, const std::
         throw std::runtime_error("cannot start a SHA-256 hash");
     }
 
+    std::vector<std::jthread> workers;
+    // Cancel in-flight pieces before the worker vector joins on a partial launch.
+    struct Cancel {
+        std::atomic<bool>& stopped;
+        psa_hash_operation_t& hash;
+        ~Cancel() {
+            stopped = true;
+            psa_hash_abort(&hash);
+        }
+    } cancel{stopped, hash};
+
     report("downloading " + reference.repository + ":" + file + " (" + gigabytes(remote.size) +
            (resumed != 0 ? ", " + gigabytes(resumed) + " from an earlier attempt" : "") + ")");
-    std::vector<std::thread> workers;
     const auto connections = static_cast<unsigned>(std::min<std::uint64_t>(kConnections, count));
     for (unsigned c = 0; c < connections; ++c) { workers.emplace_back(worker); }
 
@@ -573,10 +583,9 @@ void download(const Reference& reference, const std::string& commit, const std::
             break;
         }
     }
-    for (std::thread& thread : workers) { thread.join(); }
+    for (auto& thread : workers) { thread.join(); }
     log.close();
     if (!failure.empty()) {
-        psa_hash_abort(&hash);
         throw std::runtime_error("download stopped (run again to resume): " + failure);
     }
     if (remote.sha256) {

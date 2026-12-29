@@ -12,6 +12,7 @@
 
 #include "core/direct_storage_reader.h"
 #include "core/disk_kv_store.h"
+#include "core/worker_group.h"
 
 #include <atomic>
 #include <chrono>
@@ -23,7 +24,6 @@
 #include <mutex>
 #include <span>
 #include <string>
-#include <thread>
 #include <vector>
 
 namespace ninfer {
@@ -174,7 +174,7 @@ private:
     std::deque<Job> queue_;
     std::size_t in_flight_ = 0;
     bool quit_             = false;
-    std::vector<std::thread> workers_;
+    WorkerGroup<> workers_{queue_mutex_, quit_, queue_cv_};
 };
 
 } // namespace ninfer
