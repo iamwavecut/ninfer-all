@@ -197,23 +197,33 @@ __device__ __forceinline__ float* history_slot(const History& h, int sequence, i
 
 // ---- Norms and depth mixes ----------------------------------------------------------------------
 
+template <bool Add>
 __global__ void __launch_bounds__(kRowBlock)
-    rms_norm_kernel(const float* __restrict__ x, const float* __restrict__ w, int hidden, float eps,
-                    __nv_bfloat16* __restrict__ out, Q8Rows q8, float* f32) {
+    rms_norm_kernel(const float* x, const float* __restrict__ w, int hidden, float eps,
+                    __nv_bfloat16* __restrict__ out, Q8Rows q8, float* f32, float* residual,
+                    int first, int count) {
     ninfer::pdl::arch_enter_glue();
     const int q = hidden >> 2, i = threadIdx.x;
     const std::int64_t row = std::int64_t(blockIdx.x) * hidden;
     const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    const float4 v    = i < q ? ld4(x + row, i) : zero;
+    float4 v = i < q ? ld4(x + row, i) : zero;
+    if constexpr (Add) {
+        if (i < q) {
+            v = add4(ld4(residual + row, i), v);
+            reinterpret_cast<float4*>(residual + row)[i] = v;
+        }
+    }
     const float4 wv   = i < q && w != nullptr ? ld4(w, i) : make_float4(1.0f, 1.0f, 1.0f, 1.0f);
     const float inv   = rsqrtf(block_sum(dot4(v, v)) / float(hidden) + eps);
     float4 y          = zero;
+    const int t = int(blockIdx.x) - first;
+    const bool pack = t >= 0 && t < count;
     if (i < q) {
         y = mul4(scale4(v, inv), wv);
-        if (out != nullptr) { store_bf16x4(out + row + 4 * i, y); }
+        if (pack && out != nullptr) { store_bf16x4(out + std::int64_t(t) * hidden + 4 * i, y); }
         if (f32 != nullptr) { reinterpret_cast<float4*>(f32 + row)[i] = y; }
     }
-    if (q8.qs != nullptr) { store_q8x4(q8, hidden, blockIdx.x, i, y, i < q); }
+    if (pack && q8.qs != nullptr) { store_q8x4(q8, hidden, t, i, y, i < q); }
 }
 
 // The outputs of one query's normalized row.
@@ -2893,13 +2903,19 @@ __global__ void spark_rotate_kernel(SparkRotateArgs a) {
     a.v_cache[at] = __float2half(row[(a.heads + h) * kD + d]);
 }
 
-__global__ void add_rows_kernel(float* h, const float* y, std::int64_t y_stride, int hidden,
-                                std::int64_t n) {
+constexpr int kSparkRank = 256;
+
+__global__ void spark_prepare_kernel(float* masks, const float* embedding, int hidden,
+                                     float* state, std::int32_t* prev, const std::int32_t* anchor) {
     ninfer::pdl::arch_enter_glue();
-    const std::int64_t at = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (at >= n) { return; }
-    const std::int64_t t = at / hidden, c = at % hidden;
-    h[at] += y[t * y_stride + c];
+    const int i = int(threadIdx.x);
+    if (blockIdx.x == 0) {
+        if (i < kSparkRank) { state[i] = 0.0f; }
+        if (i == 0) { *prev = *anchor; }
+    }
+    for (int c = i; c < hidden / 4; c += blockDim.x) {
+        reinterpret_cast<float4*>(masks + std::int64_t(blockIdx.x) * hidden)[c] = ld4(embedding, c);
+    }
 }
 
 __global__ void silu_mul_kernel(const float* gu, int width, std::int64_t n, __nv_bfloat16* out) {
@@ -2911,7 +2927,6 @@ __global__ void silu_mul_kernel(const float* gu, int width, std::int64_t n, __nv
     out[at]       = __float2bfloat16(g / (1.0f + expf(-g)) * u);
 }
 
-constexpr int kSparkRank        = 256;
 constexpr int kSparkPickThreads = 256;
 
 // Block of eight warps, warp w output 8 blockIdx.x + w of the joint projection; the block's input
@@ -3264,9 +3279,18 @@ void check_mix(const MixArgs& a) {
 void rms_norm(const float* x, const float* w, int hidden, int tokens, float eps,
               __nv_bfloat16* out, cudaStream_t stream, Q8Rows q, float* f32) {
     if (tokens <= 0) { return; }
-    ninfer::pdl::launch_arch(tokens, row_threads(hidden), 0, stream, rms_norm_kernel, x, w, hidden,
-                             eps, out, q, f32);
+    ninfer::pdl::launch_arch(tokens, row_threads(hidden), 0, stream, rms_norm_kernel<false>, x, w,
+                             hidden, eps, out, q, f32, static_cast<float*>(nullptr), 0, tokens);
     check_launch("rms_norm");
+}
+
+void add_rms_norm(float* h, const float* y, const float* w, int hidden, int tokens, float eps,
+                  __nv_bfloat16* out, Q8Rows q, cudaStream_t stream, float* f32,
+                  int first, int count) {
+    if (tokens <= 0) { return; }
+    ninfer::pdl::launch_arch(tokens, row_threads(hidden), 0, stream, rms_norm_kernel<true>, y, w,
+                             hidden, eps, out, q, f32, h, first, count);
+    check_launch("add_rms_norm");
 }
 
 std::size_t mix_split_floats(int tokens, int hidden) {
@@ -3806,13 +3830,11 @@ void spark_rotate(const SparkRotateArgs& args, cudaStream_t stream) {
     check_launch("spark_rotate");
 }
 
-void add_rows(float* h, const float* y, std::int64_t y_stride, int hidden, int rows,
-              cudaStream_t stream) {
-    const std::int64_t n = std::int64_t(rows) * hidden;
-    if (n <= 0) { return; }
-    ninfer::pdl::launch_arch(blocks_for(n, 256), 256, 0, stream, add_rows_kernel, h, y, y_stride,
-                             hidden, n);
-    check_launch("add_rows");
+void spark_prepare(float* masks, const float* embedding, int hidden, int rows, float* state,
+                   std::int32_t* prev, const std::int32_t* anchor, cudaStream_t stream) {
+    ninfer::pdl::launch_arch(rows, kSparkRank, 0, stream, spark_prepare_kernel, masks, embedding,
+                             hidden, state, prev, anchor);
+    check_launch("spark_prepare");
 }
 
 void silu_mul(const float* gu, int width, int rows, __nv_bfloat16* out, cudaStream_t stream) {
