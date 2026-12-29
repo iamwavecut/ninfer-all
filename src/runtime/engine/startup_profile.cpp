@@ -109,6 +109,17 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
     if (!compiled) { profile.origin = "compiled kernels"; }
     const auto warn = [&](const std::string& line) { if (log) { log(true, line); } };
     const bool manual = mode == "calibrate";
+    // A full calibration runs before the weights consume memory. Only then can
+    // the model supply its actual tensor-parallel cuts. Keep the first pass.
+    const bool supplement = manual && work.rank_shares();
+    if (supplement) {
+        const auto previous = ops::installed_device_route_profile();
+        if (previous) { profile = *previous; }
+        if (std::getenv("NINFER_LINEAR_ROUTES") || rates.free_bytes < (1536ULL << 20)) {
+            warn("rank calibration skipped because of a linear route override or low free memory");
+            return rates;
+        }
+    }
     // The pipeline fixture deliberately compares different cards' routes. This is a separate
     // read-only input. A foreign calibration can never enter the user's cache through it.
     if (const char* diagnostic = std::getenv("NINFER_DIAGNOSTIC_ROUTES");
@@ -161,6 +172,7 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
                         !reading.thermal_slowdown();
     if (manual || (stable && rates.free_bytes >= (1536ULL << 20) && pending(work))) {
         calibration::CalibrationOptions options;
+        if (supplement) { options.startup = &work; }
         if (!manual) {
             options.startup = &work;
             options.warmup = 1;

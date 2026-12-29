@@ -645,6 +645,12 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                             std::min(executor.sequences, kMaximumSpeculativeRows));
     };
     executor.prefill_chunk = chunk_of(options.prefill_chunk ? options.prefill_chunk : 1024);
+    if (options.tensor_parallel && options.device_profile == "calibrate") {
+        auto rank_options = options;
+        rank_options.prefill_chunk = executor.prefill_chunk;
+        install_device_route_profile_for(rank_options, device, reader.directory(), false,
+                                         model->weight_data());
+    }
     instance->ngram_table_digest = ngram ? ngram->table_digest : std::string();
     executor.ngram           = std::move(ngram);
     executor.ngram_read      = std::move(ngram_read);

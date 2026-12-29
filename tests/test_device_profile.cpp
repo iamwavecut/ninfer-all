@@ -6,6 +6,7 @@
 #include "ops/softmax_attention/dense/causal_cache/pv_route.h"
 #include "ops/common/device_tier.h"
 #include "ops/linear/common/route_table.h"
+#include "ops/linear/common/wave_tiles.h"
 #include "runtime/engine/context_cache/context_cost.h"
 #include "runtime/engine/device_profile.h"
 #include "runtime/engine/device_profiles_builtin.h"
@@ -587,6 +588,40 @@ void test_file_lookup() {
     std::filesystem::remove(path.string() + ".lock");
 }
 
+void test_share_routes() {
+    using namespace ninfer::ops;
+    using namespace ninfer::ops::detail;
+    DeviceRouteScope scope;
+    constexpr WaveTile tiles[] = {{32, 64, 1}, {64, 64, 1000}, {64, 128, 1000}};
+    const auto selected = [&](WaveFormat format, int n, int t) {
+        return selected_wave_tile(format, tiles, n, 5120, t);
+    };
+    DeviceRouteProfile profile;
+    profile.routes["fp8_share/4352x5120/33"] = {{33, "64x128"}};
+    profile.routes["fp8_share/320x5120/33"] = {{33, "64x128"}};
+    profile.routes["nvfp4_share/4352x5120/33"] = {{33, "unrecognized"}};
+    install_device_route_profile(std::make_shared<const DeviceRouteProfile>(std::move(profile)));
+    expect(selected(WaveFormat::Fp8, 4352, 33) == 2, "an exact share measurement replaces the wave plan");
+    expect(selected(WaveFormat::Fp8, 4352, 32) == 0 &&
+           selected(WaveFormat::Fp8, 4352, 34) == 0 &&
+           selected(WaveFormat::Fp8, 320, 33) == 0 &&
+           selected(WaveFormat::Nvfp4, 4352, 33) == 0,
+           "adjacent widths, partial row tiles and unknown schedules keep their wave plan");
+    auto env = environment();
+    for (const auto key : {"fp8_share/4352x5120/33", "nvfp4_share/4352x5120/33"}) {
+        const auto stamp = env.stamp(key);
+        env.rates.free_bytes = 22ULL << 30;
+        env.rates.h2d *= 2;
+        expect(env.accepts(key, stamp), "capacity and host link speed do not steer a share tile");
+        env.l2_bytes = 64 << 20;
+        expect(!env.accepts(key, stamp), "a different L2 budget needs a new reuse trial");
+        env.l2_bytes = 0;
+        env.rates.d2d *= 0.5;
+        expect(!env.accepts(key, stamp), "a memory throughput change invalidates a share tile");
+        env = environment();
+    }
+}
+
 void test_local_dependencies() {
     const auto path = temporary_profile_path("dependencies");
     auto a = sample_entry();
@@ -904,6 +939,7 @@ int main() {
     test_diagnostic_file();
     test_file_lookup();
     test_local_dependencies();
+    test_share_routes();
     test_file_layers_over_builtin();
     test_memory_bus_width();
     test_schema_versions_on_disk();

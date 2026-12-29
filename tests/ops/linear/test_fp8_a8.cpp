@@ -3,6 +3,7 @@
 #include "core/qtype.h"
 #include "core/weight.h"
 #include "ops/linear/common/route_table.h"
+#include "ops/linear/common/wave_tiles.h"
 #include "ops/linear/linear_test_common.h"
 
 #include <algorithm>
@@ -281,6 +282,19 @@ int run_fp8_a8_shares() {
             failures += run_shape("FP8_A8 share", ActivationCompute::A8, make_fp8_weight,
                                   {rows, 1024, 887U, Comparison::Full, true, small_invocations,
                                    ActivationSigns::Centered, out});
+        }
+    }
+    // Exercise every selectable tile on the final, partly occupied token block.
+    using namespace ops::detail;
+    const Invocation tail[] = {{33, CallForm::Policy, ops::LinearPolicy::AllowA8},
+                               {33, CallForm::Policy, ops::LinearPolicy::AllowA8, true}};
+    for (const auto& candidate : wave_candidates(WaveFormat::Fp8)) {
+        const WaveKey key(WaveFormat::Fp8, 384, 1024, 33);
+        const ops::DeviceRouteForce force(std::string(key.view()), candidate.name);
+        for (const DType out : {DType::BF16, DType::FP32}) {
+            failures += run_shape(
+                "FP8_A8 measured share", ActivationCompute::A8, make_fp8_weight,
+                {384, 1024, 967U, Comparison::Full, true, tail, ActivationSigns::Centered, out});
         }
     }
     return failures;

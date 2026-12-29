@@ -1,14 +1,53 @@
 #pragma once
 
 #include "ops/common/device_multiprocessors.h"
+#include "ops/common/device_route_lookup.h"
 
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
 #include <span>
 #include <stdexcept>
+#include <string_view>
 
 namespace ninfer::ops::detail {
+
+// Only exact measured widths may replace a wave plan. Even the next token can add a
+// whole wave. Keep the key on the stack, including during graph capture.
+enum class WaveFormat { Fp8, Nvfp4 };
+
+struct WaveKey {
+    char data[64];
+    std::size_t length;
+
+    WaveKey(WaveFormat format, int n, int k, int tokens) {
+        const std::string_view prefix = format == WaveFormat::Fp8 ? "fp8_share/" : "nvfp4_share/";
+        char* cursor = data;
+        for (char c : prefix) *cursor++ = c;
+        cursor = std::to_chars(cursor, data + sizeof(data), n).ptr;
+        *cursor++ = 'x';
+        cursor = std::to_chars(cursor, data + sizeof(data), k).ptr;
+        *cursor++ = '/';
+        cursor = std::to_chars(cursor, data + sizeof(data), tokens).ptr;
+        length = static_cast<std::size_t>(cursor - data);
+    }
+    std::string_view view() const { return {data, length}; }
+};
+
+struct WaveCandidate {
+    const char* name;
+    int rows;
+};
+inline constexpr WaveCandidate kFp8WaveCandidates[] = {
+    {"32x64", 64}, {"64x64", 64}, {"64x128", 128}, {"128x64", 64}, {"128x128", 128}};
+inline constexpr WaveCandidate kNvfp4WaveCandidates[] = {
+    {"32x64", 64}, {"32x128", 128}, {"64x128", 128}, {"128x128", 128}, {"256x128", 128}};
+
+inline std::span<const WaveCandidate> wave_candidates(WaveFormat format) {
+    if (format == WaveFormat::Fp8) return kFp8WaveCandidates;
+    return kNvfp4WaveCandidates;
+}
 
 // A runtime-shape route's candidate tile: the tokens and rows one CTA covers, and the measured time
 // of one wave of its CTAs, in a unit common to the candidates.
@@ -42,6 +81,19 @@ inline std::size_t cheapest_wave_tile(std::span<const WaveTile> tiles, std::int3
     }
     if (best == tiles.size()) throw std::logic_error("wave tiles: no candidate divides the rows");
     return best;
+}
+
+inline std::size_t selected_wave_tile(WaveFormat format, std::span<const WaveTile> tiles,
+                                      int rows, int k, int tokens) {
+    const WaveKey key(format, rows, k, tokens);
+    const auto schedule = device_route_schedule(key.view(), tokens);
+    if (!schedule.empty()) {
+        const auto candidates = wave_candidates(format);
+        for (std::size_t i = 0; i < candidates.size() && i < tiles.size(); ++i) {
+            if (schedule == candidates[i].name && rows % candidates[i].rows == 0) return i;
+        }
+    }
+    return cheapest_wave_tile(tiles, rows, tokens);
 }
 
 } // namespace ninfer::ops::detail

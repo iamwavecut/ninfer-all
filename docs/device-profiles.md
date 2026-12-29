@@ -153,16 +153,34 @@ run to route keys with that prefix, and `--no-ternary`, `--no-groupwise`, `--no-
 other keys retain their stamps for the same device, driver and runtime. Close other GPU work first: the measurement assumes an idle device.
 
 Each candidate is timed through the same dispatch an inference call uses, on synthetic weights and
-caches of the registered model shapes, with the L2 cache flushed before every sample, as the median
-of eleven runs. A candidate replaces the compiled route only when it is at least 3 % faster, the win
+caches of the model shapes. The timer reports the median of eleven runs. It normally flushes L2
+before each sample. A candidate replaces the compiled route only when it is at least 3 % faster, the win
 survives a second interleaved measurement, and its output matches the compiled route's to within
 5 %. Where one key steers the plain and the fused form of a dense GGUF product, the summed time of
 both decides, and neither may take over 3 % longer.
+
+### Tensor-parallel projection tiles
+
+On Blackwell, `ninfer-serve --device-profile calibrate` first measures the full catalog before it
+loads the weights. With tensor parallelism, Qwen3.5, the Flash-Next family and Muse Glimmer then
+measure FP8 A8 and NVFP4 A4 projections that use runtime shapes. Each rank supplies its own matrix
+sizes and activation policies. This second pass needs at least 1536 MiB free on the GPU. It skips widths whose trial
+buffers would leave less than 128 MiB free. A linear route override disables this pass.
+
+Each trial uses the exact input size, output size and token count. Both BF16 output and FP32 partial
+sums must match the original tile bit for bit. If the weights, activations, output and scratch fit in
+L2, the trial also times immediate reuse. The tile must improve the combined time without slowing
+any case by more than 3 %. The cache records the L2 size. A change invalidates these measurements.
+
+The default `auto` mode reads these local decisions without running the tile trials. Other widths
+keep the wave estimate for the current GPU. To test representative shapes without a model, use
+`ninfer-calibrate --only fp8_share` or `ninfer-calibrate --only nvfp4_share`.
 
 ## What is calibrated
 
 | route key | chooses | measured on |
 |---|---|---|
+| `fp8_share/NxK/T`, `nvfp4_share/NxK/T` | Linear tiles for an unregistered shape on Blackwell | Exact widths up to the prompt chunk size. The standalone tool tests 4352×5120 and 5120×8704. |
 | `t2_i8_route` | small-T kernel or prefill GEMM per width, ternary (Bonsai) projections | the GDN layer's projections at widths 16 to 192 |
 | `t2_i8_small/<N>x<K>` | row and column tile of the ternary small-T kernel; past 32 columns a single launch of 40, 48, 56 or 64 columns (`r32c40`, `r32c48`, `r32c56`, `r32c64`, `r32c64w1`, `r16c64w1`) instead of the compiled launches of 32 columns and the rest | every ternary projection shape, widths 1 to 32, 40, 48, 56 and 64 |
 | `q4_q5_attn_input/...`, `q4_q5_gdn_input/...`, `q5_linear_add/...`, `q4_linear_swiglu/...` | fused groupwise (Qwen3.6/3.8) projection schedules | the model shapes, widths 1 to 64 |

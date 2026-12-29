@@ -23,6 +23,8 @@
 #include "core/wddm_budget.h"
 #include "models/qwen3_5/frontend/graft.h"
 #include "models/qwen3_5/load.h"
+#include "ops/linear/fp8/fp8_dispatch.h"
+#include "ops/linear/nvfp4/nvfp4_dispatch.h"
 #include "models/qwen3_5/execution/expert_runtime.h"
 #include "models/qwen3_5/expert_admission.h"
 #include "models/qwen3_5/measurement.h"
@@ -664,7 +666,8 @@ namespace {
 calibration::StartupWork startup_work(
     const EngineOptions& options, const artifact::Directory& dir, bool causal_cache,
     std::span<const models::qwen3_5::BoundWeight> bound,
-    std::span<const models::qwen3_5::TensorShare> shares, std::size_t rank) {
+    std::span<const models::qwen3_5::TensorShare> shares, const DeviceContext& device,
+    std::size_t rank) {
     calibration::StartupWork work;
     work.chunk = options.prefill_chunk ? static_cast<int>(std::min(options.prefill_chunk, 4096U)) : 2048;
     if (causal_cache) {
@@ -707,13 +710,40 @@ calibration::StartupWork startup_work(
     if (!bound.empty()) {
         // A TP cut may produce a shape absent from the source directory.
         for (const auto& weight : bound) {
-            if (weight.rank != rank || weight.view.parts.empty()) { continue; }
+            // Several logical ranks can share a physical GPU. Install their union once.
+            if (weight.view.parts.empty() ||
+                device.rank(weight.rank).device != device.rank(rank).device) { continue; }
             const auto* parent = weight.view.parts.front().parent;
             if (!parent) { continue; }
             const bool a8 = std::ranges::any_of(weight.uses, [](const auto& use) {
                 return use.policy == ops::LinearPolicy::AllowA8 || use.policy == ops::LinearPolicy::AllowA4;
             });
-            add(artifact::format_name(parent->geometry.format), weight.view.shape, a8);
+            const auto format = artifact::format_name(parent->geometry.format);
+            if (options.device_profile == "calibrate") {
+                // A rank's share has its own geometry and activation policy. Only
+                // unregistered shapes use the wave selector.
+                const auto& shape = weight.view.shape;
+                if (shape.size() != 2 || shape[0] <= 0 || shape[1] <= 0 ||
+                    shape[0] > 32768 || shape[1] > 32768) continue;
+                const int n = static_cast<int>(shape[0]), k = static_cast<int>(shape[1]);
+                if (std::size_t(n) * k > (96ULL << 20)) continue;
+                using namespace ops::detail;
+                if (format == "nvfp4" && !options.nvfp4_w4a16 && !options.nvfp4_w4a8_int &&
+                    n % kNvfp4ShareUnits.rows == 0 && k % kNvfp4ShareUnits.columns == 0 &&
+                    nvfp4_general_uses_a4(k, work.chunk) && !nvfp4_registered(n, k) &&
+                    std::ranges::any_of(weight.uses, [](const auto& use) {
+                        return use.policy == ops::LinearPolicy::AllowA4;
+                    })) {
+                    work.nvfp4_shares.emplace(n, k);
+                }
+                if (format == "fp8_e4m3fn_row_bf16" && a8 &&
+                    n % kFp8ShareUnits.rows == 0 && k % kFp8ShareUnits.columns == 0 &&
+                    fp8_general_uses_a8(work.chunk) && !fp8_registered(n, k)) {
+                    work.fp8_shares.emplace(n, k);
+                }
+            } else {
+                add(format, weight.view.shape, a8);
+            }
         }
         return work;
     }
@@ -753,13 +783,15 @@ DeviceRates install_device_route_profile_for(const EngineOptions& options, const
     for (std::size_t rank = 0; rank < device.size(); ++rank) {
         const int id = device.rank(rank).device;
         if (!installed.insert(id).second) { continue; }
-        auto work = options.device_profile == "auto"
-            ? startup_work(options, directory, context_transfers, bound, shares, rank)
+        const bool supplement = options.device_profile == "calibrate" && !bound.empty();
+        auto work = options.device_profile == "auto" || supplement
+            ? startup_work(options, directory, context_transfers, bound, shares, device, rank)
             : calibration::StartupWork{};
         DeviceBinding bind(id);
+        if (supplement && (!work.rank_shares() || !ops::current_device_blackwell())) continue;
         const auto rates = install_startup_profile(
             id, options.device_profile, path, std::move(work),
-            context_transfers && options.context_cache.enabled && id == device.device,
+            !supplement && context_transfers && options.context_cache.enabled && id == device.device,
             [&](bool warning, const std::string& line) {
                 publish_diagnostic(options.diagnostic_observer,
                                    warning ? DiagnosticLevel::Warning : DiagnosticLevel::Info,
@@ -1012,9 +1044,11 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                 .later_pins_bytes   = models::expert_pinning(options).later_pins_bytes,
                 .locked_after_bytes = options.hybrid_experts.locked_bytes});
         device.synchronize();
-        if (rank_profiles) {
-            rates = install_device_route_profile_for(options, device, reader.directory(), true,
-                model->weight_data(), model->weights().text.tensor_shares);
+        if (rank_profiles || (options.tensor_parallel && options.device_profile == "calibrate")) {
+            const auto rank_rates = install_device_route_profile_for(
+                options, device, reader.directory(), true, model->weight_data(),
+                model->weights().text.tensor_shares);
+            if (rank_profiles) { rates = rank_rates; }
         }
         // An automatic Host budget is sized now that the weights are in place, from what the host
         // still has; the media caches grow after startup, so they are reserved too.

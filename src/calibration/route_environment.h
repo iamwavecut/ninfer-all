@@ -19,6 +19,7 @@ struct RouteStamp {
 struct RouteEnvironment {
     std::string uuid;
     int driver = 0, runtime = 0, lt = 0;
+    int l2_bytes = 0;
     DeviceRates rates;
     double power_limit = 0;
     std::map<std::string, std::string, std::less<>> revisions;

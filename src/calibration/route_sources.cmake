@@ -31,6 +31,8 @@ ninfer_route_sources(kBf16 ops/linear/bf16/* ops/common/bf16_lt* ops/common/cubl
 ninfer_route_sources(kFp8 ops/linear/fp8/* ops/linear_add/fp8/* ops/linear_swiglu/fp8/*)
 ninfer_route_sources(kNvfp4 ops/linear/nvfp4/* ops/linear_add/nvfp4/* ops/linear_swiglu/nvfp4/*
                      ops/linear_swiglu/q4cublas/* ops/common/cublas_call.h)
+ninfer_route_sources(kWaveFp8 ops/linear/fp8/* ops/linear/common/wave_tiles.h)
+ninfer_route_sources(kWaveNvfp4 ops/linear/nvfp4/* ops/linear/common/wave_tiles.h)
 ninfer_route_sources(kGguf ops/linear/gguf/*)
 ninfer_route_sources(kMoe ops/moe_experts/* ops/moe_route/* ops/sparse_moe/*)
 ninfer_route_sources(kGdn ops/linear_attention/*)

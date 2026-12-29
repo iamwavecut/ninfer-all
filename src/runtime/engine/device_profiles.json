@@ -3397,7 +3397,7 @@
         "w4_cublas/q4_linear_swiglu/a8": [[384, "on"], [2048, ""]],
         "w4_cublas/q4_q5_gdn_input/a8": [[256, ""], [384, "on"], [2048, ""]]
     }},
-    {"hardware_class": "nvidia-geforce-rtx-5070-ti-sm120", "multiprocessors": 70, "origin": "built in: RTX 5070 Ti at 300 W, 2026-11-23; ternary small-T 33-64 columns at 300 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows, PTQ1_0 matrix tiles at 300 W, 2026-12-07; two full calibrations with CUDA 13.4 at 300 W, 2026-12-24; gguf_moe_columns keys at 300 W, 2026-12-25; gguf_moe_columns keys at 300 W, 2026-12-26; moe_stq_rows, unified keys at 300 W, 2026-12-27", "template": "sm120-full",
+    {"hardware_class": "nvidia-geforce-rtx-5070-ti-sm120", "multiprocessors": 70, "origin": "built in: RTX 5070 Ti at 300 W, 2026-11-23; ternary small-T 33-64 columns at 300 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows, PTQ1_0 matrix tiles at 300 W, 2026-12-07; two full calibrations with CUDA 13.4 at 300 W, 2026-12-24; gguf_moe_columns keys at 300 W, 2026-12-25; gguf_moe_columns keys at 300 W, 2026-12-26; moe_stq_rows, unified keys at 300 W, 2026-12-27; moe_tcq_rows at 300 W, 2026-12-29", "template": "sm120-full",
      "routes": {
         "attn_i8_small/h24/int8/w3": [[8192, "8x2x32p"], [1048576, ""]],
         "attn_i8_small/h24/int8/w4": [[65536, "8x2x32q"], [1048576, ""]],
@@ -3456,6 +3456,7 @@
         "hyper_connection/q8_0/5120": [[2, "narrow"], [8, ""]],
         "moe_route/bf16/2048": [[8, ""]],
         "moe_stq_rows": [[512, ""], [1024, "simt"], [32768, ""]],
+        "moe_tcq_rows": [[16384, ""]],
         "nvfp4_cublas/39936x6656": [[2048, ""], [4096, "bf16"]],
         "nvfp4_cublas/6656x19968": [[2048, ""], [4096, "bf16"]],
         "nvfp4_cublas/6656x4096": [[2048, ""], [4096, "bf16"]],

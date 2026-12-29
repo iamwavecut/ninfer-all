@@ -68,7 +68,8 @@ void nvfp4_general_a4(const Tensor& x, const Weight& w, Tensor& out, WorkspaceAr
     const std::int32_t tokens = x.ne[1];
     auto scope                = workspace.scope();
     const auto scratch        = allocate_nvfp4_a4_workspace(workspace, tokens, w.k);
-    const auto tile           = static_cast<Tile>(cheapest_wave_tile(kTiles, w.n, tokens));
+    const auto tile = static_cast<Tile>(
+        selected_wave_tile(WaveFormat::Nvfp4, kTiles, w.n, w.k, tokens));
     // Every tile quantizes by division, as one device's TMA routes do, so a share's codes do not
     // depend on the tile it runs on. One device's MMA routes multiply by a reciprocal instead,
     // which can move a value at an exact tie by one code. The MMA tiles read row-major scales; the

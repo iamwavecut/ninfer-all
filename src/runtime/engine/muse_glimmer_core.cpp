@@ -171,7 +171,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     }
     auto model = mg::load_model(reader, load, device, &options.startup_observer);
     device.synchronize();
-    if (rank_profiles) {
+    if (rank_profiles || (options.tensor_parallel && options.device_profile == "calibrate")) {
         install_device_route_profile_for(options, device, reader.directory(), false, model->weight_data());
     }
     materialize.complete();
