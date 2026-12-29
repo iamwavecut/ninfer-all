@@ -6,7 +6,6 @@
 #include "core/qtype.h"
 #include "ops/sparse_moe/streamed.h"
 #include "ops/common/device_multiprocessors.h"
-#include "ops/common/device_tier.h"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
@@ -379,8 +378,7 @@ constexpr int kExpertStages = 2;
 // stages still fit the 48 KiB static shared limit (49 152 B exactly). The routed down walks
 // 8 tiles and the wide plan stages 64 columns; neither has room or reason for more, so both
 // keep the two-stage default.
-constexpr int kGateUpNarrowStages       = 6;
-constexpr int kGateUpNarrowAmpereStages = 3;
+constexpr int kGateUpNarrowStages = 6;
 constexpr int kExpertWarps        = 8;
 constexpr int kExpertThreads      = 32 * kExpertWarps;
 
@@ -2178,28 +2176,11 @@ void sparse_moe_prefill_launch_impl(const Tensor& x, const SparseMoeWeights& wei
                         <<<routed_gate_blocks, 4 * 32, 0, stream>>>(
                             input, packed_token, offsets, route_job_experts, route_job_columns,
                             route_job_count, routed_gate_codes, routed_gate_scales, routed_activation, tables);
-                    bool use_compact_spread = false;
-                    if constexpr (kBuildAmpere) {
-                        const int cc = ops::current_device_compute_capability();
-                        use_compact_spread = (cc == 86 || cc == 89);
-                    }
-                    if (use_compact_spread) {
-                        sparse_moe_prefill_q4_gate_up_kernel<4, 32, kGateUpNarrowAmpereStages,
-                                                             GateUpRoute::Spread, Indirect,
-                                                             Intermediate>
-                            <<<routed_gate_blocks, 4 * 32, 0, stream>>>(
-                                input, packed_token, offsets, route_job_experts,
-                                route_job_columns, route_job_count, routed_gate_codes,
-                                routed_gate_scales, routed_activation, tables);
-                    } else {
-                        sparse_moe_prefill_q4_gate_up_kernel<4, 32, kGateUpNarrowStages,
-                                                             GateUpRoute::Spread, Indirect,
-                                                             Intermediate>
-                            <<<routed_gate_blocks, 4 * 32, 0, stream>>>(
-                                input, packed_token, offsets, route_job_experts,
-                                route_job_columns, route_job_count, routed_gate_codes,
-                                routed_gate_scales, routed_activation, tables);
-                    }
+                    sparse_moe_prefill_q4_gate_up_kernel<4, 32, kGateUpNarrowStages,
+                                                         GateUpRoute::Spread, Indirect, Intermediate>
+                        <<<routed_gate_blocks, 4 * 32, 0, stream>>>(
+                            input, packed_token, offsets, route_job_experts, route_job_columns,
+                            route_job_count, routed_gate_codes, routed_gate_scales, routed_activation, tables);
                 }
             } else if (weights.routed_gate_up.qtype == QType::Q8_G32_FP16) {
                 sparse_moe_prefill_q8_gate_up_kernel<true, false, Indirect, Intermediate>
