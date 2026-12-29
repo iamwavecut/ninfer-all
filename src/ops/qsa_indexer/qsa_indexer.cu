@@ -942,8 +942,7 @@ __device__ __forceinline__ void keep_part(const unsigned* __restrict__ keys, int
     }
 
     if (kept <= kTopBlocks) {
-        // Common fast path: emit directly from registers in increasing block order with 0 SMEM
-        // traffic and 2 barriers instead of 6.
+        // Emit in block order. Only counts and the row offset pass through shared memory.
         if (tid == 0) {
             const int at =
                 kept > 0 ? static_cast<int>(

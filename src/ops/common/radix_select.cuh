@@ -17,10 +17,7 @@
 namespace ninfer::ops {
 
 struct RadixSelectStorage {
-    // Pad by 1 word per 32 bins (+32 B) so warp-0's stride-8 digit scan
-    // (255 - 8 * lane - j) maps all 32 lanes to 32 distinct SMEM banks (0 conflicts).
-    static __device__ __forceinline__ int hist_slot(int bin) { return bin + (bin >> 5); }
-    int histogram[264];
+    int histogram[256];
     int warp_counts[32][2]; // above and equal to the threshold, per warp of up to 1,024 threads
     unsigned prefix;
     int remaining;
@@ -39,7 +36,7 @@ __device__ __forceinline__ void radix_select_threshold(KeyAt key_at, int n, int 
     unsigned prefix = 0, mask = 0;
     int remaining   = k;
     for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = threadIdx.x; i < 256; i += Threads) s.histogram[RadixSelectStorage::hist_slot(i)] = 0;
+        for (int i = threadIdx.x; i < 256; i += Threads) s.histogram[i] = 0;
         __syncthreads();
         // Warp-uniform trip counts, so every lane takes part in the match.
 #pragma unroll 4
@@ -62,8 +59,7 @@ __device__ __forceinline__ void radix_select_threshold(KeyAt key_at, int n, int 
             }
 #endif
             if (valid && lane == __ffs(static_cast<int>(peers)) - 1) {
-                atomicAdd(&s.histogram[RadixSelectStorage::hist_slot(static_cast<int>(digit))],
-                          __popc(peers));
+                atomicAdd(&s.histogram[digit], __popc(peers));
             }
         }
         __syncthreads();
@@ -72,7 +68,7 @@ __device__ __forceinline__ void radix_select_threshold(KeyAt key_at, int n, int 
             int counts[8], sum = 0;
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
-                counts[j] = s.histogram[RadixSelectStorage::hist_slot(255 - 8 * lane - j)];
+                counts[j] = s.histogram[255 - 8 * lane - j];
                 sum += counts[j];
             }
             int inclusive = sum;
