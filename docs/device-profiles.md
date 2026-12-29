@@ -48,7 +48,8 @@ at startup. Calibration has a separate scope, including on failure.
 The startup log reports the loaded image, free and total memory, throughput of supported instruction
 types, copy rates and elapsed time. The FP16 and FP32 accumulator tests use identical FP16 operands.
 Their relative speed can change on two cards of one model. It does not identify a firmware change.
-Unsupported operations report zero. The engine never changes a power limit or GPU firmware.
+A build that includes both 86 and 89 carries the Ada instructions for the FP8 probe.
+An 86-only build on Ada cannot measure that rate. Unsupported operations report zero. The engine never changes a power limit or GPU firmware.
 
 The local-memory probe uses two buffers of 16 to 128 MiB each, sized from L2. It releases them
 before the schedule trials. The Qwen3.5 context cache also tests both directions of pinned transfers.
