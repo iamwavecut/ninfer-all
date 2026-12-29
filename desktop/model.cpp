@@ -7,6 +7,7 @@
 #include <fstream>
 #include <sstream>
 #include <set>
+#include <regex>
 #ifdef _WIN32
 #    include <windows.h>
 #endif
@@ -32,46 +33,114 @@ Catalog::Catalog() {
     companions = std::move(all.at("companions"));
     setModels(std::move(all.at("models")));
     license = split(all.at("license"), '\n');
-    labels = std::move(all.at("labels"));
-    routes = std::move(all.at("routes"));
+    labels  = std::move(all.at("labels"));
+    routes  = std::move(all.at("routes"));
 }
 
 void Catalog::setModels(Json entries) {
     for (auto& row : companions.at("artifacts")) entries.push_back(row);
+    std::map<string, ModelLinks> next;
+    std::set<string> names, keys;
+    static const std::regex safe("[A-Za-z0-9][A-Za-z0-9_+.-]*");
+    auto unique = [](string name, auto& seen) {
+        for (auto& c : name)
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        return std::regex_match(name, safe) && !name.ends_with('.') && seen.insert(name).second;
+    };
+    for (size_t i = 0; i < entries.size(); i++) {
+        const auto& row = entries[i];
+        string key = row.at(0), kind = row.at(1);
+        require(unique(key, keys) && unique(row.at(4), names) && row.at(5).get<uint64_t>() > 0,
+                "Invalid or duplicate catalog item: " + key);
+        require(kind == "model" || kind == "table" || kind == "adapter" || kind == "drafter" ||
+                    kind == "lora",
+                "Unknown component type: " + kind);
+        next[key].index = i;
+    }
+    auto connect = [&](string model, string component, bool required) {
+        require(next.contains(model) && entries[next.at(model).index][1] == "model" &&
+                    next.contains(component) && entries[next.at(component).index][1] != "model",
+                "Invalid component link: " + model + " / " + component);
+        auto& root   = next.at(model);
+        auto& owners = next.at(component).owners;
+        require(std::find(owners.begin(), owners.end(), model) == owners.end(),
+                "Repeated component link");
+        (required ? root.required : root.optional).push_back(component);
+        owners.push_back(model);
+    };
+    auto& alternatives = companions.at("tables");
+    for (const auto& row : entries) {
+        string key = row[0];
+        if (row[7] != "-") {
+            for (auto& dep : split(row[7], ',')) {
+                if (row[1] == "adapter") {
+                    connect(dep, key, false);
+                    continue;
+                }
+                require(row[1] == "model" && next.contains(dep) &&
+                            entries[next.at(dep).index][1] == "table" &&
+                            next.at(key).required.empty(),
+                        "Invalid model dependency: " + dep);
+                connect(key, dep, true);
+                if (alternatives.contains(dep))
+                    for (auto& alt : alternatives.at(dep))
+                        if (next.contains(alt) && entries[next.at(alt).index][1] == "table")
+                            connect(key, alt, false);
+            }
+        }
+        auto& extra = companions.at("links");
+        if (extra.contains(key))
+            for (auto& model : extra.at(key).at("models"))
+                if (next.contains(model)) connect(model, key, false);
+    }
+    for (auto& [key, node] : next) {
+        auto& row = entries[node.index];
+        // A model or an overlay names its owner. Reusable components keep their
+        // location even if a catalog refresh adds or removes a compatible model.
+        auto dir = path("_shared") / path(key);
+        if (row[1] == "model") dir = path(key);
+        if (row[1] == "adapter" && node.owners.size() == 1) dir = path(node.owners.front());
+        node.file = dir / path(row[4]);
+    }
     models = std::move(entries);
+    graph  = std::move(next);
 }
 
-Json Catalog::item(const string& key) const {
-    for (auto& m : models)
-        if (m.at(0) == key) return m;
-    throw std::invalid_argument("Unknown catalog item " + key);
-}
+Json Catalog::item(const string& key) const { return models.at(graph.at(key).index); }
 
 Json Catalog::related(const Json& model) const {
-    Json out    = Json::array();
-    auto& links = companions.at("links");
-    for (auto& m : models) {
-        if (m[1] == "adapter" && m[7] == model[0]) out.push_back(m);
-        if (links.contains(m[0].get<string>())) {
-            auto& names = links.at(m[0].get<string>()).at("models");
-            if (std::find(names.begin(), names.end(), model[0]) != names.end()) out.push_back(m);
-        }
-    }
+    Json out = Json::array();
+    for (auto& key : links(model).optional) out.push_back(item(key));
     return out;
+}
+
+bool Catalog::conflict(const string& first, const string& second) const {
+    auto dmtp = [&](auto& key) {
+        auto& extra = companions.at("links");
+        return extra.contains(key) && extra.at(key).value("spec", "") == "dmtp";
+    };
+    auto& a = models.at(graph.at(first).index);
+    auto& b = models.at(graph.at(second).index);
+    return (a[1] == "adapter" && dmtp(second)) || (b[1] == "adapter" && dmtp(first));
 }
 
 Json Catalog::bundle(const Json& model, const Strings& extras) const {
     require(model.at(1) == "model", "Choose a base model");
-    Json result = Json::array({model});
-    if (model[7] != "-")
-        for (auto& key : split(model[7], ',')) result.push_back(item(key));
-    auto allowed = related(model);
+    const auto& root = links(model);
+    Json result      = Json::array({model});
+    std::set<string> selected, roles;
     for (auto& k : extras) {
-        auto part = item(k);
-        require(std::find(allowed.begin(), allowed.end(), part) != allowed.end(),
+        if (!selected.insert(k).second) continue;
+        require(std::find(root.optional.begin(), root.optional.end(), k) != root.optional.end(),
                 "Incompatible component " + k);
-        if (std::find(result.begin(), result.end(), part) == result.end()) result.push_back(part);
+        for (auto& other : selected)
+            require(!conflict(other, k), "DMTP does not support loop adapters");
+        auto part = item(k);
+        require(part[1] == "lora" || roles.insert(part[1]).second, "Conflicting components: " + k);
+        result.push_back(part);
     }
+    if (!roles.contains("table"))
+        for (auto& key : root.required) result.push_back(item(key));
     return result;
 }
 
@@ -87,10 +156,10 @@ void Profile::replaceModel(string file) {
 }
 
 void Profile::attach(const Catalog& c, const Json& files, const fs::path& dir) {
-    replaceModel(utf8(dir / path(files[0][4])));
+    replaceModel(utf8(dir / c.file(files[0])));
     auto linked = c.related(files[0]);
     for (auto& entry : linked) {
-        auto filename = utf8(dir / path(entry[4]));
+        auto filename = utf8(dir / c.file(entry));
         if (get(values, "loop-adapter") == filename) values.erase("loop-adapter");
         if (get(values, "draft-model") == filename) {
             values.erase("draft-model");
@@ -106,7 +175,7 @@ void Profile::attach(const Catalog& c, const Json& files, const fs::path& dir) {
         }
     }
     for (auto& part : files) {
-        auto file = utf8(dir / path(part[4]));
+        auto file = utf8(dir / c.file(part));
         if (part[1] == "table") {
             values.erase("no-ngram-table");
             values["ngram-table"] = file;
@@ -190,6 +259,81 @@ void State::save() const {
         data["profiles"][name] = {{"model", p.model}, {"args", args}};
     }
     atomic_write(root / "settings.json", data.dump(2));
+}
+
+Strings State::flatFiles(const Catalog& catalog) const {
+    Strings keys;
+    if (digests.empty()) return keys;
+    for (const auto& [key, node] : catalog.graph) {
+        auto name = utf8(node.file.filename());
+        if (!digests.contains(name)) continue;
+        auto src = root / "models" / node.file.filename();
+        std::error_code ec;
+        if (fs::is_regular_file(src, ec) && !fs::is_symlink(src, ec) &&
+            !fs::exists(root / "models" / node.file, ec) && !ec)
+            keys.push_back(key);
+    }
+    return keys;
+}
+
+void State::organize(const Catalog& catalog, const Strings& keys) {
+    auto dir   = root / "models";
+    State next = *this;
+    Args moves;
+    require(!fs::is_symlink(dir), "Unexpected model folder");
+    for (auto& key : keys) {
+        auto file = catalog.graph.at(key).file;
+        auto from = dir / file.filename(), to = dir / file;
+        require(fs::is_regular_file(from) && !fs::is_symlink(from) && !fs::exists(to) &&
+                    !fs::is_symlink(to) && !fs::is_symlink(to.parent_path()) &&
+                    !fs::is_symlink(to.parent_path().parent_path()),
+                "Unexpected model path");
+        next.digests[utf8(file)] = next.digests.at(utf8(file.filename()));
+        next.digests.erase(utf8(file.filename()));
+        moves[utf8(from)] = utf8(to);
+    }
+    auto rewrite = [&](Profile& profile) {
+        profile.model = get(moves, profile.model, profile.model);
+        for (auto& [key, value] : profile.values) {
+            if (key != "loop-adapter" && key != "ngram-table" && key != "draft-model" &&
+                key != "lora" && key != "lora-scaled" && key != "control-vector" &&
+                key != "control-vector-scaled" && key != "graft")
+                continue;
+            for (auto& [from, to] : moves) {
+                for (size_t pos = 0; (pos = value.find(from, pos)) != string::npos;) {
+                    auto end = pos + from.size();
+                    if ((pos == 0 || string("\n,=").find(value[pos - 1]) != string::npos) &&
+                        (end == value.size() || string("\n,:").find(value[end]) != string::npos)) {
+                        value.replace(pos, from.size(), to);
+                        pos += to.size();
+                    } else
+                        pos = end;
+                }
+            }
+        }
+    };
+    rewrite(next.draft);
+    for (auto& [_, profile] : next.profiles) rewrite(profile);
+    // Keep originals until every link exists and settings point at the new paths.
+    // A filesystem without hard links leaves the original library intact.
+    auto current = moves.begin();
+    try {
+        for (; current != moves.end(); ++current) {
+            auto dest = path(current->second);
+            fs::create_directories(dest.parent_path());
+            fs::create_hard_link(path(current->first), dest);
+        }
+        next.save();
+    } catch (...) {
+        for (auto it = moves.begin(); it != current; ++it) {
+            std::error_code ec;
+            fs::remove(path(it->second), ec);
+        }
+        throw;
+    }
+    *this = std::move(next);
+    for (auto& [from, to] : moves)
+        if (fs::equivalent(path(from), path(to))) fs::remove(path(from));
 }
 
 void State::store(const string& name) {
@@ -340,6 +484,10 @@ Strings Profile::argv(const Catalog& schema, bool masked) const {
                     args.push_back(masked && secret(key) ? "<redacted>" : item);
             }
         }
+    }
+    if (get(values, "spec") == "dmtp") {
+        require(!values.contains("loop-adapter"), "DMTP does not support loop adapters");
+        require(get(values, "vision") != "on", "DMTP does not support Vision");
     }
     require(!values.contains("ngram-table") || !values.contains("no-ngram-table"),
             "Conflicting n-gram options");

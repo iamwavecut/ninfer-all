@@ -144,5 +144,14 @@
       "-",
       "OpenUncensored · DeepSeek-V4.1-Flash-1214"
     ]
-  ]
+  ],
+  "tables": {
+    "qwen4-35b-a3b-ngram-bf16": [
+      "qwen4-35b-a3b-ngram-q8_0",
+      "qwen4-35b-a3b-ngram-iq4_nl"
+    ],
+    "edge0-ngram-fp8": [
+      "flash-next-ngram-iq4_nl"
+    ]
+  }
 }

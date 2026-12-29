@@ -24,7 +24,8 @@ int fixture(const Strings& args) {
         std::cout << "ninfer-serve local fixture\n";
         return 0;
     }
-    require(args.at(0).ends_with("fixture.ninfer"), "Model argument split");
+    require(args.at(0).ends_with(".ninfer") && path(args.at(0)).is_absolute(),
+            "Model argument split");
     auto port = std::find(args.begin(), args.end(), "--port");
     require(port != args.end() &&
                 std::find(args.begin(), args.end(), "--no-thinking") != args.end(),
@@ -59,7 +60,8 @@ int fixture(const Strings& args) {
 // The supplied archive contains this fixture as ninfer-serve, under a folder named "fixture".
 void exerciseUpdates(App& app, const fs::path& archive, const std::function<void(string)>& shot) {
     auto root  = app.state.root;
-    auto model = root / "models" / "fixture.ninfer";
+    auto item  = app.catalog.item("qwen4-35b-a3b-ud-iq4_xs");
+    auto model = root / "models" / app.catalog.file(item);
     atomic_write(model, "original");
     auto wait = [&] {
         auto until = SDL_GetTicks() + 15000;
@@ -127,8 +129,6 @@ void exerciseUpdates(App& app, const fs::path& archive, const std::function<void
     std::cout << "Approve the active checkpoint update" << std::endl;
     stage = model.parent_path() / ".ninfer-stage-checkpoint";
     atomic_write(stage / model.filename(), "abc");
-    auto item    = app.catalog.item("qwen4-35b-a3b-ud-iq4_xs");
-    item[4]      = "fixture.ninfer";
     item[5]      = 3;
     item[6]      = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
     bool applied = false;
@@ -140,14 +140,63 @@ void exerciseUpdates(App& app, const fs::path& archive, const std::function<void
     require(applied && app.server.instance() != before && fs::file_size(model) == 3,
             "Active checkpoint update failed");
     std::cout << "Approve the inactive checkpoint update" << std::endl;
-    before  = app.server.instance();
-    item[4] = "other.ninfer";
-    atomic_write(model.parent_path() / "other.ninfer", "original");
-    atomic_write(stage / "other.ninfer", "abc");
+    before = app.server.instance();
+    item   = app.catalog.item("qwen38-27b");
+    atomic_write(root / "models" / app.catalog.file(item), "original");
+    atomic_write(stage / path(item[4]), "abc");
     applied = false;
     app.prepareModels(stage, Json::array({item}), [&] { applied = true; });
     require(applied && !app.pending && app.server.instance() == before,
             "Unexpected inactive checkpoint restart");
+
+    // Complete partial files avoid loading any actual weights in this interactive test.
+    auto& cat    = app.catalog;
+    auto fixture = [&](string key, string hash, string data) {
+        auto& row = cat.models.at(cat.graph.at(key).index);
+        row[5]    = data.size();
+        row[6]    = hash;
+        atomic_write(root / "models" / (".ninfer-" + hash + ".part"), data);
+        return row;
+    };
+    auto base  = fixture("qwen38-27b-iq3_s",
+                         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad", "abc");
+    auto draft = fixture("qwen38-27b-dspine",
+                         "cb8379ac2098aa165029e3938a51da0bcecfc008fd6795f401178647f96c5b34", "def");
+    auto bundle = cat.bundle(base, {"qwen38-27b-dspine"});
+    std::cout << "Approve model and drafter download" << std::endl;
+    app.acquire(bundle, false);
+    wait();
+    check();
+    require(app.stored(base) && app.stored(draft) && !app.missingBytes(bundle) &&
+                app.server.instance() == before,
+            "Download changed running model or missed files");
+    auto withSameDrafter = cat.bundle(item, {"qwen38-27b-dspine"});
+    require(app.missingBytes(withSameDrafter) == item[5].get<uint64_t>(),
+            "Shared component counted twice");
+    app.acquire(bundle, true);
+    wait();
+    require(app.state.draft.model == utf8(root / "models" / cat.file(base)) &&
+                get(app.state.draft.values, "draft-model") ==
+                    utf8(root / "models" / cat.file(draft)) &&
+                app.server.instance() == before && app.server.launch == original,
+            "Selection or running snapshot lost");
+    app.server.stop();
+    app.server.start(app.state.server, cat, app.state.draft, "Shared");
+    wait();
+    auto launched   = app.server.launch;
+    auto instance   = app.server.instance();
+    app.state.draft = edited;
+    draft = fixture("qwen38-27b-dspine",
+                    "50ae61e841fac4e8f9e40baf2ad36ec868922ea48368c18f9535e47db56dd7fb", "ghi");
+    require(app.different(base) && app.missingBytes(cat.bundle(base, {"qwen38-27b-dspine"})) == 3,
+            "Missed shared update");
+    std::cout << "Approve changed drafter download and active restart" << std::endl;
+    app.acquire(Json::array({draft}), false);
+    wait();
+    require(app.server.instance() != instance && app.server.launch == launched &&
+                app.state.draft == edited && !app.different(base),
+            "Active shared component update");
+    file_io(1, root / "models" / cat.file(draft), draft[6]);
 }
 
 void exercise(const fs::path& dir, const fs::path& self, const string& shots,
@@ -234,15 +283,82 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     "Missing linked file");
         }
     }
-    auto base = catalog.item("qwen4-35b-a3b-ud-iq4_xs");
+    auto base    = catalog.item("qwen4-35b-a3b-ud-iq4_xs");
+    auto qwen    = catalog.item("qwen38-27b");
+    auto loop    = catalog.item("looped-qwen38-27b");
+    auto drafter = catalog.item("qwen38-27b-dspine");
+    require(catalog.file(qwen) == path("qwen38-27b/qwen3_8_27b.ninfer") &&
+                catalog.file(loop).parent_path() == catalog.file(qwen).parent_path() &&
+                catalog.file(drafter).parent_path() == path("_shared/qwen38-27b-dspine"),
+            "Model directory ownership");
+    require(catalog.bundle(qwen, {}).size() == 1 && catalog.bundle(base, {}).size() == 2,
+            "Default files");
+    Profile first, second;
+    first.attach(catalog, catalog.bundle(qwen, {"qwen38-27b-dspine", "looped-qwen38-27b"}), dir);
+    second.attach(catalog, catalog.bundle(catalog.item("qwen38-27b-iq3_s"), {"qwen38-27b-dspine"}),
+                  dir);
+    require(first.model != second.model &&
+                first.values.at("draft-model") == second.values.at("draft-model") &&
+                first.values.at("loop-adapter") == utf8(dir / catalog.file(loop)),
+            "Shared drafter");
+    auto reduced = parse_catalog(text);
+    std::erase_if(reduced.get_ref<Json::array_t&>(),
+                  [](auto& row) { return row[0] == "qwen38-27b-iq3_s"; });
+    remote.setModels(std::move(reduced));
+    require(remote.links(drafter).owners.size() == 1 &&
+                remote.file(drafter) == catalog.file(drafter),
+            "Reassigned shared file after refresh");
+    remote.setModels(parse_catalog(text));
+    State legacy(dir / "old");
+    auto flat    = legacy.root / "models";
+    auto oldFile = flat / path(qwen[4]), oldDraft = flat / path(drafter[4]);
+    atomic_write(oldFile, "abc");
+    atomic_write(oldDraft, "def");
+    legacy.draft.model                 = utf8(oldFile);
+    legacy.draft.values["draft-model"] = utf8(oldDraft);
+    legacy.digests[qwen[4]]            = "known";
+    legacy.digests[drafter[4]]         = "known";
+    legacy.store("Old");
+    auto move = legacy.flatFiles(catalog);
+    require(move.size() == 2, "Missing prior downloads");
+    atomic_write(flat / catalog.file(drafter), "existing");
+    rejects([&] { legacy.organize(catalog, move); });
+    require(fs::exists(oldFile) && fs::exists(oldDraft) && !fs::exists(flat / catalog.file(qwen)),
+            "Lost unsorted files");
+    fs::remove(flat / catalog.file(drafter));
+    legacy.organize(catalog, move);
+    require(!fs::exists(oldFile) && !fs::exists(oldDraft) &&
+                fs::exists(flat / catalog.file(qwen)) && fs::exists(flat / catalog.file(drafter)) &&
+                legacy.draft.model == utf8(flat / catalog.file(qwen)) &&
+                legacy.draft.values.at("draft-model") == utf8(flat / catalog.file(drafter)) &&
+                legacy.flatFiles(catalog).empty() && State(legacy.root).draft == legacy.draft,
+            "Organize older model downloads");
+    auto alt = catalog.bundle(base, {"qwen4-35b-a3b-ngram-q8_0"});
+    require(alt.size() == 2 && alt[1][0] == "qwen4-35b-a3b-ngram-q8_0", "Table substitution");
+    rejects(
+        [&] { catalog.bundle(base, {"qwen4-35b-a3b-ngram-q8_0", "qwen4-35b-a3b-ngram-iq4_nl"}); });
+    for (auto invalid : {"../test", "qwen38-27b", "QWEN38-27B"}) {
+        auto bad  = parse_catalog(text);
+        bad[1][0] = invalid;
+        rejects([&] { remote.setModels(bad); });
+        require(remote.models == catalog.models, "Lost catalog after invalid refresh");
+    }
     Profile combo;
     combo.attach(catalog,
-                 catalog.bundle(base, {"looped-qwen4-35b-a3b", "qwen4-35b-a3b-dmtp",
-                                       "qwen4-35b-a3b-openuncensored"}),
-                 dir);
-    require(combo.values.contains("ngram-table") && combo.values.contains("loop-adapter") &&
-                combo.values.contains("lora") && combo.values.at("spec") == "dmtp",
-            "Overlay and table set");
+                 catalog.bundle(base, {"qwen4-35b-a3b-dmtp", "qwen4-35b-a3b-openuncensored"}), dir);
+    require(combo.values.contains("ngram-table") && combo.values.contains("lora") &&
+                combo.values.at("spec") == "dmtp",
+            "Drafter and table set");
+    rejects([&] { catalog.bundle(base, {"looped-qwen4-35b-a3b", "qwen4-35b-a3b-dmtp"}); });
+    rejects([&] {
+        auto invalid                   = combo;
+        invalid.values["loop-adapter"] = "loop.ninfer";
+        invalid.argv(catalog);
+    });
+    State saved(dir / "profiles");
+    saved.draft = combo;
+    saved.store("Bundle");
+    require(State(saved.root).draft == combo, "Component paths lost after reopen");
     combo.replaceModel("different.ninfer");
     require(combo.values.empty(), "Stale file references");
     rejects([&] { catalog.bundle(base, {"qwen38-27b-dspine"}); });
@@ -370,6 +486,19 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 app.event(e);
                 app.render(1280, 864);
             };
+            app.nav(2);
+            app.query = "qwen38-27b";
+            shot("library");
+            click("details-qwen38-27b");
+            require(app.page == 8 && app.extras.empty(), "Unexpected optional files");
+            click("include-looped-qwen38-27b");
+            click("include-qwen38-27b-dspine");
+            require(app.extras.size() == 2 && app.state.draft == p, "Toggles changed draft");
+            click("owners-qwen38-27b-dspine");
+            require(app.group == "qwen38-27b-dspine", "Missing shared model list");
+            shot("qwen38-options");
+            key(SDLK_ESCAPE);
+            require(app.page == 2 && app.query == "qwen38-27b", "Lost catalog filter");
             app.nav(7);
             shot("about-running");
             click("license", true);
@@ -400,7 +529,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             app.nav(4);
             shot("monitor");
             auto part = catalog.item("qwen4-35b-a3b-openuncensored");
-            auto file = part[4].get<string>();
+            auto file = utf8(catalog.file(part));
             atomic_write(dir / "models" / path(file), "local fixture");
             app.state.digests[file] = part[6];
             require(!app.different(part), "False checkpoint notification");

@@ -64,6 +64,16 @@ struct App {
     bool hover(float x, float pos, float width, float height) const;
     void scrollFrame();
     int catalogTab = 0;
+    string libraryQuery;
+    float libraryOffset = 0;
+    bool fromLibrary    = false;
+    void backToLibrary();
+    Strings selectedExtras(const Json& model) const;
+    void progress();
+    void organize(const Strings& keys);
+    void modelDetails(const Json& model);
+    bool stored(const Json& entry) const;
+    uint64_t missingBytes(const Json& files) const;
     string baseModel;
     Strings extras;
     void configure(const Json& item);
@@ -147,7 +157,7 @@ struct App {
     void prepareRuntime(const fs::path& archive, const fs::path& target, bool moving, string tag);
     void activate(const fs::path& from, const fs::path& to, const Profile& resume,
                   const string& name);
-    void acquire(const Json& item);
+    void acquire(const Json& files, bool select);
     void transfer(Json bundle, Action apply);
     void prepareModels(const fs::path& stage, const Json& bundle, Action apply);
     std::future<Json> modelCheck;

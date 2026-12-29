@@ -44,10 +44,10 @@ requires a desktop with indicator support.
 1. Open **Updates**. Select the directory that contains `ninfer-serve`, or
    check GitHub Releases and select a directory for the portable package.
    Use an empty directory for a new installation. Keep your models outside it.
-2. Select a local model or open **Model catalog**. Open a model to review
-   its required files and optional components. Select the components, check the
-   download size, then confirm the download. The launcher checks each file
-   against its catalog digest.
+2. Select a local file or open **Model catalog**. Use **Download model** to get
+   the model and its required files. For optional components, open **Files**
+   on the model row. Review the download size and confirm the download.
+   Select **Select model** or **Use selected files** to change the profile draft.
 3. Choose **Basic** for common settings or **Expert** to search the
    [startup flags](https://iamwavecut.github.io/ninfer-all/docs/server-options.html).
    Select an option label to edit its value. Use Shift+Enter between repeated
@@ -89,10 +89,31 @@ default browser.
 
 ## Model components
 
+The catalog keeps each model and its private files under
+`models/<model-key>/` in the application data directory. Reusable tables, drafters and LoRAs
+have one copy in `models/_shared/<component-key>/`.
+Expand **Shared file** to see its path and compatible models. The download
+size excludes matching files. The launcher checks the SHA-256 digest before
+it reuses a file. Downloading files leaves the profile draft unchanged.
+An update to a shared file needs a confirmed restart if the running server
+uses that file.
+
+If the catalog detects earlier downloads in the top-level model directory,
+stop the server and select **Organize files**. The launcher checks the
+recorded digests, creates hard links in the new directories, saves the new
+paths in its profiles, then removes the original links. This requires a
+file system that supports hard links. Update any external configuration
+files that refer to the original paths.
+
+Use **Format** to choose a compatible table where alternatives exist. Only
+one table, one loop adapter and one drafter can be active per model. DMTP
+cannot run with a loop adapter or Vision. A Qwen3.8-27B profile can use
+its loop adapter and its DSpine drafter together.
+
 The launcher reads required tables and loop adapter links from the
 [model catalog](https://github.com/iamwavecut/ninfer-all/blob/master/scripts/model-catalog.txt).
 The [companion list](https://github.com/iamwavecut/ninfer-all/blob/master/desktop/companions.json)
-adds explicit drafter and LoRA associations. It does not infer a match from
+adds matching drafters, LoRAs and alternative tables. It does not infer a match from
 a similar file name. A DMTP target needs its MTP block. Check the
 [drafting requirements](https://iamwavecut.github.io/ninfer-all/docs/qwen4-drafting.html#dmtp-drafting)
 and the [adapter restrictions](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters)

@@ -156,15 +156,22 @@ void App::tick() {
         rollback();
     }
     if (state.daily && now >= nextCheck) check();
-    if (modelCheck.valid() && modelCheck.wait_for(0ms) == std::future_status::ready) {
+    if (!task.valid() && !prepared && !pending && modelCheck.valid() &&
+        modelCheck.wait_for(0ms) == std::future_status::ready) {
         try {
             auto data = modelCheck.get();
-            atomic_write(state.root / "catalog.txt", data[1].get<string>());
             catalog.setModels(std::move(data[0]));
-            if (!baseModel.empty() &&
-                std::none_of(catalog.models.begin(), catalog.models.end(),
-                             [this](auto& model) { return model[0] == baseModel; }))
-                nav(2);
+            if (!baseModel.empty()) {
+                if (!catalog.graph.contains(baseModel) || catalog.item(baseModel)[1] != "model")
+                    nav(2);
+                else {
+                    auto& options = catalog.graph.at(baseModel).optional;
+                    std::erase_if(extras, [&](auto& k) {
+                        return std::find(options.begin(), options.end(), k) == options.end();
+                    });
+                }
+            }
+            atomic_write(state.root / "catalog.txt", data[1].get<string>());
             if (!state.digests.empty() &&
                 std::any_of(catalog.models.begin(), catalog.models.end(),
                             [this](auto& row) { return row[1] == "model" && different(row); }))
@@ -579,21 +586,26 @@ void App::manage() {
     y += 48;
 }
 
-void App::acquire(const Json& item) {
+void App::acquire(const Json& bundle, bool select) {
     const auto folder = state.root / "models";
-    auto bundle    = catalog.bundle(item, baseModel == item[0].get<string>() ? extras : Strings{});
-    auto snapshot  = state.draft;
-    auto profile   = state.active;
-    auto selection = snapshot;
-    selection.attach(catalog, bundle, folder);
-    auto cleared = snapshot;
-    cleared.replaceModel(selection.model);
-    if (cleared.values != snapshot.values &&
-        !confirm(t("Компоненты"), t("Сбросить компоненты модели?"), t("Выбрать модель")))
-        return;
-    Action apply = [this, snapshot, selection, profile, bundle] {
-        for (auto& item : bundle) state.digests[item[4].get<string>()] = item[6];
+    auto snapshot     = state.draft;
+    auto profile      = state.active;
+    auto selection    = snapshot;
+    if (select) {
+        selection.attach(catalog, bundle, folder);
+        auto cleared = snapshot;
+        cleared.replaceModel(selection.model);
+        if (cleared.values != snapshot.values &&
+            !confirm(t("Компоненты"), t("Сбросить компоненты модели?"), t("Выбрать модель")))
+            return;
+    }
+    Action apply = [this, snapshot, selection, profile, bundle, select] {
+        for (auto& row : bundle) state.digests[utf8(catalog.file(row))] = row[6];
         state.save();
+        if (!select) {
+            toast(t("Файлы готовы") + " · " + bundle.front()[9].get<string>());
+            return;
+        }
         if (state.active != profile || state.draft != snapshot) {
             toast(t("Правки в профиле"));
             return;
@@ -602,13 +614,20 @@ void App::acquire(const Json& item) {
         nav(0);
     };
     auto needed = std::make_shared<Json>(Json::array());
+    std::vector<fs::path> paths;
+    for (auto& row : bundle) paths.push_back(folder / catalog.file(row));
     run(
-        "SHA-256 · " + item[9].get<string>(),
-        [this, bundle, folder, needed] {
-            for (auto& entry : bundle) {
-                auto dest = folder / path(entry[4]);
+        "SHA-256 · " + bundle.front()[9].get<string>(),
+        [this, bundle, folder, needed, paths] {
+            for (size_t i = 0; i < bundle.size(); i++) {
+                auto& entry      = bundle[i];
+                const auto& dest = paths[i];
                 if (job.cancel) break;
-                if (fs::exists(dest) && fs::file_size(dest) == entry[5].get<uint64_t>()) {
+                require(!fs::is_symlink(dest) && !fs::is_symlink(dest.parent_path()) &&
+                            !fs::is_symlink(dest.parent_path().parent_path()) &&
+                            !fs::is_symlink(folder),
+                        "Unexpected model path");
+                if (fs::is_regular_file(dest) && fs::file_size(dest) == entry[5].get<uint64_t>()) {
                     try {
                         file_io(1, dest, entry[6]);
                         continue;
@@ -621,11 +640,10 @@ void App::acquire(const Json& item) {
             return folder;
         },
         [this, apply, needed] {
-            if (needed->empty()) {
+            if (needed->empty())
                 apply();
-                return;
-            }
-            transfer(*needed, apply);
+            else
+                transfer(*needed, apply);
         });
 }
 
@@ -635,9 +653,9 @@ void App::transfer(Json bundle, Action apply) {
     string message;
     bool changed = false;
     for (auto& entry : bundle) {
-        message += entry[4].get<string>() + "\n";
+        message += utf8(catalog.file(entry)) + "\n";
         bytes += entry[5].get<uint64_t>();
-        changed |= fs::exists(folder / path(entry[4]));
+        changed |= fs::exists(folder / catalog.file(entry));
     }
     auto title = t(changed ? "Обновить модель" : "Скачать модель");
     if (changed) message = t("Файл отличается от каталога") + "\n" + message;
@@ -680,11 +698,11 @@ void App::prepareModels(const fs::path& stage, const Json& bundle, Action apply)
              bool restart        = false;
              string changes;
              for (auto& entry : bundle) {
-                 auto dest = folder / path(entry[4]);
+                 auto dest = folder / catalog.file(entry);
                  if (!fs::exists(dest)) continue;
                  require(fs::is_regular_file(dest) && !fs::is_symlink(dest),
                          "Unexpected model path");
-                 auto previous = get(state.digests, entry[4].get<string>());
+                 auto previous = get(state.digests, utf8(catalog.file(entry)));
                  changes += utf8(dest) + "\n" + (previous.empty() ? "?" : previous.substr(0, 12)) +
                             " → " + entry[6].get<string>().substr(0, 12) + "\n";
                  restart |= server.active() && in_use(resume, dest);
@@ -702,8 +720,12 @@ void App::prepareModels(const fs::path& stage, const Json& bundle, Action apply)
              prepared.reset();
              try {
                  for (auto& entry : bundle) {
-                     auto file = path(entry[4]);
-                     files->place(stage / file, folder / file);
+                     auto dest = folder / catalog.file(entry);
+                     require(!fs::is_symlink(folder) && !fs::is_symlink(dest.parent_path()) &&
+                                 !fs::is_symlink(dest.parent_path().parent_path()),
+                             "Unexpected model folder");
+                     fs::create_directories(dest.parent_path());
+                     files->place(stage / path(entry[4]), dest);
                  }
                  if (restart) server.start(state.server, catalog, resume, name);
              } catch (...) {
@@ -733,79 +755,21 @@ void App::changeModel(string model) {
     extras.clear();
 }
 
-void App::configure(const Json& item) {
-    nav(8);
-    baseModel = item[0];
-    auto dir  = state.root / "models";
-    if (state.draft.model != utf8(dir / path(item[4]))) return;
-    for (auto& part : catalog.related(item)) {
-        auto file  = utf8(dir / path(part[4]));
-        auto loras = split(get(state.draft.values, "lora"), '\n');
-        if (file == get(state.draft.values, "draft-model") ||
-            file == get(state.draft.values, "loop-adapter") ||
-            std::find(loras.begin(), loras.end(), file) != loras.end())
-            extras.push_back(part[0]);
-    }
-}
-
 void App::components() {
     auto& pfile = state.draft;
-    if (task.valid())
-        line(status,
-             installing ? t("Проверка файлов") : amount(job.bytes) + " / " + amount(job.total),
-             t(installing ? "Отмена" : "Отменить загрузку"), [this] { job.cancel = true; });
+    progress();
     if (baseModel.empty() && !pfile.model.empty()) {
         for (auto& m : catalog.models)
-            if (m[1] == "model" && utf8(state.root / "models" / path(m[4])) == pfile.model) {
-                configure(m);
+            if (m[1] == "model" && utf8(state.root / "models" / catalog.file(m)) == pfile.model) {
+                baseModel = m[0];
+                extras    = selectedExtras(m);
                 break;
             }
     }
     if (!baseModel.empty()) {
-        auto model     = catalog.item(baseModel);
-        auto all       = catalog.bundle(model, extras);
-        uint64_t bytes = 0;
-        for (auto& file : all) bytes += file[5].get<uint64_t>();
-        line(
-            model[9], std::to_string(all.size()) + "   ·   " + amount(bytes), t("Выбрать комплект"),
-            [this, model] { acquire(model); }, true);
-        heading("Компоненты");
-        for (auto& entry : all)
-            if (entry[1] == "table")
-                line(t("Таблица n-грамм") + "   ·   " + amount(entry[5]), entry[4],
-                     t("По модели") + "   ·   --ngram-table", {});
-        auto optional = catalog.related(model);
-        for (auto& part : optional) {
-            string key = part[0];
-            bool on    = std::find(extras.begin(), extras.end(), key) != extras.end();
-            auto flag  = part[1] == "adapter"   ? "--loop-adapter"
-                         : part[1] == "drafter" ? "--draft-model"
-                                                : "--lora";
-            if (visible(72)) {
-                scene.box(left, y, right - left, 71, on ? p.tint : p.panel, 6);
-                scene.icon(left + 16, y + 25, CUI_ICON_PACKAGE, on ? p.link : p.muted, 21);
-                scene.text(left + 53, y + 12, right - left - 158, part[9], p.text, 14, true);
-                scene.text(left + 53, y + 37, right - left - 158,
-                           string(flag) + "   ·   " + amount(part[5]) +
-                               (key == "qwen4-35b-a3b-dmtp" ? "   ·   MTP" : ""),
-                           p.muted, 13);
-                auto change = [this, key, part, on] {
-                    if (on)
-                        std::erase(extras, key);
-                    else {
-                        if (part[1] != "lora")
-                            std::erase_if(extras, [this, part](const auto& k) {
-                                return catalog.item(k)[1] == part[1];
-                            });
-                        extras.push_back(key);
-                    }
-                };
-                toggle(right - 70, y + 23, on, change);
-                hit(left, y, right - left - 90, 71, change);
-            }
-            y += 73;
-        }
-        if (pfile.model != utf8(state.root / "models" / path(model[4]))) return;
+        auto model = catalog.item(baseModel);
+        modelDetails(model);
+        if (pfile.model != utf8(state.root / "models" / catalog.file(model))) return;
     } else {
         line(pfile.model.empty() ? t("Файл модели") : utf8(path(pfile.model).filename()),
              pfile.model, t("Открыть каталог"), [this] { nav(2); });
@@ -827,108 +791,4 @@ void App::components() {
              [this, key] { editor(key); });
 }
 
-bool App::different(const Json& item) const {
-    auto changed = [&](const Json& row) {
-        auto name = row[4].get<string>();
-        return state.digests.contains(name) && state.digests.at(name) != row[6].get<string>() &&
-               fs::is_regular_file(state.root / "models" / path(name));
-    };
-    if (changed(item)) return true;
-    if (state.digests.empty() || !state.digests.contains(item[4].get<string>())) return false;
-    for (auto& other : catalog.models)
-        if (other[0] == item[7] && changed(other)) return true;
-    for (auto& other : catalog.related(item))
-        if (changed(other)) return true;
-    return false;
-}
-
-void App::catalogView() {
-    if (task.valid())
-        line(status,
-             installing ? t("Проверка файлов") : amount(job.bytes) + " / " + amount(job.total),
-             t(installing ? "Отмена" : "Отменить загрузку"), [this] { job.cancel = true; });
-    if (visible(39)) {
-        scene.box(left, y, right - left - 212, 36, p.well, 7);
-        scene.icon(left + 12, y + 9, CUI_ICON_SEARCH, p.muted, 16);
-        scene.text(left + 37, y + 9, right - left - 260,
-                   query.empty() ? t("Название, файл или репозиторий") : query, p.muted, 14);
-        hit(left, y, right - left - 212, 36, [this] {
-            prompt(t("Каталог моделей"), query, "OK", [this] {
-                query  = input;
-                scroll = destination = 0;
-            });
-        });
-        glyphButton(right - 200, y, 200, CUI_ICON_ROTATE_CCW, t("Проверить обновления"),
-                    [this] { check(); });
-    }
-    y += 54;
-    std::vector<const Json*> rows;
-    auto dir = state.root / "models";
-    for (auto& item : catalog.models) {
-        if (item[1] != "model") continue;
-        if (!query.empty()) {
-            string desc   = item[9].get<string>() + " " + item[2].get<string>() + " " +
-                            item[4].get<string>(),
-                   needle = query;
-            for (auto* s : {&desc, &needle})
-                for (auto& c : *s)
-                    if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-            if (desc.find(needle) == string::npos) continue;
-        }
-        if (catalogTab == 1 && !fs::exists(dir / path(item[4]))) continue;
-        if (catalogTab == 2 && catalog.related(item).empty()) continue;
-        if (catalogTab == 3 && !different(item)) continue;
-        rows.push_back(&item);
-    }
-    if (visible(40)) {
-        scene.box(left, y, 606, 37, dark() ? 0x292f38 : 0xe1e7ee, 8);
-        int i = 0;
-        for (auto title : {"Модели", "На диске", "С адаптерами", "Обновления"}) {
-            segment(
-                left + 4 + i * 150, y + 4, 148, t(title),
-                [this, i] {
-                    catalogTab = i;
-                    scroll = destination = 0;
-                },
-                catalogTab == i);
-            ++i;
-        }
-        scene.text(right - 116, y + 10, 116, t("Найдено") + " · " + std::to_string(rows.size()),
-                   p.muted, 13);
-    }
-    y += 54;
-    for (auto* ptr : rows) {
-        if (visible(80)) {
-            const auto& item = *ptr;
-            bool installed   = fs::exists(dir / path(item[4]));
-            auto links       = catalog.related(item);
-            scene.box(left, y, right - left, 79, p.panel, 2);
-            scene.icon(left + 21, y + 30, CUI_ICON_PACKAGE, p.link, 20);
-            scene.text(left + 61, y + 17, right - left - 390, item[9], p.text, 14, true);
-            string label = item[2].get<string>();
-            label = label.substr(0, label.find('/')) + "  ·  " + item[6].get<string>().substr(0, 8);
-            if (!links.empty())
-                label += "  ·  " + t("Компоненты") + " " + std::to_string(links.size());
-            bool update = different(item);
-            scene.text(left + 61, y + 42, right - left - 390,
-                       update ? t("Обновления") + " · " + label : label,
-                       update ? p.warning : p.muted, 13);
-            scene.text(right - 292, y + 31, 95, amount(item[5]), p.text, 13, true);
-            glyphButton(
-                right - 185, y + 22, 167,
-                installed       ? CUI_ICON_CHECK
-                : links.empty() ? CUI_ICON_DOWNLOAD
-                                : CUI_ICON_SLIDERS_HORIZONTAL,
-                t(links.empty() ? (installed ? "Выбрать модель" : "Скачать модель") : "Компоненты"),
-                [this, item, linked = !links.empty()] {
-                    if (linked)
-                        configure(item);
-                    else
-                        acquire(item);
-                });
-            hit(left, y, right - left - 199, 79, [this, item] { configure(item); });
-        }
-        y += 80;
-    }
-}
 } // namespace desktop

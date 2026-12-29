@@ -42,7 +42,21 @@ struct Option {
     bool repeat() const;
 };
 
+struct ModelLinks {
+    size_t index = 0;
+    Strings required, optional, owners;
+    fs::path file;
+};
+
 struct Catalog {
+    std::map<string, ModelLinks> graph;
+
+    const ModelLinks& links(const Json& row) const {
+        return graph.at(row.at(0).get_ref<const string&>());
+    }
+
+    fs::path file(const Json& row) const { return links(row).file; }
+
     std::map<string, Option> options;
     Strings groups;
     Json models, labels, routes, companions;
@@ -50,6 +64,7 @@ struct Catalog {
     void setModels(Json);
     Json item(const string&) const;
     Json related(const Json&) const;
+    bool conflict(const string& first, const string& second) const;
     Json bundle(const Json&, const Strings&) const;
     Catalog();
 };
@@ -77,6 +92,8 @@ struct State {
     Profile draft;
     explicit State(fs::path);
     void save() const;
+    void organize(const Catalog&, const Strings& keys);
+    Strings flatFiles(const Catalog&) const;
     void store(const string& name);
     void load(const string& name);
 

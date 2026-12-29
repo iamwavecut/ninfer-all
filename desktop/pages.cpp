@@ -54,7 +54,8 @@ void App::nav(int next) {
     selectedVersion.clear();
     baseModel.clear();
     extras.clear();
-    page   = next;
+    fromLibrary = false;
+    page        = next;
     scroll = destination = 0;
     focus                = -1;
     query.clear();
@@ -1160,11 +1161,15 @@ void App::render(float width, float height) {
                                 });
                      });
             });
-        } else
+        } else if (!fromLibrary)
             glyphButton(
                 right - 200, 18, 200, CUI_ICON_SLIDERS_HORIZONTAL, t("К настройкам запуска"),
                 [this] { nav(0); }, false, true);
     }
+    if (page == 8 && fromLibrary)
+        glyphButton(
+            right - 203, 18, 203, CUI_ICON_ARROW_LEFT, t("В каталог"), [this] { backToLibrary(); },
+            false, true);
     if (page == 7)
         glyphButton(
             right - 200, 18, 200, CUI_ICON_SLIDERS_HORIZONTAL, t("К настройкам запуска"),
