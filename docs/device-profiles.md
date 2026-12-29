@@ -185,6 +185,14 @@ The report includes only these fields.
 - GPU compute rates, local memory copy rate and probe spread.
 - CUDA driver and runtime versions, NInfer release and build ID. Custom labels outside the release and commit formats become generic labels.
 - Full or partial run, repeat count, margin, route catalog digest, measured keys, width bands, schedules and revisions.
+- Confirmation statistics for keys that had a candidate in a paired comparison. These include the
+  number of comparisons, rejections and disagreements between passes, the minimum gain and the
+  maximum difference between passes.
+
+Each of two confirmation passes measures the compiled route and then the candidate. The combined
+times decide the result. The detail log shows the gain and the difference between the two gains
+in basis points (100 basis points equal one percentage point). The statistics include rejected candidates. They do not cover searches with a different
+timing method. An absent key has no paired comparison. The local profile stores only the decisions.
 
 The utility sends the report digest and then the report over HTTPS to `ninfer.selit.ski`.
 The receiver signs a short-lived ticket for the digest. The upload uses `POST /v1/ninfer/profiles`.

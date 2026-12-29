@@ -24,6 +24,7 @@ std::string report_body(const runtime::DeviceProfileEntry& measured,
     const auto& c = *measured.calibration;
     // Keep an explicit list. Local cache entries contain a device UUID, free-form
     // provenance and possibly the user's build label. None belong in a submission.
+    Json checks    = Json::object();
     Json routes    = Json::object();
     Json revisions = Json::object();
     for (const auto& [key, bands] : p.routes) {
@@ -31,6 +32,14 @@ std::string report_body(const runtime::DeviceProfileEntry& measured,
             routes[key].push_back(Json::array({band.last, band.schedule}));
         }
         revisions[key] = c.stamps.at(key).revision;
+        if (options.confirmations) {
+            const auto it = options.confirmations->find(key);
+            if (it != options.confirmations->end()) {
+                const auto& s = it->second;
+                checks[key] = Json::array({s.pairs, s.rejected, s.split, s.min_gain_bp,
+                                           s.max_spread_bp});
+            }
+        }
     }
     const bool full = options.only.empty() && options.ternary && options.groupwise &&
                       options.nvfp4 && options.attention && options.linear_attention;
@@ -68,6 +77,7 @@ std::string report_body(const runtime::DeviceProfileEntry& measured,
         {"repeat", options.repeat},
         {"margin", options.margin},
         {"revisions", std::move(revisions)},
+        {"confirmations", std::move(checks)},
         {"routes", std::move(routes)}}
         .dump();
 }

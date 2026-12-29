@@ -588,16 +588,53 @@ std::vector<ops::DeviceRouteBand> sweep_together(const std::vector<const Family*
                 best    = candidate;
             }
         }
-        // A win must survive a second, interleaved measurement of both routes.
+        // Keep the interleaved timing order. The per-product slowdown guard and the margin
+        // apply to the sum of both passes. Record each pass separately for the report.
         if (!best.empty()) {
-            std::vector<double> again_compiled(families.size());
-            std::vector<double> again_best(families.size());
-            for (int round = 0; round < 2; ++round) {
-                time_all(width, again_compiled);
+            std::vector<double> a(families.size()), b(families.size());
+            std::vector<double> a2(families.size()), b2(families.size());
+            time_all(width, a);
+            {
                 const ops::DeviceRouteForce force(key, best);
-                time_all(width, again_best);
+                time_all(width, b);
             }
-            if (!replaces_compiled(again_compiled, again_best, options.margin / 2)) {
+            time_all(width, a2);
+            {
+                const ops::DeviceRouteForce force(key, best);
+                time_all(width, b2);
+            }
+            const auto passes = [&](const auto& x, const auto& y) {
+                return replaces_compiled(x, y, options.margin / 2);
+            };
+            const bool split = passes(a, b) != passes(a2, b2);
+            const auto gain = [&](const auto& x, const auto& y) {
+                const double ratio = total(y) / total(x);
+                return std::isfinite(ratio) ? int(std::lround(10000 * (1 - std::min(ratio, 2.0))))
+                                            : -10000;
+            };
+            const int spread = std::abs(gain(a, b) - gain(a2, b2));
+            for (std::size_t i = 0; i < families.size(); ++i) {
+                a[i] += a2[i];
+                b[i] += b2[i];
+            }
+            const bool accepted = passes(a, b);
+            if (options.confirmations) {
+                auto& stats = (*options.confirmations)[key];
+                ++stats.pairs;
+                stats.rejected += !accepted;
+                stats.split += split;
+                stats.min_gain_bp = std::min(stats.min_gain_bp, gain(a, b));
+                stats.max_spread_bp = std::max(stats.max_spread_bp, spread);
+            }
+            if (options.detail) {
+                char line[320];
+                std::snprintf(line, sizeof(line),
+                              "%s w=%d %s confirmation gain=%d bp spread=%d bp split=%d accepted=%d",
+                              key.c_str(), width, best.c_str(), gain(a, b), spread, int(split),
+                              int(accepted));
+                report(options, line);
+            }
+            if (!accepted) {
                 best.clear();
                 best_us = compiled;
             }
