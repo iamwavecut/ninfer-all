@@ -4,6 +4,7 @@
 #include "ops/common/device_tier.h"
 
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -25,7 +26,11 @@ struct RouteEnvironment {
     std::map<std::string, std::string, std::less<>> revisions;
 
     [[nodiscard]] RouteStamp stamp(std::string_view key) const;
-    [[nodiscard]] bool accepts(std::string_view key, const RouteStamp& previous) const;
+    // Largest fraction of any relevant tolerance consumed. Incompatible records have no score.
+    [[nodiscard]] std::optional<double> distance(std::string_view key, const RouteStamp& previous) const;
+    [[nodiscard]] bool accepts(std::string_view key, const RouteStamp& previous) const {
+        return distance(key, previous).has_value();
+    }
 };
 
 [[nodiscard]] RouteEnvironment route_environment(ops::DeviceTier tier, DeviceRates rates,

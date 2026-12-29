@@ -128,6 +128,11 @@ toolkit. Library-dependent keys include the cuBLASLt version. The build hashes g
 sources in `src/calibration/route_sources.cmake`. Keep the group lists current. For changes to
 the measurement policy outside those files, update the family revision in
 `src/calibration/route_environment.cpp`. The catalog digest records provenance.
+The file can hold several entries for one card. A different driver, runtime, power range,
+route revision or relevant throughput range gets a separate entry. Returning to a previous
+configuration restores its measurements. Another model can add keys to a compatible entry.
+At startup the engine checks each key independently across those entries. It chooses the
+smallest maximum deviation as a fraction of the tolerances below. The last write breaks a tie.
 Writers lock a sibling `.lock` file while they merge the new keys and replace the cache file.
 The operating system releases the lock when the writer closes the file or exits.
 
@@ -150,7 +155,7 @@ where the engine looks for it (`--out PATH` elsewhere); `--print` writes the sto
 `calibration` block, to stdout. `--detail` logs every candidate's time, `--only PREFIX` limits the
 run to route keys with that prefix, and `--no-ternary`, `--no-groupwise`, `--no-attention` and
 `--no-linear-attention` skip whole families. A limited run replaces only the keys it measured: the
-other keys retain their stamps for the same device, driver and runtime. Close other GPU work first: the measurement assumes an idle device.
+other keys retain their stamps. `--print` shows the updated entry for this environment. Close other GPU work first: the measurement assumes an idle device.
 
 Each candidate is timed through the same dispatch an inference call uses, on synthetic weights and
 caches of the model shapes. The timer reports the median of eleven runs. It normally flushes L2

@@ -79,6 +79,7 @@ local_device_route_profile(std::string_view hardware_class, int multiprocessors,
 
 // Save newly measured keys atomically. Untouched keys keep their own measurement stamps.
 DeviceProfileEntry upsert_device_route_profile_atomic(const std::filesystem::path& path,
-                                                      const DeviceProfileEntry& entry);
+                                                      const DeviceProfileEntry& entry,
+                                                      const calibration::RouteEnvironment& env);
 
 } // namespace ninfer::runtime
