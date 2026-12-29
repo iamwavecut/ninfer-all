@@ -49,6 +49,17 @@ struct StartupWork {
     [[nodiscard]] bool needs_bf16_product(std::string_view key, int n, int k, bool fp32) const;
 };
 
+// Confirmation statistics for this run only. A key can steer several widths and products.
+struct Confirmation {
+    int pairs = 0;
+    int rejected = 0;
+    int split = 0; // the two comparisons disagree on the replacement test
+    int min_gain_bp = 10000;
+    int max_spread_bp = 0;
+};
+
+using Confirmations = std::map<std::string, Confirmation>;
+
 struct CalibrationOptions {
     const StartupWork* startup = nullptr;
     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
@@ -66,6 +77,7 @@ struct CalibrationOptions {
     bool detail    = false; // log every candidate's time, not only the winner
     std::string only;       // calibrate only the families whose key starts with this
     std::function<void(const std::string&)> log;
+    Confirmations* confirmations = nullptr; // separate utility only
 };
 
 // Whether a schedule replaces the compiled route, given the time of every product the key steers

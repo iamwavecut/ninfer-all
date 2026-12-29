@@ -32,12 +32,16 @@ int main() {
     env.rates.half = 420;
     calibration::CalibrationOptions options;
     options.only = "private-filter";
+    calibration::Confirmations checks = {{"attn_pv_f16/decode", {3, 1, 2, -4, 201}},
+                                         {"private-old-key", {2, 0, 0, 101, 42}}};
+    options.confirmations = &checks;
     auto body = [&](std::string_view version) {
         return calibrate::report_body(entry, env, options, 22ULL << 30, version);
     };
     const auto text = body("2026-12-29.2");
     const auto j = nlohmann::json::parse(text);
     if (text.find("private") != std::string::npos || text.find("777777") != std::string::npos ||
+        j.at("confirmations").at("attn_pv_f16/decode") != nlohmann::json::array({3, 1, 2, -4, 201}) ||
         j.at("full") != false || j.at("memory_mib") != 22528 || j.at("rates").at("half") != 420 ||
         j.at("revisions").size() != 1 || j.at("ninfer_build") != meta.ninfer_build ||
         j.at("ninfer_version") != "2026-12-29.2" ||

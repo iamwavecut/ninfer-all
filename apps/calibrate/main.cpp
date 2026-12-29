@@ -40,7 +40,8 @@ constexpr char kDisclosure[] =
     "Sends GPU model, SM count, VRAM size, bus width, power limit, GPU math and\n"
     "memory rates and their spread, CUDA driver and runtime versions, NInfer version and\n"
     "build, full or partial scope, repeats, margin, route catalog, measured bands,\n"
-    "schedules and revisions. No personal data, GPU UUID, host name, paths or local\n"
+    "schedules, revisions, confirmation counts, rejections, disagreements, minimum\n"
+    "gain and maximum spread. No personal data, GPU UUID, host name, paths or local\n"
     "files in the report. The service uses the network address for rate limits only.\n";
 
 bool prompt_for_report() {
@@ -161,6 +162,8 @@ int main(int argc, char** argv) {
         if (!arguments.quiet) {
             options.log = [](const std::string& line) { std::fprintf(stderr, "%s\n", line.c_str()); };
         }
+        ninfer::calibration::Confirmations confirmations;
+        if (arguments.report.value_or(true)) { options.confirmations = &confirmations; }
         const auto rates = ninfer::probe_device_rates(false);
         double limit = 0;
         for (const auto& reading : ninfer::read_gpu_telemetry()) {
