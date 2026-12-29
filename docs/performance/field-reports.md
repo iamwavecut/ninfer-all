@@ -1340,7 +1340,7 @@ With a 1,048,576-token window and Vision, it found the requested text in 480,049
 
 In a [second run](https://github.com/iamwavecut/ninfer-all/issues/1574#issuecomment-8167814319)
 on [2026-12-28.15](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-28.15),
-ppgsew repeated the 262K conversation. The 32-item suite above ran only on .13.
+ppgsew repeated the 262K conversation.
 
 | Input | First run (s) | Prefill (tok/s) | Repeat (s) | Repeat decode (tok/s) |
 |---|---:|---:|---:|---:|
@@ -1358,6 +1358,13 @@ On .15 the request returned HTTP 202. The server saved three images in the prefi
 After restart, the server restored the prefix file and reused 135,503 of 135,504 tokens.
 The first token took 378 ms. At the second stop the disk tier retained all 1,936.7 MiB
 and wrote no new images. This test used both stores together.
+
+In a [follow-up on .15](https://github.com/iamwavecut/ninfer-all/issues/1574#issuecomment-8170686522),
+the same 32 items passed again with a 262K window and FP8 KV. The suite generated
+25,559 tokens in 216.8 s (117.9 tok/s overall, up from 86.2 on .13). The output lengths
+differed, so these rates do not measure decode speed on a fixed workload.
+The reporter also stopped the server through `llama-swap`. Its `cmdStop` sent an authenticated
+`POST /shutdown`. The server returned HTTP 202, wrote `prefix.bin` and exited in 5.34 s.
 
 ## Send a report
 
