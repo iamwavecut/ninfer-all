@@ -21,7 +21,7 @@ class PinnedHostBuffer;
 [[nodiscard]] bool serialized_copy_queue() noexcept;
 
 // Expert graphs must not wait for work on a stream that can share their queue. This also covers
-// explicit limits on CUDA connections. Those limits do not change the driver's memory model.
+// pre-Ampere devices and reduced CUDA connection limits. The driver's memory model is separate.
 [[nodiscard]] bool constrained_expert_copies(int compute_capability) noexcept;
 [[nodiscard]] bool constrained_expert_copies(const DeviceContext& device);
 

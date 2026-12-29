@@ -1846,9 +1846,9 @@ int alignment(DeviceContext& device) {
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--connections") {
         const std::string mode(argv[2]);
-        for (const int cc : {60, 75, 80, 120}) {
-            const bool mapped = serialized_copy_queue() || mode == "limited" ||
-                                (mode == "copy" && cc >= 80);
+        for (const int cc : {60, 61, 70, 75, 80, 86, 89, 120}) {
+            const bool mapped = serialized_copy_queue() || cc < 80 || mode == "limited" ||
+                                mode == "copy";
             const bool constrained = constrained_expert_copies(cc);
             if (constrained != mapped || copy_kernel_default(true, constrained) != mapped ||
                 copy_kernel_default(false, constrained) ||

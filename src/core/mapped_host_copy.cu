@@ -209,9 +209,11 @@ void MappedHostBuffer::copy_to_device(void* destination, std::size_t bytes,
 }
 
 bool constrained_expert_copies(int compute_capability) noexcept {
-    // At 1, 2 and 4 connections a replay waited for the service's copy event even on native
-    // Linux (RTX 2080 Ti). Keep the service off CUDA queues when the process requests fewer
-    // than CUDA's default eight connections. A team shares one policy across all its ranks.
+    // Before Ampere CUDA exposes no separate copy connection limit. Even with the default
+    // connections a replay stalled during decode on Turing. Keep the exchange in the graph
+    // so the service cannot wait for a copy queued behind the device's wait for the service.
+    if (compute_capability < 80 || serialized_copy_queue()) { return true; }
+    // A reduced connection limit can also put the two streams on one queue.
     const auto reduced = [](const char* name) {
         const char* value = std::getenv(name);
         if (value == nullptr) { return false; }
@@ -219,8 +221,7 @@ bool constrained_expert_copies(int compute_capability) noexcept {
         const long count = std::strtol(value, &end, 10);
         return *end == '\0' && count > 0 && count < 8;
     };
-    return serialized_copy_queue() || reduced("CUDA_DEVICE_MAX_CONNECTIONS") ||
-           (compute_capability >= 80 && reduced("CUDA_DEVICE_MAX_COPY_CONNECTIONS"));
+    return reduced("CUDA_DEVICE_MAX_CONNECTIONS") || reduced("CUDA_DEVICE_MAX_COPY_CONNECTIONS");
 }
 
 bool constrained_expert_copies(const DeviceContext& device) {

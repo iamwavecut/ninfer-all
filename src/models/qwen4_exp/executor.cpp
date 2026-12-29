@@ -2551,7 +2551,7 @@ struct Executor::Impl {
     //    bandwidth to spare (the synthetic 27B geometry on an RTX 5090: 69.4 tok/s with the
     //    read-ahead, 76.8 without);
     //  - over native host experts: the hybrid experts' service has not run beside a lane;
-    //  - over latent experts with staged misses: they keep the copy engine in every call
+    //  - over latent experts with staged misses: read-ahead would force a copy kernel
     //    (allocate_misses).
     [[nodiscard]] bool reads_weights_ahead() const {
         if (tensor() || config.dense()) { return false; }
@@ -6361,7 +6361,7 @@ struct Executor::Impl {
         // experts, against the copy engine without the read-ahead: Qwen3.8-Flash-Next IQ1_M 164.8
         // -> 178.3 tok/s, Qwen4-35B-A3B UD-IQ4_XS 267.2 -> 289.2. With the copy kernel and the
         // read-ahead in every call up to kVectorTokens tokens, MTP drafts ran 294.4 -> 292.5
-        // (IQ1_M). Latent experts keep the copy engine in every call and read nothing ahead
+        // (IQ1_M). Latent experts follow the device's copy policy and read nothing ahead
         // beside their misses (reads_weights_ahead leaves their ranks without lanes): with the
         // copy kernel in calls of one token Edge0-120B's MTP rounds ran 156.4 tok/s against 165.7
         // (165.7 before the read-ahead).
