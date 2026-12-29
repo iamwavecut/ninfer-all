@@ -236,6 +236,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     executor.max_context   = options.max_context + 1;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs   = resolve_cuda_graphs(options);
+    executor.allow_eager_on_oom = options.cuda_graph_mode == CudaGraphMode::Auto;
     executor.draft_tokens  = mtp || block ? speculative.draft_tokens : 0;
     executor.draft_min_p   = mtp ? floor : 0.0F;
     executor.lookup_tokens = lookups.rows;

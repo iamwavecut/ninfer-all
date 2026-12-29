@@ -296,9 +296,9 @@ std::string serve_usage_text(const char* argv0) {
            "                                Disk slots must hold one full layer call\n" +
            std::string(ninfer::product::kHybridExpertHelp) +
            std::string(ninfer::product::kNgramTableHelp) +
-           "  --no-cuda-graph               decode without CUDA Graphs (on by default)\n"
-           "  --cuda-graph                  decode in CUDA Graphs again after a configuration\n"
-           "                                file's cuda-graph = false\n"
+           "  --no-cuda-graph               decode without CUDA Graphs (default auto)\n"
+           "  --cuda-graph                  enable graphs and report allocation failures\n"
+           "                                (auto can fall back to eager before launch)\n"
            "  --cuda-graph-allowance-mib N  CUDA Graph driver-state allowance taken from the\n"
            "                                KV sizing budget (default 0: computed per\n"
            "                                profile)\n"

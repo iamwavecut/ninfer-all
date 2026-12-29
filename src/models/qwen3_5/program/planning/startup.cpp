@@ -1873,6 +1873,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->features            = inputs.features;
     impl->expert_cache_bytes  = inputs.expert_cache_bytes;
     impl->use_cuda_graph      = inputs.use_cuda_graph;
+    impl->allow_eager_on_oom  = inputs.allow_eager_on_oom;
     impl->causal_scoring      = inputs.causal_scoring;
     impl->prompt_scoring      = inputs.prompt_scoring;
     impl->structured_output   = inputs.structured_output;
@@ -2348,7 +2349,8 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .kv_recall                  = planned_kv_recall(parameters, device, options),
         .features                   = models::load_options(options),
         .expert_cache_bytes         = options.expert_cache_bytes,
-        .use_cuda_graph             = options.cuda_graph_mode == CudaGraphMode::On,
+        .use_cuda_graph             = options.cuda_graph_mode != CudaGraphMode::Off,
+        .allow_eager_on_oom         = options.cuda_graph_mode == CudaGraphMode::Auto,
         .cuda_graph_allowance_bytes = options.cuda_graph_allowance_bytes,
         .graph_price                = graph_price(device),
         .causal_scoring             = options.purpose == EnginePurpose::CausalScoring,

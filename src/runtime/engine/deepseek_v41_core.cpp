@@ -352,6 +352,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     executor.max_context        = options.max_context + 1;
     executor.sequences          = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs               = resolve_cuda_graphs(options);
+    executor.allow_eager_on_oom = options.cuda_graph_mode == CudaGraphMode::Auto;
     executor.draft_tokens       = drafts;
     executor.lookup_tokens      = lookups.rows;
     executor.kv_page_budget_bytes = std::uint64_t(options.kv_page_budget_mib) << 20;

@@ -22,6 +22,7 @@
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/request.h"
 #include "runtime/engine/causal_score_core.h"
+#include "core/decode_graph.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
@@ -1498,7 +1499,8 @@ public:
                                own_family_artifact(options.artifact_path);
             const bool drafts = options.speculative.automatic &&
                                 options.speculative.backend != SpeculativeBackend::None;
-            if (!tower && !drafts && !divides) {
+            const bool auto_graphs = requested.cuda_graph_mode == CudaGraphMode::Auto;
+            if (!tower && !drafts && !divides && !auto_graphs) {
                 attempt_family();
                 return;
             }
@@ -1528,6 +1530,19 @@ public:
                 attempt_family();
                 options.startup_observer = observer;
                 return;
+            } catch (const GraphMemoryExhausted& error) {
+                // A fixed graph family can already have warmed some of its profiles. Drop the
+                // entire unpublished attempt and its state before constructing the eager program.
+                if (!auto_graphs || !release_family()) {
+                    replay();
+                    throw;
+                }
+                runtime::publish_diagnostic(
+                    requested.diagnostic_observer,
+                    DiagnosticLevel::Warning, "CUDA graphs: %s. Loading again in eager mode.",
+                    error.what());
+                requested.cuda_graph_mode = CudaGraphMode::Off;
+                requested.cuda_graph_allowance_bytes = 0;
             } catch (const DeviceMemoryExhausted& error) {
                 // The load itself may have streamed the tower (construct_qwen4_exp).
                 const bool resident = options.vision_residency != VisionResidency::Overlay;

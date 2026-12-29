@@ -215,6 +215,7 @@ struct VisitPlan {
 };
 
 struct GraphEntry {
+    bool eager = false;
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
     bool warmed = false;
@@ -1185,6 +1186,7 @@ struct Executor::Impl {
                            round_up(std::size_t(columns) * head_tiles.n * 4, 256);
         }
         o.cuda_graphs = options.cuda_graphs;
+        o.allow_eager_on_oom = options.allow_eager_on_oom;
         return o;
     }
 
@@ -4720,6 +4722,10 @@ struct Executor::Impl {
             return;
         }
         GraphEntry& entry = graphs[key];
+        if (entry.eager) {
+            body();
+            return;
+        }
         if (!entry.warmed) {
             CUDA_CHECK(ninfer::wait_for_stream(stream));
             body();
@@ -4729,11 +4735,18 @@ struct Executor::Impl {
         if (!entry.executable.ready()) {
             // Its kernels release their dependents early (pdl::arch_enter_glue), so the captured
             // launches become programmatic dependents on an sm_90+ device.
-            entry.definition.capture(stream, [&] {
-                const pdl::ArchScope dependents;
+            const auto capture = [&] {
+                entry.definition.capture(stream, [&] {
+                    const pdl::ArchScope dependents;
+                    body();
+                });
+            };
+            if (!entry.executable.install(entry.definition, options.allow_eager_on_oom, capture)) {
+                entry.definition.reset();
+                entry.eager = true;
                 body();
-            });
-            entry.executable.instantiate(entry.definition);
+                return;
+            }
         }
         if (delivery) { delivery->settle(); }
         entry.executable.launch(stream);

@@ -1072,8 +1072,6 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
         instance = std::make_unique<ModelInstance>(std::move(model), options);
         frontend.complete();
-        // CudaGraphMode::Auto resolves before planning prices the graphs.
-        options.cuda_graph_mode = resolved_cuda_graph_mode(resolve_cuda_graphs(options));
         planning.emplace(options.startup_observer, StartupPhase::TargetFinalize);
         overlay_window_bytes =
             models::qwen3_5::prepare_vision_overlay(instance->parameters, device, options);
@@ -1458,7 +1456,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                 models::qwen3_5::execution::NativeExpertCpu{options.hybrid_experts.dma_share,
                                                             options.hybrid_experts.cpu_threads},
                 ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct},
-                options.cuda_graph_mode == CudaGraphMode::On);
+                resolve_cuda_graphs(options));
         };
         try {
             experts = deliver();
@@ -1518,6 +1516,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     // before the plan existed — keeps the reported options, the ResourceManager and the Program
     // on the same capacity instead of a silently divergent default.
     EngineOptions resolved = options;
+    resolved.cuda_graph_mode = resolved_cuda_graph_mode(resolve_cuda_graphs(options));
     resolved.context_cache = sequence.context_cache_options();
     instance->frontend.publish_long_anchor_limit(
         resolved.context_cache.max_long_anchors_per_continuation.value_or(0));

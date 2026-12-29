@@ -57,7 +57,31 @@ int main() {
 
         int failures = 0;
         ninfer::DecodeGraphExecutable executable;
-        executable.instantiate(first);
+        try {
+            ninfer::DecodeGraphDefinition empty;
+            (void)executable.install(empty, true);
+            std::cerr << "auto swallowed an invalid graph\n";
+            return 1;
+        } catch (const std::logic_error&) {}
+        // A failed conditional body must leave the stream usable and discard the old binding.
+        if (!executable.install(first, true)) { return 1; }
+        ninfer::DecodeGraphDefinition interrupted;
+        const auto fail = [&] {
+            interrupted.capture(device.stream, [&] {
+                CUDA_CHECK(
+                    cudaMemsetAsync(storage.base(), 0x66, sizeof(std::uint32_t), device.stream));
+                throw ninfer::GraphMemoryExhausted("capture exhausted");
+            });
+        };
+        if (executable.install(interrupted, true, fail) || executable.ready() ||
+            interrupted.ready()) {
+            return 1;
+        }
+        try {
+            (void)executable.install(interrupted, false, fail);
+            return 1;
+        } catch (const ninfer::GraphMemoryExhausted&) {}
+        if (!executable.install(first, true)) { return 1; }
         executable.upload(device.stream);
         device.synchronize();
         failures += expect_value(storage.base(), 0x33333333U, "initial graph upload");
@@ -66,7 +90,7 @@ int main() {
         device.synchronize();
         failures += expect_value(storage.base(), 0x11111111U, "first graph launch");
 
-        executable.update(second);
+        if (!executable.install(second, true)) { return 1; }
         executable.upload(device.stream);
         device.synchronize();
         failures += expect_value(storage.base(), 0x11111111U, "updated graph upload");
@@ -82,7 +106,7 @@ int main() {
             CUDA_CHECK(cudaMemsetAsync(storage.base(), 0x44, sizeof(std::uint32_t), device.stream));
             CUDA_CHECK(cudaMemsetAsync(storage.base(), 0x55, 2, device.stream));
         });
-        executable.update(third);
+        if (!executable.install(third, false)) { return 1; }
         executable.upload(device.stream);
         executable.launch(device.stream);
         device.synchronize();

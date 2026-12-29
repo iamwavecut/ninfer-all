@@ -519,6 +519,7 @@ struct DecodeGraphProfile {
 };
 
 struct DecodeGraphTopology {
+    bool eager = false;
     std::uint32_t topology_class = 0;
     DecodeGraphExecutable executable;
     std::optional<std::size_t> installed_profile;
@@ -1016,6 +1017,7 @@ public:
     }
     const bool vision_enabled;
     const bool use_cuda_graph;
+    const bool allow_eager_on_oom;
     const bool causal_scoring;
     // EngineOptions::gumbel_sampling: a sampling row's MTP proposals draw at the keys of the
     // columns they fill.

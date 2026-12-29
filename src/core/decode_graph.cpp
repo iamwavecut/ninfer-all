@@ -34,6 +34,14 @@ void destroy_graph(cudaGraph_t& graph) noexcept {
     }
 }
 
+void check_graph_allocation(cudaError_t status, const char* op) {
+    if (status == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        throw GraphMemoryExhausted(std::string(op) + " ran out of device memory");
+    }
+    CUDA_CHECK(status);
+}
+
 void discard_capture(cudaStream_t stream) noexcept {
     cudaGraph_t discard = nullptr;
     log_cuda_error("cudaStreamEndCapture(discard)", cudaStreamEndCapture(stream, &discard));
@@ -63,7 +71,8 @@ void DecodeGraphDefinition::capture(cudaStream_t stream, const std::function<voi
     nvtx::ScopedRange capture_range(nvtx::Name::CudaGraphCapture, nvtx::Category::Graph);
     reset();
 
-    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal));
+    check_graph_allocation(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal),
+                           "cudaStreamBeginCapture");
 
     try {
         body();
@@ -77,7 +86,7 @@ void DecodeGraphDefinition::capture(cudaStream_t stream, const std::function<voi
     cudaError_t err = cudaStreamEndCapture(stream, &graph);
     if (err != cudaSuccess) {
         destroy_graph(graph);
-        CUDA_CHECK(err);
+        check_graph_allocation(err, "cudaStreamEndCapture");
     }
 
     graph_ = graph;
@@ -93,7 +102,8 @@ void DecodeGraphDefinition::append_if(
         throw std::logic_error("conditional CUDA graph requires a body and an active capture");
     }
     cudaGraphConditionalHandle handle;
-    CUDA_CHECK(cudaGraphConditionalHandleCreate(&handle, parent));
+    check_graph_allocation(cudaGraphConditionalHandleCreate(&handle, parent),
+                           "cudaGraphConditionalHandleCreate");
     set_condition(handle);
     const auto dependencies = capture_dependencies(stream);
     cudaGraphNodeParams params{};
@@ -103,15 +113,19 @@ void DecodeGraphDefinition::append_if(
     params.conditional.size   = 1;
     cudaGraphNode_t node, child;
 #if CUDART_VERSION >= 13000
-    CUDA_CHECK(cudaGraphAddNode(&node, parent, dependencies.nodes.data(),
-                                dependencies.edges.empty() ? nullptr : dependencies.edges.data(),
-                                dependencies.nodes.size(), &params));
+    check_graph_allocation(
+        cudaGraphAddNode(&node, parent, dependencies.nodes.data(),
+                         dependencies.edges.empty() ? nullptr : dependencies.edges.data(),
+                         dependencies.nodes.size(), &params),
+        "cudaGraphAddNode");
 #else
-    CUDA_CHECK(cudaGraphAddNode(&node, parent, dependencies.nodes.data(), dependencies.nodes.size(),
-                                &params));
+    check_graph_allocation(cudaGraphAddNode(&node, parent, dependencies.nodes.data(),
+                                            dependencies.nodes.size(), &params),
+                           "cudaGraphAddNode");
 #endif
-    CUDA_CHECK(
-        cudaGraphAddChildGraphNode(&child, params.conditional.phGraph_out[0], nullptr, 0, graph_));
+    check_graph_allocation(
+        cudaGraphAddChildGraphNode(&child, params.conditional.phGraph_out[0], nullptr, 0, graph_),
+        "cudaGraphAddChildGraphNode");
     set_capture_dependencies(stream, {{node}, {}});
 }
 
@@ -148,8 +162,8 @@ void DecodeGraphExecutable::instantiate(const DecodeGraphDefinition& definition)
         destroy_graph_exec(exec);
         if (err == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();
-            throw DeviceMemoryExhausted(std::string("cudaGraphInstantiate failed: ") +
-                                        cudaGetErrorString(err));
+            throw GraphMemoryExhausted(std::string("cudaGraphInstantiate failed: ") +
+                                       cudaGetErrorString(err));
         }
         CUDA_CHECK(err);
     }
@@ -170,6 +184,10 @@ void DecodeGraphExecutable::update(const DecodeGraphDefinition& definition) {
     // other kernels than the planner foresaw (cuBLAS chooses its kernels per call, which sm_70's wide
     // projections use), so the executable is instantiated from the definition instead. The failed
     // update leaves the executable as it was and its error is not sticky.
+    if (err == cudaErrorMemoryAllocation) {
+        (void)cudaGetLastError();
+        throw GraphMemoryExhausted("cudaGraphExecUpdate ran out of device memory");
+    }
     if (err == cudaErrorGraphExecUpdateFailure) {
         (void)cudaGetLastError();
         instantiate(definition);
@@ -180,10 +198,27 @@ void DecodeGraphExecutable::update(const DecodeGraphDefinition& definition) {
                              std::to_string(static_cast<int>(result.result)) + ")");
 }
 
+bool DecodeGraphExecutable::install(const DecodeGraphDefinition& definition, bool allow_eager,
+                                    const std::function<void()>& prepare) {
+    try {
+        if (prepare) { prepare(); }
+        if (ready()) {
+            update(definition);
+        } else {
+            instantiate(definition);
+        }
+        return true;
+    } catch (const GraphMemoryExhausted&) {
+        if (!allow_eager) { throw; }
+        reset();
+        return false;
+    }
+}
+
 void DecodeGraphExecutable::upload(cudaStream_t stream) {
     nvtx::ScopedRange upload_range(nvtx::Name::CudaGraphUpload, nvtx::Category::Graph);
     if (!ready()) { throw std::logic_error("cannot upload an empty CUDA Graph executable"); }
-    CUDA_CHECK(cudaGraphUpload(exec_, stream));
+    check_graph_allocation(cudaGraphUpload(exec_, stream), "cudaGraphUpload");
 }
 
 void DecodeGraphExecutable::launch(cudaStream_t stream) {

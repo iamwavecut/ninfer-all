@@ -129,8 +129,8 @@ DecodeGraphProfile& select_graph_profile(DecodeGraphFamily& family, std::uint32_
 DecodeGraphTopology& select_graph_topology(DecodeGraphFamily& family, std::uint32_t topology_class,
                                            const char* label);
 
-DecodeGraphExecutable& install_graph_profile(DecodeGraphFamily& family, DecodeGraphProfile& profile,
-                                             const char* label);
+DecodeGraphExecutable* install_graph_profile(DecodeGraphFamily& family, DecodeGraphProfile& profile,
+                                             const char* label, bool allow_eager);
 
 DecodeGraphProfile& select_graph_profile(DecodeGraphFamily& family, std::uint32_t batch_size,
                                          std::uint32_t frontier, const char* label,
@@ -159,15 +159,20 @@ DecodeGraphTopology& select_graph_topology(DecodeGraphFamily& family, std::uint3
     return *it;
 }
 
-DecodeGraphExecutable& install_graph_profile(DecodeGraphFamily& family, DecodeGraphProfile& profile,
-                                             const char* label) {
+DecodeGraphExecutable* install_graph_profile(DecodeGraphFamily& family, DecodeGraphProfile& profile,
+                                             const char* label, bool allow_eager) {
     DecodeGraphTopology& topology   = select_graph_topology(family, profile.topology_class, label);
     const std::size_t profile_index = static_cast<std::size_t>(&profile - family.profiles.data());
+    if (topology.eager) { return nullptr; }
     if (topology.installed_profile != profile_index) {
-        topology.executable.update(profile.definition);
+        if (!topology.executable.install(profile.definition, allow_eager)) {
+            topology.installed_profile.reset();
+            topology.eager = true;
+            return nullptr;
+        }
         topology.installed_profile = profile_index;
     }
-    return topology.executable;
+    return &topology.executable;
 }
 
 } // namespace
@@ -845,8 +850,10 @@ ProgramImpl::decode_ordinary_batch(std::span<const std::uint32_t> lanes,
             DecodeGraphProfile& profile =
                 select_graph_profile(ordinary_graphs, static_cast<std::uint32_t>(lanes.size()),
                                      maximum_frontier, "ordinary batch");
-            executable = &install_graph_profile(ordinary_graphs, profile, "ordinary batch");
-            envelope   = {profile.min_execution_frontier + 1, profile.max_execution_frontier + 1};
+            executable = install_graph_profile(ordinary_graphs, profile, "ordinary batch", allow_eager_on_oom);
+            if (executable) {
+                envelope   = {profile.min_execution_frontier + 1, profile.max_execution_frontier + 1};
+            }
         }
 
         bool logprobs = false;
@@ -1069,9 +1076,11 @@ ProgramImpl::decode_mtp_batch(std::span<const std::uint32_t> lanes,
             DecodeGraphProfile& profile =
                 select_graph_profile(family, static_cast<std::uint32_t>(lanes.size()),
                                      maximum_frontier, "MTP batch", verify_window);
-            executable = &install_graph_profile(family, profile, "MTP batch");
-            envelopes  = mtp_causal_attention_envelopes(profile.max_execution_frontier,
-                                                        verify_window, proposals, capacity);
+            executable = install_graph_profile(family, profile, "MTP batch", allow_eager_on_oom);
+            if (executable) {
+                envelopes  = mtp_causal_attention_envelopes(profile.max_execution_frontier,
+                                                            verify_window, proposals, capacity);
+            }
         }
 
         bool logprobs = false;
@@ -1369,10 +1378,12 @@ ProgramImpl::decode_dflash_batch(std::span<const std::uint32_t> lanes,
             DecodeGraphProfile& profile =
                 select_graph_profile(family, static_cast<std::uint32_t>(lanes.size()),
                                      maximum_frontier, "DFlash batch", verify_drafts);
-            executable = &install_graph_profile(family, profile, "DFlash batch");
-            envelopes =
-                dflash_envelopes(profile.min_execution_frontier, profile.max_execution_frontier);
-            target_envelope = target_envelope_for(profile.max_execution_frontier);
+            executable = install_graph_profile(family, profile, "DFlash batch", allow_eager_on_oom);
+            if (executable) {
+                envelopes =
+                    dflash_envelopes(profile.min_execution_frontier, profile.max_execution_frontier);
+                target_envelope = target_envelope_for(profile.max_execution_frontier);
+            }
         }
 
         bool logprobs = false;

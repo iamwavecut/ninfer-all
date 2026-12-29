@@ -188,6 +188,7 @@ struct DraftLayer {
 
 // Keys of the decode graphs: the batch size.
 struct GraphEntry {
+    bool eager = false;
     DecodeGraphDefinition definition;
     DecodeGraphExecutable executable;
     bool warmed = false; // ran once eagerly, so every kernel is loaded before the capture
@@ -1394,6 +1395,7 @@ struct Executor::Impl {
         o.head_bytes = ops::detail::gguf_project_workspace_bytes(
             {&shape, 1}, 1, static_cast<std::int32_t>(o.draft_tokens * o.draft_rows));
         o.cuda_graphs = options.cuda_graphs;
+        o.allow_eager_on_oom = options.allow_eager_on_oom;
         return o;
     }
 
@@ -3463,26 +3465,39 @@ struct Executor::Impl {
     // Runs `body` from the graph of `key`: eagerly the first time, so every kernel is loaded
     // before the capture, then captured and replayed.
     template <typename Body>
-    void run_graph(std::map<std::uint32_t, GraphEntry>& table, std::uint32_t key, Body&& body) {
+    void run_graph(std::map<std::uint32_t, GraphEntry>& table, std::uint32_t key, Body&& body,
+                   const std::function<void()>& prepare = {}) {
         if (!options.cuda_graphs) {
-            body();
+            body(false);
             return;
         }
         GraphEntry& entry = table[key];
+        if (entry.eager) {
+            body(false);
+            return;
+        }
         if (!entry.warmed) {
             CUDA_CHECK(ninfer::wait_for_stream(stream)); // a first launch may load its kernels
-            body();
+            body(false);
             entry.warmed = true;
             return;
         }
         if (!entry.executable.ready()) {
             // Its kernels release their dependents early (pdl::arch_enter_glue), so the captured
             // launches become programmatic dependents on an sm_90+ device.
-            entry.definition.capture(stream, [&] {
-                const pdl::ArchScope dependents;
-                body();
-            });
-            entry.executable.instantiate(entry.definition);
+            const auto capture = [&] {
+                if (prepare) { prepare(); }
+                entry.definition.capture(stream, [&] {
+                    const pdl::ArchScope dependents;
+                    body(true);
+                });
+            };
+            if (!entry.executable.install(entry.definition, options.allow_eager_on_oom, capture)) {
+                entry.definition.reset();
+                entry.eager = true;
+                body(false);
+                return;
+            }
         }
         if (delivery) { delivery->settle(); }
         entry.executable.launch(stream);
@@ -3521,7 +3536,7 @@ struct Executor::Impl {
         // Steps of more rows than the vector kernels take launch without a graph: their kernels
         // run long enough for the launches to keep ahead.
         if (b <= gguf::kMaxVectorColumns) {
-            run_graph(graphs, std::uint32_t(b), [&] { decode_body(b); });
+            run_graph(graphs, std::uint32_t(b), [&](bool) { decode_body(b); });
         } else {
             decode_body(b);
         }
@@ -3575,7 +3590,7 @@ struct Executor::Impl {
             back(sequences[j], positions[sequences[j]] + row_widths[j], false);
         }
         stage(tokens, pos, seq);
-        run_graph(graphs, 16 + std::uint32_t(rows), [&] { decode_body(rows, true); });
+        run_graph(graphs, 16 + std::uint32_t(rows), [&](bool) { decode_body(rows, true); });
         verify_widths = std::move(row_widths);
     }
 
@@ -3671,9 +3686,8 @@ struct Executor::Impl {
         // Capture each successor before the parent capture begins. Eager, multi-row and divided
         // heads score the same drafts and cut each row when the result reaches the host.
         std::vector<DecodeGraphDefinition> tails;
-        if (floored && n == 1 && !divided_draft_head && options.cuda_graphs) {
-            GraphEntry& entry = draft_graphs[key];
-            if (entry.warmed && !entry.executable.ready()) {
+        const auto prepare = [&] {
+            if (floored && n == 1 && !divided_draft_head) {
                 tails.resize(steps - 1);
                 for (std::uint32_t i = 1; i < steps; ++i) {
                     tails[i - 1].capture(stream, [&] {
@@ -3682,16 +3696,20 @@ struct Executor::Impl {
                     });
                 }
             }
-        }
-        run_graph(draft_graphs, key, [&] {
-            draft_body(n, steps, sampled, scored, 0, tails.empty() ? steps : 1);
-            for (std::size_t i = 0; i < tails.size(); ++i) {
-                tails[i].append_if(stream, [&](cudaGraphConditionalHandle handle) {
-                    ops::mtp_continue_if(Tensor(draft_logprobs.p, DType::FP32, {int(i + 1)}),
-                                         floor, handle, stream);
-                });
-            }
-        });
+        };
+        run_graph(
+            draft_graphs, key,
+            [&](bool capturing) {
+                if (!capturing) { tails.clear(); }
+                draft_body(n, steps, sampled, scored, 0, tails.empty() ? steps : 1);
+                for (std::size_t i = 0; i < tails.size(); ++i) {
+                    tails[i].append_if(stream, [&](cudaGraphConditionalHandle handle) {
+                        ops::mtp_continue_if(Tensor(draft_logprobs.p, DType::FP32, {int(i + 1)}),
+                                             floor, handle, stream);
+                    });
+                }
+            },
+            prepare);
         auto* host = static_cast<std::int32_t*>(h_drafts->data());
         CUDA_CHECK(cudaMemcpyAsync(host, d_drafts.p, std::size_t(n) * steps * 4,
                                    cudaMemcpyDeviceToHost, stream));

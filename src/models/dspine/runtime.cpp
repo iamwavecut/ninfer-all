@@ -32,8 +32,9 @@ void require(bool condition, const std::string& message) {
 }
 
 template <class Slot, class Body>
-void replay_graph(Slot& slot, bool enabled, cudaStream_t stream, const Body& body) {
-    if (!enabled) {
+void replay_graph(Slot& slot, bool enabled, bool allow_eager, cudaStream_t stream,
+                  const Body& body) {
+    if (!enabled || slot.eager) {
         body();
         return;
     }
@@ -50,8 +51,12 @@ void replay_graph(Slot& slot, bool enabled, cudaStream_t stream, const Body& bod
     }
     if (!slot.exec.ready()) {
         DecodeGraphDefinition definition;
-        definition.capture(stream, body);
-        slot.exec.instantiate(definition);
+        const auto capture = [&] { definition.capture(stream, body); };
+        if (!slot.exec.install(definition, allow_eager, capture)) {
+            slot.eager = true;
+            body();
+            return;
+        }
     }
     slot.exec.launch(stream);
 }
@@ -532,7 +537,7 @@ void Runtime::commit(std::uint32_t lane, std::uint32_t position, std::uint32_t c
                                .lanes     = lanes,
                                .min_count = count,
                                .max_count = count};
-        replay_graph(commit_graphs_[count], true, stream, [&] {
+        replay_graph(commit_graphs_[count], true, options_.allow_eager_on_oom, stream, [&] {
             work_->reset();
             materialize(call, stream);
             work_->reset();
@@ -766,7 +771,8 @@ void Runtime::draft(std::span<const std::uint32_t> lanes, std::span<const std::i
     if (replay_) {
         replay_(key, propose);
     } else {
-        replay_graph(draft_graphs_[key], options_.cuda_graphs, stream, propose);
+        replay_graph(draft_graphs_[key], options_.cuda_graphs, options_.allow_eager_on_oom, stream,
+                     propose);
     }
     if (!selects_) {
         // The next call rewrites the staged inputs.
@@ -810,7 +816,7 @@ void Runtime::chain(const ProposalCall& call, std::uint32_t key, std::span<std::
     std::array<bool, kMaxRows> ended{};
     for (std::size_t step = 0; step < k; ++step) {
         replay_graph(draft_graphs_[key | static_cast<std::uint32_t>(step + 1) << 20],
-                     options_.cuda_graphs, stream, [&] {
+                     options_.cuda_graphs, options_.allow_eager_on_oom, stream, [&] {
                          work_->reset();
                          eagle3_->pass(call, static_cast<std::int32_t>(step), views_, lane_inputs(),
                                        passes_.p, *work_, stream);

@@ -63,6 +63,7 @@ struct RuntimeOptions {
     float draft_min_p = 0;
     // Capture and replay CUDA graphs for draft() and small column-0 commit() calls.
     bool cuda_graphs = true;
+    bool allow_eager_on_oom = false;
 };
 
 class Runtime {
@@ -255,6 +256,7 @@ private:
     std::unique_ptr<dflash::Drafter> dflash_;
     std::unique_ptr<eagle3::Drafter> eagle3_;
     struct GraphSlot {
+        bool eager = false;
         DecodeGraphExecutable exec;
         bool warmed = false;
     };
