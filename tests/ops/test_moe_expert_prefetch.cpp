@@ -145,9 +145,33 @@ int prefetch() {
     args.experts     = kExperts;
     args.ids         = static_cast<const std::int32_t*>(d_ids.data());
     args.count       = int(ids.size());
+    // STQ can ask for its L2 budget for the first time in a captured decode, including on a
+    // device where the executor did not set up read-ahead. Capture both actual readers too.
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    cudaStream_t stream{};
+    cudaGraph_t graph{};
+    cudaGraphExec_t executable{};
+    CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+    const auto cached = ops::weight_read_ahead_budget(device);
+    const ops::WeightSpan span{bank0.data(), bytes[0]};
+    ops::weight_read_ahead(&span, 1, stream);
+    ops::moe_expert_prefetch(args, stream);
+    CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+    CUDA_CHECK(cudaGraphInstantiate(&executable, graph, 0));
+    CUDA_CHECK(cudaGraphLaunch(executable, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    CUDA_CHECK(cudaGraphExecDestroy(executable));
+    CUDA_CHECK(cudaGraphDestroy(graph));
+    CUDA_CHECK(cudaStreamDestroy(stream));
     ops::moe_expert_prefetch(args, nullptr);
     cuda_synchronize();
     int failures = 0;
+    if (cached != ops::weight_read_ahead_budget(device)) {
+        std::cerr << "weight_read_ahead_budget: capture changed the L2 budget\n";
+        ++failures;
+    }
     if (from_device<std::uint8_t>(bank0.data(), host0.size()) != host0 ||
         from_device<std::uint8_t>(bank1.data(), host1.size()) != host1 ||
         from_device<std::uint8_t>(bank2.data(), host2.size()) != host2) {
@@ -261,13 +285,13 @@ int main() {
         return 77;
     }
     int failures = 0;
+    failures += prefetch(); // First use of the device in this Op must be inside capture.
     failures += guess(1, 128, 6, false, false, 7100u);
     failures += guess(8, 128, 1, false, true, 7101u);
     failures += guess(4, 384, 16, true, false, 7102u);
     failures += guess(3, 512, 10, false, true, 7103u);
     failures += guess(2, 256, 8, true, true, 7104u);
     failures += guess(5, 129, 3, false, false, 7105u);
-    failures += prefetch();
     failures += budget();
     failures += read_ahead();
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " moe_expert_prefetch\n";
