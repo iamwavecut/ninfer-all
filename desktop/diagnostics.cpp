@@ -173,8 +173,9 @@ void App::diagnostic() {
                        true);
         }
         if (!wrap) y += 43;
-        string source =
-            server.active() ? t("Текущий запуск") + "   ·   " + server.name : t("Предпросмотр");
+        string source = server.active()
+                            ? t("Текущий запуск") + "   ·   " + profileTitle(server.name)
+                            : t("Предпросмотр");
         string info =
             bind.empty()
                 ? t("Неверный адрес")
@@ -459,8 +460,8 @@ void App::monitorView() {
     auto status = t(!server.active() ? "Сервер остановлен"
                     : s.healthy      ? "Сервер запущен"
                                      : "Сервер запускается");
-    line(status, server.active() ? server.name + "   ·   " + s.version : version, t("Журнал"),
-         [this] { diagnosticsTab(Tab::Log); });
+    line(status, server.active() ? profileTitle(server.name) + "   ·   " + s.version : version,
+         t("Журнал"), [this] { diagnosticsTab(Tab::Log); });
     if (!server.active()) return;
     if (!s.error.empty()) {
         if (visible(33)) scene.text(left + 4, y + 6, span - 8, s.error, p.warning, 13);

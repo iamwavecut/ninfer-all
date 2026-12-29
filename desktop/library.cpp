@@ -394,7 +394,7 @@ void App::modelDetails(const Json& model) {
     }
     y += 103;
     auto note = remaining ? t("Загрузка не меняет профиль")
-                          : t("Выбрать для профиля") + "   ·   " + state.active;
+                          : t("Выбрать для профиля") + "   ·   " + profileTitle(state.active);
     if (visible(23)) scene.text(left + 3, y, span - 6, note, p.muted, 13);
     y += 29;
     heading("Обязательные файлы");

@@ -117,12 +117,13 @@ void App::launchModel() {
         auto name = managed ? modelTitle(base)
                     : empty ? t("Выбрать модель")
                             : utf8(path(profile.model).filename());
-        auto hint = managed ? catalog.links(base).family + "   ·   " +
-                                  t(stored(base) ? "На диске" : "Файл отсутствует")
+        auto hint = managed ? (catalog.links(base).family == name ? amount(base[5])
+                                                                  : catalog.links(base).family) +
+                                  "   ·   " + t(stored(base) ? "На диске" : "Файл отсутствует")
                     : empty ? t("Модели из каталога или локальный файл")
                             : profile.model;
         auto list = summary(*this, profile);
-        if (!list.empty())
+        if (expert && !list.empty())
             hint = managed ? t(stored(base) ? "На диске" : "Файл отсутствует") + "   ·   " + list
                            : list;
         scene.text(left + 53, y + 12, width - 98, fit(name, width - 100, 16, true), p.text, 16,
@@ -162,6 +163,17 @@ void App::launchModel() {
         return;
     }
     if (empty && parts.empty()) return;
+    bool noExtras =
+        parts.empty() && (!managed || (stored(base) && catalog.links(base).optional.empty() &&
+                                       catalog.links(base).required.empty()));
+    if (noExtras) {
+        if (visible(38))
+            glyphButton(
+                right - 215, y + 3, 215, CUI_ICON_PLUS, t("Добавить компоненты"),
+                [this] { nav(8); }, false, true);
+        y += 38;
+        return;
+    }
     if (visible(41)) {
         scene.icon(left, y + 13, CUI_ICON_LAYERS, p.link, 16);
         scene.text(left + 25, y + 11, span - 235, t("Компоненты запуска"), p.text, 14, true);
@@ -172,7 +184,7 @@ void App::launchModel() {
     y += 41;
     auto row = [&](const char* icon, string label, string detail, string status, bool on,
                    Ink color) {
-        scene.box(left, y, span, 53, on ? p.tint : p.panel, 7);
+        scene.box(left, y, span, 53, p.panel, 7);
         scene.icon(left + 18, y + 17, icon, on ? p.link : p.muted, 18);
         scene.text(left + 51, y + 7, span - 403, fit(label, span - 408, 14, true), p.text, 14,
                    true);
@@ -214,7 +226,7 @@ void App::launchModel() {
                 std::error_code ec;
                 bool present =
                     !file.empty() && (known ? stored(table) : fs::is_regular_file(path(file), ec));
-                row(CUI_ICON_DATABASE, text, "--ngram-table",
+                row(CUI_ICON_DATABASE, text, known ? utf8(path(file).filename()) : amount(table[5]),
                     t(disabled  ? "Отключено"
                       : present ? "Обязательно"
                                 : "Нужен файл"),
@@ -258,14 +270,13 @@ void App::launchModel() {
                                  : loop ? t("Адаптер Loop")
                                         : "LoRA") +
                                 "   ·   " + modelTitle(part);
-            string detail     = draft  ? "--spec " + spec + "   ·   --draft-model"
-                                : loop ? "--loop-adapter"
-                                       : "--lora";
-            if (on && !it->scale.empty()) detail = "--lora-scaled   × " + it->scale;
-            if (on && draft && spec == "dspine")
-                detail +=
-                    "   ·   --draft-tokens " + get(profile.values, "draft-tokens",
-                                                   profile.values.contains("config") ? "?" : "7");
+            string detail     = t(draft  ? "Предлагает токены для проверки основной моделью."
+                                  : loop ? "Повторяет часть слоёв модели."
+                                         : "Изменяет поведение модели.");
+            if (on && !it->scale.empty()) label += "   × " + it->scale;
+            if (on && draft && spec == "dspine" &&
+                (!profile.values.contains("config") || profile.values.contains("draft-tokens")))
+                label += "   ·   " + t("Глубина") + " " + get(profile.values, "draft-tokens", "7");
             if (on && kind == "lora" && profile.values.contains("lora-init-without-apply"))
                 detail += "   ·   " + t("Без применения");
             bool invalid = on && (vision || conflict || !incompatible.empty() ||
@@ -276,7 +287,7 @@ void App::launchModel() {
                 detail = t(vision ? "DMTP и Vision несовместимы" : "DMTP и Loop несовместимы");
             if (visible(55)) {
                 auto status = invalid   ? t("Конфликт")
-                              : present ? t(on ? "Подключено" : "На диске")
+                              : present ? (on ? string{} : t("На диске"))
                                         : amount(part[5]);
                 row(draft  ? CUI_ICON_ZAP
                     : loop ? CUI_ICON_REPEAT
@@ -291,7 +302,7 @@ void App::launchModel() {
                 else if (!task.valid()) {
                     auto change = [this, part, on] { choosePart(part, !on); };
                     if (present || on) {
-                        toggle(right - 65, y + 15, on, change);
+                        toggle(right - (present ? 94 : 65), y + 15, on, change);
                         if (on && !present)
                             glyphButton(
                                 right - 192, y + 9, 113, CUI_ICON_DOWNLOAD, t("Скачать"),
@@ -324,12 +335,6 @@ void App::launchModel() {
                 [this, k = part.option] { editor(k); }, false, true);
         }
         y += 56;
-    }
-    if (parts.empty() && (!managed || (catalog.links(base).optional.empty() &&
-                                       catalog.links(base).required.empty()))) {
-        if (visible(24))
-            scene.text(left + 25, y, span - 32, t("Без дополнительных файлов"), p.muted, 13);
-        y += 24;
     }
 }
 } // namespace desktop

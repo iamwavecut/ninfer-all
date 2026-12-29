@@ -983,6 +983,14 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 persisted.values.erase("admin-token");
                 require(State(dir).draft == persisted, "Selection lost");
                 shot("setup-qwen");
+                require(target("port").h == 34, "Setup clipped the port control");
+                app.render(1020, 660);
+                require(app.max_scroll > 0, "Short setup cannot scroll");
+                app.scroll = app.destination = app.max_scroll;
+                app.render(1020, 660);
+                require(target("port").h == 34, "Scrolled setup clipped port");
+                app.scroll = app.destination = 0;
+                app.render(1280, 864);
                 app.start();
                 auto deadline = SDL_GetTicks() + 5000;
                 while (app.server.active() && app.server.sample.running < 0 &&
