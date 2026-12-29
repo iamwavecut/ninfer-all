@@ -31,6 +31,31 @@ bool matches(const std::shared_ptr<GrammarState>& grammar, std::string_view text
     } catch (const std::logic_error&) { return false; }
 }
 
+void test_shared_call_prefix(StructuredCompiler& compiler) {
+    using Json = nlohmann::ordered_json;
+    const auto literal = [](std::string value) {
+        return Json{{"type", "const_string"}, {"value", std::move(value)}};
+    };
+    const auto call = [&](std::string name, std::string body) {
+        return Json{{"type", "sequence"}, {"elements", Json::array({literal(name), literal(body)})}};
+    };
+    // Two names share only the first byte of the next scalar. The arguments belong
+    // to the chosen name, including when a whole name is another name's prefix.
+    for (const std::string other : {"@ê", "@"}) {
+        const auto choice = Json{{"type", "or"},
+                                 {"elements", Json::array({call("@é", "1"), call(other, "2")})}};
+        const auto grammar = compiler.compile_format(choice.dump());
+        require(matches(grammar, "@é1") && matches(grammar, other + "2"), "lost a call");
+        require(!matches(grammar, "@é2") && !matches(grammar, other + "1"), "mixed call bodies");
+        std::vector<std::uint32_t> masks(4 * 9);
+        grammar->fill_masks(masks, std::vector<TokenId>{'@', 0xc3, 0xa9});
+        const auto last = masks[3 * 9 + '1' / 32];
+        require((last & (1U << ('1' % 32))) && !(last & (1U << ('2' % 32))),
+                "wrong arguments after speculative name");
+        require(matches(grammar, other + "2"), "mask computation advanced the request");
+    }
+}
+
 // What common generators of schemas write, with values that are and are not valid under them.
 void test_schema_forms(StructuredCompiler& compiler) {
     struct Form {
@@ -358,6 +383,7 @@ int main() {
         std::vector<std::string> vocab(257);
         for (int i = 0; i < 256; ++i) { vocab[i] = std::string(1, static_cast<char>(i)); }
         StructuredCompiler compiler(vocab, {256});
+        test_shared_call_prefix(compiler);
         test_schema_forms(compiler);
         test_string_formats(compiler);
         test_repeated_groups(compiler);
