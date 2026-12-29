@@ -233,6 +233,7 @@ struct HybridExperts::Impl {
     std::vector<std::int32_t> cpu_jobs, dma_jobs, used;
     std::atomic<std::size_t> next_job{0};
     ExpertCacheStats counters;
+    ExpertMaps* maps = nullptr;
     std::atomic<const std::atomic<bool>*> cancellation{nullptr};
     const std::atomic<bool>* cancelled = nullptr; // supervisor's borrow; released before retirement
     mutable std::mutex state_mutex;
@@ -568,7 +569,8 @@ struct HybridExperts::Impl {
         }
     }
 
-    void prepare(Layer& layer, std::size_t tokens, bool cpu_allowed, bool observe) {
+    void prepare(std::size_t index, std::size_t tokens, bool cpu_allowed, bool observe) {
+        Layer& layer = layers.at(index);
         auto* host_ids = static_cast<const std::int32_t*>(routes->data());
         auto* parts = static_cast<std::uint8_t*>(selection->data());
         auto* tables = static_cast<Weight*>(entries->data());
@@ -612,7 +614,15 @@ struct HybridExperts::Impl {
             if (observe && layer.slot_of[e] < 0) {
                 if (gpu[e]) { ++counters.dma_routes; } else { ++counters.cpu_routes; }
             }
+            if (observe && maps != nullptr) {
+                maps->add(index, std::size_t(e),
+                          layer.slot_of[e] >= 0 ? ExpertMap::Served::Cached
+                          : gpu[e]              ? ExpertMap::Served::Copied
+                                                : ExpertMap::Served::Cpu,
+                          1);
+            }
         }
+        if (observe && maps != nullptr) { maps->end_call(index); }
     }
 
     void reduce(const Layer& layer, std::size_t tokens) {
@@ -674,7 +684,7 @@ struct HybridExperts::Impl {
             RankBinding bind(device, layer.inputs.rank);
             cancelled = cancellation.load(std::memory_order_acquire);
             check_cancelled();
-            prepare(layer, tokens, cpu_allowed, observe);
+            prepare(request.tag, tokens, cpu_allowed, observe);
             next_job.store(0, std::memory_order_relaxed);
             if (!cpu_jobs.empty()) {
                 pool.start(std::min(workers.size(), cpu_jobs.size()),
@@ -859,6 +869,10 @@ void HybridExperts::begin(const std::atomic<bool>* cancelled, bool observe) {
     impl_->wake.notify_one();
 }
 void HybridExperts::finish() { impl_->finish(); }
+void HybridExperts::map_routes(ExpertMaps* maps) {
+    const std::lock_guard lock(impl_->state_mutex);
+    impl_->maps = maps;
+}
 ExpertRouteCounts HybridExperts::route_counts() const {
     const std::lock_guard lock(impl_->state_mutex);
     ExpertRouteCounts out;

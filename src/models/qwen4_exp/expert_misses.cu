@@ -365,6 +365,7 @@ struct ExpertMisses::Impl {
 
     mutable std::mutex stats_mutex;
     MissStats counters;
+    std::vector<std::vector<std::uint32_t>> cpu_routes; // MissOptions::cpu_routes
     std::atomic<std::int64_t> deadline{0};
     // The CPU workers spin until cpu_until (steady ns), kCpuSpinNs after the last call whose
     // misses they computed; calls with none (every expert cached, no CPU share) leave them
@@ -387,6 +388,9 @@ struct ExpertMisses::Impl {
             options.cpu_share > 1 || (options.cpu_balance && options.cpu_share != 0) ||
             options.tail_skip_rank >= std::uint32_t(kMaxExpertsPerToken)) {
             throw std::invalid_argument("expert misses: invalid capacity, CPU share or tail skip");
+        }
+        if (options.cpu_routes && !stream) {
+            for (const auto& layer : layers) { cpu_routes.emplace_back(layer.experts); }
         }
         std::uint32_t max_top = 0;
         const bool constrained = constrained_expert_copies(d);
@@ -1495,6 +1499,8 @@ struct ExpertMisses::Impl {
             if (rank.product_count) { *static_cast<std::int32_t*>(rank.product_count->data()) = 0; }
             choose();
             read_files(layer_index, rank);
+            // The copy kernel's call goes on once its copies are published.
+            note_served(layer_index, 0, 0);
             publish();
         }
         if (!kernel && copies) { CUDA_CHECK(ninfer::wait_for_event(rank.copied)); }
@@ -1507,6 +1513,7 @@ struct ExpertMisses::Impl {
                 split.copied(double(staged_bytes) / 1e6, 1e3 * double(milliseconds));
             }
         }
+        if (cpu_count > 0) { note_served(layer_index, cpu_count, cpu_pairs); }
         Atomic(box.prepared).store(sequence, cuda::memory_order_release);
         const double seconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
@@ -1516,9 +1523,27 @@ struct ExpertMisses::Impl {
         counters.mapped += mapped;
         counters.admitted += admitted_count;
         counters.computed += cpu_count;
-        counters.cpu_pairs += cpu_pairs;
         counters.staged_bytes += staged_bytes;
         counters.service_seconds += seconds;
+    }
+
+    // The CPU computed `pairs` pairs, of the first `count` of cpu_experts, in the call of `layer`.
+    // Before the device goes on, so that the call's routes never count without them, and so that
+    // the service and a wide call's thread never use cpu_experts at once.
+    void note_served(std::size_t layer, std::size_t count, std::uint64_t pairs) {
+        if (count > 0) {
+            std::lock_guard lock(stats_mutex);
+            counters.cpu_pairs += pairs;
+            for (std::size_t i = 0; i < count && options.cpu_routes && !stream; ++i) {
+                cpu_routes[layer][std::size_t(cpu_experts[i].expert)] +=
+                    std::uint32_t(cpu_experts[i].pairs.size());
+            }
+        }
+        if (stream && options.cpu_routes) {
+            std::array<std::int32_t, kMaxExperts> cpu;
+            for (std::size_t i = 0; i < count; ++i) { cpu[i] = cpu_experts[i].expert; }
+            stream->served(layer, std::span(cpu).first(count));
+        }
     }
 
     static std::int64_t now_ns() {
@@ -1568,6 +1593,8 @@ struct ExpertMisses::Impl {
                     serve_request(rank, sequence);
                 } catch (...) {
                     remember_failure();
+                    // The statistics have the call's routes, so the map gets them too.
+                    if (stream && options.cpu_routes) { stream->served(rank.box->layer, {}); }
                     // Release the GPU with an empty stage two; the failure surfaces at the
                     // executor's next check.
                     std::memset(rank.missing_ids->data(), 0xff, rank.missing_ids->size());
@@ -1865,6 +1892,7 @@ struct ExpertMisses::Impl {
             issue();
         }
         if (timed) { rank.wide_megabytes = timed_megabytes; }
+        note_served(index, cpu_count, std::uint64_t(cpu_pairs));
         const double seconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         std::lock_guard lock(stats_mutex);
@@ -1872,7 +1900,6 @@ struct ExpertMisses::Impl {
         counters.staged += staged;
         counters.admitted += admitted;
         counters.computed += cpu_count;
-        counters.cpu_pairs += std::uint64_t(cpu_pairs);
         counters.staged_bytes += bytes;
         counters.service_seconds += seconds;
         return cpu_pairs;
@@ -1975,12 +2002,23 @@ ExpertMisses::Call ExpertMisses::begin(std::size_t layer, const Tensor& ids, con
 void ExpertMisses::await(std::size_t layer, cudaStream_t stream) { impl_->await(layer, stream); }
 std::int32_t ExpertMisses::stage_wide(std::size_t layer, cudaStream_t stream,
                                       const std::function<void(const Tensor& missing_ids)>& stage) {
-    return impl_->stage_wide(layer, stream, stage);
+    try {
+        return impl_->stage_wide(layer, stream, stage);
+    } catch (...) {
+        // As in serve(): the statistics have the call's routes, so the map gets them too.
+        if (impl_->stream && impl_->options.cpu_routes) { impl_->stream->served(layer, {}); }
+        throw;
+    }
 }
 void ExpertMisses::keep_alive() { impl_->keep_alive(); }
 
 void ExpertMisses::raise_failure() { impl_->raise_failure(); }
 void ExpertMisses::count_routes() { impl_->count_routes(); }
+std::uint64_t ExpertMisses::take_cpu_routes(std::vector<std::vector<std::uint32_t>>& out) {
+    std::lock_guard lock(impl_->stats_mutex);
+    std::swap(out, impl_->cpu_routes);
+    return impl_->counters.cpu_pairs;
+}
 void ExpertMisses::set_resident(std::size_t layer, const ExpertCache::Ranges& resident) {
     auto& target = impl_->layers.at(layer);
     target.resident = resident;

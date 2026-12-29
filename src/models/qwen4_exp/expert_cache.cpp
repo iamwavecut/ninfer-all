@@ -441,17 +441,32 @@ void ExpertCache::revoke(std::size_t index, std::span<const std::int32_t> expert
     upload(layer, layer.banks.stream);
 }
 
-void ExpertCache::observe(std::size_t index, std::span<const std::int32_t> ids, bool learn) {
+void ExpertCache::observe(std::size_t index, std::span<const std::int32_t> ids, bool learn,
+                          std::span<std::uint32_t> cpu) {
     std::lock_guard lock(mutex_);
     Layer& layer = layers_.at(index);
+    if (maps_ != nullptr) {
+        missed_.assign(layer.experts(), 0);
+        held_.assign(layer.experts(), 0);
+    }
     for (const std::int32_t id : ids) {
         if (id < 0 || std::size_t(id) >= layer.experts()) { continue; }
         ++layer.total[std::size_t(id)];
         ++stats_.routes;
-        if (layer.slot_of[std::size_t(id)] >= 0 && !layer.pending[std::size_t(id)] &&
-            !layer.fresh[std::size_t(id)]) {
-            ++stats_.hits;
+        const bool hit = layer.slot_of[std::size_t(id)] >= 0 && !layer.pending[std::size_t(id)] &&
+                         !layer.fresh[std::size_t(id)];
+        if (hit) { ++stats_.hits; }
+        if (maps_ != nullptr) { ++(hit ? held_ : missed_)[std::size_t(id)]; }
+    }
+    if (maps_ != nullptr && !ids.empty()) {
+        for (std::size_t e = 0; e < layer.experts(); ++e) {
+            const std::uint32_t computed = e < cpu.size() ? std::min(cpu[e], missed_[e]) : 0;
+            if (computed != 0) { cpu[e] -= computed; }
+            maps_->add(index, e, ExpertMap::Served::Cached, held_[e]);
+            maps_->add(index, e, ExpertMap::Served::Cpu, computed);
+            maps_->add(index, e, ExpertMap::Served::Copied, missed_[e] - computed);
         }
+        maps_->end_call(index);
     }
     if (learn) { tier_->route(index, ids); }
     std::fill(layer.fresh.begin(), layer.fresh.end(), 0);

@@ -314,10 +314,11 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                          options.hybrid_experts.adaptive_cache ||
                          options.hybrid_experts.route_bias != 0 ||
                          !options.hybrid_experts.routing_profile.empty() ||
-                         !options.hybrid_experts.record_profile.empty())) {
+                         !options.hybrid_experts.record_profile.empty() ||
+                         !options.hybrid_experts.map.empty())) {
         throw std::invalid_argument("dense Qwen4 has no routed experts: the expert cache, CPU "
-                                    "share, miss, route bias and profile options apply to MoE "
-                                    "models");
+                                    "share, miss, route bias, profile and map options apply to "
+                                    "MoE models");
     }
     const SpeculativeOptions& speculative = options.speculative;
     if (speculative.backend == SpeculativeBackend::DFlash ||

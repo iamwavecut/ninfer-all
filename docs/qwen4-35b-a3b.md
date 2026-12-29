@@ -309,8 +309,8 @@ tower (`--vision`, resident on the device or, with host or disk experts or a con
 device memory ([Vision residency](https://iamwavecut.github.io/ninfer-all/docs/server-drafting.html#vision-residency)), streamed from pinned
 host memory as [Flash-Next's](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#sequences-kv-and-the-context-cache) is; `cpu` is
 refused for this family; video is not checked on this model). Tensor parallelism needs GGUF expert banks.
-The [expert map](https://iamwavecut.github.io/ninfer-all/docs/expert-map.html) does not cover this
-family, whose expert caches are its own.
+The [expert map](https://iamwavecut.github.io/ninfer-all/docs/expert-map.html) counts what Flash-Next's
+does.
 
 The routed experts of an [NVFP4 conversion](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#from-a-modelopt-nvfp4-checkpoint) on the device, or
 divided over the devices of `--tensor-parallel`, run a decode or verification call of up to eight

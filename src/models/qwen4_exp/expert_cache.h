@@ -42,6 +42,7 @@
 #include "core/pinned_memory.h"
 #include "core/weight.h"
 #include "models/qwen4_exp/expert_files.h"
+#include "models/qwen4_exp/expert_maps.h"
 
 #include <array>
 #include <atomic>
@@ -118,8 +119,12 @@ public:
 
     // The routes one pass took through `layer`: `ids` holds every (token, slot) pair's expert.
     // `learn`: a decode or verification pass, whose routes the tier counts (a prompt chunk's only
-    // feed the statistics and the recorded totals).
-    void observe(std::size_t layer, std::span<const std::int32_t> ids, bool learn);
+    // feed the statistics and the recorded totals). `cpu`, for the map: the pairs of each expert
+    // that the CPU computed (ExpertMisses::take_cpu_routes), less those this call accounts for.
+    void observe(std::size_t layer, std::span<const std::int32_t> ids, bool learn,
+                 std::span<std::uint32_t> cpu = {});
+    // Every later observe() also counts in `maps`, which outlives the cache.
+    void map_routes(ExpertMaps* maps) { maps_ = maps; }
     // Ends a decode pass: tables of candidates whose copies have landed move to their slots, every
     // few passes the tier's round queues its swaps, and each pass starts its share of the queue:
     // their victims leave the tables, their candidates' copies start. Between passes only, once the
@@ -312,6 +317,8 @@ private:
 
     std::vector<Elastic> elastic_;
     ExpertCacheStats stats_;
+    ExpertMaps* maps_ = nullptr;
+    std::vector<std::uint32_t> missed_, held_; // by expert, a call's pairs for the map
     ExpertFiles* files_ = nullptr;
     // Reads located experts in the order their copies were asked for; the last one asked for.
     std::unique_ptr<HostWorkerPool> loader_;

@@ -36,7 +36,7 @@ inline constexpr const char* kHybridExpertHelp =
     "  --expert-profile-out FILE     record expert counts for this artifact after requests\n"
     "  --expert-map FILE             count every expert's routes in FILE while serving, for a\n"
     "                                viewer that maps it (FILE.1 and so on for further\n"
-    "                                devices). Not on Flash-Next, Qwen4-35B-A3B or Edge0\n"
+    "                                devices)\n"
     "  --expert-mirror DIR           disk experts: DIR on a second drive holds copies of the\n"
     "                                artifact's files; reads alternate by 1 MiB stripe\n"
     "  --expert-host-mib N           host experts: pin at most N MiB of them; the rest are\n"

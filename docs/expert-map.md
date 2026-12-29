@@ -5,10 +5,10 @@ process maps and reads: which experts of which layers a prompt or a reply uses, 
 device cache, a copy to the GPU or the CPU served them. `/stats` has the same counts summed over the
 model. The map changes no result and no placement.
 
-It needs `--expert-residency host` or `disk` and covers the families whose experts the shared
-delivery serves: native Qwen MoE models, Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and
-Mistral 5. Startup refuses it for Qwen3.8-Flash-Next, Qwen4-35B-A3B and Edge0, which keep expert
-caches of their own.
+It needs `--expert-residency host` or `disk` and covers every family that has them: native Qwen MoE
+models, Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5, and
+[Flash-Next, Qwen4-35B-A3B and Edge0](#flash-next-qwen4-35b-a3b-and-edge0), whose expert caches are
+their own.
 
 On Linux, a file in `/dev/shm` stays in memory. On Windows, any local path does: the file is marked
 temporary.
@@ -44,6 +44,27 @@ model's own section.
 
 Neither the map nor `/stats` counts the calls of a device that holds all of its experts and so skips
 the delivery, as DeepSeek-V4.1 with `--tensor-parallel` may.
+
+## Flash-Next, Qwen4-35B-A3B and Edge0
+
+The map counts where these families' own caches count, so its sums are `hits` and `routes` of
+`experts` in `/stats` here too, with what those leave out:
+
+- **Host GGUF experts, long prompts**: of the chunks that run through the layers together, `/stats`
+  and the map count the last. If the CPU computed misses of the others, `/stats` still adds those
+  pairs to `cpu_routes`, and which of the last chunk's misses the CPU served is approximate in the
+  map.
+- **Host GGUF experts, MTP drafts**: draft steps that replay a CUDA Graph count no routes. `/stats`
+  still adds the pairs that the CPU computed for them to `cpu_routes`, so `cpu_routes` can exceed the
+  map's. In the MTP block, the last layer, which misses the CPU served is approximate while such
+  steps run.
+- **Disk experts, and host experts in row-scaled FP8**: a route is one call's need of an expert,
+  however many of its tokens use it, and a prompt that reads whole layers ahead needs every expert of
+  them. `cpu_routes` counts token pairs all the same, so it is not the map's sum.
+
+An expert that `--expert-tail-skip` leaves out counts as served by the GPU after a miss.
+`--expert-cache-mib 0` leaves GGUF host experts no cache to count in, and startup refuses the map
+with it. Native host experts count without a cache too.
 
 ## Start and stop
 

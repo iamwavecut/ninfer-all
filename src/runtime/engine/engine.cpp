@@ -218,10 +218,6 @@ EngineOptions with_expert_options(EngineOptions options) {
             throw std::invalid_argument("--expert-map requires host or disk experts "
                                         "(--expert-residency host|disk)");
         }
-        if (runtime::is_qwen4_exp_artifact(options.artifact_path)) {
-            throw std::invalid_argument("--expert-map does not cover Flash-Next, Qwen4-35B-A3B, "
-                                        "Edge0 and dense Qwen4");
-        }
     }
     return options;
 }

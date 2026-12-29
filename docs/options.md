@@ -298,7 +298,7 @@ Host or disk experts: record expert counts for this artifact after requests.
 
 `--expert-map FILE` · **Default** none
 
-Host or disk experts: count every expert's routes in `FILE` while serving, for a viewer in another process ([expert map](https://iamwavecut.github.io/ninfer-all/docs/expert-map.html)). Not for Qwen3.8-Flash-Next, Qwen4-35B-A3B and Edge0.
+Host or disk experts: count every expert's routes in `FILE` while serving, for a viewer in another process ([expert map](https://iamwavecut.github.io/ninfer-all/docs/expert-map.html)).
 
 #### `--expert-mirror`
 
