@@ -267,6 +267,12 @@ int run(int argc, char** argv) {
         require(app.scroll > 0 && std::abs(app.scroll - app.destination) < 0.2f,
                 "Scroll position lost");
         shot("scroll");
+        app.configure(app.catalog.item("qwen38-27b"));
+        shot("qwen38");
+        app.group  = "qwen38-27b-dspine";
+        app.extras = {"qwen38-27b-dspine", "looped-qwen38-27b"};
+        shot("qwen38-shared");
+        app.backToLibrary();
         app.configure(app.catalog.item("qwen4-35b-a3b-ud-iq4_xs"));
         app.extras = {"qwen4-35b-a3b-openuncensored"};
         shot("components");

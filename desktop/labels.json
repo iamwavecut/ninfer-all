@@ -1753,5 +1753,230 @@
     "Concluído",
     "完成",
     "完了"
+  ],
+  "Состав": [
+    "Files",
+    "Dateien",
+    "Archivos",
+    "Fichiers",
+    "Arquivos",
+    "文件",
+    "ファイル"
+  ],
+  "Всего": [
+    "Total",
+    "Gesamt",
+    "Total",
+    "Total",
+    "Total",
+    "总计",
+    "合計"
+  ],
+  "Скачать": [
+    "Download",
+    "Herunterladen",
+    "Descargar",
+    "Télécharger",
+    "Baixar",
+    "下载",
+    "ダウンロード"
+  ],
+  "Общий файл": [
+    "Shared file",
+    "Gemeinsame Datei",
+    "Archivo compartido",
+    "Fichier partagé",
+    "Arquivo compartilhado",
+    "共享文件",
+    "共有ファイル"
+  ],
+  "В папке модели": [
+    "In model folder",
+    "Im Modellordner",
+    "En la carpeta del modelo",
+    "Dossier du modèle",
+    "Na pasta do modelo",
+    "模型文件夹内",
+    "モデルフォルダー内"
+  ],
+  "К загрузке": [
+    "To download",
+    "Zum Download",
+    "Por descargar",
+    "À télécharger",
+    "Para baixar",
+    "待下载",
+    "未ダウンロード"
+  ],
+  "Файлы готовы": [
+    "Files ready",
+    "Dateien bereit",
+    "Archivos listos",
+    "Fichiers prêts",
+    "Arquivos prontos",
+    "文件已就绪",
+    "準備完了"
+  ],
+  "Модель": [
+    "Model",
+    "Modell",
+    "Modelo",
+    "Modèle",
+    "Modelo",
+    "模型",
+    "モデル"
+  ],
+  "Драфтер": [
+    "Drafter",
+    "Entwurfsmodell",
+    "Modelo auxiliar",
+    "Modèle auxiliaire",
+    "Modelo auxiliar",
+    "草稿模型",
+    "ドラフトモデル"
+  ],
+  "Обязательные файлы": [
+    "Required files",
+    "Erforderliche Dateien",
+    "Archivos necesarios",
+    "Fichiers requis",
+    "Arquivos necessários",
+    "必需文件",
+    "必須ファイル"
+  ],
+  "По желанию": [
+    "Optional components",
+    "Optionale Komponenten",
+    "Componentes opcionales",
+    "Composants facultatifs",
+    "Componentes opcionais",
+    "可选组件",
+    "オプション"
+  ],
+  "В каталог": [
+    "Back to catalog",
+    "Zurück zum Katalog",
+    "Volver al catálogo",
+    "Retour au catalogue",
+    "Voltar ao catálogo",
+    "返回目录",
+    "カタログに戻る"
+  ],
+  "Формат": [
+    "Format",
+    "Format",
+    "Formato",
+    "Format",
+    "Formato",
+    "格式",
+    "形式"
+  ],
+  "Загрузка не меняет профиль": [
+    "Downloading keeps the current profile unchanged",
+    "Der Download ändert das Profil nicht",
+    "La descarga no cambia el perfil",
+    "Le téléchargement ne modifie pas le profil",
+    "O download não altera o perfil",
+    "下载不会更改配置",
+    "ダウンロードしてもプロファイルは変わりません"
+  ],
+  "Выбрать для профиля": [
+    "Use with profile",
+    "Für Profil verwenden",
+    "Usar con el perfil",
+    "Utiliser avec le profil",
+    "Usar com perfil",
+    "用于配置",
+    "使用するプロファイル"
+  ],
+  "С дополнениями": [
+    "With extras",
+    "Mit Zusätzen",
+    "Con extras",
+    "Avec options",
+    "Com extras",
+    "带扩展",
+    "追加機能あり"
+  ],
+  "С таблицей": [
+    "Table included",
+    "Mit Tabelle",
+    "Incluye tabla",
+    "Avec table",
+    "Com tabela",
+    "含表格",
+    "テーブル込み"
+  ],
+  "Нет обновлений": [
+    "No updates",
+    "Keine Updates",
+    "Sin actualizaciones",
+    "Aucune mise à jour",
+    "Sem atualizações",
+    "无需更新",
+    "更新はありません"
+  ],
+  "Модели не найдены": [
+    "No models found",
+    "Keine Modelle gefunden",
+    "No hay modelos",
+    "Aucun modèle trouvé",
+    "Nenhum modelo encontrado",
+    "找不到模型",
+    "モデルが見つかりません"
+  ],
+  "Обновить файлы": [
+    "Update files",
+    "Aktualisieren",
+    "Actualizar archivos",
+    "Mettre à jour",
+    "Atualizar arquivos",
+    "更新文件",
+    "ファイルを更新"
+  ],
+  "Совместимых моделей": [
+    "Compatible models",
+    "Kompatible Modelle",
+    "Modelos compatibles",
+    "Modèles compatibles",
+    "Modelos compatíveis",
+    "兼容模型",
+    "対応モデル"
+  ],
+  "DMTP и Loop несовместимы": [
+    "DMTP and Loop are incompatible",
+    "DMTP und Loop sind inkompatibel",
+    "DMTP y Loop son incompatibles",
+    "DMTP et Loop sont incompatibles",
+    "DMTP e Loop são incompatíveis",
+    "DMTP 与 Loop 不兼容",
+    "DMTP と Loop は併用できません"
+  ],
+  "Файлы без папок": [
+    "Unsorted files",
+    "Unsortierte Dateien",
+    "Archivos sin organizar",
+    "Fichiers à classer",
+    "Arquivos avulsos",
+    "未分类文件",
+    "未整理のファイル"
+  ],
+  "Разложить по папкам": [
+    "Organize files",
+    "Dateien ordnen",
+    "Organizar archivos",
+    "Classer les fichiers",
+    "Organizar arquivos",
+    "整理文件",
+    "ファイルを整理"
+  ],
+  "Пути в профилях будут обновлены. Проверьте внешние конфигурации.": [
+    "Profile paths will change. Check external configurations.",
+    "Profilpfade ändern sich. Externe Konfigurationen prüfen.",
+    "Se actualizarán las rutas de los perfiles. Revise las configuraciones externas.",
+    "Les chemins des profils vont changer. Vérifiez les configurations externes.",
+    "Os caminhos dos perfis serão atualizados. Confira as configurações externas.",
+    "将更新配置中的路径。请检查外部配置。",
+    "プロファイルのパスが変わります。外部設定を確認してください。"
   ]
 }

@@ -689,6 +689,8 @@ void App::event(const SDL_Event& e) {
                 SDL_StopTextInput(window);
             } else if (sheet != Sheet::None) {
                 openSheet(Sheet::None);
+            } else if (page == 8 && fromLibrary) {
+                backToLibrary();
             } else {
                 selectedVersion.clear();
                 query.clear();
