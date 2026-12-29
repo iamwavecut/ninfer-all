@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <iomanip>
 #include <regex>
+#include <utility>
 
 namespace desktop {
 namespace {
@@ -52,7 +53,7 @@ fs::path fetch(const Json& release, const fs::path& stage, Job& job) {
         job.total += sizes.at(file);
         parts.emplace_back(file, hash);
     }
-    require(!parts.empty() && fs::space(stage).available > job.total * 3,
+    require(!parts.empty() && fs::space(stage).available / 3 > job.total,
             "Check free space and release volumes");
     auto archive = stage / (base + suffix);
     std::ofstream output(archive, std::ios::binary);
@@ -66,9 +67,16 @@ fs::path fetch(const Json& release, const fs::path& stage, Job& job) {
         fs::remove(part);
     }
     output.close();
+    return archive;
+}
+
+fs::path unpack(const fs::path& archive) {
+    auto stage = archive.parent_path();
+    auto name  = utf8(archive.filename());
+    require(name.ends_with(suffix), "Unexpected archive type");
     file_io(2, archive, utf8(stage));
     fs::remove(archive);
-    auto root = stage / base;
+    auto root = stage / path(name.substr(0, name.size() - string(suffix).size()));
     require(fs::exists(executable(root)) && fs::is_directory(root / "help") &&
                 fs::is_directory(root / "backends"),
             "Incomplete runtime");
@@ -97,6 +105,7 @@ void App::check() {
 void App::run(string title, std::function<fs::path()> work, Action done) {
     require(!calibrator.active(), "GPU profiling in progress");
     require(!pending, "Waiting for server readiness");
+    require(!prepared, t("Сначала примените или удалите готовое обновление."));
     require(!task.valid(), "Another transfer is in progress");
     job.staging.clear();
     job.cancel = false;
@@ -178,18 +187,32 @@ void App::tick() {
     }
     if (task.valid()) {
         if (task.wait_for(0ms) == std::future_status::ready) {
-            auto done = std::move(complete);
-            dirty     = true;
+            auto done    = std::move(complete);
+            auto recover = std::exchange(interrupted, {});
+            installing   = false;
+            dirty        = true;
             status.clear();
+            string error;
             try {
                 result = task.get();
-                if (!job.cancel)
+                if (!job.cancel) {
                     done();
-                else if (!job.staging.empty())
+                    recover = {};
+                } else if (!job.staging.empty()) {
                     fs::remove_all(job.staging);
+                }
             } catch (const std::exception& e) {
-                if (!job.cancel) showError(e.what());
+                if (!job.cancel) error = e.what();
             }
+            if (recover) {
+                try {
+                    recover();
+                } catch (const std::exception& e) {
+                    if (!error.empty()) error += "\n";
+                    error += e.what();
+                }
+            }
+            if (!error.empty()) showError(error);
         } else if ((page == 2 || page == 3 || page == 8) && now >= nextProgress) {
             dirty        = true;
             nextProgress = now + 200;
@@ -200,6 +223,7 @@ void App::tick() {
 void App::connect(const fs::path& dir) {
     require(!calibrator.active(), "GPU profiling in progress");
     require(!pending, "Waiting for server readiness");
+    require(!prepared, t("Сначала примените или удалите готовое обновление."));
     require(!task.valid(), "Transfer in progress");
     auto next       = check_server(dir);
     auto restore    = server.launch;
@@ -241,7 +265,9 @@ void App::install(const fs::path& dir, bool moving) {
 #if !(defined(_WIN64) || (defined(__linux__) && defined(__x86_64__)))
     require(moving, "Server packages are for Windows x64 and Linux x64");
 #endif
-    if (!moving) require(!release.empty(), "Check for a release first");
+    if (!moving)
+        require(release.contains("tag_name") && release.at("tag_name").is_string(),
+                "Check for a release first");
     if (moving) {
         require(!fs::is_symlink(old) && old.has_filename() && old != old.root_path(),
                 "Choose a standalone package folder");
@@ -252,53 +278,137 @@ void App::install(const fs::path& dir, bool moving) {
     }
     require(update || !fs::exists(target) || (fs::is_directory(target) && fs::is_empty(target)),
             "Choose an empty folder");
+    if (moving) {
+        require(!prepared && !pending && !task.valid() && !calibrator.active(),
+                "Update in progress");
+        // The source is copied only after the user approves the move.
+        auto stage = scratch(target.parent_path());
+        prepareRuntime(stage / "server", target, true, version);
+        return;
+    }
     auto tag = release;
     run(
-        moving ? t("Перенести сервер") : t("Установить сервер"),
-        [this, old, target, tag, moving, update] {
+        t("Скачать сервер"),
+        [this, target, tag] {
             auto stage  = scratch(target.parent_path());
             job.staging = stage;
             try {
-                fs::path root;
-                if (update || moving) verify_package(old);
-                if (moving) {
-                    root = stage / "server";
-                    for (auto& item : fs::recursive_directory_iterator(old))
-                        require(!item.is_symlink(),
-                                "Move requires a standalone package without symlinks");
-                    fs::copy(old, root, fs::copy_options::recursive);
-                } else
-                    root = fetch(tag, stage, job);
-                verify_package(root);
-                if (job.cancel) throw std::runtime_error("Cancelled");
-                return root;
+                return fetch(tag, stage, job);
             } catch (...) {
                 fs::remove_all(stage);
                 throw;
             }
         },
-        [this, target, old, moving] {
-            require(old == state.server, "Server folder changed");
-            auto next      = check_server(result);
-            bool running   = server.active();
-            string message = utf8(old) + "\n→ " + utf8(target) + "\n" + next;
-            if (running)
-                message += "\n" + server.name + "   " + endpoint(server.network) + "\n" +
-                           t("Активные запросы прервутся.");
-            if ((running || !old.empty()) &&
-                !confirm(moving ? t("Перенести сервер?") : t("Обновить сервер"), message,
-                         running ? t(moving ? "Остановить, перенести и запустить"
-                                            : "Остановить, обновить и запустить сервер")
-                                 : t("Применить значение"))) {
-                fs::remove_all(result.parent_path());
-                return;
-            }
-            activate(result, target, running);
-            if (moving) {
-                moveSource = old;
-                if (!running) finishMove();
-            }
-        });
+        [this, target, tag] { prepareRuntime(result, target, false, tag.at("tag_name")); });
+}
+
+string App::interruption() const {
+    string message = server.name + "   " + endpoint(server.network);
+    if (!server.sample.model.empty()) message += "\n" + server.sample.model;
+    if (server.sample.running >= 0 && server.sample.capacity > 0)
+        message += "\n" + t("Занято мест") + "   " + number(server.sample.running) + " / " +
+                   number(server.sample.capacity);
+    return message + "\n" + t("Активные запросы прервутся.");
+}
+
+void App::checkInstance(uint64_t expected) {
+    server.poll();
+    require(expected == server.instance(), t("Состояние сервера изменилось. Повторите действие."));
+}
+
+void App::offer(PreparedUpdate update) {
+    require(!prepared && !pending && !task.valid() && !calibrator.active(), "Update in progress");
+    require(utf8(update.stage.filename()).starts_with(".ninfer-stage-") &&
+                !fs::is_symlink(update.stage) && fs::is_directory(update.stage),
+            "Invalid staging directory");
+    prepared = std::move(update);
+    applyPrepared();
+}
+
+void App::applyPrepared() {
+    require(prepared && !pending && !task.valid() && !calibrator.active(), "Update in progress");
+    auto apply = prepared->apply;
+    dirty      = true;
+    apply();
+    if (prepared) nav(3);
+}
+
+void App::discardPrepared() {
+    if (!prepared) return;
+    fs::remove_all(prepared->stage);
+    prepared.reset();
+    dirty = true;
+}
+
+void App::prepareRuntime(const fs::path& archive, const fs::path& target, bool moving, string tag) {
+    auto old   = state.server;
+    auto title = t(moving        ? "Перенести сервер"
+                   : old.empty() ? "Установить сервер"
+                                 : "Обновить сервер");
+    offer({archive.parent_path(), title, tag + "   " + utf8(target),
+           [this, archive, target, moving, tag, old, title] {
+               require(old == state.server, "Server folder changed");
+               const auto instance = server.instance();
+               string message      = version + " → " + tag + "\n" + utf8(target);
+               if (moving) message = utf8(old) + "\n→ " + utf8(target) + "\n" + version;
+               if (instance) message += "\n" + interruption();
+               if ((instance || !old.empty()) &&
+                   !confirm(title, message,
+                            instance ? t(moving ? "Остановить, перенести и запустить"
+                                                : "Остановить, обновить и запустить сервер")
+                                     : title))
+                   return;
+               checkInstance(instance);
+               const auto resume = server.launch;
+               const auto name   = instance ? server.name : string{};
+               const bool update = !old.empty() && fs::weakly_canonical(old) == target;
+               auto stage        = archive.parent_path();
+               Action restore;
+               if (instance) {
+                   expectedModel = server.sample.model;
+                   restore       = [this, old, resume, name] {
+                       if (!server.active()) server.start(old, catalog, resume, name);
+                   };
+                   server.stop();
+               }
+               prepared.reset();
+               try {
+                   run(
+                       t(moving ? "Перенести сервер" : "Установка сервера"),
+                       [this, old, archive, stage, moving, update] {
+                           job.staging = stage;
+                           try {
+                               if (update || moving) verify_package(old);
+                               if (job.cancel) throw std::runtime_error("Cancelled");
+                               fs::path root;
+                               if (moving) {
+                                   root = archive;
+                                   fs::copy(old, root, fs::copy_options::recursive);
+                               } else {
+                                   root = unpack(archive);
+                               }
+                               verify_package(root);
+                               return root;
+                           } catch (...) {
+                               fs::remove_all(stage);
+                               throw;
+                           }
+                       },
+                       [this, target, old, moving, resume, name] {
+                           require(!server.active() && old == state.server, "Server state changed");
+                           activate(result, target, resume, name);
+                           if (moving) {
+                               moveSource = old;
+                               if (name.empty()) finishMove();
+                           }
+                       });
+                   installing  = true;
+                   interrupted = std::move(restore);
+               } catch (...) {
+                   if (restore) restore();
+                   throw;
+               }
+           }});
 }
 
 void App::monitor(std::shared_ptr<Replacement> files, fs::path old, Profile snapshot, string name) {
@@ -363,19 +473,15 @@ void App::rollback(bool restart) {
     toast(t("Восстановлена предыдущая версия"));
 }
 
-void App::activate(const fs::path& from, const fs::path& to, bool running) {
-    auto original = state.server;
-    auto resume   = server.launch;
-    auto name     = server.name;
-    auto next     = check_server(from);
-    auto files    = std::make_shared<Replacement>(from.parent_path());
-    if (fs::exists(to) && !fs::is_empty(to))
-        require(!original.empty() && fs::equivalent(original, to), "Destination changed");
-    if (running) {
-        expectedModel = server.sample.model;
-        server.stop();
-    }
+void App::activate(const fs::path& from, const fs::path& to, const Profile& resume,
+                   const string& name) {
+    auto original      = state.server;
+    auto files         = std::make_shared<Replacement>(from.parent_path());
+    const bool running = !name.empty();
     try {
+        auto next = check_server(from);
+        if (fs::exists(to) && !fs::is_empty(to))
+            require(!original.empty() && fs::equivalent(original, to), "Destination changed");
         files->place(from, to);
         require(check_server(to) == next, "Server version changed");
         if (running) server.start(to, catalog, resume, name);
@@ -383,14 +489,10 @@ void App::activate(const fs::path& from, const fs::path& to, bool running) {
         updated.server = to;
         updated.save();
         state   = std::move(updated);
-        version = next;
+        version = std::move(next);
     } catch (...) {
-        if (running) {
-            expectedModel = server.sample.model;
-            server.stop();
-        }
+        if (running) server.stop();
         files->undo();
-        if (running) server.start(original, catalog, resume, name);
         files->finish();
         throw;
     }
@@ -402,10 +504,21 @@ void App::activate(const fs::path& from, const fs::path& to, bool running) {
 }
 
 void App::manage() {
+    if (prepared) {
+        heading("Готово к установке");
+        line(
+            prepared->title, prepared->detail, t("Применить обновление"),
+            [this] { applyPrepared(); }, true);
+        line(t("Обновление отложено"), t("При выходе подготовленные файлы будут удалены."),
+             t("Отменить обновление"), [this] { discardPrepared(); });
+    }
+    if (prepared) return;
     heading("NInfer-all Runtime");
     if (task.valid())
-        line(status, amount(job.bytes) + " / " + amount(job.total), t("Отменить загрузку"),
-             [this] { job.cancel = true; });
+        line(status,
+             installing ? t("Проверка файлов") : amount(job.bytes) + " / " + amount(job.total),
+             t(installing ? "Отмена" : "Отменить загрузку"), [this] { job.cancel = true; });
+    if (task.valid()) return;
     line(t("Папка сервера"), utf8(state.server), t("Подключить из папки…"), [this] { choose(1); });
     string label = t(version.empty() ? "Установить сервер" : "Обновить сервер");
     line(
@@ -429,24 +542,24 @@ void App::manage() {
 
 void App::acquire(const Json& item) {
     const auto folder = state.root / "models";
-    auto bundle   = catalog.bundle(item, baseModel == item[0].get<string>() ? extras : Strings{});
-    auto snapshot = state.draft;
-    auto profile  = state.active;
-    auto prepared = snapshot;
-    prepared.attach(catalog, bundle, folder);
+    auto bundle    = catalog.bundle(item, baseModel == item[0].get<string>() ? extras : Strings{});
+    auto snapshot  = state.draft;
+    auto profile   = state.active;
+    auto selection = snapshot;
+    selection.attach(catalog, bundle, folder);
     auto cleared = snapshot;
-    cleared.replaceModel(prepared.model);
+    cleared.replaceModel(selection.model);
     if (cleared.values != snapshot.values &&
         !confirm(t("Компоненты"), t("Сбросить компоненты модели?"), t("Выбрать модель")))
         return;
-    Action apply = [this, snapshot, prepared, profile, bundle] {
+    Action apply = [this, snapshot, selection, profile, bundle] {
         for (auto& item : bundle) state.digests[item[4].get<string>()] = item[6];
         state.save();
         if (state.active != profile || state.draft != snapshot) {
             toast(t("Правки в профиле"));
             return;
         }
-        state.draft = prepared;
+        state.draft = selection;
         nav(0);
     };
     auto needed = std::make_shared<Json>(Json::array());
@@ -513,53 +626,61 @@ void App::transfer(Json bundle, Action apply) {
                 throw;
             }
         },
-        [this, folder, bundle, apply] {
-            auto files   = std::make_shared<Replacement>(result);
-            auto resume  = server.launch;
-            auto name    = server.name;
-            bool restart = false;
-            string changes;
-            for (auto& entry : bundle) {
-                auto dest = folder / path(entry[4]);
-                if (!fs::exists(dest)) continue;
-                require(fs::is_regular_file(dest) && !fs::is_symlink(dest),
-                        "Unexpected model path");
-                changes += utf8(dest) + "\n";
-                restart |= server.active() && in_use(resume, dest);
-            }
-            if (restart)
-                changes +=
-                    name + "  " + endpoint(resume.values) + "\n" + t("Активные запросы прервутся.");
-            if (!changes.empty() && !confirm(t("Обновить модель"), changes,
-                                             t(restart ? "Остановить, обновить и запустить сервер"
-                                                       : "Обновить модель"))) {
-                files->finish();
-                return;
-            }
-            if (restart) {
-                expectedModel = server.sample.model;
-                server.stop();
-            }
-            try {
-                for (auto& entry : bundle) {
-                    auto file = path(entry[4]);
-                    files->place(result / file, folder / file);
-                }
-                if (restart) server.start(state.server, catalog, resume, name);
-            } catch (...) {
-                files->undo();
-                if (restart) server.start(state.server, catalog, resume, name);
-                files->finish();
-                throw;
-            }
-            if (restart) {
-                monitor(files, state.server, resume, name);
-                afterReady = apply;
-            } else {
-                files->finish();
-                apply();
-            }
-        });
+        [this, bundle, apply] { prepareModels(result, bundle, apply); });
+}
+
+void App::prepareModels(const fs::path& stage, const Json& bundle, Action apply) {
+    auto folder = state.root / "models";
+    offer(
+        {stage, t("Обновить модель"), bundle.front()[4].get<string>(),
+         [this, stage, folder, bundle, apply] {
+             auto files          = std::make_shared<Replacement>(stage);
+             const auto instance = server.instance();
+             auto resume         = server.launch;
+             auto name           = server.name;
+             bool restart        = false;
+             string changes;
+             for (auto& entry : bundle) {
+                 auto dest = folder / path(entry[4]);
+                 if (!fs::exists(dest)) continue;
+                 require(fs::is_regular_file(dest) && !fs::is_symlink(dest),
+                         "Unexpected model path");
+                 auto previous = get(state.digests, entry[4].get<string>());
+                 changes += utf8(dest) + "\n" + (previous.empty() ? "?" : previous.substr(0, 12)) +
+                            " → " + entry[6].get<string>().substr(0, 12) + "\n";
+                 restart |= server.active() && in_use(resume, dest);
+             }
+             if (restart) changes += interruption();
+             if (!changes.empty() && !confirm(t("Обновить модель"), changes,
+                                              t(restart ? "Остановить, обновить и запустить сервер"
+                                                        : "Обновить модель")))
+                 return;
+             checkInstance(instance);
+             if (restart) {
+                 expectedModel = server.sample.model;
+                 server.stop();
+             }
+             prepared.reset();
+             try {
+                 for (auto& entry : bundle) {
+                     auto file = path(entry[4]);
+                     files->place(stage / file, folder / file);
+                 }
+                 if (restart) server.start(state.server, catalog, resume, name);
+             } catch (...) {
+                 files->undo();
+                 if (restart) server.start(state.server, catalog, resume, name);
+                 files->finish();
+                 throw;
+             }
+             if (restart) {
+                 monitor(files, state.server, resume, name);
+                 afterReady = apply;
+             } else {
+                 files->finish();
+                 apply();
+             }
+         }});
 }
 
 void App::changeModel(string model) {
@@ -591,8 +712,9 @@ void App::configure(const Json& item) {
 void App::components() {
     auto& pfile = state.draft;
     if (task.valid())
-        line(status, amount(job.bytes) + " / " + amount(job.total), t("Отменить загрузку"),
-             [this] { job.cancel = true; });
+        line(status,
+             installing ? t("Проверка файлов") : amount(job.bytes) + " / " + amount(job.total),
+             t(installing ? "Отмена" : "Отменить загрузку"), [this] { job.cancel = true; });
     if (baseModel.empty() && !pfile.model.empty()) {
         for (auto& m : catalog.models)
             if (m[1] == "model" && utf8(state.root / "models" / path(m[4])) == pfile.model) {
@@ -683,8 +805,9 @@ bool App::different(const Json& item) const {
 
 void App::catalogView() {
     if (task.valid())
-        line(status, amount(job.bytes) + " / " + amount(job.total), t("Отменить загрузку"),
-             [this] { job.cancel = true; });
+        line(status,
+             installing ? t("Проверка файлов") : amount(job.bytes) + " / " + amount(job.total),
+             t(installing ? "Отмена" : "Отменить загрузку"), [this] { job.cancel = true; });
     if (visible(39)) {
         scene.box(left, y, right - left - 212, 36, p.well, 7);
         scene.icon(left + 12, y + 9, CUI_ICON_SEARCH, p.muted, 16);

@@ -735,6 +735,7 @@ void App::about() {
 }
 
 void App::start() {
+    require(!installing, t("Установка сервера"));
     require(!calibrator.active(), "GPU profiling in progress");
     if (server.active()) {
         server.stop();
@@ -885,6 +886,8 @@ void App::render(float width, float height) {
         if (active) scene.box(10, pos + 8, 3, 22, p.accent, 2);
         scene.icon(23, pos + 11, icons[i], active ? p.link : p.muted, 16);
         scene.text(49, pos + 10, side - 63, t(title), active ? p.link : p.text, 13, active);
+        if (i == 3 && prepared)
+            scene.box(side - 30, pos + 15, 8, 8, p.accent, 4);
         if (i == 1 && !state.draft.values.empty()) {
             scene.box(side - 43, pos + 9, 22, 20, p.tint, 6);
             scene.text(side - 38, pos + 11, 20, std::to_string(state.draft.values.size()), p.link,

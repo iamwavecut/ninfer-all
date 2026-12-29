@@ -114,14 +114,31 @@ struct App {
 
     std::future<fs::path> task;
     Job job;
-    Action complete;
+    Action complete, interrupted;
+
+    struct PreparedUpdate {
+        fs::path stage;
+        string title, detail;
+        Action apply;
+    };
+
+    std::optional<PreparedUpdate> prepared;
+    void offer(PreparedUpdate update);
+    void applyPrepared();
+    void discardPrepared();
+    string interruption() const;
+    void checkInstance(uint64_t expected);
+    bool installing = false;
     string status;
     fs::path result;
     void run(string title, std::function<fs::path()> work, Action done);
     void install(const fs::path& dir, bool moving);
-    void activate(const fs::path& from, const fs::path& to, bool running);
+    void prepareRuntime(const fs::path& archive, const fs::path& target, bool moving, string tag);
+    void activate(const fs::path& from, const fs::path& to, const Profile& resume,
+                  const string& name);
     void acquire(const Json& item);
     void transfer(Json bundle, Action apply);
+    void prepareModels(const fs::path& stage, const Json& bundle, Action apply);
     std::future<Json> modelCheck;
     std::shared_ptr<Replacement> pending;
     fs::path previous;

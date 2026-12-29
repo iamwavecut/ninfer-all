@@ -55,7 +55,103 @@ int fixture(const Strings& args) {
     return server.listen("127.0.0.1", std::stoi(*++port)) ? 0 : 1;
 }
 
-void exercise(const fs::path& dir, const fs::path& self, const string& shots) {
+// Interactive exercise. Decline the first update, then approve the remaining prompts.
+// The supplied archive contains this fixture as ninfer-serve, under a folder named "fixture".
+void exerciseUpdates(App& app, const fs::path& archive, const std::function<void(string)>& shot) {
+    auto root  = app.state.root;
+    auto model = root / "models" / "fixture.ninfer";
+    atomic_write(model, "original");
+    auto wait = [&] {
+        auto until = SDL_GetTicks() + 15000;
+        while (SDL_GetTicks() < until) {
+            app.tick();
+            if (!app.task.valid() && !app.pending && app.server.sample.running == 3) return;
+            SDL_Delay(10);
+        }
+        throw std::runtime_error("Server recovery timed out: " + app.server.log);
+    };
+    auto original  = app.server.launch;
+    original.model = utf8(model);
+    app.server.stop();
+    auto package = root / "fixture";
+    file_io(2, archive, utf8(root));
+    verify_package(package);
+    app.state.server = package;
+    app.version      = check_server(package);
+    app.state.save();
+    app.server.start(package, app.catalog, original, "Local 1");
+    wait();
+    app.state.draft.values["max-concurrency"] = "6";
+    auto edited                               = app.state.draft;
+    auto id                                   = app.server.instance();
+    auto stage                                = root / ".ninfer-stage-update";
+    auto incoming                             = stage / archive.filename();
+    fs::create_directory(stage);
+    fs::copy_file(archive, incoming);
+    std::cout << "Decline the server update" << std::endl;
+    app.prepareRuntime(incoming, package, false, "fixture");
+    require(app.prepared && app.server.instance() == id && fs::exists(incoming) &&
+                !fs::exists(stage / "fixture") && !app.task.valid(),
+            "Update was not deferred");
+    shot("deferred");
+    app.server.stop();
+    app.server.start(package, app.catalog, original, "Local 2");
+    wait();
+    rejects([&] { app.checkInstance(id); });
+    auto restarted = app.server.instance();
+    std::cout << "Apply the server update" << std::endl;
+    app.applyPrepared();
+    require(!app.prepared && !app.server.active() && app.installing, "Server not stopped");
+    rejects([&] { app.start(); });
+    wait();
+    auto check = [&] {
+        require(app.server.launch == original && app.server.name == "Local 2" &&
+                    app.state.draft == edited && !fs::exists(stage),
+                "Lost launch or draft");
+    };
+    check();
+    require(app.server.instance() != restarted, "No server restart");
+    std::cout << "Apply a corrupt archive, then dismiss the error" << std::endl;
+    atomic_write(incoming, "bad archive");
+    app.prepareRuntime(incoming, package, false, "invalid");
+    require(!app.server.active() && app.installing, "Server not stopped on second attempt");
+    wait();
+    check();
+    std::cout << "Approve the transfer to a different directory" << std::endl;
+    auto moved = root / "moved";
+    app.install(moved, true);
+    wait();
+    check();
+    require(!fs::exists(package) && app.state.server == moved && State(root).server == moved,
+            "Server move incomplete");
+    std::cout << "Approve the active checkpoint update" << std::endl;
+    stage = model.parent_path() / ".ninfer-stage-checkpoint";
+    atomic_write(stage / model.filename(), "abc");
+    auto item    = app.catalog.item("qwen4-35b-a3b-ud-iq4_xs");
+    item[4]      = "fixture.ninfer";
+    item[5]      = 3;
+    item[6]      = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    bool applied = false;
+    auto before  = app.server.instance();
+    app.prepareModels(stage, Json::array({item}), [&] { applied = true; });
+    require(!applied && app.pending, "Premature model acceptance");
+    wait();
+    check();
+    require(applied && app.server.instance() != before && fs::file_size(model) == 3,
+            "Active checkpoint update failed");
+    std::cout << "Approve the inactive checkpoint update" << std::endl;
+    before  = app.server.instance();
+    item[4] = "other.ninfer";
+    atomic_write(model.parent_path() / "other.ninfer", "original");
+    atomic_write(stage / "other.ninfer", "abc");
+    applied = false;
+    app.prepareModels(stage, Json::array({item}), [&] { applied = true; });
+    require(applied && !app.pending && app.server.instance() == before,
+            "Unexpected inactive checkpoint restart");
+}
+
+void exercise(const fs::path& dir, const fs::path& self, const string& shots,
+              const fs::path& archive) {
     require(newerRelease("ninfer-serve 2026-12-29.9+build", "2026-12-29.10") &&
                 !newerRelease("ninfer-serve 2026-12-29.11+build", "2026-12-29.9"),
             "Release ordering");
@@ -262,6 +358,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots) {
             app.tick();
             require(!app.pending && app.server.active() && app.server.launch == original,
                     "Health timeout recovery");
+            if (!archive.empty()) exerciseUpdates(app, archive, shot);
             app.server.stop();
         }
         SDL_DestroyWindow(window);
@@ -276,9 +373,11 @@ int main(int argc, char** argv) {
         return 0;
     }
     string shots;
-    if (argc == 3 && string(argv[1]) == "--window")
+    fs::path archive;
+    if ((argc == 3 || argc == 4) && string(argv[1]) == "--window") {
         shots = argv[2];
-    else if (argc > 1)
+        if (argc == 4) archive = fs::absolute(path(argv[3]));
+    } else if (argc > 1)
         return fixture(Strings(argv + 1, argv + argc));
     if (!SDL_Init(0)) return 2;
     auto dir =
@@ -286,7 +385,7 @@ int main(int argc, char** argv) {
                                          " " + std::to_string(SDL_GetPerformanceCounter()));
     try {
         require(fs::create_directory(dir), "Cannot create test folder");
-        exercise(dir, fs::absolute(argv[0]), shots);
+        exercise(dir, fs::absolute(argv[0]), shots, archive);
         fs::remove_all(dir);
         SDL_Quit();
         return 0;

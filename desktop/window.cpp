@@ -83,6 +83,10 @@ App::~App() {
             fs::remove_all(job.staging, ec);
         }
     }
+    if (prepared) {
+        std::error_code ec;
+        fs::remove_all(prepared->stage, ec);
+    }
     if (tray) SDL_DestroyTray(tray);
 }
 
@@ -198,7 +202,8 @@ void App::close(bool exit) {
         }
     }
     if (task.valid() &&
-        !confirm("NInfer-all", t("Отменить загрузку") + "?", t("Выйти из приложения")))
+        !confirm("NInfer-all", t(installing ? "Отменить обновление" : "Отменить загрузку") + "?",
+                 t("Выйти из приложения")))
         return;
     if (state.dirty() &&
         !confirm("NInfer-all", t("При выходе несохранённые правки будут потеряны."),

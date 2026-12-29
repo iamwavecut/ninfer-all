@@ -46,6 +46,7 @@ public:
     ~Server();
 
     bool active() const { return child; }
+    uint64_t instance() const { return active() ? generation : 0; }
 
     void calibrate(const fs::path& dir, const string& device, bool report);
     uint64_t started = 0;
