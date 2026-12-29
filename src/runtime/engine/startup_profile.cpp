@@ -190,7 +190,7 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
                     tier, p.major * 10 + p.minor);
                 try {
                     upsert_device_route_profile_atomic(path, calibrated_device_profile_entry(
-                        std::move(result), catalog, env));
+                        std::move(result), catalog, env), env);
                 } catch (const std::exception& e) {
                     warn("device profile not saved to " + path.string() + ": " + e.what());
                 }

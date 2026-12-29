@@ -179,7 +179,7 @@ int main(int argc, char** argv) {
         const std::filesystem::path path =
             out.empty() ? ninfer::runtime::default_device_profile_path() : out;
         const ninfer::runtime::DeviceProfileEntry stored =
-            ninfer::runtime::upsert_device_route_profile_atomic(path, entry);
+            ninfer::runtime::upsert_device_route_profile_atomic(path, entry, env);
         std::fprintf(
             stderr,
             "stored %zu measured keys for %s (%d SMs, %d-bit memory bus, route catalog %s) in "

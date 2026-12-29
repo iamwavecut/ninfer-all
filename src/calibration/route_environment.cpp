@@ -122,18 +122,22 @@ RouteStamp RouteEnvironment::stamp(std::string_view key) const {
     return result;
 }
 
-bool RouteEnvironment::accepts(std::string_view key, const RouteStamp& old) const {
+std::optional<double> RouteEnvironment::distance(std::string_view key, const RouteStamp& old) const {
     const auto current = stamp(key);
     if (old.revision.empty() || current.revision != old.revision ||
-        current.rates.size() != old.rates.size()) { return false; }
+        current.rates.size() != old.rates.size()) { return std::nullopt; }
+    double score = 0;
     for (std::size_t i = 0; i < old.rates.size(); ++i) {
         const double a = old.rates[i], b = current.rates[i];
-        if (!std::isfinite(a) || !std::isfinite(b) || a < 0 || b < 0) { return false; }
+        if (!std::isfinite(a) || !std::isfinite(b) || a < 0 || b < 0) { return std::nullopt; }
         // Zero means unavailable. Two missing readings agree. A transition to or from
         // a known cap must invalidate the measurement even if short bursts still match.
-        if (std::abs(a - b) > (i == 0 ? 0.12 : 0.25) * std::max(a, b)) { return false; }
+        if (a == b) { continue; }
+        const double tolerance = (i == 0 ? 0.12 : 0.25) * std::max(a, b);
+        if (std::abs(a - b) > tolerance) { return std::nullopt; }
+        score = std::max(score, std::abs(a - b) / tolerance);
     }
-    return true;
+    return score;
 }
 
 RouteEnvironment route_environment(ops::DeviceTier tier, DeviceRates rates, double power_limit) {
