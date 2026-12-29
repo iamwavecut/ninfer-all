@@ -221,7 +221,12 @@ Use the [OpenUncensored GGUF](https://huggingface.co/WaveCut/Inkling-2-Mini-Open
   `--spec dspark`) proposes a block of up to 7 drafts from the target's tapped hidden states: three
   non-causal blocks over the anchor and mask rows, then a recurrent Markov head of rank 256 that
   corrects the target head's logits draft by draft through an output table that llama.cpp's
-  converter folded with the release's BF16 head. The head scores only each row's 16,384 candidates,
+  converter folded with the release's BF16 head. One kernel copies the masks and initializes
+  the Markov state and token. After each attention output or MLP down projection, the next
+  RMS normalization kernel adds the projection to the residual in FP32 before it computes
+  the norm. The last normalization writes the FP32 block for the Markov head and packs only
+  the requested draft rows for the vocabulary projection.
+  The head scores only each row's 16,384 candidates,
   its largest head logits by their BF16 truncation (the lowest ids among those equal to the
   16,384th), as vLLM's top-k Markov sampling does when a drafter's config asks for it; a draft is
   the best candidate (with `--gumbel-sampling`, a sampled request's draw among the candidates under

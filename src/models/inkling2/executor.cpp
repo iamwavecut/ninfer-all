@@ -1541,10 +1541,9 @@ struct Executor::Impl {
         auto* h    = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * hidden * 4).data);
         token_rows(static_cast<const std::int32_t*>(d_tokens.p), 1, h, hidden, stream);
         kernels::rms_norm(h, embedding_norm, hidden, 1, eps, nullptr, stream, {}, h);
-        for (int i = 1; i < b; ++i) {
-            CUDA_CHECK(cudaMemcpyAsync(h + std::int64_t(i) * hidden, d.mask_embedding,
-                                       std::size_t(hidden) * 4, cudaMemcpyDeviceToDevice, stream));
-        }
+        kernels::spark_prepare(h + hidden, d.mask_embedding, hidden, b - 1,
+                               static_cast<float*>(d.state.p), static_cast<std::int32_t*>(d.prev.p),
+                               static_cast<const std::int32_t*>(d_tokens.p), stream);
         kernels::Rows rows;
         rows.positions = static_cast<const std::int32_t*>(d_positions.p);
         rows.sequences = static_cast<const std::int32_t*>(d_sequences.p);
@@ -1578,8 +1577,15 @@ struct Executor::Impl {
         auto* partial = static_cast<float*>(workspace->alloc_bytes(
             kernels::attention_workspace_floats(b, query_heads,
                                                 std::max(decode_splits_full, splits_sliding)) * 4).data);
+        bool first = true;
         for (const SparkLayer& l : d.layers) {
-            kernels::rms_norm(h, l.attention_norm, hidden, b, deps, xb, stream, x.rows);
+            if (first) {
+                kernels::rms_norm(h, l.attention_norm, hidden, b, deps, xb, stream, x.rows);
+                first = false;
+            } else {
+                kernels::add_rms_norm(h, y, l.attention_norm, hidden, b, deps, xb, x.rows, stream,
+                                      nullptr, 0, b);
+            }
             mul(l.query, x.base, xb, qv, q);
             mul(l.key, x.base, xb, kv, 2 * kvd, 0);
             mul(l.value, x.base, xb, kv, 2 * kvd, kvd);
@@ -1622,28 +1628,27 @@ struct Executor::Impl {
             aa.out_q       = attn.rows;
             kernels::attention(aa, stream);
             mul(l.output, attn.base, attn_b, y, hidden);
-            kernels::add_rows(h, y, hidden, hidden, b, stream);
-            kernels::rms_norm(h, l.ffn_norm, hidden, b, deps, xb, stream, x.rows);
+            kernels::add_rms_norm(h, y, l.ffn_norm, hidden, b, deps, xb, x.rows, stream,
+                                  nullptr, 0, b);
             mul(l.gate, x.base, xb, gu, 2 * w, 0);
             mul(l.up, x.base, xb, gu, 2 * w, w);
             kernels::silu_mul(gu, w, b, mid, stream);
             if (!bf16) { gguf::quantize_vector_activation(mid, w, b, nullptr, act, stream); }
             mul(l.down, act, mid, y, hidden);
-            kernels::add_rows(h, y, hidden, hidden, b, stream);
         }
         auto* final_rows = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * hidden * 4).data);
-        kernels::rms_norm(h, d.final_norm, hidden, b, deps, nullptr, stream, {}, final_rows);
         // The head's products of the rows the k steps read (1..k), in their rows of `base`.
         auto* base = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * vocab * 4).data);
         if (rotated || !is_gguf(head.qtype)) {
             auto* head_in = static_cast<__nv_bfloat16*>(
                 workspace->alloc_bytes(std::size_t(k) * hidden * 2).data);
-            kernels::rms_norm(h + hidden, d.final_norm, hidden, k, deps, head_in, stream);
+            kernels::add_rms_norm(h, y, d.final_norm, hidden, b, deps, head_in, {}, stream,
+                                  final_rows, 1, k);
             head_f32(Tensor(head_in, DType::BF16, {hidden, k}), base + vocab, vocab);
         } else {
             const Q8Act head_in = alloc_q8(hidden, k);
-            kernels::rms_norm(h + hidden, d.final_norm, hidden, k, deps, nullptr, stream,
-                              head_in.rows);
+            kernels::add_rms_norm(h, y, d.final_norm, hidden, b, deps, nullptr, head_in.rows,
+                                  stream, final_rows, 1, k);
             vector_f32(head_in.base, head, k, base + vocab, vocab);
         }
         // Each step's candidates: the kSparkCandidates largest head products of its row.
@@ -1657,8 +1662,6 @@ struct Executor::Impl {
                                   stream);
         auto* scratch = static_cast<float*>(
             workspace->alloc_bytes(kernels::spark_step_floats() * 4).data);
-        CUDA_CHECK(cudaMemsetAsync(d.state.p, 0, d.state.bytes, stream));
-        CUDA_CHECK(cudaMemcpyAsync(d.prev.p, d_tokens.p, 4, cudaMemcpyDeviceToDevice, stream));
         kernels::SparkStepArgs sa;
         sa.weight       = d.joint;
         sa.bias         = d.joint_bias;

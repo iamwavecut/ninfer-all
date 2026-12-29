@@ -64,6 +64,12 @@ struct History {
 void rms_norm(const float* x, const float* w, int hidden, int tokens, float eps,
               __nv_bfloat16* out, cudaStream_t stream, Q8Rows q = {}, float* f32 = nullptr);
 
+// Add y to h in FP32 before normalization. Store all normalized rows to f32 when given.
+// Pack rows [first, first + count) as BF16 or q8_1 starting at output row zero.
+void add_rms_norm(float* h, const float* y, const float* w, int hidden, int tokens, float eps,
+                  __nv_bfloat16* out, Q8Rows q, cudaStream_t stream, float* f32,
+                  int first, int count);
+
 // The depth attention of each row over `count` states (the residual blocks so far, the current
 // state last): s_j = rms(state_j[t]) without a weight (kMixEps), weights softmax_j(query . s_j /
 // sqrt(hidden)) for each query, mixed[q][t] = sum_j weight_j s_j. Per query, when given: the
@@ -483,9 +489,9 @@ struct SparkRotateArgs {
 };
 void spark_rotate(const SparkRotateArgs& args, cudaStream_t stream);
 
-// h[i] += y[i] (FP32 rows `y_stride` apart, `hidden` wide), `rows` rows.
-void add_rows(float* h, const float* y, std::int64_t y_stride, int hidden, int rows,
-              cudaStream_t stream);
+// Stage the mask rows and the Markov head's initial state and token for one draft block.
+void spark_prepare(float* masks, const float* embedding, int hidden, int rows, float* state,
+                   std::int32_t* prev, const std::int32_t* anchor, cudaStream_t stream);
 
 // out[t][c] = bf16(silu(gu[t][c]) * gu[t][width + c]) for FP32 [gate; up] rows (2 width each).
 void silu_mul(const float* gu, int width, int rows, __nv_bfloat16* out, cudaStream_t stream);
