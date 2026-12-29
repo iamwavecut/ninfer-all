@@ -222,7 +222,7 @@ The [FP8 A8 measurements](https://iamwavecut.github.io/ninfer-all/docs/performan
 | | GPU | Memory | Line | Profile | Models run |
 |:-:|---|---:|---|---|---|
 | ✅ | GTX 1080 Ti | 11 GB | GeForce | ✓ | [Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html), Ternary Bonsai 2 27B (`rk4v4` and `int8`, with and without MTP). Gemma 4 26B with an RTX 4060 in a [field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#rtx-4060-and-gtx-1080-ti-gemma-4) |
-| ✅ | GTX 1080 | 8 GB | GeForce | | Neutrino-2 with Vision and DSpark on Linux at 130 W ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#neutrino-2-on-a-gtx-1080)) |
+| ✅ | GTX 1080 | 8 GB | GeForce | ✓ | Neutrino-2 with Vision and DSpark on Linux at 130 W ([field report](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#neutrino-2-on-a-gtx-1080)) |
 | ⬜ | GTX 1070 Ti | 8 GB | GeForce | | |
 | ⬜ | GTX 1070 | 8 GB | GeForce | | |
 | ⬜ | TITAN Xp / TITAN X (Pascal) | 12 GB | GeForce | | |

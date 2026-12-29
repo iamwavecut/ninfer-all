@@ -1275,7 +1275,11 @@ ninfer-serve Neutrino-2-ninferall-v4.ninfer --model-id neutrino-2 --max-context 
 
 The first start took 119.4 s, including 109 s to calibrate 204 routes. The card used
 7,755 MiB at idle and 7,783 MiB at peak. This calibration applies to the 130 W limit.
-The binary has no built-in profile for this card.
+That release had no built-in profile for this card.
+
+The built-in profile now uses [KGoldenboy's separate calibration at the stock 180 W limit](https://github.com/iamwavecut/ninfer-all/issues/1552#issuecomment-8178817476).
+With the same build and driver and zero clock offsets, the card measured 204 keys in 102.4 s.
+For 92 keys it chose a different kernel schedule for at least one width.
 
 The requests used low reasoning effort, temperature zero and seed 42.
 
