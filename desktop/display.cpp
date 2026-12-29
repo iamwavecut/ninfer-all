@@ -8,7 +8,7 @@
 namespace desktop {
 extern "C" {
 const uint8_t* desktop_font(uint8_t, size_t*);
-void* cpu_create(float, float, float);
+void* cpu_create(float, float, float, bool);
 const uint32_t* cpu_draw(void*, const Item*, size_t, uint32_t*, uint32_t*);
 void cpu_drop(void*);
 int desktop_present(cui_gpu_renderer*, const cui_draw_data*);
@@ -18,26 +18,49 @@ bool cocoa_pixels(void*, const void*, int, int);
 }
 
 namespace {
-cui_ctx* fontContext() {
+cui_ctx* fontContext(cui_font* japaneseBody = nullptr, cui_font* japaneseBold = nullptr) {
     cui_ctx_desc desc{};
     desc.no_default_fonts = true;
-    auto* ui              = cui_create(&desc);
+    std::unique_ptr<cui_ctx, decltype(&cui_destroy)> ui(cui_create(&desc), cui_destroy);
     if (!ui) throw std::bad_alloc();
-    for (uint8_t role : {0, 1, 2}) {
+    auto load = [&](uint8_t role) {
         size_t length = 0;
-        auto font     = desktop_font(role, &length);
-        cui_font_set_role(ui,
-                          role == 2 ? CUI_FONT_ICONS
-                          : role    ? CUI_FONT_MEDIUM
-                                    : CUI_FONT_BODY,
-                          cui_font_load_memory(ui, font, length, false));
+        auto bytes    = desktop_font(role, &length);
+        auto font     = cui_font_load_memory(ui.get(), bytes, length, false);
+        if (font < 0) throw std::runtime_error("Cannot load an embedded interface font");
+        return font;
+    };
+    cui_font_set_role(ui.get(), CUI_FONT_BODY, load(0));
+    cui_font_set_role(ui.get(), CUI_FONT_MEDIUM, load(1));
+    cui_font_set_role(ui.get(), CUI_FONT_ICONS, load(2));
+    auto chinese = load(3), japanese = load(4);
+    for (auto role : {CUI_FONT_BODY, CUI_FONT_MEDIUM}) {
+        cui_font_add_fallback(ui.get(), role, chinese);
+        cui_font_add_fallback(ui.get(), role, japanese);
     }
-    cui_font_add_system_fallback(ui);
-    return ui;
+    auto system = cui_font_add_system_fallback(ui.get());
+    // The fallback order of a loaded face is fixed. Load two handles to the
+    // same Inter bytes so a language change does not recreate the GPU atlas.
+    if (japaneseBody && japaneseBold) {
+        *japaneseBody = load(0);
+        *japaneseBold = load(1);
+        for (auto font : {*japaneseBody, *japaneseBold}) {
+            cui_font_add_fallback(ui.get(), font, japanese);
+            cui_font_add_fallback(ui.get(), font, chinese);
+            if (system >= 0) cui_font_add_fallback(ui.get(), font, system);
+        }
+    }
+    return ui.release();
 }
 
+struct Canvas {
+    const Scene* scene;
+    cui_font body, bold;
+};
+
 void draw(cui_ctx* ui, cui_rect area, void* data) {
-    const auto& scene = **static_cast<const Scene**>(data);
+    const auto& canvas = *static_cast<const Canvas*>(data);
+    const auto& scene  = *canvas.scene;
     for (const auto& item : scene.items) {
         const auto color = item.color;
         const cui_color ink{uint8_t(color >> 16), uint8_t(color >> 8), uint8_t(color), 255};
@@ -55,8 +78,8 @@ void draw(cui_ctx* ui, cui_rect area, void* data) {
             cui_push_clip(ui, rect);
             cui_draw_text(ui,
                           item.icon   ? CUI_FONT_ICONS
-                          : item.bold ? CUI_FONT_MEDIUM
-                                      : CUI_FONT_BODY,
+                          : item.bold ? canvas.bold
+                                      : canvas.body,
                           item.size, {rect.x, rect.y}, ink, item.text, -1);
             cui_pop_clip(ui);
         }
@@ -103,7 +126,7 @@ Display::Display(SDL_Window* win, bool allow_gpu) : window(win) {
         handle = &linux_window;
 #endif
     if (!handle) return;
-    ui  = fontContext();
+    ui  = fontContext(&japaneseBody, &japaneseBold);
     gpu = cui_gpu_create(handle, true);
     if (!gpu) {
         fallback();
@@ -136,7 +159,8 @@ bool Display::present(const Scene& scene, float dpi, const std::string& capture)
         linux_window.height = h;
         cui_set_viewport(ui, w / dpi, h / dpi, dpi);
         cui_begin_frame(ui, 1.0f / 60);
-        const Scene* commands = &scene;
+        Canvas commands{&scene, scene.japanese ? japaneseBody : CUI_FONT_BODY,
+                        scene.japanese ? japaneseBold : CUI_FONT_MEDIUM};
         cui_canvas(ui, "desktop", CUI_FILL, CUI_FILL, draw, &commands, sizeof(commands));
         cui_end_frame(ui);
         auto data = cui_get_draw_data(ui);
@@ -157,9 +181,10 @@ bool Display::present(const Scene& scene, float dpi, const std::string& capture)
         SDL_Log("CUI unavailable, switching to CPUI");
         fallback();
     }
-    if (!cpu || w != pw || h != ph || scale != dpi) {
+    if (!cpu || w != pw || h != ph || scale != dpi || cpuJapanese != scene.japanese) {
         cpu_drop(cpu);
-        cpu = cpu_create(w / dpi, h / dpi, dpi);
+        cpuJapanese = scene.japanese;
+        cpu         = cpu_create(w / dpi, h / dpi, dpi, cpuJapanese);
         if (!cpu) throw std::runtime_error("CPUI could not initialise the font system");
         pw    = w;
         ph    = h;

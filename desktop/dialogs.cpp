@@ -101,6 +101,7 @@ struct Dialog {
     int last() const { return std::max(0, int(lines.size()) - rows); }
 
     void draw(Scene& s) const {
+        s.japanese = app.interfaceLanguage() == "ja";
         auto& p = app.p;
         s.box(0, 0, width + 1, height + 1, p.panel);
         s.icon(pad, pad + 1, warning ? CUI_ICON_TRIANGLE_ALERT : CUI_ICON_INFO,

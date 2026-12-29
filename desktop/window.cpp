@@ -128,7 +128,7 @@ App::~App() {
 
 void App::theme() {
     static const Strings langs = {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"};
-    auto lang                  = state.language == "system" ? locale : state.language;
+    const auto& lang           = interfaceLanguage();
     auto it                    = std::find(langs.begin(), langs.end(), lang);
     language                   = it == langs.end() ? 1 : int(it - langs.begin());
     auto style                 = system;

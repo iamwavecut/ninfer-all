@@ -61,7 +61,8 @@ if(WIN32)
   target_include_directories(SDL3-static PRIVATE "${process_dir}")
 endif()
 set(fonts "${cpui_fonts_SOURCE_DIR}/assets/fonts")
-install(FILES "${fonts}/Inter-LICENSE.txt" ../third_party/nlohmann/LICENSE.MIT DESTINATION licenses)
+install(FILES "${fonts}/Inter-LICENSE.txt" ../third_party/nlohmann/LICENSE.MIT
+  fonts/LICENSE-Noto.txt DESTINATION licenses)
 
 get_target_property(core cui SOURCES)
 list(FILTER core EXCLUDE REGEX "cui_render_(gl|sw)[.]c$")
@@ -116,7 +117,8 @@ endif()
 file(GLOB rust_sources CONFIGURE_DEPENDS cpu/src/*.rs)
 add_custom_command(OUTPUT "${bridge}" COMMAND ${CMAKE_COMMAND} -E env ${rust_env} "DESKTOP_FONTS=${fonts}" "CUI_FONTS=${cui_SOURCE_DIR}/assets/fonts"
   "${CARGO}" build --locked --release --target-dir "${RUST_OUT}"
-  DEPENDS "${cui_SOURCE_DIR}/assets/fonts/Lucide-CUI.ttf" "${fonts}/Inter-Regular.ttf" "${fonts}/Inter-SemiBold.ttf" cpu/Cargo.toml cpu/Cargo.lock ${rust_sources}
+  DEPENDS "${cui_SOURCE_DIR}/assets/fonts/Lucide-CUI.ttf" "${fonts}/Inter-Regular.ttf" "${fonts}/Inter-SemiBold.ttf" fonts/UI-SC.ttf fonts/UI-JP.ttf
+    cpu/Cargo.toml cpu/Cargo.lock ${rust_sources}
   WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/cpu" VERBATIM)
 add_custom_target(desktop_bridge DEPENDS "${bridge}")
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/notices/PACKAGES.txt"

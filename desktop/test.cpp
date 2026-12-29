@@ -952,6 +952,11 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         "Cannot draw scenario");
             };
             shot("running");
+            // Full-width glyphs occupy one em, with optical tracking from CUI.
+            for (bool bold : {false, true})
+                for (auto glyph : {"中", "文", "日", "本", "語"})
+                    require(std::abs(textWidth(glyph, 16, bold) - 16) < .3f,
+                            "Language picker glyphs are missing");
 #ifdef __linux__
             exercisePrompts(app);
 #endif
@@ -1181,6 +1186,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 shot("gpu-selected");
                 click("mode-reset");
                 require(!app.state.draft.values.contains("device-profile"), "Mode reset");
+                string simplified;
                 for (string lang : {"ru", "en", "de", "fr", "es", "pt", "zh", "ja"}) {
                     app.state.language = lang;
                     app.theme();
@@ -1188,6 +1194,22 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     for (string mode : {"auto", "startup", "off", "calibrate"})
                         require(app.modeTitle(mode) != mode, "CLI mode leaked");
                     require(hasTarget("mode-startup"), "Missing GPU controls");
+                    if (lang == "zh" || lang == "ja") {
+                        shot("gpu-" + lang);
+                        // These shared Han characters have different regional forms.
+                        // Draw identical text on the same display across a language switch.
+                        Scene sample;
+                        sample.japanese = app.scene.japanese;
+                        sample.box(0, 0, 1280, 864, 0xffffff);
+                        sample.text(32, 32, 580, "言語直返入送", 0x111111, 44);
+                        auto file = shots + "/han-" + lang + ".png";
+                        require(display.present(sample, 1, file), "Han sample capture");
+                        std::ifstream input(path(file), std::ios::binary);
+                        string pixels(std::istreambuf_iterator<char>(input), {});
+                        require(!pixels.empty(), "Empty Han sample");
+                        if (lang == "zh") simplified = pixels;
+                        else require(simplified != pixels, "Language change kept Chinese forms");
+                    }
                 }
                 app.state.language = "ru";
                 app.theme();
