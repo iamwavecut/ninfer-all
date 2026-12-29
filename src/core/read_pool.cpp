@@ -12,19 +12,11 @@ ReadPool::ReadPool(std::size_t threads, const char* name, std::size_t batches, s
                    std::vector<int> cpus)
     : threads_(threads), name_(name), most_(batches) {
     for (std::size_t i = 0; i < threads + extra; ++i) {
-        workers_.emplace_back([this, i, cpus] { work(i >= threads_, cpus); });
+        workers_.start([this, i, cpus] { work(i >= threads_, cpus); });
     }
 }
 
-ReadPool::~ReadPool() {
-    {
-        std::lock_guard lock(mutex_);
-        stop_ = true;
-    }
-    ready_.notify_all();
-    more_.notify_all();
-    for (auto& worker : workers_) { worker.join(); }
-}
+ReadPool::~ReadPool() = default;
 
 void ReadPool::widen(bool wide) {
     std::lock_guard lock(mutex_);

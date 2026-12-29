@@ -87,14 +87,14 @@ void for_each_block(std::size_t count, std::size_t threads,
             if (!failure) { failure = std::current_exception(); }
         }
     };
-    std::vector<std::thread> helpers;
+    std::vector<std::jthread> helpers;
     try {
         for (std::size_t i = 1; i < std::min(threads, count); ++i) { helpers.emplace_back(run); }
     } catch (const std::system_error&) {
         // With fewer threads the rest take more blocks.
     }
     run();
-    for (std::thread& helper : helpers) { helper.join(); }
+    for (auto& helper : helpers) { helper.join(); }
     if (failure) { std::rethrow_exception(failure); }
 }
 

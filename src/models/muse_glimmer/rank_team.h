@@ -17,6 +17,7 @@
 #include "core/device.h"
 #include "core/stage_link.h"
 #include "core/tensor_parallel.h"
+#include "core/worker_group.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -30,7 +31,6 @@
 #include <memory>
 #include <mutex>
 #include <span>
-#include <thread>
 #include <vector>
 
 namespace ninfer::models::muse_glimmer {
@@ -110,7 +110,12 @@ private:
     // Per kind, rank and copy: rank 0's records that the others wait for (a fork, a broadcast's
     // source) and each other rank's that rank 0 waits for (a join, a broadcast's copy).
     enum Kind : std::size_t { kFork, kJoin, kBroadcast, kSerial, kKinds };
-    std::array<std::vector<std::array<cudaEvent_t, 2>>, kKinds> marks_;
+    // Pair each event with its owning rank even if the team only partly starts.
+    struct Events {
+        const DeviceContext& context;
+        std::array<std::vector<std::array<cudaEvent_t, 2>>, kKinds> marks{};
+        ~Events();
+    } events_{context_};
     std::size_t forks_ = 0, joins_ = 0, broadcasts_ = 0, serials_ = 0, gathers_ = 0;
     // From each other rank to rank 0, and the bytes each brings to the gather in progress.
     std::vector<StageLink> gather_links_;
@@ -129,7 +134,7 @@ private:
     bool failed_ = false, stop_ = false;
     std::exception_ptr error_;
     const std::function<void(std::size_t)>* work_ = nullptr;
-    std::vector<std::thread> threads_;
+    WorkerGroup<> threads_{mutex_, stop_, jobs_};
 };
 
 } // namespace ninfer::models::muse_glimmer

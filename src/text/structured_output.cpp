@@ -518,7 +518,7 @@ void GrammarState::fill_masks(std::span<std::uint32_t> masks,
                                          : "the request's bans leave no admissible next token");
     };
     std::vector<std::exception_ptr> errors(columns.size());
-    std::vector<std::thread> threads;
+    std::vector<std::jthread> threads;
     // Banned words and scripts alone cost microseconds a column: without a grammar the columns fill here.
     const std::size_t here = impl_->matcher ? std::min<std::size_t>(1, columns.size()) : columns.size();
     for (std::size_t col = here; col < columns.size(); ++col) {

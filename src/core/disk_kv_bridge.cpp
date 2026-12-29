@@ -61,17 +61,12 @@ DiskKVBridge::DiskKVBridge(Options options) : options_(std::move(options)) {
     if (options_.direct_storage) { direct_reader_ = DirectStorageReader::open(); }
     workers_.reserve(kWorkerCount);
     for (std::size_t i = 0; i < kWorkerCount; ++i) {
-        workers_.emplace_back([this] { worker_loop(); });
+        workers_.start([this] { worker_loop(); });
     }
 }
 
 DiskKVBridge::~DiskKVBridge() {
-    {
-        std::lock_guard lock(queue_mutex_);
-        quit_ = true;
-    }
-    queue_cv_.notify_all();
-    for (std::thread& worker : workers_) { worker.join(); }
+    workers_.stop();
     flush_indexes();
 }
 
@@ -298,11 +293,11 @@ bool DiskKVBridge::restore_pages(std::span<const DiskKVIdentity> ids, DiskKVKind
         }
     };
     const std::size_t helpers = std::min(kReaders, ids.size()) - (ids.empty() ? 0 : 1);
-    std::vector<std::thread> readers;
+    std::vector<std::jthread> readers;
     readers.reserve(helpers);
     for (std::size_t i = 0; i < helpers; ++i) { readers.emplace_back(read); }
     read();
-    for (std::thread& reader : readers) { reader.join(); }
+    for (auto& reader : readers) { reader.join(); }
     std::lock_guard lock(stats_mutex_);
     if (intact.load()) {
         stats_.restores += ids.size();

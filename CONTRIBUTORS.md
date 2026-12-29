@@ -83,6 +83,7 @@ their source commit, so `git log` is the complete record; this page keeps the cr
 | [theAdamColton](https://github.com/theAdamColton) | the Mistral 5 Nano host expert stall under concurrent prompts and the proposed wait between pieces ([#1564](https://github.com/iamwavecut/ninfer-all/issues/1564)) |
 | [bhaal2](https://github.com/bhaal2) | the Qwen4 STQ stall report and RTX 2080 Ti configuration ([#1564](https://github.com/iamwavecut/ninfer-all/issues/1564#issuecomment-8158619267)) |
 | [ZanePoe](https://github.com/ZanePoe) | the first-use allocation during CUDA Graph capture with Mistral 5 Nano STQ on Turing ([#1587](https://github.com/iamwavecut/ninfer-all/issues/1587)) |
+| [lupodevelop](https://github.com/lupodevelop) | the [capy-flash worker startup failure](https://github.com/ValerioDolci/capy-flash/pull/189) that prompted the check for partially started thread pools here |
 | [ppgsew](https://github.com/ppgsew) | the Mistral 5 Nano STQ 3-bit field report on an RTX 4090 with DDR4 ([#1574](https://github.com/iamwavecut/ninfer-all/issues/1574)) |
 | [KGoldenboy](https://github.com/KGoldenboy) | Neutrino-2 with Vision and DSpark on a GTX 1080 under Linux and the [stock 180 W calibration](https://github.com/iamwavecut/ninfer-all/issues/1552#issuecomment-8178817476) ([#1552](https://github.com/iamwavecut/ninfer-all/issues/1552)) |
 | [acon96](https://github.com/acon96) | the memory breakdown and measurements for Mistral 5 Flash on two RTX 3090s ([#1221](https://github.com/iamwavecut/ninfer-all/issues/1221)) |

@@ -392,18 +392,11 @@ CpuSpinPool::CpuSpinPool(std::uint32_t threads, bool pin, std::uint32_t first) {
     caller_cpu_ = cpu_of(0);
     for (std::uint32_t i = 1; i < std::max(1U, threads); ++i) {
         const int cpu = cpu_of(i);
-        workers_.emplace_back([this, cpu] { work(cpu); });
+        workers_.start([this, cpu] { work(cpu); });
     }
 }
 
-CpuSpinPool::~CpuSpinPool() {
-    {
-        std::lock_guard lock(mutex_);
-        wake_line_.stop.store(true);
-    }
-    wake_.notify_all();
-    for (auto& worker : workers_) { worker.join(); }
-}
+CpuSpinPool::~CpuSpinPool() = default;
 
 void CpuSpinPool::spin(bool on) {
     {

@@ -40,6 +40,8 @@
 // Flash-Next's wide calls pinned the executor's thread that way, and eight requests on host experts
 // decoded 8 instead of 95 tokens per second on an RTX A6000.
 
+#include "core/worker_group.h"
+
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -251,7 +253,6 @@ private:
     void work(int cpu);
     void pin_caller();
 
-    std::vector<std::thread> workers_;
     int caller_cpu_     = -1;
     std::atomic<bool> caller_pinned_{false};
     std::atomic<unsigned> pinned_workers_{0};
@@ -277,6 +278,7 @@ private:
     std::mutex failure_mutex_;
     std::condition_variable wake_;
     std::exception_ptr failure_;
+    WorkerGroup<std::atomic<bool>> workers_{mutex_, wake_line_.stop, wake_};
 };
 
 } // namespace ninfer
