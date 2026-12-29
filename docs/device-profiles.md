@@ -159,6 +159,35 @@ survives a second interleaved measurement, and its output matches the compiled r
 5 %. Where one key steers the plain and the fused form of a dense GGUF product, the summed time of
 both decides, and neither may take over 3 % longer.
 
+### Optional calibration reports
+
+Only `ninfer-calibrate` can submit a report. The engine, server and automatic startup checks never submit one.
+
+- Use `ninfer-calibrate --report` to send this run after the local save. Only the command line can give consent.
+- Use `ninfer-calibrate --no-report` to skip both the question and the upload. A configuration file can set `report = false`.
+- Without either option, the utility describes the report and asks once at the end if both input and stderr are terminals.
+  Only `y` or `yes` confirms. Enter, EOF and redirected input or stderr leave the profile local.
+  The utility never remembers consent.
+
+The developer can review the measurements for inclusion in built-in profiles. **No personal data or local files are in the report.**
+It excludes the GPU UUID, user and computer names, paths, prompts, models, configuration files and previous cache entries.
+The separate local `--print` output includes a UUID. Do not publish it as a contribution.
+
+The report includes only these fields.
+
+- GPU model and compute capability, SM count, total VRAM, bus width and power limit.
+- GPU compute rates, local memory copy rate and probe spread.
+- CUDA driver and runtime versions, NInfer release and build ID. Custom labels outside the release and commit formats become generic labels.
+- Full or partial run, repeat count, margin, route catalog digest, measured keys, width bands, schedules and revisions.
+
+The utility sends the report digest and then the report over HTTPS to `ninfer.selit.ski`.
+The receiver signs a short-lived ticket for the digest. The upload uses `POST /v1/ninfer/profiles`.
+The service uses the network address in memory for rate limiting. It stores no address with a report.
+Repeated identical submissions have one stored copy. The ticket does not verify the hardware or the measurements.
+Only reviewed data can enter a distribution. The receiver has no public download endpoint.
+
+A failed upload returns exit status 3. The local profile remains available. The utility does not queue a retry.
+
 ### Tensor-parallel projection tiles
 
 On Blackwell, `ninfer-serve --device-profile calibrate` first measures the full catalog before it

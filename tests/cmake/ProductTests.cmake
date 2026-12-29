@@ -152,3 +152,9 @@ ninfer_add_test(ninfer_http_transport_test
 ninfer_add_test(ninfer_media_acquire_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_media_acquire.cpp"
   LIBRARIES ninfer_serve ninfer_media_acquire)
+
+ninfer_add_test(ninfer_calibration_report_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_calibration_report.cpp"
+          ${PROJECT_SOURCE_DIR}/apps/calibrate/report.cpp
+  LIBRARIES ninfer_runtime_support ninfer_calibration ninfer::httplib ninfer::json Threads::Threads)
+target_include_directories(ninfer_calibration_report_test PRIVATE ${PROJECT_SOURCE_DIR}/apps/calibrate)
