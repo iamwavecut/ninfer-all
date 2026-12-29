@@ -149,6 +149,7 @@ int run(int argc, char** argv) {
             require(draw(utf8(path(pictures) / (name + ".png"))), "Presentation failed");
             std::cout << name << " " << app.scene.items.size() << " commands\n";
         };
+        app.refreshDevices();
         shot(gpu ? "cui" : "cpui");
         auto resize = [&] {
             int initialWidth, initialHeight;
@@ -254,6 +255,8 @@ int run(int argc, char** argv) {
         app.state.draft = snapshot;
         app.diagnosticsTab(App::Tab::Log);
         shot("logs");
+        app.diagnosticsTab(App::Tab::GPU);
+        shot("gpu-profiles");
         app.nav(7);
         shot("about");
         app.openSheet(App::Sheet::License);

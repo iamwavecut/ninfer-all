@@ -70,7 +70,8 @@ App::App(SDL_Window* win, fs::path folder)
         thousands = ".";
         decimal   = ",";
     }
-    fileEvent = SDL_RegisterEvents(1);
+    deviceProbe = std::async(std::launch::async, detectDevices);
+    fileEvent   = SDL_RegisterEvents(1);
     theme();
     newTray();
     auto cache = state.root / "catalog.txt";
@@ -520,7 +521,6 @@ void App::dialog() {
     float width = std::min(630.f, w - 70), x = (w - width) / 2;
     const int columns = choices.size() > 24 ? 4 : 3;
     int rows          = (int(choices.size()) + columns - 1) / columns;
-    if (modal == t("Номер GPU")) rows += 2;
     if (!previewPattern.empty()) rows += 2;
     float height = std::min(220.f + rows * 39 + (editKey.empty() ? 0 : 58), h - 24),
           pos    = (h - height) / 2;
@@ -536,9 +536,16 @@ void App::dialog() {
     if (!editKey.empty()) {
         const auto& opt = catalog.options.at(editKey);
         scene.text(x + 24, lineY, width - 48,
-                   t("По умолчанию") + " · " + opt.base + "     " + state.draft.limits(opt), p.link,
-                   13, true);
-        scene.text(x + 24, lineY + 23, width - 48, opt.help, p.muted, 13);
+                   t("По умолчанию") + " · " +
+                       (editKey == "device-profile-path"
+                            ? t("Кэш пользователя")
+                            : opt.base + "     " + state.draft.limits(opt)),
+                   p.link, 13, true);
+        scene.text(x + 24, lineY + 23, width - 48,
+                   editKey == "device-profile-path"
+                       ? t("Сервер и утилита калибровки используют один файл.")
+                       : opt.help,
+                   p.muted, 13);
         lineY += 58;
     }
     const bool folder = modal == t("Перенести сервер") || modal == t("Установить сервер") ||
@@ -581,14 +588,6 @@ void App::dialog() {
             },
             input == c);
         i++;
-    }
-    if (modal == t("Номер GPU")) {
-        auto row = lineY + 106;
-        scene.box(x + 24, row, 20, 20, sendReport ? p.accent : p.well, 4);
-        if (sendReport) scene.icon(x + 26, row + 2, CUI_ICON_CHECK, p.onAccent, 15);
-        scene.text(x + 54, row, width - 80, t("Отправить отчёт разработчику после измерения"),
-                   p.text, 14);
-        hit(x + 24, row, width - 48, 25, [this] { sendReport = !sendReport; });
     }
     if (!editKey.empty())
         button(

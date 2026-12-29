@@ -25,15 +25,17 @@ void App::copyText(const string& text) {
 
 void App::diagnosticsTab(Tab which) {
     if (page != 4) nav(4);
-    tab    = which;
+    sendReport = false;
+    tab        = which;
     scroll = destination = 0;
     focus                = -1;
     nextInterfaces = nextLog = 0;
     dirty                    = true;
 }
 
-const Args& App::network() {
-    if (server.active()) return server.network;
+const Args& App::network() { return server.active() ? server.network : draftSettings(); }
+
+const Args& App::draftSettings() {
     auto now    = SDL_GetTicks();
     auto source = state.draft.values;
     for (auto key : {"admin-token", "api-key"})
@@ -43,19 +45,23 @@ const Args& App::network() {
         nextPreview   = now + 3000;
         previewSource = std::move(source);
         try {
-            previewNetwork = state.draft.effectiveNetwork(catalog);
+            previewFailed  = false;
+            previewNetwork = state.draft.effectiveSettings(catalog);
             // The preview only needs to know whether a key is required.
             for (auto key : {"admin-token", "api-key"})
                 if (!get(previewNetwork, key).empty()) previewNetwork[key] = "set";
-        } catch (const std::exception&) { previewNetwork = {{"host", ""}}; }
+        } catch (const std::exception&) {
+            previewFailed  = true;
+            previewNetwork = {{"host", ""}};
+        }
     }
     return previewNetwork;
 }
 
 void App::refreshViews(uint64_t now) {
     using namespace std::chrono_literals;
-    if (!server.active() && now >= nextPreview && state.draft.values.contains("config")) {
-        network();
+    if (now >= nextPreview && state.draft.values.contains("config")) {
+        draftSettings();
         dirty = true;
     }
     if (page != 4) return;
@@ -107,7 +113,8 @@ void App::diagnostic() {
     auto& a             = network();
     float span          = right - left;
     y                   = top;
-    const Strings names = {t("Клиенты"), t("Все маршруты"), t("Журнал"), t("Монитор"), "GPU"};
+    const Strings names = {t("Клиенты"), t("Все маршруты"), t("Журнал"), t("Монитор"),
+                           t("Профилирование GPU")};
     float widths[]      = {100, 152, 108, 116, 67};
     float total         = 6;
     for (size_t i = 0; i < names.size(); i++) {

@@ -15,17 +15,16 @@ const std::map<string, string> labels = {{"max-context", "Размер конт�
                                          {"port", "Порт"},
                                          {"host", "Адрес сервера"},
                                          {"device", "Видеокарта"},
+                                         {"devices", "Порядок видеокарт"},
+                                         {"copies", "Копии модели"},
+                                         {"device-profile", "Профиль видеокарты"},
+                                         {"device-profile-path", "Файл профиля GPU"},
+                                         {"cuda-backend", "Версия CUDA"},
                                          {"no-ngram-table", "Таблица n-грамм"},
                                          {"expert-direct", "Прямое чтение с NVMe · Linux"},
                                          {"kv-capacity", "Ёмкость KV-кэша"},
                                          {"kv-dtype", "Формат KV-кэша"},
                                          {"prefix-reuse", "Повторное использование префикса"}};
-
-string lower(string s) {
-    for (auto& c : s)
-        if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
-    return s;
-}
 
 string displayName(string k) {
     if (labels.contains(k)) return labels.at(k);
@@ -51,6 +50,7 @@ void App::nav(int next) {
         return;
     }
     if (sheet != Sheet::None) openSheet(Sheet::None);
+    sendReport = false;
     selectedVersion.clear();
     baseModel.clear();
     extras.clear();
@@ -92,6 +92,18 @@ void App::line(string label, string detail, string action, Action click, bool pr
 }
 
 void App::editor(const string& key) {
+    if (key == "device-profile") {
+        diagnosticsTab(Tab::GPU);
+        return;
+    }
+    if (key == "devices" || key == "copies") {
+        deviceGroup(key, my + 12);
+        return;
+    }
+    if (key == "device") {
+        deviceMenu(false, my + 12);
+        return;
+    }
     auto& o = catalog.options.at(key);
     Strings choices;
     if (o.kind.find('|') != string::npos)
@@ -139,7 +151,8 @@ void App::row(const Option& o, bool first, bool last) {
     auto value   = get(values, k, o.base);
     if (secret(k)) value = changed ? "••••••" : "—";
     bool pinned    = changed && value == o.base;
-    const auto x   = right - 254;
+    bool special   = k == "device" || k == "device-profile" || k == "devices" || k == "copies";
+    const auto x   = right - (special ? std::min(356.f, (right - left) * .45f) + 52 : 254);
     const auto mid = y + height / 2;
     bool over      = mx >= left && mx < right && my >= y && my < y + height && modal.empty() &&
                      menuItems.empty();
@@ -151,6 +164,10 @@ void App::row(const Option& o, bool first, bool last) {
     auto name = t(displayName(k));
     scene.text(left + 17, y + 11, x - left - 24, name, changed ? p.link : p.text, 14, true);
     auto pretty = [&](string v) {
+        if (k == "device-profile") return modeTitle(v);
+        if (k == "device") return "GPU " + v;
+        if (k == "devices" || k == "copies") return t("Не задано");
+        if (k == "device-profile-path" && v == o.base) return t("Кэш пользователя");
         if (v == "on" || v == "off" || v == "auto")
             return t(v == "on" ? "Вкл." : v == "off" ? "Выкл." : "Авто");
         if (v.size() > 3 && v.size() < 16 && v.find_first_not_of("0123456789") == string::npos &&
@@ -185,7 +202,9 @@ void App::row(const Option& o, bool first, bool last) {
 
         hit(left, y, x - left, height, [this, k] { editor(k); });
     }
-    if (o.binary() && (value == "on" || value == "off")) {
+    if (special)
+        gpuSetting(k, mid);
+    else if (o.binary() && (value == "on" || value == "off")) {
         bool on     = value == "on";
         auto change = [this, k, on] { state.draft.values[k] = on ? "off" : "on"; };
         toggle(right - 154, mid - 12, on, change);
@@ -227,7 +246,6 @@ void App::row(const Option& o, bool first, bool last) {
         auto limits = state.draft.limits(o);
         if (k == "max-context") limits = t("От 1") + " · " + t("максимум зависит от модели");
         if (k == "kv-capacity") limits = "≥ " + get(values, "max-context", "8192") + " / auto";
-        if (k == "device") limits = t("Номера GPU от 0");
         if (k == "max-concurrency" && state.draft.lanes() == 64) limits = t("1–64 или авто");
         if (k == "port") limits = "1–" + number(65535);
         if (o.kind == "N" && limits == "0–2147483647") limits = "≥ 0";
@@ -458,9 +476,10 @@ void App::options() {
     if (!query.empty()) {
         keys.clear();
         for (auto& [k, opt] : catalog.options)
-            if (lower("--" + k + " " + displayName(k) + " " + t(displayName(k)) +
-                      (opt.kind == "switch" ? " --no-" + k : ""))
-                    .find(lower(query)) != string::npos)
+            if (SDL_strcasestr(("--" + k + " " + displayName(k) + " " + t(displayName(k)) +
+                                (opt.kind == "switch" ? " --no-" + k : ""))
+                                   .c_str(),
+                               query.c_str()))
                 keys.push_back(k);
     }
     if (visible(42)) {
@@ -662,39 +681,6 @@ void App::settings() {
     y += 52;
 }
 
-void App::calibration() {
-    heading("Профилирование GPU");
-    line(t("Профиль видеокарты"),
-         "--device-profile   ·   " + get(state.draft.values, "device-profile", "auto"),
-         t("Настроить режим"), [this] { editor("device-profile"); });
-    if (calibrator.active()) {
-        line("ninfer-calibrate", t("В работе"), t("Остановить"), [this] {
-            if (confirm("ninfer-calibrate", t("Остановить профилирование?"), t("Остановить")))
-                calibrator.stop();
-        });
-    } else {
-        line("ninfer-calibrate", t("Для измерения освободите GPU"), t("Измерить заново"), [this] {
-            require(!server.active() && !pending && !task.valid(), t("Сначала остановите сервер"));
-            sendReport = false;
-            prompt(t("Номер GPU"), get(state.draft.values, "device", "0"), t("Продолжить"),
-                   [this] {
-                       bool send   = sendReport;
-                       auto device = input;
-                       sendReport  = false;
-                       auto info   = t("Для измерения освободите GPU") + "\nGPU " + device + "\n";
-                       if (send)
-                           info += "https://ninfer-all.selit.ski/v1/ninfer/profiles\n" +
-                                   t("Отчёт содержит модель GPU, версии CUDA и результаты "
-                                     "измерений. Согласие действует один раз.");
-                       if (confirm("ninfer-calibrate", info,
-                                   t(send ? "Измерить и отправить отчёт" : "Только локально")))
-                           calibrator.calibrate(state.server, device, send);
-                   },
-                   {"0", "1", "2"});
-        });
-    }
-}
-
 void App::logo(float x, float pos, float height) {
     // The three paths in site/logo.svg use a 47 × 24 view box after cropping.
     const float unit = height / 24;
@@ -804,7 +790,7 @@ void App::about() {
 
 void App::start() {
     require(!installing, t("Установка сервера"));
-    require(!calibrator.active(), "GPU profiling in progress");
+    require(!calibrator.active(), t("Идёт калибровка GPU"));
     if (server.active()) {
         server.stop();
         if (pending) rollback(false);

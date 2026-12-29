@@ -2743,5 +2743,392 @@
     "Vazão",
     "吞吐量",
     "スループット"
+  ],
+  "Автоматически": [
+    "Automatic",
+    "Automatisch",
+    "Automático",
+    "Automatique",
+    "Automático",
+    "自动",
+    "自動"
+  ],
+  "Проверяет GPU при запуске и уточняет настройки между запросами. Новый запрос может немного подождать.": [
+    "Checks the GPU at startup and tunes it between requests. A new request may have to wait briefly.",
+    "Prüft die GPU beim Start und optimiert sie zwischen Anfragen. Neue Anfragen können sich kurz verzögern.",
+    "Comprueba la GPU al iniciar y ajusta los parámetros entre solicitudes. La siguiente solicitud puede tardar un poco más.",
+    "Vérifie le GPU au démarrage et affine les réglages entre les requêtes. La suivante peut attendre un peu.",
+    "Verifica a GPU ao iniciar e ajusta os parâmetros entre solicitações. A próxima pode sofrer um breve atraso.",
+    "启动时检查 GPU，并在请求间隙优化设置。新请求可能需要稍等片刻。",
+    "起動時に GPU を確認し、リクエストの合間に調整します。次のリクエストが少し遅れることがあります。"
+  ],
+  "Только при запуске": [
+    "At startup only",
+    "Nur beim Start",
+    "Solo al iniciar",
+    "Au démarrage uniquement",
+    "Só ao iniciar",
+    "仅启动时",
+    "起動時のみ"
+  ],
+  "Проверяет GPU перед первым запросом. Фоновые замеры и их сохранённые результаты отключены.": [
+    "Checks the GPU before the first request. Skips background tests and ignores their saved results.",
+    "Prüft die GPU vor der ersten Anfrage. Keine Hintergrundtests, auch deren gespeicherte Ergebnisse bleiben ungenutzt.",
+    "Comprueba la GPU antes de la primera solicitud. Omite las pruebas en segundo plano y sus resultados guardados.",
+    "Vérifie le GPU avant la première requête. Ignore les tests en arrière-plan et leurs résultats enregistrés.",
+    "Verifica a GPU antes da primeira solicitação. Ignora os testes em segundo plano e os resultados salvos desses testes.",
+    "在首次请求前检查 GPU。跳过后台测试，也不使用之前的后台测试结果。",
+    "最初のリクエストの前に GPU を確認します。バックグラウンド測定は行わず、その保存結果も使いません。"
+  ],
+  "Без измерений": [
+    "No measurements",
+    "Ohne Messungen",
+    "Sin mediciones",
+    "Sans mesures",
+    "Sem medições",
+    "不测量",
+    "測定しない"
+  ],
+  "Сервер использует встроенные настройки вычислений. Сохранённые профили GPU не применяются.": [
+    "Uses the server’s compiled settings and ignores saved GPU profiles.",
+    "Verwendet die fest eingebauten Einstellungen des Servers und ignoriert gespeicherte GPU-Profile.",
+    "Usa los ajustes compilados del servidor e ignora los perfiles de GPU guardados.",
+    "Utilise les réglages compilés du serveur et ignore les profils GPU enregistrés.",
+    "Usa os ajustes compilados do servidor e ignora os perfis de GPU salvos.",
+    "服务器使用编译时的计算设置，忽略已保存的 GPU 配置。",
+    "サーバーはコンパイル時の設定を使い、保存済みの GPU プロファイルを無視します。"
+  ],
+  "Полная калибровка": [
+    "Full calibration",
+    "Vollständige Kalibrierung",
+    "Calibración completa",
+    "Étalonnage complet",
+    "Calibração completa",
+    "完整校准",
+    "完全なキャリブレーション"
+  ],
+  "Перед каждым запуском сервер заново сравнивает все варианты вычислений. Запуск займёт больше времени.": [
+    "Tests the full set of computation options at every startup. The server takes longer to start.",
+    "Vergleicht bei jedem Start alle Rechenvarianten. Der Serverstart dauert länger.",
+    "Compara todas las variantes de cálculo en cada inicio. El servidor tardará más en arrancar.",
+    "Compare tous les modes de calcul à chaque démarrage. Le serveur met plus de temps à démarrer.",
+    "Compara todas as opções de cálculo a cada inicialização. O servidor leva mais tempo para iniciar.",
+    "每次启动都重新比较所有计算方案，服务器启动时间会更长。",
+    "起動のたびにすべての計算方法を比較するため、サーバーの起動に時間がかかります。"
+  ],
+  "Проверяет одну видеокарту и сохраняет результаты. Режим запуска не изменится.": [
+    "Tests one GPU and saves the results. The startup mode stays the same.",
+    "Testet eine GPU und speichert die Ergebnisse. Der Startmodus bleibt gleich.",
+    "Prueba una GPU y guarda los resultados. El modo de inicio no cambia.",
+    "Teste un GPU et enregistre les résultats. Le mode de démarrage reste inchangé.",
+    "Testa uma GPU e salva os resultados. O modo de inicialização não muda.",
+    "测试一张显卡并保存结果。启动模式保持不变。",
+    "1 台の GPU を測定し、結果を保存します。起動モードは変わりません。"
+  ],
+  "При запуске сервера": [
+    "On server startup",
+    "Beim Serverstart",
+    "Al iniciar el servidor",
+    "Au démarrage du serveur",
+    "Ao iniciar o servidor",
+    "服务器启动时",
+    "サーバー起動時"
+  ],
+  "Разовая калибровка": [
+    "One-time calibration",
+    "Einmalige Kalibrierung",
+    "Calibración puntual",
+    "Étalonnage ponctuel",
+    "Calibração avulsa",
+    "单次校准",
+    "今回のみ測定"
+  ],
+  "Сейчас": [
+    "Running",
+    "Aktiv",
+    "En ejecución",
+    "En cours",
+    "Em execução",
+    "当前",
+    "実行中"
+  ],
+  "Из файла настроек": [
+    "From configuration file",
+    "Aus Konfigurationsdatei",
+    "Del archivo de configuración",
+    "Fichier de configuration",
+    "Do arquivo de configuração",
+    "来自配置文件",
+    "設定ファイルから"
+  ],
+  "Драйвер NVIDIA не найден": [
+    "NVIDIA driver not found",
+    "NVIDIA-Treiber nicht gefunden",
+    "No se encontró el controlador NVIDIA",
+    "Pilote NVIDIA introuvable",
+    "Driver NVIDIA não encontrado",
+    "找不到 NVIDIA 驱动程序",
+    "NVIDIA ドライバーが見つかりません"
+  ],
+  "Не удалось опросить драйвер NVIDIA": [
+    "Cannot query the NVIDIA driver",
+    "NVIDIA-Treiber antwortet nicht",
+    "No se pudo consultar el controlador NVIDIA",
+    "Le pilote NVIDIA ne répond pas",
+    "Não foi possível consultar o driver NVIDIA",
+    "无法查询 NVIDIA 驱动程序",
+    "NVIDIA ドライバーから情報を取得できません"
+  ],
+  "Нет доступных видеокарт NVIDIA": [
+    "No NVIDIA GPUs available",
+    "Keine NVIDIA-GPUs verfügbar",
+    "No hay GPU NVIDIA disponibles",
+    "Aucun GPU NVIDIA disponible",
+    "Nenhuma GPU NVIDIA disponível",
+    "没有可用的 NVIDIA 显卡",
+    "利用可能な NVIDIA GPU がありません"
+  ],
+  "Сервер с CUDA доступен в Windows и Linux": [
+    "The CUDA server runs on Windows and Linux",
+    "Der CUDA-Server läuft unter Windows und Linux",
+    "El servidor CUDA funciona en Windows y Linux",
+    "Le serveur CUDA fonctionne sous Windows et Linux",
+    "O servidor CUDA funciona no Windows e no Linux",
+    "CUDA 服务器支持 Windows 和 Linux",
+    "CUDA サーバーは Windows と Linux に対応しています"
+  ],
+  "Проверьте установку сервера": [
+    "Check the server installation",
+    "Serverinstallation prüfen",
+    "Comprueba la instalación del servidor",
+    "Vérifiez l’installation du serveur",
+    "Verifique a instalação do servidor",
+    "请检查服务器安装",
+    "サーバーのインストールを確認してください"
+  ],
+  "Нет совместимых GPU для этой версии CUDA": [
+    "No compatible GPUs for this CUDA version",
+    "Keine kompatible GPU für diese CUDA-Version",
+    "No hay GPU compatibles con esta versión de CUDA",
+    "Aucun GPU compatible avec cette version de CUDA",
+    "Nenhuma GPU compatível com esta versão do CUDA",
+    "没有适用于此 CUDA 版本的 GPU",
+    "この CUDA バージョンに対応する GPU がありません"
+  ],
+  "Поиск видеокарт…": [
+    "Detecting GPUs…",
+    "GPU-Suche…",
+    "Buscando GPU…",
+    "Détection des GPU…",
+    "Procurando GPUs…",
+    "正在检测 GPU…",
+    "GPU を検出中…"
+  ],
+  "Видеокарта недоступна": [
+    "GPU unavailable",
+    "GPU nicht verfügbar",
+    "GPU no disponible",
+    "GPU indisponible",
+    "GPU indisponível",
+    "GPU 不可用",
+    "GPU が利用できません"
+  ],
+  "Ещё видеокарты…": [
+    "More GPUs…",
+    "Weitere GPUs…",
+    "Más GPU…",
+    "Autres GPU…",
+    "Mais GPUs…",
+    "更多显卡…",
+    "その他の GPU…"
+  ],
+  "Несколько видеокарт": [
+    "Multiple GPUs",
+    "Mehrere GPUs",
+    "Varias GPU",
+    "Plusieurs GPU",
+    "Várias GPUs",
+    "多张显卡",
+    "複数の GPU"
+  ],
+  "Заменить список видеокарт одной картой?": [
+    "Replace the GPU list with a single GPU?",
+    "GPU-Liste durch eine einzelne GPU ersetzen?",
+    "¿Sustituir la lista de GPU por una sola GPU?",
+    "Remplacer la liste par un seul GPU ?",
+    "Substituir a lista por uma única GPU?",
+    "将显卡列表替换为单张显卡吗？",
+    "GPU リストを 1 台の GPU に置き換えますか？"
+  ],
+  "Утилита калибровки не установлена": [
+    "Calibration utility not installed",
+    "Kalibrierungsprogramm fehlt",
+    "Falta la utilidad de calibración",
+    "Utilitaire d’étalonnage absent",
+    "Utilitário de calibração não instalado",
+    "未安装校准工具",
+    "測定ツールがインストールされていません"
+  ],
+  "Проверьте файл настроек": [
+    "Check the configuration file",
+    "Konfigurationsdatei prüfen",
+    "Comprueba el archivo de configuración",
+    "Vérifiez le fichier de configuration",
+    "Verifique o arquivo de configuração",
+    "请检查配置文件",
+    "設定ファイルを確認してください"
+  ],
+  "Начать калибровку": [
+    "Start calibration",
+    "Kalibrierung starten",
+    "Iniciar calibración",
+    "Lancer l’étalonnage",
+    "Iniciar calibração",
+    "开始校准",
+    "測定を開始"
+  ],
+  "Идёт калибровка GPU": [
+    "GPU calibration in progress",
+    "GPU-Kalibrierung läuft",
+    "Calibración de GPU en curso",
+    "Étalonnage du GPU en cours",
+    "Calibração da GPU em andamento",
+    "正在校准 GPU",
+    "GPU 測定中"
+  ],
+  "Кэш пользователя": [
+    "User cache",
+    "Benutzercache",
+    "Caché del usuario",
+    "Cache utilisateur",
+    "Cache do usuário",
+    "用户缓存",
+    "ユーザーキャッシュ"
+  ],
+  "Файл профиля GPU": [
+    "GPU profile file",
+    "GPU-Profildatei",
+    "Archivo de perfil de GPU",
+    "Fichier du profil GPU",
+    "Arquivo de perfil da GPU",
+    "GPU 配置文件",
+    "GPU プロファイルファイル"
+  ],
+  "Версия CUDA": [
+    "CUDA version",
+    "CUDA-Version",
+    "Versión de CUDA",
+    "Version de CUDA",
+    "Versão do CUDA",
+    "CUDA 版本",
+    "CUDA バージョン"
+  ],
+  "Сервер и утилита калибровки используют один файл.": [
+    "The server and calibration utility share this file.",
+    "Server und Kalibrierungsprogramm nutzen dieselbe Datei.",
+    "El servidor y la utilidad de calibración usan este archivo.",
+    "Le serveur et l’utilitaire d’étalonnage utilisent ce fichier.",
+    "O servidor e a calibração usam o mesmo arquivo.",
+    "服务器和校准工具共用此文件。",
+    "サーバーと測定ツールで同じファイルを使用します。"
+  ],
+  "Дождитесь завершения обновления": [
+    "Wait for the update to finish",
+    "Abschluss des Updates abwarten",
+    "Espera a que termine la actualización",
+    "Attendez la fin de la mise à jour",
+    "Aguarde a conclusão da atualização",
+    "请等待更新完成",
+    "更新が終わるまでお待ちください"
+  ],
+  "Не задано": [
+    "Not set",
+    "Nicht festgelegt",
+    "Sin definir",
+    "Non défini",
+    "Não definido",
+    "未设置",
+    "未設定"
+  ],
+  "Выбрать видеокарты": [
+    "Select GPUs",
+    "GPUs auswählen",
+    "Elegir GPU",
+    "Choisir les GPU",
+    "Selecionar GPUs",
+    "选择显卡",
+    "GPU を選択"
+  ],
+  "Порядок видеокарт": [
+    "GPU order",
+    "GPU-Reihenfolge",
+    "Orden de GPU",
+    "Ordre des GPU",
+    "Ordem das GPUs",
+    "显卡顺序",
+    "GPU の順序"
+  ],
+  "Копии модели": [
+    "Model copies",
+    "Modellkopien",
+    "Copias del modelo",
+    "Copies du modèle",
+    "Cópias do modelo",
+    "模型副本",
+    "モデルのコピー"
+  ],
+  "Новая копия модели": [
+    "New model copy",
+    "Neue Modellkopie",
+    "Nueva copia del modelo",
+    "Nouvelle copie du modèle",
+    "Nova cópia do modelo",
+    "新建模型副本",
+    "モデルのコピーを追加"
+  ],
+  "Убрать последнюю": [
+    "Undo last choice",
+    "Letzte Auswahl entfernen",
+    "Deshacer selección",
+    "Annuler le dernier choix",
+    "Desfazer seleção",
+    "撤销上次选择",
+    "直前の選択を取り消す"
+  ],
+  "Применить список": [
+    "Apply GPU list",
+    "GPU-Liste übernehmen",
+    "Aplicar lista",
+    "Appliquer la liste",
+    "Aplicar lista",
+    "应用显卡列表",
+    "GPU リストを適用"
+  ],
+  "Калибровка остановлена": [
+    "Calibration stopped",
+    "Kalibrierung gestoppt",
+    "Calibración detenida",
+    "Étalonnage arrêté",
+    "Calibração interrompida",
+    "校准已停止",
+    "測定を停止しました"
+  ],
+  "Профиль сохранён, но отправить отчёт не удалось": [
+    "Profile saved, report upload failed",
+    "Profil gespeichert, Bericht nicht gesendet",
+    "Perfil guardado, no se pudo enviar el informe",
+    "Profil enregistré, échec de l’envoi du rapport",
+    "Perfil salvo, falha ao enviar o relatório",
+    "配置已保存，报告发送失败",
+    "プロファイルは保存済みです。レポートの送信に失敗しました"
+  ],
+  "Не удалось выполнить калибровку": [
+    "Calibration failed",
+    "Kalibrierung fehlgeschlagen",
+    "Error de calibración",
+    "Échec de l’étalonnage",
+    "Falha na calibração",
+    "校准失败",
+    "測定に失敗しました"
   ]
 }

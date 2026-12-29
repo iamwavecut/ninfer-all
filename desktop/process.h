@@ -5,6 +5,7 @@
 #include <atomic>
 
 namespace desktop {
+fs::path calibrationTool(const fs::path& dir);
 Strings requestEvents(const fs::path& file);
 
 struct Gpu {
@@ -51,9 +52,10 @@ public:
     bool active() const { return child; }
     uint64_t instance() const { return active() ? generation : 0; }
 
-    void calibrate(const fs::path& dir, const string& device, bool report);
+    void calibrate(const fs::path& dir, const string& device, bool report,const string& output={},const string& backend="auto");
     uint64_t started = 0;
     bool calibrating = false;
+    std::optional<int> calibrationExit;
     void start(const fs::path& dir, const Catalog& catalog, const Profile& profile,
                string profile_name);
     void stop();

@@ -100,7 +100,7 @@ struct Profile {
     string loopConflict(const Catalog&, const string& owner) const;
     void validateBundle(const Catalog&, const fs::path& dir) const;
     void attach(const Catalog&, const Json&, const fs::path&);
-    Args effectiveNetwork(const Catalog&) const;
+    Args effectiveSettings(const Catalog&) const;
     string limits(const Option&) const;
 };
 

@@ -189,8 +189,30 @@ list excludes request text. Check process output before sharing it.
 
 ## GPU measurements
 
-Stop GPU work before starting a measurement in **Diagnostics**. The launcher
-runs `ninfer-calibrate --device N --no-report` by default. To submit the
+The GPU list shows NVIDIA devices in CUDA order. The number beside each
+name is the index the server receives. Filtering does not renumber the
+devices. The launcher queries the driver in the background. It checks the
+driver version, compute mode and architecture against the selected CUDA
+backend. For portable packages it reads each installed backend’s
+`architectures.txt`. Before installation or with a custom build without this
+manifest, it uses the standard release targets. Restart the launcher after
+changing which devices CUDA can see. Memory requirements depend on the model.
+
+In **Diagnostics**, select **GPU profiling** to set the
+[GPU profile](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)
+for the next server start. Selecting a mode changes the draft.
+
+- **Automatic** checks the GPU at startup and tests additional choices
+  between requests. A test in progress can delay a new request.
+- **At startup only** skips background tests and their saved choices.
+- **No measurements** uses compiled routes only.
+- **Full calibration** repeats the full measurement at each startup.
+
+For a **one-time calibration**, stop the server, free the GPU and select
+the card to measure. This selection does not change the launch device or
+the startup mode. The launcher runs `ninfer-calibrate --device N --no-report`
+by default. It passes a custom `--device-profile-path` as `--out` and uses
+the CUDA backend selected for the draft. To submit the
 [optional calibration report](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#optional-calibration-reports),
 select the report option and confirm that run. The utility handles submission.
 The launcher does not retain consent.

@@ -102,7 +102,7 @@ void App::check() {
 }
 
 void App::run(string title, std::function<fs::path()> work, Action done) {
-    require(!calibrator.active(), "GPU profiling in progress");
+    require(!calibrator.active(), t("Идёт калибровка GPU"));
     require(!pending, "Waiting for server readiness");
     require(!prepared, t("Сначала примените или удалите готовое обновление."));
     require(!task.valid(), "Another transfer is in progress");
@@ -130,6 +130,7 @@ void App::tick() {
         notice.clear();
         dirty = true;
     }
+    refreshDevices();
     refreshViews(now);
     if (calibrator.poll() && page == 4) dirty = true;
     if (server.poll()) {
@@ -228,7 +229,7 @@ void App::tick() {
 }
 
 void App::connect(const fs::path& dir) {
-    require(!calibrator.active(), "GPU profiling in progress");
+    require(!calibrator.active(), t("Идёт калибровка GPU"));
     require(!pending, "Waiting for server readiness");
     require(!prepared, t("Сначала примените или удалите готовое обновление."));
     require(!task.valid(), "Transfer in progress");
