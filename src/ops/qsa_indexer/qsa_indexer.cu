@@ -902,18 +902,79 @@ __device__ __forceinline__ unsigned row_bound(const unsigned* __restrict__ keys,
     return keep_equal > 0 ? threshold : threshold + 1u;
 }
 
+// Reserve the same contiguous range for the keys and their block indices.
+__device__ __forceinline__ int reserve_part(const SplitRows& rows, int t, int x, int kept,
+                                            RadixSelectStorage& storage) {
+    if (threadIdx.x == 0) {
+        const int at =
+            kept > 0
+                ? static_cast<int>(atomicAdd(&rows.state[2 * t + 1], static_cast<unsigned>(kept)))
+                : 0;
+        int* place        = rows.part(t, x);
+        place[0]          = at;
+        place[1]          = kept;
+        storage.remaining = at;
+    }
+    __syncthreads();
+    return storage.remaining;
+}
+
+// The cached path also handles a register pass that found more than kTopBlocks candidates.
+__device__ __forceinline__ void keep_cached_part(unsigned* cache, int length, int lo, unsigned bound,
+                                                 int kept, int t, int x, const SplitRows& rows,
+                                                 RadixSelectStorage& storage) {
+    const auto key_at = [cache](int i, bool& valid) {
+        valid = true;
+        return cache[i];
+    };
+    unsigned threshold = bound == 0 ? 0u : bound - 1u;
+    int keep_equal     = bound == 0 ? length : 0;
+    if (kept > kTopBlocks) {
+        kept = kTopBlocks;
+        radix_select_threshold<kThreads>(key_at, length, kTopBlocks, storage, threshold,
+                                         keep_equal);
+        __syncthreads();
+    }
+    const int at = reserve_part(rows, t, x, kept, storage);
+    if (kept == 0 || at + kept > rows.per_row) { return; }
+    unsigned* const row_keys = rows.keys(t) + at;
+    unsigned* const row_ids  = row_keys + rows.per_row;
+    (void)radix_select_compact<kThreads>(key_at, length, threshold, keep_equal, storage,
+                                         [row_keys, row_ids, lo, cache](int i, int slot) {
+                                             row_keys[slot] = cache[i];
+                                             row_ids[slot]  = static_cast<unsigned>(lo + i);
+                                         });
+}
+
 // Part x of query t: its keys of at least `bound`, its 512 best where more are, go to the query's
 // entries in increasing block order, at the place `table` records. A place past the entries is
 // recorded and not written, and the query's last CTA reads the whole row instead.
+template <bool RegisterKeys>
 __device__ __forceinline__ void keep_part(const unsigned* __restrict__ keys, int blocks, int t,
                                           int x, unsigned bound, const SplitRows& rows,
                                           unsigned* cache, RadixSelectStorage& storage) {
     constexpr int kWarps      = kThreads / 32;
     constexpr int kWarpSteps  = kPartBlocks / kThreads; // 8 steps of 32 lanes per warp = 256 keys
-    static_assert(kPartBlocks == kWarps * kWarpSteps * 32);
+    static_assert(kPartBlocks == kWarps * kWarpSteps * 32 && kWarpSteps <= 32);
     const int tid    = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int lo     = x * kPartBlocks;
     const int length = min(blocks - lo, kPartBlocks);
+    if constexpr (!RegisterKeys) {
+        for (int i = tid; i < length; i += kThreads) cache[i] = keys[lo + i];
+        if (tid == 0) { storage.remaining = 0; }
+        __syncthreads();
+        int reached = 0;
+        for (int base = warp * 32; base < length; base += kThreads) {
+            const bool take = base + lane < length && cache[base + lane] >= bound;
+            reached += __popc(__ballot_sync(0xffffffffu, take));
+        }
+        if (lane == 0 && reached > 0) { atomicAdd(&storage.remaining, reached); }
+        __syncthreads();
+        const int kept = storage.remaining;
+        __syncthreads();
+        keep_cached_part(cache, length, lo, bound, kept, t, x, rows, storage);
+        return;
+    }
     const int seg_lo = warp * (kWarpSteps * 32);
 
     // Load each warp's contiguous 256-key segment once into registers and count keys >= bound.
@@ -943,18 +1004,7 @@ __device__ __forceinline__ void keep_part(const unsigned* __restrict__ keys, int
 
     if (kept <= kTopBlocks) {
         // Emit in block order. Only counts and the row offset pass through shared memory.
-        if (tid == 0) {
-            const int at =
-                kept > 0 ? static_cast<int>(
-                               atomicAdd(&rows.state[2 * t + 1], static_cast<unsigned>(kept)))
-                         : 0;
-            int* place        = rows.part(t, x);
-            place[0]          = at;
-            place[1]          = kept;
-            storage.remaining = at;
-        }
-        __syncthreads();
-        const int at = storage.remaining;
+        const int at = reserve_part(rows, t, x, kept, storage);
         if (kept == 0 || at + kept > rows.per_row) { return; }
         unsigned* const row_keys = rows.keys(t) + at;
         unsigned* const row_ids  = row_keys + rows.per_row;
@@ -980,33 +1030,7 @@ __device__ __forceinline__ void keep_part(const unsigned* __restrict__ keys, int
         if (idx < length) cache[idx] = local_keys[s];
     }
     __syncthreads();
-    const auto key_at = [cache](int i, bool& valid) {
-        valid = true;
-        return cache[i];
-    };
-    unsigned threshold = 0;
-    int keep_equal     = 0;
-    kept               = kTopBlocks;
-    radix_select_threshold<kThreads>(key_at, length, kTopBlocks, storage, threshold, keep_equal);
-    __syncthreads();
-    if (tid == 0) {
-        const int at =
-            static_cast<int>(atomicAdd(&rows.state[2 * t + 1], static_cast<unsigned>(kept)));
-        int* place        = rows.part(t, x);
-        place[0]          = at;
-        place[1]          = kept;
-        storage.remaining = at;
-    }
-    __syncthreads();
-    const int at = storage.remaining;
-    if (at + kept > rows.per_row) { return; }
-    unsigned* const row_keys = rows.keys(t) + at;
-    unsigned* const row_ids  = row_keys + rows.per_row;
-    (void)radix_select_compact<kThreads>(key_at, length, threshold, keep_equal, storage,
-                                         [row_keys, row_ids, lo, cache](int i, int slot_) {
-                                             row_keys[slot_] = cache[i];
-                                             row_ids[slot_]  = static_cast<unsigned>(lo + i);
-                                         });
+    keep_cached_part(cache, length, lo, bound, kept, t, x, rows, storage);
 }
 
 // Query t's 512 best of its parts' entries, taken in block order, so that ties keep the lower block
@@ -1085,7 +1109,14 @@ __global__ void __launch_bounds__(kThreads)
     const int parts = (blocks + kPartBlocks - 1) / kPartBlocks;
     if (part >= parts) return;
     const unsigned bound = row_bound(keys, blocks, cache, storage);
-    keep_part(keys, blocks, t, part, bound, rows, cache, storage);
+    // With pre-Volta warp primitives, the fused selection regressed at low query counts.
+    // The separate part kernel below benefits from register compaction on both paths.
+#if defined(NINFER_PASCAL_DEVICE)
+    constexpr bool register_keys = false;
+#else
+    constexpr bool register_keys = true;
+#endif
+    keep_part<register_keys>(keys, blocks, t, part, bound, rows, cache, storage);
     // Every thread's entries before thread 0's release; its acquire before every thread's reads.
     __syncthreads();
     if (tid == 0) {
@@ -1129,8 +1160,8 @@ __global__ void __launch_bounds__(kThreads)
     const int part = blockIdx.x, t = blockIdx.y;
     const int blocks = min((*first + t + 1) / kBlock, capacity);
     if (blocks <= kWholeBlocks || part * kPartBlocks >= blocks) return;
-    keep_part(keys_workspace + static_cast<std::int64_t>(t) * capacity, blocks, t, part,
-              __ldcg(rows.state + 2 * t), rows, cache, storage);
+    keep_part<true>(keys_workspace + static_cast<std::int64_t>(t) * capacity, blocks, t, part,
+                    __ldcg(rows.state + 2 * t), rows, cache, storage);
 }
 
 __global__ void __launch_bounds__(kThreads)
