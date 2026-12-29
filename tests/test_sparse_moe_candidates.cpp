@@ -38,5 +38,16 @@ int main() {
     expect(sparse_moe_policy_candidate_valid("sparse_moe/prefill-tiles/q4-q6", "narrow"), "tile policy rejected");
     expect(!sparse_moe_policy_candidate_valid("sparse_moe/prefill/q8-q8", "48"), "unsafe frontier admitted");
     expect(!sparse_moe_policy_candidate_valid("sparse_moe/prefill-tiles/nvfp4", "wide"), "fixed NVFP4 tile overridden");
+    expect(sparse_moe_policy_candidate_valid(kSparseMoeSpreadKey, "3") &&
+               sparse_moe_spread_stages("3") == 3,
+           "the compact spread schedule was not selected");
+    expect(sparse_moe_policy_candidate_valid(kSparseMoeSpreadKey, "6") &&
+               sparse_moe_spread_stages("6") == 6,
+           "the deep spread schedule was not selected");
+    for (const char* bad : {"", "2", "03", "4", "3x", "wide"}) {
+        expect(!sparse_moe_policy_candidate_valid(kSparseMoeSpreadKey, bad) &&
+                   sparse_moe_spread_stages(bad) == 6,
+               "an absent or invalid schedule changed the default spread depth");
+    }
     return failures == 0 ? 0 : 1;
 }
