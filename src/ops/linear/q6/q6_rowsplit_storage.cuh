@@ -45,10 +45,52 @@ struct Q6SimtDecodeAtom {
 };
 
 struct Q6MmaDecodeAtom {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+    // Four packed bytes plus their two high-bit bytes -> four unscaled bf16 pairs in [-32, 31].
+    // Every integer in [-32, 31] is exact in bf16: forming 128 + (q6 ^ 32) and subtracting 160
+    // lands on it without scalar bit-unpacking or I2F conversions.
+    static __device__ __forceinline__ void
+    decode_eight_unscaled(unsigned word, const std::uint8_t* high_chunk, unsigned (&out)[4]) {
+        const unsigned kBias  = 0x43204320u; // bf16 160.0 in both halves
+        const unsigned kMagic = 0x43004300u; // bf16 128.0 in both halves
+        const unsigned h0     = static_cast<unsigned>(high_chunk[0]) ^ 0xaau;
+        const unsigned h1     = static_cast<unsigned>(high_chunk[1]) ^ 0xaau;
+        const unsigned h_lo = ((h0 & 0x03u) << 4) | ((h0 & 0x30u) << 8) | ((h1 & 0x03u) << 20) |
+                              ((h1 & 0x30u) << 24);
+        const unsigned h_hi = ((h0 & 0x0cu) << 2) | ((h0 & 0xc0u) << 6) | ((h1 & 0x0cu) << 18) |
+                              ((h1 & 0xc0u) << 22);
+        const unsigned lo   = (word & 0x0f0f0f0fu) | h_lo;
+        const unsigned hi   = ((word >> 4) & 0x0f0f0f0fu) | h_hi;
+        const unsigned even = __byte_perm(lo, hi, 0x5140);
+        const unsigned odd  = __byte_perm(lo, hi, 0x7362);
+        const unsigned biased[4] = {
+            __byte_perm(even, kMagic, 0x7150), __byte_perm(even, kMagic, 0x7372),
+            __byte_perm(odd, kMagic, 0x7150), __byte_perm(odd, kMagic, 0x7372)};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const __nv_bfloat162 value =
+                __hsub2(*reinterpret_cast<const __nv_bfloat162*>(&biased[i]),
+                        *reinterpret_cast<const __nv_bfloat162*>(&kBias));
+            out[i] = *reinterpret_cast<const unsigned*>(&value);
+        }
+    }
+#endif
+
     // Four packed bytes plus their two high-bit bytes -> four bf16 pairs, in weight order; out[i]
     // holds the pair decode_pair produces at lane = 4 * chunk + i.
     static __device__ __forceinline__ void
     decode_eight(unsigned word, const std::uint8_t* high_chunk, float scale, unsigned (&out)[4]) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
+        unsigned unscaled[4];
+        decode_eight_unscaled(word, high_chunk, unscaled);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float2 q =
+                __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&unscaled[i]));
+            const __nv_bfloat162 value = __floats2bfloat162_rn(q.x * scale, q.y * scale);
+            out[i]                     = *reinterpret_cast<const unsigned*>(&value);
+        }
+#else
         const unsigned high0 = high_chunk[0];
         const unsigned high1 = high_chunk[1];
 #pragma unroll
@@ -68,6 +110,7 @@ struct Q6MmaDecodeAtom {
                                                                static_cast<float>(q1) * scale);
             out[i]                     = *reinterpret_cast<const unsigned*>(&value);
         }
+#endif
     }
 
     static __device__ __forceinline__ __nv_bfloat162 decode_pair(const std::uint8_t* staged_codes,

@@ -6,6 +6,7 @@
 #include "core/qtype.h"
 #include "ops/sparse_moe/streamed.h"
 #include "ops/common/device_multiprocessors.h"
+#include "ops/common/device_tier.h"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
@@ -378,7 +379,8 @@ constexpr int kExpertStages = 2;
 // stages still fit the 48 KiB static shared limit (49 152 B exactly). The routed down walks
 // 8 tiles and the wide plan stages 64 columns; neither has room or reason for more, so both
 // keep the two-stage default.
-constexpr int kGateUpNarrowStages = 6;
+constexpr int kGateUpNarrowStages       = 6;
+constexpr int kGateUpNarrowAmpereStages = 3;
 constexpr int kExpertWarps        = 8;
 constexpr int kExpertThreads      = 32 * kExpertWarps;
 
@@ -597,7 +599,10 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
                 const int chunk = item - row * ChunksPerRow;
                 const std::int64_t gi =
                     static_cast<std::int64_t>(global_row(row)) * GroupsPerRow + chunk * 8;
-                cp_async<16, Cache::cg>(&Sr[row * ScaleBytesPerRow + chunk * 16], &scales[gi * 2]);
+                // XOR 16-byte chunk by (row >> 1) & 3 so 8-row scale reads in the kt loop
+                // hit 8 distinct SMEM banks instead of colliding 4-way.
+                const int swz_chunk = chunk ^ ((row >> 1) & 3);
+                cp_async<16, Cache::cg>(&Sr[row * ScaleBytesPerRow + swz_chunk * 16], &scales[gi * 2]);
             }
         };
 
@@ -687,15 +692,17 @@ __global__ __launch_bounds__(ExpertWarps * 32, 3) void sparse_moe_prefill_q4_gat
                 for (int mi = 0; mi < 4; ++mi) {
                     const int row0 = mi * 16 + gid;
                     const int row1 = row0 + 8;
+                    const int swz_kt0 = kt ^ (((row0 >> 1) & 3) << 3);
+                    const int swz_kt1 = kt ^ (((row1 >> 1) & 3) << 3);
                     float scale0 =
                         lid == 0
                             ? __half2float(__ushort_as_half(*reinterpret_cast<const std::uint16_t*>(
-                                  &Sr[(row0 * GroupsPerRow + kt) * 2])))
+                                  &Sr[(row0 * GroupsPerRow + swz_kt0) * 2])))
                             : 0.0f;
                     float scale1 =
                         lid == 0
                             ? __half2float(__ushort_as_half(*reinterpret_cast<const std::uint16_t*>(
-                                  &Sr[(row1 * GroupsPerRow + kt) * 2])))
+                                  &Sr[(row1 * GroupsPerRow + swz_kt1) * 2])))
                             : 0.0f;
                     scale0 = __shfl_sync(0xffffffffu, scale0, gid * 4);
                     scale1 = __shfl_sync(0xffffffffu, scale1, gid * 4);
@@ -2171,11 +2178,28 @@ void sparse_moe_prefill_launch_impl(const Tensor& x, const SparseMoeWeights& wei
                         <<<routed_gate_blocks, 4 * 32, 0, stream>>>(
                             input, packed_token, offsets, route_job_experts, route_job_columns,
                             route_job_count, routed_gate_codes, routed_gate_scales, routed_activation, tables);
-                    sparse_moe_prefill_q4_gate_up_kernel<4, 32, kGateUpNarrowStages,
-                                                         GateUpRoute::Spread, Indirect, Intermediate>
-                        <<<routed_gate_blocks, 4 * 32, 0, stream>>>(
-                            input, packed_token, offsets, route_job_experts, route_job_columns,
-                            route_job_count, routed_gate_codes, routed_gate_scales, routed_activation, tables);
+                    bool use_compact_spread = false;
+                    if constexpr (kBuildAmpere) {
+                        const int cc = ops::current_device_compute_capability();
+                        use_compact_spread = (cc == 86 || cc == 89);
+                    }
+                    if (use_compact_spread) {
+                        sparse_moe_prefill_q4_gate_up_kernel<4, 32, kGateUpNarrowAmpereStages,
+                                                             GateUpRoute::Spread, Indirect,
+                                                             Intermediate>
+                            <<<routed_gate_blocks, 4 * 32, 0, stream>>>(
+                                input, packed_token, offsets, route_job_experts,
+                                route_job_columns, route_job_count, routed_gate_codes,
+                                routed_gate_scales, routed_activation, tables);
+                    } else {
+                        sparse_moe_prefill_q4_gate_up_kernel<4, 32, kGateUpNarrowStages,
+                                                             GateUpRoute::Spread, Indirect,
+                                                             Intermediate>
+                            <<<routed_gate_blocks, 4 * 32, 0, stream>>>(
+                                input, packed_token, offsets, route_job_experts,
+                                route_job_columns, route_job_count, routed_gate_codes,
+                                routed_gate_scales, routed_activation, tables);
+                    }
                 }
             } else if (weights.routed_gate_up.qtype == QType::Q8_G32_FP16) {
                 sparse_moe_prefill_q8_gate_up_kernel<true, false, Indirect, Intermediate>
