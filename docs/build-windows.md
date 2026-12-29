@@ -160,9 +160,10 @@ wait on the device for each list and copy the experts, their table entries and t
 from where they are. Experts from the files pass through 128 MiB of pinned memory, in as many lists
 as the call could need. Before such a graph starts, the engine ends the copies that a prompt's calls
 left under way; those run eagerly, with the copy engine, and only the host waits for them.
-`NINFER_MISS_COPY_KERNEL=0` forces the copy engine, `1` the lists on any driver. Native Linux keeps
-the copy engine: on an RTX PRO 4500 Blackwell with 3,072 MiB of experts cached (8,192 MiB for
-Mistral 5 Nano) the lists decoded Flint, Mistral 5 Nano and Qwen3.6-35B-A3B within 2% of it from host
+`NINFER_MISS_COPY_KERNEL=0` forces the copy engine, `1` the lists on any driver. On native Linux,
+[the GPU generation and queue limits](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#host-experts-that-do-not-all-fit) also affect the choice.
+On an RTX PRO 4500 Blackwell with 3,072 MiB of experts cached (8,192 MiB for
+Mistral 5 Nano) the lists decoded Flint, Mistral 5 Nano and Qwen3.6-35B-A3B within 2% of the copy engine from host
 memory, Gemma 4 and Inkling 2 4 to 8% slower, and Inkling 2 9 to 15% slower from its files.
 
 Under WSL2 on an RTX 5080 (16 GB, 360 W, driver 610.88) beside a Ryzen 9 9950X, in a container of

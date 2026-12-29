@@ -148,8 +148,8 @@ What differs from Flash-Next:
   device experts, as for Flash-Next.
 - **Host and disk experts** keep the CPU share: CPU threads compute their share of a call's missing
   experts from the GPU's quantized latent inputs, bit for bit as the GPU's vector kernel would, and
-  the GPU runs the encoder and decoder of every token. Host experts' misses reach the device by the
-  copy engine in every call (by the copy kernel under WDDM, as for Flash-Next); a call reads no
+  the GPU runs the encoder and decoder of every token. Host experts' misses follow the
+  [Flash-Next copy policy](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#host-experts-that-do-not-all-fit). A call reads no
   weights ahead beside them, and their devices create no lanes
   ([weight read-ahead](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#weight-read-ahead)): with the copy kernel and the lanes in
   calls of one token, Edge0-120B-q3k's MTP rounds ran at 156.4 tok/s on an RTX 5090 against 165.7.

@@ -47,12 +47,14 @@ ninfer_add_test(ninfer_expert_delivery_test STANDALONE
   LIBRARIES ninfer_core)
 
 # Check the graph copy policy before the process opens a CUDA device.
-foreach(mode limited copy normal)
+foreach(mode limited copy normal unset)
   add_test(NAME ninfer_expert_connections_${mode}_test
     COMMAND ninfer_expert_delivery_test --connections ${mode})
   set_tests_properties(ninfer_expert_connections_${mode}_test PROPERTIES
     ENVIRONMENT_MODIFICATION "NINFER_MISS_COPY_KERNEL=unset:")
 endforeach()
+set_tests_properties(ninfer_expert_connections_unset_test PROPERTIES
+  ENVIRONMENT_MODIFICATION "NINFER_MISS_COPY_KERNEL=unset:;CUDA_DEVICE_MAX_CONNECTIONS=unset:;CUDA_DEVICE_MAX_COPY_CONNECTIONS=unset:")
 set_tests_properties(ninfer_expert_connections_limited_test PROPERTIES
   ENVIRONMENT "CUDA_DEVICE_MAX_CONNECTIONS=2"
   ENVIRONMENT_MODIFICATION "NINFER_MISS_COPY_KERNEL=unset:;CUDA_DEVICE_MAX_COPY_CONNECTIONS=unset:")

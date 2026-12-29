@@ -399,7 +399,7 @@ before and 169.5 / 170.4 now, with the same tokens and logprobs. `ninfer-perplex
 40 KB of `wikitext/00.txt` (9,234 tokens, INT8 KV) gives 4.217452 with host experts and with disk
 experts, the value before.
 
-A call of several tokens keeps the copy engine for its misses and reads nothing ahead: with the
+On this RTX 5090 a call of several tokens kept the copy engine and read nothing ahead. With the
 lanes in every call up to eight tokens, MTP rounds ran at 292.5 / 274.9 tok/s against 294.4 / 276.2
 before, and with the copy kernel in calls of two tokens two requests averaged 197.4 against 203.1.
 

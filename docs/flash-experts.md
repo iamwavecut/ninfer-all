@@ -468,15 +468,17 @@ the list is published, then copies it, and the call's second stage follows, so t
 no device work there. On a card that reads weights ahead
 ([weight read-ahead](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#weight-read-ahead)) a call of one token copies its misses with that kernel
 on every driver, because the lanes are a branch beside the graph's wait: device work the service
-submitted there never finished. Latent experts read nothing ahead there and keep the copy engine
-([Edge0](https://iamwavecut.github.io/ninfer-all/docs/edge0.html#run)).
+submitted there never finished. [Latent experts](https://iamwavecut.github.io/ninfer-all/docs/edge0.html#run)
+read nothing ahead there. They follow the same queue rules as the other experts.
 
 On native Linux, a CUDA Graph can also stall if its host worker needs a queue that the graph holds.
-When either [CUDA connection limit](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html#cuda-device-max-connections)
-(`CUDA_DEVICE_MAX_CONNECTIONS` or `CUDA_DEVICE_MAX_COPY_CONNECTIONS`) is set below eight,
-the engine uses mapped copies for these expert exchanges. The separate copy limit applies
-only to GPUs with compute capability 8.0 or higher. Ranks that share a service use mapped
-copies if any of them needs that path.
+On Pascal, Volta and Turing the engine uses mapped copies for these exchanges even with
+the default connection count. A Qwen4 decode with host experts
+stalled on an RTX 2080 Ti with both connection limits unset. On Ampere and newer GPUs, which
+support a separate copy limit, the engine uses this path if either
+[CUDA connection limit](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html#cuda-device-max-connections)
+(`CUDA_DEVICE_MAX_CONNECTIONS` or `CUDA_DEVICE_MAX_COPY_CONNECTIONS`) is below eight.
+Ranks that share a service use mapped copies if any of them needs that path.
 The same rule applies to host and disk experts in other families that wait for copies inside a graph.
 
 ## The CPU share
