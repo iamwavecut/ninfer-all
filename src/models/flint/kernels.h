@@ -55,6 +55,9 @@ struct QkvArgs {
     const std::int32_t* slots = nullptr;
 };
 void qkv_post(const QkvArgs& args, cudaStream_t stream);
+// Full attention only. Round K and V to F16 in registers before encoding both MXFP8 planes.
+void qkv_post_mxfp8(const QkvArgs& args, const KvPlaneView& k, const KvPlaneView& v,
+                    cudaStream_t stream);
 
 // The prompt attention mask, F16 [tokens][slots]: 0 where the query at position first + t sees
 // slot s, -inf elsewhere. Linear (ring 0): slot s holds position s, visible when s <= first + t.

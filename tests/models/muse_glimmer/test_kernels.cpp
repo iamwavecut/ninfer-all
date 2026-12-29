@@ -26,6 +26,7 @@
 #include "ops/kv_cache/row128_rotate.h"
 #include "ninfer/kv_transforms.h"
 #include "core/arena.h"
+#include "../../ops/kv_mxfp8_post.h"
 #include "core/device_buffer.h"
 #include "core/qtype.h"
 #include "core/weight.h"
@@ -605,6 +606,13 @@ void qkv_case(bool rotate, int ring, const std::vector<int>& positions, std::mt1
     const auto q  = download<float>(d_q, std::size_t(t) * kQuery * kD);
     const auto kk = download<__half>(d_k, cache);
     const auto vv = download<__half>(d_v, cache);
+    if (!rotate && !ring) {
+        for (bool paged : {false, true}) {
+            report(
+                test::mxfp8_post(a, k::qkv_post_mxfp8, sequences, slots, at_slot, q, kk, vv, paged),
+                paged ? "paged MXFP8 QKV bytes" : "linear MXFP8 QKV bytes");
+        }
+    }
     // One head of `x` normalized (times `scale`) and rotated at `position`: element i.
     const auto expect = [&](const float* x, double scale, int position, int i) {
         double sum = 0.0;
@@ -1350,6 +1358,10 @@ int main() {
         tail_case(false, lora_rng, true);
 
         qkv_case(true, 2560, {0, 1, 2047, 2048, 5000}, rng);
+        {
+            std::mt19937 mx_rng(909);
+            qkv_case(false, 0, {63, 63, 64, 64, 147}, mx_rng, {}, 2);
+        }
         qkv_case(false, 0, {0, 1, 700, 4000, 4001}, rng);
         qkv_case(true, 2560, {10, 10, 11, 11}, rng, {}, 2);
         qkv_case(true, 2560, {3000, 3001, 3000, 3001}, rng, {3000, 3001, 3002, 3003});

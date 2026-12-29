@@ -70,6 +70,9 @@ struct QkvArgs {
     const std::int32_t* slots = nullptr;
 };
 void qkv_post(const QkvArgs& args, cudaStream_t stream);
+// Full attention only. Round K and V to F16 in registers before encoding both MXFP8 planes.
+void qkv_post_mxfp8(const QkvArgs& args, const KvPlaneView& k, const KvPlaneView& v,
+                    cudaStream_t stream);
 
 // The gated attention output, the o-projection's input: out[t][j] = bf16(attn[t][j] *
 // sigmoid(qkvg[t][gate + j])) for j < width, the attention rows FP32 [T][width] or BF16 (in place

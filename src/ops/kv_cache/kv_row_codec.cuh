@@ -66,6 +66,14 @@ __device__ __forceinline__ std::uint8_t mxfp8_code(float x, unsigned e) {
     return __nv_cvt_float_to_fp8(v, __NV_SATFINITE, __NV_E4M3);
 }
 
+// One contiguous group per warp, one value per lane.
+__device__ __forceinline__ void encode_mxfp8_group(float x, std::uint8_t* codes,
+                                                   std::uint8_t* scale, int lane) {
+    const unsigned e = mxfp8_exponent(warp_max(fabsf(x), 0xffffffffu));
+    codes[lane]      = mxfp8_code(x, e);
+    if (lane == 0) { *scale = std::uint8_t(e); }
+}
+
 // The group's scale times 2^8, for codes read as FP16 times 2^-8 (ops' x2m8 expansion): exact
 // for e up to 246; 255 is NaN.
 __device__ __forceinline__ float mxfp8_scale_x256(unsigned e) {
@@ -281,11 +289,7 @@ __device__ __forceinline__ void encode_block(const float (&x)[R], std::uint8_t* 
         }
     } else if constexpr (C == KvCoding::Mxfp8) {
 #pragma unroll
-        for (int r = 0; r < R; ++r) {
-            const unsigned e     = mxfp8_exponent(warp_max(fabsf(x[r]), kAll));
-            codes[32 * r + lane] = mxfp8_code(x[r], e);
-            if (lane == 0) { scales[r] = std::uint8_t(e); }
-        }
+        for (int r = 0; r < R; ++r) { encode_mxfp8_group(x[r], codes + 32 * r, scales + r, lane); }
     } else if constexpr (C == KvCoding::Int4E8) {
 #pragma unroll
         for (int g = 0; g < R / 2; ++g) {

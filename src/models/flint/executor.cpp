@@ -3110,7 +3110,11 @@ struct Executor::Impl {
             qa.sequences   = static_cast<const std::int32_t*>(d_sequences.p);
             const bool quantized = p.full && kv.quantized();
             const bool seals     = p.full && kv.sealed();
-            if (seals) {
+            const bool fused =
+                quantized && kv.key == KvCoding::Mxfp8 && kv.value == KvCoding::Mxfp8;
+            if (fused) {
+                kernels::qkv_post_mxfp8(qa, p.k_plane, p.v_plane, stream);
+            } else if (seals) {
                 auto* rows = static_cast<__half*>(
                     workspace
                         ->alloc_bytes(std::size_t(b) * 2 * kv_heads * head_dim * sizeof(__half))
@@ -3139,8 +3143,8 @@ struct Executor::Impl {
                 qa.head_stride = p.head_stride;
                 qa.ring        = p.ring;
             }
-            kernels::qkv_post(qa, stream);
-            if (quantized) {
+            if (!fused) { kernels::qkv_post(qa, stream); }
+            if (quantized && !fused) {
                 store_rows(p, qa.k_cache, qa.v_cache, qa.head_stride, 0, b, 0, 0,
                            static_cast<const std::int32_t*>(d_positions.p),
                            static_cast<const std::int32_t*>(d_sequences.p));
