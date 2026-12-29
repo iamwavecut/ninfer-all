@@ -49,8 +49,8 @@ inline constexpr std::size_t kMatrixActivationSlack = 128 * sizeof(block_q8_1_mm
 inline constexpr int kMoeTileWidths = 4;
 
 const DeviceFacts& device_facts() {
-    static std::array<DeviceFacts, 16> facts{};
-    static std::array<std::once_flag, 16> once;
+    static std::array<DeviceFacts, kMaxBridgeDevices> facts{};
+    static std::array<std::once_flag, kMaxBridgeDevices> once;
     int device = 0;
     check(cudaGetDevice(&device), "device");
     if (device < 0 || device >= int(facts.size())) {
@@ -59,6 +59,7 @@ const DeviceFacts& device_facts() {
     std::call_once(once[device], [&] {
         cudaDeviceProp properties{};
         check(cudaGetDeviceProperties(&properties, device), "device properties");
+        facts[device].ordinal  = device;
         facts[device].cc       = 100 * properties.major + 10 * properties.minor;
         facts[device].sm_count = properties.multiProcessorCount;
         // On Pascal (sm_60, sm_61), sharedMemPerBlockOptin is 0; the usable limit is

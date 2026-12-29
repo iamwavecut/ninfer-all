@@ -425,7 +425,11 @@ int run_shape(std::string_view label, ActivationCompute activation_compute,
         std::unique_ptr<DeviceContext> graph_context;
         DecodeGraphDefinition graph_definition;
         DecodeGraphExecutable graph;
-        if (invocation.graph_replay) graph_context = std::make_unique<DeviceContext>();
+        if (invocation.graph_replay) {
+            int device = 0;
+            cuda_check(cudaGetDevice(&device), "linear graph device");
+            graph_context = std::make_unique<DeviceContext>(device);
+        }
         const cudaStream_t stream = graph_context ? graph_context->stream : nullptr;
         const auto launch         = [&] {
             if (invocation.call_form == CallForm::A16Convenience) {

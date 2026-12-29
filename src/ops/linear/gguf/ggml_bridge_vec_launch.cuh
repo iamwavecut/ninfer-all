@@ -8,9 +8,29 @@
 
 #include "../../common/silu.h"
 
+#include <array>
+#include <atomic>
 #include <cstring>
 
 namespace ninfer::ops::gguf::detail {
+
+// One cache per kernel specialization. A block's register and shared memory limits belong
+// to the active card, including when a single thread switches between tensor-parallel ranks.
+class VectorOccupancy {
+    std::array<std::atomic<int>, kMaxBridgeDevices> resident_{};
+
+public:
+    int blocks_per_sm(const DeviceFacts& device, const void* kernel, int threads) {
+        auto& slot = resident_[device.ordinal];
+        if (const int known = slot.load(std::memory_order_relaxed)) return known;
+        int blocks = 0;
+        check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks, kernel, threads, 0),
+              "vector occupancy");
+        blocks = blocks > 0 ? blocks : 1;
+        slot.store(blocks, std::memory_order_relaxed);
+        return blocks;
+    }
+};
 
 // An NVFP4 scale byte as ggml-quants.c's ggml_ue4m3_to_fp32 decodes it: half the UE4M3 value (the
 // E2M1 table kvalues_mxfp4 holds doubled values), 0 and 0x7F standing for zero. The converters

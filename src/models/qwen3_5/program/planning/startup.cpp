@@ -537,7 +537,10 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
     return out;
 }
 
-WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t prefill_chunk) {
+WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t prefill_chunk,
+                                   const std::vector<int>& rank_devices) {
+    std::optional<DeviceBinding> primary;
+    if (rank_devices.size() > 1) { primary.emplace(rank_devices.front()); }
     const auto& parameters   = *plan.parameters;
     const auto& config       = parameters.model.config().text;
     const DType logits_dtype = execution::target_logits_dtype(parameters.text.output_head);
@@ -634,7 +637,10 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
         auto scope = layout.scope();
         matrix(layout, DType::BF16, dimension(config.hidden_size), last);
         matrix(layout, dtype, static_cast<std::int32_t>(widest), last);
-        for (const auto& share : head.shares) { linear_scratch(layout, share, first, last); }
+        for (std::size_t rank = 0; rank < head.shares.size(); ++rank) {
+            DeviceBinding binding(rank_devices.at(rank));
+            linear_scratch(layout, head.shares[rank], first, last);
+        }
     };
     const auto add_scratch = [&](WorkspaceLayoutBuilder& layout,
                                  const execution::LinearParameters& p, int first, int last,
@@ -843,15 +849,27 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
                 (void)layout.alloc(DType::FP32, {columns});
             }
         }
-        for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {
-            plan_block(parameters.text.layers[layer], holds_attention(0),
-                       shares.empty() ? config : shares[0],
-                       loop != nullptr ? &loop->visits[layer] : nullptr);
-            // Every rank's scratch has rank 0's size, so it holds the largest share's needs.
-            for (std::size_t rank = 1; rank <= parameters.text.rank_layers.size(); ++rank) {
+        // All ranks reserve the same peak. A secondary GPU may choose more splits
+        // than the primary for the same geometry. Visit each stage or rank on its
+        // own device and change the binding only at stage boundaries.
+        {
+            std::optional<DeviceBinding> binding;
+            std::size_t active_rank = 0;
+            for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {
+                const auto& block = parameters.text.layers[layer];
+                if (shares.empty() && block.rank != active_rank) {
+                    binding.emplace(rank_devices.at(block.rank));
+                    active_rank = block.rank;
+                }
+                plan_block(block, holds_attention(0), shares.empty() ? config : shares[0],
+                           loop != nullptr ? &loop->visits[layer] : nullptr);
+            }
+        }
+        for (std::size_t rank = 1; rank <= parameters.text.rank_layers.size(); ++rank) {
+            DeviceBinding binding(rank_devices.at(rank));
+            for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {
                 plan_block(parameters.text.rank_layers[rank - 1][layer], holds_attention(rank),
-                           shares[rank],
-                           loop != nullptr ? &loop->visit(rank, layer) : nullptr);
+                           shares[rank], loop != nullptr ? &loop->visit(rank, layer) : nullptr);
             }
         }
         // A prompt chunk projects only its last column through the head; a verify round projects
@@ -866,23 +884,27 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
             }
         }
     };
+    // Every rank gets the same capacity. Resolve each partial projection with the
+    // profile of the device that owns its rows.
+    const auto divided_mtp_ffn_bytes = [&](int first, int last) {
+        std::size_t share = execution::ffn_workspace_bytes(parameters.mtp->ffn, first, last, false,
+                                                           false, false, true);
+        for (std::size_t rank = 1; rank <= parameters.mtp->rank_ffn.size(); ++rank) {
+            DeviceBinding binding(rank_devices.at(rank));
+            share = std::max(share, execution::ffn_workspace_bytes(
+                parameters.mtp->rank_ffn[rank - 1], first, last, false, false, false, true));
+        }
+        return share;
+    };
     const auto mtp_post_mixer = [&](WorkspaceLayoutBuilder& layout, int first, int last) {
         linear_scratch(layout, parameters.mtp->output, first, last);
         if (parameters.mtp->rank_ffn.empty()) {
             scratch(layout, execution::ffn_workspace_bytes(parameters.mtp->ffn, first, last, true));
             return;
         }
-        // A divided FFN: each rank's sum, then its share's partial projection. Every rank's
-        // scratch has rank 0's size, so this holds the largest share's needs.
-        auto scope        = layout.scope();
-        std::size_t share = execution::ffn_workspace_bytes(parameters.mtp->ffn, first, last, false,
-                                                           false, false, true);
-        for (const auto& rank_ffn : parameters.mtp->rank_ffn) {
-            share = std::max(share, execution::ffn_workspace_bytes(rank_ffn, first, last, false,
-                                                                   false, false, true));
-        }
+        auto scope = layout.scope();
         matrix(layout, DType::BF16, dimension(config.hidden_size), last);
-        scratch(layout, share);
+        scratch(layout, divided_mtp_ffn_bytes(first, last));
     };
     // A proposal's logits and the head's scratch; with --gumbel-sampling also the sampler's, after
     // a subset head's logits are spread over the vocabulary beside the sampled rows' draws
@@ -945,6 +967,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
             auto step = layout.scope();
             matrix(layout, DType::BF16, dimension(config.hidden_size), tokens);
             for (std::size_t rank = 0; rank < parameters.mtp->rank_attention.size(); ++rank) {
+                DeviceBinding binding(rank_devices.at(rank));
                 auto share = layout.scope();
                 const execution::AttentionParameters& p = parameters.mtp->rank_attention[rank];
                 attend(layout, mtp_shares.at(rank), p);
@@ -959,13 +982,7 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan, std::uint32_t p
                     execution::ffn_workspace_bytes(parameters.mtp->ffn, columns, columns, true));
             return;
         }
-        std::size_t share = execution::ffn_workspace_bytes(parameters.mtp->ffn, columns, columns,
-                                                           false, false, false, true);
-        for (const auto& rank_ffn : parameters.mtp->rank_ffn) {
-            share = std::max(share, execution::ffn_workspace_bytes(rank_ffn, columns, columns,
-                                                                   false, false, false, true));
-        }
-        scratch(layout, share);
+        scratch(layout, divided_mtp_ffn_bytes(columns, columns));
     };
     // A divided decode attention: a rank's projections, normalized q and k, windowed table and
     // attention, as mtp_full_core's below for its heads.
@@ -1900,9 +1917,10 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                                   impl->persistent.state_images.host.image_bytes,
                                   impl->persistent.host_kv_text_page_stride);
     }
-    impl->workspace = build_workspace_plan(*impl, impl->prefill_chunk);
+    impl->workspace = build_workspace_plan(*impl, impl->prefill_chunk, inputs.rank_devices);
     if (impl->prompt_piece != 0) {
-        const WorkspacePlan narrow     = build_workspace_plan(*impl, impl->prompt_piece);
+        const WorkspacePlan narrow =
+            build_workspace_plan(*impl, impl->prompt_piece, inputs.rank_devices);
         impl->workspace.piece_capacity = std::max(
             narrow.general_capacity, impl->workspace.vision && impl->workspace.vision_resident
                                          ? impl->workspace.vision->encode_peak_bytes
@@ -2345,6 +2363,9 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .steering_adapters          = static_cast<std::uint32_t>(options.lora_adapters.size()),
         .steering_vectors           = !options.control_vectors.empty(),
     };
+    for (std::size_t rank = 0; rank < device.size(); ++rank) {
+        inputs.rank_devices.push_back(device.rank(rank).device);
+    }
     const std::uint32_t logical_pages = page_count(inputs.capacity);
     // Injected graft prefixes hold their Main pages for good, on top of what requests use.
     const std::uint64_t minimum_pages64 =

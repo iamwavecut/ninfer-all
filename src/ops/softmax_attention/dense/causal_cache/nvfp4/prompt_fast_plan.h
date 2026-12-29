@@ -2,10 +2,10 @@
 
 // Host plan of the fast NVFP4 prompt kernel: whether it applies, its CTA shape and key splits.
 
-#include "core/device_launch.h"
 #include "core/layout.h"
 #include "core/paged_kv_view.h"
 #include "core/tensor.h"
+#include "ops/common/device_multiprocessors.h"
 #include "ops/common/math.h"
 
 #include <cstddef>
@@ -52,7 +52,8 @@ inline std::size_t rotated_fast_prompt_split_bytes(std::int32_t q_heads, std::in
 // rows. Split partials may use at most 64 MiB, which the workspace plan reserves for the widest
 // launch.
 inline RotatedFastPromptPlan rotated_fast_prompt_plan(std::int32_t q_heads, std::int32_t width,
-                                                      std::uint32_t max_visible_keys) {
+                                                      std::uint32_t max_visible_keys,
+                                                      int multiprocessors) {
     constexpr std::size_t kSplitBudgetBytes  = std::size_t{64} << 20;
     constexpr std::int32_t kMinPagesPerSplit = 8;
     constexpr std::int32_t kMaxSplits        = 16;
@@ -62,13 +63,6 @@ inline RotatedFastPromptPlan rotated_fast_prompt_plan(std::int32_t q_heads, std:
         std::int64_t percent;
     };
     constexpr Cta kCtas[] = {{8, 128, 100}, {4, 64, 72}};
-    static const int multiprocessors = [] {
-        int device = 0;
-        int count  = 0;
-        CUDA_CHECK(cudaGetDevice(&device));
-        CUDA_CHECK(cudaDeviceGetAttribute(&count, cudaDevAttrMultiProcessorCount, device));
-        return count;
-    }();
     const auto pages = static_cast<std::int32_t>(
         (static_cast<std::uint64_t>(max_visible_keys) + kPagedKVPageSize - 1) / kPagedKVPageSize);
     RotatedFastPromptPlan best{};
