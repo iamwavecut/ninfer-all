@@ -253,9 +253,10 @@ EngineOptions with_family_attention(EngineOptions options) {
             throw std::invalid_argument("--kv-hadamard 64 or 128 requires --kv-dtype int8");
         }
         if (transforms.center != KvCenter::Off && (options.kv_cache_automatic ||
-            options.kv_cache != KvCacheStorage::Fp8E4M3Row256 ||
+            (options.kv_cache != KvCacheStorage::Fp8E4M3Row256 &&
+             options.kv_cache != KvCacheStorage::Int8Group64) ||
             (!transforms.keys() && !transforms.values()))) {
-            throw std::invalid_argument("--kv-center k, v or kv requires --kv-dtype fp8");
+            throw std::invalid_argument("--kv-center k, v or kv requires --kv-dtype fp8 or int8");
         }
     }
     if (inkling2 && options.kv_cache_automatic) {

@@ -18,6 +18,7 @@
 #include "../../ops/kv_cache_e8_root_host.h"
 #include "../../ops/kv_cache_lloyd4_oracle.h"
 #include "../../ops/kv_row128_hadamard_oracle.h"
+#include "ninfer/kv_transforms.h"
 #include "core/device_buffer.h"
 #include "models/flint/kernels.h"
 #include "models/flint/kv_format.h"
@@ -274,10 +275,12 @@ const __half* stored_row(const Stored& s, int slots, int sequence, int head, int
 
 // kv_store's round trip: the decoded rows against the halves they encode (rotated: against
 // H x / 8); unwritten rows zero.
-void store_case(const char* name, KvCoding coding, bool rotated, double bound, std::mt19937& rng, int width = 0) {
+void store_case(const char* name, KvCoding coding, bool rotated, double bound, std::mt19937& rng,
+                int width = 0, bool centered = false) {
     Plane plane(coding, 2, 300, rotated);
     plane.width = width;
-    const Stored s = store(plane, rotated ? 1.5f : 1.0f, 40, rng);
+    if (centered) { plane.enable_center(32); }
+    const Stored s = store(plane, rotated ? 1.5f : 1.0f, centered ? 0 : 40, rng);
     const HostPlane host(plane);
     Error e;
     std::size_t untouched = 0, unwritten = 0;
@@ -390,14 +393,13 @@ void rotate_case(std::mt19937& rng, int width = 0) {
 // FP64.
 void attention_case(const char* name, KvCoding key, KvCoding value, bool rotated,
                     const std::vector<int>& positions, const std::vector<int>& sequences,
-                    int splits, std::mt19937& rng, bool centered = false) {
+                    int splits, std::mt19937& rng, KvTransforms transform = {}) {
     const int b     = int(positions.size());
     const int slots = *std::max_element(positions.begin(), positions.end()) + 1;
     Plane kp(key, 2, slots, rotated), vp(value, 2, slots);
-    if (centered) {
-        kp.enable_center(32);
-        vp.enable_center(64);
-    }
+    kp.width = transform.hadamard;
+    if (transform.keys()) { kp.enable_center(32); }
+    if (transform.values()) { vp.enable_center(64); }
     (void)store(kp, 1.5f, 0, rng);
     (void)store(vp, 1.0f, 0, rng);
     const HostPlane kh(kp), vh(vp);
@@ -433,6 +435,11 @@ void attention_case(const char* name, KvCoding key, KvCoding value, bool rotated
             const auto y = test::hadamard128(x.data());
             for (int d = 0; d < kD; ++d) { q[row * kD + std::size_t(d)] = float(y[d] / 16.0); }
         }
+    }
+    if (kp.width) {
+        ops::kv128::rotate_queries(static_cast<float*>(dq.p), std::int64_t(b) * kQuery, nullptr,
+                                   kp.width);
+        test::signed_queries(q, kp.width);
     }
     k::decode_attention(a, nullptr);
     check(cudaDeviceSynchronize(), "decode_attention");
@@ -536,11 +543,23 @@ int main() {
         for (int width : {64, 128}) {
             rotate_case(rng, width);
             store_case("signed INT8", KvCoding::Int8G64, false, 8.0e-3, rng, width);
+            store_case("signed centered INT8", KvCoding::Int8G64, false, 8.0e-3, rng, width, true);
         }
         load_case("centered K", KvCoding::Fp8Row, rng, 32);
         load_case("centered V", KvCoding::Fp8Row, rng, 64);
         attention_case("centered", KvCoding::Fp8Row, KvCoding::Fp8Row, false,
-                       {31, 32, 63, 64, 128, 130}, {0, 0, 1, 1, 0, 1}, 4, rng, true);
+                       {31, 32, 63, 64, 128, 130}, {0, 0, 1, 1, 0, 1}, 4, rng, {0, KvCenter::Both});
+        load_case("INT8 centered K", KvCoding::Int8G64, rng, 32);
+        load_case("INT8 centered V", KvCoding::Int8G64, rng, 64);
+        attention_case("INT8 centered", KvCoding::Int8G64, KvCoding::Int8G64, false,
+                       {31, 32, 63, 64, 128, 130}, {0, 0, 1, 1, 0, 1}, 4, rng, {0, KvCenter::Both});
+        for (const int width : {64, 128}) {
+            for (const auto center : {KvCenter::Keys, KvCenter::Values, KvCenter::Both}) {
+                attention_case("signed centered INT8", KvCoding::Int8G64, KvCoding::Int8G64, false,
+                               {31, 32, 63, 64, 128, 129, 130}, {0, 0, 1, 1, 0, 0, 1}, 4, rng,
+                               {width, center});
+            }
+        }
         ring_refused();
         std::cout << (failures == 0 ? "OK" : "FAIL") << " Flint KV planes\n";
         return failures == 0 ? 0 : 1;

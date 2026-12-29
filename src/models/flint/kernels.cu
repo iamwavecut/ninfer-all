@@ -308,7 +308,7 @@ __device__ __forceinline__ const std::uint8_t* row_scales(const KvPlaneView& p, 
 }
 
 // KC, VC: the key and value codings, F16 for the F16 caches.
-template <KvCoding KC, KvCoding VC>
+template <KvCoding KC, KvCoding VC, bool CenterInt8 = false>
 __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(DecodeAttentionArgs a) {
     ninfer::pdl::arch_enter();
     const int b        = blockIdx.x; // rows fastest: a verification's rows read the same keys
@@ -378,14 +378,16 @@ __launch_bounds__(kDecodeThreads) __global__ void decode_attention_kernel(Decode
         if constexpr (KC == KvCoding::F16) {
             *reinterpret_cast<uint4*>(&k_s[r][c * 8]) = k_next;
         } else {
-            *reinterpret_cast<uint4*>(&k_s[r][c * 8]) = ops::kv128::restore_row<KC>(
-                    ops::kv128::chunk_decode<KC>(k_next), a.k_plane, sequence, kv_head, r < count ? tile + r : -1, c);
+            *reinterpret_cast<uint4*>(&k_s[r][c * 8]) = ops::kv128::restore_row<KC, CenterInt8>(
+                ops::kv128::chunk_decode<KC>(k_next), a.k_plane, sequence, kv_head,
+                r < count ? tile + r : -1, c);
         }
         if constexpr (VC == KvCoding::F16) {
             *reinterpret_cast<uint4*>(&v_s[r][c * 8]) = v_next;
         } else {
-            *reinterpret_cast<uint4*>(&v_s[r][c * 8]) = ops::kv128::restore_row<VC>(
-                    ops::kv128::chunk_decode<VC>(v_next), a.v_plane, sequence, kv_head, r < count ? tile + r : -1, c);
+            *reinterpret_cast<uint4*>(&v_s[r][c * 8]) = ops::kv128::restore_row<VC, CenterInt8>(
+                ops::kv128::chunk_decode<VC>(v_next), a.v_plane, sequence, kv_head,
+                r < count ? tile + r : -1, c);
         }
         __syncthreads();
         if (tile + kTile < hi) { fetch(tile + kTile, min(kTile, hi - tile - kTile)); }
@@ -531,7 +533,7 @@ __launch_bounds__(kStoreWarps * 32) __global__ void kv_store_kernel(KvStoreArgs 
 }
 
 // Thread (slot, head, chunk): one 16-byte word of eight decoded values.
-template <KvCoding C>
+template <KvCoding C, bool CenterInt8 = false>
 __global__ void kv_load_kernel(KvLoadArgs a) {
     ninfer::pdl::arch_enter();
     constexpr int kChunks = kD / 8;
@@ -542,9 +544,9 @@ __global__ void kv_load_kernel(KvLoadArgs a) {
     const int head = int(i / kChunks % a.heads);
     const int slot = a.begin + int(i / kChunks / a.heads);
     *reinterpret_cast<uint4*>(a.dst + head * a.dst_head_stride + std::int64_t(slot) * kD + 8 * c) =
-        ops::kv128::restore_row<C>(
+        ops::kv128::restore_row<C, CenterInt8>(
             ops::kv128::chunk_word<C>(row_codes(a.src, a.sequence, head, slot),
-                                  row_scales(a.src, a.sequence, head, slot), c),
+                                      row_scales(a.src, a.sequence, head, slot), c),
             a.src, a.sequence, head, slot, c);
 }
 
@@ -1103,9 +1105,12 @@ void decode_attention(const DecodeAttentionArgs& args, cudaStream_t stream) {
     } else if (args.ring != 0) {
         throw std::invalid_argument("flint decode attention: quantized planes are linear caches");
     } else if (kc == KvCoding::Int8G64 && vc == KvCoding::Int8G64) {
-        ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
-                                 decode_attention_kernel<KvCoding::Int8G64, KvCoding::Int8G64>,
-                                 args);
+        ninfer::pdl::launch_arch(
+            grid, kDecodeThreads, 0, stream,
+            args.k_plane.center || args.v_plane.center
+                ? decode_attention_kernel<KvCoding::Int8G64, KvCoding::Int8G64, true>
+                : decode_attention_kernel<KvCoding::Int8G64, KvCoding::Int8G64>,
+            args);
     } else if (kc == KvCoding::Int8G64 && vc == KvCoding::Int4G32) {
         ninfer::pdl::launch_arch(grid, kDecodeThreads, 0, stream,
                                  decode_attention_kernel<KvCoding::Int8G64, KvCoding::Int4G32>,
@@ -1193,7 +1198,10 @@ void kv_load(const KvLoadArgs& args, cudaStream_t stream) {
     const unsigned grid = blocks_for(n, 256);
     switch (args.src.coding) {
     case KvCoding::Int8G64:
-        ninfer::pdl::launch_arch(grid, 256, 0, stream, kv_load_kernel<KvCoding::Int8G64>, args);
+        ninfer::pdl::launch_arch(grid, 256, 0, stream,
+                                 args.src.center ? kv_load_kernel<KvCoding::Int8G64, true>
+                                                 : kv_load_kernel<KvCoding::Int8G64>,
+                                 args);
         break;
     case KvCoding::Int4G32:
         ninfer::pdl::launch_arch(grid, 256, 0, stream, kv_load_kernel<KvCoding::Int4G32>, args);

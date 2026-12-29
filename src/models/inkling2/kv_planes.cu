@@ -112,7 +112,8 @@ void kv_store_pair(const KvStoreArgs& key, const KvStoreArgs& value, cudaStream_
     const auto fuses = [](KvCoding c) {
         return c == KvCoding::Int8G64 || c == KvCoding::Int4G32;
     };
-    if (key.dst.hadamard || units_k != units_v || units_k <= 0 || key.dst.coding == KvCoding::F16 ||
+    if (key.dst.hadamard || key.dst.center || value.dst.center ||
+        units_k != units_v || units_k <= 0 || key.dst.coding == KvCoding::F16 ||
         value.dst.coding == KvCoding::F16 || !fuses(key.dst.coding) || !fuses(value.dst.coding)) {
         kv_store(key, stream);
         kv_store(value, stream);

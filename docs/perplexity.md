@@ -27,8 +27,9 @@ artifact (`--config FILE`); the command line overrides it.
 The default evaluation uses a 4,096-token context and a 2,048-token stride. Use `--context` and
 `--stride` to change that protocol, or score one UTF-8 file with `--text FILE`. The available Main
 For Flint, Inkling 2 and Muse Glimmer, compare [INT8 rotation](https://iamwavecut.github.io/ninfer-all/docs/options.html#--kv-hadamard)
-(`--kv-dtype int8 --kv-hadamard 64` or `128`) or [FP8 centering](https://iamwavecut.github.io/ninfer-all/docs/options.html#--kv-center)
-(`--kv-dtype fp8 --kv-center k`, `v` or `kv`) against the same format with both options off.
+(`--kv-dtype int8 --kv-hadamard 64` or `128`) or [INT8 and FP8 centering](https://iamwavecut.github.io/ninfer-all/docs/options.html#--kv-center)
+(`--kv-center k`, `v` or `kv` with `--kv-dtype int8` or `fp8`) against the same format with both options off.
+With INT8 you can also combine rotation and centering.
 The report records `kv_hadamard` (0 when off) and `kv_center`.
 
 KV representations are the server's: `bf16`, `int8`, `fp8`, `rk8v4`, `rk4v4`, `rk4v4-e8`,

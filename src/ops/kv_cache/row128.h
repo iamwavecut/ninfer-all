@@ -47,7 +47,7 @@ struct KvPlaneView {
     KvCoding coding = KvCoding::F16;
     bool rotated    = false;
     int hadamard = 0; // signed rotation of INT8 keys, independent of the native rotated formats
-    // Optional FP8 scratch, [sequence][head][128] halves. Rebuilt from the stored prefix
+    // Optional prefix mean, [sequence][head][128] halves. Rebuilt from the stored prefix
     // on every append. It is not part of a checkpoint or a page.
     void* center = nullptr;
     int prefix = 0, heads = 0, sequences = 0;
