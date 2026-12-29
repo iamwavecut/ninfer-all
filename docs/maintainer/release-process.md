@@ -83,7 +83,7 @@ reports another tag. A run that will not publish builds `untagged` binaries.
    Linux includes the CUDA runtime libraries and their EULA, records the required system packages,
    and includes a Dockerfile that installs those packages and copies the prebuilt binaries.
 4. Use `tar.zst` (`zstd -9 -T4`) on Linux and 7-Zip on Windows. Test the archives and split
-   them into volumes no larger than 1900 MiB. Actions transfers the packages between runners.
+   them into volumes no larger than 1900 MiB. Only split archives have suffixes starting at `.001`. Actions transfers the packages between runners.
    Manual builds without publication keep the requested packages for seven days. Names are `ninfer-<os>-x64-cuda<major.minor>-sm<arches>-<commit12>`;
    `BUILD-INFO.json` records the version, which is not part of the name.
 5. Assemble one universal package per OS from the two verified single-CUDA archives. Require matching

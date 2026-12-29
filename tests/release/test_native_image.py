@@ -62,6 +62,19 @@ class NativeImageTest(unittest.TestCase):
             manifest.append(f"{hashlib.sha256(chunk).hexdigest()}  {name}\n")
         (self.source / f"SHA256SUMS-{archive_name}.txt").write_text("".join(manifest))
 
+    def test_single_file_becomes_context(self):
+        self.artifact()
+        archive = self.source / f"{NAME}.tar.zst"
+        parts = sorted(self.source.glob(f"{NAME}.tar.zst.*"))
+        data = b"".join(part.read_bytes() for part in parts)
+        for part in parts:
+            part.unlink()
+        archive.write_bytes(data)
+        (self.source / f"SHA256SUMS-{NAME}.txt").write_text(
+            f"{hashlib.sha256(data).hexdigest()}  {archive.name}\n")
+        context = IMAGE.extract(self.source, self.root / "context", REVISION, "13.4")
+        self.assertEqual((context / "ninfer").read_bytes(), b"fixture binary")
+
     def test_split_archive_becomes_context_without_recompilation(self):
         self.artifact()
         context = IMAGE.extract(self.source, self.root / "context", REVISION, "13.4")

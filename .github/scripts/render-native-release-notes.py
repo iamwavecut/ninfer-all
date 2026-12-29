@@ -4,6 +4,11 @@ import argparse
 import json
 from pathlib import Path
 import re
+import sys
+
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from release_archive import archive_name
 
 
 BACKENDS = (
@@ -32,7 +37,7 @@ def load_packages(dist, revision, remote_assets=None):
                 raise ValueError(f'Empty manifest: {manifest}')
             volumes = []
             for index, line in enumerate(lines, 1):
-                filename = f'{stem}.{extension}.{index:03d}'
+                filename = archive_name(f'{stem}.{extension}', index, len(lines), line.partition('  ')[2])
                 if not re.fullmatch(r'[0-9a-f]{64}  ' + re.escape(filename), line):
                     raise ValueError(f'Invalid volume entry in {manifest}: {line}')
                 size = sizes[filename] if sizes is not None else (dist / filename).stat().st_size
@@ -56,7 +61,7 @@ def render_notes(repository, revision, packages, tag):
         f'Native builds from [{revision}](https://github.com/{repository}/commit/{revision}).',
         f'[Choose a model]({guides}/choose.html) · [Launch recipes]({guides}/recipes.html) · [Troubleshooting]({guides}/troubleshooting.html)',
         '', '## What to download', '',
-        '- Choose **one package for your operating system**. Download every numbered part of that package and its SHA-256 manifest.',
+        '- Choose **one package for your operating system**. Download the archive and its SHA-256 manifest. For split archives, download every numbered part.',
         '- **Default choice: Dual CUDA for your operating system.** It includes both backends and selects CUDA 12 for Pascal/Volta or CUDA 13 for Blackwell. On overlapping GPU targets, it prefers CUDA 13 when the driver supports it. Use `--cuda-backend 12` or `--cuda-backend 13` to require a backend.',
         '- **Single CUDA** includes one backend and has a smaller download. Choose CUDA 12.9 for Pascal/Volta (GTX 10, P40/P100, V100) or a CUDA 12 driver environment. Blackwell/RTX 50 requires the CUDA 13.4 backend and a compatible driver.',
         '- CUDA runtime libraries are included. Install a compatible NVIDIA driver; no CUDA Toolkit is needed. Model weights are downloaded separately.',
@@ -67,25 +72,27 @@ def render_notes(repository, revision, packages, tag):
     ]
     for p in packages:
         count = len(p['volumes'])
-        parts = f'{count} part' + ('s' if count != 1 else '')
+        parts = 'Single file' if count == 1 else f'{count} parts'
         lines.append(f"| {p['label']} | {p['title']} | {parts} | {size_text(p['size'])} | {p['purpose']} |")
     lines += ['', f"All six archive alternatives total {size_text(sum(p['size'] for p in packages))}.",
               '', '### Files for each package', '',
               'Keep all parts of the selected package in one directory. Verify them against its SHA-256 manifest before extraction.', '']
     for p in packages:
         count = len(p['volumes'])
-        parts = f'{count} part' + ('s' if count != 1 else '')
+        parts = 'Single file' if count == 1 else f'{count} parts'
         lines += ['<details>', f"<summary>{p['label']} — {p['title']} ({parts}, {size_text(p['size'])})</summary>",
-                  '', '| Archive part | Size |', '| --- | --- |']
+                  '', '| Archive file | Size |', '| --- | --- |']
         lines += [f'| {link(filename)} | {size_text(size)} |' for filename, size in p['volumes']]
         lines += ['', f"Checksums: {link(p['manifest'])}.", '']
         if p['platform'] == 'windows':
-            lines += ['Extract the first part with 7-Zip. It reads the remaining parts automatically.',
+            lines += ['Extract the archive with 7-Zip.' if count == 1 else
+                      'Extract the first part with 7-Zip. It reads the remaining parts automatically.',
                       '', '```powershell', f"7z x {p['volumes'][0][0]}", '```']
         else:
             parts = ' '.join(filename for filename, _ in p['volumes'])
-            lines += ['Concatenate the parts in this order and extract the archive.', '', '```bash',
-                      f"sha256sum -c {p['manifest']}", f'cat {parts} | tar --zstd -x', '```']
+            lines += ['Extract the archive.' if count == 1 else
+                      'Concatenate the parts in this order and extract the archive.', '', '```bash',
+                      f"sha256sum -c {p['manifest']}", f'tar --zstd -xf {parts}' if count == 1 else f'cat {parts} | tar --zstd -x', '```']
         lines += ['', '</details>', '']
     lines += [
         '## Requirements and package contents', '',

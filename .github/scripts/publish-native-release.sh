@@ -15,7 +15,7 @@ for variant in {windows,linux}-x64-cuda12.9-sm60-61-70-75-80-86-89 {windows,linu
   manifests=(SHA256SUMS-ninfer-"$variant-${GITHUB_SHA:0:12}.txt")
   [[ ${#manifests[@]} == 1 && -f "${manifests[0]}" ]] || { echo "Missing package: $variant" >&2; exit 1; }
 done
-assets=(ninfer-windows-*.7z.* ninfer-linux-*.tar.zst.*)
+assets=(ninfer-windows-*.7z ninfer-windows-*.7z.* ninfer-linux-*.tar.zst ninfer-linux-*.tar.zst.*)
 [[ ${#assets[@]} -ge 4 ]] || { echo 'Missing archive volumes' >&2; exit 1; }
 # Refuse extra, unverified volumes and manifests with paths outside this directory.
 python3.11 "$script_dir/native-release-assets.py" "${checksums[@]}"

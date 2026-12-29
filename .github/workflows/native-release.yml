@@ -183,7 +183,9 @@ jobs:
         with:
           name: native-linux-universal
           path: |
+            dist/*.7z
             dist/*.7z.*
+            dist/*.tar.zst
             dist/*.tar.zst.*
             dist/SHA256SUMS-*.txt
           if-no-files-found: error
@@ -232,7 +234,9 @@ jobs:
         with:
           name: native-windows-universal
           path: |
+            dist/*.7z
             dist/*.7z.*
+            dist/*.tar.zst
             dist/*.tar.zst.*
             dist/SHA256SUMS-*.txt
           if-no-files-found: error

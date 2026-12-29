@@ -252,6 +252,7 @@ jobs:
         with:
           name: native-linux-cuda-${{ inputs.cuda }}
           path: |
+            dist/*.tar.zst
             dist/*.tar.zst.*
             dist/SHA256SUMS-*.txt
           if-no-files-found: error

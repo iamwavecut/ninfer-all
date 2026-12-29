@@ -14,6 +14,10 @@ import time
 
 import hf_client
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from release_archive import archive_name
+
+
 BUCKET = "WaveCut/ninfer-cache"
 ROOT = "native-artifacts/v2/iamwavecut/ninfer-all"
 
@@ -48,9 +52,10 @@ def archive(api, manifest, revision, run_id, ref):
     if info["source_revision"] != revision or info["platform"] != "linux-x64":
         raise ValueError("Artifact does not belong to this source revision")
     files = [(manifest, manifest.name), (metadata, "BUILD-INFO.json")]
-    for line in manifest.read_text().splitlines():
+    lines = manifest.read_text().splitlines()
+    for index, line in enumerate(lines, 1):
         expected, filename = line.split("  ", 1)
-        if not re.fullmatch(re.escape(name) + r"\.tar\.zst\.[0-9]{3}", filename):
+        if filename != archive_name(f"{name}.tar.zst", index, len(lines), filename):
             raise ValueError("Unexpected Linux archive volume")
         path = manifest.parent / filename
         if digest(path) != expected:
