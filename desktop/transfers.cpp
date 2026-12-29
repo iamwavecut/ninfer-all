@@ -219,7 +219,7 @@ void App::tick() {
                 }
             }
             if (!error.empty()) showError(error);
-        } else if ((page == 2 || page == 3 || page == 8) && now >= nextProgress) {
+        } else if ((page == 0 || page == 2 || page == 3 || page == 8) && now >= nextProgress) {
             dirty        = true;
             nextProgress = now + 200;
         }
@@ -589,7 +589,6 @@ void App::manage() {
 void App::acquire(const Json& bundle, bool select) {
     const auto folder = state.root / "models";
     auto snapshot     = state.draft;
-    auto profile      = state.active;
     auto selection    = snapshot;
     if (select) {
         selection.attach(catalog, bundle, folder);
@@ -599,10 +598,16 @@ void App::acquire(const Json& bundle, bool select) {
             !confirm(t("Компоненты"), t("Сбросить компоненты модели?"), t("Выбрать модель")))
             return;
     }
-    Action apply = [this, snapshot, selection, profile, bundle, select] {
+    ensureFiles(bundle, select ? std::optional(selection) : std::nullopt, true);
+}
+
+void App::ensureFiles(const Json& bundle, std::optional<Profile> selection, bool returnToSetup) {
+    auto folder  = state.root / "models";
+    Action apply = [this, snapshot = state.draft, selection, profile = state.active, bundle,
+                    returnToSetup] {
         for (auto& row : bundle) state.digests[utf8(catalog.file(row))] = row[6];
         state.save();
-        if (!select) {
+        if (!selection) {
             toast(t("Файлы готовы") + " · " + bundle.front()[9].get<string>());
             return;
         }
@@ -610,8 +615,8 @@ void App::acquire(const Json& bundle, bool select) {
             toast(t("Правки в профиле"));
             return;
         }
-        state.draft = selection;
-        nav(0);
+        state.draft = *selection;
+        if (returnToSetup) nav(0);
     };
     auto needed = std::make_shared<Json>(Json::array());
     std::vector<fs::path> paths;
@@ -745,6 +750,13 @@ void App::prepareModels(const fs::path& stage, const Json& bundle, Action apply)
 }
 
 void App::changeModel(string model) {
+    auto key = catalog.identify(state.root / "models", model);
+    if (!key.empty()) {
+        auto row = catalog.item(key);
+        require(row[1] == "model", t("Выберите основную модель"));
+        acquire(catalog.bundle(row, selectedExtras(row)), true);
+        return;
+    }
     auto next = state.draft;
     next.replaceModel(model);
     if (next.values != state.draft.values &&

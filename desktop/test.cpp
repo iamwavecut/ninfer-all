@@ -30,6 +30,21 @@ int fixture(const Strings& args) {
     require(port != args.end() &&
                 std::find(args.begin(), args.end(), "--no-thinking") != args.end(),
             "Missing arguments");
+    if (path(args[0]).filename() == "qwen3_8_27b.ninfer") {
+        auto value = [&](string name) {
+            auto it = std::find(args.begin(), args.end(), name);
+            require(it != args.end() && it + 1 != args.end(), "Missing " + name);
+            return *++it;
+        };
+        auto root = path(args[0]).parent_path().parent_path();
+        Catalog schema;
+        require(value("--loop-adapter") ==
+                        utf8(root / schema.file(schema.item("looped-qwen38-27b"))) &&
+                    value("--draft-model") ==
+                        utf8(root / schema.file(schema.item("qwen38-27b-dspine"))) &&
+                    value("--spec") == "dspine" && value("--draft-tokens") == "7",
+                "Wrong component arguments");
+    }
     httplib::Server server;
     server.Get("/health", [](auto&, httplib::Response& out) {
         out.set_content(R"({"status":"ok","version":"fixture"})", "application/json");
@@ -309,7 +324,9 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             auto bundle = catalog.bundle(base, {key});
             Profile combo;
             combo.attach(catalog, bundle, dir);
-            require(combo.values.contains(link.contains("spec") ? "draft-model" : "lora"),
+            require(combo.values.contains(catalog.item(key)[1] == "adapter" ? "loop-adapter"
+                                          : link.contains("spec")           ? "draft-model"
+                                                                            : "lora"),
                     "Missing linked file");
         }
     }
@@ -318,7 +335,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     auto loop    = catalog.item("looped-qwen38-27b");
     auto drafter = catalog.item("qwen38-27b-dspine");
     require(catalog.file(qwen) == path("qwen38-27b/qwen3_8_27b.ninfer") &&
-                catalog.file(loop).parent_path() == catalog.file(qwen).parent_path() &&
+                catalog.file(loop).parent_path() == path("_shared/looped-qwen38-27b") &&
                 catalog.file(drafter).parent_path() == path("_shared/qwen38-27b-dspine"),
             "Model directory ownership");
     require(catalog.bundle(qwen, {}).size() == 1 && catalog.bundle(base, {}).size() == 2,
@@ -349,7 +366,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     legacy.digests[qwen[4]]            = "known";
     legacy.digests[drafter[4]]         = "known";
     legacy.store("Old");
-    auto move = legacy.flatFiles(catalog);
+    auto move = legacy.unorganized(catalog);
     require(move.size() == 2, "Missing prior downloads");
     atomic_write(flat / catalog.file(drafter), "existing");
     rejects([&] { legacy.organize(catalog, move); });
@@ -361,8 +378,19 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 fs::exists(flat / catalog.file(qwen)) && fs::exists(flat / catalog.file(drafter)) &&
                 legacy.draft.model == utf8(flat / catalog.file(qwen)) &&
                 legacy.draft.values.at("draft-model") == utf8(flat / catalog.file(drafter)) &&
-                legacy.flatFiles(catalog).empty() && State(legacy.root).draft == legacy.draft,
+                legacy.unorganized(catalog).empty() && State(legacy.root).draft == legacy.draft,
             "Organize older model downloads");
+    auto prior = catalog.file(qwen).parent_path() / catalog.file(loop).filename();
+    atomic_write(flat / prior, "abc");
+    legacy.draft.values["loop-adapter"] = utf8(flat / prior);
+    legacy.digests[utf8(prior)]         = "known";
+    legacy.store("Private");
+    legacy.organize(catalog, legacy.unorganized(catalog));
+    require(!fs::exists(flat / prior) && fs::exists(flat / catalog.file(loop)) &&
+                State(legacy.root).draft.values.at("loop-adapter") ==
+                    utf8(flat / catalog.file(loop)),
+            "Shared overlay migration");
+    rejects([&] { catalog.bundle(catalog.item("flash-next-coder-iq1_m"), {"looped-flash-next"}); });
     auto alt = catalog.bundle(base, {"qwen4-35b-a3b-ngram-q8_0"});
     require(alt.size() == 2 && alt[1][0] == "qwen4-35b-a3b-ngram-q8_0", "Table substitution");
     rejects(
@@ -385,6 +413,38 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         invalid.values["loop-adapter"] = "loop.ninfer";
         invalid.argv(catalog);
     });
+    auto lora                    = catalog.item("qwen4-35b-a3b-openuncensored");
+    auto scaled                  = combo;
+    scaled.values["lora-scaled"] = scaled.values.at("lora") + ":0.5,local.gguf:2";
+    scaled.values["lora"]        = "one.gguf,two.gguf";
+    auto retain                  = scaled;
+    scaled.attach(
+        catalog, catalog.bundle(base, {"qwen4-35b-a3b-dmtp", "qwen4-35b-a3b-openuncensored"}), dir);
+    require(scaled == retain, "Scaled LoRA duplicated or lost");
+    scaled.setPart(catalog, dir, lora, false);
+    require(scaled.values.at("lora-scaled") == "local.gguf:2" &&
+                scaled.values.at("lora") == retain.values.at("lora"),
+            "Local files lost");
+    for (auto& row : catalog.models)
+        require(catalog.identify(dir, utf8(dir / catalog.file(row))) == row[0].get<string>(),
+                "Unrecognized managed path");
+    require(catalog.identify(dir, utf8(dir / catalog.file(qwen).filename())).empty(),
+            "Guessed model by filename");
+    auto noWidth = first;
+    noWidth.values.erase("draft-tokens");
+    auto defaultArgs = noWidth.argv(catalog);
+    auto drafts      = std::find(defaultArgs.begin(), defaultArgs.end(), "--draft-tokens");
+    require(drafts != defaultArgs.end() && drafts + 1 != defaultArgs.end() && drafts[1] == "7",
+            "Missing DSpine width");
+    for (string option : {"lora", "lora-scaled", "control-vector", "graft"}) {
+        auto invalid           = first;
+        invalid.values[option] = "local";
+        rejects([&] { invalid.attach(catalog, catalog.bundle(qwen, {"looped-qwen38-27b"}), dir); });
+    }
+    auto width                   = first;
+    width.values["draft-tokens"] = "5";
+    width.attach(catalog, catalog.bundle(qwen, {"qwen38-27b-dspine"}), dir);
+    require(width.values.at("draft-tokens") == "5", "Draft width overwritten");
     State saved(dir / "profiles");
     saved.draft = combo;
     saved.store("Bundle");
@@ -594,6 +654,112 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     "Health timeout recovery");
             if (!archive.empty()) exerciseUpdates(app, archive, shot);
             app.server.stop();
+            if (archive.empty()) {
+                app.nav(0);
+                app.state.draft = p;
+                app.notice.clear();
+                app.state.draft.model.clear();
+                app.state.draft.values.erase("no-ngram-table");
+                app.state.theme   = "dark";
+                app.state.neutral = false;
+                app.theme();
+                auto root    = dir / "models";
+                auto install = [&](string name) {
+                    auto& row = app.catalog.models.at(app.catalog.graph.at(name).index);
+                    row[5]    = 3;
+                    row[6]    = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+                    atomic_write(root / app.catalog.file(row), "abc");
+                };
+                auto finish = [&] {
+                    auto deadline = SDL_GetTicks() + 5000;
+                    while (app.task.valid() && SDL_GetTicks() < deadline) {
+                        app.tick();
+                        SDL_Delay(5);
+                    }
+                    require(!app.task.valid(), "Model selection timeout");
+                    app.render(1280, 864);
+                };
+                for (auto name : {"qwen38-27b", "qwen38-27b-dspine", "looped-qwen38-27b"})
+                    install(name);
+                shot("setup-empty");
+                click("launch-model");
+                require(app.menuItems.front().starts_with("Qwen3.8-27B"),
+                        "Installed model missing");
+                key(SDLK_DOWN);
+                key(SDLK_RETURN);
+                finish();
+                require(app.state.draft.model == utf8(root / catalog.file(qwen)),
+                        "Wrong base selection");
+                click("launch-looped-qwen38-27b");
+                finish();
+                click("launch-qwen38-27b-dspine");
+                finish();
+                auto selected = app.state.draft;
+                require(app.selectedExtras(qwen).size() == 2 &&
+                            get(selected.values, "draft-tokens") == "7",
+                        "Missing components");
+                app.state.store("Local 1");
+                auto persisted = selected;
+                persisted.values.erase("api-key");
+                persisted.values.erase("admin-token");
+                require(State(dir).draft == persisted, "Selection lost");
+                shot("setup-qwen");
+                app.start();
+                auto deadline = SDL_GetTicks() + 5000;
+                while (app.server.active() && app.server.sample.running < 0 &&
+                       SDL_GetTicks() < deadline) {
+                    app.tick();
+                    SDL_Delay(5);
+                }
+                require(app.server.sample.running == 3 && app.server.launch == selected,
+                        "Bundle launch failed");
+                click("launch-qwen38-27b-dspine");
+                require(!app.state.draft.values.contains("draft-model") &&
+                            !app.state.draft.values.contains("draft-tokens") &&
+                            app.server.launch == selected,
+                        "Draft change affected running instance");
+                shot("setup-running");
+                app.server.stop();
+                for (auto name : {"qwen4-35b-a3b-ud-iq4_xs", "qwen4-35b-a3b-ngram-bf16",
+                                  "qwen4-35b-a3b-ngram-q8_0", "qwen4-35b-a3b-dmtp",
+                                  "qwen4-35b-a3b-openuncensored"})
+                    install(name);
+                app.state.draft.replaceModel("");
+                app.changeModel(utf8(root / catalog.file(base)));
+                finish();
+                click("launch-table");
+                key(SDLK_DOWN);
+                key(SDLK_DOWN);
+                key(SDLK_RETURN);
+                finish();
+                click("launch-qwen4-35b-a3b-dmtp");
+                finish();
+                click("launch-qwen4-35b-a3b-openuncensored");
+                finish();
+                auto& launch = app.state.draft;
+                launch.validateBundle(app.catalog, root);
+                require(
+                    get(launch.values, "ngram-table") ==
+                            utf8(root / catalog.file(catalog.item("qwen4-35b-a3b-ngram-q8_0"))) &&
+                        get(launch.values, "spec") == "dmtp" && launch.values.contains("lora"),
+                    "Wrong setup arguments");
+                require(std::none_of(app.targets.begin(), app.targets.end(),
+                                     [](auto& t) { return t.id == "launch-looped-qwen4-35b-a3b"; }),
+                        "Loop enabled with DMTP");
+                auto local                  = launch;
+                local.values["ngram-table"] = utf8(dir / "missing.ninfer");
+                rejects([&] { local.validateBundle(app.catalog, root); });
+                shot("setup-qwen4");
+                click("launch-model");
+                SDL_Delay(150);
+                shot("setup-picker");
+                key(SDLK_ESCAPE);
+                app.expert = true;
+                shot("setup-expert");
+                fs::remove(path(launch.values.at("ngram-table")));
+                rejects([&] { app.start(); });
+                require(!app.server.active(), "Incomplete bundle launched");
+            }
         }
         SDL_DestroyWindow(window);
     }
