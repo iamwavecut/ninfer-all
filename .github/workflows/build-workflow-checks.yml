@@ -11,6 +11,7 @@ on:
       - '.github/workflows/native-windows.yml'
       - '.github/workflows/native-linux.yml'
       - '.github/workflows/linux-cache-bootstrap.yml'
+      - 'scripts/check-nvcc-constexpr.py'
       - 'scripts/package-release.ps1'
       - 'scripts/package-linux-release.py'
       - 'scripts/release_archive.py'
@@ -40,6 +41,7 @@ jobs:
       # take a second to check.
       - run: python scripts/check-include-boundaries.py
       - run: python scripts/check-test-entries.py
+      - run: python scripts/check-nvcc-constexpr.py
   windows-lifecycle:
     runs-on: windows-2022
     timeout-minutes: 10

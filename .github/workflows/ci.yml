@@ -14,6 +14,9 @@
 #     and the GGUF kernel units reach neither the bridge's entry points nor the other family's
 #     launches.
 #
+#   * scripts/check-nvcc-constexpr.py -- require braces around a loop or switch with a block
+#     in an if constexpr arm. A discarded arm can make nvcc drop the next unrolled loop.
+#
 #   * scripts/check-test-entries.py -- every test and benchmark program's main() returns: a bundle
 #     renames main, and its implicit `return 0` goes with the name.
 #
@@ -165,11 +168,12 @@ jobs:
       # tests nothing. Git's default is to write out whatever .gitattributes says, which is exactly
       # what a release archive would carry, so this is the honest input.
       - uses: actions/checkout@v7
-      - name: Run scripts/check-include-boundaries.py and scripts/check-test-entries.py
+      - name: Check include boundaries, program exits and nvcc constexpr branches
         if: needs.build-inputs.outputs.includes == 'true'
         run: |
           python3 scripts/check-include-boundaries.py
           python3 scripts/check-test-entries.py
+          python3 scripts/check-nvcc-constexpr.py
       - name: Run scripts/check-linux-scripts.sh
         if: "!cancelled() && needs.build-inputs.outputs.linux_runtime == 'true'"
         run: bash scripts/check-linux-scripts.sh

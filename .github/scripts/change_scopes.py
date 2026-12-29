@@ -114,8 +114,10 @@ def classify(paths):
         result['changed'] |= product or ci_source or path.startswith('tests/fixtures/media/')
         host = product or ci_source or path == 'scripts/check-host-compile.py'
         result['host'] |= host
-        result['includes'] |= path.startswith(('src/', 'include/')) or ci_source or path in (
-            'scripts/check-include-boundaries.py', 'scripts/check-test-entries.py')
+        result['includes'] |= (path.startswith(('src/', 'include/')) or ci_source
+                               or (path.startswith(('apps/', 'cmake/')) and path.endswith(COMPILED_INPUTS))
+                               or path in ('scripts/check-include-boundaries.py', 'scripts/check-test-entries.py',
+                                           'scripts/check-nvcc-constexpr.py'))
         result['calculator'] |= path.startswith('docs/config-calculator')
         result['linux_scripts'] |= path in LAUNCH_INPUTS or path.endswith('.sh') or path == '.gitattributes'
         result['linux_runtime'] |= path in LAUNCH_INPUTS or path in ('scripts/run.sh', 'scripts/download-model.sh', 'scripts/check-linux-scripts.sh', '.gitattributes')
@@ -123,6 +125,7 @@ def classify(paths):
                              or path.startswith(('src/artifact/', 'include/ninfer/artifact')))
         result['docker'] |= path in ('Dockerfile', '.dockerignore', 'tests/test_docker_build_cache.sh', '.github/scripts/toolchain-image.sh')
         result['release_tools'] |= (path.startswith(('.github/scripts/', 'tests/release/'))
+                                   or path == 'scripts/check-nvcc-constexpr.py'
                                    or path in RUNTIME_INPUTS or path.startswith('.github/workflows/'))
     return result
 
