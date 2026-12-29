@@ -203,7 +203,7 @@ void App::tick() {
         if (task.wait_for(0ms) == std::future_status::ready) {
             auto done    = std::move(complete);
             auto recover = std::exchange(interrupted, {});
-            installing   = false;
+            const bool changingServer = std::exchange(installing, false);
             dirty        = true;
             status.clear();
             string error;
@@ -226,7 +226,11 @@ void App::tick() {
                     error += e.what();
                 }
             }
-            if (!error.empty()) showError(error);
+            if (!error.empty()) {
+                if (changingServer)
+                    error = t("Не удалось применить изменения сервера.") + "\n" + error;
+                showError(error);
+            }
         } else if ((page == 0 || page == 2 || page == 3 || page == 8) && now >= nextProgress) {
             dirty        = true;
             nextProgress = now + 200;
@@ -244,9 +248,8 @@ void App::connect(const fs::path& dir) {
     string original = server.name;
     bool running    = server.active();
     if (running && !confirm(t("Сменить папку сервера?"),
-                            utf8(dir) + "\n" + next + "\n" + original + "\n" +
-                                t("Активные запросы прервутся."),
-                            t("Остановить, сменить папку и запустить")))
+                            utf8(dir) + "\n" + next + "\n" + original,
+                            t("Остановить, сменить папку и запустить"), true))
         return;
     auto originalDir = state.server;
     auto files       = std::make_shared<Replacement>(state);
@@ -330,7 +333,7 @@ string App::interruption() const {
     if (server.sample.running >= 0 && server.sample.capacity > 0)
         message += "\n" + t("Занято мест") + "   " + number(server.sample.running) + " / " +
                    number(server.sample.capacity);
-    return message + "\n" + t("Активные запросы прервутся.");
+    return message;
 }
 
 void App::checkInstance(uint64_t expected) {
@@ -378,7 +381,7 @@ void App::prepareRuntime(const fs::path& archive, const fs::path& target, bool m
                    !confirm(title, message,
                             instance ? t(moving ? "Остановить, перенести и запустить"
                                                 : "Остановить, обновить и запустить сервер")
-                                     : title))
+                                     : title, instance != 0))
                    return;
                checkInstance(instance);
                const auto resume = server.launch;
@@ -838,7 +841,7 @@ void App::prepareModels(const fs::path& stage, const Json& bundle, Action apply)
              if (restart) changes += interruption();
              if (!changes.empty() && !confirm(t("Обновить модель"), changes,
                                               t(restart ? "Остановить, обновить и запустить сервер"
-                                                        : "Обновить модель")))
+                                                        : "Обновить модель"), restart))
                  return;
              checkInstance(instance);
              std::vector<Replacement::Move> moves;

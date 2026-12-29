@@ -82,6 +82,12 @@ independently of the interface language. The launcher saves each selection.
 Use **Restore system appearance** to follow the system theme and accent again.
 Press Escape to close a menu or return from Settings to the previous view.
 
+On Linux, the launcher uses its own fonts for confirmation and error messages
+in a separate window. Press Escape to cancel. Enter selects Cancel until
+you move the selection with Tab or the arrow keys. Use the mouse wheel,
+Page Up or Page Down to read a long message. Press Ctrl+C to copy the text.
+A warning about active requests stays visible when you scroll.
+
 **About** shows the launcher version and the state of the local server.
 Select a version and press Ctrl+C to copy it. Open **License** to read the
 bundled Apache license offline. The project and contact links open in your

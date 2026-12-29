@@ -119,9 +119,12 @@ struct App {
     void tick();
     void close(bool exit);
     void show();
+    int prompt(const string& title, const string& body, const Strings& buttons,
+               bool interrupts = false);
     void showError(const string&);
     void toast(string text);
-    bool confirm(const string& title, const string& question, const string& yes);
+    bool confirm(const string& title, const string& question, const string& yes,
+                 bool interrupts = false);
     void choose(int kind);
     void chosen(int kind, const string& value);
     void button(float x, float y, float width, string label, Action action, bool primary = false,

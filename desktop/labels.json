@@ -3301,5 +3301,23 @@
     "A recuperação não foi concluída. Verifique os arquivos e feche o servidor em execução.",
     "无法完成恢复。请检查文件并关闭正在运行的服务器。",
     "復元を完了できません。ファイルを確認し、実行中のサーバーを終了してください。"
+  ],
+  "Закрыть": [
+    "Close",
+    "Schließen",
+    "Cerrar",
+    "Fermer",
+    "Fechar",
+    "关闭",
+    "閉じる"
+  ],
+  "Не удалось применить изменения сервера.": [
+    "Could not apply the server changes.",
+    "Die Änderungen am Server konnten nicht übernommen werden.",
+    "No se pudieron aplicar los cambios del servidor.",
+    "Impossible d’appliquer les modifications au serveur.",
+    "Não foi possível aplicar as alterações no servidor.",
+    "无法应用服务器更改。",
+    "サーバーの変更を適用できませんでした。"
   ]
 }

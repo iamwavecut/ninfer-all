@@ -183,25 +183,10 @@ void App::show() {
     dirty = true;
 }
 
-void App::showError(const string& message) {
-    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "NInfer-all", message.c_str(), window);
-    dirty = true;
-}
-
 void App::toast(string text) {
     notice    = std::move(text);
     noticeEnd = SDL_GetTicks() + 4500;
     dirty     = true;
-}
-
-bool App::confirm(const string& title, const string& question, const string& yes) {
-    auto no                            = t("Отмена");
-    SDL_MessageBoxButtonData buttons[] = {{SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, no.c_str()},
-                                          {0, 1, yes.c_str()}};
-    SDL_MessageBoxData box{
-        SDL_MESSAGEBOX_WARNING, window, title.c_str(), question.c_str(), 2, buttons, nullptr};
-    int id = -1;
-    return SDL_ShowMessageBox(&box, &id) && id == 1;
 }
 
 void App::close(bool exit) {
@@ -210,19 +195,13 @@ void App::close(bool exit) {
         return;
     }
     if (server.active() || (!exit && tray && state.close == "ask")) {
-        auto cancel = t("Отмена"), hide = t("Свернуть в трей"),
-             stop = t(server.active() ? "Остановить сервер и выйти" : "Выйти из приложения");
-        SDL_MessageBoxButtonData buttons[] = {
-            {SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT, 0, cancel.c_str()},
-            {0, 1, stop.c_str()},
-            {0, 2, hide.c_str()}};
-        string body = t("Сервер работает") + "\n" + server.name + "   " + endpoint(server.network) +
-                      "\n" + t("Активные запросы прервутся.");
-        if (!server.active()) body = t("Свернуть в трей") + "?";
-        SDL_MessageBoxData box{SDL_MESSAGEBOX_WARNING, window,  "NInfer-all", body.c_str(),
-                               tray ? 3 : 2,           buttons, nullptr};
-        int id = -1;
-        if (!SDL_ShowMessageBox(&box, &id) || id < 1) return;
+        Strings actions{t("Отмена"),
+                        t(server.active() ? "Остановить сервер и выйти" : "Выйти из приложения")};
+        if (tray) actions.push_back(t("Свернуть в трей"));
+        string body = server.active() ? t("Сервер работает") + "\n" + interruption()
+                                      : t("Свернуть в трей") + "?";
+        int id = prompt("NInfer-all", body, actions, server.active());
+        if (id < 1) return;
         if (id == 2) {
             SDL_HideWindow(window);
             return;
