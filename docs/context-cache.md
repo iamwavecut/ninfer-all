@@ -236,9 +236,11 @@ block, even if they end inside it, the shared endpoint stays eligible for reuse.
 [endpoint anchors](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#--no-endpoint-anchors).
 
 The other families use [sequence images](#context-cache-of-the-other-families). For a long prompt
-the server can also save up to eight intermediate states at existing step ends. It skips a point
-inside media, near another planned checkpoint, or without room for a full image and the extra
-private state. Each extra state costs a copy, even if the chat never branches. A full tier can
+the server plans up to eight intermediate states before the first prompt step. It uses chunk
+boundaries with resident weights and whole steps with offloaded experts. A call that spans
+several chunks may need an extra step. The server skips points inside media or near another
+checkpoint and budgets the private states together with the complete image. Each extra state
+costs a copy, even if the chat never branches. A full tier can
 evict earlier states. A branch that finds none reads the prompt from the start. As with other
 cache hits, resuming a shorter prompt can change rounding and the generated text.
 

@@ -514,41 +514,52 @@ public:
         return enabled() && resumed > stored && (!disposable || at_anchor);
     }
 
-    // Leave sparse restart points for edits inside long prompts. Only use steps already
-    // computed by the executor: an extra split can change rounding or fetch every expert
-    // twice. Spread at most eight points over the suffix, as in the hybrid tap ladder.
-    // Always leave room for the rest of the prefix and a second private state.
-    [[nodiscard]] bool keep_branch_step(std::uint32_t from, std::uint32_t before,
-                                        std::uint32_t at, std::uint32_t end, std::uint32_t chunk,
-                                        std::span<const std::uint32_t> planned,
-                                        std::span<const ContextMediaMark> media) const {
-        if (!enabled() || !stable_bytes_ || before < from || at <= before || at >= end ||
-            end - at < chunk) {
-            return false;
-        }
-        const auto stride = std::max<std::uint64_t>({4096, 2ULL * chunk,
-                                      (std::uint64_t{end - from} + 7ULL) / 8ULL});
-        if ((at - from) / stride == (before - from) / stride) { return false; }
-        for (auto cut : planned) {
-            if (std::max(cut, at) - std::min(cut, at) < chunk) { return false; }
-        }
-        for (const auto& mark : media) {
-            if (mark.begin < at && at - mark.begin < mark.count) { return false; }
-        }
-        const auto shared = stable_pages(at) * kPageBytes;
-        if (!shared) { return false; }
+    // A prompt call can span many chunks, and a tail executor may omit rows unless
+    // it knows its next checkpoint in advance. Choose existing chunk ends before the
+    // first call. For offloaded experts stay on whole steps to avoid extra transfers.
+    // Charge each additional private state against the space left by the full image.
+    void plan_branch_steps(std::uint32_t from, std::uint32_t end, std::uint32_t step,
+                           std::vector<std::uint32_t>& planned,
+                           std::span<const ContextMediaMark> media) const {
+        if (!enabled() || !stable_bytes_ || !step || from >= end) { return; }
+        const auto length = std::uint64_t{end - from};
+        const auto stride = std::max<std::uint64_t>({4096, step, (length + 7) / 8});
+        if (stride >= length) { return; }
         const auto whole = page_rounded(image_bytes_(end));
-        return whole <= host_budget_ &&
-               page_rounded(image_bytes_(at)) - shared <= host_budget_ - whole;
+        if (whole >= host_budget_) { return; }
+        auto left = host_budget_ - whole;
+        const auto gap = std::min(step, 2048U);
+        for (auto target = from + stride; target < end; target += stride) {
+            const auto at = MessageCheckpoint::on_steps(static_cast<std::uint32_t>(target),
+                                                        planned, media, step, from);
+            if (!at || end - at < gap) { continue; }
+            const auto next = std::lower_bound(planned.begin(), planned.end(), at);
+            if ((next != planned.end() && *next - at < gap) ||
+                (next != planned.begin() && at - *(next - 1) < gap)) {
+                continue;
+            }
+            const auto shared = stable_pages(at) * kPageBytes;
+            if (!shared) { continue; }
+            const auto extra = page_rounded(image_bytes_(at)) - shared;
+            if (extra > left) { continue; }
+            left -= extra;
+            planned.insert(next, at);
+        }
     }
 
-    // Only a prompt that has yet to compute its first token can wait for a peer.
-    // Skip boundaries already restored at admission.
-    [[nodiscard]] std::uint32_t next_frontier(std::span<const std::uint32_t> boundaries,
-                                              std::uint32_t prefilled, std::uint32_t reused) const {
-        if (!enabled() || prefilled != reused) { return 0; }
-        const auto next = std::upper_bound(boundaries.begin(), boundaries.end(), prefilled);
-        return next == boundaries.end() ? 0 : *next;
+    // Only an untouched suffix can wait. A peer can have passed the first checkpoint
+    // and still be computing a longer shared one. Both prompts have sorted frontiers.
+    template <class Request>
+    [[nodiscard]] bool waiting_for_prefix(const Request& r, const Request& peer) const {
+        if (!enabled() || r.prefilled != r.reused) { return false; }
+        const auto after = std::max(r.prefilled, peer.prefilled);
+        for (const auto cut : r.shared_at) {
+            if (cut > after && std::binary_search(peer.shared_at.begin(), peer.shared_at.end(), cut)) {
+                return std::equal(r.prompt_tokens.begin(), r.prompt_tokens.begin() + cut,
+                                  peer.prompt_tokens.begin());
+            }
+        }
+        return false;
     }
 
     [[nodiscard]] std::uint64_t host_budget() const noexcept { return host_budget_; }

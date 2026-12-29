@@ -161,10 +161,24 @@ void check_host_budget() {
     Store store;
     configure(store, 8, {}, false);
     const auto a = prompt(100), b = prompt(200), c = prompt(300);
-    const std::uint32_t cuts[] = {100, 200};
-    check(store.next_frontier(cuts, 0, 0) == 100 && store.next_frontier(cuts, 100, 100) == 200 &&
-              store.next_frontier(cuts, 101, 100) == 0 && store.next_frontier(cuts, 200, 200) == 0,
-          "only a waiting prompt can advance to an unprocessed boundary");
+    struct Reader {
+        const std::vector<TokenId>& prompt_tokens;
+        std::vector<std::uint32_t> shared_at;
+        std::uint32_t prefilled = 0, reused = 0;
+    };
+    Reader reader{c, {100, 200}}, peer{c, {100, 200}};
+    peer.prefilled = 100;
+    check(store.waiting_for_prefix(reader, peer), "wait through an earlier checkpoint");
+    reader.prefilled = 1;
+    check(!store.waiting_for_prefix(reader, peer), "never replace a started suffix");
+    reader.prefilled = reader.reused = 100;
+    auto edited = c;
+    edited[150] += 1;
+    check(store.waiting_for_prefix(reader, peer) &&
+              !store.waiting_for_prefix(reader, Reader{edited, {100, 200}}),
+          "wait only through matching tokens");
+    peer.prefilled = 200;
+    check(!store.waiting_for_prefix(reader, peer), "the deepest common checkpoint is ready");
     check(store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1)).has_value(),
           "first image stored");
     const auto admission = store.publication();
@@ -1215,15 +1229,22 @@ void check_edit_steps() {
     options.host_budget = 20 * kPage;
     options.stable_bytes = [](std::uint32_t n) { return n / 1024 * kPage; };
     store.configure(options, "edits", [](std::uint32_t n) { return (1 + n / 1024) * kPage; }, {});
-    const std::uint32_t planned[] = {8300};
     const ContextMediaMark media[] = {{12000, 512, 1}};
-    check(store.keep_branch_step(0, 2048, 4096, 16384, 2048, {}, {}) &&
-              !store.keep_branch_step(0, 4096, 6144, 16384, 2048, {}, {}) &&
-              !store.keep_branch_step(0, 6144, 8192, 16384, 2048, planned, {}) &&
-              !store.keep_branch_step(0, 10240, 12288, 16384, 2048, {}, media) &&
-              !store.keep_branch_step(0, 2048, 4096, 20480, 2048, {}, {}) &&
-              store.keep_branch_step(131, 2179, 4227, 16384, 2048, {}, {}),
-          "branch checkpoints follow computed steps, image boundaries and the page budget");
+    std::vector<std::uint32_t> cuts{8192};
+    store.plan_branch_steps(0, 16384, 2048, cuts, media);
+    check(cuts == std::vector<std::uint32_t>{4096, 8192},
+          "avoid nearby checkpoints and incomplete media");
+    cuts = {11264};
+    store.plan_branch_steps(0, 11834, 4096, cuts, {});
+    check(cuts == std::vector<std::uint32_t>{4096, 8192, 11264},
+          "a single wide span can keep states for a first edit");
+    cuts.clear();
+    store.plan_branch_steps(131, 18563, 2048, cuts, {});
+    check(cuts == std::vector<std::uint32_t>{4227},
+          "charge private states cumulatively and align to the resumed chunk grid");
+    cuts.clear();
+    store.plan_branch_steps(0, 20480, 2048, cuts, {});
+    check(cuts.empty(), "skip when the complete image cannot fit");
 }
 
 void check_sharing(const std::filesystem::path& root) {
