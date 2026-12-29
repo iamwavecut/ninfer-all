@@ -262,9 +262,10 @@ One job per Toolkit compiles what the compiler cache lacks, links the executable
 package. When that takes longer than a quarter of an hour, up to eight object jobs per Toolkit
 compile it, and a package job restores their HF cache families. The backend
 supports the full architecture set above. Individual kernels need images only for the cards
-that can launch them. Each runner uses two compiler processes with two nvcc optimization threads each,
-to limit the memory pressure observed on the four-CPU Windows runners. The source files that take
-longest compile their architectures side by side, on up to four threads.
+that can launch them. Each Windows release runner uses two compiler processes and limits each
+ptxas process to two threads (`-DNINFER_PTXAS_SPLIT_COMPILE=2`) to limit memory use on four CPUs.
+Local builds allow four threads per assembler by default. Set `-DNINFER_PTXAS_SPLIT_COMPILE=1` for
+a single thread. The largest source files can compile up to four architectures at once.
 
 Release builds set `NINFER_CUDA_PTX=OFF`: their objects hold machine code only, and the packages
 run on the cards their launchers list. Local builds embed PTX by default

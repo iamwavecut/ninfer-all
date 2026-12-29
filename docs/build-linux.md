@@ -358,16 +358,17 @@ compile-verified only because no `sm_60` host with a CUDA 12.8-compatible driver
 
 ## Build options
 
-Every setting below differs from its default; a default build runs the tested routes. Pass them to the
-CMake configure command as `-DNAME=VALUE`.
+Pass these options to CMake as `-DNAME=VALUE`. By default, local builds and Linux CI allow four
+threads per CUDA assembler (ptxas). Build jobs and GPU architectures can run several assemblers
+at once. If memory is tight, reduce the number of build jobs or set `-DNINFER_PTXAS_SPLIT_COMPILE=1`.
 
 | option | effect |
 |---|---|
 | `NINFER_SFU_SIGMOID_SILU=ON` | sigmoid and SiLU evaluate `ex2.approx` and a correctly rounded reciprocal on the SFU instead of `expf` and a divide |
 | `NINFER_SFU_SOFTPLUS=ON` | the GDN decay gate's softplus runs on the SFU as well, switching to a log1p series where e^x is below 1/16 |
 | `NINFER_BF16_RESIDUAL_ADD=ON` | BF16 linear projections are added onto the residual in bf16 instead of fp32 |
-| `NINFER_NVCC_SPLIT_COMPILE=N` | nvcc optimizes one translation unit on up to N threads (`--split-compile`). `0` uses all cores. |
-| `NINFER_PTXAS_SPLIT_COMPILE=N` | Only the assembler uses up to N threads (`-Xptxas=--split-compile=N`). Leave `NINFER_NVCC_SPLIT_COMPILE` empty. Each parallel build job and each concurrent GPU architecture can start a separate assembler. `0` gives each assembler all cores. |
+| `NINFER_NVCC_SPLIT_COMPILE=N` | Set this option to let nvcc split optimization across N threads. This disables the automatic ptxas setting. Leave `NINFER_PTXAS_SPLIT_COMPILE` empty. `0` uses all cores. |
+| `NINFER_PTXAS_SPLIT_COMPILE=N` | Set the thread limit per assembler (`-Xptxas=--split-compile=N`). An empty value selects four threads unless nvcc splits optimization. `1` disables the option. `0` uses all cores. Set only one of the two split options. |
 | `NINFER_CUDA_PTX=OFF` | leaves PTX out of the objects, as the release packages do: the build runs only on cards that its listed architectures cover, and the driver compiles nothing for others |
 | `NINFER_PTXAS_VERBOSE=ON` | ptxas reports each kernel's registers and local-memory spills |
 | `NINFER_CUDA_LINEINFO=ON` | nvcc records each kernel's source lines (`-lineinfo`), so `compute-sanitizer` reports name the file and line and Nsight Compute shows the source beside the SASS; the machine code stays the same, and the kernel images grow about 3.5 times, so the packages grow and their modules load more slowly |
