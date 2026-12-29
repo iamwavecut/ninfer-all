@@ -130,6 +130,7 @@ void App::tick() {
         notice.clear();
         dirty = true;
     }
+    refreshViews(now);
     if (calibrator.poll() && page == 4) dirty = true;
     if (server.poll()) {
         if (pending && !server.active())
@@ -146,7 +147,7 @@ void App::tick() {
                 accept();
         } else if (!server.active()) {
             toast(t("Сервер остановлен"));
-            nav(4);
+            diagnosticsTab(Tab::Log);
         }
         dirty = true;
     }

@@ -57,7 +57,7 @@ void metrics(Sample& sample, const string& body) {
     }
 }
 
-Sample measure(const Args& a) {
+Sample measure(const Args& a, bool readIndex) {
     Sample state;
     try {
         const auto addr   = endpoint(a, true);
@@ -65,6 +65,17 @@ Sample measure(const Args& a) {
         state.version     = health.at("version");
         state.healthy     = health.value("status", "") == "ok";
         if (!state.healthy) return state;
+        if (readIndex) {
+            try {
+                auto index = Json::parse(request(endpoint(a) + "/v1", get(a, "api-key")));
+                if (index.value("service", "") == "ninfer-serve" &&
+                    index.at("endpoints").is_array()) {
+                    for (auto& item : index.at("endpoints"))
+                        state.advertised.push_back(item.at("method").get<string>() + " " +
+                                                   item.at("path").get<string>());
+                }
+            } catch (const std::exception&) { state.advertised.clear(); }
+        }
         try {
             metrics(state, request(addr + "/metrics", get(a, "api-key")));
         } catch (const std::exception&) { /* The metrics endpoint is optional. */
@@ -84,6 +95,50 @@ Sample measure(const Args& a) {
     return state;
 }
 } // namespace
+
+Strings requestEvents(const fs::path& file) {
+    // Read only the end of a regular file. Do not copy prompts, arbitrary fields or messages.
+    Strings lines;
+    std::error_code ec;
+    if (!fs::is_regular_file(file, ec)) return {};
+    std::ifstream input(file, std::ios::binary | std::ios::ate);
+    const auto end = input.tellg();
+    if (end <= 0) return {};
+    const std::streamoff start = std::max<std::streamoff>(0, std::streamoff(end) - 131072);
+    input.seekg(start);
+    string text(static_cast<size_t>(end - start), '\0');
+    input.read(text.data(), std::streamsize(text.size()));
+    text.resize(size_t(input.gcount()));
+    auto last               = text.rfind('\n');
+    static const Args names = {
+        {"server_start", "Сервер запущен"},      {"request_start", "Запрос принят"},
+        {"request_rejected", "Запрос отклонён"}, {"request_done", "Запрос выполнен"},
+        {"request_error", "Ошибка запроса"},     {"throughput", "Пропускная способность"}};
+    while (last != string::npos && last > 0 && lines.size() < 8) {
+        auto sep = text.rfind('\n', last - 1);
+        if (sep == string::npos && start) break;
+        auto from = sep == string::npos ? 0 : sep + 1;
+        auto row  = Json::parse(text.begin() + from, text.begin() + last, nullptr, false);
+        last      = sep;
+        if (!row.is_object() || !row.contains("artifact_type") ||
+            row.at("artifact_type") != "ninfer_serve_request_log" || !row.contains("event") ||
+            !row.at("event").is_string())
+            continue;
+        auto line = get(names, row.at("event"));
+        if (line.empty()) continue;
+        auto add = [&](const char* section, const char* key, const char* label) {
+            if (row.contains(section) && row.at(section).contains(key) &&
+                row.at(section).at(key).is_number_unsigned())
+                line += "   ·   " + string(label) +
+                        std::to_string(row.at(section).at(key).get<uint64_t>());
+        };
+        add("request", "request_id", "#");
+        add("result", "prompt_tokens", "↓ ");
+        add("result", "completion_tokens", "↑ ");
+        lines.push_back(std::move(line));
+    }
+    return lines;
+}
 
 string request(const string& url, const string& token) {
     string result;
@@ -204,7 +259,9 @@ void Server::start(const fs::path& dir, const Catalog& catalog, const Profile& p
     require(get(a, "host").find_first_of(" /?#@\\\r\n") == string::npos, "Invalid host");
     for (bool stats : {false, true}) {
         if (stats && get(a, "stats-port", "0") == "0") continue;
-        io(3, endpoint(a, stats).substr(7), "", collect, nullptr);
+        auto address = endpoint(a, stats);
+        require(!address.empty(), "Invalid host or port");
+        io(3, address.substr(7), "", collect, nullptr);
     }
     args.insert(args.begin(), utf8(executable(dir)));
     child       = spawn(args);
@@ -263,6 +320,7 @@ bool Server::poll() {
     if (probe.valid() && probe.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         auto result = probe.get();
         if (generation == probe_generation) {
+            if (result.advertised.empty()) result.advertised = std::move(sample.advertised);
             sample  = std::move(result);
             changed = true;
         }
@@ -270,7 +328,8 @@ bool Server::poll() {
     if (!probe.valid() && SDL_GetTicks() >= next) {
         next             = SDL_GetTicks() + 1000;
         probe_generation = generation;
-        probe            = std::async(std::launch::async, measure, network);
+        probe            = std::async(std::launch::async, measure, network,
+                                      !sample.healthy && sample.advertised.empty());
     }
     return changed;
 }

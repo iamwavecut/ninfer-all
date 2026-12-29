@@ -168,6 +168,25 @@ and the [adapter restrictions](https://iamwavecut.github.io/ninfer-all/docs/adap
 before combining components. The server validates the actual artifacts.
 You can also select local overlays, LoRAs, control vectors and grafts.
 
+## Addresses and logs
+
+Open **Diagnostics** or select **API addresses** in the status bar.
+**Clients** shows base URLs and common request URLs. Use **All routes**
+to filter by method, path or group. Select a row to copy its URL.
+For paths with a variable, enter the ID and check the preview first.
+Copying a URL sends no request and includes no credentials.
+
+While the server runs, the addresses use its launch settings. After it
+stops, the preview uses the draft. If the server listens on all addresses,
+select a local interface. The statistics port lists only `/health`, `/stats`,
+`/v1/load` and `/metrics`. The launcher reads the server index at `GET /v1`
+and uses the version and launch flags to identify known restrictions.
+An unconfirmed route can depend on the build.
+
+**Log** shows recent process output and, when `--request-log-jsonl` is set,
+up to eight complete events from the last 128 KiB of that file. The event
+list excludes request text. Check process output before sharing it.
+
 ## GPU measurements
 
 Stop GPU work before starting a measurement in **Diagnostics**. The launcher

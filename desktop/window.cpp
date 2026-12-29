@@ -155,6 +155,11 @@ void App::newTray() {
         if (entry) SDL_SetTrayEntryCallback(entry, cb, this);
     };
     add("NInfer-all", [](void* self, SDL_TrayEntry*) { static_cast<App*>(self)->show(); });
+    add(t("Адреса API"), [](void* self, SDL_TrayEntry*) {
+        auto& app = *static_cast<App*>(self);
+        app.show();
+        app.diagnosticsTab(Tab::Clients);
+    });
     add(t("Выйти из приложения"), [](void* self, SDL_TrayEntry*) {
         SDL_Event event{};
         event.type = SDL_EVENT_QUIT;
@@ -420,6 +425,7 @@ void App::popup() {
 
 void App::prompt(string title, string value, string label, Action apply, Strings items) {
     transition = SDL_GetTicks();
+    previewPattern.clear();
     modal      = std::move(title);
     input      = std::move(value);
     choices    = std::move(items);
@@ -515,6 +521,7 @@ void App::dialog() {
     const int columns = choices.size() > 24 ? 4 : 3;
     int rows          = (int(choices.size()) + columns - 1) / columns;
     if (modal == t("Номер GPU")) rows += 2;
+    if (!previewPattern.empty()) rows += 2;
     float height = std::min(220.f + rows * 39 + (editKey.empty() ? 0 : 58), h - 24),
           pos    = (h - height) / 2;
     auto elapsed = SDL_GetTicks() - transition;
@@ -546,6 +553,20 @@ void App::dialog() {
         selectAll = false;
         focus     = -1;
     });
+    if (!previewPattern.empty()) {
+        auto url = routeUrl(previewPattern, input);
+        if (url.empty())
+            scene.text(x + 24, lineY + 57, iw, t("Введите корректный ID"), p.warning, 14);
+        else {
+            for (int i = 0; i < 4 && !url.empty(); i++) {
+                auto count = std::min<size_t>(url.size(), 100);
+                while (count > 1 && textWidth(url.substr(0, count), 13) > iw - 4) --count;
+                auto line = i == 3 ? fit(url, iw - 4, 13) : url.substr(0, count);
+                scene.text(x + 24, lineY + 53 + i * 19, iw, line, p.link, 13);
+                url.erase(0, count);
+            }
+        }
+    }
     if (folder) button(x + width - 130, lineY + 3, 105, t("Обзор…"), [this] { choose(4); });
     int i = 0;
     for (auto& c : choices) {
@@ -582,6 +603,11 @@ void App::dialog() {
         modal.clear();
         SDL_StopTextInput(window);
     });
+    if (!previewPattern.empty() && routeUrl(previewPattern, input).empty()) {
+        scene.text(x + width - 180, pos + height - 47, 150, submitText, p.muted, 13, true);
+        hit(x + width - 200, pos + height - 56, 176, 34, [] {});
+        return;
+    }
     button(
         x + width - 200, pos + height - 56, 176, submitText,
         [this] {

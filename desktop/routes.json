@@ -1,257 +1,55 @@
 [
-  [
-    "POST",
-    "/v1/chat/completions",
-    ""
-  ],
-  [
-    "POST",
-    "/v1/responses",
-    ""
-  ],
-  [
-    "POST",
-    "/v1/messages",
-    ""
-  ],
-  [
-    "POST",
-    "/v1/systemone",
-    ""
-  ],
-  [
-    "POST",
-    "/v1/decisions",
-    ""
-  ],
-  [
-    "POST",
-    "/v1/decide",
-    ""
-  ],
-  [
-    "POST",
-    "/v1/completions",
-    ""
-  ],
-  [
-    "POST",
-    "/v1/responses/input_tokens",
-    ""
-  ],
-  [
-    "GET",
-    "/v1/responses/{response}",
-    ""
-  ],
-  [
-    "GET",
-    "/v1/responses/{response}/input_items",
-    ""
-  ],
-  [
-    "DELETE",
-    "/v1/responses/{response}",
-    ""
-  ],
-  [
-    "POST",
-    "/v1/answer_now",
-    ""
-  ],
-  [
-    "POST",
-    "/v1/messages/count_tokens",
-    ""
-  ],
-  [
-    "GET",
-    "/v1/stats",
-    ""
-  ],
-  [
-    "GET",
-    "/health",
-    "stats"
-  ],
-  [
-    "GET",
-    "/v1/load",
-    "stats"
-  ],
-  [
-    "GET",
-    "/metrics",
-    "stats"
-  ],
-  [
-    "GET",
-    "/stats",
-    "stats"
-  ],
-  [
-    "GET",
-    "/props",
-    ""
-  ],
-  [
-    "GET",
-    "/v1",
-    ""
-  ],
-  [
-    "GET",
-    "/v1/",
-    ""
-  ],
-  [
-    "GET",
-    "/v1/models",
-    ""
-  ],
-  [
-    "GET",
-    "/v1/models/{model}",
-    ""
-  ],
-  [
-    "GET",
-    "/v1/models/{model}/residency",
-    ""
-  ],
-  [
-    "POST",
-    "/v1/models/{model}/suspend",
-    "model-suspend"
-  ],
-  [
-    "POST",
-    "/v1/models/{model}/resume",
-    "model-suspend"
-  ],
-  [
-    "GET",
-    "/lora-adapters",
-    ""
-  ],
-  [
-    "GET",
-    "/models",
-    ""
-  ],
-  [
-    "GET",
-    "/models/sse",
-    ""
-  ],
-  [
-    "POST",
-    "/models/load",
-    ""
-  ],
-  [
-    "POST",
-    "/models/unload",
-    ""
-  ],
-  [
-    "POST",
-    "/models/sleep",
-    "model-suspend"
-  ],
-  [
-    "POST",
-    "/completion",
-    ""
-  ],
-  [
-    "POST",
-    "/completions",
-    ""
-  ],
-  [
-    "POST",
-    "/tokenize",
-    ""
-  ],
-  [
-    "POST",
-    "/detokenize",
-    ""
-  ],
-  [
-    "POST",
-    "/apply-template",
-    ""
-  ],
-  [
-    "POST",
-    "/v1/rerank",
-    ""
-  ],
-  [
-    "POST",
-    "/rerank",
-    ""
-  ],
-  [
-    "POST",
-    "/reranking",
-    ""
-  ],
-  [
-    "POST",
-    "/v1/reranking",
-    ""
-  ],
-  [
-    "GET",
-    "/slots",
-    ""
-  ],
-  [
-    "POST",
-    "/slots/{slot}?action=save",
-    "slot-save-path"
-  ],
-  [
-    "POST",
-    "/slots/{slot}?action=restore",
-    "slot-save-path"
-  ],
-  [
-    "POST",
-    "/slots/{slot}?action=erase",
-    "slot-save-path"
-  ],
-  [
-    "POST",
-    "/v1/cache/clear",
-    ""
-  ],
-  [
-    "POST",
-    "/shutdown",
-    "admin-token"
-  ],
-  [
-    "GET",
-    "/",
-    "webui"
-  ],
-  [
-    "GET",
-    "/cors-proxy",
-    "webui-mcp-proxy"
-  ],
-  [
-    "POST",
-    "/cors-proxy",
-    "webui-mcp-proxy"
-  ],
-  [
-    "DELETE",
-    "/cors-proxy",
-    "webui-mcp-proxy"
-  ]
+  ["POST", "/v1/chat/completions", "", "Chat Completions", "OpenAI", ""],
+  ["POST", "/v1/responses", "", "Responses", "OpenAI", ""],
+  ["POST", "/v1/messages", "", "Messages", "Anthropic", ""],
+  ["POST", "/v1/systemone", "", "System One", "Decisions", ""],
+  ["POST", "/v1/decisions", "", "OpenAI Decisions", "Decisions", ""],
+  ["POST", "/v1/decide", "", "AnyJev Decide", "Decisions", "2026-12-20.3"],
+  ["POST", "/v1/completions", "", "Completions", "OpenAI", ""],
+  ["POST", "/v1/responses/input_tokens", "", "Подсчёт токенов", "OpenAI", ""],
+  ["GET", "/v1/responses/{response}", "", "Получить ответ", "OpenAI", ""],
+  ["GET", "/v1/responses/{response}/input_items", "", "Входные данные", "OpenAI", ""],
+  ["DELETE", "/v1/responses/{response}", "", "Удалить ответ", "OpenAI", ""],
+  ["POST", "/v1/responses/compact", "unsupported", "Compact", "OpenAI", ""],
+  ["POST", "/v1/responses/{response}/cancel", "unsupported", "Cancel", "OpenAI", ""],
+  ["POST", "/v1/answer_now", "", "Answer now", "OpenAI", ""],
+  ["POST", "/v1/messages/count_tokens", "", "Подсчёт токенов", "Anthropic", ""],
+  ["GET", "/v1/stats", "", "AnyJev Stats", "Decisions", "2026-12-20.3"],
+  ["GET", "/health", "stats", "Готовность", "Сервер", ""],
+  ["GET", "/v1/load", "stats", "Нагрузка", "Сервер", ""],
+  ["GET", "/metrics", "stats", "Prometheus", "Сервер", ""],
+  ["GET", "/stats", "stats", "Статистика", "Сервер", ""],
+  ["GET", "/props", "", "Свойства", "Сервер", ""],
+  ["GET", "/v1", "", "Индекс API", "Сервер", ""],
+  ["GET", "/v1/", "", "Индекс API", "Сервер", ""],
+  ["GET", "/v1/models", "", "Модели", "Модели", ""],
+  ["GET", "/v1/models/{model}", "", "Найти модель", "Модели", ""],
+  ["GET", "/v1/models/{model}/residency", "", "Состояние модели", "Модели", ""],
+  ["POST", "/v1/models/{model}/suspend", "model-suspend", "Приостановить", "Модели", ""],
+  ["POST", "/v1/models/{model}/resume", "model-suspend", "Возобновить", "Модели", ""],
+  ["GET", "/lora-adapters", "", "LoRA", "Модели", "2026-11-03.1"],
+  ["GET", "/models", "", "Модели", "Модели", ""],
+  ["GET", "/models/sse", "", "События SSE", "Модели", ""],
+  ["POST", "/models/load", "", "Загрузить модель", "Модели", ""],
+  ["POST", "/models/unload", "", "Выгрузить модель", "Модели", ""],
+  ["POST", "/models/sleep", "model-suspend", "Режим сна", "Модели", ""],
+  ["POST", "/completion", "", "Completion", "llama.cpp", ""],
+  ["POST", "/completions", "", "Completions", "llama.cpp", ""],
+  ["POST", "/tokenize", "", "Tokenize", "llama.cpp", ""],
+  ["POST", "/detokenize", "", "Detokenize", "llama.cpp", ""],
+  ["POST", "/apply-template", "", "Apply template", "llama.cpp", ""],
+  ["POST", "/v1/rerank", "", "Rerank", "Rerank", ""],
+  ["POST", "/rerank", "", "Rerank", "Rerank", ""],
+  ["POST", "/reranking", "", "Reranking", "Rerank", ""],
+  ["POST", "/v1/reranking", "", "Reranking", "Rerank", ""],
+  ["GET", "/slots", "", "Слоты", "Кэш", ""],
+  ["POST", "/slots/{slot}?action=save", "slot-save-path", "Сохранить слот", "Кэш", ""],
+  ["POST", "/slots/{slot}?action=restore", "slot-save-path", "Восстановить слот", "Кэш", ""],
+  ["POST", "/slots/{slot}?action=erase", "slot-save-path", "Очистить слот", "Кэш", ""],
+  ["POST", "/v1/cache/clear", "", "Очистить кэш", "Кэш", "2026-12-16.6"],
+  ["POST", "/shutdown", "admin-token", "Остановить сервер", "Сервер", "2026-11-22.6"],
+  ["GET", "/", "webui", "WebUI", "WebUI", ""],
+  ["GET", "/cors-proxy", "webui-mcp-proxy", "MCP", "WebUI", ""],
+  ["POST", "/cors-proxy", "webui-mcp-proxy", "MCP", "WebUI", ""],
+  ["DELETE", "/cors-proxy", "webui-mcp-proxy", "MCP", "WebUI", ""]
 ]

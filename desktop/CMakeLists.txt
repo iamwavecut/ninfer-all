@@ -122,7 +122,7 @@ if(APPLE)
   target_link_libraries(desktop_core PUBLIC "-framework Security" "-framework SystemConfiguration"
     "-framework CoreText" "-framework IOKit" "-framework CoreVideo" "-framework IOSurface")
 elseif(WIN32)
-  target_link_libraries(desktop_core PUBLIC ws2_32 ntdll userenv bcrypt advapi32 crypt32
+  target_link_libraries(desktop_core PUBLIC iphlpapi ws2_32 ntdll userenv bcrypt advapi32 crypt32
     shell32 ole32 dwmapi propsys secur32 user32 gdi32 setupapi
     comdlg32 shlwapi oleaut32 imm32 uuid uxtheme)
   if(MSVC)
@@ -168,4 +168,4 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   target_sources(desktop_core PRIVATE wayland.cpp)
   target_link_libraries(desktop_core PUBLIC PkgConfig::DBUS)
 endif()
-target_sources(desktop_core PRIVATE window.cpp pages.cpp setup.cpp library.cpp transfers.cpp)
+target_sources(desktop_core PRIVATE window.cpp pages.cpp setup.cpp library.cpp diagnostics.cpp transfers.cpp)
