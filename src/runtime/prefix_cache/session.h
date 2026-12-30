@@ -4,7 +4,9 @@
 #include "runtime/contract/session_digest.h"
 #include "runtime/prefix_cache/prefix_index.h"
 
+#include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -38,6 +40,7 @@ public:
         digest.append(tokens.subspan(frontier));
         digest_ = digest.hex();
         depth_ = static_cast<std::uint32_t>(tokens.size());
+        if (depth_ > frontier) { sampled_ = tokens.back(); }
         endpoint_ = endpoint;
     }
 
@@ -54,6 +57,24 @@ public:
         return out;
     }
 
+    [[nodiscard]] SnapshotRef endpoint() const noexcept { return endpoint_; }
+    [[nodiscard]] std::optional<TokenId> sampled() const noexcept { return sampled_; }
+
+    [[nodiscard]] std::vector<SnapshotRef> snapshots(const PrefixCacheIndex& index) const {
+        std::vector<SnapshotRef> refs;
+        if (index.valid(endpoint_)) {
+            for (const auto& entry : checkpoints_) {
+                if (index.valid(entry.ref)) { refs.push_back(entry.ref); }
+            }
+        }
+        return refs;
+    }
+
+    [[nodiscard]] bool references(SnapshotRef snapshot) const noexcept {
+        return std::any_of(checkpoints_.begin(), checkpoints_.end(),
+                           [&](const Entry& entry) { return entry.ref == snapshot; });
+    }
+
 private:
     struct Entry {
         SnapshotRef ref;
@@ -61,6 +82,7 @@ private:
     };
 
     SnapshotRef endpoint_;
+    std::optional<TokenId> sampled_;
     std::uint32_t depth_ = 0;
     std::string digest_;
     std::vector<Entry> checkpoints_;

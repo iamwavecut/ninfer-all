@@ -1547,7 +1547,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         instance->program->set_hybrid_coalesce_wait_limit(
             static_cast<double>(options.pending_timeout_ms) / 1000.0 / 2.0);
         const std::filesystem::path& file = resolved.context_cache.hybrid.persistent_file;
-        if (!file.empty()) {
+        if (!file.empty() || resolved.context_cache.hybrid.session_files) {
             const models::qwen3_5::HybridCachePersistence loaded =
                 instance->program->attach_hybrid_cache_file(
                     file,
@@ -1555,7 +1555,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                                              control_vectors_digest(instance->steering.get())),
                     options.startup_observer);
             restore = LoadSummary::PrefixCacheRestore{
-                .attempted           = true,
+                .attempted           = !file.empty(),
                 .restored            = loaded.ok,
                 .message             = loaded.message,
                 .blocks              = loaded.blocks,

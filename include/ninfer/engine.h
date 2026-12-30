@@ -259,7 +259,7 @@ public:
     // one that waits starts afterwards.
     void clear_context_cache();
     // Published at Engine unit boundaries. The hybrid cache reports one slot per lane
-    // while reuse is enabled. Its slots observe endpoints and do not support file operations.
+    // while reuse is enabled. Slot files require a Host tier in the hybrid cache.
     [[nodiscard]] std::vector<SlotState> slot_states() const;
 
 private:

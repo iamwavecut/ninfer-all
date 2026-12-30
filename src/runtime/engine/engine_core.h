@@ -558,6 +558,33 @@ public:
         return published_residency_;
     }
 
+    [[nodiscard]] typename ModelContract::SessionSnapshot
+    save_branch(std::uint32_t lane, std::string_view binding, std::string_view expected) {
+        std::scoped_lock lock(execution_mutex_);
+        settle_branch(lane, expected);
+        return instance_.program->save_branch(lane, binding);
+    }
+
+    [[nodiscard]] SlotState restore_branch(std::uint32_t lane,
+                                           std::span<const std::uint8_t> bytes,
+                                           std::string_view binding) {
+        std::scoped_lock lock(execution_mutex_);
+        settle_branch(lane, {});
+        auto state = instance_.program->restore_branch(lane, bytes, binding);
+        request_admission_check();
+        publish_runtime_stats();
+        return state;
+    }
+
+    std::uint32_t erase_branch(std::uint32_t lane, std::string_view expected) {
+        std::scoped_lock lock(execution_mutex_);
+        const auto depth = settle_branch(lane, expected);
+        instance_.program->erase_branch(lane);
+        request_admission_check();
+        publish_runtime_stats();
+        return depth;
+    }
+
     // Session persistence. A slot is one private catalog cell. Each entry point takes the
     // execution mutex, so its copies run between units, and refuses (Overloaded) rather than
     // waits when a resource transaction is open or the cell is in use. A non-empty
@@ -1041,6 +1068,23 @@ private:
         std::lock_guard lock(stats_mutex_);
         published_stats_ = snapshot;
         published_slots_ = std::move(slot_snapshot);
+    }
+
+    std::uint32_t settle_branch(std::uint32_t lane, std::string_view expected) {
+        device_.bind_to_current_thread();
+        ensure_resident_locked();
+        if (!context_cache_enabled_ || lane >= max_concurrency_) {
+            throw std::invalid_argument("invalid session slot");
+        }
+        if (slots_[lane] || instance_.program->has_context_transaction() ||
+            resources_.context_transaction_kind()) {
+            throw RequestError(RequestErrorKind::Overloaded, "session slot is busy");
+        }
+        const SlotState state = instance_.program->hybrid_slot_state(lane);
+        if (!expected.empty() && state.session_digest != expected) {
+            throw SlotSessionMismatch("slot session does not match if_digest");
+        }
+        return state.prompt_tokens;
     }
 
     void require_settled_slot(std::uint32_t slot) const {

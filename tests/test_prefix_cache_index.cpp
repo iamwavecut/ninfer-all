@@ -1,6 +1,6 @@
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/prefix_index.h"
-#include "runtime/prefix_cache/session.h"
+#include "runtime/prefix_cache/branch_record.h"
 #include "runtime/prefix_cache/tap_planner.h"
 
 #include <algorithm>
@@ -460,6 +460,85 @@ void test_host_only_reattach() {
     index.release_path(again);
     index.check_invariants();
     require(index.evict_device_blocks(3) == 3, "reattached backed blocks are evictable again");
+    index.check_invariants();
+}
+
+void test_live_import() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(13, 2), backend);
+    BranchRecord source;
+    source.tokens = make_tokens(193, 13);
+    source.extras = {7, 7, 7};
+    source.points = {{128, SnapshotKind::Boundary, 7, true, true}, {192, SnapshotKind::Endpoint}};
+    const auto backed = [](const auto&, const auto&) {};
+    std::vector<std::uint32_t> reads;
+    const auto load = [&](std::uint32_t, std::size_t offset) { reads.push_back(offset); };
+    const auto one = source.adopt(index, 4, backed, load);
+    require(reads.size() == 11 && one.state(index).retained, "first session did not restore");
+    std::vector<std::uint32_t> slabs;
+    const auto saved = BranchRecord::collect(index, one, slabs);
+    require(saved.points.front().hits == 7 && saved.points.front().periodic &&
+                saved.points.front().branch_point, "session lost branch point protection");
+    require(saved.tokens == source.tokens && saved.extras == source.extras &&
+                saved.points.size() == 2 && slabs.size() == reads.size(),
+            "export lost the last token, a checkpoint or the execution identity");
+    reads.clear();
+    const auto same = saved.adopt(index, 4, backed, load);
+    require(same.endpoint() == one.endpoint() && reads.empty(),
+            "restoring a live endpoint must not copy its path");
+    index.pin_snapshot(one.endpoint());
+    auto sibling = source;
+    sibling.tokens[160] ^= 1;
+    bool refused = false;
+    try {
+        (void)sibling.adopt(index, 4, backed, load);
+    } catch (const RequestError& error) {
+        refused = error.kind() == RequestErrorKind::Overloaded;
+    }
+    require(refused && one.state(index).retained && reads.empty(),
+            "restore displaced an active reader or partially wrote a refused branch");
+    index.unpin_snapshot(one.endpoint());
+    const auto two = sibling.adopt(index, 4, backed, load);
+    require(!one.state(index).retained && two.state(index).retained &&
+                reads == std::vector<std::uint32_t>{2, 7, 8, 9, 10},
+            "live restore must read only the private suffix and the new state");
+    index.check_invariants();
+    reads.clear();
+    auto invalid = sibling;
+    invalid.points.back().frontier = 127;
+    bool rejected = false;
+    try {
+        (void)invalid.adopt(index, 4, backed, load);
+    } catch (const std::invalid_argument&) { rejected = true; }
+    require(rejected && two.state(index).retained && reads.empty(),
+            "invalid directory changed a live branch");
+    index.erase_snapshot(two.endpoint());
+    require(!two.state(index).retained, "erased endpoint still appears in a slot");
+    // A shared block can have only its active device owner left.
+    PrefixCacheIndex active(small_config(11, 2), backend);
+    const auto hashes = block_lookup_hashes(source.tokens, source.extras);
+    const auto root = active.insert_block({}, hashes[0], std::span(source.tokens).first(64),
+                                          source.extras[0], backend.allocate());
+    reads.clear();
+    refused = false;
+    try {
+        (void)source.adopt(active, 4, backed, load);
+    } catch (const RequestError& error) {
+        refused = error.kind() == RequestErrorKind::Overloaded;
+    }
+    require(refused && reads.empty(), "import accepted an unbacked ancestor");
+    const auto back = [&](const auto& path, const auto&) {
+        require(path.size() == 1 && path.front() == root.node &&
+                    active.begin_host_fill(root.node).has_value(), "cannot back shared root");
+        active.complete_host_fill(root.node);
+    };
+    const auto live = source.adopt(active, 4, back, load);
+    require(live.state(active).retained && reads.size() == 10 && reads.front() == 1,
+            "a live device prefix must not consume a second host slab");
+    active.unpin_node(root.node);
+    require(active.evict_device_blocks(1) == 1 && live.state(active).retained,
+            "device pressure dropped a restored branch");
+    active.check_invariants();
     index.check_invariants();
 }
 
@@ -2091,6 +2170,7 @@ int main() {
         test_tail_device_fill();
         test_snapshot_pin_holds_anchor_path();
         test_session_view();
+        test_live_import();
         test_persistence_roundtrip();
         test_restore_plan();
         test_image_only_host_tier();

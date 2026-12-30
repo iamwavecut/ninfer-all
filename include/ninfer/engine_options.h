@@ -309,6 +309,8 @@ private:
 };
 
 struct HybridPrefixCacheOptions {
+    // Per-session files require an endpoint even for a short reply.
+    bool session_files = false;
     // Device StateImage slots holding inactive snapshots (and tap/endpoint staging). Total Device
     // StateImage capacity is max_concurrency + device_snapshot_slots. Default: one per request
     // lane up to kDefaultCheckpointImages lanes, plus two (a staging slot and one for a shared

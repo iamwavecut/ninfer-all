@@ -1322,7 +1322,8 @@ Caller marker input-complexity bound.
 
 `--slot-save-path DIR` · **Default** disabled
 
-Enable `POST /slots/{id}` save/restore/erase with files in `DIR` (created at startup); see [Slots](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#slots).
+Enable `POST /slots/{id}` save/restore/erase with files in `DIR` (created at startup).
+Use the hybrid cache with a host tier or select the catalog to read catalog files. See [Slots](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#slots).
 
 #### `--auto-save-evicted`
 

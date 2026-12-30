@@ -7,6 +7,7 @@
 #include "core/snapshot_file.h"
 #include "models/load_options.h"
 #include "runtime/contract/session_digest.h"
+#include "runtime/prefix_cache/branch_record.h"
 
 #include <cuda_runtime_api.h>
 
@@ -17,6 +18,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <optional>
 #include <span>
 #include <stdexcept>
@@ -331,6 +333,27 @@ void bind_rope_scaling(SnapshotConfig& config, const ops::RopeYarn& yarn) noexce
     config.interpolation_threshold   = yarn.interpolation_threshold;
 }
 
+SnapshotConfig snapshot_config(const ProgramImpl& program, std::uint64_t image_bytes,
+                               const HostKVPageLayout& text_layout,
+                               const std::optional<HostKVPageLayout>& backend_layout) {
+    SnapshotConfig config;
+    config.kv_storage          = static_cast<std::uint32_t>(program.kv_storage);
+    config.speculative_backend = static_cast<std::uint32_t>(program.speculative_backend);
+    config.proposal_head       = static_cast<std::uint32_t>(program.proposal_head);
+    config.draft_window        = program.draft_window;
+    config.page_tokens         = static_cast<std::uint32_t>(kPagedKVPageSize);
+    config.state_image_bytes   = image_bytes;
+    config.text_plane_count    = static_cast<std::uint32_t>(text_layout.planes.size());
+    config.text_page_stride    = text_layout.page_stride;
+    config.text_plane_digest   = plane_digest(text_layout);
+    if (backend_layout) {
+        config.backend_plane_count = static_cast<std::uint32_t>(backend_layout->planes.size());
+        config.backend_page_stride = backend_layout->page_stride;
+    }
+    bind_rope_scaling(config, program.rope_yarn);
+    return config;
+}
+
 // The retained session of a catalogued continuation. A continuation salvaged from an aborted
 // prefill keeps the whole prompt in its ledger and identity while its KV, state and endpoint stop
 // at the salvaged cursor; its session is that executed prefix, not the unexecuted prompt tail.
@@ -397,6 +420,165 @@ ProgramImpl::continuation_summary(const ContinuationHandle& continuation) const 
         throw std::invalid_argument("continuation holds no retained session");
     }
     return continuation_summary(continuation_states[ContractAccess::index(continuation)]);
+}
+
+namespace pc = runtime::prefix_cache;
+
+constexpr char kBranchMagic[] = "NINFBRS1";
+
+void ProgramImpl::require_branch_files(std::uint32_t lane) const {
+    if (!hybrid_ || !hybrid_->host_tier() || lane >= max_concurrency) {
+        throw std::invalid_argument("branch files require a valid slot and a host tier");
+    }
+    if (is_masked_draft_backend(speculative_backend)) {
+        throw std::invalid_argument("session persistence does not support block drafters");
+    }
+}
+
+// The caller pins all checkpoints and their shared path. Finish any writes before
+// exporting a record or attaching new children to a Device-only prefix.
+void ProgramImpl::back_session(std::span<const pc::NodeRef> path,
+                               std::span<const pc::SnapshotRef> refs) {
+    auto& cache = *hybrid_;
+    auto& index = cache.index();
+    std::vector<pc::NodeRef> missing;
+    for (const auto node : path) {
+        if (index.node(node).host != pc::CopyState::Resident) { missing.push_back(node); }
+    }
+    for (const auto ref : refs) {
+        if (index.snapshot(ref).host != pc::CopyState::Resident) {
+            (void)cache.start_snapshot_host_write(ref, {}, compute_streams,
+                                                  device.transfer_stream);
+        }
+    }
+    cache.start_block_host_writes(missing, {}, std::numeric_limits<double>::infinity(),
+                                  compute_streams, device.transfer_stream);
+    cache.drain();
+}
+
+SessionSnapshot ProgramImpl::save_branch(std::uint32_t lane, std::string_view binding) {
+    require_branch_files(lane);
+    hybrid_->drain();
+    auto& index = hybrid_->index();
+    const auto& session = hybrid_sessions_[lane];
+    const auto endpoint = session.endpoint();
+    if (!index.valid(endpoint)) { throw std::invalid_argument("slot holds no retained session"); }
+    const auto refs = session.snapshots(index);
+    std::vector<pc::NodeRef> path;
+    for (auto node = index.snapshot(endpoint).anchor; node.valid(); node = index.node(node).parent) {
+        path.push_back(node);
+    }
+    for (const auto ref : refs) { index.pin_snapshot(ref); }
+    try {
+        back_session(path, refs);
+    } catch (...) {
+        for (const auto ref : refs) { index.unpin_snapshot(ref); }
+        throw;
+    }
+    for (const auto ref : refs) { index.unpin_snapshot(ref); }
+    const auto& layout = hybrid_->host_layout();
+    std::vector<std::uint32_t> slabs;
+    const auto record = pc::BranchRecord::collect(index, session, slabs);
+    if (record.validate(layout.image_slabs) != slabs.size()) {
+        throw std::logic_error("inconsistent session host page count");
+    }
+
+    std::vector<std::uint8_t> metadata;
+    SnapshotWriter writer(metadata);
+    writer.bytes(kBranchMagic, sizeof(kBranchMagic));
+    writer.pod<std::uint64_t>(binding.size());
+    writer.bytes(binding.data(), binding.size());
+    writer.pod<std::uint64_t>(hybrid_fingerprint_.size());
+    writer.bytes(hybrid_fingerprint_.data(), hybrid_fingerprint_.size());
+    write_config(writer, snapshot_config(*this, layout.image_bytes, layout.text, layout.backend));
+    writer.pod<std::uint64_t>(layout.slab_bytes);
+    writer.pod<std::uint64_t>(layout.backend_offset);
+    write_vector(writer, record.tokens);
+    write_vector(writer, record.extras);
+    writer.pod<std::uint32_t>(static_cast<std::uint32_t>(record.points.size()));
+    for (const auto& point : record.points) {
+        writer.pod(point.frontier);
+        writer.pod(point.kind);
+        writer.pod(point.hits);
+        writer.pod<std::uint8_t>(point.branch_point);
+        writer.pod<std::uint8_t>(point.periodic);
+    }
+    SessionSnapshot out;
+    out.tokens         = static_cast<std::uint32_t>(record.tokens.size());
+    out.session_digest = session.state(index).session_digest;
+    out.bytes.append(std::move(metadata));
+    // The slot writer runs outside the execution mutex. Give it a stable file image so
+    // neither eviction nor a cache clear can change bytes under an outstanding write.
+    HostBytes data(slabs.size() * layout.slab_bytes);
+    for_each_block(slabs.size(), host_copy_threads(data.size()), [&](std::size_t n) {
+        std::memcpy(data.data() + n * layout.slab_bytes, hybrid_->slab(slabs[n]), layout.slab_bytes);
+    });
+    out.bytes.append(data.share(0), data.size());
+    return out;
+}
+
+SlotState ProgramImpl::restore_branch(std::uint32_t lane, std::span<const std::uint8_t> bytes,
+                                     std::string_view binding) {
+    require_branch_files(lane);
+    const auto& layout = hybrid_->host_layout();
+    SnapshotReader reader(bytes);
+    if (std::memcmp(reader.payload(sizeof(kBranchMagic)), kBranchMagic, sizeof(kBranchMagic)) ||
+        reader.pod<std::uint64_t>() != binding.size() ||
+        std::memcmp(reader.payload(binding.size()), binding.data(), binding.size()) ||
+        reader.pod<std::uint64_t>() != hybrid_fingerprint_.size() ||
+        std::memcmp(reader.payload(hybrid_fingerprint_.size()), hybrid_fingerprint_.data(),
+                    hybrid_fingerprint_.size()) ||
+        read_config(reader) != snapshot_config(*this, layout.image_bytes, layout.text, layout.backend) ||
+        reader.pod<std::uint64_t>() != layout.slab_bytes ||
+        reader.pod<std::uint64_t>() != layout.backend_offset) {
+        throw std::invalid_argument("branch file does not match the model or cache layout");
+    }
+    pc::BranchRecord record;
+    record.tokens = read_vector<TokenId>(reader, capacity, "tokens");
+    record.extras = read_vector<std::uint64_t>(reader, record.tokens.size() / pc::kBlockTokens,
+                                               "block identities");
+    const auto count = reader.pod<std::uint32_t>();
+    if (count > record.tokens.size()) { throw std::invalid_argument("invalid checkpoint count"); }
+    for (std::uint32_t i = 0; i < count; ++i) {
+        record.points.push_back({reader.pod<std::uint32_t>(), reader.pod<pc::SnapshotKind>(),
+                                 reader.pod<std::uint32_t>(), reader.pod<std::uint8_t>() != 0,
+                                 reader.pod<std::uint8_t>() != 0});
+    }
+    const auto slabs = record.validate(layout.image_slabs);
+    if (reader.remaining() % layout.slab_bytes || slabs != reader.remaining() / layout.slab_bytes) {
+        throw std::invalid_argument("invalid branch payload size");
+    }
+    const auto* payload = reader.payload(reader.remaining());
+    hybrid_->drain();
+    auto& index = hybrid_->index();
+    hybrid_sessions_[lane] = record.adopt(index, layout.image_slabs,
+        [&](const auto& path, const auto& refs) { back_session(path, refs); },
+        [&](std::uint32_t id, std::size_t offset) noexcept {
+            std::memcpy(hybrid_->slab(id), payload + offset * layout.slab_bytes, layout.slab_bytes);
+        });
+    advance_resource_revision();
+    return hybrid_sessions_[lane].state(index);
+}
+
+void ProgramImpl::erase_branch(std::uint32_t lane) {
+    require_branch_files(lane);
+    hybrid_->drain();
+    auto& index = hybrid_->index();
+    const auto refs = hybrid_sessions_[lane].snapshots(index);
+    for (const auto ref : refs) {
+        if (index.snapshot(ref).pins) {
+            throw RequestError(RequestErrorKind::Overloaded, "session checkpoint is in use");
+        }
+    }
+    hybrid_sessions_[lane] = {};
+    for (const auto ref : refs) {
+        const bool shared = std::any_of(hybrid_sessions_.begin(), hybrid_sessions_.end(),
+                                        [&](const auto& other) {
+            return index.valid(other.endpoint()) && other.references(ref);
+        });
+        if (!shared && index.valid(ref)) { index.erase_snapshot(ref); }
+    }
+    advance_resource_revision();
 }
 
 SessionSnapshot ProgramImpl::save_continuation(const ContinuationHandle& continuation,
@@ -512,21 +694,7 @@ SessionSnapshot ProgramImpl::save_continuation(const ContinuationHandle& continu
         throw std::logic_error("retained session backend KV address has no backing cache");
     }
 
-    SnapshotConfig config;
-    config.kv_storage          = static_cast<std::uint32_t>(kv_storage);
-    config.speculative_backend = static_cast<std::uint32_t>(speculative_backend);
-    config.proposal_head       = static_cast<std::uint32_t>(proposal_head);
-    config.draft_window        = draft_window;
-    config.page_tokens         = static_cast<std::uint32_t>(kPagedKVPageSize);
-    config.state_image_bytes   = state_layout.image_bytes;
-    config.text_plane_count    = static_cast<std::uint32_t>(text_layout.planes.size());
-    config.text_page_stride    = text_layout.page_stride;
-    config.text_plane_digest   = plane_digest(text_layout);
-    if (backend_layout) {
-        config.backend_plane_count = static_cast<std::uint32_t>(backend_layout->planes.size());
-        config.backend_page_stride = backend_layout->page_stride;
-    }
-    bind_rope_scaling(config, rope_yarn);
+    const auto config = snapshot_config(*this, state_layout.image_bytes, text_layout, backend_layout);
 
     SnapshotSession session;
     session.tokens                     = static_cast<std::uint32_t>(tokens);
@@ -722,21 +890,7 @@ ContinuationHandle ProgramImpl::restore_continuation(std::span<const std::uint8_
         backend_layout = plan_host_kv_page_layout(backend_kv_pages->physical_pool().geometry());
     }
 
-    SnapshotConfig expected;
-    expected.kv_storage          = static_cast<std::uint32_t>(kv_storage);
-    expected.speculative_backend = static_cast<std::uint32_t>(speculative_backend);
-    expected.proposal_head       = static_cast<std::uint32_t>(proposal_head);
-    expected.draft_window        = draft_window;
-    expected.page_tokens         = static_cast<std::uint32_t>(kPagedKVPageSize);
-    expected.state_image_bytes   = state_layout.image_bytes;
-    expected.text_plane_count    = static_cast<std::uint32_t>(text_layout.planes.size());
-    expected.text_page_stride    = text_layout.page_stride;
-    expected.text_plane_digest   = plane_digest(text_layout);
-    if (backend_layout) {
-        expected.backend_plane_count = static_cast<std::uint32_t>(backend_layout->planes.size());
-        expected.backend_page_stride = backend_layout->page_stride;
-    }
-    bind_rope_scaling(expected, rope_yarn);
+    const auto expected = snapshot_config(*this, state_layout.image_bytes, text_layout, backend_layout);
     const SnapshotConfig config = read_config(reader);
     if (config.kv_storage != expected.kv_storage || config.page_tokens != expected.page_tokens ||
         config.text_plane_count != expected.text_plane_count ||

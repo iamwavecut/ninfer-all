@@ -1381,10 +1381,15 @@ int main() {
     failures += check(rejected({"ninfer-serve", "model.ninfer", "--no-prefix-reuse",
                                 "--slot-save-path", "sessions"}),
                       "--slot-save-path was accepted with prefix reuse disabled");
-    failures += check(rejected({"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching",
-                                "--slot-save-path", "sessions"}),
-                      "--slot-save-path was accepted with the hybrid prefix cache, which has no "
-                      "catalog cells");
+    const auto files = parse({"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching",
+                              "--slot-save-path", "sessions", "--prefix-cache-file", "file.cache"});
+    failures += check(files.context_cache.hybrid.session_files &&
+                          slots.context_cache.mode == ninfer::ContextCacheMode::Legacy,
+                      "slot files and automatic eviction saves selected the wrong caches");
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--slot-save-path", "sessions",
+                             "--host-cache-mib", "0"}).context_cache.mode ==
+                          ninfer::ContextCacheMode::Legacy,
+                      "device-only session files require the catalog");
     failures += check(serve_usage_text("ninfer-serve").find("--slot-save-path") !=
                           std::string::npos,
                       "serve help omits --slot-save-path");
@@ -1478,7 +1483,6 @@ int main() {
                                                {"--progress-anchor-tokens", "4096"},
                                                {"--no-endpoint-anchors"},
                                                {"--auto-prefix-grid"},
-                                               {"--slot-save-path", "sessions"},
                                                {"--disk-kv-path", "kv"}}) {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer"};
         arguments.insert(arguments.end(), catalog_selector.begin(), catalog_selector.end());
@@ -1632,8 +1636,8 @@ int main() {
                               cache.kv_capacity.explicit_tokens == 32768,
                           "parallel execution lost the cache file or explicit KV budget");
         args.insert(args.end(), {"--slot-save-path", "sessions"});
-        failures += check(parse(args).context_cache.mode == ninfer::ContextCacheMode::Legacy,
-                          "parallel execution ignored a catalog-only option");
+        failures += check(make_engine_options(parse(args)).context_cache.hybrid.session_files,
+                          "parallel execution lost branching session files");
     }
 
     const ServeOptions response_store =

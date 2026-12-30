@@ -933,6 +933,13 @@ public:
     // Device pages a prefetch could fill now: free ones and host-backed cached ones.
     [[nodiscard]] std::uint32_t hybrid_prefetch_room() const noexcept;
     [[nodiscard]] SlotState hybrid_slot_state(std::uint32_t lane) const;
+    void back_session(std::span<const runtime::prefix_cache::NodeRef> path,
+                      std::span<const runtime::prefix_cache::SnapshotRef> refs);
+    void require_branch_files(std::uint32_t lane) const;
+    [[nodiscard]] SessionSnapshot save_branch(std::uint32_t lane, std::string_view binding);
+    [[nodiscard]] SlotState restore_branch(std::uint32_t lane, std::span<const std::uint8_t> bytes,
+                                           std::string_view binding);
+    void erase_branch(std::uint32_t lane);
     [[nodiscard]] HybridPrefixCacheStats hybrid_stats() const noexcept;
     // Installs the Engine's calibrated machine model for hybrid admission and eviction.
     void set_hybrid_cost(const runtime::prefix_cache::CacheCostModel& cost);

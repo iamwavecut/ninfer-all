@@ -459,7 +459,7 @@ std::string serve_usage_text(const char* argv0) {
            "CONTEXT CACHE\n"
            "  The hybrid prefix cache is the default on one or more devices.\n"
            "  Catalog options (state slots, host KV, catalogs, anchors, prefix grid,\n"
-           "  session keys, cache policies, disk tier and slot files) select the\n"
+           "  session keys, cache policies, disk tier and eviction saves) select the\n"
            "  checkpoint catalog.\n"
            "  --no-prefix-reuse             disable compatible-prefix caching (on by\n"
            "                                default); excludes the options below\n"
@@ -559,7 +559,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                builds with NINFER_DIRECTSTORAGE)\n"
            "  --slot-save-path DIR          enable POST /slots/{id}?action=save|restore|erase,\n"
            "                                which writes a retained session to a file in DIR\n"
-           "                                or restores one from it\n"
+           "                                or restores one from it (hybrid uses the Host tier)\n"
            "  --auto-save-evicted           write a retained session back to the slot file it\n"
            "                                was last saved to or restored from before an\n"
            "                                involuntary eviction destroys it (needs\n"
@@ -1875,8 +1875,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--slot-save-path") {
-            // Slots are the checkpoint catalog's private continuation cells.
-            legacy_cache_flag      = "--slot-save-path";
             options.slot_save_path = require_value("--slot-save-path");
             if (options.slot_save_path.empty()) {
                 throw std::invalid_argument("--slot-save-path must not be empty");
@@ -2274,10 +2272,16 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             "--use-original-prefix-caching and --use-alt-prefix-caching select different prefix "
             "caching systems");
     }
+    if (!options.slot_save_path.empty() && options.context_cache.host_cache_budget_bytes == 0 &&
+        !options.context_cache.host_cache_auto) {
+        legacy_cache_flag = "--slot-save-path with --host-cache-mib 0";
+    }
     options.context_cache.mode =
         hybrid_cache_selected || (!original_cache_selected && legacy_cache_flag == nullptr)
             ? ContextCacheMode::Hybrid
             : ContextCacheMode::Legacy;
+    options.context_cache.hybrid.session_files =
+        !options.slot_save_path.empty() && options.context_cache.mode == ContextCacheMode::Hybrid;
     if (!kv_capacity_explicit) {
         // The hybrid cache turns every Device page no active request holds into block cache, so
         // it sizes the KV pool to free VRAM unless a capacity is given. The checkpoint catalog
