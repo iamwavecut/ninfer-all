@@ -3790,6 +3790,48 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             app.state.theme = "dark";
             app.theme();
             shot("monitor-dark");
+            {
+                const auto previous    = app.state.language;
+                const auto sample      = app.server.sample;
+                const auto formats     = app.formats;
+                app.formats.groups     = {3};
+                app.formats.separator  = " ";
+                app.server.sample.gpus = {{"0", {100, 87123. * 1048576, 98304. * 1048576}}};
+                const auto rates       = app.server.rates;
+                for (auto& value : app.server.rates) value *= 250;
+                app.server.rates.back() = app.server.sample.rate = 12345;
+                for (string lang : {"ru", "en", "de", "fr", "es", "pt", "zh", "ja"}) {
+                    app.state.language = lang;
+                    app.theme();
+                    auto fits = [&](const string& text) {
+                        auto label = std::find_if(
+                            app.scene.items.begin(), app.scene.items.end(),
+                            [&](const auto& item) { return item.text && text == item.text; });
+                        require(label != app.scene.items.end() &&
+                                    textWidth(text, label->size, label->bold) <= label->w,
+                                "Missing or clipped reading in " + lang + " " + text);
+                    };
+                    const auto rate = "12 345 " + app.t("ток/с");
+                    app.nav(0);
+                    app.render(1020, 660);
+                    fits("GPU 0");
+                    fits("VRAM · " + app.t("МиБ"));
+                    fits("87 123 / 98 304");
+                    fits(rate);
+                    fits(app.t("Генерация"));
+                    if (lang == "ru" || lang == "ja" || lang == "fr") shot("status-units-" + lang);
+                    app.diagnosticsTab(App::Tab::Monitor);
+                    app.render(1020, 660);
+                    fits(rate);
+                    if (lang == "ru") shot("monitor-units-ru");
+                }
+                app.server.rates   = rates;
+                app.server.sample  = sample;
+                app.formats        = formats;
+                app.state.language = previous;
+                app.theme();
+                app.render(1280, 864);
+            }
             auto countLabel = [&](const string& text) {
                 return std::count(app.scene.strings.begin(), app.scene.strings.end(), app.t(text));
             };
@@ -4123,10 +4165,22 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     app.formats.decimal   = ",";
                     app.formats.separator = " ";
                     app.formats.groups    = {3};
-                    require(app.amount(665) == "665 B" && app.amount(91077) == "88,9 KiB" &&
-                                app.amount(1U << 20) == "1,0 MiB" &&
-                                app.amount(24ULL << 30) == "24,0 GiB",
-                            "Size unit or regional decimal");
+                    const auto language   = app.state.language;
+                    auto checkUnits       = [&](string lang, string bytes, string kib, string mib,
+                                                string gib) {
+                        app.state.language = lang;
+                        app.theme();
+                        require(app.amount(665) == "665 " + bytes &&
+                                    app.amount(91077) == "88,9 " + kib &&
+                                    app.amount(1U << 20) == "1,0 " + mib &&
+                                    app.amount(24ULL << 30) == "24,0 " + gib,
+                                "Size unit or regional decimal for " + lang);
+                    };
+                    checkUnits("ru", "Б", "КиБ", "МиБ", "ГиБ");
+                    checkUnits("fr", "o", "Kio", "Mio", "Gio");
+                    checkUnits("en", "B", "KiB", "MiB", "GiB");
+                    app.state.language = language;
+                    app.theme();
                     app.query             = "--max-context";
                     app.render(1280, 864);
                     click("max-context");
@@ -4252,7 +4306,19 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         if (app.state.language == "ru" || app.state.language == "ja")
                             shot("reference-" + app.state.language);
                         key(SDLK_ESCAPE);
-                        app.query = "--branch-anchors";
+                        for (auto page : {2, 0}) {
+                            app.nav(page);
+                            app.render(1280, 864);
+                            click(page ? "model-search" : "option-search");
+                            const string term = page ? "qwen" : "--branch-anchors";
+                            app.field.reset(term);
+                            app.render(1280, 864);
+                            require(shown(app.t("Найти")) && !shown("OK"),
+                                    "Untranslated search button");
+                            if (app.state.language == "ru" && !page) shot("option-search-ru");
+                            click(app.t("Найти"));
+                            require(app.modal.empty() && app.query == term, "Search lost query");
+                        }
                         app.render(1020, 660);
                         click("reference-branch-anchors");
                         const auto& branch = app.catalog.options.at("branch-anchors");

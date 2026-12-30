@@ -85,6 +85,13 @@ void App::nav(int next) {
     dirty = true;
 }
 
+void App::search(const string& title) {
+    prompt(title, query, t("Найти"), [this] {
+        query  = field.text();
+        scroll = destination = 0;
+    });
+}
+
 void App::heading(const string& label) {
     if (visible(38)) scene.text(left, y + 9, right - left, t(label), p.text, 15, true);
     y += 40;
@@ -605,12 +612,9 @@ void App::options(const Display* display) {
     scene.text(left + 37, top + 9, right - left - 293,
                query.empty() ? t("Поиск параметров") + "   ·   --kv-capacity" : query, p.muted, 14);
     scene.text(right - 223, top + 10, 45, std::to_string(catalog.options.size()), p.muted, 12);
-    hit(left, top, right - left - 177, 36, [this] {
-        prompt(t("Поиск параметров"), query, "OK", [this] {
-            query  = field.text();
-            scroll = destination = 0;
-        });
-    });
+    hit(
+        left, top, right - left - 177, 36, [this] { search(t("Поиск параметров")); },
+        "option-search");
     glyphButton(right - 165, top, 165, CUI_ICON_PACKAGE, t("Компоненты"), [this] { nav(8); });
     top += 51;
     if (group.empty()) group = categories.front().first;
@@ -1116,23 +1120,29 @@ void App::dock() {
         });
     const float width = (right - left - 63) / 4;
     if (active && !monitoring) {
-        auto bar    = [&](int i, string label, int count, int limit, Ink color) {
-            auto x               = left + i * (width + 21);
-            const string reading = count < 0 ? "—"
-                                   : i == 1 && !s.gpus.empty()
-                                       ? formats.percent(count)
-                                       : number(count) + " / " + number(limit);
-            auto available       = width - textWidth(reading, 13, true) - 8;
+        // Keep the columns still across samples. At narrow widths the percentage
+        // needs less room than the memory counts and the translated speed.
+        const auto speedWidth  = std::max(width, 192.f);
+        const auto memoryWidth = s.gpus.empty() ? 2 * width - speedWidth : std::max(width, 203.f);
+        const auto loadWidth   = 3 * width - memoryWidth - speedWidth;
+        float x                = left;
+        auto bar               = [&](float span, string label, int count, int limit, Ink color,
+                                     bool utilization = false) {
+            const string reading = count < 0     ? "—"
+                                   : utilization ? formats.percent(count)
+                                                 : number(count) + " / " + number(limit);
+            auto available       = span - textWidth(reading, 13, true) - 8;
             scene.text(x, base + 73, available, label, p.muted, 13);
-            scene.endText(x, x + width, base + 73, reading, p.text, 13, true);
-            scene.box(x, base + 100, width, 6, p.well, 3);
+            scene.endText(x, x + span, base + 73, reading, p.text, 13, true);
+            scene.box(x, base + 100, span, 6, p.well, 3);
             if (limit > 0 && count > 0)
-                scene.box(x, base + 100, width * std::min(1.f, float(count) / limit), 6, color, 3);
-            if (i == 0 && limit > 1 && limit <= 24)
-                for (int j = 1; j < limit; j++)
-                    scene.box(x + width * j / limit - 1, base + 99, 2, 8, p.panel);
+                scene.box(x, base + 100, span * std::min(1.f, float(count) / limit), 6, color, 3);
+            x += span + 21;
         };
-        bar(0, t("Занято мест"), s.running, s.capacity, p.accent);
+        bar(width, t("Занято мест"), s.running, s.capacity, p.accent);
+        if (s.capacity > 1 && s.capacity <= 24)
+            for (int j = 1; j < s.capacity; j++)
+                scene.box(left + width * j / s.capacity - 1, base + 99, 2, 8, p.panel);
         double used = 0, total = 0;
         for (auto& [id, gpu] : s.gpus)
             if (gpu.used >= 0 && gpu.total > 0) {
@@ -1140,15 +1150,16 @@ void App::dock() {
                 total += gpu.total;
             }
         if (!s.gpus.empty())
-            bar(1, "GPU " + s.gpus.begin()->first, int(s.gpus.begin()->second.utilization), 100,
-                p.green);
+            bar(loadWidth, "GPU " + s.gpus.begin()->first, int(s.gpus.begin()->second.utilization),
+                100, p.green, true);
         else
-            bar(1, t("Очередь"), s.running < 0 ? -1 : s.waiting, s.queue, p.green);
-        bar(2, "VRAM · MiB", total ? int(used / 1048576) : -1, int(total / 1048576), p.link);
-        auto rate = s.rate < 0 ? "—" : number(uint64_t(std::round(s.rate))) + " tok/s";
-        scene.text(right - width, base + 73, width - textWidth(rate, 13, true) - 8, t("Генерация"),
-                   p.muted, 13);
-        scene.endText(right - width, right, base + 73, rate, p.text, 13, true);
+            bar(loadWidth, t("Очередь"), s.running < 0 ? -1 : s.waiting, s.queue, p.green);
+        bar(memoryWidth, "VRAM · " + t("МиБ"), total ? int(used / 1048576) : -1,
+            int(total / 1048576), p.link);
+        auto rate      = tokenRate(s.rate);
+        auto available = speedWidth - textWidth(rate, 13, true) - 8;
+        scene.text(x, base + 73, available, fit(t("Генерация"), available, 13), p.muted, 13);
+        scene.endText(x, right, base + 73, rate, p.text, 13, true);
     }
     if (restart)
         button(

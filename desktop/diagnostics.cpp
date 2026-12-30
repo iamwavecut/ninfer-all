@@ -257,6 +257,11 @@ void App::diagnostic() {
     }
 }
 
+string App::tokenRate(double value) const {
+    if (value < 0) return "—";
+    return number(uint64_t(std::round(value))) + " " + t("ток/с");
+}
+
 void App::addressList(const Args& a) {
     auto options = a;
     if (!interfaceHost.empty()) options["host"] = interfaceHost;
@@ -277,13 +282,7 @@ void App::addressList(const Args& a) {
                    query.empty() ? p.muted : p.text, 13);
         hit(
             left, y, searchWidth - (query.empty() ? 0 : 32), 35,
-            [this, placeholder] {
-                prompt(placeholder, query, t("Найти"), [this] {
-                    query  = field.text();
-                    scroll = destination = 0;
-                });
-            },
-            "route-search");
+            [this, placeholder] { search(placeholder); }, "route-search");
         if (!query.empty()) {
             scene.icon(left + searchWidth - 23, y + 11, CUI_ICON_X, p.muted, 14);
             hit(
@@ -628,15 +627,13 @@ void App::monitorView() {
         if (visible(129)) {
             const auto& history = server.rates;
             double peak = history.empty() ? -1 : *std::max_element(history.begin(), history.end());
-            auto rate   = [&](double value) -> string {
-                if (value < 0) return "—";
-                return number(uint64_t(std::round(value))) + " tok/s";
-            };
+            const auto speed = tokenRate(s.rate);
+            const auto size  = std::min(24.f, std::floor(24.f * 208 / textWidth(speed, 24, true)));
             scene.box(left, y, span, 129, p.panel, 9);
             scene.icon(left + 18, y + 16, CUI_ICON_CHART_LINE, p.link, 18);
             scene.text(left + 46, y + 14, 192, t("Генерация"), p.text, 15, true);
-            scene.text(left + 18, y + 47, 212, rate(s.rate), p.text, 24, true);
-            scene.text(left + 18, y + 92, 212, t("Пик") + "   " + rate(peak), p.muted, 13);
+            scene.text(left + 18, y + 47, 212, speed, p.text, size, true);
+            scene.text(left + 18, y + 92, 212, t("Пик") + "   " + tokenRate(peak), p.muted, 13);
             const auto x = left + 239, width = right - x - 18;
             scene.text(x, y + 16, width, t("Последние 30 замеров"), p.muted, 13);
             const float stride = width / Server::historyLimit;
@@ -650,8 +647,8 @@ void App::monitorView() {
                 bool over    = hover(at, y + 40, stride, 70);
                 scene.box(at, y + 109 - height, stride - 3, height, over ? p.green : p.accent, 3);
                 if (over)
-                    scene.endText(x + width * .6f, right - 18, y + 16, rate(reading), p.text, 13,
-                                  true);
+                    scene.endText(x + width * .6f, right - 18, y + 16, tokenRate(reading), p.text,
+                                  13, true);
             }
         }
         y += 141;
