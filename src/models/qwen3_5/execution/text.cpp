@@ -4185,7 +4185,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 timing.resume_submit();
                 completed = chunk_ends[last];
             }
-            if (!prompt_proceed_(completed)) { break; }
+            if (!prompt_proceed_(completed, static_cast<std::uint32_t>(t0))) { break; }
         }
         Pass& pass = passes[issued % stages];
         pass       = Pass{};

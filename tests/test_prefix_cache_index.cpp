@@ -1896,6 +1896,20 @@ void test_pipeline_taps() {
             "retain a full tail's starting state");
     require(pipeline_span(base, 120, 2048, {base + 7, TapPlacement::Exact}) == 120,
             "never extend a final chunk");
+    std::array<PlannedTap, 2> taps{{{3100, TapPlacement::Flexible},
+                                     {6200, TapPlacement::Exact}}};
+    const auto step = pipeline_step(0, 9000, 2048, taps, true);
+    require(step.tokens == 6144 && step.save_after == 4096,
+            "save a history tap before the next head without crossing an exact tap");
+    require(pipeline_step(0, 9000, 2048, taps, false).tokens == 4096 &&
+                !pipeline_step(1, 9000, 2048, taps, true).save_after,
+            "drain when a tail or a draft needs the checkpoint");
+    taps[1].position = 4097;
+    require(!pipeline_step(0, 9000, 2048, taps, true).save_after,
+            "an exact tap in the following chunk needs its own pass");
+    taps[0].placement = TapPlacement::Exact;
+    require(pipeline_step(0, 9000, 2048, taps, true).tokens == 2048,
+            "never turn an exact tap into a stream copy");
 }
 
 void test_tap_planner() {

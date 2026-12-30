@@ -1353,7 +1353,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         // Hybrid prefix cache taps (docs/maintainer/hybrid-prefix-cache-spec.md §7.1): an exact tap
         // splits the chunk at its frontier; any chunk boundary may realize a flexible tap, so the
         // continuation hidden is kept while the lane has taps left.
-        const HybridLaneState* hybrid_lane =
+        HybridLaneState* hybrid_lane =
             hybrid_ && sequence.lane < max_concurrency ? &hybrid_lanes_[sequence.lane] : nullptr;
         const auto hybrid_taps_left = [&]() {
             return hybrid_lane != nullptr && hybrid_lane->active && hybrid_lane->publish &&
@@ -1480,14 +1480,36 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             const bool overlapped = proceed && max_tokens == 0 &&
                                     !request.prompt_logprobs && prefill_overlap(parameters) > 1;
             std::uint32_t nominal = staged.prompt_tokens - staged.cursor;
+            std::optional<HybridPendingTap> queued;
             if (overlapped) {
+                std::uint32_t save_after = 0;
                 if (hybrid_taps_left()) {
-                    nominal = runtime::prefix_cache::pipeline_span(
+                    namespace pc = runtime::prefix_cache;
+                    // The layers have issued their state writes before the next head.
+                    // Media, smaller pieces and draft tails have additional consumers.
+                    const bool stream_copy =
+                        !staged.vision && !staged.prepare_mtp && !sequence.state.fork_pending &&
+                        !is_masked_draft_backend(speculative_backend) &&
+                        shared_pass_columns >= prefill_chunk;
+                    const auto step = pc::pipeline_step(
                         staged.cursor, nominal, prefill_chunk,
-                        hybrid_lane->taps[hybrid_lane->next_tap]);
+                        std::span(hybrid_lane->taps).subspan(hybrid_lane->next_tap), stream_copy);
+                    nominal    = step.tokens;
+                    save_after = step.save_after;
                 }
-                schedule_state.proceed = [&staged, &proceed](std::uint32_t completed) {
-                    return proceed(completed - std::min(staged.hidden_replay_tokens, completed));
+                schedule_state.proceed = [&, save_after](std::uint32_t completed,
+                                                         std::uint32_t issued) {
+                    if (!proceed(completed - std::min(staged.hidden_replay_tokens, completed))) {
+                        return false;
+                    }
+                    if (save_after && issued == save_after) {
+                        queued = hybrid_in_pass_reserve(sequence, staged.cursor + issued, false);
+                        if (!queued) { return false; }
+                        state_images->copy_slot(state_store->physical_slot(sequence.state.write),
+                                                state_store->physical_slot(queued->image),
+                                                compute_streams);
+                    }
+                    return true;
                 };
             } else {
                 nominal = std::min(prefill_chunk, nominal);
@@ -1680,6 +1702,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                         remaining, split_frontier, final_candidate);
                 }
                 } catch (...) {
+                    if (queued) { hybrid_in_pass_release(*queued); }
                     release_in_pass();
                     throw;
                 }
@@ -1708,6 +1731,12 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 // Prompt transitions are canonical immediately. If this was the first write after
                 // an immutable source, close the Fork before potentially freezing a new rewrite.
                 settle_state_fork(sequence);
+                if (queued) {
+                    // Every rank has drained and the immutable path now reaches the copy.
+                    ++hybrid_lane->next_tap;
+                    hybrid_in_pass_keep(sequence, *queued);
+                    queued.reset();
+                }
                 if (result.tapped) {
                     for (std::size_t i = 0; i < in_pass_count; ++i) {
                         hybrid_in_pass_keep(sequence, in_pass[i]);

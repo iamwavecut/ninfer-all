@@ -99,6 +99,32 @@ struct PlannedTap {
     return (count < full ? count : full) * chunk;
 }
 
+// A page-aligned history snapshot can be copied on each rank's own stream
+// between two chunk heads. Carry at most one extra image until the call retires.
+// Keep exact taps in their original chunks and their original order.
+struct PipelineStep {
+    std::uint32_t tokens;
+    std::uint32_t save_after = 0;
+};
+
+[[nodiscard]] constexpr PipelineStep pipeline_step(std::uint32_t cursor,
+                                                    std::uint32_t remaining,
+                                                    std::uint32_t chunk,
+                                                    std::span<const PlannedTap> taps,
+                                                    bool stream_copy) {
+    if (taps.empty()) { return {remaining}; }
+    const auto first = pipeline_span(cursor, remaining, chunk, taps.front());
+    if (!stream_copy || !chunk || first >= remaining ||
+        taps.front().placement != TapPlacement::Flexible ||
+        (cursor + first) % kBlockTokens != 0 || taps.front().position > cursor + first ||
+        first < kMinimumTapSeparation) {
+        return {first};
+    }
+    const auto end = taps.size() == 1 ? remaining :
+                     pipeline_span(cursor, remaining, chunk, taps[1]);
+    return end > first ? PipelineStep{end, first} : PipelineStep{first};
+}
+
 // A small change at the end of a prompt can move by a token when the
 // client edits the same field again. Prefer a complete KV block there.
 // Keep a measured cut inside an earlier message, or when rounding would

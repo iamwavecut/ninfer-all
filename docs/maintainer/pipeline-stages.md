@@ -125,8 +125,10 @@ tokens and log probabilities are those of one chunk at a time, byte for byte.
 - **What each chunk in flight owns.** The stage links hold one slot for each chunk under way. A
   DFlash or DFlash2 drafter keeps one pair of feature and position buffers for each, beside the two
   slots of every tap's link.
-- **Prefix checkpoints.** The pipeline drains at a shared checkpoint before later chunks can
-  overwrite the recurrent state. For a checkpoint inside a chunk, the preceding chunks finish
+- **Prefix checkpoints.** For a text prompt without draft work, each rank can copy the recurrent
+  state at a full KV block boundary on its own stream before it starts the next chunk.
+  One such history checkpoint can wait for the step to finish. If no image is free, the
+  stages drain at the checkpoint. For a checkpoint inside a chunk, the preceding chunks finish
   first. The tapped chunk can then save its intermediate state in the pass.
 - **When a step ends.** The Engine asks after each chunk whether the step goes on
   (`overlapped_prefill_goes_on`). It does while its request is the only work, for up to 4 s. A
@@ -134,7 +136,7 @@ tokens and log probabilities are those of one chunk at a time, byte for byte.
   An admission check with an empty queue leaves the pipeline running even with free lanes. Other
   prompts and a full Engine's queue let it run four chunks a stage, which keeps about four fifths of
   the gain. While another request generates, a step stays one chunk, so that the stream waits for
-  one chunk between its tokens as on one device. Where a checkpoint is captured, the stages drain.
+  one chunk between its tokens as on one device.
 - **Qwen3.8-Flash-Next's family** (Edge0, dense Qwen4 and Qwen4-35B-A3B included) queues prompt
   steps without waiting for them. Each stage has an input buffer for every chunk under way, the MTP
   layer's embeddings wait on rank 0 for the head stage to reach their chunk, and a request that
