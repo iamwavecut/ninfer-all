@@ -2186,6 +2186,19 @@ void save_prefix_cache(Store& store, const std::filesystem::path& file, std::str
                        unknown ? 0.0 : static_cast<double>(bytes) / 1048576.0, seconds);
 }
 
+// Each retirement touches the image or saves a new one. Under pressure the last
+// sequences retired have the best chance to survive, irrespective of lane number.
+template <class Slots, class Retire>
+void retire_in_use_order(const Slots& slots, Retire retire) {
+    std::vector<std::uint32_t> order;
+    order.reserve(slots.size());
+    for (std::uint32_t s = 0; s < slots.size(); ++s) { order.push_back(s); }
+    std::stable_sort(order.begin(), order.end(), [&](auto a, auto b) {
+        return slots[a].last_used < slots[b].last_used;
+    });
+    for (auto s : order) { retire(s); }
+}
+
 // A clean stop retires live sequences before writing either cache. No exception may escape
 // the worker at shutdown. A read-only disk tier alone needs neither the copies nor the writes.
 template <class Store, class Retire>

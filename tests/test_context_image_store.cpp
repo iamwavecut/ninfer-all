@@ -1175,6 +1175,23 @@ void check_records(const std::filesystem::path& root) {
 }
 
 void check_cache_file(const std::filesystem::path& root) {
+    {
+        const auto limited = root / "limited.cache";
+        struct Lane { std::uint64_t last_used; };
+        const std::array<Lane, 3> lanes{{{8}, {1}, {3}}};
+        Store store;
+        configure(store, 4, {}, false);
+        ninfer::runtime::persist_context_cache(store, limited, "recent", {}, {}, [&] {
+            ninfer::runtime::retire_in_use_order(lanes, [&](std::uint32_t s) {
+                (void)store.put(prompt(100, 1 + s), {}, PrefixReusePath::PrivateEndpoint,
+                                100, own(), save(100, 1 + s));
+            });
+        });
+        Store restored;
+        configure(restored, 4, {}, false);
+        check(restored.load_file(limited, "recent") == 1 && loads(restored, prompt(100), 100, 1),
+              "the latest request survives a one-image restart budget in lane zero");
+    }
     const auto file = root / "prefix.cache";
     const auto a = prompt(100), b = prompt(200);
     {
