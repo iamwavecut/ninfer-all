@@ -82,6 +82,27 @@ def read_stream(response, start, cancel):
                 answer_sha256=hashlib.sha256(output).hexdigest())
 
 
+def peak_rss(pid):
+    """High-water mark for this server process. Never substitute the client's memory."""
+    if os.name == "nt":
+        try:
+            import psutil
+        except ImportError:
+            return None
+        try:
+            return psutil.Process(pid).memory_info().peak_wset
+        except psutil.Error:
+            return None
+    try:
+        for line in pathlib.Path(f"/proc/{pid}/status").read_bytes().splitlines():
+            if line.startswith(b"VmHWM:"):
+                _, value, unit = line.split()
+                return 1024 * int(value) if unit == b"kB" else None
+    except OSError:
+        pass
+    return None
+
+
 class Server:
     def __init__(self, args):
         self.args = args
@@ -105,7 +126,8 @@ class Server:
             transfers = {key: int(float(value)) for line in response.read().decode().splitlines()
                          if line.startswith("ninfer:context_transfer_bytes_total{")
                          for key, value in [line.split()[:2]]}
-        return dict(occupancy=load["occupancy"], counters=load["counters"], transfers=transfers)
+        return dict(occupancy=load["occupancy"], counters=load["counters"], transfers=transfers,
+                    peak_rss_bytes=peak_rss(self.pid))
 
     def ask(self, messages, cancel=False):
         body = dict(model="forks", messages=messages, temperature=0, stream=True,
@@ -132,6 +154,7 @@ class Server:
         with log.open("w") as stream:
             process = subprocess.Popen(command, stdout=stream, stderr=subprocess.STDOUT,
                                        creationflags=flags)
+            self.pid = process.pid
             try:
                 deadline = time.monotonic() + 600
                 while True:
@@ -145,7 +168,7 @@ class Server:
                 yield
             finally:
                 if process.poll() is None:
-                    process.send_signal(signal.CTRL_BREAK_EVENT if win else signal.SIGINT)
+                    process.send_signal(signal.CTRL_BREAK_EVENT if win else signal.SIGTERM)
                     try:
                         process.wait(timeout=300)
                     except subprocess.TimeoutExpired:
@@ -173,7 +196,10 @@ def replay(args):
                 with ThreadPoolExecutor(len(prompts)) as pool:
                     answers = list(pool.map(submit, prompts))
             after = server.snapshot()
-            row = {"case": name, "before": before, "answers": answers, "after": after}
+            copies = {key: value - before["transfers"].get(key, 0)
+                      for key, value in after["transfers"].items()}
+            row = {"case": name, "before": before, "answers": answers, "after": after,
+                   "transfer_bytes": copies}
             print(json.dumps(row), file=samples, flush=True)
             print(name, sum(r.get("cached", 0) for r in answers), flush=True)
 

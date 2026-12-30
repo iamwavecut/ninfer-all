@@ -367,6 +367,10 @@ Adjust `--lines`, `--turns`, `--retries`, `--agents` and `--pressure` there too.
 Compare corresponding cases in `samples.jsonl`. Each includes time to first text (including
 reasoning), elapsed time, token counts, a digest of both answer channels and the server's
 occupancy and cumulative transfer counters before and after the case. The agents share one
-pair of counter readings. A client disconnect alone does not establish server cancellation.
+pair of counter readings. `transfer_bytes` gives the difference for that interval. Asynchronous
+copies can finish after the request. `peak_rss_bytes` is the server process high-water mark
+since launch on Linux and on Windows with psutil, or null when unavailable. A client disconnect
+alone does not establish server cancellation. A successful file load can still miss a specific
+prefix under pressure. Compare `before-restart`, `restart` and `cold-control`.
 Check the recorded occupancy and reuse to determine whether the working set caused eviction.
 A changed digest calls for a comparison at the same prefill boundaries and batch shape.
