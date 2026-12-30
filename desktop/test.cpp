@@ -1517,6 +1517,87 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             App app(window, dir);
             app.state.daily = false;
             app.state.draft = p;
+#ifdef __linux__
+            {
+                // A desktop with neither a portal nor Zenity still needs to
+                // connect a server, export a profile and open an editor.
+                const auto initial = app.state;
+                const auto version = app.version;
+                auto package       = dir / path("Сервер 1");
+                fs::create_directories(package);
+                fs::copy_file(self, executable(package));
+                auto failedPicker = [&](int kind) {
+                    SDL_SetHint(SDL_HINT_FILE_DIALOG_DRIVER, "none");
+                    app.choose(kind);
+                    SDL_ResetHint(SDL_HINT_FILE_DIALOG_DRIVER);
+                    SDL_Event reply{};
+                    require(SDL_PeepEvents(&reply, 1, SDL_GETEVENT, app.fileEvent, app.fileEvent) ==
+                                1,
+                            "Picker failure was ignored");
+                    app.event(reply);
+                    require(!app.modal.empty(), "Missing manual path field");
+                };
+                auto enter = [&](const fs::path& value) {
+                    app.input = utf8(value);
+                    app.render(1280, 864);
+                    SDL_Event key{};
+                    key.type    = SDL_EVENT_KEY_DOWN;
+                    key.key.key = SDLK_RETURN;
+                    app.event(key);
+                };
+                failedPicker(1);
+                rejects([&] { enter(path("relative")); });
+                require(app.state.server == initial.server && !app.modal.empty(),
+                        "Invalid folder changed the server");
+                enter(package);
+                require(app.modal.empty() && State(dir).server == package &&
+                            app.version == check_server(package),
+                        "Connect by directory");
+                auto ini = package / path("Мой профиль.ini");
+                failedPicker(3);
+                enter(ini);
+                require(fs::is_regular_file(ini), "Manual export");
+                atomic_write(ini, "port = 9123");
+                failedPicker(3);
+                std::vector<SDL_Keycode> cancel{SDLK_ESCAPE};
+                require(SDL_AddEventWatch(dialogKeys, &cancel), SDL_GetError());
+                enter(ini);
+                SDL_RemoveEventWatch(dialogKeys, &cancel);
+                require(cancel.empty() && !app.modal.empty() && fs::file_size(ini) == 11,
+                        "Overwrite without confirmation");
+                SDL_Event esc{};
+                esc.type    = SDL_EVENT_KEY_DOWN;
+                esc.key.key = SDLK_ESCAPE;
+                app.event(esc);
+                failedPicker(8);
+                enter(ini);
+                require(app.state.draft.directory == package &&
+                            get(app.state.draft.values, "config") == utf8(ini),
+                        "Manual config path");
+                app.state.draft = initial.draft;
+                app.prompt(app.t("Перенести сервер"), utf8(package), app.t("Перенести сервер"),
+                           [] {});
+                failedPicker(4);
+                require(app.input == utf8(package), "Browse lost the move destination");
+                app.event(esc);
+                auto part = package / path("Проверка адаптера.ninfer");
+                atomic_write(part, "fixture");
+                failedPicker(12);
+                app.input = utf8(part);
+                app.render(1280, 864);
+                Display preview(window, false);
+                require(preview.present(app.scene, 1, shots + "/manual-path.png"), "Path dialog");
+                enter(part);
+                require(app.editKey == "lora-scaled" && app.input == utf8(part) + ":1" &&
+                            !app.modal.empty(),
+                        "Manual path closed the component editor");
+                app.event(esc);
+                app.state   = initial;
+                app.version = version;
+                app.state.save();
+                fs::remove_all(package);
+            }
+#endif
             app.state.store("Local 1");
             app.state.load("Local 1");
             app.start();

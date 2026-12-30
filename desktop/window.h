@@ -115,6 +115,7 @@ struct App {
     string submitText;
     Strings choices;
     uint32_t fileEvent;
+    int manualPath = -1;
     explicit App(SDL_Window* win, fs::path folder, const string& languageOverride = {});
     ~App();
     const string& interfaceLanguage() const { return state.language == "system" ? locale : state.language; }

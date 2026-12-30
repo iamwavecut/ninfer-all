@@ -3922,5 +3922,32 @@
     "Remover do perfil",
     "从配置移除",
     "プロファイルから削除"
+  ],
+  "Выбор папки недоступен. Введите полный путь к папке.": [
+    "The folder picker is unavailable. Enter the full folder path.",
+    "Die Ordnerauswahl ist nicht verfügbar. Gib den vollständigen Ordnerpfad ein.",
+    "El selector de carpetas no está disponible. Escribe la ruta completa de la carpeta.",
+    "Sélection de dossier indisponible. Saisissez le chemin complet du dossier.",
+    "Seletor de pastas indisponível. Insira o caminho completo da pasta.",
+    "无法打开文件夹选择器。请输入文件夹的完整路径。",
+    "フォルダーを選択できません。フォルダーのフルパスを入力してください。"
+  ],
+  "Выбор файла недоступен. Введите полный путь к файлу.": [
+    "The file picker is unavailable. Enter the full file path.",
+    "Die Dateiauswahl ist nicht verfügbar. Gib den vollständigen Dateipfad ein.",
+    "El selector de archivos no está disponible. Escribe la ruta completa del archivo.",
+    "Sélection de fichier indisponible. Saisissez le chemin complet du fichier.",
+    "Seletor de arquivos indisponível. Insira o caminho completo do arquivo.",
+    "无法打开文件选择器。请输入文件的完整路径。",
+    "ファイルを選択できません。ファイルのフルパスを入力してください。"
+  ],
+  "Заменить существующий файл?": [
+    "Replace the existing file?",
+    "Vorhandene Datei ersetzen?",
+    "¿Reemplazar el archivo existente?",
+    "Remplacer le fichier existant ?",
+    "Substituir o arquivo existente?",
+    "要替换现有文件吗？",
+    "既存のファイルを置き換えますか？"
   ]
 }
