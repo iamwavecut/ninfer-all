@@ -1163,8 +1163,9 @@ void App::dialog(const Display* display) {
     const int columns = choices.size() > 24 || (inputError && choices.size() == 4) ? 4 : 3;
     int rows          = (int(choices.size()) + columns - 1) / columns;
     if (!previewPattern.empty()) rows += 2;
-    const float baseHeight = (manualPath >= 0 || !previewPattern.empty() ? 210.f : 180.f) +
-                             (installPrompt ? 155.f : 0.f);
+    const bool folder = installPrompt || movePrompt();
+    const float baseHeight =
+        (manualPath >= 0 || !previewPattern.empty() ? 210.f : 180.f) + (folder ? 155.f : 0.f);
     const float space      = width - 48;
     string limits, detail = inputDetail;
     if (!editKey.empty()) {
@@ -1254,15 +1255,17 @@ void App::dialog(const Display* display) {
         }
         lineY += hintHeight;
     }
-    if (installPrompt) {
-        auto detail = installPrompt->tag + "   ·   " + installPrompt->platform +
-                      "   ·   CUDA 12.9 / 13.4   ·   " + amount(installPrompt->bytes);
-        scene.text(x + 24, lineY - 5, space, detail, p.link, 13, true);
-        scene.text(x + 24, lineY + 27, space, t("Папка сервера"), p.text, 13, true);
+    if (folder) {
+        auto detail = installPrompt
+                          ? installPrompt->tag + "   ·   " + installPrompt->platform +
+                                "   ·   CUDA 12.9 / 13.4   ·   " + amount(installPrompt->bytes)
+                          : version + "   ·   " + utf8(state.server);
+        scene.text(x + 24, lineY - 5, space, fit(detail, space, 13, true), p.link, 13, true);
+        scene.text(x + 24, lineY + 27, space,
+                   t(installPrompt ? "Папка сервера" : "Новая папка сервера"), p.text, 13, true);
         lineY += 51;
         showDestination(x + 24, lineY + (manualPath >= 0 ? 91 : 61), space);
     }
-    const bool folder = installPrompt || modal == "Перенести сервер";
     const bool browse = folder && manualPath < 0;
     const auto iw     = width - 48 - (browse ? 117 : 0);
     if (manualPath >= 0) {
@@ -1331,12 +1334,11 @@ void App::dialog(const Display* display) {
     if (installPrompt && destinationReady() && destinationInfo.disk &&
         destinationInfo.disk->download)
         actionText = t(version.empty() ? "Скачать и установить" : "Загрузить обновление");
-    const auto actionWidth =
-        installPrompt ? std::max(176.f, textWidth(actionText, 13, true) + 32) : 176.f;
+    const auto actionWidth = folder ? std::max(176.f, textWidth(actionText, 13, true) + 32) : 176.f;
     const auto actionX = x + width - 24 - actionWidth;
     button(actionX - 108, pos + height - 56, 100, t("Отмена"), dismiss);
     auto allowed = [this] {
-        if (installPrompt)
+        if (installPrompt || movePrompt())
             return destinationReady() && destinationInfo.disk && destinationInfo.issue.empty();
         if (!editKey.empty() && field.text().empty()) {
             const auto& option = catalog.options.at(editKey);

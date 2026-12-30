@@ -2321,6 +2321,60 @@
     "移动服务器",
     "サーバーを移動"
   ],
+  "Копия проверена": [
+    "Copy verified",
+    "Kopie geprüft",
+    "Copia verificada",
+    "Copie vérifiée",
+    "Cópia verificada",
+    "已验证副本",
+    "コピーを検証しました"
+  ],
+  "Перенос отложен": [
+    "Move postponed",
+    "Umzug aufgeschoben",
+    "Traslado aplazado",
+    "Déplacement reporté",
+    "Transferência adiada",
+    "迁移已推迟",
+    "移動を保留しました"
+  ],
+  "Отменить перенос": [
+    "Discard move",
+    "Umzug verwerfen",
+    "Cancelar traslado",
+    "Annuler le déplacement",
+    "Cancelar transferência",
+    "取消迁移",
+    "移動を取り消す"
+  ],
+  "Подготовить перенос": [
+    "Prepare move",
+    "Umzug vorbereiten",
+    "Preparar traslado",
+    "Préparer le déplacement",
+    "Preparar transferência",
+    "准备迁移",
+    "移動の準備"
+  ],
+  "Новая папка сервера": [
+    "New server folder",
+    "Neuer Serverordner",
+    "Nueva carpeta del servidor",
+    "Nouveau dossier du serveur",
+    "Nova pasta do servidor",
+    "新的服务器文件夹",
+    "サーバーの新しいフォルダー"
+  ],
+  "После проверки копии лаунчер запросит подтверждение переноса.": [
+    "After it checks the copy, the launcher will ask you to confirm the move.",
+    "Nach der Prüfung der Kopie werden Sie gebeten, den Umzug zu bestätigen.",
+    "Después de verificar la copia, la aplicación te pedirá que confirmes el traslado.",
+    "Après vérification de la copie, l’application vous demandera de confirmer le déplacement.",
+    "Após verificar a cópia, o aplicativo pedirá que você confirme a transferência.",
+    "检查副本后，启动器将请您确认迁移。",
+    "コピーの検証後、ランチャーが移動の確認を求めます。"
+  ],
   "Перенести сервер?": [
     "Move server?",
     "Server verschieben?",

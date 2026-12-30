@@ -396,6 +396,7 @@ struct App {
 
     std::optional<PreparedUpdate> prepared;
     void offer(PreparedUpdate update, const Strings& files);
+    void offer(PreparedUpdate update);
     void applyPrepared();
     void discardPrepared();
     string interruption() const;
@@ -431,12 +432,17 @@ struct App {
     Destination destinationInfo;
     string lastDestination;
     uint64_t refreshSpace = 0, inputChanged = 0;
+
+    bool movePrompt() const { return modal == "Перенести сервер"; }
+
+    void reviewDestination(bool moving);
     bool matchesDestination(const Destination&) const;
     bool destinationReady() const;
     void inspectDestination();
     void showDestination(float x, float y, float width);
     void install(const fs::path& dir, bool moving);
-    void prepareRuntime(const fs::path& archive, const fs::path& target, bool moving, string tag);
+    void stageMove(const fs::path& old, const fs::path& target);
+    void prepareRuntime(const fs::path& archive, const fs::path& target, string tag);
     void activate(const fs::path& from, const fs::path& to, const Profile& resume,
                   const string& name);
     void acquire(const Json& files, bool select);
@@ -466,7 +472,13 @@ struct App {
     std::exception_ptr cleanupError;
     void retire();
     void rollback(bool restart = true);
-    fs::path moveSource;
+
+    struct MoveSource {
+        fs::path folder;
+        StagedFiles files;
+    };
+
+    std::shared_ptr<const MoveSource> moveSource;
     void finishMove();
     void accept();
     Action afterReady;
