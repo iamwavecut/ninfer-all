@@ -9,17 +9,98 @@ string fold(string text) {
     return text;
 }
 
+// Localize the descriptive parts used by the shared catalog. Keep model names,
+// technical identifiers and unknown titles verbatim.
+string catalogName(const App& app, string name, int lang) {
+    auto t     = [&](const string& text) { return translate(app.catalog, lang, text); };
+    auto strip = [&](const string& suffix) {
+        if (name.size() <= suffix.size() || !name.ends_with(suffix)) return false;
+        name.resize(name.size() - suffix.size());
+        return true;
+    };
+    string note;
+    if (strip(" (recommended)"))
+        note = " (" + t("рекомендуем") + ")";
+    else if (strip(" (work in progress)"))
+        note = " (" + t("в разработке") + ")";
+    if (strip(", the official artifact")) return name + " · " + t("официальная версия") + note;
+    if (strip(", mouse control")) return name + " · " + t("управление мышью") + note;
+    auto qualifier = [&](const string& prefix, const string& suffix) -> string {
+        const auto pos = name.rfind(prefix);
+        if (pos == string::npos || pos == 0 || !name.ends_with(suffix)) return {};
+        const auto first = pos + prefix.size();
+        const auto end   = name.size() - suffix.size();
+        if (first >= end) return {};
+        auto value = name.substr(first, end - first);
+        if (value.find_first_of(" ,") != string::npos) return {};
+        return value;
+    };
+    if (auto method = qualifier(", with ", " drafts"); !method.empty()) {
+        note = " · " + t("Драфтер") + " " + method + note;
+        strip(", with " + method + " drafts");
+    }
+    auto bits = qualifier(", ", " bits");
+    if (!bits.empty() && bits.front() != '.' && bits.back() != '.' &&
+        bits.find('.') == bits.rfind('.') &&
+        bits.find_first_not_of("0123456789.") == string::npos) {
+        strip(", " + bits + " bits");
+        if (auto dot = bits.find('.'); dot != string::npos)
+            bits.replace(dot, 1, app.formats.decimal);
+        return name + " · " + bits + " " + t("бит") + note;
+    }
+    return name + note;
+}
+
 } // namespace
 
-string modelTitle(const Json& item) {
+string App::modelTitle(const Json& item) const {
+    const auto& kind = item.at(1);
     auto name = item.at(9).get<string>();
-    if (auto pos = name.find(", the official artifact"); pos != string::npos) name.resize(pos);
-    if (item[1] == "adapter" || item[1] == "drafter" || item[1] == "table") {
-        for (auto text : {" n-gram table for ", " drafter for ", " for Qwen", " for DeepSeek"})
-            if (auto pos = name.find(text); pos != string::npos) name.resize(pos);
-        if (name.starts_with("Loop adapter ")) name.erase(0, 13);
+    if (kind == "model") return catalogName(*this, name, language);
+    auto before = [&](const string& marker) {
+        auto at = name.find(marker);
+        return at == 0 ? name : name.substr(0, at);
+    };
+    if (kind == "drafter") return before(" drafter for ");
+    if (kind == "adapter") {
+        const string prefix = "Loop adapter ";
+        if (name.starts_with(prefix + "for ") && name.size() > prefix.size() + 4)
+            return name.substr(prefix.size() + 4);
+        if (name.starts_with(prefix + "v") && name.find(" for ") != string::npos)
+            return before(" for ").substr(prefix.size());
+        return before("'s loop adapter for ");
+    }
+    if (kind == "table") {
+        const auto format = name.find(" n-gram table for ") != string::npos
+                                ? before(" n-gram table for ")
+                                : before(" table for ");
+        if (format != name && name.ends_with(" (recommended)"))
+            return format + " (" + t("рекомендуем") + ")";
+        return format;
     }
     return name;
+}
+
+// A transfer can contain only a component. Outside the model card, include
+// its role and the base named by the publisher, even for shared components.
+string App::fileTitle(const Json& item) const {
+    const auto& kind = item.at(1);
+    const auto title = modelTitle(item);
+    if (kind == "model") return title;
+    const auto role = kind == "table"     ? t("Таблица n-грамм")
+                      : kind == "adapter" ? t("Адаптер Loop")
+                      : kind == "drafter" ? t("Драфтер")
+                                          : "LoRA";
+    auto result     = role + " · " + title;
+    const auto& raw = item.at(9).get_ref<const string&>();
+    const auto at   = raw.rfind(" for ");
+    if (kind == "lora" || title == raw || at == string::npos) return result;
+    auto target         = raw.substr(at + 5);
+    const string suffix = " (recommended)";
+    if (target.ends_with(suffix)) target.resize(target.size() - suffix.size());
+    if (target.empty() || target == title) return result;
+    if (auto join = target.find(" and "); join != string::npos) target.replace(join, 5, " / ");
+    return result + " · " + catalogName(*this, target, language);
 }
 
 string fit(string text, float width, float size, bool bold) {
@@ -140,9 +221,8 @@ string App::cancelText(Job::Progress state) const {
 void App::progress(bool showHint) {
     if (!task.valid()) return;
     auto frame = job.progress();
-    auto title = t(status.key);
-    if (!title.empty() && !status.name.empty()) title += "   ·   ";
-    title += status.name;
+    auto title = status.artifact.is_null() ? t(status.key) : fileTitle(status.artifact);
+    if (!status.name.empty()) title += "   ·   " + status.name;
     line(title, progressText(frame, job.cancel), cancelText(frame), [this] { job.cancel = true; });
     if (frame.size && visible(5)) {
         scene.box(left, y, right - left, 4, p.well, 2);
@@ -244,14 +324,27 @@ void App::catalogView() {
                 [this] { check(); });
     y += 49;
     std::vector<const Json*> rows;
-    auto needle = fold(query);
+    auto matches = [&](const Json& item) {
+        if (query.empty()) return true;
+        const auto& key     = item[0].get_ref<const string&>();
+        auto [it, inserted] = searchTitles.try_emplace(key);
+        if (inserted) {
+            const auto& raw = item[9].get_ref<const string&>();
+            auto& text      = it->second;
+            text = raw + " " + item[2].get<string>() + " " + item[4].get<string>() + " " + key +
+                   " " + catalog.links(item).family;
+            // Keep the result set when the user changes language with a filter active.
+            for (int lang = 0; lang < 8; ++lang) {
+                auto title = catalogName(*this, raw, lang);
+                if (title == raw) continue;
+                if (text.find(title) == string::npos) text += "\n" + title;
+            }
+        }
+        return SDL_strcasestr(it->second.c_str(), query.c_str()) != nullptr;
+    };
     for (auto index : catalog.newest) {
         const auto& item = catalog.models[index];
-        if (!needle.empty() &&
-            fold(item[9].get<string>() + " " + item[2].get<string>() + " " + item[4].get<string>() +
-                 " " + item[0].get<string>() + " " + catalog.links(item).family)
-                    .find(needle) == string::npos)
-            continue;
+        if (!matches(item)) continue;
         if (catalogTab == 1 && !stored(item)) continue;
         if (catalogTab == 2 && catalog.links(item).optional.empty()) continue;
         if (catalogTab == 3 && !different(item)) continue;
@@ -278,7 +371,7 @@ void App::catalogView() {
     scene.clip(top, bottom);
     y = top - scroll;
     if (alpha)
-        std::stable_sort(rows.begin(), rows.end(), [](auto* a, auto* b) {
+        std::stable_sort(rows.begin(), rows.end(), [this](auto* a, auto* b) {
             return fold(modelTitle(*a)) < fold(modelTitle(*b));
         });
     // Families follow their newest visible release. Keep the date order inside each family.
@@ -450,7 +543,7 @@ void App::modelDetails(const Json& model) {
             string label       = kind == "model"     ? t("Модель")
                                  : table             ? t("Таблица n-грамм")
                                  : kind == "drafter" ? t("Драфтер")
-                                 : kind == "adapter" ? "Loop"
+                                 : kind == "adapter" ? t("Адаптер Loop")
                                                      : "LoRA";
             string description = kind == "model" ? part[4].get<string>() : modelTitle(part);
             auto tint          = on && optional ? p.tint : p.panel;

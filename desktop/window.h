@@ -11,7 +11,6 @@
 
 namespace desktop {
 using Action = std::function<void()>;
-string modelTitle(const Json& item);
 string fit(string text, float width, float size, bool bold = false);
 Strings wrapText(const string& body, float width, float size, bool bold, size_t limit = SIZE_MAX);
 
@@ -132,7 +131,7 @@ struct App {
     int hoverTarget() const;
     void scrollFrame();
     int catalogTab           = 0;
-    std::map<string, string> displayDates;
+    std::map<string, string> displayDates, searchTitles;
     Strings collapsed;
     string libraryQuery;
     float libraryOffset = 0;
@@ -142,6 +141,8 @@ struct App {
     void progress(bool showHint = false);
     string cancelText(Job::Progress state) const;
     void organize(const Args& sources);
+    string modelTitle(const Json& item) const;
+    string fileTitle(const Json& item) const;
     void modelDetails(const Json& model);
     bool stored(const Json& entry) const;
     uint64_t missingBytes(const Json& files) const;
@@ -299,7 +300,8 @@ struct App {
     bool installing = false;
 
     struct TaskTitle {
-        string key, name;
+        string key{}, name{};
+        Json artifact{};
     };
 
     TaskTitle status;

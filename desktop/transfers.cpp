@@ -336,6 +336,7 @@ void App::useMetadata(Metadata data, bool startup) {
     if (data.catalog) {
         catalog = std::move(*data.catalog);
         displayDates.clear();
+        searchTitles.clear();
         if (!baseModel.empty()) {
             if (!catalog.graph.contains(baseModel) || catalog.item(baseModel)[1] != "model")
                 nav(2);
@@ -747,9 +748,9 @@ void App::discardPrepared() {
 
 void App::prepareRuntime(const fs::path& archive, const fs::path& target, bool moving, string tag) {
     auto old   = state.server;
-    auto title = t(moving        ? "Перенести сервер"
-                   : old.empty() ? "Установить сервер"
-                                 : "Обновить сервер");
+    const string title = moving        ? "Перенести сервер"
+                         : old.empty() ? "Установить сервер"
+                                       : "Обновить сервер";
     offer({archive.parent_path(), title, tag + "   " + utf8(target),
            [this, archive, target, moving, tag, old, title] {
                require(old == state.server, t("Состояние сервера изменилось. Повторите действие."));
@@ -758,10 +759,11 @@ void App::prepareRuntime(const fs::path& archive, const fs::path& target, bool m
                if (moving) message = utf8(old) + "\n→ " + utf8(target) + "\n" + version;
                if (instance) message += "\n" + interruption();
                if ((instance || !old.empty()) &&
-                   !confirm(title, message,
+                   !confirm(t(title), message,
                             instance ? t(moving ? "Остановить, перенести и запустить"
                                                 : "Остановить, обновить и запустить сервер")
-                                     : title, instance != 0))
+                                     : t(title),
+                            instance != 0))
                    return;
                checkInstance(instance);
                prepared->snapshot.check(prepared->stage);
@@ -1049,7 +1051,7 @@ void App::manage() {
     if (prepared) {
         heading("Готово к установке");
         line(
-            prepared->title, prepared->detail, t("Применить обновление"),
+            t(prepared->title), prepared->detail, t("Применить обновление"),
             [this] { applyPrepared(); }, true);
         line(t("Обновление отложено"), t("При выходе подготовленные файлы будут удалены."),
              t("Отменить обновление"), [this] { discardPrepared(); });
@@ -1161,7 +1163,7 @@ void App::ensureFiles(const Json& bundle, std::optional<Profile> selection, bool
         for (auto& row : bundle) state.digests[utf8(catalog.file(row))] = row[6];
         state.save();
         if (!selection) {
-            toast(t("Файлы готовы") + " · " + bundle.front()[9].get<string>());
+            toast(t("Файлы готовы") + " · " + fileTitle(bundle.front()));
             return;
         }
         if (state.active != profile || state.draft != snapshot) {
@@ -1175,7 +1177,7 @@ void App::ensureFiles(const Json& bundle, std::optional<Profile> selection, bool
     std::vector<fs::path> paths;
     for (auto& row : bundle) paths.push_back(folder / catalog.file(row));
     run(
-        {{}, bundle.front()[9].get<string>()},
+        {.artifact = bundle.front()},
         [this, bundle, folder, needed, paths] {
             for (size_t i = 0; i < bundle.size(); i++) {
                 auto& entry      = bundle[i];
@@ -1207,14 +1209,16 @@ void App::ensureFiles(const Json& bundle, std::optional<Profile> selection, bool
 void App::transfer(Json bundle, Action apply) {
     auto folder    = state.root / "models";
     uint64_t bytes = 0;
-    string message;
+    auto message   = fileTitle(bundle.front()) + "\n";
     bool changed = false;
     for (auto& entry : bundle) {
         message += utf8(catalog.file(entry)) + "\n";
         bytes += entry[5].get<uint64_t>();
         changed |= fs::exists(folder / catalog.file(entry));
     }
-    auto title = t(changed ? "Обновить модель" : "Скачать модель");
+    const bool model = bundle.front()[1] == "model";
+    auto title       = t(model ? (changed ? "Обновить модель" : "Скачать модель")
+                               : (changed ? "Обновить файлы" : "Скачать файлы"));
     if (changed) message = t("Файл отличается от каталога") + "\n" + message;
     if (!confirm(title, message + amount(bytes) + "\n" + utf8(folder), title)) return;
     retrieve({bundle, std::move(apply), {}});
@@ -1294,7 +1298,7 @@ void App::retrieve(Retry batch, string source) {
     auto work   = std::make_shared<Retry>(std::move(batch));
     work->error.reset();
     run(
-        {{}, modelTitle(work->bundle.front())},
+        {.artifact = work->bundle.front()},
         [this, folder, work, source] {
             if (work->stage.empty()) work->stage = scratch(folder);
             auto stage  = work->stage;
@@ -1395,9 +1399,10 @@ void App::retrieve(Retry batch, string source) {
 
 void App::prepareModels(const fs::path& stage, const Json& bundle, Action apply) {
     auto folder = state.root / "models";
+    const string action = bundle.front()[1] == "model" ? "Обновить модель" : "Обновить файлы";
     offer(
-        {stage, t("Обновить модель"), bundle.front()[4].get<string>(),
-         [this, stage, folder, bundle, apply] {
+        {stage, action, bundle.front()[4].get<string>(),
+         [this, stage, folder, bundle, apply, action] {
              auto files          = std::make_shared<Replacement>(state);
              const auto instance = server.instance();
              auto resume         = server.launch;
@@ -1415,9 +1420,9 @@ void App::prepareModels(const fs::path& stage, const Json& bundle, Action apply)
                  restart |= server.active() && in_use(server.effective, dest);
              }
              if (restart) changes += interruption();
-             if (!changes.empty() && !confirm(t("Обновить модель"), changes,
-                                              t(restart ? "Остановить, обновить и запустить сервер"
-                                                        : "Обновить модель"), restart))
+             if (!changes.empty() &&
+                 !confirm(t(action), fileTitle(bundle.front()) + "\n" + changes,
+                          t(restart ? "Остановить, обновить и запустить сервер" : action), restart))
                  return;
              checkInstance(instance);
              prepared->snapshot.check(stage);

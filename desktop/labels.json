@@ -1,4 +1,58 @@
 {
+  "Скачать файлы": [
+    "Download files",
+    "Dateien herunterladen",
+    "Descargar archivos",
+    "Télécharger les fichiers",
+    "Baixar arquivos",
+    "下载文件",
+    "ファイルをダウンロード"
+  ],
+  "официальная версия": [
+    "official release",
+    "offizielle Version",
+    "versión oficial",
+    "version officielle",
+    "versão oficial",
+    "官方版本",
+    "公式版"
+  ],
+  "рекомендуем": [
+    "recommended",
+    "empfohlen",
+    "recomendado",
+    "recommandé",
+    "recomendado",
+    "推荐",
+    "推奨"
+  ],
+  "управление мышью": [
+    "mouse control",
+    "Maussteuerung",
+    "control del ratón",
+    "contrôle de la souris",
+    "controle do mouse",
+    "鼠标控制",
+    "マウス操作"
+  ],
+  "в разработке": [
+    "work in progress",
+    "in Entwicklung",
+    "en desarrollo",
+    "en développement",
+    "em desenvolvimento",
+    "开发中",
+    "開発中"
+  ],
+  "бит": [
+    "bits",
+    "Bit",
+    "bits",
+    "bits",
+    "bits",
+    "位",
+    "ビット"
+  ],
   "Б": [
     "B",
     "B",

@@ -146,6 +146,7 @@ void App::refreshLocale() {
     if (formats != next) {
         formats = std::move(next);
         displayDates.clear();
+        searchTitles.clear();
         dirty = true;
     }
     auto lang = preferred_language();
