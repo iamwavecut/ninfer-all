@@ -537,45 +537,6 @@ void App::setup() {
     options();
 }
 
-void App::profiles() {
-    auto store = [this](bool copy) {
-        prompt(t(copy ? "Сохранить копию профиля…" : "Новый профиль"), "", t("Сохранить профиль"),
-               [this, copy] {
-                   require(!state.profiles.contains(input), "Profile name already in use");
-                   if (!copy && state.dirty() &&
-                       !confirm("NInfer-all", t("Отменить правки?"), t("Новый профиль")))
-                       return;
-                   auto next = state;
-                   if (!copy) next.draft = {};
-                   next.store(input);
-                   state = std::move(next);
-                   nav(0);
-               });
-    };
-    if (visible(39)) {
-        button(left, y, 172, t("Новый профиль"), [store] { store(false); }, true);
-        button(left + 180, y, 242, t("Сохранить копию профиля…"), [store] { store(true); });
-    }
-    y += 51;
-    for (auto& [name, profile] : state.profiles)
-        line(
-            profileTitle(name), profile.model, t("Выбрать профиль"),
-            [this, name] {
-                if (name != state.active) {
-                    if (state.dirty() &&
-                        !confirm(profileTitle(name), t("Отменить правки?"), t("Выбрать профиль")))
-                        return;
-                    state.load(name);
-                    state.save();
-                }
-                nav(0);
-            },
-            name == state.active);
-    heading("INI / JSON");
-    line(t("Профиль"), "INI / JSON", t("Импорт профиля"), [this] { choose(2); });
-    line(t("Профиль"), "INI", t("Экспорт профиля"), [this] { choose(3); });
-}
-
 void App::settings(float trim) {
     const float width = right - left;
     auto separator    = [&] {
@@ -1037,29 +998,13 @@ void App::render(float width, float height) {
                            pw - 64, 13, true),
                        p.text, 13, true);
             scene.icon(px + pw - 22, 28, CUI_ICON_CHEVRON_DOWN, p.text, 14);
-            hit(px, 18, pw, 34, [this, px] {
-                Strings names;
-                for (auto& [key, profile] : state.profiles) {
-                    if (names.size() == 9) break;
-                    names.push_back(key);
-                }
-                names.push_back(t("Профили") + "…");
-                auto labels = names;
-                for (auto& label : labels) label = profileTitle(label);
-                menu(px, 58, 264, labels, [this, names](int i) {
-                    if (i == int(names.size()) - 1) {
-                        nav(5);
-                        return;
-                    }
-                    if (state.active != names[i] &&
-                        (!state.dirty() || confirm(profileTitle(names[i]), t("Отменить правки?"),
-                                                   t("Выбрать профиль")))) {
-                        state.load(names[i]);
-                        state.save();
-                        nav(0);
-                    }
-                });
-            });
+            hit(
+                px, 18, pw, 34,
+                [this, px] {
+                    profileX = px;
+                    openSheet(Sheet::Profiles);
+                },
+                "choose-profile");
         }
         if (page == 0) {
             scene.box(right - 401, 16, 178, 38, dark() ? 0x292f38 : 0xe1e7ee, 8);
@@ -1086,31 +1031,21 @@ void App::render(float width, float height) {
             });
             scene.box(right - 32, 18, 1, 34, p.edge);
             scene.icon(right - 23, 28, CUI_ICON_CHEVRON_DOWN, p.text, 14);
-            hit(right - 32, 18, 32, 34, [this] {
-                menu(right - 265, 57, 265,
-                     {t("Сохранить копию профиля…"), t("Новый профиль"), t("Импорт профиля"),
-                      t("Экспорт профиля")},
-                     [this](int i) {
-                         if (i >= 2) {
-                             choose(i);
-                             return;
-                         }
-                         prompt(t(i ? "Новый профиль" : "Сохранить копию профиля…"), "",
-                                t("Сохранить профиль"), [this, i] {
-                                    require(!state.profiles.contains(input),
-                                            "Profile name already in use");
-                                    if (i && state.dirty() &&
-                                        !confirm("NInfer-all", t("Отменить правки?"),
-                                                 t("Новый профиль")))
-                                        return;
-                                    auto next = state;
-                                    if (i) next.draft = {};
-                                    next.store(input);
-                                    state = std::move(next);
-                                    nav(0);
-                                });
-                     });
-            });
+            hit(
+                right - 32, 18, 32, 34,
+                [this] {
+                    menu(right - 265, 57, 265,
+                         {t("Сохранить копию профиля…"), t("Новый профиль"), t("Импорт профиля"),
+                          t("Экспорт профиля")},
+                         [this](int i) {
+                             if (i >= 2) {
+                                 choose(i);
+                                 return;
+                             }
+                             createProfile(i == 0);
+                         });
+                },
+                "save-menu");
         } else if (!fromLibrary)
             glyphButton(
                 right - 200, 18, 200, CUI_ICON_SLIDERS_HORIZONTAL, t("К настройкам запуска"),
@@ -1145,9 +1080,6 @@ void App::render(float width, float height) {
     case 4:
         diagnostic();
         break;
-    case 5:
-        profiles();
-        break;
     case 7:
         about();
         break;
@@ -1162,7 +1094,10 @@ void App::render(float width, float height) {
     dock();
     if (sheet != Sheet::None) {
         scroll = viewScroll;
-        panel();
+        if (sheet == Sheet::Profiles)
+            profiles();
+        else
+            panel();
     }
     destination = std::clamp(destination, 0.f, max_scroll);
     if (scroll > max_scroll + .1f) {

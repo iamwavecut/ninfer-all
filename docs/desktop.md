@@ -76,7 +76,23 @@ restore the window yourself.
    A restart uses the profile from the running process, including its unsaved
    options. Edits you made after startup stay in the editor.
 
-The profile menu imports an INI or JSON launch configuration and exports INI.
+## Profiles
+
+Select the profile name above the launch settings or the catalog. Type part
+of a profile name, a model name or a file path. Press Enter to open the
+first match, or use the arrow keys to select a different row. Escape clears
+the search. Press Escape again to close the list.
+
+Select **New profile** to start with an empty configuration. If you have
+unsaved changes when you create or switch profiles, you can save the
+current profile, discard the changes or cancel. A running server keeps
+its launch settings until you restart it.
+
+Select **Save profile** or press Ctrl+S to save the current settings.
+Use the arrow next to **Save profile** to save a copy, import an INI or
+JSON launch configuration, or export INI. A copy includes the current
+edits and leaves the original profile as it was on disk.
+
 Use absolute paths. API keys and admin tokens are session values. Enter them
 again after loading a profile. They are omitted from the profile file and
 masked in the command preview. A process inspector can still see the child

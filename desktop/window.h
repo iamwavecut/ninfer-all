@@ -73,7 +73,7 @@ struct App {
                      Action callback, bool primary = false, bool flat = false);
 
 
-    enum class Sheet { None, Settings, License };
+    enum class Sheet { None, Settings, License, Profiles };
     Sheet sheet      = Sheet::None;
     float pageScroll = 0, thumbX = 0;
     int pressed = -1;
@@ -169,7 +169,21 @@ struct App {
     void copyText(const string&);
     const Args& network();
     void refreshViews(uint64_t now);
+
+    struct ProfileChoice {
+        string key, title, model;
+    };
+
+    std::vector<ProfileChoice> matches;
+    float profileX    = 0;
+    int profileCursor = -1;
+    void filterProfiles();
+    bool profileKey(SDL_Keycode key);
     void profiles();
+    void createProfile(bool copy);
+    void selectProfile(const string& name, bool create = false);
+    enum class DraftChoice { Cancel, Save, Discard };
+    DraftChoice draftChoice();
     void about();
     void options();
     void row(const Option& option, bool first = false, bool last = false);

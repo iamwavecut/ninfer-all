@@ -98,6 +98,7 @@ struct Profile {
     Strings argv(const Catalog& schema, bool masked = false) const;
     void import(const Catalog&, const fs::path&);
     void export_to(const Catalog&, const fs::path&) const;
+    Profile saved() const;
     int lanes() const;
     void replaceModel(string file);
     std::vector<Binding> bindings(const Catalog&, const fs::path& dir) const;
@@ -125,13 +126,9 @@ struct State {
     Args unorganized(const Catalog&) const;
     void store(const string& name);
     void load(const string& name);
+    void activate(const string& name, bool savePrevious, bool create);
 
-    bool dirty() const {
-        auto copy = draft;
-        copy.values.erase("api-key");
-        copy.values.erase("admin-token");
-        return copy != profiles.at(active);
-    }
+    bool dirty() const { return draft.saved() != profiles.at(active); }
 };
 
 string routeUrl(const string& pattern, const string& id);
