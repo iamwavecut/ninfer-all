@@ -36,6 +36,7 @@
 #include "ninfer/observability/execution.h"
 #include "ninfer/request.h"
 #include "runtime/engine/diagnostics.h"
+#include "runtime/contract/session_digest.h"
 #include "runtime/prefix_cache/cost.h"
 #include "runtime/prefix_cache/prefix_tree.h"
 #include "runtime/prefix_cache/retention.h"
@@ -81,22 +82,6 @@ struct ContextMediaMark {
     friend bool operator==(const ContextMediaMark&, const ContextMediaMark&) = default;
 };
 static_assert(sizeof(ContextMediaMark) == 16);
-
-// Session digests (SlotState): FNV-1a 64 over the little-endian token id bytes, as 16 lowercase
-// hex characters, the Qwen3.5 Program's digest of its token ledger.
-[[nodiscard]] inline std::string session_digest(std::span<const TokenId> tokens) {
-    std::uint64_t hash = 1469598103934665603ULL;
-    for (const TokenId token : tokens) {
-        const auto value = static_cast<std::uint32_t>(token);
-        for (int shift = 0; shift < 32; shift += 8) {
-            hash ^= static_cast<std::uint8_t>(value >> shift);
-            hash *= 1099511628211ULL;
-        }
-    }
-    char text[17];
-    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
-    return text;
-}
 
 // The checkpoint of a prompt's last messages: a later prompt that shares a long span with this
 // one but goes on in other words (a document followed by another question, in the same message or

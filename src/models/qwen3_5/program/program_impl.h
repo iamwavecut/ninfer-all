@@ -2,6 +2,7 @@
 #include "runtime/contract/grammar_masks.h"
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/contract/mtp_adaptive.h"
+#include "runtime/prefix_cache/session.h"
 #include "models/qwen3_5/program/internal.h"
 
 #include "core/arena.h"
@@ -733,11 +734,6 @@ struct RequestControl {
     }
 };
 
-// FNV-1a 64 over the token ids of a ledger prefix, as 16 lowercase hex characters. Session and
-// checkpoint digests both use it, so a checkpoint digest equals the session digest of the same
-// prefix.
-[[nodiscard]] std::string ledger_prefix_digest(std::span<const TokenId> tokens);
-
 class ProgramImpl {
 public:
     struct PressureRecoveryScratch {
@@ -936,6 +932,7 @@ public:
                                                                const RequestBasePlan& base);
     // Device pages a prefetch could fill now: free ones and host-backed cached ones.
     [[nodiscard]] std::uint32_t hybrid_prefetch_room() const noexcept;
+    [[nodiscard]] SlotState hybrid_slot_state(std::uint32_t lane) const;
     [[nodiscard]] HybridPrefixCacheStats hybrid_stats() const noexcept;
     // Installs the Engine's calibrated machine model for hybrid admission and eviction.
     void set_hybrid_cost(const runtime::prefix_cache::CacheCostModel& cost);
@@ -1537,6 +1534,7 @@ private:
     // Hybrid prefix cache (null in Legacy mode).
     std::unique_ptr<HybridPrefixCache> hybrid_;
     std::array<HybridLaneState, kMaximumConcurrency> hybrid_lanes_;
+    std::array<runtime::prefix_cache::Session, kMaximumConcurrency> hybrid_sessions_;
     runtime::prefix_cache::CacheCostModel hybrid_cost_;
     double hybrid_coalesce_wait_seconds_ = 0.0;
     // The driver had no memory for a restore from the Host tier (HostCopyRefused): until then,

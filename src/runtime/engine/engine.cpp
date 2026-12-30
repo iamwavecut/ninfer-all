@@ -2016,11 +2016,6 @@ public:
         return **generation;
     }
 
-    [[nodiscard]] const GenerationCore* legacy_generation_core() const noexcept {
-        const auto* generation = std::get_if<std::unique_ptr<GenerationCore>>(&core);
-        return generation == nullptr ? nullptr : generation->get();
-    }
-
     // The model's frontend and prompt capacity, whichever family it is.
     [[nodiscard]] const models::qwen3_5::Frontend& frontend() const {
         return gemma      ? gemma->frontend
@@ -2824,9 +2819,13 @@ std::vector<SlotState> Engine::slot_states() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     std::vector<SlotState> states;
     if (impl_->with_own_core([&](auto& core) { states = core.slot_states(); })) { return states; }
-    // A Hybrid context cache or a scoring Engine has no catalog cells to list.
-    const auto* generation = impl_->legacy_generation_core();
-    return generation != nullptr ? generation->slot_states() : std::vector<SlotState>{};
+    if (const auto* catalog = std::get_if<std::unique_ptr<Impl::GenerationCore>>(&impl_->core)) {
+        return (*catalog)->slot_states();
+    }
+    if (const auto* hybrid = std::get_if<std::unique_ptr<Impl::HybridGenerationCore>>(&impl_->core)) {
+        return (*hybrid)->slot_states();
+    }
+    return {};
 }
 
 MediaCacheSummary Engine::media_cache_summary() const {

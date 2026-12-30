@@ -6,6 +6,7 @@
 #include "core/host_kv_arena.h"
 #include "core/snapshot_file.h"
 #include "models/load_options.h"
+#include "runtime/contract/session_digest.h"
 
 #include <cuda_runtime_api.h>
 
@@ -343,22 +344,6 @@ std::size_t retained_depth(const SequenceState& sequence) noexcept {
 
 } // namespace
 
-std::string ledger_prefix_digest(std::span<const TokenId> tokens) {
-    // FNV-1a 64 over the little-endian token id bytes. Deterministic across processes on one
-    // byte order, which snapshot compatibility already requires.
-    std::uint64_t hash = 1469598103934665603ULL;
-    for (const TokenId token : tokens) {
-        const auto value = static_cast<std::uint32_t>(token);
-        for (int shift = 0; shift < 32; shift += 8) {
-            hash ^= static_cast<std::uint8_t>(value >> shift);
-            hash *= 1099511628211ULL;
-        }
-    }
-    char text[17];
-    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(hash));
-    return text;
-}
-
 std::uint32_t
 ProgramImpl::continuation_depth(const ContinuationHandle& continuation) const noexcept {
     if (!valid_continuation(continuation)) { return 0; }
@@ -369,7 +354,7 @@ ProgramImpl::continuation_depth(const ContinuationHandle& continuation) const no
 std::string ProgramImpl::continuation_digest(const ContinuationHandle& continuation) const {
     if (!valid_continuation(continuation)) { return {}; }
     const SequenceState& sequence = continuation_states[ContractAccess::index(continuation)];
-    return ledger_prefix_digest(
+    return runtime::session_digest(
         std::span<const TokenId>(sequence.ledger.data(), retained_depth(sequence)));
 }
 
@@ -399,8 +384,8 @@ ProgramImpl::continuation_checkpoints(const ContinuationHandle& continuation) co
         if (frontier == 0 || frontier > depth) { continue; }
         out.push_back(SlotCheckpoint{
             .frontier       = frontier,
-            .session_digest = ledger_prefix_digest(std::span<const TokenId>(sequence.ledger.data(),
-                                                                      frontier)),
+            .session_digest = runtime::session_digest(
+                std::span<const TokenId>(sequence.ledger.data(), frontier)),
         });
     }
     return out;
@@ -559,7 +544,7 @@ SessionSnapshot ProgramImpl::save_continuation(const ContinuationHandle& continu
 
     SessionSnapshot snapshot;
     snapshot.tokens         = session.tokens;
-    snapshot.session_digest = ledger_prefix_digest(ledger);
+    snapshot.session_digest = runtime::session_digest(ledger);
     std::vector<std::uint8_t> metadata;
     SnapshotWriter writer(metadata);
     writer.bytes(kSessionSnapshotMagic, sizeof(kSessionSnapshotMagic));

@@ -1303,6 +1303,7 @@ public:
                                                                const RequestBasePlan& base);
     // Device pages a prefetch could fill now: free ones and host-backed cached ones.
     [[nodiscard]] std::uint32_t hybrid_prefetch_room() const noexcept;
+    [[nodiscard]] SlotState hybrid_slot_state(std::uint32_t lane) const;
     [[nodiscard]] HybridPrefixCacheStats hybrid_stats() const noexcept;
     // The tensor-parallel exchange's routes (TensorParallelExchange::describe); empty without
     // tensor parallelism.
