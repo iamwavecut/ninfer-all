@@ -1065,18 +1065,6 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                     : 0U;
             options.context_cache =
                 resolve_auto_host_cache_now(options.context_cache, media_bytes, device);
-            // The checkpoint catalog sizes its Host pools from a nonzero budget; a host with no
-            // memory to spare has none.
-            if (options.context_cache.mode == ContextCacheMode::Legacy &&
-                options.context_cache.host_cache_budget_bytes == 0U) {
-                options.context_cache.host_cache_budget_bytes.reset();
-                if (!options.context_cache.max_long_anchors_per_continuation) {
-                    options.context_cache.max_long_anchors_per_continuation =
-                        ContextCacheOptions::kDefaultLongAnchors;
-                }
-                options.context_cache.host_state_slots       = 0;
-                options.context_cache.host_kv_capacity_bytes = 0;
-            }
         }
         StartupPhaseScope frontend(options.startup_observer, StartupPhase::FrontendInitialize);
         instance = std::make_unique<ModelInstance>(std::move(model), options);

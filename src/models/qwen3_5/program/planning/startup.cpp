@@ -2167,6 +2167,14 @@ void resolve_host_cache_budget(ContextCacheOptions& cache, std::uint32_t private
     const std::uint64_t budget     = *cache.host_cache_budget_bytes;
     const auto configured = cache.max_long_anchors_per_continuation.value_or(
         ContextCacheOptions::kDefaultLongAnchors);
+    if (budget == 0) {
+        // Device-only retention has no inventory to back on the host. A disk
+        // or slot transfer can still stage data independently of this pool.
+        cache.max_long_anchors_per_continuation = configured;
+        cache.host_state_slots                  = 0;
+        cache.host_kv_capacity_bytes            = 0;
+        return;
+    }
     // The budget is the ceiling for the whole retention tier, so it decides the anchor count only
     // within the inventory it must already hold: every private owner keeps its endpoint, its
     // rewrite checkpoint and up to A long anchors.
