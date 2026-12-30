@@ -1430,6 +1430,15 @@ void exerciseDownloads(const fs::path& dir, const string& base) {
         broken["assets"].erase(1);
         ServerPackage::select(broken, target);
     });
+    expectFailure(TransferError::Metadata,
+                  [&] { downloadCached("", root, "bad digest", 3, failed); });
+#ifndef _WIN32
+    fs::create_symlink("missing.part", first);
+    expectFailure(TransferError::LocalFile,
+                  [&] { ServerPackage::select(release, target).space(root); });
+    require(fs::is_symlink(first), "Preview changed a partial file");
+    fs::remove(first);
+#endif
     const auto fresh = ServerPackage::select(release, target).space(root / "not created");
     require(fresh.download == 6 && fresh.required == 18 && fresh.available &&
                 !fs::exists(root / "not created"),
@@ -2940,8 +2949,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                             get(app.state.draft.values, "config") == utf8(ini),
                         "Manual config path");
                 app.state.draft = initial.draft;
-                app.prompt(app.t("Перенести сервер"), utf8(package), app.t("Перенести сервер"),
-                           [] {});
+                app.prompt("Перенести сервер", utf8(package), "Перенести сервер", [] {});
                 failedPicker(4);
                 require(app.field.text() == utf8(package), "Browse lost the move destination");
                 app.event(esc);
@@ -3403,7 +3411,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 require(!app.field.composing() && app.field.text() == "Qwen3.8 27B · Сценарии 東京",
                         "IME commit did not replace the selection exactly once");
                 key(SDLK_ESCAPE);
-                app.prompt(app.t("Файл модели"), "", app.t("Выбрать модель"), [] {});
+                app.prompt("Файл модели", "", "Выбрать модель", [] {});
                 type("/mnt/Архив/Модели/Qwen3.8/Локальные эксперименты/Конфигурации/вариант "
                      "12/модель-27B.ninfer");
                 shot("input-long");
@@ -4410,7 +4418,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         const auto detail =
                             wrapText(clock.details.at(app.language), 684, 14, false);
                         const auto original = wrapText(clock.help, 684, 14, false);
-                        const auto source   = app.t("Справка сервера на английском");
+                        const auto source   = app.t("Оригинал на английском");
                         const auto back     = app.t("К описанию параметра");
                         require(app.sheet == App::Sheet::Reference &&
                                     app.referenceLines == detail &&
@@ -4419,13 +4427,13 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                                 "Missing localized flag help");
                         click(source);
                         require(app.referenceLines == original && shown(back) &&
-                                    std::any_of(app.scene.strings.begin(), app.scene.strings.end(),
-                                                [&](const auto& line) {
-                                                    return line.starts_with(
-                                                               "--gpu-clock-floor   ·   English") &&
-                                                           line.find(app.t("По умолчанию")) !=
-                                                               string::npos;
-                                                }),
+                                    std::any_of(
+                                        app.scene.strings.begin(), app.scene.strings.end(),
+                                        [&](const auto& line) {
+                                            return line.starts_with("--gpu-clock-floor   ·   " +
+                                                                    source) &&
+                                                   line.find(app.t("По умолчанию")) != string::npos;
+                                        }),
                                 "Missing original reference");
                         click(back);
                         require(app.referenceLines == detail && shown(source),
@@ -4576,6 +4584,31 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         app.theme();
                         app.render(1280, 864);
                         click(source);
+                        require(app.referenceOriginal, "Cannot open the original from the editor");
+                        app.state.language = string(lang) == "ru" ? "ja" : "ru";
+                        app.theme();
+                        app.render(1020, 660);
+                        require(!app.referenceOriginal &&
+                                    app.referenceLines ==
+                                        wrapText(clock.details.at(app.language), 684, 14, false) &&
+                                    shown(app.referenceLines.front()),
+                                "The English original survived a change of language");
+                        if (string(lang) == "en") shot("reference-language-switch-ru");
+                        key(SDLK_ESCAPE);
+                        app.render(1020, 660);
+                        require(shown(clock.titles.at(app.language)) &&
+                                    shown(app.t("Применить значение")) &&
+                                    app.field.text() == "1730",
+                                "Editor labels or draft lost on a language change");
+                        if (string(lang) == "en") shot("editor-language-switch-ru");
+                        app.render(1280, 864);
+                        click(app.t("Документация"));
+                        require(app.sheet == App::Sheet::Reference,
+                                "Cannot reopen documentation after switching languages");
+                        app.state.language = lang;
+                        app.theme();
+                        app.render(1280, 864);
+                        click(source);
                         key(SDLK_ESCAPE);
                         require(app.field.text() == "1730" && app.editKey == "gpu-clock-floor" &&
                                     SDL_TextInputActive(window),
@@ -4699,7 +4732,9 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     app.query = "порт метрик";
                     app.render(1280, 864);
                     click("stats-port");
-                    require(app.editKey == "stats-port" && app.modal == "Порт метрик",
+                    require(app.editKey == "stats-port" &&
+                                std::find(app.scene.strings.begin(), app.scene.strings.end(),
+                                          "Порт метрик") != app.scene.strings.end(),
                             "Option editor lost its title");
                     shot("option-editor");
                     key(SDLK_ESCAPE);

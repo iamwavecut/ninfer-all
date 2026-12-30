@@ -124,7 +124,10 @@ int languageIndex(const string& code) {
 void App::theme() {
     const int previous = language;
     language           = languageIndex(interfaceLanguage());
-    if (sheet == Sheet::Reference && previous != language) layoutReference();
+    if (sheet == Sheet::Reference && previous != language) {
+        referenceOriginal = false;
+        layoutReference();
+    }
     auto style = system;
     if (state.neutral && !style.contrast) style.accent = dark() ? 0xb9c3cf : 0x455362;
     p.apply(dark(), style);
@@ -522,8 +525,9 @@ void App::prompt(string title, string value, string label, Action apply, Strings
     submit     = std::move(apply);
     editKey.clear();
     rejectedValue.clear();
-    editWarning.clear();
-    inputHint.clear();
+    editWarning.reset();
+    inputFamily.clear();
+    inputHint = {};
     inputDetail.clear();
     inputError = {};
     focus = -1;
@@ -552,7 +556,7 @@ App::ReferenceFacts App::referenceFacts() {
         rows.push_back(part);
     };
     facts.defaults.push_back("--" + key);
-    if (referenceOriginal) append(facts.defaults, "English");
+    if (referenceOriginal) append(facts.defaults, t("Оригинал на английском"));
     append(facts.defaults, t("По умолчанию") + "   " + optionText(option, base, formats));
     if (numeric) append(facts.defaults, optionLimits(option, formats));
 
@@ -757,8 +761,7 @@ void App::panel() {
             },
             false, true);
     else if (reference) {
-        auto label =
-            t(referenceOriginal ? "К описанию параметра" : "Справка сервера на английском");
+        auto label = t(referenceOriginal ? "К описанию параметра" : "Оригинал на английском");
         button(
             left - 8, fy, textWidth(label, 13, true) + 16, label,
             [this] {
@@ -795,7 +798,7 @@ void App::dialog(const Display* display) {
     }
     const float limitWidth = textWidth(limits, 13, true) + 4;
     const bool stacked = !limits.empty() && textWidth(detail, 13, true) + 20 + limitWidth > space;
-    const float hintHeight = editKey.empty() && inputHint.empty() ? 0 : stacked ? 99 : 78;
+    const float hintHeight = editKey.empty() && !inputHint ? 0 : stacked ? 99 : 78;
     float height = std::min(baseHeight + rows * 39 + hintHeight, h - 24), pos = (h - height) / 2;
     auto elapsed = SDL_GetTicks() - transition;
     if (elapsed < 160 && system.motion) {
@@ -804,23 +807,25 @@ void App::dialog(const Display* display) {
     }
     for (auto& item : scene.items) item.color = mix(item.color, 0x040608, dark() ? 46 : 24);
     raised(x, pos, width, height, p.panel, 12);
+    auto title = editKey.empty() ? t(modal) : catalog.options.at(editKey).titles.at(language);
+    if (!inputFamily.empty()) title += "   ·   " + componentTitle(inputFamily);
     auto titleWidth = width - 48;
     if (!editKey.empty() && !secret(editKey)) {
         const auto flag      = "--" + editKey;
         const auto remaining = titleWidth - textWidth(flag, 12) - 16;
-        if (remaining >= textWidth(modal, 18, true)) {
+        if (remaining >= textWidth(title, 18, true)) {
             titleWidth = remaining;
             scene.endText(x + 24 + remaining, x + width - 24, pos + 27, flag, p.muted, 12);
         }
     }
-    const auto size = !editKey.empty() && textWidth(modal, 20, true) > titleWidth ? 18 : 20;
-    scene.text(x + 24, pos + 21, titleWidth, modal, p.text, size, true);
+    const auto size = !editKey.empty() && textWidth(title, 20, true) > titleWidth ? 18 : 20;
+    scene.text(x + 24, pos + 21, titleWidth, title, p.text, size, true);
     float lineY = pos + 60;
     // SDL can deliver a text change and Enter before another frame is drawn.
     // Use the current value for both the visual state and the action.
     auto optionError = [this]() -> string {
         if (editKey.empty()) return inputError ? inputError() : string{};
-        if (!editWarning.empty() && field.text() == rejectedValue) return editWarning;
+        if (editWarning && field.text() == rejectedValue) return listenMessage(*editWarning);
         if (field.text().empty()) return {};
         const auto& opt  = catalog.options.at(editKey);
         const auto& info = modelInfo();
@@ -859,7 +864,7 @@ void App::dialog(const Display* display) {
             secret(editKey)
                 ? t("Только для этого сеанса. Введите напрямую или вставьте текст. IME отключён.")
             : !errorText.empty() ? errorText
-            : !inputHint.empty() ? inputHint
+            : inputHint          ? inputHint()
                                  : catalog.options.at(editKey).hint.at(language);
         auto lines = wrapText(hint, space, 13, false, 3);
         for (size_t i = 0; i < std::min<size_t>(2, lines.size()); ++i) {
@@ -877,7 +882,7 @@ void App::dialog(const Display* display) {
         lineY += 51;
         showDestination(x + 24, lineY + (manualPath >= 0 ? 91 : 61), space);
     }
-    const bool folder = installPrompt || modal == t("Перенести сервер");
+    const bool folder = installPrompt || modal == "Перенести сервер";
     const bool browse = folder && manualPath < 0;
     const auto iw     = width - 48 - (browse ? 117 : 0);
     if (manualPath >= 0) {
@@ -942,7 +947,7 @@ void App::dialog(const Display* display) {
         button(
             x + 152, pos + height - 56, 153, t("Документация"), [this] { openReference(editKey); },
             false, true);
-    string actionText = submitText;
+    string actionText = t(submitText);
     if (installPrompt && destinationReady() && destinationInfo.disk &&
         destinationInfo.disk->download)
         actionText = t(version.empty() ? "Скачать и установить" : "Загрузить обновление");
@@ -1026,10 +1031,10 @@ void App::event(const SDL_Event& e) {
                                 : kind == 7 ? "Рабочая папка"
                                 : kind == 8 ? "Файлы настроек"
                                             : "Локальный файл";
-            prompt(t(title), {},
-                   t(kind == 0   ? "Выбрать модель"
-                     : kind == 8 ? "Добавить файл"
-                                 : "Продолжить"),
+            prompt(title, {},
+                   kind == 0   ? "Выбрать модель"
+                   : kind == 8 ? "Добавить файл"
+                               : "Продолжить",
                    {});
             manualPath = kind;
         }

@@ -5,6 +5,7 @@
 #include <memory>
 #include <cmath>
 #include <exception>
+#include <string_view>
 #include <utility>
 
 namespace desktop {
@@ -88,10 +89,18 @@ struct WindowFrames {
     }
 };
 
+fs::path dataFolder(const string& directory) {
+    if (!directory.empty()) return fs::absolute(path(directory));
+    std::unique_ptr<char, decltype(&SDL_free)> pref(SDL_GetPrefPath("WaveCut", "NInfer-all"),
+                                                    SDL_free);
+    if (!pref) throw StartupError(StartupError::Folder);
+    return path(pref.get());
+}
+
 int run(int argc, char** argv) {
-    bool cpu = false;
-    string pictures, language, theme, child;
-    fs::path home;
+    bool cpu = false, help = false, version = false;
+    string pictures, language, theme, child, directory;
+    std::optional<string> invalid;
     for (int i = 1; i < argc; i++) {
         string arg = argv[i];
         if (i == 1 && arg == "--desktop-child" && i + 1 < argc) {
@@ -100,28 +109,69 @@ int run(int argc, char** argv) {
                     "Launcher version mismatch");
         } else if (arg == "--cpu")
             cpu = true;
-        else if (arg == "--capture" && i + 1 < argc)
-            pictures = argv[++i];
-        else if (arg == "--data-dir" && i + 1 < argc)
-            home = fs::absolute(path(argv[++i]));
-        else if (arg == "--language" && i + 1 < argc)
-            language = argv[++i];
-        else if (arg == "--theme" && i + 1 < argc)
-            theme = argv[++i];
-        else if (arg == "--help" || arg == "-h") {
-            std::cout << "NInfer-all desktop " << DESKTOP_VERSION << "\n"
-                      << "  --data-dir DIR    Store profiles and downloads here\n"
-                      << "  --language CODE   system, ru, en, de, es, fr, pt, zh or ja\n"
-                      << "  --theme NAME      system, dark or light\n"
-                      << "  --capture DIR     Exercise and capture the window, then exit\n"
-                      << "  --cpu             Use software drawing for diagnostics\n";
-            return 0;
-        } else if (arg == "--version") {
-            std::cout << "NInfer-all " << DESKTOP_VERSION << "\n";
-            return 0;
-        } else
-            throw std::invalid_argument("Unknown or incomplete option: " + arg);
+        else if (arg == "--help" || arg == "-h")
+            help = true;
+        else if (arg == "--version")
+            version = true;
+        else {
+            auto* value                 = arg == "--capture"    ? &pictures
+                                          : arg == "--data-dir" ? &directory
+                                          : arg == "--language" ? &language
+                                          : arg == "--theme"    ? &theme
+                                                                : nullptr;
+            const std::string_view next = i + 1 < argc ? argv[i + 1] : "";
+            if (value && !next.empty() && !next.starts_with("--") && next != "-h")
+                *value = argv[++i];
+            else if (!invalid)
+                invalid = arg;
+        }
     }
+
+    // Help and argument errors must also work without a display or a data directory.
+    auto languageId = [&language, &directory] {
+        auto code = language;
+        if (code.empty()) {
+            try {
+                code = State(dataFolder(directory)).language;
+            } catch (const std::exception&) {
+                // A settings or directory error must not prevent access to help.
+            }
+        }
+        return languageIndex(code.empty() || code == "system" ? preferred_language() : code);
+    };
+    if (invalid || help) {
+        const Catalog catalog;
+        const int id = languageId();
+        auto t       = [&](const string& key) { return translate(catalog, id, key); };
+        if (invalid) {
+            std::cerr << "NInfer-all: " << t("Неизвестный параметр или пропущено значение") << "  "
+                      << *invalid << "\n";
+            return 1;
+        }
+        auto option = [&](const string& syntax, const string& description) {
+            std::cout << "  " << syntax << "\n      " << t(description) << "\n";
+        };
+        std::cout << "NInfer-all " << DESKTOP_VERSION << "\n";
+        option("--data-dir <" + t("Папка") + ">", "Папка для профилей и загрузок");
+        option("--language system|ru|en|de|es|fr|pt|zh|ja",
+               "Язык интерфейса и справки. Для языка системы укажите system.");
+        option("--theme system|dark|light", "Тема окна. Для темы системы укажите system.");
+        option("--capture <" + t("Папка") + ">",
+               "Проверить окно, сохранить снимки в указанной папке и выйти.");
+        option("--cpu", "Использовать программную отрисовку для диагностики.");
+        option("--version", "Показать версию приложения и выйти.");
+        option("--help, -h", "Показать эту справку и выйти.");
+        return 0;
+    }
+    if (version) {
+        std::cout << "NInfer-all " << DESKTOP_VERSION << "\n";
+        return 0;
+    }
+    fs::path home;
+    auto videoError = [&](const string& key) {
+        const string detail = SDL_GetError();
+        return std::runtime_error(translate(Catalog{}, languageId(), key) + " " + detail);
+    };
     SDL_SetAppMetadata("NInfer-all", DESKTOP_VERSION, "org.ninfer.all");
     SDL_SetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0");
     // Draw preedit in the field and leave the candidate window to the OS.
@@ -129,12 +179,11 @@ int run(int argc, char** argv) {
     SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
     if (!pictures.empty()) SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
     Host host;
-    if (!SDL_Init(SDL_INIT_VIDEO))
-        throw std::runtime_error(string("Cannot open a graphical session: ") + SDL_GetError());
+    if (!SDL_Init(SDL_INIT_VIDEO)) throw videoError("Не удалось открыть графическую сессию.");
     auto* window = host.window =
         SDL_CreateWindow("NInfer-all", 1280, 864,
                          SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN);
-    if (!window) throw std::runtime_error(SDL_GetError());
+    if (!window) throw videoError("Не удалось создать окно приложения.");
     SDL_SetWindowMinimumSize(window, 1020, 660);
     SDL_Rect bounds;
     if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window), &bounds))
@@ -142,12 +191,7 @@ int run(int argc, char** argv) {
     bool restored = false;
     std::unique_ptr<App> application;
     try {
-        if (home.empty()) {
-            auto* pref = SDL_GetPrefPath("WaveCut", "NInfer-all");
-            if (!pref) throw StartupError(StartupError::Folder);
-            home = path(pref);
-            SDL_free(pref);
-        }
+        home = dataFolder(directory);
         std::optional<DataLock> starting;
         if (pictures.empty() && child.empty() && DesktopBuild::local().enabled()) {
             starting.emplace(home / "launcher");

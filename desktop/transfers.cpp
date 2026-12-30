@@ -1118,10 +1118,10 @@ void App::manage() {
     heading("Сервер");
     const auto width         = right - left;
     const auto tag           = release ? release->tag : "";
-    const auto label         = t(version.empty() ? "Установить сервер" : "Обновить сервер");
+    const auto label         = version.empty() ? "Установить сервер" : "Обновить сервер";
     const bool offerDownload = !tag.empty() && (version.empty() || releaseTag(version).empty() ||
                                                 newerRelease(version, tag));
-    const auto action        = !offerDownload ? t("Проверить обновления") : label;
+    const auto action        = t(!offerDownload ? "Проверить обновления" : label);
     const auto bw            = std::clamp(textWidth(action, 13, true) + 60, 184.f, width * .45f);
     CheckTitle name{version.empty() ? t("Сервер не настроен") : version, checkLabel(serverCheck),
                     width - bw - 116, 16, width - checkActionWidth - 78};

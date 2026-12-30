@@ -39,7 +39,7 @@ void App::selectProfile(const string& name, bool create) {
 
 void App::createProfile(bool copy) {
     if (sheet == Sheet::Profiles) openSheet(Sheet::None);
-    prompt(t(copy ? "Сохранить копию профиля…" : "Новый профиль"), "", t("Сохранить профиль"),
+    prompt(copy ? "Сохранить копию профиля…" : "Новый профиль", "", "Сохранить профиль",
            [this, copy] {
                require(field.text().find_first_not_of(" \t\r\n") != string::npos &&
                            field.text().find_first_of("\r\n") == string::npos,

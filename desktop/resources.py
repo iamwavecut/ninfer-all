@@ -90,6 +90,19 @@ def translations(key, row):
     return row
 
 
+# Names and command syntax can be identical. Help paragraphs must be translations.
+def guidance(key, row, original):
+    text = translations(key, row)
+    english = {" ".join(s.split()) for s in (text[1], original)}
+    for index, value in enumerate(text):
+        if index != 1 and " ".join(value.split()) in english:
+            raise ValueError(f"English help for {key} in language slot {index}")
+    return text
+
+
+for label in resources["labels"]:
+    translations(label, label)
+
 # Protocol and product names do not change with the interface language.
 route_names = {"OpenAI", "Anthropic", "System One", "LoRA", "Prometheus", "llama.cpp", "MCP"}
 for route in resources["routes"]:
@@ -150,11 +163,12 @@ if options.keys() != values["hints"].keys():
 # Related settings can share a guide. Each option still has its own short hint.
 details = {}
 for group, row in values["details"].items():
-    translated = translations(group, row)
     for key in group.split():
+        if key not in options:
+            raise ValueError(f"Unknown option in desktop help: {key}")
         if key in details:
             raise ValueError(f"Duplicate option details for {key}")
-        details[key] = translated
+        details[key] = guidance(key, row, options[key][3])
 if details.keys() != options.keys():
     raise ValueError(f"Check desktop option details for {sorted(options.keys() ^ details.keys())}")
 for keys in (descriptions, literals, suffix):
@@ -196,7 +210,7 @@ for key, option in options.items():
 
     option[2] = base
     title = translations(key, values["defaults"][label]) if label else []
-    hint = translations(key, values["hints"][key])
+    hint = guidance(key, values["hints"][key], option[3])
     option.extend([translations(key, names[key]), choices, title, hint, details[key]])
 payload = json.dumps(resources, ensure_ascii=False, separators=(",", ":"))
 print(f"{len(options)} server options, {len(resources['catalog']['published'])} models")

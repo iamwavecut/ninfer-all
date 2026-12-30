@@ -86,7 +86,7 @@ void App::nav(int next) {
 }
 
 void App::search(const string& title) {
-    prompt(title, query, t("Найти"), [this] {
+    prompt(title, query, "Найти", [this] {
         query  = field.text();
         scroll = destination = 0;
     });
@@ -209,7 +209,7 @@ void App::editor(const string& key) {
         v = base;
     editFormats = formats;
     prompt(
-        o.titles.at(language), editFormats.display(o, v, true), t("Применить значение"),
+        key, editFormats.display(o, v, true), "Применить значение",
         [this, key] {
             Profile next = state.draft;
             if (secret(key) && field.text().empty()) return;
@@ -224,8 +224,10 @@ void App::editor(const string& key) {
         choices, secret(key));
     editKey = key;
     if (key == "control-vector-layer-range")
-        inputHint = t("Введите два номера через пробел, например 2 8. Диапазон включает оба слоя и "
-                      "действует на все векторы.");
+        inputHint = [this] {
+            return t("Введите два номера через пробел, например 2 8. Диапазон включает оба слоя и "
+                     "действует на все векторы.");
+        };
 }
 
 void App::row(const Option& o, bool first, bool last) {
@@ -612,9 +614,7 @@ void App::options(const Display* display) {
     scene.text(left + 37, top + 9, right - left - 293,
                query.empty() ? t("Поиск параметров") + "   ·   --kv-capacity" : query, p.muted, 14);
     scene.text(right - 223, top + 10, 45, std::to_string(catalog.options.size()), p.muted, 12);
-    hit(
-        left, top, right - left - 177, 36, [this] { search(t("Поиск параметров")); },
-        "option-search");
+    hit(left, top, right - left - 177, 36, [this] { search("Поиск параметров"); }, "option-search");
     glyphButton(right - 165, top, 165, CUI_ICON_PACKAGE, t("Компоненты"), [this] { nav(8); });
     top += 51;
     if (group.empty()) group = categories.front().first;
@@ -797,7 +797,7 @@ void App::settings(float trim) {
             [this] { nav(3); }, false, true);
     else
         glyphButton(left + 247, y, width - 247, CUI_ICON_MOVE, t("Перенести сервер…"), [this] {
-            prompt(t("Перенести сервер"), "", t("Перенести сервер"),
+            prompt("Перенести сервер", "", "Перенести сервер",
                    [this] { install(path(field.text()), true); });
         });
     y += 36;
@@ -1015,7 +1015,7 @@ void App::requestStart() {
         if (error.code == ListenError::SamePort && !state.draft.values.contains(error.key))
             field.reset("");
         rejectedValue = field.text();
-        editWarning   = listenMessage(error.code);
+        editWarning   = error.code;
     }
 }
 
@@ -1113,7 +1113,7 @@ void App::dock() {
                     [this] { diagnosticsTab(Tab::Monitor); });
     if (wide)
         glyphButton(commandLeft, base + 16, 181, CUI_ICON_TERMINAL, t("Команда запуска"), [this] {
-            prompt(t("Команда запуска"), commandPreview(state, catalog), t("Копировать"), [this] {
+            prompt("Команда запуска", commandPreview(state, catalog), "Копировать", [this] {
                 SDL_SetClipboardText(field.text().c_str());
                 toast(t("Скопировано"));
             });

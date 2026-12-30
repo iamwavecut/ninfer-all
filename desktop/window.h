@@ -155,9 +155,10 @@ struct App {
     void refreshLocale();
     TextField field;
     string locale, query, group, editKey, version, notice, modal;
-    string rejectedValue, editWarning;
-    string inputDetail, inputHint;
-    std::function<string()> inputError;
+    string rejectedValue;
+    std::optional<ListenError::Code> editWarning;
+    string inputDetail, inputFamily;
+    std::function<string()> inputHint, inputError;
     uint64_t noticeEnd = 0;
     bool expert = false, quit = false, dirty = true;
     int filterDiff = 0;
@@ -196,6 +197,7 @@ struct App {
     void hit(float x, float y, float width, float height, Action action, string id = {},
              TextField* selectable = nullptr);
     void toggle(float x, float y, bool on, Action action);
+    // Keep translation keys while the field is open. User text and number syntax stay as entered.
     void prompt(string title, string text, string label, Action apply, Strings items = {},
                 bool password = false);
     void editor(const string& key);

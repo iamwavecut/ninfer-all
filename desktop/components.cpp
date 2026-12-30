@@ -92,9 +92,9 @@ void App::componentEditor(Binding part, bool adding) {
             presets.push_back(editFormats.display(scaleOption, s));
     auto initial = graft ? part.alias
                          : editFormats.display(scaleOption, part.scale.empty() ? "1" : part.scale);
-    auto title   = graft ? t("Имя Graft") : t("Коэффициент") + "   ·   " + componentTitle(family);
     prompt(
-        title, initial, t(adding ? "Добавить файл" : "Применить значение"),
+        graft ? "Имя Graft" : "Коэффициент", initial,
+        adding ? "Добавить файл" : "Применить значение",
         [this, part, graft, adding]() mutable {
             if (graft)
                 part.alias = field.text();
@@ -106,10 +106,13 @@ void App::componentEditor(Binding part, bool adding) {
         },
         presets);
     inputDetail = utf8(path(part.file).filename());
-    inputHint = graft ? catalog.options.at("default-graft").hint.at(language)
-                : family == "lora" && get(draftSettings(), "lora-init-without-apply") == "on"
-                    ? catalog.options.at("lora-init-without-apply").hint.at(language)
-                    : t("При 1 используется исходная сила. При 0 файл загружается без применения.");
+    if (!graft) inputFamily = family;
+    inputHint = [this, graft, family] {
+        if (graft) return catalog.options.at("default-graft").hint.at(language);
+        if (family == "lora" && get(draftSettings(), "lora-init-without-apply") == "on")
+            return catalog.options.at("lora-init-without-apply").hint.at(language);
+        return t("При 1 используется исходная сила. При 0 файл загружается без применения.");
+    };
     inputError = [this, family, part, adding, graft]() -> string {
         const auto files = draftLaunch().bindings(catalog, state.root / "models");
         if (previewFailed || inherited(preview, family)) return t("Проверьте файл настроек");
