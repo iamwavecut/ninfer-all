@@ -23,6 +23,28 @@ float countBadge(Scene& scene, const Palette& p, const Display* display, float r
     return left;
 }
 
+// The compound sampler, individual fields and the switch can overwrite one
+// another. Only an explicit edit changes which spelling takes precedence.
+bool samplerPeers(const Profile& profile, const string& key) {
+    auto answer = [](const string& name) {
+        return name == "post-thinking" || name.starts_with("post-thinking-");
+    };
+    return answer(key) &&
+           std::any_of(profile.values.begin(), profile.values.end(),
+                       [&](const auto& pair) { return pair.first != key && answer(pair.first); });
+}
+
+void applyOption(Profile& profile, const Catalog& catalog, const string& key, string value) {
+    profile.values[key] = std::move(value);
+    if (!samplerPeers(profile, key)) return;
+    // Keep every other flag and the edited option's own repetitions in order.
+    auto entries = profile.entries(catalog);
+    profile.order.clear();
+    for (const auto& entry : entries)
+        if (entry.first != key) profile.order.push_back(entry.first);
+    profile.order.resize(entries.size(), key);
+}
+
 string commandPreview(const State& state, const Catalog& catalog) {
     auto quote = [](const string& arg) {
         string out = "'";
@@ -143,6 +165,10 @@ string App::optionLimits(const Option& o, const RegionalFormats& region, const S
     if (o.name == "lookup-draft-tokens" && info.qwen35()) return t("Недоступно");
     if (o.packageOnly()) return o.kind == "unsupported" || o.fixedChoices() ? "" : o.kind;
     if (o.fixedChoices()) return {};
+    if (o.name == "post-thinking-sampler") return t("Поля через запятую");
+    if (o.name == "batch-draft-tokens") return "0–15   ·   " + t("Пример") + " 4,2,0";
+    if (o.name == "stage-layers") return t("От 1") + "   ·   " + t("Пример") + " 16,24";
+    if (o.name == "tensor-split") return t("Пример") + " 2,1";
     auto text = draftLaunch().limits(
         o, [&](uint64_t n) { return region.number(n); }, &info,
         [&](const string& value) {
@@ -229,12 +255,14 @@ void App::editor(const string& key, bool customNumber) {
         v.clear();
     editFormats = formats;
     prompt(
-        key, editFormats.display(o, v, true), "Применить значение",
+        key, editFormats.display(o, v, true),
+        samplerPeers(state.draft, key) ? "Применить последним" : "Применить значение",
         [this, key] {
             Profile next = state.draft;
             if (secret(key) && field.text().empty()) return;
             if (field.text().empty()) return state.resetOptions({key});
-            next.values[key] = editFormats.argument(catalog.options.at(key), field.text());
+            applyOption(next, catalog, key,
+                        editFormats.argument(catalog.options.at(key), field.text()));
             if (key == "ngram-table" && !field.text().empty()) next.values.erase("no-ngram-table");
             next.argv(catalog, true);
             state.draft = std::move(next);
@@ -389,7 +417,7 @@ void App::row(const Option& o, bool first, bool last) {
         scene.endText(right - 248, right - 54, mid - 8, t("Недоступно"), p.muted, 13);
     else if (knownSwitch) {
         bool on     = value == "on";
-        auto change = [this, k, on] { state.draft.values[k] = on ? "off" : "on"; };
+        auto change = [this, k, on] { applyOption(state.draft, catalog, k, on ? "off" : "on"); };
         toggle(right - 94, mid - 12, on, change, k);
         scene.endText(right - 186, right - 106, mid - 8, t(on ? "Вкл." : "Выкл."),
                       on ? p.link : p.muted, 13);
@@ -440,8 +468,8 @@ void App::row(const Option& o, bool first, bool last) {
             const float width = v == "auto" ? firstWidth : sideWidth;
             const auto before = targets.size();
             segment(
-                bx, mid - 15, width, pretty(v), [this, k, v] { state.draft.values[k] = v; },
-                value == v);
+                bx, mid - 15, width, pretty(v),
+                [this, k, v] { applyOption(state.draft, catalog, k, v); }, value == v);
             if (targets.size() != before) {
                 auto& item     = targets.back();
                 item.id        = k + "=" + v;
@@ -517,7 +545,7 @@ void App::row(const Option& o, bool first, bool last) {
                         }
                         if (size_t(i) >= raw.size()) return state.resetOptions({k});
                         auto next = state.draft;
-                        next.values[k] = raw.at(i);
+                        applyOption(next, catalog, k, raw.at(i));
                         next.argv(catalog, true);
                         state.draft = std::move(next);
                     },

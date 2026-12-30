@@ -137,6 +137,12 @@ void TextField::restore(bool backwards) {
     positions.clear();
 }
 
+void TextField::selectBytes(size_t begin, size_t end) {
+    tracking = false;
+    move(index(begin), false);
+    move(index(end), true);
+}
+
 void TextField::selectAll() {
     tracking     = false;
     state.anchor = 0;

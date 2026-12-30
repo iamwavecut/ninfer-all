@@ -1,6 +1,7 @@
 #include "model_limits.h"
 #include "artifact/framing.h"
 #include "artifact/package.h"
+#include "product/tensor_split_options.h"
 #include <algorithm>
 #include <charconv>
 #include <fstream>
@@ -289,6 +290,14 @@ string ModelInfo::baseline(const Option& option, const Args& args) const {
 bool ModelInfo::accepts(const string& key, const string& value) const {
     if (!known()) return true;
     if (key == "max-concurrency") return value != "auto" || qwen35();
+    if (key == "tensor-split" && !value.empty() && family != DeepSeek) {
+        try {
+            return ninfer::product::parse_tensor_split(value).front() > 0;
+        } catch (const std::invalid_argument&) {
+            // Syntax errors belong to the option editor and apply to every family.
+            return true;
+        }
+    }
     if (key == "lookup-draft-tokens" && qwen35()) return value == "0";
     if (key == "vision") return value != "on" || (family != Flint && components.contains("vision"));
     if (key == "vision-residency") return value != "cpu" || qwen35() || family == Gemma;

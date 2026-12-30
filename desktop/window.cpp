@@ -1157,12 +1157,95 @@ void App::panel() {
     button(right - 104, fy, 104, t("Готово"), closePanel, true);
 }
 
+namespace {
+static constexpr struct {
+    const char* token;
+    const char* name;
+} samplerSettings[] = {{"temp", "temperature"},
+                       {"top_p", "top-p"},
+                       {"top_k", "top-k"},
+                       {"min_p", "min-p"},
+                       {"presence", "presence-penalty"},
+                       {"frequency", "frequency-penalty"}};
+
+// A later occurrence of a key wins. If any occurrence is invalid, take the
+// user to the first one that needs repair. Keep byte offsets in the original text.
+struct SamplerValue {
+    size_t begin = string::npos, end = string::npos;
+    bool invalid = false;
+};
+
+SamplerValue samplerValue(const Option& option, const string& text, const string& key) {
+    SamplerValue result;
+    const auto prefix = key + "=";
+    for (size_t start = 0; start < text.size();) {
+        const auto first = text.find_first_not_of(" \t", start);
+        if (first == string::npos) break;
+        const auto next = text.find_first_of(",\n", first);
+        if (text.compare(first, prefix.size(), prefix) == 0) {
+            const auto end = text.find_last_not_of(" \t", next - 1) + 1;
+            result         = {first + prefix.size(), end,
+                              option.compoundError(text.substr(first, end - first)) != nullptr};
+            if (result.invalid) return result;
+        }
+        if (next == string::npos) break;
+        start = next + 1;
+    }
+    return result;
+}
+} // namespace
+
+void App::samplerFields(float x, float y, float width) {
+    const auto column = (width + 8) / 3;
+    int index         = 0;
+    for (const auto& setting : samplerSettings) {
+        const auto& option = catalog.options.at(setting.name);
+        const auto& label  = option.titles.at(language);
+        const string key   = setting.token;
+        const auto left = x + index % 3 * column, top = y + index / 3 * 60, span = column - 8;
+        const auto part       = samplerValue(catalog.options.at(editKey), field.text(), key);
+        const bool present    = part.begin != string::npos;
+        const auto range      = optionLimits(option, editFormats);
+        const auto detail     = key + "   ·   " + (range.empty() ? t("Число") : range);
+        const bool hoverField = hover(left, top, span, 52);
+        scene.box(left, top, span, 52, hoverField ? p.tint : present ? p.edited : p.button, 6);
+        const int size = textWidth(label, 13, true) > span - 19 ? 12 : 13;
+        scene.text(left + 10, top + 8, span - 18, fit(label, span - 19, size, true), p.text, size,
+                   true);
+        scene.text(left + 10, top + 28, span - 35, detail, part.invalid ? p.warning : p.muted, 12);
+        const auto glyph = part.invalid ? CUI_ICON_CIRCLE_ALERT
+                           : present    ? CUI_ICON_CHECK
+                                        : CUI_ICON_PLUS;
+        scene.icon(left + span - 24, top + 28, glyph, part.invalid ? p.warning : p.link, 14);
+        hit(
+            left, top, span, 52,
+            [this, key] {
+                field.cancelComposition(window);
+                const auto& text = field.text();
+                const auto value = samplerValue(catalog.options.at(editKey), text, key);
+                if (value.begin == string::npos) {
+                    const auto end   = text.find_last_not_of(" \t");
+                    const bool comma = end != string::npos && text[end] != ',' && text[end] != '\n';
+                    field.selectBytes(text.size(), text.size());
+                    field.replace((comma ? "," : "") + key + "=");
+                } else {
+                    field.selectBytes(value.begin, value.end);
+                }
+                focus = -1;
+                field.focus(window, true);
+            },
+            "sampler-" + key);
+        ++index;
+    }
+}
+
 void App::dialog(const Display* display) {
     targets.clear();
     float width = std::min(630.f, w - 70), x = (w - width) / 2;
     const int columns = choices.size() > 24 || (inputError && choices.size() == 4) ? 4 : 3;
     int rows          = (int(choices.size()) + columns - 1) / columns;
     if (!previewPattern.empty()) rows += 2;
+    const bool sampler = editKey == "post-thinking-sampler";
     const bool folder = installPrompt || movePrompt();
     const float baseHeight =
         (manualPath >= 0 || !previewPattern.empty() ? 210.f : 180.f) + (folder ? 155.f : 0.f);
@@ -1180,7 +1263,9 @@ void App::dialog(const Display* display) {
     const float limitWidth = textWidth(limits, 13, true) + 4;
     const bool stacked = !limits.empty() && textWidth(detail, 13, true) + 20 + limitWidth > space;
     const float hintHeight = editKey.empty() && !inputHint ? 0 : stacked ? 99 : 78;
-    float height = std::min(baseHeight + rows * 39 + hintHeight, h - 24), pos = (h - height) / 2;
+    const float ordinary   = baseHeight + rows * 39 + hintHeight;
+    const bool shortcuts   = sampler && ordinary + 148 <= h;
+    float height = std::min(ordinary + (shortcuts ? 124 : 0), h - 24), pos = (h - height) / 2;
     auto elapsed = SDL_GetTicks() - transition;
     if (elapsed < 160 && system.motion) {
         pos += 12 * std::pow(1 - elapsed / 160.f, 3);
@@ -1219,6 +1304,19 @@ void App::dialog(const Display* display) {
         if (!info.accepts(editKey, value)) return t("Параметр несовместим с моделью.");
         if (opt.numeric() != Option::Numeric::Text && !draftLaunch().validNumber(opt, value, &info))
             return t("Проверьте число и допустимые пределы.");
+        if (const auto* problem = opt.compoundError(value)) {
+            if (editKey == "post-thinking-sampler") {
+                for (const auto& setting : samplerSettings) {
+                    if (!samplerValue(opt, value, setting.token).invalid) continue;
+                    const auto& spec = catalog.options.at(setting.name);
+                    auto range       = optionLimits(spec, editFormats);
+                    if (!range.empty()) range = "   ·   " + range;
+                    return spec.titles.at(language) + "   ·   " +
+                           t(spec.name == "top-k" ? "Целое число" : "Число") + range;
+                }
+            }
+            return t(problem);
+        }
         if (editKey == "control-vector-layer-range" && vectorLayers(value).empty())
             return t(
                 "Введите два номера через пробел. Первый слой от 1, последний не меньше первого.");
@@ -1277,6 +1375,7 @@ void App::dialog(const Display* display) {
     scene.box(x + 24, lineY, iw, 40, p.well, 7);
     field.draw(scene, p, window, display, x + 35, lineY + 10, iw - 22, 14, focus < 0);
     hit(x + 24, lineY, iw, 40, [this] { focus = -1; }, "text-input");
+    if (shortcuts) samplerFields(x + 24, lineY + 52, iw);
     if (!previewPattern.empty()) {
         auto url = routeUrl(previewPattern, field.text());
         if (url.empty())

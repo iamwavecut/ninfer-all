@@ -500,6 +500,28 @@ Profiles, INI exports and server arguments use ungrouped digits and a
 decimal point. Use server syntax for ports, device IDs, lists, paths
 and compound options such as `--post-thinking-sampler`.
 
+To change sampling after reasoning, open `--post-thinking-sampler`.
+Select a field, then enter its value. For example, `temp=0.7,top_k=20`
+sets the temperature and the number of candidate tokens.
+The plus sign adds a field. A check mark identifies a field with a valid value.
+Select that field to replace its value. If a field appears more than once,
+the last value applies. Select a warning to correct the first invalid value.
+An explicit zero stays in the profile. Reset removes the entire option.
+
+An INI file can also set individual fields such as \`--post-thinking-top-k\`.
+The launcher keeps their order on import. When several options control answer
+sampling, **Apply last** puts all occurrences of the edited option after
+the other options. For example, if the file sets Top K to 20, use **Apply
+last** with \`top_k=30\` to select 30.
+
+Use commas between entries in these lists.
+
+- For `--stage-layers`, enter a positive layer count for each GPU in pipeline order.
+- For `--tensor-split`, enter a positive share for each GPU in `--devices` order.
+  Only DeepSeek-V4.1 allows a zero share on the first GPU.
+- For `--batch-draft-tokens`, enter limits from 0 to 15 for batches of two, three or more requests.
+  The last limit also applies to larger batches.
+
 On Windows the launcher uses the current user's regional settings. On Linux
 it reads the session language preferences and uses the installed locales
 for numbers, dates and time. You can set `LC_NUMERIC` and `LC_TIME` separately.

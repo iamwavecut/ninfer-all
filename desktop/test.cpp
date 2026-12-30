@@ -1275,7 +1275,10 @@ void exerciseModelLimits(const fs::path& dir) {
     probe.check(profile);
     refuses("draft-tokens", "8");
     refuses("lora", "adapter.gguf");
+    require(gemma.accepts("tensor-split", "1.5,2") && !gemma.accepts("tensor-split", "0,1"),
+            "A zero first expert share is specific to DeepSeek");
     auto ds        = model("DeepseekV41");
+    require(ds.accepts("tensor-split", "0,1"), "Empty root rejected for DeepSeek");
     profile.values = {{"spec", "dspark"},
                       {"draft-tokens", "5"},
                       {"kv-dtype", "bf16"},
@@ -2022,6 +2025,14 @@ void compareProfiles(const fs::path& dir, const Catalog& catalog) {
     same("tensor-split", "1,2.50", "1.0, 2.5", "1.0,2.5");
     same("stage-layers", "02,3", " 2, 03 ", "2,03");
     same("batch-draft-tokens", "04,0", "4, 00", "4,00");
+    same("post-thinking-sampler", "temp=0.50,top_k=8", "top_k=08, temp=5e-1", "top_k=08,temp=5e-1");
+    same("post-thinking-sampler", "temp=1\ntop_p=0.5", "temp=1.0 \n top_p=0.50",
+         "temp=1.0\ntop_p=0.50");
+    const auto& sampler = catalog.options.at("post-thinking-sampler");
+    require(!sampler.equivalent("top_k=0,temp=0", "top_k=0") &&
+                !sampler.equivalent("temp=0\ntop_p=0", "top_p=0\ntemp=0") &&
+                !sampler.equivalent("temp=nan", "temp=NaN"),
+            "Sampler comparison lost an explicit override or a repeated flag");
     same("control-vector-layer-range", "2 4", "02   4", "02   4");
     require(!catalog.options.at("copies").equivalent("0;2,3", "0,2;3") &&
                 !catalog.options.at("devices").equivalent("1,2", "2,1") &&
@@ -2286,6 +2297,27 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         for (string raw : {"1.234", "12000", "1,25", "0,1,2", "d:/v1.0/model:0.9"})
             require(regional.display(opt, raw) == raw && regional.argument(opt, raw) == raw,
                     "Unexpected number conversion for --" + field);
+    }
+    for (const auto& [key, good, bad] : std::vector<std::tuple<string, string, string>>{
+             {"batch-draft-tokens", "15,0", "0,16"},
+             {"stage-layers", "1,24", "1,0"},
+             {"tensor-split", "0,1.5", "0,0"},
+             {"tensor-split", "1,2", "1,nan"},
+             {"post-thinking-sampler", "top_k=64,temp=0,top_p=1", "top_k=65"},
+             {"post-thinking-sampler", "min_p=0,presence=-1,frequency=0.2", "top_p=1.1"},
+             {"post-thinking-sampler", "top_k=0", "frequency=inf"}}) {
+        Profile p;
+        p.values[key] = good;
+        require(p.argv(catalog) == Strings{"--" + key, good}, "Changed --" + key);
+        p.values[key] = bad;
+        try {
+            p.argv(catalog);
+            throw std::logic_error("Accepted invalid --" + key);
+        } catch (const OptionError& error) {
+            require(error.key == key && error.reason &&
+                        string(error.what()).find(bad) == string::npos,
+                    "Expected a specific option error without input text for --" + key);
+        }
     }
     Profile typed;
     const auto& step = catalog.options.at("progress-anchor-tokens");
@@ -2564,6 +2596,40 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         require(combined.values == expanded.values &&
                     combined.model == utf8(folder / path("Модель 7.ninfer")),
                 "Portable flattened profile");
+        {
+            const auto file = folder / "sampling.ini";
+            atomic_write(file,
+                         "model = base.ninfer\npost-thinking-sampler = temp=0.7\n"
+                         "post-thinking-top-k = 4\npost-thinking-sampler = top_k=0,min_p=0\n");
+            Profile sampling, linkedProfile;
+            sampling.import(catalog, file);
+            linkedProfile.values["config"] = utf8(file);
+            const auto initial             = sampling.argv(catalog);
+            require(initial == Strings{"base.ninfer", "--post-thinking-sampler", "temp=0.7",
+                                       "--post-thinking-top-k", "4", "--post-thinking-sampler",
+                                       "top_k=0,min_p=0"} &&
+                        linkedProfile.resolve(catalog).effective.values == sampling.values,
+                    "Repeated answer settings changed on import");
+            sampling.export_to(catalog, file);
+            sampling.import(catalog, file);
+            auto exported    = initial;
+            exported.front() = utf8(folder / "base.ninfer");
+            require(sampling.argv(catalog) == exported, "Answer settings lost order on export");
+            atomic_write(file, "post-thinking-sampler = top_k=65\n");
+            for (bool linked : {true, false}) {
+                try {
+                    if (linked)
+                        linkedProfile.resolve(catalog, true);
+                    else
+                        sampling.import(catalog, file);
+                    throw std::logic_error("Accepted a bad sampler in a configuration file");
+                } catch (const OptionError& e) {
+                    require(e.key == "post-thinking-sampler" && e.reason &&
+                                sampling.argv(catalog) == exported,
+                            "Import changed the draft or lost the offending option");
+                }
+            }
+        }
         auto repeated = folder / "vision.ini";
         Profile fromFile, importedVision;
         fromFile.values["config"] = utf8(repeated);
@@ -6565,6 +6631,98 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                                 require(foundRange && app.choices == Strings{"exact", "full"},
                                         "Expected numeric range apart from named modes");
                             key(SDLK_ESCAPE);
+                        }
+                        {
+                            const auto saved = app.state.draft;
+                            for (const auto& [name, bad] :
+                                 Args{{"stage-layers", "0,1"},
+                                      {"tensor-split", "1,0"},
+                                      {"batch-draft-tokens", "0,16"},
+                                      {"post-thinking-sampler", "temp=secret"}}) {
+                                app.editor(name);
+                                app.field.reset(bad);
+                                app.render(1020, 660);
+                                const auto& opt    = app.catalog.options.at(name);
+                                const auto issue   = OptionError(opt, {}, opt.compoundError(bad));
+                                const auto message = app.failureText(issue);
+                                require(
+                                    issue.reason &&
+                                        message.find(app.t(issue.reason)) != string::npos &&
+                                        message.find("secret") == string::npos &&
+                                        wrapText(app.t(issue.reason), 582, 13, false, 3).size() <=
+                                            2 &&
+                                        !hasTarget(app.t("Применить значение")),
+                                    "Unusable validation for --" + name + " " + lang);
+                                key(SDLK_RETURN);
+                                require(app.editKey == name &&
+                                            app.state.draft.values == saved.values,
+                                        "Enter committed an invalid list");
+                                key(SDLK_ESCAPE);
+                            }
+                            app.editor("post-thinking-sampler");
+                            app.field.reset("top_k=65, temp=0.5,top_k=8");
+                            app.render(1020, 660);
+                            for (auto k :
+                                 {"temp", "top_p", "top_k", "min_p", "presence", "frequency"})
+                                require(hasTarget(string("sampler-") + k),
+                                        "Missing answer setting");
+                            click("sampler-top_k");
+                            type("16");
+                            require(app.field.text() == "top_k=16, temp=0.5,top_k=8",
+                                    "Skipped an invalid earlier value");
+                            click("sampler-top_k");
+                            type("24");
+                            send(SDLK_Z, SDL_KMOD_CTRL);
+                            require(app.field.text() == "top_k=16, temp=0.5,top_k=8",
+                                    "Undo of an answer field changed its neighbors");
+                            click("sampler-top_k");
+                            type("0");
+                            click("sampler-frequency");
+                            type("-1");
+                            click(app.t("Документация"));
+                            key(SDLK_ESCAPE);
+                            require(app.field.text() == "top_k=16, temp=0.5,top_k=0,frequency=-1",
+                                    "Lost an answer field on return from help");
+                            key(SDLK_RETURN);
+                            require(app.modal.empty() &&
+                                        app.state.draft.values.at("post-thinking-sampler") ==
+                                            "top_k=16,temp=0.5,top_k=0,frequency=-1",
+                                    "Saving the answer settings changed the wrong value");
+                            app.state.draft = saved;
+                        }
+                        {
+                            const auto saved = app.state.draft;
+                            const auto file  = dir / "answer-order.ini";
+                            atomic_write(file, "model = base.ninfer\npost-thinking-sampler = "
+                                               "top_k=10,frequency=0\n"
+                                               "post-thinking-top-k = 20\n");
+                            app.state.draft.import(app.catalog, file);
+                            auto checkAnswer = [&](int expected) {
+                                auto args      = app.state.draft.argv(app.catalog);
+                                string program = "ninfer-serve";
+                                std::vector<char*> raw{program.data()};
+                                for (auto& arg : args) raw.push_back(arg.data());
+                                const auto options =
+                                    ninfer::serve::parse_serve_options(int(raw.size()), raw.data());
+                                const auto& sample = options.post_thinking_overrides;
+                                require(sample && sample->top_k == expected &&
+                                            sample->frequency_penalty == 0,
+                                        "The server did not receive the selected answer settings");
+                            };
+                            checkAnswer(20);
+                            app.editor("post-thinking-sampler");
+                            app.render(1020, 660);
+                            click("sampler-top_k");
+                            type("30");
+                            app.render(1020, 660);
+                            click(app.t("Применить последним"));
+                            checkAnswer(30);
+                            app.editor("post-thinking-top-k");
+                            app.field.reset("40");
+                            app.render(1020, 660);
+                            click(app.t("Применить последним"));
+                            checkAnswer(40);
+                            app.state.draft = saved;
                         }
                         app.query = "--gpu-clock-floor";
                         app.render(1280, 864);

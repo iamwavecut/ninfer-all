@@ -1,6 +1,7 @@
 #include "model.h"
 #include "serve/serve_options.h"
 #include "product/option_layers.h"
+#include "product/post_thinking_options.h"
 #include "product/steering_options.h"
 #include "product/speculative_options.h"
 #include "product/tensor_split_options.h"
@@ -338,6 +339,40 @@ Strings vectorLayers(const string& text) {
     return {first, last};
 }
 
+// These fields use server syntax even with a regional decimal comma. Only
+// return fixed messages here. Parser exceptions can contain the user's input.
+const char* Option::compoundError(const string& value) const {
+    using namespace ninfer;
+    if (fromPackage(value)) return nullptr;
+    try {
+        if (name == "stage-layers") {
+            serve::parse_stage_layers(value);
+        } else if (name == "tensor-split") {
+            product::parse_tensor_split(value);
+        } else if (name == "batch-draft-tokens") {
+            (void)product::parse_batch_draft_tokens(value);
+        } else if (name == "post-thinking-sampler") {
+            SamplingOverrides parsed;
+            if (value.find('\n') == string::npos)
+                product::apply_post_thinking_sampler(value, parsed);
+            else
+                for (const auto& entry : split(value, '\n'))
+                    product::apply_post_thinking_sampler(entry, parsed);
+        }
+    } catch (const std::invalid_argument&) {
+        if (name == "stage-layers")
+            return "Укажите целые числа от 1 через запятую, например 16,24.";
+        if (name == "tensor-split")
+            return "Разделите доли запятыми, например 2,1. Для дробей используйте точку. Ноль "
+                   "допустим только в начале списка для DeepSeek-V4.1.";
+        if (name == "batch-draft-tokens")
+            return "Укажите целые числа от 0 до 15 через запятую, например 4,2,0.";
+        return "Проверьте имена и пределы полей. Используйте точку для дробей и запятые между "
+               "полями.";
+    }
+    return nullptr;
+}
+
 bool Option::equivalent(const string& a, const string& b) const {
     if (a == b) return true;
     if (a.find('\0') != string::npos || b.find('\0') != string::npos) return false;
@@ -370,6 +405,21 @@ bool Option::equivalent(const string& a, const string& b) const {
             return product::parse_tensor_split(a) == product::parse_tensor_split(b);
         if (name == "batch-draft-tokens")
             return product::parse_batch_draft_tokens(a) == product::parse_batch_draft_tokens(b);
+        if (name == "post-thinking-sampler") {
+            // A separate flag can change one field between two occurrences.
+            // Compare each occurrence in place, keeping omitted values distinct from zero.
+            auto first = split(a, '\n'), second = split(b, '\n');
+            return std::equal(first.begin(), first.end(), second.begin(), second.end(),
+                              [](const string& left, const string& right) {
+                                  SamplingOverrides x, y;
+                                  product::apply_post_thinking_sampler(left, x);
+                                  product::apply_post_thinking_sampler(right, y);
+                                  return x.temperature == y.temperature && x.top_p == y.top_p &&
+                                         x.top_k == y.top_k && x.min_p == y.min_p &&
+                                         x.presence_penalty == y.presence_penalty &&
+                                         x.frequency_penalty == y.frequency_penalty;
+                              });
+        }
         if (name == "control-vector-layer-range") {
             const auto first = vectorLayers(a), second = vectorLayers(b);
             return !first.empty() &&
@@ -615,6 +665,8 @@ Configuration Profile::resolve(const Catalog& schema, bool preview) const {
                 extensions[key]   = {command.layers.size(), key, std::move(tokens)};
                 return;
             }
+            if (const auto* error = option.compoundError(value))
+                throw OptionError(option, {}, error);
             extensions.erase(key);
             router |= key == "models-dir" || key == "models-preset";
             if (!directory.empty() && (key == "prefix-cache-file" || key == "ui-config-file"))
