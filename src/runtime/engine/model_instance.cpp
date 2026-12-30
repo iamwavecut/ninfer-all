@@ -473,12 +473,11 @@ EngineOptions normalize_engine_options(EngineOptions options) {
                 "slots, private/shared catalogs, long anchors)");
         }
         if (cache.rolling_retention || cache.release_diverged_checkpoints ||
-            cache.thorough_admission_search || cache.recency_eviction || cache.value_aware_demote ||
-            !cache.disk_kv_path.empty()) {
+            cache.thorough_admission_search || cache.recency_eviction || cache.value_aware_demote) {
             throw std::invalid_argument(
                 "the hybrid prefix cache does not accept Legacy cache policies (rolling retention, "
                 "diverged-checkpoint release, thorough admission search, recency eviction, "
-                "value-aware demotion, disk tier)");
+                "value-aware demotion)");
         }
         // One pinned Host slab pool serves blocks and snapshots alike; its size is the only
         // capacity a deployment has to choose (docs/maintainer/hybrid-prefix-cache-spec.md §5.4).
@@ -1547,7 +1546,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         instance->program->set_hybrid_coalesce_wait_limit(
             static_cast<double>(options.pending_timeout_ms) / 1000.0 / 2.0);
         const std::filesystem::path& file = resolved.context_cache.hybrid.persistent_file;
-        if (!file.empty() || resolved.context_cache.hybrid.session_files) {
+        if (!file.empty() || resolved.context_cache.hybrid.session_files ||
+            !resolved.context_cache.disk_kv_path.empty()) {
             const models::qwen3_5::HybridCachePersistence loaded =
                 instance->program->attach_hybrid_cache_file(
                     file,

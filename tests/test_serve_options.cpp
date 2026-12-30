@@ -1312,7 +1312,8 @@ int main() {
 
     const ServeOptions disk = parse({"ninfer-serve", "model.ninfer", "--disk-kv-path", "/tmp/l3",
                                      "--disk-kv-gib", "3", "--disk-kv-restore"});
-    failures += check(disk.context_cache.disk_kv_path == "/tmp/l3" &&
+    failures += check(disk.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
+                          disk.context_cache.disk_kv_path == "/tmp/l3" &&
                           disk.context_cache.disk_kv_capacity_bytes == (3ULL << 30U) &&
                           disk.context_cache.disk_kv_restore,
                       "disk tier options did not reach serving options");
@@ -1482,8 +1483,7 @@ int main() {
                                                {"--host-kv-mib", "64"},
                                                {"--progress-anchor-tokens", "4096"},
                                                {"--no-endpoint-anchors"},
-                                               {"--auto-prefix-grid"},
-                                               {"--disk-kv-path", "kv"}}) {
+                                               {"--auto-prefix-grid"}}) {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer"};
         arguments.insert(arguments.end(), catalog_selector.begin(), catalog_selector.end());
         const ServeOptions selected = parse(std::move(arguments));
@@ -1509,8 +1509,7 @@ int main() {
                                                {"--release-diverged-checkpoints"},
                                                {"--thorough-admission-search"},
                                                {"--recency-eviction"},
-                                               {"--value-aware-demote"},
-                                               {"--disk-kv-path", "/tmp/l3"}}) {
+                                               {"--value-aware-demote"}}) {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer",
                                            "--use-alt-prefix-caching"};
         arguments.insert(arguments.end(), legacy_flag.begin(), legacy_flag.end());
@@ -1574,8 +1573,7 @@ int main() {
         const bool file_alone = hybrid_flag.size() == 2 && hybrid_flag[0] == "--prefix-cache-file";
         for (const std::vector<std::string>& catalog_selector :
              std::vector<std::vector<std::string>>{{"--use-original-prefix-caching"},
-                                                   {"--host-kv-mib", "64"},
-                                                   {"--disk-kv-path", "kv"}}) {
+                                                   {"--host-kv-mib", "64"}}) {
             std::vector<std::string> mixed = arguments;
             mixed.insert(mixed.end(), catalog_selector.begin(), catalog_selector.end());
             if (file_alone) {

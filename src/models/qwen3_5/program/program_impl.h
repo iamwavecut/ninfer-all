@@ -1100,6 +1100,10 @@ public:
     std::unique_ptr<DiskKVBridge> disk_kv;
     bool disk_kv_restore = false;
     bool disk_kv_write   = false;
+    bool hybrid_disk_paused_ = false;
+    void spill_branch(runtime::prefix_cache::SnapshotRef ref) noexcept;
+    [[nodiscard]] bool load_disk_branch(const PreparedPromptData& prompt,
+                                        std::uint32_t resident) noexcept;
     // ReplaySSM records and their fold, for the first state shard; the rest, on other devices, are
     // in the `extra_` vectors.
     std::optional<GdnReplayRecords> replay_records;

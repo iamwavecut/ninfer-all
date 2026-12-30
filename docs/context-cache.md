@@ -11,7 +11,7 @@ It can reuse matching prompt blocks and recurrent snapshots. Use `--host-cache-m
 A value of zero keeps that cache on the GPU.
 
 Select `--use-original-prefix-caching` for the [checkpoint catalog](https://iamwavecut.github.io/ninfer-all/docs/maintainer/resource-scheduling-and-context-cache.html).
-Options specific to the catalog, including `--disk-kv-path` and `--max-shared-prefixes`, also select it.
+Options specific to the catalog, including `--host-kv-mib` and `--max-shared-prefixes`, also select it.
 The hybrid cache is the default for pipeline stages and tensor parallelism too. It shares the
 immutable part of a direct graft and keeps the last partial page private. Use `--prefix-cache-file`
 to save the host tier at shutdown. Use `--slot-save-path DIR` to save a single branch.
@@ -23,7 +23,16 @@ Check [cache flags](https://iamwavecut.github.io/ninfer-all/docs/server-options.
 
 ## Disk tier
 
-`--disk-kv-path DIR` adds a disk tier under the Host tier. When a private continuation is evicted,
+`--disk-kv-path DIR` adds a disk tier under the Host tier. With a Host tier, the hybrid
+cache writes evicted checkpoints and those still resident at shutdown. Each checkpoint
+references a chain of full blocks, its own partial block if present, and its state image.
+A restore reads the missing blocks into the Host tier and then uses normal admission.
+The checkpoint must fit there. Missing or corrupt pages cause a cache miss. Media and
+direct graft requests use in-memory reuse. Keep the same artifact path, modification
+time, adapters and build when restarting. The hybrid files have a separate namespace.
+
+With `--host-cache-mib 0`, a disk path selects the catalog. Use
+`--use-original-prefix-caching` to reuse its existing disk files. When a private continuation is evicted,
 by pressure or by the catalog limit, it is written there before its memory is released: its KV pages
 as a prefix chain, the StateImage at its endpoint, and the tail page and StateImage of its rewrite
 seam and of its three earliest long anchors. The continuations still resident at shutdown are
