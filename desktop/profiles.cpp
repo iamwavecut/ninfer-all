@@ -240,6 +240,7 @@ void App::compareProfile(const ProfileChanges& edits, const ImportReview* review
         return;
     }
     const auto& draft = !review ? state.draft : file ? review->incoming : review->after->effective;
+    const auto pending     = review && !file ? state.changes(catalog) : ProfileChanges{};
     const auto action      = t("Вернуть");
     const auto buttonWidth = review ? 0.f : std::ceil(textWidth(action, 13, true)) + 42;
     const float span       = right - left - buttonWidth - 36;
@@ -271,7 +272,11 @@ void App::compareProfile(const ProfileChanges& edits, const ImportReview* review
         if (review && !file && !oldValue.empty() && (!flag.empty() || id == "model")) {
             const auto& before = *review->before;
             auto origin        = flag.empty() ? before.modelSource : get(before.sources, flag);
-            source = origin.empty() ? t("Задано в профиле") : utf8(path(origin).filename());
+            const bool edited  = flag.empty() ? pending.model
+                                              : std::find(pending.keys.begin(), pending.keys.end(),
+                                                          flag) != pending.keys.end();
+            source             = origin.empty() ? t(edited ? "В черновике" : "Задано в профиле")
+                                                : utf8(path(origin).filename());
         }
         const float height = std::max(
             62.f, 24.f + 19 * std::max(oldLines.size() + !source.empty(), newLines.size()));

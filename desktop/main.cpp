@@ -511,6 +511,7 @@ int run(int argc, char** argv) {
                         break;
                 } while (presenter.pump([&] { return SDL_PollEvent(&event); }));
             }
+            if (app.quit) break;
             app.scrollFrame();
             app.tick();
         } catch (const OptionError& e) {

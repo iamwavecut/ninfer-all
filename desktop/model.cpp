@@ -637,8 +637,8 @@ State::State(fs::path folder, std::optional<string>* snapshot) try : root(std::m
     auto bytes = readFile(file);
     auto doc   = Json::parse(bytes);
     require(doc.at("format") == 1, "Unknown settings format");
-    for (auto& [name, p] : doc.at("profiles").items()) {
-        auto& profile = profiles[name];
+    auto readProfile = [](const Json& p) {
+        Profile profile;
         p.at("model").get_to(profile.model);
         p.at("args").get_to(profile.values);
         profile.directory = path(p.value("directory", ""));
@@ -648,7 +648,9 @@ State::State(fs::path folder, std::optional<string>* snapshot) try : root(std::m
             require(secret(key), "Invalid session option");
             profile.values[key] = "";
         }
-    }
+        return profile;
+    };
+    for (const auto& [name, p] : doc.at("profiles").items()) profiles.emplace(name, readProfile(p));
     theme        = doc.value("theme", "system");
     language     = doc.value("language", "system");
     server       = path(doc.value("server", ""));
@@ -661,6 +663,10 @@ State::State(fs::path folder, std::optional<string>* snapshot) try : root(std::m
     digests      = doc.value("digests", Args{});
     if (doc.contains("replacement")) replacement = doc.at("replacement");
     load(doc.at("active"));
+    if (doc.contains("draft") && doc.at("draft").at("profile") == active) {
+        draft  = readProfile(doc.at("draft"));
+        resume = draft;
+    }
     if (snapshot) *snapshot = std::move(bytes);
 } catch (const std::exception&) {
     // A JSON diagnostic can contain private profile values.
@@ -676,9 +682,8 @@ void State::save() const {
     if (!replacement.is_null()) data["replacement"] = replacement;
     data["neutral"]       = neutral;
     data["auto-launcher"] = autoLauncher;
-    for (auto& [name, p] : profiles) {
-        auto& row = data["profiles"][name];
-        row       = {{"model", p.model}, {"args", Json::object()}};
+    auto writeProfile     = [](const Profile& p) {
+        Json row = {{"model", p.model}, {"args", Json::object()}};
         if (!p.directory.empty()) row["directory"] = utf8(p.directory);
         if (!p.order.empty()) row["order"] = p.order;
         for (auto& [key, val] : p.values) {
@@ -687,6 +692,12 @@ void State::save() const {
             else
                 row["args"][key] = val;
         }
+        return row;
+    };
+    for (const auto& [name, profile] : profiles) data["profiles"][name] = writeProfile(profile);
+    if (resume) {
+        data["draft"]            = writeProfile(*resume);
+        data["draft"]["profile"] = active;
     }
     auto file = root / "settings.json";
     try {
@@ -694,6 +705,21 @@ void State::save() const {
     } catch (const std::ios_base::failure& e) {
         throw fs::filesystem_error("Cannot save preferences", file, e.code());
     }
+}
+
+void State::saveDraft(const Catalog& catalog) {
+    std::optional<Profile> current;
+    if (dirty(catalog)) current = draft.saved();
+    if (current == resume) return;
+
+    // Preserve the saved preferences, including when this process has temporary
+    // --language or --theme overrides. Never attach a draft to a different profile.
+    State disk(root);
+    require(disk.active == active && disk.profiles.at(active) == profiles.at(active),
+            "Saved profile changed before exit");
+    disk.resume = current;
+    disk.save();
+    resume = std::move(current);
 }
 
 Args State::unorganized(const Catalog& catalog) const {
@@ -758,6 +784,7 @@ void State::organize(const Catalog& catalog, const Args& sources) {
         }
     };
     rewrite(next.draft);
+    if (next.resume) rewrite(*next.resume);
     for (auto& [_, profile] : next.profiles) rewrite(profile);
     // Keep originals until every link exists and settings point at the new paths.
     // A filesystem without hard links leaves the original library intact.
@@ -809,6 +836,7 @@ void State::store(const string& name) {
     checkInput(name.find_first_not_of(" \t") != string::npos, "Укажите имя профиля");
     State next          = *this;
     next.forgetReset();
+    next.resume.reset();
     next.profiles[name] = draft.saved();
     next.active = name;
     next.save();
@@ -864,6 +892,7 @@ void State::revert() {
 
 void State::load(const string& name) {
     forgetReset();
+    resume.reset();
     draft  = profiles.at(name);
     active = name;
 }

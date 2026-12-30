@@ -235,6 +235,7 @@ struct State {
     // The updater keeps the original bytes until the first successful launch.
     explicit State(fs::path, std::optional<string>* snapshot = nullptr);
     void save() const;
+    void saveDraft(const Catalog&);
     void organize(const Catalog&, const Args& sources);
     Args unorganized(const Catalog&) const;
     void store(const string& name);
@@ -265,6 +266,8 @@ private:
         Profile after;
     };
 
+    // A settings write during the session must not commit an unfinished edit.
+    std::optional<Profile> resume;
     std::optional<Reset> lastReset;
 };
 
