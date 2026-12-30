@@ -452,6 +452,10 @@ int run(int argc, char** argv) {
             }
             app.scrollFrame();
             app.tick();
+        } catch (const ParserError& e) {
+            if (app.prompt("NInfer-all", app.failureText(e),
+                           {app.t("Закрыть"), app.t("Текст ошибки на английском")}) == 1)
+                app.showError(e.what());
         } catch (const std::exception& e) { app.showError(app.failureText(e)); }
         if (app.dirty && !(SDL_GetWindowFlags(window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)))
             draw();

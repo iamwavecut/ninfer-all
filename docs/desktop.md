@@ -176,6 +176,11 @@ Use the arrow next to **Save profile** to save a copy, import an INI or
 JSON launch configuration, or export INI. A copy includes the current
 edits and leaves the original profile as it was on disk.
 
+If the launcher rejects an option, check the option names and limits in
+the message. For a configuration file error, check the file path. If the
+server parser reports an error, select **Original error message** to read
+its diagnostic in English. A JSON syntax error omits the input text.
+
 ### Configuration files
 
 Select the arrow next to **Save profile**, then **Configuration files**.
@@ -721,7 +726,8 @@ and executable checks before launch.
 ## Preview limits
 
 No Desktop release or publisher key ships with the preview.
-The original server reference, process logs and some validation messages can be in English.
+The original server reference and parser diagnostics are in English.
+Process logs and low-level system messages keep their original language.
 The server makes the final decision about model-specific limits.
 A process restart ends active requests.
 

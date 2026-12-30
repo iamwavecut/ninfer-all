@@ -5110,5 +5110,257 @@
     "Chat e respostas",
     "聊天和回答",
     "チャットと回答"
+  ],
+  "Проверьте значение параметра.": [
+    "Check the option value.",
+    "Prüfen Sie den Optionswert.",
+    "Comprueba el valor de la opción.",
+    "Vérifiez la valeur du paramètre.",
+    "Confira o valor da opção.",
+    "请检查参数值。",
+    "設定値を確認してください。"
+  ],
+  "Укажите значение параметра.": [
+    "Enter an option value.",
+    "Geben Sie einen Optionswert ein.",
+    "Indica el valor de la opción.",
+    "Indiquez la valeur du paramètre.",
+    "Informe o valor da opção.",
+    "请输入参数值。",
+    "設定値を入力してください。"
+  ],
+  "Неизвестный параметр запуска": [
+    "Unknown launch option",
+    "Unbekannte Startoption",
+    "Opción de inicio desconocida",
+    "Option de lancement inconnue",
+    "Opção de inicialização desconhecida",
+    "未知启动参数",
+    "不明な起動オプション"
+  ],
+  "Выберите один из двух параметров.": [
+    "Choose one of these two options.",
+    "Wählen Sie eine der beiden Optionen.",
+    "Elige una de las dos opciones.",
+    "Choisissez l’une des deux options.",
+    "Escolha uma das duas opções.",
+    "请选择其中一项。",
+    "どちらか一方を選んでください。"
+  ],
+  "Проверьте сочетание параметров.": [
+    "Check the combination of options.",
+    "Prüfen Sie die Kombination der Optionen.",
+    "Comprueba la combinación de opciones.",
+    "Vérifiez la combinaison des paramètres.",
+    "Confira a combinação de opções.",
+    "请检查参数组合。",
+    "設定の組み合わせを確認してください。"
+  ],
+  "Выберите модель или задайте папку либо список моделей.": [
+    "Choose a model, a model directory or a model preset.",
+    "Wählen Sie ein Modell, ein Modellverzeichnis oder eine Modellvorgabe.",
+    "Elige un modelo, una carpeta de modelos o una lista de modelos.",
+    "Choisissez un modèle, un dossier de modèles ou une liste de modèles.",
+    "Escolha um modelo, uma pasta ou uma lista de modelos.",
+    "请选择模型、模型目录或模型预设。",
+    "モデル、モデルフォルダー、モデルのプリセットのいずれかを指定してください。"
+  ],
+  "Для маршрутизации очистите путь к отдельной модели.": [
+    "Clear the single model path to use routing.",
+    "Löschen Sie für das Routing den einzelnen Modellpfad.",
+    "Borra la ruta del modelo individual para usar el enrutador.",
+    "Effacez le chemin du modèle unique pour activer le routage.",
+    "Limpe o caminho do modelo individual para usar o roteador.",
+    "使用路由时请清空单个模型路径。",
+    "ルーティングを使うには単一モデルのパスを空にしてください。"
+  ],
+  "Укажите полный путь к существующей рабочей папке.": [
+    "Enter the full path of an existing working directory.",
+    "Geben Sie den vollständigen Pfad eines vorhandenen Arbeitsordners ein.",
+    "Indica la ruta completa de una carpeta de trabajo existente.",
+    "Indiquez le chemin complet d’un dossier de travail existant.",
+    "Informe o caminho completo de uma pasta de trabalho existente.",
+    "请填写已有工作目录的完整路径。",
+    "既存の作業フォルダーのフルパスを指定してください。"
+  ],
+  "Проверьте формат JSON в файле настроек.": [
+    "Check the JSON syntax in the configuration file.",
+    "Prüfen Sie die JSON-Syntax der Konfigurationsdatei.",
+    "Comprueba la sintaxis JSON del archivo de configuración.",
+    "Vérifiez la syntaxe JSON du fichier de configuration.",
+    "Confira a sintaxe JSON do arquivo de configuração.",
+    "请检查配置文件的 JSON 语法。",
+    "設定ファイルの JSON 構文を確認してください。"
+  ],
+  "Для экспорта выберите другой файл. Этот файл используется в профиле.": [
+    "Export to a different file. This profile uses the selected file.",
+    "Wählen Sie eine andere Exportdatei. Dieses Profil verwendet die gewählte Datei.",
+    "Exporta a otro archivo. El perfil usa el archivo seleccionado.",
+    "Choisissez un autre fichier pour l’export. Le profil utilise ce fichier.",
+    "Exporte para outro arquivo. O perfil usa o arquivo selecionado.",
+    "请选择其他导出文件。当前配置正在使用此文件。",
+    "別のファイルに書き出してください。このファイルはプロファイルで使用中です。"
+  ],
+  "Значение должно занимать одну строку.": [
+    "Enter the value on one line.",
+    "Geben Sie den Wert in einer Zeile ein.",
+    "Escribe el valor en una sola línea.",
+    "Saisissez la valeur sur une seule ligne.",
+    "Digite o valor em uma linha.",
+    "请在一行内输入值。",
+    "値は 1 行で入力してください。"
+  ],
+  "Формат настроек не позволяет сохранить это значение как текст.": [
+    "The configuration format cannot store this value as text.",
+    "Dieses Format kann den Wert nicht als Text speichern.",
+    "Este formato no permite guardar el valor como texto.",
+    "Ce format ne peut pas enregistrer cette valeur comme texte.",
+    "O formato não permite salvar esse valor como texto.",
+    "配置格式无法将此值存为文本。",
+    "この設定形式では値をテキストとして保存できません。"
+  ],
+  "Укажите полный путь к файлу модели.": [
+    "Enter the full path to the model file.",
+    "Geben Sie den vollständigen Pfad zur Modelldatei ein.",
+    "Indica la ruta completa del archivo del modelo.",
+    "Indiquez le chemin complet du fichier du modèle.",
+    "Informe o caminho completo do arquivo do modelo.",
+    "请填写模型文件的完整路径。",
+    "モデルファイルのフルパスを指定してください。"
+  ],
+  "Компонент не подходит к этой модели.": [
+    "This component is incompatible with the model.",
+    "Diese Komponente passt nicht zum Modell.",
+    "El componente no es compatible con el modelo.",
+    "Ce composant est incompatible avec le modèle.",
+    "Este componente é incompatível com o modelo.",
+    "该组件与模型不兼容。",
+    "このコンポーネントはモデルに対応していません。"
+  ],
+  "Выберите один компонент этого типа.": [
+    "Choose one component of this type.",
+    "Wählen Sie eine Komponente dieses Typs.",
+    "Elige un componente de este tipo.",
+    "Choisissez un seul composant de ce type.",
+    "Escolha um componente desse tipo.",
+    "请选择一个此类组件。",
+    "この種類のコンポーネントは 1 つ選んでください。"
+  ],
+  "Выберите таблицу n-грамм для этой модели.": [
+    "Choose the n-gram table for this model.",
+    "Wählen Sie die N-Gramm-Tabelle für dieses Modell.",
+    "Elige la tabla de n-gramas del modelo.",
+    "Choisissez la table de n-grammes du modèle.",
+    "Escolha a tabela de n-gramas do modelo.",
+    "请选择此模型的 N 元表。",
+    "このモデルの N グラム表を選んでください。"
+  ],
+  "Для этого драфтера укажите метод": [
+    "Use this method for the drafter",
+    "Methode für diesen Drafter",
+    "Método para este modelo auxiliar",
+    "Méthode pour ce modèle auxiliaire",
+    "Método para este modelo auxiliar",
+    "此草稿模型需要以下方法",
+    "このドラフトモデルで使用する方式"
+  ],
+  "Не удалось скопировать. Проверьте доступ к буферу обмена.": [
+    "Cannot copy. Check clipboard access.",
+    "Kopieren fehlgeschlagen. Prüfen Sie den Zugriff auf die Zwischenablage.",
+    "No se pudo copiar. Comprueba el acceso al portapapeles.",
+    "Copie impossible. Vérifiez l’accès au presse-papiers.",
+    "Não foi possível copiar. Confira o acesso à área de transferência.",
+    "无法复制。请检查剪贴板权限。",
+    "コピーできません。クリップボードへのアクセスを確認してください。"
+  ],
+  "Сначала завершите работу с текущим отчётом.": [
+    "Finish reviewing the current report first.",
+    "Schließen Sie zuerst den aktuellen Bericht ab.",
+    "Termina de revisar el informe actual.",
+    "Terminez d’abord la vérification du rapport actuel.",
+    "Conclua a revisão do relatório atual.",
+    "请先处理当前报告。",
+    "先に現在のレポートの確認を完了してください。"
+  ],
+  "Пути к моделям изменились. Проверьте список файлов.": [
+    "Model paths changed. Check the file list.",
+    "Modellpfade wurden geändert. Prüfen Sie die Dateiliste.",
+    "Han cambiado las rutas de los modelos. Comprueba la lista de archivos.",
+    "Les chemins des modèles ont changé. Vérifiez la liste des fichiers.",
+    "Os caminhos dos modelos mudaram. Confira a lista de arquivos.",
+    "模型路径已更改。请检查文件列表。",
+    "モデルのパスが変わりました。ファイル一覧を確認してください。"
+  ],
+  "Текст ошибки на английском": [
+    "Original error message",
+    "Originalmeldung",
+    "Error original",
+    "Message d’origine",
+    "Mensagem original",
+    "英文错误信息",
+    "英語のエラー内容"
+  ],
+  "Не удалось открыть ссылку. Проверьте браузер по умолчанию.": [
+    "Cannot open the link. Check your default browser.",
+    "Link nicht geöffnet. Prüfen Sie den Standardbrowser.",
+    "No se pudo abrir el enlace. Comprueba el navegador predeterminado.",
+    "Impossible d’ouvrir le lien. Vérifiez le navigateur par défaut.",
+    "Não foi possível abrir o link. Confira o navegador padrão.",
+    "无法打开链接。请检查默认浏览器。",
+    "リンクを開けません。既定のブラウザーを確認してください。"
+  ],
+  "Файл и вес через двоеточие": [
+    "File and weight separated by a colon",
+    "Datei und Gewicht mit Doppelpunkt",
+    "Archivo y peso separados por dos puntos",
+    "Fichier et poids séparés par deux points",
+    "Arquivo e peso separados por dois-pontos",
+    "文件和权重用冒号分隔",
+    "ファイルと重みをコロンで区切る"
+  ],
+  "Пути через запятую": [
+    "Comma-separated paths",
+    "Pfade mit Komma trennen",
+    "Rutas separadas por comas",
+    "Chemins séparés par des virgules",
+    "Caminhos separados por vírgulas",
+    "用逗号分隔路径",
+    "パスをカンマで区切る"
+  ],
+  "Первый и последний слой": [
+    "First and last layers",
+    "Erste und letzte Schicht",
+    "Primera y última capa",
+    "Première et dernière couches",
+    "Primeira e última camada",
+    "起始层和结束层",
+    "最初と最後の層"
+  ],
+  "Путь или репозиторий": [
+    "Path or repository",
+    "Pfad oder Repository",
+    "Ruta o repositorio",
+    "Chemin ou dépôt",
+    "Caminho ou repositório",
+    "路径或仓库",
+    "パスまたはリポジトリ"
+  ],
+  "Зарезервировано для файла настроек": [
+    "Reserved for the configuration file",
+    "Für die Konfigurationsdatei reserviert",
+    "Reservado para la configuración",
+    "Réservé au fichier de configuration",
+    "Reservado para o arquivo de configuração",
+    "配置文件专用",
+    "設定ファイル用に予約済み"
+  ],
+  "Отчёт ещё не готов": [
+    "The report is not ready yet",
+    "Bericht noch nicht bereit",
+    "El informe aún no está listo",
+    "Le rapport n’est pas encore prêt",
+    "O relatório ainda não está pronto",
+    "报告尚未就绪",
+    "レポートがまだ準備できていません"
   ]
 }

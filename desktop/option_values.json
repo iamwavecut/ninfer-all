@@ -278,14 +278,14 @@
       "DeepSeek-V4.1 では短い質問と長い入力を別々に試します。先頭トークンの保護は選択に影響します。IQ1_M カーネルの使用は各エキスパートの行数によります。"
     ],
     "expert-tail-skip expert-route-bias": [
-      "Пропуск экспертов и предпочтение тех, что уже на GPU, могут изменить текст ответа. Для сравнения без этих эффектов установите оба значения в ноль.",
-      "Skipping experts or favoring those already on the GPU can change the answer. Set both values to zero for a comparison without these effects.",
-      "Übersprungene oder auf der GPU bevorzugte Experten können die Antwort ändern. Setzen Sie beide Werte für den Vergleich auf null.",
-      "Omitir expertos o favorecer los que están en la GPU puede cambiar la respuesta. Pon ambos valores a cero para comparar sin estos efectos.",
-      "Ignorer des experts ou privilégier ceux du GPU peut modifier la réponse. Mettez les deux valeurs à zéro pour comparer sans ces effets.",
-      "Ignorar especialistas ou favorecer os que estão na GPU pode mudar a resposta. Zere ambos os valores para comparar sem esses efeitos.",
-      "跳过专家或优先选择已在 GPU 上的专家可能改变回答。将两项都设为零可排除这些影响。",
-      "エキスパートを省略したり GPU 上のものを優先したりすると回答が変わる場合があります。影響を除いて比較するには両方をゼロにします。"
+      "Пропуск экспертов и предпочтение тех, что уже на GPU, могут изменить ответ. Чтобы отключить оба эффекта, уберите --expert-tail-skip из настроек и задайте 0 для --expert-route-bias. Пропуск принимает только числа от 1 до 9.",
+      "Skipping experts and favoring those already on the GPU can change the answer. To disable both, omit --expert-tail-skip and set --expert-route-bias to 0. The skip rank only accepts 1 to 9.",
+      "Ausgelassene oder bevorzugte Experten auf der GPU können die Antwort ändern. Lassen Sie --expert-tail-skip weg und setzen Sie --expert-route-bias auf 0, um beides abzuschalten. Der Rang muss zwischen 1 und 9 liegen.",
+      "Omitir expertos o favorecer los que están en la GPU puede cambiar la respuesta. Para desactivar ambos efectos quita --expert-tail-skip y pon --expert-route-bias a 0. La posición solo admite valores del 1 al 9.",
+      "Ignorer des experts ou privilégier ceux du GPU peut modifier la réponse. Pour désactiver les deux effets, retirez --expert-tail-skip et mettez --expert-route-bias à 0. Le rang doit être compris entre 1 et 9.",
+      "Ignorar especialistas ou favorecer os que estão na GPU pode mudar a resposta. Para desativar ambos os efeitos remova --expert-tail-skip e defina --expert-route-bias como 0. A posição aceita valores de 1 a 9.",
+      "跳过专家或优先选择已在 GPU 上的专家可能改变回答。要关闭两项功能，请移除 --expert-tail-skip 并将 --expert-route-bias 设为 0。跳过排名只接受 1 至 9。",
+      "エキスパートを省略したり GPU 上のものを優先したりすると回答が変わる場合があります。両方を無効にするには --expert-tail-skip を外し、--expert-route-bias を 0 にします。順位は 1 から 9 までです。"
     ],
     "expert-profile expert-profile-out": [
       "Соберите статистику на типичных запросах. При следующем запуске укажите сохранённый файл для той же модели и той же конфигурации банков экспертов.",

@@ -215,18 +215,18 @@ bool Catalog::conflict(const string& first, const string& second) const {
 }
 
 Json Catalog::bundle(const Json& model, const Strings& extras) const {
-    require(model.at(1) == "model", "Choose a base model");
+    checkInput(model.at(1) == "model", "Выберите основную модель");
     const auto& root = links(model);
     Json result      = Json::array({model});
     std::set<string> selected, roles;
     for (auto& k : extras) {
         if (!selected.insert(k).second) continue;
-        require(std::find(root.optional.begin(), root.optional.end(), k) != root.optional.end(),
-                "Incompatible component " + k);
-        for (auto& other : selected)
-            require(!conflict(other, k), "DMTP does not support loop adapters");
+        checkInput(std::find(root.optional.begin(), root.optional.end(), k) != root.optional.end(),
+                   "Компонент не подходит к этой модели.", k);
+        for (auto& other : selected) checkInput(!conflict(other, k), "DMTP и Loop несовместимы");
         auto part = item(k);
-        require(part[1] == "lora" || roles.insert(part[1]).second, "Conflicting components: " + k);
+        checkInput(part[1] == "lora" || roles.insert(part[1]).second,
+                   "Выберите один компонент этого типа.", k);
         result.push_back(part);
     }
     if (!roles.contains("table"))
@@ -346,7 +346,8 @@ std::vector<Binding> Profile::bindings(const Catalog& c, const fs::path& dir) co
 void Profile::changeBinding(const Catalog& c, const Binding& part, FileEdit edit) {
     const auto family = part.family();
     if (!part.adjustable() && family != "graft") {
-        require(edit == FileEdit::Remove && values.contains(family), "Missing component");
+        checkInput(edit == FileEdit::Remove && values.contains(family), "Файл отсутствует",
+                   "--" + family);
         values.erase(family);
         if (family == "loop-adapter") clearLoop(values);
         if (family == "draft-model" &&
@@ -509,7 +510,8 @@ void Profile::attach(const Catalog& c, const Json& files, const fs::path& dir) {
         if (row[1] != "model") setPart(c, dir, row, true);
     if (values.contains("loop-adapter")) {
         auto conflict = loopConflict(c, base[0]);
-        require(conflict.empty(), "--loop-adapter conflicts with " + conflict);
+        checkInput(conflict.empty(), "Проверьте сочетание параметров.",
+                   "--loop-adapter · " + conflict);
     }
     argv(c, true);
 }
@@ -536,17 +538,18 @@ void Profile::validateBundle(const Catalog& c, const fs::path& dir) const {
     auto key = c.identify(dir, model);
     if (key.empty()) return;
     auto& base = c.graph.at(key);
-    require(c.item(key)[1] == "model", "Select a base model");
+    checkInput(c.item(key)[1] == "model", "Выберите основную модель");
     auto present = [](const string& file) {
-        require(fs::is_regular_file(path(file)), "Missing file: " + file);
+        checkInput(fs::is_regular_file(path(file)), "Файл отсутствует", file);
     };
     present(model);
     if (!base.required.empty())
-        require(values.contains("ngram-table") || values.contains("no-ngram-table"),
-                "Select an n-gram table");
+        checkInput(values.contains("ngram-table") || values.contains("no-ngram-table"),
+                   "Выберите таблицу n-грамм для этой модели.", "--ngram-table");
     if (values.contains("loop-adapter")) {
         auto conflict = loopConflict(c, key);
-        require(conflict.empty(), "--loop-adapter conflicts with " + conflict);
+        checkInput(conflict.empty(), "Проверьте сочетание параметров.",
+                   "--loop-adapter · " + conflict);
     }
     Strings selected;
     for (const auto& part : files) {
@@ -559,7 +562,8 @@ void Profile::validateBundle(const Catalog& c, const fs::path& dir) const {
         }
         if (part.option == "draft-model") {
             string spec = c.companions.at("links").at(part.key).at("spec");
-            require(get(values, "spec") == spec, "Expected --spec " + spec);
+            checkInput(get(values, "spec") == spec, "Для этого драфтера укажите метод",
+                       "--spec " + spec);
         }
         if (std::find(base.required.begin(), base.required.end(), part.key) == base.required.end())
             selected.push_back(part.key);
@@ -717,16 +721,18 @@ void State::organize(const Catalog& catalog, const Args& sources) {
     auto dir   = root / "models";
     State next = *this;
     Args moves;
-    require(!fs::is_symlink(dir), "Unexpected model folder");
+    checkInput(!fs::is_symlink(dir), "Используйте обычный файл и папку без символических ссылок.",
+               utf8(dir));
     auto available = unorganized(catalog);
     for (auto& [key, source] : sources) {
-        require(available.contains(key) && available.at(key) == source, "Model paths changed");
+        checkInput(available.contains(key) && available.at(key) == source,
+                   "Пути к моделям изменились. Проверьте список файлов.");
         auto file = catalog.graph.at(key).file;
         auto from = dir / path(source), to = dir / file;
-        require(fs::is_regular_file(from) && !fs::is_symlink(from) && !fs::exists(to) &&
-                    !fs::is_symlink(to) && !fs::is_symlink(to.parent_path()) &&
-                    !fs::is_symlink(to.parent_path().parent_path()),
-                "Unexpected model path");
+        checkInput(fs::is_regular_file(from) && !fs::is_symlink(from) && !fs::exists(to) &&
+                       !fs::is_symlink(to) && !fs::is_symlink(to.parent_path()) &&
+                       !fs::is_symlink(to.parent_path().parent_path()),
+                   "Пути к моделям изменились. Проверьте список файлов.", utf8(to));
         next.digests[utf8(file)] = next.digests.at(source);
         next.digests.erase(source);
         moves[utf8(from)] = utf8(to);
@@ -793,14 +799,14 @@ Profile Profile::saved() const {
 void State::activate(const string& name, bool savePrevious, bool create) {
     State next = *this;
     if (savePrevious) next.profiles.at(active) = draft.saved();
-    if (create) require(next.profiles.try_emplace(name).second, "Profile name already in use");
+    if (create) checkInput(next.profiles.try_emplace(name).second, "Это имя уже занято");
     next.load(name);
     next.save();
     *this = std::move(next);
 }
 
 void State::store(const string& name) {
-    require(name.find_first_not_of(" \t") != string::npos, "Enter a profile name");
+    checkInput(name.find_first_not_of(" \t") != string::npos, "Укажите имя профиля");
     State next          = *this;
     next.profiles[name] = draft.saved();
     next.active = name;
@@ -920,17 +926,21 @@ std::optional<Bounds> range(const Profile& p, const Option& o, const ModelInfo* 
 }
 
 void validate(const Profile& p, const Option& o, const string& val) {
-    auto error = "Invalid --" + o.name + " " + p.limits(o);
-    require(!val.empty() && val.find('\0') == string::npos, error);
+    auto subject = "--" + o.name;
+    checkInput(!val.empty() && val.find('\0') == string::npos, "Проверьте значение параметра.",
+               subject);
     if (o.binary() || o.kind == "flag") {
-        require(val == "on" || (val == "off" && o.kind != "flag"), error);
+        checkInput(val == "on" || (val == "off" && o.kind != "flag"),
+                   "Проверьте значение параметра.", subject);
         return;
     }
     if (o.numeric() != Option::Numeric::Text) {
-        require(p.validNumber(o, val), error);
+        checkInput(p.validNumber(o, val), "Проверьте число и допустимые пределы.",
+                   subject + " " + p.limits(o));
     } else if (o.fixedChoices()) {
         const auto choices = split(o.kind, '|');
-        require(std::find(choices.begin(), choices.end(), val) != choices.end(), error);
+        checkInput(std::find(choices.begin(), choices.end(), val) != choices.end(),
+                   "Проверьте значение параметра.", subject);
     }
 }
 } // namespace
@@ -997,18 +1007,21 @@ string Profile::limits(const Option& o, const std::function<string(uint64_t)>& f
 
 Strings Profile::argv(const Catalog& schema, bool masked) const {
     Strings args;
-    require(model.find('\0') == string::npos, "Invalid model");
+    checkInput(model.find('\0') == string::npos, "Укажите полный путь к файлу модели.");
     if (!model.empty()) args.push_back(model);
     for (auto& [key, item] : entries(schema)) {
+        if (!schema.options.contains(key))
+            throw InputError("Неизвестный параметр запуска", "--" + key);
         const auto& opt = schema.options.at(key);
         if (secret(key)) {
-            require(item.find_first_of("\r\n") == string::npos, "Invalid --" + key);
+            checkInput(item.find_first_of("\r\n") == string::npos,
+                       "Значение должно занимать одну строку.", "--" + key);
             if (masked) {
                 args.insert(args.end(), {"--" + key, "<redacted>"});
                 continue;
             }
         }
-        require(item != "--config", "Reserved value --config");
+        checkInput(item != "--config", "Зарезервировано для файла настроек", "--config");
         validate(*this, opt, item);
         if (opt.kind == "switch") {
             args.push_back((item == "off" ? "--no-" : "--") + key);
@@ -1017,7 +1030,8 @@ Strings Profile::argv(const Catalog& schema, bool masked) const {
             if (opt.kind == "flag") continue;
             if (opt.kind == "START END") {
                 auto pair = vectorLayers(item);
-                require(!pair.empty(), "Expected an inclusive layer range starting at 1 or higher");
+                checkInput(!pair.empty(), "Введите два номера через пробел. Первый слой от 1, "
+                                          "последний не меньше первого.");
                 args.insert(args.end(), pair.begin(), pair.end());
             } else
                 args.push_back(item);
@@ -1028,13 +1042,13 @@ Strings Profile::argv(const Catalog& schema, bool masked) const {
         args.insert(args.end(), {"--draft-tokens", "7"});
     }
     if (get(values, "spec") == "dmtp") {
-        require(!values.contains("loop-adapter"), "DMTP does not support loop adapters");
-        require(get(values, "vision") != "on", "DMTP does not support Vision");
+        checkInput(!values.contains("loop-adapter"), "DMTP и Loop несовместимы");
+        checkInput(get(values, "vision") != "on", "DMTP и Vision несовместимы");
     }
-    require(!values.contains("ngram-table") || !values.contains("no-ngram-table"),
-            "Conflicting n-gram options");
-    require(!values.contains("devices") || !values.contains("device"),
-            "Choose --device or --devices");
+    checkInput(!values.contains("ngram-table") || !values.contains("no-ngram-table"),
+               "Выберите один из двух параметров.", "--ngram-table · --no-ngram-table");
+    checkInput(!values.contains("devices") || !values.contains("device"),
+               "Выберите один из двух параметров.", "--device · --devices");
     if (conflictingPorts(values)) throw ListenError(ListenError::SamePort, "stats-port");
     return args;
 }

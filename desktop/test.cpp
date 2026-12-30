@@ -2690,9 +2690,70 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 rejects([&] { enter(path("relative")); });
                 require(app.state.server == initial.server && !app.modal.empty(),
                         "Invalid folder changed the server");
+                auto invalidConfig = dir / "unfinished.json";
+                atomic_write(invalidConfig, R"({"api-key":"test-only)");
+                std::set<string> badOptions, badFiles;
                 for (auto lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
                     app.state.language = lang;
                     app.theme();
+                    auto failure = [&](auto action) -> string {
+                        try {
+                            action();
+                        } catch (const std::exception& e) {
+                            auto message = app.failureText(e);
+                            require(message.find("test-only") == string::npos &&
+                                        string(e.what()).find("test-only") == string::npos,
+                                    "Exposed a session key in a validation error");
+                            return message;
+                        }
+                        throw std::logic_error("Missing input validation");
+                    };
+                    Profile invalid;
+                    const auto fileError =
+                        failure([&] { invalid.import(app.catalog, invalidConfig); });
+                    require(
+                        fileError.ends_with(utf8(invalidConfig)) &&
+                            badFiles.insert(fileError).second &&
+                            fileError.starts_with(app.t("Проверьте формат JSON в файле настроек.")),
+                        "Missing localized JSON error");
+                    invalid.values = {{"config", utf8(invalidConfig)}};
+                    require(failure([&] { invalid.export_to(app.catalog, invalidConfig); })
+                                .starts_with(app.t("Для экспорта выберите другой файл. Этот файл "
+                                                   "используется в профиле.")),
+                            "Untranslated export conflict");
+                    invalid.values = {{"api-key", "test-only\nsecond"}};
+                    require(failure([&] { invalid.argv(app.catalog); }).ends_with("--api-key"),
+                            "Missing key name");
+                    invalid.values = {{"device", "0"}, {"devices", "0,1"}};
+                    auto badDevice = failure([&] { invalid.argv(app.catalog); });
+                    require(badDevice.ends_with("--device · --devices") &&
+                                badOptions.insert(badDevice).second,
+                            "Missing translated device conflict");
+                    invalid.values = {{"port", "70000"}};
+                    auto badPort   = failure([&] { invalid.argv(app.catalog); });
+                    require(badPort.starts_with(app.t("Проверьте число и допустимые пределы.")) &&
+                                badPort.ends_with("--port 1–65535"),
+                            "Missing localized port limits");
+                    invalid.values.clear();
+                    require(failure([&] { invalid.resolve(app.catalog); })
+                                .starts_with(app.t(
+                                    "Выберите модель или задайте папку либо список моделей.")),
+                            "Missing model prompt");
+                    invalid.model      = "fixture.ninfer";
+                    invalid.values     = {{"ui-config-file", utf8(invalidConfig)}};
+                    const auto uiError = failure([&] { invalid.resolve(app.catalog); });
+                    require(uiError.starts_with(app.t("Проверьте формат JSON в файле настроек.")) &&
+                                uiError.find("--ui-config-file") != string::npos &&
+                                uiError.ends_with(utf8(invalidConfig)),
+                            "Missing WebUI JSON error or path");
+                    invalid.values    = {{"vision", "off"}, {"vision-residency", "cpu"}};
+                    auto conflictText = failure([&] { invalid.resolve(app.catalog); });
+                    require(conflictText.starts_with(app.t("Проверьте сочетание параметров.")) &&
+                                conflictText.find("--vision-residency") != string::npos,
+                            "Missing server conflict labels");
+                    require(app.optionLimits(app.catalog.options.at("lora-scaled"), app.formats) ==
+                                app.t("Файл и вес через двоеточие"),
+                            "Untranslated file format");
                     string reason;
                     try {
                         file_io(2, damagedArchive, utf8(empty));
@@ -2859,6 +2920,25 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         "Cannot draw scenario");
             };
             shot("running");
+            {
+                auto before        = app.state;
+                app.state.language = "ru";
+                app.theme();
+                app.state.draft.values = {{"device", "0"}, {"devices", "0,1"}};
+                app.nav(1);
+                shot("device-conflict-ru");
+                require(std::any_of(app.scene.strings.begin(), app.scene.strings.end(),
+                                    [](const auto& text) {
+                                        return text.starts_with(
+                                                   "Выберите один из двух параметров.") &&
+                                               text.ends_with("--device · --devices");
+                                    }),
+                        "Missing conflict on the changes page");
+                app.state = before;
+                app.theme();
+                app.nav(0);
+                app.render(1280, 864);
+            }
             // Compare the actual right-aligned slot with a free-standing label.
             // CPUI and CUI can give the same digits different advances.
             auto checkDigits = [&](const string& name, const string& value, float width, float size,
@@ -4342,6 +4422,14 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     app.editor("prefill-tail");
                     shot("prefill-tail");
                     key(SDLK_ESCAPE);
+                    const auto& skip = app.catalog.options.at("expert-tail-skip");
+                    const auto& bias = app.catalog.options.at("expert-route-bias");
+                    require(!app.state.draft.validNumber(skip, "0") &&
+                                app.state.draft.validNumber(skip, "1") &&
+                                app.state.draft.validNumber(skip, "9") &&
+                                !app.state.draft.validNumber(skip, "10") &&
+                                app.state.draft.validNumber(bias, "0"),
+                            "Skip rank and bias have different off states");
                     app.query = "--expert-tail-skip";
                     app.editor("expert-tail-skip");
                     shot("expert-skip");

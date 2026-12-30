@@ -149,6 +149,11 @@ void App::checkRecovery() const {
 }
 
 string App::failureText(const std::exception& error) const {
+    auto input = [&](const auto& issue) {
+        return t(issue.label) + (issue.subject.empty() ? "" : "   " + issue.subject);
+    };
+    if (auto* issue = dynamic_cast<const InputError*>(&error)) return input(*issue);
+    if (auto* issue = dynamic_cast<const ParserError*>(&error)) return input(*issue);
     if (auto* issue = dynamic_cast<const ListenError*>(&error))
         return "--" + issue->key + (issue->port.empty() ? "" : " " + issue->port) + "\n" +
                listenMessage(issue->code);
@@ -1216,7 +1221,9 @@ void App::retrieve(Retry batch, string source) {
                             uint64_t remaining = size;
                             while (remaining > 0 && !job.cancel) {
                                 auto count = std::min<uint64_t>(remaining, buffer.size());
-                                require(bool(input.read(buffer.data(), count)), "Incomplete file");
+                                if (!input.read(buffer.data(), count))
+                                    throw TransferError(TransferError::LocalFile,
+                                                        "Incomplete file");
                                 output.write(buffer.data(), count);
                                 remaining -= count;
                                 job.bytes += count;

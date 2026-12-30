@@ -448,14 +448,15 @@ fs::path calibrationTool(const fs::path& dir) {
 
 void Server::calibrate(const fs::path& dir, const string& device, bool preview,
                        const string& output, const string& backend) {
-    require(!child, "Already running");
+    checkInput(!child, "Идёт калибровка GPU");
     require(!device.empty() && device.size() <= 9 &&
                 device.find_first_not_of("0123456789") == string::npos,
             "Invalid device number");
     auto exe = calibrationTool(dir);
     if (!dir.is_absolute() || !fs::is_regular_file(exe))
         throw TransferError(TransferError::StartCalibrator, "ninfer-calibrate not found");
-    require(!report.busy() && !report.available(), "Finish reviewing the current report");
+    checkInput(!report.busy() && !report.available(),
+               "Сначала завершите работу с текущим отчётом.");
     Strings args = {utf8(exe), "--device", device, "--no-report"};
     if (preview) args.push_back("--print-report");
     if (!output.empty()) args.insert(args.end(), {"--out", output});
@@ -500,14 +501,14 @@ void Server::checkListeners(const Args& target) const {
 
 void Server::start(const fs::path& dir, const Catalog& catalog, const Profile& profile,
                    string profile_name) {
-    require(!child, "Server already running");
+    checkInput(!child, "Сервер запущен");
     if (dir.empty() || !fs::is_regular_file(executable(dir)))
         throw TransferError(TransferError::MissingServer, "ninfer-serve not found");
     auto activeProfile = profile.resolve(catalog).effective.absolute(catalog);
     models.check(activeProfile);
     auto& a   = activeProfile.values;
     auto args = profile.argv(catalog);
-    require(!profile.model.starts_with('-'), "Use an absolute model path");
+    checkInput(!profile.model.starts_with('-'), "Укажите полный путь к файлу модели.");
     checkListeners(a);
     args.insert(args.begin(), utf8(executable(dir)));
     try {
