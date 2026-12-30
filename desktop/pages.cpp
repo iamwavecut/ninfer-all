@@ -70,6 +70,8 @@ string commandPreview(const State& state, const Catalog& catalog) {
 #endif
     return out;
 }
+
+bool onMonitor(const App& app) { return app.page == 4 && app.tab == App::Tab::Monitor; }
 } // namespace
 
 void App::nav(int next) {
@@ -883,26 +885,41 @@ void App::dock() {
         scene.icon(left + 9, base + 24, CUI_ICON_ACTIVITY, color, 20);
     else
         scene.box(left + 13, base + 28, 12, 12, p.muted, 2);
-    const bool wide = right - left > 845 && (page != 0 || expert) && page != 3;
-    scene.text(left + 49, base + 13, right - left - 432,
-               t(!active && version.empty() ? "Сервер не настроен" : server.status()),
+    const bool monitoring = active && onMonitor(*this);
+    const bool restart =
+        active && (server.launch != state.draft ||
+                   (state.draft.values.contains("config") &&
+                    (previewFailed || draftLaunch().saved() != server.effective.saved())));
+    const bool wide =
+        right - left > (monitoring && restart ? 920 : 845) && (page != 0 || expert) && page != 3;
+    // The full monitor already shows the readings. Its footer keeps the process
+    // controls available even when scrolling through several devices.
+    float controls = active ? 325 : 189;
+    if (monitoring) controls = restart ? 390 : 189;
+    float commandLeft = right - controls - 193;
+    const auto room   = (wide ? commandLeft : right - controls) - left - 64;
+    auto status = monitoring && s.healthy()
+                      ? "PID " + std::to_string(server.pid())
+                      : t(!active && version.empty() ? "Сервер не настроен" : server.status());
+    scene.text(left + 49, base + 13, room, fit(status, room, 15, true),
                active                          ? color
                : server.exitStatus.value_or(0) ? p.warning
                                                : p.text,
                15, true);
-    if (active && right - left > 934) {
+    const auto statusWidth = textWidth(status, 15, true);
+    if (active && room > statusWidth + 114) {
         auto seconds = (SDL_GetTicks() - server.started) / 1000;
         auto time    = [](uint64_t t) { return (t < 10 ? "0" : "") + std::to_string(t); };
-        scene.text(left + 240, base + 14, 122,
+        scene.text(left + 65 + statusWidth, base + 14, 96,
                    time(seconds / 3600) + ":" + time(seconds / 60 % 60) + ":" + time(seconds % 60),
                    p.muted, 13, true);
     }
     auto address     = listener(network());
-    const float room = right - left - (wide ? 572 : 383);
     auto api         = t("Адреса API");
     float target     = std::min(room * .45f, textWidth(api, 13, true) + 28);
     auto bind        = address.empty() ? t("Неверный адрес") : address;
-    if (active && textWidth(bind + "   ·   " + profileTitle(server.name), 13) < room - target - 8)
+    if (active && !monitoring &&
+        textWidth(bind + "   ·   " + profileTitle(server.name), 13) < room - target - 8)
         bind += "   ·   " + profileTitle(server.name);
     bind = fit(bind, room - target - 8, 13);
     scene.text(left + 49, base + 36, room - target, bind, p.muted, 13);
@@ -930,20 +947,20 @@ void App::dock() {
             right - 189, base + 16, 189, version.empty() ? CUI_ICON_DOWNLOAD : CUI_ICON_PLAY,
             t(version.empty() ? "Установить сервер" : "Запустить сервер"), [this] { start(); },
             true);
-    if (active)
+    if (active && !monitoring)
         glyphButton(right - 325, base + 16, 124, CUI_ICON_ACTIVITY, t("Монитор"),
                     [this] { diagnosticsTab(Tab::Monitor); });
     if (wide)
-        glyphButton(right - (active ? 518 : 382), base + 16, 181, CUI_ICON_TERMINAL,
-                    t("Команда запуска"), [this] {
+        glyphButton(commandLeft, base + 16, 181, CUI_ICON_TERMINAL, t("Команда запуска"),
+                    [this] {
                         prompt(t("Команда запуска"), commandPreview(state, catalog),
                                t("Копировать"), [this] {
                                    SDL_SetClipboardText(input.c_str());
                                    toast(t("Скопировано"));
                                });
                     });
-    if (active) {
-        float width = (right - left - 63) / 4;
+    const float width = (right - left - 63) / 4;
+    if (active && !monitoring) {
         auto bar    = [&](int i, string label, int count, int limit, Ink color) {
             auto x               = left + i * (width + 21);
             const string reading = count < 0
@@ -978,34 +995,32 @@ void App::dock() {
         scene.text(right - width, base + 73, width - textWidth(rate, 13, true) - 8, t("Генерация"),
                    p.muted, 13);
         scene.endText(right - width, right, base + 73, rate, p.text, 13, true);
-        if (server.launch != state.draft ||
-            (state.draft.values.contains("config") &&
-             (previewFailed || draftLaunch().saved() != server.effective.saved())))
-            button(
-                left + 3 * (width + 21), base + 93, width, t("Нужен перезапуск"),
-                [this] {
-                    require(!task.valid(), t("Проверка файлов"));
-                    if (auto key = state.draft.missingKey(); !key.empty()) return editor(key);
-                    state.draft.validateBundle(catalog, state.root / "models");
-                    state.draft.resolve(catalog);
-                    require(!pending, "Waiting for server readiness");
-                    if (!confirm("NInfer-all",
-                                 t("Активные запросы прервутся.") + "\n" +
-                                     profileTitle(state.active),
-                                 t("Остановить и перезапустить")))
-                        return;
-                    auto before = server.launch;
-                    auto name   = server.name;
-                    server.stop();
-                    try {
-                        start();
-                    } catch (...) {
-                        server.start(state.server, catalog, before, name);
-                        throw;
-                    }
-                },
-                false, true, 26);
     }
+    if (restart)
+        button(
+            monitoring ? right - controls : right - width, base + (monitoring ? 16 : 93),
+            monitoring ? 189 : width, t("Нужен перезапуск"),
+            [this] {
+                require(!task.valid(), t("Проверка файлов"));
+                if (auto key = state.draft.missingKey(); !key.empty()) return editor(key);
+                state.draft.validateBundle(catalog, state.root / "models");
+                state.draft.resolve(catalog);
+                require(!pending, "Waiting for server readiness");
+                if (!confirm("NInfer-all",
+                             t("Активные запросы прервутся.") + "\n" + profileTitle(state.active),
+                             t("Остановить и перезапустить")))
+                    return;
+                auto before = server.launch;
+                auto name   = server.name;
+                server.stop();
+                try {
+                    start();
+                } catch (...) {
+                    server.start(state.server, catalog, before, name);
+                    throw;
+                }
+            },
+            false, !monitoring, monitoring ? 36 : 26);
 }
 
 void App::render(float width, float height) {
@@ -1018,7 +1033,7 @@ void App::render(float width, float height) {
     left   = side + 38;
     right  = w - 38;
     top    = 81;
-    bottom = h - (server.active() ? 138 : 80);
+    bottom         = h - (server.active() && !onMonitor(*this) ? 138 : 80);
     scene.box(0, 0, w, h, p.back);
     scene.box(0, 0, side, h, p.side);
     scene.box(side - 1, 0, 1, h, p.edge);
@@ -1058,13 +1073,16 @@ void App::render(float width, float height) {
         scene.text(left, 39, titleWidth - 8, t("Правки в профиле"), p.warning, 12);
     }
     if (launch || page == 2 || page == 8) {
-        float px = left + titleWidth, pw = std::min(194.f, right - px - (page == 0 ? 417 : 222));
+        auto name     = profileTitle(state.active);
+        auto label    = t("Профиль") + "   " + name;
+        float px      = left + titleWidth;
+        float desired = std::clamp(textWidth(label, 13, true) + 70, 194.f, 340.f);
+        float pw      = std::min(desired, right - px - (page == 0 ? 417 : 222));
         if (pw > 92) {
             raised(px, 18, pw, 34, p.raised);
             scene.icon(px + 11, 27, CUI_ICON_FILE_TEXT, p.link, 15);
             scene.text(px + 34, 27, pw - 61,
-                       fit((pw > 168 ? t("Профиль") + "   " : "") + profileTitle(state.active),
-                           pw - 64, 13, true),
+                       fit(textWidth(label, 13, true) <= pw - 64 ? label : name, pw - 64, 13, true),
                        p.text, 13, true);
             scene.icon(px + pw - 22, 28, CUI_ICON_CHEVRON_DOWN, p.text, 14);
             hit(

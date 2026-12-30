@@ -1667,6 +1667,15 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     app.render(1280, 864);
                 };
                 app.state.draft.model = "Qwen3.8-27B.ninfer";
+                app.state.store("Qwen 27B · DSpine");
+                shot("profile-title");
+                require(std::any_of(app.scene.items.begin(), app.scene.items.end(),
+                                    [&](const Item& i) {
+                                        return i.text && i.y < app.top &&
+                                               string(i.text).find(app.state.active) !=
+                                                   string::npos;
+                                    }),
+                        "Short profile name clipped with spare room in the header");
                 app.state.store("Рабочий");
                 app.state.profiles.clear();
                 app.state.profiles["Рабочий"]            = app.state.draft.saved();
@@ -1907,6 +1916,19 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             app.state.theme = "dark";
             app.theme();
             shot("monitor-dark");
+            auto countLabel = [&](const string& text) {
+                return std::count(app.scene.strings.begin(), app.scene.strings.end(), app.t(text));
+            };
+            require(countLabel("Монитор") == 1 && countLabel("Занято мест") == 1 &&
+                        countLabel("Нужен перезапуск") == 0,
+                    "Monitor repeated its own controls");
+            auto beforePort                = app.state.draft;
+            app.state.draft.values["port"] = "19033";
+            app.render(1020, 660);
+            require(target(app.t("Нужен перезапуск")).x >
+                        target("api-addresses").x + target("api-addresses").w,
+                    "Restart overlaps the API shortcut");
+            app.state.draft = beforePort;
             app.state.theme = "light";
             app.theme();
             auto part = catalog.item("qwen4-35b-a3b-openuncensored");
