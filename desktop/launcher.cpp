@@ -33,14 +33,19 @@ bool validSelection(const Json& data) {
              Json::parse(backup.get_ref<const string&>(), nullptr, false).is_object()));
 }
 
-Json readSelection(const fs::path& folder) {
+Json readSelection(const fs::path& folder, bool* repair = nullptr) {
     const auto selected = folder / "selection.json";
-    const auto backup   = folder / "trial.json";
+    const auto backup   = folder / "recovery.json";
     if (!fs::exists(selected) && !fs::exists(backup)) return Json::object();
     for (const auto& file : {selected, backup}) {
         if (!fs::exists(file)) continue;
         auto data = Json::parse(readFile(file), nullptr, false);
-        if (validSelection(data)) return data;
+        if (!validSelection(data)) continue;
+        if (file == backup) {
+            if (!data.contains("trial") && !data.contains("current")) continue;
+            if (repair) *repair = true;
+        }
+        return data;
     }
     // Never let an unreadable selection prevent the installed binary from opening.
     return {{"restored", true}};
@@ -169,11 +174,19 @@ LauncherUpdates::~LauncherUpdates() {
 
 void LauncherUpdates::save(Json next) {
     const auto bytes  = next.dump();
-    const auto backup = folder / "trial.json";
-    if (next.contains("trial")) atomic_write(backup, bytes, true);
+    const auto backup = folder / "recovery.json";
+    // A trial needs the settings snapshot. Once accepted, keep only the
+    // confirmed selection. A staged download alone must never start on recovery.
+    if (next.contains("trial")) {
+        atomic_write(backup, bytes, true);
+    } else if (next.contains("current")) {
+        auto confirmed = next;
+        confirmed.erase("next");
+        atomic_write(backup, confirmed.dump(), true);
+    }
     atomic_write(folder / "selection.json", bytes, true);
     selection = std::move(next);
-    if (!selection.contains("trial")) {
+    if (!selection.contains("trial") && !selection.contains("current")) {
         std::error_code ec;
         fs::remove(backup, ec);
     }
@@ -226,15 +239,26 @@ bool LauncherUpdates::poll() {
         auto receipt = transfer.get();
         if (!job.cancel) {
             auto slot = folder / path("slot-" + receipt.at("sha256").get<string>());
-            fs::rename(job.staging / "app", slot);
+            // An interrupted install can leave the same archive on disk.
+            // Replace it only after verifying the fresh package.
             auto next    = selection;
             next["next"] = receipt;
             next.erase("skip");
+            const auto prior   = job.staging / "superseded";
+            const bool replace = fs::exists(slot);
+            if (replace) {
+                require(!selection.contains("current") ||
+                            selection.at("current").at("sha256") != receipt.at("sha256"),
+                        "Desktop package is already active");
+                fs::rename(slot, prior);
+            }
+            std::error_code ec;
             try {
+                fs::rename(job.staging / "app", slot);
                 save(std::move(next));
             } catch (...) {
-                std::error_code ec;
                 fs::remove_all(slot, ec);
+                if (replace) fs::rename(prior, slot, ec);
                 throw;
             }
         }
@@ -268,6 +292,10 @@ fs::path LauncherUpdates::verify(const Json& receipt) const {
 }
 
 void LauncherUpdates::clean() const {
+    // Without a usable record, no installed copy is known to be obsolete.
+    if (!selection.contains("current") && !selection.contains("next") &&
+        !selection.contains("skip"))
+        return;
     std::error_code ec;
     for (auto& item : fs::directory_iterator(folder, ec)) {
         auto name = utf8(item.path().filename());
@@ -303,8 +331,12 @@ void LauncherUpdates::reject() {
 bool LauncherUpdates::dispatch(const Strings& args, bool& restored) {
     if (!build.enabled()) return false;
     auto lease = std::make_unique<DataLock>(home);
-    selection  = readSelection(folder);
-    if (selection.contains("trial")) reject();
+    bool repair = false;
+    selection   = readSelection(folder, &repair);
+    if (selection.contains("trial"))
+        reject();
+    else if (repair)
+        save(selection);
     auto settings = home / "settings.json";
     auto launch   = [&](const fs::path& exe, const string& version) {
         Strings cmd{utf8(exe), "--desktop-child", version};

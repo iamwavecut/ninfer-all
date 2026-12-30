@@ -463,7 +463,12 @@ this frame off screen. If the candidate exits early, fails verification or
 does not draw a frame within 60 seconds, the launcher restores the snapshot
 and starts the previous version. After an interrupted trial, open the launcher
 again for recovery. A pending server or model recovery takes priority.
-Do not start the files in the data directory directly.
+After a successful start, the launcher keeps a second copy of the signed
+record for the active version. If the main record is missing or damaged,
+the launcher can verify and start the active version offline. If both records are
+unreadable, the installed application opens. Download the update again
+to select a verified version. Do not start the files in the data directory
+directly.
 
 ### Signed Desktop packages
 
