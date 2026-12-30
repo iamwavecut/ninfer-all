@@ -747,9 +747,9 @@ UploadTotals upload_device_objects(const Reader& reader,
     return totals;
 }
 
-// Zeros every rank's weight arena instead of uploading to it (WeightValues::Zero).
-UploadTotals clear_device_objects(const MaterializationPlan& plan,
-                                  std::span<std::byte* const> bases, DeviceContext& device) {
+// Clear all arenas before uploading any required device values in a memory plan.
+void clear_device_objects(const MaterializationPlan& plan,
+                          std::span<std::byte* const> bases, DeviceContext& device) {
     for (std::size_t rank = 0; rank < bases.size(); ++rank) {
         if (!bases[rank]) { continue; }
         const ScopedRank bound(device, rank);
@@ -757,7 +757,6 @@ UploadTotals clear_device_objects(const MaterializationPlan& plan,
                    "zero the weight arena");
         check_cuda(ninfer::wait_for_device(), "finish zeroing the weight arena");
     }
-    return {};
 }
 
 // Where the pinned block holds each placement it keeps: every placement that must be pinned at its
@@ -1121,12 +1120,19 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     // The weights stay zero: the device arenas are cleared and the pinned and mapped blocks keep
     // the zero pages the system gave them. Host objects are read, as code on the host may check
     // them.
-    const bool zeroed    = reader.weights().values == WeightValues::Zero;
-    std::uint64_t total  = 0;
-    if (!zeroed) {
+    const bool zeroed = reader.weights().values == WeightValues::Zero;
+    // Keep the complete layout. Only the list of uploads changes for a memory plan.
+    std::vector<DevicePlacement> startup_values;
+    std::span<const DevicePlacement> uploads = plan.device_objects;
+    if (zeroed) {
         for (const auto& placement : plan.device_objects) {
-            total = checked_add(total, placement.bytes, "device payload bytes");
+            if (placement.startup_values) { startup_values.push_back(placement); }
         }
+        uploads = startup_values;
+    }
+    std::uint64_t total = 0;
+    for (const auto& placement : uploads) {
+        total = checked_add(total, placement.bytes, "device payload bytes");
     }
     // The objects kept on the host (the pinned block's, and Host objects nobody has read yet) are
     // read first and count toward the same progress.
@@ -1372,9 +1378,11 @@ MaterializedArtifact materialize(const Reader& reader, MaterializationPlan&& pla
     // including the clears of a memory plan. Neither upload path consumes these host blocks.
     UploadTotals upload;
     try {
-        upload = zeroed ? clear_device_objects(plan, out.arena_bases(), device)
-                        : upload_device_objects(reader, plan.device_objects, out.arena_bases(),
-                                                device, observer, phase, host_total, total);
+        if (zeroed) { clear_device_objects(plan, out.arena_bases(), device); }
+        if (!uploads.empty()) {
+            upload = upload_device_objects(reader, uploads, out.arena_bases(), device, observer,
+                                           phase, host_total, total);
+        }
     } catch (const WeightTransferOOM& error) {
         // CUDA may reject even cudaMemGetInfo after an asynchronous error. The OS counters
         // need only the adapter IDs recorded at startup, while every arena is still alive.

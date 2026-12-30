@@ -56,6 +56,9 @@ public:
     [[nodiscard]] const Reader& reader() const noexcept { return reader_; }
 
     void require_device(ObjectHandle object, std::uint64_t alignment = 256);
+    // Keep the bytes of these device objects during a memory plan. Only for structural
+    // values that startup needs on the device even without the numerical weights.
+    void require_device_values(const Binding& binding);
     // Reserves `bytes` of zeros right after a device object, which the load writes: a kernel that
     // reads whole K steps may read past the end of a matrix whose rows are not a whole number of
     // them (ggml's matrix kernel reads up to one 256-value step past such a row). The object must
@@ -115,6 +118,7 @@ public:
 private:
     struct Demand {
         bool device             = false;
+        bool startup_values     = false;
         bool host               = false;
         bool registered         = false;
         std::uint64_t alignment = 256;

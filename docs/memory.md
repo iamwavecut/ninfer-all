@@ -277,7 +277,9 @@ token count separately. Other state, such as recurrent state, also uses memory.
 The figures come from the start itself: the engine allocates every weight, cache, workspace and
 graph on the devices, with zeros in place of the weights. So the plan needs the card, its free
 memory and, with host experts, the pinned host memory. Stop another server on the same card first,
-or the plan shows what is left beside it. Only the weights and the n-gram rows are not read.
+or the plan shows what is left beside it. The plan skips numerical weights and n-gram rows.
+It reads the indices that startup needs to validate the layout, including the two vocabulary
+permutations in a rotated Inkling 2 model.
 
 A later process can see different free memory and transfer rates. With host or disk experts,
 Mistral 5 and DeepSeek-V4.1 measure the median of three host transfers on each GPU when the

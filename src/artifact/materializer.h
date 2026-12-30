@@ -49,6 +49,7 @@ struct DevicePlacement {
     // the artifact's objects, and the bytes are `selection` of `source`.
     std::optional<ObjectHandle> source;
     std::optional<ObjectSelection> selection;
+    bool startup_values = false; // Binder::require_device_values
 };
 
 // Offset inside the one page-locked Host block (Residency::Pinned), or inside the mapped Host
