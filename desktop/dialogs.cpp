@@ -322,6 +322,13 @@ void showStartupError(SDL_Window* window, StartupError::Code code, const fs::pat
 
 void App::showError(const string& message) { prompt("NInfer-all", message, {t("Закрыть")}); }
 
+void App::showError(const OptionError& error) {
+    auto message = failureText(error);
+    if (secret(error.key)) return showError(message);
+    if (prompt("NInfer-all", message, {t("Закрыть"), t("Документация")}) == 1)
+        openReference(error.key);
+}
+
 bool App::confirm(const string& title, const string& question, const string& yes, bool interrupts) {
     return prompt(title, question, {t("Отмена"), yes}, interrupts) == 1;
 }

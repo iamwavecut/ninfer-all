@@ -208,6 +208,7 @@ struct App {
     int prompt(const string& title, const string& body, const Strings& buttons,
                bool interrupts = false);
     void showError(const string&);
+    void showError(const OptionError&);
     void toast(string text);
     bool confirm(const string& title, const string& question, const string& yes,
                  bool interrupts = false);
@@ -223,7 +224,9 @@ struct App {
                 bool password = false);
     void editor(const string& key, bool customNumber = false);
     string optionText(const Option&, const string&, const RegionalFormats&) const;
-    string optionLimits(const Option&, const RegionalFormats&, const Strings& buttons = {});
+    string optionMode(const Option&, const string& value) const;
+    string optionLimits(const Option&, const RegionalFormats&, const Strings& buttons = {},
+                        bool syntax = false);
     void dialog(const Display* display);
     void nav(int next);
     void setup(const Display* display);
