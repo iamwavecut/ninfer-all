@@ -123,11 +123,10 @@ int languageIndex(const string& code) {
 }
 
 void App::theme() {
-    language                   = languageIndex(interfaceLanguage());
-    if (sheet == Sheet::Reference)
-        referenceHint =
-            wrapText(catalog.options.at(referenceKey).hint.at(language), 684, 15, false);
-    auto style                 = system;
+    const int previous = language;
+    language           = languageIndex(interfaceLanguage());
+    if (sheet == Sheet::Reference && previous != language) layoutReference();
+    auto style = system;
     if (state.neutral && !style.contrast) style.accent = dark() ? 0xb9c3cf : 0x455362;
     p.apply(dark(), style);
     title_theme(window, dark());
@@ -530,12 +529,21 @@ void App::prompt(string title, string value, string label, Action apply, Strings
     dirty = true;
 }
 
-void App::openReference(const string& key) {
-    const auto& option = catalog.options.at(key);
-    referenceKey       = key;
+void App::layoutReference() {
+    const auto& option = catalog.options.at(referenceKey);
     referenceHint      = wrapText(option.hint.at(language), 684, 15, false);
-    referenceLines     = wrapText(option.help, 684, 14, false);
+    referenceModes.clear();
+    if (!referenceOriginal && referenceKey == "device-profile") layoutModes();
+    referenceLines =
+        wrapText(referenceOriginal ? option.help : option.details.at(language), 684, 14, false);
+    scroll = destination = 0;
+}
+
+void App::openReference(const string& key) {
+    referenceKey      = key;
+    referenceOriginal = catalog.options.at(key).details.empty();
     openSheet(Sheet::Reference);
+    layoutReference();
 }
 
 void App::openSheet(Sheet next) {
@@ -551,6 +559,7 @@ void App::openSheet(Sheet next) {
         referenceKey.clear();
         referenceHint.clear();
         referenceLines.clear();
+        referenceModes.clear();
         if (!modal.empty()) field.focus(window, true);
     }
     sheet = next;
@@ -597,10 +606,13 @@ void App::panel() {
     // At 660 px keep the last switch above the footer, including with a tray.
     // Reduce only whitespace: 4 units outside, 5 in the header/footer and
     // 11 in the body (three separators and five gaps). Smaller viewports scroll.
-    const float full =
-        reference ? std::min(570.f, 56.f + 22 * referenceHint.size() + 21 * referenceLines.size())
-        : prefs   ? 535 + (tray ? 65 : 0)
-                  : 570;
+    float full = prefs ? 535 + (tray ? 65 : 0) : 570;
+    if (reference) {
+        float body = 56 + 22 * referenceHint.size();
+        for (const auto& mode : referenceModes) body += mode.height();
+        for (const auto& line : referenceLines) body += line.empty() ? 12 : 21;
+        full = std::min(570.f, body);
+    }
     const float trim   = prefs ? std::clamp(std::ceil((full + 180 - h) / 20), 0.f, 6.f) : 0;
     const float header = 64 - 2 * trim, footer = 68 - 3 * trim;
     const float content = full - 11 * trim;
@@ -640,10 +652,37 @@ void App::panel() {
                 y += 22;
             }
             y += 14;
-            if (visible(20))
-                scene.text(left, y, right - left, "--" + referenceKey + "   ·   English", p.link,
-                           13, true);
+            if (visible(20)) {
+                const auto& option = catalog.options.at(referenceKey);
+                string header      = "--" + referenceKey + "   ·   ";
+                if (referenceOriginal)
+                    header += "English";
+                else {
+                    header +=
+                        t("По умолчанию") + "   " +
+                        optionText(option, modelInfo().baseline(option, draftSettings()), formats);
+                    if (option.numeric() != Option::Numeric::Text) {
+                        auto limits = optionLimits(option, formats);
+                        if (!limits.empty()) header += "   ·   " + limits;
+                    }
+                }
+                scene.text(left, y, right - left, header, p.link, 13, true);
+            }
             y += 26;
+            for (const auto& mode : referenceModes) {
+                if (visible(mode.height())) {
+                    scene.text(left, y + 6, 212, mode.title, p.text, 14, true);
+                    scene.text(left, y + 26, 212, mode.key, p.muted, 13);
+                    float lineY = y + 6;
+                    for (const auto& line : mode.lines) {
+                        scene.text(left + 224, lineY, right - left - 224, line, p.text, 14);
+                        lineY += 20;
+                    }
+                    scene.box(left, y + mode.height() - 3, right - left, 1, p.back);
+                }
+                y += mode.height();
+            }
+            if (!referenceModes.empty()) y += 8;
         }
         for (auto& line : reference ? referenceLines : catalog.license) {
             if (visible(20))
@@ -666,7 +705,17 @@ void App::panel() {
                 state.save();
             },
             false, true);
-    else if (!reference)
+    else if (reference && !catalog.options.at(referenceKey).details.empty()) {
+        auto label =
+            t(referenceOriginal ? "К описанию параметра" : "Справка сервера на английском");
+        button(
+            left - 8, fy, textWidth(label, 13, true) + 16, label,
+            [this] {
+                referenceOriginal = !referenceOriginal;
+                layoutReference();
+            },
+            false, true);
+    } else if (!reference)
         glyphButton(
             left, fy, 242, CUI_ICON_EXTERNAL_LINK, t("Лицензия на GitHub"),
             [] { SDL_OpenURL("https://github.com/iamwavecut/ninfer-all/blob/master/LICENSE"); },

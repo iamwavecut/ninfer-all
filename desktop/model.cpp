@@ -41,7 +41,8 @@ Catalog::Catalog() {
                  v[4].get<Strings>(),
                  v[5].get<std::map<string, Strings>>(),
                  v[6].get<Strings>(),
-                 v[7].get<Strings>()};
+                 v[7].get<Strings>(),
+                 v[8].get<Strings>()};
         if (std::find(groups.begin(), groups.end(), o.group) == groups.end())
             groups.push_back(o.group);
         options.emplace(key, std::move(o));

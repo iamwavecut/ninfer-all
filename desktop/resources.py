@@ -140,6 +140,10 @@ suffix = {
 }
 if options.keys() != values["hints"].keys():
     raise ValueError(f"Check desktop option hints for {sorted(options.keys() ^ values['hints'].keys())}")
+detail_keys = {key for key, option in options.items()
+               if option[0] in {"Calibration", "Graphs and device clocks"}}
+if detail_keys != values["details"].keys():
+    raise ValueError(f"Check desktop option details for {sorted(detail_keys ^ values['details'].keys())}")
 for keys in (descriptions, literals, suffix):
     unknown = keys.keys() - options.keys()
     if unknown:
@@ -180,7 +184,8 @@ for key, option in options.items():
     option[2] = base
     title = translations(key, values["defaults"][label]) if label else []
     hint = translations(key, values["hints"][key])
-    option.extend([translations(key, names[key]), choices, title, hint])
+    detail = translations(key, values["details"][key]) if key in detail_keys else []
+    option.extend([translations(key, names[key]), choices, title, hint, detail])
 payload = json.dumps(resources, ensure_ascii=False, separators=(",", ":"))
 print(f"{len(options)} server options, {len(resources['catalog']['published'])} models")
 with Path(sys.argv[1]).open("w", encoding="utf-8") as out:

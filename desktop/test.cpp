@@ -3764,19 +3764,76 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                                              text) != app.scene.strings.end();
                         };
                         const auto& hint = clock.hint.at(app.language);
-                        require(app.sheet == App::Sheet::Reference && !app.referenceLines.empty() &&
+                        const auto detail =
+                            wrapText(clock.details.at(app.language), 684, 14, false);
+                        const auto original = wrapText(clock.help, 684, 14, false);
+                        const auto source   = app.t("Справка сервера на английском");
+                        const auto back     = app.t("К описанию параметра");
+                        require(app.sheet == App::Sheet::Reference &&
+                                    app.referenceLines == detail &&
                                     shown(wrapText(hint, 684, 15, false).front()) &&
-                                    shown("--gpu-clock-floor   ·   English"),
+                                    shown(detail.front()) && shown(source),
                                 "Missing localized flag help");
+                        click(source);
+                        require(app.referenceLines == original &&
+                                    shown("--gpu-clock-floor   ·   English") && shown(back),
+                                "Missing original reference");
+                        click(back);
+                        require(app.referenceLines == detail && shown(source),
+                                "Lost localized help");
                         if (app.state.language == "ru" || app.state.language == "ja")
                             shot("reference-" + app.state.language);
                         key(SDLK_ESCAPE);
+                        for (const auto& [key, option] : app.catalog.options) {
+                            if (option.details.empty()) continue;
+                            app.openReference(key);
+                            app.render(1020, 660, &display);
+                            require(shown(source) && !app.referenceLines.empty(),
+                                    "No details for " + key);
+                            bool heading = false;
+                            for (const auto& item : app.scene.items) {
+                                if (item.text &&
+                                    string(item.text).starts_with("--" + key + "   ·   ")) {
+                                    heading = true;
+                                    require(textWidth(item.text, item.size, item.bold) <= item.w &&
+                                                string(item.text).find(app.t("По умолчанию")) !=
+                                                    string::npos,
+                                            "Missing or clipped default for " + key);
+                                }
+                            }
+                            require(heading, "Missing help heading for " + key);
+                            if (key == "device-profile") {
+                                for (auto mode : {"auto", "startup", "off", "calibrate"})
+                                    require(shown(mode) && shown(app.modeTitle(mode)) &&
+                                                textWidth(app.modeTitle(mode), 14, true) <= 212,
+                                            "Missing or clipped GPU mode in reference");
+                                if (app.state.language == "ru" || app.state.language == "ja")
+                                    shot("profile-reference-" + app.state.language);
+                            }
+                            send(SDLK_ESCAPE);
+                        }
                         app.editor("gpu-clock-floor");
                         app.render(1020, 660);
                         require(shown(wrapText(hint, 582, 13, false).front()),
                                 "Missing editor hint");
                         if (app.state.language == "ru" || app.state.language == "ja")
                             shot("clock-" + app.state.language);
+                        app.field.reset("1730");
+                        app.render(1280, 864, &display);
+                        click(app.t("Документация"));
+                        app.state.language = string(lang) == "en" ? "de" : "en";
+                        app.theme();
+                        require(app.referenceLines ==
+                                    wrapText(clock.details.at(app.language), 684, 14, false),
+                                "Open reference kept the previous language");
+                        app.state.language = lang;
+                        app.theme();
+                        app.render(1280, 864);
+                        click(source);
+                        key(SDLK_ESCAPE);
+                        require(app.field.text() == "1730" && app.editKey == "gpu-clock-floor" &&
+                                    SDL_TextInputActive(window),
+                                "Lost editor when closing original help");
                         key(SDLK_ESCAPE);
                         app.render(1020, 660);
                         const auto reset = app.t("Сбросить раздел");

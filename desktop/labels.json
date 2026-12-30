@@ -1,4 +1,22 @@
 {
+  "Справка сервера на английском": [
+    "Original server reference",
+    "Serverhilfe auf Englisch",
+    "Referencia del servidor en inglés",
+    "Référence du serveur en anglais",
+    "Referência do servidor em inglês",
+    "服务器英文参考",
+    "サーバーの英語リファレンス"
+  ],
+  "К описанию параметра": [
+    "Back to option details",
+    "Zurück zur Option",
+    "Volver a la descripción",
+    "Revenir à la description",
+    "Voltar à descrição",
+    "返回选项说明",
+    "設定の説明に戻る"
+  ],
   "Не удалось открыть папку данных. Проверьте путь и права на чтение и запись.": [
     "Cannot open the data folder. Check the path and your read and write permissions.",
     "Der Datenordner lässt sich nicht öffnen. Prüfen Sie den Pfad und Ihre Lese- und Schreibrechte.",
