@@ -140,6 +140,22 @@ int main() {
                           "the hybrid prefix cache kept endpoint anchors");
     }
 
+    // With no explicit inventory, adding automatic checkpoints must not
+    // prevent the same budget from serving a request. Count complete
+    // state images per owner and leave at least half the budget for KV.
+    for (std::uint32_t n = 0; n <= 4; ++n) {
+        EngineOptions options;
+        options.max_concurrency = 1;
+        const auto mib = 2 * (11 + n * 2) + 1;
+        options.context_cache.host_cache_budget_bytes = mib * kMiB;
+        auto cache = normalize_engine_options(options).context_cache;
+        resolve(cache, 32768);
+        failures += check_split(cache, n, 11 + 2 * n, mib - (11 + 2 * n),
+                                "optional checkpoints exceeded the funded inventory");
+        failures += check(cache.endpoint_anchors == (n > 0),
+                          "endpoint must have a funded anchor");
+    }
+
     // A comfortable budget buys anchors. 64 MiB halves to a 32 MiB state cap; the mandatory
     // 2 + 4 per owner plus 7 shared is 19 images = 19 MiB, leaving 13 images of headroom = 6 extra
     // anchors per owner, so A = 4 + 6 = 10 and the pool holds (2 + 10) * 2 + 7 = 31 images. The

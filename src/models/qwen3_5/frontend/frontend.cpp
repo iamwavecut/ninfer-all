@@ -1650,7 +1650,7 @@ public:
     // without a data race on a const shared implementation.
     mutable std::atomic<std::uint32_t> message_anchor_limit{0};
     std::uint32_t long_anchor_min_spacing_tokens = 0;
-    std::uint32_t progress_anchor_tokens         = 0;
+    mutable std::atomic<std::uint32_t> progress_anchor_tokens{0};
     std::vector<PromptGraft> grafts;
     std::shared_ptr<const Steering> steering;
     bool loop_cd = false;
@@ -1751,6 +1751,7 @@ const ModelSamplingDefaults& Frontend::sampling_defaults() const noexcept {
 void Frontend::publish_long_anchor_limit(std::uint32_t anchors) noexcept {
     // The hybrid tree and a disabled catalog have no private checkpoint capacity.
     if (impl_->message_anchor_limit.load(std::memory_order_relaxed) == 0) { return; }
+    if (!anchors) { impl_->progress_anchor_tokens.store(0, std::memory_order_relaxed); }
     impl_->message_anchor_limit.store(anchors, std::memory_order_relaxed);
 }
 

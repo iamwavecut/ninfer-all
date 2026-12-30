@@ -361,6 +361,8 @@ struct SlotAutoSaveOptions {
 };
 
 struct ContextCacheOptions {
+    static constexpr std::uint32_t kDefaultLongAnchors = 4;
+
     // Engine resolves every optional once at construction. With C=max_concurrency, the enabled
     // defaults are H=min(C,8) (kDefaultCheckpointImages), R=8, Host KV=8 GiB, P=2C, S=max(C,7)
     // and L=4; Engine::options() returns those effective values.
@@ -404,7 +406,8 @@ struct ContextCacheOptions {
     // Qwen4 family: reuse only whole, independently computed text prompt chunks.
     bool stable_prefill = false;
     // Bounded private/shared logical catalogs and per-continuation long-anchor count. An engaged
-    // host-cache budget raises the anchor count within the state inventory it funds.
+    // host-cache budget fits the default count to the available state images.
+    // An explicit positive count is a minimum. Zero disables private anchors.
     std::optional<std::uint32_t> max_private_continuations;
     std::optional<std::uint32_t> max_shared_prefixes;
     std::optional<std::uint32_t> max_long_anchors_per_continuation;

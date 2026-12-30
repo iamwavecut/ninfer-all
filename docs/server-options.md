@@ -1273,7 +1273,9 @@ Engine-wide shared stable-prefix descriptor capacity.
 
 The checkpoint catalog saves message boundaries and points where a request diverges from a retained conversation.
 This option sets the number of private anchors per continuation. Zero disables private long anchors.
-A positive limit can increase if `--host-cache-mib` provides space for more states.
+With `--host-cache-mib`, the catalog first reserves the endpoint, rewrite and shared states.
+It reduces the default count if the remaining state budget cannot hold four anchors per owner.
+An explicit positive count must fit. Either count can increase when the budget and context permit.
 Automatic checkpoints do not change the cache mode.
 
 #### `--auto-prefix-grid`

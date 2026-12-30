@@ -104,6 +104,12 @@ EngineOptions with_family_context_cache(EngineOptions options) {
     }
     options.suspend.enabled    = false;
     options.context_cache.mode = ContextCacheMode::Legacy;
+    // Image stores budget their actual pages. They have no catalog inventory
+    // to resolve once the layout is known.
+    if (options.context_cache.enabled && !options.context_cache.max_long_anchors_per_continuation) {
+        options.context_cache.max_long_anchors_per_continuation =
+            ContextCacheOptions::kDefaultLongAnchors;
+    }
     if (!options.context_cache.host_cache_sharing) {
         options.context_cache.host_cache_sharing = true;
     }
