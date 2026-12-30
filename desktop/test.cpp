@@ -4841,6 +4841,35 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                                                    string::npos;
                                     }),
                         "Short profile name clipped with spare room in the header");
+                {
+                    const auto previous = app.state;
+                    app.state.active    = "Default";
+                    for (string lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
+                        app.state.language = lang;
+                        app.theme();
+                        app.render(1020, 660, &display);
+                        const auto picker = target("choose-profile");
+                        const auto name   = app.profileTitle(app.state.active);
+                        require(std::any_of(app.scene.items.begin(), app.scene.items.end(),
+                                            [&](const Item& i) {
+                                                return i.text && i.y >= picker.y &&
+                                                       i.y < picker.y + picker.h &&
+                                                       i.x >= picker.x &&
+                                                       i.x < picker.x + picker.w &&
+                                                       string(i.text).ends_with(name);
+                                            }),
+                                "Default profile clipped in compact header for " + lang);
+                        const auto title = app.t("Запуск сервера");
+                        require(std::any_of(app.scene.items.begin(), app.scene.items.end(),
+                                            [&](const Item& i) {
+                                                return i.text && i.y < app.top && i.x >= app.left &&
+                                                       i.x < picker.x && i.text == title;
+                                            }),
+                                "Server title clipped in compact header for " + lang);
+                    }
+                    app.state = previous;
+                    app.theme();
+                }
                 app.state.store("Рабочий");
                 app.state.profiles.clear();
                 app.state.profiles["Рабочий"]            = app.state.draft.saved();

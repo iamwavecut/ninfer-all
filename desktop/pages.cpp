@@ -1502,10 +1502,13 @@ void App::render(float width, float height, const Display* display) {
     }
     const bool launch = page == 0 || page == 1;
     auto title        = page == 9 ? t("Файлы настроек") : t(pages.at(page));
-    float titleWidth =
-        launch ? std::min(std::max(204.f, textWidth(title, 21, true) + 25), right - left - 520)
-        : page == 2 || page == 8 ? 211
-                                 : right - left - 218;
+    constexpr float launchActions = 417;
+    // Keep the two headers aligned and leave 72 px for the localized default profile name.
+    constexpr float compactProfile = 64 + 72;
+    float titleWidth = launch ? std::min(std::max(204.f, textWidth(title, 21, true) + 25),
+                                         right - left - launchActions - compactProfile)
+                       : page == 2 || page == 8 ? 211
+                                                : right - left - 218;
     const auto edits = launch ? state.changes(catalog) : ProfileChanges{};
     scene.text(left, launch ? 11 : 21, titleWidth, fit(title, titleWidth - 12, 21, true), p.text,
                21, true);
@@ -1529,7 +1532,7 @@ void App::render(float width, float height, const Display* display) {
         auto label    = t("Профиль") + "   " + name;
         float px      = left + titleWidth;
         float desired = std::clamp(textWidth(label, 13, true) + 70, 194.f, 340.f);
-        float pw      = std::min(desired, right - px - (page == 0 ? 417 : 222));
+        float pw      = std::min(desired, right - px - (page == 0 ? launchActions : 222));
         if (pw > 92) {
             raised(px, 18, pw, 34, p.raised);
             scene.icon(px + 11, 27, CUI_ICON_FILE_TEXT, p.link, 15);
