@@ -308,7 +308,8 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
 finalize_sequence_plan_impl(std::unique_ptr<qwen3_5::detail::SequencePlannerImpl> planner,
                             std::uint32_t main_page_groups, std::uint32_t kv_host_pages = 0);
 
-// Resolves the single Host RAM budget into the plan's context-cache shape: one StateImage per
+// Zero disables both Host pools and keeps the configured Device anchors.
+// Resolves a positive Host RAM budget into the plan's context-cache shape: one StateImage per
 // position it retains and Host KV for everything else. StateImages are the fixed per-position cost
 // of a checkpoint and Host KV the per-token cost, so the budget first covers the inventory the
 // capture path creates — 2 + A images per private owner plus one per shared entry — then, when the
