@@ -587,6 +587,11 @@ of 131,072 tokens. Window rings, checkpoints, convolution state, execution table
 caches and workspace take additional memory. With host or disk experts the fixed pool also
 takes that memory out of the elastic expert cache at startup.
 
+When a second lane restores a stored image, it references whole groups that another lane
+still holds. It loads the partial group, window rings and histories separately. A rewind into
+a shared group copies that group before the first write. The last reader releases the group.
+A file stores no device references, so the first restore after a restart loads all groups.
+
 Before starting a request the engine reserves pages for its prompt, output limit and any
 verification rows up to the context bound. Idle prefixes can move to the host prefix store.
 If active requests hold too many pages, the next request waits in FIFO order. The usual

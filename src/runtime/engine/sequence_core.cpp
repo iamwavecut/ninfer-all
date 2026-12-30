@@ -1261,15 +1261,23 @@ struct SequenceCore<Instance>::Impl {
                         const std::vector<MediaMark>& media, const ContextImageIdentity& identity) {
         auto& executor   = *instance.executor;
         store.trim(lineages[s], instance.executor->take_image_floor(s));
+        std::optional<std::uint64_t> copied;
         const auto bytes = store.load(
             tokens, media, lineages[s],
             [&](const typename Instance::Image& header, std::span<std::byte* const> pages,
-                std::size_t page_bytes, std::size_t first) { executor.load_image(s, header, pages, page_bytes, first); },
+                std::size_t page_bytes, std::size_t first) {
+                if constexpr (std::is_void_v<decltype(executor.load_image(
+                                  s, header, pages, page_bytes, first))>) {
+                    executor.load_image(s, header, pages, page_bytes, first);
+                } else {
+                    copied = executor.load_image(s, header, pages, page_bytes, first);
+                }
+            },
             identity);
         if (!bytes) { return false; }
         std::lock_guard lock(stats_mutex);
         stats.state_h2d_count += 1;
-        stats.state_h2d_bytes += *bytes;
+        stats.state_h2d_bytes += copied.value_or(*bytes);
         stats.host_kv_occupied_bytes = store.host_used();
         return true;
     }

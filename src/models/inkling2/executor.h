@@ -36,6 +36,7 @@
 #include "core/tensor.h"
 #include "models/expert_profile.h"
 #include "models/inkling2/kv_format.h"
+#include "models/kv_pages.h"
 #include "models/inkling2/model.h"
 #include "models/score_rows.h"
 #include "ninfer/model_enums.h"
@@ -185,8 +186,10 @@ struct SequenceSnapshot {
 // A sequence's state in host memory, laid out as image_bytes() sizes it: its rings, its
 // full-attention rows below `position` and a drafter's ring slots of the positions before it.
 struct SequenceImage {
+    // Weak device references are local to the pool. The file codec stores only state identity.
     std::uint32_t position = 0;
     std::array<std::uint64_t, 2> lora{};
+    mutable KvPrefix prefix{};
 };
 
 // An image's rows in a prompt call: the call's rows from `row` on, as many as `embeddings` holds
@@ -346,7 +349,7 @@ public:
     // without ExecutorOptions::image_blocks), and ImageFloors::take.
     [[nodiscard]] std::uint64_t image_stable_bytes(std::uint32_t position) const;
     std::uint32_t take_image_floor(std::uint32_t sequence);
-    void load_image(std::uint32_t sequence, const SequenceImage& image,
+    std::uint64_t load_image(std::uint32_t sequence, const SequenceImage& image,
                     std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page = 0);
 
     // Whether prompt calls may carry images.

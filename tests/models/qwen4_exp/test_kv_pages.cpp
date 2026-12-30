@@ -1,11 +1,11 @@
-#include "models/qwen4_exp/kv_pages.h"
+#include "models/kv_pages.h"
 
 #include <algorithm>
 #include <cstdio>
 #include <stdexcept>
 #include <vector>
 
-using ninfer::models::qwen4_exp::KvPages;
+using ninfer::models::KvPages;
 
 int main() {
     KvPages pool;
@@ -139,6 +139,18 @@ int main() {
     check(!mixed.can_restore(0, shorter, 4));
     mixed.remap(0, 2, &replacement, false, no_copy);
     check(mixed.leading(0) == 4 && mixed.resident(replacement) == 2 && mixed.row(1) == reading);
-    std::puts("Qwen4 KV pages passed");
+    KvPages trimmed;
+    trimmed.allocate(2, 6, 8);
+    check(trimmed.reserve(0, 6));
+    auto saved = trimmed.capture(0, 6);
+    trimmed.remap(1, 6, &saved, false, no_copy);
+    trimmed.trim(0, 3);
+    check(trimmed.free_pages() == 2 && trimmed.resident(saved) == 6);
+    trimmed.trim(1, 4);
+    check(trimmed.free_pages() == 4 && trimmed.resident(saved) == 4);
+    trimmed.release(1);
+    check(trimmed.resident(saved) == 3 && trimmed.shared() == 0);
+    check(trimmed.reserve(0, 6) && trimmed.resident(saved) == 3);
+    std::puts("Shared KV pages passed");
     return 0;
 }

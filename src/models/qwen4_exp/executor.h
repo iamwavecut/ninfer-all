@@ -31,7 +31,7 @@
 #include "ninfer/observability/resources.h"
 #include "models/qwen4_exp/expert_cache.h"
 #include "models/qwen4_exp/hybrid_experts.h"
-#include "models/qwen4_exp/kv_pages.h"
+#include "models/kv_pages.h"
 #include "models/qwen4_exp/model.h"
 #include "models/qwen4_exp/ngram_component.h"
 #include "models/qwen4_exp/ngram_hash.h"

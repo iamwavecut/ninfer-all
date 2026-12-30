@@ -325,8 +325,11 @@ struct Executor::Impl {
     std::unique_ptr<DeviceKVPagePool> pool;
     std::unique_ptr<KVExecutionTablePool> tables;
     std::vector<KVExecutionRowLease> execution_rows;
-    std::vector<DeviceKVPageReservation> page_reservations; // per sequence, the admission grant
-    std::vector<std::vector<DeviceKVPageLease>> owned_leases;
+    // The device allocation is fixed. Logical rows share physical groups across visits.
+    std::vector<DeviceKVPageLease> physical;
+    KvPages mappings;
+    std::vector<std::uint32_t> grants;
+    std::uint32_t granted = 0;
     static constexpr std::uint32_t page_tokens = kPagedKVPageSize;
     std::uint32_t lane_pages       = 0; // page groups a lane may reach (its full window)
     std::uint32_t pool_pages       = 0; // the pool's capacity
@@ -2015,7 +2018,7 @@ struct Executor::Impl {
     void count_backed() {
         std::uint64_t bytes = kv_fixed;
         if (paged) {
-            const std::uint32_t groups = pool != nullptr ? pool->allocated_pages() : 0;
+            const auto groups = mappings.capacity() - mappings.free_pages();
             bytes += std::uint64_t(groups) * page_group_bytes;
             // Only the engine thread changes leases. Observers read the high-water mark.
             if (bytes > kv_peak.load(std::memory_order_relaxed)) {
@@ -2111,11 +2114,7 @@ struct Executor::Impl {
 
     void release(std::uint32_t sequence) {
         if (paged) {
-            auto& pages = owned_leases[sequence];
-            if (pages.empty()) { return; }
-            CUDA_CHECK(ninfer::wait_for_stream(stream));
-            pages.clear();
-            count_backed();
+            trim_pages(sequence, 0);
             return;
         }
         if (!growing || sequence_areas.empty() || sequence_areas.front()->backed[sequence] == 0) { return; }
@@ -2126,26 +2125,66 @@ struct Executor::Impl {
         delivery->grow_cache();
     }
 
-    // Append only the new suffix. Existing pages stay mapped while a cached sequence grows.
+    DeviceKVPageHandle page_handle(std::uint32_t sequence, std::size_t page) const {
+        return physical.at(mappings.row(sequence).at(page)).handle();
+    }
+
+    void publish_pages(std::uint32_t sequence, std::uint32_t first) {
+        if (first >= grants[sequence]) { return; }
+        std::vector<DeviceKVPageHandle> pages;
+        pages.reserve(grants[sequence] - first);
+        for (auto i = first; i < grants[sequence]; ++i) {
+            pages.push_back(page_handle(sequence, i));
+        }
+        tables->publish(execution_rows[sequence].handle(), first, pages, RankStreams(stream));
+        // Graphs replay on other streams.
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+    }
+
+    void trim_pages(std::uint32_t sequence, std::uint32_t count) {
+        auto& grant = grants.at(sequence);
+        if (count >= grant) { return; }
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        mappings.trim(sequence, count);
+        granted -= grant - count;
+        grant = count;
+        count_backed();
+    }
+
+    // Admission promises the writable tail even if all other readers keep their pages.
     [[nodiscard]] bool reserve_pages_impl(std::uint32_t sequence, std::uint32_t tokens) {
         if (!paged) { return true; }
         const auto count = std::uint32_t((std::uint64_t(tokens) + page_tokens - 1) / page_tokens);
-        auto& pages      = owned_leases.at(sequence);
-        if (count <= pages.size()) { return true; }
-        const auto first = std::uint32_t(pages.size());
-        auto& grant      = page_reservations[sequence];
-        if (count > lane_pages || !pool->can_resize_reservation(grant, count - first)) {
+        const auto first = grants.at(sequence);
+        if (count <= first) { return true; }
+        if (count > lane_pages || count - first > pool_pages - granted ||
+            !mappings.reserve(sequence, count)) {
             return false;
         }
-        pool->resize_reservation(grant, count - first);
-        pool->materialize(grant, count, pages);
-        tables->publish(execution_rows[sequence].handle(), first,
-                        std::span<const DeviceKVPageLease>(pages).subspan(first),
-                        RankStreams(stream));
-        // A replay on a different stream must see the row before it can address the new pages.
-        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        granted += count - first;
+        grants[sequence] = count;
+        publish_pages(sequence, first);
         count_backed();
         return true;
+    }
+
+    // The rings and the partial page belong to the sequence. A rewind into a shared
+    // group copies that one group before the first write. A complete replacement
+    // (including an image load) has no partial group to keep.
+    void remap(std::uint32_t sequence, std::size_t keep, const KvPrefix* prefix, bool partial) {
+        if (!paged) { return; }
+        const bool changed = mappings.remap(sequence, keep, prefix, partial,
+            [&](std::int32_t from, std::int32_t to) {
+                pool->copy_page(physical[from].handle(), physical[to].handle(), RankStreams(stream));
+            });
+        if (changed) {
+            publish_pages(sequence, 0);
+            count_backed();
+        }
+    }
+
+    void writable_from(std::uint32_t sequence, std::uint32_t position) {
+        if (paged) { remap(sequence, position / page_tokens, nullptr, position % page_tokens != 0); }
     }
 
     void build_pool() {
@@ -2188,12 +2227,14 @@ struct Executor::Impl {
         tables = std::make_unique<KVExecutionTablePool>(DeviceSpan{pool_buffer->p, bytes},
                                                         tables_layout, *pool);
         execution_rows.resize(options.sequences);
-        owned_leases.resize(options.sequences);
-        page_reservations.clear();
+        grants.resize(options.sequences);
+        mappings.allocate(options.sequences, lane_pages, pool_pages);
+        physical.reserve(pool_pages);
+        auto grant = pool->reserve(pool_pages);
+        if (!grant) { throw std::logic_error("Inkling 2: incomplete physical page pool"); }
+        pool->materialize(*grant, pool_pages, physical);
         for (std::uint32_t s = 0; s < options.sequences; ++s) {
             execution_rows[s] = tables->acquire(int(s));
-            owned_leases[s].reserve(lane_pages);
-            page_reservations.push_back(pool->make_empty_reservation());
         }
         if (kvfmt.sealed()) {
             models::SealedPagePool pages{
@@ -2201,7 +2242,7 @@ struct Executor::Impl {
                 .pages = std::int32_t(pool_pages),
                 .find  = [this](std::uint32_t sequence, std::uint32_t page) {
                     const KVPlaneByteRange held =
-                        pool->plane_page_range(0, owned_leases[sequence].at(page).handle());
+                        pool->plane_page_range(0, page_handle(sequence, page));
                     const auto at = static_cast<const std::uint8_t*>(held.base) -
                                     static_cast<const std::uint8_t*>(pool->plane(0).data);
                     return std::uint32_t(std::size_t(at) / held.bytes);
@@ -5081,13 +5122,14 @@ struct Executor::Impl {
         return bytes + (spine ? spine->image_bytes(position) : 0);
     }
 
-    void copy_image(std::uint32_t sequence, std::uint32_t position, std::span<std::byte* const> pages,
+    std::uint64_t copy_image(std::uint32_t sequence, std::uint32_t position, std::span<std::byte* const> pages,
                     std::size_t page_bytes, bool save, bool checkpoint,
-                    std::size_t first_page = 0) {
+                    std::size_t first_page = 0, std::size_t resident = 0) {
         if (page_bytes == 0 || pages.size() < (image_bytes(position) + page_bytes - 1) / page_bytes) {
             throw std::invalid_argument("inkling2 image: pages do not hold the image");
         }
         std::size_t at = 0;
+        std::uint64_t copied = 0;
         const auto copy = [&](std::uint8_t* device, std::size_t bytes) {
             while (bytes > 0) {
                 const std::size_t in_page = std::min(bytes, page_bytes - at % page_bytes);
@@ -5096,6 +5138,7 @@ struct Executor::Impl {
                     // held already
                 } else {
                     copy_image_run(device, host, in_page, save, stream);
+                    copied += in_page;
                 }
                 device += in_page;
                 bytes -= in_page;
@@ -5116,11 +5159,15 @@ struct Executor::Impl {
                                                                     : kv_code_bytes(coding));
                     for (int h = 0; h < (kvfmt.sealed() ? 1 : kv_heads); ++h) {
                         for (auto pos = begin; pos < end;) {
-                            const auto page = owned_leases[sequence].at(pos / page_tokens).handle();
+                            const auto page = page_handle(sequence, pos / page_tokens);
                             const auto range = pool->plane_page_range(p.pool_plane + plane, page);
                             auto* ptr = static_cast<std::uint8_t*>(const_cast<void*>(range.base));
                             const auto n = std::min(end - pos, page_tokens - pos % page_tokens);
-                            copy(ptr + (h * page_tokens + pos % page_tokens) * row, n * row);
+                            if (pos / page_tokens < resident) {
+                                at += n * row;
+                            } else {
+                                copy(ptr + (h * page_tokens + pos % page_tokens) * row, n * row);
+                            }
                             pos += n;
                         }
                     }
@@ -5162,6 +5209,7 @@ struct Executor::Impl {
         copy(static_cast<std::uint8_t*>(checkpoint ? history_kept.p : history.p) + sequence * bytes,
              bytes);
         if (spine) { spine->copy_image(spine->lane(sequence, checkpoint ? 1 : 0), position, copy); }
+        return copied;
     }
 
     SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
@@ -5169,18 +5217,23 @@ struct Executor::Impl {
                              std::size_t first_page) {
         const std::uint32_t position = at != nullptr ? at->position : positions.at(sequence);
         copy_image(sequence, position, pages, page_bytes, true, at != nullptr, first_page);
-        return {position};
+        return {.position = position, .prefix = mappings.capture(sequence, position / page_tokens)};
     }
 
-    void load_image(std::uint32_t sequence, const SequenceImage& image,
+    std::uint64_t load_image(std::uint32_t sequence, const SequenceImage& image,
                     std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page) {
         if (image.position > options.max_context) {
             throw std::invalid_argument("inkling2 load_image: invalid image");
         }
         back(sequence, image.position);
-        copy_image(sequence, image.position, pages, page_bytes, false, false, first_page);
+        const auto resident = mappings.resident(image.prefix);
+        remap(sequence, resident, &image.prefix, false);
+        const auto copied = copy_image(sequence, image.position, pages, page_bytes, false, false,
+                                       paged ? 0 : first_page, resident);
+        image.prefix = mappings.capture(sequence, image.position / page_tokens);
         stand(sequence, image.position);
         image_floors.loaded(sequence);
+        return copied;
     }
 
     void snapshot(std::uint32_t sequence, SequenceSnapshot& out) {
@@ -5190,6 +5243,7 @@ struct Executor::Impl {
 
     void restore(std::uint32_t sequence, const SequenceSnapshot& from) {
         copy_rings(sequence, false);
+        writable_from(sequence, from.position);
         stand(sequence, from.position);
         image_floors.lower(sequence, from.position);
     }
@@ -5224,6 +5278,7 @@ struct Executor::Impl {
     bool rewind(std::uint32_t sequence, std::uint32_t tokens) {
         const std::uint32_t at = positions.at(sequence);
         if (tokens > at || tokens > rewind_reach(sequence, at - tokens)) { return false; }
+        writable_from(sequence, at - tokens);
         positions[sequence] = at - tokens;
         image_floors.lower(sequence, at - tokens);
         return true;
@@ -5285,12 +5340,7 @@ bool Executor::reserve_pages(std::uint32_t sequence, std::uint32_t tokens) {
 }
 
 void Executor::trim_pages(std::uint32_t sequence, std::uint32_t tokens) {
-    auto& pages = impl_->owned_leases.at(sequence);
-    const auto count = (std::uint64_t(tokens) + kPagedKVPageSize - 1) / kPagedKVPageSize;
-    if (count >= pages.size()) { return; }
-    CUDA_CHECK(ninfer::wait_for_stream(impl_->stream));
-    pages.erase(pages.begin() + static_cast<std::ptrdiff_t>(count), pages.end());
-    impl_->count_backed();
+    impl_->trim_pages(sequence, pages_for(sequence, tokens));
 }
 
 bool Executor::paged_kv() const noexcept { return impl_->paged; }
@@ -5315,7 +5365,7 @@ std::uint32_t Executor::backed_positions(std::uint32_t sequence) const {
 }
 
 std::uint32_t Executor::held_pages(std::uint32_t sequence) const {
-    return static_cast<std::uint32_t>(impl_->owned_leases.at(sequence).size());
+    return impl_->grants.at(sequence);
 }
 
 std::uint32_t Executor::kv_pool_pages() const noexcept { return memory().kv_pages; }
@@ -5347,16 +5397,20 @@ std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
     return impl_->image_floors.take(sequence);
 }
 
-void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
+std::uint64_t Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
                           std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page) {
     lora_keys_.at(sequence) = image.lora;
-    impl_->load_image(sequence, image, pages, page_bytes, first_page);
+    return impl_->load_image(sequence, image, pages, page_bytes, first_page);
 }
 
 void Executor::reset(std::uint32_t sequence, bool keep_pages) {
     impl_->stand(sequence, 0);
     impl_->image_floors.lower(sequence, 0);
-    if (!keep_pages || !impl_->paged) { impl_->release(sequence); }
+    if (keep_pages && impl_->paged) {
+        impl_->writable_from(sequence, 0);
+    } else {
+        impl_->release(sequence);
+    }
 }
 
 std::uint32_t Executor::position(std::uint32_t sequence) const {
