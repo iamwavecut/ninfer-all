@@ -1,5 +1,42 @@
 use cpui_render::{Color, Font, FontKind, FontSet, FontSpec, FontStack, Rect, Renderer};
-use std::ffi::c_char;
+use std::ffi::{CStr, c_char};
+use unicode_segmentation::UnicodeSegmentation;
+
+/// # Safety
+/// The caller supplies a UTF-8 C string and space for at least one offset
+/// per byte plus the final insertion point.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn desktop_text_stops(
+    text: *const c_char,
+    words: bool,
+    offsets: *mut usize,
+) -> usize {
+    let bytes = unsafe { CStr::from_ptr(text) }.to_bytes();
+    let out = unsafe { std::slice::from_raw_parts_mut(offsets, bytes.len() + 1) };
+    let Ok(value) = std::str::from_utf8(bytes) else {
+        return 0;
+    };
+    let mut count = 0;
+    let mut record = |(offset, _)| {
+        out[count] = offset;
+        count += 1;
+    };
+    if words {
+        value.split_word_bound_indices().for_each(&mut record);
+    } else {
+        value.grapheme_indices(true).for_each(&mut record);
+    }
+    out[count] = bytes.len();
+    count + 1
+}
+
+/// # Safety
+/// The renderer and the UTF-8 string must stay live for the call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cpu_advance(renderer: &Renderer, text: *const c_char, size: f32) -> f32 {
+    let value = unsafe { CStr::from_ptr(text) }.to_string_lossy();
+    renderer.font_system().measure(Font::ui(size), &value)
+}
 
 const CHINESE: &[u8] = include_bytes!("../../fonts/UI-SC.ttf");
 const JAPANESE: &[u8] = include_bytes!("../../fonts/UI-JP.ttf");

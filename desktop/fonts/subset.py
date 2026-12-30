@@ -53,6 +53,10 @@ def main():
         # The short calendar date in these locales can include year, month and day.
         text = "中文日本語年月日" + "".join(row[column] for row in labels.values())
         points = {ord(c) for c in text if ord(c) >= 0x3000}
+        # Profile names and paths can use more characters than the UI labels.
+        # Include the common Han and kana repertoires of GB 2312 and JIS X 0208.
+        encoding = "gb2312" if style == "SC" else "shift_jis"
+        points.update(cp for cp in range(0x3000, 0xA000) if chr(cp).encode(encoding, "ignore"))
         dest = HERE / f"UI-{style}.ttf"
         if sources:
             generate(sources / f"NotoSans{style}.ttf", dest, style, digest, points)

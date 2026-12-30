@@ -777,7 +777,7 @@ void App::manage() {
                         return;
                     }
                     prompt(label, utf8(state.server.empty() ? state.root / "server" : state.server),
-                           label, [this] { install(path(input), false); });
+                           label, [this] { install(path(field.text()), false); });
                 },
                 true);
         }

@@ -13,7 +13,7 @@ stable Rust with Cargo. The first build fetches pinned source dependencies.
 The executable uses the system window manager. It does not need a browser,
 Python, Rust or the CUDA Toolkit on the user's computer.
 
-On Debian 13, install the development packages for D-Bus, X11, Wayland and Vulkan.
+On Debian 13, install the development packages for D-Bus, IBus, X11, Wayland and Vulkan.
 For example, with the compiler and Rust toolchain already available, run the following
 commands from the repository root.
 
@@ -21,7 +21,7 @@ commands from the repository root.
 sudo apt install ninja-build pkg-config libdbus-1-dev libvulkan-dev libwayland-dev \
   wayland-protocols libxkbcommon-dev libegl-dev libdecor-0-dev libx11-dev \
   libxext-dev libxrandr-dev libxfixes-dev libxi-dev libxss-dev libxcursor-dev \
-  libxtst-dev libfontconfig1-dev
+  libxtst-dev libfontconfig1-dev libibus-1.0-dev
 cmake -S desktop -B build/desktop -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/desktop -j
 ctest --test-dir build/desktop --output-on-failure
@@ -130,7 +130,8 @@ It does not start a second server or send the profile over the network.
 
 Select the profile name above the launch settings or the catalog. Type part
 of a profile name, a model name or a file path. Press Enter to open the
-first match, or use the arrow keys to select a different row. Escape clears
+first match, or use Up and Down to select a different row. When the search
+field is empty, Home and End select the first and last rows. Escape clears
 the search. Press Escape again to close the list.
 
 Select **New profile** to start with an empty configuration. If you have
@@ -186,10 +187,32 @@ profile**. Save the profile to keep this change. INI exports omit both the
 values and the reminders. If you import an INI export or load a profile
 saved before the reminders were available, set the required keys again.
 
+The key fields hide the text and disable input methods that can show it
+in a separate window. Type the key directly or paste it. Use paste for
+characters that require composition. You cannot copy or cut a key, or
+recover an earlier key with Undo.
 The launcher masks the values in the command preview and server output.
 A process inspector can still see the child arguments. A configuration
 file that you supply with `--config` can contain its own keys. The launcher
 leaves that file in place.
+
+## Edit text
+
+Click to place the cursor. Drag to select text or double-click to select
+a word. In a long path, use Home and End to see the beginning and the end.
+Left and Right move by one character. Hold Ctrl to move by word or Shift
+to extend the selection. Backspace removes the character before the cursor.
+Delete removes the next character.
+
+Use Ctrl+A to select all, Ctrl+C to copy, Ctrl+X to cut and Ctrl+V to paste.
+Ctrl+Z undoes an edit and Ctrl+Y restores it. Closing the field clears its
+history. For options that accept more than one value, press Shift+Enter
+between values. The field shows each line break as a semicolon.
+
+If you use an input method, the launcher underlines the text you are
+composing. Confirm the text to include it in the value or profile search.
+Escape cancels the composition and keeps the field open.
+Use Tab and Shift+Tab to move between the field and the buttons.
 
 ## Window and preferences
 
@@ -226,9 +249,10 @@ Use **Restore system appearance** to follow the system theme and accent again.
 Press Escape to close a menu or return from Settings to the previous view.
 
 The launcher includes the Chinese and Japanese characters in its translations
-and the language menu. You can change the language while the window is open.
-Other characters in custom file names and server output can still require
-system fonts.
+and the language menu. The fonts also cover common Han characters and kana
+for profile names and paths. Other characters in file names and server
+output can require system fonts. You can change the language while the
+window is open.
 
 If you change a translation, use Python 3.11 with `fonttools==4.69.1` to run
 `python3.11 desktop/fonts/subset.py`. If it reports missing characters, follow

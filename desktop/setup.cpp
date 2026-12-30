@@ -57,7 +57,7 @@ void App::modelMenu(float anchor) {
             nav(2);
         } else
             prompt(t("Файл модели"), state.draft.model, t("Выбрать модель"),
-                   [this] { changeModel(input); });
+                   [this] { changeModel(field.text()); });
     });
 }
 

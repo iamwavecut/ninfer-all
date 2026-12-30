@@ -4193,14 +4193,14 @@
     "输入令牌",
     "トークンを入力"
   ],
-  "Только для этого сеанса. В профиле сохраняется запрос на ввод.": [
-    "Only for this session. The profile remembers to ask again.",
-    "Nur für diese Sitzung. Das Profil fragt beim nächsten Mal erneut.",
-    "Solo para esta sesión. El perfil volverá a solicitarlo.",
-    "Pour cette session uniquement. Le profil redemandera la valeur.",
-    "Só nesta sessão. O perfil pedirá o valor novamente.",
-    "仅用于本次会话。下次加载配置时将再次要求输入。",
-    "このセッションでのみ使用し、次回の起動時に再入力を求めます。"
+  "Только для этого сеанса. Введите напрямую или вставьте текст. IME отключён.": [
+    "Session only. Type directly or paste text. IME is off.",
+    "Nur für diese Sitzung. Direkt eingeben oder einfügen. IME ist aus.",
+    "Solo para esta sesión. Escribe o pega el texto. El IME está desactivado.",
+    "Pour cette session. Saisissez ou collez le texte. IME désactivé.",
+    "Só nesta sessão. Digite ou cole o texto. IME desativado.",
+    "仅用于本次会话。请直接键入或粘贴文本。输入法已停用。",
+    "このセッションのみ。直接入力するか貼り付けてください。IME は無効です。"
   ],
   "Убрать из профиля": [
     "Remove from profile",

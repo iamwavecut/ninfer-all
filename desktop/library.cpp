@@ -170,7 +170,7 @@ void App::catalogView() {
                query.empty() ? p.muted : p.text, 14);
     hit(left, y, sortX - left - 52, 36, [this] {
         prompt(t("Каталог моделей"), query, "OK", [this] {
-            query  = input;
+            query  = field.text();
             scroll = destination = 0;
         });
     });

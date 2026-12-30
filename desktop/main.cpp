@@ -28,6 +28,8 @@ struct WindowFrames {
     bool pumping        = false;
     unsigned liveFrames = 0;
     std::exception_ptr failure;
+    std::unique_ptr<SDL_Cursor, decltype(&SDL_DestroyCursor)> textCursor{
+        SDL_CreateSystemCursor(SDL_SYSTEM_CURSOR_TEXT), SDL_DestroyCursor};
 
     WindowFrames(SDL_Window* win, App& a, Display& d)
         : window(win), id(SDL_GetWindowID(win)), app(a), display(d) {
@@ -44,7 +46,14 @@ struct WindowFrames {
         if (!SDL_GetWindowSizeInPixels(window, &w, &h)) return false;
         auto dpi = SDL_GetWindowDisplayScale(window);
         if (w <= 0 || h <= 0 || dpi <= 0) return false;
-        app.render(w / dpi, h / dpi);
+        app.render(w / dpi, h / dpi, &display);
+        if (textCursor && SDL_GetMouseFocus() == window) {
+            const auto target = app.hoverTarget();
+            bool editing =
+                app.field.dragging() || (target >= 0 && app.targets[target].id == "text-input");
+            auto cursor = editing ? textCursor.get() : SDL_GetDefaultCursor();
+            if (SDL_GetCursor() != cursor) SDL_SetCursor(cursor);
+        }
         bool shown = display.present(app.scene, dpi, file);
         if (!shown) app.dirty = true;
         return shown;
@@ -113,6 +122,8 @@ int run(int argc, char** argv) {
     }
     SDL_SetAppMetadata("NInfer-all", DESKTOP_VERSION, "org.ninfer.all");
     SDL_SetHint(SDL_HINT_FRAMEBUFFER_ACCELERATION, "0");
+    // Draw preedit in the field and leave the candidate window to the OS.
+    SDL_SetHint(SDL_HINT_IME_IMPLEMENTED_UI, "composition");
     SDL_SetHint(SDL_HINT_QUIT_ON_LAST_WINDOW_CLOSE, "0");
     if (!pictures.empty()) SDL_SetHint(SDL_HINT_WINDOW_ACTIVATE_WHEN_SHOWN, "0");
     Host host;
@@ -237,6 +248,25 @@ int run(int argc, char** argv) {
                   << (SDL_GetTicksNS() - initial) * 1e-6 << " ms\n";
         shot("catalog-offset");
         app.nav(0);
+        app.createProfile(false);
+        SDL_Event name{};
+        name.type      = SDL_EVENT_TEXT_INPUT;
+        name.text.text = "Qwen3.8 27B · ";
+        app.event(name);
+        SDL_Event composing{};
+        composing.type        = SDL_EVENT_TEXT_EDITING;
+        composing.edit.text   = "日本語";
+        composing.edit.length = 3;
+        app.event(composing);
+        SDL_Delay(170);
+        shot("composition");
+        SDL_Event cancel{};
+        cancel.type    = SDL_EVENT_KEY_DOWN;
+        cancel.key.key = SDLK_ESCAPE;
+        app.event(cancel);
+        require(!app.modal.empty() && app.field.text() == name.text.text && !app.field.composing(),
+                "Cancelling composition dismissed the editor or changed its text");
+        app.event(cancel);
         app.editor("port");
         SDL_Event edit{};
         edit.type      = SDL_EVENT_TEXT_INPUT;
@@ -244,14 +274,24 @@ int run(int argc, char** argv) {
         app.event(edit);
         SDL_Delay(170);
         shot("draft");
+        SDL_Event select{};
+        select.type    = SDL_EVENT_KEY_DOWN;
+        select.key.key = SDLK_LEFT;
+        select.key.mod = SDL_KMOD_SHIFT;
+        app.event(select);
+        app.event(select);
+        shot("selection");
         const auto start = SDL_GetPerformanceCounter();
         display.fallback();
         shot("recovered");
-        require(app.input == "9444" && app.state.draft.values.at("max-concurrency") == "8",
+        require(app.field.text() == "9444" && app.state.draft.values.at("max-concurrency") == "8",
                 "Draft lost");
         std::cout << "CPUI after "
                   << (SDL_GetPerformanceCounter() - start) * 1000.0 / SDL_GetPerformanceFrequency()
                   << " ms (including PNG)\n";
+        select.key.key = SDLK_END;
+        select.key.mod = 0;
+        app.event(select);
         SDL_Event accept{};
         accept.type    = SDL_EVENT_KEY_DOWN;
         accept.key.key = SDLK_RETURN;

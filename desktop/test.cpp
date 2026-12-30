@@ -1038,8 +1038,51 @@ void exerciseLauncher(const fs::path& dir) {
     }
 }
 
+void exerciseText() {
+    TextField field;
+    auto press = [&](SDL_Keycode code, SDL_Keymod mod = 0) {
+        SDL_KeyboardEvent e{};
+        e.key = code;
+        e.mod = mod;
+        require(field.key(e), "Unhandled text key");
+    };
+    field.reset("Дé👩‍💻京");
+    press(SDLK_HOME);
+    press(SDLK_RIGHT);
+    press(SDLK_DELETE);
+    require(field.text() == "Д👩‍💻京", "Delete split a combining sequence");
+    press(SDLK_RIGHT);
+    press(SDLK_BACKSPACE);
+    require(field.text() == "Д京", "Backspace split a joined emoji");
+    press(SDLK_Z, SDL_KMOD_CTRL);
+    field.replace("文");
+    require(field.text() == "Д👩‍💻文京", "Undo lost the insertion point");
+    press(SDLK_END, SDL_KMOD_SHIFT);
+    field.replace("!");
+    press(SDLK_Z, SDL_KMOD_CTRL);
+    press(SDLK_Y, SDL_KMOD_CTRL);
+    require(field.text() == "Д👩‍💻文!", "Redo lost a range replacement");
+    press(SDLK_HOME, SDL_KMOD_SHIFT);
+    field.replace("один два три");
+    press(SDLK_LEFT, SDL_KMOD_CTRL);
+    press(SDLK_BACKSPACE, SDL_KMOD_CTRL);
+    require(field.text() == "один три", "Word deletion");
+    press(SDLK_HOME);
+    press(SDLK_RIGHT, SDL_KMOD_CTRL | SDL_KMOD_SHIFT);
+    field.replace("раз ");
+    require(field.text() == "раз три", "Word selection");
+    field.reset("one", true, true);
+    field.replace("two");
+    press(SDLK_Z, SDL_KMOD_CTRL);
+    require(field.text() == "two", "Password history retained");
+    field.reset();
+    press(SDLK_Z, SDL_KMOD_CTRL);
+    require(field.text().empty(), "History survived opening a different field");
+}
+
 void exercise(const fs::path& dir, const fs::path& self, const string& shots,
               const fs::path& archive) {
+    exerciseText();
     exerciseLauncher(dir / "desktop updates");
     require(selectLanguage({"pl_PL.UTF-8", "zh-Hant-CN", "ja-JP"}) == "ja" &&
                 selectLanguage({"zh-TW", "pt-BR"}) == "pt" &&
@@ -1897,6 +1940,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         DataLock released(dir);
     }
     if (!shots.empty()) {
+        SDL_SetHint(SDL_HINT_IME_IMPLEMENTED_UI, "composition");
         require(SDL_InitSubSystem(SDL_INIT_VIDEO), SDL_GetError());
         auto* window = SDL_CreateWindow("Launcher fixture", 1280, 864, 0);
         require(window != nullptr, SDL_GetError());
@@ -1925,7 +1969,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     require(!app.modal.empty(), "Missing manual path field");
                 };
                 auto enter = [&](const fs::path& value) {
-                    app.input = utf8(value);
+                    app.field.reset(utf8(value));
                     app.render(1280, 864);
                     SDL_Event key{};
                     key.type    = SDL_EVENT_KEY_DOWN;
@@ -1991,17 +2035,17 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 app.prompt(app.t("Перенести сервер"), utf8(package), app.t("Перенести сервер"),
                            [] {});
                 failedPicker(4);
-                require(app.input == utf8(package), "Browse lost the move destination");
+                require(app.field.text() == utf8(package), "Browse lost the move destination");
                 app.event(esc);
                 auto part = package / path("Проверка адаптера.ninfer");
                 atomic_write(part, "fixture");
                 failedPicker(12);
-                app.input = utf8(part);
+                app.field.reset(utf8(part));
                 app.render(1280, 864);
                 Display preview(window, false);
                 require(preview.present(app.scene, 1, shots + "/manual-path.png"), "Path dialog");
                 enter(part);
-                require(app.editKey == "lora-scaled" && app.input == utf8(part) + ":1" &&
+                require(app.editKey == "lora-scaled" && app.field.text() == utf8(part) + ":1" &&
                             !app.modal.empty(),
                         "Manual path closed the component editor");
                 app.event(esc);
@@ -2028,17 +2072,51 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             send(SDLK_RETURN);
             require(!app.modal.empty() && app.state.draft.missingKey() == "api-key",
                     "Empty input removed a key");
-            app.input = "test-only";
+            auto type = [&](const char* text) {
+                SDL_Event input{};
+                input.type      = SDL_EVENT_TEXT_INPUT;
+                input.text.text = text;
+                app.event(input);
+                app.render(1280, 864);
+            };
+            auto compose = [&](const char* text, int start, int length) {
+                SDL_Event input{};
+                input.type        = SDL_EVENT_TEXT_EDITING;
+                input.edit.text   = text;
+                input.edit.start  = start;
+                input.edit.length = length;
+                app.event(input);
+                app.render(1280, 864);
+            };
+            auto visible = [&](const string& text) {
+                return std::any_of(app.scene.strings.begin(), app.scene.strings.end(),
+                                   [&](const auto& run) { return run.find(text) != string::npos; });
+            };
+            require(!SDL_TextInputActive(window), "External input method enabled for a key");
+            send(SDLK_KP_3);
+            require(app.field.text() == "3", "Direct key entry");
+            send(SDLK_A, SDL_KMOD_CTRL);
+            SDL_SetClipboardText("test-only");
+            send(SDLK_V, SDL_KMOD_CTRL);
+            compose("編集中", 1, 1);
+            type("stale text");
+            require(!visible("test-only") && !visible("編") && !visible("集") && !visible("中") &&
+                        visible("••••"),
+                    "Session field exposed text");
+            require(!app.field.composing(), "Session field accepted IME events");
+            send(SDLK_A, SDL_KMOD_CTRL);
             SDL_SetClipboardText("before");
             send(SDLK_C, SDL_KMOD_CTRL);
+            send(SDLK_X, SDL_KMOD_CTRL);
+            require(app.field.text() == "test-only" && !visible("test-only"), "Cut a session key");
             char* previous = SDL_GetClipboardText();
             require(previous && string(previous) == "before", "Copied a session value");
             SDL_free(previous);
             send(SDLK_RETURN);
             app.start();
             require(!app.server.active() && app.editKey == "admin-token", "Missing admin prompt");
-            app.input = "other-secret";
-            app.render(1280, 864);
+            SDL_SetClipboardText("other-secret");
+            send(SDLK_V, SDL_KMOD_CTRL);
             send(SDLK_RETURN);
             require(app.state.draft == p && !app.state.dirty(), "Session edit changed the profile");
             app.start();
@@ -2050,7 +2128,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             require(app.server.sample.running == 3, "UI load did not arrive");
             Display display(window, false);
             auto shot = [&](string file) {
-                app.render(1280, 864);
+                app.render(1280, 864, &display);
                 require(display.present(app.scene, 1, shots + "/" + file + ".png"),
                         "Cannot draw scenario");
             };
@@ -2198,7 +2276,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                             std::find(app.choices.begin(), app.choices.end(), "auto") ==
                                 app.choices.end(),
                         "Incompatible option in picker");
-                app.input = "4";
+                app.field.reset("4");
                 key(SDLK_RETURN);
                 require(!hasTarget("model-issue") &&
                             app.state.draft.values.at("max-concurrency") == "4",
@@ -2215,12 +2293,12 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 shot("model-draft-limit");
                 key(SDLK_RETURN);
                 require(app.editKey == "draft-tokens", "Applied unsupported draft width");
-                app.input = "5";
+                app.field.reset("5");
                 app.render(1280, 864);
-                app.input = "6";
+                app.field.reset("6");
                 key(SDLK_RETURN);
                 require(app.editKey == "draft-tokens", "Stale Enter accepted an invalid width");
-                app.input = "5";
+                app.field.reset("5");
                 key(SDLK_RETURN);
                 app.state.theme = "light";
                 app.theme();
@@ -2272,15 +2350,98 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 require(app.state.dirty() && !app.state.draft.values.contains("api-key"),
                         "Explicit removal did not clear the session requirement");
                 app.state              = initial;
-                auto type              = [&](const char* text) {
-                    SDL_Event input{};
-                    input.type      = SDL_EVENT_TEXT_INPUT;
-                    input.text.text = text;
-                    app.event(input);
-                    app.render(1280, 864);
-                };
                 app.state.draft.model = "Qwen3.8-27B.ninfer";
                 app.state.store("Qwen 27B · DSpine");
+                app.editor("port");
+                app.render(1280, 864);
+                key(SDLK_TAB);
+                key(SDLK_SPACE);
+                type(" ");
+                require(app.field.text() == "8080" && !SDL_TextInputActive(window),
+                        "Space replaced the focused preset");
+                send(SDLK_TAB, SDL_KMOD_SHIFT);
+                require(SDL_TextInputActive(window), "Tab did not return to the field");
+                type("9001");
+                require(app.field.text() == "9001", "Editor did not regain keyboard focus");
+                key(SDLK_ESCAPE);
+                const auto savedCount = app.state.profiles.size();
+                app.createProfile(false);
+                type("Qwen3.8 27B · Сценарии для кода");
+                SDL_Rect area{};
+                int offset = 0;
+                require(SDL_GetTextInputArea(window, &area, &offset) && area.w > offset &&
+                            offset > 0,
+                        "Missing candidate position");
+                auto point = [&](SDL_EventType kind, float dx, int clicks = 1) {
+                    auto x  = area.x + dx * SDL_GetWindowDisplayScale(window) /
+                                           SDL_GetWindowPixelDensity(window);
+                    float y = area.y + area.h / 2;
+                    SDL_Event e{};
+                    e.type = kind;
+                    if (kind == SDL_EVENT_MOUSE_MOTION) {
+                        e.motion.x = x;
+                        e.motion.y = y;
+                    } else {
+                        e.button.x      = x;
+                        e.button.y      = y;
+                        e.button.button = SDL_BUTTON_LEFT;
+                        e.button.clicks = clicks;
+                    }
+                    app.event(e);
+                };
+                point(SDL_EVENT_MOUSE_BUTTON_DOWN, 0);
+                point(SDL_EVENT_MOUSE_MOTION, textWidth("Qwen3.8", 14));
+                point(SDL_EVENT_MOUSE_BUTTON_UP, textWidth("Qwen3.8", 14));
+                send(SDLK_C, SDL_KMOD_CTRL);
+                copied("Qwen3.8");
+                auto x = textWidth("Qwen3.8 27B · Сц", 14);
+                point(SDL_EVENT_MOUSE_BUTTON_DOWN, x, 2);
+                point(SDL_EVENT_MOUSE_BUTTON_UP, x, 2);
+                send(SDLK_X, SDL_KMOD_CTRL);
+                copied("Сценарии");
+                require(app.field.text() == "Qwen3.8 27B ·  для кода", "Double click or cut");
+                send(SDLK_V, SDL_KMOD_CTRL);
+                key(SDLK_END);
+                for (int i = 0; i < 8; i++) send(SDLK_LEFT, SDL_KMOD_SHIFT);
+                shot("input-selection");
+                send(SDLK_C, SDL_KMOD_CTRL);
+                copied("для кода");
+                require(SDL_GetTextInputArea(window, &area, &offset), "Lost editor position");
+                const int startOffset = offset;
+                compose("日本語", 0, 3);
+                require(SDL_GetTextInputArea(window, &area, &offset) && offset > startOffset,
+                        "Candidate position stayed at the beginning of the selected preedit");
+                compose("日本語", 1, 2);
+                shot("input-composition");
+                key(SDLK_RETURN);
+                require(app.field.composing() && visible("日") && visible("本語") &&
+                            app.field.text() == "Qwen3.8 27B · Сценарии для кода" &&
+                            app.state.profiles.size() == savedCount && !app.modal.empty(),
+                        "Preedit changed a profile");
+                SDL_Event lost{};
+                lost.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+                app.event(lost);
+                require(!app.field.composing(), "Composition kept after focus loss");
+                compose("東京", 2, 0);
+                type("東京");
+                require(!app.field.composing() && app.field.text() == "Qwen3.8 27B · Сценарии 東京",
+                        "IME commit did not replace the selection exactly once");
+                key(SDLK_ESCAPE);
+                app.prompt(app.t("Файл модели"), "", app.t("Выбрать модель"), [] {});
+                type("/mnt/Архив/Модели/Qwen3.8/Локальные эксперименты/Конфигурации/вариант "
+                     "12/модель-27B.ninfer");
+                shot("input-long");
+                require(visible("модель-27B.ninfer") && !visible("/mnt/Архив"), "Lost filename");
+                key(SDLK_HOME);
+                require(visible("/mnt/Архив") && SDL_GetTextInputArea(window, &area, &offset) &&
+                            offset == 0,
+                        "Home did not reveal the start of the path");
+                key(SDLK_END);
+                key(SDLK_LEFT);
+                require(visible("модель-27B.ninfer"),
+                        "Moving inside a long path lost the filename");
+                key(SDLK_ESCAPE);
+                app.render(1280, 864);
                 shot("profile-title");
                 require(std::any_of(app.scene.items.begin(), app.scene.items.end(),
                                     [&](const Item& i) {
@@ -2297,7 +2458,16 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 app.render(1280, 864);
                 click("choose-profile");
                 shot("profile-picker");
-                type("КОДА");
+                compose("КОДА", 4, 0);
+                require(app.matches.size() == 3 && app.field.text().empty(),
+                        "Preedit filtered the profile list");
+                key(SDLK_ESCAPE);
+                require(!app.field.composing() && app.sheet == App::Sheet::Profiles,
+                        "Preedit closed the list");
+                type("КХОДА");
+                key(SDLK_HOME);
+                key(SDLK_RIGHT);
+                key(SDLK_DELETE);
                 require(app.matches.size() == 1 && app.matches.front().key == "Для кода",
                         "Profile name lookup");
                 key(SDLK_ESCAPE);
@@ -2387,18 +2557,18 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             click("diag-1");
             click("double-prefix");
             click("route-search");
-            app.input = "responses";
+            app.field.reset("responses");
             key(SDLK_RETURN);
             require(!hasTarget("POST /v1/responses/compact") &&
                         !hasTarget("POST /v1/responses/{response}/cancel"),
                     "Unsupported method");
             click("GET /v1/responses/{response}");
-            app.input = "abc #?%";
+            app.field.reset("abc #?%");
             shot("identifier");
             key(SDLK_RETURN);
             copied(endpoint(p.values) + "/v1/v1/responses/abc%20%23%3F%25");
             click("route-search");
-            app.input = "shutdown";
+            app.field.reset("shutdown");
             key(SDLK_RETURN);
             click("POST /shutdown");
             copied(endpoint(p.values) + "/shutdown");
@@ -2729,19 +2899,19 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     require(app.state.draft.values.at("max-context") == "16384",
                             "Preset changed CLI");
                     app.editor("max-context");
-                    app.input = "32 768";
+                    app.field.reset("32 768");
                     app.render(1280, 864);
                     key(SDLK_RETURN);
                     require(app.state.draft.values.at("max-context") == "32768", "Pasted count");
                     app.query = "--top-p";
                     app.render(1280, 864);
                     click("top-p");
-                    app.input = "1,5";
+                    app.field.reset("1,5");
                     shot("numeric-invalid");
                     key(SDLK_RETURN);
                     require(!app.modal.empty() && !app.state.draft.values.contains("top-p"),
                             "Invalid probability accepted");
-                    app.input   = "0,750";
+                    app.field.reset("0,750");
                     app.formats = previous;
                     shot("numeric-edit");
                     key(SDLK_RETURN);

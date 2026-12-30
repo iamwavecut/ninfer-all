@@ -307,9 +307,8 @@ void App::chosen(int kind, const string& value) {
         else
             current.clear();
         editor(key);
-        input     = current + (kind == 17 ? utf8(path(value).stem()) + "=" : "") + value +
-                    (kind == 12 || kind == 14 ? ":1" : "");
-        selectAll = false;
+        field.reset(current + (kind == 17 ? utf8(path(value).stem()) + "=" : "") + value +
+                    (kind == 12 || kind == 14 ? ":1" : ""));
     }
     if (kind == 1) connect(path(value));
     if (kind == 2) {
@@ -321,7 +320,7 @@ void App::chosen(int kind, const string& value) {
         state.draft = std::move(imported);
     }
     if (kind == 3) state.draft.export_to(catalog, path(value));
-    if ((kind == 4 || kind == 5) && !modal.empty()) input = value;
+    if ((kind == 4 || kind == 5) && !modal.empty()) field.reset(value);
     dirty = true;
 }
 
@@ -339,6 +338,14 @@ void App::hit(float x, float pos, float width, float height, Action action, stri
 
 bool App::hover(float x, float pos, float width, float height) const {
     return mx >= x && mx < x + width && my >= pos && my < pos + height;
+}
+
+int App::hoverTarget() const {
+    for (int i = int(targets.size()) - 1; i >= 0; --i) {
+        const auto& b = targets[i];
+        if (hover(b.x, b.y, b.w, b.h)) return i;
+    }
+    return -1;
 }
 
 void App::raised(float x, float y, float width, float height, Ink color, float radius) {
@@ -473,19 +480,19 @@ void App::popup() {
     }
 }
 
-void App::prompt(string title, string value, string label, Action apply, Strings items) {
+void App::prompt(string title, string value, string label, Action apply, Strings items,
+                 bool password) {
     transition = SDL_GetTicks();
     previewPattern.clear();
     manualPath = -1;
     modal      = std::move(title);
-    input      = std::move(value);
+    field.reset(std::move(value), true, password);
     choices    = std::move(items);
     submitText = std::move(label);
     submit     = std::move(apply);
-    selectAll  = true;
     editKey.clear();
     focus = -1;
-    SDL_StartTextInput(window);
+    field.focus(window, true);
     dirty = true;
 }
 
@@ -493,16 +500,15 @@ void App::openSheet(Sheet next) {
     if (sheet == Sheet::None) pageScroll = scroll;
     if (sheet == Sheet::Profiles) {
         SDL_StopTextInput(window);
-        input.clear();
+        field.reset();
         matches.clear();
     }
     sheet = next;
     if (sheet == Sheet::Profiles) {
-        input.clear();
+        field.reset();
         editKey.clear();
-        selectAll = false;
         filterProfiles();
-        SDL_StartTextInput(window);
+        field.focus(window, true);
     }
     focus = pressed = -1;
     selectedVersion.clear();
@@ -589,14 +595,15 @@ void App::panel() {
     button(right - 104, fy, 104, t("Готово"), closePanel, true);
 }
 
-void App::dialog() {
+void App::dialog(const Display* display) {
     targets.clear();
     float width = std::min(630.f, w - 70), x = (w - width) / 2;
     const int columns = choices.size() > 24 ? 4 : 3;
     int rows          = (int(choices.size()) + columns - 1) / columns;
     if (!previewPattern.empty()) rows += 2;
-    float height = std::min(220.f + rows * 39 + (editKey.empty() ? 0 : 58), h - 24),
-          pos    = (h - height) / 2;
+    const float baseHeight = manualPath >= 0 || !previewPattern.empty() ? 210.f : 180.f;
+    float height           = std::min(baseHeight + rows * 39 + (editKey.empty() ? 0 : 58), h - 24),
+          pos              = (h - height) / 2;
     auto elapsed = SDL_GetTicks() - transition;
     if (elapsed < 160 && system.motion) {
         pos += 12 * std::pow(1 - elapsed / 160.f, 3);
@@ -609,10 +616,10 @@ void App::dialog() {
     // SDL can deliver a text change and Enter before another frame is drawn.
     // Use the current value for both the visual state and the action.
     auto optionError = [this]() -> string {
-        if (input.empty() || editKey.empty()) return {};
+        if (field.text().empty() || editKey.empty()) return {};
         const auto& opt  = catalog.options.at(editKey);
         const auto& info = modelInfo();
-        const auto value = editFormats.argument(opt, input);
+        const auto value = editFormats.argument(opt, field.text());
         if (!info.accepts(editKey, value)) return t("Параметр несовместим с моделью.");
         if (opt.numeric() != Option::Numeric::Text && !draftLaunch().validNumber(opt, value, &info))
             return t("Проверьте число и допустимые пределы.");
@@ -649,7 +656,8 @@ void App::dialog() {
         scene.endText(x + width - 24 - limitWidth, x + width - 24, lineY,
                       fit(limits, limitWidth, 13, true), p.link, 13, true);
         auto hint =
-            secret(editKey) ? t("Только для этого сеанса. В профиле сохраняется запрос на ввод.")
+            secret(editKey)
+                ? t("Только для этого сеанса. Введите напрямую или вставьте текст. IME отключён.")
             : !errorText.empty() ? errorText
                                  : (help.contains(editKey) ? t(help.at(editKey)) : opt.help);
         scene.text(x + 24, lineY + 23, space, fit(hint, space, 13),
@@ -667,28 +675,10 @@ void App::dialog() {
         scene.text(x + 24, lineY + 51, iw, fit(message, iw, 13), p.muted, 13);
     }
     scene.box(x + 24, lineY, iw, 40, p.well, 7);
-    string shown = secret(editKey) ? string(input.size(), '*') : input;
-    std::replace(shown.begin(), shown.end(), '\n', ';');
-    if ((folder || manualPath >= 0) && textWidth(shown, 14) > iw - 36) {
-        // Keep the filename and the insertion point visible on long paths.
-        auto end   = shown.c_str() + shown.size();
-        auto start = end;
-        while (start != shown.c_str()) {
-            auto prev = start;
-            SDL_StepBackUTF8(shown.c_str(), &prev);
-            if (textWidth(prev, 14) > iw - 54) break;
-            start = prev;
-        }
-        shown = string("…") + start;
-    }
-    if (selectAll && !shown.empty()) scene.box(x + 31, lineY + 6, iw - 14, 27, p.tint, 3);
-    scene.text(x + 35, lineY + 10, iw - 20, shown + (selectAll ? "" : "│"), p.text);
-    hit(x + 24, lineY, iw, 40, [this] {
-        selectAll = false;
-        focus     = -1;
-    });
+    field.draw(scene, p, window, display, x + 35, lineY + 10, iw - 22, 14, focus < 0);
+    hit(x + 24, lineY, iw, 40, [this] { focus = -1; }, "text-input");
     if (!previewPattern.empty()) {
-        auto url = routeUrl(previewPattern, input);
+        auto url = routeUrl(previewPattern, field.text());
         if (url.empty())
             scene.text(x + 24, lineY + 57, iw, t("Введите корректный ID"), p.warning, 14);
         else {
@@ -715,17 +705,13 @@ void App::dialog() {
         }
         button(
             x + 24 + (i % columns) * (bw + 8), cy, bw, label,
-            [this, raw] {
-                input     = raw;
-                selectAll = true;
-            },
-            input == raw);
+            [this, raw] { field.reset(raw, true, secret(editKey)); }, field.text() == raw);
         i++;
     }
     auto dismiss = [this] {
         manualPath = -1;
         modal.clear();
-        input.clear();
+        field.reset();
         editKey.clear();
         SDL_StopTextInput(window);
         focus = -1;
@@ -741,15 +727,16 @@ void App::dialog() {
             false, true);
     button(x + width - 308, pos + height - 56, 100, t("Отмена"), dismiss);
     auto allowed = [this] {
-        if (secret(editKey) && (input.empty() || input.find_first_of("\r\n") != string::npos))
+        if (secret(editKey) &&
+            (field.text().empty() || field.text().find_first_of("\r\n") != string::npos))
             return false;
-        return previewPattern.empty() || !routeUrl(previewPattern, input).empty();
+        return previewPattern.empty() || !routeUrl(previewPattern, field.text()).empty();
     };
     auto apply = [this, dismiss, allowed, optionError] {
         if (modal.empty() || !allowed() || !optionError().empty()) return;
         if (manualPath >= 0 && manualPath != 4 && manualPath != 5) {
             const auto kind  = manualPath;
-            const auto value = input;
+            const auto value = field.text();
             auto file        = path(value);
             const auto error = t("Проверьте доступ к файлу и папке");
             require(file.is_absolute() && value.find_first_of("\r\n") == string::npos, error);
@@ -790,6 +777,8 @@ void App::event(const SDL_Event& e) {
     };
     dirty = true;
     const bool searching = sheet == Sheet::Profiles && modal.empty();
+    const bool editing   = !modal.empty() || searching;
+    const bool typing    = editing && focus < 0;
     if (e.type == fileEvent) {
         std::unique_ptr<char, decltype(&SDL_free)> picked(static_cast<char*>(e.user.data1),
                                                           SDL_free);
@@ -828,6 +817,10 @@ void App::event(const SDL_Event& e) {
         float factor = SDL_GetWindowPixelDensity(window) / SDL_GetWindowDisplayScale(window);
         mx           = (e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.x : e.button.x) * factor;
         my           = (e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.y : e.button.y) * factor;
+        if (field.dragging() && e.type == SDL_EVENT_MOUSE_MOTION) {
+            field.drag(mx);
+            return;
+        }
         if (dragging && e.type == SDL_EVENT_MOUSE_MOTION) {
             scroll = destination = std::clamp((my - thumbOffset - top) * max_scroll /
                                                   std::max(1.f, bottom - top - thumbHeight),
@@ -835,6 +828,11 @@ void App::event(const SDL_Event& e) {
             return;
         }
         if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT) {
+            if (field.composing()) {
+                field.cancelComposition(window);
+                pressed = -1;
+                return;
+            }
             if (modal.empty() && menuItems.empty() && mx >= thumbX - 18 && mx <= thumbX &&
                 my >= thumbTop && my < thumbTop + thumbHeight && max_scroll > 0) {
                 dragging    = true;
@@ -843,15 +841,17 @@ void App::event(const SDL_Event& e) {
             }
             focus = pressed = -1;
             selectedVersion.clear();
-            for (int i = int(targets.size()) - 1; i >= 0; i--) {
-                const auto& b = targets[i];
-                if (mx >= b.x && mx < b.x + b.w && my >= b.y && my < b.y + b.h) {
-                    pressed = i;
-                    break;
-                }
-            }
+            const int target = hoverTarget();
+            if (editing && target >= 0 && targets[target].id == "text-input")
+                field.press(mx, e.button.clicks, SDL_GetModState() & SDL_KMOD_SHIFT);
+            else
+                pressed = target;
         }
     } else if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_LEFT) {
+        if (field.dragging()) {
+            field.release();
+            return;
+        }
         dragging = false;
         int i    = pressed;
         pressed  = -1;
@@ -863,6 +863,8 @@ void App::event(const SDL_Event& e) {
             if (hover(b.x, b.y, b.w, b.h)) invoke(i);
         }
     } else if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
+        field.release();
+        field.cancelComposition(window);
         dragging = false;
         pressed  = -1;
     } else if (e.type == SDL_EVENT_MOUSE_WHEEL && modal.empty()) {
@@ -879,10 +881,12 @@ void App::event(const SDL_Event& e) {
 #endif
         scrollTo(destination - e.wheel.y * step);
         focus = -1;
-    } else if (e.type == SDL_EVENT_TEXT_INPUT && (!modal.empty() || searching)) {
-        if (selectAll) input.clear();
-        selectAll = false;
-        input += e.text.text;
+    } else if (e.type == SDL_EVENT_TEXT_EDITING && typing && SDL_TextInputActive(window)) {
+        field.compose(e.edit);
+    } else if (e.type == SDL_EVENT_TEXT_INPUT && typing && SDL_TextInputActive(window) &&
+               e.text.text && *e.text.text) {
+        field.replace(e.text.text);
+        focus = -1;
         if (searching) filterProfiles();
     } else if (e.type == SDL_EVENT_DROP_FILE && e.drop.data)
         chosen(0, e.drop.data);
@@ -890,6 +894,20 @@ void App::event(const SDL_Event& e) {
         auto key = e.key.key;
         bool mod = e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI);
         if (searching && (key == SDLK_RETURN || key == SDLK_KP_ENTER) && e.key.repeat) return;
+        if (editing && field.composing()) {
+            if (key == SDLK_ESCAPE) field.cancelComposition(window);
+            return;
+        }
+        const bool listEdge =
+            searching && field.text().empty() && (key == SDLK_HOME || key == SDLK_END);
+        if (typing && !listEdge) {
+            const auto before = searching ? field.text() : string{};
+            if (field.key(e.key)) {
+                if (searching && before != field.text()) filterProfiles();
+                focus = -1;
+                return;
+            }
+        }
         if (searching && profileKey(key)) return;
         if (key == SDLK_ESCAPE) {
             if (!menuItems.empty()) {
@@ -900,7 +918,7 @@ void App::event(const SDL_Event& e) {
             if (!modal.empty()) {
                 manualPath = -1;
                 modal.clear();
-                input.clear();
+                field.reset();
                 editKey.clear();
                 SDL_StopTextInput(window);
             } else if (sheet != Sheet::None) {
@@ -919,6 +937,32 @@ void App::event(const SDL_Event& e) {
         } else if (!targets.empty() &&
                    (key == SDLK_TAB ||
                     (!menuItems.empty() && (key == SDLK_UP || key == SDLK_DOWN)))) {
+            if (editing && menuItems.empty()) {
+                // -1 is the active editor. Skip popup backdrops and map the
+                // text target back to -1 when cycling through the buttons.
+                const bool backwards = e.key.mod & SDL_KMOD_SHIFT;
+                const int end        = int(targets.size());
+                int next             = focus;
+                if (next < 0) {
+                    auto fieldTarget =
+                        std::find_if(targets.begin(), targets.end(),
+                                     [](const Target& t) { return t.id == "text-input"; });
+                    next = int(fieldTarget - targets.begin());
+                }
+                for (int i = 0; i < end; ++i) {
+                    next = (next + (backwards ? end - 1 : 1)) % end;
+                    if (targets[next].id == "text-input") {
+                        focus = -1;
+                        break;
+                    }
+                    if (!targets[next].id.empty()) {
+                        focus = next;
+                        break;
+                    }
+                }
+                field.focus(window, focus < 0);
+                return;
+            }
             // The first popup target is its dismissible backdrop.
             const int first = menuItems.empty() ? 0 : 1;
             const int end   = int(targets.size());
@@ -930,37 +974,13 @@ void App::event(const SDL_Event& e) {
         } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER ||
                    (key == SDLK_SPACE && focus >= 0)) {
             if (e.key.repeat) return;
-            if (!modal.empty() && key == SDLK_RETURN && (e.key.mod & SDL_KMOD_SHIFT) &&
+            if (typing && !modal.empty() && key == SDLK_RETURN && (e.key.mod & SDL_KMOD_SHIFT) &&
                 !editKey.empty() && catalog.options.at(editKey).repeat()) {
-                input += "\n";
-                selectAll = false;
+                field.replace("\n");
             } else
                 invoke(focus < 0 && !modal.empty() ? int(targets.size()) - 1 : focus);
-        } else if (!modal.empty() || searching) {
-            if (key == SDLK_BACKSPACE || key == SDLK_DELETE) {
-                if (selectAll)
-                    input.clear();
-                else if (!input.empty()) {
-                    auto i = input.size() - 1;
-                    while (i > 0 && (input[i] & 0xc0) == 0x80) --i;
-                    input.resize(i);
-                }
-                selectAll = false;
-                if (searching) filterProfiles();
-            } else if (mod && key == SDLK_A)
-                selectAll = true;
-            else if (mod && key == SDLK_C && !secret(editKey))
-                SDL_SetClipboardText(input.c_str());
-            else if (mod && key == SDLK_V) {
-                char* v = SDL_GetClipboardText();
-                if (v) {
-                    if (selectAll) input.clear();
-                    input += v;
-                    SDL_free(v);
-                    if (searching) filterProfiles();
-                }
-                selectAll = false;
-            }
+        } else if (editing) {
+            return;
         } else if (mod && key == SDLK_C && !selectedVersion.empty())
             SDL_SetClipboardText(selectedVersion.c_str());
         else if (mod && key == SDLK_S && sheet == Sheet::None)
