@@ -1123,6 +1123,7 @@ ProgramImpl::fail_all_cleanup(ProgramCleanup cleanup) noexcept {
         if (device.transfer_stream != nullptr) {
             (void)ninfer::wait_for_stream(device.transfer_stream);
         }
+        hybrid_sessions_.fill({});
         hybrid_->clear();
     }
     // The orderly stop writes the catalogued continuations still resident to the disk tier before

@@ -332,10 +332,16 @@ name and renamed, and end with their length and a checksum, which restore verifi
 allocates anything. Up to eight threads copy, hash and read a deep session's bytes. A save returns
 once the operating system has the file in its page cache, before the drive does.
 
-For Qwen3.5-core models, the default hybrid cache has no catalog cells. `GET /slots` returns an
-empty list and chat responses omit slot identifiers. This also applies to pipeline stages and
-tensor parallelism. Select `--use-original-prefix-caching` for catalog slots or set
-`--slot-save-path` to select the catalog and enable slot files. Slot options conflict with
+With prefix reuse enabled, the default Qwen3.5 hybrid cache reports one slot per execution
+lane. While a request runs, the slot lists the prompt and reused token counts. When the request
+publishes an endpoint, the slot reports the session digest and its surviving checkpoints.
+The reply includes the slot and digest only for a retained endpoint. A short continuation may
+reuse an earlier checkpoint without publishing one. The slot then has no retained session.
+Reassigning the lane or evicting the endpoint clears the association. Reading the slot neither
+pins cache pages nor counts as a cache hit.
+
+Select `--use-original-prefix-caching` for private catalog cells or set `--slot-save-path` to
+select the catalog and enable slot files. Slot options conflict with
 `--use-alt-prefix-caching` and `--no-prefix-reuse`. The disk tier (`--disk-kv-path`) works
 independently and uses the prompt digest to identify evicted conversations.
 

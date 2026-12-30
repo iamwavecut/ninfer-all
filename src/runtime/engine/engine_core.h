@@ -84,7 +84,7 @@ public:
     using AdmissionGrant     = typename Scheduling::AdmissionGrant;
     using ResourceManagement = Manager;
     using ResourceInspection = typename ResourceManagement::Inspection;
-    // Session slots and the private catalog exist only in the Legacy context cache.
+    // Only the catalog assigns private cells independently of the active lanes.
     static constexpr bool kLegacyContextCache =
         std::is_same_v<Manager, ResourceManager<ModelContract>>;
     using Clock              = std::chrono::steady_clock;
@@ -703,7 +703,11 @@ public:
     [[nodiscard]] std::vector<SlotState> slot_states() const {
         std::lock_guard lock(stats_mutex_);
         std::vector<SlotState> states = published_slots_;
-        if constexpr (kLegacyContextCache) { states.resize(resources_.catalog_capacity()); }
+        if constexpr (kLegacyContextCache) {
+            states.resize(resources_.catalog_capacity());
+        } else if (context_cache_enabled_) {
+            states.resize(max_concurrency_);
+        }
         return states;
     }
 
@@ -1013,7 +1017,21 @@ private:
             if (slots_[lane]->terminal_reason) { ++snapshot.terminal_pending_requests; }
         }
         std::vector<SlotState> slot_snapshot;
-        if constexpr (kLegacyContextCache) { slot_snapshot = collect_slot_states(); }
+        if constexpr (kLegacyContextCache) {
+            slot_snapshot = collect_slot_states();
+        } else if (context_cache_enabled_) {
+            slot_snapshot.resize(max_concurrency_);
+            for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
+                SlotState& state = slot_snapshot[lane];
+                if (const auto& request = slots_[lane]) {
+                    state.processing    = true;
+                    state.prompt_tokens = request->prompt_summary.prompt_tokens;
+                    state.cached_tokens = request->begin ? request->begin->reused_prompt_tokens : 0U;
+                } else {
+                    state = instance_.program->hybrid_slot_state(lane);
+                }
+            }
+        }
         detail_range.reset();
         record_detail(&RuntimeHostWorkStats::stats_publication_ns,
                       &RuntimeHostWorkStats::stats_publication_invocations, detail_started);
@@ -1830,6 +1848,12 @@ private:
                             bind_slot_session(*publication, path);
                         }
                     }
+                }
+            } else if (context_cache_enabled_) {
+                auto state = instance_.program->hybrid_slot_state(lane);
+                if (state.retained) {
+                    request->retained_slot = static_cast<std::int32_t>(lane);
+                    request->retained_session_digest = std::move(state.session_digest);
                 }
             }
             request->terminal_reason.reset();

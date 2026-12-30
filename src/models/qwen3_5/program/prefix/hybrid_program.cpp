@@ -1262,6 +1262,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
 
         // The lane takes over the staged path pins; nothing below throws.
         HybridLaneState& lane_state = hybrid_lanes_[lane];
+        hybrid_sessions_[lane]      = {};
         lane_state                  = HybridLaneState{};
         lane_state.taps.swap(taps);
         lane_state.exclusions.swap(exclusions);
@@ -1838,6 +1839,7 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                                      std::uint32_t lane, bool endpoint) noexcept {
     HybridLaneState& lane_state = hybrid_lanes_[lane];
     bool image_moved            = false;
+    pc::SnapshotRef retained;
     try {
         if (lane_state.active && lane_state.publish && sequence.kv) {
             hybrid_publish_blocks(sequence);
@@ -1914,6 +1916,7 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                     const pc::PublishResult published =
                         index.publish_snapshot(anchor, frontier, tail_tokens, tail_id, *slot,
                                                pc::SnapshotKind::Endpoint, lane_state.lineage_heat);
+                    retained = published.snapshot;
                     if (published.snapshot.valid()) {
                         lane_state.deepest_snapshot =
                             std::max(lane_state.deepest_snapshot, frontier);
@@ -1942,6 +1945,15 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
         // Terminal publication is optional; a failure keeps whatever was published and releases
         // the lane normally.
     }
+    if (retained.valid()) {
+        try {
+            hybrid_sessions_[lane].capture(hybrid_->index(), retained, lane_state.published,
+                                           sequence.ledger);
+        } catch (...) {
+            // A missing observation must not fail the release of a completed request.
+            hybrid_sessions_[lane] = {};
+        }
+    }
     hybrid_release_lane(lane);
     if (!image_moved) { return clear_lane_strict(sequence, request); }
     // The endpoint StateImage now belongs to the index; release the rest of the lane. The release
@@ -1950,6 +1962,11 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
     retire_continuation_slot(static_cast<std::uint32_t>(&sequence - continuation_states.data()));
     request.retire();
     return true;
+}
+
+SlotState ProgramImpl::hybrid_slot_state(std::uint32_t lane) const {
+    if (!hybrid_ || lane >= max_concurrency) { return {}; }
+    return hybrid_sessions_[lane].state(hybrid_->index());
 }
 
 // ---- Device pressure and statistics ------------------------------------------------------------

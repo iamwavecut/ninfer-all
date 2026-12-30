@@ -768,6 +768,10 @@ std::uint32_t Program::hybrid_prefetch_room() const noexcept {
     return impl_->hybrid_prefetch_room();
 }
 
+SlotState Program::hybrid_slot_state(std::uint32_t lane) const {
+    return impl_->hybrid_slot_state(lane);
+}
+
 HybridPrefixCacheStats Program::hybrid_stats() const noexcept { return impl_->hybrid_stats(); }
 
 std::string Program::tensor_parallel_routes() const {

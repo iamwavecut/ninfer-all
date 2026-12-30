@@ -1,5 +1,6 @@
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/prefix_index.h"
+#include "runtime/prefix_cache/session.h"
 #include "runtime/prefix_cache/tap_planner.h"
 
 #include <algorithm>
@@ -459,6 +460,40 @@ void test_host_only_reattach() {
     index.release_path(again);
     index.check_invariants();
     require(index.evict_device_blocks(3) == 3, "reattached backed blocks are evictable again");
+    index.check_invariants();
+}
+
+void test_session_view() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(0, 2), backend);
+    auto tokens     = make_tokens(192, 49);
+    const auto path = insert_sequence(index, backend, tokens);
+    const auto tap  = publish_at(index, backend, path, tokens, 64, SnapshotKind::Tap);
+    const auto end  = publish_at(index, backend, path, tokens, 191, SnapshotKind::Endpoint);
+    const std::array<SnapshotRef, 2> refs{tap, end};
+    Session session;
+    session.capture(index, end, refs, tokens);
+    const auto state = session.state(index);
+    require(state.retained && state.prompt_tokens == 192 && state.cached_tokens == 192 &&
+                state.session_digest == runtime::session_digest(tokens),
+            "a completed session includes the last sampled token");
+    const auto ids = std::span<const TokenId>(tokens);
+    require(state.checkpoints.size() == 2 && state.checkpoints[0].frontier == 64 &&
+                state.checkpoints[0].session_digest == runtime::session_digest(ids.first(64)) &&
+                state.checkpoints[1].frontier == 191 &&
+                state.checkpoints[1].session_digest == runtime::session_digest(ids.first(191)),
+            "each checkpoint reports only executed tokens");
+    index.pin_snapshot(end);
+    const auto other = publish_at(index, backend, path, tokens, 128, SnapshotKind::Tap);
+    index.unpin_snapshot(end);
+    require(!index.valid(tap) && session.state(index).checkpoints.size() == 1,
+            "a slot reader must not keep an old tap alive");
+    index.pin_snapshot(other);
+    (void)publish_at(index, backend, path, tokens, 192, SnapshotKind::Endpoint);
+    index.unpin_snapshot(other);
+    require(!index.valid(end) && !session.state(index).retained,
+            "a recycled endpoint must not identify an unrelated session");
+    index.release_path(path);
     index.check_invariants();
 }
 
@@ -2055,6 +2090,7 @@ int main() {
         test_host_only_reattach();
         test_tail_device_fill();
         test_snapshot_pin_holds_anchor_path();
+        test_session_view();
         test_persistence_roundtrip();
         test_restore_plan();
         test_image_only_host_tier();
