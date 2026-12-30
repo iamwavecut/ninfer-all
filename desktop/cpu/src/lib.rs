@@ -180,5 +180,6 @@ pub unsafe extern "C" fn cpu_drop(ptr: *mut Renderer) {
         drop(unsafe { Box::from_raw(ptr) });
     }
 }
+mod archive;
 mod files;
 mod launcher;

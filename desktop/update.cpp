@@ -65,7 +65,7 @@ DataLock::~DataLock() { SDL_CloseIO(stream); }
 namespace {
 // A rename preserves the file ID. Refuse to overwrite a file the user put at a
 // recorded path while the application was down, even if its name and size match.
-string identity(const fs::path& file) {
+string identity(const fs::path& file, bool withMetadata = true) {
     auto kind = fs::symlink_status(file);
     if (!fs::exists(kind)) return {};
     if (!fs::is_regular_file(kind) && !fs::is_directory(kind))
@@ -95,7 +95,7 @@ string identity(const fs::path& file) {
                                    std::error_code(errno, std::generic_category()));
     key << info.st_dev << "/" << info.st_ino;
 #endif
-    if (fs::is_regular_file(kind))
+    if (withMetadata && fs::is_regular_file(kind))
         key << "/" << fs::file_size(file) << "/"
             << int64_t(fs::last_write_time(file).time_since_epoch().count());
     return key.str();
@@ -207,14 +207,32 @@ void StagedFiles::remember(const fs::path& stage, const Strings& names, bool par
     }
 }
 
-void StagedFiles::rememberPackage(const fs::path& stage, const fs::path& package) {
-    if (package.parent_path() != stage) throw UpdateError(UpdateError::Prepare, package);
-    remember(stage, {});
-    for (const auto& [key, id] : inventory(package)) {
-        auto name = package.filename();
-        if (key != ".") name /= path(key);
-        contents.emplace(utf8(name), id);
-    }
+void StagedFiles::extractPackage(const fs::path& archive) {
+    const auto stage = archive.parent_path();
+    const auto name  = utf8(archive.filename());
+    if (!contents.contains(name)) throw UpdateError(UpdateError::Prepare, archive);
+    check(stage);
+    string writing;
+    extract_archive(archive, stage, [&](const string& member) {
+        auto file = stage / path(member);
+        // Directories arrive once. Files arrive at creation and again after
+        // close. Never adopt a replacement or inventory an unverified tree.
+        if (writing.empty()) {
+            auto id = identity(file, false);
+            if (id.empty() || !contents.emplace(member, id).second)
+                throw UpdateError(UpdateError::Extra, file);
+            if (fs::is_regular_file(file)) writing = member;
+        } else {
+            auto& opened = contents.at(writing);
+            if (member != writing || identity(file, false) != opened)
+                throw UpdateError(UpdateError::Changed, file);
+            opened = identity(file);
+            writing.clear();
+        }
+    });
+    check(stage);
+    fs::remove(archive);
+    contents.erase(name);
 }
 
 void StagedFiles::check(const fs::path& stage) const {

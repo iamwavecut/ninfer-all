@@ -15,7 +15,7 @@ struct Gpu {
     double utilization = -1, used = -1, total = -1;
 };
 
-// Values 1..10 match Fault in cpu/src/files.rs. 400..599 are HTTP statuses.
+// Values 1..10 and 12 match Fault in cpu/src/files.rs. 400..599 are HTTP statuses.
 // Keep the technical detail for diagnostics and translate the code at draw time.
 struct TransferError : std::runtime_error {
     enum : uint32_t {
@@ -137,6 +137,8 @@ private:
 };
 
 void file_io(unsigned operation, const fs::path& input, const string& target);
+void extract_archive(const fs::path& archive, const fs::path& stage,
+                     const std::function<void(const string&)>& record);
 // Completed members stay alongside partial downloads until the set is ready.
 uint64_t reserveArchive(uint64_t& available, const fs::path& folder, const string& hash,
                         uint64_t size);

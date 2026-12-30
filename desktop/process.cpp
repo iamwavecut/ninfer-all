@@ -31,6 +31,7 @@ void io(unsigned op, const string& a, const string& b, Sink callback, void* cont
                                                   : ListenError::Bind;
         throw ListenError(kind, b, a.substr(a.rfind(':') + 1));
     }
+    if (code == TransferError::Space) throw TransferError(code, error);
     if (op == 2) throw TransferError(TransferError::Archive, error);
     if (op == 1 && code != TransferError::Checksum)
         throw TransferError(TransferError::LocalFile, error);
@@ -368,6 +369,32 @@ string digestText(const string& text) {
 
 void file_io(unsigned op, const fs::path& file, const string& target) {
     io(op, utf8(file), target, collect, nullptr);
+}
+
+void extract_archive(const fs::path& archive, const fs::path& stage,
+                     const std::function<void(const string&)>& record) {
+    // Keep exceptions on this side of the Rust callback boundary.
+    struct Tracker {
+        const std::function<void(const string&)>& record;
+        std::exception_ptr failure;
+    } tracker{record, {}};
+
+    auto track = [](void* opaque, const uint8_t* bytes, size_t count) {
+        auto& self = *static_cast<Tracker*>(opaque);
+        try {
+            self.record(string(reinterpret_cast<const char*>(bytes), count));
+            return true;
+        } catch (...) {
+            self.failure = std::current_exception();
+            return false;
+        }
+    };
+    try {
+        io(2, utf8(archive), utf8(stage), track, &tracker);
+    } catch (...) {
+        if (tracker.failure) std::rethrow_exception(tracker.failure);
+        throw;
+    }
 }
 
 Job::Progress Job::progress() const {

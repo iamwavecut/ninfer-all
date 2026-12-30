@@ -470,7 +470,7 @@ void exerciseUpdates(App& app, const fs::path& archive, const std::function<void
     atomic_write(root / "live.ini", "max-context = 2048\n");
     app.server.stop();
     auto package = root / "fixture";
-    file_io(2, archive, utf8(root));
+    extract_archive(archive, root, [](const string&) {});
     verify_package(package);
     // The restarted process can also be the old one after an unpack failure.
     // Mark only the installed tree so a rollback cannot pass for activation.
@@ -2921,7 +2921,8 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     require(fs::is_regular_file(package / "user-file"), "Verification removed a user file");
     auto damagedArchive = dir / "bad.tar.zst";
     atomic_write(damagedArchive, "invalid");
-    expectFailure(TransferError::Archive, [&] { file_io(2, damagedArchive, utf8(package)); });
+    expectFailure(TransferError::Archive,
+                  [&] { extract_archive(damagedArchive, package, [](const string&) {}); });
     expectFailure(TransferError::MissingServer, [&] { Server{}.start(dir, catalog, p, "Absent"); });
     expectFailure(TransferError::StartCalibrator, [&] { Server{}.calibrate(package, "1", false); });
     fs::copy_file(self, executable(dir));
@@ -3667,7 +3668,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                             "Untranslated file format");
                     string reason;
                     try {
-                        file_io(2, damagedArchive, utf8(empty));
+                        extract_archive(damagedArchive, empty, [](const string&) {});
                     } catch (const std::exception& e) { reason = app.failureText(e); }
                     require(!reason.empty() && reason != app.t("Ошибка запроса") &&
                                 archiveErrors.insert(reason).second && fs::is_empty(empty),
@@ -7695,9 +7696,35 @@ int main(int argc, char** argv) {
         }
     }
     if (argc == 4 && string(argv[1]) == "unpack") {
-        fs::create_directories(path(argv[3]));
-        file_io(2, path(argv[2]), argv[3]);
-        return 0;
+        try {
+            auto root = path(argv[3]);
+            fs::create_directories(root);
+            auto stage = root / ".ninfer-stage-unpack";
+            require(fs::create_directory(stage), "Staging folder already exists");
+            auto archive = stage / path(argv[2]).filename();
+            fs::copy_file(path(argv[2]), archive);
+            StagedFiles files;
+            files.remember(stage, {utf8(archive.filename())});
+            try {
+                files.extractPackage(archive);
+            } catch (...) {
+                files.discard(stage);
+                throw;
+            }
+            for (const auto& entry : fs::directory_iterator(stage)) {
+                auto target = root / entry.path().filename();
+                require(!fs::exists(target), "Test target exists");
+                fs::rename(entry.path(), target);
+            }
+            fs::remove(stage);
+            return 0;
+        } catch (const TransferError& e) {
+            std::cerr << e.what() << "\n";
+            return int(e.code);
+        } catch (const std::exception& e) {
+            std::cerr << e.what() << "\n";
+            return 1;
+        }
     }
     string shots;
     fs::path archive;
