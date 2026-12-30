@@ -1108,7 +1108,7 @@ Strings Profile::argv(const Catalog& schema, bool masked) const {
     }
     if (get(values, "spec") == "dmtp") {
         checkInput(!values.contains("loop-adapter"), "DMTP и Loop несовместимы");
-        checkInput(get(values, "vision") != "on", "DMTP и Vision несовместимы");
+        checkInput(vision().enabledBy.empty(), "DMTP и Vision несовместимы");
     }
     checkInput(!values.contains("ngram-table") || !values.contains("no-ngram-table"),
                "Выберите один из двух параметров.", "--ngram-table · --no-ngram-table");

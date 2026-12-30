@@ -28,7 +28,14 @@ product::CommandLine readLayer(const fs::path& file) {
     }
 }
 
-void append(Profile& dst, const Catalog& catalog, const string& key, const string& value) {
+void append(Profile& dst, const Catalog& catalog, const string& key, const string& value,
+            Args* sources = nullptr) {
+    // INI may repeat a switch. Disabling CPU placement does not turn off
+    // Vision enabled by the earlier switch that the profile will replace.
+    if (key == "vision-cpu" && value == "off" && dst.vision().enabledBy == key) {
+        append(dst, catalog, "vision", "on");
+        if (sources && sources->contains(key)) (*sources)["vision"] = sources->at(key);
+    }
     checkInput(value.find('\0') == string::npos, "Проверьте значение параметра.", "--" + key);
     if (key == "ngram-table" || key == "no-ngram-table") {
         const string opposite = key == "ngram-table" ? "no-ngram-table" : "ngram-table";
@@ -501,16 +508,9 @@ void State::revertOption(const Catalog& catalog, const string& key) {
     }
 }
 
-Profile::Entries Profile::entries(const Catalog& schema) const {
-    Entries result;
-    std::map<string, Strings> rows;
-    for (const auto& [key, val] : values) {
-        auto& list = rows[key];
-        list       = schema.options.contains(key) && schema.options.at(key).repeat() && !val.empty()
-                         ? split(val, '\n')
-                         : Strings{val};
-        std::reverse(list.begin(), list.end());
-    }
+namespace {
+Profile::Entries ordered(const Strings& order, std::map<string, Strings> rows) {
+    Profile::Entries result;
     auto take = [&](const string& key) {
         auto& list = rows.at(key);
         result.emplace_back(key, std::move(list.back()));
@@ -520,6 +520,40 @@ Profile::Entries Profile::entries(const Catalog& schema) const {
         if (rows.contains(key) && !rows.at(key).empty()) take(key);
     for (const auto& [key, list] : rows)
         while (!list.empty()) take(key);
+    return result;
+}
+
+} // namespace
+
+Profile::Entries Profile::entries(const Catalog& schema) const {
+    std::map<string, Strings> rows;
+    for (const auto& [key, val] : values) {
+        auto& list = rows[key];
+        list       = schema.options.contains(key) && schema.options.at(key).repeat() && !val.empty()
+                         ? split(val, '\n')
+                         : Strings{val};
+        std::reverse(list.begin(), list.end());
+    }
+    return ordered(order, std::move(rows));
+}
+
+Profile::Vision Profile::vision() const {
+    // The CPU switch writes two settings. A later placement can override
+    // CPU execution while leaving the tower enabled.
+    std::map<string, Strings> rows;
+    for (auto key : {"vision", "vision-cpu", "vision-offload", "vision-residency"})
+        if (auto it = values.find(key); it != values.end()) rows[key] = {it->second};
+    Vision result;
+    for (const auto& [key, value] : ordered(order, std::move(rows))) {
+        if (key == "vision") {
+            result.enabledBy = value == "on" ? key : "";
+        } else if (key == "vision-cpu") {
+            if (value == "on") result.enabledBy = key;
+            result.cpuBy = value == "on" ? key : "";
+        } else {
+            result.cpuBy = value == "cpu" ? key : "";
+        }
+    }
     return result;
 }
 
@@ -662,7 +696,7 @@ Configuration Profile::resolve(const Catalog& schema, bool preview) const {
         try {
             for (const auto& opt : evaluate(true))
                 decode(schema, opt.arguments, [&](const string& key, const string& v, size_t) {
-                    append(inherited, schema, key, secret(key) ? "set" : v);
+                    append(inherited, schema, key, secret(key) ? "set" : v, &out.inheritedSources);
                     out.inheritedSources[key] = command.layers.at(opt.layer).source;
                 });
             out.reordered = changes(schema, inherited).currentOrder;
@@ -692,7 +726,7 @@ Configuration Profile::resolve(const Catalog& schema, bool preview) const {
     for (const auto& opt : evaluate(false)) {
         const auto& source = command.layers.at(opt.layer).source;
         decode(schema, opt.arguments, [&](const string& key, const string& v, size_t) {
-            append(result, schema, key, preview && secret(key) ? "set" : v);
+            append(result, schema, key, preview && secret(key) ? "set" : v, &out.sources);
             if (!source.empty()) out.sources[key] = source;
         });
     }

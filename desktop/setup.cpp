@@ -423,7 +423,7 @@ void App::launchModel() {
             bool draft = kind == "drafter", loop = kind == "adapter";
             string spec =
                 draft ? catalog.companions.at("links").at(key).at("spec").get<string>() : "";
-            bool vision       = spec == "dmtp" && get(profile.values, "vision") == "on";
+            bool vision       = spec == "dmtp" && !profile.vision().enabledBy.empty();
             bool conflict     = (loop && get(profile.values, "spec") == "dmtp") ||
                                 (spec == "dmtp" && profile.values.contains("loop-adapter"));
             auto incompatible = loop ? profile.loopConflict(catalog, id) : string{};

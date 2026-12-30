@@ -393,7 +393,15 @@ std::vector<ModelIssue> ModelInfo::issues(const Profile& profile) const {
     const auto& args = profile.values;
     if (!draftKind.empty() && (draftKind != get(args, "spec") || wrongDraft))
         out.push_back({"draft-model", "Драфтер не подходит к этой модели."});
+    auto vision = profile.vision();
+    if (!vision.enabledBy.empty() && !accepts("vision", "on"))
+        out.push_back({vision.enabledBy, "В этой модели нет модуля обработки изображений."});
+    else if (!vision.enabledBy.empty() && get(args, "spec") == "dmtp")
+        out.push_back({vision.enabledBy, "DMTP и Vision несовместимы"});
+    else if (!vision.cpuBy.empty() && !accepts("vision-residency", "cpu"))
+        out.push_back({vision.cpuBy, "Параметр несовместим с моделью."});
     for (auto& [key, value] : args) {
+        if (key == "vision" || key == "vision-residency") continue;
         if (qwen35() && (components.contains("loop") || args.contains("loop-adapter")) &&
             (key == "lora" || key == "lora-scaled" || key == "control-vector" ||
              key == "control-vector-scaled" || key == "graft")) {
@@ -405,7 +413,6 @@ std::vector<ModelIssue> ModelInfo::issues(const Profile& profile) const {
         } else if (!accepts(key, value) || (key == "embedding-residency" && value == "host" &&
                                             get(args, "spec") == "dmtp")) {
             const char* text = key == "max-concurrency" ? "Укажите число запросов вручную."
-                               : key == "vision" ? "В этой модели нет модуля обработки изображений."
                                : key == "spec"   ? "Выберите доступный способ черновой генерации."
                                : key == "kv-dtype" ? "Выберите доступный формат KV."
                                                    : "Параметр несовместим с моделью.";
