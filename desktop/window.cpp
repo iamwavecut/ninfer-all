@@ -444,13 +444,24 @@ void App::scrollFrame() {
     }
 }
 
-void App::menu(float x, float y, float width, Strings labels, std::function<void(int)> callback) {
+void App::menu(float x, float y, float width, Strings labels, std::function<void(int)> callback,
+               Strings tokens, int selected) {
+    menuTokens   = std::move(tokens);
+    menuSelected = selected;
+    if (!menuTokens.empty()) {
+        menuTokens.resize(labels.size());
+        for (size_t i = 0; i < labels.size(); ++i) {
+            if (labels[i] == menuTokens[i]) menuTokens[i].clear();
+            width = std::max(width, 78.f + textWidth(labels[i], 14) + textWidth(menuTokens[i], 12));
+        }
+    }
     menuItems  = std::move(labels);
     selectItem = std::move(callback);
     focus      = -1;
     menuWidth  = width;
-    menuX      = std::min(w - width - 15, x);
-    menuY      = std::clamp(y, 12.f, std::max(12.f, h - 24 - menuItems.size() * 36.f));
+    // The value column follows the right edge during a live resize.
+    menuX      = menuTokens.empty() ? x : w - x;
+    menuY      = y;
     transition = SDL_GetTicks();
 }
 
@@ -462,19 +473,30 @@ void App::popup() {
         focus = -1;
     });
     auto fraction = std::min(1.f, (SDL_GetTicks() - transition) / 130.f);
-    float pos     = menuY;
+    const auto width = std::min(menuWidth, w - 30.f);
+    const auto edge  = std::clamp(menuTokens.empty() ? menuX : w - menuX, 15.f, w - width - 15);
+    float pos        = std::clamp(menuY, 12.f, std::max(12.f, h - 24 - items.size() * 36.f));
     if (system.motion && fraction < 1) {
         pos -= 7 * (1 - fraction) * (1 - fraction);
         animating = true;
     }
-    raised(menuX, pos, menuWidth, 12 + 36 * items.size(), p.panel, 10);
+    raised(edge, pos, width, 12 + 36 * items.size(), p.panel, 10);
     int i = 0;
     for (auto& text : items) {
         float row = pos + 6 + i * 36;
-        if (focus == i + 1 || hover(menuX, row, menuWidth, 36))
-            scene.box(menuX + 6, row, menuWidth - 12, 35, p.tint, 6);
-        scene.text(menuX + 17, row + 9, menuWidth - 32, text, p.text, 14);
-        hit(menuX + 6, row, menuWidth - 12, 36, [this, i] {
+        if (focus == i + 1 || hover(edge, row, width, 36))
+            scene.box(edge + 6, row, width - 12, 35, p.tint, 6);
+        const float start = menuTokens.empty() ? 17 : 38;
+        auto room         = width - start - 17;
+        if (menuSelected == i) scene.icon(edge + 14, row + 10, CUI_ICON_CHECK, p.link, 15);
+        if (!menuTokens.empty() && !menuTokens[i].empty()) {
+            auto right = edge + width - 17;
+            auto size  = textWidth(menuTokens[i], 12) + 2;
+            scene.endText(right - size, right, row + 10, menuTokens[i], p.muted, 12);
+            room -= size + 18;
+        }
+        scene.text(edge + start, row + 9, room, text, p.text, 14);
+        hit(edge + 6, row, width - 12, 36, [this, i] {
             auto fn = selectItem;
             menuItems.clear();
             focus = -1;
@@ -507,6 +529,13 @@ void App::openSheet(Sheet next) {
         field.reset();
         matches.clear();
     }
+    if (next == Sheet::Reference) {
+        field.focus(window, false);
+        referenceLines = wrapText(catalog.options.at(editKey).help, 684, 14, false);
+    } else if (sheet == Sheet::Reference) {
+        referenceLines.clear();
+        field.focus(window, true);
+    }
     sheet = next;
     if (sheet == Sheet::Profiles) {
         field.reset();
@@ -536,11 +565,14 @@ void App::scrollbar(float edge) {
 
 void App::panel() {
     const bool prefs  = sheet == Sheet::Settings;
+    const bool reference = sheet == Sheet::Reference;
     const float width = prefs ? 558 : 742;
     // At 660 px keep the last switch above the footer, including with a tray.
     // Reduce only whitespace: 4 units outside, 5 in the header/footer and
     // 11 in the body (three separators and five gaps). Smaller viewports scroll.
-    const float full   = prefs ? 535 + (tray ? 65 : 0) : 570;
+    const float full   = reference ? std::min(570.f, 16.f + 21 * referenceLines.size())
+                         : prefs   ? 535 + (tray ? 65 : 0)
+                                   : 570;
     const float trim   = prefs ? std::clamp(std::ceil((full + 180 - h) / 20), 0.f, 6.f) : 0;
     const float header = 64 - 2 * trim, footer = 68 - 3 * trim;
     const float content = full - 11 * trim;
@@ -554,7 +586,10 @@ void App::panel() {
     top    = pos + header;
     bottom = pos + height - footer;
     scene.text(left, pos + header / 2 - 11, width - 104,
-               prefs ? t("Настройки") : "Apache License 2.0", p.text, 20, true);
+               prefs       ? t("Настройки")
+               : reference ? "--" + editKey + "   ·   English"
+                           : "Apache License 2.0",
+               p.text, 20, true);
     auto closePanel = [this] { openSheet(Sheet::None); };
     const float closeY = pos + header / 2 - 18;
     if (hover(right - 25, closeY, 36, 36)) scene.box(right - 25, closeY, 36, 36, p.tint, 6);
@@ -571,7 +606,7 @@ void App::panel() {
     if (prefs)
         settings(trim);
     else {
-        for (auto& line : catalog.license) {
+        for (auto& line : reference ? referenceLines : catalog.license) {
             if (visible(20)) scene.text(left, y, right - left, line, p.text, 14);
             y += line.empty() ? 12 : 21;
         }
@@ -591,7 +626,7 @@ void App::panel() {
                 state.save();
             },
             false, true);
-    else
+    else if (!reference)
         glyphButton(
             left, fy, 242, CUI_ICON_EXTERNAL_LINK, t("Лицензия на GitHub"),
             [] { SDL_OpenURL("https://github.com/iamwavecut/ninfer-all/blob/master/LICENSE"); },
@@ -606,8 +641,8 @@ void App::dialog(const Display* display) {
     int rows          = (int(choices.size()) + columns - 1) / columns;
     if (!previewPattern.empty()) rows += 2;
     const float baseHeight = manualPath >= 0 || !previewPattern.empty() ? 210.f : 180.f;
-    float height           = std::min(baseHeight + rows * 39 + (editKey.empty() ? 0 : 58), h - 24),
-          pos              = (h - height) / 2;
+    const float hintHeight = editKey.empty() ? 0 : 78;
+    float height = std::min(baseHeight + rows * 39 + hintHeight, h - 24), pos = (h - height) / 2;
     auto elapsed = SDL_GetTicks() - transition;
     if (elapsed < 160 && system.motion) {
         pos += 12 * std::pow(1 - elapsed / 160.f, 3);
@@ -634,6 +669,11 @@ void App::dialog(const Display* display) {
         const auto& opt  = catalog.options.at(editKey);
         const auto& info = modelInfo();
         const auto value = editFormats.argument(opt, field.text());
+        if (opt.fixedChoices() || opt.binary()) {
+            auto values = opt.binary() ? Strings{"on", "off"} : split(opt.kind, '|');
+            if (std::find(values.begin(), values.end(), value) == values.end())
+                return t("Выберите одно из доступных значений.");
+        }
         if (!info.accepts(editKey, value)) return t("Параметр несовместим с моделью.");
         if (opt.numeric() != Option::Numeric::Text && !draftLaunch().validNumber(opt, value, &info))
             return t("Проверьте число и допустимые пределы.");
@@ -657,10 +697,7 @@ void App::dialog(const Display* display) {
             {"prefill-chunk", "Один шаг равен 128 токенам."},
             {"expert-dma-share", "Доля работы для видеокарты при загрузке экспертов."}};
         const auto limits = secret(editKey) ? "" : optionLimits(opt, editFormats);
-        const auto base =
-            editKey == "device-profile-path"
-                ? t("Кэш пользователя")
-                : optionText(opt, modelInfo().baseline(opt, draftSettings()), editFormats);
+        const auto base = optionText(opt, modelInfo().baseline(opt, draftSettings()), editFormats);
         auto detail       = secret(editKey) ? "--" + editKey : t("По умолчанию") + " · " + base;
         if (opt.numeric() == Option::Numeric::Real)
             detail += "     " + t("Пример") + " " +
@@ -674,11 +711,18 @@ void App::dialog(const Display* display) {
         auto hint =
             secret(editKey)
                 ? t("Только для этого сеанса. Введите напрямую или вставьте текст. IME отключён.")
-            : !errorText.empty() ? errorText
-                                 : (help.contains(editKey) ? t(help.at(editKey)) : opt.help);
-        scene.text(x + 24, lineY + 23, space, fit(hint, space, 13),
-                   !errorText.empty() ? p.warning : p.muted, 13);
-        lineY += 58;
+            : !errorText.empty()     ? errorText
+            : !opt.hint.empty()      ? opt.hint.at(language)
+            : help.contains(editKey) ? t(help.at(editKey))
+                                     : opt.help;
+        // Preserve the full reference offline. Limit work per frame on long paragraphs.
+        auto lines = wrapText(hint, space, 13, false, 3);
+        for (size_t i = 0; i < std::min<size_t>(2, lines.size()); ++i) {
+            if (i == 1 && lines.size() > 2) lines[i] = fit(lines[i] + "…", space, 13);
+            scene.text(x + 24, lineY + 23 + i * 19, space, lines[i],
+                       !errorText.empty() ? p.warning : p.muted, 13);
+        }
+        lineY += hintHeight;
     }
     const bool folder = modal == t("Перенести сервер") || modal == t("Установить сервер") ||
                         modal == t("Обновить сервер");
@@ -734,13 +778,17 @@ void App::dialog(const Display* display) {
     };
     if (!editKey.empty() && (!secret(editKey) || state.draft.values.contains(editKey)))
         button(
-            x + 20, pos + height - 56, secret(editKey) ? 205 : 160,
+            x + 20, pos + height - 56, secret(editKey) ? 205 : 124,
             t(secret(editKey) ? "Убрать из профиля" : "Сбросить"),
             [this, dismiss] {
                 state.draft.values.erase(editKey);
                 dismiss();
             },
             false, true);
+    if (!editKey.empty() && !secret(editKey) && !catalog.options.at(editKey).help.empty())
+        button(
+            x + 152, pos + height - 56, 153, t("Документация"),
+            [this] { openSheet(Sheet::Reference); }, false, true);
     button(x + width - 308, pos + height - 56, 100, t("Отмена"), dismiss);
     auto allowed = [this] {
         if (secret(editKey) &&
@@ -793,7 +841,7 @@ void App::event(const SDL_Event& e) {
     };
     dirty = true;
     const bool searching = sheet == Sheet::Profiles && modal.empty();
-    const bool editing   = !modal.empty() || searching;
+    const bool editing   = (!modal.empty() && sheet != Sheet::Reference) || searching;
     const bool typing    = editing && focus < 0;
     if (e.type == fileEvent) {
         std::unique_ptr<char, decltype(&SDL_free)> picked(static_cast<char*>(e.user.data1),
@@ -849,8 +897,9 @@ void App::event(const SDL_Event& e) {
                 pressed = -1;
                 return;
             }
-            if (modal.empty() && menuItems.empty() && mx >= thumbX - 18 && mx <= thumbX &&
-                my >= thumbTop && my < thumbTop + thumbHeight && max_scroll > 0) {
+            if ((modal.empty() || sheet == Sheet::Reference) && menuItems.empty() &&
+                mx >= thumbX - 18 && mx <= thumbX && my >= thumbTop &&
+                my < thumbTop + thumbHeight && max_scroll > 0) {
                 dragging    = true;
                 thumbOffset = my - thumbTop;
                 return;
@@ -883,7 +932,7 @@ void App::event(const SDL_Event& e) {
         field.cancelComposition(window);
         dragging = false;
         pressed  = -1;
-    } else if (e.type == SDL_EVENT_MOUSE_WHEEL && modal.empty()) {
+    } else if (e.type == SDL_EVENT_MOUSE_WHEEL && (modal.empty() || sheet == Sheet::Reference)) {
         pressed = -1;
         if (!menuItems.empty()) {
             menuItems.clear();
@@ -931,7 +980,9 @@ void App::event(const SDL_Event& e) {
                 focus = -1;
                 return;
             }
-            if (!modal.empty()) {
+            if (sheet == Sheet::Reference) {
+                openSheet(Sheet::None);
+            } else if (!modal.empty()) {
                 manualPath = -1;
                 modal.clear();
                 field.reset();

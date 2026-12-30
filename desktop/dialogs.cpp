@@ -4,10 +4,10 @@
 #include <memory>
 
 namespace desktop {
-Strings wrapText(const string& body, float width, float size, bool bold) {
+Strings wrapText(const string& body, float width, float size, bool bold, size_t limit) {
     Strings lines;
     auto* start = body.c_str();
-    while (*start) {
+    while (*start && lines.size() < limit) {
         const char *end = start, *split = nullptr;
         while (*end && *end != '\n') {
             auto* next = end;

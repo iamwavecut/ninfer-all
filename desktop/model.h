@@ -38,6 +38,13 @@ Strings split(const string&, char separator);
 struct Option {
     string name, group, kind, base, help;
     Strings titles;
+    std::map<string, Strings> choiceTitles;
+    Strings baseTitle, hint;
+
+    bool fixedChoices() const {
+        return kind.find('|') != string::npos &&
+               kind.find_first_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") == string::npos;
+    }
 
     bool binary() const { return kind == "switch" || kind == "on|off" || kind == "off|on"; }
 
@@ -132,7 +139,8 @@ struct Profile {
     void attach(const Catalog&, const Json&, const fs::path&);
     bool validNumber(const Option&, const string&, const ModelInfo* = nullptr) const;
     string limits(const Option&, const std::function<string(uint64_t)>& format = {},
-                  const ModelInfo* = nullptr) const;
+                  const ModelInfo*                                   = nullptr,
+                  const std::function<string(const string&)>& choice = {}) const;
 };
 
 struct Configuration {

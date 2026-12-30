@@ -1388,6 +1388,45 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     }
     Catalog catalog;
     require(!catalog.models.empty() && !catalog.routes.empty(), "Missing catalog");
+    {
+        ModelInfo info;
+        auto initial = [&](string key, const Args& args = {}) {
+            return info.baseline(catalog.options.at(key), args);
+        };
+        require(initial("max-pending-requests") == "16" &&
+                    initial("max-pending-requests", {{"max-concurrency", "32"}}) == "32" &&
+                    initial("kv-lease-growth", {{"max-concurrency", "8"}}) == "off" &&
+                    initial("kv-lease-growth", {{"max-concurrency", "9"}}) == "on" &&
+                    initial("kv-lease-growth", {{"max-concurrency", "auto"}}).empty() &&
+                    initial("prefill-stall-budget-ms", {{"max-concurrency", "9"}}) == "round" &&
+                    initial("ngram-ram-mib", {{"ngram-residency", "ram-hot"}}) == "4096",
+                "Computed server defaults");
+        require(initial("cache-taps-per-request", {{"host-cache-mib", "0"}}) == "2" &&
+                    initial("cache-taps-per-request", {{"host-cache-mib", "auto"}}) == "8" &&
+                    initial("cache-tap-ladder", {{"prefill-chunk", "8192"}}) == "16384" &&
+                    initial("cache-tap-min-gap", {{"prefill-chunk", "8192"}}) == "8192",
+                "Hybrid cache defaults");
+        for (auto name : {"model-id", "stage-layers", "spec", "post-thinking-temperature",
+                          "request-log-jsonl", "draft-tree", "seed", "cuda-graph"})
+            require(initial(name).empty(), string("Prose entered a field for ") + name);
+        for (const auto& [key, option] : catalog.options) {
+            if (option.base.empty() || option.kind == "flag") continue;
+            Profile sample;
+            sample.values[key] = option.base;
+            sample.argv(catalog, true);
+        }
+        Profile sample;
+        sample.values = {{"default-reasoning-effort", "xhigh"},
+                         {"model-id", "auto"},
+                         {"expert-residency", "host"},
+                         {"prefill-tail", "full"}};
+        auto args     = sample.argv(catalog, true);
+        for (auto token : {"xhigh", "auto", "host", "full"})
+            require(std::find(args.begin(), args.end(), token) != args.end(),
+                    "Missing literal argument");
+        sample.values["default-reasoning-effort"] = "Very high";
+        rejects([&] { sample.argv(catalog, true); });
+    }
     const auto& seed      = catalog.options.at("seed");
     const auto& frequency = catalog.options.at("frequency-penalty");
     regional.groups       = {3, 2};
@@ -3345,6 +3384,55 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         require(std::find(app.scene.strings.begin(), app.scene.strings.end(),
                                           "--cuda-graph") != app.scene.strings.end(),
                                 "Missing negative switch");
+                        const auto draft     = app.state.draft;
+                        auto& values         = app.state.draft.values;
+                        const auto& identity = app.catalog.options.at("model-id");
+                        for (string literal : {"unset", "none", "off", "auto", "on"})
+                            require(app.optionText(identity, literal, app.formats) == literal,
+                                    "Model ID translated as a setting");
+                        for (auto name :
+                             {"post-thinking-temperature", "stage-layers", "request-log-jsonl"}) {
+                            values.erase(name);
+                            app.editor(name);
+                            require(app.field.text().empty(),
+                                    string("Invalid field preset for ") + name);
+                            key(SDLK_ESCAPE);
+                        }
+                        values.erase("suspend-snapshot");
+                        app.query = "--suspend-snapshot";
+                        app.render(1280, 864);
+                        click("suspend-snapshot");
+                        require(app.menuItems.size() == 2 && app.menuSelected == 0 &&
+                                    app.menuTokens == Strings{"pageable", "pinned"} &&
+                                    app.menuItems[1] != "pinned",
+                                "Expected named memory choices " + string(lang) + " " +
+                                    Json(app.menuItems).dump());
+                        app.render(1020, 660);
+                        require(std::all_of(app.targets.begin(), app.targets.end(),
+                                            [&](const auto& target) {
+                                                return target.x >= 0 &&
+                                                       target.x + target.w <= app.w &&
+                                                       target.y >= 0 &&
+                                                       target.y + target.h <= app.h;
+                                            }),
+                                "Menu beyond window");
+                        if (app.state.language == "ru" || app.state.language == "ja")
+                            shot("memory-" + app.state.language);
+                        key(SDLK_DOWN);
+                        key(SDLK_DOWN);
+                        key(SDLK_RETURN);
+                        require(values.at("suspend-snapshot") == "pinned",
+                                "Translated value in profile");
+                        auto argv = app.state.draft.saved().argv(app.catalog, true);
+                        require(std::find(argv.begin(), argv.end(), "pinned") != argv.end(),
+                                "Translated value in launch arguments");
+                        click("suspend-snapshot");
+                        require(app.menuSelected == 1 && app.menuItems.size() == 3,
+                                "Missing current choice or reset");
+                        key(SDLK_UP);
+                        key(SDLK_RETURN);
+                        require(!values.contains("suspend-snapshot"), "Menu reset wrote a default");
+                        app.state.draft = draft;
                         app.query.clear();
                         app.group = "Модели и сон";
                         if (app.state.language == "ru" || app.state.language == "ja")
@@ -3352,6 +3440,35 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     }
                     app.state.language = "ru";
                     app.theme();
+                    app.query = "--expert-residency";
+                    app.render(1280, 864);
+                    click("expert-residency");
+                    require(app.menuItems.size() >= 3 && app.menuItems[1] == "Оперативная память",
+                            "Missing expert location");
+                    shot("expert-residency");
+                    key(SDLK_ESCAPE);
+                    app.editor("expert-residency");
+                    shot("expert-location");
+                    app.field.reset("Диск");
+                    key(SDLK_RETURN);
+                    require(!app.modal.empty() && app.field.text() == "Диск",
+                            "Accepted a translated literal");
+                    app.field.reset("disk");
+                    click(app.t("Документация"));
+                    require(app.sheet == App::Sheet::Reference && !app.referenceLines.empty(),
+                            "Missing technical reference");
+                    key(SDLK_END);
+                    key(SDLK_ESCAPE);
+                    require(app.sheet == App::Sheet::None && app.editKey == "expert-residency" &&
+                                app.field.text() == "disk",
+                            "Reference lost the pending edit");
+                    key(SDLK_ESCAPE);
+                    app.editor("expert-host-mib");
+                    app.render(1280, 864);
+                    click(app.t("Документация"));
+                    shot("option-reference");
+                    key(SDLK_ESCAPE);
+                    key(SDLK_ESCAPE);
                     app.query = "порт метрик";
                     app.render(1280, 864);
                     click("stats-port");
