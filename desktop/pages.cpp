@@ -9,6 +9,8 @@ const Strings pages                   = {"Запуск сервера", "Изм�
                                          "Обновления",     "Диагностика", "Профили",
                                          "Настройки",      "О программе", "Компоненты"};
 const std::map<string, string> labels = {{"max-context", "Размер контекста"},
+                                         {"temperature", "Температура"},
+                                         {"top-p", "Top P"},
                                          {"max-concurrency", "Одновременные запросы"},
                                          {"thinking", "Рассуждения"},
                                          {"vision", "Обработка изображений"},
@@ -91,6 +93,26 @@ void App::line(string label, string detail, string action, Action click, bool pr
     y += 65;
 }
 
+string App::optionText(const Option& o, const string& value, const RegionalFormats& region) const {
+    if (value == "on" || value == "off" || value == "auto")
+        return t(value == "on" ? "Вкл." : value == "off" ? "Выкл." : "Авто");
+    if (o.numeric() != Option::Numeric::Text) {
+        if (value == "unset" || value == "none") return t("Не задано");
+        if (value == "model setting" || value == "the native window") return t("По модели");
+        if (value.starts_with("auto:") || value.starts_with("auto (")) return t("Авто");
+        if (value.starts_with("0 (off)")) return "0 · " + t("Выкл.");
+    }
+    return region.display(o, value);
+}
+
+string App::optionLimits(const Option& o, const RegionalFormats& region) const {
+    auto text = state.draft.limits(o, [&](uint64_t n) { return region.number(n); });
+    if (o.numeric() == Option::Numeric::Text) return text;
+    if (text.ends_with("auto")) text.replace(text.size() - 4, 4, t("Авто"));
+    if (text.ends_with("off")) text.replace(text.size() - 3, 3, t("Выкл."));
+    return text;
+}
+
 void App::editor(const string& key) {
     if (key == "device-profile") {
         diagnosticsTab(Tab::GPU);
@@ -122,14 +144,15 @@ void App::editor(const string& key) {
     if (v.empty() && o.base.find_first_of(" \n") == string::npos && o.base != "unset" &&
         o.base != "off" && o.base != "none")
         v = o.base;
+    editFormats = formats;
     prompt(
-        "--" + key, v, t("Применить значение"),
+        "--" + key, editFormats.display(o, v, true), t("Применить значение"),
         [this, key] {
             Profile next = state.draft;
             if (input.empty())
                 next.values.erase(key);
             else
-                next.values[key] = input;
+                next.values[key] = editFormats.argument(catalog.options.at(key), input);
             if (key == "ngram-table" && !input.empty()) next.values.erase("no-ngram-table");
             next.argv(catalog);
             state.draft = std::move(next);
@@ -168,15 +191,10 @@ void App::row(const Option& o, bool first, bool last) {
         if (k == "device") return "GPU " + v;
         if (k == "devices" || k == "copies") return t("Не задано");
         if (k == "device-profile-path" && v == o.base) return t("Кэш пользователя");
-        if (v == "on" || v == "off" || v == "auto")
-            return t(v == "on" ? "Вкл." : v == "off" ? "Выкл." : "Авто");
-        if (v.size() > 3 && v.size() < 16 && v.find_first_not_of("0123456789") == string::npos &&
-            k != "port" && k != "stats-port")
-            return number(std::stoull(v));
-        return v;
+        return optionText(o, v, formats);
     };
     string original = t("По умолчанию");
-    if (changed || full) original += " · " + pretty(o.base.size() > 38 ? "auto" : o.base);
+    if (changed || full) original += " · " + pretty(o.base);
     if (full) {
         scene.text(left + 17, y + 32, x - left - 25, "--" + k, p.muted, 12);
         float shift = pinned ? 116 : 0;
@@ -185,7 +203,7 @@ void App::row(const Option& o, bool first, bool last) {
             scene.text(left + 36, y + 51, 99, t("Закреплено"), p.link, 12, true);
         }
         scene.text(left + 17 + shift, y + 51, x - left - 24 - shift, original, p.muted, 12);
-        hit(left, y, x - left, height, [this, k] { editor(k); });
+        if (o.kind != "flag") hit(left, y, x - left, height, [this, k] { editor(k); });
     } else {
         static const std::map<string, string> help = {
             {"device", "На какой видеокарте запустить модель."},
@@ -210,7 +228,7 @@ void App::row(const Option& o, bool first, bool last) {
             scene.endText(x - 18 - hintWidth, x - 18, mid - 8, fit(original, hintWidth - 1, 12),
                           p.muted, 12);
 
-        hit(left, y, x - left, height, [this, k] { editor(k); });
+        if (o.kind != "flag") hit(left, y, x - left, height, [this, k] { editor(k); });
     }
     if (special)
         gpuSetting(k, mid);
@@ -241,7 +259,7 @@ void App::row(const Option& o, bool first, bool last) {
         if (changed) scene.icon(x + 3, mid - 7, CUI_ICON_CHECK, p.onAccent, 15);
         scene.text(x + 29, mid - 8, 173,
                    k == "no-ngram-table" ? t("Отключить при запуске") : "--" + k, p.text, 13);
-        hit(x, y, 202, height, toggleFlag);
+        hit(left, y, x + 202 - left, height, toggleFlag, k);
     } else if (o.kind == "auto|on|off" || o.binary()) {
         float bx = x + 3;
         scene.box(x, mid - 18, 202, 36, p.well, 7);
@@ -253,17 +271,12 @@ void App::row(const Option& o, bool first, bool last) {
             bx += 66;
         }
     } else {
-        auto limits = state.draft.limits(o);
+        auto limits = optionLimits(o, formats);
         if (k == "max-context") limits = t("От 1") + " · " + t("максимум зависит от модели");
-        if (k == "kv-capacity") limits = "≥ " + get(values, "max-context", "8192") + " / auto";
-        if (k == "max-concurrency")
-            limits = "1–" + std::to_string(state.draft.lanes()) + "   ·   " + t("Авто");
-        if (k == "port") limits = "1–65535";
-        if (o.kind == "N" && limits == "0–2147483647") limits = "≥ 0";
-        bool hint = !limits.empty() && limits.size() < 65;
+        bool hint = !limits.empty() && textWidth(limits, 11) <= 202;
         float fy  = mid - (hint && full ? 25 : 17);
         const bool automatic =
-            full && o.kind.find("auto") != string::npos && o.kind.starts_with("N");
+            full && o.kind.find("auto") != string::npos && o.numeric() != Option::Numeric::Text;
 
         scene.box(x, fy, 202, 34, p.well, 6);
         if (automatic) {
@@ -276,7 +289,8 @@ void App::row(const Option& o, bool first, bool last) {
         auto shown  = value == "auto" && automatic ? t("Своё значение…") : pretty(value);
         scene.text(x + offset, fy + 9, 176 - offset, fit(shown, 173 - offset, 13, true),
                    value == "auto" && automatic ? p.muted : p.text, 13, true);
-        scene.icon(x + 180, fy + 10, CUI_ICON_CHEVRON_DOWN, p.muted, 13);
+        if (o.kind.find('|') != string::npos || k == "max-context" || k == "port" || k == "host")
+            scene.icon(x + 180, fy + 10, CUI_ICON_CHEVRON_DOWN, p.muted, 13);
         if (hint && full)
             scene.endText(x, x + 202, fy + 38, limits, p.muted, 11);
         else if (hint && k != "max-context")
@@ -286,22 +300,23 @@ void App::row(const Option& o, bool first, bool last) {
             [this, k, x, fy] {
                 editor(k);
                 if (choices.empty()) return;
-                auto items = choices;
+                auto& option = catalog.options.at(k);
+                Strings items;
+                for (auto& choice : choices) items.push_back(optionText(option, choice, formats));
                 items.push_back(t("Своё значение…"));
                 if (state.draft.values.contains(k)) items.push_back(t("Сбросить"));
                 modal.clear();
                 SDL_StopTextInput(window);
-                menu(x - 12, fy + 39, 218, items, [this, k, items](int i) {
-                    auto v = items.at(i);
-                    if (v == t("Своё значение…")) {
+                menu(x - 12, fy + 39, 218, items, [this, k, raw = choices](int i) {
+                    if (size_t(i) == raw.size()) {
                         editor(k);
                         return;
                     }
                     auto next = state.draft;
-                    if (v == t("Сбросить"))
+                    if (size_t(i) > raw.size())
                         next.values.erase(k);
                     else
-                        next.values[k] = v;
+                        next.values[k] = raw.at(i);
                     next.argv(catalog);
                     state.draft = std::move(next);
                     editKey.clear();

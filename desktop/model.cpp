@@ -6,6 +6,7 @@
 #include <cmath>
 #include <chrono>
 #include <fstream>
+#include <limits>
 #include <sstream>
 #include <set>
 #include <regex>
@@ -624,11 +625,21 @@ int Profile::lanes() const {
     return block.contains(spec) ? 8 : 64;
 }
 
+Option::Numeric Option::numeric() const {
+    // Match whole scalar placeholders. A list, path or sampler expression has its own grammar.
+    if (kind == "N" || kind == "MHZ" || kind.starts_with("N|") || kind.ends_with("|N"))
+        return Numeric::Integer;
+    if (kind == "F" || kind.starts_with("F|") || kind.starts_with("X|") || kind == "P" ||
+        kind == "B" || kind == "C")
+        return Numeric::Real;
+    return Numeric::Text;
+}
+
 namespace {
-using Bounds = std::pair<double, double>;
+using Bounds = std::pair<uint64_t, uint64_t>;
 
 std::optional<Bounds> range(const Profile& p, const Option& o) {
-    constexpr double imax                         = 2147483647;
+    constexpr uint64_t imax                       = 2147483647;
     static const std::map<string, Bounds> special = {{"port", {1, 65535}},
                                                      {"stats-port", {0, 65535}},
                                                      {"max-context", {1, imax}},
@@ -638,6 +649,17 @@ std::optional<Bounds> range(const Profile& p, const Option& o) {
                                                      {"post-thinking-top-k", {0, 64}},
                                                      {"top-p", {0, 1}},
                                                      {"min-p", {0, 1}},
+                                                     {"expert-dma-share", {0, 1}},
+                                                     {"expert-route-bias", {0, 1}},
+                                                     {"draft-min-p", {0, 1}},
+                                                     {"draft-min-joint-p", {0, 1}},
+                                                     {"draft-confidence", {0, 1}},
+                                                     {"decision-max-cot-share", {0, 1}},
+                                                     {"draft-tree", {1, 31}},
+                                                     {"lookup-draft-tokens", {0, 127}},
+                                                     {"peer-prefill-span-chunks", {0, 8}},
+                                                     {"pending-timeout-ms", {1, imax}},
+                                                     {"max-request-mib", {1, 17592186044415}},
                                                      {"post-thinking-top-p", {0, 1}},
                                                      {"prefill-chunk", {0, 2147483520}},
                                                      {"prefill-tail", {128, 16777216}},
@@ -665,11 +687,16 @@ std::optional<Bounds> range(const Profile& p, const Option& o) {
         return Bounds{0, get(p.values, "max-concurrency", "1") == "1" ? 63 : 15};
     if (o.name == "kv-capacity")
         return Bounds{std::max(1, std::atoi(get(p.values, "max-context", "8192").c_str())), imax};
-    if (o.name == "draft-tokens")
-        return get(p.values, "spec") == "dmtp" ? Bounds{2, 7} : Bounds{1, 15};
+    if (o.name == "draft-tokens") {
+        auto spec = get(p.values, "spec");
+        if (spec == "dmtp") return Bounds{2, 7};
+        if (spec == "dfly2" || spec == "eagle3") return Bounds{1, 7};
+        return Bounds{1, 15};
+    }
+    if (o.name == "seed") return Bounds{0, UINT64_MAX};
     if (special.contains(o.name)) return special.at(o.name);
-    if (o.name.ends_with("-mib")) return Bounds{0, 17592186044415.};
-    if (o.name != "seed" && (o.kind == "N" || o.kind.starts_with("N|"))) return Bounds{0, imax};
+    if (o.name.ends_with("-mib")) return Bounds{0, 17592186044415};
+    if (o.numeric() == Option::Numeric::Integer) return Bounds{0, imax};
     return {};
 }
 
@@ -680,36 +707,55 @@ void validate(const Profile& p, const Option& o, const string& val) {
         require(val == "on" || (val == "off" && o.kind != "flag"), error);
         return;
     }
-    const auto choices = split(o.kind, '|');
-    if (choices.size() > 1 && std::find(choices.begin(), choices.end(), val) != choices.end() &&
-        val != "N" && val != "F" && val != "X")
-        return;
-    if (o.kind.find('|') != string::npos &&
-        o.kind.find_first_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") == string::npos)
-        require(false, error);
-    auto bounds = range(p, o);
-    if (o.name == "seed") {
-        uint64_t n;
-        auto [end, ec] = std::from_chars(val.data(), val.data() + val.size(), n);
-        require(ec == std::errc{} && end == val.data() + val.size(), error);
-        return;
+    if (o.numeric() != Option::Numeric::Text) {
+        require(p.validNumber(o, val), error);
+    } else if (o.kind.find('|') != string::npos &&
+               o.kind.find_first_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") == string::npos) {
+        const auto choices = split(o.kind, '|');
+        require(std::find(choices.begin(), choices.end(), val) != choices.end(), error);
     }
-    if (!bounds && !o.kind.starts_with("F|") && o.kind != "F") return;
-    double n;
-    auto [end, ec] = std::from_chars(val.data(), val.data() + val.size(), n);
-    require(ec == std::errc{} && end == val.data() + val.size() && std::isfinite(n), error);
-    if (bounds) require(n >= bounds->first && n <= bounds->second, error);
-    if (std::find(choices.begin(), choices.end(), "N") != choices.end())
-        require(val.find_first_not_of("0123456789") == string::npos, error);
-    if (o.name == "prefill-chunk") require(std::fmod(n, 128) == 0, error);
 }
 } // namespace
 
-string Profile::limits(const Option& o) const {
-    auto r = range(*this, o);
-    if (!r) return o.kind == "switch" || o.kind == "flag" || o.kind.size() == 1 ? "" : o.kind;
-    return std::to_string(int64_t(r->first)) + "–" + std::to_string(int64_t(r->second)) +
-           (o.kind.find("auto") != string::npos ? " / auto" : "");
+bool Profile::validNumber(const Option& o, const string& val) const {
+    if (val.empty()) return false;
+    if (o.kind.find('|') != string::npos) {
+        for (auto& choice : split(o.kind, '|'))
+            if (choice == val && choice != "N" && choice != "F" && choice != "X") return true;
+    }
+    auto bounds     = range(*this, o);
+    const auto last = val.data() + val.size();
+    if (o.numeric() == Option::Numeric::Integer) {
+        uint64_t n;
+        auto [end, ec] = std::from_chars(val.data(), last, n);
+        return ec == std::errc{} && end == last && n >= bounds->first && n <= bounds->second &&
+               (o.name != "prefill-chunk" || n % 128 == 0);
+    }
+    double n;
+    auto [end, ec] = std::from_chars(val.data(), last, n);
+    if (ec != std::errc{} || end != last || !std::isfinite(n) ||
+        std::abs(n) > std::numeric_limits<float>::max())
+        return false;
+    if (o.name == "loop-halt-threshold") return n >= 0 && float(n) < 1;
+    if (o.name == "temperature" || o.name == "post-thinking-temperature") return n >= 0;
+    return !bounds || (n >= bounds->first && n <= bounds->second);
+}
+
+string Profile::limits(const Option& o, const std::function<string(uint64_t)>& format) const {
+    if (o.numeric() == Option::Numeric::Text)
+        return o.kind == "switch" || o.kind == "flag" || o.kind.size() == 1 ? "" : o.kind;
+    auto show = [&](uint64_t n) {
+        return format && !o.identifier() ? format(n) : std::to_string(n);
+    };
+    string result;
+    if (auto r = range(*this, o)) result = show(r->first) + "–" + show(r->second);
+    if (o.name == "temperature" || o.name == "post-thinking-temperature") result = "≥ 0";
+    if (o.name == "loop-halt-threshold") result = "0 ≤ x < 1";
+    if (o.name == "prefill-chunk") result += " · ×128";
+    if (o.kind.find('|') != string::npos)
+        for (auto& v : split(o.kind, '|'))
+            if (v != "N" && v != "F" && v != "X") result += (result.empty() ? "" : " / ") + v;
+    return result;
 }
 
 Strings Profile::argv(const Catalog& schema, bool masked) const {

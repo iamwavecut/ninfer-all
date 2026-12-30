@@ -1,4 +1,6 @@
 #include "system.h"
+#include "model.h"
+#include <charconv>
 #include <algorithm>
 #include <cstdlib>
 #include <ctime>
@@ -176,6 +178,61 @@ string RegionalFormats::number(uint64_t value) const {
         if (i + 1 < groups.size()) ++i;
     }
     return text;
+}
+
+string RegionalFormats::display(const Option& option, string value, bool editing) const {
+    if (option.numeric() == Option::Numeric::Integer && !option.identifier() && !editing) {
+        uint64_t n;
+        auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), n);
+        if (ec == std::errc{} && end == value.data() + value.size()) return number(n);
+    }
+    // Preserve precision, signed zero, trailing digits and exponent notation.
+    if (option.numeric() == Option::Numeric::Real && !decimal.empty() &&
+        value.find_first_not_of("0123456789+-.eE") == string::npos) {
+        if (auto pos = value.find('.'); pos != string::npos) value.replace(pos, 1, decimal);
+    }
+    return value;
+}
+
+string RegionalFormats::argument(const Option& option, const string& value) const {
+    const auto type = option.numeric();
+    if (type == Option::Numeric::Text || option.identifier()) return value;
+    const bool real = type == Option::Numeric::Real;
+    auto point      = real && !decimal.empty() ? value.find(decimal) : string::npos;
+    // An unaccompanied dot in a real number always has its CLI meaning.
+    if (real && point == string::npos && value.find('.') != string::npos) return value;
+    auto whole = value.substr(0, point);
+    if (!separator.empty() && separator != decimal && whole.size() <= 128) {
+        const bool spaces = separator == " " || separator == " " || separator == " ";
+        string normalized, digits;
+        for (size_t i = 0; i < whole.size();) {
+            size_t skip = whole.compare(i, separator.size(), separator) == 0 ? separator.size() : 0;
+            if (spaces) {
+                if (whole[i] == ' ') skip = 1;
+                if (whole.compare(i, 2, " ") == 0) skip = 2;
+                if (whole.compare(i, 3, " ") == 0) skip = 3;
+            }
+            if (skip) {
+                normalized += separator;
+                i += skip;
+            } else {
+                normalized += whole[i];
+                digits += whole[i++];
+            }
+        }
+        // Accept a paste only if the locale would group this exact number this way.
+        if (digits != whole) {
+            bool negative = real && digits.starts_with('-') && whole.starts_with('-');
+            auto start    = digits.data() + (negative ? 1 : 0);
+            uint64_t n;
+            auto [end, ec] = std::from_chars(start, digits.data() + digits.size(), n);
+            if (ec == std::errc{} && end == digits.data() + digits.size() &&
+                normalized == (negative ? "-" : "") + number(n))
+                whole = digits;
+        }
+    }
+    if (point == string::npos) return whole;
+    return whole + "." + value.substr(point + decimal.size());
 }
 
 string regionalDate(const string& iso) {

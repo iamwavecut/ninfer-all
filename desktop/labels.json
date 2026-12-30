@@ -3490,5 +3490,77 @@
     "Verificar atualizações do servidor e do inicializador",
     "检查服务器和启动器更新",
     "サーバーとランチャーの更新確認"
+  ],
+  "Проверьте число и допустимые пределы.": [
+    "Check the number and its range.",
+    "Zahl und Wertebereich prüfen.",
+    "Comprueba el número y sus límites.",
+    "Vérifiez le nombre et les limites.",
+    "Confira o número e os limites.",
+    "请检查数值和允许范围。",
+    "数値と指定範囲を確認してください。"
+  ],
+  "Пример": [
+    "Example",
+    "Beispiel",
+    "Ejemplo",
+    "Exemple",
+    "Exemplo",
+    "示例",
+    "例"
+  ],
+  "Температура": [
+    "Temperature",
+    "Temperatur",
+    "Temperatura",
+    "Température",
+    "Temperatura",
+    "温度",
+    "温度"
+  ],
+  "При нуле сервер всегда выбирает самый вероятный токен.": [
+    "At zero, the server always selects the most likely token.",
+    "Bei null wählt der Server immer das wahrscheinlichste Token.",
+    "Con cero, el servidor siempre elige el token más probable.",
+    "À zéro, le serveur choisit toujours le jeton le plus probable.",
+    "Com zero, o servidor sempre escolhe o token mais provável.",
+    "设为零时，服务器总是选择概率最高的词元。",
+    "0 にすると、常に最も確率の高いトークンを選びます。"
+  ],
+  "Доля вероятности для отбора самых вероятных токенов.": [
+    "Keep the most likely tokens up to this cumulative probability.",
+    "Die wahrscheinlichsten Token bis zu dieser Gesamtwahrscheinlichkeit behalten.",
+    "Conserva los tokens más probables hasta alcanzar esta probabilidad acumulada.",
+    "Conserve les jetons les plus probables jusqu’à cette probabilité cumulée.",
+    "Mantém os tokens mais prováveis até atingir esta probabilidade acumulada.",
+    "保留概率最高的词元，直到达到此累计概率。",
+    "累積確率がこの値に達するまで、確率の高いトークンを残します。"
+  ],
+  "Один шаг равен 128 токенам.": [
+    "Each step is 128 tokens.",
+    "Ein Schritt entspricht 128 Token.",
+    "Cada paso equivale a 128 tokens.",
+    "Chaque pas vaut 128 jetons.",
+    "Cada passo equivale a 128 tokens.",
+    "每步为 128 个词元。",
+    "128 トークン単位で指定します。"
+  ],
+  "Общий запас токенов для всех одновременных запросов.": [
+    "Total token capacity across concurrent requests.",
+    "Token-Kapazität für alle gleichzeitigen Anfragen.",
+    "Capacidad total de tokens para las solicitudes simultáneas.",
+    "Capacité totale en jetons pour les requêtes simultanées.",
+    "Capacidade total de tokens para as solicitações simultâneas.",
+    "所有并发请求共用的词元总容量。",
+    "同時リクエスト全体で使用できるトークン数です。"
+  ],
+  "Доля работы для видеокарты при загрузке экспертов.": [
+    "GPU share of the work when loading experts.",
+    "GPU-Anteil an der Arbeit beim Laden der Experten.",
+    "Parte del trabajo de la GPU al cargar expertos.",
+    "Part du travail du GPU au chargement des experts.",
+    "Parcela de trabalho da GPU ao carregar especialistas.",
+    "加载专家时由显卡承担的工作比例。",
+    "エキスパートの読み込み時に GPU が担当する割合です。"
   ]
 }

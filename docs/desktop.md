@@ -91,8 +91,20 @@ tries the next language. You can select Simplified Chinese manually.
 
 The launcher saves your selection. A language change keeps your regional
 settings. **Settings** shows a sample number and a short date. The same
-formats apply to counts, file sizes and dates in the catalog. Port numbers,
-device IDs and server arguments keep their original syntax.
+formats apply to counts, file sizes, numeric options and catalog dates.
+
+You can enter a whole number without grouping or paste it with the digit
+groups in your regional settings. For a decimal value, use the regional
+decimal separator or a period. A period in a decimal field always means
+a decimal point unless you also include the regional decimal separator.
+For example, with German formats, enter `0,75` or `0.75` for `--top-p`.
+The launcher keeps the number format that was active when you opened the
+field. Correct a number outside the displayed limits before you apply it.
+The limits can depend on other options, such as the active draft method.
+
+Profiles, INI exports and server arguments use ungrouped digits and a
+decimal point. Use server syntax for ports, device IDs, lists, paths
+and compound options such as `--post-thinking-sampler`.
 
 On Windows the launcher uses the current user's regional settings. On Linux
 it reads the session language preferences and uses the installed locales

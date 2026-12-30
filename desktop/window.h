@@ -102,7 +102,7 @@ struct App {
     void configure(const Json& item);
     void changeModel(string model);
 
-    RegionalFormats formats;
+    RegionalFormats formats, editFormats;
     void refreshLocale();
     string locale, query, group, editKey, input, version, notice, modal;
     uint64_t noticeEnd = 0;
@@ -140,6 +140,8 @@ struct App {
     void toggle(float x, float y, bool on, Action action);
     void prompt(string title, string text, string label, Action apply, Strings items = {});
     void editor(const string& key);
+    string optionText(const Option&, const string&, const RegionalFormats&) const;
+    string optionLimits(const Option&, const RegionalFormats&) const;
     void dialog();
     void nav(int next);
     void setup();
