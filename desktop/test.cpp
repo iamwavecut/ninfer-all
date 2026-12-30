@@ -5341,6 +5341,26 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 if (item.text && item.text == app.notice)
                     require(item.y >= app.bottom || item.x < app.left,
                             "Status message covered a settings control");
+            {
+                app.formats.numbers   = "de-DE";
+                app.formats.dates     = "en-HK";
+                app.formats.example   = "Thursday, December 31, 2026";
+                app.formats.separator = ".";
+                app.formats.decimal   = ",";
+                app.formats.groups    = {3};
+                app.render(1020, 660, &display);
+                for (const auto& text : {app.t("Числа") + " · de-DE", app.t("Дата") + " · en-HK",
+                                         string("12.345,67"), app.formats.example})
+                    require(std::any_of(app.scene.items.begin(), app.scene.items.end(),
+                                        [&](const auto& item) {
+                                            return item.text && item.text == text &&
+                                                   textWidth(item.text, item.size, item.bold) <=
+                                                       item.w;
+                                        }),
+                            "Regional setting clipped a caption or example");
+                app.formats = originalFormats;
+                app.render(1280, 864, &display);
+            }
             app.state.language = "system";
             auto preferred     = preferred_language();
             app.locale         = preferred == "ja" ? "fr" : "ja";

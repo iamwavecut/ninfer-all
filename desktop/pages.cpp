@@ -882,12 +882,18 @@ void App::settings(float trim) {
     });
     y += 12 - trim;
     scene.box(left, y, width, 42, p.well, 6);
-    auto sample = [&](float x, float w, string label, const string& value) {
-        const auto end   = x + w - 12;
-        const auto start = end - textWidth(value, 13) - 6;
-        scene.text(x + 12, y + 13, start - x - 18, fit(label, start - x - 20, 13, true), p.muted,
-                   13, true);
-        scene.endText(start, end, y + 13, value, p.muted);
+    auto sample = [&](float x, float w, const string& label, const string& value) {
+        const auto room       = w - 24;
+        const auto valueWidth = textWidth(value, 13) + 6;
+        // Keep both regional examples aligned, including dates with a weekday.
+        if (w < width || textWidth(label, 13, true) + 8 + valueWidth > room) {
+            scene.text(x + 12, y + 4, room, fit(label, room - 3, 12, true), p.muted, 12, true);
+            scene.text(x + 12, y + 21, room, fit(value, room - 3, 13), p.text, 13);
+            return;
+        }
+        const auto end = x + w - 12;
+        scene.text(x + 12, y + 13, room - valueWidth - 6, label, p.muted, 13, true);
+        scene.endText(end - valueWidth, end, y + 13, value, p.muted);
     };
     auto example = number(12345) + formats.decimal + "67";
     if (formats.numbers == formats.dates) {
