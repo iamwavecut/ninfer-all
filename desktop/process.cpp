@@ -17,6 +17,13 @@ void io(unsigned op, const string& a, const string& b, Sink callback, void* cont
     char error[512] = {};
     auto code       = desktop_io(op, a.c_str(), b.c_str(), callback, context, error);
     if (!code) return;
+    if (op == 3) {
+        if (code == ListenError::Unavailable) throw ListenError(ListenError::Unavailable, "host");
+        auto kind = code == ListenError::Busy     ? ListenError::Busy
+                    : code == ListenError::Denied ? ListenError::Denied
+                                                  : ListenError::Bind;
+        throw ListenError(kind, b, a.substr(a.rfind(':') + 1));
+    }
     if (op == 0 || op == 4 || op == 5 || code == TransferError::Checksum)
         throw TransferError(code, error);
     throw std::runtime_error(error);
@@ -461,6 +468,28 @@ void Server::calibrate(const fs::path& dir, const string& device, bool preview,
     pending.clear();
 }
 
+void Server::checkListeners(const Args& target) const {
+    if (conflictingPorts(target)) throw ListenError(ListenError::SamePort, "stats-port");
+    for (bool stats : {false, true}) {
+        auto port = listenPort(target, stats);
+        if (stats && port == 0) continue;
+        auto address = listener(target, stats);
+        if (address.empty()) throw ListenError(ListenError::InvalidHost, "host");
+        // A running child can own either port. An address change can still fail.
+        bool reused =
+            active() && (port == listenPort(network) || port == listenPort(network, true));
+        if (reused && (address == listener(network) || address == listener(network, true)))
+            continue;
+        try {
+            io(3, address, stats ? "stats-port" : "port", collect, nullptr);
+        } catch (const ListenError& error) {
+            if (!reused || (error.code != ListenError::Busy && error.code != ListenError::Denied) ||
+                !childOwnsConflict(pid(), target, port))
+                throw;
+        }
+    }
+}
+
 void Server::start(const fs::path& dir, const Catalog& catalog, const Profile& profile,
                    string profile_name) {
     require(!child, "Server already running");
@@ -471,13 +500,7 @@ void Server::start(const fs::path& dir, const Catalog& catalog, const Profile& p
     auto& a   = activeProfile.values;
     auto args = profile.argv(catalog);
     require(!profile.model.starts_with('-'), "Use an absolute model path");
-    require(get(a, "host").find_first_of(" /?#@\\\r\n") == string::npos, "Invalid host");
-    for (bool stats : {false, true}) {
-        if (stats && get(a, "stats-port", "0") == "0") continue;
-        auto address = endpoint(a, stats);
-        require(!address.empty(), "Invalid host or port");
-        io(3, address.substr(7), "", collect, nullptr);
-    }
+    checkListeners(a);
     args.insert(args.begin(), utf8(executable(dir)));
     child       = spawn(args, lease, profile.directory);
     calibrating = false;

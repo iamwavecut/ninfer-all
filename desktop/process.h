@@ -58,6 +58,7 @@ struct MonitorTargets {
 };
 
 MonitorTargets monitorTargets(uint32_t pid, const Args& args);
+bool childOwnsConflict(uint32_t pid, const Args& target, int port);
 
 struct Sample {
     enum class Phase { Starting, Loading, Ready, IdleRouter, NoLoad, Unavailable };
@@ -167,6 +168,7 @@ public:
     bool calibrating = false;
     std::optional<int> exitStatus;
     string status() const;
+    void checkListeners(const Args& target) const;
     void start(const fs::path& dir, const Catalog& catalog, const Profile& profile,
                string profile_name);
     void stop();

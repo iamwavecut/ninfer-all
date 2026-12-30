@@ -1,5 +1,6 @@
 #include "model.h"
 #include "serve/serve_options.h"
+#include "product/option_layers.h"
 #include <algorithm>
 #include <fstream>
 #include <sstream>
@@ -286,7 +287,13 @@ Configuration Profile::resolve(const Catalog& schema, bool preview) const {
         // Allow editing a profile before choosing a model.
         if ((base || preview) && !input.artifact && !router) input.artifact.emplace();
         std::vector<product::LayeredOption> selected;
-        serve::parse_serve_options(input, &selected);
+        try {
+            serve::parse_serve_options(input, &selected);
+        } catch (const product::OptionConflict& e) {
+            if (e.settings() == Strings{"stats-port", "port"})
+                throw ListenError(ListenError::SamePort, "stats-port");
+            throw;
+        }
         return selected;
     };
     if (preview && !command.layers.empty()) {

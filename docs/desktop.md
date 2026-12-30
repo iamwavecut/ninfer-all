@@ -114,6 +114,24 @@ unreadable directories and directories larger than 64 MiB to the server.
 A file name or catalog label does not determine the limits. The installed
 server checks the complete model, device and configuration at startup.
 
+### Check the server address and ports
+
+Set **Server address** to an IP address or host name without a protocol or port.
+Use `127.0.0.1` for local access. Enter IPv6 addresses without brackets.
+For all IPv4 interfaces, use `0.0.0.0`. The API port and a separate metrics
+port must differ. Set `--stats-port` to `0` to serve metrics on the API port.
+
+Before launch, the application checks the listen address and ports, including
+settings from configuration files. If a port is busy, the editor shows the
+port number. Change the setting and apply it, or cancel and free the port.
+Then start the server again. Edits apply to the profile. They leave the
+configuration files intact.
+
+Before a manual restart, the application checks new addresses and ports while
+the server still runs. It checks all ports again after the server stops.
+A check does not reserve a port. If another process takes it during startup,
+check the server log.
+
 ### Check options against the server package
 
 A portable server includes its command help in `help/ninfer-serve.txt`.

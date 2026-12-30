@@ -28,8 +28,8 @@ impl Resolver for Lookup {
     }
 }
 
-// desktop_io returns zero on success, a TransferError code (process.h),
-// or the original HTTP status for 4xx/5xx.
+// desktop_io returns zero on success, a TransferError (process.h), a
+// ListenError (model.h), or the original HTTP status for 4xx/5xx.
 #[derive(Debug, Clone, Copy)]
 #[repr(u32)]
 enum Fault {
@@ -43,6 +43,9 @@ enum Fault {
     Write = 8,
     Checksum = 9,
     Response = 10,
+    Busy = 21,
+    Denied = 22,
+    Unavailable = 23,
 }
 
 impl std::fmt::Display for Fault {
@@ -279,7 +282,21 @@ pub unsafe extern "C" fn desktop_io(
             2 => unpack(a, b),
             7 => crate::launcher::unpack(a, b),
             3 => {
-                let _socket = std::net::TcpListener::bind(a)?;
+                use std::io::ErrorKind;
+                use std::net::{TcpListener, ToSocketAddrs};
+                let addresses: Vec<_> = a
+                    .to_socket_addrs()
+                    .map_err(|_| Fault::Unavailable)?
+                    .collect();
+                if addresses.is_empty() {
+                    return Err(Fault::Unavailable.into());
+                }
+                let _socket = TcpListener::bind(&addresses[..]).map_err(|e| match e.kind() {
+                    ErrorKind::AddrInUse => Fault::Busy,
+                    ErrorKind::PermissionDenied => Fault::Denied,
+                    ErrorKind::AddrNotAvailable => Fault::Unavailable,
+                    _ => Fault::Other,
+                })?;
                 Ok(())
             }
             _ => Err("Unknown operation".into()),

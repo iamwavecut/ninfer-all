@@ -496,7 +496,7 @@ void App::options() {
                 "ninfer-serve", command, t("Скопировать команду"),
                 [command] { SDL_SetClipboardText(command.c_str()); }, false);
         } catch (const std::exception& e) {
-            line("ninfer-serve", e.what(), t("Эксперт"), [this] {
+            line("ninfer-serve", failureText(e), t("Эксперт"), [this] {
                 expert = true;
                 nav(0);
             });
@@ -938,6 +938,41 @@ void App::start() {
     }
 }
 
+void App::requestStart() {
+    try {
+        if (!server.active()) return start();
+        require(!task.valid(), t("Проверка файлов"));
+        if (auto key = state.draft.missingKey(); !key.empty()) return editor(key);
+        state.draft.validateBundle(catalog, state.root / "models");
+        auto next = state.draft.resolve(catalog).effective.absolute(catalog);
+        server.models.check(next);
+        server.checkListeners(next.values);
+        serverHelp = ServerHelp::read(state.server, catalog);
+        require(!pending, "Waiting for server readiness");
+        if (!confirm("NInfer-all",
+                     t("Активные запросы прервутся.") + "\n" + profileTitle(state.active) +
+                         helpNote(serverHelp, next.values),
+                     t("Остановить и перезапустить")))
+            return;
+        auto before = server.launch;
+        auto name   = server.name;
+        server.stop();
+        try {
+            start();
+        } catch (...) {
+            server.start(state.server, catalog, before, name);
+            throw;
+        }
+    } catch (const ListenError& error) {
+        editor(error.key);
+        if (!error.port.empty()) field.reset(error.port, true);
+        if (error.code == ListenError::SamePort && !state.draft.values.contains(error.key))
+            field.reset("");
+        rejectedValue = field.text();
+        editWarning   = listenMessage(error.code);
+    }
+}
+
 void App::dock() {
     auto& s     = server.sample;
     auto active = server.active();
@@ -1007,11 +1042,13 @@ void App::dock() {
         glyphButton(
             right - 189, base + 16, 189, CUI_ICON_KEY_ROUND,
             t(key == "api-key" ? "Ввести ключ" : "Ввести токен"), [this] { start(); }, true);
-    } else
+    } else {
         glyphButton(
             right - 189, base + 16, 189, version.empty() ? CUI_ICON_DOWNLOAD : CUI_ICON_PLAY,
-            t(version.empty() ? "Установить сервер" : "Запустить сервер"), [this] { start(); },
-            true);
+            t(version.empty() ? "Установить сервер" : "Запустить сервер"),
+            [this] { requestStart(); }, true);
+        targets.back().id = version.empty() ? "install-server" : "start-server";
+    }
     if (active && !monitoring)
         glyphButton(right - 325, base + 16, 124, CUI_ICON_ACTIVITY, t("Монитор"),
                     [this] { diagnosticsTab(Tab::Monitor); });
@@ -1061,31 +1098,8 @@ void App::dock() {
     if (restart)
         button(
             monitoring ? right - controls : right - width, base + (monitoring ? 16 : 93),
-            monitoring ? 189 : width, t("Нужен перезапуск"),
-            [this] {
-                require(!task.valid(), t("Проверка файлов"));
-                if (auto key = state.draft.missingKey(); !key.empty()) return editor(key);
-                state.draft.validateBundle(catalog, state.root / "models");
-                auto next = state.draft.resolve(catalog).effective.absolute(catalog);
-                server.models.check(next);
-                serverHelp = ServerHelp::read(state.server, catalog);
-                require(!pending, "Waiting for server readiness");
-                if (!confirm("NInfer-all",
-                             t("Активные запросы прервутся.") + "\n" + profileTitle(state.active) +
-                                 helpNote(serverHelp, next.values),
-                             t("Остановить и перезапустить")))
-                    return;
-                auto before = server.launch;
-                auto name   = server.name;
-                server.stop();
-                try {
-                    start();
-                } catch (...) {
-                    server.start(state.server, catalog, before, name);
-                    throw;
-                }
-            },
-            false, !monitoring, monitoring ? 36 : 26);
+            monitoring ? 189 : width, t("Нужен перезапуск"), [this] { requestStart(); }, false,
+            !monitoring, monitoring ? 36 : 26);
 }
 
 void App::render(float width, float height, const Display* display) {
