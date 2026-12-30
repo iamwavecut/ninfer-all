@@ -1451,7 +1451,7 @@ int main() {
                       "the checkpoint catalog must keep the explicit max-context KV capacity");
     // Past eight requests one window holds too few pages for each request to have one.
     for (const char* requests : {"8", "9", "64"}) {
-        const ServeOptions wide = parse({"ninfer-serve", "model.ninfer", "--devices", "0,1",
+        const ServeOptions wide = parse({"ninfer-serve", "model.ninfer", "--use-original-prefix-caching",
                                          "--max-concurrency", requests});
         const bool automatic   = std::string_view(requests) != "8";
         const std::string message =
@@ -1471,8 +1471,7 @@ int main() {
     failures += check(wide_explicit.kv_capacity.mode == ninfer::KvCapacityMode::Explicit &&
                           wide_explicit.kv_capacity.explicit_tokens == 131072,
                       "a given --kv-capacity must stand past eight requests");
-    // Without a named mode, what only the checkpoint catalog serves selects it: one of its
-    // options or several devices.
+    // Options that require the checkpoint catalog select it even without a named mode.
     for (const std::vector<std::string>& catalog_selector :
          std::vector<std::vector<std::string>>{{"--device-state-slots", "2"},
                                                {"--host-kv-mib", "64"},
@@ -1480,7 +1479,7 @@ int main() {
                                                {"--no-endpoint-anchors"},
                                                {"--auto-prefix-grid"},
                                                {"--slot-save-path", "sessions"},
-                                               {"--devices", "0,1"}}) {
+                                               {"--disk-kv-path", "kv"}}) {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer"};
         arguments.insert(arguments.end(), catalog_selector.begin(), catalog_selector.end());
         const ServeOptions selected = parse(std::move(arguments));
@@ -1615,9 +1614,27 @@ int main() {
         parse({"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching", "--devices", "0,1"})
                 .context_cache.mode == ninfer::ContextCacheMode::Hybrid,
         "--use-alt-prefix-caching did not keep the hybrid cache over two devices");
-    failures += check(parse({"ninfer-serve", "model.ninfer", "--devices", "0,1"})
-                              .context_cache.mode == ninfer::ContextCacheMode::Legacy,
-                      "two devices did not select the checkpoint catalog by default");
+    for (bool tensor : {false, true}) {
+        std::vector<std::string> args{"ninfer-serve", "model.ninfer", "--devices", "0,1"};
+        if (tensor) { args.push_back("--tensor-parallel"); }
+        const auto parallel = make_engine_options(parse(args));
+        failures += check(parallel.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
+                              parallel.kv_capacity.mode == ninfer::KvCapacityMode::Automatic,
+                          "parallel execution changed the default cache or KV budget");
+        auto saved = args;
+        saved.insert(saved.end(), {"--prefix-cache-file", "branches.cache", "--kv-capacity",
+                                   "32768", "--max-context", "24576"});
+        const auto cache = make_engine_options(parse(saved));
+        failures += check(cache.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
+                              cache.context_cache.hybrid.persistent_file.filename() ==
+                                  "branches.cache" &&
+                              cache.kv_capacity.mode == ninfer::KvCapacityMode::Explicit &&
+                              cache.kv_capacity.explicit_tokens == 32768,
+                          "parallel execution lost the cache file or explicit KV budget");
+        args.insert(args.end(), {"--slot-save-path", "sessions"});
+        failures += check(parse(args).context_cache.mode == ninfer::ContextCacheMode::Legacy,
+                          "parallel execution ignored a catalog-only option");
+    }
 
     const ServeOptions response_store =
         parse({"ninfer-serve", "model.ninfer", "--response-store-max-records", "42",

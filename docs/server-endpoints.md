@@ -332,10 +332,12 @@ name and renamed, and end with their length and a checksum, which restore verifi
 allocates anything. Up to eight threads copy, hash and read a deep session's bytes. A save returns
 once the operating system has the file in its page cache, before the drive does.
 
-Slots belong to the checkpoint catalog: `--slot-save-path` selects it in place of the default hybrid
-prefix cache, and the slot options are refused with `--use-alt-prefix-caching` and
-`--no-prefix-reuse`. They are independent of the disk tier (`--disk-kv-path`), which spills evicted
-conversations on its own, keyed by prompt digest.
+For Qwen3.5-core models, the default hybrid cache has no catalog cells. `GET /slots` returns an
+empty list and chat responses omit slot identifiers. This also applies to pipeline stages and
+tensor parallelism. Select `--use-original-prefix-caching` for catalog slots or set
+`--slot-save-path` to select the catalog and enable slot files. Slot options conflict with
+`--use-alt-prefix-caching` and `--no-prefix-reuse`. The disk tier (`--disk-kv-path`) works
+independently and uses the prompt digest to identify evicted conversations.
 
 On every family but the Qwen3.5-core models a slot is one of the Engine's `--max-concurrency`
 sequences, and its session what the sequence holds once no request runs
