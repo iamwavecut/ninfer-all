@@ -61,6 +61,12 @@ string App::modeTitle(const string& key) const {
     return key;
 }
 
+void App::layoutModes() {
+    for (const auto& mode : modes)
+        referenceModes.push_back(
+            {mode.key, t(mode.name), wrapText(t(mode.detail), 460, 14, false)});
+}
+
 void App::refreshDevices() {
     using namespace std::chrono_literals;
     if (deviceProbe.valid() && deviceProbe.wait_for(0ms) == std::future_status::ready) {

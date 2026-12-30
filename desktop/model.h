@@ -41,7 +41,7 @@ struct Option {
     string name, group, kind, base, help;
     Strings titles;
     std::map<string, Strings> choiceTitles;
-    Strings baseTitle, hint;
+    Strings baseTitle, hint, details;
 
     bool fixedChoices() const {
         return kind.find('|') != string::npos &&

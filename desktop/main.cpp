@@ -248,6 +248,9 @@ int run(int argc, char** argv) {
             app.nav(6);
             shot("settings-gpu");
             app.openSheet(App::Sheet::None);
+            app.openReference("device-profile");
+            shot("profile-reference-gpu");
+            app.openSheet(App::Sheet::None);
             captureVersion("about-gpu");
         }
         app.nav(2);
@@ -344,6 +347,9 @@ int run(int argc, char** argv) {
         shot("logs");
         app.diagnosticsTab(App::Tab::GPU);
         shot("gpu-profiles");
+        app.openReference("gpu-clock-floor");
+        shot("clock-reference");
+        app.openSheet(App::Sheet::None);
         captureVersion("about");
         app.openSheet(App::Sheet::License);
         shot("license");

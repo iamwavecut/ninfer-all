@@ -286,8 +286,13 @@ enter one. You can also select the parameter name to open the editor.
 Select the flag below the parameter name to read about the setting without
 changing it. This also works for a switch or an unavailable setting.
 The first paragraph explains the setting in your interface language.
-The **English** section gives the original server reference. Both work
-offline. In the editor, select **Documentation** to open the same page.
+The calibration, CUDA backend, graph, GPU clock and Windows GPU memory
+settings also show details in that language, including the default.
+For **GPU profile**, compare the four modes on this page or in
+**Diagnostics**. To read the original English text, select
+**Original server reference**. For other settings, the English text
+follows the first paragraph. All of this information is available offline.
+In the editor, select **Documentation** to open the same page.
 Press Escape to return to your field without losing your edit.
 
 The default can depend on the model, adapter, or request count. For
@@ -323,7 +328,9 @@ Use the order Russian, English, German, Spanish, French, Portuguese,
 Simplified Chinese and Japanese. To reuse an existing interface label,
 enter its Russian key from `desktop/labels.json` in place of the array.
 Use the same order in `desktop/option_values.json` for named choices,
-default descriptions and short editor hints. In `desktop/resources.py`,
+default descriptions, short editor hints and detailed explanations.
+The `details` section covers the **Calibration** and **Graphs and device
+clocks** groups in the server reference. In `desktop/resources.py`,
 keep literal values separate from descriptions. The resource generator
 checks the names, named choices, default values and hints at build time.
 Supply a short explanation for each option in all eight languages. Include
@@ -653,7 +660,7 @@ and executable checks before launch.
 ## Preview limits
 
 No Desktop release or publisher key ships with the preview.
-The detailed reference and some validation messages are in English.
+Most detailed server entries and some validation messages are in English.
 The server makes the final decision about model-specific limits.
 A process restart ends active requests.
 

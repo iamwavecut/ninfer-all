@@ -51,6 +51,16 @@ struct App {
     void refreshDevices();
     const Inventory& devices();
     string modeTitle(const string&) const;
+
+    struct ReferenceMode {
+        string key, title;
+        Strings lines;
+
+        float height() const { return 16 + 20 * std::max<size_t>(2, lines.size()); }
+    };
+
+    std::vector<ReferenceMode> referenceModes;
+    void layoutModes();
     void deviceMenu(bool measurement,float anchor,size_t offset=0);
     void deviceGroup(string key,float anchor,string selection={},size_t offset=0);
     void gpuSetting(const string& key,float mid);
@@ -92,6 +102,8 @@ struct App {
     enum class Sheet { None, Settings, License, Profiles, Reference };
     string referenceKey;
     Strings referenceHint, referenceLines;
+    bool referenceOriginal = false;
+    void layoutReference();
     void openReference(const string& key);
     Sheet sheet      = Sheet::None;
     float pageScroll = 0, thumbX = 0;
