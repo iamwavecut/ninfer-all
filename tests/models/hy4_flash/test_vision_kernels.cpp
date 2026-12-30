@@ -24,6 +24,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <numbers>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -233,7 +234,8 @@ void biases(int rows, int width, std::mt19937& rng) {
         s.add(got_sum[k], v, slack);
         // tanh near -1 leaves the FP32 factor 1 + tanh a few units of 1 off.
         t.add(got_smooth[k],
-              0.5 * v * (1.0 + std::tanh(std::sqrt(2.0 / M_PI) * (v + 0.044715 * v * v * v))),
+              0.5 * v * (1.0 + std::tanh(std::sqrt(2.0 / std::numbers::pi) *
+                                         (v + 0.044715 * v * v * v))),
               std::ldexp(std::fabs(v) * 2 + 1, -22));
         e.add(got_exact[k], 0.5 * v * std::erfc(-v / std::sqrt(2.0)), slack * 2);
         const double bound =
