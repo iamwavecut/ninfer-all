@@ -4,8 +4,17 @@
 
 namespace desktop {
 namespace {
-constexpr float rowHeight = 56;
+constexpr float rowHeight    = 56;
+constexpr float chromeHeight = 151;
+
+// Scrolling, paging and clipping all use the same height, independent of the animated
+// origin. Computing both edges separately can admit a fraction of an eighth row and
+// move the pressed target.
+float profileViewport(float height, size_t count) {
+    const float rows = std::clamp(float(count), 1.f, 7.f);
+    return std::min(height - 80 - chromeHeight, rows * rowHeight);
 }
+} // namespace
 
 App::DraftChoice App::draftChoice() {
     if (!state.dirty()) return DraftChoice::Discard;
@@ -81,9 +90,10 @@ bool App::profileKey(SDL_Keycode key) {
         if (profileCursor >= 0) selectProfile(matches.at(profileCursor).key);
         return true;
     }
-    const int step = std::max(1, int((bottom - top) / rowHeight));
-    const int last = int(matches.size()) - 1;
-    int n          = profileCursor;
+    const auto viewport = profileViewport(h, matches.size());
+    const int step      = std::max(1, int(viewport / rowHeight));
+    const int last      = int(matches.size()) - 1;
+    int n               = profileCursor;
     if (key == SDLK_UP)
         --n;
     else if (key == SDLK_DOWN)
@@ -102,7 +112,7 @@ bool App::profileKey(SDL_Keycode key) {
     focus            = -1;
     profileCursor    = std::clamp(n, 0, last);
     const auto first = profileCursor * rowHeight;
-    scrollTo(std::clamp(destination, first - std::max(0.f, bottom - top - rowHeight), first));
+    scrollTo(std::clamp(destination, first - std::max(0.f, viewport - rowHeight), first));
     return true;
 }
 
@@ -116,9 +126,9 @@ void App::profiles() {
         pos -= 6 * std::pow(1 - elapsed / 130.f, 2);
         animating = true;
     }
-    const float rows   = std::clamp(float(matches.size()), 1.f, 7.f);
-    const float height = std::min(h - 80, rows * rowHeight + 151);
-    auto close         = [this] { openSheet(Sheet::None); };
+    const float viewport = profileViewport(h, matches.size());
+    const float height   = viewport + chromeHeight;
+    auto close           = [this] { openSheet(Sheet::None); };
     hit(0, 0, w, h, close);
     hit(x, pos, width, height, [] {});
     raised(x, pos, width, height, p.panel, 10);
@@ -143,15 +153,16 @@ void App::profiles() {
     }
 
     top        = pos + 93;
-    bottom     = pos + height - 58;
-    max_scroll = std::max(0.f, rowHeight * matches.size() - (bottom - top));
+    bottom     = top + viewport;
+    max_scroll = std::max(0.f, rowHeight * matches.size() - viewport);
     inBody     = true;
     scene.clip(top, bottom);
     if (matches.empty())
         scene.text(x + 24, top + 18, width - 48, t("Ничего не найдено"), p.muted, 14);
     for (int i = int(scroll / rowHeight); i < int(matches.size()); ++i) {
-        const float row = top + rowHeight * i - scroll;
-        if (row >= bottom) break;
+        const float offset = rowHeight * i - scroll;
+        if (offset >= viewport) break;
+        const float row    = top + offset;
         const auto& item   = matches[i];
         const bool current = item.key == state.active;
         const bool active =
