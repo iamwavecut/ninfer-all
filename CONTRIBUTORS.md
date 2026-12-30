@@ -55,6 +55,7 @@ their source commit, so `git log` is the complete record; this page keeps the cr
 | [griponpro](https://github.com/griponpro) | The Qwen4 field report on an RTX 3090 Ti, and a clean Windows build of the test bundle | [#1077](https://github.com/iamwavecut/ninfer-all/pull/1077), [#1185](https://github.com/iamwavecut/ninfer-all/pull/1185) |
 | [KuehhornIT](https://github.com/KuehhornIT) | NVFP4 conversion of Muse Glimmer from BF16 checkpoints | [#1197](https://github.com/iamwavecut/ninfer-all/pull/1197) |
 | [nevermore131315](https://github.com/nevermore131315) (Nevermore Team I, C, G) | The second-continuation case and measurements of conversation branches | [#1521](https://github.com/iamwavecut/ninfer-all/issues/1521) |
+| [IronicDeGawd](https://github.com/IronicDeGawd) | Image encoding with the Hy4.1-Flash vision tower | [#1694](https://github.com/iamwavecut/ninfer-all/pull/1694) |
 
 ## Work carried from other forks
 
