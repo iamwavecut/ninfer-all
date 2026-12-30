@@ -141,6 +141,7 @@ string App::optionLimits(const Option& o, const RegionalFormats& region, const S
                          bool syntax) {
     const auto& info = modelInfo();
     if (o.name == "lookup-draft-tokens" && info.qwen35()) return t("Недоступно");
+    if (o.packageOnly()) return o.kind == "unsupported" || o.fixedChoices() ? "" : o.kind;
     if (o.fixedChoices()) return {};
     auto text = draftLaunch().limits(
         o, [&](uint64_t n) { return region.number(n); }, &info,
@@ -200,6 +201,7 @@ void App::editor(const string& key, bool customNumber) {
                 choices.push_back(v);
         }
     if (o.binary()) choices = {"on", "off"};
+    choices.insert(choices.end(), o.addedChoices.begin(), o.addedChoices.end());
     if (key == "max-context") choices = {"8192", "16384", "32768", "65536", "131072"};
     if (key == "max-concurrency")
         for (int n : {1, 2, 4, 8, 16, 32, 64})
@@ -209,8 +211,9 @@ void App::editor(const string& key, bool customNumber) {
         for (int n = 1; n <= 15; ++n) choices.push_back(std::to_string(n));
     }
     std::erase_if(choices, [&](const string& value) {
-        return !info.accepts(key, value) || (o.numeric() != Option::Numeric::Text &&
-                                             !draftLaunch().validNumber(o, value, &info));
+        return !serverHelp.listed(key, value) || !info.accepts(key, value) ||
+               (o.numeric() != Option::Numeric::Text &&
+                !draftLaunch().validNumber(o, value, &info));
     });
     if (key == "host") choices = {"127.0.0.1", "0.0.0.0", "::1"};
     if (key == "port") choices = {"8080", "9000", "11434"};
@@ -265,7 +268,9 @@ void App::row(const Option& o, bool first, bool last) {
     const bool problem  = issue != modelIssues.end();
     auto value          = get(values, k, get(effective, k, base));
     const bool noVision = k == "vision" && value != "on" && !info.accepts(k, "on");
-    const bool disabled = noVision || (k == "lookup-draft-tokens" && info.qwen35() && !problem);
+    const bool missing     = !serverHelp.listed(k);
+    const bool disabled    = missing || o.kind == "unsupported" || noVision ||
+                             (k == "lookup-draft-tokens" && info.qwen35() && !problem);
     if (secret(k))
         value = !changed && !inherited ? "—"
                 : !value.empty()       ? "••••••"
@@ -326,17 +331,24 @@ void App::row(const Option& o, bool first, bool last) {
         original = issueText(*issue);
         pinned   = false;
     }
-    const bool knownSwitch =
-        o.binary() && (base == "on" || base == "off") && (value == "on" || value == "off");
+    const bool standardModes = o.addedChoices.empty() && serverHelp.listed(k, "on") &&
+                               serverHelp.listed(k, "off") &&
+                               (o.binary() || serverHelp.listed(k, "auto"));
+    const bool knownSwitch   = standardModes && o.binary() && (base == "on" || base == "off") &&
+                               (value == "on" || value == "off");
     const bool editLabel =
-        special || (!o.binary() && !o.fixedChoices() && o.kind != "flag" && !disabled);
+        !disabled && (special || (!o.binary() && !o.fixedChoices() && o.kind != "flag"));
     if (full) {
         float shift = pinned ? 116 : 0;
         if (pinned) {
             scene.icon(left + 17, y + 52, CUI_ICON_CHECK, p.link, 13);
             scene.text(left + 36, y + 51, 99, t("Закреплено"), p.link, 12, true);
         }
-        if (noVision)
+        if (missing)
+            original = t("Проверьте поддержку параметра в этой версии сервера.");
+        else if (o.kind == "unsupported")
+            original = t("Обновите приложение");
+        else if (noVision)
             original = t("В этой модели нет модуля обработки изображений.");
         else if (disabled)
             original = t("Параметр несовместим с моделью.");
@@ -364,7 +376,10 @@ void App::row(const Option& o, bool first, bool last) {
                           p.muted, 12);
     }
     if (editLabel) hit(left, y, x - left, height, [this, k] { editor(k, true); }, "edit-" + k);
-    if (k == "config") {
+    if (missing || o.kind == "unsupported") {
+        const auto label = changed || inherited ? pretty(value) : t("Недоступно");
+        scene.endText(x, right - 54, mid - 8, fit(label, right - x - 56, 13), p.muted, 13);
+    } else if (k == "config") {
         glyphButton(x, mid - 17, 202, CUI_ICON_LAYERS,
                     t("Файлы настроек") + " · " + number(split(get(values, k), '\n').size()),
                     [this] { nav(9); });
@@ -405,11 +420,12 @@ void App::row(const Option& o, bool first, bool last) {
         if (!checked && system.contrast) scene.box(x + 2, mid - 8, 16, 16, p.panel, 3);
         if (checked) scene.icon(x + 3, mid - 7, CUI_ICON_CHECK, p.onAccent, 15);
         const auto label = k == "no-ngram-table" ? t("Отключить при запуске")
+                           : o.packageOnly()     ? t("Вкл.")
                            : k == "memory-plan"  ? t("Только расчёт")
                                                  : "--" + k;
         scene.text(x + 29, mid - 8, 173, label, p.text, 13);
         hit(left, y + 2, right - left - 50, height - 4, toggleFlag, k);
-    } else if (o.kind == "auto|on|off" || o.binary()) {
+    } else if (standardModes && (o.kind == "auto|on|off" || o.binary())) {
         // An unknown default is not an explicit auto option. Both alternatives
         // stay available after the user picks one, until the source changes.
         const bool three    = !o.binary();
@@ -688,7 +704,7 @@ void App::options(const Display* display) {
                                    "expert-direct",   "no-ngram-table", "max-context",
                                    "max-concurrency", "kv-capacity",    "kv-dtype",
                                    "device",          "host",           "port"};
-    static const std::vector<std::pair<string, Strings>> categories = {
+    static const std::vector<std::pair<string, Strings>> standard = {
         {"Частые", {}},
         {"Контекст и KV",
          {"Context length and KV allocation", "KV formats and residency",
@@ -708,20 +724,37 @@ void App::options(const Display* display) {
         {"Таблицы n-грамм", {"N-gram tables"}},
         {"Журнал и лимиты", {"Request logs and response storage", "Continuations and anchors"}},
         {"Загрузка и расчёт", {"Diagnostics", "Calibration"}}};
+    static const auto extended = [] {
+        auto list = standard;
+        list.insert(list.begin() + 1, {"В этой версии", {"Server package"}});
+        return list;
+    }();
+    const auto& categories = serverHelp.hasExtras() ? extended : standard;
+    if (!serverHelp.hasExtras() && group == "В этой версии") group.clear();
+    auto show = [&](const string& key) {
+        return serverHelp.listed(key) || args.contains(key) || preview.sources.contains(key) ||
+               !query.empty();
+    };
+    const auto count =
+        std::count_if(catalog.options.begin(), catalog.options.end(),
+                      [&](const auto& entry) { return serverHelp.listed(entry.first); });
     float start = left;
     scene.box(left, top, right - left - 177, 36, p.well, 7);
     scene.icon(left + 12, top + 9, CUI_ICON_SEARCH, p.muted, 16);
     scene.text(left + 37, top + 9, right - left - 293,
                query.empty() ? t("Поиск параметров") + "   ·   --kv-capacity" : query, p.muted, 14);
-    scene.text(right - 223, top + 10, 45, std::to_string(catalog.options.size()), p.muted, 12);
+    scene.text(right - 223, top + 10, 45, number(count), p.muted, 12);
     hit(left, top, right - left - 177, 36, [this] { search("Поиск параметров"); }, "option-search");
     glyphButton(right - 165, top, 165, CUI_ICON_PACKAGE, t("Компоненты"), [this] { nav(8); });
     top += 51;
     if (group.empty()) group = categories.front().first;
     float rowHeight = std::min(35.f, (bottom - top) / categories.size());
     std::map<string, Strings> fields;
-    fields[categories.front().first] = common;
+    for (auto& category : categories) fields[category.first] = {};
+    for (const auto& key : common)
+        if (show(key)) fields[categories.front().first].push_back(key);
     for (auto& [key, o] : catalog.options) {
+        if (!show(key)) continue;
         string bucket = categories.back().first;
         for (auto& [label, groups] : categories)
             if (std::find(groups.begin(), groups.end(), o.group) != groups.end()) {
@@ -766,6 +799,10 @@ void App::options(const Display* display) {
             if (!common) sectionReset(title, fields.at(title), keys, y);
         }
         y += 43;
+        if (keys.empty()) {
+            scene.text(left, y + 8, right - left, t("Недоступно"), p.muted, 13);
+            y += 32;
+        }
         for (size_t i = 0; i < keys.size(); ++i)
             row(catalog.options.at(keys[i]), i == 0, i + 1 == keys.size());
     };
@@ -1139,12 +1176,12 @@ void App::requestStart(LaunchMode mode) {
         if (!server.active() || mode != LaunchMode::Serve) return start(mode);
         require(!task.valid(), t("Проверка файлов"));
         if (auto key = state.draft.missingKey(); !key.empty()) return editor(key);
+        useVersion(version);
         state.draft.validateBundle(catalog, state.root / "models");
         auto next = state.draft.resolve(catalog).effective.absolute(catalog);
         require(!next.values.contains("memory-plan"), t("Сначала остановите сервер"));
         server.models.check(next);
         server.checkListeners(next.values);
-        serverHelp = ServerHelp::read(state.server, catalog);
         require(!pending, t("Дождитесь готовности сервера."));
         if (!confirm("NInfer-all",
                      t("Активные запросы прервутся.") + "\n" + profileTitle(state.active) +

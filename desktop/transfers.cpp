@@ -383,6 +383,7 @@ void App::useMetadata(Metadata data, bool startup) {
     if (data.desktop) desktopRelease = std::move(*data.desktop);
     if (data.catalog) {
         catalog = std::move(*data.catalog);
+        serverHelp.apply(catalog);
         displayDates.clear();
         searchTitles.clear();
         if (!baseModel.empty()) {
@@ -570,11 +571,6 @@ void App::connect(const fs::path& dir) {
     auto restore    = server.launch;
     string original = server.name;
     bool running    = server.active();
-    if (running && !confirm(t("Сменить папку сервера?"),
-                            utf8(dir) + "\n" + next + "\n" + original +
-                                helpNote(ServerHelp::read(dir, catalog), server.effective.values),
-                            t("Остановить, сменить папку и запустить"), true))
-        return;
     auto originalDir = state.server;
     auto files       = std::make_shared<Replacement>(state);
     if (!running) {
@@ -585,6 +581,17 @@ void App::connect(const fs::path& dir) {
         useVersion(next);
         return;
     }
+    // Resolve against the incoming package before interrupting a working
+    // server. Keep the active catalog intact for cancellation and rollback.
+    auto help      = ServerHelp::read(dir, catalog);
+    auto candidate = catalog;
+    help.apply(candidate);
+    restore.resolve(candidate);
+    if (!confirm(t("Сменить папку сервера?"),
+                 utf8(dir) + "\n" + next + "\n" + original +
+                     helpNote(help, server.effective.values),
+                 t("Остановить, сменить папку и запустить"), true))
+        return;
     checkRestart();
     expectedModel = server.sample.model;
     server.stop();
@@ -592,7 +599,7 @@ void App::connect(const fs::path& dir) {
     try {
         files->prepare({}, {});
         planned = true;
-        server.start(dir, catalog, restore, original);
+        server.start(dir, candidate, restore, original);
         state.server = dir;
         monitor(files, restore, original);
         useVersion(next);
@@ -992,7 +999,9 @@ void App::activate(const fs::path& from, const fs::path& to, const Profile& resu
         require(check_server(to) == next, t("Версия сервера изменилась во время переноса."));
         state.server = to;
         if (running) {
-            server.start(to, catalog, resume, name);
+            auto candidate = catalog;
+            ServerHelp::read(to, catalog).apply(candidate);
+            server.start(to, candidate, resume, name);
             monitor(files, resume, name);
         } else {
             files->commit();

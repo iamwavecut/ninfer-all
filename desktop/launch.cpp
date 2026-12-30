@@ -121,7 +121,12 @@ void compactOrder(Profile& profile) {
 } // namespace
 
 namespace {
-using Declarations = std::map<string, Strings>;
+struct Declaration {
+    string syntax, description;
+    Strings choices;
+};
+
+using Declarations = std::map<string, Declaration>;
 
 Declarations declarations(const string& text) {
     // Match option declarations, never mentions in continuation lines or examples.
@@ -129,17 +134,28 @@ Declarations declarations(const string& text) {
     std::istringstream input(text);
     string line;
     while (std::getline(input, line)) {
+        if (line.ends_with('\r')) line.pop_back();
         if (!line.starts_with("  --")) continue;
         auto end = line.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-", 4);
         if (end != string::npos && line[end] != ' ' && line[end] != ',' && line[end] != '\r')
             continue;
-        auto& choices = entries[line.substr(4, end - 4)];
-        if (end == string::npos || line[end] != ' ') continue;
-        const auto token = line.substr(end + 1, line.find_first_of(" \t\r", end + 1) - end - 1);
+        auto key = line.substr(4, end - 4);
+        if (key.empty() || key.front() == '-' || key.size() > 96) continue;
+        auto& entry       = entries[key];
+        entry.description = line.substr(2);
+        if (end == string::npos) {
+            entry.syntax = "flag";
+            continue;
+        }
+        if (line[end] != ' ') continue;
+        auto& token = entry.syntax;
+        token       = line.substr(end + 1, line.find_first_of(" \t\r", end + 1) - end - 1);
+        if (token.empty() && line.find_first_not_of(' ', end) != string::npos) token = "flag";
         // Only compare explicit, closed alternatives. N|auto is an open numeric domain.
-        if (token.find('|') != string::npos &&
+        if (token.find('|') != string::npos && !token.starts_with('|') && !token.ends_with('|') &&
+            token.find("||") == string::npos &&
             token.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_|") == string::npos)
-            choices = split(token, '|');
+            entry.choices = split(token, '|');
     }
     return entries;
 }
@@ -174,6 +190,7 @@ ServerHelp ServerHelp::read(const fs::path& folder, const Catalog& catalog) {
     static const auto current = declarations(ninfer::serve::serve_usage_text("ninfer-serve"));
     result.recognized         = true;
     for (const auto& [key, option] : catalog.options) {
+        if (option.packageOnly()) continue;
         auto find = [&](const Declarations& list) {
             auto pos = list.find(key);
             if (pos == list.end() && option.kind == "switch") pos = list.find("no-" + key);
@@ -184,14 +201,110 @@ ServerHelp ServerHelp::read(const fs::path& folder, const Catalog& catalog) {
         auto actual = find(installed);
         if (actual == installed.end()) {
             result.absent.emplace(key, Strings{});
-        } else if (!actual->second.empty()) {
-            for (const auto& choice : expected->second)
-                if (std::find(actual->second.begin(), actual->second.end(), choice) ==
-                    actual->second.end())
+        } else if (!actual->second.choices.empty() && !expected->second.choices.empty()) {
+            const auto& available = actual->second.choices;
+            for (const auto& choice : expected->second.choices)
+                if (std::find(available.begin(), available.end(), choice) == available.end())
                     result.absent[key].push_back(choice);
+            if (option.fixedChoices()) {
+                auto known = split(option.kind, '|');
+                for (const auto& choice : available) {
+                    const auto& original = expected->second.choices;
+                    if (std::find(original.begin(), original.end(), choice) == original.end() &&
+                        std::find(known.begin(), known.end(), choice) == known.end())
+                        result.added[key].push_back(choice);
+                }
+            }
         }
     }
+    auto label = [&](const string& key) {
+        Strings text{key};
+        for (const auto& translation : catalog.labels.at(key)) text.push_back(translation);
+        return text;
+    };
+    const bool negatable = text.find("Every switch below also takes a --no- form") != string::npos;
+    for (const auto& [declared, entry] : installed) {
+        auto key            = declared;
+        const bool negative = key.starts_with("no-") && key.size() > 3;
+        const auto other    = installed.find(negative ? key.substr(3) : "no-" + key);
+        const bool paired   = other != installed.end() && other->second.syntax == "flag";
+        const bool toggle   = entry.syntax == "flag" && (negatable || paired);
+        if (negative && toggle) {
+            if (paired) continue;
+            key.erase(0, 3);
+        }
+        if (current.contains(declared) || current.contains(key) || key == "model" ||
+            key == "artifact" || key == "vram-headroom-mib")
+            continue;
+        auto known = catalog.options.find(key);
+        if (known != catalog.options.end() && !known->second.packageOnly()) continue;
+        if (key.starts_with("no-") && catalog.options.contains(key.substr(3)) &&
+            catalog.options.at(key.substr(3)).kind == "switch")
+            continue;
+        Option option;
+        option.name  = key;
+        option.group = "Server package";
+        option.kind  = entry.syntax;
+        // Never infer that arbitrary text, paths or multiple operands are safe
+        // to expose in profiles from a fragment of command help.
+        if (entry.choices.empty() && option.kind != "flag" && option.kind != "N" &&
+            option.kind != "F" && option.kind != "N|auto" && option.kind != "auto|N")
+            option.kind = "unsupported";
+        if (option.kind != "unsupported" && entry.syntax != "flag") {
+            const auto pos = key.size() + 3 + entry.syntax.size();
+            // The help uses one space between operands. A second placeholder
+            // or an optional operand is not a single scalar.
+            if (pos + 1 < entry.description.size() && entry.description[pos] == ' ' &&
+                std::string_view("ABCDEFGHIJKLMNOPQRSTUVWXYZ[<").find(entry.description[pos + 1]) !=
+                    std::string_view::npos)
+                option.kind = "unsupported";
+        }
+        if (toggle) option.kind = "switch";
+        option.help   = entry.description;
+        option.titles = label(option.kind == "unsupported"      ? "Параметр"
+                              : option.kind == "flag"           ? "Включить при запуске"
+                              : option.fixedChoices() || toggle ? "Выбор режима"
+                              : option.numeric() == Option::Numeric::Integer ? "Целое число"
+                                                                             : "Число");
+        for (const auto& choice : split(option.kind, '|')) {
+            if (choice == "auto") option.choiceTitles[choice] = label("Авто");
+            if (choice == "on") option.choiceTitles[choice] = label("Вкл.");
+            if (choice == "off") option.choiceTitles[choice] = label("Выкл.");
+        }
+        if (toggle) {
+            option.choiceTitles["on"]  = label("Вкл.");
+            option.choiceTitles["off"] = label("Выкл.");
+        }
+        option.baseTitle = label("Задаёт сервер");
+        option.hint      = label("Параметр из справки установленного сервера");
+        option.details   = label(
+            option.kind == "unsupported"
+                ? "Для этого формата обновите приложение. Синтаксис указан в исходной справке."
+                : "Значение проверит установленный сервер. Сброс убирает аргумент из команды.");
+        result.extra.emplace(key, std::move(option));
+    }
     return result;
+}
+
+bool Option::fromPackage(const string& value) const {
+    return packageOnly() ||
+           std::find(addedChoices.begin(), addedChoices.end(), value) != addedChoices.end();
+}
+
+void ServerHelp::apply(Catalog& schema) const {
+    std::erase_if(schema.options, [](const auto& row) { return row.second.packageOnly(); });
+    for (auto& [key, option] : schema.options) {
+        option.addedChoices.clear();
+        if (auto i = added.find(key); i != added.end()) option.addedChoices = i->second;
+    }
+    schema.options.insert(extra.begin(), extra.end());
+}
+
+bool ServerHelp::listed(const string& key, const string& value) const {
+    auto it = absent.find(key);
+    if (it == absent.end()) return true;
+    const auto& choices = it->second;
+    return !choices.empty() && std::find(choices.begin(), choices.end(), value) == choices.end();
 }
 
 Strings ServerHelp::unlisted(const Args& values) const {
@@ -449,14 +562,33 @@ Configuration Profile::resolve(const Catalog& schema, bool preview) const {
     product::CommandLine command;
     command.program = "ninfer-serve";
     // The parser opens these files itself. Resolve them without changing the GUI process cwd.
-    bool router   = false;
+    bool router = false;
+    // Keep scalar additions outside the embedded parser. The actual command and
+    // config files still go to the installed server unchanged. Track the winning
+    // layer so preview, restart checks and export see the same effective value.
+    std::map<string, product::LayeredOption> extensions;
     auto addLayer = [&](product::ArgumentLayer layer) {
         auto& args = layer.arguments;
+        size_t first = 0, write = 0;
         decode(schema, args, [&](const string& key, const string& value, size_t index) {
+            const size_t start = first;
+            first              = index + 1;
+            const auto& option = schema.options.at(key);
+            if (option.fromPackage(value)) {
+                Profile check;
+                check.values[key] = value;
+                auto tokens       = check.argv(schema);
+                extensions[key]   = {command.layers.size(), key, std::move(tokens)};
+                return;
+            }
+            extensions.erase(key);
             router |= key == "models-dir" || key == "models-preset";
             if (!directory.empty() && (key == "prefix-cache-file" || key == "ui-config-file"))
                 args[index] = absoluteFile(directory, value);
+            for (size_t i = start; i <= index; ++i, ++write)
+                if (write != i) args[write] = std::move(args[i]);
         });
+        args.resize(write);
         command.layers.push_back(std::move(layer));
     };
     for (const auto& file : split(get(values, "config"), '\n')) {
@@ -516,6 +648,10 @@ Configuration Profile::resolve(const Catalog& schema, bool preview) const {
                 throw ParserError(e.what(), "Для маршрутизации очистите путь к отдельной модели.",
                                   "--models-dir · --models-preset");
             throw ParserError(e.what(), "Проверьте параметры запуска");
+        }
+        for (const auto& [key, extra] : extensions) {
+            std::erase_if(selected, [&](const auto& opt) { return opt.setting == key; });
+            selected.push_back(extra);
         }
         return selected;
     };

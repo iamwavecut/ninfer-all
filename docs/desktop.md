@@ -189,17 +189,31 @@ check the server log.
 
 ### Check options against the server package
 
-A portable server includes its command help in `help/ninfer-serve.txt`.
-The launcher compares option names and explicit lists of choices in that
-file with its own help. If a selected option or choice is absent from the
-package help, select the message below the model to review the setting.
-This check includes settings inherited from launch files. The confirmation
-for a manual restart also lists the affected option names.
+The launcher reads `help/ninfer-serve.txt` from the selected portable server.
+It does not start a second server or send your profile over the network.
 
-This message is advisory. Some accepted settings do not appear in the help.
-A matching name does not guarantee identical defaults, limits or behavior.
-The launcher skips the comparison if it cannot recognize the packaged help.
-It does not start a second server or send the profile over the network.
+- In **Expert**, open **In this version** to see arguments that the server
+  lists and this launcher does not know. The group appears only when there
+  are such arguments. Use the command name to open the original help.
+- You can set a flag, select a listed mode, or enter a number for `N`, `F`,
+  `N|auto` or `auto|N`. Reset the setting to omit the argument. The server
+  checks its limits and supplies its default. For switches, the launcher
+  offers both states if the help lists both forms or declares support for
+  the `--no-` prefix. For other forms, such as a path or two values,
+  update the launcher to edit the argument.
+- The launcher also compares explicit lists of modes for known options.
+  The menu shows the modes in the selected package, subject to model limits.
+  Search by name to find an option that the package no longer lists.
+- If the package omits a configured option or mode, select the message below
+  the model to review it. This includes values from launch files. The restart
+  confirmation lists the affected options. A warning does not remove a value.
+  If you switch back to a package without a launcher extension, reset the
+  unknown argument in **Changes** or select the package that supports it.
+  The launcher keeps the saved profile.
+
+Some accepted settings do not appear in the help. A matching name does not
+guarantee identical defaults, limits or behavior. If the launcher cannot
+recognize the packaged help, it uses its built-in list.
 
 ## Profiles
 
