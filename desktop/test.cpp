@@ -8426,6 +8426,28 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
 } // namespace
 
 int main(int argc, char** argv) {
+    // Exercise the updater on a whole release without executing the downloaded program.
+    if (argc == 5 && string(argv[1]) == "--check-update") {
+        try {
+            auto build    = DesktopBuild::local();
+            build.version = "0.1.0";
+            build.target  = argv[3];
+            LauncherUpdates updates(path(argv[2]), build);
+            auto release = Json::parse(readFile(path(argv[4])));
+            updates.start(release);
+            const auto deadline = SDL_GetTicks() + 60000;
+            while (!updates.poll()) {
+                require(updates.busy() && SDL_GetTicks() < deadline, "Update timed out");
+                SDL_Delay(10);
+            }
+            require(!updates.failure && !updates.queued().empty(), "Update did not stage");
+            std::cout << build.target << " " << updates.queued() << "\n";
+            return 0;
+        } catch (const std::exception& e) {
+            std::cerr << e.what() << "\n";
+            return 1;
+        }
+    }
     if (argc == 4 && string(argv[1]) == "--interrupt-update") {
         interruptUpdate(path(argv[2]), argv[3]);
         return 2;
