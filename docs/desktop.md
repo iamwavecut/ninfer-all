@@ -345,9 +345,12 @@ Page Up or Page Down to read a long message. Press Ctrl+C to copy the text.
 A warning about active requests stays visible when you scroll.
 
 **About** shows the launcher version and the state of the local server.
-Select a version and press Ctrl+C to copy it. Open **License** to read the
-bundled Apache license offline. The project and contact links open in your
-default browser.
+Click a version to select the full number, or drag across the digits you need.
+With the keyboard, press Tab to reach a version and Enter to select it.
+Hold Shift and press an arrow key, Home or End to adjust the selection.
+Press Ctrl+C to copy, Ctrl+A to select the full number or Escape to clear
+the selection. Open **License** to read the bundled Apache license offline.
+The project and contact links open in your default browser.
 
 ## Catalog order
 

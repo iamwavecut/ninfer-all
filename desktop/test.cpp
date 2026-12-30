@@ -3133,17 +3133,119 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             require(app.page == 2 && app.catalogTab == 2 && app.query == "qwen38-27b",
                     "Lost catalog filter");
             app.nav(7);
+            app.notice.clear();
             {
                 const auto saved          = app.server.sample.version;
                 const string label        = "2026-12-30.10";
                 app.server.sample.version = "ninfer-serve " + label;
-                app.render(1020, 660);
+                app.render(1020, 660, &display);
                 const auto& items = app.scene.items;
                 auto row          = std::find_if(items.begin(), items.end(), [&](const Item& item) {
                     return item.text && item.alignEnd && item.text == label;
                 });
                 require(row != items.end(), "Missing server version");
                 checkDigits("about-version", label, row->w, row->size, row->bold);
+                const auto scale =
+                    SDL_GetWindowDisplayScale(window) / SDL_GetWindowPixelDensity(window);
+                const auto button = target("server-version");
+                const float end   = row->x + row->w;
+                auto edge         = [&](size_t i) {
+                    return end - display.advance(label, 14, app.scene.japanese, true) +
+                           display.advance(label.substr(0, i), 14, app.scene.japanese, true);
+                };
+                auto drag = [&](float from, float to, bool motion) {
+                    SDL_Event e{};
+                    e.type          = SDL_EVENT_MOUSE_BUTTON_DOWN;
+                    e.button.button = SDL_BUTTON_LEFT;
+                    e.button.x      = from * scale;
+                    e.button.y      = (button.y + button.h / 2) * scale;
+                    app.event(e);
+                    if (motion) {
+                        SDL_Event m{};
+                        m.type     = SDL_EVENT_MOUSE_MOTION;
+                        m.motion.x = to * scale;
+                        m.motion.y = e.button.y;
+                        app.event(m);
+                        app.render(1020, 660, &display);
+                    }
+                    e.type     = SDL_EVENT_MOUSE_BUTTON_UP;
+                    e.button.x = to * scale;
+                    app.event(e);
+                };
+                auto copy = [&](const string& value) {
+                    send(SDLK_C, SDL_KMOD_CTRL);
+                    copied(value);
+                };
+                drag(edge(5), edge(10), true);
+                copy("12-30");
+                app.render(1020, 660, &display);
+                drag(edge(label.size()), edge(11), false);
+                copy("10");
+                app.render(1020, 660, &display);
+                drag(edge(4), 0, true);
+                copy("2026");
+                send(SDLK_END);
+                send(SDLK_LEFT, SDL_KMOD_SHIFT);
+                send(SDLK_LEFT, SDL_KMOD_SHIFT);
+                send(SDLK_X, SDL_KMOD_CTRL);
+                copied("2026");
+                send(SDLK_V, SDL_KMOD_CTRL);
+                send(SDLK_BACKSPACE);
+                send(SDLK_DELETE, SDL_KMOD_SHIFT);
+                copy("10");
+                send(SDLK_HOME, SDL_KMOD_SHIFT);
+                copy(label);
+                send(SDLK_HOME);
+                send(SDLK_RIGHT, SDL_KMOD_SHIFT);
+                copy("2");
+                send(SDLK_A, SDL_KMOD_CTRL);
+                copy(label);
+                require(!SDL_TextInputActive(window), "Version started an editor");
+                app.server.sample.version = "ninfer-serve " + app.launcher.build.version;
+                app.render(1280, 864, &display);
+                require(!app.selectedVersion, "Selection survived a server version change");
+                click("server-version");
+                auto previousTheme = app.state.theme;
+                app.state.theme    = "light";
+                app.theme();
+                shot("about-same");
+                require(std::count_if(items.begin(), items.end(),
+                                      [&](const Item& item) {
+                                          return !item.text && item.color == app.p.selection;
+                                      }) == 1,
+                        "Identical versions share a selection");
+                key(SDLK_ESCAPE);
+                require(!app.selectedVersion, "Escape left the version selected");
+                click("server-version");
+                send(SDLK_TAB, SDL_KMOD_SHIFT);
+                require(app.focus >= 0 && app.targets[app.focus].id == "version",
+                        "Shift+Tab after a click skipped the launcher version");
+                click("version");
+                key(SDLK_TAB);
+                require(app.focus >= 0 && app.targets[app.focus].id == "server-version",
+                        "Tab after a click skipped the server version");
+                key(SDLK_RETURN);
+                copy(app.launcher.build.version);
+                key(SDLK_TAB);
+                require(!app.selectedVersion, "Tab left the version selected");
+                click("server-version");
+                key(SDLK_HOME);
+                for (int i = 0; i < 4; ++i) send(SDLK_RIGHT, SDL_KMOD_SHIFT);
+                app.state.theme = "dark";
+                app.theme();
+                shot("about-selection");
+                copy("2026");
+                const auto installed = app.version;
+                app.server.sample.version.clear();
+                app.version.clear();
+                app.render(1280, 864, &display);
+                require(!hasTarget("server-version") && !app.selectedVersion,
+                        "Missing server has a selectable version");
+                send(SDLK_C, SDL_KMOD_CTRL);
+                copied("2026");
+                app.version     = installed;
+                app.state.theme = previousTheme;
+                app.theme();
                 app.server.sample.version = saved;
             }
             shot("about-running");
@@ -3153,10 +3255,10 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             require(app.sheet == App::Sheet::License && app.max_scroll > 0, "Missing license");
             key(SDLK_ESCAPE);
             click("version");
-            require(app.selectedVersion == "2026-12-30.9", "Version selection");
             send(SDLK_C, SDL_KMOD_CTRL);
             copied("2026-12-30.9");
             app.nav(6);
+            require(!app.selectedVersion, "Selection survived opening settings");
             app.render(1280, 864);
             auto originalFormats = app.formats;
             click("Язык приложения");

@@ -49,9 +49,11 @@ struct WindowFrames {
         app.render(w / dpi, h / dpi, &display);
         if (textCursor && SDL_GetMouseFocus() == window) {
             const auto target = app.hoverTarget();
-            bool editing =
-                app.field.dragging() || (target >= 0 && app.targets[target].id == "text-input");
-            auto cursor = editing ? textCursor.get() : SDL_GetDefaultCursor();
+            const bool text =
+                app.field.dragging() || (app.selectedVersion && app.selectedVersion->dragging()) ||
+                (target >= 0 &&
+                 (app.targets[target].id == "text-input" || app.targets[target].selectable));
+            auto cursor = text ? textCursor.get() : SDL_GetDefaultCursor();
             if (SDL_GetCursor() != cursor) SDL_SetCursor(cursor);
         }
         bool shown = display.present(app.scene, dpi, file);
@@ -177,6 +179,34 @@ int run(int argc, char** argv) {
             require(draw(utf8(path(pictures) / (name + ".png"))), "Presentation failed");
             std::cout << name << " " << app.scene.items.size() << " commands\n";
         };
+        auto captureVersion = [&](const string& name) {
+            app.nav(7);
+            shot(name);
+            const auto& value = app.launcher.build.version;
+            const auto at     = value.rfind('.');
+            if (at == string::npos || at + 1 == value.size()) return;
+            for (const auto& t : app.targets) {
+                if (t.id != "version") continue;
+                const auto scale =
+                    SDL_GetWindowDisplayScale(window) / SDL_GetWindowPixelDensity(window);
+                const float end = app.right - 20;
+                SDL_Event e{};
+                e.type          = SDL_EVENT_MOUSE_BUTTON_DOWN;
+                e.button.button = SDL_BUTTON_LEFT;
+                e.button.x      = end * scale;
+                e.button.y      = (t.y + t.h / 2) * scale;
+                app.event(e);
+                e.type     = SDL_EVENT_MOUSE_BUTTON_UP;
+                e.button.x = scale * (end - display.advance(value, 14, app.scene.japanese, true) +
+                                      display.advance(value.substr(0, at + 1), 14,
+                                                      app.scene.japanese, true));
+                app.event(e);
+                break;
+            }
+            require(app.selectedVersion, "Cannot select the launcher version");
+            shot(name + "-selection");
+            app.mx = app.my = -1;
+        };
         app.refreshDevices();
         shot(gpu ? "cui" : "cpui");
         auto resize = [&] {
@@ -218,8 +248,7 @@ int run(int argc, char** argv) {
             app.nav(6);
             shot("settings-gpu");
             app.openSheet(App::Sheet::None);
-            app.nav(7);
-            shot("about-gpu");
+            captureVersion("about-gpu");
         }
         app.nav(2);
         SDL_PumpEvents();
@@ -315,8 +344,7 @@ int run(int argc, char** argv) {
         shot("logs");
         app.diagnosticsTab(App::Tab::GPU);
         shot("gpu-profiles");
-        app.nav(7);
-        shot("about");
+        captureVersion("about");
         app.openSheet(App::Sheet::License);
         shot("license");
         app.openSheet(App::Sheet::None);

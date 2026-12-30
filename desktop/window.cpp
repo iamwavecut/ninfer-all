@@ -65,6 +65,7 @@ void Palette::apply(bool d, Appearance a) {
     tint     = mix(panel, accent, d ? 17 : 10);
     edited   = mix(panel, accent, d ? 6 : 4);
     link     = mix(accent, text, d ? 47 : 38);
+    selection = mix(panel, link, d ? 50 : 39);
     green    = d ? 0x52dca4 : 0x077454;
     warning  = d ? 0xffba57 : 0x994504;
 }
@@ -331,7 +332,8 @@ void App::chosen(int kind, const string& value) {
     dirty = true;
 }
 
-void App::hit(float x, float pos, float width, float height, Action action, string id) {
+void App::hit(float x, float pos, float width, float height, Action action, string id,
+              TextField* selectable) {
     if (inBody) {
         auto end = std::min(pos + height, scene.bottom);
         pos      = std::max(pos, scene.top);
@@ -340,7 +342,7 @@ void App::hit(float x, float pos, float width, float height, Action action, stri
     }
     if (int(targets.size()) == focus)
         scene.box(x + 6, pos + height - 3, std::min(28.f, width - 12), 2, p.link, 1);
-    targets.push_back({x, pos, width, height, std::move(action), std::move(id)});
+    targets.push_back({x, pos, width, height, std::move(action), std::move(id), selectable});
 }
 
 bool App::hover(float x, float pos, float width, float height) const {
@@ -511,6 +513,7 @@ void App::popup() {
 
 void App::prompt(string title, string value, string label, Action apply, Strings items,
                  bool password) {
+    clearVersion();
     transition = SDL_GetTicks();
     previewPattern.clear();
     manualPath = -1;
@@ -558,12 +561,22 @@ void App::openSheet(Sheet next) {
         field.focus(window, true);
     }
     focus = pressed = -1;
-    selectedVersion.clear();
+    clearVersion();
     menuItems.clear();
     scroll = destination = next == Sheet::None ? pageScroll : 0;
     dragging             = false;
     transition           = SDL_GetTicks();
     dirty                = true;
+}
+
+void App::clearVersion() {
+    if (selectedVersion) selectedVersion->release();
+    selectedVersion = nullptr;
+}
+
+void App::dragVersion(float x) {
+    if (std::abs(x - versionPressX) >= 2) selectOnRelease = false;
+    if (!selectOnRelease) selectedVersion->drag(x);
 }
 
 void App::scrollbar(float edge) {
@@ -909,6 +922,10 @@ void App::event(const SDL_Event& e) {
         float factor = SDL_GetWindowPixelDensity(window) / SDL_GetWindowDisplayScale(window);
         mx           = (e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.x : e.button.x) * factor;
         my           = (e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.y : e.button.y) * factor;
+        if (selectedVersion && selectedVersion->dragging() && e.type == SDL_EVENT_MOUSE_MOTION) {
+            dragVersion(mx);
+            return;
+        }
         if (field.dragging() && e.type == SDL_EVENT_MOUSE_MOTION) {
             field.drag(mx);
             return;
@@ -933,14 +950,39 @@ void App::event(const SDL_Event& e) {
                 return;
             }
             focus = pressed = -1;
-            selectedVersion.clear();
             const int target = hoverTarget();
+            TextField* row   = target >= 0 ? targets[target].selectable : nullptr;
+            const bool extend =
+                row && row == selectedVersion && (SDL_GetModState() & SDL_KMOD_SHIFT);
+            clearVersion();
+            if (row) {
+                selectedVersion = row;
+                versionPressX   = mx;
+                selectOnRelease = !extend;
+                row->press(mx, 1, extend);
+                return;
+            }
             if (editing && target >= 0 && targets[target].id == "text-input")
                 field.press(mx, e.button.clicks, SDL_GetModState() & SDL_KMOD_SHIFT);
             else
                 pressed = target;
         }
     } else if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_LEFT) {
+        float factor = SDL_GetWindowPixelDensity(window) / SDL_GetWindowDisplayScale(window);
+        mx           = e.button.x * factor;
+        my           = e.button.y * factor;
+        if (selectedVersion && selectedVersion->dragging()) {
+            dragVersion(mx);
+            selectedVersion->release();
+            if (selectOnRelease) {
+                const int target = hoverTarget();
+                if (target >= 0 && targets[target].selectable == selectedVersion)
+                    selectedVersion->selectAll();
+                else
+                    clearVersion();
+            }
+            return;
+        }
         if (field.dragging()) {
             field.release();
             return;
@@ -949,14 +991,12 @@ void App::event(const SDL_Event& e) {
         int i    = pressed;
         pressed  = -1;
         if (i >= 0 && i < int(targets.size())) {
-            float factor  = SDL_GetWindowPixelDensity(window) / SDL_GetWindowDisplayScale(window);
-            mx            = e.button.x * factor;
-            my            = e.button.y * factor;
             const auto& b = targets[i];
             if (hover(b.x, b.y, b.w, b.h)) invoke(i);
         }
     } else if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
         field.release();
+        if (selectedVersion) selectedVersion->release();
         field.cancelComposition(window);
         dragging = false;
         pressed  = -1;
@@ -1002,6 +1042,25 @@ void App::event(const SDL_Event& e) {
             }
         }
         if (searching && profileKey(key)) return;
+        if (selectedVersion) {
+            if (key == SDLK_ESCAPE) {
+                clearVersion();
+                focus = -1;
+                return;
+            }
+            if (key == SDLK_TAB) {
+                // A pointer selection has no keyboard focus indicator. Resume
+                // traversal at the selected row even if the layout changed.
+                focus = -1;
+                for (int i = 0; i < int(targets.size()); ++i)
+                    if (targets[i].selectable == selectedVersion) {
+                        focus = i;
+                        break;
+                    }
+                clearVersion();
+            } else if (selectedVersion->key(e.key, true))
+                return;
+        }
         if (key == SDLK_ESCAPE) {
             if (!menuItems.empty()) {
                 menuItems.clear();
@@ -1024,7 +1083,6 @@ void App::event(const SDL_Event& e) {
                 backToLibrary();
             } else {
                 if (page == 4 && tab == Tab::GPU) reportLines.clear();
-                selectedVersion.clear();
                 query.clear();
                 group.clear();
                 scroll = destination = 0;
@@ -1077,9 +1135,7 @@ void App::event(const SDL_Event& e) {
                 invoke(focus < 0 && !modal.empty() ? int(targets.size()) - 1 : focus);
         } else if (editing) {
             return;
-        } else if (mod && key == SDLK_C && !selectedVersion.empty())
-            SDL_SetClipboardText(selectedVersion.c_str());
-        else if (mod && key == SDLK_S && sheet == Sheet::None)
+        } else if (mod && key == SDLK_S && sheet == Sheet::None)
             state.store(state.active);
         else if (key == SDLK_PAGEDOWN || key == SDLK_PAGEUP)
             scrollTo(destination + (key == SDLK_PAGEDOWN ? 1 : -1) * (bottom - top - 50));

@@ -11,7 +11,7 @@ const uint8_t* desktop_font(uint8_t, size_t*);
 void* cpu_create(float, float, float, bool);
 const uint32_t* cpu_draw(void*, const Item*, size_t, uint32_t*, uint32_t*);
 void cpu_drop(void*);
-float cpu_advance(const void*, const char*, float);
+float cpu_advance(const void*, const char*, float, bool);
 int desktop_present(cui_gpu_renderer*, const cui_draw_data*);
 #ifdef __APPLE__
 bool cocoa_pixels(void*, const void*, int, int);
@@ -141,13 +141,15 @@ Display::Display(SDL_Window* win, bool allow_gpu) : window(win) {
     cui_set_renderer(ui, &renderer);
 }
 
-float Display::advance(const std::string& value, float size, bool japanese) const {
-    if (gpu && ui)
-        return cui_measure_text(ui, japanese ? japaneseBody : CUI_FONT_BODY, size, value.c_str(),
-                                static_cast<int>(value.size()))
+float Display::advance(const std::string& value, float size, bool japanese, bool bold) const {
+    if (gpu && ui) {
+        const auto font = japanese ? (bold ? japaneseBold : japaneseBody)
+                                   : (bold ? CUI_FONT_MEDIUM : CUI_FONT_BODY);
+        return cui_measure_text(ui, font, size, value.c_str(), static_cast<int>(value.size()))
             .width;
-    if (usesCpuFont(japanese)) return cpu_advance(cpu, value.c_str(), size);
-    return textWidth(value, size);
+    }
+    if (usesCpuFont(japanese)) return cpu_advance(cpu, value.c_str(), size, bold);
+    return textWidth(value, size, bold);
 }
 
 void Display::fallback() {
