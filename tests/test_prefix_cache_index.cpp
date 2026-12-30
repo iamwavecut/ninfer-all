@@ -2000,6 +2000,20 @@ void test_restore_plan() {
     require(!two.snapshots[0] && two.snapshots[1] && two.snapshots[2] && two.slabs == 16,
             "a snapshot sharing a kept path must cost only its own slabs");
 
+    // Two branches share five blocks. After choosing the hot branch, its sibling
+    // needs just one more block. Pricing its whole path would instead choose an
+    // unrelated, slightly more popular two-block prompt and strand the branch.
+    const std::vector<std::int32_t> fork = {-1, 0, 1, 2, 3, 4, 4, -1, 7};
+    const std::vector<SavedSnapshotShape> branches = {
+        {.anchor = 5, .frontier = 384, .slabs = 4, .hits = 7},
+        {.anchor = 6, .frontier = 384, .slabs = 4, .hits = 0},
+        {.anchor = 8, .frontier = 128, .slabs = 4, .hits = 2},
+    };
+    const auto joined = plan_host_restore(fork, branches, 16, config);
+    require(joined.snapshots == std::vector<bool>({true, true, false}) && joined.slabs == 15 &&
+                chosen_blocks(joined) == std::vector<std::uint32_t>{0, 1, 2, 3, 4, 5, 6},
+            "an already selected shared path must not lower a sibling's restore priority");
+
     // Between otherwise equal snapshots, use decides.
     const std::vector<std::int32_t> roots        = {-1, -1};
     const std::vector<SavedSnapshotShape> equals = {

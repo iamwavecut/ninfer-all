@@ -1667,37 +1667,65 @@ HostRestorePlan plan_host_restore(std::span<const std::int32_t> block_parents,
         return plan;
     }
 
-    std::vector<double> density(snapshots.size());
-    for (std::size_t index = 0; index < snapshots.size(); ++index) {
-        const SavedSnapshotShape& snapshot = snapshots[index];
-        const std::uint64_t path =
-            snapshot.anchor < 0 ? 0U : path_blocks[static_cast<std::size_t>(snapshot.anchor)];
+    // A block becomes free to later selections once a retained path includes it.
+    // Only forks and anchors can change a candidate's marginal cost. Skip the
+    // intervening runs, so a rescore need not walk each token block of a long file.
+    std::vector<std::uint32_t> uses(block_count);
+    for (auto parent : block_parents) {
+        if (parent >= 0) { ++uses[parent]; }
+    }
+    std::vector<double> value;
+    value.reserve(snapshots.size());
+    for (const auto& snapshot : snapshots) {
+        if (snapshot.anchor >= 0) { ++uses[snapshot.anchor]; }
         const double saved = config.cost.prefill_seconds(0, snapshot.frontier) -
                              config.cost.restore_seconds(config.image_bytes);
-        const double size =
-            static_cast<double>(config.image_bytes) +
-            static_cast<double>(snapshot.slabs > config.image_slabs ? config.block_bytes : 0U) +
-            static_cast<double>(path) * static_cast<double>(config.block_bytes);
-        density[index] =
-            (1.0 + static_cast<double>(snapshot.hits)) * std::max(0.0, saved) / std::max(size, 1.0);
+        value.push_back((1.0 + static_cast<double>(snapshot.hits)) * std::max(0.0, saved));
     }
-    std::vector<std::uint32_t> order(snapshots.size());
-    for (std::uint32_t index = 0; index < order.size(); ++index) { order[index] = index; }
-    std::stable_sort(order.begin(), order.end(), [&](std::uint32_t left, std::uint32_t right) {
-        if (density[left] != density[right]) { return density[left] > density[right]; }
-        return snapshots[left].frontier > snapshots[right].frontier;
-    });
+    std::vector<std::int32_t> nearest(block_count, -1);
+    std::vector<std::size_t> forks;
+    for (std::size_t i = 0; i < block_count; ++i) {
+        if (uses[i] > 1) {
+            nearest[i] = static_cast<std::int32_t>(i);
+            forks.push_back(i);
+        } else if (block_parents[i] >= 0) {
+            nearest[i] = nearest[block_parents[i]];
+        }
+    }
 
     std::uint64_t left = host_slabs;
-    for (const std::uint32_t index : order) {
-        const SavedSnapshotShape& snapshot = snapshots[index];
-        std::uint64_t need                 = snapshot.slabs;
-        for (std::int32_t block = snapshot.anchor;
-             block >= 0 && !plan.blocks[static_cast<std::size_t>(block)];
-             block = block_parents[static_cast<std::size_t>(block)]) {
-            ++need;
+    auto paid = std::move(uses); // each fork is overwritten in parent-first order
+    while (left >= config.image_slabs) {
+        const auto covered = [&](std::int32_t block) -> std::uint32_t {
+            if (block < 0) { return 0; }
+            if (plan.blocks[block]) { return path_blocks[block]; }
+            return nearest[block] < 0 ? 0U : paid[nearest[block]];
+        };
+        for (const auto fork : forks) {
+            paid[fork] = plan.blocks[fork] ? path_blocks[fork] : covered(block_parents[fork]);
         }
-        if (need > left) { continue; }
+        std::size_t index = snapshots.size();
+        double best = -1;
+        std::uint64_t need = 0;
+        for (std::size_t i = 0; i < snapshots.size(); ++i) {
+            if (plan.snapshots[i]) { continue; }
+            const auto& candidate = snapshots[i];
+            const auto anchor = candidate.anchor;
+            const auto blocks = anchor < 0 ? 0U : path_blocks[anchor] - covered(anchor);
+            const auto slabs = std::uint64_t(candidate.slabs) + blocks;
+            if (slabs > left) { continue; }
+            const auto tail = candidate.slabs > config.image_slabs ? 1U : 0U;
+            const double bytes = double(config.image_bytes) + (blocks + tail) * double(config.block_bytes);
+            const double density = value[i] / std::max(1.0, bytes);
+            if (index == snapshots.size() || density > best ||
+                (density == best && candidate.frontier > snapshots[index].frontier)) {
+                index = i;
+                best = density;
+                need = slabs;
+            }
+        }
+        if (index == snapshots.size()) { break; }
+        const auto& snapshot = snapshots[index];
         for (std::int32_t block = snapshot.anchor;
              block >= 0 && !plan.blocks[static_cast<std::size_t>(block)];
              block = block_parents[static_cast<std::size_t>(block)]) {

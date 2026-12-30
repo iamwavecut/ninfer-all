@@ -180,9 +180,10 @@ directory, or `--host-cache-mib 0`, so an unusable location fails before any cac
   slab bytes, so the loader chooses before it reads any slab. A Host tier
   that holds the whole file restores all of it. A smaller one restores whole snapshots, greedily
   by the GDSF density of §9.3 without its time-dependent base — (1 + hits) × the prefill a
-  restore saves from the root, per byte of image, tail and anchor path — each with the path
-  blocks it needs and no others, and reads only those slabs (`plan_host_restore`); the startup
-  log then warns `prefix cache partly restored` with the kept and saved counts and the Host tier
+  restore saves from the root, per additional byte of image, tail and anchor path. The loader
+  recalculates the cost after each selection so that siblings share the cost of their common
+  blocks. It reads only the slabs for those snapshots and their paths (`plan_host_restore`).
+  The startup log then warns `prefix cache partly restored` with the kept and saved counts and the Host tier
   the file needs. A tier that holds none of the snapshots restores nothing, since a restore keeps
   only the blocks its snapshots resume through; the log then warns `prefix cache not restored`
   with the tier the file needs, and that the save at shutdown replaces the file. Entries are rebuilt Host-only, parents before children, without evicting
