@@ -1299,6 +1299,15 @@ void exerciseModelLimits(const fs::path& dir) {
     profile.values["spec"] = "dfly2";
     refuses("draft-tokens", "6");
     refuses("kv-dtype", "int8");
+    refuses("vision", "on");
+    model("hy4-vision");
+    profile.values = {{"vision", "on"}};
+    probe.check(profile);
+    for (auto mode : {"resident", "overlay", "auto"}) {
+        profile.values["vision-residency"] = mode;
+        probe.check(profile);
+    }
+    refuses("vision-residency", "cpu");
     model("MuseGlimmer");
     profile.values = {{"spec", "dflash2"}, {"draft-tokens", "15"}, {"lookup-draft-tokens", "127"}};
     probe.check(profile);

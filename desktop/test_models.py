@@ -66,6 +66,7 @@ def fixtures(root, version):
             write_entry(root / "large.ninfer", version, {"text": dict(text, num_experts=512)})
         if name == "HYV4Flash":
             components["dfly2"] = {"block_size": 6}
+            write_entry(root / "hy4-vision.ninfer", version, {**components, "vision": {}})
         write_entry(root / (name + ".ninfer"), version, components)
         if name == "Qwen4Exp":
             write_entry(root / "Edge0.ninfer", version, {

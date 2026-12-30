@@ -290,8 +290,7 @@ bool ModelInfo::accepts(const string& key, const string& value) const {
     if (!known()) return true;
     if (key == "max-concurrency") return value != "auto" || qwen35();
     if (key == "lookup-draft-tokens" && qwen35()) return value == "0";
-    if (key == "vision")
-        return value != "on" || (family != Flint && family != Hy4 && components.contains("vision"));
+    if (key == "vision") return value != "on" || (family != Flint && components.contains("vision"));
     if (key == "vision-residency") return value != "cpu" || qwen35() || family == Gemma;
     if (key == "expert-residency" && (family == Qwen4 || family == Qwen)) return value == "device";
     if (key == "kv-dtype") {
