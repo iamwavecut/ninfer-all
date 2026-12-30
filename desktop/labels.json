@@ -1799,15 +1799,6 @@
     "重新校准",
     "再測定"
   ],
-  "Измерить и отправить отчёт": [
-    "Calibrate and send report",
-    "Messen und senden",
-    "Medir y enviar informe",
-    "Mesurer et envoyer",
-    "Medir e enviar",
-    "校准并发送报告",
-    "測定して送信"
-  ],
   "Изображения": [
     "Images",
     "Bilder",
@@ -1898,24 +1889,6 @@
     "停止测量？",
     "測定を停止しますか？"
   ],
-  "Отправить отчёт разработчику после измерения": [
-    "Send the report to the developer after calibration",
-    "Bericht nach Messung an Entwickler senden",
-    "Enviar el informe al desarrollador tras medir",
-    "Envoyer le rapport au développeur après la mesure",
-    "Enviar relatório ao desenvolvedor após medir",
-    "测量后向开发者发送报告",
-    "測定後に開発者へレポートを送信する"
-  ],
-  "Отчёт содержит модель GPU, версии CUDA и результаты измерений. Согласие действует один раз.": [
-    "Includes GPU model, CUDA versions and measurements. Consent applies once.",
-    "GPU-Modell, CUDA-Versionen und Messwerte. Einmalige Zustimmung.",
-    "Incluye modelo de GPU, versiones CUDA y mediciones. Permiso único.",
-    "Modèle du GPU, versions CUDA et mesures. Accord pour cet envoi uniquement.",
-    "GPU, versões CUDA e medições. Consentimento único.",
-    "包含 GPU 型号、CUDA 版本及测量结果。仅此次同意。",
-    "GPU 型番、CUDA バージョン、測定値が含まれます。今回のみ同意します。"
-  ],
   "Продолжить": [
     "Continue",
     "Weiter",
@@ -1996,15 +1969,6 @@
     "Tabelas de n-gramas",
     "N 元表",
     "N グラムテーブル"
-  ],
-  "Только локально": [
-    "Local only",
-    "Nur lokal",
-    "Solo local",
-    "En local",
-    "Somente local",
-    "仅本地",
-    "ローカルのみ"
   ],
   "Формат KV-кэша": [
     "KV cache format",
@@ -3635,15 +3599,6 @@
     "校准已停止",
     "測定を停止しました"
   ],
-  "Профиль сохранён, но отправить отчёт не удалось": [
-    "Profile saved, report upload failed",
-    "Profil gespeichert, Bericht nicht gesendet",
-    "Perfil guardado, no se pudo enviar el informe",
-    "Profil enregistré, échec de l’envoi du rapport",
-    "Perfil salvo, falha ao enviar o relatório",
-    "配置已保存，报告发送失败",
-    "プロファイルは保存済みです。レポートの送信に失敗しました"
-  ],
   "Не удалось выполнить калибровку": [
     "Calibration failed",
     "Kalibrierung fehlgeschlagen",
@@ -4237,5 +4192,194 @@
     "Substituir o arquivo existente?",
     "要替换现有文件吗？",
     "既存のファイルを置き換えますか？"
+  ],
+  "Отчёт разработчику": [
+    "Report for the developer",
+    "Bericht für den Entwickler",
+    "Informe para el desarrollador",
+    "Rapport pour le développeur",
+    "Relatório para o desenvolvedor",
+    "发给开发者的报告",
+    "開発者へのレポート"
+  ],
+  "Разработчик сможет использовать результаты для встроенных профилей GPU.": [
+    "The developer can use these results to improve built-in GPU profiles.",
+    "Der Entwickler kann die Ergebnisse für die integrierten GPU-Profile verwenden.",
+    "El desarrollador podrá usar los resultados para mejorar los perfiles de GPU integrados.",
+    "Le développeur pourra utiliser les résultats pour améliorer les profils GPU intégrés.",
+    "O desenvolvedor poderá usar os resultados para melhorar os perfis de GPU integrados.",
+    "开发者可使用这些结果改进内置 GPU 配置。",
+    "開発者は測定結果を内蔵 GPU プロファイルの改善に利用できます。"
+  ],
+  "В отчёте нет UUID, путей и запросов. Сервис использует IP-адрес для ограничения частоты отправки.": [
+    "The report excludes UUIDs, paths and requests. The service uses your IP address to limit submission frequency.",
+    "Der Bericht enthält keine UUIDs, Pfade oder Anfragen. Der Dienst nutzt die IP-Adresse, um die Anzahl der Einsendungen zu begrenzen.",
+    "El informe no incluye UUID, rutas ni solicitudes. El servicio usa tu dirección IP para limitar la frecuencia de envío.",
+    "Le rapport exclut les UUID, chemins et requêtes. Le service utilise votre adresse IP pour limiter la fréquence des envois.",
+    "O relatório não contém UUIDs, caminhos ou solicitações. O serviço usa o endereço IP para limitar a frequência dos envios.",
+    "报告不包含 UUID、路径或请求。服务使用 IP 地址限制提交频率。",
+    "UUID、パス、リクエストは含まれません。サービスは送信頻度の制限に IP アドレスを使用します。"
+  ],
+  "В отчёт входят характеристики GPU, версии CUDA и NInfer-all, замеры и выбранные алгоритмы.": [
+    "Includes GPU specifications, CUDA and NInfer-all versions, measurements and selected algorithms.",
+    "Enthalten sind GPU-Daten, CUDA- und NInfer-all-Versionen, Messwerte und ausgewählte Algorithmen.",
+    "Incluye las características de la GPU, las versiones de CUDA y NInfer-all, las mediciones y los algoritmos elegidos.",
+    "Il contient les caractéristiques du GPU, les versions de CUDA et de NInfer-all, les mesures et les algorithmes retenus.",
+    "Inclui especificações da GPU, versões do CUDA e do NInfer-all, medições e algoritmos escolhidos.",
+    "报告包含 GPU 参数、CUDA 和 NInfer-all 版本、测量结果及所选算法。",
+    "GPU の仕様、CUDA と NInfer-all のバージョン、測定値、選択したアルゴリズムを含みます。"
+  ],
+  "Измерено настроек": [
+    "Settings measured",
+    "Geprüfte Einstellungen",
+    "Ajustes medidos",
+    "Paramètres mesurés",
+    "Ajustes medidos",
+    "已测设置数",
+    "測定した設定数"
+  ],
+  "Размер отчёта": [
+    "Report size",
+    "Berichtsgröße",
+    "Tamaño del informe",
+    "Taille du rapport",
+    "Tamanho do relatório",
+    "报告大小",
+    "レポートサイズ"
+  ],
+  "Профиль сохранён на компьютере": [
+    "Profile saved on this computer",
+    "Profil auf diesem Computer gespeichert",
+    "Perfil guardado en este equipo",
+    "Profil enregistré sur cet ordinateur",
+    "Perfil salvo neste computador",
+    "配置已保存在此计算机上",
+    "プロファイルをこのコンピューターに保存しました"
+  ],
+  "Получение отчёта не подтверждено": [
+    "Report delivery not confirmed",
+    "Empfang des Berichts nicht bestätigt",
+    "Recepción del informe sin confirmar",
+    "Réception du rapport non confirmée",
+    "Recebimento do relatório não confirmado",
+    "尚未确认收到报告",
+    "レポートの受領を確認できませんでした"
+  ],
+  "Отчёт принят": [
+    "Report accepted",
+    "Bericht angenommen",
+    "Informe aceptado",
+    "Rapport accepté",
+    "Relatório aceito",
+    "报告已接收",
+    "レポートが受理されました"
+  ],
+  "Отчёт готов к просмотру": [
+    "Report ready for review",
+    "Bericht zur Prüfung bereit",
+    "Informe listo para revisar",
+    "Rapport prêt à consulter",
+    "Relatório pronto para revisão",
+    "报告可供查看",
+    "レポートを確認できます"
+  ],
+  "Отправка отчёта…": [
+    "Sending report…",
+    "Bericht wird gesendet…",
+    "Enviando informe…",
+    "Envoi du rapport…",
+    "Enviando relatório…",
+    "正在发送报告…",
+    "レポートを送信中…"
+  ],
+  "Повторить отправку": [
+    "Retry sending",
+    "Erneut senden",
+    "Reintentar envío",
+    "Renvoyer le rapport",
+    "Tentar novamente",
+    "重新发送",
+    "再送信"
+  ],
+  "Отправить отчёт": [
+    "Send report",
+    "Bericht senden",
+    "Enviar informe",
+    "Envoyer le rapport",
+    "Enviar relatório",
+    "发送报告",
+    "レポートを送信"
+  ],
+  "Оставить на компьютере": [
+    "Keep local",
+    "Nur lokal behalten",
+    "Guardar solo aquí",
+    "Garder en local",
+    "Manter só aqui",
+    "仅保留在本机",
+    "ローカルにのみ保存"
+  ],
+  "Завершить без повтора": [
+    "Finish without retrying",
+    "Ohne Wiederholung beenden",
+    "Finalizar sin reintentar",
+    "Terminer sans réessayer",
+    "Concluir sem repetir",
+    "结束且不重试",
+    "再試行せずに終了"
+  ],
+  "Показать JSON": [
+    "Show JSON",
+    "JSON anzeigen",
+    "Mostrar JSON",
+    "Afficher le JSON",
+    "Mostrar JSON",
+    "显示 JSON",
+    "JSON を表示"
+  ],
+  "Отчёт можно будет проверить до отправки.": [
+    "You can review the report before sending it.",
+    "Sie können den Bericht vor dem Senden prüfen.",
+    "Podrás revisar el informe antes de enviarlo.",
+    "Vous pourrez vérifier le rapport avant l’envoi.",
+    "Você poderá revisar o relatório antes de enviá-lo.",
+    "发送前可先查看报告。",
+    "送信前にレポートを確認できます。"
+  ],
+  "Подготовить отчёт для просмотра без отправки": [
+    "Prepare a report for review without sending it",
+    "Bericht zur Prüfung erstellen, ohne ihn zu senden",
+    "Preparar un informe para revisarlo sin enviarlo",
+    "Préparer un rapport pour le consulter sans l’envoyer",
+    "Preparar relatório para revisão sem enviá-lo",
+    "生成报告以供查看，暂不发送",
+    "送信せずに確認用のレポートを作成"
+  ],
+  "Профиль сохранён, но подготовить отчёт не удалось": [
+    "Profile saved. Could not prepare the report.",
+    "Profil gespeichert. Bericht konnte nicht erstellt werden.",
+    "Perfil guardado. No se pudo preparar el informe.",
+    "Profil enregistré. Impossible de préparer le rapport.",
+    "Perfil salvo. Não foi possível preparar o relatório.",
+    "配置已保存，但无法生成报告。",
+    "プロファイルを保存しましたが、レポートは作成できませんでした。"
+  ],
+  "Для предпросмотра отчёта нужен сервер с поддержкой --print-report.": [
+    "Report preview requires a server that supports --print-report.",
+    "Die Vorschau benötigt einen Server mit Unterstützung für --print-report.",
+    "La vista previa requiere un servidor compatible con --print-report.",
+    "L’aperçu nécessite un serveur qui prend en charge --print-report.",
+    "A prévia requer um servidor compatível com --print-report.",
+    "预览报告需要支持 --print-report 的服务器。",
+    "プレビューには --print-report に対応したサーバーが必要です。"
+  ],
+  "К отчёту": [
+    "Back to report",
+    "Zum Bericht",
+    "Volver al informe",
+    "Au rapport",
+    "Voltar ao relatório",
+    "返回报告",
+    "レポートに戻る"
   ]
 }

@@ -62,7 +62,7 @@ bool prompt_for_report() {
 [[noreturn]] void usage(const char* program, int code) {
     std::fprintf(
         code == 0 ? stdout : stderr,
-        "usage: %s [--config FILE] [--device N] [--out PATH] [--print] [--report|--no-report] [--repeat N]\n"
+        "usage: %s [--config FILE] [--device N] [--out PATH] [--print|--print-report] [--report|--no-report] [--repeat N]\n"
         "          [--margin F] [--no-ternary] [--no-groupwise] [--no-nvfp4] [--no-attention]\n"
         "          [--no-linear-attention] [--only PREFIX] [--detail] [--quiet]\n"
         "  Times every route a device profile can steer on this GPU and stores the profile\n"
@@ -73,7 +73,9 @@ bool prompt_for_report() {
         "  options from a launch configuration (docs/cli.md#launch-configuration-files);\n"
         "  every switch also takes its --no- form.\n"
         "  --report sends after the local save. --no-report skips the question and upload.\n"
-        "  Without either switch, only an interactive terminal asks. The default is no.\n"
+        "  --print-report writes this run's contribution JSON to stdout without asking or sending.\n"
+        "  Do not combine it with --print or --report.\n"
+        "  Otherwise only an interactive terminal asks. The default is no.\n"
         "  Only the command line can enable reporting.\n\n%s",
         program, kDisclosure);
     std::exit(code);
@@ -83,6 +85,7 @@ struct Arguments {
     int device = 0;
     std::filesystem::path out;
     bool print = false;
+    bool print_report = false;
     std::optional<bool> report;
     bool quiet = false;
     ninfer::calibration::CalibrationOptions options;
@@ -110,7 +113,7 @@ Arguments parse_arguments(const std::vector<std::string>& arguments,
             out.device = std::atoi(value());
         } else if (arg == "--out") {
             out.out = value();
-        } else if (flag("print", out.print) ||
+        } else if (flag("print", out.print) || flag("print-report", out.print_report) ||
                    ninfer::product::switch_option(arg, "report", [&](bool on) { out.report = on; }) ||
                    flag("ternary", out.options.ternary) ||
                    flag("groupwise", out.options.groupwise) || flag("nvfp4", out.options.nvfp4) ||
@@ -148,6 +151,9 @@ int main(int argc, char** argv) {
         }
         arguments = ninfer::product::parse_layered(command_line.layer_arguments(), {},
                                                    parse_arguments);
+        if (arguments.print_report && (arguments.print || arguments.report.value_or(false))) {
+            throw std::invalid_argument("Do not combine --print-report with --print or --report");
+        }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "ninfer-calibrate: %s\n", error.what());
         usage(argv[0], 2);
@@ -164,7 +170,9 @@ int main(int argc, char** argv) {
             options.log = [](const std::string& line) { std::fprintf(stderr, "%s\n", line.c_str()); };
         }
         ninfer::calibration::Confirmations confirmations;
-        if (arguments.report.value_or(true)) { options.confirmations = &confirmations; }
+        if (arguments.print_report || arguments.report.value_or(true)) {
+            options.confirmations = &confirmations;
+        }
         ninfer::calibration::CalibrationMonitor monitor;
         monitor.check(device);
         options.monitor = &monitor;
@@ -200,10 +208,19 @@ int main(int argc, char** argv) {
         if (print) {
             std::fputs(ninfer::runtime::serialize_device_route_profiles({stored}).c_str(), stdout);
         }
-        if (arguments.report ? *arguments.report : (!entry.profile.routes.empty() && prompt_for_report())) {
+        if (arguments.print_report ||
+            (arguments.report ? *arguments.report : (!entry.profile.routes.empty() && prompt_for_report()))) {
             try {
-                ninfer::calibrate::submit_report(ninfer::calibrate::report_body(
-                    entry, env, options, properties.totalGlobalMem, NINFER_VERSION));
+                const auto body = ninfer::calibrate::report_body(
+                    entry, env, options, properties.totalGlobalMem, NINFER_VERSION);
+                if (arguments.print_report) {
+                    if (std::fwrite(body.data(), 1, body.size(), stdout) != body.size() ||
+                        std::fflush(stdout) != 0) {
+                        throw std::runtime_error("Cannot write the report");
+                    }
+                    return 0;
+                }
+                ninfer::calibrate::submit_report(body);
                 std::fprintf(stderr, "ninfer-all.selit.ski accepted %zu measured keys.\n",
                              entry.profile.routes.size());
             } catch (const std::exception& error) {

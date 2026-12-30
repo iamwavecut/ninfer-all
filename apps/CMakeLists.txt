@@ -48,7 +48,7 @@ ninfer_app(ninfer-serve ninfer_app_serve BUILD_ID
   SOURCES serve/main.cpp
   LIBRARIES ninfer_serve ninfer_product_logging ninfer_product_hub)
 ninfer_app(ninfer-calibrate ninfer_app_calibrate BUILD_ID
-  SOURCES calibrate/main.cpp calibrate/report.cpp
+  SOURCES calibrate/main.cpp calibrate/report.cpp calibrate/submit.cpp
   LIBRARIES ninfer_calibration ninfer_runtime_support ninfer_product_launch_config
             ninfer::httplib ninfer::json Threads::Threads)
 ninfer_app(ninfer-perplexity ninfer_app_perplexity BUILD_ID

@@ -83,7 +83,8 @@ void App::nav(int next) {
         return;
     }
     if (sheet != Sheet::None) openSheet(Sheet::None);
-    sendReport = false;
+    prepareReport = false;
+    reportLines.clear();
     selectedVersion.clear();
     baseModel.clear();
     extras.clear();

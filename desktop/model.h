@@ -89,7 +89,7 @@ struct Catalog {
 
 // An absent help entry is advisory. Only the server can reject an option.
 struct ServerHelp {
-    bool recognized = false;
+    bool recognized = false, reportPreview = false;
     static ServerHelp read(const fs::path&, const Catalog&);
     Strings unlisted(const Args&) const;
 private:

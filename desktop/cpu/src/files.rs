@@ -74,6 +74,59 @@ fn code(error: &(dyn std::error::Error + 'static)) -> u32 {
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 type Callback = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> bool;
 
+/// # Safety
+/// Four NUL-terminated inputs stay alive for the call. The reply buffer
+/// holds 4096 bytes plus the terminator. Return an HTTP status or Fault.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn desktop_report_post(
+    url: *const c_char,
+    digest: *const c_char,
+    ticket: *const c_char,
+    data: *const c_char,
+    reply: *mut u8,
+) -> u32 {
+    let run = || -> Result<u32> {
+        let url = unsafe { CStr::from_ptr(url) }.to_str()?;
+        let digest = unsafe { CStr::from_ptr(digest) }.to_str()?;
+        let ticket = unsafe { CStr::from_ptr(ticket) }.to_str()?;
+        let data = unsafe { CStr::from_ptr(data) }.to_bytes();
+        let config = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .timeout_connect(Some(Duration::from_secs(5)))
+            .timeout_global(Some(Duration::from_secs(20)))
+            .build();
+        let agent = ureq::Agent::with_parts(config, DefaultConnector::default(), Lookup);
+        let mut request = agent
+            .post(url)
+            .header("Content-Type", "application/json")
+            .header("Idempotency-Key", digest);
+        if !ticket.is_empty() {
+            request = request.header("X-NInfer-Ticket", ticket);
+        }
+        let mut response = request.send(data)?;
+        if response.status().is_redirection() {
+            return Err(Fault::Redirect.into());
+        }
+        let buf = unsafe { std::slice::from_raw_parts_mut(reply, 4097) };
+        let mut reader = response.body_mut().as_reader();
+        let mut used = 0;
+        while used < buf.len() {
+            let count = reader.read(&mut buf[used..]).map_err(ureq::Error::from)?;
+            if count == 0 {
+                break;
+            }
+            used += count;
+        }
+        if used > 4096 || buf[..used].contains(&0) {
+            return Err(Fault::Response.into());
+        }
+        buf[used] = 0;
+        Ok(response.status().as_u16().into())
+    };
+    run().unwrap_or_else(|e| code(e.as_ref()))
+}
+
 fn get(
     url: &str,
     key: &str,

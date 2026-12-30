@@ -28,8 +28,151 @@ void expectFailure(uint32_t code, auto run) {
     throw std::runtime_error("Expected transfer error " + std::to_string(code));
 }
 
+// A single v2 run. Increase the number of keys for a report that crosses
+// both the process pipe capacity and the launcher's log limit.
+string reportFixture(int count = 1) {
+    auto body = Json::parse(R"({
+        "confirmations":{"attn_pv_f16/decode":[3,1,2,-4,201]},
+        "cuda_driver":13050,"cuda_runtime":13040,"dependencies":{"attn_pv_f16/decode":13},
+        "full":true,"hardware_class":"nvidia-geforce-rtx-3090-sm86","margin":0.03,
+        "memory_bus_bits":384,"memory_mib":24576,"multiprocessors":82,
+        "ninfer_build":"unknown","ninfer_version":"2026-12-29.1","power_limit_w":350.0,
+        "quality":[9,3,0],"rates":{"bf16":0.0,"d2d":456.0,"fp8":0.0,"half":420.0,
+        "int8":0.0,"mixed":0.0,"simt":70.0,"spread":0.0},"repeat":11,
+        "revisions":{"attn_pv_f16/decode":"1/2/abc"},"route_catalog":"0123456789abcdef",
+        "routes":{"attn_pv_f16/decode":[[1,""],[4,"on"]]},
+        "schema":"ninfer.calibration-report","version":2
+    })");
+    for (int i = 1; i < count; ++i) {
+        auto key = "test/" + std::to_string(i);
+        for (auto field : {"dependencies", "routes", "revisions"})
+            body[field][key] = body[field]["attn_pv_f16/decode"];
+    }
+    return body.dump();
+}
+
+void exerciseReport(const fs::path& dir, Server& calibration) {
+    const auto body = reportFixture(1400);
+    auto& report    = calibration.report;
+    require(!report.available(), "A local run prepared a contribution");
+    auto run = [&](string device) {
+        calibration.calibrate(dir, device, true);
+        auto until = SDL_GetTicks() + 10000;
+        while (calibration.active() && SDL_GetTicks() < until) {
+            calibration.poll();
+            SDL_Delay(5);
+        }
+        require(!calibration.active(), "Blocked calibration pipe");
+    };
+    for (string device : {"3", "4", "5"}) {
+        run(device);
+        require(!report.available() && calibration.exitStatus != 0, "Invalid process output");
+        rejects([&] { report.send(); });
+    }
+    for (auto key : {"uuid", "host", "path"}) {
+        auto invalid = Json::parse(body);
+        invalid[key] = "private";
+        report.prepare(invalid.dump());
+        require(!report.available(), "Unknown field reached review");
+    }
+    run("2");
+    require(calibration.exitStatus == 0 && report.json() == body && body.size() > 65536 &&
+                calibration.log.find("private-path") != string::npos &&
+                calibration.log.find("attn_pv_f16") == string::npos,
+            "Report clipped or mixed with logs");
+    rejects([&] { run("2"); });
+    report.discard();
+    require(!report.available() && !report.accepted, "Discard kept report");
+    const auto dest = CalibrationReport::destination();
+    require(dest == "https://ninfer-all.selit.ski/v1/ninfer/profiles", "Recipient");
+    httplib::Server receiver;
+    int port = receiver.bind_to_any_port("127.0.0.1");
+    require(port > 0, "No loopback receiver");
+    string local                = "http://127.0.0.1:" + std::to_string(port);
+    const auto digest           = digestText(body);
+    std::atomic<int> challenges = 0, uploads = 0;
+    receiver.Post("/v1/ninfer/profiles/challenge", [&](const auto& req, auto& reply) {
+        if (!req.body.empty() || req.get_header_value("Idempotency-Key") != digest ||
+            req.has_header("X-NInfer-Ticket")) {
+            reply.status = 400;
+            return;
+        }
+        switch (++challenges) {
+        case 1:
+            reply.set_redirect(local + "/v1/ninfer/profiles", 307);
+            return;
+        case 2:
+            reply.set_content(string(4100, 'X'), "application/json");
+            return;
+        case 3:
+            reply.set_content(R"({"ticket":"bad"})", "application/json");
+            return;
+        }
+        reply.set_content(Json{{"ticket", string(64, char('0' + challenges.load()))}}.dump(),
+                          "application/json");
+    });
+    receiver.Post("/v1/ninfer/profiles", [&](const auto& req, auto& reply) {
+        if (req.body != body || req.get_header_value("Idempotency-Key") != digest ||
+            req.get_header_value("Content-Type") != "application/json" ||
+            req.get_header_value("X-NInfer-Ticket") != string(64, char('0' + challenges.load()))) {
+            reply.status = 400;
+            return;
+        }
+        int attempt  = ++uploads;
+        reply.status = attempt == 1 ? 503 : attempt == 3 ? 201 : 200;
+        reply.set_content(Json{{"accepted", attempt >= 3}}.dump(), "application/json");
+    });
+    std::thread listener([&] { receiver.listen_after_bind(); });
+    try {
+        report = CalibrationReport([&](auto& url, auto& hash, auto& proof, auto& data) {
+            require(url == dest || url == dest + "/challenge", "Wrong report URL");
+            return CalibrationReport::post(local + url.substr(url.find("/v1/")), hash, proof, data);
+        });
+        report.prepare(body);
+        for (int attempt = 1; attempt <= 7; ++attempt) {
+            report.send();
+            rejects([&] { report.send(); });
+            rejects([&] { report.discard(); });
+            auto until = SDL_GetTicks() + 5000;
+            while (!report.poll() && SDL_GetTicks() < until) SDL_Delay(2);
+            require(!report.busy() && challenges == attempt && uploads == std::max(0, attempt - 3),
+                    "Unexpected request count");
+            if (attempt <= 5) {
+                require(report.json() == body && !report.accepted && report.failure &&
+                            report.failure->code ==
+                                (attempt == 1   ? uint32_t(TransferError::Redirect)
+                                 : attempt == 4 ? 503U
+                                                : uint32_t(TransferError::Response)),
+                        "Lost retry or incorrect failure at step " + std::to_string(attempt));
+            } else {
+                require(!report.failure && !report.available() && report.accepted,
+                        "Missing receipt");
+                rejects([&] { report.send(); });
+                if (attempt == 6) report.prepare(body);
+            }
+        }
+    } catch (...) {
+        receiver.stop();
+        listener.join();
+        throw;
+    }
+    receiver.stop();
+    listener.join();
+}
+
 int fixture(const Strings& args) {
     if (args.at(0) == "--device") {
+        require(args.at(2) == "--no-report", "Unexpected calibration consent");
+        if (args.size() > 3 && args[3] == "--print-report") {
+            std::cerr << "stored at private-path\n";
+            if (args[1] == "3")
+                std::cout << "{";
+            else if (args[1] == "4")
+                std::cout << string(2 * 1024 * 1024 + 1, ' ');
+            else
+                std::cout << reportFixture(1400);
+            return args[1] == "5" ? 1 : 0;
+        }
         if (args.size() > 3)
             require(args == Strings{"--device", "12", "--no-report", "--out",
                                     "cache directory/profile.json", "--cuda-backend", "12"},
@@ -1730,6 +1873,9 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     require(calibration.exitStatus == 0 && !calibration.active() &&
                 calibration.log.find("profile 12 --no-report") != string::npos,
             "Custom profile cache");
+    exerciseReport(dir, calibration);
+    atomic_write(dir / "help" / "ninfer-calibrate.txt",
+                 "usage: ninfer-calibrate [--print|--print-report] [--report|--no-report]\n");
     httplib::Server reserved;
     auto port = reserved.bind_to_any_port("127.0.0.1");
     require(port > 0, "Cannot reserve port");
@@ -2825,11 +2971,18 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     require(it != arguments.end() && it + 1 != arguments.end() && it[1] == mode,
                             "Profile argument");
                 }
-                click("measure-send");
-                require(app.sendReport, "Report opt-in");
+                require(app.serverHelp.reportPreview, "Did not recognize report support");
+                app.serverHelp.reportPreview = false;
+                app.render(1280, 864);
+                require(!hasTarget("measure-preview") && hasTarget("measure-start"),
+                        "Unsupported preview or missing local mode");
+                app.serverHelp.reportPreview = true;
+                app.render(1280, 864);
+                click("measure-preview");
+                require(app.prepareReport, "Report opt-in");
                 click("diag-3");
                 click("diag-4");
-                require(!app.sendReport, "Consent survived navigation");
+                require(!app.prepareReport, "Consent survived navigation");
                 click("measure-device");
                 require(app.menuItems.size() == 3 && app.menuItems[1].starts_with("GPU 2") &&
                             app.menuItems[2].ends_with("NVIDIA GeForce RTX 5090"),
@@ -2839,12 +2992,116 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 key(SDLK_DOWN);
                 key(SDLK_DOWN);
                 key(SDLK_RETURN);
-                require(app.measureId == "2" && !app.sendReport &&
+                require(app.measureId == "2" && !app.prepareReport &&
                             !app.state.draft.values.contains("device"),
                         "One-shot device leaked to profile");
                 shot("gpu-selected");
                 click("mode-reset");
                 require(!app.state.draft.values.contains("device-profile"), "Mode reset");
+#ifdef __linux__
+                {
+                    std::atomic<int> requests = 0;
+                    auto& report              = app.calibrator.report;
+                    report       = CalibrationReport([&](auto&, auto&, auto& proof, auto& data) {
+                        ++requests;
+                        if (proof.empty())
+                            return ninfer::calibrate::ReportResponse{
+                                200, Json{{"ticket", string(64, 'a')}}.dump()};
+                        require(data == reportFixture(1400), "Wrong report");
+                        if (requests == 2) throw TransferError(503, "offline");
+                        return ninfer::calibrate::ReportResponse{201, R"({"accepted":true})"};
+                    });
+                    auto respond = [&](string id, bool yes) {
+                        std::vector<SDL_Keycode> keys;
+                        if (yes) keys.push_back(SDLK_RIGHT);
+                        keys.push_back(SDLK_RETURN);
+                        require(SDL_AddEventWatch(dialogKeys, &keys), SDL_GetError());
+                        click(id);
+                        SDL_RemoveEventWatch(dialogKeys, &keys);
+                        require(keys.empty(), "Missing consent prompt");
+                    };
+                    auto complete = [&] {
+                        auto limit = SDL_GetTicks() + 6000;
+                        while ((app.calibrator.active() || report.busy()) &&
+                               SDL_GetTicks() < limit) {
+                            app.tick();
+                            SDL_Delay(4);
+                        }
+                        app.notice.clear();
+                        app.render(1280, 864);
+                    };
+                    auto prepare = [&] {
+                        click("measure-preview");
+                        respond("measure-start", true);
+                        complete();
+                        require(report.available() && !app.prepareReport && requests == 0,
+                                "Early submission");
+                    };
+                    prepare();
+                    click("report-discard");
+                    require(!report.available() && !report.accepted && !requests,
+                            "Discard sent data");
+                    prepare();
+                    shot("gpu-report");
+                    click("report-json");
+                    click("report-copy");
+                    copied(reportFixture(1400));
+                    app.notice.clear();
+                    shot("gpu-json");
+                    string full;
+                    for (auto& line : app.reportLines) full += line;
+                    require(Json::parse(full).dump() == report.json(),
+                            "Preview lost report values");
+                    app.scroll = app.destination = app.max_scroll;
+                    app.render(1280, 864);
+                    require(hasTarget("report-back") && hasTarget("report-copy") &&
+                                !hasTarget("report-submit"),
+                            "Long JSON hid the review actions");
+                    click("report-back");
+                    require(app.scroll == 0 && hasTarget("report-submit"),
+                            "Failed to return to the report");
+                    click("report-json");
+                    key(SDLK_ESCAPE);
+                    require(report.available() && hasTarget("report-submit"),
+                            "Escape discarded the report");
+                    for (string lang : {"ru", "en", "de", "fr", "es", "pt", "zh", "ja"}) {
+                        app.state.language = lang;
+                        app.theme();
+                        app.render(1020, 660);
+                        app.scroll = app.destination = app.max_scroll;
+                        app.render(1020, 660);
+                        require(target("report-json").x + target("report-json").w <
+                                        target("report-discard").x &&
+                                    target("report-discard").x + target("report-discard").w <
+                                        target("report-submit").x,
+                                "Overlapping report actions: " + lang);
+                        app.scroll = app.destination = 0;
+                    }
+                    app.state.language = "ru";
+                    app.theme();
+                    app.render(1280, 864);
+                    respond("report-submit", false);
+                    require(requests == 0 && report.available() && !report.busy(),
+                            "Default sent report");
+                    respond("report-submit", true);
+                    complete();
+                    require(report.failure && requests == 2, "Unconfirmed submission");
+                    app.state.theme = "light";
+                    app.theme();
+                    shot("gpu-retry");
+                    click("diag-3");
+                    click("diag-4");
+                    require(report.available() && requests == 2, "Automatic retry");
+                    respond("report-submit", true);
+                    complete();
+                    require(report.accepted && requests == 4 && !report.available() &&
+                                !hasTarget("report-submit"),
+                            "Retry did not complete");
+                    app.state.theme = "dark";
+                    app.theme();
+                    report = CalibrationReport();
+                }
+#endif
                 string simplified;
                 for (string lang : {"ru", "en", "de", "fr", "es", "pt", "zh", "ja"}) {
                     app.state.language = lang;
@@ -2889,6 +3146,10 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     app.formats.decimal   = ",";
                     app.formats.separator = " ";
                     app.formats.groups    = {3};
+                    require(app.amount(665) == "665 B" && app.amount(91077) == "88,9 KiB" &&
+                                app.amount(1U << 20) == "1,0 MiB" &&
+                                app.amount(24ULL << 30) == "24,0 GiB",
+                            "Size unit or regional decimal");
                     app.query             = "--max-context";
                     app.render(1280, 864);
                     click("max-context");

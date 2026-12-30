@@ -1,12 +1,11 @@
 #include "report.h"
 
 #include "calibration/device_calibration.h"
-#include "product/https_client.h"
+#include "submission.h"
 #include "runtime/engine/device_profile.h"
 
 #include <nlohmann/json.hpp>
 
-#include <chrono>
 #include <regex>
 #include <stdexcept>
 
@@ -58,8 +57,8 @@ std::string report_body(const runtime::DeviceProfileEntry& measured,
     }
     const auto& q = options.monitor->quality;
     return Json{
-        {"schema", "ninfer.calibration-report"},
-        {"version", 2},
+        {"schema", report_schema},
+        {"version", report_version},
         {"quality", Json::array({q.windows, q.checks, q.drift_bp})},
         {"dependencies", std::move(dependencies)},
         {"ninfer_version", std::regex_match(version.begin(), version.end(), release)
@@ -90,48 +89,6 @@ std::string report_body(const runtime::DeviceProfileEntry& measured,
         {"confirmations", std::move(checks)},
         {"routes", std::move(routes)}}
         .dump();
-}
-
-void submit_report(const std::string& body) {
-    using namespace std::chrono_literals;
-    auto client = product::verifying_https_client("ninfer-all.selit.ski", 443);
-    client->set_follow_location(false);
-    client->set_decompress(false);
-    client->set_connection_timeout(5s);
-    client->set_read_timeout(10s);
-    client->set_write_timeout(10s);
-    client->set_max_timeout(20s);
-    client->set_payload_max_length(4096);
-    const auto digest = httplib::detail::SHA_256(body);
-    if (digest.size() != 64) { throw std::runtime_error("Cannot hash the report"); }
-    httplib::Headers headers{{"Idempotency-Key", digest}};
-    auto challenge = client->Post("/v1/ninfer/profiles/challenge", headers, "", "application/json");
-    if (!challenge || challenge->status != 200) {
-        throw std::runtime_error(
-            challenge ? "Challenge returned HTTP " + std::to_string(challenge->status)
-                      : "Challenge failed (" + httplib::to_string(challenge.error()) + ")");
-    }
-    const auto ticket = nlohmann::json::parse(challenge->body, nullptr, false);
-    if (!ticket.is_object() || !ticket.contains("ticket") || !ticket["ticket"].is_string()) {
-        throw std::runtime_error("Invalid report challenge");
-    }
-    const auto proof = ticket["ticket"].get<std::string>();
-    if (proof.size() != 64 || proof.find_first_not_of("0123456789abcdef") != std::string::npos) {
-        throw std::runtime_error("Invalid report ticket");
-    }
-    headers.emplace("X-NInfer-Ticket", proof);
-    auto response = client->Post("/v1/ninfer/profiles", headers, body, "application/json");
-    if (!response) {
-        throw std::runtime_error("HTTPS request failed (" + httplib::to_string(response.error()) +
-                                 ")");
-    }
-    if (response->status != 201 && response->status != 200) {
-        throw std::runtime_error("The receiver returned HTTP " + std::to_string(response->status));
-    }
-    const auto reply = nlohmann::json::parse(response->body, nullptr, false);
-    if (!reply.is_object() || !reply.contains("accepted") || reply["accepted"] != true) {
-        throw std::runtime_error("The receiver did not confirm the report");
-    }
 }
 
 } // namespace ninfer::calibrate
