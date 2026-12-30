@@ -287,7 +287,9 @@ void inject_direct_graft(detail::ProgramImpl& program, const PromptGraft& graft)
                             {head_dim, run.heads, static_cast<std::int32_t>(n_slots)});
             Tensor v_tensor(buffers.v.p, DType::BF16,
                             {head_dim, run.heads, static_cast<std::int32_t>(n_slots)});
-            PagedKVLayerView layer_view = kv_view.layer_view(layer, rank);
+            // Pipeline stages place a whole layer on one device. Its only KV share is
+            // indexed by zero, even when the owning device has a nonzero rank.
+            PagedKVLayerView layer_view = kv_view.layer_view(layer, runs.empty() ? 0 : rank);
             ops::kv_cache_append(k_tensor, v_tensor, positions_tensor, layer_view, rank_stream);
         }
     }
