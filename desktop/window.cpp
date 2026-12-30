@@ -98,6 +98,7 @@ App::App(SDL_Window* win, fs::path folder, const string& languageOverride, Deskt
             useVersion(check_server(state.server));
         } catch (const std::exception& e) { toast(failureText(e)); }
     }
+    if (notice.empty() && state.dirty(catalog)) toast(t("Черновик восстановлен"));
     if (state.hidden && tray) SDL_HideWindow(window);
 }
 
@@ -276,20 +277,24 @@ void App::close(bool exit) {
         !confirm("NInfer-all", t(installing ? "Отменить обновление" : "Отменить загрузку") + "?",
                  t("Выйти из приложения")))
         return;
-    if (state.dirty(catalog) &&
-        !confirm("NInfer-all", t("При выходе несохранённые правки будут потеряны."),
-                 t("Выйти из приложения")))
+    if (planner.active() &&
+        !confirm("NInfer-all", t("Остановить расчёт памяти?"), t("Выйти из приложения")))
         return;
-    if (planner.active()) {
-        if (!confirm("NInfer-all", t("Остановить расчёт памяти?"), t("Выйти из приложения")))
+    if (calibrator.active() &&
+        !confirm("NInfer-all", t("Остановить профилирование?"), t("Выйти из приложения")))
+        return;
+    try {
+        state.saveDraft(catalog);
+    } catch (const std::exception&) {
+        if (!confirm("NInfer-all",
+                     t("Не удалось записать черновик. При следующем запуске могут открыться "
+                       "прежние настройки.") +
+                         "\n\n" + utf8(state.root / "settings.json"),
+                     t("Выйти без сохранения")))
             return;
-        planner.stop();
     }
-    if (calibrator.active()) {
-        if (!confirm("NInfer-all", t("Остановить профилирование?"), t("Выйти из приложения")))
-            return;
-        calibrator.stop();
-    }
+    if (planner.active()) planner.stop();
+    if (calibrator.active()) calibrator.stop();
     job.cancel = true;
     server.stop();
     if (pending) rollback(false);
@@ -583,7 +588,13 @@ App::ReferenceFacts App::referenceFacts() {
     if (auto entry = state.draft.values.find(key); entry != state.draft.values.end()) {
         const auto pinned = !previewFailed && preview.pinned(option, entry->second,
                                                              get(preview.inherited, key, base));
-        source(t(pinned ? "Закреплено" : "Задано в профиле"), entry->second);
+        const auto edits  = state.changes(catalog);
+        const bool changed =
+            std::find(edits.keys.begin(), edits.keys.end(), key) != edits.keys.end();
+        source(t(pinned    ? "Закреплено"
+                 : changed ? "В черновике"
+                           : "Задано в профиле"),
+               entry->second);
     }
     return facts;
 }

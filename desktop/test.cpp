@@ -1677,6 +1677,72 @@ void resetProfiles(const fs::path& dir, const Catalog& catalog) {
     require(!state.resetCount() && p == state.profiles.at("Copy"), "Revert kept undo history");
 }
 
+void resumeDraft(const fs::path& dir, const Catalog& catalog) {
+    auto root = dir / "session draft";
+    auto file = root / "settings.json";
+    State prefs(root);
+    prefs.saveDraft(catalog);
+    require(!fs::exists(file), "Empty session wrote settings");
+    prefs.draft.values["port"] = "9000";
+    prefs.saveDraft(catalog);
+    require(State(root).dirty(catalog) && State(root).draft == prefs.draft,
+            "First run lost the draft");
+    prefs.store("Serving");
+    const auto saved      = prefs.profiles;
+    prefs.draft.model     = "current.ninfer";
+    prefs.draft.directory = dir / path("Мои модели");
+    prefs.draft.values    = {{"config", "base.ini\\nlocal.ini"}, {"lora", "a.gguf\\nb.gguf"},
+                             {"lora-scaled", "c.gguf:0.25"},     {"thinking", "off"},
+                             {"api-key", "private-one"},         {"admin-token", "private-two"}};
+    prefs.draft.order     = {"config", "config", "lora", "lora-scaled", "lora"};
+    prefs.language        = "ja";
+    prefs.theme           = "light";
+    prefs.saveDraft(catalog);
+    State opened(root);
+    require(opened.profiles == saved && opened.active == "Serving" && opened.dirty(catalog) &&
+                opened.draft == prefs.draft.saved() && opened.draft.missingKey() == "api-key" &&
+                opened.language == "system" && opened.theme == "system" &&
+                readFile(file).find("private-") == string::npos,
+            "Draft changed the profile, stored secrets or persisted launch overrides");
+    opened.language = "ru";
+    opened.save();
+    require(State(root).draft == opened.draft, "Preferences dropped a restored draft");
+    opened.resetOptions({"lora", "lora-scaled", "api-key", "admin-token"});
+    const auto previous = readFile(file);
+    fs::create_directory(root / "settings.json.tmp");
+    rejects([&] { opened.saveDraft(catalog); });
+    require(readFile(file) == previous && opened.resetCount() == 4,
+            "Write failure lost the previous draft or current edits");
+    fs::remove(root / "settings.json.tmp");
+    opened.saveDraft(catalog);
+    State reset(root);
+    require(reset.draft == opened.draft && !reset.resetCount() && reset.profiles == saved,
+            "Reset did not replace the previous draft");
+    reset.revert();
+    reset.saveDraft(catalog);
+    require(!State(root).dirty(catalog) && State(root).draft == saved.at("Serving"),
+            "Reverted draft reappeared");
+    reset.resetOptions({"port"});
+    reset.saveDraft(catalog);
+    State cleared(root);
+    require(cleared.dirty(catalog) && cleared.draft == Profile{} && cleared.profiles == saved,
+            "Reset to defaults was confused with loading the saved profile");
+    cleared.activate("Default", false, false);
+    State switched(root);
+    require(switched.active == "Default" && !switched.dirty(catalog),
+            "Draft followed the profile switch");
+    switched.activate("Serving", false, false);
+    require(State(root).draft == saved.at("Serving"), "Discarded draft returned on switch back");
+    switched.draft.values["port"] = "9010";
+    switched.saveDraft(catalog);
+    State edited(root);
+    edited.store("Copy");
+    State copy(root);
+    require(!copy.dirty(catalog) && copy.draft == edited.draft &&
+                copy.profiles.at("Serving") == saved.at("Serving"),
+            "Saving a restored draft replaced the original profile");
+}
+
 void compareProfiles(const fs::path& dir, const Catalog& catalog) {
     auto root = dir / "typed profiles";
     fs::create_directories(root);
@@ -1853,6 +1919,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     require(!catalog.models.empty() && !catalog.routes.empty(), "Missing catalog");
     resetProfiles(dir, catalog);
     compareProfiles(dir, catalog);
+    resumeDraft(dir, catalog);
     require(wrapText("GPU 使用量。", textWidth("GPU 使用量", 13) + 1, 13, false) ==
                 Strings{"GPU 使用", "量。"},
             "Mixed text left the GPU name or final punctuation on a separate line");
@@ -2972,6 +3039,49 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         require(SDL_InitSubSystem(SDL_INIT_VIDEO), SDL_GetError());
         auto* window = SDL_CreateWindow("Launcher fixture", 1280, 864, 0);
         require(window != nullptr, SDL_GetError());
+#ifdef __linux__
+        {
+            auto root = dir / "restore on quit";
+            {
+                App first(window, root, "ru");
+                first.state.close                = "exit";
+                first.state.draft.values["port"] = "9100";
+                first.state.store("Local");
+                first.state.draft.values["port"] = "9200";
+                auto close                       = [&](SDL_EventType type, bool expected) {
+                    std::vector<SDL_Keycode> cancel{SDLK_ESCAPE};
+                    require(SDL_AddEventWatch(dialogKeys, &cancel), SDL_GetError());
+                    SDL_Event event{};
+                    event.type = type;
+                    first.event(event);
+                    SDL_RemoveEventWatch(dialogKeys, &cancel);
+                    require(first.quit == expected && cancel.empty() != expected,
+                            "Wrong exit prompt for draft persistence");
+                };
+                fs::create_directory(root / "settings.json.tmp");
+                close(SDL_EVENT_QUIT, false);
+                require(first.state.draft.values.at("port") == "9200" &&
+                            !State(root).dirty(first.catalog),
+                        "Cancelling exit discarded the draft or saved the profile");
+                fs::remove(root / "settings.json.tmp");
+                close(SDL_EVENT_WINDOW_CLOSE_REQUESTED, true);
+            }
+            App restored(window, root);
+            require(restored.state.dirty(restored.catalog) &&
+                        restored.state.draft.values.at("port") == "9200" &&
+                        restored.state.profiles.at("Local").values.at("port") == "9100" &&
+                        restored.notice == "Черновик восстановлен" && !restored.server.active(),
+                    "Restart lost unsaved options, updated the saved profile or launched a server");
+            Display display(window, false);
+            restored.render(1280, 864, &display);
+            require(display.present(restored.scene, 1, shots + "/restored-draft-ru.png"),
+                    "Cannot draw restored draft");
+            restored.state.revert();
+            restored.close(true);
+            require(restored.quit && !State(root).dirty(restored.catalog),
+                    "Quitting from the tray retained reverted edits");
+        }
+#endif
         {
             App app(window, dir, {}, {"2026-12-30.9", "linux-x64", testIssuer});
             app.state.daily = false;
@@ -3984,6 +4094,8 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                              "max-concurrency = 2\nvision = true\nbranch-anchors = true\napi-key = "
                              "tail-private\n");
                 openImport(imported);
+                require(visible(app.t("В черновике")) && !visible(app.t("Задано в профиле")),
+                        "Import presented a draft value as saved");
                 click("import-file");
                 require(visible("a.gguf") && visible("b.gguf:0.5") && visible("c.gguf") &&
                             app.max_scroll > 0,
@@ -5757,6 +5869,9 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         }
                         {
                             const auto saved = app.state.draft;
+                            auto& profile              = app.state.profiles.at(app.state.active);
+                            const auto originalProfile = profile;
+                            profile.values             = {{"port", "8100"}, {"admin-token", ""}};
                             const auto file  = fs::absolute(path(shots)) / "reference.ini";
                             atomic_write(file, "port = 9001\napi-key = file-private\n");
                             app.state.draft.values = {{"config", utf8(file)},
@@ -5782,9 +5897,8 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                             const auto port = summary("port");
                             require(port.find(app.t("Из файла настроек") + "   9001") !=
                                             string::npos &&
-                                        port.find(app.t("Задано в профиле") + "   9101") !=
-                                            string::npos,
-                                    "Missing file and profile overrides " + string(lang));
+                                        port.find(app.t("В черновике") + "   9101") != string::npos,
+                                    "Missing file and draft overrides " + string(lang));
                             if (app.state.language == "ru" || app.state.language == "de")
                                 shot("port-" + app.state.language);
                             send(SDLK_ESCAPE);
@@ -5801,6 +5915,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                                     "Missing token source");
                             send(SDLK_ESCAPE);
                             app.state.draft = saved;
+                            profile         = originalProfile;
                             fs::remove(file);
                             app.query = "--gpu-clock-floor";
                         }

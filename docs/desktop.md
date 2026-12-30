@@ -203,6 +203,18 @@ unsaved changes when you create or switch profiles, you can save the
 current profile, discard the changes or cancel. A running server keeps
 its launch settings until you restart it.
 
+When you quit, the launcher keeps one draft for the active profile in
+`settings.json`. The next time you open the launcher, **Draft restored**
+appears. Select **Unsaved changes** to compare the draft with the saved
+profile. The draft includes the selected model, working directory, linked
+files and applied options. It excludes text in an open editor, undo history
+and session key values. Enter the keys again before you start the server.
+
+Select **Revert all edits** to return to the saved profile. To remove
+overrides, use **Reset all settings**. If you switch profiles and discard
+your edits, the launcher removes the draft. If the launcher cannot write
+the draft on exit, select **Cancel** to keep working and check file access.
+
 Select **Save profile** or press Ctrl+S to save the current settings.
 Use the arrow next to **Save profile** to save a copy, import an INI or
 JSON launch configuration, or export INI. A copy includes the current
@@ -397,7 +409,9 @@ The first paragraph explains the setting in your interface language.
 Below the summary, check the server default and the available numeric
 range. For settings that also accept named modes, each translated
 mode includes its spelling in a configuration file. A separate row shows
-values from the configuration file and the profile. For example, the default port is 8080. If the file sets 9001
+values from the configuration file and the active profile. **In draft**
+identifies an override that differs from the saved profile.
+For example, the default port is 8080. If the file sets 9001
 and the profile sets 9101, clients connect to port 9101. Reset the profile
 option to use 9001. **Pinned** identifies an explicit value that matches
 the value after a reset. For secrets, paths and free text, the row shows
@@ -588,7 +602,7 @@ without changing the draft, use **Files** in the catalog.
   If a change to an external file affects the running configuration, review
   the settings and restart the server before you update an active file.
 
-Save the profile to keep the selection. Changing the draft leaves an active
+Select **Save profile** to update the profile. Changing the draft leaves an active
 server on its original files. Review the running selection and confirm the
 restart to use the new draft.
 
@@ -904,7 +918,8 @@ the status bar. If you corrected the update record, close the launcher and
 open it again with the same data directory. After a successful rollback,
 start the server when you are ready.
 
-Recovery does not start the server or restore unsaved edits after a crash.
+Recovery does not start the server. After a crash, the launcher can restore
+the draft from the last normal exit. You can lose more recent edits.
 An interruption before replacement can leave a staged download. An interruption
 after a server move can leave the original copy. This procedure covers a
 launcher process exit. It does not guarantee recovery after power loss.

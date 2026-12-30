@@ -1916,14 +1916,32 @@
     "服务器启动中",
     "サーバー起動中"
   ],
-  "При выходе несохранённые правки будут потеряны.": [
-    "Quitting discards unsaved changes.",
-    "Ungespeicherte Änderungen gehen beim Beenden verloren.",
-    "Al salir se perderán los cambios sin guardar.",
-    "Les modifications non enregistrées seront perdues.",
-    "Ao sair, as alterações não salvas serão perdidas.",
-    "退出将丢失未保存的更改。",
-    "未保存の変更は失われます。"
+  "Черновик восстановлен": [
+    "Draft restored",
+    "Entwurf wiederhergestellt",
+    "Borrador recuperado",
+    "Brouillon restauré",
+    "Rascunho restaurado",
+    "已恢复草稿",
+    "下書きを復元しました"
+  ],
+  "Не удалось записать черновик. При следующем запуске могут открыться прежние настройки.": [
+    "Could not save the draft. The launcher may reopen with your previous settings.",
+    "Der Entwurf konnte nicht gespeichert werden. Beim nächsten Start können die früheren Einstellungen erscheinen.",
+    "No se pudo guardar el borrador. Al volver a abrir la aplicación, puede que aparezca la configuración anterior.",
+    "Impossible d’enregistrer le brouillon. Au prochain démarrage, les anciens réglages pourraient réapparaître.",
+    "Não foi possível salvar o rascunho. As configurações anteriores podem voltar na próxima inicialização.",
+    "无法保存草稿。下次启动时可能会显示之前的设置。",
+    "下書きを保存できませんでした。次回の起動時に以前の設定が表示される場合があります。"
+  ],
+  "Выйти без сохранения": [
+    "Quit without saving",
+    "Ohne Speichern beenden",
+    "Salir sin guardar",
+    "Quitter sans enregistrer",
+    "Sair sem salvar",
+    "退出且不保存",
+    "保存せずに終了"
   ],
   "Остановить сервер и выйти": [
     "Stop server and quit",
@@ -2581,6 +2599,15 @@
     "Reiniciar",
     "重新启动",
     "再起動"
+  ],
+  "В черновике": [
+    "In draft",
+    "Im Entwurf",
+    "En el borrador",
+    "Dans le brouillon",
+    "No rascunho",
+    "草稿中",
+    "下書き内"
   ],
   "Задано в профиле": [
     "Set in profile",
