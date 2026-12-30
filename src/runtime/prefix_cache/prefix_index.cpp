@@ -818,6 +818,24 @@ bool PrefixCacheIndex::reserve_import(std::uint32_t blocks, std::uint32_t snapsh
            free_nodes_.size() >= blocks && free_snapshots_.size() >= snapshots;
 }
 
+std::vector<SnapshotRef> PrefixCacheIndex::live_snapshots() const {
+    std::vector<SnapshotRef> refs;
+    refs.reserve(snapshot_count_);
+    for (std::uint32_t i = 0; i < snapshots_.size(); ++i) {
+        if (snapshots_[i].occupied) { refs.push_back(ref_of_snapshot(i)); }
+    }
+    return refs;
+}
+
+void PrefixCacheIndex::abort_import_block(NodeRef block) {
+    const auto& node = require(block);
+    if (!node.children.empty() || !node.snapshots.empty() || node.pins ||
+        node.device != CopyState::Absent || node.host != CopyState::Resident) {
+        invariant("an interrupted import can only discard its own unlinked leaf");
+    }
+    remove_subtree(block.index);
+}
+
 void PrefixCacheIndex::erase_snapshot(SnapshotRef ref) {
     if (require(ref).pins != 0) { invariant("erasing a pinned session snapshot"); }
     remove_snapshot(ref.index);

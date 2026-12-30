@@ -34,6 +34,7 @@
 #include "runtime/contract/rope_scaling.h"
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <numeric>
 #include <cmath>
@@ -234,7 +235,9 @@ load_engine_steering(const EngineOptions& options, const models::qwen3_5::TextCo
 // formats, RoPE scaling, the control vectors, --kv-recall and the product binary's build identity.
 // Any difference makes the saved state meaningless, so the file is ignored.
 std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::string& signature,
-                                     const std::string& control_vectors) {
+                                     const std::string& control_vectors,
+                                     const RopeScalingSummary& rope) {
+    const auto bits = [](float x) { return std::to_string(std::bit_cast<std::uint32_t>(x)); };
     std::error_code error;
     const auto size = std::filesystem::file_size(options.artifact_path, error);
     const auto time = std::filesystem::last_write_time(options.artifact_path, error);
@@ -245,9 +248,8 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
     out += ";signature=" + signature;
     out += ";kv=" + std::to_string(static_cast<int>(options.kv_cache));
     out += ";speculative=" + std::to_string(static_cast<int>(options.speculative.backend));
-    out += ";yarn=" + std::to_string(options.rope_yarn_factor);
-    out += ";interpolation=" + std::to_string(options.rope_scaling_factor) + "@" +
-           std::to_string(options.rope_scaling_original_context);
+    out += ";rope=" + std::to_string(static_cast<int>(rope.type)) + "," +
+           bits(rope.factor) + "@" + std::to_string(rope.native_context);
     out += ";build=" + options.context_cache.hybrid.persistent_identity;
     if (!control_vectors.empty()) { out += ";control=" + control_vectors; }
     if (options.kv_recall.enabled()) {
@@ -264,12 +266,12 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
     }
     if (!options.loop_depth.defaulted()) {
         out += ";loop=" + std::to_string(options.loop_depth.passes) + "," +
-               (options.loop_depth.cd_omega ? std::to_string(*options.loop_depth.cd_omega)
+               (options.loop_depth.cd_omega ? bits(*options.loop_depth.cd_omega)
                                             : std::string("auto")) +
                "," + std::to_string(static_cast<int>(options.loop_depth.cd_reference)) + "," +
                std::to_string(static_cast<int>(options.loop_depth.cd_mode)) + "," +
                (options.loop_depth.halt_threshold
-                    ? std::to_string(*options.loop_depth.halt_threshold)
+                    ? bits(*options.loop_depth.halt_threshold)
                     : std::string("auto")) +
                (options.loop_depth.early_exit ? ",exit" : "") +
                (options.loop_depth.scope == LoopScope::Thinking ? ",think" : "");
@@ -473,12 +475,11 @@ EngineOptions normalize_engine_options(EngineOptions options) {
                 "slots, private/shared catalogs, long anchors)");
         }
         if (cache.rolling_retention || cache.release_diverged_checkpoints ||
-            cache.thorough_admission_search || cache.recency_eviction || cache.value_aware_demote ||
-            !cache.disk_kv_path.empty()) {
+            cache.thorough_admission_search || cache.recency_eviction || cache.value_aware_demote) {
             throw std::invalid_argument(
                 "the hybrid prefix cache does not accept Legacy cache policies (rolling retention, "
                 "diverged-checkpoint release, thorough admission search, recency eviction, "
-                "value-aware demotion, disk tier)");
+                "value-aware demotion)");
         }
         // One pinned Host slab pool serves blocks and snapshots alike; its size is the only
         // capacity a deployment has to choose (docs/maintainer/hybrid-prefix-cache-spec.md §5.4).
@@ -1539,6 +1540,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "%s",
                            routes.c_str());
     }
+    const auto rope = runtime::resolve_rope_scaling(
+        options, instance->model->config().text.max_position_embeddings, runtime::kQwen35RopeScaling);
     LoadSummary::PrefixCacheRestore restore;
     if (resolved.context_cache.enabled && resolved.context_cache.mode == ContextCacheMode::Hybrid) {
         instance->program->set_hybrid_cost(hybrid_cache_cost(context_cost.model));
@@ -1547,12 +1550,13 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         instance->program->set_hybrid_coalesce_wait_limit(
             static_cast<double>(options.pending_timeout_ms) / 1000.0 / 2.0);
         const std::filesystem::path& file = resolved.context_cache.hybrid.persistent_file;
-        if (!file.empty() || resolved.context_cache.hybrid.session_files) {
+        if (!file.empty() || resolved.context_cache.hybrid.session_files ||
+            !resolved.context_cache.disk_kv_path.empty()) {
             const models::qwen3_5::HybridCachePersistence loaded =
                 instance->program->attach_hybrid_cache_file(
                     file,
                     hybrid_cache_fingerprint(options, signature,
-                                             control_vectors_digest(instance->steering.get())),
+                                             control_vectors_digest(instance->steering.get()), rope.summary),
                     options.startup_observer);
             restore = LoadSummary::PrefixCacheRestore{
                 .attempted           = !file.empty(),
@@ -1607,10 +1611,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     summary.host_object_count    = stats.host_object_count;
     summary.context_cost         = std::move(context_cost.summary);
     summary.prefix_cache         = std::move(restore);
-    summary.rope                 = runtime::resolve_rope_scaling(
-                           options, instance->model->config().text.max_position_embeddings,
-                           runtime::kQwen35RopeScaling)
-                           .summary;
+    summary.rope                 = rope.summary;
 
     // Static /v1/models metadata: the model identity and dimension facts come from the loaded
     // model; the parameters, weight bytes, and weights profile are pure functions of the

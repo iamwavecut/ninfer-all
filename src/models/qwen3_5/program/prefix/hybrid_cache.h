@@ -39,6 +39,14 @@ namespace ninfer::models::qwen3_5::detail {
 // - Host writes run on the transfer stream after every rank's queued work. Host restores run
 //   on a dedicated restore stream so they overlap write-through traffic and compute.
 
+// A snapshot inside the first block hangs from the root, whose key carries no block extra, so the
+// adapter key cannot tell its prompts apart: only prompts without adapter scales keep or resume
+// from one.
+inline bool root_snapshot_allowed(const std::array<std::uint64_t, 2>& lora_key,
+                           std::uint32_t anchor_blocks) noexcept {
+    return anchor_blocks != 0 || lora_key == std::array<std::uint64_t, 2>{};
+}
+
 struct HybridBlockPages {
     LogicalKVPageHandle text;
     std::optional<LogicalKVPageHandle> backend;

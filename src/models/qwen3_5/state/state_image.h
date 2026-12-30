@@ -241,6 +241,10 @@ public:
     // (SealedKVEdges without its slots and taps).
     [[nodiscard]] SealedKVEdges sealed_edges(std::uint32_t layer, std::size_t share) const;
 
+    [[nodiscard]] std::span<const StateImageShard> linear_shards() const noexcept {
+        return shards_;
+    }
+
     [[nodiscard]] const StateImageHostLayout& host_layout() const noexcept { return host_layout_; }
 
     // Whether a pass writes part of the state in place: it reads and writes the DFlash local state
