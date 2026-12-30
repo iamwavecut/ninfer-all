@@ -549,7 +549,8 @@ void App::modelDetails(const Json& model) {
         const auto font = textWidth(name, 18, true) > span - 312 ? 15.f : 18.f;
         const bool twoLines = catalogTitle(*this, name, left + 52, y + 15, span - 312, font);
         scene.text(left + 52, y + (twoLines ? 57 : 48), span - 304,
-                   utf8(path("models") / root.file.parent_path()), p.muted, 13);
+                   fitPath(utf8(path("models") / root.file.parent_path()), span - 308, 13), p.muted,
+                   13);
         scene.endText(right - 240, right - 18, y + 14, t("Всего") + "   " + amount(total), p.text,
                       13, true);
         if (!task.valid())
@@ -594,8 +595,11 @@ void App::modelDetails(const Json& model) {
                        : kind == "model" ? CUI_ICON_BOX
                                          : CUI_ICON_LAYERS,
                        on ? p.link : p.muted, 20);
-            scene.text(left + 52, y + 13, span - 330, label + "   ·   " + description, p.text, 14,
-                       true);
+            const auto prefix = label + "   ·   ";
+            const auto room   = span - 334 - textWidth(prefix, 14, true);
+            auto display      = kind == "model" ? fitPath(description, room, 14, true)
+                                                : fit(description, room, 14, true);
+            scene.text(left + 52, y + 13, span - 330, prefix + display, p.text, 14, true);
             string hint = shared ? t("Общий файл") + "   ·   " + t("Совместимых моделей") + " " +
                                        number(node.owners.size())
                                  : t("В папке модели");
@@ -665,7 +669,8 @@ void App::modelDetails(const Json& model) {
         if (expanded) {
             if (visible(38)) {
                 scene.icon(left + 19, y + 8, CUI_ICON_FOLDER_OPEN, p.link, 16);
-                scene.text(left + 52, y + 8, span - 70, utf8(path("models") / node.file), p.link,
+                scene.text(left + 52, y + 8, span - 70,
+                           fitPath(utf8(path("models") / node.file), span - 74, 13, true), p.link,
                            13, true);
             }
             y += 35;

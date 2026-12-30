@@ -28,6 +28,62 @@ size_t character(const string& text, int offset) {
 }
 } // namespace
 
+// Reserve most of the available space for the filename or final folder.
+// Never split a grapheme, even when a single path component is too wide.
+string fitPath(const string& path, float width, float size, bool bold) {
+    auto fits = [&](const string& text) { return textWidth(text, size, bold) <= width; };
+    if (path.empty() || fits(path)) return path;
+    if (!fits("…")) return {};
+    const auto stops = boundaries(path);
+    const auto count = stops.size() - 1;
+    auto join        = [&](size_t head, size_t tail) {
+        return path.substr(0, stops[head]) + "…" + path.substr(stops[tail]);
+    };
+    size_t keep = 0, upper = count;
+    while (keep + 1 < upper) {
+        const auto n = (keep + upper) / 2;
+        if (fits(join(n / 3, count - (n - n / 3))))
+            keep = n;
+        else
+            upper = n;
+    }
+    const auto head = keep / 3, tail = count - (keep - head);
+    // Prefer a complete directory on either side of the ellipsis.
+    auto separator = [&](size_t i) { return path[stops[i]] == '/' || path[stops[i]] == '\\'; };
+    auto left = head, right = tail;
+    while (left && !separator(left - 1)) --left;
+    if (left * 2 < head) left = head;
+    // Snapping the prefix to a directory can free enough space for
+    // the whole parent of the last component.
+    auto parent = tail;
+    while (parent > left && parent < count && !separator(parent)) --parent;
+    while (right < count && !separator(right)) ++right;
+    const bool last = right + 1 >= count;
+    if (parent > left && parent < count) {
+        auto expanded = join(left, parent);
+        if (fits(expanded)) return expanded;
+        // A wide filename has priority over the middle directories.
+        if (last) {
+            size_t prefix = 0, end = left;
+            while (prefix + 1 < end) {
+                const auto n = (prefix + end) / 2;
+                if (fits(join(n, parent)))
+                    prefix = n;
+                else
+                    end = n;
+            }
+            if (prefix) {
+                auto i = prefix;
+                while (i && !separator(i - 1)) --i;
+                return join(i > 1 ? i : prefix, parent);
+            }
+        }
+    }
+    if (last) right = tail;
+    auto result = join(left, right);
+    return fits(result) ? result : join(head, tail);
+}
+
 void TextField::reset(string value, bool select, bool hidden) {
     stops = boundaries(value);
     state = {std::move(value), select ? 0 : count(), count()};

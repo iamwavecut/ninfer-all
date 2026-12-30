@@ -1290,7 +1290,7 @@ void App::manage() {
     }
     y += 96 + extra;
     auto location = [&](const char* glyph, string title, string detail, string action, Action click,
-                        string label = {}) {
+                        string label = {}, bool folder = false) {
         const auto buttonWidth = textWidth(action, 13, true) + 20;
         CheckTitle row{title, label, width - buttonWidth - 100, 14, width - checkActionWidth - 50};
         const auto h = 62 + row.extra;
@@ -1299,7 +1299,9 @@ void App::manage() {
             scene.box(left, y, width, h - 1, over ? p.tint : p.panel, 6);
             scene.icon(left + 18, y + h / 2 - 9, glyph, p.link, 17);
             row.draw(*this, left + 50, y + (detail.empty() ? 22 : 10));
-            scene.text(left + 50, y + h - 29, row.width, fit(detail, row.width, 13), p.muted, 13);
+            scene.text(left + 50, y + h - 29, row.width,
+                       folder ? fitPath(detail, row.width - 4, 13) : fit(detail, row.width, 13),
+                       p.muted, 13);
             scene.endText(right - 46 - buttonWidth, right - 46, y + h / 2 - 9, action, p.link, 13,
                           true);
             scene.icon(right - 32, y + h / 2 - 8, CUI_ICON_CHEVRON_RIGHT, p.link, 15);
@@ -1307,8 +1309,9 @@ void App::manage() {
         }
         y += h;
     };
-    location(CUI_ICON_FOLDER_OPEN, t("Папка сервера"), utf8(state.server),
-             t("Подключить из папки…"), [this] { choose(1); });
+    location(
+        CUI_ICON_FOLDER_OPEN, t("Папка сервера"), utf8(state.server), t("Подключить из папки…"),
+        [this] { choose(1); }, {}, true);
     heading("Проверка версий");
     launcherPanel();
     auto stamp = t("Модели") + " · " + number(catalog.newest.size()) + "   ·   SHA-256 " +

@@ -970,8 +970,16 @@ void App::settings(float trim) {
     y += 34;
     separator();
     label("Папка сервера");
+    if (!state.server.empty()) {
+        auto copy = t("Скопировать путь");
+        auto span = textWidth(copy, 13, true) + 18;
+        button(
+            right - span, y - 5, span, copy, [this] { copyText(utf8(state.server)); }, false, true,
+            26);
+    }
     y += 24;
-    auto folder = state.server.empty() ? t("Сервер не настроен") : utf8(state.server);
+    auto folder =
+        state.server.empty() ? t("Сервер не настроен") : fitPath(utf8(state.server), width - 4, 13);
     scene.text(left, y, width, folder, p.muted, 13);
     y += 26;
     glyphButton(left, y, 237, CUI_ICON_FOLDER_OPEN, t("Подключить из папки…"),

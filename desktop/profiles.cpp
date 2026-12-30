@@ -119,8 +119,8 @@ void App::importHeader(float pos) {
     const auto title   = profileTitle(review.profile);
     const auto profile = t("Профиль") + " · " + title;
     const auto space   = (right - left) / 2;
-    scene.text(left, pos + 54, space - 8, fit(utf8(review.file.filename()), space - 12, 14, true),
-               p.text, 14, true);
+    scene.text(left, pos + 54, space - 8,
+               fitPath(utf8(review.file.filename()), space - 12, 14, true), p.text, 14, true);
     scene.endText(left + space, right, pos + 54, fit(profile, space - 8, 14, true), p.muted, 14,
                   true);
     if (!review.before || !review.after) return;
@@ -513,7 +513,8 @@ void App::profiles(const Display* display) {
         scene.icon(x + 23, row + 19, CUI_ICON_FILE_TEXT, current ? p.link : p.muted, 17);
         scene.text(x + 50, row + 9, width - 106, fit(item.title, width - 106, 14, true), p.text, 14,
                    true);
-        scene.text(x + 50, row + 31, width - 106, fit(item.model, width - 106, 12), p.muted, 12);
+        scene.text(x + 50, row + 31, width - 106, fitPath(item.model, width - 110, 12), p.muted,
+                   12);
         if (current) scene.icon(edge - 45, row + 19, CUI_ICON_CHECK, p.link, 17);
         hit(
             x + 12, row, width - 28, rowHeight, [this, key = item.key] { selectProfile(key); },

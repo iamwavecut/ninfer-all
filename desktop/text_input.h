@@ -8,6 +8,8 @@ class Display;
 struct Palette;
 struct Scene;
 
+std::string fitPath(const std::string& path, float width, float size, bool bold = false);
+
 // A single logical line. All selection and scroll offsets count extended
 // grapheme clusters. The server and clipboard keep the original UTF-8 bytes.
 class TextField {

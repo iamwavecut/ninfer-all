@@ -224,9 +224,14 @@ void App::launchModel() {
         if (expert && !list.empty())
             hint = managed ? t(stored(base) ? "На диске" : "Файл отсутствует") + "   ·   " + list
                            : list;
-        scene.text(left + 53, y + 12, width - 98, fit(name, width - 100, 16, true), p.text, 16,
-                   true);
-        scene.text(left + 53, y + 37, width - 98, fit(hint, width - 100, 13), p.muted, 13);
+        const bool local    = !empty && !managed;
+        const bool pathHint = local && preview.modelSource.empty() && (!expert || list.empty());
+        scene.text(left + 53, y + 12, width - 98,
+                   local ? fitPath(name, width - 102, 16, true) : fit(name, width - 100, 16, true),
+                   p.text, 16, true);
+        scene.text(left + 53, y + 37, width - 98,
+                   pathHint ? fitPath(hint, width - 102, 13) : fit(hint, width - 100, 13), p.muted,
+                   13);
         scene.icon(left + width - 31, y + 26, CUI_ICON_CHEVRON_DOWN, p.link, 16);
         hit(left, y, width, 68, [this, anchor = y + 72] { modelMenu(anchor); }, "launch-model");
         glyphButton(
@@ -284,11 +289,10 @@ void App::launchModel() {
             float offset = std::min(span * .45f, textWidth(title, 13, true) + 22);
             scene.text(left + 44, y + 10, offset, fit(title, offset - 6, 13, true), color, 13,
                        true);
-            scene.text(
-                left + 44 + offset, y + 10, span - offset - 93,
-                fit(previewFailed ? t("Проверьте файл настроек") : utf8(state.draft.directory),
-                    span - offset - 96, 13),
-                previewFailed ? p.warning : p.muted, 13);
+            scene.text(left + 44 + offset, y + 10, span - offset - 93,
+                       previewFailed ? fit(t("Проверьте файл настроек"), span - offset - 96, 13)
+                                     : fitPath(utf8(state.draft.directory), span - offset - 97, 13),
+                       previewFailed ? p.warning : p.muted, 13);
             scene.icon(right - 32, y + 11, CUI_ICON_CHEVRON_RIGHT, p.link, 16);
             hit(left, y, span, 38, [this] { nav(9); }, "open-layers");
         }
@@ -555,7 +559,7 @@ void App::layers() {
         scene.box(left, y, span, 62, p.panel, 8);
         scene.icon(left + 16, y + 20, CUI_ICON_FOLDER_OPEN, p.link, 20);
         scene.text(left + 50, y + 10, span - 255, t("Рабочая папка"), p.text, 14, true);
-        scene.text(left + 50, y + 33, span - 255, fit(utf8(dir), span - 256, 13), p.muted, 13);
+        scene.text(left + 50, y + 33, span - 255, fitPath(utf8(dir), span - 259, 13), p.muted, 13);
         glyphButton(right - 188, y + 14, 175, CUI_ICON_FOLDER, t("Сменить папку"),
                     [this] { choose(7); });
         hit(left, y, span - 195, 62, [this] { choose(7); }, "working-directory");
@@ -581,11 +585,11 @@ void App::layers() {
             scene.box(left, y, span, 55, hover(left, y, span, 55) ? p.raised : p.panel, 7);
             scene.text(left + 17, y + 18, 36, number(i + 1), p.link, 15, true);
             scene.text(left + 53, y + 8, span - 113,
-                       fit(sourceName(files[i]), span - 113, 14, true), p.text, 14, true);
-            scene.text(
-                left + 53, y + 29, span - 113,
-                fit(available ? utf8(file.parent_path()) : t("Файл отсутствует"), span - 113, 12),
-                available ? p.muted : p.warning, 12);
+                       fitPath(sourceName(files[i]), span - 117, 14, true), p.text, 14, true);
+            scene.text(left + 53, y + 29, span - 113,
+                       available ? fitPath(utf8(file.parent_path()), span - 117, 12)
+                                 : fit(t("Файл отсутствует"), span - 113, 12),
+                       available ? p.muted : p.warning, 12);
             scene.icon(right - 40, y + 17, CUI_ICON_ELLIPSIS, p.link, 20);
             hit(
                 left, y, span, 55, [this, i, anchor = y + 43] { editLayer(i, anchor); },

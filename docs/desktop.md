@@ -110,6 +110,10 @@ launcher keeps the current selection.
 
 ### Move the server to another disk
 
+In **Settings**, check **Server folder** before you move the server.
+An ellipsis in a long path hides the middle of the path.
+Select **Copy path** to copy the full path of the current server folder.
+
 1. Open **Settings**. Select **Move server**.
 2. Select an empty folder outside the current server folder. You can also enter a new path.
 3. Compare **Space needed** with **Available**. The estimate includes the files in the server package.
