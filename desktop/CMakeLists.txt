@@ -197,6 +197,8 @@ if(BUILD_TESTING)
   target_link_libraries(desktop_test PRIVATE desktop_core)
   target_compile_definitions(desktop_test PRIVATE CATALOG_FILE="${CMAKE_CURRENT_SOURCE_DIR}/../catalog/models.json")
   add_test(NAME launcher COMMAND desktop_test)
+  add_test(NAME desktop_help COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_help.py"
+                                      "$<TARGET_FILE:ninfer-desktop>")
   add_test(NAME model_limits COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/test_models.py"
                                       "$<TARGET_FILE:desktop_test>")
 endif()

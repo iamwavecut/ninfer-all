@@ -56,7 +56,7 @@ void App::modelMenu(float anchor) {
             catalogTab = 0;
             nav(2);
         } else
-            prompt(t("Файл модели"), state.draft.model, t("Выбрать модель"),
+            prompt("Файл модели", state.draft.model, "Выбрать модель",
                    [this] { changeModel(field.text()); });
     });
 }

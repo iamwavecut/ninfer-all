@@ -276,9 +276,9 @@ void App::addressList(const Args& a) {
         const auto searchWidth = span - 504;
         scene.box(left, y, searchWidth, 35, p.well, 7);
         scene.icon(left + 11, y + 9, CUI_ICON_SEARCH, p.muted, 16);
-        auto placeholder = t("Метод, путь или название API");
+        const char* placeholder = "Метод, путь или название API";
         scene.text(left + 37, y + 9, searchWidth - 70,
-                   fit(query.empty() ? placeholder : query, searchWidth - 72, 13),
+                   fit(query.empty() ? t(placeholder) : query, searchWidth - 72, 13),
                    query.empty() ? p.muted : p.text, 13);
         hit(
             left, y, searchWidth - (query.empty() ? 0 : 32), 35,
@@ -392,7 +392,7 @@ void App::addressList(const Args& a) {
                         auto title = url.find("{slot}") != string::npos       ? "ID слота"
                                      : url.find("{response}") != string::npos ? "ID ответа"
                                                                               : "ID модели";
-                        prompt(t(title), "", t("Копировать URL"), [this, url] {
+                        prompt(title, "", "Копировать URL", [this, url] {
                             auto text = routeUrl(url, field.text());
                             require(!text.empty(), t("Введите корректный ID"));
                             copyText(text);

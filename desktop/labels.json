@@ -341,14 +341,104 @@
     "用空格分隔两个层号，例如 2 8。范围包含两端的层，适用于所有向量。",
     "例のように空白で区切って入力します「2 8」。両端の層を含み、すべてのベクトルに適用されます。"
   ],
-  "Справка сервера на английском": [
-    "Original server reference",
-    "Serverhilfe auf Englisch",
-    "Referencia del servidor en inglés",
-    "Référence du serveur en anglais",
-    "Referência do servidor em inglês",
-    "服务器英文参考",
-    "サーバーの英語リファレンス"
+  "Оригинал на английском": [
+    "Original in English",
+    "Englisches Original",
+    "Original en inglés",
+    "Original en anglais",
+    "Original em inglês",
+    "英文原文",
+    "英語の原文"
+  ],
+  "Папка для профилей и загрузок": [
+    "Store profiles and downloads in this folder.",
+    "Profile und Downloads in diesem Ordner speichern.",
+    "Guarda los perfiles y las descargas en esta carpeta.",
+    "Enregistrer les profils et les téléchargements dans ce dossier.",
+    "Guardar os perfis e as transferências nesta pasta.",
+    "在此文件夹中保存配置和下载的文件。",
+    "このフォルダーにプロファイルとダウンロードしたファイルを保存します。"
+  ],
+  "Язык интерфейса и справки. Для языка системы укажите system.": [
+    "Set the language for the interface and help. Use system for the system language.",
+    "Sprache für Oberfläche und Hilfe festlegen. Mit system die Systemsprache verwenden.",
+    "Elige el idioma de la interfaz y la ayuda. Usa system para el idioma del sistema.",
+    "Choisir la langue de l’interface et de l’aide. Utiliser system pour la langue du système.",
+    "Escolher o idioma da interface e da ajuda. Usar system para o idioma do sistema.",
+    "设置界面和帮助的语言。选择 system 可使用系统语言。",
+    "画面とヘルプの言語を設定します。システムの言語を使うには system を指定します。"
+  ],
+  "Тема окна. Для темы системы укажите system.": [
+    "Set the window theme. Use system for the system theme.",
+    "Fensterdesign festlegen. Mit system das Systemdesign verwenden.",
+    "Elige el tema de la ventana. Usa system para el tema del sistema.",
+    "Choisir le thème de la fenêtre. Utiliser system pour le thème du système.",
+    "Escolher o tema da janela. Usar system para o tema do sistema.",
+    "设置窗口主题。选择 system 可使用系统主题。",
+    "ウィンドウのテーマを設定します。システムのテーマを使うには system を指定します。"
+  ],
+  "Проверить окно, сохранить снимки в указанной папке и выйти.": [
+    "Test the window. Save screenshots in this folder. Then exit.",
+    "Fenster testen, Bildschirmfotos in diesem Ordner speichern und beenden.",
+    "Prueba la ventana, guarda las capturas en esta carpeta y cierra la aplicación.",
+    "Tester la fenêtre, enregistrer les captures dans ce dossier et quitter.",
+    "Testar a janela, guardar as capturas nesta pasta e sair.",
+    "测试窗口，将截图保存到此文件夹，然后退出。",
+    "ウィンドウをテストし、指定したフォルダーにスクリーンショットを保存して終了します。"
+  ],
+  "Использовать программную отрисовку для диагностики.": [
+    "Use software rendering for diagnostics.",
+    "Für die Diagnose die Softwaredarstellung verwenden.",
+    "Usa la renderización por software para el diagnóstico.",
+    "Utiliser le rendu logiciel pour le diagnostic.",
+    "Usar a renderização por software para o diagnóstico.",
+    "使用软件渲染进行诊断。",
+    "診断にソフトウェアレンダリングを使用します。"
+  ],
+  "Показать версию приложения и выйти.": [
+    "Show the application version and exit.",
+    "Anwendungsversion anzeigen und beenden.",
+    "Muestra la versión de la aplicación y sale.",
+    "Afficher la version de l’application et quitter.",
+    "Mostrar a versão da aplicação e sair.",
+    "显示应用版本并退出。",
+    "アプリのバージョンを表示して終了します。"
+  ],
+  "Показать эту справку и выйти.": [
+    "Show this help and exit.",
+    "Diese Hilfe anzeigen und beenden.",
+    "Muestra esta ayuda y sale.",
+    "Afficher cette aide et quitter.",
+    "Mostrar esta ajuda e sair.",
+    "显示此帮助并退出。",
+    "このヘルプを表示して終了します。"
+  ],
+  "Неизвестный параметр или пропущено значение": [
+    "Unknown option or missing value",
+    "Unbekannte Option oder fehlender Wert",
+    "Opción desconocida o valor ausente",
+    "Option inconnue ou valeur manquante",
+    "Opção desconhecida ou valor em falta",
+    "选项未知或缺少参数值",
+    "不明なオプションか値がありません"
+  ],
+  "Не удалось открыть графическую сессию.": [
+    "Cannot start a graphical session.",
+    "Die grafische Sitzung kann nicht gestartet werden.",
+    "No se pudo iniciar una sesión gráfica.",
+    "Impossible de démarrer une session graphique.",
+    "Não foi possível iniciar uma sessão gráfica.",
+    "无法启动图形会话。",
+    "グラフィカルセッションを開始できませんでした。"
+  ],
+  "Не удалось создать окно приложения.": [
+    "Cannot create the application window.",
+    "Das Anwendungsfenster kann nicht erstellt werden.",
+    "No se pudo crear la ventana de la aplicación.",
+    "Impossible de créer la fenêtre de l’application.",
+    "Não foi possível criar a janela da aplicação.",
+    "无法创建应用窗口。",
+    "アプリのウィンドウを作成できませんでした。"
   ],
   "К описанию параметра": [
     "Back to option details",

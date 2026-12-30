@@ -386,14 +386,14 @@ void Job::assemble(const std::vector<Part>& inputs, const fs::path& dest) {
 }
 
 static fs::path partialFile(const fs::path& folder, const string& hash) {
-    require(hash.size() == 64 && hash.find_first_not_of("0123456789abcdef") == string::npos,
-            "Invalid digest");
+    if (hash.size() != 64 || hash.find_first_not_of("0123456789abcdef") != string::npos)
+        throw TransferError(TransferError::Metadata, "Invalid digest");
     return folder / (".ninfer-" + hash + ".part");
 }
 
 static uint64_t downloaded(const fs::path& folder, const string& hash, uint64_t size) {
     const auto temp = partialFile(folder, hash);
-    require(!fs::is_symlink(temp), "Invalid partial file");
+    if (fs::is_symlink(temp)) throw TransferError(TransferError::LocalFile, "Invalid partial file");
     auto prior = fs::exists(temp) ? fs::file_size(temp) : 0;
     return prior <= size ? prior : 0;
 }

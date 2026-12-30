@@ -313,8 +313,10 @@ only the source.
 Every option has a summary and a guide in all eight interface languages.
 Related settings share a guide that explains how they interact.
 For **GPU profile**, compare the four modes here or in **Diagnostics**.
-Select **Original server reference** to read the full English text.
-Close the guide or select the return button to leave the English reference.
+Select **Original in English** to read the full server reference.
+Select **Back to option details** to return to the translated guide.
+If the interface language changes, the open guide uses the new language.
+The editor also updates the labels and keeps the text that you entered.
 All of this information is available offline.
 In the editor, select **Documentation** to open the same page.
 Press Escape to return to your field without losing your edit.
@@ -814,8 +816,11 @@ An interruption before replacement can leave a staged download. An interruption
 after a server move can leave the original copy. This procedure covers a
 launcher process exit. It does not guarantee recovery after power loss.
 
-Run `ninfer-desktop --help` for diagnostic switches. Use a separate directory
-for window captures, for example
+Run `ninfer-desktop --help` for diagnostic options in the interface language.
+The launcher uses the system language if it has no saved language or cannot read the settings.
+Use `ninfer-desktop --language ru --help` to request Russian for this command.
+The command does not open a window or change saved settings.
+Use a separate directory for window captures, for example
 `ninfer-desktop --data-dir build/ui-test --capture build/shots --language en --theme dark`.
 The capture checks rendering during resize, scroll motion, the option menu and draft
 retention across a switch to software drawing. It does not start inference.
