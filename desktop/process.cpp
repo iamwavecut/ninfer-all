@@ -372,16 +372,21 @@ void file_io(unsigned op, const fs::path& file, const string& target) {
 }
 
 void extract_archive(const fs::path& archive, const fs::path& stage,
-                     const std::function<void(const string&)>& record) {
+                     const std::function<void(const string&)>& record,
+                     const std::function<bool(size_t)>& advance) {
     // Keep exceptions on this side of the Rust callback boundary.
     struct Tracker {
         const std::function<void(const string&)>& record;
+        const std::function<bool(size_t)>& advance;
         std::exception_ptr failure;
-    } tracker{record, {}};
+    } tracker{record, advance, {}};
 
     auto track = [](void* opaque, const uint8_t* bytes, size_t count) {
         auto& self = *static_cast<Tracker*>(opaque);
         try {
+            // Progress never replaces a path notification, including the
+            // closing notification for a cancelled write.
+            if (!bytes) return !self.advance || self.advance(count);
             self.record(string(reinterpret_cast<const char*>(bytes), count));
             return true;
         } catch (...) {

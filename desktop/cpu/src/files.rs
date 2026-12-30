@@ -282,9 +282,14 @@ pub unsafe extern "C" fn desktop_io(
                 }
                 Ok(())
             }
-            2 => crate::archive::unpack(a, b, |name| unsafe {
-                writer(user, name.as_ptr(), name.len())
-            }),
+            // During extraction a non-null pointer carries a staged path.
+            // A null pointer reports the number of uncompressed bytes written.
+            2 => crate::archive::unpack(
+                a,
+                b,
+                |name| unsafe { writer(user, name.as_ptr(), name.len()) },
+                |count| unsafe { writer(user, std::ptr::null(), count) },
+            ),
             7 => crate::launcher::unpack(a, b),
             3 => {
                 use std::io::ErrorKind;

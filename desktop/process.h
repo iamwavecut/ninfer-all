@@ -107,7 +107,7 @@ struct Job {
     // Network bytes count the complete bundle. A local pass has its own
     // denominator and must never credit the same download twice.
     struct Progress {
-        enum Phase { Transfer, Verify, Copy, Assemble } phase;
+        enum Phase { Transfer, Verify, Copy, Assemble, Extract } phase;
 
         uint64_t done, size;
 
@@ -138,7 +138,8 @@ private:
 
 void file_io(unsigned operation, const fs::path& input, const string& target);
 void extract_archive(const fs::path& archive, const fs::path& stage,
-                     const std::function<void(const string&)>& record);
+                     const std::function<void(const string&)>& record,
+                     const std::function<bool(size_t)>& advance = {});
 // Completed members stay alongside partial downloads until the set is ready.
 uint64_t reserveArchive(uint64_t& available, const fs::path& folder, const string& hash,
                         uint64_t size);

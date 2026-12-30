@@ -110,13 +110,15 @@ fs::path ServerPackage::fetch(const fs::path& stage, Job& job) const {
 }
 
 namespace {
-fs::path unpack(const fs::path& archive, StagedFiles& files) {
+fs::path unpack(const fs::path& archive, StagedFiles& files, Job& job) {
     auto stage = archive.parent_path();
     auto name  = utf8(archive.filename());
     const string suffix = name.ends_with(".7z") ? ".7z" : ".tar.zst";
     if (!name.ends_with(suffix))
         throw TransferError(TransferError::Archive, "Unexpected archive type");
-    files.extractPackage(archive);
+    // A streaming tar archive has no total uncompressed size in its header.
+    Job::Step step(job, Job::Progress::Extract, 0);
+    files.extractPackage(archive, [&](size_t count) { return step.advance(count); });
     auto root = stage / path(name.substr(0, name.size() - string(suffix).size()));
     if (!fs::is_regular_file(executable(root)) || !fs::is_directory(root / "help") ||
         !fs::is_directory(root / "backends"))
@@ -945,14 +947,14 @@ void App::prepareRuntime(const fs::path& archive, const fs::path& target, string
                prepared.reset();
                try {
                    run(
-                       {"Установка сервера", {}},
+                       {"Установка сервера", tag},
                        [this, old, archive, stage, update, snapshot] {
                            job.staging = stage;
                            workFiles   = snapshot;
                            try {
                                if (update) verify_package(old, PackageSource::Installed, &job);
                                if (job.cancel) throw std::runtime_error("Cancelled");
-                               auto root = unpack(archive, workFiles);
+                               auto root = unpack(archive, workFiles, job);
                                verify_package(root, PackageSource::Download, &job);
                                return root;
                            } catch (...) {
@@ -968,6 +970,7 @@ void App::prepareRuntime(const fs::path& archive, const fs::path& target, string
                            workFiles.check(job.staging);
                            activate(result, target, resume, name);
                        });
+                   notice.clear();
                    installing  = true;
                    interrupted = std::move(restore);
                } catch (...) {
