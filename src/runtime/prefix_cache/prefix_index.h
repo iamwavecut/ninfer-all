@@ -372,6 +372,12 @@ public:
                           SnapshotKind kind, std::uint32_t hits, bool branch_point,
                           bool periodic);
 
+    // A live import pins its shared path and any snapshots it already holds while making
+    // room for the rest. No unrelated active branch or transfer can be reclaimed.
+    [[nodiscard]] bool reserve_import(std::uint32_t blocks, std::uint32_t snapshots,
+                                      std::uint32_t tails);
+    void erase_snapshot(SnapshotRef snapshot);
+
     // ---- views
     // ------------------------------------------------------------------------------------
     [[nodiscard]] bool valid(NodeRef node) const noexcept;
@@ -490,6 +496,8 @@ private:
     void dead_remove(std::uint32_t node);
     void dead_append(std::uint32_t node);
 
+    [[nodiscard]] bool make_host_room(std::uint32_t count, std::uint32_t protect_snapshot,
+                                      std::uint32_t keep_snapshot, double claim);
     [[nodiscard]] bool take_free_slabs(std::uint32_t count, std::vector<std::uint32_t>& out);
     // Evicts dead KV, superseded snapshots, then retained snapshots in GDSF order until `count`
     // slabs are free, but neither protected snapshot and no retained snapshot with a priority

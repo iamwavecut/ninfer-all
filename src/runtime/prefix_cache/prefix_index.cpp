@@ -752,6 +752,12 @@ bool PrefixCacheIndex::allocate_slabs(std::uint32_t count, std::vector<std::uint
                                       std::uint32_t protect_snapshot, std::uint32_t keep_snapshot,
                                       double claim) {
     out.clear();
+    return make_host_room(count, protect_snapshot, keep_snapshot, claim) &&
+           take_free_slabs(count, out);
+}
+
+bool PrefixCacheIndex::make_host_room(std::uint32_t count, std::uint32_t protect_snapshot,
+                                      std::uint32_t keep_snapshot, double claim) {
     if (count > config_.host_slabs) { return false; }
     while (free_slabs_.size() < count) {
         if (dead_head_ != kNoId) {
@@ -800,12 +806,21 @@ bool PrefixCacheIndex::allocate_slabs(std::uint32_t count, std::vector<std::uint
         }
         ++counters_.host_snapshot_evictions;
     }
-    for (std::uint32_t taken = 0; taken < count; ++taken) {
-        std::pop_heap(free_slabs_.begin(), free_slabs_.end(), std::greater<>{});
-        out.push_back(free_slabs_.back());
-        free_slabs_.pop_back();
-    }
     return true;
+}
+
+bool PrefixCacheIndex::reserve_import(std::uint32_t blocks, std::uint32_t snapshots,
+                                      std::uint32_t tails) {
+    const auto slabs = std::uint64_t{snapshots} * config_.image_slabs + blocks + tails;
+    return slabs <= config_.host_slabs &&
+           make_host_room(static_cast<std::uint32_t>(slabs), kNoId, kNoId,
+                          std::numeric_limits<double>::infinity()) &&
+           free_nodes_.size() >= blocks && free_snapshots_.size() >= snapshots;
+}
+
+void PrefixCacheIndex::erase_snapshot(SnapshotRef ref) {
+    if (require(ref).pins != 0) { invariant("erasing a pinned session snapshot"); }
+    remove_snapshot(ref.index);
 }
 
 std::optional<std::uint32_t> PrefixCacheIndex::begin_host_fill(NodeRef ref, SnapshotRef keep,
@@ -1538,8 +1553,9 @@ std::optional<RestoredBlock> PrefixCacheIndex::restore_host_block(NodeRef parent
         throw std::invalid_argument("prefix cache restore requires a Host tier and a full block");
     }
     const std::uint32_t parent_index = parent.valid() ? parent.index : kNoId;
-    if (parent.valid() && require(parent).host != CopyState::Resident) {
-        invariant("prefix cache restored block has no Host-resident parent");
+    if (parent.valid() && require(parent).host != CopyState::Resident &&
+        nodes_[parent.index].device != CopyState::Resident) {
+        invariant("prefix cache restored block has no resident parent");
     }
     if (find_child(parent, lookup_hash, tokens, extra)) { return std::nullopt; }
     std::vector<std::uint32_t> slab;
@@ -1582,7 +1598,8 @@ PrefixCacheIndex::restore_host_snapshot(NodeRef anchor, std::uint32_t frontier,
     const std::uint32_t anchor_index = anchor.valid() ? anchor.index : kNoId;
     const std::uint32_t base = anchor.valid() ? (require(anchor).depth + 1U) * kBlockTokens : 0U;
     if (frontier == 0 || frontier != base + static_cast<std::uint32_t>(tail.size()) ||
-        (anchor.valid() && nodes_[anchor_index].host != CopyState::Resident)) {
+        (anchor.valid() && nodes_[anchor_index].host != CopyState::Resident &&
+         nodes_[anchor_index].device != CopyState::Resident)) {
         throw std::invalid_argument("prefix cache restored snapshot does not match its anchor");
     }
     std::vector<std::uint32_t>& anchored =

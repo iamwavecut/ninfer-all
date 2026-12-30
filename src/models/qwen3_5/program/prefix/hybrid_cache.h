@@ -121,6 +121,7 @@ public:
     [[nodiscard]] bool host_tier() const noexcept { return !host_chunks_.empty(); }
 
     [[nodiscard]] const HybridHostLayout& host_layout() const noexcept { return host_layout_; }
+    [[nodiscard]] std::byte* slab(std::uint32_t id) const noexcept;
 
     // Replaces the admission/eviction machine model (the Engine's calibrated context costs).
     void set_cost(const runtime::prefix_cache::CacheCostModel& cost);
@@ -319,7 +320,6 @@ private:
                 std::uint32_t backend_columns);
     void release(const HybridBlockPages& pages) noexcept;
     void adopt_destination(const HybridBlockPages& pages, std::uint32_t columns);
-    [[nodiscard]] std::byte* slab(std::uint32_t id) const noexcept;
     void add_copies(PageCopies& copies, const HybridBlockPages& pages, std::uint32_t slab_id);
     void enqueue_to_host(const PageCopies& copies, cudaStream_t stream) const;
     void enqueue_from_host(const PageCopies& copies, cudaStream_t stream) const;

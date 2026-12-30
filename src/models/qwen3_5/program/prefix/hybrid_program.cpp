@@ -200,7 +200,10 @@ HybridCachePersistence ProgramImpl::attach_hybrid_cache_file(const std::filesyst
                                                              std::string fingerprint,
                                                              const StartupObserver& observer) {
     if (!hybrid_) { return {.message = "the hybrid prefix cache is not enabled"}; }
-    if (path.empty()) { throw std::invalid_argument("hybrid prefix cache file path is empty"); }
+    if (path.empty()) {
+        hybrid_fingerprint_ = std::move(fingerprint);
+        return {};
+    }
     HybridCachePersistence loaded = public_result(hybrid_->load(path, fingerprint, observer));
     hybrid_file_                  = path;
     hybrid_fingerprint_           = std::move(fingerprint);
@@ -1873,7 +1876,8 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
             if (endpoint && request.publish_continuation && kv_releasable && backend_caught_up &&
                 frontier != 0 && !pc::inside_exclusion(frontier, lane_state.exclusions) &&
                 root_snapshot_allowed(sequence.prefix_identity.lora_key(), anchor_blocks) &&
-                frontier >= lane_state.deepest_snapshot + pc::kMinimumTapSeparation &&
+                (context_cache.hybrid.session_files ||
+                 frontier >= lane_state.deepest_snapshot + pc::kMinimumTapSeparation) &&
                 frontier <= sequence.ledger.size() && lane_state.path.size() >= anchor_blocks &&
                 !sequence.state.fork_pending && sequence.state.read == sequence.state.write &&
                 state_store->role(sequence.state.write) == StateImageRole::ActiveMutable) {

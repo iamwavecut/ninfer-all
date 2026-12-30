@@ -772,6 +772,17 @@ SlotState Program::hybrid_slot_state(std::uint32_t lane) const {
     return impl_->hybrid_slot_state(lane);
 }
 
+SessionSnapshot Program::save_branch(std::uint32_t lane, std::string_view binding) {
+    return impl_->save_branch(lane, binding);
+}
+
+SlotState Program::restore_branch(std::uint32_t lane, std::span<const std::uint8_t> bytes,
+                                  std::string_view binding) {
+    return impl_->restore_branch(lane, bytes, binding);
+}
+
+void Program::erase_branch(std::uint32_t lane) { impl_->erase_branch(lane); }
+
 HybridPrefixCacheStats Program::hybrid_stats() const noexcept { return impl_->hybrid_stats(); }
 
 std::string Program::tensor_parallel_routes() const {

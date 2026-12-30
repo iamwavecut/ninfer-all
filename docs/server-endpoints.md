@@ -325,7 +325,7 @@ prefix reuses, including from its checkpoints. A snapshot restores only on a ser
 model artifact, weight formats, KV dtype, speculative backend, draft tokens and draft head; DFlash
 servers do not support persistence.
 
-A restore that finds the device's pages or state images held releases the least recently used
+A catalog restore that finds the device's pages or state images held releases the least recently used
 retained sessions and prefixes until its own fits, as a new request would, also while other requests
 run; it is refused only when the running requests leave too little. Files are written to a temporary
 name and renamed, and end with their length and a checksum, which restore verifies before it
@@ -340,10 +340,18 @@ reuse an earlier checkpoint without publishing one. The slot then has no retaine
 Reassigning the lane or evicting the endpoint clears the association. Reading the slot neither
 pins cache pages nor counts as a cache hit.
 
-Select `--use-original-prefix-caching` for private catalog cells or set `--slot-save-path` to
-select the catalog and enable slot files. Slot options conflict with
-`--use-alt-prefix-caching` and `--no-prefix-reuse`. The disk tier (`--disk-kv-path`) works
-independently and uses the prompt digest to identify evicted conversations.
+With `--slot-save-path`, the hybrid cache keeps endpoints even for short replies. A file
+contains the session tokens, full blocks once, and the surviving checkpoints with their
+partial pages. Save needs temporary RAM for one file image. Restore shares matching blocks
+and checkpoints, and loads only the missing pages into the host cache. Each operation can
+fail if the path and its checkpoints do not fit. Keep the same build, artifact path and
+modification time, adapters and execution settings. Erase removes the slot association and
+its exclusive checkpoints. Other branches can still reuse shared pages.
+
+Use `--use-original-prefix-caching` to read catalog files. The formats are separate.
+`--auto-save-evicted` and `--slot-save-path` with `--host-cache-mib 0` select the catalog.
+Slot files require prefix reuse. The disk tier (`--disk-kv-path`) uses the prompt digest
+to identify evicted conversations.
 
 On every family but the Qwen3.5-core models a slot is one of the Engine's `--max-concurrency`
 sequences, and its session what the sequence holds once no request runs

@@ -2730,6 +2730,16 @@ SlotSaveResult Engine::save_slot(std::uint32_t slot, const std::string& path,
             std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         return result;
     }
+    if (auto* hybrid = std::get_if<std::unique_ptr<Impl::HybridGenerationCore>>(&impl_->core)) {
+        auto record = (*hybrid)->save_branch(
+            slot, slot_model_binding(impl_->options, impl_->load), expected_digest);
+        result.bytes = write_snapshot_file(path, record.bytes);
+        result.tokens = record.tokens;
+        result.session_digest = std::move(record.session_digest);
+        result.seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        return result;
+    }
     auto snapshot = impl_->generation_core().save_slot(
         slot, slot_model_binding(impl_->options, impl_->load), expected_digest, path,
         [&] { impl_->spill_guard.claim(path); });
@@ -2764,6 +2774,15 @@ SlotRestoreResult Engine::restore_slot(std::uint32_t slot, const std::string& pa
             std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         return result;
     }
+    if (auto* hybrid = std::get_if<std::unique_ptr<Impl::HybridGenerationCore>>(&impl_->core)) {
+        auto state = (*hybrid)->restore_branch(
+            slot, snapshot.span(), slot_model_binding(impl_->options, impl_->load));
+        result.tokens = state.prompt_tokens;
+        result.session_digest = std::move(state.session_digest);
+        result.seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        return result;
+    }
     auto [tokens, digest] = impl_->generation_core().restore_slot(
         slot, snapshot.span(), slot_model_binding(impl_->options, impl_->load), path,
         [&] { impl_->spill_guard.claim(path); });
@@ -2785,6 +2804,9 @@ std::uint32_t Engine::erase_slot(std::uint32_t slot, const std::string& expected
     if (impl_->with_own_core(
             [&](auto& core) { erased = core.erase_slot(slot, expected_digest); })) {
         return erased;
+    }
+    if (auto* hybrid = std::get_if<std::unique_ptr<Impl::HybridGenerationCore>>(&impl_->core)) {
+        return (*hybrid)->erase_branch(slot, expected_digest);
     }
     return impl_->generation_core().erase_slot(
         slot, expected_digest,
