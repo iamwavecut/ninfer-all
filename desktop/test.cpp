@@ -1520,7 +1520,8 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 Strings{"GPU メモリ", "の上限"},
             "Kana did not wrap after a Latin name");
     for (const auto& [key, opt] : catalog.options) {
-        require(opt.hint.size() == 8 && !opt.help.empty(), "Missing option help for " + key);
+        require(opt.hint.size() == 8 && opt.details.size() == 8 && !opt.help.empty(),
+                "Missing option help for " + key);
         for (const auto& hint : opt.hint) {
             const auto lines = wrapText(hint, 582, 13, false, 3);
             require(!lines.empty() && lines.size() <= 2,
@@ -3329,6 +3330,32 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             click("anthropic-base");
             copied(endpoint(p.values));
             click("diag-1");
+            {
+                const auto previous = app.state.language;
+                for (string lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
+                    app.state.language = lang;
+                    app.theme();
+                    const auto title = app.t("Применить шаблон");
+                    for (const string& term : {string("Apply template"), title}) {
+                        app.query = term;
+                        app.render(1280, 864);
+                        const auto& text = app.scene.strings;
+                        require(hasTarget("POST /apply-template") &&
+                                    std::find(text.begin(), text.end(), title) != text.end(),
+                                "Cannot find localized route for " + lang);
+                    }
+                    if (lang == "ru") {
+                        app.query = "llama.cpp";
+                        shot("routes-ru");
+                        click("POST /apply-template");
+                        copied(endpoint(p.values) + "/apply-template");
+                    }
+                }
+                app.query.clear();
+                app.state.language = previous;
+                app.theme();
+                app.render(1280, 864);
+            }
             click("double-prefix");
             click("route-search");
             app.field.reset("responses");
@@ -4104,10 +4131,13 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         for (const auto& [key, option] : app.catalog.options) {
                             app.openReference(key);
                             app.render(1020, 660);
-                            const bool originalOnly = option.details.empty();
-                            require(shown(source) == !originalOnly && !app.referenceLines.empty() &&
-                                        shown(app.referenceLines.front()),
-                                    "Missing local or original help for " + key);
+                            require(
+                                shown(source) && !app.referenceOriginal &&
+                                    !app.referenceLines.empty() &&
+                                    app.referenceLines ==
+                                        wrapText(option.details.at(app.language), 684, 14, false) &&
+                                    shown(app.referenceLines.front()),
+                                "Missing localized help for " + key + " " + lang);
                             string heading;
                             for (const auto& item : app.scene.items) {
                                 if (!item.text || item.color != app.p.link || item.size != 13 ||
@@ -4120,14 +4150,15 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                             }
                             require(heading.starts_with("--" + key + "   ·   ") &&
                                         heading.find(app.t("По умолчанию")) != string::npos &&
-                                        (heading.find("   ·   English") != string::npos) ==
-                                            originalOnly,
+                                        heading.find("   ·   English") == string::npos,
                                     "Missing help heading for " + key + " " + lang + " " + heading);
                             if (key == "port")
                                 require(heading.find("8080") != string::npos &&
                                             heading.find("1–65535") != string::npos,
                                         "Port bounds or default missing");
-                            if ((key == "max-concurrency" && app.state.language == "ru") ||
+                            if (((key == "max-concurrency" || key == "ngram-table" ||
+                                  key == "draft-model" || key == "post-thinking") &&
+                                 app.state.language == "ru") ||
                                 (key == "kv-capacity" && app.state.language == "ja") ||
                                 (key == "max-pending-requests" && app.state.language == "ru")) {
                                 app.query = "--" + key;

@@ -294,16 +294,12 @@ option to use 9001. **Pinned** identifies an explicit value that matches
 the value after a reset. For secrets, paths and free text, the row shows
 only the source.
 
-The launcher includes detailed explanations in all eight languages for
-network settings, context and KV allocation, concurrent requests, input
-processing, media limits, logs, response storage, continuations, anchors,
-token budgets, protocols,
-the web interface and diagnostics. The same applies to calibration, the CUDA
-backend, graphs, GPU clocks, Windows GPU memory, LoRA, control vectors and
-prompt grafts. For **GPU profile**, compare the four modes here or in
-**Diagnostics**. Select **Original server reference** to read the server
-text in English. For other settings, that text follows the localized
-summary. You can read all of this information offline.
+Every option has a summary and a guide in all eight interface languages.
+Related settings share a guide that explains how they interact.
+For **GPU profile**, compare the four modes here or in **Diagnostics**.
+Select **Original server reference** to read the full English text.
+Close the guide or select the return button to leave the English reference.
+All of this information is available offline.
 In the editor, select **Documentation** to open the same page.
 Press Escape to return to your field without losing your edit.
 
@@ -341,9 +337,9 @@ Simplified Chinese and Japanese. To reuse an existing interface label,
 enter its Russian key from `desktop/labels.json` in place of the array.
 Use the same order in `desktop/option_values.json` for named choices,
 default descriptions, short editor hints and detailed explanations.
-In `desktop/resources.py`, use `detail_keys` to specify which options
-require a `details` entry. The generator checks the complete set of entries
-and all eight translations for each entry. In the same file,
+In `details`, separate option names with spaces to share one guide.
+Each option must occur exactly once. The generator checks the set of options
+and all eight translations. In `desktop/resources.py`,
 keep literal values separate from descriptions. The resource generator
 checks the names, named choices, default values and hints at build time.
 Supply a short explanation for each option in all eight languages. Include
@@ -555,7 +551,8 @@ You can also select local overlays, LoRAs, control vectors and grafts.
 
 Open **Diagnostics** or select **API addresses** in the status bar.
 **Clients** shows base URLs and common request URLs. Use **All routes**
-to filter by method, path or group. Select a row to copy its URL.
+to filter by method, path, title or group. You can search for the title
+or group in English or in the interface language. Select a row to copy its URL.
 For paths with a variable, enter the ID and check the preview first.
 Copying a URL sends no request and includes no credentials.
 
@@ -724,7 +721,7 @@ and executable checks before launch.
 ## Preview limits
 
 No Desktop release or publisher key ships with the preview.
-Most detailed server entries and some validation messages are in English.
+The original server reference, process logs and some validation messages can be in English.
 The server makes the final decision about model-specific limits.
 A process restart ends active requests.
 

@@ -576,7 +576,7 @@ void App::layoutReference() {
 
 void App::openReference(const string& key) {
     referenceKey      = key;
-    referenceOriginal = catalog.options.at(key).details.empty();
+    referenceOriginal = false;
     openSheet(Sheet::Reference);
     layoutReference();
 }
@@ -743,7 +743,7 @@ void App::panel() {
                 state.save();
             },
             false, true);
-    else if (reference && !catalog.options.at(referenceKey).details.empty()) {
+    else if (reference) {
         auto label =
             t(referenceOriginal ? "К описанию параметра" : "Справка сервера на английском");
         button(
@@ -753,7 +753,7 @@ void App::panel() {
                 layoutReference();
             },
             false, true);
-    } else if (!reference)
+    } else
         glyphButton(
             left, fy, 242, CUI_ICON_EXTERNAL_LINK, t("Лицензия на GitHub"),
             [] { SDL_OpenURL("https://github.com/iamwavecut/ninfer-all/blob/master/LICENSE"); },

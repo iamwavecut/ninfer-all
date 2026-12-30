@@ -4939,5 +4939,176 @@
     "Voltar ao relatório",
     "返回报告",
     "レポートに戻る"
+  ],
+  "Ответ в чате": [
+    "Chat Completions",
+    "Chatantwort",
+    "Respuesta de chat",
+    "Réponse du chat",
+    "Resposta no chat",
+    "聊天补全",
+    "チャットの回答"
+  ],
+  "Создать ответ": [
+    "Responses",
+    "Antwort erstellen",
+    "Crear respuesta",
+    "Créer une réponse",
+    "Criar resposta",
+    "创建回答",
+    "回答を作成"
+  ],
+  "Сообщения": [
+    "Messages",
+    "Nachrichten",
+    "Mensajes",
+    "Messages",
+    "Mensagens",
+    "消息",
+    "メッセージ"
+  ],
+  "Решения OpenAI": [
+    "OpenAI Decisions",
+    "OpenAI-Entscheidungen",
+    "Decisiones OpenAI",
+    "Décisions OpenAI",
+    "Decisões OpenAI",
+    "OpenAI 决策",
+    "OpenAI の判断"
+  ],
+  "Решение AnyJev": [
+    "AnyJev Decide",
+    "AnyJev-Entscheidung",
+    "Decisión AnyJev",
+    "Décision AnyJev",
+    "Decisão AnyJev",
+    "AnyJev 决策",
+    "AnyJev の判断"
+  ],
+  "Дополнение текста": [
+    "Completions",
+    "Textergänzungen",
+    "Completar texto",
+    "Compléter le texte",
+    "Completar texto",
+    "文本补全",
+    "テキスト補完"
+  ],
+  "Сжать контекст": [
+    "Compact",
+    "Kontext kürzen",
+    "Reducir contexto",
+    "Réduire le contexte",
+    "Reduzir contexto",
+    "压缩上下文",
+    "文脈を圧縮"
+  ],
+  "Отменить ответ": [
+    "Cancel",
+    "Antwort abbrechen",
+    "Cancelar respuesta",
+    "Annuler la réponse",
+    "Cancelar resposta",
+    "取消回答",
+    "回答を中止"
+  ],
+  "Ответить сейчас": [
+    "Answer now",
+    "Jetzt antworten",
+    "Responder ahora",
+    "Répondre maintenant",
+    "Responder agora",
+    "立即回答",
+    "今すぐ回答"
+  ],
+  "Статистика AnyJev": [
+    "AnyJev Stats",
+    "AnyJev-Statistik",
+    "Estadísticas AnyJev",
+    "Statistiques AnyJev",
+    "Estatísticas AnyJev",
+    "AnyJev 统计",
+    "AnyJev の統計"
+  ],
+  "Продолжить текст": [
+    "Completion",
+    "Text fortsetzen",
+    "Continuar texto",
+    "Continuer le texte",
+    "Continuar texto",
+    "续写文本",
+    "続きを生成"
+  ],
+  "Разбить на токены": [
+    "Tokenize",
+    "In Token zerlegen",
+    "Dividir en tokens",
+    "Découper en jetons",
+    "Dividir em tokens",
+    "分词",
+    "トークンに分割"
+  ],
+  "Текст из токенов": [
+    "Detokenize",
+    "Text aus Token",
+    "Tokens a texto",
+    "Jetons en texte",
+    "Tokens em texto",
+    "还原文本",
+    "テキストに戻す"
+  ],
+  "Применить шаблон": [
+    "Apply template",
+    "Vorlage anwenden",
+    "Aplicar plantilla",
+    "Appliquer le modèle",
+    "Aplicar modelo",
+    "应用模板",
+    "テンプレートを適用"
+  ],
+  "Ранжирование": [
+    "Rerank",
+    "Rangfolge",
+    "Clasificación",
+    "Classement",
+    "Classificação",
+    "重排序",
+    "再順位付け"
+  ],
+  "Ранжировать": [
+    "Reranking",
+    "Neu ordnen",
+    "Reordenar",
+    "Reclasser",
+    "Reordenar",
+    "重新排序",
+    "並べ替え"
+  ],
+  "Решения": [
+    "Decisions",
+    "Entscheidungen",
+    "Decisiones",
+    "Décisions",
+    "Decisões",
+    "决策",
+    "判断"
+  ],
+  "Веб-интерфейс": [
+    "WebUI",
+    "Weboberfläche",
+    "Interfaz web",
+    "Interface web",
+    "Interface web",
+    "网页界面",
+    "Web 画面"
+  ],
+  "Чат и ответы": [
+    "Chat & Responses",
+    "Chat & Antworten",
+    "Chat y respuestas",
+    "Chat et réponses",
+    "Chat e respostas",
+    "聊天和回答",
+    "チャットと回答"
   ]
 }

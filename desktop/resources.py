@@ -90,6 +90,13 @@ def translations(key, row):
     return row
 
 
+# Protocol and product names do not change with the interface language.
+route_names = {"OpenAI", "Anthropic", "System One", "LoRA", "Prometheus", "llama.cpp", "MCP"}
+for route in resources["routes"]:
+    for label in route[3:5]:
+        if label not in route_names:
+            translations(label, label)
+
 # The reference also describes conditional defaults in prose. An empty base
 # means that there is no literal to put in the edit field or compare to argv.
 # Only the presentation layer sees these labels.
@@ -140,16 +147,16 @@ suffix = {
 }
 if options.keys() != values["hints"].keys():
     raise ValueError(f"Check desktop option hints for {sorted(options.keys() ^ values['hints'].keys())}")
-detail_keys = {key for key, option in options.items()
-               if option[0] in {"Calibration", "Graphs and device clocks", "Network and identity",
-                                "Concurrency and prefill", "Context length and KV allocation",
-                                "Media limits", "Request logs and response storage", "Token budgets",
-                                "Web interface", "Protocol options", "Diagnostics",
-                                "Continuations and anchors"}
-               or key in {"lora", "lora-scaled", "lora-init-without-apply", "control-vector",
-                          "control-vector-scaled", "control-vector-layer-range", "graft", "default-graft"}}
-if detail_keys != values["details"].keys():
-    raise ValueError(f"Check desktop option details for {sorted(detail_keys ^ values['details'].keys())}")
+# Related settings can share a guide. Each option still has its own short hint.
+details = {}
+for group, row in values["details"].items():
+    translated = translations(group, row)
+    for key in group.split():
+        if key in details:
+            raise ValueError(f"Duplicate option details for {key}")
+        details[key] = translated
+if details.keys() != options.keys():
+    raise ValueError(f"Check desktop option details for {sorted(options.keys() ^ details.keys())}")
 for keys in (descriptions, literals, suffix):
     unknown = keys.keys() - options.keys()
     if unknown:
@@ -190,8 +197,7 @@ for key, option in options.items():
     option[2] = base
     title = translations(key, values["defaults"][label]) if label else []
     hint = translations(key, values["hints"][key])
-    detail = translations(key, values["details"][key]) if key in detail_keys else []
-    option.extend([translations(key, names[key]), choices, title, hint, detail])
+    option.extend([translations(key, names[key]), choices, title, hint, details[key]])
 payload = json.dumps(resources, ensure_ascii=False, separators=(",", ":"))
 print(f"{len(options)} server options, {len(resources['catalog']['published'])} models")
 with Path(sys.argv[1]).open("w", encoding="utf-8") as out:
