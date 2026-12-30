@@ -66,6 +66,8 @@ launcher keeps the current selection.
    are ready. For a model outside the catalog, use **Select file** or **Enter path**.
 3. Choose **Basic** for common settings or **Expert** to search the
    [startup flags](https://iamwavecut.github.io/ninfer-all/docs/server-options.html).
+   Search by the setting name in the selected language, English or Russian.
+   You can also enter a flag such as `--stats-port` or `--no-cuda-graph`.
    Select an option label to edit its value. Use Shift+Enter between repeated
    arguments. Reset an option to omit it from the command line. An explicit
    value can match the default and still override a configuration file.
@@ -253,6 +255,12 @@ and the language menu. The fonts also cover common Han characters and kana
 for profile names and paths. Other characters in file names and server
 output can require system fonts. You can change the language while the
 window is open.
+
+When you add a server option, add its name to `desktop/option_names.json`.
+Use the order Russian, English, German, Spanish, French, Portuguese,
+Simplified Chinese and Japanese. To reuse an existing interface label,
+enter its Russian key from `desktop/labels.json` in place of the array.
+The resource generator checks the option list at build time.
 
 If you change a translation, use Python 3.11 with `fonttools==4.69.1` to run
 `python3.11 desktop/fonts/subset.py`. If it reports missing characters, follow

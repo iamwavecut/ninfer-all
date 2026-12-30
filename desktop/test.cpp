@@ -3315,6 +3315,52 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                             "One-way flag opened a text field");
                     app.state.draft = draft;
                 }
+                {
+                    const auto previous = app.group;
+                    for (auto lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
+                        app.state.language = lang;
+                        app.theme();
+                        const auto& label =
+                            app.catalog.options.at("stats-port").titles.at(app.language);
+                        for (const auto& term :
+                             {label, string("ПОРТ МЕТРИК"), string("metrics port"),
+                              string("stats port"), string("--stats-port")}) {
+                            app.query = term;
+                            app.render(1020, 660);
+                            require(hasTarget("stats-port") &&
+                                        std::find(app.scene.strings.begin(),
+                                                  app.scene.strings.end(),
+                                                  label) != app.scene.strings.end(),
+                                    "Missing translated title for " + term);
+                        }
+                        const auto reset = app.t("Сбросить раздел");
+                        require(std::any_of(app.scene.items.begin(), app.scene.items.end(),
+                                            [&](const auto& item) {
+                                                return item.text && reset == item.text &&
+                                                       item.w >= textWidth(reset, 13, true);
+                                            }),
+                                "Reset label clipped");
+                        app.query = "--no-cuda-graph";
+                        app.render(1020, 660);
+                        require(std::find(app.scene.strings.begin(), app.scene.strings.end(),
+                                          "--cuda-graph") != app.scene.strings.end(),
+                                "Missing negative switch");
+                        app.query.clear();
+                        app.group = "Модели и сон";
+                        if (app.state.language == "ru" || app.state.language == "ja")
+                            shot("options-" + app.state.language);
+                    }
+                    app.state.language = "ru";
+                    app.theme();
+                    app.query = "порт метрик";
+                    app.render(1280, 864);
+                    click("stats-port");
+                    require(app.editKey == "stats-port" && app.modal == "Порт метрик",
+                            "Option editor lost its title");
+                    shot("option-editor");
+                    key(SDLK_ESCAPE);
+                    app.group = previous;
+                }
                 app.query = "--devices";
                 app.render(1280, 864);
                 click("devices");

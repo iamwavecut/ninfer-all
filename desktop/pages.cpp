@@ -8,38 +8,6 @@ namespace {
 const Strings pages                   = {"Запуск сервера", "Изменения",   "Каталог моделей",
                                          "Обновления",     "Диагностика", "Профили",
                                          "Настройки",      "О программе", "Компоненты"};
-const std::map<string, string> labels = {{"config", "Файлы настроек"},
-                                         {"max-context", "Размер контекста"},
-                                         {"draft-tokens", "Черновые токены"},
-                                         {"draft-model", "Драфтер"},
-                                         {"spec", "Способ черновой генерации"},
-                                         {"temperature", "Температура"},
-                                         {"api-key", "Ключ API"},
-                                         {"admin-token", "Токен администратора"},
-                                         {"top-p", "Top P"},
-                                         {"max-concurrency", "Одновременные запросы"},
-                                         {"thinking", "Рассуждения"},
-                                         {"vision", "Обработка изображений"},
-                                         {"port", "Порт"},
-                                         {"host", "Адрес сервера"},
-                                         {"device", "Видеокарта"},
-                                         {"devices", "Порядок видеокарт"},
-                                         {"copies", "Копии модели"},
-                                         {"device-profile", "Профиль видеокарты"},
-                                         {"device-profile-path", "Файл профиля GPU"},
-                                         {"cuda-backend", "Версия CUDA"},
-                                         {"no-ngram-table", "Таблица n-грамм"},
-                                         {"expert-direct", "Прямое чтение с NVMe · Linux"},
-                                         {"kv-capacity", "Ёмкость KV-кэша"},
-                                         {"kv-dtype", "Формат KV-кэша"},
-                                         {"prefix-reuse", "Повторное использование префикса"}};
-
-string displayName(string k) {
-    if (labels.contains(k)) return labels.at(k);
-    std::replace(k.begin(), k.end(), '-', ' ');
-    if (!k.empty()) k[0] = char(std::toupper(static_cast<unsigned char>(k.front())));
-    return k;
-}
 
 string commandPreview(const State& state, const Catalog& catalog) {
     auto quote = [](const string& arg) {
@@ -151,7 +119,12 @@ string App::optionLimits(const Option& o, const RegionalFormats& region) {
         if (info.family == ModelInfo::DeepSeek) return "0–" + region.number(4096) + " · ×128";
         if (info.family == ModelInfo::Muse) return "0 / 512–" + region.number(4096) + " · ×128";
     }
-    if (o.numeric() == Option::Numeric::Text) return text;
+    if (o.numeric() == Option::Numeric::Text) {
+        static const Args types = {{"DIR", "Папка"},  {"FILE", "Файл"}, {"PATH", "Путь"},
+                                   {"KEY", "Ключ"},   {"NAME", "Имя"},  {"SIZE", "Размер"},
+                                   {"TEXT", "Текст"}, {"MHZ", "МГц"}};
+        return types.contains(text) ? t(types.at(text)) : text;
+    }
     if (text.ends_with("auto")) text.replace(text.size() - 4, 4, t("Авто"));
     if (text.ends_with("off")) text.replace(text.size() - 3, 3, t("Выкл."));
     return text;
@@ -200,11 +173,8 @@ void App::editor(const string& key) {
         base != "off" && base != "none" && key != "spec" && info.accepts(key, base))
         v = base;
     editFormats = formats;
-    auto title  = secret(key) ? t(displayName(key)) : "--" + key;
-    if (key == "draft-tokens" || key == "spec" || key == "draft-model")
-        title = t(displayName(key)) + "   ·   " + title;
     prompt(
-        title, editFormats.display(o, v, true), t("Применить значение"),
+        o.titles.at(language), editFormats.display(o, v, true), t("Применить значение"),
         [this, key] {
             Profile next = state.draft;
             if (secret(key) && field.text().empty()) return;
@@ -257,8 +227,12 @@ void App::row(const Option& o, bool first, bool last) {
     if (last && !first) scene.box(left, y, right - left, 9, fill);
     if (changed || problem)
         scene.box(left, y + 11, 3, height - 22, problem ? p.warning : p.accent, 2);
-    auto name = t(displayName(k));
-    scene.text(left + 17, y + (full ? 9 : 8), x - left - 24, name, p.text, 14, true);
+    const auto& name = o.titles.at(language);
+    const auto room  = x - left - 26;
+    float size       = 14;
+    while (size > 12 && textWidth(name, size, true) > room) --size;
+    scene.text(left + 17, y + (full ? 9 : 8), room, fit(name, room, size, true), p.text, size,
+               true);
     auto pretty = [&](string v) {
         if (secret(k)) return v == o.base ? t("Не задано") : string("••••••");
         if (k == "device-profile") return modeTitle(v);
@@ -506,6 +480,8 @@ void App::options() {
         }
         return;
     }
+    const auto resetSection = t("Сбросить раздел");
+    const auto resetWidth   = textWidth(resetSection, 13, true) + 47;
     if (!expert) {
         auto section = [&](string title, const char* glyph, Strings keys) {
             if (visible(40)) {
@@ -514,7 +490,7 @@ void App::options() {
                 if (std::any_of(keys.begin(), keys.end(),
                                 [&](const auto& k) { return args.contains(k); }))
                     glyphButton(
-                        right - 156, y + 3, 156, CUI_ICON_ROTATE_CCW, t("Сбросить раздел"),
+                        right - resetWidth, y + 3, resetWidth, CUI_ICON_ROTATE_CCW, resetSection,
                         [this, keys] {
                             for (auto& k : keys) state.draft.values.erase(k);
                         },
@@ -628,20 +604,25 @@ void App::options() {
     auto keys = fields.at(group);
     if (!query.empty()) {
         keys.clear();
-        for (auto& [k, opt] : catalog.options)
-            if (SDL_strcasestr(("--" + k + " " + displayName(k) + " " + t(displayName(k)) +
-                                (opt.kind == "switch" ? " --no-" + k : ""))
-                                   .c_str(),
-                               query.c_str()))
-                keys.push_back(k);
+        auto matches = [&](const string& text) {
+            return SDL_strcasestr(text.c_str(), query.c_str()) != nullptr;
+        };
+        for (const auto& [key, opt] : catalog.options) {
+            auto words = key;
+            std::replace(words.begin(), words.end(), '-', ' ');
+            if (matches("--" + key) || matches(words) || matches(opt.titles[0]) ||
+                matches(opt.titles[1]) || matches(opt.titles.at(language)) ||
+                (opt.kind == "switch" && matches("--no-" + key)))
+                keys.push_back(key);
+        }
     }
     if (visible(42)) {
-        scene.text(left, y + 8, right - left - 155,
+        scene.text(left, y + 8, right - left - resetWidth - 8,
                    query.empty() ? t(group == categories.front().first ? "Частые настройки" : group)
                                  : query + " · " + std::to_string(keys.size()),
                    p.text, 15, true);
         glyphButton(
-            right - 156, y, 156, CUI_ICON_ROTATE_CCW, t("Сбросить раздел"),
+            right - resetWidth, y, resetWidth, CUI_ICON_ROTATE_CCW, resetSection,
             [this, keys] {
                 for (auto& k : keys) state.draft.values.erase(k);
             },

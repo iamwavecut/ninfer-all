@@ -615,7 +615,17 @@ void App::dialog(const Display* display) {
     }
     for (auto& item : scene.items) item.color = mix(item.color, 0x040608, dark() ? 46 : 24);
     raised(x, pos, width, height, p.panel, 12);
-    scene.text(x + 24, pos + 21, width - 48, modal, p.text, 20, true);
+    auto titleWidth = width - 48;
+    if (!editKey.empty() && !secret(editKey)) {
+        const auto flag      = "--" + editKey;
+        const auto remaining = titleWidth - textWidth(flag, 12) - 16;
+        if (remaining >= textWidth(modal, 18, true)) {
+            titleWidth = remaining;
+            scene.endText(x + 24 + remaining, x + width - 24, pos + 27, flag, p.muted, 12);
+        }
+    }
+    const auto size = !editKey.empty() && textWidth(modal, 20, true) > titleWidth ? 18 : 20;
+    scene.text(x + 24, pos + 21, titleWidth, modal, p.text, size, true);
     float lineY = pos + 60;
     // SDL can deliver a text change and Enter before another frame is drawn.
     // Use the current value for both the visual state and the action.
@@ -639,6 +649,8 @@ void App::dialog(const Display* display) {
             {"draft-tokens", "Сколько токенов драфтер предлагает за один шаг."},
             {"spec", "Метод зависит от модели и доступных компонентов."},
             {"port", "Порт для подключения клиентов к API."},
+            {"stats-port", "Отдельный порт для проверки состояния и чтения метрик."},
+            {"models-max", "Сколько моделей держать в памяти одновременно. 0 снимает ограничение."},
             {"temperature", "При нуле сервер всегда выбирает самый вероятный токен."},
             {"top-p", "Доля вероятности для отбора самых вероятных токенов."},
             {"kv-capacity", "Общий запас токенов для всех одновременных запросов."},

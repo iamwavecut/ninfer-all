@@ -61,6 +61,17 @@ catalog = (root / "catalog/models.json").read_bytes()
 resources = dict(options=options, catalog=json.loads(catalog), digest=hashlib.sha256(catalog).hexdigest(), license=(root / "LICENSE").read_text(encoding="utf-8"))
 for key in ["routes", "labels"]:
     resources[key] = json.loads((here / f"{key}.json").read_text(encoding="utf-8"))
+# Names use the same language order as languageIndex. A key into labels.json
+# shares a translation that is also used outside the expert list.
+names = json.loads((here / "option_names.json").read_text(encoding="utf-8"))
+if options.keys() != names.keys():
+    raise ValueError(f"Check desktop/option_names.json for {sorted(options.keys() ^ names.keys())}")
+for key, row in names.items():
+    if isinstance(row, str):
+        row = [row, *resources["labels"][row]]
+    if not isinstance(row, list) or len(row) != 8 or not all(isinstance(s, str) and s.strip() for s in row):
+        raise ValueError(f"Expected eight option names for --{key}")
+    options[key].append(row)
 payload = json.dumps(resources, ensure_ascii=False, separators=(",", ":"))
 print(f"{len(options)} server options, {len(resources['catalog']['published'])} models")
 with Path(sys.argv[1]).open("w", encoding="utf-8") as out:

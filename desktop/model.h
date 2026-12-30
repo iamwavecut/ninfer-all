@@ -37,6 +37,7 @@ Strings split(const string&, char separator);
 
 struct Option {
     string name, group, kind, base, help;
+    Strings titles;
 
     bool binary() const { return kind == "switch" || kind == "on|off" || kind == "off|on"; }
 

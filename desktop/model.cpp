@@ -33,7 +33,7 @@ Catalog::Catalog() {
     for (auto chunk : resources) data += chunk;
     auto all = Json::parse(data);
     for (auto& [key, v] : all.at("options").items()) {
-        Option o{key, v[0], v[1], v[2], v[3]};
+        Option o{key, v[0], v[1], v[2], v[3], v[4].get<Strings>()};
         if (std::find(groups.begin(), groups.end(), o.group) == groups.end())
             groups.push_back(o.group);
         options.emplace(key, std::move(o));
