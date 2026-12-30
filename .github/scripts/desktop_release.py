@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 from change_scopes import include_lines, reached_sources
-from desktop_package import TARGETS, check_deb, deb, digest, inspect_archive, name
+from desktop_package import TARGETS, check_deb, deb, digest, inspect_archive, name, write_checksums
 from master_push import git, paths_between
 
 
@@ -116,8 +116,7 @@ def sign(folder, version, key, public):
             raise ValueError("Unexpected release files")
         for path, (target, binary) in files.items():
             path.with_name(path.name + ".sig").write_bytes(proof(path, target, version, binary, key, work))
-    sums = "".join(f"{digest(p)}  {p.name}\n" for p in sorted(folder.iterdir()))
-    (folder / "SHA256SUMS").write_bytes(sums.encode())
+    write_checksums(folder)
 
 
 def publish(folder, version):

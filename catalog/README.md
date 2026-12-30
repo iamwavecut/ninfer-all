@@ -57,5 +57,7 @@ Each asset has `name`, integer byte `size`, `digest` as `sha256:<hex>` and `brow
 Download from the original project and verify each file. Do not send installed model IDs to the service.
 
 Server tags use YYYY-MM-DD.N. Desktop tags use desktop-YYYY-MM-DD.N and do not move GitHub's latest release.
+The index accepts a Desktop release with a Windows ZIP, a Linux tar.gz and `SHA256SUMS.txt`.
+The publisher includes the SHA-256 digest of each package and each detached signature in this file.
 The index omits the Desktop prefix from `version`. Compare the date and numeric suffix within each channel.
 A catalog change alone does not require a Desktop build.

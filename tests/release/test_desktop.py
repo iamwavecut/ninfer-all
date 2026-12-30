@@ -42,6 +42,23 @@ class DesktopReleaseTest(unittest.TestCase):
         self.assertEqual(release.version("2026-12-30", tags), "2026-12-30.5")
         self.assertEqual(release.version("2026-12-31", tags), "2026-12-31.1")
 
+    def test_update_service_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            for target in package.TARGETS:
+                files = [package.name(target, "2026-12-30.1")]
+                if target.startswith("linux-"):
+                    files.append(package.deb(target, "2026-12-30.1"))
+                for filename in files:
+                    (folder / filename).write_bytes(target.encode())
+                    (folder / (filename + ".sig")).write_bytes(b"proof")
+            package.write_checksums(folder)
+            entries = (folder / "SHA256SUMS.txt").read_text().splitlines()
+            self.assertEqual(len(entries), 16)
+            for entry in entries:
+                checksum, filename = entry.split("  ")
+                self.assertEqual(checksum, hashlib.sha256((folder / filename).read_bytes()).hexdigest())
+
     def test_signature(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
