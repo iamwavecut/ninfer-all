@@ -97,6 +97,496 @@
     "webui": ["Если включён в сборку", "If included in build", "Wenn mitgeliefert", "Si está incluido", "Si inclus à la compilation", "Se incluída na versão", "构建包含时启用", "ビルドに含む場合"]
   },
   "details": {
+    "host": [
+      "Для работы на этом компьютере оставьте 127.0.0.1. Адрес 0.0.0.0 открывает порт на всех интерфейсах IPv4. Для подключения с другого устройства скопируйте адрес нужного интерфейса в разделе «Диагностика».",
+      "Keep 127.0.0.1 for local use. With 0.0.0.0 the server listens on all IPv4 interfaces. To connect from another device, copy the address of the intended interface from Diagnostics.",
+      "Für den lokalen Betrieb lassen Sie 127.0.0.1 stehen. Mit 0.0.0.0 lauscht der Server auf allen IPv4-Schnittstellen. Kopieren Sie für andere Geräte die Adresse der passenden Schnittstelle aus der Diagnose.",
+      "Usa 127.0.0.1 para trabajar en este equipo. Con 0.0.0.0 el servidor escucha en todas las interfaces IPv4. Para conectar otro dispositivo, copia la dirección de la interfaz adecuada desde Diagnóstico.",
+      "Gardez 127.0.0.1 pour un usage local. Avec 0.0.0.0, le serveur écoute sur toutes les interfaces IPv4. Pour connecter un autre appareil, copiez l’adresse de l’interface voulue dans le diagnostic.",
+      "Use 127.0.0.1 para acesso local. Com 0.0.0.0 o servidor escuta em todas as interfaces IPv4. Para conectar outro dispositivo, copie o endereço da interface desejada em Diagnóstico.",
+      "仅在本机使用时保留 127.0.0.1。设置为 0.0.0.0 时，服务器会监听所有 IPv4 接口。要从其他设备连接，请在诊断页复制目标接口的地址。",
+      "この端末だけで使う場合は 127.0.0.1 のままにします。0.0.0.0 ではすべての IPv4 インターフェースで待ち受けます。別の端末から接続するには、診断画面で該当するインターフェースのアドレスをコピーします。"
+    ],
+    "port": [
+      "Выберите свободный порт, отличный от порта статистики. После смены порта обновите адрес в клиентах. В «Диагностике» можно скопировать готовый адрес с путём /v1 для клиентов OpenAI.",
+      "Choose a free port distinct from the statistics port. Update your clients after you change it. Diagnostics gives you the base URL with /v1 for OpenAI clients.",
+      "Wählen Sie einen freien Port, der sich vom Statistikport unterscheidet. Ändern Sie danach die Adresse in den Clients. Die Basis-URL mit /v1 für OpenAI-Clients finden Sie in der Diagnose.",
+      "Elige un puerto libre distinto del de estadísticas. Si lo cambias, actualiza la dirección en los clientes. En Diagnóstico puedes copiar la URL base con /v1 para clientes de OpenAI.",
+      "Choisissez un port libre différent de celui des statistiques. Si vous le modifiez, mettez à jour l’adresse dans les clients. Le diagnostic donne l’URL de base avec /v1 pour les clients OpenAI.",
+      "Escolha uma porta livre diferente da porta de estatísticas. Se mudar a porta, atualize o endereço nos clientes. Em Diagnóstico, copie a URL base com /v1 para clientes OpenAI.",
+      "选择一个空闲端口，且不能与统计端口相同。更改后请更新客户端地址。可在诊断页复制带 /v1 的 OpenAI 客户端基础 URL。",
+      "統計用とは別の空いているポートを選びます。変更後はクライアントの接続先を更新します。診断画面で OpenAI クライアント用の /v1 を含むベース URL をコピーできます。"
+    ],
+    "stats-port": [
+      "Если мониторинг зависает при нагрузке, выделите ему отдельный порт на том же адресе. Сервер обслуживает /health, /stats, /v1/load и /metrics в отдельном пуле потоков. Правила доступа те же. При 0 остаётся только основной порт.",
+      "If monitoring stalls under load, assign a second port on the same host. A separate thread pool serves /health, /stats, /v1/load and /metrics with the same access rules. Set 0 to use only the main port.",
+      "Stockt die Überwachung unter Last, wählen Sie einen zweiten Port an derselben Adresse. Ein eigener Threadpool bedient /health, /stats, /v1/load und /metrics mit denselben Zugriffsregeln. Bei 0 bleibt nur der Hauptport.",
+      "Si el monitor se bloquea bajo carga, asigna otro puerto en la misma dirección. Un grupo de hilos independiente atiende /health, /stats, /v1/load y /metrics con las mismas reglas de acceso. Con 0 solo se usa el puerto principal.",
+      "Si le suivi se bloque en charge, réservez un second port à la même adresse. Des threads distincts traitent /health, /stats, /v1/load et /metrics avec les mêmes règles d’accès. Avec 0, seul le port principal reste actif.",
+      "Se o monitoramento travar sob carga, reserve outra porta no mesmo endereço. Um grupo de threads separado atende /health, /stats, /v1/load e /metrics com as mesmas regras de acesso. Use 0 para manter só a porta principal.",
+      "高负载时如果监控无响应，可在同一地址上另开一个端口。独立线程池按相同的访问规则处理 /health、/stats、/v1/load 和 /metrics。设为 0 时仅使用主端口。",
+      "高負荷で監視が滞る場合は同じアドレスに別のポートを割り当てます。独立したスレッドプールが同じアクセス規則で /health、/stats、/v1/load、/metrics を処理します。0 ではメインポートだけを使います。"
+    ],
+    "api-key": [
+      "Передавайте ключ в заголовке Authorization с типом Bearer или в x-api-key. Проверка не требуется для /health и предварительных запросов CORS. Профиль запоминает, что ключ нужен. При загрузке профиля введите его заново.",
+      "Send the key as a Bearer token in Authorization or in x-api-key. The server exempts /health and CORS preflight requests. The profile remembers that a key is required. Enter it again when you load the profile.",
+      "Senden Sie den Schlüssel als Bearer-Token in Authorization oder in x-api-key. Ausgenommen sind /health und CORS-Preflight-Anfragen. Das Profil merkt sich die Pflicht zur Eingabe. Geben Sie den Schlüssel nach dem Laden erneut ein.",
+      "Envía la clave como token Bearer en Authorization o en x-api-key. Se exceptúan /health y las solicitudes preliminares de CORS. El perfil recuerda que hace falta una clave. Vuelve a introducirla al cargar el perfil.",
+      "Envoyez la clé comme jeton Bearer dans Authorization ou dans x-api-key. Les appels à /health et les requêtes préliminaires CORS en sont dispensés. Le profil retient que la clé est requise. Saisissez-la de nouveau au chargement du profil.",
+      "Envie a chave como token Bearer em Authorization ou em x-api-key. As exceções são /health e as solicitações preliminares de CORS. O perfil registra que a chave é obrigatória. Digite-a de novo ao carregar o perfil.",
+      "用 Authorization 的 Bearer 令牌或 x-api-key 发送密钥。/health 和 CORS 预检请求无需密钥。配置仅记录需要密钥，加载配置时请重新输入。",
+      "Authorization の Bearer トークンか x-api-key でキーを送ります。/health と CORS のプリフライトは対象外です。プロファイルにはキーが必要なことだけを記録します。読み込み時に再入力してください。"
+    ],
+    "admin-token": [
+      "Включает плавную остановку через POST /shutdown на основном порту. Передайте токен в x-api-key. Если настроен и ключ API, добавьте его в Authorization как Bearer. Без токена путь /shutdown недоступен.",
+      "Enable graceful shutdown with POST /shutdown on the main port. Send the token in x-api-key. If you also set an API key, send that key as a Bearer token in Authorization. Without an admin token the route is unavailable.",
+      "Erlaubt ein geordnetes Herunterfahren per POST /shutdown am Hauptport. Senden Sie das Token in x-api-key. Ist ein API-Schlüssel gesetzt, senden Sie ihn zusätzlich als Bearer-Token in Authorization. Ohne Admin-Token ist die Route inaktiv.",
+      "Permite detener el servidor de forma ordenada con POST /shutdown en el puerto principal. Envía el token en x-api-key. Si hay clave de API, añádela como token Bearer en Authorization. Sin token de administración la ruta queda inactiva.",
+      "Active l’arrêt propre par POST /shutdown sur le port principal. Envoyez le jeton dans x-api-key. Si vous avez aussi défini une clé d’API, ajoutez-la comme jeton Bearer dans Authorization. Sans jeton d’administration, cette route est inactive.",
+      "Ativa o encerramento normal via POST /shutdown na porta principal. Envie o token em x-api-key. Se também houver uma chave de API, envie a chave como token Bearer em Authorization. Sem token de administrador a rota fica indisponível.",
+      "在主端口启用 POST /shutdown 来平稳停止服务。用 x-api-key 发送管理令牌。如果还设置了 API 密钥，请同时将密钥作为 Bearer 令牌放入 Authorization。未设置管理令牌时此路径不可用。",
+      "メインポートで POST /shutdown による正常終了を有効にします。管理トークンを x-api-key で送ります。API キーも設定した場合は Authorization に Bearer として追加します。管理トークンがないとこの経路は使えません。"
+    ],
+    "model-id": [
+      "Укажите имя, которое клиент отправляет в поле model. Проверьте его через GET /v1/models. Если оставить поле пустым, сервер возьмёт имя из метаданных модели. Файл останется прежним.",
+      "Set the name clients send in the model field. Check it with GET /v1/models. Leave the field empty to use the name from model metadata. The file stays the same.",
+      "Geben Sie den Namen für das Feld model im Client an. Prüfen Sie ihn mit GET /v1/models. Bei leerem Feld gilt der Name aus den Modellmetadaten. Die Datei bleibt unverändert.",
+      "Indica el nombre que enviarán los clientes en el campo model. Compruébalo con GET /v1/models. Deja el campo vacío para usar el nombre de los metadatos. El archivo no cambia.",
+      "Indiquez le nom à envoyer dans le champ model du client. Vérifiez-le avec GET /v1/models. Laissez le champ vide pour reprendre le nom des métadonnées. Le fichier reste intact.",
+      "Defina o nome que o cliente envia no campo model. Confira com GET /v1/models. Deixe em branco para usar o nome dos metadados. O arquivo permanece igual.",
+      "指定客户端在 model 字段中发送的名称。可用 GET /v1/models 确认。留空时使用模型元数据中的名称。文件保持不变。",
+      "クライアントの model フィールドに指定する名前です。GET /v1/models で確認できます。空欄ならモデルのメタデータの名前を使います。ファイルは変わりません。"
+    ],
+    "config": [
+      "Сервер читает файлы INI или плоские объекты JSON по порядку, затем применяет явные параметры профиля. Более поздний список LoRA заменяет весь предыдущий список, включая адаптеры с коэффициентом.",
+      "The server reads INI files or flat JSON objects in order, then applies explicit profile settings. A later LoRA list replaces the entire previous list, including adapters with custom scales.",
+      "Der Server liest INI-Dateien oder flache JSON-Objekte der Reihe nach und übernimmt danach die expliziten Profilwerte. Eine spätere LoRA-Liste ersetzt die ganze vorige Liste einschließlich der Adapter mit eigenem Faktor.",
+      "El servidor lee archivos INI u objetos JSON planos en orden y luego aplica los ajustes explícitos del perfil. Cada lista de LoRA sustituye a la anterior completa, incluidos los adaptadores con escala propia.",
+      "Le serveur lit les fichiers INI ou les objets JSON plats dans l’ordre, puis applique les réglages explicites du profil. Une nouvelle liste LoRA remplace toute la précédente, y compris les adaptateurs avec un facteur personnalisé.",
+      "O servidor lê arquivos INI ou objetos JSON planos na ordem e depois aplica as opções explícitas do perfil. Uma lista de LoRA posterior substitui toda a anterior, inclusive adaptadores com escala própria.",
+      "服务器依次读取 INI 文件或扁平 JSON 对象，最后应用配置中明确指定的选项。后面的 LoRA 列表会整体替换前面的列表，包括自定义系数的适配器。",
+      "INI ファイルまたは階層のない JSON オブジェクトを順番に読み、最後にプロファイルで明示した設定を適用します。後の LoRA リストは倍率指定のアダプターも含めて前のリスト全体を置き換えます。"
+    ],
+    "max-concurrency": [
+      "Для одного клиента оставьте 1. Каждому активному запросу нужны память для состояния и окно KV. На моделях с ядром Qwen3.5 режим auto считает доступные места после загрузки весов. С DMTP, DFlash, DFlash2, DFly2, EAGLE3, DSpark и DSpine предел равен 8 даже в auto.",
+      "Use 1 for a single client. Each active request needs state memory and a KV window. On Qwen3.5 core models, auto counts available slots after loading the weights. DMTP, DFlash, DFlash2, DFly2, EAGLE3, DSpark and DSpine cap the count at 8 even with auto.",
+      "Für einen Client genügt 1. Jede aktive Anfrage belegt Zustandsspeicher und ein KV-Fenster. Bei Modellen mit Qwen3.5-Kern zählt auto die Plätze nach dem Laden der Gewichte. Mit DMTP, DFlash, DFlash2, DFly2, EAGLE3, DSpark und DSpine gilt auch für auto die Grenze 8.",
+      "Usa 1 para un solo cliente. Cada solicitud activa necesita memoria de estado y una ventana KV. En modelos con núcleo Qwen3.5, auto calcula las plazas tras cargar los pesos. Con DMTP, DFlash, DFlash2, DFly2, EAGLE3, DSpark y DSpine el máximo es 8 incluso en auto.",
+      "Pour un seul client, gardez 1. Chaque requête active occupe de la mémoire pour son état et une fenêtre KV. Avec un cœur Qwen3.5, auto calcule les places après le chargement des poids. DMTP, DFlash, DFlash2, DFly2, EAGLE3, DSpark et DSpine limitent ce nombre à 8, même en mode auto.",
+      "Use 1 para um único cliente. Cada solicitação ativa exige memória de estado e uma janela KV. Em modelos com núcleo Qwen3.5, auto calcula as vagas após carregar os pesos. Com DMTP, DFlash, DFlash2, DFly2, EAGLE3, DSpark e DSpine o limite é 8 mesmo em auto.",
+      "单个客户端建议保留 1。每个活动请求都需要状态内存和一个 KV 窗口。采用 Qwen3.5 核心的模型可用 auto 在加载权重后计算可用数量。使用 DMTP、DFlash、DFlash2、DFly2、EAGLE3、DSpark 或 DSpine 时，即使选 auto 也最多为 8。",
+      "クライアントが 1 つなら 1 を推奨します。各リクエストには状態のメモリと KV ウィンドウが必要です。Qwen3.5 コアでは auto で重みの読み込み後に枠数を計算します。DMTP、DFlash、DFlash2、DFly2、EAGLE3、DSpark、DSpine では auto でも上限は 8 です。"
+    ],
+    "max-pending-requests": [
+      "При 0 новый запрос сразу получит HTTP 429 (Anthropic 529), если все места заняты. Например, при 4 активных местах и очереди на 6 мест сервер удерживает до 10 запросов, включая подготовку данных.",
+      "With 0, new requests get HTTP 429 (Anthropic 529) as soon as all slots are busy. For example, 4 active slots and 6 waiting slots allow up to 10 requests in total, including preparation.",
+      "Bei 0 erhalten neue Anfragen sofort HTTP 429 (Anthropic 529), wenn alle Plätze belegt sind. 4 aktive Plätze und 6 Warteplätze erlauben insgesamt 10 Anfragen einschließlich Vorbereitung.",
+      "Con 0, las solicitudes nuevas reciben HTTP 429 (Anthropic 529) en cuanto se ocupan todas las plazas. Con 4 plazas activas y 6 de espera caben hasta 10 solicitudes en total, incluida la preparación.",
+      "Avec 0, les nouvelles requêtes reçoivent HTTP 429 (Anthropic 529) dès que toutes les places sont prises. Avec 4 places actives et 6 en attente, le serveur accepte jusqu’à 10 requêtes, préparation comprise.",
+      "Com 0, novas solicitações recebem HTTP 429 (Anthropic 529) assim que todas as vagas estão ocupadas. Com 4 vagas ativas e 6 de espera, cabem até 10 solicitações, incluindo a preparação.",
+      "设为 0 时，所有并发名额占满后新请求会立即收到 HTTP 429 (Anthropic 529)。例如 4 个活动名额加 6 个等待名额，总共可容纳 10 个请求，包括准备中的请求。",
+      "0 では実行枠が埋まると新しいリクエストに直ちに HTTP 429 (Anthropic 529) を返します。実行 4 枠と待機 6 枠なら、準備中を含めて合計 10 件まで受け付けます。"
+    ],
+    "pending-timeout-ms": [
+      "Время на загрузку медиа входит в ожидание. Если запрос не успеет перейти к выполнению, сервер вернёт HTTP 503 (Anthropic 504) с кодом request_queue_timeout. На длительность генерации этот лимит не влияет.",
+      "The wait includes media retrieval. If the request misses the admission deadline, the server returns HTTP 503 (Anthropic 504) with request_queue_timeout. This limit leaves generation time unrestricted.",
+      "Der Medienabruf zählt zur Wartezeit. Verstreicht die Frist vor der Zulassung, antwortet der Server mit HTTP 503 (Anthropic 504) und request_queue_timeout. Die Dauer der Generierung bleibt davon unberührt.",
+      "La espera incluye la descarga de medios. Si vence el plazo antes de la admisión, el servidor devuelve HTTP 503 (Anthropic 504) con request_queue_timeout. El límite no afecta a la duración de la generación.",
+      "Le délai inclut la récupération des médias. S’il expire avant l’admission, le serveur renvoie HTTP 503 (Anthropic 504) avec request_queue_timeout. Ce délai ne limite pas la durée de génération.",
+      "A espera inclui a obtenção de mídia. Se o prazo terminar antes da admissão, o servidor retorna HTTP 503 (Anthropic 504) com request_queue_timeout. Esse limite não afeta o tempo de geração.",
+      "等待时间包括获取媒体的时间。如果超时仍未获准执行，服务器返回 HTTP 503 (Anthropic 504) 和 request_queue_timeout。此限制不影响生成时长。",
+      "メディアの取得時間も含みます。処理の開始前に期限を過ぎると HTTP 503 (Anthropic 504) と request_queue_timeout を返します。生成時間には影響しません。"
+    ],
+    "recover-invariant-failures": [
+      "При внутренней ошибке движок сбросит активные запросы и те, для которых собирает результат. Очередь сохранится. После восьми восстановлений подряд без завершённой работы движок остановится.",
+      "On an internal invariant failure the engine drops active requests and those assembling results. Queued requests stay in place. Eight recoveries in a row without completed work stop the engine.",
+      "Bei einem internen Konsistenzfehler bricht die Engine aktive Anfragen und die Ergebniserstellung ab. Die Warteschlange bleibt erhalten. Nach acht Wiederherstellungen in Folge ohne abgeschlossene Arbeit stoppt die Engine.",
+      "Si falla una comprobación interna, el motor cancela las solicitudes activas y las que preparan resultados. Conserva la cola. Tras ocho recuperaciones seguidas sin terminar trabajo, se detiene.",
+      "Si une règle interne est violée, le moteur annule les requêtes actives et celles dont il prépare le résultat. La file reste intacte. Après huit reprises de suite sans travail achevé, le moteur s’arrête.",
+      "Se uma verificação de consistência interna falhar, o motor cancela as solicitações ativas e as que montam resultados. A fila é mantida. Após oito recuperações seguidas sem concluir trabalho, o motor para.",
+      "内部一致性检查失败时，引擎会取消执行中和正在组装结果的请求，保留排队的请求。连续恢复八次仍未完成任何工作时，引擎会停止。",
+      "内部の整合性チェックに失敗すると、実行中と結果の作成中のリクエストを取り消し、待機列は保持します。処理が完了せずに復旧が 8 回続くとエンジンは停止します。"
+    ],
+    "prefill-chunk": [
+      "Размер шага зависит от модели, памяти и размещения экспертов. Для ручной настройки используйте кратные 128 значения. Меньший шаг сокращает паузы при генерации. Gemma 4, Flint, Inkling 2 и Hy4-Flash сами выбирают до 2048 токенов.",
+      "Step size depends on the model, memory and expert placement. Use multiples of 128 for manual tuning. Smaller steps reduce pauses in other streams. Gemma 4, Flint, Inkling 2 and Hy4-Flash pick up to 2048 tokens automatically.",
+      "Die Schrittgröße hängt von Modell, Speicher und Ablage der Experten ab. Wählen Sie Vielfache von 128. Kleinere Schritte verkürzen Pausen anderer Streams. Gemma 4, Flint, Inkling 2 und Hy4-Flash wählen selbst bis zu 2048 Token.",
+      "El paso depende del modelo, la memoria y la ubicación de los expertos. Usa múltiplos de 128. Los pasos cortos reducen las pausas de otros flujos. Gemma 4, Flint, Inkling 2 y Hy4-Flash eligen hasta 2048 tokens automáticamente.",
+      "Le pas dépend du modèle, de la mémoire et de l’emplacement des experts. Choisissez un multiple de 128. Un pas court réduit les pauses des autres flux. Gemma 4, Flint, Inkling 2 et Hy4-Flash choisissent eux-mêmes jusqu’à 2048 jetons.",
+      "O passo depende do modelo, da memória e da localização dos especialistas. Use múltiplos de 128. Passos menores reduzem pausas nos outros fluxos. Gemma 4, Flint, Inkling 2 e Hy4-Flash escolhem até 2048 tokens automaticamente.",
+      "步长取决于模型、内存和专家位置。手动设置时请使用 128 的倍数。较小的步长可缩短其他输出流的停顿。Gemma 4、Flint、Inkling 2 和 Hy4-Flash 会自动选择，最多 2048 个词元。",
+      "処理単位はモデル、メモリ、エキスパートの配置によって変わります。手動なら 128 の倍数を指定します。小さくすると他の出力の中断が短くなります。Gemma 4、Flint、Inkling 2、Hy4-Flash は最大 2048 トークンまで自動で選びます。"
+    ],
+    "prefill-tail": [
+      "В DeepSeek-V4.1 режим exact пропускает ненужные строки в блоках 21–39 с тем же результатом, что и full. Число от 128 оставляет лишь последние N строк перед каждым сохраняемым состоянием. Ответ может измениться.",
+      "In DeepSeek-V4.1, exact skips unneeded rows in blocks 21–39 and matches full. A number of 128 or more keeps only the last N rows before each retained state. This can change the answer.",
+      "Bei DeepSeek-V4.1 überspringt exact unnötige Zeilen in Blöcken 21–39 und liefert das Ergebnis von full. Eine Zahl ab 128 behält nur die letzten N Zeilen vor jedem gespeicherten Zustand. Die Antwort kann sich ändern.",
+      "En DeepSeek-V4.1, exact omite filas innecesarias en los bloques 21–39 con el mismo resultado que full. Un número a partir de 128 conserva solo las últimas N filas antes de cada estado guardado. Puede cambiar la respuesta.",
+      "Pour DeepSeek-V4.1, exact saute les lignes inutiles des blocs 21 à 39 avec le même résultat que full. Un nombre dès 128 garde seulement les N dernières lignes avant chaque état conservé. La réponse peut changer.",
+      "No DeepSeek-V4.1, exact ignora linhas desnecessárias nos blocos 21 a 39 com o mesmo resultado de full. Um número a partir de 128 mantém só as últimas N linhas antes de cada estado salvo. A resposta pode mudar.",
+      "在 DeepSeek-V4.1 中，exact 跳过第 21 至 39 块中不需要的行，结果与 full 相同。指定至少 128 的数值时，每个保留状态之前只处理最后 N 行，可能改变回答。",
+      "DeepSeek-V4.1 の exact はブロック 21～39 の不要な行を省き、full と同じ結果になります。128 以上の数値を指定すると各保存状態の直前の N 行だけを処理するため、回答が変わる場合があります。"
+    ],
+    "decode-rounds-per-prefill": [
+      "При 1 генерация и обработка ввода строго чередуются. При 0 на 1024 входных токена приходится 16 раундов генерации, на короткий ввод меньше. Чем больше раундов, тем плавнее идёт ответ и дольше ждёт новый запрос.",
+      "Use 1 to alternate generation and input processing. With 0, a 1024-token chunk gets 16 decode rounds and shorter chunks get fewer. More rounds smooth existing streams and delay new prompts.",
+      "Bei 1 wechseln sich Ausgabe und Eingabe ab. Bei 0 kommen auf 1024 Eingabetoken 16 Ausgaberunden, auf kürzere Abschnitte weniger. Mehr Runden glätten laufende Ausgaben und verzögern neue Eingaben.",
+      "Con 1 se alternan generación y entrada. Con 0, un bloque de 1024 tokens recibe 16 rondas de generación y los más cortos reciben menos. Más rondas suavizan los flujos y retrasan las nuevas entradas.",
+      "Avec 1, génération et lecture alternent. Avec 0, un bloc de 1024 jetons donne 16 tours de génération, un bloc court en donne moins. Plus de tours fluidifient les flux en cours et retardent les nouvelles entrées.",
+      "Com 1, geração e entrada se alternam. Com 0, um bloco de 1024 tokens recebe 16 rodadas de geração e blocos menores recebem menos. Mais rodadas suavizam os fluxos atuais e atrasam novas entradas.",
+      "设为 1 时严格交替生成和处理输入。设为 0 时，每 1024 个输入词元对应 16 轮生成，较短的块对应更少轮次。轮次越多，已有输出越流畅，新输入等待越久。",
+      "1 では生成と入力処理を交互に行います。0 では 1024 トークンの入力に対して生成 16 ラウンド、短い入力ではそれより少なくなります。増やすと出力が滑らかになり、新しい入力は待ちます。"
+    ],
+    "prefill-stall-budget-ms": [
+      "На Qwen3.5 при одновременной генерации сервер уменьшает шаг ввода, чтобы уложиться в заданное время. Нижняя граница шага равна 512 токенам. Режим round берёт время раунда генерации и допускает 256 токенов. При 0 ограничение выключено.",
+      "On Qwen3.5, while other streams generate, the server shortens input steps to target this delay, down to 512 tokens. The round mode uses measured decode time and allows 256 tokens. Set 0 to disable the target.",
+      "Bei Qwen3.5 verkürzt der Server bei laufender Ausgabe die Eingabeschritte bis auf 512 Token, um die Zielzeit einzuhalten. Der Modus round nutzt die gemessene Ausgaberunde und erlaubt 256 Token. 0 deaktiviert das Ziel.",
+      "En Qwen3.5, si hay otras salidas activas, el servidor acorta los pasos de entrada hasta 512 tokens para acercarse al plazo. El modo round usa la duración medida de una ronda y permite 256 tokens. Usa 0 para desactivarlo.",
+      "Sur Qwen3.5, pendant une autre génération, le serveur réduit les pas de lecture jusqu’à 512 jetons pour viser ce délai. Le mode round reprend la durée mesurée d’un tour et permet 256 jetons. La valeur 0 désactive la cible.",
+      "No Qwen3.5, durante outras gerações, o servidor encurta os passos de entrada até 512 tokens para tentar cumprir o prazo. O modo round usa a duração medida de uma rodada e permite 256 tokens. Use 0 para desativar.",
+      "在 Qwen3.5 上，其他请求正在生成时，服务器会缩短输入步长以接近目标延迟，最少 512 个词元。round 以实测的一轮生成时间为目标，最少 256 个词元。0 表示关闭。",
+      "Qwen3.5 で他の生成が進行中の場合、目標時間に近づけるため入力単位を最小 512 トークンまで縮めます。round では実測した生成 1 ラウンドの時間を使い、最小 256 トークンです。0 で無効にします。"
+    ],
+    "peer-prefill-span-chunks": [
+      "На Qwen4Exp значение от 1 до 8 ограничивает число блоков длинного ввода подряд, пока ждёт короткий запрос. Начните с 1, если короткие запросы долго ждут. При 0 лимит выключен.",
+      "On Qwen4Exp, 1 to 8 limits consecutive long-prompt chunks while a short prompt waits. Try 1 if short prompts wait too long. Set 0 to disable the limit.",
+      "Bei Qwen4Exp begrenzen 1 bis 8 die aufeinanderfolgenden Blöcke langer Eingaben, wenn eine kurze wartet. Bei langen Wartezeiten versuchen Sie 1. Mit 0 entfällt das Limit.",
+      "En Qwen4Exp, de 1 a 8 limita los bloques seguidos de una entrada larga mientras espera una corta. Prueba 1 si la espera es larga. Con 0 se desactiva el límite.",
+      "Sur Qwen4Exp, une valeur de 1 à 8 limite les blocs consécutifs d’une entrée longue quand une courte attend. Essayez 1 si l’attente est longue. Avec 0, la limite est inactive.",
+      "No Qwen4Exp, de 1 a 8 limita blocos consecutivos de uma entrada longa enquanto uma curta espera. Tente 1 se a espera for longa. Use 0 para desativar o limite.",
+      "在 Qwen4Exp 上，有短输入等待时，1 至 8 限制长输入连续处理的块数。短输入等待过久时可尝试 1。设为 0 则不限。",
+      "Qwen4Exp で短い入力が待っている間、長い入力を連続処理するブロック数を 1～8 に制限します。待ち時間が長ければ 1 を試してください。0 で制限を解除します。"
+    ],
+    "fast-prefill-kernel": [
+      "Быстрый режим может немного изменить результат. Для int8, rk и nvfp4 выбор по умолчанию делает профиль GPU. Для fp8 быстрый режим нужно включить явно. Для nvfp4 нужны Blackwell и более 2048 видимых ключей.",
+      "The fast path can slightly change results. The GPU profile decides for int8, rk and nvfp4. Enable it explicitly for fp8. With nvfp4 it needs Blackwell and more than 2048 visible keys.",
+      "Der schnelle Pfad kann Ergebnisse leicht verändern. Für int8, rk und nvfp4 entscheidet das GPU-Profil. Für fp8 ist eine ausdrückliche Aktivierung nötig. Bei nvfp4 braucht er Blackwell und mehr als 2048 sichtbare Schlüssel.",
+      "El modo rápido puede cambiar un poco el resultado. El perfil de GPU decide para int8, rk y nvfp4. Actívalo expresamente para fp8. Con nvfp4 requiere Blackwell y más de 2048 claves visibles.",
+      "Le mode rapide peut modifier légèrement le résultat. Le profil GPU décide pour int8, rk et nvfp4. Activez-le explicitement pour fp8. En nvfp4, il exige Blackwell et plus de 2048 clés visibles.",
+      "O modo rápido pode mudar um pouco o resultado. O perfil da GPU decide para int8, rk e nvfp4. Ative explicitamente para fp8. Com nvfp4 exige Blackwell e mais de 2048 chaves visíveis.",
+      "快速模式可能使结果略有变化。int8、rk 和 nvfp4 默认由 GPU 配置决定。fp8 需要手动启用。nvfp4 需要 Blackwell 且可见键超过 2048 个。",
+      "高速処理では結果が少し変わる場合があります。int8、rk、nvfp4 は GPU プロファイルで決まります。fp8 は明示的に有効にします。nvfp4 は Blackwell で可視キーが 2048 個を超える場合に使えます。"
+    ],
+    "max-context": [
+      "В окно одного запроса входят история, новый ввод и ответ. Для длинного ответа оставьте место после ввода. При нескольких запросах проверьте также ёмкость общего KV-кэша.",
+      "History, new input and output share one request window. Leave room after the input for a long answer. For concurrent requests, also check the shared KV capacity.",
+      "Verlauf, Eingabe und Antwort teilen sich ein Fenster je Anfrage. Lassen Sie Platz für lange Antworten. Prüfen Sie bei parallelen Anfragen auch die gemeinsame KV-Kapazität.",
+      "El historial, la entrada y la respuesta comparten la ventana de cada solicitud. Deja espacio para respuestas largas. Con solicitudes simultáneas, revisa también la capacidad KV compartida.",
+      "L’historique, l’entrée et la réponse partagent la fenêtre de chaque requête. Gardez de la place pour les réponses longues. En parallèle, vérifiez aussi la capacité KV partagée.",
+      "Histórico, entrada e resposta dividem a janela de cada solicitação. Deixe espaço para respostas longas. Com solicitações simultâneas, confira também a capacidade KV compartilhada.",
+      "每个请求的历史记录、新输入和输出共用一个窗口。请给长回答留出空间。并发时还要检查共享 KV 缓存的容量。",
+      "履歴、新しい入力、回答はリクエストごとに同じ枠を使います。長い回答の分を残してください。並列処理では共有 KV キャッシュの容量も確認します。"
+    ],
+    "rope-yarn": [
+      "Если окно больше штатного, сервер делит --max-context на штатную длину и применяет этот коэффициент YaRN. Поддержку определяет модель. Для Gemma 4 качество такого расширения не измеряли.",
+      "When the window exceeds the native length, the server divides --max-context by that length to get the YaRN factor. Support depends on the model. Quality with this extension is unmeasured on Gemma 4.",
+      "Bei einem größeren Fenster teilt der Server --max-context durch die native Länge und erhält den YaRN-Faktor. Die Unterstützung hängt vom Modell ab. Die Qualität für Gemma 4 ist dabei nicht gemessen.",
+      "Si la ventana supera la longitud nativa, el servidor divide --max-context por esa longitud para calcular el factor YaRN. La compatibilidad depende del modelo. No se ha medido la calidad en Gemma 4 con esta extensión.",
+      "Si la fenêtre dépasse la longueur native, le serveur divise --max-context par cette longueur pour obtenir le facteur YaRN. La prise en charge dépend du modèle. La qualité de cette extension sur Gemma 4 reste à mesurer.",
+      "Se a janela superar o tamanho nativo, o servidor divide --max-context por esse tamanho para calcular o fator YaRN. O suporte depende do modelo. A qualidade dessa extensão no Gemma 4 ainda não foi medida.",
+      "窗口超过原生长度时，服务器将 --max-context 除以原生长度得到 YaRN 系数。支持情况取决于模型。尚未测量 Gemma 4 扩展后的质量。",
+      "元の長さを超える場合、--max-context を元の長さで割った値が YaRN の倍率になります。対応状況はモデルによります。Gemma 4 での拡張後の品質は未測定です。"
+    ],
+    "rope-yarn-factor": [
+      "Значение больше 1 задаёт один коэффициент для всех позиций. При 1 действует настройка --rope-yarn. Длину контекста и память KV нужно настраивать отдельно.",
+      "Above 1, use one fixed factor at every position. At 1, follow --rope-yarn. Set the context length and KV capacity separately.",
+      "Über 1 gilt ein fester Faktor für alle Positionen. Bei 1 entscheidet --rope-yarn. Kontextlänge und KV-Kapazität stellen Sie getrennt ein.",
+      "Por encima de 1 se usa el mismo factor en todas las posiciones. Con 1 decide --rope-yarn. Ajusta la longitud de contexto y la capacidad KV por separado.",
+      "Au-delà de 1, le facteur est fixe pour toutes les positions. À 1, le réglage --rope-yarn décide. Réglez séparément la longueur du contexte et la capacité KV.",
+      "Acima de 1 o fator é fixo em todas as posições. Com 1 vale a opção --rope-yarn. Ajuste o tamanho do contexto e a capacidade KV separadamente.",
+      "大于 1 时，所有位置使用固定系数。设为 1 时由 --rope-yarn 决定。上下文长度和 KV 容量需要单独设置。",
+      "1 より大きい値では全位置に固定倍率を使います。1 では --rope-yarn に従います。コンテキスト長と KV 容量は別に設定します。"
+    ],
+    "rope-scaling-factor": [
+      "На Qwen3.5 коэффициент 2 вдвое сокращает расстояния после порога интерполяции. Ранние позиции сохраняют свои углы. При 1 интерполяция выключена. Одновременно применять YaRN нельзя.",
+      "On Qwen3.5 a factor of 2 halves distances past the interpolation threshold. Earlier positions keep their angles. Set 1 to disable interpolation. You cannot combine it with YaRN.",
+      "Bei Qwen3.5 halbiert Faktor 2 die Abstände nach der Interpolationsgrenze. Frühere Positionen behalten ihre Winkel. 1 schaltet die Interpolation aus. Eine Kombination mit YaRN ist ausgeschlossen.",
+      "En Qwen3.5 el factor 2 reduce a la mitad las distancias tras el umbral. Las posiciones anteriores conservan sus ángulos. Con 1 se desactiva la interpolación. Es incompatible con YaRN.",
+      "Sur Qwen3.5, le facteur 2 divise par deux les distances après le seuil. Les positions précédentes gardent leurs angles. La valeur 1 désactive l’interpolation. Elle est incompatible avec YaRN.",
+      "No Qwen3.5 o fator 2 reduz pela metade as distâncias após o limiar. As posições anteriores mantêm seus ângulos. Com 1 a interpolação fica desativada. É incompatível com YaRN.",
+      "在 Qwen3.5 上，系数为 2 时，阈值之后的位置间距减半。此前的角度保持不变。设为 1 可关闭插值。不能与 YaRN 同用。",
+      "Qwen3.5 で倍率を 2 にするとしきい値以降の間隔が半分になります。それ以前の角度は保たれます。1 で補間を無効にします。YaRN とは併用できません。"
+    ],
+    "rope-scaling-original-context": [
+      "Позиции до этой границы включительно остаются без изменений. Дальше действует --rope-scaling-factor. Оставьте исходное значение, чтобы начать интерполяцию за пределами штатного окна модели.",
+      "Positions up to and including this point stay unchanged. Later positions use --rope-scaling-factor. Keep the default to start interpolation beyond the model’s native window.",
+      "Bis einschließlich dieser Position bleiben die Winkel gleich. Danach gilt --rope-scaling-factor. Mit dem Standardwert beginnt die Interpolation nach dem nativen Modellfenster.",
+      "Las posiciones hasta este punto inclusive quedan intactas. Después se aplica --rope-scaling-factor. El valor predeterminado inicia la interpolación al superar la ventana nativa del modelo.",
+      "Les positions restent intactes jusqu’à ce seuil inclus. Ensuite, --rope-scaling-factor s’applique. La valeur par défaut fait commencer l’interpolation après la fenêtre native du modèle.",
+      "As posições até esse ponto inclusive ficam intactas. Depois vale --rope-scaling-factor. O padrão inicia a interpolação após a janela nativa do modelo.",
+      "直到该位置为止都保持不变。后续位置应用 --rope-scaling-factor。保留默认值可在超出模型原生窗口后开始插值。",
+      "指定位置までは変わりません。それ以降に --rope-scaling-factor を適用します。既定値ではモデル本来のウィンドウを超えた位置から補間します。"
+    ],
+    "kv-capacity": [
+      "Все запросы делят этот запас токенов. Режим auto использует оставшуюся видеопамять с учётом резерва. Если параметр пропущен и используется каталог контрольных точек, при параллельности до 8 включительно сервер берёт --max-context.",
+      "All requests share this token pool. Auto uses the remaining VRAM after headroom. If omitted with the checkpoint catalog and concurrency up to 8, the server uses --max-context.",
+      "Alle Anfragen teilen sich diesen Tokenvorrat. Auto nutzt den nach der Reserve verfügbaren Grafikspeicher. Ohne Angabe gilt beim Checkpoint-Katalog bis zu 8 parallelen Anfragen --max-context.",
+      "Las solicitudes comparten esta reserva de tokens. Auto usa la VRAM restante tras apartar el margen. Si se omite con el catálogo de puntos de control y hasta 8 solicitudes simultáneas, se usa --max-context.",
+      "Les requêtes partagent cette réserve de jetons. Auto utilise la mémoire vidéo restante après la marge. Si vous omettez la valeur avec le catalogue de points de contrôle et au plus 8 requêtes parallèles, --max-context s’applique.",
+      "As solicitações dividem esse total de tokens. Auto usa a VRAM disponível após a reserva. Se o valor for omitido com o catálogo de checkpoints e até 8 solicitações simultâneas, vale --max-context.",
+      "所有请求共享此词元池。auto 使用扣除预留空间后的剩余显存。使用检查点目录且并发数不超过 8 时，省略此参数会采用 --max-context。",
+      "全リクエストで共有するトークン数です。auto は余裕分を除いた残りの VRAM を使います。チェックポイントカタログ使用時に同時処理数が 8 以下なら、省略時は --max-context が適用されます。"
+    ],
+    "kv-headroom-mib": [
+      "Требует --kv-capacity auto. Увеличьте резерв, если видеопамять нужна другим приложениям. При этом меньше токенов поместится в KV-кэш.",
+      "Requires --kv-capacity auto. Increase the reserve if other applications need VRAM. This leaves room for fewer KV tokens.",
+      "Erfordert --kv-capacity auto. Erhöhen Sie die Reserve, wenn andere Anwendungen Grafikspeicher benötigen. Dann passen weniger Token in den KV-Cache.",
+      "Requiere --kv-capacity auto. Aumenta el margen si otras aplicaciones necesitan VRAM. Caben menos tokens en la caché KV.",
+      "Nécessite --kv-capacity auto. Augmentez la marge si d’autres applications ont besoin de mémoire vidéo. Le cache KV contiendra moins de jetons.",
+      "Exige --kv-capacity auto. Aumente a reserva se outros aplicativos precisarem de VRAM. Caberão menos tokens no cache KV.",
+      "需要 --kv-capacity auto。如果其他应用也需要显存，可增大预留量。此时 KV 缓存可容纳的词元会减少。",
+      "--kv-capacity auto が必要です。他のアプリにも VRAM が必要なら予約量を増やします。KV キャッシュに入るトークン数は減ります。"
+    ],
+    "kv-host-mib": [
+      "Для Qwen3.5 на одном GPU в Linux. Часть KV-кэша хранится в закреплённой оперативной памяти. Доступ медленнее, точность сохраняется. Режим auto выделяет место до --max-context для каждого запроса.",
+      "For Qwen3.5 on one GPU under Linux. Pinned system RAM holds part of the KV cache. Access is slower and stays exact. Auto sizes it for each request to reach --max-context.",
+      "Für Qwen3.5 auf einer GPU unter Linux. Ein Teil des KV-Caches liegt in fixiertem Arbeitsspeicher. Der Zugriff ist langsamer und bleibt exakt. Auto plant für jede Anfrage bis --max-context.",
+      "Para Qwen3.5 con una GPU en Linux. Parte de la caché KV usa RAM fijada. El acceso es más lento y mantiene la precisión. Auto calcula espacio para que cada solicitud alcance --max-context.",
+      "Pour Qwen3.5 sur un GPU sous Linux. Une partie du cache KV réside en mémoire vive épinglée. L’accès est plus lent et reste exact. Auto prévoit --max-context pour chaque requête.",
+      "Para Qwen3.5 com uma GPU no Linux. Parte do cache KV usa RAM fixada. O acesso é mais lento e mantém a precisão. Auto calcula espaço para cada solicitação atingir --max-context.",
+      "适用于 Linux 下单 GPU 的 Qwen3.5。部分 KV 缓存放在锁页内存中，访问较慢但精度不变。auto 为每个请求留出达到 --max-context 的空间。",
+      "Linux の単一 GPU で動く Qwen3.5 用です。KV キャッシュの一部を固定ホストメモリに置きます。アクセスは遅くなりますが精度は保たれます。auto は各リクエストが --max-context に達する容量を確保します。"
+    ],
+    "kv-recall": [
+      "Ответ может измениться. На одном GPU с Qwen3.5 при генерации остаются последние 4096 токенов и ещё N важных старых токенов страницами по 64. При обработке ввода читается весь кэш. Для полного чтения при генерации задайте 0.",
+      "Answers can change. On one GPU with Qwen3.5, generation reads the latest 4096 tokens and N relevant older tokens in pages of 64. Prompts read the full cache. Use 0 for full reads during generation too.",
+      "Antworten können sich ändern. Qwen3.5 auf einer GPU liest bei der Ausgabe die letzten 4096 und N relevante ältere Token in Seiten zu 64. Eingaben lesen den ganzen Cache. Mit 0 gilt das auch für die Ausgabe.",
+      "La respuesta puede cambiar. Qwen3.5 con una GPU lee al generar los últimos 4096 tokens y N anteriores relevantes en páginas de 64. La entrada lee toda la caché. Con 0 también lo hace la generación.",
+      "La réponse peut changer. Sur un GPU, Qwen3.5 lit en génération les 4096 derniers jetons et N anciens jetons pertinents par pages de 64. L’entrée lit tout le cache. Avec 0, la génération aussi.",
+      "A resposta pode mudar. Em uma GPU, o Qwen3.5 lê na geração os últimos 4096 tokens e N anteriores relevantes em páginas de 64. A entrada lê todo o cache. Com 0 a geração também lê tudo.",
+      "回答可能变化。单 GPU 的 Qwen3.5 在生成时读取最近 4096 个词元，再按每页 64 个词元选取 N 个相关的早期词元。处理输入时读取全部缓存。设为 0 后生成时也全部读取。",
+      "回答が変わる場合があります。単一 GPU の Qwen3.5 では生成時に直近 4096 トークンと関連する過去の N トークンを 64 個単位で読みます。入力時は全体を読みます。0 なら生成時も全体を読みます。"
+    ],
+    "max-request-mib": [
+      "Сервер проверяет размер тела до разбора JSON. Слишком большой запрос получит HTTP 413. Для встроенных изображений учитывайте размер после кодирования в Base64.",
+      "The server checks body size before parsing JSON. Oversized requests get HTTP 413. For embedded images, count the size after Base64 encoding.",
+      "Der Server prüft die Größe vor dem Einlesen des JSON-Inhalts. Zu große Anfragen erhalten HTTP 413. Für eingebettete Bilder zählt die Größe nach der Base64-Kodierung.",
+      "El servidor comprueba el tamaño antes de analizar el JSON. Si se supera el límite, devuelve HTTP 413. Para imágenes incrustadas cuenta el tamaño tras codificarlas en Base64.",
+      "Le serveur vérifie la taille avant de lire le JSON. Une requête trop grande reçoit HTTP 413. Pour les images intégrées, comptez la taille après encodage Base64.",
+      "O servidor verifica o tamanho antes de analisar o JSON. Solicitações grandes demais recebem HTTP 413. Para imagens incorporadas, conte o tamanho após a codificação Base64.",
+      "服务器在解析 JSON 前检查请求体大小。超出限制时返回 HTTP 413。内嵌图片按 Base64 编码后的大小计算。",
+      "JSON の解析前に本文のサイズを確認します。上限を超えると HTTP 413 を返します。埋め込み画像は Base64 変換後のサイズで数えます。"
+    ],
+    "media-cache-mib": [
+      "При повторной отправке медиа сервер может использовать уже подготовленные данные BF16. Когда места мало, первыми удаляются те, к которым дольше всего не обращались. При 0 данные между запросами не сохраняются.",
+      "Repeated media can reuse prepared BF16 data. When space runs out, the least recently used data goes first. Set 0 to discard data between requests.",
+      "Wiederholte Medien nutzen vorbereitete BF16-Daten erneut. Bei Platzmangel entfallen die am längsten ungenutzten Daten zuerst. Bei 0 bleiben zwischen Anfragen keine Daten erhalten.",
+      "Se reutilizan los datos BF16 de medios repetidos. Si falta espacio, se quitan primero los que llevan más tiempo sin usarse. Con 0 no se guardan entre solicitudes.",
+      "Les médias répétés peuvent réutiliser les données BF16 préparées. Faute de place, les données inutilisées depuis le plus longtemps partent en premier. Avec 0, rien ne reste entre deux requêtes.",
+      "Mídias repetidas podem reutilizar dados BF16 já preparados. Se faltar espaço, saem primeiro os dados há mais tempo sem uso. Com 0 os dados não ficam entre solicitações.",
+      "重复提交媒体时可复用处理好的 BF16 数据。空间不足时优先移除最久未使用的数据。设为 0 后不在请求之间保留数据。",
+      "同じメディアには準備済みの BF16 データを再利用できます。空きがなくなると最後に使った時点が最も古いものから削除します。0 では次のリクエストまで保持しません。"
+    ],
+    "media-urls": [
+      "При 0 сервер отклоняет ссылки HTTP и HTTPS на изображения и видео. Укажите предел на один файл, например 512K или 20M. Максимум 256M.",
+      "With 0 the server rejects HTTP and HTTPS image and video links. Enter a limit per file such as 512K or 20M. The maximum is 256M.",
+      "Bei 0 lehnt der Server HTTP- und HTTPS-Links zu Bildern und Videos ab. Geben Sie die Grenze pro Datei an, etwa 512K oder 20M. Höchstens 256M.",
+      "Con 0 se rechazan enlaces HTTP y HTTPS a imágenes y vídeos. Indica un límite por archivo, como 512K o 20M. El máximo es 256M.",
+      "Avec 0, le serveur refuse les liens HTTP et HTTPS vers des images et vidéos. Indiquez une limite par fichier, par exemple 512K ou 20M. Le maximum est 256M.",
+      "Com 0 o servidor recusa links HTTP e HTTPS para imagens e vídeos. Defina um limite por arquivo, como 512K ou 20M. O máximo é 256M.",
+      "设为 0 时拒绝 HTTP 和 HTTPS 图片及视频链接。请输入单个文件的上限，例如 512K 或 20M。最大值为 256M。",
+      "0 では HTTP と HTTPS の画像・動画リンクを拒否します。ファイルごとに 512K や 20M のように指定します。上限は 256M です。"
+    ],
+    "media-live-mib": [
+      "Общий предел для подготовленных данных BF16 действует и на один запрос. Оставьте место хотя бы для одного объекта на 16 384 токена после объединения. Размер исходного файла для оценки не подходит.",
+      "The total for active BF16 media also limits a single request. Allow at least one item of 16,384 merged tokens. The original file size does not measure this memory.",
+      "Die Grenze für aktive BF16-Medien gilt auch je Anfrage. Planen Sie mindestens ein Objekt mit 16.384 zusammengeführten Token ein. Die Dateigröße gibt diesen Bedarf nicht an.",
+      "El total de medios BF16 activos también limita cada solicitud. Reserva espacio para al menos un elemento de 16.384 tokens combinados. El tamaño del archivo no mide esta memoria.",
+      "La limite des médias BF16 actifs vaut aussi pour chaque requête. Prévoyez au moins un élément de 16 384 jetons fusionnés. La taille du fichier ne mesure pas cette mémoire.",
+      "O total de mídia BF16 ativa também limita cada solicitação. Reserve espaço para pelo menos um item de 16.384 tokens combinados. O tamanho do arquivo não mede essa memória.",
+      "活动 BF16 媒体的总量也限制单个请求。至少应容纳一个合并后为 16,384 个词元的媒体项。原文件大小无法代表这部分内存。",
+      "使用中の BF16 メディアの合計上限は単一リクエストにも適用します。結合後に 16,384 トークンとなる項目を 1 つ以上格納できる容量が必要です。元のファイルサイズとは異なります。"
+    ],
+    "media-preprocess-threads": [
+      "При 0 сервер выбирает до 16 потоков по числу доступных потоков CPU. Уменьшите число вручную, если подготовка медиа мешает другим задачам на процессоре.",
+      "With 0 the server selects up to 16 threads based on host concurrency. Reduce the count if media preparation slows other CPU work.",
+      "Bei 0 wählt der Server je nach CPU bis zu 16 Threads. Senken Sie die Zahl, wenn die Medienvorbereitung andere CPU-Aufgaben bremst.",
+      "Con 0 el servidor elige hasta 16 hilos según la CPU. Reduce la cifra si preparar medios ralentiza otras tareas de CPU.",
+      "Avec 0, le serveur choisit jusqu’à 16 threads selon le processeur. Réduisez ce nombre si les médias ralentissent les autres tâches du processeur.",
+      "Com 0 o servidor escolhe até 16 threads conforme a CPU. Reduza o valor se o preparo de mídia atrasar outras tarefas da CPU.",
+      "设为 0 时，服务器根据 CPU 并发能力选择最多 16 个线程。如果媒体预处理拖慢其他 CPU 任务，请减少线程数。",
+      "0 なら CPU の並列度に応じて最大 16 スレッドを選びます。メディアの前処理で他の CPU 処理が遅くなる場合は減らします。"
+    ],
+    "request-log-jsonl": [
+      "Выберите файл в существующей папке. Сервер дописывает по одному событию JSON на строку, начиная с server_start. Если открыть файл для записи не удастся, запуск прервётся.",
+      "Choose a file in an existing folder. The server appends one JSON event per line, starting with server_start. Startup fails if the file cannot be opened for writing.",
+      "Wählen Sie eine Datei in einem vorhandenen Ordner. Der Server hängt ab server_start ein JSON-Ereignis je Zeile an. Ohne Schreibzugriff bricht der Start ab.",
+      "Elige un archivo en una carpeta existente. El servidor añade un evento JSON por línea a partir de server_start. Si no puede abrir el archivo para escribir, falla el inicio.",
+      "Choisissez un fichier dans un dossier existant. Le serveur ajoute un événement JSON par ligne à partir de server_start. Le démarrage échoue si le fichier ne peut pas être ouvert en écriture.",
+      "Escolha um arquivo em uma pasta existente. O servidor acrescenta um evento JSON por linha, começando com server_start. Se não puder abrir o arquivo para gravação, a inicialização falha.",
+      "请选择现有目录中的文件。服务器从 server_start 开始，每行追加一个 JSON 事件。如果无法打开文件写入，启动会失败。",
+      "既存のフォルダー内のファイルを指定します。server_start から始めて 1 行に 1 件の JSON イベントを追記します。書き込み用に開けない場合は起動に失敗します。"
+    ],
+    "request-log-max-mib": [
+      "Сначала укажите --request-log-jsonl. При достижении лимита сервер переименует журнал в файл с окончанием .1 и начнёт новый. При 0 один файл растёт без ограничения.",
+      "Set --request-log-jsonl first. At the limit the server renames the log with a .1 suffix and opens a new one. With 0 a single file grows without a limit.",
+      "Legen Sie zuerst --request-log-jsonl fest. An der Grenze erhält das Protokoll die Endung .1 und der Server beginnt eine neue Datei. Bei 0 wächst eine Datei unbegrenzt.",
+      "Configura primero --request-log-jsonl. Al llegar al límite el registro recibe el sufijo .1 y se abre otro archivo. Con 0 un solo archivo crece sin límite.",
+      "Réglez d’abord --request-log-jsonl. À la limite, le journal prend le suffixe .1 et le serveur ouvre un nouveau fichier. Avec 0, un seul fichier grossit sans limite.",
+      "Defina --request-log-jsonl primeiro. Ao atingir o limite, o log recebe o sufixo .1 e o servidor abre outro arquivo. Com 0 um único arquivo cresce sem limite.",
+      "请先设置 --request-log-jsonl。达到上限后，服务器为原日志加上 .1 后缀并打开新文件。设为 0 时单个文件大小不限。",
+      "先に --request-log-jsonl を指定します。上限に達するとログの末尾に .1 を付けて新しいファイルを開きます。0 は 1 ファイルで上限なしです。"
+    ],
+    "request-log-keep": [
+      "При ротации последняя копия получает номер 1. При значении 4 останутся текущий журнал и до четырёх копий. При 0 сохраняется только текущий журнал.",
+      "On rotation the newest backup is number 1. Set 4 to keep the current log and up to four backups. Set 0 to keep only the current log.",
+      "Die neueste Kopie trägt die Nummer 1. Mit 4 bleiben das aktuelle Protokoll und bis zu vier Kopien erhalten. Mit 0 bleibt nur das aktuelle Protokoll.",
+      "La copia más reciente lleva el número 1. Con 4 se guarda el registro actual y hasta cuatro copias. Con 0 solo se conserva el actual.",
+      "La copie la plus récente porte le numéro 1. Avec 4, le serveur garde le journal actif et jusqu’à quatre copies. Avec 0, seul le journal actif reste.",
+      "A cópia mais recente recebe o número 1. Com 4 ficam o log atual e até quatro cópias. Com 0 fica apenas o log atual.",
+      "轮转时最新的备份编号为 1。设为 4 时保留当前日志和最多四份备份。设为 0 时只保留当前日志。",
+      "切り替え時に最新のコピーが 1 番になります。4 なら現在のログと最大 4 個のコピーを残します。0 では現在のログだけを残します。"
+    ],
+    "response-store-max-records": [
+      "Когда хранилище Responses заполнено, первыми удаляются давно не использованные записи. Чтение и продолжение обновляют время обращения. После удаления идентификатор нельзя использовать как previous_response_id.",
+      "When the Responses store fills, the least recently used records go first. Reading or continuing a response refreshes its use. An evicted ID no longer works as previous_response_id.",
+      "Bei vollem Responses-Speicher entfallen zuerst die am längsten ungenutzten Einträge. Lesen oder Fortsetzen zählt als Zugriff. Entfernte IDs sind als previous_response_id ungültig.",
+      "Cuando se llena el almacén de Responses, salen primero los registros que más tiempo llevan sin usarse. Leer o continuar cuenta como acceso. Un ID eliminado deja de servir como previous_response_id.",
+      "Une fois le stockage Responses plein, les entrées inutilisées depuis le plus longtemps partent en premier. Lire ou poursuivre une réponse actualise son accès. Un ID supprimé est inutilisable comme previous_response_id.",
+      "Quando o armazenamento de Responses enche, saem primeiro os registros há mais tempo sem uso. Ler ou continuar conta como acesso. Um ID removido deixa de valer como previous_response_id.",
+      "Responses 存储已满时优先移除最久未使用的记录。读取或继续回答都会更新访问时间。移除后的 ID 无法再用作 previous_response_id。",
+      "Responses の保存枠が埋まると、最後の利用が最も古い記録から削除します。読み取りや継続で利用時刻を更新します。削除された ID は previous_response_id に使えません。"
+    ],
+    "response-store-max-mib": [
+      "В объём входят ответы, их элементы и контекст. Если один ответ вместе с контекстом превышает весь лимит, клиент получит его с полем store, равным false. Продолжить его по идентификатору не получится.",
+      "The size includes responses, items and context. If one response with context exceeds the whole budget, the client receives it with store set to false. It cannot be continued by ID.",
+      "Antworten, Elemente und Kontext zählen mit. Überschreitet eine Antwort mit Kontext das Gesamtlimit, erhält der Client sie mit store gleich false. Eine Fortsetzung per ID ist dann unmöglich.",
+      "Cuentan las respuestas, sus elementos y el contexto. Si una sola respuesta con contexto supera el total, llega al cliente con store en false. No se puede continuar por ID.",
+      "Le total inclut réponses, éléments et contexte. Si une réponse avec son contexte dépasse le total, le client la reçoit avec store à false. La reprise par identifiant est alors impossible.",
+      "O total inclui respostas, itens e contexto. Se uma resposta com contexto ultrapassar o total, o cliente a recebe com store igual a false. Não dá para continuar pelo ID.",
+      "总量包括回答、各项内容和上下文。如果单个回答连同上下文超过总上限，客户端仍会收到回答，但 store 为 false，无法通过 ID 继续。",
+      "回答、各項目、コンテキストを含む合計です。1 件だけで上限を超えると store が false の状態で回答を返します。その ID で続行することはできません。"
+    ],
+    "default-max-tokens": [
+      "Применяется, когда клиент не указал лимит ответа. Автоматический расчёт оставляет возможность занять все места одновременно. Слишком большой ручной лимит может помешать приёму запросов.",
+      "Applies when the client omits the output limit. Automatic sizing lets every slot admit a request. A large manual limit can prevent admission.",
+      "Gilt ohne Ausgabelimit des Clients. Die Automatik lässt alle Plätze gleichzeitig zu. Ein hoher manueller Wert kann die Aufnahme von Anfragen verhindern.",
+      "Se usa si el cliente omite el límite de salida. El ajuste automático permite ocupar todas las plazas. Un límite manual alto puede impedir la admisión.",
+      "S’applique si le client omet la limite de sortie. Le calcul automatique permet d’occuper toutes les places. Un plafond manuel élevé peut empêcher l’admission.",
+      "Vale se o cliente omitir o limite de saída. O cálculo automático permite ocupar todas as vagas. Um limite manual alto pode impedir a admissão.",
+      "客户端未指定输出上限时生效。自动计算可让所有并发名额都能接收请求。手动设置过高可能导致请求无法获准执行。",
+      "クライアントが出力上限を省略した場合に使います。自動設定では全枠でリクエストを受け付けられます。手動で大きくしすぎると受け付けられない場合があります。"
+    ],
+    "default-thinking-budget": [
+      "Укажите положительное число токенов для рассуждения, если клиент не задал свой предел. Ограничение касается только запросов с включённым рассуждением. Для итогового ответа предусмотрен отдельный резерв.",
+      "Set a positive token cap for reasoning when the client supplies none. Only requests with thinking enabled inherit it. The final answer has a separate reserve.",
+      "Setzen Sie eine positive Tokengrenze für das Nachdenken, falls der Client keine vorgibt. Sie gilt nur bei aktivem Nachdenken. Für die Antwort gibt es eine eigene Reserve.",
+      "Indica un límite positivo de tokens si el cliente no fija uno para razonar. Solo lo heredan las solicitudes con razonamiento activo. La respuesta final tiene una reserva propia.",
+      "Fixez un plafond positif en jetons si le client ne limite pas le raisonnement. Seules les requêtes avec raisonnement actif en héritent. La réponse finale a sa propre réserve.",
+      "Defina um limite positivo de tokens se o cliente não limitar o raciocínio. Só as solicitações com raciocínio ativo o herdam. A resposta final tem uma reserva própria.",
+      "客户端未指定思考上限时使用此正整数。仅启用思考的请求会继承该限制。最终回答另有预留量。",
+      "クライアントが指定しない場合の思考トークン上限を正の整数で設定します。思考が有効なリクエストだけに適用します。最終回答には別の予約枠があります。"
+    ],
+    "thinking-answer-reserve": [
+      "Сервер завершает рассуждение раньше, чтобы оставить место для ответа. При лимите вывода до 91 токена включительно резерв не действует. Значение 0 отключает резерв.",
+      "The server ends reasoning early to leave room for the answer. Output limits of 91 tokens or less get no reserve. Set 0 to disable the reserve.",
+      "Der Server beendet das Nachdenken frühzeitig, um Platz für die Antwort zu lassen. Bei einem Ausgabelimit von höchstens 91 Token entfällt die Reserve. 0 schaltet sie aus.",
+      "El servidor termina antes el razonamiento para dejar espacio a la respuesta. Con un límite de salida de 91 tokens o menos no hay reserva. Usa 0 para desactivarla.",
+      "Le serveur arrête le raisonnement plus tôt pour garder de la place pour la réponse. Si la sortie est limitée à 91 jetons ou moins, la réserve est nulle. La valeur 0 la désactive.",
+      "O servidor encerra o raciocínio antes para deixar espaço para a resposta. Com limite de saída de até 91 tokens não há reserva. Use 0 para desativar.",
+      "服务器会提前结束思考，为回答留出空间。如果输出上限不超过 91 个词元，则不预留。设为 0 可关闭预留。",
+      "サーバーは回答の余裕を残すために思考を早めに終えます。出力上限が 91 トークン以下の場合は予約しません。0 で無効にします。"
+    ],
+    "webui": [
+      "Открывает веб-интерфейс по адресу сервера, если он включён в сборку. Отключение страницы сохраняет доступ к API и окну NInfer-all.",
+      "Serve the web interface at the server address if the build includes it. Turn the page off to keep just the API and the NInfer-all desktop window.",
+      "Stellt die Weboberfläche an der Serveradresse bereit, sofern eingebaut. Bei deaktivierter Seite bleiben API und NInfer-all-Fenster verfügbar.",
+      "Publica la interfaz web en la dirección del servidor si la compilación la incluye. Al desactivarla siguen disponibles la API y la ventana de NInfer-all.",
+      "Sert l’interface web à l’adresse du serveur si la version l’intègre. Une fois la page désactivée, l’API et la fenêtre NInfer-all restent accessibles.",
+      "Disponibiliza a interface web no endereço do servidor se a compilação a incluir. Desativar a página mantém a API e a janela do NInfer-all disponíveis.",
+      "如果构建包含网页界面，可从服务器地址访问。关闭网页后，API 和 NInfer-all 桌面窗口仍可使用。",
+      "ビルドに含まれる場合、サーバーのアドレスで Web 画面を提供します。無効にしても API と NInfer-all のウィンドウは使えます。"
+    ],
+    "webui-mcp-proxy": [
+      "Через /cors-proxy веб-интерфейс может отправлять запросы MCP по HTTP и HTTPS на любой узел. Включайте только для доверенных клиентов.",
+      "The web interface can relay MCP requests to any HTTP or HTTPS host via /cors-proxy. Enable this only for trusted clients.",
+      "Die Weboberfläche kann MCP-Anfragen über /cors-proxy an beliebige HTTP- oder HTTPS-Ziele senden. Aktivieren Sie dies nur für vertrauenswürdige Clients.",
+      "La interfaz web puede enviar solicitudes MCP a cualquier destino HTTP o HTTPS por /cors-proxy. Actívalo solo para clientes de confianza.",
+      "L’interface web peut envoyer des requêtes MCP à tout hôte HTTP ou HTTPS via /cors-proxy. Réservez cette option aux clients de confiance.",
+      "A interface web pode enviar solicitações MCP a qualquer destino HTTP ou HTTPS via /cors-proxy. Ative apenas para clientes de confiança.",
+      "网页界面可通过 /cors-proxy 将 MCP 请求转发至任何 HTTP 或 HTTPS 主机。仅在客户端都可信时启用。",
+      "Web 画面は /cors-proxy 経由で任意の HTTP または HTTPS ホストに MCP リクエストを送れます。信頼できるクライアントだけが利用する場合に有効にします。"
+    ],
+    "ui-config-file": [
+      "Выберите файл с объектом JSON для веб-интерфейса. В ответе /props проверьте поле ui_settings. Настройки окна NInfer-all хранятся отдельно.",
+      "Choose a JSON object file for the web interface. Check ui_settings in the /props response. The NInfer-all window keeps its own settings.",
+      "Wählen Sie eine Datei mit einem JSON-Objekt für die Weboberfläche. Prüfen Sie ui_settings in der Antwort von /props. Das NInfer-all-Fenster hat eigene Einstellungen.",
+      "Elige un archivo con un objeto JSON para la interfaz web. Comprueba ui_settings en la respuesta de /props. La ventana de NInfer-all tiene ajustes propios.",
+      "Sélectionnez un fichier avec un objet JSON pour l’interface web. Vérifiez ui_settings dans la réponse de /props. La fenêtre NInfer-all a ses propres réglages.",
+      "Escolha um arquivo com um objeto JSON para a interface web. Confira ui_settings na resposta de /props. A janela do NInfer-all tem configurações próprias.",
+      "为网页界面选择包含 JSON 对象的文件。可在 /props 响应中检查 ui_settings。NInfer-all 窗口的设置单独保存。",
+      "Web 画面用の JSON オブジェクトを含むファイルを選びます。/props の応答で ui_settings を確認します。NInfer-all のウィンドウ設定は別です。"
+    ],
+    "cors": [
+      "Разрешает страницам с других источников обращаться к API из браузера. Предварительный запрос проходит без ключа. Для самого вызова API настроенный ключ по-прежнему нужен.",
+      "Allow browser pages from other origins to call the API. Preflight runs without a key. The actual API call still needs the configured key.",
+      "Erlaubt Browserseiten anderer Herkunft API-Aufrufe. Die Vorabprüfung braucht keinen Schlüssel. Der API-Aufruf selbst braucht weiterhin den eingerichteten Schlüssel.",
+      "Permite llamadas a la API desde páginas de otros orígenes. La solicitud preliminar no requiere clave. La llamada a la API sigue necesitando la clave configurada.",
+      "Autorise les pages d’autres origines à appeler l’API. La requête préliminaire se fait sans clé. L’appel à l’API exige toujours la clé configurée.",
+      "Permite chamadas à API de páginas de outras origens. A verificação preliminar dispensa a chave. A chamada à API ainda exige a chave configurada.",
+      "允许浏览器中的跨源页面调用 API。预检请求无需密钥，实际 API 请求仍需提供已配置的密钥。",
+      "別のオリジンのページから API を呼び出せます。事前確認にキーは不要です。実際の API 呼び出しには設定したキーが必要です。"
+    ],
+    "usage-chunk-choice": [
+      "Включите, если клиент выдаёт ошибку на последней порции статистики потока из-за пустого массива choices. Сервер добавит в него один элемент без нового текста.",
+      "Enable this if a client rejects the final usage chunk because choices is empty. The server adds one choice with no new text.",
+      "Aktivieren Sie dies, wenn ein Client den letzten Statistikblock wegen leerer choices ablehnt. Der Server fügt einen Eintrag ohne neuen Text ein.",
+      "Actívalo si el cliente rechaza el bloque final de uso por tener choices vacío. El servidor añade una opción sin texto nuevo.",
+      "Activez cette option si le client refuse le bloc final de consommation à cause du tableau choices vide. Le serveur ajoute une entrée sans nouveau texte.",
+      "Ative se o cliente rejeitar o bloco final de uso por encontrar choices vazio. O servidor adiciona uma opção sem texto novo.",
+      "如果客户端因 choices 为空而拒绝流末尾的用量统计块，请启用此项。服务器会添加一个不含新文本的选项。",
+      "最後の使用量のチャンクで choices が空のためクライアントが失敗する場合に有効にします。サーバーは新しいテキストを含まない選択肢を 1 件追加します。"
+    ],
+    "log-stats-interval-ms": [
+      "При 5000 сервер раз в пять секунд пишет в журнал общую скорость обработки. При 0 эти строки исчезнут. Частота обновления показателей в окне приложения задаётся отдельно.",
+      "At 5000 the server logs aggregate throughput every five seconds. Set 0 to suppress these lines. The desktop monitor refreshes independently.",
+      "Bei 5000 protokolliert der Server alle fünf Sekunden den Gesamtdurchsatz. 0 unterdrückt diese Zeilen. Die Anzeige im Fenster aktualisiert sich unabhängig davon.",
+      "Con 5000 el servidor registra el rendimiento total cada cinco segundos. Usa 0 para omitir esas líneas. El monitor de escritorio se actualiza por separado.",
+      "Avec 5000, le serveur journalise le débit global toutes les cinq secondes. La valeur 0 supprime ces lignes. Le suivi dans la fenêtre est indépendant.",
+      "Com 5000 o servidor registra a taxa total a cada cinco segundos. Use 0 para omitir essas linhas. O monitor da janela é atualizado de forma independente.",
+      "设为 5000 时，服务器每五秒记录一次总吞吐量。0 可关闭这些日志行。桌面监控独立刷新。",
+      "5000 なら 5 秒ごとに全体の処理速度を記録します。0 でこの行を省きます。デスクトップの表示は独立して更新します。"
+    ],
+    "log-colours": [
+      "В терминале цвет помогает различать уровни сообщений и показатели. При перенаправлении стандартного потока ошибок сервер всегда выводит обычный текст, даже если цвет включён.",
+      "In a terminal, colors distinguish log levels and metrics. When standard error is redirected, the server always writes plain text, even with color enabled.",
+      "Im Terminal unterscheiden Farben Meldungsstufen und Messwerte. Bei umgeleiteter Fehlerausgabe schreibt der Server auch mit aktiver Farbe immer Klartext.",
+      "En una terminal, los colores distinguen niveles y métricas. Si se redirige la salida de error, el servidor siempre escribe texto sin color aunque esté activado.",
+      "Dans un terminal, les couleurs distinguent niveaux et mesures. Si la sortie d’erreur est redirigée, le serveur écrit toujours du texte brut, même avec les couleurs activées.",
+      "No terminal as cores distinguem níveis e métricas. Se a saída de erro for redirecionada, o servidor sempre grava texto simples, mesmo com as cores ativadas.",
+      "终端用颜色区分日志级别和指标。标准错误输出重定向时，即使开启颜色也始终使用纯文本。",
+      "端末では色でログレベルと指標を区別します。標準エラー出力をリダイレクトすると、色が有効でも常にプレーンテキストを出力します。"
+    ],
+    "log-stats-panel": [
+      "Закрепляет статистику сеанса под журналом в интерактивном терминале. На панель нагрузки в окне NInfer-all эта настройка не влияет.",
+      "Pin session statistics below the log in an interactive terminal. The load display in the NInfer-all window is independent.",
+      "Fixiert die Sitzungsstatistik unter dem Protokoll im interaktiven Terminal. Die Lastanzeige im NInfer-all-Fenster bleibt unabhängig davon.",
+      "Fija las estadísticas de sesión bajo el registro en un terminal interactivo. El indicador de carga de NInfer-all funciona por separado.",
+      "Épingle les statistiques de session sous le journal du terminal interactif. Les indicateurs de charge de NInfer-all restent indépendants.",
+      "Fixa as estatísticas da sessão abaixo do log em um terminal interativo. O painel de carga do NInfer-all é independente.",
+      "将会话统计固定在交互式终端日志下方。此选项不影响 NInfer-all 窗口的负载显示。",
+      "対話端末でログの下にセッション統計を固定します。NInfer-all の負荷表示には影響しません。"
+    ],
+    "log-level": [
+      "Выберите минимальный уровень сообщений. Например, warning оставит предупреждения, ошибки и критические события. Для разбора неполадок выберите debug. Значение off отключает этот вывод.",
+      "Choose the lowest level to display. For example, warning keeps warnings, errors and critical events. Use debug for troubleshooting. Set off to silence this output.",
+      "Wählen Sie die niedrigste sichtbare Stufe. Bei warning bleiben Warnungen, Fehler und kritische Ereignisse. Nutzen Sie debug zur Fehlersuche. Mit off entfällt diese Ausgabe.",
+      "Elige el nivel mínimo visible. Con warning quedan avisos, errores y eventos críticos. Usa debug para investigar problemas. Con off se apaga esta salida.",
+      "Choisissez le niveau minimal visible. Avec warning, il reste les avertissements, erreurs et événements critiques. Utilisez debug pour le diagnostic. La valeur off coupe cette sortie.",
+      "Escolha o nível mínimo visível. Com warning ficam avisos, erros e eventos críticos. Use debug para investigar problemas. O valor off desativa essa saída.",
+      "选择最低显示级别。例如 warning 保留警告、错误和严重事件。排查问题时选 debug，关闭此输出选 off。",
+      "表示する最低レベルを選びます。warning では警告、エラー、重大なイベントを表示します。調査には debug を使います。off でこの出力を止めます。"
+    ],
+    "memory-plan": [
+      "При запуске сервер оценит расход памяти на выбранных устройствах и завершится. Он не читает веса и не открывает порт. Чтобы начать принимать запросы, выключите эту опцию и запустите сервер снова.",
+      "At startup the server estimates memory on the selected devices and exits. It skips loading weights and opening the port. To accept requests, turn this option off and start the server again.",
+      "Beim Start schätzt der Server den Speicherbedarf auf den gewählten Geräten und beendet sich. Die Gewichte bleiben ungelesen und der Port geschlossen. Deaktivieren Sie die Option und starten Sie den Server erneut, um Anfragen anzunehmen.",
+      "Al arrancar, el servidor estima la memoria en los dispositivos elegidos y termina sin leer los pesos ni abrir el puerto. Desactiva la opción y vuelve a iniciar el servidor para aceptar solicitudes.",
+      "Au démarrage, le serveur estime la mémoire sur les appareils choisis puis se ferme sans lire les poids ni ouvrir le port. Désactivez cette option et relancez le serveur pour accepter des requêtes.",
+      "Ao iniciar, o servidor estima a memória nos dispositivos escolhidos e sai sem ler os pesos nem abrir a porta. Desative a opção e inicie o servidor de novo para aceitar solicitações.",
+      "启动时服务器估算所选设备的内存用量，然后退出。不会读取权重或打开端口。要接收请求，请关闭此项并重新启动服务器。",
+      "起動時に選択したデバイスのメモリ使用量を見積もり、重みを読まずポートも開かずに終了します。リクエストを受け付けるにはこの設定を無効にして再起動します。"
+    ],
     "lora": [
       "Выберите совместимый файл GGUF. Коэффициент по умолчанию равен 1. Сервер нумерует LoRA с нуля в порядке загрузки, включая файлы с отдельными коэффициентами. При смене порядка обновите номера в запросах.",
       "Choose a compatible GGUF file. Its scale is 1. The server assigns IDs from 0 in load order, including files with custom scales. If you change the order, update the IDs in your requests.",

@@ -1545,8 +1545,9 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     initial("cache-tap-ladder", {{"prefill-chunk", "8192"}}) == "16384" &&
                     initial("cache-tap-min-gap", {{"prefill-chunk", "8192"}}) == "8192",
                 "Hybrid cache defaults");
-        for (auto name : {"model-id", "stage-layers", "spec", "post-thinking-temperature",
-                          "request-log-jsonl", "draft-tree", "seed", "cuda-graph"})
+        for (auto name :
+             {"model-id", "stage-layers", "spec", "post-thinking-temperature", "prefill-chunk",
+              "kv-capacity", "request-log-jsonl", "draft-tree", "seed", "cuda-graph"})
             require(initial(name).empty(), string("Prose entered a field for ") + name);
         for (const auto& [key, option] : catalog.options) {
             if (option.base.empty() || option.kind == "flag") continue;
@@ -4025,8 +4026,14 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                                     shown(detail.front()) && shown(source),
                                 "Missing localized flag help");
                         click(source);
-                        require(app.referenceLines == original &&
-                                    shown("--gpu-clock-floor   ·   English") && shown(back),
+                        require(app.referenceLines == original && shown(back) &&
+                                    std::any_of(app.scene.strings.begin(), app.scene.strings.end(),
+                                                [&](const auto& line) {
+                                                    return line.starts_with(
+                                                               "--gpu-clock-floor   ·   English") &&
+                                                           line.find(app.t("По умолчанию")) !=
+                                                               string::npos;
+                                                }),
                                 "Missing original reference");
                         click(back);
                         require(app.referenceLines == detail && shown(source),
@@ -4035,23 +4042,37 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                             shot("reference-" + app.state.language);
                         key(SDLK_ESCAPE);
                         for (const auto& [key, option] : app.catalog.options) {
-                            if (option.details.empty()) continue;
                             app.openReference(key);
-                            app.render(1020, 660, &display);
-                            require(shown(source) && !app.referenceLines.empty(),
-                                    "No details for " + key);
-                            bool heading = false;
+                            app.render(1020, 660);
+                            const bool originalOnly = option.details.empty();
+                            require(shown(source) == !originalOnly && !app.referenceLines.empty() &&
+                                        shown(app.referenceLines.front()),
+                                    "Missing local or original help for " + key);
+                            string heading;
                             for (const auto& item : app.scene.items) {
-                                if (item.text &&
-                                    string(item.text).starts_with("--" + key + "   ·   ")) {
-                                    heading = true;
-                                    require(textWidth(item.text, item.size, item.bold) <= item.w &&
-                                                string(item.text).find(app.t("По умолчанию")) !=
-                                                    string::npos,
-                                            "Missing or clipped default for " + key);
-                                }
+                                if (!item.text || item.color != app.p.link || item.size != 13 ||
+                                    !item.bold || item.y < app.top || item.y >= app.bottom)
+                                    continue;
+                                require(textWidth(item.text, item.size, true) <= item.w,
+                                        "Clipped help line for " + key + " " + lang + " " +
+                                            item.text);
+                                heading += item.text;
                             }
-                            require(heading, "Missing help heading for " + key);
+                            require(heading.starts_with("--" + key + "   ·   ") &&
+                                        heading.find(app.t("По умолчанию")) != string::npos &&
+                                        (heading.find("   ·   English") != string::npos) ==
+                                            originalOnly,
+                                    "Missing help heading for " + key + " " + lang + " " + heading);
+                            if (key == "port")
+                                require(heading.find("8080") != string::npos &&
+                                            heading.find("1–65535") != string::npos,
+                                        "Port bounds or default missing");
+                            if ((key == "max-concurrency" && app.state.language == "ru") ||
+                                (key == "kv-capacity" && app.state.language == "ja") ||
+                                (key == "max-pending-requests" && app.state.language == "ru")) {
+                                app.query = "--" + key;
+                                shot(key + "-" + app.state.language);
+                            }
                             if (key == "device-profile") {
                                 for (auto mode : {"auto", "startup", "off", "calibrate"})
                                     require(shown(mode) && shown(app.modeTitle(mode)) &&
@@ -4061,6 +4082,55 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                                     shot("profile-reference-" + app.state.language);
                             }
                             send(SDLK_ESCAPE);
+                        }
+                        {
+                            const auto saved = app.state.draft;
+                            const auto file  = fs::absolute(path(shots)) / "reference.ini";
+                            atomic_write(file, "port = 9001\napi-key = file-private\n");
+                            app.state.draft.values = {{"config", utf8(file)},
+                                                      {"port", "9101"},
+                                                      {"admin-token", "session-private"},
+                                                      {"max-concurrency", "1"}};
+                            auto summary           = [&](const string& name) {
+                                app.query = "--" + name;
+                                app.openReference(name);
+                                app.render(1020, 660);
+                                string all;
+                                for (const auto& line : app.scene.strings) all += line + "\n";
+                                for (const auto& item : app.scene.items)
+                                    if (item.text && item.top == app.top && item.bold &&
+                                        item.size == 13)
+                                        require(textWidth(item.text, 13, true) <= item.w,
+                                                "Clipped source " + name + " " + lang);
+                                require(all.find("file-private") == string::npos &&
+                                            all.find("session-private") == string::npos,
+                                        "Unmasked secret in help");
+                                return all;
+                            };
+                            const auto port = summary("port");
+                            require(port.find(app.t("Из файла настроек") + "   9001") !=
+                                            string::npos &&
+                                        port.find(app.t("Задано в профиле") + "   9101") !=
+                                            string::npos,
+                                    "Missing file and profile overrides " + string(lang));
+                            if (app.state.language == "ru" || app.state.language == "de")
+                                shot("port-" + app.state.language);
+                            send(SDLK_ESCAPE);
+                            require(summary("max-concurrency").find(app.t("Закреплено") + "   1") !=
+                                        string::npos,
+                                    "Pinned default lost in reference");
+                            send(SDLK_ESCAPE);
+                            require(summary("api-key").find(app.t("Из файла настроек")) !=
+                                        string::npos,
+                                    "Missing key source");
+                            send(SDLK_ESCAPE);
+                            require(summary("admin-token").find(app.t("Задано в профиле")) !=
+                                        string::npos,
+                                    "Missing token source");
+                            send(SDLK_ESCAPE);
+                            app.state.draft = saved;
+                            fs::remove(file);
+                            app.query = "--gpu-clock-floor";
                         }
                         app.editor("gpu-clock-floor");
                         app.render(1020, 660);

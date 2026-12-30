@@ -103,6 +103,16 @@ struct App {
     string referenceKey;
     Strings referenceHint, referenceLines;
     bool referenceOriginal = false;
+
+    struct ReferenceFacts {
+        Strings defaults, sources;
+
+        float height() const {
+            return 20 * defaults.size() + (sources.empty() ? 0 : 14 + 20 * sources.size());
+        }
+    };
+
+    ReferenceFacts referenceFacts();
     void layoutReference();
     void openReference(const string& key);
     Sheet sheet      = Sheet::None;

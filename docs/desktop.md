@@ -286,13 +286,23 @@ enter one. You can also select the parameter name to open the editor.
 Select the flag below the parameter name to read about the setting without
 changing it. This also works for a switch or an unavailable setting.
 The first paragraph explains the setting in your interface language.
-The calibration, CUDA backend, graph, GPU clock and Windows GPU memory
-settings also show details in that language, including the default.
-LoRA, control vector and prompt graft settings include the same help.
-For **GPU profile**, compare the four modes on this page or in
-**Diagnostics**. To read the original English text, select
-**Original server reference**. For other settings, the English text
-follows the first paragraph. All of this information is available offline.
+Below the summary, check the server default and the available numeric
+range. A separate row shows values from the configuration file and the
+profile. For example, the default port is 8080. If the file sets 9001
+and the profile sets 9101, clients connect to port 9101. Reset the profile
+option to use 9001. **Pinned** identifies an explicit value that matches
+the value after a reset. For secrets, paths and free text, the row shows
+only the source.
+
+The launcher includes detailed explanations in all eight languages for
+network settings, context and KV allocation, concurrent requests, input
+processing, media limits, logs, response storage, token budgets, protocols,
+the web interface and diagnostics. The same applies to calibration, the CUDA
+backend, graphs, GPU clocks, Windows GPU memory, LoRA, control vectors and
+prompt grafts. For **GPU profile**, compare the four modes here or in
+**Diagnostics**. Select **Original server reference** to read the server
+text in English. For other settings, that text follows the localized
+summary. You can read all of this information offline.
 In the editor, select **Documentation** to open the same page.
 Press Escape to return to your field without losing your edit.
 
@@ -330,9 +340,9 @@ Simplified Chinese and Japanese. To reuse an existing interface label,
 enter its Russian key from `desktop/labels.json` in place of the array.
 Use the same order in `desktop/option_values.json` for named choices,
 default descriptions, short editor hints and detailed explanations.
-The `details` section covers the **Calibration** and **Graphs and device
-clocks** groups and the eight LoRA, control vector and graft options
-in the server reference. In `desktop/resources.py`,
+In `desktop/resources.py`, use `detail_keys` to specify which options
+require a `details` entry. The generator checks the complete set of entries
+and all eight translations for each entry. In the same file,
 keep literal values separate from descriptions. The resource generator
 checks the names, named choices, default values and hints at build time.
 Supply a short explanation for each option in all eight languages. Include

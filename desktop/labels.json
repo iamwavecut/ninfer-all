@@ -2285,6 +2285,15 @@
     "重新启动",
     "再起動"
   ],
+  "Задано в профиле": [
+    "Set in profile",
+    "Im Profil festgelegt",
+    "Definido en el perfil",
+    "Défini dans le profil",
+    "Definido no perfil",
+    "配置中指定",
+    "プロファイルで指定"
+  ],
   "Изменено в профиле": [
     "Profile edits",
     "Profiländerungen",
