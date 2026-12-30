@@ -9,6 +9,20 @@ const Strings pages                   = {"Запуск сервера", "Изм�
                                          "Обновления",     "Диагностика", "Профили",
                                          "Настройки",      "О программе", "Компоненты"};
 
+// Keep the right edge fixed as counts grow. The returned edge bounds the adjacent label.
+float countBadge(Scene& scene, const Palette& p, const Display* display, float right, float top,
+                 size_t count) {
+    const auto text = std::to_string(count);
+    const auto advance =
+        display ? display->advance(text, 12, scene.japanese, true) : textWidth(text, 12, true);
+    const float width = std::max(24.f, std::ceil(advance) + 10);
+    const float left  = right - width;
+    const float inset = (width - advance) / 2;
+    scene.box(left, top, width, 20, p.tint, 6);
+    scene.text(left + inset, top + 3, width - inset, text, p.link, 12, true);
+    return left;
+}
+
 string commandPreview(const State& state, const Catalog& catalog) {
     auto quote = [](const string& arg) {
         string out = "'";
@@ -442,7 +456,7 @@ string App::issueText(const ModelIssue& issue) const {
     return message;
 }
 
-void App::options() {
+void App::options(const Display* display) {
     modelIssues = launchIssues();
     auto& args = state.draft.values;
     if (page == 1) {
@@ -611,12 +625,12 @@ void App::options() {
             scene.icon(left + 10, py + rowHeight / 2 - 9, CUI_ICON_SLIDERS_HORIZONTAL, p.link, 16);
         int n =
             std::count_if(keys.begin(), keys.end(), [&](auto& key) { return args.contains(key); });
-        scene.text(left + (groups.empty() ? 34 : 10), py + rowHeight / 2 - 10, n ? 137 : 170,
-                   t(title), active ? p.link : p.text, 13, active);
-        if (n) {
-            scene.box(left + 150, py + rowHeight / 2 - 11, 23, 20, p.tint, 6);
-            scene.text(left + 155, py + rowHeight / 2 - 9, 20, std::to_string(n), p.link, 12, true);
-        }
+        const float label = left + (groups.empty() ? 34 : 10);
+        const float edge =
+            n ? countBadge(scene, p, display, left + 173, py + rowHeight / 2 - 11, n) - 6
+              : left + 173;
+        scene.text(label, py + rowHeight / 2 - 10, edge - label,
+                   fit(t(title), edge - label, 13, active), active ? p.link : p.text, 13, active);
         hit(left, py, 181, rowHeight - 1, [this, title] {
             query.clear();
             group  = title;
@@ -660,9 +674,9 @@ void App::options() {
     left = start;
 }
 
-void App::setup() {
+void App::setup(const Display* display) {
     launchModel();
-    options();
+    options(display);
 }
 
 void App::settings(float trim) {
@@ -1161,16 +1175,15 @@ void App::render(float width, float height, const Display* display) {
             scene.box(10, pos, side - 20, 38, p.tint, 8);
         if (active) scene.box(10, pos + 8, 3, 22, p.accent, 2);
         scene.icon(23, pos + 11, icons[i], active ? p.link : p.muted, 16);
-        scene.text(49, pos + 10, side - 63, t(title), active ? p.link : p.text, 13, active);
+        float edge = side - 14;
+        if (i == 1 && !state.draft.values.empty())
+            edge = countBadge(scene, p, display, side - 20, pos + 9, state.draft.values.size()) - 6;
+        scene.text(49, pos + 10, edge - 49, fit(t(title), edge - 49, 13, active),
+                   active ? p.link : p.text, 13, active);
         if (i == 3 && cleanupError && !state.replacement.is_null() && !pending)
             scene.box(side - 30, pos + 15, 8, 8, p.warning, 4);
         else if (i == 3 && (prepared || !launcher.queued().empty()))
             scene.box(side - 30, pos + 15, 8, 8, p.accent, 4);
-        if (i == 1 && !state.draft.values.empty()) {
-            scene.box(side - 43, pos + 9, 22, 20, p.tint, 6);
-            scene.text(side - 38, pos + 11, 20, std::to_string(state.draft.values.size()), p.link,
-                       12, true);
-        }
         hit(10, pos, side - 20, 38, [this, i] { nav(i); });
     }
     const bool launch = page == 0 || page == 1;
@@ -1266,10 +1279,10 @@ void App::render(float width, float height, const Display* display) {
     scene.clip(top, bottom);
     switch (page) {
     case 0:
-        setup();
+        setup(display);
         break;
     case 1:
-        options();
+        options(display);
         break;
     case 2:
         catalogView();

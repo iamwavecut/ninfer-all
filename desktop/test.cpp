@@ -3907,6 +3907,43 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 app.expert = true;
                 app.state.draft.values.erase("device");
                 {
+                    // One change in Images is also counted in Frequent and in the navigation.
+                    const auto saved = app.state.draft;
+                    auto& values     = app.state.draft.values;
+                    values           = {{"vision", "on"}};
+                    for (size_t count : {1, 12, 100}) {
+                        for (const auto& [key, option] : app.catalog.options) {
+                            if (values.size() == count) break;
+                            if (!option.base.empty() && option.kind != "flag")
+                                values.emplace(key, option.base);
+                        }
+                        auto digits = std::to_string(count);
+                        shot("count-" + digits);
+                        size_t checked = 0;
+                        for (const auto& item : app.scene.items) {
+                            if (!item.text || digits != item.text || item.color != app.p.link ||
+                                !item.bold || item.size != 12)
+                                continue;
+                            const auto width =
+                                display.advance(digits, item.size, app.scene.japanese, true);
+                            for (const auto& bg : app.scene.items) {
+                                if (bg.text || bg.color != app.p.tint || bg.x > item.x ||
+                                    bg.y > item.y || bg.x + bg.w < item.x || bg.y + bg.h < item.y)
+                                    continue;
+                                const auto left  = item.x - bg.x;
+                                const auto right = bg.x + bg.w - item.x - width;
+                                if (left >= 4 && std::abs(left - right) <= 1 && item.w >= width) {
+                                    ++checked;
+                                    break;
+                                }
+                            }
+                        }
+                        require(checked >= (count == 1 ? 3u : 1u),
+                                "Unbalanced or clipped change count " + digits);
+                    }
+                    app.state.draft = saved;
+                }
+                {
                     const auto previous   = app.formats;
                     const auto draft      = app.state.draft;
                     app.formats.decimal   = ",";

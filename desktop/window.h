@@ -199,7 +199,7 @@ struct App {
     string optionLimits(const Option&, const RegionalFormats&, const Strings& buttons = {});
     void dialog(const Display* display);
     void nav(int next);
-    void setup();
+    void setup(const Display* display);
     void launchModel();
     void modelMenu(float anchor);
     void choosePart(const Json& part, bool enable);
@@ -249,7 +249,7 @@ struct App {
     enum class DraftChoice { Cancel, Save, Discard };
     DraftChoice draftChoice();
     void about(const Display* display);
-    void options();
+    void options(const Display* display);
     void row(const Option& option, bool first = false, bool last = false);
     void heading(const string& label);
     void line(string label, string detail, string action, Action click, bool primary = false);
