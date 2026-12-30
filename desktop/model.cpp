@@ -1,5 +1,4 @@
 #include "model.h"
-#include "product/launch_config/launch_config.h"
 #include "resources.inc"
 #include <algorithm>
 #include <charconv>
@@ -279,25 +278,25 @@ string Catalog::identify(const fs::path& dir, const string& filename) const {
 
 std::vector<Binding> Profile::bindings(const Catalog& c, const fs::path& dir) const {
     std::vector<Binding> result;
-    for (auto option : {"ngram-table", "loop-adapter", "draft-model", "lora", "lora-scaled",
-                        "control-vector", "control-vector-scaled", "graft"}) {
-        string name = option;
-        for (auto& line : split(get(values, name), '\n')) {
-            for (auto file : name.starts_with("lora") || name.starts_with("control-vector")
-                                 ? split(line, ',')
-                                 : Strings{line}) {
-                string scale;
-                if (name.ends_with("-scaled")) {
-                    if (auto pos = file.rfind(':'); pos != string::npos) {
-                        scale = file.substr(pos + 1);
-                        file.resize(pos);
-                    }
+    static const std::set<string> components = {
+        "ngram-table", "loop-adapter",   "draft-model",           "lora",
+        "lora-scaled", "control-vector", "control-vector-scaled", "graft"};
+    for (const auto& [name, line] : entries(c)) {
+        if (!components.contains(name)) continue;
+        for (auto file : name.starts_with("lora") || name.starts_with("control-vector")
+                             ? split(line, ',')
+                             : Strings{line}) {
+            string scale;
+            if (name.ends_with("-scaled")) {
+                if (auto pos = file.rfind(':'); pos != string::npos) {
+                    scale = file.substr(pos + 1);
+                    file.resize(pos);
                 }
-                if (name == "graft") {
-                    if (auto pos = file.find('='); pos != string::npos) file.erase(0, pos + 1);
-                }
-                result.push_back({name, file, scale, c.identify(dir, file)});
             }
+            if (name == "graft") {
+                if (auto pos = file.find('='); pos != string::npos) file.erase(0, pos + 1);
+            }
+            result.push_back({name, file, scale, c.identify(dir, file)});
         }
     }
     return result;
@@ -306,40 +305,53 @@ std::vector<Binding> Profile::bindings(const Catalog& c, const fs::path& dir) co
 void Profile::setPart(const Catalog& c, const fs::path& dir, const Json& part, bool enable) {
     auto file         = utf8(dir / c.file(part));
     const string kind = part.at(1);
+    auto matches      = [&](const string& value) {
+        return !value.empty() &&
+               c.identify(dir, utf8(directory / path(value))) == part[0].get<string>();
+    };
     if (kind == "lora") {
-        for (string opt : {"lora", "lora-scaled"}) {
-            string keep;
-            for (auto& line : split(get(values, opt), '\n')) {
-                string row;
-                for (auto& value : split(line, ',')) {
-                    auto name = opt == "lora-scaled" ? value.substr(0, value.rfind(':')) : value;
-                    if (c.identify(dir, name) == part[0].get<string>()) {
-                        if (enable) return;
-                        continue;
-                    }
-                    if (!row.empty()) row += ",";
-                    row += value;
-                }
-                if (row.empty()) continue;
-                if (!keep.empty()) keep += "\n";
-                keep += row;
+        Args retained;
+        Strings sequence;
+        auto add = [&](const string& opt, const string& row) {
+            auto& current = retained[opt];
+            if (!current.empty()) current += '\n';
+            current += row;
+            sequence.push_back(opt);
+        };
+        bool removed = false;
+        for (const auto& [opt, line] : entries(c)) {
+            if (opt != "lora" && opt != "lora-scaled") {
+                sequence.push_back(opt);
+                continue;
             }
-            if (keep.empty())
-                values.erase(opt);
-            else
-                values[opt] = keep;
+            string row;
+            for (const auto& value : split(line, ',')) {
+                auto name = opt == "lora-scaled" ? value.substr(0, value.rfind(':')) : value;
+                if (matches(name)) {
+                    if (enable) return;
+                    removed = true;
+                    continue;
+                }
+                if (!row.empty()) row += ",";
+                row += value;
+            }
+            if (!row.empty()) add(opt, row);
         }
-        if (enable) {
-            auto& list = values["lora"];
-            if (!list.empty()) list += "\n";
-            list += file;
-        }
+        if (enable)
+            add("lora", file);
+        else if (!removed)
+            return;
+        values.erase("lora");
+        values.erase("lora-scaled");
+        values.merge(retained);
+        if (std::is_sorted(sequence.begin(), sequence.end())) sequence.clear();
+        order = std::move(sequence);
         return;
     }
     string opt = kind == "table"     ? "ngram-table"
                  : kind == "adapter" ? "loop-adapter"
                                      : "draft-model";
-    if (!enable && c.identify(dir, get(values, opt)) != part[0].get<string>()) return;
+    if (!enable && !matches(get(values, opt))) return;
     if (enable)
         values[opt] = file;
     else
@@ -375,6 +387,10 @@ void Profile::attach(const Catalog& c, const Json& files, const fs::path& dir) {
 }
 
 void Profile::validateBundle(const Catalog& c, const fs::path& dir) const {
+    if (values.contains("config") || !directory.empty()) {
+        resolve(c).effective.absolute(c).validateBundle(c, dir);
+        return;
+    }
     auto key = c.identify(dir, model);
     if (key.empty()) return;
     auto& base = c.graph.at(key);
@@ -383,14 +399,14 @@ void Profile::validateBundle(const Catalog& c, const fs::path& dir) const {
         require(fs::is_regular_file(path(file)), "Missing file: " + file);
     };
     present(model);
-    if (!values.contains("config") && !base.required.empty())
+    if (!base.required.empty())
         require(values.contains("ngram-table") || values.contains("no-ngram-table"),
                 "Select an n-gram table");
     if (values.contains("loop-adapter")) {
         auto conflict = loopConflict(c, key);
         require(conflict.empty(), "--loop-adapter conflicts with " + conflict);
     }
-    if (!values.contains("config")) {
+    {
         auto spec = get(values, "spec");
         require((spec == "dmtp" || spec == "dspine") == values.contains("draft-model"),
                 "--draft-model requires --spec dspine or dmtp and vice versa");
@@ -465,6 +481,8 @@ State::State(fs::path folder) : root(std::move(folder)) {
         auto& profile = profiles[name];
         p.at("model").get_to(profile.model);
         p.at("args").get_to(profile.values);
+        profile.directory = path(p.value("directory", ""));
+        profile.order     = p.value("order", Strings{});
         profile = profile.saved();
         for (auto& key : p.value("ask", Strings{})) {
             require(secret(key), "Invalid session option");
@@ -495,6 +513,8 @@ void State::save() const {
     for (auto& [name, p] : profiles) {
         auto& row = data["profiles"][name];
         row       = {{"model", p.model}, {"args", Json::object()}};
+        if (!p.directory.empty()) row["directory"] = utf8(p.directory);
+        if (!p.order.empty()) row["order"] = p.order;
         for (auto& [key, val] : p.values) {
             if (secret(key))
                 row["ask"].push_back(key);
@@ -626,32 +646,27 @@ void State::load(const string& name) {
     active = name;
 }
 
-Args Profile::effectiveSettings(const Catalog& schema) const {
-    Args result;
-    auto merge = [&](const Args& source) {
-        if (source.contains("device") || source.contains("devices") || source.contains("copies"))
-            for (auto key : {"device", "devices", "copies"}) result.erase(key);
-        for (auto key : {"port", "stats-port", "host", "api-key", "admin-token", "models-dir",
-                         "models-preset", "model-suspend", "slot-save-path", "webui",
-                         "webui-mcp-proxy", "request-log-jsonl", "device", "devices", "copies",
-                         "device-profile", "device-profile-path", "cuda-backend"})
-            if (source.contains(key)) result[key] = source.at(key);
-    };
-    for (auto& file : split(get(values, "config"), '\n')) {
-        Profile layer;
-        layer.import(schema, path(file));
-        merge(layer.values);
-    }
-    merge(values);
-    return result;
-}
-
 int Profile::lanes() const {
     auto spec = get(values, "spec");
     if (std::atoi(get(values, "ngram-draft-tokens").c_str()) > 15) return 1;
     static const std::set<string> block = {"dmtp",   "dflash", "dflash2", "dspark",
                                            "dspine", "dfly2",  "eagle3"};
     return block.contains(spec) ? 8 : 64;
+}
+
+bool Option::equivalent(const string& a, const string& b) const {
+    if (a == b) return true;
+    auto equal = [&]<typename T>(T x, T y) {
+        auto parse = [](const string& text, T& out) {
+            const auto* end   = text.data() + text.size();
+            auto [pos, error] = std::from_chars(text.data(), end, out);
+            return error == std::errc{} && pos == end;
+        };
+        return parse(a, x) && parse(b, y) && x == y;
+    };
+    if (numeric() == Numeric::Integer) return equal(uint64_t{}, uint64_t{});
+    if (numeric() == Numeric::Real) return equal(double{}, double{});
+    return false;
 }
 
 Option::Numeric Option::numeric() const {
@@ -715,7 +730,10 @@ std::optional<Bounds> range(const Profile& p, const Option& o) {
     if (o.name == "ngram-draft-tokens")
         return Bounds{0, get(p.values, "max-concurrency", "1") == "1" ? 63 : 15};
     if (o.name == "kv-capacity")
-        return Bounds{std::max(1, std::atoi(get(p.values, "max-context", "8192").c_str())), imax};
+        return Bounds{std::max(1, std::atoi(get(p.values, "max-context",
+                                                p.values.contains("config") ? "1" : "8192")
+                                                .c_str())),
+                      imax};
     if (o.name == "draft-tokens") {
         auto spec = get(p.values, "spec");
         if (spec == "dmtp") return Bounds{2, 7};
@@ -789,30 +807,30 @@ string Profile::limits(const Option& o, const std::function<string(uint64_t)>& f
 
 Strings Profile::argv(const Catalog& schema, bool masked) const {
     Strings args;
+    require(model.find('\0') == string::npos, "Invalid model");
     if (!model.empty()) args.push_back(model);
-    for (auto& [key, value] : values) {
+    for (auto& [key, item] : entries(schema)) {
         const auto& opt = schema.options.at(key);
         if (secret(key)) {
-            require(value.find_first_of("\r\n") == string::npos, "Invalid --" + key);
+            require(item.find_first_of("\r\n") == string::npos, "Invalid --" + key);
             if (masked) {
                 args.insert(args.end(), {"--" + key, "<redacted>"});
                 continue;
             }
         }
-        for (auto& item : opt.repeat() ? split(value, '\n') : Strings{value}) {
-            validate(*this, opt, item);
-            if (opt.kind == "switch") {
-                args.push_back((item == "off" ? "--no-" : "--") + key);
-            } else {
-                args.push_back("--" + key);
-                if (opt.kind == "flag") continue;
-                if (opt.kind == "START END") {
-                    auto pair = split(item, ' ');
-                    require(pair.size() == 2, "Expected two layer numbers");
-                    args.insert(args.end(), pair.begin(), pair.end());
-                } else
-                    args.push_back(item);
-            }
+        require(item != "--config", "Reserved value --config");
+        validate(*this, opt, item);
+        if (opt.kind == "switch") {
+            args.push_back((item == "off" ? "--no-" : "--") + key);
+        } else {
+            args.push_back("--" + key);
+            if (opt.kind == "flag") continue;
+            if (opt.kind == "START END") {
+                auto pair = split(item, ' ');
+                require(pair.size() == 2, "Expected two layer numbers");
+                args.insert(args.end(), pair.begin(), pair.end());
+            } else
+                args.push_back(item);
         }
     }
     if (get(values, "spec") == "dspine" && values.contains("draft-model") &&
@@ -827,68 +845,10 @@ Strings Profile::argv(const Catalog& schema, bool masked) const {
             "Conflicting n-gram options");
     require(!values.contains("devices") || !values.contains("device"),
             "Choose --device or --devices");
-    require(get(values, "stats-port", "0") != get(values, "port", "8080"),
-            "API and statistics need different ports");
+    if (!values.contains("config") || values.contains("port"))
+        require(get(values, "stats-port", "0") != get(values, "port", "8080"),
+                "API and statistics need different ports");
     return args;
-}
-
-void Profile::import(const Catalog& schema, const fs::path& file) {
-    string name        = utf8(file);
-    const char* args[] = {"ninfer-serve", "--config", name.c_str()};
-    ninfer::product::CommandLine parsed;
-    try {
-        parsed =
-            ninfer::product::read_command_line(3, args, ninfer::product::PositionalArtifact::Taken);
-    } catch (const std::invalid_argument& e) {
-        // The shared JSON reader appends the parser diagnostic, which can include a
-        // credential from the unfinished token. Retain the file and error category.
-        const string message = e.what();
-        if (message.find("invalid launch JSON:") != string::npos)
-            throw std::invalid_argument("Invalid launch JSON: " + name);
-        throw;
-    }
-    Profile next;
-    next.model = parsed.artifact.value_or("");
-    if (parsed.cuda_backend) next.values["cuda-backend"] = *parsed.cuda_backend;
-    for (auto& layer : parsed.layers) {
-        const auto& a = layer.arguments;
-        for (size_t i = 0; i < a.size(); i++) {
-            auto key = a[i].substr(2);
-            if (key == "vram-headroom-mib") key = "kv-headroom-mib";
-            bool neg = key.starts_with("no-") && !schema.options.contains(key);
-            if (neg) key.erase(0, 3);
-            require(schema.options.contains(key), "Unsupported option --" + key);
-            const auto& opt = schema.options.at(key);
-            string v        = neg ? "off" : "on";
-            if (opt.kind != "switch" && opt.kind != "flag") {
-                v = a.at(++i);
-                if (opt.kind == "START END") v += " " + a.at(++i);
-            }
-            if (opt.repeat() && next.values.contains(key)) v = next.values[key] + "\n" + v;
-            next.values[key] = v;
-        }
-    }
-    next.argv(schema);
-    *this = std::move(next);
-}
-
-void Profile::export_to(const Catalog& schema, const fs::path& file) const {
-    argv(schema, true);
-    std::ostringstream text;
-    auto put = [&](const string& k, const string& v) {
-        require(v.find_first_of("\r\n") == string::npos, "Multiline config value");
-        text << k << " = " << v << "\n";
-    };
-    if (!model.empty()) put("model", model);
-    for (auto& [k, v] : values) {
-        if (secret(k)) continue;
-        require(k != "config", "Export the individual source configurations separately");
-        const auto& o = schema.options.at(k);
-        for (auto& item : o.repeat() ? split(v, '\n') : Strings{v})
-            put(k,
-                o.kind == "switch" || o.kind == "flag" ? (item == "on" ? "true" : "false") : item);
-    }
-    atomic_write(file, text.str());
 }
 
 bool Route::advertised(const Strings& index) const {

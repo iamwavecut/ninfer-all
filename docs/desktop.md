@@ -93,7 +93,38 @@ Use the arrow next to **Save profile** to save a copy, import an INI or
 JSON launch configuration, or export INI. A copy includes the current
 edits and leaves the original profile as it was on disk.
 
-Use absolute paths for files. The launcher saves the names of required
+### Configuration files
+
+Select the arrow next to **Save profile**, then **Configuration files**.
+Select **Add file** for each INI or flat JSON file. Select a row to move
+that file up or down, copy its path or remove it from this profile. These
+actions leave the original files intact.
+
+The first file sets the working directory if the profile has none. When
+you import a file that has relative paths, the launcher uses that file's
+directory. Use **Change folder** to set a different working directory.
+For example, select the repository root for the files in `configs/`.
+The server uses one working directory for all relative paths in the
+profile and its files. Save the profile to keep this choice.
+
+The launcher uses the server option parser from its own build. It reads
+the files in order, then applies the profile. A later list replaces the
+entire earlier list, including related spellings such as `--lora` and
+`--lora-scaled`. **Launch settings** shows the resulting arguments and
+their sources. Reset a profile option to restore the value from the files.
+**Changes** compares overrides with the file values when the files form
+a valid configuration by themselves. The installed server checks the
+actual model and hardware at startup.
+
+Select **Copy settings into profile** to replace the links with an editable
+copy. Enter the keys from the files again before launch. Export writes
+one INI file with the combined settings and absolute local paths from the
+working directory. Use a separate destination. INI cannot represent a
+multiline value or the literal strings `true` and `false` for text options.
+
+### Session keys
+
+The launcher saves the names of required
 session options in the profile. It omits the values of `--api-key` and
 `--admin-token`. When you load that profile, select **Enter key** or
 **Enter token** and apply each value. Then start the server. If another
@@ -230,8 +261,11 @@ without changing the draft, use **Files** in the catalog.
   if you have not set a width. DMTP uses the server default.
 - Use **Configure files** for local adapters, control vectors and grafts.
   **Expert** shows the model and a summary above the option search.
-  **Components** opens the full file list. The summary describes files set
-  directly in the profile. It does not expand external `--config` files.
+  **Components** opens the full file list. The summary includes the model
+  and components from `--config`. A lock on a selected component identifies
+  a file setting. Select its row to inspect the configuration files.
+  If a change to an external file affects the running configuration, review
+  the settings and restart the server before you update an active file.
 
 Save the profile to keep the selection. Changing the draft leaves an active
 server on its original files. Review the running selection and confirm the

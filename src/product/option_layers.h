@@ -152,11 +152,13 @@ inline bool drop_superseded(std::vector<LayeredOption>& options, const OptionCon
 // this file. `parse(arguments, spans)` is the program's parser over one list of options: with
 // `spans` it only splits the list into options, recording each option's span, and validates
 // nothing else; without, it parses and validates. `effective`, when given, receives the merged
-// arguments the result was parsed from.
+// arguments the result was parsed from. selected retains the layer of each surviving option.
+// Both outputs contain the original values, including credentials.
 template <class Parse>
 auto parse_layered(const std::vector<std::vector<std::string>>& layers,
                    std::span<const SettingAlias> aliases, Parse&& parse,
-                   std::vector<std::string>* effective = nullptr) {
+                   std::vector<std::string>* effective = nullptr,
+                   std::vector<LayeredOption>* selected = nullptr) {
     std::vector<LayeredOption> options;
     for (std::size_t layer = 0; layer < layers.size(); ++layer) {
         std::vector<OptionSpan> spans;
@@ -175,6 +177,7 @@ auto parse_layered(const std::vector<std::vector<std::string>>& layers,
         try {
             auto result = parse(arguments, nullptr);
             if (effective != nullptr) { *effective = std::move(arguments); }
+            if (selected != nullptr) { *selected = std::move(options); }
             return result;
         } catch (const OptionConflict& conflict) {
             if (!detail::drop_superseded(options, conflict)) { throw; }

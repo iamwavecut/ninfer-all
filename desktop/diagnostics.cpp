@@ -35,27 +35,39 @@ void App::diagnosticsTab(Tab which) {
 
 const Args& App::network() { return server.active() ? server.network : draftSettings(); }
 
-const Args& App::draftSettings() {
+const Args& App::draftSettings() { return draftLaunch().values; }
+
+const Profile& App::draftLaunch() {
     auto now    = SDL_GetTicks();
-    auto source = state.draft.values;
+    auto source = state.draft.saved();
     for (auto key : {"admin-token", "api-key"})
-        if (!get(source, key).empty()) source[key] = "set";
+        if (!get(state.draft.values, key).empty()) source.values[key] = "set";
     if (!nextPreview || previewSource != source ||
-        (now >= nextPreview && previewSource.contains("config"))) {
+        (now >= nextPreview && source.values.contains("config"))) {
         nextPreview   = now + 3000;
-        previewSource = std::move(source);
+        previewSource = source;
         try {
-            previewFailed  = false;
-            previewNetwork = state.draft.effectiveSettings(catalog);
-            // The preview only needs to know whether a key is required.
-            for (auto key : {"admin-token", "api-key"})
-                if (!get(previewNetwork, key).empty()) previewNetwork[key] = "set";
+            previewFailed = false;
+            preview       = {};
+            if (source.values.contains("config"))
+                preview = state.draft.resolve(catalog, true);
+            else
+                preview.effective = source;
+            preview.effective = preview.effective.absolute(catalog);
         } catch (const std::exception&) {
-            previewFailed  = true;
-            previewNetwork = {{"host", ""}};
+            previewFailed                    = true;
+            preview                          = {};
+            preview.effective                = std::move(source);
+            preview.effective.values["host"] = "";
         }
     }
-    return previewNetwork;
+    return preview.effective;
+}
+
+void App::checkRestart() const {
+    if (server.launch.values.contains("config"))
+        require(server.launch.resolve(catalog).effective.absolute(catalog) == server.effective,
+                t("Файлы настроек изменились. Проверьте параметры и перезапустите сервер."));
 }
 
 void App::refreshViews(uint64_t now) {
@@ -443,7 +455,7 @@ void App::sessionLog(const Args& a) {
     section("Журнал сервера", server.log, 16);
     Strings flags = {"ninfer-serve"};
     try {
-        for (auto& arg : (server.active() ? server.launch : state.draft).argv(catalog, true)) {
+        for (auto& arg : (server.active() ? server.effective : state.draft).argv(catalog, true)) {
             if (arg.starts_with("--"))
                 flags.push_back(arg);
             else

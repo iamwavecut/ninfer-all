@@ -91,7 +91,7 @@ struct App {
     float libraryOffset = 0;
     bool fromLibrary    = false;
     void backToLibrary();
-    Strings selectedExtras(const Json& model) const;
+    Strings selectedExtras(const Json& model);
     void progress();
     void organize(const Args& sources);
     void modelDetails(const Json& model);
@@ -141,7 +141,7 @@ struct App {
     void prompt(string title, string text, string label, Action apply, Strings items = {});
     void editor(const string& key);
     string optionText(const Option&, const string&, const RegionalFormats&) const;
-    string optionLimits(const Option&, const RegionalFormats&) const;
+    string optionLimits(const Option&, const RegionalFormats&);
     void dialog();
     void nav(int next);
     void setup();
@@ -156,7 +156,12 @@ struct App {
     string interfaceHost, previewPattern, routeGroup, bindKey, logPath;
     std::vector<LocalAddress> interfaces;
     uint64_t nextInterfaces=0, nextPreview=0, nextLog=0, listenerInstance=0;
-    Args previewSource, previewNetwork;
+    Profile previewSource;
+    Configuration preview;
+    const Profile& draftLaunch();
+    void checkRestart() const;
+    void layers();
+    void editLayer(size_t index, float anchor);
     Strings events;
     std::future<Strings> readEvents;
     string readingPath;

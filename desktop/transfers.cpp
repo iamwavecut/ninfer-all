@@ -348,6 +348,7 @@ void App::connect(const fs::path& dir) {
         version = next;
         return;
     }
+    checkRestart();
     expectedModel = server.sample.model;
     server.stop();
     bool planned = false;
@@ -477,6 +478,7 @@ void App::prepareRuntime(const fs::path& archive, const fs::path& target, bool m
                auto stage        = archive.parent_path();
                Action restore;
                if (instance) {
+                   checkRestart();
                    expectedModel = server.sample.model;
                    restore       = [this, old, resume, name] {
                        if (!server.active()) server.start(old, catalog, resume, name);
@@ -948,7 +950,7 @@ void App::prepareModels(const fs::path& stage, const Json& bundle, Action apply)
                  auto previous = get(state.digests, utf8(catalog.file(entry)));
                  changes += utf8(dest) + "\n" + (previous.empty() ? "?" : previous.substr(0, 12)) +
                             " → " + entry[6].get<string>().substr(0, 12) + "\n";
-                 restart |= server.active() && in_use(resume, dest);
+                 restart |= server.active() && in_use(server.effective, dest);
              }
              if (restart) changes += interruption();
              if (!changes.empty() && !confirm(t("Обновить модель"), changes,
@@ -968,6 +970,7 @@ void App::prepareModels(const fs::path& stage, const Json& bundle, Action apply)
                  files->verified.emplace(utf8(relative), entry[6]);
              }
              if (restart) {
+                 checkRestart();
                  expectedModel = server.sample.model;
                  server.stop();
              }
@@ -1019,7 +1022,7 @@ void App::changeModel(string model) {
 }
 
 void App::components() {
-    auto& pfile = state.draft;
+    auto& pfile = draftLaunch();
     progress();
     if (baseModel.empty() && !pfile.model.empty()) {
         for (auto& m : catalog.models)

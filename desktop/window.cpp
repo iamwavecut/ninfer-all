@@ -264,7 +264,7 @@ void App::close(bool exit) {
 
 void App::choose(int kind) {
     auto* context = new Selection{fileEvent, kind};
-    if (kind == 0 || kind == 2 || kind == 6 || kind >= 10)
+    if (kind == 0 || kind == 2 || kind == 6 || kind == 8 || kind >= 10)
         SDL_ShowOpenFileDialog(selected, context, window, nullptr, 0, nullptr, false);
     else if (kind == 3)
         SDL_ShowSaveFileDialog(selected, context, window, nullptr, 0, "profile.ini");
@@ -273,6 +273,19 @@ void App::choose(int kind) {
 }
 
 void App::chosen(int kind, const string& value) {
+    if (kind == 7) {
+        require(path(value).is_absolute() && fs::is_directory(path(value)),
+                t("Проверьте доступ к файлу и папке"));
+        state.draft.directory = path(value);
+    }
+    if (kind == 8) {
+        auto& draft = state.draft;
+        require(value.find_first_of("\r\n") == string::npos, "Invalid --config");
+        if (draft.directory.empty()) draft.directory = path(value).parent_path();
+        auto& files = draft.values["config"];
+        if (!files.empty()) files += '\n';
+        files += value;
+    }
     if (kind == 6 && retry) restartTransfer(value);
     if (kind == 0) changeModel(value);
     if (kind >= 10) {
@@ -603,7 +616,7 @@ void App::dialog() {
         auto detail       = secret(editKey) ? "--" + editKey : t("По умолчанию") + " · " + base;
         if (opt.numeric() != Option::Numeric::Text) {
             invalid =
-                !input.empty() && !state.draft.validNumber(opt, editFormats.argument(opt, input));
+                !input.empty() && !draftLaunch().validNumber(opt, editFormats.argument(opt, input));
             if (opt.numeric() == Option::Numeric::Real)
                 detail += "     " + t("Пример") + " " +
                           editFormats.display(opt, editKey.starts_with("rope-") ? "1.5" : "0.75");
@@ -801,6 +814,8 @@ void App::event(const SDL_Event& e) {
                 SDL_StopTextInput(window);
             } else if (sheet != Sheet::None) {
                 openSheet(Sheet::None);
+            } else if (page == 9) {
+                nav(0);
             } else if (page == 8 && fromLibrary) {
                 backToLibrary();
             } else {

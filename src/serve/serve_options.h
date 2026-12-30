@@ -8,6 +8,7 @@
 #include "ninfer/request.h"
 #include "product/launch_config/launch_config.h"
 #include "product/logging/logging.h"
+#include "product/option_layers.h"
 #include "product/prompt_route_options.h"
 #include "product/steering_options.h"
 #include "serve/request.h"
@@ -316,7 +317,8 @@ struct ServeOptions {
 // argv, with its --config files (product::read_command_line).
 ServeOptions parse_serve_options(int argc, char** argv);
 // One run's artifact and option layers: a router's model.
-ServeOptions parse_serve_options(const product::CommandLine& command_line);
+ServeOptions parse_serve_options(const product::CommandLine& command_line,
+                                 std::vector<product::LayeredOption>* selected = nullptr);
 // The options copy `index` of --copies runs with: the server's, parsed again with that copy's
 // device list in place of --copies, so options that need several devices fall away where it has
 // one. Copies after the first keep files of their own (--prefix-cache-file, --disk-kv-path).

@@ -1,4 +1,121 @@
 {
+  "Файлы настроек": [
+    "Configuration files",
+    "Konfigurationsdateien",
+    "Archivos de configuración",
+    "Fichiers de configuration",
+    "Ficheiros de configuração",
+    "配置文件",
+    "設定ファイル"
+  ],
+  "Переместить выше": [
+    "Move up",
+    "Nach oben",
+    "Subir",
+    "Monter",
+    "Mover para cima",
+    "上移",
+    "上へ移動"
+  ],
+  "Переместить ниже": [
+    "Move down",
+    "Nach unten",
+    "Bajar",
+    "Descendre",
+    "Mover para baixo",
+    "下移",
+    "下へ移動"
+  ],
+  "Скопировать путь": [
+    "Copy path",
+    "Pfad kopieren",
+    "Copiar ruta",
+    "Copier le chemin",
+    "Copiar caminho",
+    "复制路径",
+    "パスをコピー"
+  ],
+  "Рабочая папка": [
+    "Working directory",
+    "Arbeitsverzeichnis",
+    "Carpeta de trabajo",
+    "Dossier de travail",
+    "Pasta de trabalho",
+    "工作目录",
+    "作業フォルダー"
+  ],
+  "Сменить папку": [
+    "Change folder",
+    "Ordner ändern",
+    "Cambiar carpeta",
+    "Changer de dossier",
+    "Mudar pasta",
+    "更改文件夹",
+    "フォルダーを変更"
+  ],
+  "Порядок применения": [
+    "File order",
+    "Reihenfolge",
+    "Orden de los archivos",
+    "Ordre des fichiers",
+    "Ordem dos ficheiros",
+    "应用顺序",
+    "適用順序"
+  ],
+  "Следующий файл заменяет предыдущие значения. Профиль применяется последним.": [
+    "Later files override earlier values. Profile settings take priority.",
+    "Spätere Dateien ersetzen frühere Werte. Das Profil hat Vorrang.",
+    "Cada archivo sustituye valores anteriores. El perfil tiene prioridad.",
+    "Chaque fichier remplace les valeurs précédentes. Le profil est prioritaire.",
+    "Os ficheiros seguintes substituem valores anteriores. O perfil tem prioridade.",
+    "后面的文件会覆盖之前的值，配置方案优先。",
+    "後のファイルが以前の値を上書きします。プロファイルが優先されます。"
+  ],
+  "Добавить файл": [
+    "Add file",
+    "Datei hinzufügen",
+    "Añadir archivo",
+    "Ajouter un fichier",
+    "Adicionar ficheiro",
+    "添加文件",
+    "ファイルを追加"
+  ],
+  "Параметры запуска": [
+    "Launch settings",
+    "Startparameter",
+    "Opciones de inicio",
+    "Paramètres de démarrage",
+    "Opções de arranque",
+    "启动参数",
+    "起動設定"
+  ],
+  "Перенести значения в профиль": [
+    "Copy settings into profile",
+    "Werte ins Profil übernehmen",
+    "Copiar ajustes al perfil",
+    "Copier les réglages dans le profil",
+    "Copiar definições para o perfil",
+    "将设置复制到配置方案",
+    "設定をプロファイルにコピー"
+  ],
+  "Связь с файлами будет удалена. Исходные файлы сохранятся. Ключи из файлов потребуется ввести заново.": [
+    "This disconnects the files and keeps the originals. Enter keys from the files again before launch.",
+    "Die Originaldateien bleiben erhalten. Die Verknüpfungen werden entfernt. Geben Sie die Schlüssel erneut ein.",
+    "Se quitarán los enlaces sin modificar los archivos. Vuelva a introducir las claves de los archivos.",
+    "Les fichiers seront dissociés et conservés. Saisissez à nouveau leurs clés.",
+    "Os ficheiros serão desligados e mantidos. Volte a introduzir as chaves dos ficheiros.",
+    "将解除与文件的关联并保留原始文件。请重新输入文件中的密钥。",
+    "元のファイルを残してリンクを解除します。ファイル内のキーは再入力が必要です。"
+  ],
+  "Файлы настроек изменились. Проверьте параметры и перезапустите сервер.": [
+    "Configuration files changed. Check the settings and restart the server.",
+    "Die Konfigurationsdateien wurden geändert. Prüfen Sie die Einstellungen und starten Sie den Server neu.",
+    "Los archivos han cambiado. Revise las opciones y reinicie el servidor.",
+    "Les fichiers ont changé. Vérifiez les paramètres et redémarrez le serveur.",
+    "Os ficheiros mudaram. Verifique as definições e reinicie o servidor.",
+    "配置文件已更改。请检查设置并重启服务器。",
+    "設定ファイルが変更されました。設定を確認し、サーバーを再起動してください。"
+  ],
   "Запуск сервера": [
     "Server setup",
     "Serverstart",

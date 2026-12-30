@@ -81,7 +81,7 @@ class Server {
     string pending;
     void read(bool finished = false);
 public:
-    Profile launch;
+    Profile launch, effective;
     Args network;
     string name, log;
     Sample sample;

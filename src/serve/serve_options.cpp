@@ -2624,7 +2624,8 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
 
 } // namespace
 
-ServeOptions parse_serve_options(const product::CommandLine& command_line) {
+ServeOptions parse_serve_options(const product::CommandLine& command_line,
+                                 std::vector<product::LayeredOption>* selected) {
     ServeOptions options;
     if (command_line.version) {
         options.version_requested = true;
@@ -2641,7 +2642,7 @@ ServeOptions parse_serve_options(const product::CommandLine& command_line) {
         [&](const std::vector<std::string>& arguments, std::vector<product::OptionSpan>* spans) {
             return parse_serve_arguments(artifact_given, arguments, spans);
         },
-        &effective);
+        &effective, selected);
     if (artifact_given) { options.artifact_path = *command_line.artifact; }
     options.effective_arguments =
         product::redact_arguments(std::move(effective), {"--api-key", "--admin-token"});

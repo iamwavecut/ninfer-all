@@ -65,12 +65,13 @@ bool App::different(const Json& item) const {
            std::any_of(node.optional.begin(), node.optional.end(), stale);
 }
 
-Strings App::selectedExtras(const Json& model) const {
+Strings App::selectedExtras(const Json& model) {
+    auto& profile = draftLaunch();
     Strings keys;
     auto root  = state.root / "models";
     auto& node = catalog.links(model);
-    if (catalog.identify(root, state.draft.model) == model[0].get<string>()) {
-        for (auto& part : state.draft.bindings(catalog, root)) {
+    if (catalog.identify(root, profile.model) == model[0].get<string>()) {
+        for (auto& part : profile.bindings(catalog, root)) {
             if (std::find(node.optional.begin(), node.optional.end(), part.key) ==
                 node.optional.end())
                 continue;

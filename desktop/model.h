@@ -45,6 +45,7 @@ struct Option {
 
     bool identifier() const { return name == "port" || name == "stats-port" || name == "device"; }
     bool repeat() const;
+    bool equivalent(const string& a, const string& b) const;
 };
 
 
@@ -91,9 +92,18 @@ struct Binding {
     bool operator==(const Binding&) const = default;
 };
 
+struct Configuration;
+
 struct Profile {
     string model;
     Args values;
+    fs::path directory;
+    // Keep interleaved spellings such as --lora-scaled, --lora, --lora-scaled in adapter ID order.
+    Strings order;
+    using Entries = std::vector<std::pair<string, string>>;
+    Entries entries(const Catalog&) const;
+    Profile absolute(const Catalog&) const;
+    Configuration resolve(const Catalog&, bool preview = false) const;
     bool operator==(const Profile&) const = default;
     Strings argv(const Catalog& schema, bool masked = false) const;
     void import(const Catalog&, const fs::path&);
@@ -108,9 +118,15 @@ struct Profile {
     string loopConflict(const Catalog&, const string& owner) const;
     void validateBundle(const Catalog&, const fs::path& dir) const;
     void attach(const Catalog&, const Json&, const fs::path&);
-    Args effectiveSettings(const Catalog&) const;
     bool validNumber(const Option&, const string&) const;
     string limits(const Option&, const std::function<string(uint64_t)>& format = {}) const;
+};
+
+struct Configuration {
+    Profile effective;
+    Args sources, inherited, inheritedSources;
+    bool baselineKnown = true;
+    string modelSource;
 };
 
 struct State {
