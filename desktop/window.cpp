@@ -597,10 +597,10 @@ void App::dialog() {
             {"kv-capacity", "Общий запас токенов для всех одновременных запросов."},
             {"prefill-chunk", "Один шаг равен 128 токенам."},
             {"expert-dma-share", "Доля работы для видеокарты при загрузке экспертов."}};
-        const auto limits = optionLimits(opt, editFormats);
+        const auto limits = secret(editKey) ? "" : optionLimits(opt, editFormats);
         const auto base = editKey == "device-profile-path" ? t("Кэш пользователя")
                                                            : optionText(opt, opt.base, editFormats);
-        auto detail     = t("По умолчанию") + " · " + base;
+        auto detail       = secret(editKey) ? "--" + editKey : t("По умолчанию") + " · " + base;
         if (opt.numeric() != Option::Numeric::Text) {
             invalid =
                 !input.empty() && !state.draft.validNumber(opt, editFormats.argument(opt, input));
@@ -613,8 +613,10 @@ void App::dialog() {
         scene.text(x + 24, lineY, space - limitWidth - 12,
                    fit(detail, space - limitWidth - 12, 13, true), p.link, 13, true);
         scene.endText(x + width - 24 - limitWidth, x + width - 24, lineY, limits, p.link, 13, true);
-        const auto hint = invalid ? t("Проверьте число и допустимые пределы.")
-                                  : (help.contains(editKey) ? t(help.at(editKey)) : opt.help);
+        const auto hint = secret(editKey)
+                              ? t("Только для этого сеанса. В профиле сохраняется запрос на ввод.")
+                          : invalid ? t("Проверьте число и допустимые пределы.")
+                                    : (help.contains(editKey) ? t(help.at(editKey)) : opt.help);
         scene.text(x + 24, lineY + 23, space, fit(hint, space, 13), invalid ? p.warning : p.muted,
                    13);
         lineY += 58;
@@ -666,34 +668,35 @@ void App::dialog() {
             input == raw);
         i++;
     }
-    if (!editKey.empty())
+    auto dismiss = [this] {
+        modal.clear();
+        input.clear();
+        editKey.clear();
+        SDL_StopTextInput(window);
+        focus = -1;
+    };
+    if (!editKey.empty() && (!secret(editKey) || state.draft.values.contains(editKey)))
         button(
-            x + 20, pos + height - 56, 160, t("Сбросить"),
-            [this] {
+            x + 20, pos + height - 56, secret(editKey) ? 205 : 160,
+            t(secret(editKey) ? "Убрать из профиля" : "Сбросить"),
+            [this, dismiss] {
                 state.draft.values.erase(editKey);
-                modal.clear();
-                SDL_StopTextInput(window);
+                dismiss();
             },
             false, true);
-    button(x + width - 308, pos + height - 56, 100, t("Отмена"), [this] {
-        modal.clear();
-        SDL_StopTextInput(window);
-    });
-    if (invalid || (!previewPattern.empty() && routeUrl(previewPattern, input).empty())) {
+    button(x + width - 308, pos + height - 56, 100, t("Отмена"), dismiss);
+    if ((secret(editKey) && (input.empty() || input.find_first_of("\r\n") != string::npos)) ||
+        invalid || (!previewPattern.empty() && routeUrl(previewPattern, input).empty())) {
         scene.text(x + width - 180, pos + height - 47, 150, submitText, p.muted, 13, true);
         hit(x + width - 200, pos + height - 56, 176, 34, [] {});
         return;
     }
     button(
         x + width - 200, pos + height - 56, 176, submitText,
-        [this] {
+        [this, dismiss] {
             Action action = submit;
             action();
-            modal.clear();
-            input.clear();
-            editKey.clear();
-            SDL_StopTextInput(window);
-            focus = -1;
+            dismiss();
         },
         true);
 }

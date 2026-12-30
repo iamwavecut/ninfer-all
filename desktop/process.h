@@ -79,7 +79,7 @@ class Server {
     std::future<Sample> probe;
     uint64_t next = 0, generation = 0, probe_generation = 0;
     string pending;
-    void read();
+    void read(bool finished = false);
 public:
     Profile launch;
     Args network;

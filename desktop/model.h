@@ -98,6 +98,8 @@ struct Profile {
     Strings argv(const Catalog& schema, bool masked = false) const;
     void import(const Catalog&, const fs::path&);
     void export_to(const Catalog&, const fs::path&) const;
+    // Empty values for session-only keys mean that the user must enter them again.
+    string missingKey() const;
     Profile saved() const;
     int lanes() const;
     void replaceModel(string file);

@@ -10,6 +10,8 @@ const Strings pages                   = {"Запуск сервера", "Изм�
                                          "Настройки",      "О программе", "Компоненты"};
 const std::map<string, string> labels = {{"max-context", "Размер контекста"},
                                          {"temperature", "Температура"},
+                                         {"api-key", "Ключ API"},
+                                         {"admin-token", "Токен администратора"},
                                          {"top-p", "Top P"},
                                          {"max-concurrency", "Одновременные запросы"},
                                          {"thinking", "Рассуждения"},
@@ -146,15 +148,17 @@ void App::editor(const string& key) {
         v = o.base;
     editFormats = formats;
     prompt(
-        "--" + key, editFormats.display(o, v, true), t("Применить значение"),
+        secret(key) ? t(displayName(key)) : "--" + key, editFormats.display(o, v, true),
+        t("Применить значение"),
         [this, key] {
             Profile next = state.draft;
+            if (secret(key) && input.empty()) return;
             if (input.empty())
                 next.values.erase(key);
             else
                 next.values[key] = editFormats.argument(catalog.options.at(key), input);
             if (key == "ngram-table" && !input.empty()) next.values.erase("no-ngram-table");
-            next.argv(catalog);
+            next.argv(catalog, true);
             state.draft = std::move(next);
         },
         choices);
@@ -172,7 +176,10 @@ void App::row(const Option& o, bool first, bool last) {
     string k     = o.name;
     bool changed = values.contains(k);
     auto value   = get(values, k, o.base);
-    if (secret(k)) value = changed ? "••••••" : "—";
+    if (secret(k))
+        value = !changed         ? "—"
+                : !value.empty() ? "••••••"
+                                 : t(k == "api-key" ? "Ввести ключ" : "Ввести токен");
     bool pinned    = changed && value == o.base;
     bool special   = k == "device" || k == "device-profile" || k == "devices" || k == "copies";
     const auto x   = right - (special ? std::min(356.f, (right - left) * .45f) + 52 : 254);
@@ -187,6 +194,7 @@ void App::row(const Option& o, bool first, bool last) {
     auto name = t(displayName(k));
     scene.text(left + 17, y + (full ? 9 : 8), x - left - 24, name, p.text, 14, true);
     auto pretty = [&](string v) {
+        if (secret(k) && v == o.base) return t("Не задано");
         if (k == "device-profile") return modeTitle(v);
         if (k == "device") return "GPU " + v;
         if (k == "devices" || k == "copies") return t("Не задано");
@@ -317,7 +325,7 @@ void App::row(const Option& o, bool first, bool last) {
                         next.values.erase(k);
                     else
                         next.values[k] = raw.at(i);
-                    next.argv(catalog);
+                    next.argv(catalog, true);
                     state.draft = std::move(next);
                     editKey.clear();
                 });
@@ -803,6 +811,7 @@ void App::start() {
         nav(3);
     else {
         require(!task.valid(), t("Проверка файлов"));
+        if (auto key = state.draft.missingKey(); !key.empty()) return editor(key);
         state.draft.validateBundle(catalog, state.root / "models");
         server.start(state.server, catalog, state.draft, state.active);
     }
@@ -857,6 +866,10 @@ void App::dock() {
     } else if (page == 3 && version.empty()) {
         glyphButton(right - 205, base + 16, 205, CUI_ICON_SLIDERS_HORIZONTAL,
                     t("К настройкам запуска"), [this] { nav(0); }, false, true);
+    } else if (auto key = state.draft.missingKey(); !version.empty() && !key.empty()) {
+        glyphButton(
+            right - 189, base + 16, 189, CUI_ICON_KEY_ROUND,
+            t(key == "api-key" ? "Ввести ключ" : "Ввести токен"), [this] { start(); }, true);
     } else
         glyphButton(
             right - 189, base + 16, 189, version.empty() ? CUI_ICON_DOWNLOAD : CUI_ICON_PLAY,
@@ -917,6 +930,7 @@ void App::dock() {
                 left + 3 * (width + 21), base + 93, width, t("Нужен перезапуск"),
                 [this] {
                     require(!task.valid(), t("Проверка файлов"));
+                    if (auto key = state.draft.missingKey(); !key.empty()) return editor(key);
                     state.draft.validateBundle(catalog, state.root / "models");
                     state.draft.argv(catalog);
                     require(!pending, "Waiting for server readiness");

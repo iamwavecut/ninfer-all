@@ -79,7 +79,7 @@ void App::choosePart(const Json& part, bool enable) {
         auto conflict = next.loopConflict(catalog, owner);
         require(conflict.empty(), t("Конфликт") + "   Loop   ·   " + conflict);
     }
-    next.argv(catalog);
+    next.argv(catalog, true);
     for (string option : {"loop-adapter", "ngram-table", "draft-model", "spec"}) {
         auto old = get(state.draft.values, option);
         if (old.empty() || old == get(next.values, option)) continue;

@@ -93,10 +93,22 @@ Use the arrow next to **Save profile** to save a copy, import an INI or
 JSON launch configuration, or export INI. A copy includes the current
 edits and leaves the original profile as it was on disk.
 
-Use absolute paths. API keys and admin tokens are session values. Enter them
-again after loading a profile. They are omitted from the profile file and
-masked in the command preview. A process inspector can still see the child
-arguments.
+Use absolute paths for files. The launcher saves the names of required
+session options in the profile. It omits the values of `--api-key` and
+`--admin-token`. When you load that profile, select **Enter key** or
+**Enter token** and apply each value. Then start the server. If another
+profile is running, the launcher asks for the missing values before it
+offers to stop that process. Cancel keeps the current server running.
+
+To stop using a session option, open its field and select **Remove from
+profile**. Save the profile to keep this change. INI exports omit both the
+values and the reminders. If you import an INI export or load a profile
+saved before the reminders were available, set the required keys again.
+
+The launcher masks the values in the command preview and server output.
+A process inspector can still see the child arguments. A configuration
+file that you supply with `--config` can contain its own keys. The launcher
+leaves that file in place.
 
 ## Window and preferences
 
