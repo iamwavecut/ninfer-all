@@ -34,9 +34,13 @@ with Ninja, the Windows SDK and a matching Rust target. Start
 `build\desktop-dist\ninfer-desktop.exe`. The Windows build links the compiler
 runtime statically. Distribute the `licenses` directory with the executable.
 
-For a Debian 13 amd64 build, `sh desktop/package-debian.sh build/desktop-dist build/ninfer-desktop.deb`
-adds a desktop entry under **Utilities**. The package puts the project license and
-third-party notices in `/usr/share/doc/ninfer-desktop/copyright`.
+To package the Debian 13 amd64 build, install `librsvg2-bin` on the build host.
+Run `sh desktop/package-debian.sh build/desktop-dist build/ninfer-desktop.deb`.
+The package adds an application menu entry in the `Utility` category.
+In Xfce, select **Applications → Accessories → NInfer-all**.
+The package includes PNG icons for desktops that cannot display the SVG logo.
+It puts the project license and third-party notices in
+`/usr/share/doc/ninfer-desktop/copyright`.
 It uses the system C and C++ libraries, D-Bus
 and the Wayland client library. It does not require FUSE. The notification area
 requires a desktop with indicator support. On Debian, install
