@@ -826,12 +826,59 @@ void metadataTests(const fs::path& root, const string& catalog) {
     auto restored = readMetadata(root);
     require(restored.desktop && restored.desktop->is_null() && restored.catalog && restored.server,
             "Missing null Desktop marker offline");
+    require(cold.catalogChecked > 0 && cold.serverChecked > 0 && cold.desktopChecked > 0 &&
+                restored.catalogChecked == cold.catalogChecked &&
+                restored.serverChecked == cold.serverChecked &&
+                restored.desktopChecked == cold.desktopChecked,
+            "Check times lost on restart");
+    const auto setTime = [&](string channel, Json time) {
+        auto file = root / "checks.json";
+        auto data = Json::parse(readFile(file));
+        if (time.is_null())
+            data.erase(channel);
+        else
+            data[channel]["checked"] = time;
+        atomic_write(file, data.dump());
+    };
+    setTime("catalog", nullptr);
+    setTime("server", "bad");
+    setTime("desktop", uint64_t(-1));
+    auto legacy = readMetadata(root);
+    require(legacy.catalog && legacy.server && legacy.desktop && !legacy.catalogChecked &&
+                !legacy.serverChecked && !legacy.desktopChecked && legacy.errors.empty(),
+            "Invalid times hid verified contents or claimed freshness");
+    auto cachedCatalog = root / "catalog-manifest.json";
+    const auto earlier = fs::file_time_type::clock::now() - std::chrono::hours(48);
+    fs::last_write_time(cachedCatalog, earlier);
+    auto previousWrite = fs::last_write_time(cachedCatalog);
     auto warm = readMetadata(root, get);
     require(calls == 4 && warm.unchanged && sent == "v1" && warm.catalog && warm.server,
             "Conditional refresh");
+    require(fs::last_write_time(cachedCatalog) == previousWrite, "304 rewrote cached catalog");
+    auto renewed = readMetadata(root);
+    require(renewed.catalogChecked > 0 && renewed.serverChecked > 0 && renewed.desktopChecked > 0,
+            "304 did not renew all three check times");
+    fs::create_directory(root / "checks.json.tmp");
+    auto unwritable = readMetadata(root, get);
+    require(unwritable.catalog && unwritable.server && unwritable.desktop &&
+                unwritable.errors.size() == 1 &&
+                unwritable.errors.front().error.code == TransferError::Cache &&
+                readMetadata(root).catalogChecked == renewed.catalogChecked,
+            "Unwritable check history discarded verified manifests");
+    fs::remove(root / "checks.json.tmp");
+    setTime("server", 100);
+    setTime("desktop", 200);
     auto forced = readMetadata(root, get, true, false);
-    require(calls == 6 && sent.empty() && forced.catalog && !forced.server,
+    require(calls == 7 && sent.empty() && forced.catalog && !forced.server,
             "Forced catalog refresh");
+    require(fs::last_write_time(cachedCatalog) != previousWrite,
+            "Explicit refresh skipped unchanged catalog");
+    auto manual = readMetadata(root);
+    require(manual.catalogChecked == forced.catalogChecked && manual.serverChecked == 100 &&
+                manual.desktopChecked == 200 && !forced.serverChecked && !forced.desktopChecked,
+            "Catalog-only refresh advanced another channel");
+    setTime("catalog", 300);
+    auto oldHistory    = readFile(root / "checks.json");
     updates["desktop"] = entry(desktop, tag);
     body += " ";
     auto broken = readMetadata(root, get, true);
@@ -841,6 +888,14 @@ void metadataTests(const fs::path& root, const string& catalog) {
     require(broken.errors[0].channel == "catalog" &&
                 broken.errors[0].error.code == TransferError::Checksum,
             "Incorrect manifest error");
+    auto newHistory = readFile(root / "checks.json");
+    atomic_write(root / "checks.json", oldHistory);
+    auto interrupted = readMetadata(root);
+    require(interrupted.desktop && interrupted.desktop->is_object() &&
+                !interrupted.desktopChecked && interrupted.catalogChecked == 300 &&
+                interrupted.serverChecked == 100,
+            "Old date attributed to a different release");
+    atomic_write(root / "checks.json", newHistory);
     auto unavailable = readMetadata(root, [](auto&, auto&) -> Response {
         throw TransferError(TransferError::Dns, "test DNS detail");
     });
@@ -861,6 +916,10 @@ void metadataTests(const fs::path& root, const string& catalog) {
     auto offline = readMetadata(root);
     require(offline.catalog && offline.server && offline.desktop && offline.errors.empty(),
             "Lost verified cache");
+    require(offline.catalogChecked == 300 && offline.serverChecked == broken.serverChecked &&
+                offline.serverChecked > 100 && offline.desktopChecked == busy.desktopChecked &&
+                offline.desktopChecked > 200 && !broken.catalogChecked && !busy.serverChecked,
+            "Failed check moved the last successful time or lost another channel");
     body = catalog;
     server += " ";
     updates["desktop"] = entry(desktop, "2026-12-29.9");
@@ -3813,6 +3872,9 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             require(app.page == 3, "About link missed");
             {
                 app.render(1280, 864);
+                require(std::find(app.scene.strings.begin(), app.scene.strings.end(),
+                                  app.t("Встроенный каталог")) != app.scene.strings.end(),
+                        "Offline first launch did not identify the bundled catalog");
                 click("auto-launcher");
                 require(State(dir).autoLauncher, "Opt-in was not saved");
                 Metadata received;
@@ -5261,6 +5323,44 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     app.notice.clear();
                 }
                 auto previous = app.catalog.catalogDigest;
+                const auto checkTime = std::time(nullptr) - 300;
+                Metadata current;
+                current.catalog        = app.catalog;
+                current.server         = pkg;
+                current.desktop        = Json(nullptr);
+                current.catalogChecked = checkTime;
+                current.serverChecked  = checkTime - 300;
+                current.desktopChecked = checkTime - 600;
+                app.useMetadata(std::move(current));
+                app.notice.clear();
+                const auto at        = regionalTimestamp(checkTime);
+                const auto serverAt  = regionalTimestamp(checkTime - 300);
+                const auto desktopAt = regionalTimestamp(checkTime - 600);
+                require(!at.empty() && at != serverAt && serverAt != desktopAt &&
+                            regionalTimestamp(0).empty(),
+                        "Missing local clock or unknown check time");
+                auto inView = [&](const string& text) {
+                    for (auto& item : app.scene.items) {
+                        if (item.text && item.text == text) {
+                            require(textWidth(item.text, item.size, item.bold) <= item.w,
+                                    "Clipped update information: " + text);
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                for (auto lang : {"ru", "en", "de", "fr", "es", "pt", "zh", "ja"}) {
+                    app.state.language = lang;
+                    app.theme();
+                    app.render(1020, 660);
+                    auto label = app.t("Проверено") + " · ";
+                    require(inView(label + at) && inView(label + serverAt) &&
+                                inView(label + desktopAt) && inView(app.t("Выпусков пока нет")),
+                            "Missing independent check times");
+                    if (app.state.language == "ru") shot("checked-ru");
+                }
+                app.state.language = "ru";
+                app.theme();
                 Metadata blocked;
                 blocked.errors = {{"catalog", {TransferError::Dns, "private lookup detail"}},
                                   {"server", {503, "private service detail"}}};
@@ -5280,8 +5380,29 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                                 (lang == "ru" || message != russian),
                             "Untranslated check failure");
                     require(hasTarget(app.t("Повторить проверку")), "Missing retry action");
+                    app.render(1280, 864);
+                    auto label = app.t("Из кэша") + " · ";
+                    require(inView(label + at) && inView(label + serverAt) &&
+                                inView(app.t("Проверено") + " · " + desktopAt),
+                            "Partial failure lost the check times of other channels");
                     if (lang == "ru" || lang == "zh") shot("offline-" + lang);
                 }
+                Metadata outage;
+                outage.errors = {{"", {TransferError::Connection, "temporary outage"}}};
+                app.useMetadata(std::move(outage));
+                app.render(1280, 864);
+                require(inView(app.t("Из кэша") + " · " + desktopAt) &&
+                            !inView(app.t("Выпусков пока нет")) && !inView(app.t("Нет обновлений")),
+                        "Stale launcher information presented as current");
+                app.nav(2);
+                app.catalogTab = 3;
+                app.render(1280, 864);
+                require(
+                    !inView(app.t("Нет обновлений")) &&
+                        inView(app.t("Каталог моделей") + " · " + app.t("Из кэша") + " · " + at),
+                    "Offline catalog gave an unqualified update result");
+                app.catalogTab = 0;
+                app.nav(3);
                 app.useMetadata({});
                 require(app.checkDetails().empty(), "Stale failure after refresh");
                 app.state.language = "ru";

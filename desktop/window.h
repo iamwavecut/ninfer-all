@@ -374,6 +374,17 @@ struct App {
     void useMetadata(Metadata data, bool startup = false);
     std::shared_ptr<const ServerPackage> release;
     Json desktopRelease;
+
+    struct LastCheck {
+        enum Source { Missing, Cached, Online } source = Missing;
+
+        std::time_t when = 0;
+        string date;
+    };
+
+    LastCheck catalogCheck, serverCheck, desktopCheck;
+    string checkLabel(const LastCheck& last, bool builtIn = false) const;
+    void refreshCheckTimes();
     std::vector<MetadataIssue> metadataIssues;
     void checkRecovery() const;
     string failureText(const std::exception& error) const;

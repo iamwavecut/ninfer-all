@@ -11,6 +11,7 @@
 #elif defined(__APPLE__)
 extern "C" void cocoa_numbers(char*, char*, char*, int*, int*);
 extern "C" void cocoa_date(int, int, int, char*);
+extern "C" void cocoa_timestamp(double, char*);
 extern "C" void cocoa_readings(char*, char*, char*);
 #else
 #    include <langinfo.h>
@@ -299,6 +300,38 @@ string RegionalFormats::argument(const Option& option, const string& value) cons
     }
     if (point == string::npos) return whole;
     return whole + "." + value.substr(point + decimal.size());
+}
+
+string regionalTimestamp(std::time_t when) {
+    if (when <= 0) return {};
+    char text[256]{};
+#ifdef __APPLE__
+    cocoa_timestamp(double(when), text);
+#else
+    std::tm local{};
+#    ifdef _WIN32
+    if (localtime_s(&local, &when)) return {};
+    SYSTEMTIME value{};
+    value.wYear   = WORD(local.tm_year + 1900);
+    value.wMonth  = WORD(local.tm_mon + 1);
+    value.wDay    = WORD(local.tm_mday);
+    value.wHour   = WORD(local.tm_hour);
+    value.wMinute = WORD(local.tm_min);
+    value.wSecond = WORD(local.tm_sec);
+    wchar_t date[128]{}, clock[128]{};
+    if (GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &value, nullptr, date, 128,
+                        nullptr) &&
+        GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &value, nullptr, clock, 128))
+        return utf8(date) + " " + utf8(clock);
+#    else
+    if (!localtime_r(&when, &local)) return {};
+    Locale calendar(LC_TIME_MASK, category("LC_TIME").c_str());
+    if (calendar.value && strftime_l(text, sizeof(text), "%x %X", &local, calendar.value))
+        return text;
+#    endif
+    if (!std::strftime(text, sizeof(text), "%Y-%m-%d %H:%M", &local)) return {};
+#endif
+    return text;
 }
 
 string regionalDate(const string& iso) {

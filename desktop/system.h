@@ -1,5 +1,6 @@
 #pragma once
 #include "display.h"
+#include <ctime>
 #include <string>
 
 namespace desktop {
@@ -35,6 +36,7 @@ struct RegionalFormats {
 
 RegionalFormats regionalFormats();
 std::string regionalDate(const std::string& iso);
+std::string regionalTimestamp(std::time_t when);
 std::string selectLanguage(const std::vector<std::string>& candidates);
 std::string preferred_language();
 } // namespace desktop

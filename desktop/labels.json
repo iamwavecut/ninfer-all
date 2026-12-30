@@ -2357,6 +2357,51 @@
     "搜索选项",
     "設定を検索"
   ],
+  "Проверено": [
+    "Checked",
+    "Geprüft",
+    "Última comprobación",
+    "Vérifié",
+    "Verificado",
+    "已检查",
+    "確認済み"
+  ],
+  "Из кэша": [
+    "Cached",
+    "Im Cache",
+    "En caché",
+    "En cache",
+    "Em cache",
+    "来自缓存",
+    "キャッシュ"
+  ],
+  "Встроенный каталог": [
+    "Built-in catalog",
+    "Mitgelieferter Katalog",
+    "Catálogo integrado",
+    "Catalogue intégré",
+    "Catálogo integrado",
+    "内置目录",
+    "内蔵カタログ"
+  ],
+  "Ещё не проверяли": [
+    "Not checked yet",
+    "Noch nicht geprüft",
+    "Sin comprobar",
+    "Pas encore vérifié",
+    "Ainda não verificado",
+    "尚未检查",
+    "未確認"
+  ],
+  "Выпусков пока нет": [
+    "No releases yet",
+    "Noch keine Version veröffentlicht",
+    "Aún no hay versiones publicadas",
+    "Aucune version publiée",
+    "Nenhuma versão publicada",
+    "暂无发行版",
+    "リリースはまだありません"
+  ],
   "Проверка версий": [
     "Update checks",
     "Updates suchen",
@@ -3265,6 +3310,15 @@
     "Com tabela",
     "含表格",
     "テーブル込み"
+  ],
+  "В этом каталоге обновлений не найдено": [
+    "No updates found in this catalog",
+    "Keine Updates in diesem Katalog gefunden",
+    "No se encontraron actualizaciones en este catálogo",
+    "Aucune mise à jour trouvée dans ce catalogue",
+    "Nenhuma atualização encontrada neste catálogo",
+    "此目录中未找到更新",
+    "このカタログに更新は見つかりませんでした"
   ],
   "Нет обновлений": [
     "No updates",

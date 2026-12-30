@@ -75,6 +75,19 @@ void cocoa_readings(char* before, char* after, char* time) {
     }
 }
 
+void cocoa_timestamp(double seconds, char* text) {
+    @autoreleasepool {
+        NSDateFormatter* formatter = [[NSDateFormatter alloc] init];
+        formatter.locale           = NSLocale.currentLocale;
+        formatter.dateStyle        = NSDateFormatterShortStyle;
+        formatter.timeStyle        = NSDateFormatterShortStyle;
+        NSDate* date               = [NSDate dateWithTimeIntervalSince1970:seconds];
+        [[formatter stringFromDate:date] getCString:text
+                                          maxLength:256
+                                           encoding:NSUTF8StringEncoding];
+    }
+}
+
 void cocoa_date(int year, int month, int day, char* text) {
     @autoreleasepool {
         NSCalendar* calendar =

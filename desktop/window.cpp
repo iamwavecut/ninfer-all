@@ -141,7 +141,18 @@ string translate(const Catalog& catalog, int language, const string& key) {
     return key;
 }
 
+void App::refreshCheckTimes() {
+    for (auto* check : {&catalogCheck, &serverCheck, &desktopCheck}) {
+        auto date = regionalTimestamp(check->when);
+        if (date != check->date) {
+            check->date = std::move(date);
+            dirty       = true;
+        }
+    }
+}
+
 void App::refreshLocale() {
+    refreshCheckTimes();
     auto next = regionalFormats();
     if (formats != next) {
         formats = std::move(next);
