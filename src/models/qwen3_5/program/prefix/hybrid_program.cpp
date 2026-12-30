@@ -211,6 +211,29 @@ HybridCachePersistence ProgramImpl::attach_hybrid_cache_file(const std::filesyst
                                                              std::string fingerprint,
                                                              const StartupObserver& observer) {
     if (!hybrid_) { return {.message = "the hybrid prefix cache is not enabled"}; }
+    // Equal byte counts need not mean equal layout. Linear convolution channels
+    // are packed by tensor part, and the same KV stride can cover different heads.
+    fingerprint += ";linear";
+    for (const auto& shard : state_images->linear_shards()) {
+        fingerprint += "/" + std::to_string(shard.first_layer) + "," +
+                       std::to_string(shard.layers) + "," + std::to_string(shard.part) + "," +
+                       std::to_string(shard.value_heads) + "," + std::to_string(shard.conv_channels);
+    }
+    const auto planes = [&](const HostKVPageLayout& pages) {
+        fingerprint += ";kvplanes=" + std::to_string(pages.page_stride);
+        for (const auto& plane : pages.planes) {
+            fingerprint += "/" + std::to_string(plane.offset) + "," +
+                           std::to_string(plane.page_payload_bytes) + "," +
+                           std::to_string(plane.head_payload_bytes);
+        }
+    };
+    const auto& layout = hybrid_->host_layout();
+    planes(layout.text);
+    if (layout.backend) { planes(*layout.backend); }
+    hybrid_disk_seed_ = pc::kRootLookupHash;
+    for (const unsigned char byte : fingerprint) {
+        hybrid_disk_seed_ = pc::block_lookup_hash(hybrid_disk_seed_, {}, byte);
+    }
     if (path.empty()) {
         hybrid_fingerprint_ = std::move(fingerprint);
         return {};

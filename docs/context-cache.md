@@ -29,7 +29,7 @@ references a chain of full blocks, its own partial block if present, and its sta
 A restore reads the missing blocks into the Host tier and then uses normal admission.
 The checkpoint must fit there. Missing or corrupt pages cause a cache miss. Media and
 direct graft requests use in-memory reuse. Keep the same artifact path, modification
-time, adapters and build when restarting. The hybrid files have a separate namespace.
+time, adapters, resolved rotation scaling, tensor layout and build when restarting. The hybrid files have a separate namespace.
 
 With `--host-cache-mib 0`, a disk path selects the catalog. Use
 `--use-original-prefix-caching` to reuse its existing disk files. When a private continuation is evicted,

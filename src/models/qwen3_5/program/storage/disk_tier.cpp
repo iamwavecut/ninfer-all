@@ -126,11 +126,7 @@ DiskKVIdentity extend_key(DiskKVIdentity parent, std::span<const TokenId> tokens
             .frontier = parent.frontier + static_cast<std::uint32_t>(tokens.size())};
 }
 
-DiskKVIdentity branch_root(std::uint32_t tag, std::string_view fingerprint) {
-    std::uint64_t key = pc::kRootLookupHash;
-    for (const unsigned char byte : fingerprint) {
-        key = pc::block_lookup_hash(key, {}, byte);
-    }
+DiskKVIdentity branch_root(std::uint32_t tag, std::uint64_t key) {
     return {.lo = key, .hi = ~key, .tag = tag};
 }
 
@@ -151,7 +147,7 @@ void ProgramImpl::spill_branch(pc::SnapshotRef ref) noexcept {
             node = index.node(node).parent;
         }
         const auto deadline = std::chrono::steady_clock::now() + kReleaseSpillBudget;
-        auto id = branch_root(capture_identity_tag(), hybrid_fingerprint_);
+        auto id = branch_root(capture_identity_tag(), hybrid_disk_seed_);
         const auto bundle = [&](pc::CopyState host, std::uint32_t slab, std::uint32_t block) {
             const auto one = [&](DiskKVKind kind, LogicalKVPageStore& pages,
                                  HostKVAllocation& allocation, std::size_t offset,
@@ -232,7 +228,7 @@ bool ProgramImpl::load_disk_branch(const PreparedPromptData& prompt,
         const auto extra = [&](std::size_t i) {
             return prompt.block_extras.empty() ? std::uint64_t{0} : prompt.block_extras.at(i);
         };
-        std::vector<DiskKVIdentity> keys{branch_root(capture_identity_tag(), hybrid_fingerprint_)};
+        std::vector<DiskKVIdentity> keys{branch_root(capture_identity_tag(), hybrid_disk_seed_)};
         for (std::size_t i = 0; i < frontiers.front() / pc::kBlockTokens; ++i) {
             keys.push_back(extend_key(keys.back(), ids.subspan(i * pc::kBlockTokens,
                                                                pc::kBlockTokens), extra(i)));

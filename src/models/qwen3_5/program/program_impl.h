@@ -1558,6 +1558,7 @@ private:
     [[nodiscard]] bool hybrid_restores_paused() const noexcept;
     std::filesystem::path hybrid_file_;
     std::string hybrid_fingerprint_;
+    std::uint64_t hybrid_disk_seed_ = 0;
     std::optional<HybridCachePersistence> hybrid_shutdown_save_;
 
     void create_hybrid_prefix_cache(const StartupObserver& observer);
