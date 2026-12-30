@@ -1756,6 +1756,24 @@ void test_random_stress() {
     }
 }
 
+void test_pipeline_taps() {
+    // Resume at a non-aligned checkpoint. A later exact tap must keep the
+    // same input columns as it has when each pass is submitted separately.
+    constexpr auto base = 131U;
+    const auto span = [&](std::uint32_t at, TapPlacement placement) {
+        return pipeline_span(base, 8300, 2048, {base + at, placement});
+    };
+    require(span(6151, TapPlacement::Exact) == 6144, "overlap up to a tapped chunk");
+    require(span(7, TapPlacement::Exact) == 2048, "capture inside the first chunk");
+    require(span(6144, TapPlacement::Exact) == 6144, "drain at an exact chunk end");
+    require(span(6151, TapPlacement::Flexible) == 8192, "reach the next complete chunk");
+    require(span(8299, TapPlacement::Flexible) == 8192, "retain a short tail's starting state");
+    require(pipeline_span(0, 8192, 2048, {8191, TapPlacement::Flexible}) == 6144,
+            "retain a full tail's starting state");
+    require(pipeline_span(base, 120, 2048, {base + 7, TapPlacement::Exact}) == 120,
+            "never extend a final chunk");
+}
+
 void test_tap_planner() {
     TapPlannerConfig config;
     config.max_new_taps   = 8;
@@ -2031,6 +2049,7 @@ int main() {
         test_write_through_claim();
         test_image_write_keeps_superseded_tap();
         test_random_stress();
+        test_pipeline_taps();
         test_tap_planner();
         test_settled_taps();
     } catch (const std::exception& error) {

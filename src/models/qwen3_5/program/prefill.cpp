@@ -1477,10 +1477,15 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         if (staged.cursor < staged.prompt_tokens) {
             // Across pipeline stages one call may run the rest of the prompt, chunk after chunk
             // with the stages overlapped, for as long as `proceed` lets it.
-            const bool overlapped = proceed && max_tokens == 0 && hybrid_lane == nullptr &&
+            const bool overlapped = proceed && max_tokens == 0 &&
                                     !request.prompt_logprobs && prefill_overlap(parameters) > 1;
             std::uint32_t nominal = staged.prompt_tokens - staged.cursor;
             if (overlapped) {
+                if (hybrid_taps_left()) {
+                    nominal = runtime::prefix_cache::pipeline_span(
+                        staged.cursor, nominal, prefill_chunk,
+                        hybrid_lane->taps[hybrid_lane->next_tap]);
+                }
                 schedule_state.proceed = [&staged, &proceed](std::uint32_t completed) {
                     return proceed(completed - std::min(staged.hidden_replay_tokens, completed));
                 };
