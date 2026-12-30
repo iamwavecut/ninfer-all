@@ -346,3 +346,27 @@ interpret a local measurement.
 
 Raw reports and profiler captures remain local under `profiles/bench`, `profiles/ncu`, and
 `profiles/nsys`.
+
+## Branching chat replay
+
+Run the same command with each server binary and a fresh output directory. Set the context,
+concurrency and host budget to fit the machine. The replay starts its own local server and
+clears its cache. Use a private port and a fresh disk directory if you add a disk tier.
+
+```sh
+python3.11 bench/branching/replay.py build/apps/ninfer-serve model.ninfer results-a \
+    --max-context 16384 --host-cache-mib 2048 --spec none --lookup-ngram 0
+```
+
+The default trace uses a 400-line tool result, 100 turns with fixed assistant history, 32 retries,
+edits near the end, middle and start, 16 simultaneous clients and 16 unrelated logs interleaved
+with the first one. It disconnects one stream after its first text and checks another request
+after a restart. Use `--no-restart` before the server path for modes without prefix files.
+Adjust `--lines`, `--turns`, `--retries`, `--agents` and `--pressure` there too.
+
+Compare corresponding cases in `samples.jsonl`. Each includes time to first text (including
+reasoning), elapsed time, token counts, a digest of both answer channels and the server's
+occupancy and cumulative transfer counters before and after the case. The agents share one
+pair of counter readings. A client disconnect alone does not establish server cancellation.
+Check the recorded occupancy and reuse to determine whether the working set caused eviction.
+A changed digest calls for a comparison at the same prefill boundaries and batch shape.
