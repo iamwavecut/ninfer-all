@@ -84,6 +84,34 @@ launcher keeps the current selection.
    A restart uses the profile from the running process, including its unsaved
    options. Edits you made after startup stay in the editor.
 
+### Check settings for a model
+
+When you select a local model, the launcher reads its v3 or v4 directory
+in the background. It also reads the directory of a separate drafter.
+It does not load weights or use the GPU for these checks.
+
+- Select the message below the model to open the affected setting. For a
+  value from a configuration file, select the message to inspect the file
+  order. The launcher keeps the value until you change it.
+- A warning triangle indicates a conflict. For example, choose a request
+  count instead of **Auto** if the selected model requires a number. The
+  launcher checks the new profile again before it asks to stop a running
+  server for a manual restart.
+- An information icon indicates an advisory. You can still start the server.
+  The native context is the training window. Available GPU memory and
+  scaling settings can change the usable limit. A model can also reduce a
+  prefill chunk to a smaller size.
+
+The available draft methods depend on the architecture and components
+in the file. The draft width can also depend on a separate DSpine file.
+Matching the vocabulary size, hidden size and layer count cannot prove
+that a drafter was trained for that checkpoint.
+
+The launcher uses the rules from its own build. It leaves unknown formats,
+unreadable directories and directories larger than 64 MiB to the server.
+A file name or catalog label does not determine the limits. The installed
+server checks the complete model, device and configuration at startup.
+
 ## Profiles
 
 Select the profile name above the launch settings or the catalog. Type part

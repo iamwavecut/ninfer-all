@@ -1,4 +1,157 @@
 {
+  "Черновые токены": [
+    "Draft tokens",
+    "Entwurfstokens",
+    "Tokens de borrador",
+    "Jetons de brouillon",
+    "Tokens de rascunho",
+    "草稿令牌",
+    "ドラフトトークン"
+  ],
+  "Сколько токенов драфтер предлагает за один шаг.": [
+    "Number of tokens the drafter proposes per step.",
+    "Anzahl der Tokens, die das Entwurfsmodell pro Schritt vorschlägt.",
+    "Cuántos tokens propone el modelo borrador en cada paso.",
+    "Nombre de jetons proposés par le modèle de brouillon à chaque étape.",
+    "Quantos tokens o modelo de rascunho propõe por etapa.",
+    "草稿模型每一步提出的令牌数量。",
+    "ドラフトモデルが各ステップで提案するトークン数です。"
+  ],
+  "Способ черновой генерации": [
+    "Drafting method",
+    "Entwurfsverfahren",
+    "Método de borrador",
+    "Méthode de brouillon",
+    "Método de rascunho",
+    "草稿生成方式",
+    "ドラフト生成方式"
+  ],
+  "Метод зависит от модели и доступных компонентов.": [
+    "Available methods depend on the model and its components.",
+    "Die verfügbaren Verfahren hängen vom Modell und seinen Komponenten ab.",
+    "Los métodos disponibles dependen del modelo y sus componentes.",
+    "Les méthodes disponibles dépendent du modèle et de ses composants.",
+    "Os métodos disponíveis dependem do modelo e dos componentes.",
+    "可用方式取决于模型及其组件。",
+    "選べる方式はモデルとその構成によって異なります。"
+  ],
+  "Драфтер не подходит к этой модели.": [
+    "This drafter does not match the model.",
+    "Dieses Entwurfsmodell passt nicht zum Modell.",
+    "El modelo borrador no corresponde al modelo elegido.",
+    "Ce modèle de brouillon ne correspond pas au modèle choisi.",
+    "O modelo de rascunho não é compatível com o modelo escolhido.",
+    "草稿模型与所选模型不匹配。",
+    "ドラフトモデルが選択したモデルに合いません。"
+  ],
+  "Исходный контекст": [
+    "Native context",
+    "Natives Kontextfenster",
+    "Contexto nativo",
+    "Contexte natif",
+    "Contexto nativo",
+    "原生上下文",
+    "元のコンテキスト"
+  ],
+  "Укажите число запросов вручную.": [
+    "Set the request count manually.",
+    "Geben Sie die Anzahl der Anfragen ein.",
+    "Indica el número de solicitudes.",
+    "Indiquez le nombre de requêtes.",
+    "Defina o número de solicitações.",
+    "请手动设置请求数。",
+    "リクエスト数を指定してください。"
+  ],
+  "В этой модели нет модуля обработки изображений.": [
+    "This model has no vision component.",
+    "Dieses Modell hat kein Bildmodul.",
+    "Este modelo no tiene módulo de visión.",
+    "Ce modèle ne contient pas de module de vision.",
+    "Este modelo não tem módulo de visão.",
+    "此模型没有视觉组件。",
+    "このモデルには画像処理機能がありません。"
+  ],
+  "Выберите доступный способ черновой генерации.": [
+    "Choose a supported drafting method.",
+    "Wählen Sie ein unterstütztes Entwurfsverfahren.",
+    "Elige un método de borrador compatible.",
+    "Choisissez une méthode de brouillon compatible.",
+    "Escolha um método de rascunho compatível.",
+    "请选择支持的草稿生成方式。",
+    "対応するドラフト生成方式を選択してください。"
+  ],
+  "Выберите доступный формат KV.": [
+    "Choose a supported KV format.",
+    "Wählen Sie ein unterstütztes KV-Format.",
+    "Elige un formato KV compatible.",
+    "Choisissez un format KV compatible.",
+    "Escolha um formato KV compatível.",
+    "请选择支持的 KV 格式。",
+    "対応する KV 形式を選択してください。"
+  ],
+  "Параметр несовместим с моделью.": [
+    "This setting is incompatible with the model.",
+    "Diese Einstellung ist mit dem Modell nicht kompatibel.",
+    "Este ajuste no es compatible con el modelo.",
+    "Ce réglage est incompatible avec le modèle.",
+    "Esta opção é incompatível com o modelo.",
+    "此设置与模型不兼容。",
+    "この設定はモデルに対応していません。"
+  ],
+  "Максимум": [
+    "Maximum",
+    "Maximum",
+    "Máximo",
+    "Maximum",
+    "Máximo",
+    "最大值",
+    "最大値"
+  ],
+  "Обучена на контексте до": [
+    "Training context up to",
+    "Trainingskontext bis",
+    "Contexto de entrenamiento hasta",
+    "Contexte d’entraînement maximal",
+    "Contexto de treinamento até",
+    "训练上下文上限",
+    "学習時のコンテキスト上限"
+  ],
+  "Сервер уменьшит блок до": [
+    "Server caps the chunk at",
+    "Server begrenzt den Block auf",
+    "El servidor limita el bloque a",
+    "Le serveur limite le bloc à",
+    "O servidor limita o bloco a",
+    "服务器会将块大小限制为",
+    "サーバーでのブロック上限"
+  ],
+  "Минимум для модели": [
+    "Model minimum",
+    "Minimum für das Modell",
+    "Mínimo del modelo",
+    "Minimum du modèle",
+    "Mínimo do modelo",
+    "模型最小值",
+    "モデルの最小値"
+  ],
+  "Сервер сам выбирает блок до": [
+    "Server selects a chunk up to",
+    "Server wählt Blockgröße bis",
+    "El servidor elige bloques de hasta",
+    "Le serveur choisit un bloc de taille maximale",
+    "O servidor escolhe blocos de até",
+    "服务器自动选择块大小，上限为",
+    "サーバーが選ぶブロックの上限"
+  ],
+  "Недоступно": [
+    "Unavailable",
+    "Nicht verfügbar",
+    "No disponible",
+    "Indisponible",
+    "Indisponível",
+    "不可用",
+    "利用不可"
+  ],
   "Выберите папку с файлом ninfer-serve.": [
     "Choose the folder that contains ninfer-serve.",
     "Wählen Sie den Ordner mit der Datei ninfer-serve aus.",

@@ -653,6 +653,163 @@ void metadataTests(const fs::path& root, const string& catalog) {
             "Invalid graph replaced cache");
 }
 
+void exerciseModelLimits(const fs::path& dir) {
+    ModelProbe probe;
+    Catalog catalog;
+    const auto file = [&](string name) { return utf8(dir / (name + ".ninfer")); };
+    Profile profile;
+    auto model = [&](const string& name, const string& draft = "") {
+        profile.model = file(name);
+        profile.values.clear();
+        if (!draft.empty()) profile.values = {{"draft-model", file(draft)}, {"spec", "dspine"}};
+        auto until = SDL_GetTicks() + 5000;
+        while (!probe.poll(profile, SDL_GetTicks())) {
+            require(SDL_GetTicks() < until, "Model inspection timed out: " + name);
+            SDL_Delay(1);
+        }
+        return probe.current(profile);
+    };
+    auto refuses = [&](const string& key, const string& value) {
+        auto check        = profile;
+        check.values[key] = value;
+        try {
+            probe.check(check);
+        } catch (const ModelConflict& conflict) {
+            require(conflict.issue.key == key, "Wrong conflicting option: " + conflict.issue.key);
+            return;
+        }
+        throw std::runtime_error("Expected model conflict: " + key);
+    };
+    for (string base : {"Qwen3_5", "Qwen3_5Moe", "Qwen4", "Qwen4Exp", "Gemma4", "Flint",
+                        "DeepseekV41", "Mistral5", "Inkling2", "HYV4Flash", "MuseGlimmer"}) {
+        auto info = model(base);
+        require(info.known() && info.native == (base == "Mistral5" ? 1048576 : 32768),
+                "No native context: " + base);
+        profile.values["max-concurrency"] = "64";
+        probe.check(profile);
+        if (base.starts_with("Qwen3_5")) {
+            profile.values["max-concurrency"] = "auto";
+            probe.check(profile);
+            refuses("kv-dtype", "fp16");
+        } else {
+            refuses("max-concurrency", "auto");
+            refuses("prefill-stall-budget-ms", "5");
+            refuses("control-vector", "vectors.gguf");
+        }
+    }
+    model("Qwen3_5");
+    refuses("lookup-draft-tokens", "1");
+    profile.values["rope-yarn"]   = "on";
+    profile.values["max-context"] = "131072";
+    probe.check(profile);
+    refuses("max-context", "131073");
+    profile.values["rope-yarn-factor"] = "2";
+    profile.values["max-context"]      = "150000";
+    probe.check(profile);
+    model("Qwen4");
+    refuses("expert-residency", "disk");
+    refuses("spec", "mtp");
+    refuses("loop-adapter", file("loop"));
+    model("Edge0");
+    refuses("loop-adapter", file("loop"));
+    require(model("Qwen4Exp").accepts("loop-adapter", file("loop")), "Missing loop option");
+    auto gemma = model("Gemma4");
+    require(gemma.accepts("vision", "on") && gemma.accepts("vision-residency", "cpu"),
+            "Missing Gemma vision");
+    profile.values["spec"] = "mtp";
+    auto missing           = gemma.issues(profile);
+    require(missing.size() == 1 && missing[0].key == "draft-tokens", "Missing width not reported");
+    profile.values = {{"spec", "mtp"}, {"draft-tokens", "7"}};
+    probe.check(profile);
+    refuses("draft-tokens", "8");
+    refuses("lora", "adapter.gguf");
+    auto ds        = model("DeepseekV41");
+    profile.values = {{"spec", "dspark"},
+                      {"draft-tokens", "5"},
+                      {"kv-dtype", "bf16"},
+                      {"max-context", "32769"},
+                      {"prefill-chunk", "4224"}};
+    auto issues    = ds.issues(profile);
+    require(issues.size() == 2 && issues[0].warning && issues[1].warning && issues[1].limit == 4096,
+            "Server warnings became hard limits");
+    probe.check(profile);
+    refuses("draft-tokens", "6");
+    refuses("kv-dtype", "fp8");
+    refuses("lookup-draft-tokens", "8");
+    refuses("vision", "on");
+    model("Flint");
+    refuses("spec", "mtp");
+    refuses("kv-dtype", "bf16p");
+    model("Mistral5");
+    profile.values = {{"spec", "mtp"}, {"draft-tokens", "3"}, {"max-context", "1048576"}};
+    probe.check(profile);
+    refuses("draft-tokens", "4");
+    refuses("max-context", "1048577");
+    model("HYV4Flash");
+    profile.values["spec"] = "dfly2";
+    refuses("draft-tokens", "6");
+    refuses("kv-dtype", "int8");
+    model("MuseGlimmer");
+    profile.values = {{"spec", "dflash2"}, {"draft-tokens", "15"}, {"lookup-draft-tokens", "127"}};
+    probe.check(profile);
+    model("Inkling2");
+    profile.values = {{"spec", "dspark"}, {"draft-tokens", "7"}};
+    probe.check(profile);
+    refuses("draft-tokens", "8");
+    // A drafter matches Inkling's visits, not its stored layer count.
+    model("Inkling2", "draft-48");
+    profile.values["draft-tokens"] = "5";
+    probe.check(profile);
+    refuses("draft-model", file("draft-40"));
+    refuses("draft-model", file("pair"));
+    auto q                         = model("Qwen4Exp", "draft-40");
+    profile.values["draft-tokens"] = "5";
+    require(profile.limits(catalog.options.at("draft-tokens"), {}, &q) == "1–5",
+            "Wrong standalone draft width");
+    probe.check(profile);
+    refuses("draft-tokens", "6");
+    profile.values = {{"spec", "dmtp"}, {"draft-model", file("pair")}, {"max-context", "262144"}};
+    probe.check(profile);
+    refuses("max-context", "262145");
+    refuses("draft-model", file("wrong"));
+    refuses("embedding-residency", "host");
+    refuses("draft-model", file("draft-40"));
+
+    for (auto file : {"draft-40", "pair", "table", "loop"}) {
+        auto wrong    = model(file);
+        auto problems = wrong.issues(profile);
+        require(problems.size() == 1 && problems.front().key == "model", "Component used as base");
+        rejects([&] { probe.check(profile); });
+    }
+    // The configuration file owns a relative path. A profile override takes precedence.
+    atomic_write(dir / "launch.ini", "model = Gemma4.ninfer\nmax-concurrency = auto\n");
+    Profile layered;
+    layered.directory        = dir;
+    layered.values["config"] = "launch.ini";
+    rejects([&] { probe.check(layered.resolve(catalog).effective.absolute(catalog)); });
+    layered.values["max-concurrency"] = "4";
+    probe.check(layered.resolve(catalog).effective.absolute(catalog));
+    require(!model("Future").known() && !model("bad").known(), "Invented constraints");
+    profile.values["max-concurrency"] = "auto";
+    probe.check(profile);
+    // Name, timestamp and size stay the same. The artifact ID and architecture change.
+    auto target = dir / "Qwen3.8-27B.ninfer";
+    fs::copy_file(dir / "Qwen3_5.ninfer", target, fs::copy_options::overwrite_existing);
+    auto when = fs::last_write_time(target);
+    auto info = model("Qwen3.8-27B");
+    require(info.qwen35(), "Misread the local model");
+    profile.values["max-concurrency"] = "auto";
+    probe.check(profile);
+    fs::copy_file(dir / "Flint.ninfer", target, fs::copy_options::overwrite_existing);
+    fs::last_write_time(target, when);
+    refuses("max-concurrency", "auto");
+    profile.model = file("Gemma4");
+    require(!probe.current(profile).known(), "Stale limits visible for a new selection");
+    probe.poll(profile, SDL_GetTicks());
+    require(model("Qwen4").family == ModelInfo::Qwen4, "Wrong result after a rapid model switch");
+}
+
+
 void exercise(const fs::path& dir, const fs::path& self, const string& shots,
               const fs::path& archive) {
     require(selectLanguage({"pl_PL.UTF-8", "zh-Hant-CN", "ja-JP"}) == "ja" &&
@@ -1747,6 +1904,91 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                                    [&](auto& t) { return t.id == id; });
             };
             {
+                auto before         = app.state;
+                const auto instance = app.server.instance();
+                auto file           = dir / "DeepSeek-V4.1-Flash.ninfer";
+                // A tiny v3 directory with a real component table, one payload byte and no weights.
+                const string directory =
+                    R"({"components":{"text":{"config":{"architectures":["DeepseekV41ForCausalLM"],"max_position_embeddings":131072}},"dspark":{"config":{"block_size":5}}},"objects":[{"id":"test","kind":"resource","encoding":"raw_bytes_v1","offset":0,"bytes":1}],"files":[{"path":null,"payload_bytes":1}],"bindings":{},"uses":[]})";
+                string data("NINFER\0\3", 8);
+                for (int i = 0; i < 8; i++)
+                    data.push_back(char(uint64_t(directory.size()) >> (8 * i)));
+                data.resize(32);
+                data += directory;
+                data.resize(4097);
+                atomic_write(file, data);
+                app.state.draft                           = {};
+                app.state.draft.model                     = utf8(file);
+                app.state.draft.values["max-concurrency"] = "auto";
+                app.state.language                        = "ru";
+                app.state.theme                           = "dark";
+                app.theme();
+                app.nav(0);
+                app.render(1280, 864);
+                auto deadline = SDL_GetTicks() + 5000;
+                while (!app.modelInfo().known()) {
+                    app.tick();
+                    require(SDL_GetTicks() < deadline, "No model preview");
+                    SDL_Delay(5);
+                }
+                shot("model-conflict");
+                auto& lanes = app.catalog.options.at("max-concurrency");
+                require(app.optionLimits(lanes, app.formats) == "1–64" &&
+                            hasTarget("model-issue") && !hasTarget("vision"),
+                        "Incompatible automatic count or Vision offered");
+                try {
+                    click("Нужен перезапуск");
+                    throw std::runtime_error("Restart ignored incompatible profile");
+                } catch (const ModelConflict& conflict) {
+                    require(conflict.issue.key == "max-concurrency" &&
+                                app.failureText(conflict).find("вручную") != string::npos,
+                            "Wrong model conflict");
+                }
+                require(app.server.active() && app.server.instance() == instance &&
+                            app.state.draft.values.at("max-concurrency") == "auto",
+                        "Restart changed process or draft");
+                app.render(1280, 864);
+                click("model-issue");
+                require(app.editKey == "max-concurrency" &&
+                            std::find(app.choices.begin(), app.choices.end(), "auto") ==
+                                app.choices.end(),
+                        "Incompatible option in picker");
+                app.input = "4";
+                key(SDLK_RETURN);
+                require(!hasTarget("model-issue") &&
+                            app.state.draft.values.at("max-concurrency") == "4",
+                        "Conflict still visible after correction");
+                app.state.draft.values["spec"]         = "dspark";
+                app.state.draft.values["draft-tokens"] = "6";
+                app.render(1280, 864);
+                click("model-issue");
+                require(app.editKey == "draft-tokens" && app.choices.size() == 5 &&
+                            app.choices.back() == "5" &&
+                            app.modelInfo().baseline(app.catalog.options.at("draft-tokens"),
+                                                     app.draftSettings()) == "5",
+                        "Wrong edit target or width");
+                shot("model-draft-limit");
+                key(SDLK_RETURN);
+                require(app.editKey == "draft-tokens", "Applied unsupported draft width");
+                app.input = "5";
+                app.render(1280, 864);
+                app.input = "6";
+                key(SDLK_RETURN);
+                require(app.editKey == "draft-tokens", "Stale Enter accepted an invalid width");
+                app.input = "5";
+                key(SDLK_RETURN);
+                app.state.theme = "light";
+                app.theme();
+                shot("model-compatible");
+                require(!hasTarget("model-issue") &&
+                            app.state.draft.values.at("draft-tokens") == "5",
+                        "Draft width correction");
+                app.state = std::move(before);
+                app.theme();
+                app.nav(0);
+                app.render(1280, 864);
+            }
+            {
                 const auto initial     = app.state;
                 const auto instance    = app.server.instance();
                 const auto launch      = app.server.launch;
@@ -2545,6 +2787,15 @@ int main(int argc, char** argv) {
                   << formats.number(12345678) << formats.decimal << "90 " << formats.dates << " "
                   << formats.example << "\n";
         return 0;
+    }
+    if (argc == 3 && string(argv[1]) == "--model-limits") {
+        try {
+            exerciseModelLimits(path(argv[2]));
+            return 0;
+        } catch (const std::exception& e) {
+            std::cerr << e.what() << "\n";
+            return 1;
+        }
     }
     if (argc == 3 && string(argv[1]) == "--metadata") {
         try {

@@ -121,6 +121,7 @@ void App::launchModel() {
                                   "   ·   " + t(stored(base) ? "На диске" : "Файл отсутствует")
                     : empty ? t("Модели из каталога или локальный файл")
                             : profile.model;
+        if (!empty && !managed && modelInfo().known()) hint = modelInfo().name + "   ·   " + hint;
         auto list = summary(*this, profile);
         if (!preview.modelSource.empty())
             hint = t("Из файла настроек") + "   ·   " + utf8(path(preview.modelSource).filename()) +
@@ -144,6 +145,38 @@ void App::launchModel() {
                     [this] { choose(0); });
     }
     y += 72;
+    const auto& info = modelInfo();
+    auto issues      = info.issues(profile);
+    if (!issues.empty()) {
+        auto& problem = issues.front();
+        if (visible(46)) {
+            const auto key = problem.key;
+            const bool inherited =
+                key == "model" ? !preview.modelSource.empty() : preview.sources.contains(key);
+            const auto color = problem.warning ? p.link : p.warning;
+            const auto label = key == "model"
+                                   ? issueText(problem)
+                                   : info.name + "   ·   --" + key + "   ·   " + issueText(problem);
+            if (hover(left, y, span, 43)) scene.box(left, y, span, 43, p.tint, 7);
+            scene.icon(left + 15, y + 13, problem.warning ? CUI_ICON_INFO : CUI_ICON_TRIANGLE_ALERT,
+                       color, 17);
+            scene.text(left + 44, y + 13, span - 86, fit(label, span - 88, 13, true), color, 13,
+                       true);
+            scene.icon(right - 32, y + 14, CUI_ICON_CHEVRON_RIGHT, color, 14);
+            hit(
+                left, y, span, 43,
+                [this, key, inherited] {
+                    if (inherited)
+                        nav(9);
+                    else if (key == "model")
+                        choose(0);
+                    else
+                        editor(key);
+                },
+                "model-issue");
+        }
+        y += 46;
+    }
     if (state.draft.values.contains("config") || !state.draft.directory.empty()) {
         if (visible(38)) {
             auto count = split(get(state.draft.values, "config"), '\n').size();

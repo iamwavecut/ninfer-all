@@ -44,6 +44,9 @@ struct App {
     void deviceGroup(string key,float anchor,string selection={},size_t offset=0);
     void gpuSetting(const string& key,float mid);
     const Args& draftSettings();
+    const ModelInfo& modelInfo();
+    std::vector<ModelIssue> modelIssues;
+    string issueText(const ModelIssue&) const;
     Appearance system;
     Palette p;
     SDL_Tray* tray = nullptr;

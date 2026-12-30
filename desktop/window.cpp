@@ -600,13 +600,27 @@ void App::dialog() {
     raised(x, pos, width, height, p.panel, 12);
     scene.text(x + 24, pos + 21, width - 48, modal, p.text, 20, true);
     float lineY = pos + 60;
-    bool invalid = false;
+    // SDL can deliver a text change and Enter before another frame is drawn.
+    // Use the current value for both the visual state and the action.
+    auto optionError = [this]() -> string {
+        if (input.empty() || editKey.empty()) return {};
+        const auto& opt  = catalog.options.at(editKey);
+        const auto& info = modelInfo();
+        const auto value = editFormats.argument(opt, input);
+        if (!info.accepts(editKey, value)) return t("Параметр несовместим с моделью.");
+        if (opt.numeric() != Option::Numeric::Text && !draftLaunch().validNumber(opt, value, &info))
+            return t("Проверьте число и допустимые пределы.");
+        return {};
+    };
+    const auto errorText = optionError();
     if (!editKey.empty()) {
         const auto& opt = catalog.options.at(editKey);
         static const Args help = {
             {"device-profile-path", "Сервер и утилита калибровки используют один файл."},
             {"max-concurrency", "Сколько запросов модель обрабатывает параллельно."},
             {"max-context", "Общий лимит токенов для запроса и ответа."},
+            {"draft-tokens", "Сколько токенов драфтер предлагает за один шаг."},
+            {"spec", "Метод зависит от модели и доступных компонентов."},
             {"port", "Порт для подключения клиентов к API."},
             {"temperature", "При нуле сервер всегда выбирает самый вероятный токен."},
             {"top-p", "Доля вероятности для отбора самых вероятных токенов."},
@@ -614,27 +628,26 @@ void App::dialog() {
             {"prefill-chunk", "Один шаг равен 128 токенам."},
             {"expert-dma-share", "Доля работы для видеокарты при загрузке экспертов."}};
         const auto limits = secret(editKey) ? "" : optionLimits(opt, editFormats);
-        const auto base = editKey == "device-profile-path" ? t("Кэш пользователя")
-                                                           : optionText(opt, opt.base, editFormats);
+        const auto base =
+            editKey == "device-profile-path"
+                ? t("Кэш пользователя")
+                : optionText(opt, modelInfo().baseline(opt, draftSettings()), editFormats);
         auto detail       = secret(editKey) ? "--" + editKey : t("По умолчанию") + " · " + base;
-        if (opt.numeric() != Option::Numeric::Text) {
-            invalid =
-                !input.empty() && !draftLaunch().validNumber(opt, editFormats.argument(opt, input));
-            if (opt.numeric() == Option::Numeric::Real)
-                detail += "     " + t("Пример") + " " +
-                          editFormats.display(opt, editKey.starts_with("rope-") ? "1.5" : "0.75");
-        }
+        if (opt.numeric() == Option::Numeric::Real)
+            detail += "     " + t("Пример") + " " +
+                      editFormats.display(opt, editKey.starts_with("rope-") ? "1.5" : "0.75");
         const float space     = width - 48;
         const auto limitWidth = std::min(space * .55f, textWidth(limits, 13, true) + 2);
         scene.text(x + 24, lineY, space - limitWidth - 12,
                    fit(detail, space - limitWidth - 12, 13, true), p.link, 13, true);
-        scene.endText(x + width - 24 - limitWidth, x + width - 24, lineY, limits, p.link, 13, true);
-        const auto hint = secret(editKey)
-                              ? t("Только для этого сеанса. В профиле сохраняется запрос на ввод.")
-                          : invalid ? t("Проверьте число и допустимые пределы.")
-                                    : (help.contains(editKey) ? t(help.at(editKey)) : opt.help);
-        scene.text(x + 24, lineY + 23, space, fit(hint, space, 13), invalid ? p.warning : p.muted,
-                   13);
+        scene.endText(x + width - 24 - limitWidth, x + width - 24, lineY,
+                      fit(limits, limitWidth, 13, true), p.link, 13, true);
+        auto hint =
+            secret(editKey) ? t("Только для этого сеанса. В профиле сохраняется запрос на ввод.")
+            : !errorText.empty() ? errorText
+                                 : (help.contains(editKey) ? t(help.at(editKey)) : opt.help);
+        scene.text(x + 24, lineY + 23, space, fit(hint, space, 13),
+                   !errorText.empty() ? p.warning : p.muted, 13);
         lineY += 58;
     }
     const bool folder = modal == t("Перенести сервер") || modal == t("Установить сервер") ||
@@ -721,44 +734,45 @@ void App::dialog() {
             },
             false, true);
     button(x + width - 308, pos + height - 56, 100, t("Отмена"), dismiss);
-    if ((secret(editKey) && (input.empty() || input.find_first_of("\r\n") != string::npos)) ||
-        invalid || (!previewPattern.empty() && routeUrl(previewPattern, input).empty())) {
+    auto allowed = [this] {
+        if (secret(editKey) && (input.empty() || input.find_first_of("\r\n") != string::npos))
+            return false;
+        return previewPattern.empty() || !routeUrl(previewPattern, input).empty();
+    };
+    auto apply = [this, dismiss, allowed, optionError] {
+        if (modal.empty() || !allowed() || !optionError().empty()) return;
+        if (manualPath >= 0 && manualPath != 4 && manualPath != 5) {
+            const auto kind  = manualPath;
+            const auto value = input;
+            auto file        = path(value);
+            const auto error = t("Проверьте доступ к файлу и папке");
+            require(file.is_absolute() && value.find_first_of("\r\n") == string::npos, error);
+            if (kind == 3) {
+                require(file.has_filename() && fs::is_directory(file.parent_path()), error);
+                if (fs::exists(file)) {
+                    require(fs::is_regular_file(file), error);
+                    if (!confirm(t("Заменить существующий файл?"), value, t("Заменить"))) return;
+                }
+            } else {
+                require(kind == 1 || kind == 7 ? fs::is_directory(file) : fs::is_regular_file(file),
+                        error);
+            }
+            // A component opens its own editor, which must keep text input.
+            if (kind >= 10) dismiss();
+            chosen(kind, value);
+            if (kind < 10) dismiss();
+            return;
+        }
+        Action action = submit;
+        action();
+        dismiss();
+    };
+    if (!allowed() || !errorText.empty()) {
         scene.text(x + width - 180, pos + height - 47, 150, submitText, p.muted, 13, true);
-        hit(x + width - 200, pos + height - 56, 176, 34, [] {});
+        hit(x + width - 200, pos + height - 56, 176, 34, apply);
         return;
     }
-    button(
-        x + width - 200, pos + height - 56, 176, submitText,
-        [this, dismiss] {
-            if (manualPath >= 0 && manualPath != 4 && manualPath != 5) {
-                const auto kind  = manualPath;
-                const auto value = input;
-                auto file        = path(value);
-                const auto error = t("Проверьте доступ к файлу и папке");
-                require(file.is_absolute() && value.find_first_of("\r\n") == string::npos, error);
-                if (kind == 3) {
-                    require(file.has_filename() && fs::is_directory(file.parent_path()), error);
-                    if (fs::exists(file)) {
-                        require(fs::is_regular_file(file), error);
-                        if (!confirm(t("Заменить существующий файл?"), value, t("Заменить")))
-                            return;
-                    }
-                } else {
-                    require(kind == 1 || kind == 7 ? fs::is_directory(file)
-                                                   : fs::is_regular_file(file),
-                            error);
-                }
-                // A component opens its own editor, which must keep text input.
-                if (kind >= 10) dismiss();
-                chosen(kind, value);
-                if (kind < 10) dismiss();
-                return;
-            }
-            Action action = submit;
-            action();
-            dismiss();
-        },
-        true);
+    button(x + width - 200, pos + height - 56, 176, submitText, apply, true);
 }
 
 void App::event(const SDL_Event& e) {

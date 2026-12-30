@@ -40,6 +40,9 @@ const Args& App::draftSettings() { return draftLaunch().values; }
 
 const Profile& App::draftLaunch() {
     auto now    = SDL_GetTicks();
+    if (nextPreview && (now < nextPreview || !state.draft.values.contains("config")) &&
+        state.draft == previewSource)
+        return preview.effective;
     auto source = state.draft.saved();
     for (auto key : {"admin-token", "api-key"})
         if (!get(state.draft.values, key).empty()) source.values[key] = "set";
@@ -65,6 +68,8 @@ const Profile& App::draftLaunch() {
     return preview.effective;
 }
 
+const ModelInfo& App::modelInfo() { return server.models.current(draftLaunch()); }
+
 void App::checkRestart() const {
     if (server.launch.values.contains("config"))
         require(server.launch.resolve(catalog).effective.absolute(catalog) == server.effective,
@@ -77,6 +82,7 @@ void App::refreshViews(uint64_t now) {
         draftSettings();
         dirty = true;
     }
+    if (nextPreview && server.models.poll(preview.effective, now)) dirty = true;
     if (page != 4) return;
     if ((tab == Tab::Routes || tab == Tab::Clients) && now >= nextInterfaces) dirty = true;
     if (tab != Tab::Log) return;
