@@ -80,6 +80,21 @@ struct PlannedTap {
     [[nodiscard]] friend bool operator==(PlannedTap, PlannedTap) noexcept = default;
 };
 
+// A small change at the end of a prompt can move by a token when the
+// client edits the same field again. Prefer a complete KV block there.
+// Keep a measured cut inside an earlier message, or when rounding would
+// lose the minimum gain. A match up to the logits token can be a retry.
+[[nodiscard]] constexpr std::uint32_t predicted_tap(std::uint32_t matched, std::uint32_t end,
+                                                     std::uint32_t from, std::uint32_t gain) {
+    if (!matched || matched >= end) { return 0; }
+    if (end - matched > 1 && end - matched < kMinimumTapSeparation) {
+        // Even an edit on a block boundary can move into the preceding block.
+        const auto at = branch_frontier(matched - 1, from, gain, kBlockTokens);
+        if (at) { return at; }
+    }
+    return branch_frontier(matched, from, gain);
+}
+
 struct TapPlannerConfig {
     std::uint32_t max_new_taps   = 8;
     std::uint32_t ladder_tokens  = 4096;

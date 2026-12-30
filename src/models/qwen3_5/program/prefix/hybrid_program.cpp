@@ -1122,8 +1122,8 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
             // Capture an observed divergence only when re-reading to it costs
             // more than a split. The tap planner also enforces exclusions,
             // the request budget and separation from existing boundaries.
-            const auto split = pc::branch_frontier(quote.divergence, reuse,
-                                                    hybrid_->taps().min_gap_tokens);
+            const auto split = pc::predicted_tap(quote.divergence, n, reuse,
+                                                  hybrid_->taps().min_gap_tokens);
             if (split && split < n && !prompt.tap_hints.disposable && !pc::inside_exclusion(split, exclusions) &&
                 hybrid_cost_.prefill_seconds(reuse, split - reuse) >
                     hybrid_cost_.chunk_seconds +

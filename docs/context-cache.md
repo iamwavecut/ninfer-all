@@ -241,7 +241,9 @@ rendered tokens, media and execution settings must match through the point of re
 The [Qwen3.5 hybrid cache](https://iamwavecut.github.io/ninfer-all/docs/maintainer/hybrid-prefix-cache-spec.html)
 indexes blocks of 64 tokens and sparse snapshots. When two continuations differ in the next
 block, even if they end inside it, the shared endpoint stays eligible for reuse. The index records how many tokens match inside the next block.
-That match can guide a new checkpoint. Only a complete saved state permits a restore.
+That match can guide a new checkpoint. For an edit in the last 64 tokens the planner prefers
+a complete block if it still saves enough work. A retry that matches up to the last token
+keeps its exact position. Only a complete saved state permits a restore.
 The optional checkpoint catalog saves message boundaries, observed splits and
 [endpoint anchors](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#--no-endpoint-anchors).
 

@@ -962,6 +962,14 @@ void test_divergence() {
     fresh.restored(17, 8);
     require(fresh.hits(17, 8) > old.hits(17, 8) && !old.hits(UINT64_MAX, 8),
             "old demand must yield to the new working set");
+    require(!predicted_tap(0, 16, 0, 1) &&
+                predicted_tap(2048, 2060, 0, 1024) == 1984 &&
+                predicted_tap(2049, 2060, 0, 1024) == 2048 &&
+                predicted_tap(2049, 2060, 1025, 1024) == 2049 &&
+                predicted_tap(2049, 2200, 0, 1024) == 2049 &&
+                predicted_tap(2049, 2050, 0, 1024) == 2049 &&
+                !predicted_tap(2049, 2049, 0, 1024),
+            "allow a nearby edit without losing a deep split or moving a retry");
     require(branch_frontier(1027, 0, 64) == 1027 &&
                 branch_frontier(1027, 0, 64, 256) == 1024 &&
                 !branch_frontier(1027, 1024, 64) &&
