@@ -66,6 +66,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <set>
@@ -427,6 +428,23 @@ struct SequenceCore<Instance>::Impl {
     // the Qwen3.5 core allows.
     RecoveryStreak recoveries{8, std::chrono::seconds(30)};
     std::uint32_t decode_rounds_per_prefill = 1;
+    // --interleave-prompts with several sequences: a prompt step lets the other requests run
+    // between its layers, where the executor pauses (Executor::Between), so that they do not wait
+    // out the whole step. The decode rounds a step would otherwise wait for run between its
+    // layers instead.
+    bool interleave_prompts = false;
+    bool between            = false; // inside another request's prompt step
+    double rounds_due       = 0;     // decode rounds the layers of a step so far have earned
+    // Decode rounds a prompt step that could not pause still owes the decoding requests; they run
+    // one per loop iteration, with admission and shutdown checks between.
+    std::uint32_t decode_owed = 0;
+    // The share of the current prompt step's layers that ran inside pauses.
+    double share_paused = 0;
+    // An exception escaped decode_step() called between prompt layers: it is not the prompt's.
+    bool between_decode_error = false;
+    // A prompt with this much left or less is read between another's layers, in steps of
+    // kBetweenStep, which need no borrowed memory.
+    static constexpr std::uint32_t kBetweenPrompt = 8192, kBetweenStep = 2048;
 
     DeviceBuffer sample_config, sample_position, sample_out, token_counts, score_targets, score_out;
     // A row's logits kept while its grammar mask is late (one per sequence), and those of the rows
@@ -481,7 +499,8 @@ struct SequenceCore<Instance>::Impl {
           decode_rounds_per_prefill(
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
-                  : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
+                  : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)),
+          interleave_prompts(options.interleave_prompts) {
         if (model_drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             // Each draft is a step of the drafter's own, so the narrowest width is one.
             mtp_controller.emplace();
@@ -863,6 +882,9 @@ struct SequenceCore<Instance>::Impl {
             complete(std::exchange(slots[s].request, {}), unavailable);
             ++failed_requests;
         }
+        rounds_due   = 0;
+        decode_owed  = 0;
+        between_decode_error = false;
         publish_diagnostic(diagnostics, DiagnosticLevel::Warning,
                            "%s; failed %u running request(s), serving on", what.c_str(),
                            failed_requests);
@@ -1407,8 +1429,25 @@ struct SequenceCore<Instance>::Impl {
                         prefix_reuse(slot.anchor, slot.anchor_media, prompt));
     }
 
+    // Whether the memory a pause leaves free can take request `r` in sequence `s`: its attention
+    // caches back to its prompt without the expert cache giving more than it may.
+    [[nodiscard]] bool pause_can_hold(const Request& r, std::uint32_t s) const {
+        if constexpr (requires {
+                          instance.executor->can_map(std::size_t(0));
+                          instance.executor->back_bytes(std::uint32_t(0), std::uint32_t(0));
+                      }) {
+            // begin() rejects these before touching the caches.
+            if (r.prompt_tokens.empty() || r.prompt_tokens.size() > max_context) { return true; }
+            const auto end = std::min<std::uint32_t>(
+                context_grant(r), static_cast<std::uint32_t>(r.prompt_tokens.size()));
+            return instance.executor->can_map(instance.executor->back_bytes(s, end));
+        } else {
+            return true;
+        }
+    }
+
     // Moves queued requests into free sequences; returns whether a request left the queue.
-    bool admit() {
+    bool admit(bool pause = false) {
         bool moved = false;
         for (;;) {
             std::optional<std::uint32_t> best;
@@ -1431,6 +1470,8 @@ struct SequenceCore<Instance>::Impl {
                     }
                 }
                 if (!best) { return moved; }
+                if (pause && Clock::now() <= pending.front()->deadline &&
+                    !pause_can_hold(*pending.front(), *best)) { return moved; }
                 // Where the sequences share their caches' room, the oldest request waits for its
                 // rows, which the running requests give back as they finish, until its deadline.
                 if (!context_fits(*pending.front(), *best) &&
@@ -1669,17 +1710,173 @@ struct SequenceCore<Instance>::Impl {
                 }
             }
         }
-        if (prefilling && (!decoding || decode_run >= decode_rounds_before(*prefilling))) {
+        if (decode_owed != 0) {
+            if (!decoding) {
+                decode_owed = 0;
+            } else {
+                --decode_owed;
+                decode_run += decode_run != UINT32_MAX;
+                decode_step();
+                return true;
+            }
+        }
+        const bool interleaving =
+            prefilling && decoding && interleaves(*prefilling, prefill_step_tokens(*prefilling));
+        if (prefilling &&
+            (!decoding || interleaving || decode_run >= decode_rounds_before(*prefilling))) {
             decode_run = 0;
+            const std::uint32_t before =
+                prefilling->prefilled > prefilling->reused ? prefilling->prefilled - prefilling->reused
+                                                           : 0;
+            share_paused = 0;
             try {
                 shared_prefill_step(prefilling);
-            } catch (...) { fail(prefilling, std::current_exception()); }
+            } catch (...) {
+                if (between_decode_error) {
+                    between_decode_error = false;
+                    throw;
+                }
+                fail(prefilling, std::current_exception());
+            }
+            if (interleaving) {
+                // Decode rounds the step would have waited for and did not run between its layers
+                // are owed, and run one per loop iteration, with admission and shutdown checks.
+                const std::uint32_t after =
+                    prefilling->prefilled > prefilling->reused
+                        ? prefilling->prefilled - prefilling->reused
+                        : 0;
+                const std::uint32_t done = after > before ? after - before : 0;
+                const double missing     = std::clamp(1.0 - share_paused, 0.0, 1.0);
+                if (done != 0 && missing > 1e-6) {
+                    const auto due = prefill_delay(decode_rounds_per_prefill,
+                                                   instance.executor->options().prefill_chunk, done);
+                    decode_owed += static_cast<std::uint32_t>(std::ceil(missing * double(due)));
+                }
+            }
             return true;
         }
         if (!decoding) { return false; }
         decode_run += decode_run != UINT32_MAX;
         decode_step();
         return true;
+    }
+
+    // Whether a prompt step of `n` tokens of the request lets the other requests run between its
+    // layers: only where the executor pauses there (Executor::Between). With another request
+    // active, from Executor::kLendTokens tokens up; alone, only a step wider than the tokens the
+    // executor keeps its memory for anyway (Executor::kept_tokens), which borrows the rest from an
+    // elastic expert cache.
+    [[nodiscard]] bool interleaves(const Request& r, std::uint32_t n) const {
+        if constexpr (requires { typename Instance::Executor::Between; }) {
+            if (!interleave_prompts || between || slots.size() <= 1 || !plain_prompt(r) ||
+                !r.media.empty() || n < Instance::Executor::kLendTokens) {
+                return false;
+            }
+            const bool others = std::any_of(slots.begin(), slots.end(), [&](const Slot& slot) {
+                return slot.request && slot.request.get() != &r && slot.request->decoding;
+            });
+            return others || n > instance.executor->kept_tokens();
+        }
+        return false;
+    }
+
+    // Between two layers of a prompt step of `n` tokens of `reading`, whose sequence is not to be
+    // touched: requests that came meanwhile are admitted, a short prompt advances a step, and the
+    // decoding requests run the decode rounds that `share` of the step has earned them.
+    void between_layers(const Request& reading, std::uint32_t n, double share) {
+        share_paused += share;
+        rounds_due += share * double(prefill_delay(decode_rounds_per_prefill,
+                                                   instance.executor->options().prefill_chunk, n));
+        between = true;
+        struct Leave {
+            bool& flag;
+            ~Leave() { flag = false; }
+        } leave{between};
+        bool waiting = false;
+        {
+            std::lock_guard lock(queue_mutex);
+            if (stopping) { return; }
+            waiting = !pending.empty();
+        }
+        if (waiting && admit(true)) { publish_stats(); }
+        std::shared_ptr<Request> prompt;
+        for (const Slot& slot : slots) {
+            const auto& other = slot.request;
+            if (!other || other.get() == &reading || other->decoding || !plain_prompt(*other) ||
+                !other->media.empty() ||
+                other->prompt_tokens.size() - other->prefilled > kBetweenPrompt ||
+                !prefills_before(*other, reading) || waiting_for(*other, reading)) {
+                continue;
+            }
+            if (!prompt || prefills_before(*other, *prompt)) { prompt = other; }
+        }
+        if (prompt) {
+            bool fits = true;
+            if constexpr (requires {
+                              instance.executor->can_map(std::size_t(0));
+                              instance.executor->back_bytes(std::uint32_t(0), std::uint32_t(0));
+                          }) {
+                const std::uint32_t n_prompt = prefill_step_tokens(*prompt);
+                std::uint32_t end            = prompt->prefilled + n_prompt;
+                if (prompt->prefilled == prompt->reused) {
+                    end = std::max(end, static_cast<std::uint32_t>(prompt->prompt_tokens.size()));
+                }
+                fits = n_prompt == 0 ||
+                       instance.executor->can_map(instance.executor->back_bytes(prompt->slot, end));
+            }
+            if (fits) {
+                try {
+                    prefill_step(prompt);
+                } catch (...) { fail(prompt, std::current_exception()); }
+            }
+        }
+        const auto ready_to_decode = [&](const Slot& slot) {
+            return slot.request && slot.request->decoding &&
+                   (!slot.request->awaiting_sample || mask_ready(*slot.request));
+        };
+        bool decoding = std::any_of(slots.begin(), slots.end(), ready_to_decode);
+        if (!decoding) { rounds_due = 0; }
+        for (; decoding && rounds_due >= 1; rounds_due -= 1) {
+            bool headroom = true;
+            if constexpr (requires {
+                              instance.executor->can_map(std::size_t(0));
+                              instance.executor->back_bytes(std::uint32_t(0), std::uint32_t(0));
+                          }) {
+                const std::uint32_t widest_drafts = std::max(model_drafts, lookup_drafts);
+                std::size_t need = 0;
+                for (std::size_t s = 0; s < slots.size(); ++s) {
+                    const Slot& slot = slots[s];
+                    if (!ready_to_decode(slot)) { continue; }
+                    const std::uint32_t advance = std::max(
+                        {1U, widest_drafts + 1U, static_cast<std::uint32_t>(slot.request->feed.size())});
+                    const std::uint32_t end = std::min<std::uint32_t>(
+                        instance.executor->options().max_context,
+                        slot.request->position + advance);
+                    const std::size_t bytes =
+                        instance.executor->back_bytes(static_cast<std::uint32_t>(s), end);
+                    need = bytes > SIZE_MAX - need ? SIZE_MAX : need + bytes;
+                }
+                headroom = need == 0 || instance.executor->can_map(need);
+            }
+            if (!headroom) {
+                // The borrowed span leaves no room for these decoders' next tile: owe the whole
+                // rounds so the loop pays them after the span returns its memory, keeping the
+                // fraction for the next pause.
+                const auto owed = static_cast<std::uint32_t>(rounds_due);
+                decode_owed += owed;
+                rounds_due -= double(owed);
+                break;
+            }
+            try {
+                decode_step();
+            } catch (...) {
+                rounds_due            = 0;
+                between_decode_error = true;
+                throw;
+            }
+            decoding = std::any_of(slots.begin(), slots.end(), ready_to_decode);
+        }
+        check_progress();
     }
 
     // The prompt tokens the request's next prefill step computes: with host or disk experts the
@@ -1703,6 +1900,14 @@ struct SequenceCore<Instance>::Impl {
     // The tokens of the prompt step that begins at position `from`.
     [[nodiscard]] std::uint32_t prompt_step_tokens(const Request& r, std::uint32_t from) const {
         std::uint32_t step = instance.executor->prompt_step();
+        // Between the layers of another prompt's step: a step that needs no borrowed memory and
+        // ends quickly, of kept_tokens() tokens at most when the executor says.
+        if (between) {
+            step = std::min(step, kBetweenStep);
+            if constexpr (requires { instance.executor->kept_tokens(); }) {
+                step = std::min(step, instance.executor->kept_tokens());
+            }
+        }
         if constexpr (kReadsMedia && !kImagesInSpans) {
             const std::uint32_t chunk = instance.executor->options().prefill_chunk;
             if (step > chunk &&
@@ -1742,6 +1947,16 @@ struct SequenceCore<Instance>::Impl {
     void forward(Request& r, std::span<const TokenId> chunk, std::uint32_t logit_rows,
                  std::uint32_t state_at) {
         auto& executor = *instance.executor;
+        if constexpr (requires { typename Instance::Executor::Between; }) {
+            if (const auto n = static_cast<std::uint32_t>(chunk.size()); interleaves(r, n)) {
+                // Decided once for the step: the other requests run between its layers.
+                const typename Instance::Executor::Between others = [&](double share) {
+                    between_layers(r, n, share);
+                };
+                executor.forward(r.slot, chunk, logit_rows, state_at, &others);
+                return;
+            }
+        }
         if constexpr (kWholeUnits) {
             r.vision_seconds += instance.forward_units(
                 r.slot, models::qwen3_5::PreparedPromptAccess::view(r.prompt), r.prefilled, chunk,
@@ -2292,8 +2507,8 @@ struct SequenceCore<Instance>::Impl {
                 return true;
             }
         };
-        // A span of several chunks runs alone.
-        if (*lead_n > chunk || !runs_whole(*lead, *lead_n)) {
+        // A span of several chunks runs alone, as does a step that pauses between its layers.
+        if (*lead_n > chunk || interleaves(*lead, *lead_n) || !runs_whole(*lead, *lead_n)) {
             feed_prompt(lead, *lead_n);
             return;
         }

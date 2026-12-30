@@ -39,7 +39,10 @@ std::size_t loan_lack(std::size_t bytes, std::size_t reserve) {
     return std::max(lack, bytes - std::min(held, bytes));
 }
 
-bool loan_fits(std::size_t bytes, std::size_t reserve) { return loan_room() >= bytes + reserve; }
+bool loan_fits(std::size_t bytes, std::size_t reserve) {
+    const std::size_t room = loan_room();
+    return room >= reserve && room - reserve >= bytes;
+}
 
 void make_loan_room(ExpertDelivery& delivery, std::size_t bytes, std::size_t reserve) {
     std::size_t lack = loan_lack(bytes, reserve);

@@ -202,6 +202,12 @@ DeepSeek-V4.1: the prompt rows that blocks 21 to 39, which keep no compressed ca
 
 Decode rounds that run before each prefill chunk while other requests generate, so a long prompt does not leave them one token per chunk; proportionally fewer, at least one, before a shorter prefill unit, so a short prompt gets in after one round; `1` alternates strictly, a larger value keeps streams responsive and makes the prompt finish later. Qwen3.8-Flash-Next counts a speculative round as the tokens its requests fed on average.
 
+#### `--interleave-prompts`
+
+`--interleave-prompts` · **Default** off
+
+Mistral 5 on one device beside an elastic expert cache: a prompt step of 512 tokens or more pauses between its layers while another request is generating, so that the other requests' work runs between them instead of after the whole step; alone, only a step wider than the tokens its memory keeps reserved pauses. Needs a device with virtual memory management; refused for the other families, for `--kv-page-budget`, sealed KV (`--kv-dtype sk4v4|sk4v2|sk2v2`), `--expert-residency device` and a fixed `--expert-cache-mib`. See [execution behavior](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#interleaving-a-long-prompt).
+
 #### `--prefill-stall-budget-ms`
 
 `--prefill-stall-budget-ms N|round` · **Default** `round` past `--max-concurrency 8`, else `0` (off)

@@ -333,6 +333,21 @@ after a long reply and checks how many tokens the next request reuses. Exit 77 m
 the model did not produce the required conversation. Use `--spec none` on the server
 to check ordinary decoding.
 
+`tests/test_interleave_live.py` starts its own loopback servers and checks
+`--interleave-prompts` on a model whose executor pauses between prompt layers (Mistral 5) beside
+an elastic expert cache: one long prompt with three short chats arriving during its read, with the
+option on, without it and the long prompt alone; plus an arm where the long prompt arrives while
+another request is already decoding. With the option on each short chat reaches its first token
+while the long prompt is still reading and the long reply equals the one alone; with it off the
+short chats wait out the long read. The checks run each arm on a fresh server of the same build
+and compare replies and timings.
+
+```bash
+python3 tests/test_interleave_live.py \
+  --server build/apps/ninfer-serve --artifact /absolute/path/model.ninfer \
+  --output-dir work/interleave-live --rounds 3
+```
+
 `tests/test_structured_output_live.py` runs a temporary loopback server and validates completed
 outputs with the independent Python `jsonschema` validator. Use Python 3.11 with `requests` and
 `jsonschema` installed in a test environment. Supply an explicit v3 artifact containing the

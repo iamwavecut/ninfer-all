@@ -158,6 +158,16 @@ EngineOptions with_family_vision(EngineOptions options) {
     return options;
 }
 
+// The shared scheduler pauses a prompt step between its layers only where the family's executor
+// pauses there (Executor::Between). So far Mistral 5 does.
+EngineOptions with_family_scheduling(EngineOptions options) {
+    if (options.interleave_prompts && !runtime::is_mistral5_artifact(options.artifact_path)) {
+        throw std::invalid_argument(
+            "--interleave-prompts: only Mistral 5 pauses between the layers of a prompt step");
+    }
+    return options;
+}
+
 // The KV host tier extends the Qwen3.5 Program's paged pool.
 EngineOptions with_family_kv_host_tier(EngineOptions options) {
     if (options.kv_host_tier.enabled() && own_family_artifact(options.artifact_path)) {
@@ -956,8 +966,9 @@ EngineOptions prepared_engine_options(EngineOptions options) {
         options.slot_auto_save.enabled = false;
     }
     return runtime::normalize_engine_options(with_family_speculation(with_family_context_cache(
-        with_family_attention(with_family_steering(with_family_vision(with_family_embedding(
-            with_family_kv_host_tier(with_expert_options(std::move(options))))))))));
+        with_family_scheduling(with_family_attention(with_family_steering(with_family_vision(
+            with_family_embedding(with_family_kv_host_tier(with_expert_options(
+                std::move(options)))))))))));
 }
 
 // One line naming the pairs of devices without peer access: their transfers, a tensor-parallel

@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <span>
 
@@ -33,6 +34,8 @@ struct Options {
     // Engine plans each request's drafts (runtime::SharedRoundPlanner); 0: at most one draft each.
     std::uint32_t shared_rows{};
     bool checkpoints{}, cuda_graphs{};
+    // --interleave-prompts: prompt steps pause between their layers (Executor::Between).
+    bool interleave_prompts{};
     // Without it a prompt call takes one chunk, whatever memory is free (coded_span()).
     bool wide_spans = true;
     // Routed experts a token (--experts-per-token, 1..most_selected); 0: the trained ten.
@@ -193,8 +196,24 @@ public:
     void set_lora(std::uint32_t sequence, std::span<const float> scales,
                   const std::array<std::uint64_t, 2>& key);
     std::array<std::uint64_t, 2> lora_key(std::uint32_t sequence) const;
+    // `between`: called between the layers of a prompt step that holds borrowed memory (a step
+    // beside an elastic expert cache), with the share of the step's layers run since the last
+    // call. It may run any other sequence's work, of kept_tokens() tokens a call at most; not
+    // `seq`'s. A step that cannot borrow, or that takes an image, runs through.
+    using Between = std::function<void(double share)>;
+    // The fewest tokens of a prompt step that pauses between its layers.
+    static constexpr std::uint32_t kLendTokens = 512;
+    // The prompt tokens whose memory stays reserved while the sequences decode: a step of more
+    // tokens borrows the rest from an elastic expert cache.
+    std::uint32_t kept_tokens() const;
+    // The KV bytes sequence `seq` needs mapped to back its attention caches to position `end`,
+    // without mapping anything: 0 when they already are, or when the caches do not grow.
+    std::size_t back_bytes(std::uint32_t seq, std::uint32_t end) const;
+    // Whether the device has room now for `bytes` of attention caches beside any memory a pausing
+    // prompt holds borrowed, keeping the launch reserve free.
+    bool can_map(std::size_t bytes) const;
     void forward(std::uint32_t seq, std::span<const std::int32_t> tokens, std::uint32_t rows,
-                 std::uint32_t state_at = 0);
+                 std::uint32_t state_at = 0, const Between* between = nullptr);
     void score(std::uint32_t seq, std::span<const std::int32_t> tokens, std::size_t first,
                const LogitRows& take);
     void forward_branches(std::uint32_t seq, std::span<const std::int32_t> tokens,

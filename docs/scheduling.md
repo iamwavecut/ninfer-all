@@ -194,6 +194,43 @@ its prompt, effective output and one speculative round's drafts before it starts
 give their pages back least recently used first, and a request that still does not fit waits in
 arrival order ([Shared KV page pool](https://iamwavecut.github.io/ninfer-all/docs/memory.html#shared-kv-page-pool)).
 
+### Interleaving a long prompt
+
+`ninfer-serve --interleave-prompts` (off by default) lets a prompt step pause between its layers
+so that the other requests run there, instead of waiting out the whole step. So far Mistral 5
+pauses: on one device, beside an elastic expert cache (`--expert-residency host` or `disk`
+without a fixed `--expert-cache-mib`) on a device whose driver maps virtual memory (VMM). Startup
+refuses the option for the other families, for pipeline stages and for `--tensor-parallel`, for
+`--kv-page-budget` and for sealed KV (`--kv-dtype sk4v4`, `sk4v2` or `sk2v2`).
+
+A step of 512 tokens or more pauses while another request is generating; alone, only a step wider
+than the `min(--prefill-chunk, 2,048)` tokens whose workspace stays reserved for decoding pauses.
+Between two layers the scheduler admits a waiting request when the memory left beside the paused
+step can hold its first KV grant, advances the shortest waiting plain-text prompt (at most 8,192
+tokens left) by up to `min(--prefill-chunk, 2,048)` tokens, and runs the decode rounds the layers
+so far have earned; a prompt step that pauses therefore runs alone instead of in a shared prompt
+pass. The paused step keeps its borrowed rows and workspace and sets them aside for the work
+between its layers, which uses the workspace kept reserved for decoding; its input and position
+state are put back before its head. A step that takes an image, or that cannot borrow its memory,
+runs through without pausing, and pays the decode rounds it skipped later, one per loop
+iteration. With the option off nothing changes.
+
+On an RTX 3090 at 420 W (Linux, CUDA 13.4, GCC 16.2.1), Mistral 5 Nano 95B-A7B MXFP4 with host
+experts, `--max-concurrency 2 --max-context 524288`, the default MTP drafts, temperature 0: one
+78,525-token prompt with three short chats arriving at 5%, 45% and 85% of its alone first-token time
+(1.0, 9.5 and 18 s in these runs), three rounds, a fresh server for each run:
+
+| | Short: first token, median (worst) | Long: finished, median (range) |
+|---|---:|---:|
+| Off | 13.2 s (20.4) | 22.8 s (22.4 to 23.2) |
+| On | 1.21 s (1.48) | 28.6 s (28.3 to 28.8) |
+| Long prompt alone | - | 22.5 s (21.9 to 25.5) |
+
+With the option on, the long reply matched the run without company in all three rounds, and the
+short replies matched the stock ones. The long prompt finished 5.8 s later for the three short
+chats (28.6 against 22.8 s). A long prompt that arrived while another request was already decoding
+also got the alone reply.
+
 ### No waiting requests
 
 `--max-pending-requests 0` makes the capacity for generation requests, and the separate one for token
