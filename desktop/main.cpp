@@ -210,6 +210,10 @@ int run(int argc, char** argv) {
     auto draw = [&](const string& file = {}) { return presenter.draw(file); };
     if (!pictures.empty()) {
         fs::create_directories(path(pictures));
+        if (app.verifying) {
+            app.verifying->result.wait();
+            app.pollVersion();
+        }
         for (int i = 0; i < 8; i++) {
             SDL_PumpEvents();
             SDL_Delay(24);

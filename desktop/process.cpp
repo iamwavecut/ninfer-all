@@ -624,7 +624,7 @@ void Job::acceptArchives() {
     archives.clear();
 }
 
-string check_server(const fs::path& folder) {
+string check_server(const fs::path& folder, std::stop_token cancel) {
     auto exe = executable(folder);
     std::error_code ec;
     if (folder.empty() || !fs::is_regular_file(exe, ec)) {
@@ -632,6 +632,7 @@ string check_server(const fs::path& folder) {
             throw TransferError(TransferError::LocalFile, ec.message());
         throw TransferError(TransferError::MissingServer, "ninfer-serve not found");
     }
+    if (cancel.stop_requested()) return {};
     std::unique_ptr<SDL_Process, decltype(&SDL_DestroyProcess)> proc(nullptr, SDL_DestroyProcess);
     try {
         proc.reset(spawn({utf8(exe), "--version"}));
@@ -640,7 +641,7 @@ string check_server(const fs::path& folder) {
     }
     string result;
     auto until = SDL_GetTicks() + 5000;
-    while (SDL_GetTicks() < until) {
+    while (!cancel.stop_requested() && SDL_GetTicks() < until) {
         char b[4096];
         auto count = SDL_ReadIO(SDL_GetProcessOutput(proc.get()), b, sizeof b);
         result.append(b, count);
@@ -658,6 +659,7 @@ string check_server(const fs::path& folder) {
         SDL_Delay(10);
     }
     SDL_KillProcess(proc.get(), true);
+    if (cancel.stop_requested()) return {};
     throw TransferError(TransferError::Timeout, "Server version check timed out");
 }
 

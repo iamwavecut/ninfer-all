@@ -284,6 +284,7 @@ struct App {
                  bool interrupts = false);
     void choose(int kind);
     void chosen(int kind, const string& value);
+    void dismissEntry();
     void button(float x, float y, float width, string label, Action action, bool primary = false,
                 bool flat = false, float height = 34);
     void hit(float x, float y, float width, float height, Action action, string id = {},
@@ -379,7 +380,20 @@ struct App {
     void componentEditor(Binding, bool adding);
     void addComponent(int kind, const string& file);
     string componentTitle(const string&) const;
-    void connect(const fs::path& dir);
+    enum class VersionSource { Startup, Picker, Manual };
+
+    struct VersionQuery {
+        fs::path folder;
+        VersionSource source;
+        uint64_t instance;
+        std::stop_source cancel;
+        std::future<string> result;
+    };
+
+    std::optional<VersionQuery> verifying;
+    void connect(const fs::path& dir, VersionSource source = VersionSource::Picker);
+    void pollVersion();
+    void adoptServer(const fs::path&, const string& version);
     void newTray(bool host);
 
     bool visible(float height) const { return y < bottom && y + height > scene.top; }

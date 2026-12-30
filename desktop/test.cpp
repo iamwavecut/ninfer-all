@@ -3806,6 +3806,36 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
 #endif
         {
             App app(window, dir, {}, {"2026-12-30.9", "linux-x64", testIssuer});
+            auto finishCheck = [](App& window) {
+                if (!window.verifying) return;
+                require(window.verifying->result.wait_for(std::chrono::seconds(15)) ==
+                            std::future_status::ready,
+                        "Version check timed out");
+                window.pollVersion();
+            };
+            require(app.verifying && app.version.empty(), "Version check blocked window startup");
+            rejects([&] { app.start(); });
+            rejects([&] { app.connect(dir); });
+            {
+                Display display(window, false);
+                app.render(1280, 864, &display);
+                require(std::none_of(app.targets.begin(), app.targets.end(),
+                                     [](auto& target) {
+                                         return target.id == "install-server" ||
+                                                target.id == "start-server";
+                                     }),
+                        "Offered installation or launch before checking the saved server");
+                require(display.present(app.scene, 1, shots + "/checking-version.png"),
+                        "Version check");
+            }
+            app.editor("port", true);
+            app.field.reset("47820");
+            finishCheck(app);
+            require(app.verifying && app.editKey == "port" && app.field.text() == "47820",
+                    "Startup version replaced an open editor");
+            app.dismissEntry();
+            finishCheck(app);
+            require(app.version == "ninfer-serve fixture (test)", "Missing startup version");
             if (app.tray) {
                 // A missing icon on an otherwise live panel must not require
                 // a panel restart. Exercise the recovered menu's actual action.
@@ -4094,6 +4124,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                             "Move into the same server folder was not explained");
                     try {
                         enter(empty);
+                        finishCheck(app);
                     } catch (const std::exception& e) { reason = app.failureText(e); }
                     require(reason.find("ninfer-serve") != string::npos &&
                                 reason.find("not found") == string::npos &&
@@ -4107,12 +4138,38 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 string denied;
                 try {
                     enter(empty);
+                    finishCheck(app);
                 } catch (const std::exception& e) { denied = app.failureText(e); }
-                require(denied.find("ninfer-serve") != string::npos &&
+                std::vector<SDL_Keycode> closeError{SDLK_ESCAPE};
+                require(SDL_AddEventWatch(dialogKeys, &closeError), SDL_GetError());
+                app.showError(denied);
+                SDL_RemoveEventWatch(dialogKeys, &closeError);
+                require(closeError.empty() && app.manualPath == 1 &&
+                            app.field.text() == utf8(empty) &&
+                            denied.find("ninfer-serve") != string::npos &&
                             denied != app.t("Выберите папку с файлом ninfer-serve.") &&
                             app.state.server == initial.server && !app.modal.empty(),
                         "Cannot distinguish a missing server from a failed version check");
                 enter(package);
+                require(app.verifying && !app.modal.empty(), "Folder check closed the path editor");
+                app.verifying->result.wait();
+                SDL_Event cancelCheck{};
+                cancelCheck.type    = SDL_EVENT_KEY_DOWN;
+                cancelCheck.key.key = SDLK_ESCAPE;
+                app.event(cancelCheck);
+                finishCheck(app);
+                require(app.modal.empty() && app.state.server == initial.server &&
+                            app.version == version,
+                        "A cancelled check changed the active folder");
+                failedPicker(1);
+                enter(package);
+                app.field.reset(utf8(empty));
+                finishCheck(app);
+                require(!app.modal.empty() && app.state.server == initial.server &&
+                            app.field.text() == utf8(empty),
+                        "Replaced an edited path");
+                enter(package);
+                finishCheck(app);
                 require(app.modal.empty() && State(dir).server == package &&
                             app.version == check_server(package),
                         "Connect by directory");
@@ -5099,6 +5156,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 app.server.launch.values["future-limit"] = "16";
                 try {
                     app.connect(dir);
+                    finishCheck(app);
                     throw std::runtime_error(
                         "Restart allowed an argument from a different package");
                 } catch (const InputError& e) {
@@ -8312,6 +8370,10 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         if (archive.empty()) {
             App reopened(window, dir);
             reopened.state.daily = false;
+            if (reopened.verifying) {
+                reopened.verifying->result.wait();
+                reopened.pollVersion();
+            }
             const auto root      = dir / "models";
             auto checkpoint      = reopened.catalog.item("qwen38-27b-iq3_s");
             auto drafter         = reopened.catalog.item("qwen38-27b-dspine");
@@ -8341,6 +8403,10 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             fs::path extra;
             {
                 App closing(window, dir);
+                if (closing.verifying) {
+                    closing.verifying->result.wait();
+                    closing.pollVersion();
+                }
                 auto item = closing.catalog.item("qwen38-27b");
                 item[5]   = 3;
                 item[6]   = digestText("abc");

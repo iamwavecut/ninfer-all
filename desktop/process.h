@@ -4,6 +4,7 @@
 #include <SDL3/SDL.h>
 #include <future>
 #include <memory>
+#include <stop_token>
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -168,7 +169,7 @@ struct ServerPackage {
 };
 void download(const string& url, const fs::path& dest, const string& hash, uint64_t size,
               Job& progress);
-string check_server(const fs::path& folder);
+string check_server(const fs::path& folder, std::stop_token cancel = {});
 
 struct CalibrationReport {
     using Post = std::function<ninfer::calibrate::ReportResponse(const string&, const string&,

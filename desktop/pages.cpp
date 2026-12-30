@@ -1039,9 +1039,12 @@ void App::settings(float trim) {
         state.server.empty() ? t("Сервер не настроен") : fitPath(utf8(state.server), width - 4, 13);
     scene.text(left, y, width, folder, p.muted, 13);
     y += 26;
-    glyphButton(left, y, 237, CUI_ICON_FOLDER_OPEN, t("Подключить из папки…"),
-                [this] { choose(1); });
-    if (state.server.empty())
+    if (!verifying)
+        glyphButton(left, y, 237, CUI_ICON_FOLDER_OPEN, t("Подключить из папки…"),
+                    [this] { choose(1); });
+    if (verifying)
+        scene.text(left, y + 8, width, t("Проверка версии сервера…"), p.link, 13, true);
+    else if (state.server.empty())
         glyphButton(
             left + 247, y, width - 247, CUI_ICON_DOWNLOAD, t("Установить сервер"),
             [this] { nav(3); }, false, true);
@@ -1149,6 +1152,7 @@ void App::about(const Display* display) {
     versionRow(CUI_ICON_SERVER, "Сервер",
                t(live                                               ? "Запущен"
                  : server.active() || server.exitStatus.value_or(0) ? server.status()
+                 : verifying                                        ? "Проверка…"
                  : version.empty()                                  ? "Сервер не настроен"
                                                                     : "Остановлен"),
                build, live ? p.green : p.muted, serverVersion, "server-version");
@@ -1158,6 +1162,7 @@ void App::about(const Display* display) {
     scene.icon(left + 20, y + 18, CUI_ICON_DOWNLOAD, p.link);
     scene.text(left + 50, y + 17, span - 310,
                prepared          ? t("Готово к установке")
+               : verifying       ? t("Проверка версий")
                : newer           ? t("Доступно обновление сервера") + " · " + tag
                : version.empty() ? t("Установить сервер")
                                  : t("Проверка версий"),
@@ -1216,7 +1221,7 @@ void App::about(const Display* display) {
 }
 
 void App::start(LaunchMode mode) {
-    checkRecovery();
+    if (!server.active()) checkRecovery();
     const bool planning = mode != LaunchMode::Serve;
     if (planning) {
         require(!server.active(), t("Сначала остановите сервер"));
@@ -1225,6 +1230,7 @@ void App::start(LaunchMode mode) {
     require(!installing, t("Установка сервера"));
     require(!calibrator.active(), t("Идёт калибровка GPU"));
     if (server.active()) {
+        if (verifying) verifying->cancel.request_stop();
         restoreOnLaunchError = {};
         server.requestStop();
         dirty = true;
@@ -1283,6 +1289,7 @@ void App::start(LaunchMode mode) {
 void App::requestStart(LaunchMode mode) {
     try {
         if (!server.active() || mode != LaunchMode::Serve) return start(mode);
+        require(!verifying, t("Проверка версии сервера…"));
         require(!server.launching() && !server.cancelling(), t("Дождитесь готовности сервера."));
         require(!task.valid(), t("Проверка файлов"));
         if (auto key = state.draft.missingKey(); !key.empty()) return editor(key);
@@ -1402,6 +1409,15 @@ void App::dock() {
     float base  = bottom + 8;
 
     scene.box(side, base, w - side, h - base, p.panel);
+    if (verifying && !active) {
+        const auto room = right - left - 56;
+        scene.box(left, base + 15, 38, 38, p.tint, 12);
+        scene.icon(left + 9, base + 24, CUI_ICON_CLOCK, p.link, 20);
+        scene.text(left + 49, base + 13, room, t("Проверка версии сервера…"), p.link, 15, true);
+        scene.text(left + 49, base + 36, room, fitPath(utf8(verifying->folder), room, 13), p.muted,
+                   13);
+        return;
+    }
     if (installing) {
         const auto room = right - left - 56 - (page == 3 ? 0 : 205);
         scene.box(left, base + 15, 38, 38, p.tint, 12);
@@ -1442,7 +1458,7 @@ void App::dock() {
         scene.box(left + 13, base + 28, 12, 12, p.muted, 2);
     const bool monitoring = active && onMonitor(*this);
     const bool restart =
-        active && !server.launching() && !server.cancelling() && !planning &&
+        active && !verifying && !server.launching() && !server.cancelling() && !planning &&
         (state.draft.changes(catalog, server.launch, Profile::Compare::Running).count() ||
          (state.draft.values.contains("config") &&
           (previewFailed || draftLaunch().changes(catalog, server.effective).count())));
