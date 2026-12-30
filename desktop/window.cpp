@@ -246,7 +246,7 @@ App::App(SDL_Window* win, fs::path folder, const string& languageOverride, Deskt
     useMetadata(readMetadata(state.root), true);
     if (!state.server.empty()) {
         try {
-            useVersion(check_server(state.server));
+            connect(state.server, VersionSource::Startup);
         } catch (const std::exception& e) { toast(failureText(e)); }
     }
     if (notice.empty() && state.dirty(catalog)) toast(t("Черновик восстановлен"));
@@ -254,6 +254,7 @@ App::App(SDL_Window* win, fs::path folder, const string& languageOverride, Deskt
 }
 
 App::~App() {
+    if (verifying) verifying->cancel.request_stop();
     job.cancel = true;
     // If someone changed a staged file, leave the folder intact.
     try {
@@ -464,9 +465,10 @@ void App::close(bool exit) {
             return;
     }
     job.cancel = true;
-    // At most one process owns the runtime. Keep pumping until the OS
-    // returns its handle, including when a replacement needs an undo.
-    if (server.requestStop() || planner.requestStop() || calibrator.requestStop()) {
+    // A folder check can overlap one active server. Wait for both before
+    // releasing the directory lease or undoing an unfinished replacement.
+    if (verifying) verifying->cancel.request_stop();
+    if (server.requestStop() || planner.requestStop() || calibrator.requestStop() || verifying) {
         afterStop            = {};
         restoreOnLaunchError = {};
         closingProcess = dirty = true;
@@ -503,7 +505,8 @@ void App::chosen(int kind, const string& value) {
     if (kind == 6 && retry) restartTransfer(value);
     if (kind == 0) changeModel(value);
     if (kind >= 10) addComponent(kind, value);
-    if (kind == 1) connect(path(value));
+    if (kind == 1)
+        connect(path(value), manualPath == 1 ? VersionSource::Manual : VersionSource::Picker);
     if (kind == 2) {
         Profile imported;
         imported.import(catalog, path(value));
@@ -1421,15 +1424,7 @@ void App::dialog(const Display* display) {
             [this, raw] { field.reset(raw, true, secret(editKey)); }, field.text() == raw);
         i++;
     }
-    auto dismiss = [this] {
-        installPrompt.reset();
-        manualPath = -1;
-        modal.clear();
-        field.reset();
-        editKey.clear();
-        SDL_StopTextInput(window);
-        focus = -1;
-    };
+    auto dismiss = [this] { dismissEntry(); };
     if (!editKey.empty() && (!secret(editKey) || state.draft.values.contains(editKey)))
         button(
             x + 20, pos + height - 56, secret(editKey) ? 205 : 124,
@@ -1444,6 +1439,7 @@ void App::dialog(const Display* display) {
             x + 152, pos + height - 56, 153, t("Документация"), [this] { openReference(editKey); },
             false, true);
     string actionText = t(submitText);
+    if (manualPath == 1 && verifying) actionText = t("Проверка…");
     if (installPrompt && destinationReady() && destinationInfo.disk &&
         destinationInfo.disk->download)
         actionText = t(version.empty() ? "Скачать и установить" : "Загрузить обновление");
@@ -1451,6 +1447,7 @@ void App::dialog(const Display* display) {
     const auto actionX = x + width - 24 - actionWidth;
     button(actionX - 108, pos + height - 56, 100, t("Отмена"), dismiss);
     auto allowed = [this] {
+        if (manualPath == 1 && verifying) return false;
         if (installPrompt || movePrompt())
             return destinationReady() && destinationInfo.disk && destinationInfo.issue.empty();
         if (!editKey.empty() && field.text().empty()) {
@@ -1484,7 +1481,7 @@ void App::dialog(const Display* display) {
             // A component opens its own editor, which must keep text input.
             if (kind >= 10) dismiss();
             chosen(kind, value);
-            if (kind < 10) dismiss();
+            if (kind < 10 && kind != 1) dismiss();
             return;
         }
         Action action = submit;
@@ -1498,6 +1495,17 @@ void App::dialog(const Display* display) {
         return;
     }
     button(actionX, pos + height - 56, actionWidth, actionText, apply, true);
+}
+
+void App::dismissEntry() {
+    if (verifying && verifying->source == VersionSource::Manual) verifying->cancel.request_stop();
+    installPrompt.reset();
+    manualPath = -1;
+    modal.clear();
+    field.reset();
+    editKey.clear();
+    SDL_StopTextInput(window);
+    focus = -1;
 }
 
 void App::event(const SDL_Event& e) {
@@ -1710,12 +1718,7 @@ void App::event(const SDL_Event& e) {
             if (sheet == Sheet::Reference) {
                 openSheet(Sheet::None);
             } else if (!modal.empty()) {
-                installPrompt.reset();
-                manualPath = -1;
-                modal.clear();
-                field.reset();
-                editKey.clear();
-                SDL_StopTextInput(window);
+                dismissEntry();
             } else if (sheet != Sheet::None) {
                 openSheet(Sheet::None);
             } else if (page == 9) {

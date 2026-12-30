@@ -3158,6 +3158,24 @@
     "取消后已下载的分卷会保留。下次尝试时会重新合并。",
     "キャンセルしてもダウンロード済みの分割ファイルは残ります。次回は最初から結合します。"
   ],
+  "Проверка…": [
+    "Checking…",
+    "Prüfung läuft…",
+    "Comprobando…",
+    "Vérification…",
+    "Verificando…",
+    "正在检查…",
+    "確認中…"
+  ],
+  "Проверка версии сервера…": [
+    "Checking server version…",
+    "Serverversion wird geprüft…",
+    "Comprobando la versión del servidor…",
+    "Vérification de la version du serveur…",
+    "Verificando a versão do servidor…",
+    "正在检查服务器版本…",
+    "サーバーのバージョンを確認中…"
+  ],
   "Проверка файлов": [
     "Checking files",
     "Dateien werden geprüft",

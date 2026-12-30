@@ -157,6 +157,7 @@ string App::listenMessage(ListenError::Code code) const {
 }
 
 void App::checkRecovery() const {
+    require(!verifying, t("Проверка версии сервера…"));
     // The memory plan holds the same runtime, model files and GPU as a server.
     require(!planner.active(), t("Идёт расчёт памяти"));
     // A failed rollback leaves the journal for the next launch. Keep profile
@@ -500,10 +501,11 @@ void App::tick() {
     using namespace std::chrono_literals;
     if (closingProcess) {
         try {
+            pollVersion();
             server.poll();
             planner.poll();
             calibrator.poll();
-            if (server.active() || planner.active() || calibrator.active()) return;
+            if (verifying || server.active() || planner.active() || calibrator.active()) return;
             if (pending) rollback(false);
             quit = true;
         } catch (...) {
@@ -548,6 +550,7 @@ void App::tick() {
         toast(t(calibrator.report.accepted ? "Отчёт принят" : "Получение отчёта не подтверждено"));
     }
     pollServer(now);
+    pollVersion();
     if (launcher.poll()) {
         if (launcher.failure)
             toast(t("Лаунчер") + " · " + failureText(*launcher.failure));
@@ -559,8 +562,8 @@ void App::tick() {
         nextProgress = now + 200;
     }
     if (state.daily && now >= nextCheck) check(false);
-    if (!task.valid() && !prepared && !pending && !retry && menuItems.empty() && modal.empty() &&
-        checking.valid() && checking.wait_for(0ms) == std::future_status::ready) {
+    if (!verifying && !task.valid() && !prepared && !pending && !retry && menuItems.empty() &&
+        modal.empty() && checking.valid() && checking.wait_for(0ms) == std::future_status::ready) {
         try {
             useMetadata(checking.get());
         } catch (const std::exception& e) {
@@ -610,14 +613,50 @@ void App::tick() {
     }
 }
 
-void App::connect(const fs::path& dir) {
+void App::connect(const fs::path& dir, VersionSource source) {
     checkRecovery();
     require(!server.launching() && !server.cancelling(), t("Дождитесь готовности сервера."));
     require(!calibrator.active(), t("Идёт калибровка GPU"));
     require(!pending, t("Дождитесь готовности сервера."));
     require(!prepared, t("Сначала примените или удалите готовое обновление."));
     require(!task.valid(), t("Дождитесь завершения передачи файлов."));
-    auto next       = check_server(dir);
+    VersionQuery query{dir, source, server.instance(), {}, {}};
+    query.result = std::async(std::launch::async, [dir, cancel = query.cancel.get_token()] {
+        return check_server(dir, cancel);
+    });
+    verifying    = std::move(query);
+    dirty        = true;
+}
+
+void App::pollVersion() {
+    if (!verifying) return;
+    const bool manual = verifying->source == VersionSource::Manual;
+    if (manual && (manualPath != 1 || field.text() != utf8(verifying->folder)))
+        verifying->cancel.request_stop();
+    // Applying a package can remove the option under edit or change its
+    // available modes. Let the user finish with the current catalog first.
+    if (!manual && !verifying->cancel.stop_requested() && (!modal.empty() || !menuItems.empty()))
+        return;
+    if (verifying->result.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    // Release the guard before applying the selection. A cancelled check must
+    // never replace a package, including when its reply is already in the queue.
+    auto query = std::move(*verifying);
+    verifying.reset();
+    dirty = true;
+    if (query.cancel.stop_requested()) return;
+    if (query.source == VersionSource::Startup) {
+        try {
+            useVersion(query.result.get());
+        } catch (const std::exception& e) { toast(failureText(e)); }
+        return;
+    }
+    auto next = query.result.get();
+    checkInstance(query.instance);
+    adoptServer(query.folder, next);
+    if (manual) dismissEntry();
+}
+
+void App::adoptServer(const fs::path& dir, const string& next) {
     auto restore    = server.launch;
     string original = server.name;
     bool running    = server.active();
@@ -719,6 +758,7 @@ void App::Destination::inspect() {
 }
 
 void App::reviewDestination(bool moving) {
+    require(!verifying, t("Проверка версии сервера…"));
     auto title = moving            ? "Перенести сервер"
                  : version.empty() ? "Установить сервер"
                                    : "Обновить сервер";
@@ -1301,12 +1341,16 @@ void App::manage() {
     const auto width         = right - left;
     const auto tag           = release ? release->tag : "";
     const auto label         = version.empty() ? "Установить сервер" : "Обновить сервер";
-    const bool offerDownload = !tag.empty() && (version.empty() || releaseTag(version).empty() ||
-                                                newerRelease(version, tag));
+    const bool offerDownload =
+        !verifying && !tag.empty() &&
+        (version.empty() || releaseTag(version).empty() || newerRelease(version, tag));
     const auto action        = t(!offerDownload ? "Проверить обновления" : label);
     const auto bw            = std::clamp(textWidth(action, 13, true) + 60, 184.f, width * .45f);
-    CheckTitle name{version.empty() ? t("Сервер не настроен") : version, checkLabel(serverCheck),
-                    width - bw - 116, 16, width - checkActionWidth - 78};
+    CheckTitle name{verifying         ? t("Проверка версии сервера…")
+                    : version.empty() ? t("Сервер не настроен")
+                                      : version,
+                    verifying ? "" : checkLabel(serverCheck), width - bw - 116, 16,
+                    width - checkActionWidth - 78};
     const auto systemName = platformName(launcher.build.target);
     auto detail = systemName.empty() ? t("Пакеты сервера доступны для Windows x64 и Linux x64.")
                                      : systemName + "   ·   CUDA 12.9 / 13.4";
@@ -1322,7 +1366,9 @@ void App::manage() {
         for (size_t i = 0; i < lines.size(); ++i)
             scene.text(left + 78, y + 47 + name.extra + 20 * i, name.width, std::move(lines[i]),
                        p.muted, 13);
-        if (checking.valid()) {
+        if (verifying) {
+            scene.icon(right - 50, y + 32 + extra / 2, CUI_ICON_CLOCK, p.link, 20);
+        } else if (checking.valid()) {
             scene.endText(right - bw - 18, right - 18, y + 33 + extra / 2,
                           t("Проверка версий") + "…", p.link);
         } else if (offerDownload || metadataIssues.empty()) {
@@ -1346,7 +1392,7 @@ void App::manage() {
         CheckTitle row{title, label, width - buttonWidth - 100, 14, width - checkActionWidth - 50};
         const auto h = 62 + row.extra;
         if (visible(h)) {
-            const bool over = hover(left, y, width, h);
+            const bool over = click && hover(left, y, width, h);
             scene.box(left, y, width, h - 1, over ? p.tint : p.panel, 6);
             scene.icon(left + 18, y + h / 2 - 9, glyph, p.link, 17);
             row.draw(*this, left + 50, y + (detail.empty() ? 22 : 10));
@@ -1355,14 +1401,20 @@ void App::manage() {
                        p.muted, 13);
             scene.endText(right - 46 - buttonWidth, right - 46, y + h / 2 - 9, action, p.link, 13,
                           true);
-            scene.icon(right - 32, y + h / 2 - 8, CUI_ICON_CHEVRON_RIGHT, p.link, 15);
-            hit(left, y, width, h - 1, std::move(click));
+            if (click) {
+                scene.icon(right - 32, y + h / 2 - 8, CUI_ICON_CHEVRON_RIGHT, p.link, 15);
+                hit(left, y, width, h - 1, std::move(click));
+            }
         }
         y += h;
     };
-    location(
-        CUI_ICON_FOLDER_OPEN, t("Папка сервера"), utf8(state.server), t("Подключить из папки…"),
-        [this] { choose(1); }, {}, true);
+    if (verifying)
+        location(CUI_ICON_FOLDER_OPEN, t("Папка сервера"), utf8(verifying->folder), {}, {}, {},
+                 true);
+    else
+        location(
+            CUI_ICON_FOLDER_OPEN, t("Папка сервера"), utf8(state.server), t("Подключить из папки…"),
+            [this] { choose(1); }, {}, true);
     heading("Проверка версий");
     launcherPanel();
     auto stamp = t("Модели") + " · " + number(catalog.newest.size()) + "   ·   SHA-256 " +

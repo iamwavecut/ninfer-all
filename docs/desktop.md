@@ -108,6 +108,17 @@ launcher keeps the current selection.
    A restart uses the profile from the running process, including its unsaved
    options. Edits you made after startup stay in the editor.
 
+### Check a server folder
+
+The launcher opens the window while it checks the saved server version.
+You can edit your draft during the check. Wait for the result before you
+start the server, run a memory check or change the installation.
+
+To select an existing installation, open **Settings** and select
+**Use existing folder**. The launcher checks the selected folder in the
+background. If you type a path, you can cancel or change it during the
+check. If the check fails, the previous folder stays in use.
+
 ### While a process starts
 
 The launcher creates the server, memory check or calibration process in the

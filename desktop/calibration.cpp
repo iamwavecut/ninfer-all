@@ -457,13 +457,15 @@ void App::calibration() {
     auto gpu   = findDevice(list, id);
     if (!gpu && !list.devices.empty() && measureId.empty()) gpu = &list.devices.front();
     bool running = calibrator.active();
-    bool blocked = server.active() || planner.active() || pending || task.valid() || prepared;
+    bool blocked =
+        verifying || server.active() || planner.active() || pending || task.valid() || prepared;
     std::error_code ec;
     bool setup = state.server.empty() || !fs::is_regular_file(calibrationTool(state.server), ec);
     bool badConfig = previewFailed;
     string reason  = calibrator.cancelling()  ? t("Отмена операции…")
                      : calibrator.launching() ? t("Запуск процесса…")
                      : running                ? t("В работе")
+                     : verifying              ? t("Проверка версии сервера…")
                      : !list.issue.empty()    ? t(list.issue)
                      : badConfig              ? t("Проверьте файл настроек")
                      : setup                  ? t("Утилита калибровки не установлена")

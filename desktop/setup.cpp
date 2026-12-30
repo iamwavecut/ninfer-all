@@ -99,8 +99,9 @@ bool App::memoryEstimate(bool noExtras) {
          estimate->effective != preview.effective || state.active != planner.name ||
          estimate->runtime != state.server || estimate->version != version || server.active()))
         estimate.reset();
-    if (server.active() || args.contains("memory-plan") || preview.effective.model.empty() ||
-        routerMode(args) || args.contains("copies") || modelInfo().actionModel || previewFailed)
+    if (verifying || server.active() || args.contains("memory-plan") ||
+        preview.effective.model.empty() || routerMode(args) || args.contains("copies") ||
+        modelInfo().actionModel || previewFailed)
         return false;
 
     // Keep room for both connection controls on a standard desktop. On narrow
