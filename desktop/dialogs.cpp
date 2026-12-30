@@ -281,19 +281,35 @@ int App::prompt(const string& title, const string& message, const Strings& butto
     return SDL_ShowMessageBox(&box, &id) ? id : 0;
 }
 
-void showLockError(SDL_Window* window, const fs::path& home, string language, string theme) {
+void showStartupError(SDL_Window* window, StartupError::Code code, const fs::path& home,
+                      string language, string theme) {
     // A competing instance must never write the directory it failed to acquire.
-    try {
-        State settings(home);
-        if (language.empty()) language = settings.language;
-        if (theme.empty()) theme = settings.theme;
-    } catch (const std::exception&) {}
+    if (code == StartupError::Locked) {
+        try {
+            State settings(home);
+            if (language.empty()) language = settings.language;
+            if (theme.empty()) theme = settings.theme;
+        } catch (const StartupError&) {}
+    }
     if (language.empty() || language == "system") language = preferred_language();
     Catalog catalog;
     auto t    = [&](const string& key) { return translate(catalog, languageIndex(language), key); };
-    auto body = t("Закройте другой лаунчер или сервер, который использует эту папку. Проверьте "
-                  "права доступа.") +
-                "\n" + utf8(home);
+    string body;
+    switch (code) {
+    case StartupError::Locked:
+        body = t("Закройте другой лаунчер или сервер, который использует эту папку. Проверьте "
+                 "права доступа.");
+        break;
+    case StartupError::Folder:
+        body = t("Не удалось открыть папку данных. Проверьте путь и права на чтение и запись.");
+        break;
+    case StartupError::Settings:
+        body = t("Не удалось загрузить настройки. Проверьте доступ к файлу. Если он повреждён, "
+                 "восстановите его из резервной копии.");
+        break;
+    }
+    if (!home.empty())
+        body += "\n" + utf8(code == StartupError::Settings ? home / "settings.json" : home);
 #ifdef __linux__
     auto system = appearance(window);
     Palette p;

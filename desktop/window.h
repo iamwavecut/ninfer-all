@@ -30,7 +30,8 @@ struct Palette {
 
 int languageIndex(const string& code);
 string translate(const Catalog& catalog, int language, const string& key);
-void showLockError(SDL_Window* window, const fs::path& home, string language, string theme);
+void showStartupError(SDL_Window* window, StartupError::Code code, const fs::path& home,
+                      string language, string theme);
 
 struct App {
     SDL_Window* window;

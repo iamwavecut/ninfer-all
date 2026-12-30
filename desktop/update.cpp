@@ -9,6 +9,7 @@
 #ifdef _WIN32
 #    include <windows.h>
 #else
+#    include <cerrno>
 #    include <sys/file.h>
 #    include <sys/stat.h>
 #    include <unistd.h>
@@ -29,28 +30,35 @@ std::vector<std::pair<string, string>> archiveParts(const string& filename, cons
     return parts;
 }
 
-DataLock::DataLock(const fs::path& root) {
+DataLock::DataLock(const fs::path& root) try {
     fs::create_directories(root);
     // A writable SDL file on Windows denies sharing. On Unix lock the open file
     // description. The child inherits it as its empty stdin at process creation.
     auto file = root / "desktop.lock";
-    require(!fs::is_symlink(file), "Unexpected data lock path");
+    if (fs::is_symlink(file)) throw StartupError(StartupError::Folder);
     stream = SDL_IOFromFile(utf8(file).c_str(), "a+b");
+    if (!stream) {
+#ifdef _WIN32
+        // SDL reports a string. Check sharing separately without creating a file.
+        auto handle = CreateFileW(file.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle != INVALID_HANDLE_VALUE)
+            CloseHandle(handle);
+        else if (GetLastError() == ERROR_SHARING_VIOLATION)
+            throw StartupError(StartupError::Locked);
+#endif
+        throw StartupError(StartupError::Folder);
+    }
 #ifndef _WIN32
-    if (stream) {
-        auto fd = int(SDL_GetNumberProperty(SDL_GetIOProperties(stream),
-                                            SDL_PROP_IOSTREAM_FILE_DESCRIPTOR_NUMBER, -1));
-        if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) != 0) {
-            SDL_CloseIO(stream);
-            stream = nullptr;
-        }
+    auto fd = int(SDL_GetNumberProperty(SDL_GetIOProperties(stream),
+                                        SDL_PROP_IOSTREAM_FILE_DESCRIPTOR_NUMBER, -1));
+    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        bool busy = fd >= 0 && (errno == EWOULDBLOCK || errno == EAGAIN);
+        SDL_CloseIO(stream);
+        throw StartupError(busy ? StartupError::Locked : StartupError::Folder);
     }
 #endif
-    if (!stream)
-        throw DataLockError(
-            "Close the other launcher or server using this folder. Check directory permissions.\n" +
-            utf8(root));
-}
+} catch (const fs::filesystem_error&) { throw StartupError(StartupError::Folder); }
 
 DataLock::~DataLock() { SDL_CloseIO(stream); }
 

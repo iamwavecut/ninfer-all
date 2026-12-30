@@ -661,6 +661,15 @@ keep the directory lock while they run. If a child process survives a
 launcher crash, stop it before you reopen the launcher. The launcher
 does not kill another process during recovery.
 
+If the launcher cannot open the data directory, check the path and its
+read and write permissions. A file at that path can prevent the launcher
+from creating the directory.
+
+If the launcher cannot load `settings.json`, the startup dialog shows the
+file path. The launcher leaves the file in place. Check that you can read
+the file. If the file contains invalid data, restore a valid backup before
+you start the launcher again.
+
 Before it replaces a server folder or model files, the launcher records
 the file names and identities in `settings.json`. It keeps the original
 files until the replacement server reports the expected build and passes

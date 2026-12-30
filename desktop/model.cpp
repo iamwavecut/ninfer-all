@@ -498,13 +498,25 @@ void atomic_write(const fs::path& file, const string& text, bool durable) {
 #endif
 }
 
-State::State(fs::path folder) : root(std::move(folder)) {
+string readFile(const fs::path& file) {
+    require(fs::is_regular_file(file), "Expected a regular file");
+    std::ifstream input(file, std::ios::binary);
+    input.exceptions(std::ios::failbit | std::ios::badbit);
+    string bytes(fs::file_size(file), '\0');
+    input.read(bytes.data(), bytes.size());
+    return bytes;
+}
+
+State::State(fs::path folder, std::optional<string>* snapshot) try : root(std::move(folder)) {
     const auto file = root / "settings.json";
-    if (!fs::exists(file)) {
+    if (snapshot) snapshot->reset();
+    // A broken link is a settings error. A later save must not replace it.
+    if (!fs::exists(fs::symlink_status(file))) {
         profiles.emplace(active, Profile{});
         return;
     }
-    auto doc = Json::parse(std::ifstream(file));
+    auto bytes = readFile(file);
+    auto doc   = Json::parse(bytes);
     require(doc.at("format") == 1, "Unknown settings format");
     for (auto& [name, p] : doc.at("profiles").items()) {
         auto& profile = profiles[name];
@@ -530,6 +542,10 @@ State::State(fs::path folder) : root(std::move(folder)) {
     digests      = doc.value("digests", Args{});
     if (doc.contains("replacement")) replacement = doc.at("replacement");
     load(doc.at("active"));
+    if (snapshot) *snapshot = std::move(bytes);
+} catch (const std::exception&) {
+    // A JSON diagnostic can contain private profile values.
+    throw StartupError(StartupError::Settings);
 }
 
 void State::save() const {

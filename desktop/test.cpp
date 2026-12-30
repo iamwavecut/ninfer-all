@@ -354,6 +354,13 @@ bool dialogKeys(void* data, SDL_Event* e) {
 
 void exercisePrompts(App& app) {
     auto keys = dialogKeys;
+    for (auto code : {StartupError::Folder, StartupError::Locked, StartupError::Settings}) {
+        std::vector<SDL_Keycode> close{SDLK_RETURN};
+        require(SDL_AddEventWatch(keys, &close), SDL_GetError());
+        showStartupError(app.window, code, app.state.root, "ru", "dark");
+        SDL_RemoveEventWatch(keys, &close);
+        require(close.empty(), "Startup error did not open a dialog");
+    }
     SDL_Event file{};
     file.type      = app.fileEvent;
     file.user.code = 42;
@@ -653,9 +660,43 @@ void exerciseRecovery(const fs::path& dir, const fs::path& self) {
             require(opened.theme == "dark" && opened.active == "Edited", "Lost unrelated settings");
     }
 
+    auto expectStartupError = [](StartupError::Code expected, auto launch) {
+        try {
+            launch();
+        } catch (const StartupError& e) {
+            require(e.code == expected && string(e.what()).find("sensitive") == string::npos,
+                    "Incorrect or private startup message");
+            return;
+        }
+        throw std::runtime_error("Expected startup failure");
+    };
+    auto blocked = dir / "occupied";
+    atomic_write(blocked, "original");
+    expectStartupError(StartupError::Folder, [&] { DataLock lock(blocked); });
+    require(read(blocked) == "original", "Overwrote a file at the data folder path");
+    auto inaccessible = dir / "inaccessible";
+    fs::create_directories(inaccessible / "desktop.lock");
+    expectStartupError(StartupError::Folder, [&] { DataLock lock(inaccessible); });
     auto root = dir / "conflict";
     DataLock guard(root);
-    rejects([&] { DataLock duplicate(root); });
+    expectStartupError(StartupError::Locked, [&] { DataLock duplicate(root); });
+    auto settings = root / "settings.json";
+    for (string damaged : {R"({"sensitive":)", R"({"format":1,"profiles":{},"active":"sensitive"})",
+                           R"({"format":100})"}) {
+        atomic_write(settings, damaged);
+        expectStartupError(StartupError::Settings, [&] { State failed(root); });
+        require(read(settings) == damaged, "Changed damaged settings");
+    }
+    fs::remove(settings);
+    fs::create_directory(settings);
+    expectStartupError(StartupError::Settings, [&] { State failed(root); });
+    fs::remove(settings);
+#ifndef _WIN32
+    fs::create_symlink("missing.json", settings);
+    expectStartupError(StartupError::Settings, [&] { State failed(root); });
+    require(fs::is_symlink(settings), "Replaced a broken settings link");
+    fs::remove(settings);
+#endif
     State state(root);
     auto stage = root / ".ninfer-stage-conflict";
     auto dest  = root / "model";
@@ -1122,6 +1163,16 @@ void exerciseLauncher(const fs::path& dir) {
             DataLock held(root);
             rejects([&] { updates.dispatch({}, restored); });
         }
+        auto settings = root / "settings.json";
+        atomic_write(settings, R"({"format":1,"profiles":{},"active":"missing"})");
+        bool invalidSettings = false;
+        try {
+            updates.dispatch({}, restored);
+        } catch (const StartupError& e) { invalidSettings = e.code == StartupError::Settings; }
+        require(invalidSettings && Json::parse(std::ifstream(file)) == record &&
+                    Json::parse(std::ifstream(settings)).at("active") == "missing",
+                "Tried the queued update with damaged settings");
+        fs::remove(settings);
         require(!updates.dispatch({}, restored) && restored && !fs::exists(slot) &&
                     !updates.automatic(release),
                 "Changed staged program did not roll back");
@@ -2513,8 +2564,9 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             send(SDLK_KP_3);
             require(app.field.text() == "3", "Direct key entry");
             send(SDLK_A, SDL_KMOD_CTRL);
-            SDL_SetClipboardText("test-only");
+            require(SDL_SetClipboardText("test-only"), "Window test needs a working clipboard");
             send(SDLK_V, SDL_KMOD_CTRL);
+            require(app.field.text() == "test-only", "Cannot paste the session key");
             compose("編集中", 1, 1);
             type("stale text");
             require(!visible("test-only") && !visible("編") && !visible("集") && !visible("中") &&
@@ -2522,7 +2574,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     "Session field exposed text");
             require(!app.field.composing(), "Session field accepted IME events");
             send(SDLK_A, SDL_KMOD_CTRL);
-            SDL_SetClipboardText("before");
+            require(SDL_SetClipboardText("before"), "Window test needs a working clipboard");
             send(SDLK_C, SDL_KMOD_CTRL);
             send(SDLK_X, SDL_KMOD_CTRL);
             require(app.field.text() == "test-only" && !visible("test-only"), "Cut a session key");
@@ -2532,7 +2584,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             send(SDLK_RETURN);
             app.start();
             require(!app.server.active() && app.editKey == "admin-token", "Missing admin prompt");
-            SDL_SetClipboardText("other-secret");
+            require(SDL_SetClipboardText("other-secret"), "Window test needs a working clipboard");
             send(SDLK_V, SDL_KMOD_CTRL);
             send(SDLK_RETURN);
             require(app.state.draft == p && !app.state.dirty(), "Session edit changed the profile");

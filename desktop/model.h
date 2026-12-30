@@ -34,6 +34,7 @@ inline void require(bool test, const string& reason) {
     if (!test) throw std::runtime_error(reason);
 }
 
+string readFile(const fs::path&);
 Strings split(const string&, char separator);
 
 struct Option {
@@ -151,6 +152,18 @@ struct Configuration {
     string modelSource;
 };
 
+struct StartupError : std::runtime_error {
+    enum Code { Folder, Locked, Settings };
+
+    Code code;
+
+    explicit StartupError(Code code)
+        : std::runtime_error(code == Settings ? "Cannot load settings.json"
+                             : code == Locked ? "Cannot lock the data folder"
+                                              : "Cannot open the data folder"),
+          code(code) {}
+};
+
 struct State {
     fs::path root, server;
     string active = "Default", theme = "system", language = "system", close = "ask";
@@ -160,7 +173,8 @@ struct State {
     Json replacement;
     std::map<string, Profile> profiles;
     Profile draft;
-    explicit State(fs::path);
+    // The updater keeps the original bytes until the first successful launch.
+    explicit State(fs::path, std::optional<string>* snapshot = nullptr);
     void save() const;
     void organize(const Catalog&, const Args& sources);
     Args unorganized(const Catalog&) const;

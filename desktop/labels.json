@@ -1,4 +1,22 @@
 {
+  "Не удалось открыть папку данных. Проверьте путь и права на чтение и запись.": [
+    "Cannot open the data folder. Check the path and your read and write permissions.",
+    "Der Datenordner lässt sich nicht öffnen. Prüfen Sie den Pfad und Ihre Lese- und Schreibrechte.",
+    "No se puede abrir la carpeta de datos. Comprueba la ruta y los permisos de lectura y escritura.",
+    "Impossible d’ouvrir le dossier de données. Vérifiez le chemin et vos droits de lecture et d’écriture.",
+    "Não foi possível abrir a pasta de dados. Verifique o caminho e as permissões de leitura e gravação.",
+    "无法打开数据文件夹。请检查路径和读写权限。",
+    "データフォルダーを開けません。パスと読み書きの権限を確認してください。"
+  ],
+  "Не удалось загрузить настройки. Проверьте доступ к файлу. Если он повреждён, восстановите его из резервной копии.": [
+    "Cannot load settings. Check that you can read the file. If it is damaged, restore it from a backup.",
+    "Die Einstellungen lassen sich nicht laden. Prüfen Sie, ob Sie die Datei lesen können. Falls sie beschädigt ist, stellen Sie sie aus einer Sicherung wieder her.",
+    "No se puede cargar la configuración. Comprueba que tienes acceso al archivo. Si está dañado, restáuralo desde una copia de seguridad.",
+    "Impossible de charger les paramètres. Vérifiez que vous pouvez lire le fichier. S’il est endommagé, restaurez-le à partir d’une sauvegarde.",
+    "Não foi possível carregar as configurações. Verifique se você pode ler o arquivo. Se estiver danificado, restaure-o a partir de um backup.",
+    "无法加载设置。请检查文件的读取权限。如果文件已损坏，请从备份恢复。",
+    "設定を読み込めません。ファイルの読み取り権限を確認してください。ファイルが破損している場合はバックアップから復元してください。"
+  ],
   "В загруженном пакете сервера отсутствуют или не совпадают файлы. Проверьте обновления и скачайте пакет заново.": [
     "The downloaded server package has missing or mismatched files. Check for updates and download it again.",
     "Im heruntergeladenen Serverpaket fehlen Dateien oder sie stimmen nicht überein. Suchen Sie nach Updates und laden Sie das Paket erneut herunter.",
