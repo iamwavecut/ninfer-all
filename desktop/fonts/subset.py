@@ -53,8 +53,10 @@ def main():
     values = json.loads((HERE.parent / "option_values.json").read_text(encoding="utf-8"))
     rows = [*names.values(), *(row for group in values.values() for row in group.values())]
     for style, (column, digest) in SOURCES.items():
-        # The short calendar date in these locales can include year, month and day.
-        text = "中文日本語年月日" + "".join(row[column] for row in labels.values())
+        # A POSIX time can include unit names. Both faces are in the fallback
+        # chain even when the interface language differs from LC_TIME.
+        units = "时分秒" if style == "SC" else "時分秒"
+        text = "中文日本語年月日" + units + "".join(row[column] for row in labels.values())
         text += "".join(row[column + 1] for row in rows if isinstance(row, list))
         points = {ord(c) for c in text if ord(c) >= 0x3000}
         # Profile names and paths can use more characters than the UI labels.

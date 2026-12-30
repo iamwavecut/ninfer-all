@@ -659,8 +659,8 @@ void App::monitorView() {
         for (auto& device : hardware.devices)
             if (device.number() == id) title = device.label();
         pair(CUI_ICON_CPU, title, t("Нагрузка"),
-             gpu.utilization < 0 ? "—" : number(uint64_t(gpu.utilization)) + " %", gpu.utilization,
-             100, "VRAM",
+             gpu.utilization < 0 ? "—" : formats.percent(uint64_t(gpu.utilization)),
+             gpu.utilization, 100, "VRAM",
              gpu.used < 0 || gpu.total <= 0
                  ? "—"
                  : amount(uint64_t(gpu.used)) + " / " + amount(uint64_t(gpu.total)),

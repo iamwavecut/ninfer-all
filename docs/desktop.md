@@ -227,6 +227,12 @@ The launcher saves your selection. A language change keeps your regional
 settings. **Settings** shows a sample number and a short date. The same
 formats apply to counts, file sizes, numeric options and catalog dates.
 
+The status bar and the monitor use the same percent format as download
+progress. The elapsed time uses the local time separators. The hours
+continue past 24. When the number and date regions match, **Settings**
+also shows a sample percentage and duration. Changing the interface
+language leaves the regional formats in effect.
+
 You can enter a whole number without grouping or paste it with the digit
 groups in your regional settings. For a decimal value, use the regional
 decimal separator or a period. A period in a decimal field always means
@@ -257,10 +263,12 @@ and compound options such as `--post-thinking-sampler`.
 
 On Windows the launcher uses the current user's regional settings. On Linux
 it reads the session language preferences and uses the installed locales
-for numbers and dates. You can set `LC_NUMERIC` and `LC_TIME` separately.
+for numbers, dates and time. You can set `LC_NUMERIC` and `LC_TIME` separately.
 `LC_ALL` overrides both. If you see two regions, the first is for numbers
 and the second is for dates. A missing locale uses ungrouped numbers or
-ISO dates. Restart the launcher after changing the session environment.
+ISO dates. On Linux the launcher selects percent spacing and order from
+the numeric locale. It uses a percent sign after the digits for an unknown
+locale. Restart the launcher after changing the session environment.
 
 Use **Restore system appearance** to follow the system theme and accent again.
 Press Escape to close a menu or return from Settings to the previous view.

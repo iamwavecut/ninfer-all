@@ -1372,6 +1372,17 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     require(regional.number(12345678) == "12345,678", "Grouping stop");
     regional.groups.clear();
     require(regional.number(12345678) == "12345678", "Missing grouping rule");
+    require(regional.elapsed(0) == "00:00:00" && regional.elapsed(97564) == "27:06:04",
+            "Elapsed time wrapped at midnight");
+    regional.afterHours   = "時";
+    regional.afterMinutes = "分";
+    regional.afterSeconds = "秒";
+    require(regional.elapsed(34496) == "09時34分56秒", "Lost duration units");
+    regional.percentSuffix = " %";
+    require(regional.percent(85) == "85 %", "Missing percent space");
+    regional.percentPrefix = "%";
+    regional.percentSuffix.clear();
+    require(regional.percent(85) == "%85", "Percent position");
     require(newerRelease("ninfer-serve 2026-12-29.9+build", "2026-12-29.10") &&
                 !newerRelease("ninfer-serve 2026-12-29.11+build", "2026-12-29.9"),
             "Release ordering");
@@ -2975,6 +2986,12 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         app.server.instance() == generation && app.sheet == App::Sheet::Settings,
                     "Regional change lost the draft or override");
             shot("region");
+            // Copy feedback must not cover the update setting when the user
+            // opens preferences before it expires.
+            for (const auto& item : app.scene.items)
+                if (item.text && item.text == app.notice)
+                    require(item.y >= app.bottom || item.x < app.left,
+                            "Status message covered a settings control");
             app.state.language = "system";
             auto preferred     = preferred_language();
             app.locale         = preferred == "ja" ? "fr" : "ja";
@@ -3939,7 +3956,8 @@ int main(int argc, char** argv) {
         auto formats = regionalFormats();
         std::cout << preferred_language() << " " << formats.numbers << " "
                   << formats.number(12345678) << formats.decimal << "90 " << formats.dates << " "
-                  << formats.example << "\n";
+                  << formats.example << " " << formats.percent(85) << " " << formats.elapsed(97564)
+                  << "\n";
         return 0;
     }
     if (argc == 3 && string(argv[1]) == "--model-limits") {
