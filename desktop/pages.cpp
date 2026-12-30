@@ -165,7 +165,7 @@ string App::optionLimits(const Option& o, const RegionalFormats& region, const S
     return text;
 }
 
-void App::editor(const string& key) {
+void App::editor(const string& key, bool customNumber) {
     if (key == "config") return nav(9);
     if (key == "device-profile") {
         diagnosticsTab(Tab::GPU);
@@ -207,6 +207,10 @@ void App::editor(const string& key) {
     if (v.empty() && !base.empty() && info.accepts(key, base) &&
         (o.numeric() == Option::Numeric::Text || draftLaunch().validNumber(o, base, &info)))
         v = base;
+    // A named mode is not a starting number. Do not copy its CLI token
+    // into the field when the user explicitly requests a custom value.
+    if (customNumber && o.numeric() != Option::Numeric::Text && o.choiceTitles.contains(v))
+        v.clear();
     editFormats = formats;
     prompt(
         key, editFormats.display(o, v, true), "Применить значение",
@@ -239,6 +243,7 @@ void App::row(const Option& o, bool first, bool last) {
     }
     auto& values = state.draft.values;
     string k     = o.name;
+    const auto firstTarget = targets.size();
     bool changed = values.contains(k);
     auto& effective = draftSettings();
     auto inherited  = preview.sources.contains(k);
@@ -257,7 +262,23 @@ void App::row(const Option& o, bool first, bool last) {
     bool pinned    = changed && !secret(k) && !previewFailed && preview.baselineKnown &&
                      o.equivalent(value, base);
     bool special   = k == "device" || k == "device-profile" || k == "devices" || k == "copies";
-    const auto x   = right - (special ? std::min(356.f, (right - left) * .45f) + 52 : 254);
+    const bool mixed     = full && o.numeric() != Option::Numeric::Text && !o.choiceTitles.empty();
+    const bool automatic = mixed && o.choiceTitles.contains("auto") && info.accepts(k, "auto");
+    const bool placeholder = automatic && (value == "auto" || value.empty());
+    const auto autoLabel   = automatic ? optionText(o, "auto", formats) : string{};
+    const float autoWidth =
+        automatic ? std::max(58.f, std::ceil(textWidth(autoLabel, 13, true)) + 20) : 0;
+    const auto middle = !mixed        ? string{}
+                        : placeholder ? t("Задать…")
+                                      : optionText(o, value, formats);
+    // Keep the menu arrow aligned. Make room on the left for translated modes
+    // and grouped numbers, without pushing the option name off a small window.
+    const float fieldWidth =
+        special ? std::min(356.f, (right - left) * .45f)
+        : mixed ? std::clamp(autoWidth + std::ceil(textWidth(middle, 13, true)) + 52, 202.f, 300.f)
+                : 202.f;
+    const float end = right - 52;
+    const float x   = end - fieldWidth;
     const auto mid = y + height / 2;
     bool over      = mx >= left && mx < right && my >= y && my < y + height && modal.empty() &&
                      menuItems.empty();
@@ -295,6 +316,10 @@ void App::row(const Option& o, bool first, bool last) {
         original = issueText(*issue);
         pinned   = false;
     }
+    const bool knownSwitch =
+        o.binary() && (base == "on" || base == "off") && (value == "on" || value == "off");
+    const bool editLabel =
+        special || (!o.binary() && !o.fixedChoices() && o.kind != "flag" && !disabled);
     if (full) {
         float shift = pinned ? 116 : 0;
         if (pinned) {
@@ -307,18 +332,6 @@ void App::row(const Option& o, bool first, bool last) {
             original = t("Параметр несовместим с моделью.");
         scene.text(left + 17 + shift, y + 51, x - left - 24 - shift,
                    fit(original, x - left - 26 - shift, 12), problem ? p.warning : p.muted, 12);
-        if (o.kind != "flag" && !disabled) hit(left, y, x - left, height, [this, k] { editor(k); });
-        // Keep the flag available even when the value has no editor.
-        const string flag     = "--" + k;
-        const float flagWidth = textWidth(flag, 12);
-        const float span      = std::min(room, flagWidth + 24);
-        const bool point      = over && hover(left + 10, y + 28, span + 8, 21);
-        const bool showInfo   = over || int(targets.size()) == focus;
-        const auto ink        = point || int(targets.size()) == focus ? p.link : p.muted;
-        scene.text(left + 17, y + 32, room, flag, ink, 12);
-        if (showInfo && flagWidth + 24 <= room)
-            scene.icon(left + 17 + span - 18, y + 32, CUI_ICON_INFO, ink, 13);
-        hit(left + 10, y + 28, span + 8, 21, [this, k] { openReference(k); }, "reference-" + k);
     } else {
         string desc = o.hint.at(language);
         if (k == "max-context") desc = optionLimits(o, formats);
@@ -339,9 +352,8 @@ void App::row(const Option& o, bool first, bool last) {
         if (showDefault)
             scene.endText(x - 18 - hintWidth, x - 18, mid - 8, fit(original, hintWidth - 1, 12),
                           p.muted, 12);
-
-        if (o.kind != "flag" && !disabled) hit(left, y, x - left, height, [this, k] { editor(k); });
     }
+    if (editLabel) hit(left, y, x - left, height, [this, k] { editor(k, true); }, "edit-" + k);
     if (k == "config") {
         glyphButton(x, mid - 17, 202, CUI_ICON_LAYERS,
                     t("Файлы настроек") + " · " + number(split(get(values, k), '\n').size()),
@@ -350,13 +362,12 @@ void App::row(const Option& o, bool first, bool last) {
         gpuSetting(k, mid);
     else if (disabled)
         scene.endText(right - 248, right - 54, mid - 8, t("Недоступно"), p.muted, 13);
-    else if (o.binary() && (value == "on" || value == "off")) {
+    else if (knownSwitch) {
         bool on     = value == "on";
         auto change = [this, k, on] { state.draft.values[k] = on ? "off" : "on"; };
-        toggle(right - 94, mid - 12, on, change);
+        toggle(right - 94, mid - 12, on, change, k);
         scene.endText(right - 186, right - 106, mid - 8, t(on ? "Вкл." : "Выкл."),
                       on ? p.link : p.muted, 13);
-        hit(right - 186, mid - 18, 90, 36, change);
     } else if (o.kind == "flag") {
         Action toggleFlag = [this, k, changed] {
             auto& args = state.draft.values;
@@ -381,51 +392,70 @@ void App::row(const Option& o, bool first, bool last) {
                            : k == "memory-plan"  ? t("Только расчёт")
                                                  : "--" + k;
         scene.text(x + 29, mid - 8, 173, label, p.text, 13);
-        hit(x, mid - 20, 202, 40, toggleFlag, k);
+        hit(left, y + 2, right - left - 50, height - 4, toggleFlag, k);
     } else if (o.kind == "auto|on|off" || o.binary()) {
+        // An unknown default is not an explicit auto option. Both alternatives
+        // stay available after the user picks one, until the source changes.
+        const bool three    = !o.binary();
+        const bool selected = o.choiceTitles.contains(value);
+        const auto firstWidth =
+            three ? std::max(64.f, textWidth(pretty("auto"), 13, true) + 18) : 0;
+        const auto sideWidth = (194 - (three ? firstWidth + 2 : 0)) / 2;
         float bx = x + 3;
         scene.box(x, mid - 18, 202, 36, p.well, 7);
         for (string v : {"auto", "on", "off"}) {
-            bool automatic = o.binary() && v == "auto";
+            if (!three && v == "auto") continue;
+            const float width = v == "auto" ? firstWidth : sideWidth;
+            const auto before = targets.size();
             segment(
-                bx, mid - 15, 64, automatic ? t("Авто") : pretty(v),
-                [this, k, v, automatic] {
-                    if (automatic)
-                        state.draft.values.erase(k);
-                    else
-                        state.draft.values[k] = v;
-                },
-                automatic ? value.empty() : value == v);
-            bx += 66;
+                bx, mid - 15, width, pretty(v), [this, k, v] { state.draft.values[k] = v; },
+                value == v);
+            if (targets.size() != before) {
+                auto& item     = targets.back();
+                item.id        = k + "=" + v;
+                item.modeGroup = k;
+                item.tabStop   = selected ? value == v : v == (three ? "auto" : "on");
+            }
+            bx += width + 2;
         }
     } else {
         auto limits = optionLimits(o, formats);
-        bool hint = !limits.empty() && textWidth(limits, 11) <= 202;
+        bool hint   = !limits.empty() && textWidth(limits, 11) <= fieldWidth;
         float fy  = mid - (hint && full ? 25 : 17);
-        const bool automatic = full && o.kind.find("auto") != string::npos &&
-                               o.numeric() != Option::Numeric::Text && info.accepts(k, "auto");
-
-        scene.box(x, fy, 202, 34, p.well, 6);
+        scene.box(x, fy, fieldWidth, 34, p.well, 6);
+        const float arrow = end - 34;
+        const float textX = x + autoWidth + 11;
         if (automatic) {
-            scene.box(x, fy, 60, 34, value == "auto" ? p.accent : p.tint, 5);
-            scene.text(x + 10, fy + 8, 47, t("Авто"), value == "auto" ? p.onAccent : p.link, 13,
-                       true);
-            hit(x, fy, 60, 34, [this, k] { state.draft.values[k] = "auto"; });
+            scene.box(x, fy, autoWidth, 34, value == "auto" ? p.accent : p.tint, 5);
+            scene.text(x + 10, fy + 9, autoWidth - 18, autoLabel,
+                       value == "auto" ? p.onAccent : p.link, 13, true);
+            hit(
+                x, fy, autoWidth, 34, [this, k] { state.draft.values[k] = "auto"; },
+                "automatic-" + k);
         }
-        auto offset = automatic ? 70 : 11;
-        auto shown  = value == "auto" && automatic ? t("Своё значение…") : pretty(value);
-        scene.text(x + offset, fy + 9, 176 - offset, fit(shown, 173 - offset, 13, true),
-                   value == "auto" && automatic ? p.muted : p.text, 13, true);
+        if (mixed) {
+            // Keep the menu for presets, a second named mode and reset. The
+            // middle field always opens the number editor in one click.
+            hit(
+                x + autoWidth, fy, arrow - x - autoWidth, 34, [this, k] { editor(k, true); },
+                "custom-" + k);
+            scene.box(arrow, fy + 6, 1, 22, p.edge);
+        }
+        const float space = (mixed ? arrow - 6 : end - 29) - textX;
+        scene.text(textX, fy + 9, space + 2, fit(mixed ? middle : pretty(value), space, 13, true),
+                   placeholder ? p.muted : p.text, 13, true);
         if (o.kind.find('|') != string::npos || k == "max-context" || k == "draft-tokens" ||
             k == "port" || k == "host")
-            scene.icon(x + 180, fy + 10, CUI_ICON_CHEVRON_DOWN, p.muted, 13);
+            scene.icon(arrow + 12, fy + 10, CUI_ICON_CHEVRON_DOWN, p.muted, 13);
         if (hint && full)
-            scene.endText(x, x + 202, fy + 38, limits, p.muted, 11);
+            scene.endText(x, end, fy + 38, limits, p.muted, 11);
         else if (hint && k != "max-context")
             scene.endText(x + 85, x + 166, fy + 10, limits, p.muted, 11);
+        // The title of a fixed choice opens the translated menu as well.
+        const float start = o.fixedChoices() ? left : mixed ? arrow : x;
         hit(
-            x + (automatic ? 61 : 0), fy, automatic ? 141 : 202, 34,
-            [this, k, x, fy, value] {
+            start, o.fixedChoices() ? y + 2 : fy, end - start, o.fixedChoices() ? height - 4 : 34,
+            [this, k, end, fy, value] {
                 editor(k);
                 if (k == "config" || choices.empty()) return;
                 auto& option = catalog.options.at(k);
@@ -447,10 +477,10 @@ void App::row(const Option& o, bool first, bool last) {
                 field.reset();
                 SDL_StopTextInput(window);
                 menu(
-                    x - 12, fy + 39, 218, items,
+                    end - 214, fy + 39, 218, items,
                     [this, k, raw = choices, custom](int i) {
                         if (custom && size_t(i) == raw.size()) {
-                            editor(k);
+                            editor(k, true);
                             return;
                         }
                         auto next = state.draft;
@@ -465,10 +495,24 @@ void App::row(const Option& o, bool first, bool last) {
             },
             k);
     }
+    if (full) {
+        // Register help last so it takes precedence over the clickable label.
+        const string flag     = "--" + k;
+        const float flagWidth = textWidth(flag, 12);
+        const float span      = std::min(room, flagWidth + 24);
+        const bool point      = over && hover(left + 10, y + 28, span + 8, 21);
+        const bool showInfo   = over || int(targets.size()) == focus;
+        const auto ink        = point || int(targets.size()) == focus ? p.link : p.muted;
+        scene.text(left + 17, y + 32, room, flag, ink, 12);
+        if (showInfo && flagWidth + 24 <= room)
+            scene.icon(left + 17 + span - 18, y + 32, CUI_ICON_INFO, ink, 13);
+        hit(left + 10, y + 28, span + 8, 21, [this, k] { openReference(k); }, "reference-" + k);
+    }
     if (changed) {
         scene.icon(right - 34, mid - 8, CUI_ICON_ROTATE_CCW, p.link, 16);
-        hit(right - 47, mid - 20, 44, 40, [this, k] { state.draft.values.erase(k); });
+        hit(right - 47, mid - 20, 44, 40, [this, k] { state.draft.values.erase(k); }, "reset-" + k);
     }
+    for (size_t i = firstTarget; i < targets.size(); ++i) targets[i].option = true;
     y += height + 1;
 }
 
@@ -1261,6 +1305,11 @@ void App::dock() {
 void App::render(float width, float height, const Display* display) {
     w = width;
     h = height;
+    // A new override can insert a reset action before the focused control,
+    // or remove that row from Changes. Never move Space to another setting.
+    string keepFocus;
+    if (focus >= 0 && focus < int(targets.size()) && targets[focus].option)
+        keepFocus = targets[focus].id;
     targets.clear();
     scene  = {};
     scene.japanese = interfaceLanguage() == "ja";
@@ -1436,13 +1485,19 @@ void App::render(float width, float height, const Display* display) {
             panel();
     }
     destination = std::clamp(destination, 0.f, max_scroll);
-    if (scroll > max_scroll + .1f) {
-        scroll = max_scroll;
-        render(width, height, display);
-        return;
-    }
+    bool redraw = scroll > max_scroll + .1f;
+    if (redraw) scroll = max_scroll;
     if (!modal.empty() && sheet != Sheet::Reference) dialog(display);
     if (!menuItems.empty()) popup();
+    if (!keepFocus.empty() && focus >= 0 &&
+        (focus >= int(targets.size()) || targets[focus].id != keepFocus)) {
+        const auto item = std::find_if(targets.begin(), targets.end(), [&](const Target& t) {
+            return t.option && t.id == keepFocus;
+        });
+        focus           = item == targets.end() ? -1 : int(item - targets.begin());
+        redraw          = true;
+    }
+    if (redraw) return render(width, height, display);
     dirty = false;
 }
 } // namespace desktop
