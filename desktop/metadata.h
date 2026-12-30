@@ -1,5 +1,6 @@
 #pragma once
 #include "process.h"
+#include <ctime>
 #include <functional>
 
 namespace desktop {
@@ -14,6 +15,9 @@ struct Metadata {
     std::optional<Catalog> catalog;
     std::optional<Json> server, desktop;
     std::vector<MetadataIssue> errors;
+    // Unix seconds of the last successful online check for each returned manifest.
+    // Zero means the local copy has no known check time.
+    std::time_t catalogChecked = 0, serverChecked = 0, desktopChecked = 0;
     bool unchanged = false;
 };
 

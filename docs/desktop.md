@@ -402,13 +402,22 @@ For models with the same date, the last entry in the publication list appears fi
 ## Catalog and release checks
 
 The launcher checks the [project index](https://ninfer-all.selit.ski/v1/updates.json)
-in the background at startup. **Manual only** disables scheduled release
+in the background at startup and every 24 hours. **Manual only** disables scheduled release
 checks. The catalog check still runs at startup. The launcher sends no list
 of installed models. It verifies each manifest against the SHA-256 in the index.
 If a request fails, the launcher keeps the last verified copy.
 The application includes a catalog for first use offline.
 
-**Updates** shows the catalog size and the first 12 digits of its SHA-256.
+**Updates** shows the last successful check for the server, launcher and
+catalog in your local date and time format. **Checked** means the service
+confirmed the data during this session. **Cached** shows the time of the
+previous check if available. If a check fails, the time stays the same.
+With **Manual only**, the startup check updates only the catalog time.
+
+**Built-in catalog** identifies the copy that ships with the launcher.
+The catalog row shows the model count and the first 12 digits of its SHA-256.
+In **Model catalog**, open the **Updates** tab to see which catalog the
+launcher used to compare your files.
 Select **Refresh catalog** to request a fresh index and download the catalog
 again, even if the digest matches. This also checks the server and launcher
 versions. The launcher checks each channel separately.

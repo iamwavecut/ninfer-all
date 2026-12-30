@@ -319,7 +319,28 @@ void App::check(bool force) {
     dirty = true;
 }
 
+string App::checkLabel(const LastCheck& last, bool builtIn) const {
+    if (last.source == LastCheck::Missing)
+        return t(builtIn ? "Встроенный каталог" : "Ещё не проверяли");
+    auto label = t(last.source == LastCheck::Online ? "Проверено" : "Из кэша");
+    return last.date.empty() ? label : label + " · " + last.date;
+}
+
 void App::useMetadata(Metadata data, bool startup) {
+    // A catalog-only check leaves the release history alone. A failed channel
+    // keeps its previous result but no longer vouches for the current version.
+    auto update = [&](LastCheck& last, const char* channel, bool received, std::time_t when) {
+        if (received)
+            last = {startup ? LastCheck::Cached : LastCheck::Online, when, regionalTimestamp(when)};
+        else if (last.source == LastCheck::Online &&
+                 std::any_of(data.errors.begin(), data.errors.end(), [&](const auto& issue) {
+                     return issue.channel.empty() || issue.channel == channel;
+                 }))
+            last.source = LastCheck::Cached;
+    };
+    update(catalogCheck, "catalog", data.catalog.has_value(), data.catalogChecked);
+    update(serverCheck, "server", data.server.has_value(), data.serverChecked);
+    update(desktopCheck, "desktop", data.desktop.has_value(), data.desktopChecked);
     if (data.server && !platformName(launcher.build.target).empty()) {
         try {
             release = std::make_shared<ServerPackage>(
@@ -398,6 +419,8 @@ void App::tick() {
 #ifdef _WIN32
         // SDL does not forward the Windows regional settings notification.
         refreshLocale();
+#else
+        if (page == 3 || (page == 2 && catalogTab == 3)) refreshCheckTimes();
 #endif
         if (a != system) {
             system = a;
@@ -457,8 +480,9 @@ void App::tick() {
         try {
             useMetadata(checking.get());
         } catch (const std::exception& e) {
-            metadataIssues = {{"", TransferError::capture(e, TransferError::Metadata)}};
-            if (manualCheck && page != 3) showError(t("Ошибка проверки") + "\n" + checkDetails());
+            Metadata failed;
+            failed.errors = {{"", TransferError::capture(e, TransferError::Metadata)}};
+            useMetadata(std::move(failed));
         }
         dirty = true;
     }
@@ -950,6 +974,31 @@ void App::activate(const fs::path& from, const fs::path& to, const Profile& resu
     toast(t("Папка сервера") + " · " + utf8(to));
 }
 
+namespace {
+// Keep the check time in the title row when it fits. On narrow windows a
+// translated status can take its own line without shortening the timestamp.
+struct CheckTitle {
+    string title, label;
+    float width, size, column;
+    float extra = !label.empty() && textWidth(title, size, true) + 22 + textWidth(label, 12) >
+                                        std::min(width, column)
+                      ? 20.f
+                      : 0.f;
+
+    void draw(App& app, float x, float y) const {
+        app.scene.text(x, y, width, fit(title, width, size, true), app.p.text, size, true);
+        if (extra)
+            app.scene.text(x, y + 21, width, label, app.p.muted, 12);
+        else if (!label.empty())
+            app.scene.endText(x, x + std::min(width, column), y + size - 12, label, app.p.muted,
+                              12);
+    }
+};
+
+// Reserve the same trailing column even when a row has no button.
+constexpr float checkActionWidth = 280;
+} // namespace
+
 void App::launcherPanel() {
     const auto& build      = launcher.build;
     const auto offer       = launcher.offer(desktopRelease);
@@ -985,26 +1034,27 @@ void App::launcherPanel() {
         }
     } else if (!build.enabled())
         detail = t("Локальная сборка");
-    else if (desktopRelease.is_object())
-        detail = t("Нет обновлений");
+    else if (desktopCheck.source == LastCheck::Online && !checking.valid())
+        detail = t(desktopRelease.is_object() ? "Нет обновлений" : "Выпусков пока нет");
 
-    if (visible(68)) {
-        const auto bw   = action.empty()
-                              ? 0.f
-                              : std::clamp(textWidth(action, 13, true) + 36, 120.f, width * .42f);
-        const auto room = width - bw - 90;
-        scene.box(left, y, width, 67, p.panel, 7);
-        scene.icon(left + 17, y + 23, ready.empty() ? CUI_ICON_MONITOR : CUI_ICON_CIRCLE_CHECK,
+    const auto bw =
+        action.empty() ? 0.f : std::clamp(textWidth(action, 13, true) + 36, 120.f, width * .42f);
+    const auto room = width - bw - (action.empty() ? 68 : 90);
+    CheckTitle name{title, checkLabel(desktopCheck), room, 14, width - checkActionWidth - 50};
+    const auto extra = name.extra;
+    if (visible(68 + extra)) {
+        scene.box(left, y, width, 67 + extra, p.panel, 7);
+        scene.icon(left + 17, y + 23 + extra / 2,
+                   ready.empty() ? CUI_ICON_MONITOR : CUI_ICON_CIRCLE_CHECK,
                    ready.empty() ? p.link : p.green, 19);
-        scene.text(left + 50, y + (detail.empty() ? 24 : 12), room, fit(title, room, 14, true),
-                   p.text, 14, true);
-        scene.text(left + 50, y + 37, room, fit(detail, room, 13), p.muted, 13);
-        if (click) button(right - bw - 15, y + 16, bw, action, std::move(click));
+        name.draw(*this, left + 50, y + (detail.empty() ? 24 : 12));
+        scene.text(left + 50, y + 37 + extra, room, fit(detail, room, 13), p.muted, 13);
+        if (click) button(right - bw - 15, y + 16 + extra / 2, bw, action, std::move(click));
         if (downloading && frame.size) {
-            scene.box(left + 5, y + 64, (width - 10) * frame.fraction(), 3, p.accent, 1);
+            scene.box(left + 5, y + 64 + extra, (width - 10) * frame.fraction(), 3, p.accent, 1);
         }
     }
-    y += 68;
+    y += 68 + extra;
     if (launcher.failure && supported && !downloading) {
         const auto lines = wrapText(failureText(*launcher.failure), width - 52, 13, false);
         const float h    = 16 + lines.size() * 19;
@@ -1072,24 +1122,30 @@ void App::manage() {
     const bool offerDownload = !tag.empty() && (version.empty() || releaseTag(version).empty() ||
                                                 newerRelease(version, tag));
     const auto action        = !offerDownload ? t("Проверить обновления") : label;
-    if (visible(84)) {
-        const auto bw = std::clamp(textWidth(action, 13, true) + 60, 184.f, width * .45f);
-        scene.box(left, y, width, 84, p.panel, 9);
-        scene.box(left + 18, y + 20, 44, 44, p.tint, 10);
-        scene.icon(left + 29, y + 31, CUI_ICON_SERVER, p.link, 22);
-        scene.text(left + 78, y + 19, width - bw - 116,
-                   version.empty() ? t("Сервер не настроен") : version, p.text, 16, true);
-        auto systemName = platformName(launcher.build.target);
-        auto detail = systemName.empty() ? t("Пакеты сервера доступны для Windows x64 и Linux x64.")
-                                         : systemName + "   ·   CUDA 12.9 / 13.4";
-        if (release) detail += "   ·   " + tag + "   ·   " + amount(release->bytes);
-        scene.text(left + 78, y + 47, width - bw - 116, fit(detail, width - bw - 116, 13), p.muted,
-                   13);
+    const auto bw            = std::clamp(textWidth(action, 13, true) + 60, 184.f, width * .45f);
+    CheckTitle name{version.empty() ? t("Сервер не настроен") : version, checkLabel(serverCheck),
+                    width - bw - 116, 16, width - checkActionWidth - 78};
+    const auto systemName = platformName(launcher.build.target);
+    auto detail = systemName.empty() ? t("Пакеты сервера доступны для Windows x64 и Linux x64.")
+                                     : systemName + "   ·   CUDA 12.9 / 13.4";
+    if (release) detail += "   ·   " + tag + "   ·   " + amount(release->bytes);
+    auto lines = textWidth(detail, 13) <= name.width ? Strings{detail}
+                                                     : wrapText(detail, name.width, 13, false);
+    const auto extra = name.extra + 20.f * (lines.size() - 1);
+    if (visible(84 + extra)) {
+        scene.box(left, y, width, 84 + extra, p.panel, 9);
+        scene.box(left + 18, y + 20 + extra / 2, 44, 44, p.tint, 10);
+        scene.icon(left + 29, y + 31 + extra / 2, CUI_ICON_SERVER, p.link, 22);
+        name.draw(*this, left + 78, y + 19);
+        for (size_t i = 0; i < lines.size(); ++i)
+            scene.text(left + 78, y + 47 + name.extra + 20 * i, name.width, std::move(lines[i]),
+                       p.muted, 13);
         if (checking.valid()) {
-            scene.endText(right - bw - 18, right - 18, y + 33, t("Проверка версий") + "…", p.link);
+            scene.endText(right - bw - 18, right - 18, y + 33 + extra / 2,
+                          t("Проверка версий") + "…", p.link);
         } else if (offerDownload || metadataIssues.empty()) {
             glyphButton(
-                right - bw - 18, y + 25, bw,
+                right - bw - 18, y + 25 + extra / 2, bw,
                 !offerDownload ? CUI_ICON_REFRESH_CW : CUI_ICON_DOWNLOAD, action,
                 [this, label, offerDownload] {
                     if (!offerDownload) {
@@ -1108,21 +1164,24 @@ void App::manage() {
             targets.back().id = offerDownload ? "review-package" : "check-server";
         }
     }
-    y += 96;
-    auto location = [&](const char* glyph, string title, string detail, string action,
-                        Action click) {
-        if (visible(62)) {
-            const bool over = hover(left, y, width, 62);
-            scene.box(left, y, width, 61, over ? p.tint : p.panel, 6);
-            scene.icon(left + 18, y + 22, glyph, p.link, 17);
-            scene.text(left + 50, y + (detail.empty() ? 22 : 10), width - 312, title, p.text, 14,
-                       true);
-            scene.text(left + 50, y + 33, width - 312, detail, p.muted, 13);
-            scene.endText(right - 248, right - 46, y + 22, action, p.link, 13, true);
-            scene.icon(right - 32, y + 23, CUI_ICON_CHEVRON_RIGHT, p.link, 15);
-            hit(left, y, width, 61, std::move(click));
+    y += 96 + extra;
+    auto location = [&](const char* glyph, string title, string detail, string action, Action click,
+                        string label = {}) {
+        const auto buttonWidth = textWidth(action, 13, true) + 20;
+        CheckTitle row{title, label, width - buttonWidth - 100, 14, width - checkActionWidth - 50};
+        const auto h = 62 + row.extra;
+        if (visible(h)) {
+            const bool over = hover(left, y, width, h);
+            scene.box(left, y, width, h - 1, over ? p.tint : p.panel, 6);
+            scene.icon(left + 18, y + h / 2 - 9, glyph, p.link, 17);
+            row.draw(*this, left + 50, y + (detail.empty() ? 22 : 10));
+            scene.text(left + 50, y + h - 29, row.width, fit(detail, row.width, 13), p.muted, 13);
+            scene.endText(right - 46 - buttonWidth, right - 46, y + h / 2 - 9, action, p.link, 13,
+                          true);
+            scene.icon(right - 32, y + h / 2 - 8, CUI_ICON_CHEVRON_RIGHT, p.link, 15);
+            hit(left, y, width, h - 1, std::move(click));
         }
-        y += 62;
+        y += h;
     };
     location(CUI_ICON_FOLDER_OPEN, t("Папка сервера"), utf8(state.server),
              t("Подключить из папки…"), [this] { choose(1); });
@@ -1130,8 +1189,10 @@ void App::manage() {
     launcherPanel();
     auto stamp = t("Модели") + " · " + number(catalog.newest.size()) + "   ·   SHA-256 " +
                  catalog.catalogDigest.substr(0, 12);
-    location(CUI_ICON_PACKAGE, t("Каталог моделей"), stamp,
-             t(checking.valid() ? "Проверка версий" : "Обновить каталог"), [this] { check(); });
+    location(
+        CUI_ICON_PACKAGE, t("Каталог моделей"), stamp,
+        t(checking.valid() ? "Проверка версий" : "Обновить каталог"), [this] { check(); },
+        checkLabel(catalogCheck, true));
     location(CUI_ICON_CLOCK, t("Проверка обновлений сервера и лаунчера"),
              t(state.daily ? "Раз в сутки" : "Только вручную"), t("Настройки"), [this] { nav(6); });
     if (metadataIssues.empty() && offerDownload && !checking.valid() && visible(48))

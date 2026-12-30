@@ -101,6 +101,13 @@ Metadata readMetadata(const fs::path& root, MetadataGet get, bool force, bool re
             return result;
         }
     }
+    // Time is independent of the file's modification date. A 304 must not
+    // rewrite the manifests. Bind each timestamp to its validated descriptor
+    // so a crash between writes cannot date a different release or catalog.
+    const auto historyFile = root / "checks.json";
+    auto history           = read(historyFile);
+    if (!history.is_object()) history = Json::object();
+    bool changed = false;
     for (const string channel : {"catalog", "server", "desktop"}) {
         if (channel != "catalog" && !releases) continue;
         try {
@@ -108,11 +115,31 @@ Metadata readMetadata(const fs::path& root, MetadataGet get, bool force, bool re
             auto cached = read(file);
             if (!get && cached.is_null()) continue;
             Json item = get ? updates.at(channel) : cached.at("entry");
+            auto record = [&](std::time_t& checked, bool replace, const string& body) {
+                const auto now = std::time(nullptr);
+                if (!get) {
+                    const auto previous = history.find(channel);
+                    if (previous != history.end() && previous->contains("entry") &&
+                        previous->at("entry") == item && previous->contains("checked") &&
+                        previous->at("checked").is_number_unsigned()) {
+                        auto value = previous->at("checked").get<uint64_t>();
+                        if (now > 0 && value <= uint64_t(now)) checked = std::time_t(value);
+                    }
+                    return;
+                }
+                checked = now > 0 ? now : 0;
+                if (replace) {
+                    Json envelope = {{"entry", item}};
+                    if (!item.is_null()) envelope["body"] = body;
+                    save(file, envelope.dump());
+                }
+                history[channel] = {{"entry", item}, {"checked", checked}};
+                changed          = true;
+            };
             if (channel == "desktop" && item.is_null()) {
-                if (get && (!cached.is_object() || !cached.contains("entry") ||
-                            !cached.at("entry").is_null()))
-                    save(file, Json{{"entry", nullptr}}.dump());
                 result.desktop = Json(nullptr);
+                record(result.desktopChecked,
+                       !cached.contains("entry") || !cached.at("entry").is_null(), {});
                 continue;
             }
             auto digest = descriptor(channel, item);
@@ -123,7 +150,7 @@ Metadata readMetadata(const fs::path& root, MetadataGet get, bool force, bool re
                 auto& text = cached.at("body").get_ref<const string&>();
                 if (text.find('\0') == string::npos && digestText(text) == digest) body = text;
             }
-            bool downloaded = body.empty();
+            const bool downloaded = body.empty();
             if (downloaded) {
                 require(bool(get), "Corrupt cached manifest");
                 body = get(origin + item.at("manifest").get<string>(), {}).body;
@@ -135,14 +162,21 @@ Metadata readMetadata(const fs::path& root, MetadataGet get, bool force, bool re
                 next.setModels(Json::parse(body));
                 next.catalogDigest = digest;
                 result.catalog     = std::move(next);
+                record(result.catalogChecked, downloaded, body);
             } else {
                 auto data = release(channel, item, body);
                 (channel == "server" ? result.server : result.desktop) = std::move(data);
+                record(channel == "server" ? result.serverChecked : result.desktopChecked,
+                       downloaded, body);
             }
-            if (downloaded) save(file, Json{{"entry", item}, {"body", body}}.dump());
         } catch (const std::exception& e) {
             result.errors.push_back({channel, TransferError::capture(e, TransferError::Metadata)});
         }
+    }
+    if (changed) {
+        try {
+            save(historyFile, history.dump());
+        } catch (const TransferError& e) { result.errors.push_back({"", e}); }
     }
     return result;
 }

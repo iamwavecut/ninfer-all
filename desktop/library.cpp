@@ -385,7 +385,20 @@ void App::catalogView() {
         std::stable_sort(rows.begin(), rows.end(),
                          [&](auto* a, auto* b) { return rank.at(family(a)) < rank.at(family(b)); });
     }
-    if (rows.empty()) heading(catalogTab == 3 ? "Нет обновлений" : "Модели не найдены");
+    if (catalogTab == 3) {
+        if (visible(28))
+            scene.text(left, y + 3, span,
+                       t("Каталог моделей") + " · " +
+                           (checking.valid() ? t("Проверка версий") + "…"
+                                             : checkLabel(catalogCheck, true)),
+                       p.muted, 13);
+        y += 28;
+    }
+    if (rows.empty() && (catalogTab != 3 || !checking.valid()))
+        heading(catalogTab != 3 || !query.empty() ? "Модели не найдены"
+                : catalogCheck.source == LastCheck::Online
+                    ? "Нет обновлений"
+                    : "В этом каталоге обновлений не найдено");
     std::optional<string> previous;
     for (auto* ptr : rows) {
         if (grouped) {
