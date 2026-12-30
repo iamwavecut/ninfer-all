@@ -12,9 +12,11 @@ A value of zero keeps that cache on the GPU.
 
 Select `--use-original-prefix-caching` for the [checkpoint catalog](https://iamwavecut.github.io/ninfer-all/docs/maintainer/resource-scheduling-and-context-cache.html).
 Options specific to the catalog, including `--disk-kv-path` and `--slot-save-path`, also select it.
-The server uses the catalog for several devices unless you select `--use-alt-prefix-caching`.
-The hybrid cache supports pipeline stages and tensor parallelism. It cannot load direct grafts or
-save individual slots. Its `--prefix-cache-file` saves the host tier when the server stops.
+The hybrid cache is the default for pipeline stages and tensor parallelism too. It shares the
+immutable part of a direct graft and keeps the last partial page private. Use `--prefix-cache-file`
+to save the host tier at shutdown. Individual slot files still require the catalog.
+With several devices, `--kv-capacity auto` can use more VRAM than a single context window.
+Set `--kv-capacity` to a token count to limit the pool.
 For other model families, see [whole-sequence reuse](#context-cache-of-the-other-families).
 Check [cache flags](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#prefix-caching) before combining policies.
 

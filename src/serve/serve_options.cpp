@@ -457,11 +457,10 @@ std::string serve_usage_text(const char* argv0) {
            std::string(product::kLoopDepthHelp) +
            "\n"
            "CONTEXT CACHE\n"
-           "  The hybrid prefix cache is the default. Pipeline --devices\n"
-           "  and each checkpoint catalog option below (state slots, host KV,\n"
-           "  catalogs, anchors, prefix grid, session keys, cache policies, disk tier, slot\n"
-           "  files) select the checkpoint catalog instead; --use-alt-prefix-caching keeps\n"
-           "  the hybrid cache over several --devices.\n"
+           "  The hybrid prefix cache is the default on one or more devices.\n"
+           "  Catalog options (state slots, host KV, catalogs, anchors, prefix grid,\n"
+           "  session keys, cache policies, disk tier and slot files) select the\n"
+           "  checkpoint catalog.\n"
            "  --no-prefix-reuse             disable compatible-prefix caching (on by\n"
            "                                default); excludes the options below\n"
            "  --device-state-slots N        checkpoint states on the device beyond the\n"
@@ -2275,14 +2274,8 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             "--use-original-prefix-caching and --use-alt-prefix-caching select different prefix "
             "caching systems");
     }
-    // The hybrid prefix cache is the default. What only the checkpoint catalog serves selects the
-    // catalog instead when given its options or several devices.
-    // A named --use-alt-prefix-caching keeps the hybrid cache, also over several devices, and
-    // rejects the others below.
-    const char* catalog_option = legacy_cache_flag;
-    if (catalog_option == nullptr && options.devices.size() > 1) { catalog_option = "--devices"; }
     options.context_cache.mode =
-        hybrid_cache_selected || (!original_cache_selected && catalog_option == nullptr)
+        hybrid_cache_selected || (!original_cache_selected && legacy_cache_flag == nullptr)
             ? ContextCacheMode::Hybrid
             : ContextCacheMode::Legacy;
     if (!kv_capacity_explicit) {
@@ -2320,11 +2313,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         // once it knows the artifact's.
         options.hybrid_cache_flag  = hybrid_option_flag;
         options.catalog_cache_flag =
-            original_cache_selected ? "--use-original-prefix-caching" : catalog_option;
+            original_cache_selected ? "--use-original-prefix-caching" : legacy_cache_flag;
     } else if (hybrid_option_flag != nullptr) {
         throw std::invalid_argument(
             std::string(hybrid_option_flag) + " configures the hybrid prefix cache, and " +
-            (original_cache_selected ? "--use-original-prefix-caching" : catalog_option) +
+            (original_cache_selected ? "--use-original-prefix-caching" : legacy_cache_flag) +
             " selects the checkpoint catalog");
     }
     if (std::filesystem::path& file = options.context_cache.hybrid.persistent_file;

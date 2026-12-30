@@ -20,7 +20,7 @@ The original qualification used one RTX 5090 (`sm_120a`), Qwen3.5 dense and MoE 
 BF16, INT8-G64, FP8-E4M3FN-row256, NVFP4-G16 and K8V4 caches, with no draft, MTP, DFlash or DFlash2.
 
 The mode also runs over pipeline stages and tensor parallelism (`--devices` with more than one
-entry), where `ninfer-serve` selects it only when `--use-alt-prefix-caching` is named. Its state
+entry), where `ninfer-serve` also selects it by default. Its state
 images are sharded over the ranks like the live state, and its copies run on every rank's stream.
 The checkpoint catalog's own policies are rejected with it (
 `--auto-prefix-grid`, `--context-cache-policy`, `--release-diverged-checkpoints`,
@@ -35,9 +35,8 @@ Coexistence rules:
   `--use-original-prefix-caching` is given or an option only the catalog serves selects the
   catalog: its capacities (`--device-state-slots`, `--host-state-slots`, `--host-kv-mib`,
   `--max-private-continuations`, `--max-shared-prefixes`, `--max-long-anchors-per-continuation`),
-  anchors and policies, the disk tier, slot files or several `--devices`. With `--use-alt-prefix-caching` named, several `--devices` keep Hybrid and the other
-  options are rejected instead; Hybrid-only
-  options are rejected with the catalog. `--host-cache-mib` applies to both modes (in Hybrid mode
+  anchors and policies, the disk tier or slot files. An explicit `--use-alt-prefix-caching`
+  rejects catalog options. The catalog rejects Hybrid-only options. `--host-cache-mib` applies to both modes (in Hybrid mode
   it sizes the Host slab pool). Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2,
   Mistral 5 Nano, Muse Glimmer and Qwen3.8-Flash-Next run context caches of their own, and their Engine reports the Legacy mode.
 - A direct graft reserves a state image and a prefix slot outside the snapshot budget.
