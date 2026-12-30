@@ -327,11 +327,7 @@ void App::chosen(int kind, const string& value) {
     if (kind == 2) {
         Profile imported;
         imported.import(catalog, path(value));
-        auto choice = draftChoice();
-        if (choice == DraftChoice::Cancel) return;
-        if (choice == DraftChoice::Save) state.store(state.active);
-        state.forgetReset();
-        state.draft = std::move(imported);
+        reviewImport(path(value), std::move(imported));
     }
     if (kind == 3) state.draft.export_to(catalog, path(value));
     if ((kind == 4 || kind == 5) && !modal.empty()) field.reset(value);
@@ -612,6 +608,7 @@ void App::openReference(const string& key) {
 void App::openSheet(Sheet next) {
     if (sheet == Sheet::None) pageScroll = scroll;
     if (sheet == Sheet::Reset && next != Sheet::Reset) resetReview = {};
+    if (sheet == Sheet::Import && next != Sheet::Import) importReview.reset();
     if (sheet == Sheet::Profiles) {
         SDL_StopTextInput(window);
         field.reset();
@@ -667,8 +664,9 @@ void App::panel() {
     const bool prefs  = sheet == Sheet::Settings;
     const bool reference = sheet == Sheet::Reference;
     const bool reset     = sheet == Sheet::Reset;
-    const auto notes     = reset ? resetNotes() : Strings{};
-    const float width = prefs ? 558 : 742;
+    const bool importing = sheet == Sheet::Import;
+    const auto notes     = reset ? resetNotes() : importing ? importNotes() : Strings{};
+    const float width    = prefs ? 558 : importing ? 892 : 742;
     // At 660 px keep the last switch above the footer, including with a tray.
     // Reduce only whitespace: 4 units outside, 5 in the header/footer and
     // 11 in the body (three separators and five gaps). Smaller viewports scroll.
@@ -683,7 +681,17 @@ void App::panel() {
     }
     if (reset) full = std::min(570.f, 52.f * resetReview.keys.size());
     const float trim   = prefs ? std::clamp(std::ceil((full + 180 - h) / 20), 0.f, 6.f) : 0;
-    const float header  = reset ? 98 + 19 * notes.size() : 64 - 2 * trim;
+    const bool tabs    = importing && importReview->before && importReview->after;
+    if (importing) {
+        // Keep the tabs still when switching views. Size for launch changes
+        // and allow the complete assignment list to scroll independently.
+        const auto rows =
+            std::max(importReview->changes.count(), std::min<size_t>(6, importReview->rows()));
+        full = 26.f + 65 * std::clamp<size_t>(rows, 2, 8);
+    }
+    const float header  = importing ? (tabs ? 137 : 88) + 19 * notes.size()
+                          : reset   ? 98 + 19 * notes.size()
+                                    : 64 - 2 * trim;
     const float footer  = 68 - 3 * trim;
     const float content = full - 11 * trim;
     const float height  = std::min(h - 48 + 4 * trim, header + content + footer);
@@ -695,10 +703,11 @@ void App::panel() {
     right  = x + width - 26;
     top    = pos + header;
     bottom = pos + height - footer;
-    const float titleY = pos + (reset ? 32 : header / 2);
+    const float titleY = pos + (reset || importing ? 32 : header / 2);
     scene.text(left, titleY - 11, width - 104,
                reset
                    ? t(resetReview.section.empty() ? "Сбросить все параметры?" : "Сбросить раздел?")
+               : importing ? t("Импорт профиля")
                : prefs     ? t("Настройки")
                : reference ? catalog.options.at(referenceKey).titles.at(language)
                            : "Apache License 2.0",
@@ -713,9 +722,12 @@ void App::panel() {
         const auto space   = right - left - textWidth(outside, 13, true) - 24;
         scene.text(left, pos + 54, space, fit(scope, space - 4, 15, true), p.text, 15, true);
         scene.endText(left, right, pos + 55, outside, p.link, 13, true);
-        float noteY = pos + 79;
+    }
+    if (!notes.empty()) {
+        float noteY = top - 19 * notes.size() - (reset ? 0 : 6);
         for (const auto& line : notes) {
-            scene.text(left, noteY, right - left, line, p.muted, 13);
+            scene.text(left, noteY, right - left, line,
+                       importing && (!tabs || importReview->changed) ? p.warning : p.muted, 13);
             noteY += 19;
         }
     }
@@ -723,6 +735,7 @@ void App::panel() {
     if (hover(right - 25, closeY, 36, 36)) scene.box(right - 25, closeY, 36, 36, p.tint, 6);
     scene.icon(right - 16, closeY + 9, CUI_ICON_X, p.muted, 18);
     hit(right - 25, closeY, 36, 36, closePanel, "close-panel");
+    if (importing) importHeader(pos);
     inBody = true;
     scene.clip(top, bottom);
     if (prefs) {
@@ -733,6 +746,8 @@ void App::panel() {
     y = top - scroll;
     if (reset)
         resetList();
+    else if (importing)
+        compareProfile(importReview->changes, &*importReview);
     else if (prefs)
         settings(trim);
     else {
@@ -786,15 +801,27 @@ void App::panel() {
     max_scroll = std::max(0.f, y + scroll - bottom);
     scrollbar(x + width - 2);
     const float fy = pos + height - std::round(footer / 2) - 17;
-    if (reset) {
-        const auto label  = t("Сбросить") + " · " + number(resetReview.keys.size());
+    if (reset || importing) {
+        const auto label  = importing ? t("Заменить черновик")
+                                      : t("Сбросить") + " · " + number(resetReview.keys.size());
         const auto cancel = t("Отмена");
         const auto span   = std::max(124.f, std::ceil(textWidth(label, 13, true)) + 36);
         const auto other  = std::max(104.f, std::ceil(textWidth(cancel, 13, true)) + 36);
         button(right - span - other - 10, fy, other, cancel, closePanel);
-        targets.back().id = "cancel-reset";
-        button(right - span, fy, span, label, [this] { applyReset(); }, true);
-        targets.back().id = "confirm-reset";
+        targets.back().id = importing ? "cancel-import" : "cancel-reset";
+        if (importing)
+            scene.text(left, fy + 9, right - left - span - other - 30,
+                       t("Изменится только черновик."), p.muted, 13);
+        button(
+            right - span, fy, span, label,
+            [this, importing] {
+                if (importing)
+                    applyImport();
+                else
+                    applyReset();
+            },
+            true);
+        targets.back().id = importing ? "confirm-import" : "confirm-reset";
         return;
     }
     if (prefs)
@@ -1200,7 +1227,8 @@ void App::event(const SDL_Event& e) {
         field.replace(e.text.text);
         focus = -1;
         if (searching) filterProfiles();
-    } else if (e.type == SDL_EVENT_DROP_FILE && e.drop.data && sheet != Sheet::Reset)
+    } else if (e.type == SDL_EVENT_DROP_FILE && e.drop.data && sheet != Sheet::Reset &&
+               sheet != Sheet::Import)
         chosen(0, e.drop.data);
     else if (e.type == SDL_EVENT_KEY_DOWN) {
         auto key = e.key.key;

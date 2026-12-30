@@ -14,7 +14,133 @@ float profileViewport(float height, size_t count) {
     const float rows = std::clamp(float(count), 1.f, 7.f);
     return std::min(height - 80 - chromeHeight, rows * rowHeight);
 }
+
+// Compare the values the server receives. Keep the directory as a separate
+// setting even after resolving relative paths for the comparison.
+std::optional<Configuration> launchPreview(const Catalog& catalog, const Profile& profile) {
+    try {
+        auto result                = profile.resolve(catalog, true);
+        result.effective           = result.effective.absolute(catalog);
+        result.effective.directory = profile.directory;
+        return result;
+    } catch (const std::exception&) {
+        // A missing file in the old draft must not prevent importing its replacement.
+        return {};
+    }
+}
+
+// The review holds no key values. A key can change without altering a
+// masked argument, so check both direct inputs and the linked files.
+Strings importDigests(const Profile& draft, const Profile& incoming) {
+    Strings digests;
+    for (const auto* profile : {&draft, &incoming})
+        for (const auto& [key, value] : profile->values)
+            if (secret(key)) digests.push_back(digestText(value));
+    for (const auto& file : split(get(draft.values, "config"), '\n')) {
+        try {
+            digests.push_back(digestText(readFile(draft.directory / path(file))));
+        } catch (const std::exception&) {
+            // Missing or unreadable files already disable launch comparison.
+            digests.emplace_back();
+        }
+    }
+    return digests;
+}
+
+bool samePreview(const std::optional<Configuration>& a, const std::optional<Configuration>& b) {
+    if (!a || !b) return !a && !b;
+    return a->effective == b->effective && a->sources == b->sources &&
+           a->modelSource == b->modelSource;
+}
 } // namespace
+
+void App::reviewImport(fs::path file, Profile incoming) {
+    ImportReview review;
+    review.file         = std::move(file);
+    review.profile      = state.active;
+    review.snapshot     = state.draft.saved();
+    review.incoming     = incoming.saved();
+    review.inputDigests = importDigests(state.draft, incoming);
+    review.entries      = review.incoming.entries(catalog);
+    review.before       = launchPreview(catalog, state.draft);
+    review.after        = launchPreview(catalog, incoming);
+    if (review.before && review.after) {
+        const auto& old  = review.before->effective;
+        const auto& next = review.after->effective;
+        review.changes   = next.changes(catalog, old);
+        // Preview masks both values. Show each replacement, even when both
+        // sides require a key. Never compare or render the keys themselves.
+        for (const auto& [key, _] : next.values)
+            if (secret(key) && old.values.contains(key)) review.changes.keys.push_back(key);
+    } else {
+        review.fileView = true;
+    }
+    importReview = std::move(review);
+    openSheet(Sheet::Import);
+}
+
+void App::applyImport() {
+    auto& review = *importReview;
+    auto choice  = draftChoice();
+    if (choice == DraftChoice::Cancel) return;
+    Profile incoming;
+    incoming.import(catalog, review.file);
+    if (review.profile != state.active || review.snapshot != state.draft.saved() ||
+        review.incoming != incoming.saved() ||
+        review.inputDigests != importDigests(state.draft, incoming) ||
+        !samePreview(review.before, launchPreview(catalog, state.draft)) ||
+        !samePreview(review.after, launchPreview(catalog, incoming))) {
+        reviewImport(review.file, std::move(incoming));
+        importReview->changed = true;
+        return;
+    }
+    if (choice == DraftChoice::Save) state.store(state.active);
+    state.forgetReset();
+    state.draft = std::move(incoming);
+    nav(0);
+}
+
+Strings App::importNotes() const {
+    const auto& review = *importReview;
+    Strings lines;
+    auto note = [&](const string& text) {
+        for (auto& line : wrapText(t(text), 836, 13, false)) lines.push_back(std::move(line));
+    };
+    if (review.changed) note("Настройки изменились. Проверьте список ещё раз.");
+    if (!review.before || !review.after)
+        note("Не удалось сравнить параметры запуска. Проверьте настройки в файле перед импортом.");
+    if (review.snapshot.values.contains("config"))
+        note("Файлы настроек будут отключены. Сами файлы останутся на диске.");
+    return lines;
+}
+
+void App::importHeader(float pos) {
+    auto& review       = *importReview;
+    const auto title   = profileTitle(review.profile);
+    const auto profile = t("Профиль") + " · " + title;
+    const auto space   = (right - left) / 2;
+    scene.text(left, pos + 54, space - 8, fit(utf8(review.file.filename()), space - 12, 14, true),
+               p.text, 14, true);
+    scene.endText(left + space, right, pos + 54, fit(profile, space - 8, 14, true), p.muted, 14,
+                  true);
+    if (!review.before || !review.after) return;
+    scene.box(left, pos + 85, right - left, 36, p.back, 7);
+    for (bool file : {false, true}) {
+        const auto count = file ? review.rows() : review.changes.count();
+        const auto label = t(file ? "Параметры файла" : "Что изменится") + " · " + number(count);
+        segment(
+            left + 3 + (file ? space : 0), pos + 88, space - 6, label,
+            [this, file] {
+                importReview->fileView = file;
+                scroll = destination = 0;
+            },
+            file == review.fileView);
+        auto& control     = targets.back();
+        control.id        = file ? "import-file" : "import-changes";
+        control.modeGroup = "import";
+        control.tabStop   = file == review.fileView;
+    }
+}
 
 void App::reviewReset(string section, Strings keys, Strings hidden) {
     if (section.empty())
@@ -107,22 +233,27 @@ void App::resetUndo(size_t count) {
         "undo-reset");
 }
 
-void App::compareProfile(const ProfileChanges& edits) {
-    if (!edits.count()) {
-        heading("Нет изменений");
+void App::compareProfile(const ProfileChanges& edits, const ImportReview* review) {
+    const bool file = review && review->fileView;
+    if (file ? !review->rows() : !edits.count()) {
+        heading(file ? "Нет параметров в файле" : "Нет изменений");
         return;
     }
-    const auto& saved      = state.profiles.at(state.active);
-    const auto& draft      = state.draft;
+    const auto& draft = !review ? state.draft : file ? review->incoming : review->after->effective;
     const auto action      = t("Вернуть");
-    const auto buttonWidth = std::ceil(textWidth(action, 13, true)) + 42;
+    const auto buttonWidth = review ? 0.f : std::ceil(textWidth(action, 13, true)) + 42;
     const float span       = right - left - buttonWidth - 36;
     const float titleWidth = std::min(span * .37f, 322.f);
-    const float cell       = (span - titleWidth) / 2;
+    const float cell       = (span - titleWidth) / (file ? 1 : 2);
     const float a = left + 16, b = a + titleWidth, c = b + cell;
     scene.text(a, top, titleWidth - 12, t("Параметр"), p.muted, 13, true);
-    scene.text(b, top, cell - 12, t("Сохранено"), p.muted, 13, true);
-    scene.text(c, top, cell - 12, t("Черновик"), p.muted, 13, true);
+    if (!file)
+        scene.text(b, top, cell - 12, t(review ? "Черновик" : "Сохранено"), p.muted, 13, true);
+    scene.text(file ? b : c, top, cell - 12,
+               t(!review ? "Черновик"
+                 : file  ? "Из файла настроек"
+                         : "После импорта"),
+               p.muted, 13, true);
     top += 26;
     scene.clip(top, bottom);
     y = top - scroll;
@@ -135,38 +266,62 @@ void App::compareProfile(const ProfileChanges& edits) {
                 return Strings{text};
             return wrapText(text, cell - 19, 13, false);
         };
-        auto oldLines = lines(oldValue), newLines = lines(newValue);
-        const float height = std::max(62.f, 24.f + 19 * std::max(oldLines.size(), newLines.size()));
+        auto oldLines = file ? Strings{} : lines(oldValue), newLines = lines(newValue);
+        string source;
+        if (review && !file && !oldValue.empty() && (!flag.empty() || id == "model")) {
+            const auto& before = *review->before;
+            auto origin        = flag.empty() ? before.modelSource : get(before.sources, flag);
+            source = origin.empty() ? t("Задано в профиле") : utf8(path(origin).filename());
+        }
+        const float height = std::max(
+            62.f, 24.f + 19 * std::max(oldLines.size() + !source.empty(), newLines.size()));
         if (visible(height)) {
-            scene.box(left, y, right - left, height, p.panel, 8);
+            scene.box(left, y, right - left, height, review ? p.back : p.panel, 8);
             scene.text(a, y + (flag.empty() ? height / 2 - 9 : 11), titleWidth - 12,
                        fit(title, titleWidth - 15, 14, true), p.text, 14, true);
             auto first = targets.size();
             if (!flag.empty()) {
                 scene.text(a, y + 34, titleWidth - 12, fit("--" + flag, titleWidth - 15, 12),
-                           p.link, 12);
-                hit(
-                    left, y, titleWidth, height, [this, flag] { openReference(flag); },
-                    "reference-" + flag);
+                           review ? p.muted : p.link, 12);
+                if (!review)
+                    hit(
+                        left, y, titleWidth, height, [this, flag] { openReference(flag); },
+                        "reference-" + flag);
             }
-            auto paint = [&](float x, const Strings& text, Ink ink) {
-                float pos = y + (height - text.size() * 19) / 2 + 1;
+            auto paint = [&](float x, const Strings& text, Ink ink, const string& caption = {}) {
+                float pos = y + (height - (text.size() + !caption.empty()) * 19) / 2 + 1;
                 for (const auto& line : text) {
                     if (pos + 19 > top && pos < bottom)
                         scene.text(x, pos, cell - 16, line, ink, 13);
                     pos += 19;
                 }
+                if (!caption.empty())
+                    scene.text(x, pos, cell - 16, fit(caption, cell - 19, 12), p.muted, 12);
             };
-            paint(b, oldLines, p.muted);
-            paint(c, newLines, p.text);
-            const auto before = targets.size();
-            glyphButton(right - buttonWidth - 10, y + height / 2 - 17, buttonWidth,
-                        CUI_ICON_ROTATE_CCW, action, std::move(undo), false, true);
-            if (targets.size() != before) targets.back().id = "revert-" + id;
-            for (size_t i = first; i < targets.size(); ++i) targets[i].option = true;
+            if (!file) paint(b, oldLines, review ? p.text : p.muted, source);
+            paint(file ? b : c, newLines, review && !file && !newValue.empty() ? p.link : p.text);
+            if (!review) {
+                const auto before = targets.size();
+                glyphButton(right - buttonWidth - 10, y + height / 2 - 17, buttonWidth,
+                            CUI_ICON_ROTATE_CCW, action, std::move(undo), false, true);
+                if (targets.size() != before) targets.back().id = "revert-" + id;
+                for (size_t i = first; i < targets.size(); ++i) targets[i].option = true;
+            }
         }
         y += height + 3;
     };
+    if (file) {
+        if (!draft.model.empty()) entry("model", t("Файл модели"), {}, draft.model, {});
+        if (!draft.directory.empty())
+            entry("directory", t("Рабочая папка"), {}, utf8(draft.directory), {});
+        for (const auto& [key, raw] : review->entries) {
+            const auto& option = catalog.options.at(key);
+            entry(key, option.titles.at(language), {},
+                  secret(key) ? t("Ключ из файла") : optionText(option, raw, formats), {}, key);
+        }
+        return;
+    }
+    const auto& saved = review ? review->before->effective : state.profiles.at(state.active);
     if (edits.model)
         entry("model", t("Файл модели"), saved.model, draft.model,
               [this] { state.draft.model = state.profiles.at(state.active).model; });
@@ -189,7 +344,10 @@ void App::compareProfile(const ProfileChanges& edits) {
         auto show        = [&](const Profile& profile) {
             auto it = profile.values.find(key);
             if (it == profile.values.end()) return string{};
-            if (secret(key)) return t("При запуске сервера");
+            if (secret(key)) {
+                if (!review) return t("При запуске сервера");
+                return &profile == &draft ? t("Ключ из файла") : string("••••••");
+            }
             if (!known) return string("••••••");
             return optionText(opt->second, it->second, formats);
         };
