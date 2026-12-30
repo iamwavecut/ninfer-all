@@ -35,6 +35,36 @@ int check(bool condition, const char* message) {
 int main() {
     int failures = 0;
 
+    {
+        constexpr std::size_t mib = 1U << 20;
+        ninfer::MemorySummary plan;
+        plan.weights.capacity_bytes    = 600 * mib;
+        plan.sequence.capacity_bytes   = 300 * mib;
+        plan.workspace.capacity_bytes  = 100 * mib;
+        plan.expert_cache_bytes        = 88 * mib;
+        plan.kv_host_tier_bytes        = 64 * mib;
+        plan.kv_payload_bytes          = 160 * mib;
+        plan.runtime_reservation_bytes = 512 * mib;
+        plan.host_kv_capacity_bytes    = 2048ULL * mib;
+        failures += check(render_memory_plan_buffers(plan) ==
+                              "buffers | VRAM 1.00 GiB | KV payload 160.0 MiB",
+                          "host pages, KV or runtime counted twice in the plan");
+        plan.kv_host_tier_bytes = 0;
+        plan.devices            = {{.device             = 3,
+                                    .weights            = plan.weights,
+                                    .sequence           = plan.sequence,
+                                    .workspace          = plan.workspace,
+                                    .expert_cache_bytes = 24 * mib},
+                                   {.device             = 1,
+                                    .weights            = {768 * mib},
+                                    .sequence           = {128 * mib},
+                                    .workspace          = {64 * mib},
+                                    .expert_cache_bytes = 64 * mib}};
+        failures += check(render_memory_plan_buffers(plan) ==
+                              "buffers | VRAM 2.00 GiB | KV payload 160.0 MiB",
+                          "the plan must count each rank and its expert cache exactly once");
+    }
+
     bool protected_artifact_rejected = false;
     try {
         JsonlRequestLog unsafe("same-path.ninfer", "same-path.ninfer");

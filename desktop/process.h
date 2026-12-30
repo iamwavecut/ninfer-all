@@ -197,21 +197,24 @@ private:
     std::future<void> upload;
 };
 
-// Use the precision printed by the server. Rounded memory sizes cannot be
-// converted back to byte counts or summed without inventing precision.
+// Keep the server's units and precision. A state arena can hold more than KV.
 struct MemoryPlanSummary {
     struct Device {
         string number, weights, state, workspace, cache;
     };
 
     std::vector<Device> devices;
-    string pinned, available;
+    string pinned, available, vram, kv;
     uint64_t tokens = 0;
+    // If the server prints only rounded rows, offer an approximation only
+    // when the report accounts for every device and has no host-mapped KV.
+    std::optional<uint64_t> approximateBuffers(const Args& settings) const;
+    bool hostTier = false;
     static string plainLine(string line);
     static MemoryPlanSummary read(const string& log);
 };
 
-enum class LaunchMode { Serve, MemoryPlan };
+enum class LaunchMode { Serve, MemoryPlan, Estimate };
 
 class Server {
     SDL_Process* child = nullptr;
@@ -245,8 +248,8 @@ public:
     std::optional<int> exitStatus;
     string status() const;
     void checkListeners(const Args& target) const;
-    void start(const fs::path& dir, const Catalog& catalog, const Profile& profile,
-               string profile_name, LaunchMode mode = LaunchMode::Serve);
+    void start(const fs::path& dir, const Catalog& catalog, Profile profile, string profile_name,
+               LaunchMode mode = LaunchMode::Serve);
     void stop();
     bool poll();
 };

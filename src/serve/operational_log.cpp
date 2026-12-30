@@ -613,12 +613,32 @@ std::string device_memory_line(const ninfer::DeviceMemorySummary& stage) {
 
 } // namespace
 
+std::string render_memory_plan_buffers(const MemorySummary& memory) {
+    // All four capacities are disjoint. The primary device is also the first row
+    // of a multi-device plan. The KV payload is part of state, never an addend.
+    const auto buffers = [](const auto& device) {
+        return device.weights.capacity_bytes + device.sequence.capacity_bytes +
+               device.workspace.capacity_bytes + device.expert_cache_bytes;
+    };
+    std::size_t total = 0;
+    if (memory.devices.empty()) {
+        total = buffers(memory);
+    } else {
+        for (const auto& device : memory.devices) { total += buffers(device); }
+    }
+    // Some of the persistent arena's virtual addresses can map to pinned RAM.
+    total -= std::min(total, memory.kv_host_tier_bytes);
+    return "buffers | VRAM " + product::format_pretty_bytes(total) + " | KV payload " +
+           product::format_pretty_bytes(memory.kv_payload_bytes);
+}
+
 void OperationalLog::memory_plan(const GenerationService& service, double seconds) const {
     const ninfer::MemorySummary memory = service.memory_summary();
     const ninfer::LoadSummary load     = service.load_summary();
     logger_->info("memory plan | {} | {} | the weights were left zero, not read",
                   product::format_pretty_text(load.model_name),
                   product::format_pretty_duration(seconds));
+    logger_->info("{}", render_memory_plan_buffers(memory));
     // Several devices have their lines in engine_capacity.
     if (memory.devices.empty()) {
         logger_->info("{}", device_memory_line({.device             = memory.device,

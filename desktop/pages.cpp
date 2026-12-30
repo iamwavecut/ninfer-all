@@ -1077,7 +1077,7 @@ void App::about(const Display* display) {
 
 void App::start(LaunchMode mode) {
     checkRecovery();
-    const bool planning = mode == LaunchMode::MemoryPlan;
+    const bool planning = mode != LaunchMode::Serve;
     if (planning) {
         require(!server.active(), t("Сначала остановите сервер"));
         require(!pending && !prepared && !retry, t("Дождитесь завершения обновления"));
@@ -1093,8 +1093,30 @@ void App::start(LaunchMode mode) {
         require(!task.valid(), t("Проверка файлов"));
         if (auto key = state.draft.missingKey(); !key.empty()) return editor(key);
         state.draft.validateBundle(catalog, state.root / "models");
-        if (!planning) return server.start(state.server, catalog, state.draft, state.active);
+        if (!planning) {
+            server.start(state.server, catalog, state.draft, state.active);
+            estimate.reset();
+            return;
+        }
+        const bool inForm = mode == LaunchMode::Estimate;
+        std::optional<Estimate> inputs;
+        if (inForm) {
+            nextPreview           = 0;
+            const auto& selection = draftLaunch();
+            inputs                = Estimate{previewSource, selection, state.server, version, {}};
+            auto watch            = [&](const fs::path& file) {
+                inputs->files.emplace(file, Estimate::stamp(file));
+            };
+            watch(executable(state.server));
+            watch(path(selection.model));
+            for (const auto& part : selection.bindings(catalog, state.root / "models"))
+                watch(path(part.file));
+            for (const auto& file : split(get(state.draft.values, "config"), '\n'))
+                watch(state.draft.directory / path(file));
+        }
         planner.start(state.server, catalog, state.draft, state.active, mode);
+        estimate         = std::move(inputs);
+        nextInputCheck   = 0;
         planModel        = utf8(path(planner.effective.model).filename());
         planStarted      = std::time(nullptr);
         const auto level = get(planner.network, "log-level", "info");
@@ -1102,13 +1124,13 @@ void App::start(LaunchMode mode) {
         planSummary      = {};
         showPlanLog      = false;
         notice.clear();
-        diagnosticsTab(Tab::Log);
+        if (!inForm) diagnosticsTab(Tab::Log);
     }
 }
 
 void App::requestStart(LaunchMode mode) {
     try {
-        if (!server.active() || mode == LaunchMode::MemoryPlan) return start(mode);
+        if (!server.active() || mode != LaunchMode::Serve) return start(mode);
         require(!task.valid(), t("Проверка файлов"));
         if (auto key = state.draft.missingKey(); !key.empty()) return editor(key);
         state.draft.validateBundle(catalog, state.root / "models");

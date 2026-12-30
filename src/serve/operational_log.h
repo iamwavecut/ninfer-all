@@ -36,6 +36,7 @@ render_tool_call_fallback(const RequestLogContext& context, const GenerationOutc
                                                        const RequestFailure& failure);
 [[nodiscard]] OperationalRecord render_response_failure(std::uint64_t request_id,
                                                         const RequestFailure& failure);
+[[nodiscard]] std::string render_memory_plan_buffers(const MemorySummary& memory);
 [[nodiscard]] OperationalRecord render_throughput(const ThroughputReport& report);
 
 // Process-wide switch for colouring the operational stats lines. The serve sets this

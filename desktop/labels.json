@@ -5795,6 +5795,51 @@
     "报告尚未就绪",
     "レポートがまだ準備できていません"
   ],
+  "Буферы в VRAM": [
+    "VRAM buffers",
+    "VRAM-Puffer",
+    "Búferes de VRAM",
+    "Tampons en VRAM",
+    "Buffers na VRAM",
+    "显存缓冲区",
+    "VRAM バッファ"
+  ],
+  "KV-кэш": [
+    "KV cache",
+    "KV-Cache",
+    "Caché KV",
+    "Cache KV",
+    "Cache KV",
+    "KV 缓存",
+    "KV キャッシュ"
+  ],
+  "Нет в отчёте": [
+    "Not reported",
+    "Keine Angabe",
+    "Sin datos",
+    "Non indiqué",
+    "Sem dados",
+    "未报告",
+    "報告なし"
+  ],
+  "Для оценки VRAM и KV-кэша нужен сервер.": [
+    "Install the server to estimate VRAM and KV cache size.",
+    "Zur Schätzung von VRAM und KV-Cache den Server installieren.",
+    "Instala el servidor para estimar la VRAM y la caché KV.",
+    "Installez le serveur pour estimer la VRAM et le cache KV.",
+    "Instale o servidor para estimar a VRAM e o cache KV.",
+    "请安装服务器以估算显存和 KV 缓存。",
+    "VRAM と KV キャッシュの見積もりにはサーバーが必要です。"
+  ],
+  "VRAM и KV-кэш · Проверка временно занимает память GPU.": [
+    "VRAM and KV cache · The estimate temporarily uses GPU memory.",
+    "VRAM und KV-Cache · Die Prüfung belegt kurzzeitig GPU-Speicher.",
+    "VRAM y caché KV · La prueba usa memoria de la GPU temporalmente.",
+    "VRAM et cache KV · Le calcul utilise temporairement la mémoire GPU.",
+    "VRAM e cache KV · O cálculo usa temporariamente a memória da GPU.",
+    "显存和 KV 缓存 · 估算会暂时占用显存。",
+    "VRAM と KV キャッシュ · 見積もり中は GPU メモリを使用します。"
+  ],
   "Расчёт памяти": [
     "Memory estimate",
     "Speicherbedarf",
