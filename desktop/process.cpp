@@ -30,7 +30,7 @@ bool collect(void* user, const uint8_t* bytes, size_t count) {
 }
 
 SDL_Process* spawn(const Strings& args, SDL_IOStream* lease = nullptr,
-                   const fs::path& directory = {}) {
+                   const fs::path& directory = {}, bool separate = false) {
     std::vector<const char*> ptrs;
     for (auto& s : args) ptrs.push_back(s.c_str());
     ptrs.push_back(nullptr);
@@ -51,7 +51,10 @@ SDL_Process* spawn(const Strings& args, SDL_IOStream* lease = nullptr,
         }
     }
     SDL_SetNumberProperty(props, SDL_PROP_PROCESS_CREATE_STDOUT_NUMBER, SDL_PROCESS_STDIO_APP);
-    SDL_SetBooleanProperty(props, SDL_PROP_PROCESS_CREATE_STDERR_TO_STDOUT_BOOLEAN, true);
+    if (separate)
+        SDL_SetNumberProperty(props, SDL_PROP_PROCESS_CREATE_STDERR_NUMBER, SDL_PROCESS_STDIO_APP);
+    else
+        SDL_SetBooleanProperty(props, SDL_PROP_PROCESS_CREATE_STDERR_TO_STDOUT_BOOLEAN, true);
     auto process = SDL_CreateProcessWithProperties(props);
     SDL_DestroyProperties(props);
     if (!process) throw std::runtime_error(SDL_GetError());
@@ -395,22 +398,28 @@ fs::path calibrationTool(const fs::path& dir) {
 #endif
 }
 
-void Server::calibrate(const fs::path& dir, const string& device, bool report, const string& output,
-                       const string& backend) {
+void Server::calibrate(const fs::path& dir, const string& device, bool preview,
+                       const string& output, const string& backend) {
     require(!child, "Already running");
     require(!device.empty() && device.size() <= 9 &&
                 device.find_first_not_of("0123456789") == string::npos,
             "Invalid device number");
     auto exe = calibrationTool(dir);
     require(dir.is_absolute() && fs::is_regular_file(exe), "ninfer-calibrate not found");
-    Strings args = {utf8(exe), "--device", device, report ? "--report" : "--no-report"};
+    require(!report.busy() && !report.available(), "Finish reviewing the current report");
+    Strings args = {utf8(exe), "--device", device, "--no-report"};
+    if (preview) args.push_back("--print-report");
     if (!output.empty()) args.insert(args.end(), {"--out", output});
     if (backend != "auto") args.insert(args.end(), {"--cuda-backend", backend});
-    child       = spawn(args, lease);
+    child = spawn(args, lease, {}, preview);
+    report.discard();
+    reviewing = preview;
+    contribution.clear();
     calibrating = true;
     exitStatus.reset();
     started = SDL_GetTicks();
-    log = "ninfer-calibrate --device " + device + (report ? " --report" : " --no-report") + "\n";
+    log     = "ninfer-calibrate --device " + device + " --no-report" +
+              (preview ? " --print-report" : "") + "\n";
     pending.clear();
 }
 
@@ -434,6 +443,7 @@ void Server::start(const fs::path& dir, const Catalog& catalog, const Profile& p
     args.insert(args.begin(), utf8(executable(dir)));
     child       = spawn(args, lease, profile.directory);
     calibrating = false;
+    reviewing   = false;
     exitStatus.reset();
     started     = SDL_GetTicks();
     network     = a;
@@ -451,6 +461,20 @@ void Server::start(const fs::path& dir, const Catalog& catalog, const Profile& p
 void Server::read(bool finished) {
     char buf[8192];
     auto stream = SDL_GetProcessOutput(child);
+    if (reviewing) {
+        // Keep stdout isolated from stderr, truncation and log redaction.
+        // Drain both pipes even after rejecting an oversized contribution.
+        constexpr size_t limit = 2 * 1024 * 1024;
+        for (int i = 0; stream && (finished || i < 32); ++i) {
+            auto n = SDL_ReadIO(stream, buf, sizeof buf);
+            if (!n) break;
+            if (contribution.size() <= limit)
+                contribution.append(buf, std::min(n, limit + 1 - contribution.size()));
+        }
+        stream = static_cast<SDL_IOStream*>(SDL_GetPointerProperty(
+            SDL_GetProcessProperties(child), SDL_PROP_PROCESS_STDERR_POINTER, nullptr));
+        if (contribution.size() > limit && finished) contribution.clear();
+    }
     for (int i = 0; stream && i < 32; ++i) {
         auto n = SDL_ReadIO(stream, buf, sizeof buf);
         if (!n) break;
@@ -483,6 +507,11 @@ bool Server::poll() {
         read(true);
         SDL_DestroyProcess(child);
         child = nullptr;
+        if (reviewing && status == 0) {
+            report.prepare(std::move(contribution));
+            if (!report.available()) status = 3;
+        }
+        contribution.clear();
         exitStatus = status;
         rates.clear();
         log += "\nExit " + std::to_string(status);
@@ -544,6 +573,7 @@ void Server::stop() {
     read(true);
     SDL_DestroyProcess(child);
     child  = nullptr;
+    contribution.clear();
     rates.clear();
     sample = {};
     launch = {};

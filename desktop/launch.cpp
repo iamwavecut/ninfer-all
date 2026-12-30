@@ -136,7 +136,14 @@ Declarations declarations(const string& text) {
 ServerHelp ServerHelp::read(const fs::path& folder, const Catalog& catalog) {
     ServerHelp result;
     if (folder.empty()) return result;
-    // The portable server prints exactly this file on --help, before CUDA selection.
+    // Portable launchers print the packaged command help before CUDA selection.
+    std::ifstream calibration(folder / "help" / "ninfer-calibrate.txt", std::ios::binary);
+    char usage[1024]{};
+    if (calibration.getline(usage, sizeof usage)) {
+        const std::string_view line(usage);
+        result.reportPreview =
+            line.starts_with("usage: ") && line.find("[--print|--print-report]") != line.npos;
+    }
     const auto file = folder / "help" / "ninfer-serve.txt";
     std::error_code ec;
     if (!fs::is_regular_file(file, ec)) return result;

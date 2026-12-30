@@ -26,7 +26,8 @@ void App::copyText(const string& text) {
 
 void App::diagnosticsTab(Tab which) {
     if (page != 4) nav(4);
-    sendReport = false;
+    prepareReport = false;
+    reportLines.clear();
     tab        = which;
     scroll = destination = 0;
     focus                = -1;
@@ -243,6 +244,7 @@ void App::diagnostic() {
     if (tab == Tab::Log) sessionLog(a);
     if (tab == Tab::Monitor) monitorView();
     if (tab == Tab::GPU) {
+        if (calibrator.report.available()) return reviewCalibration();
         calibration();
         if (!calibrator.log.empty()) {
             heading("Журнал");

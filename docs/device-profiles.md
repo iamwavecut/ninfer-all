@@ -177,8 +177,8 @@ A sustained change in active clocks or the power limit clears the worker's choic
 future launches and captures. Graphs already in use keep their schedules until recapture.
 Within the remaining budget it can measure again. Those results stay in memory until restart.
 
-Idle mode never submits a report. Only [the calibration utility](#optional-calibration-reports)
-can send one with your consent.
+Idle mode never submits a report. [Optional reports](#optional-calibration-reports)
+use measurements from a one-time calibration.
 
 ## Stale and outdated profiles
 
@@ -237,11 +237,16 @@ The original file remains available. Close competing GPU applications before a r
 
 ### Optional calibration reports
 
-Only `ninfer-calibrate` can submit a report. The engine, server and automatic startup checks never submit one.
+The engine, server and automatic startup checks never submit a report.
+You can submit a single run from `ninfer-calibrate` or
+[review it in the desktop launcher](https://iamwavecut.github.io/ninfer-all/docs/desktop.html#review-a-calibration-report).
 
-- Use `ninfer-calibrate --report` to send this run after the local save. Only the command line can give consent.
+- Use `ninfer-calibrate --report` to send this run after the local save. A configuration file cannot enable submission.
 - Use `ninfer-calibrate --no-report` to skip both the question and the upload. A configuration file can set `report = false`.
-- Without either option, the utility describes the report and asks once at the end if both input and stderr are terminals.
+- Use `ninfer-calibrate --print-report` to write the report JSON to standard output after the local save.
+  This skips the prompt and the upload. You can combine it with `--no-report`. The utility rejects
+  `--print-report` with `--report` or `--print`.
+- Without these options, the utility describes the report and asks once at the end if both input and stderr are terminals.
   Only `y` or `yes` confirms. Enter, EOF and redirected input or stderr leave the profile local.
   The utility never remembers consent.
 
@@ -265,13 +270,15 @@ times decide the result. The detail log shows the gain and the difference betwee
 in basis points (100 basis points equal one percentage point). The statistics include rejected candidates. They do not cover searches with a different
 timing method. An absent key has no paired comparison. The local profile stores only the decisions.
 
-The utility sends the report digest and then the report over HTTPS to `ninfer-all.selit.ski`.
+After confirmation, the utility or launcher sends the report digest to
+`POST /v1/ninfer/profiles/challenge` over HTTPS at `ninfer-all.selit.ski`.
 The receiver signs a short-lived ticket for the digest. The upload uses `POST /v1/ninfer/profiles`.
 The service uses the network address in memory for rate limiting. It stores no address with a report.
 Repeated identical submissions have one stored copy. The ticket does not verify the hardware or the measurements.
 Only reviewed data can enter a distribution. The receiver has no public download endpoint.
 
-A failed upload returns exit status 3. The local profile remains available. The utility does not queue a retry.
+If the utility cannot prepare or upload a report after the local save, it returns exit status 3.
+The local profile remains available. The utility does not queue a retry.
 
 ### Tensor-parallel projection tiles
 

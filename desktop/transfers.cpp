@@ -83,10 +83,13 @@ fs::path unpack(const fs::path& archive) {
 } // namespace
 
 string App::amount(uint64_t bytes) const {
-    const bool large = bytes >= 1073741824;
-    auto tenths      = uint64_t(std::round(bytes * 10. / (large ? 1073741824. : 1048576.)));
+    if (bytes < 1024) return number(bytes) + " B";
+    const auto scale = bytes >= 1073741824 ? 1073741824 : bytes >= 1048576 ? 1048576 : 1024;
+    auto tenths      = uint64_t(std::round(bytes * 10. / scale));
     return number(tenths / 10) + formats.decimal + std::to_string(tenths % 10) +
-           (large ? " GiB" : " MiB");
+           (scale == 1024      ? " KiB"
+            : scale == 1048576 ? " MiB"
+                               : " GiB");
 }
 
 string App::failureText(const std::exception& error) const {
@@ -264,7 +267,20 @@ void App::tick() {
     }
     refreshDevices();
     refreshViews(now);
-    if (calibrator.poll() && page == 4) dirty = true;
+    if (calibrator.poll()) {
+        if (page == 4) dirty = true;
+        if (!calibrator.active() && calibrator.report.available()) {
+            if (page == 4 && tab == Tab::GPU)
+                scroll = destination = 0;
+            else
+                toast(t("Профилирование GPU") + "   ·   " + t("Отчёт готов к просмотру"));
+        }
+    }
+    if (calibrator.report.poll()) {
+        if (calibrator.report.accepted) reportLines.clear();
+        if (page == 4 && tab == Tab::GPU) scroll = destination = 0;
+        toast(t(calibrator.report.accepted ? "Отчёт принят" : "Получение отчёта не подтверждено"));
+    }
     if (server.poll()) {
         if (pending && !server.active())
             rollback();

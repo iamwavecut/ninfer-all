@@ -134,7 +134,7 @@ install(FILES "${cui_SOURCE_DIR}/third_party/LICENSE-Unicode.txt" DESTINATION li
 if(TARGET volk)
   install(FILES "${volk_SOURCE_DIR}/LICENSE.md" DESTINATION licenses RENAME volk.txt)
 endif()
-add_library(desktop_core STATIC model.cpp model_limits.cpp process.cpp listener.cpp display.cpp update.cpp metadata.cpp launcher.cpp
+add_library(desktop_core STATIC model.cpp model_limits.cpp process.cpp report.cpp listener.cpp display.cpp update.cpp metadata.cpp launcher.cpp
   ../src/artifact/schema.cpp ../src/artifact/package.cpp ../src/core/weight_view.cpp ../src/core/tensor.cpp ../src/core/dtype.cpp
   launch.cpp ../src/product/launch_config/launch_config.cpp
   ../src/serve/serve_options.cpp ../src/text/banned_scripts.cpp ../src/runtime/engine/public_types.cpp)

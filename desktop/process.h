@@ -1,5 +1,6 @@
 #pragma once
 #include "model_limits.h"
+#include "../apps/calibrate/submission.h"
 #include <SDL3/SDL.h>
 #include <future>
 #include <atomic>
@@ -95,12 +96,45 @@ void download(const string& url, const fs::path& dest, const string& hash, uint6
               Job& progress);
 string check_server(const fs::path& folder);
 
+struct CalibrationReport {
+    using Post = std::function<ninfer::calibrate::ReportResponse(const string&, const string&,
+                                                                 const string&, const string&)>;
+    static ninfer::calibrate::ReportResponse post(const string& url, const string& digest,
+                                                  const string& proof, const string& body);
+    static string destination();
+
+    bool available() const { return !body.empty(); }
+
+    bool busy() const { return upload.valid(); }
+
+    bool accepted   = false;
+    size_t routes   = 0;
+    uint64_t memory = 0;
+    std::optional<TransferError> failure;
+
+    const string& json() const { return body; }
+
+    void prepare(string data);
+    void discard();
+
+    explicit CalibrationReport(Post transport = post) : transport(std::move(transport)) {}
+
+    void send();
+    bool poll();
+
+private:
+    Post transport;
+    string body;
+    std::future<void> upload;
+};
+
 class Server {
     SDL_Process* child = nullptr;
     SDL_IOStream* lease;
     std::future<Sample> probe;
     uint64_t next = 0, generation = 0, probe_generation = 0;
-    string pending;
+    string pending, contribution;
+    bool reviewing = false;
     void read(bool finished = false);
 public:
     ModelProbe models;
@@ -118,7 +152,9 @@ public:
     bool active() const { return child; }
     uint64_t instance() const { return active() ? generation : 0; }
 
-    void calibrate(const fs::path& dir, const string& device, bool report,const string& output={},const string& backend="auto");
+    CalibrationReport report;
+    void calibrate(const fs::path& dir, const string& device, bool preview,
+                   const string& output = {}, const string& backend = "auto");
     uint64_t started = 0;
     bool calibrating = false;
     std::optional<int> exitStatus;

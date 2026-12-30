@@ -451,12 +451,33 @@ for the next server start. Selecting a mode changes the draft.
 
 For a **one-time calibration**, stop the server, free the GPU and select
 the card to measure. This selection does not change the launch device or
-the startup mode. The launcher runs `ninfer-calibrate --device N --no-report`
-by default. It passes a custom `--device-profile-path` as `--out` and uses
-the CUDA backend selected for the draft. To submit the
-[optional calibration report](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#optional-calibration-reports),
-select the report option and confirm that run. The utility handles submission.
-The launcher does not retain consent.
+the startup mode. The launcher runs `ninfer-calibrate --device N --no-report`.
+It passes a custom `--device-profile-path` as `--out` and uses the CUDA
+backend selected for the draft.
+
+### Review a calibration report
+
+A calibration saves the profile on your computer. To share the
+[measurements from this run](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#optional-calibration-reports)
+with the developer, follow these steps.
+
+1. Select **Prepare a report for review without sending it**, then start
+   the calibration. This adds `--print-report`. If the server package does
+   not list this option in `help/ninfer-calibrate.txt`, you can still
+   calibrate locally.
+2. Check the GPU and the recipient. **Show JSON** displays the report.
+   **Copy JSON** copies the exact request body. Neither action contacts the
+   recipient.
+3. Select **Keep local** to discard the report, or **Send report** and
+   confirm. Only confirmation starts the HTTPS submission. You can leave
+   this tab and return while the launcher is open.
+4. If the receiver does not confirm delivery, select **Retry sending** and
+   confirm to send the same data again. This does not run the calibration
+   again. You can also finish without retrying.
+
+The launcher keeps the report in memory until you discard it, the receiver
+accepts it or you exit. It never saves consent or schedules a retry. The
+local profile stays available in all cases.
 
 ## Update the launcher
 

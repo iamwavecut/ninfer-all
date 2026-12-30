@@ -40,6 +40,8 @@ struct App {
     LauncherUpdates launcher;
     Server server{directoryLock.input()}, calibrator{directoryLock.input()};
     void calibration();
+    void reviewCalibration();
+    Strings reportLines;
     Inventory hardware{0,{},"Поиск видеокарт…"},compatible;
     std::future<Inventory> deviceProbe;
     string gpuCacheKey, measureId, calibrationLabel;
@@ -70,7 +72,7 @@ struct App {
     uint64_t frameTime = 0, transition = 0;
     float toggleX = 0, toggleY = 0;
     uint64_t toggleTime = 0;
-    bool inBody = false, sendReport = false;
+    bool inBody = false, prepareReport = false;
     void scrollTo(float value);
     void menu(float x, float y, float width, Strings labels, std::function<void(int)> callback);
     std::function<void(int)> selectItem;

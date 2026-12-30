@@ -251,6 +251,10 @@ void App::close(bool exit) {
         if (id < 1) return;
         if (id == 2) return hideToTray();
     }
+    if (calibrator.report.busy()) {
+        toast(t("Отправка отчёта…"));
+        return;
+    }
     if ((task.valid() || launcher.busy()) &&
         !confirm("NInfer-all", t(installing ? "Отменить обновление" : "Отменить загрузку") + "?",
                  t("Выйти из приложения")))
@@ -928,6 +932,7 @@ void App::event(const SDL_Event& e) {
             } else if (page == 8 && fromLibrary) {
                 backToLibrary();
             } else {
+                if (page == 4 && tab == Tab::GPU) reportLines.clear();
                 selectedVersion.clear();
                 query.clear();
                 group.clear();
