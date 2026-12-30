@@ -42,6 +42,9 @@ void batched_head_gemm_bf16_f32(int tokens, int heads, int n, int k, const __nv_
                                 float* out, int out_head_stride, int out_token_stride,
                                 cudaStream_t stream, bool b_by_input = false,
                                 std::int64_t b_head_stride = 0);
+// h[t * stride + i] = rows[t][i]: `count` image rows as FP32 embeddings, `stride` values apart.
+void place_rows(const __nv_bfloat16* rows, int count, int hidden, float* h, std::int64_t stride,
+                cudaStream_t stream);
 // h[t][s] = h[t][0] for s = 1..streams-1.
 void expand_streams(float* h, int tokens, int streams, int hidden, cudaStream_t stream);
 
@@ -83,15 +86,28 @@ void ihc_post(float* h, const float* y, const float* post, int tokens, int strea
 void rms_rows(const float* x, std::int64_t x_stride, int n, int tokens, const float* w, float eps,
               __nv_bfloat16* out, float* out_f32, cudaStream_t stream);
 
+// The rotary positions of a call's rows where a sequence may hold images (ImagePositions): I32
+// [6][stride], each row's time, height and width, then those of its index pool's first token.
+// Frequency pair p below kImageRopePairs turns by the axis p % 3, the pairs behind by time
+// (interleaved M-RoPE, sections 12, 10 and 10). Without values every pair turns by the row's
+// position. The cache slots, windows and pools go by the position either way.
+inline constexpr int kImageRopePairs = 30;
+inline constexpr int kRopeAxisRows   = 6;
+struct RopeAxes {
+    const std::int32_t* values = nullptr;
+    int stride                 = 0;
+};
+
 // Adjacent-pair RoPE on the last `rope_dim` elements of [T][heads][dim].
 void rotate_heads_f32(float* x, int tokens, int heads, int dim, int rope_dim,
-                      const std::int32_t* positions, const float* freq, cudaStream_t stream);
+                      const std::int32_t* positions, const float* freq, cudaStream_t stream,
+                      RopeAxes axes = {});
 
 // Split q [T][heads][qk_nope + qk_rope] FP32 into q_nope [T][heads][qk_nope] BF16 and rotated
 // q_pe [T][heads][qk_rope] FP32.
 void split_rotate_q(const float* q, int tokens, int heads, int qk_nope, int qk_rope,
                     const std::int32_t* positions, const float* freq, __nv_bfloat16* q_nope_bf16,
-                    float* q_pe_out, cudaStream_t stream);
+                    float* q_pe_out, cudaStream_t stream, RopeAxes axes = {});
 
 // Assemble absorbed Q [T][heads][kv_lora + qk_rope] F16 from q_abs [T][heads][kv_lora] FP32 and
 // q_pe [T][heads][qk_rope] FP32.
@@ -116,6 +132,7 @@ struct MlaKvPostArgs {
     const std::int32_t* sequences = nullptr; // null -> single `sequence`
     int sequence = 0, ring = 0;              // ring == 0 -> direct index by pos/slot
     RpbhInput basis;                         // of kv_lora values; empty: as they are
+    RopeAxes axes;
 };
 void mla_kv_post(const MlaKvPostArgs& args, cudaStream_t stream);
 
@@ -140,6 +157,7 @@ struct IndexerPoolArgs {
     std::int64_t tail_seq_stride  = 0;       // floats between sequences
     __half* pool_cache            = nullptr; // [S][max_pools][index_dim]
     std::int64_t pool_seq_stride  = 0;       // __half between sequences
+    RopeAxes axes;
 };
 void indexer_pool_update(const IndexerPoolArgs& args, cudaStream_t stream);
 

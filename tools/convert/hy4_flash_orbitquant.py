@@ -15,9 +15,9 @@
 `HF_DIR` holds the release's `config.json`, `tokenizer.json`, `tokenizer_config.json`,
 `chat_template.jinja` and `generation_config.json`. Everything is imported as stored. The n-gram
 hash comes from `config.json` and the checkpoint's `lookup_table` as the model draws it. The draft
-model is a component of its own (`hy4_flash_dfly2`), which `--components text,engram` leaves out. The
-image encoder has no place in the artifact: the engine runs Hy4-Flash as a text model. The tables of
-the matrices' input bases need the `orbitquant` package.
+model is a component of its own (`hy4_flash_dfly2`), which `--components text,engram` leaves out, and
+so is the vision tower, from the release's mmproj (`hy4_flash_vision`, `--source vision=MMPROJ.gguf`).
+The tables of the matrices' input bases need the `orbitquant` package.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from tools.artifact.formats import TRELLIS_FORMATS
 
 from .hy4_flash import CANONICAL_ARCHITECTURE
 from .hy4_flash_dfly2 import assign_dfly2
+from .hy4_flash_vision import assign_vision
 from .methods import cast_direct, import_encoded
 from .orbitquant import input_basis
 from .sources.engram_steps import EngramSteps, stored_words
@@ -279,8 +280,10 @@ def hy4_flash_orbitquant(model, recipe, sources):
 
     if "dfly2" in model.components:
         assign_dfly2(model, recipe, sources["dfly2"], folder)
+    if "vision" in model.components:
+        assign_vision(model, recipe)
     for name, parameter in model.parameters.items():
-        if name.startswith("dfly2/"):
+        if name.startswith(("dfly2/", "vision/")):
             continue
         if name.startswith("engram/"):
             recipe.assign(name, format=EngramSteps.TENSORS[name.removeprefix("engram/")][2],

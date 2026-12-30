@@ -16,6 +16,7 @@
 #include "core/weight_view.h"
 #include "models/hy4_flash/cpu_experts.h"
 #include "models/hy4_flash/kernels.h"
+#include "models/hy4_flash/vision.h"
 #include "models/expert_bank_formats.h"
 #include "models/kv_page_pool.h"
 #include "models/score_rows.h"
@@ -536,6 +537,17 @@ struct Executor::Impl {
 
     std::unique_ptr<Drafter> drafter;
 
+    // The vision tower, which encodes in d_regions between the target's calls, an image's patches
+    // or rows on the device, and the images of the prompt call under way.
+    std::unique_ptr<VisionTower> tower;
+    DeviceBuffer d_media;
+    std::span<const ImageRows> step_images;
+    // With image_cells: where each sequence's prompt holds images, and a call's rotary positions
+    // (kernels::RopeAxes; the draft model's apart).
+    std::vector<ImagePositions> image_positions;
+    DeviceBuffer d_axes, d_draft_axes;
+    std::unique_ptr<PinnedHostBuffer> h_axes, h_draft_axes;
+
     std::uint64_t kv_bytes_total        = 0;
     std::uint64_t workspace_bytes_total = 0;
     std::uint64_t drafter_bytes         = 0;
@@ -805,7 +817,10 @@ struct Executor::Impl {
 
         // Engram reader
         if (cfg.engram.enabled() && options.engram_table) {
-            hasher = std::make_unique<EngramHasher>(cfg.engram, model.engram_token_map());
+            const bool images = options.image_cells != 0 && model.vision_config();
+            hasher            = std::make_unique<EngramHasher>(
+                cfg.engram, model.engram_token_map(),
+                images ? model.vision_config()->image_token_id : std::int32_t(-1));
             engram_reader =
                 std::make_unique<qwen4_exp::NgramTableReader>(*options.engram_table, options.engram_read);
             engram_row_bytes = options.engram_table->row_bytes;
@@ -862,6 +877,7 @@ struct Executor::Impl {
         }
 
         if (options.dfly2) { bind_drafter(alloc); }
+        if (options.image_cells != 0) { plan_vision(); }
         const int max_k = std::max({H, max_nh * v_dim, max_ff, int(cfg.expert_latent_size),
                                     int(cfg.moe_intermediate)});
         d_guard_bf16 = alloc(std::size_t(max_t) * max_k * 2);
@@ -957,9 +973,10 @@ struct Executor::Impl {
         regions.add(d_moe_up_f32, std::size_t(max_t) * H * 4, 35, 38);
         regions.add(d_shared_f32, std::size_t(max_t) * H * 4, 37, 38);
 
-        // A draft pass runs between the target's calls, in the same memory.
-        d_regions = alloc(std::max(regions.pack(), drafter ? draft_rows(nullptr, drafter->sequences).bytes
-                                                           : std::size_t(0)));
+        // A draft pass and an image's encode run between the target's calls, in the same memory.
+        d_regions = alloc(std::max({regions.pack(),
+                                    drafter ? draft_rows(nullptr, drafter->sequences).bytes : 0,
+                                    tower ? tower->workspace_bytes() : 0}));
         regions.bind(d_regions.p);
 
         d_head_in     = alloc(std::size_t(kMaxLogitRows) * H * 2);
@@ -1231,9 +1248,10 @@ struct Executor::Impl {
     }
 
     // A span of n tokens' rows between blocks: the residual streams (FP32), then its Engram rows as
-    // the table stores them, which tokens have them, and the tokens and positions.
+    // the table stores them, which tokens have them, the tokens and positions, and with images the
+    // rotary positions.
     struct SpanLayout {
-        std::size_t engram = 0, valid = 0, tokens = 0, positions = 0, bytes = 0;
+        std::size_t engram = 0, valid = 0, tokens = 0, positions = 0, axes = 0, bytes = 0;
     };
 
     [[nodiscard]] SpanLayout span_layout(std::size_t n) const {
@@ -1243,7 +1261,9 @@ struct Executor::Impl {
         at.valid     = at.engram + round_up(rows, kAlign);
         at.tokens    = at.valid + round_up(n, kAlign);
         at.positions = at.tokens + round_up(n * sizeof(std::int32_t), kAlign);
-        at.bytes     = at.positions + round_up(n * sizeof(std::int32_t), kAlign);
+        at.axes      = at.positions + round_up(n * sizeof(std::int32_t), kAlign);
+        const std::size_t axes = tower ? n * kernels::kRopeAxisRows * sizeof(std::int32_t) : 0;
+        at.bytes               = at.axes + round_up(axes, kAlign);
         return at;
     }
 
@@ -1820,6 +1840,7 @@ struct Executor::Impl {
         int tokens                    = 0;
         float* h                      = nullptr; // [tokens][hc][H], the residual streams
         const std::int32_t* positions = nullptr;
+        kernels::RopeAxes axes;                  // with images: what turns the rows' heads
         const std::int32_t* sequences = nullptr; // null: every row is sequence `sequence`'s
         const std::int32_t* slots     = nullptr;
         int sequence                  = 0;
@@ -1841,6 +1862,7 @@ struct Executor::Impl {
             .tokens         = T,
             .h              = static_cast<float*>(d_h.p),
             .positions      = static_cast<const std::int32_t*>(d_positions.p),
+            .axes           = {static_cast<const std::int32_t*>(d_axes.p), T},
             .sequences      = multi_seq ? static_cast<const std::int32_t*>(d_sequences.p) : nullptr,
             .slots          = slots_override,
             .sequence       = single_seq,
@@ -1909,7 +1931,150 @@ struct Executor::Impl {
         } else {
             ops::detail::table_rows(token_embedding.w, tokens, T, h, std::int64_t(S) * H, stream);
         }
+        const std::int64_t stride = std::int64_t(S) * H;
+        for (const ImageRows& piece : step_images) {
+            check_cuda(cudaMemcpyAsync(d_media.p, piece.embeddings.data(),
+                                       piece.embeddings.size() * 2, cudaMemcpyHostToDevice, stream),
+                       "image rows H2D");
+            kernels::place_rows(static_cast<const __nv_bfloat16*>(d_media.p),
+                                int(piece.embeddings.size() / std::size_t(H)), H,
+                                h + piece.row * stride, stride, stream);
+        }
         kernels::expand_streams(h, T, S, H, stream);
+    }
+
+    // ---- Images ---------------------------------------------------------------------------------
+
+    void plan_vision() {
+        if (!model.vision_config()) {
+            throw std::invalid_argument("Hy4-Flash: images need the model's vision tower");
+        }
+        const VisionConfig& vc   = *model.vision_config();
+        const std::uint64_t cell = std::uint64_t(vc.spatial_merge) * vc.spatial_merge;
+        const std::uint64_t patches =
+            std::min(cell * options.image_cells,
+                     vc.max_pixels / (std::uint64_t(vc.patch_size) * vc.patch_size));
+        tower            = std::make_unique<VisionTower>(model, std::uint32_t(patches));
+        d_media          = DeviceBuffer(
+            2 * std::max<std::size_t>(std::size_t(patches) * vc.patch_features(),
+                                      std::size_t(options.image_cells) * cfg.hidden_size));
+        image_positions.resize(options.sequences);
+        const std::size_t axis_row = kernels::kRopeAxisRows * sizeof(std::int32_t);
+        d_axes = DeviceBuffer(std::size_t(max_t) * axis_row);
+        h_axes = std::make_unique<PinnedHostBuffer>(std::size_t(staging_tokens()) * axis_row);
+        if (drafter) {
+            const std::size_t rows = std::size_t(drafter->sequences) * drafter->cfg.drafts;
+            d_draft_axes           = DeviceBuffer(rows * axis_row);
+            h_draft_axes           = std::make_unique<PinnedHostBuffer>(rows * axis_row);
+            d_draft_axes.fill(0);
+        }
+        workspace_bytes_total += vision_bytes();
+    }
+
+    [[nodiscard]] std::uint64_t vision_bytes() const noexcept {
+        return tower ? std::uint64_t(d_media.bytes) + d_axes.bytes + d_draft_axes.bytes : 0;
+    }
+
+    // The rotary positions of n rows at token positions `at`, of `sequences` (one of them: of all
+    // the rows), from `host` to `to`; none without image_cells.
+    kernels::RopeAxes stage_axes(std::span<const std::uint32_t> sequences, const std::int32_t* at,
+                                 int n, PinnedHostBuffer* host, void* to) {
+        if (!tower) { return {}; }
+        auto* out        = static_cast<std::int32_t*>(host->data());
+        const int kpool  = int(cfg.index_kpool);
+        const auto place = [&](int first_axis, int row, const ImagePositions::Axes& axes) {
+            for (int axis = 0; axis < 3; ++axis) {
+                out[std::size_t(first_axis + axis) * n + row] = axes[std::size_t(axis)];
+            }
+        };
+        for (int row = 0; row < n; ++row) {
+            const auto& images =
+                image_positions.at(sequences[sequences.size() == 1 ? 0 : std::size_t(row)]);
+            place(0, row, images.at(std::uint32_t(at[row])));
+            place(3, row, images.at(std::uint32_t(at[row] - at[row] % kpool)));
+        }
+        check_cuda(cudaMemcpyAsync(to, out,
+                                   std::size_t(n) * kernels::kRopeAxisRows * sizeof(std::int32_t),
+                                   cudaMemcpyHostToDevice, stream),
+                   "rotary positions H2D");
+        return {static_cast<const std::int32_t*>(to), n};
+    }
+
+    std::uint32_t encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
+                               std::span<std::uint16_t> rows) {
+        if (!tower) { throw std::invalid_argument("Hy4-Flash encode_image: no vision tower"); }
+        const VisionConfig& vc = tower->config();
+        const int m            = int(vc.spatial_merge);
+        if (grid_w <= 0 || grid_h <= 0 || grid_w % m != 0 || grid_h % m != 0 ||
+            std::uint64_t(grid_w) * std::uint64_t(grid_h) > tower->max_patches() ||
+            patches.size() != std::size_t(grid_w) * grid_h * vc.patch_features()) {
+            throw std::invalid_argument("Hy4-Flash encode_image: invalid image");
+        }
+        const std::uint32_t span =
+            VisionConfig::span_tokens(std::uint32_t(grid_h / m), std::uint32_t(grid_w / m));
+        if (span > options.image_cells || rows.size() != std::size_t(span) * cfg.hidden_size) {
+            throw std::invalid_argument("Hy4-Flash encode_image: the image exceeds its rows");
+        }
+        device.activate_rank(0);
+        settle_graph();
+        auto* media = static_cast<__nv_bfloat16*>(d_media.p);
+        check_cuda(cudaMemcpyAsync(media, patches.data(), patches.size() * 2,
+                                   cudaMemcpyHostToDevice, stream),
+                   "image patches H2D");
+        WorkspaceArena scratch(DeviceSpan{d_regions.p, d_regions.bytes});
+        tower->encode(media, grid_w, grid_h, media, scratch, stream);
+        check_cuda(cudaMemcpyAsync(rows.data(), media, rows.size() * 2, cudaMemcpyDeviceToHost,
+                                   stream),
+                   "image rows D2H");
+        CUDA_CHECK(ninfer::wait_for_stream(stream));
+        return span;
+    }
+
+    // A prompt call's images, checked against its rows and kept while it runs.
+    class StepImages {
+    public:
+        StepImages(Impl& impl, std::span<const ImageRows> images, std::size_t tokens)
+            : impl_(impl) {
+            if (images.empty()) { return; }
+            if (!impl.tower) {
+                throw std::invalid_argument("Hy4-Flash forward: images need the vision tower");
+            }
+            const std::size_t hidden = impl.cfg.hidden_size;
+            std::size_t next         = 0;
+            for (const ImageRows& piece : images) {
+                const std::size_t count = piece.embeddings.size() / hidden;
+                if (count == 0 || piece.embeddings.size() % hidden != 0 || piece.row < next ||
+                    piece.row + count > tokens || count > impl.options.image_cells) {
+                    throw std::invalid_argument("Hy4-Flash forward: image rows outside the call or "
+                                                "out of order");
+                }
+                next = piece.row + count;
+            }
+            impl.step_images = images;
+        }
+        ~StepImages() { impl_.step_images = {}; }
+        StepImages(const StepImages&)            = delete;
+        StepImages& operator=(const StepImages&) = delete;
+
+    private:
+        Impl& impl_;
+    };
+
+    // The pieces of `images` within rows [begin, end), rows counted from begin.
+    [[nodiscard]] std::vector<ImageRows> slice_images(std::span<const ImageRows> images,
+                                                      std::size_t begin, std::size_t end) const {
+        const std::size_t hidden = cfg.hidden_size;
+        std::vector<ImageRows> out;
+        for (const ImageRows& piece : images) {
+            const std::size_t count = piece.embeddings.size() / hidden;
+            const std::size_t from  = std::max<std::size_t>(piece.row, begin);
+            const std::size_t to    = std::min<std::size_t>(piece.row + count, end);
+            if (from >= to) { continue; }
+            out.push_back({std::uint32_t(from - begin),
+                           piece.embeddings.subspan((from - piece.row) * hidden,
+                                                    (to - from) * hidden)});
+        }
+        return out;
     }
 
     // Output iHC collapse + final norm + output head for the last `logit_rows` of the T rows at h.
@@ -2003,7 +2168,7 @@ struct Executor::Impl {
                     static_cast<float*>(d_q_b.p));
         kernels::split_rotate_q(static_cast<const float*>(d_q_b.p), T, pl.heads, qk_n, qk_r, d_pos,
                                 freq, static_cast<__nv_bfloat16*>(d_q_nope_bf16.p),
-                                static_cast<float*>(d_q_pe.p), stream);
+                                static_cast<float*>(d_q_pe.p), stream, rows.axes);
 
         // Absorbed q_nope: [T][heads][qk_n] @ k_b[heads][kv_l][qk_n].T -> [T][heads][kv_l]
         const bool fused = pl.kv_b.is_stq;
@@ -2025,7 +2190,8 @@ struct Executor::Impl {
             std::int64_t(pl.is_swa ? swa_ring : int(options.max_context)) * lat_dim;
         kernels::mla_kv_post({static_cast<const float*>(d_kv_pe.p), T, kv_l, qk_r, pl.kv_a_norm,
                               cfg.rms_norm_eps, d_pos, rows.slots, freq, kv_cache, kv_seq_stride,
-                              d_seq, single_seq, pl.is_swa ? swa_ring : 0, pl.kv_b.w.rpbh},
+                              d_seq, single_seq, pl.is_swa ? swa_ring : 0, pl.kv_b.w.rpbh,
+                              rows.axes},
                              stream);
 
         // Sparse indexer
@@ -2034,7 +2200,7 @@ struct Executor::Impl {
             project_f32(pl.idx_q_b, static_cast<const __nv_bfloat16*>(d_q_a_bf16.p), T,
                         static_cast<float*>(d_idx_q.p));
             kernels::rotate_heads_f32(static_cast<float*>(d_idx_q.p), T, idx_h, idx_d, qk_r, d_pos,
-                                      freq, stream);
+                                      freq, stream, rows.axes);
             project_f32(pl.idx_k, cur_bf16, T, static_cast<float*>(d_idx_k.p));
             kernels::rms_rows(static_cast<const float*>(d_idx_k.p), idx_d, idx_d, T, pl.idx_k_norm,
                               cfg.rms_norm_eps, nullptr, static_cast<float*>(d_idx_k.p), stream);
@@ -2049,7 +2215,8 @@ struct Executor::Impl {
                  idx_d, qk_r, kpool, tail_ring, d_pos, d_seq, single_seq, pl.idx_comp_ape,
                  pl.idx_comp_norm, cfg.rms_norm_eps, freq, static_cast<float*>(tail_iv[si].p),
                  static_cast<float*>(tail_ig[si].p), std::int64_t(tail_ring) * idx_d,
-                 static_cast<__half*>(pool_caches[si].p), std::int64_t(max_pools) * idx_d},
+                 static_cast<__half*>(pool_caches[si].p), std::int64_t(max_pools) * idx_d,
+                 rows.axes},
                 stream);
             kernels::gemm_f32(idx_h, T, H, pl.idx_proj, cur_f32, static_cast<float*>(d_idx_w.p),
                               stream);
@@ -2377,7 +2544,8 @@ struct Executor::Impl {
     // arithmetic is execute_body()'s for that chunk alone, so a span computes the bits its chunks
     // would one after another; the logit rows are the last chunk's.
     void forward_span(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                      std::uint32_t logit_rows, const ScoreRows& score = {}) {
+                      std::uint32_t logit_rows, const ScoreRows& score = {},
+                      std::span<const ImageRows> images = {}) {
         const int n      = int(tokens.size());
         const int c      = int(score.chunk(options.prefill_chunk, Executor::kMaxLogitRows));
         const int last_t = n - (n - 1) / c * c;
@@ -2409,11 +2577,14 @@ struct Executor::Impl {
                     forward_span(sequence, tokens.subspan(half), 0, score.from(half));
                     return;
                 }
-                forward_into(sequence, tokens.first(half), 0, 0);
-                forward_into(sequence, tokens.subspan(half), logit_rows, 0);
+                const auto first_images = slice_images(images, 0, half);
+                const auto last_images  = slice_images(images, half, std::size_t(n));
+                forward_into(sequence, tokens.first(half), 0, 0, first_images);
+                forward_into(sequence, tokens.subspan(half), logit_rows, 0, last_images);
                 return;
             }
         }
+        const StepImages call_images(*this, images, std::size_t(n));
         back(sequence, pos0 + std::uint32_t(n));
         auto* base   = static_cast<std::byte*>(span_borrow ? borrowed.data() : span_rows.p);
         auto* h      = reinterpret_cast<float*>(base);
@@ -2432,6 +2603,8 @@ struct Executor::Impl {
         };
         upload(d_tok, h_tok, std::size_t(n) * 4);
         upload(d_pos, h_pos, std::size_t(n) * 4);
+        const kernels::RopeAxes axes = stage_axes(std::span<const std::uint32_t>(&sequence, 1),
+                                                  h_pos, n, h_axes.get(), base + layout.axes);
         const bool tables        = engram_reader != nullptr && hasher != nullptr;
         const std::size_t n_cols = cfg.engram.columns();
         if (tables) {
@@ -2452,6 +2625,7 @@ struct Executor::Impl {
                 run_block(il, {.tokens         = t,
                                .h              = h + row * row_floats,
                                .positions      = d_pos + row,
+                               .axes           = {axes.values ? axes.values + row : nullptr, n},
                                .sequence       = int(sequence),
                                .first_position = int(pos0) + row,
                                .prompt         = true,
@@ -2492,11 +2666,12 @@ struct Executor::Impl {
     }
 
     void forward_into(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                      std::uint32_t logit_rows, int logit_dst_row) {
+                      std::uint32_t logit_rows, int logit_dst_row,
+                      std::span<const ImageRows> images = {}) {
         if (tokens.empty()) { return; }
         if (tokens.size() > options.prefill_chunk && tokens.size() <= span_tokens &&
             logit_dst_row == 0) {
-            forward_span(sequence, tokens, logit_rows);
+            forward_span(sequence, tokens, logit_rows, {}, images);
             return;
         }
         if (tokens.size() > options.prefill_chunk || logit_rows > Executor::kMaxLogitRows ||
@@ -2509,6 +2684,7 @@ struct Executor::Impl {
         if (pos0 + tokens.size() > options.max_context) {
             throw std::invalid_argument("Hy4-Flash forward exceeds max_context");
         }
+        const StepImages call_images(*this, images, tokens.size());
         back(sequence, pos0 + std::uint32_t(tokens.size()));
         const int T = int(tokens.size());
         staged->synchronize();
@@ -2523,6 +2699,7 @@ struct Executor::Impl {
                                    stream),
                    "forward pos");
         std::uint32_t seq_arr[1] = {sequence};
+        stage_axes(seq_arr, h_pos, T, h_axes.get(), d_axes.p);
         prepare_engram(seq_arr, tokens, true);
         staged->record(stream);
         execute_body(T, int(sequence), false, int(logit_rows), nullptr, true, logit_dst_row,
@@ -2771,7 +2948,9 @@ struct Executor::Impl {
         kernels::rms_rows(b.q_a, cfg.q_lora_rank, int(cfg.q_lora_rank), R, dl.q_a_norm, eps,
                           b.q_a_bf16, nullptr, stream);
         project_f32(dl.q_b, b.q_a_bf16, R, b.q_b);
-        kernels::split_rotate_q(b.q_b, R, heads, keys, rope, at, freq, b.q_nope, b.q_pe, stream);
+        const kernels::RopeAxes axes{static_cast<const std::int32_t*>(d_draft_axes.p), R};
+        kernels::split_rotate_q(b.q_b, R, heads, keys, rope, at, freq, b.q_nope, b.q_pe, stream,
+                                axes);
         kernels::batched_head_gemm_bf16_f32(R, heads, lora, keys, b.q_nope, keys, heads * keys,
                                             weights(false), b.q_abs, lora, heads * lora, stream,
                                             true, stq ? 0 : stride);
@@ -2790,6 +2969,7 @@ struct Executor::Impl {
         own.freq      = freq;
         own.cache     = b.own;
         own.basis     = dl.kv_b.w.rpbh;
+        own.axes      = axes;
         kernels::mla_kv_post(own, stream);
 
         kernels::MlaAttentionArgs a;
@@ -2991,6 +3171,11 @@ struct Executor::Impl {
         };
         upload(d.d_inputs, in, 5 * rows + n);
         upload(d.d_ids, in + 5 * rows + n, n);
+        if (tower) {
+            std::vector<std::uint32_t> of_row(rows);
+            for (std::size_t row = 0; row < rows; ++row) { of_row[row] = sequences[row / k]; }
+            stage_axes(of_row, in + rows, int(rows), h_draft_axes.get(), d_draft_axes.p);
+        }
         const bool sampled =
             options.sampled_drafts &&
             std::ranges::any_of(samplers, [](const auto& c) { return c.temperature > 0.0F; });
@@ -3121,6 +3306,7 @@ ExecutorMemory Executor::rank_memory(std::size_t rank) const noexcept {
         m.kv_backed_bytes       = impl_->kv_bytes_total;
         m.workspace_bytes       = impl_->workspace_bytes_total;
         m.drafter_bytes         = impl_->drafter_bytes;
+        m.vision_bytes          = impl_->vision_bytes();
         m.engram_resident_bytes = impl_->engram_reader ? impl_->engram_reader->resident_bytes() : 0;
         if (impl_->pages) {
             m.kv_pages          = impl_->pages->pages();
@@ -3152,6 +3338,7 @@ void Executor::reset(std::uint32_t sequence, bool keep_pages) {
     impl_->histories.at(sequence)     = {};
     impl_->ledgers.at(sequence).start(0, {});
     impl_->forget_state(sequence);
+    if (impl_->tower) { impl_->image_positions.at(sequence) = {}; }
     if (!keep_pages) { impl_->trim_pages(sequence, 0); }
 }
 
@@ -3330,8 +3517,23 @@ void Executor::score(std::uint32_t sequence, std::span<const std::int32_t> token
 }
 
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                       std::uint32_t logit_rows) {
-    impl_->forward_into(sequence, tokens, logit_rows, 0);
+                       std::uint32_t logit_rows, std::span<const ImageRows> images,
+                       std::uint32_t) {
+    impl_->forward_into(sequence, tokens, logit_rows, 0, images);
+}
+
+bool Executor::vision() const noexcept { return impl_->tower != nullptr; }
+
+void Executor::set_images(std::uint32_t sequence, std::vector<ImageSpan> spans) {
+    if (!impl_->tower) {
+        throw std::invalid_argument("Hy4-Flash set_images: images need the vision tower");
+    }
+    impl_->image_positions.at(sequence) = ImagePositions(std::move(spans));
+}
+
+std::uint32_t Executor::encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
+                                     std::span<std::uint16_t> rows) {
+    return impl_->encode_image(patches, grid_w, grid_h, rows);
 }
 
 void Executor::forward_branches(std::uint32_t sequence, std::span<const std::int32_t> tokens,
@@ -3399,6 +3601,7 @@ void Executor::decode(std::span<const std::uint32_t> sequences,
     check_cuda(cudaMemcpyAsync(impl_->d_sequences.p, h_seq, std::size_t(T) * 4,
                                cudaMemcpyHostToDevice, impl_->stream),
                "decode seqs");
+    impl_->stage_axes(sequences, h_pos, T, impl_->h_axes.get(), impl_->d_axes.p);
     impl_->prepare_engram(sequences, tokens, true);
     impl_->staged->record(impl_->stream);
 
@@ -3521,6 +3724,7 @@ void Executor::verify(std::span<const std::uint32_t> sequences,
     check_cuda(cudaMemcpyAsync(impl_->d_sequences.p, h_seq, std::size_t(T) * 4,
                                cudaMemcpyHostToDevice, impl_->stream),
                "verify seqs");
+    impl_->stage_axes(seqs_u32, h_pos, T, impl_->h_axes.get(), impl_->d_axes.p);
     // Advance temporary histories for the verify rows without mutating the ledgers;
     // commit() restores and advances only accepted.
     std::vector<std::size_t> ledger_sizes(sequences.size());

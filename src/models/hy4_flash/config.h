@@ -143,4 +143,35 @@ struct Dfly2Config {
 
 [[nodiscard]] Dfly2Config parse_dfly2_config(const artifact::Json& value, const TextConfig& target);
 
+// The vision tower of Hy4.1-flash (the `vision` component, tools/convert/hy4_flash_vision.py):
+// pre-LayerNorm blocks without rotary positions over patch_size x patch_size patches, a learned
+// position_grid x position_grid grid of positions, and a projector over cells of spatial_merge x
+// spatial_merge patches.
+struct VisionConfig {
+    std::uint32_t num_hidden_layers = 0, hidden_size = 0, num_attention_heads = 0,
+                  intermediate_size = 0, patch_size = 0, spatial_merge = 0, position_grid = 0,
+                  projection_dim = 0;
+    std::uint64_t min_pixels = 0, max_pixels = 0;
+    float layer_norm_eps = 0, rms_norm_eps = 0;
+    std::int32_t image_token_id = 0;
+
+    [[nodiscard]] std::uint32_t head_dim() const noexcept {
+        return hidden_size / num_attention_heads;
+    }
+
+    [[nodiscard]] std::uint32_t patch_features() const noexcept {
+        return 3 * patch_size * patch_size;
+    }
+    [[nodiscard]] std::uint32_t merged_features() const noexcept {
+        return hidden_size * spatial_merge * spatial_merge;
+    }
+    // An image's prompt positions: each row of cells and its newline row.
+    [[nodiscard]] static std::uint32_t span_tokens(std::uint32_t rows,
+                                                   std::uint32_t columns) noexcept {
+        return rows * (columns + 1);
+    }
+};
+
+[[nodiscard]] VisionConfig parse_vision_config(const artifact::Json& value, const TextConfig& text);
+
 } // namespace ninfer::models::hy4_flash

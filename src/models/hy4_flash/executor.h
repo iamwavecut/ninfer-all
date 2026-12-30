@@ -15,6 +15,7 @@
 #include "core/tensor.h"
 #include "models/expert_profile.h"
 #include "models/hy4_flash/engram.h"
+#include "models/hy4_flash/image_positions.h"
 #include "models/hy4_flash/model.h"
 #include "models/qwen4_exp/ngram_table.h"
 #include "models/score_rows.h"
@@ -74,6 +75,15 @@ struct ExecutorOptions {
     QType engram_format = QType::GGUF_Q4_0;
     std::vector<std::uint32_t> engram_step_tables; // EngramTableSource::step_tables
     qwen4_exp::NgramReadOptions engram_read;
+    // The most prompt positions of an image (0: the vision tower is not used).
+    std::uint32_t image_cells = 0;
+};
+
+// Rows of a prompt call whose embeddings come from an image: the call's rows from `row` on (BF16
+// [rows][hidden] in host memory, a slice of the rows encode_image() wrote).
+struct ImageRows {
+    std::uint32_t row = 0;
+    std::span<const std::uint16_t> embeddings;
 };
 
 struct PromptPiece {
@@ -93,6 +103,8 @@ struct ExecutorMemory {
     std::uint32_t kv_pages          = 0;
     std::uint64_t kv_page_bytes     = 0;
     std::uint32_t kv_page_positions = 0;
+    // What an image's rows and the rotary positions take of the workspace.
+    std::uint64_t vision_bytes = 0;
     ExpertDeliveryMemory experts;
 };
 
@@ -147,8 +159,22 @@ public:
     // plus one, by device. Empty otherwise.
     [[nodiscard]] std::vector<std::uint32_t> expert_ends() const;
 
+    // `images` (in row order, apart) replace their rows' embeddings. Every row runs through every
+    // block, so `state_at`, the next position whose state is kept, changes nothing here.
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                 std::uint32_t logit_rows);
+                 std::uint32_t logit_rows, std::span<const ImageRows> images = {},
+                 std::uint32_t state_at = 0);
+
+    // Whether encode_image() can run (ExecutorOptions::image_cells).
+    [[nodiscard]] bool vision() const noexcept;
+    // An image's patches (BF16 [grid_h * grid_w][patch features], whole cells) to its prompt rows,
+    // BF16 [rows][hidden]; returns the number of rows. Touches no sequence.
+    std::uint32_t encode_image(std::span<const std::uint16_t> patches, int grid_w, int grid_h,
+                               std::span<std::uint16_t> rows);
+    // Where the sequence's prompt holds images, by which its tokens' rotary positions go from here
+    // on. For the whole prompt, before the first of its calls, whatever state it resumes from;
+    // reset() forgets it.
+    void set_images(std::uint32_t sequence, std::vector<ImageSpan> spans);
     // Runs `tokens`, of any count the sequence has room for, at its next positions, in chunks of up
     // to kMaxLogitRows, and hands `take` the logits of the rows from `first_row` on, in order.
     void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,

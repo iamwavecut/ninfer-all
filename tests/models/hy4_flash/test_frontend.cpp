@@ -2,10 +2,13 @@
 // grammars of constrained output) and Engram n-gram hasher determinism.
 
 #include "models/hy4_flash/engram.h"
+#include "models/hy4_flash/image_positions.h"
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/qwen3_5/frontend/hy4_output.h"
 #include "models/qwen3_5/frontend/output_session.h"
+#include "models/qwen3_5/frontend/processor.h"
 #include "models/qwen3_5/frontend/resources.h"
+#include "models/qwen3_5/frontend/test_access.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "models/registry.h"
@@ -15,6 +18,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <limits>
@@ -81,9 +86,9 @@ void test_hy4_tool_decoder() {
             "streamed tool call names mismatch");
 }
 
-// Hy4's turn, reasoning and call markers after the 256 bytes, special or not as in the release's
-// tokenizer.json, and a template that opens the reasoning or writes it closed.
-constexpr std::array<std::string_view, 14> kMarkers = {"<｜hy_start:opensource｜>",
+// Hy4's turn, reasoning, call and image markers after the 256 bytes, special or not as in the
+// release's tokenizer.json, and a template that opens the reasoning or writes it closed.
+constexpr std::array<std::string_view, 17> kMarkers = {"<｜hy_start:opensource｜>",
                                                        "<｜hy_middle:opensource｜>",
                                                        "<｜hy_end:opensource｜>",
                                                        kHy4ThinkOpen,
@@ -96,8 +101,12 @@ constexpr std::array<std::string_view, 14> kMarkers = {"<｜hy_start:opensource�
                                                        kHy4KeyClose,
                                                        kHy4ValueOpen,
                                                        kHy4ValueClose,
-                                                       "</think>"};
+                                                       "</think>",
+                                                       "<｜hy_image▁start:opensource｜>",
+                                                       "<｜hy_image▁pad:opensource｜>",
+                                                       "<｜hy_image▁end:opensource｜>"};
 constexpr int kTurnMarkers                          = 3;
+constexpr int kImageMarkers                         = 14; // the first of the three
 constexpr int kEndId                                = 258;
 constexpr int kTokens                               = 256 + int(kMarkers.size());
 // The release's template refuses `none` and `off`; `no_think` is its switch.
@@ -105,7 +114,10 @@ constexpr std::string_view kTemplate =
     "{% if reasoning_effort is defined and reasoning_effort in ['none', 'off'] %}{{ "
     "raise_exception('effort') }}{% endif %}"
     "{% for m in messages %}<｜hy_start:opensource｜>{{ m.role }}<｜hy_middle:opensource｜>"
-    "{{ m.content }}<｜hy_end:opensource｜>{% endfor %}{% if add_generation_prompt %}"
+    "{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}"
+    "{% if p.type == 'text' %}{{ p.text }}{% else %}<｜hy_image▁start:opensource｜>"
+    "<｜hy_image▁pad:opensource｜><｜hy_image▁end:opensource｜>{% endif %}{% endfor %}{% endif %}"
+    "<｜hy_end:opensource｜>{% endfor %}{% if add_generation_prompt %}"
     "<｜hy_start:opensource｜>assistant<｜hy_middle:opensource｜><think:opensource>"
     "{% if reasoning_effort == 'no_think' %}</think:opensource>{% endif %}{% endif %}";
 
@@ -123,7 +135,13 @@ std::string byte_level_symbol(int byte) {
     return {static_cast<char>(0xC0 | (code >> 6)), static_cast<char>(0x80 | (code & 63))};
 }
 
-ninfer::models::qwen3_5::Frontend hy4_frontend() {
+// The converter's processor_config.json of the release's image processing.
+constexpr std::string_view kProcessorConfig =
+    R"({"image_processor":{"patch_size":16,"merge_size":2,"min_pixels":4096,"max_pixels":4194304,)"
+    R"("max_aspect_ratio":200,"resample":1,"image_mean":[0.5,0.5,0.5],"image_std":[0.5,0.5,0.5],)"
+    R"("image_token":"<｜hy_image▁pad:opensource｜>"}})";
+
+ninfer::models::qwen3_5::Frontend hy4_frontend(bool vision = false, std::uint32_t max_merged = 0) {
     using Json   = nlohmann::json;
     Json vocab   = Json::object();
     Json added   = Json::array();
@@ -135,7 +153,7 @@ ninfer::models::qwen3_5::Frontend hy4_frontend() {
                                             {"lstrip", false},
                                             {"rstrip", false},
                                             {"normalized", false},
-                                            {"special", i < kTurnMarkers}};
+                                            {"special", i < kTurnMarkers || i >= kImageMarkers}};
         decoder[std::to_string(256 + i)] = entry;
         entry["id"]                      = 256 + i;
         added.push_back(entry);
@@ -150,13 +168,15 @@ ninfer::models::qwen3_5::Frontend hy4_frontend() {
                                                          .tokenizer_config_json  = config,
                                                          .chat_template_jinja    = kTemplate,
                                                          .generation_config_json = generation};
+    if (vision) { resources.processor_config_json = kProcessorConfig; }
     resources.tokenizer =
         std::make_shared<const Tokenizer>(TokenizerResources{tokenizer, config, generation});
     resources.public_token_count = static_cast<std::uint32_t>(resources.tokenizer->vocab_size());
     ninfer::models::qwen3_5::FrontendOptions options;
     options.architecture   = ninfer::models::Architecture::Hy4Flash;
-    options.vision_enabled = false;
+    options.vision_enabled = vision;
     options.max_context    = std::numeric_limits<std::uint32_t>::max();
+    options.vision_max_merged_tokens = max_merged;
     return ninfer::models::qwen3_5::make_frontend(resources, options);
 }
 
@@ -355,6 +375,60 @@ void test_engram_hasher() {
                     inc.data() + t * hasher.rows_per_token(), inc_v.data() + t, true);
     }
     require(ids == inc && valid == inc_v, "incremental vs batch EngramHasher mismatch");
+
+    // An image's token owns no rows, and every id stays as it is without images: the n-grams of the
+    // tokens behind it hold its id.
+    const EngramHasher with_images(cfg, tok_map, 3);
+    EngramHasher::History h3;
+    std::vector<std::uint64_t> image_ids(ids.size());
+    std::vector<std::uint8_t> image_valid(seq.size());
+    with_images.rows(h3, seq, image_ids.data(), image_valid.data(), true);
+    require(image_ids == ids && image_valid == std::vector<std::uint8_t>{1, 1, 0, 0, 1},
+            "an image token's n-grams differ");
+}
+
+// The rotary positions of prompts with images, against the release's rule walked token by token:
+// text counts on from the largest position so far, an image's cells from there by row and column.
+void test_image_positions() {
+    const std::vector<std::vector<ImageSpan>> prompts{
+        {},
+        {{0, 2, 3}},
+        {{5, 2, 3}},
+        {{5, 3, 2}, {11, 1, 2}},
+        {{40, 6, 2}, {4, 2, 9}, {70, 64, 65}},
+    };
+    for (const auto& spans : prompts) {
+        const ImagePositions positions(spans);
+        require(positions.empty() == spans.empty(), "ImagePositions::empty");
+        auto ordered = spans;
+        std::sort(ordered.begin(), ordered.end(),
+                  [](const auto& a, const auto& b) { return a.begin < b.begin; });
+        std::uint32_t token = 0;
+        std::int32_t next   = 0;
+        const auto check    = [&](std::int32_t t, std::int32_t h, std::int32_t w) {
+            require(positions.at(token) == ImagePositions::Axes{t, h, w},
+                    "rotary positions of token " + std::to_string(token));
+            ++token;
+        };
+        for (const ImageSpan& span : ordered) {
+            for (; token < span.begin; ++next) { check(next, next, next); }
+            for (std::uint32_t row = 0; row < span.rows; ++row) {
+                for (std::uint32_t column = 0; column < span.columns; ++column) {
+                    check(next, next + std::int32_t(row), next + std::int32_t(column));
+                }
+            }
+            next += std::int32_t(std::max(span.rows, span.columns));
+        }
+        for (int i = 0; i < 20; ++i, ++next) { check(next, next, next); }
+    }
+    for (const std::vector<ImageSpan>& bad :
+         {std::vector<ImageSpan>{{3, 0, 2}}, std::vector<ImageSpan>{{3, 2, 3}, {8, 1, 2}}}) {
+        bool refused = false;
+        try {
+            (void)ImagePositions(bad);
+        } catch (const std::invalid_argument&) { refused = true; }
+        require(refused, "an empty or overlapping image span was not refused");
+    }
 }
 
 // A sequence that starts, or goes on from a stored state of `base` tokens, and reads `more` ids can
@@ -408,14 +482,134 @@ void test_plain_text() {
     require(text == "plan" + std::string(kHy4ThinkClose) + "OK", "plain text: [" + text + "]");
 }
 
+template <class F>
+bool throws(F&& f) {
+    try {
+        f();
+    } catch (const std::exception&) { return true; }
+    return false;
+}
+
+// The release's smart_resize, values from its Python: width, height, then the resized height and
+// width. A budget below an image's span lowers the pixel bound until the span fits.
+void test_image_plans() {
+    constexpr int kPlans[][4] = {
+        {640, 480, 480, 640},      {1920, 1080, 1088, 1920},  {4000, 3000, 1760, 2336},
+        {3000, 4000, 2336, 1760},  {32, 32, 64, 64},          {20, 20, 64, 64},
+        {64, 64, 64, 64},          {80, 48, 64, 64},          {48, 80, 64, 64},
+        {112, 16, 32, 128},        {6400, 32, 32, 6400},      {32, 6400, 6400, 32},
+        {10000, 51, 64, 9984},     {51, 10000, 9984, 64},     {2048, 2048, 2048, 2048},
+        {2049, 2048, 2048, 2048},  {2064, 2064, 2048, 2048},  {1366, 768, 768, 1376},
+        {8000, 45, 32, 8000},      {5000, 900, 864, 4800},    {33, 97, 128, 64},
+        {1, 1, 64, 64},            {7, 1, 32, 192},           {200, 1, 32, 192}};
+    const HyMediaOptions options;
+    for (const auto& c : kPlans) {
+        const HyImagePlan plan = hy_image_plan(c[0], c[1], options, options.max_tokens);
+        require(plan.height == c[2] && plan.width == c[3],
+                "image plan of " + std::to_string(c[0]) + " x " + std::to_string(c[1]) + ": " +
+                    std::to_string(plan.width) + " x " + std::to_string(plan.height));
+        const HyImagePlan small = hy_image_plan(c[0], c[1], options, 300);
+        require(small.span_tokens(32) <= 300 && small.height % 32 == 0 && small.width % 32 == 0,
+                "a plan exceeds its budget");
+    }
+    require(throws([&] { (void)hy_image_plan(201, 1, options, options.max_tokens); }),
+            "an aspect ratio above 200 was not refused");
+}
+
+ninfer::MessagePart picture_part(int width, int height) {
+    const std::string head =
+        "P6\n" + std::to_string(width) + " " + std::to_string(height) + "\n255\n";
+    std::vector<std::uint8_t> ppm(head.begin(), head.end());
+    for (int y = 0; y < height; ++y) {
+        for (int x = 0; x < width; ++x) {
+            for (int c = 0; c < 3; ++c) { ppm.push_back(std::uint8_t(x * 7 + y * 13 + c * 101)); }
+        }
+    }
+    ninfer::MessagePart part;
+    part.kind             = ninfer::MessagePartKind::Media;
+    part.media.kind       = ninfer::MediaKind::Image;
+    part.media.bytes      = std::move(ppm);
+    part.media.media_type = "image/x-portable-pixmap";
+    return part;
+}
+
+ninfer::models::qwen3_5::PreparedPrompt picture_prompt(
+    const ninfer::models::qwen3_5::Frontend& frontend, int width, int height) {
+    ninfer::PromptInput input;
+    input.messages.push_back({.role  = ninfer::ChatRole::User,
+                              .parts = {{.kind = ninfer::MessagePartKind::Text, .text = "A"},
+                                        picture_part(width, height),
+                                        {.kind = ninfer::MessagePartKind::Text, .text = "B"}}});
+    input.options.continuation = ninfer::PromptContinuationMode::NewAssistantTurn;
+    return frontend.prepare(std::move(input));
+}
+
+// A picture between two texts: a pad token per cell and one per row of cells between the
+// template's start and end markers, and patches of [channel][y][x] values, row by row.
+void test_image_prompt() {
+    constexpr int kW = 96, kH = 64, kPatch = 16;
+    const auto prompt = picture_prompt(hy4_frontend(true), kW, kH);
+    const auto& data  = ninfer::models::qwen3_5::FrontendTestAccess::inspect(prompt);
+    require(data.vision_items.size() == 1 && data.media_payloads.size() == 1, "one image");
+    const auto& item = data.vision_items.front();
+    std::string pads;
+    for (int i = 0; i < 2 * (3 + 1); ++i) { pads += kMarkers[kImageMarkers + 1]; }
+    const std::string before = std::string(kMarkers[0]) + "user" + std::string(kMarkers[1]) + "A" +
+                               std::string(kMarkers[kImageMarkers]);
+    require(data.token_ids == tokens_of(before + pads + std::string(kMarkers[kImageMarkers + 2]) +
+                                        "B" + std::string(kMarkers[2]) + std::string(kMarkers[0]) +
+                                        "assistant" + std::string(kMarkers[1]) +
+                                        std::string(kHy4ThinkOpen)),
+            "the image's tokens in the prompt");
+    require(item.grid.width == kW / kPatch && item.grid.height == kH / kPatch &&
+                item.token_spans.size() == 1 && item.token_spans.front().count == 8 &&
+                item.token_spans.front().begin == tokens_of(before).size(),
+            "the image's grid and span");
+    const auto words = data.media_payloads.front()->span();
+    require(words.size() == std::size_t(kW) * kH * 3, "the image's patches");
+    std::size_t at = 0;
+    for (int gy = 0; gy < kH / kPatch; ++gy) {
+        for (int gx = 0; gx < kW / kPatch; ++gx) {
+            for (int c = 0; c < 3; ++c) {
+                for (int y = 0; y < kPatch; ++y) {
+                    for (int x = 0; x < kPatch; ++x, ++at) {
+                        const auto pixel = std::uint8_t((gx * kPatch + x) * 7 +
+                                                        (gy * kPatch + y) * 13 + c * 101);
+                        const float want = (float(pixel) / 255.0f - 0.5f) / 0.5f;
+                        const float got =
+                            std::bit_cast<float>(std::uint32_t(words[at]) << 16);
+                        // BF16 keeps 8 bits.
+                        require(std::abs(got - want) <= std::abs(want) / 256 + 1e-6f,
+                                "patch value " + std::to_string(at));
+                    }
+                }
+            }
+        }
+    }
+}
+
+// --vision-max-merged bounds a picture's positions, and a text-only model refuses pictures.
+void test_image_limits() {
+    const auto prompt = picture_prompt(hy4_frontend(true, 64), 1024, 768);
+    const auto& data  = ninfer::models::qwen3_5::FrontendTestAccess::inspect(prompt);
+    require(data.vision_items.size() == 1 && data.vision_items[0].token_spans[0].count <= 64,
+            "a picture exceeds --vision-max-merged");
+    require(throws([] { (void)picture_prompt(hy4_frontend(), 96, 64); }),
+            "a text-only model took a picture");
+}
+
 } // namespace
 
 int main() {
     try {
+        test_image_plans();
         test_hy4_tool_decoder();
         test_hy4_grammars();
         test_plain_text();
+        test_image_prompt();
+        test_image_limits();
         test_engram_hasher();
+        test_image_positions();
         test_engram_ledger();
         std::cout << "hy4_flash_frontend_test: PASS\n";
     } catch (const std::exception& e) {

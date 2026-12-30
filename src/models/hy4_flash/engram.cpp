@@ -259,8 +259,9 @@ std::vector<std::int32_t> engram_token_map(const artifact::Reader& reader,
     return out;
 }
 
-EngramHasher::EngramHasher(const EngramHash& hash, std::vector<std::int32_t> token_map)
-    : hash_(hash), token_map_(std::move(token_map)) {}
+EngramHasher::EngramHasher(const EngramHash& hash, std::vector<std::int32_t> token_map,
+                           std::int32_t image_token)
+    : hash_(hash), token_map_(std::move(token_map)), image_token_(image_token) {}
 
 std::int32_t EngramHasher::compressed(std::int32_t token) const noexcept {
     if (token < 0 || std::size_t(token) >= token_map_.size()) { return kDead; }
@@ -308,7 +309,8 @@ void EngramHasher::rows(History& history, std::span<const std::int32_t> tokens, 
     for (std::size_t t = 0; t < tokens.size(); ++t) {
         const std::int32_t c0 = compressed(tokens[t]);
         const bool dead       = c0 == kDead;
-        if (valid != nullptr) { valid[t] = dead ? 0U : 1U; }
+        const bool image      = image_token_ >= 0 && tokens[t] == image_token_;
+        if (valid != nullptr) { valid[t] = dead || image ? 0U : 1U; }
         toks[0] = dead ? pad : static_cast<std::uint64_t>(c0);
         for (std::uint32_t s = 1; s < n_gram; ++s) {
             const std::int32_t cs =

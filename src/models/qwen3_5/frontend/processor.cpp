@@ -656,6 +656,13 @@ std::uint32_t deepseek_part_budget(const ChatPart& part, const DeepSeekMediaOpti
                                                        : d.max_tokens;
 }
 
+// A Hy4-Flash image's span budget: the bound, a quarter of it at low detail.
+std::uint32_t hy_part_budget(const ChatPart& part, const HyMediaOptions& k) {
+    return part.media.image_detail == ImageDetail::Low
+               ? std::min(std::max(k.max_tokens / 4, 64U), k.max_tokens)
+               : k.max_tokens;
+}
+
 // An Inkling 2 image's cell budget: the bound, a quarter of it at low detail.
 std::uint32_t grid_part_budget(const ChatPart& part, const ImageGridOptions& k) {
     return part.media.image_detail == ImageDetail::Low ? std::max(k.max_tokens / 4, 1U)
@@ -751,6 +758,11 @@ std::size_t media_run_tokens(const VisionItem& item, const ProcessorOptions& opt
         return DeepSeekImagePlan{0, 0, ceil_div(item.grid.h, m), ceil_div(item.grid.w, m)}
             .span_tokens();
     }
+    if (options.hy) {
+        const HyMediaOptions& k = *options.hy;
+        return HyImagePlan{item.grid.h * k.patch, item.grid.w * k.patch}.span_tokens(k.patch *
+                                                                                     k.merge);
+    }
     const int pooling = options.gemma ? options.gemma->pooling : kMerge;
     return static_cast<std::size_t>(item.grid.h / pooling) * (item.grid.w / pooling);
 }
@@ -759,16 +771,18 @@ MediaPads media_pads(const ProcessorOptions& options) {
     return options.muse         ? kMuseMediaPads
            : options.image_grid ? (options.image_grid->pixtral ? kMistralMediaPads : kInklingMediaPads)
            : options.deepseek ? kDeepSeekMediaPads
+           : options.hy       ? kHyMediaPads
            : options.gemma    ? kGemmaMediaPads
                               : kQwenMediaPads;
 }
 
 void refuse_image_only_video(std::span<ChatPart* const> parts, const ProcessorOptions& options) {
-    if (!options.deepseek && !options.image_grid) { return; }
+    if (!options.deepseek && !options.image_grid && !options.hy) { return; }
     for (const ChatPart* part : parts) {
         if (part->kind != ChatPartKind::Image) {
             throw ProcessorError(ProcessorErrorKind::InvalidMedia,
                                  options.image_grid ? "This model accepts images only"
+                                 : options.hy       ? "Hy4-Flash reads images, not video"
                                                  : "DeepSeek-V4.1 reads images, not video");
         }
     }
@@ -873,6 +887,61 @@ VisionItem inspect_grid_item(const ChatPart& part, const ProcessorOptions& optio
     VisionItem item;
     item.modality = Modality::Image;
     item.grid     = {1, plan.grid_h, plan.grid_w};
+    return item;
+}
+
+Prepared prepare_hy_image(std::span<const std::uint8_t> bytes, std::uint32_t budget,
+                          const ProcessorOptions& options, const media::decode::Policy& policy,
+                          MediaPreprocessCache& cache, ConcurrentMediaBudget& request_budget,
+                          const PreparationControl& control) {
+    const HyMediaOptions& k   = *options.hy;
+    media::decode::Image image = media::decode::decode_image(bytes, policy);
+    const Size size        = planned_size(image.height, image.width, k.patch * k.merge, options);
+    const HyImagePlan plan = hy_image_plan(size.w, size.h, k, budget);
+    const int gh = plan.height / k.patch, gw = plan.width / k.patch;
+    Prepared out;
+    out.item.modality = Modality::Image;
+    out.item.grid     = {1, gh, gw};
+    PreprocessStats item_stats;
+    add_budget(item_stats, out.item, options);
+    enforce_media_item_resource_limits(item_stats);
+    request_budget.claim(out.item);
+    check_preparation_control(control);
+    if (image.width != plan.width || image.height != plan.height) {
+        image.rgb =
+            pil_lanczos_resize(image.rgb, image.width, image.height, plan.width, plan.height);
+    }
+    const std::size_t elements = static_cast<std::size_t>(gh) * gw * 3 * k.patch * k.patch;
+    out.payload                = cache.allocate_payload(elements, control);
+    const auto& lut            = deepseek_lut(); // the same (x / 255 - 0.5) / 0.5
+    std::uint16_t* destination = out.payload->mutable_span().data();
+    for (int y = 0; y < gh; ++y) {
+        check_preparation_control(control);
+        for (int x = 0; x < gw; ++x) {
+            for (int c = 0; c < 3; ++c) {
+                for (int py = 0; py < k.patch; ++py) {
+                    const std::uint8_t* source =
+                        image.rgb.data() +
+                        (static_cast<std::size_t>(y * k.patch + py) * plan.width + x * k.patch) *
+                            3 +
+                        c;
+                    for (int px = 0; px < k.patch; ++px) { *destination++ = lut[source[px * 3]]; }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+VisionItem inspect_hy_item(const ChatPart& part, const ProcessorOptions& options,
+                           const media::decode::Policy& policy) {
+    const HyMediaOptions& k              = *options.hy;
+    const media::decode::ImageInfo image = media::decode::inspect_image(part.media.bytes, policy);
+    const Size size        = planned_size(image.height, image.width, k.patch * k.merge, options);
+    const HyImagePlan plan = hy_image_plan(size.w, size.h, k, hy_part_budget(part, k));
+    VisionItem item;
+    item.modality = Modality::Image;
+    item.grid     = {1, plan.height / k.patch, plan.width / k.patch};
     return item;
 }
 
@@ -1307,6 +1376,13 @@ Sha256Digest part_digest(const ChatPart& part, const Sha256Digest& bytes_digest,
         keyed.append(reinterpret_cast<const char*>(bytes_digest.data()), bytes_digest.size());
         return sha256(std::string_view(keyed));
     }
+    if (options.hy) {
+        // Hy4-Flash's span depends on the budget the part is seen at.
+        std::string keyed = "ninfer hy4 budget " +
+                            std::to_string(hy_part_budget(part, *options.hy)) + "\n";
+        keyed.append(reinterpret_cast<const char*>(bytes_digest.data()), bytes_digest.size());
+        return sha256(std::string_view(keyed));
+    }
     if (options.deepseek) {
         // DeepSeek-V4.1's span depends on the budget the part is seen at.
         std::string keyed = "ninfer deepseek budget " +
@@ -1368,6 +1444,20 @@ void enforce_image_resize_policy(const ChatPart& part, const ProcessorOptions& o
         const ImageGridPlan plan  = image_grid_plan(
             image.width, image.height, k, std::numeric_limits<std::uint32_t>::max());
         if (plan.cells(k.merge) > grid_part_budget(part, k)) {
+            throw ProcessorError(ProcessorErrorKind::InvalidMedia,
+                                 "image exceeds its Vision budget and oversized_image is set to "
+                                 "'error'");
+        }
+        return;
+    }
+    if (options.hy) {
+        const HyMediaOptions& k = *options.hy;
+        HyMediaOptions unbounded = k;
+        unbounded.max_pixels     = std::numeric_limits<std::uint32_t>::max();
+        const HyImagePlan plan   = hy_image_plan(image.width, image.height, unbounded,
+                                                 std::numeric_limits<std::uint32_t>::max());
+        if (plan.span_tokens(k.patch * k.merge) > hy_part_budget(part, k) ||
+            std::uint64_t(plan.height) * std::uint64_t(plan.width) > k.max_pixels) {
             throw ProcessorError(ProcessorErrorKind::InvalidMedia,
                                  "image exceeds its Vision budget and oversized_image is set to "
                                  "'error'");
@@ -1593,6 +1683,9 @@ RenderedChat expand_placeholders(RenderedChat rendered, const std::vector<Vision
             append_media_token_run(expanded, kInklingMediaPads.image,
                                    media_run_tokens(item, options), Modality::Image, index, 0,
                                    rendered.media_token_runs);
+        } else if (options.hy) {
+            append_media_token_run(expanded, kHyMediaPads.image, media_run_tokens(item, options),
+                                   Modality::Image, index, 0, rendered.media_token_runs);
         } else if (options.deepseek) {
             append_deepseek_placeholder(expanded, item, index, options, rendered.media_token_runs);
         } else if (options.gemma) {
@@ -1645,8 +1738,8 @@ void add_budget(PreprocessStats& stats, const VisionItem& item, const ProcessorO
     stats.raw_patches += patches;
     stats.vision_tokens +=
         options.muse ? std::uint64_t(item.grid.t) * media_run_tokens(item, options)
-        : options.deepseek || options.image_grid ? media_run_tokens(item, options)
-                                                 : patches / per_token;
+        : options.deepseek || options.image_grid || options.hy ? media_run_tokens(item, options)
+                                                               : patches / per_token;
     stats.attention_pairs += checked_mul(static_cast<std::uint64_t>(item.grid.t),
                                          checked_mul(spatial, spatial, "vision attention pairs"),
                                          "vision attention pairs");
@@ -1676,6 +1769,7 @@ std::size_t prepared_patch_features(const ProcessorOptions& options) {
     return options.muse          ? muse_patch_features(*options.muse)
            : options.image_grid    ? std::size_t(3) * options.image_grid->patch * options.image_grid->patch
            : options.deepseek ? std::size_t(3) * options.deepseek->patch * options.deepseek->patch
+           : options.hy       ? std::size_t(3) * options.hy->patch * options.hy->patch
            : options.gemma    ? std::size_t(3) * options.gemma->patch * options.gemma->patch
                               : std::size_t(kPatchFeatures);
 }
@@ -1706,6 +1800,7 @@ std::size_t request_patch_bytes(std::span<ChatPart* const> parts, const Processo
     const std::uint64_t per_token =
         options.image_grid    ? std::uint64_t(options.image_grid->merge) * options.image_grid->merge
         : options.deepseek ? std::uint64_t(options.deepseek->merge) * options.deepseek->merge
+        : options.hy       ? std::uint64_t(options.hy->merge) * options.hy->merge
         : options.gemma    ? std::uint64_t(options.gemma->pooling) * options.gemma->pooling
                            : std::uint64_t(kMerge * kMerge);
     const std::uint64_t item_patches = kMaximumVisionItemTokens * per_token;
@@ -1724,6 +1819,7 @@ std::size_t request_patch_bytes(std::span<ChatPart* const> parts, const Processo
                 options.image_grid ? grid_part_budget(*part, *options.image_grid) * per_token
                 : options.deepseek
                     ? deepseek_part_budget(*part, *options.deepseek) * per_token
+                : options.hy ? hy_part_budget(*part, *options.hy) * per_token
                 : options.gemma
                     ? gemma_max_patches(gemma_part_budget(*part, *options.gemma), *options.gemma)
                     : part_options(*part, options).image_max_pixels / (kPatch * kPatch);
@@ -2042,6 +2138,50 @@ std::vector<std::uint8_t> pil_lanczos_resize(std::span<const std::uint8_t> rgb, 
     return pil_resize(rgb, width, height, out_width, out_height, kPilLanczos);
 }
 
+HyImagePlan hy_image_plan(int width, int height, const HyMediaOptions& options,
+                          std::uint32_t budget) {
+    const int cell = options.patch * options.merge;
+    if (width <= 0 || height <= 0 || cell <= 0 || budget == 0) {
+        throw ProcessorError(ProcessorErrorKind::InvalidMedia, "Hy4-Flash media resize");
+    }
+    if (double(std::max(width, height)) / std::min(width, height) > options.max_ratio) {
+        throw ProcessorError(ProcessorErrorKind::InvalidMedia,
+                             "the image's aspect ratio is more than " +
+                                 std::to_string(options.max_ratio) + ":1");
+    }
+    // smart_resize in Python's float arithmetic; its round() takes halves to even.
+    const auto whole = [&](double cells) {
+        return std::max<std::int64_t>(1, std::int64_t(cells)) * cell;
+    };
+    const double area = double(height) * width;
+    const auto resize = [&](std::uint64_t max_pixels) {
+        std::int64_t h = whole(std::nearbyint(double(height) / cell));
+        std::int64_t w = whole(std::nearbyint(double(width) / cell));
+        if (std::uint64_t(h) * std::uint64_t(w) > max_pixels) {
+            const double beta = std::sqrt(area / double(max_pixels));
+            h                 = whole(std::floor(height / beta / cell));
+            w                 = whole(std::floor(width / beta / cell));
+        } else if (std::uint64_t(h) * std::uint64_t(w) < options.min_pixels) {
+            const double beta = std::sqrt(double(options.min_pixels) / area);
+            h                 = whole(std::ceil(height * beta / cell));
+            w                 = whole(std::ceil(width * beta / cell));
+        }
+        return HyImagePlan{int(h), int(w)};
+    };
+    HyImagePlan plan = resize(options.max_pixels);
+    const std::uint64_t cell_pixels = std::uint64_t(cell) * cell;
+    for (std::uint64_t cells = std::min<std::uint64_t>(options.max_pixels / cell_pixels, budget);
+         plan.span_tokens(cell) > budget; --cells) {
+        if (cells == 0) {
+            throw ProcessorError(
+                ProcessorErrorKind::InvalidMedia,
+                "the image's aspect ratio leaves no size within its Vision budget");
+        }
+        plan = resize(cells * cell_pixels);
+    }
+    return plan;
+}
+
 MuseSize muse_resize(int height, int width, int cell, std::uint64_t max_tokens) {
     if (height <= 0 || width <= 0 || cell <= 0 || max_tokens == 0) {
         throw ProcessorError(ProcessorErrorKind::InvalidMedia, "Muse Glimmer media resize");
@@ -2304,6 +2444,10 @@ Processor::Processor(const Tokenizer& tokenizer, const CompiledChatTemplate& cha
         (void)media_token_id(tokenizer_, media_pads(options_).image);
         return;
     }
+    if (options_.hy) {
+        (void)media_token_id(tokenizer_, kHyMediaPads.image);
+        return;
+    }
     if (options_.deepseek) {
         (void)media_token_id(tokenizer_, kDeepSeekMediaPads.image);
         return;
@@ -2363,6 +2507,7 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
             VisionItem item = options.muse         ? inspect_muse_item(*part, options, policy)
                               : options.image_grid ? inspect_grid_item(*part, options, policy)
                               : options.deepseek   ? inspect_deepseek_item(*part, options, policy)
+                              : options.hy         ? inspect_hy_item(*part, options, policy)
                               : options.gemma      ? inspect_gemma_item(*part, options, policy)
                               : part->kind == ChatPartKind::Image
                                   ? inspect_image_item(part->media.bytes, options, policy)
@@ -2491,6 +2636,10 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
                         built = prepare_grid_image(
                             part->media.bytes, grid_part_budget(*part, *options.image_grid),
                             options, policy, *media_cache_, request_budget, worker_control);
+                    } else if (options.hy) {
+                        built = prepare_hy_image(
+                            part->media.bytes, hy_part_budget(*part, *options.hy), options, policy,
+                            *media_cache_, request_budget, worker_control);
                     } else if (options.deepseek) {
                         built = prepare_deepseek_image(
                             part->media.bytes, deepseek_part_budget(*part, *options.deepseek),
@@ -2615,7 +2764,8 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
     stats.media_preprocess_seconds      = media_preprocess_seconds;
     stats.media_preprocess_work_seconds = cache_stats.build_seconds;
     output.vision_items                 = std::move(items);
-    if (options_.gemma || options_.deepseek || options_.image_grid || options_.muse) {
+    if (options_.gemma || options_.deepseek || options_.image_grid || options_.muse ||
+        options_.hy) {
         assign_gemma_positions(output, encoded.media_token_runs, options_);
     } else {
         assign_positions(output, encoded.media_token_runs);
