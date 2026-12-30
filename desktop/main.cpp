@@ -45,7 +45,7 @@ struct WindowFrames {
     bool draw(const string& file = {}) {
         int w, h;
         if (!SDL_GetWindowSizeInPixels(window, &w, &h)) return false;
-        auto dpi = SDL_GetWindowDisplayScale(window);
+        auto dpi = layoutScale(w, h, SDL_GetWindowDisplayScale(window));
         if (w <= 0 || h <= 0 || dpi <= 0) return false;
         app.render(w / dpi, h / dpi, &display);
         if (textCursor && SDL_GetMouseFocus() == window) {
@@ -184,10 +184,25 @@ int run(int argc, char** argv) {
         SDL_CreateWindow("NInfer-all", 1280, 864,
                          SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN);
     if (!window) throw videoError("Не удалось создать окно приложения.");
-    SDL_SetWindowMinimumSize(window, 1020, 660);
-    SDL_Rect bounds;
-    if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window), &bounds))
-        SDL_SetWindowSize(window, std::min(1280, bounds.w), std::min(864, bounds.h - 56));
+    const auto screen = SDL_GetDisplayForWindow(window);
+    SDL_Rect bounds{};
+    if (SDL_GetDisplayUsableBounds(screen, &bounds)) {
+        // Leave room for the native window frame. Center the final size,
+        // not the larger hidden window that SDL created initially.
+        auto units = SDL_GetWindowDisplayScale(window) / SDL_GetWindowPixelDensity(window);
+        if (!(units > 0)) units = 1;
+        auto frame       = [units](int n) { return static_cast<int>(std::ceil(n * units)); };
+        const int width  = std::clamp(bounds.w - frame(20), 1, frame(1280));
+        const int height = std::clamp(bounds.h - frame(56), 1, frame(864));
+        SDL_SetWindowMinimumSize(window, std::min(width, layoutWidth),
+                                 std::min(height, layoutHeight));
+        SDL_SetWindowSize(window, width, height);
+        SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED_DISPLAY(screen),
+                              SDL_WINDOWPOS_CENTERED_DISPLAY(screen));
+        if (width < frame(layoutWidth) || height < frame(layoutHeight)) SDL_MaximizeWindow(window);
+    } else {
+        SDL_SetWindowMinimumSize(window, layoutWidth, layoutHeight);
+    }
     bool restored = false;
     std::unique_ptr<App> application;
     try {
@@ -231,8 +246,7 @@ int run(int argc, char** argv) {
             if (at == string::npos || at + 1 == value.size()) return;
             for (const auto& t : app.targets) {
                 if (t.id != "version") continue;
-                const auto scale =
-                    SDL_GetWindowDisplayScale(window) / SDL_GetWindowPixelDensity(window);
+                const auto scale = windowScale(window) / SDL_GetWindowPixelDensity(window);
                 const float end = app.right - 20;
                 SDL_Event e{};
                 e.type          = SDL_EVENT_MOUSE_BUTTON_DOWN;
@@ -259,9 +273,12 @@ int run(int argc, char** argv) {
             const auto before = presenter.liveFrames;
             int lastWidth = 0, distinct = 0;
             for (int step : {3, 2, 1, 0}) {
-                require(SDL_SetWindowSize(window, std::max(1020, initialWidth - 60 * step),
-                                          std::max(660, initialHeight - 36 * step)),
-                        SDL_GetError());
+                require(
+                    SDL_SetWindowSize(
+                        window,
+                        std::max(std::min(layoutWidth, initialWidth), initialWidth - 60 * step),
+                        std::max(std::min(layoutHeight, initialHeight), initialHeight - 36 * step)),
+                    SDL_GetError());
                 SDL_SyncWindow(window);
                 SDL_PumpEvents();
                 SDL_Event expose{};
@@ -272,7 +289,7 @@ int run(int argc, char** argv) {
                 require(presenter.pump([&] { return SDL_PushEvent(&expose); }), SDL_GetError());
                 int pw, ph;
                 SDL_GetWindowSizeInPixels(window, &pw, &ph);
-                float scale = SDL_GetWindowDisplayScale(window);
+                float scale = windowScale(window);
                 require(std::abs(app.w * scale - pw) < 1 && std::abs(app.h * scale - ph) < 1,
                         "Layout did not follow live window dimensions");
                 if (pw != lastWidth) ++distinct;

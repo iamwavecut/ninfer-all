@@ -11,6 +11,9 @@
 
 namespace desktop {
 using Action = std::function<void()>;
+inline constexpr int layoutWidth = 1020, layoutHeight = 660;
+float layoutScale(int widthPixels, int heightPixels, float systemScale);
+float windowScale(SDL_Window*);
 string fit(string text, float width, float size, bool bold = false);
 Strings wrapText(const string& body, float width, float size, bool bold, size_t limit = SIZE_MAX);
 

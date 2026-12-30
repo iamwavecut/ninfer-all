@@ -272,7 +272,9 @@ int App::prompt(const string& title, const string& message, const Strings& butto
     std::vector<SDL_MessageBoxButtonData> actions;
     for (auto& text : buttons) {
         SDL_MessageBoxButtonData item{};
-        if (actions.empty()) item.flags = SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT;
+        if (actions.empty())
+            item.flags =
+                SDL_MESSAGEBOX_BUTTON_ESCAPEKEY_DEFAULT | SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT;
         item.buttonID = int(actions.size());
         item.text     = text.c_str();
         actions.push_back(item);

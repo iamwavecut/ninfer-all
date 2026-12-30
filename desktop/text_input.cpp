@@ -376,7 +376,7 @@ void TextField::draw(Scene& scene, const Palette& p, SDL_Window* window, const D
     if (a == b) scene.box(edge(caret), y - 1, 1.5f, size + 5, p.link, 1);
     if (password) return;
     // SDL expects window coordinates, while the scene uses logical pixels.
-    const float scale = SDL_GetWindowDisplayScale(window) / SDL_GetWindowPixelDensity(window);
+    const float scale = windowScale(window) / SDL_GetWindowPixelDensity(window);
     SDL_Rect rect{int(std::round(x * scale)), int(std::round((y - 5) * scale)),
                   int(std::round(width * scale)), int(std::round((size + 14) * scale))};
     SDL_Rect old{};
