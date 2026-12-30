@@ -1120,7 +1120,9 @@ struct SequenceCore<Instance>::Impl {
         }
         const auto at = store.predicted_departure(r.departs, from, r.anchor_at, kMinStoredTokens,
                                                    0, r.media, kept_states(r));
-        if (!at || !store.pays(at, from)) { return; }
+        if (!at || !store.pays_after_resume(at, from, store.enabled() ? &lineages[r.slot] : nullptr)) {
+            return;
+        }
         r.departure_at = at;
         r.shared_at.insert(std::upper_bound(r.shared_at.begin(), r.shared_at.end(), at), at);
     }
@@ -1178,7 +1180,8 @@ struct SequenceCore<Instance>::Impl {
         }
         if (r.message_checkpoint == 0) { return; }
         if (const std::uint32_t at = checkpoint_on_steps(r.message_checkpoint, kept, r.media, from);
-            at > from && at >= kMinStoredTokens && at < r.anchor_at && store.pays(at, from) &&
+            at > from && at >= kMinStoredTokens && at < r.anchor_at &&
+            store.pays_after_resume(at, from, store.enabled() ? &lineages[r.slot] : nullptr) &&
             !std::binary_search(r.shared_at.begin(), r.shared_at.end(), at)) {
             r.checkpoint_at = at;
             r.shared_at.insert(std::upper_bound(r.shared_at.begin(), r.shared_at.end(), at), at);
@@ -1561,7 +1564,7 @@ struct SequenceCore<Instance>::Impl {
             })) {
             r.solo_since = use_clock;
         }
-        store.filter_candidates(r.shared_at, reused);
+        store.filter_candidates(r.shared_at, reused, store.enabled() ? &lineages[s] : nullptr);
         place_departure(r, reused);
         place_checkpoint(r, reused);
         share_fork(r);

@@ -2086,7 +2086,9 @@ struct Qwen4ExpCore::Impl {
         }
         const auto at = store.predicted_departure(r.departs, from, r.anchor_at, kMinStoredTokens,
                                                    stable_chunk, r.media, r.shared_at);
-        if (!at || !store.pays(at, from)) { return; }
+        if (!at || !store.pays_after_resume(at, from, store.enabled() ? &lineages[r.slot] : nullptr)) {
+            return;
+        }
         r.departure_at = at;
         r.shared_at.insert(std::upper_bound(r.shared_at.begin(), r.shared_at.end(), at), at);
     }
@@ -2558,7 +2560,7 @@ struct Qwen4ExpCore::Impl {
             })) {
             r.solo_since = use_clock;
         }
-        store.filter_candidates(r.shared_at, reused);
+        store.filter_candidates(r.shared_at, reused, store.enabled() ? &lineages[s] : nullptr);
         if (!std::binary_search(r.shared_at.begin(), r.shared_at.end(), r.checkpoint_at)) {
             r.checkpoint_at = 0;
         }

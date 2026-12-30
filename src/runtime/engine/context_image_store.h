@@ -538,10 +538,31 @@ public:
         return cost_.pays(at, from, bytes);
     }
 
-    void filter_candidates(std::vector<std::uint32_t>& cuts, std::uint32_t reused) const {
+    // A resumed request can take the same incremental path as two live siblings.
+    // A matching depth alone is insufficient: the parent may have been evicted
+    // or the lane may have rewound and overwritten some of its stable rows.
+    [[nodiscard]] bool pays_after_resume(std::uint32_t at, std::uint32_t from,
+                                         const Lineage* lineage) const {
+        if (!lineage || !from || !enabled() || at <= from) { return pays(at, from); }
+        const bool retained = std::any_of(lineage->votes.begin(), lineage->votes.end(),
+            [from](const auto& vote) {
+                const auto anchor = vote->anchor.lock();
+                return anchor && anchor->position == from;
+            });
+        if (!retained) { return pays(at, from); }
+        const auto bytes = image_bytes_(at);
+        if (page_rounded(bytes) > host_budget_) { return false; }
+        const auto limit = std::min({stable_pages(at), stable_pages(from), lineage->pages.size()});
+        std::size_t shared = 0;
+        while (shared < limit && !lineage->pages[shared].expired()) { ++shared; }
+        return cost_.pays(at, from, bytes, shared * kPageBytes, image_bytes_(from));
+    }
+
+    void filter_candidates(std::vector<std::uint32_t>& cuts, std::uint32_t reused,
+                           const Lineage* lineage) const {
         auto from = reused;
         std::erase_if(cuts, [&](std::uint32_t cut) {
-            if (!pays(cut, from)) { return true; }
+            if (!pays_after_resume(cut, from, from == reused ? lineage : nullptr)) { return true; }
             from = cut;
             return false;
         });

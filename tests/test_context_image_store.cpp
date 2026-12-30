@@ -1253,6 +1253,25 @@ struct Chat {
 };
 
 void check_conversation_tree() {
+    {
+        Store local;
+        ContextImageStoreOptions options;
+        options.host_budget = 8 * kPage;
+        options.stable_bytes = Chat::stable;
+        local.configure(options, "delta", Chat::bytes, {});
+        Chat branch{{7, 8, 9}};
+        const auto a = prompt(200);
+        branch.save(local, a, 200);
+        std::vector<std::uint32_t> cuts{205, 210};
+        local.filter_candidates(cuts, 200, &branch.lineage);
+        check(cuts == std::vector<std::uint32_t>{205},
+              "a retained parent pays only for the delta, a planned cut does not");
+        auto rewound = branch.lineage;
+        local.trim(rewound, 100);
+        check(!local.pays_after_resume(205, 200, &rewound),
+              "a rewind invalidates credit for a previously restored image");
+    }
+
     Store store;
     ContextImageStoreOptions options;
     options.host_budget  = 8 * kPage;
