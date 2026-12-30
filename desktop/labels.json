@@ -413,6 +413,96 @@
     "模型不可用。请查看日志。",
     "モデルを利用できません。ログを確認してください。"
   ],
+  "Папка": [
+    "Folder",
+    "Ordner",
+    "Carpeta",
+    "Dossier",
+    "Pasta",
+    "文件夹",
+    "フォルダー"
+  ],
+  "Файл": [
+    "File",
+    "Datei",
+    "Archivo",
+    "Fichier",
+    "Arquivo",
+    "文件",
+    "ファイル"
+  ],
+  "Путь": [
+    "Path",
+    "Pfad",
+    "Ruta",
+    "Chemin",
+    "Caminho",
+    "路径",
+    "パス"
+  ],
+  "Ключ": [
+    "Key",
+    "Schlüssel",
+    "Clave",
+    "Clé",
+    "Chave",
+    "密钥",
+    "キー"
+  ],
+  "Имя": [
+    "Name",
+    "Name",
+    "Nombre",
+    "Nom",
+    "Nome",
+    "名称",
+    "名前"
+  ],
+  "Размер": [
+    "Size",
+    "Größe",
+    "Tamaño",
+    "Taille",
+    "Tamanho",
+    "大小",
+    "サイズ"
+  ],
+  "Текст": [
+    "Text",
+    "Text",
+    "Texto",
+    "Texte",
+    "Texto",
+    "文本",
+    "テキスト"
+  ],
+  "МГц": [
+    "MHz",
+    "MHz",
+    "MHz",
+    "MHz",
+    "MHz",
+    "MHz",
+    "MHz"
+  ],
+  "Отдельный порт для проверки состояния и чтения метрик.": [
+    "An extra port for health checks and metrics.",
+    "Zusätzlicher Port für Status und Metriken.",
+    "Puerto adicional para comprobar el estado y leer métricas.",
+    "Port supplémentaire pour l’état et les métriques.",
+    "Porta extra para verificar o estado e ler métricas.",
+    "用于健康检查和指标的独立端口。",
+    "稼働状況の確認とメトリクス取得に使う専用ポートです。"
+  ],
+  "Сколько моделей держать в памяти одновременно. 0 снимает ограничение.": [
+    "Models to keep loaded at once. Set 0 for no limit.",
+    "Gleichzeitig geladene Modelle. 0 hebt das Limit auf.",
+    "Modelos en memoria a la vez. Usa 0 para quitar el límite.",
+    "Modèles chargés à la fois. Indiquez 0 pour supprimer la limite.",
+    "Modelos carregados ao mesmo tempo. Use 0 para remover o limite.",
+    "同时加载的模型数。设为 0 表示不限制。",
+    "同時に読み込むモデル数です。0 で制限を解除します。"
+  ],
   "Файлы настроек": [
     "Configuration files",
     "Konfigurationsdateien",
