@@ -48,6 +48,7 @@ from .gguf_blocks import (assign_matrix, expert_gate_up, fp32_source, matrix_sou
                           table_digest, table_source as gguf_table_source,
                           with_stored_experts)
 from .hy4_flash_dfly2 import add_dfly2, assign_dfly2, dfly2_config
+from .hy4_flash_vision import add_vision, assign_vision, vision_component
 from .methods import cast_direct
 from .orbitquant import input_basis
 from .resources import _dump_json, _normalize_added_decoder, token_domain
@@ -400,19 +401,26 @@ def _engram_config(config: dict, constants: dict) -> dict:
 
 def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram"),
                 engram: GGUFFile | None = None, resource_overrides=None,
-                experts: ExpertPack | None = None, orbitquant=None, dfly2=None):
+                experts: ExpertPack | None = None, orbitquant=None, dfly2=None,
+                vision: GGUFFile | None = None):
     """Build Hy4-Flash's logical Model for `text`, `engram`, or `text,engram`, with `dfly2` beside
-    `text` its draft model from `dfly2` (hy4_flash_dfly2.DraftLayers). `experts` replaces the
+    `text` its draft model from `dfly2` (hy4_flash_dfly2.DraftLayers) and with `vision` beside
+    `text` its vision tower from the mmproj `vision` (hy4_flash_vision). `experts` replaces the
     GGUF's routed experts with OrbitQuant's STQ rows of the same model's; `orbitquant` holds every
     tensor of the model in place of a GGUF (hy4_flash_orbitquant.OrbitQuantFolder)."""
 
     from .model import Model, Parameter
 
     selected = tuple(components)
-    if len(set(selected)) != len(selected) or set(selected) not in (
-            {"text", "engram"}, {"text"}, {"engram"}, {"text", "dfly2", "engram"}, {"text", "dfly2"}):
+    extras = set(selected) & {"dfly2", "vision"}
+    if (len(set(selected)) != len(selected)
+            or set(selected) - extras not in ({"text", "engram"}, {"text"}, {"engram"})
+            or (extras and "text" not in selected)):
         raise ValueError("Hy4-Flash converts --components text,engram, text, or engram, and dfly2 "
-                         "beside text")
+                         "and vision beside text")
+    if ("vision" in selected) != (vision is not None):
+        raise ValueError("Hy4-Flash's vision tower needs --components with vision and "
+                         "--source vision=MMPROJ.gguf")
     if ("dfly2" in selected) != (dfly2 is not None):
         raise ValueError("Hy4-Flash's draft model needs --components with dfly2 and "
                          "--source dfly2=DRAFT.safetensors")
@@ -469,6 +477,9 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
         comp_records["text"] = {"config": config, "resources": refs}
     if dfly2 is not None:
         comp_records["dfly2"] = {"config": dfly2_config(base.config, config), "target": "text"}
+    if vision is not None:
+        comp_records["vision"], vision_resources = vision_component(base, vision, config)
+        resources.update(vision_resources)
 
     model = Model(comp_records, resources=resources, token_count=token_count,
                   special_token_ids=special_ids)
@@ -610,6 +621,8 @@ def build_model(base, gguf: Hy4GGUFShards | None, *, components=("text", "engram
 
     if dfly2 is not None:
         add_dfly2(model, dfly2, orbitquant)
+    if vision is not None:
+        add_vision(model, vision)
     return model
 
 
@@ -633,9 +646,11 @@ def hy4_flash_gguf(model, recipe, sources):
 
     if "dfly2" in model.components:
         assign_dfly2(model, recipe, sources["dfly2"], None)
+    if "vision" in model.components:
+        assign_vision(model, recipe)
     formats = {}
     for name, parameter in model.parameters.items():
-        if name.startswith("dfly2/"):
+        if name.startswith(("dfly2/", "vision/")):
             continue
         if parameter.direct_format == "fp32" and not parameter.projection:
             recipe.assign(name, format="fp32", method=cast_direct, source=parameter.source)

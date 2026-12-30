@@ -6,6 +6,8 @@
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
 #include "models/expert_profile.h"
+#include "models/qwen3_5/frontend/prepared_prompt.h"
+#include "models/qwen3_5/frontend/processor.h"
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/contract/rope_scaling.h"
 #include "runtime/engine/cuda_graph_mode.h"
@@ -37,6 +39,23 @@ double seconds(Clock::time_point from, Clock::time_point to) {
 
 } // namespace
 
+void Hy4FlashInstance::set_images(std::uint32_t sequence,
+                                  const models::qwen3_5::PreparedPromptData& prompt) {
+    if (!executor->vision()) { return; }
+    const auto merge = std::int32_t(model->vision_config()->spatial_merge);
+    std::vector<models::hy4_flash::ImageSpan> spans;
+    for (const auto& item : prompt.vision_items) {
+        const auto& span   = item.token_spans.at(0);
+        const auto rows    = std::uint32_t(item.grid.height / merge);
+        const auto columns = std::uint32_t(item.grid.width / merge) + 1; // and the newline
+        if (span.count != std::size_t(rows) * columns) {
+            throw std::logic_error("Hy4-Flash: an image's grid differs from its span");
+        }
+        spans.push_back({std::uint32_t(span.begin), rows, columns});
+    }
+    executor->set_images(sequence, std::move(spans));
+}
+
 bool is_hy4_flash_artifact(const std::filesystem::path& path) {
     if (path.extension() != ".ninfer") { return false; }
     std::error_code error;
@@ -62,7 +81,18 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         throw std::invalid_argument("Hy4-Flash sizes its own prefill steps; --prefill-stall-budget-ms "
                                     "applies to Qwen3.5-family models");
     }
-    if (options.enable_vision) { throw std::invalid_argument("Hy4-Flash has no vision tower"); }
+    // The vision tower (the artifact's `vision` component) runs on the first device, its matrices
+    // there or in pinned host memory (--vision-residency overlay).
+    auto vision = models::hy4_flash::VisionPlacement::None;
+    if (options.enable_vision) {
+        if (options.vision_residency == VisionResidency::Cpu) {
+            throw std::invalid_argument("Hy4-Flash's vision tower runs on the GPU "
+                                        "(--vision-residency resident|overlay)");
+        }
+        vision = options.vision_residency == VisionResidency::Overlay
+                     ? models::hy4_flash::VisionPlacement::Pinned
+                     : models::hy4_flash::VisionPlacement::Device;
+    }
     // A speculative round verifies what the artifact's DFly2 draft model proposes (--spec dfly2) or
     // what a context lookup does (--lookup-ngram), which proposes first where it matches.
     const SpeculativeOptions& speculative = options.speculative;
@@ -142,6 +172,11 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path, {}, weight_source(options));
+    if (options.enable_vision && !models::hy4_flash::has_vision(reader)) {
+        throw std::invalid_argument("--vision: the artifact holds no Hy4-Flash vision tower; "
+                                    "convert the model with vision among its --components and "
+                                    "--source vision=MMPROJ.gguf");
+    }
     const auto text_cfg =
         models::hy4_flash::parse_text_config(reader.directory().component("text").config);
     std::optional<models::hy4_flash::EngramTableSource> engram_src;
@@ -177,13 +212,15 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                                         .engram_table        = table.path,
                                         .host_embedding      = options.embedding_residency ==
                                                                EmbeddingResidency::Host,
-                                        .dfly2               = dfly2};
+                                        .dfly2               = dfly2,
+                                        .vision              = vision};
     if (options.tensor_parallel && !offload) {
         load.expert_split = options.tensor_split;
         if (load.expert_split.empty()) {
             load.expert_split = models::hy4_flash::default_expert_split(
                 reader, rank_free_bytes(device), rank_copy_bandwidth(device),
-                options.first_device_reserve_bytes, load.host_embedding, dfly2);
+                options.first_device_reserve_bytes, load.host_embedding, dfly2,
+                vision == models::hy4_flash::VisionPlacement::Device);
         }
         if (hot) {
             const std::vector<std::size_t> widths(text_cfg.moe_layer_count(),
@@ -207,17 +244,30 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     auto instance = std::make_unique<Hy4FlashInstance>(Hy4FlashInstance{
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
-            model->resources(), {.chat_template_path      = options.chat_template_path,
-                                 .architecture            = models::Architecture::Hy4Flash,
-                                 .vision_enabled          = false,
-                                 .max_context             = options.max_context,
-                                 .thinking_budget_message = options.thinking_budget_message}),
+            model->resources(),
+            {.chat_template_path       = options.chat_template_path,
+             .architecture             = models::Architecture::Hy4Flash,
+             .vision_enabled           = options.enable_vision,
+             .max_context              = options.max_context,
+             .media_cache_bytes        = options.media_cache_bytes,
+             .media_live_bytes         = options.media_live_bytes,
+             .media_preprocess_threads = options.media_preprocess_threads,
+             .vision_max_merged_tokens = options.vision_max_merged_tokens,
+             .vision_min_merged_tokens = options.vision_min_merged_tokens,
+             .thinking_budget_message  = options.thinking_budget_message}),
         .executor = nullptr,
         .capacity = options.max_context});
     frontend_phase.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     models::hy4_flash::ExecutorOptions executor;
     executor.image_blocks = options.context_cache.host_cache_sharing.value();
+    if (options.enable_vision) {
+        // The most positions of an image's span, fewer with --vision-max-merged.
+        executor.image_cells = models::qwen3_5::frontend::HyMediaOptions{}.max_tokens;
+        if (options.vision_max_merged_tokens != 0) {
+            executor.image_cells = std::min(executor.image_cells, options.vision_max_merged_tokens);
+        }
+    }
     executor.max_context               = options.max_context;
     executor.sequences                 = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs = resolve_cuda_graphs(options);
@@ -317,6 +367,17 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         double(instance->executor->memory().workspace_bytes) / 1048576.0,
         instance->executor->engram_description().c_str(),
         load.host_embedding ? ", token table in mapped host memory" : "");
+    if (executor.image_cells != 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Hy4-Flash: vision tower %s, encoding on the first device in the prompt "
+                           "chunks' workspace (%.0f MiB beside it), up to %u prompt positions per "
+                           "image",
+                           vision == models::hy4_flash::VisionPlacement::Pinned
+                               ? "in pinned host memory"
+                               : "in device memory",
+                           double(instance->executor->memory().vision_bytes) / 1048576.0,
+                           executor.image_cells);
+    }
     if (model->expert_parallel()) {
         publish_diagnostic(
             options.diagnostic_observer, DiagnosticLevel::Info,

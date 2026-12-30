@@ -110,6 +110,27 @@ struct Dfly2Weights {
     WeightId confidence, confidence_bias;
 };
 
+struct VisionLayerWeights {
+    WeightId attention_norm, attention_norm_bias, qkv, qkv_bias, output, output_bias;
+    WeightId mlp_norm, mlp_norm_bias, up, up_bias, down, down_bias;
+};
+
+// Where the vision tower's matrices live: on the first device, or in pinned host memory, from where
+// an encode brings them into its workspace. Its vectors stay on the device either way.
+enum class VisionPlacement : std::uint8_t {
+    None,
+    Device,
+    Pinned,
+};
+
+// The vision tower (LoadOptions::vision), BF16 matrices and FP32 vectors.
+struct VisionWeights {
+    WeightId patch_embedding, patch_bias, position_embedding;
+    std::vector<VisionLayerWeights> layers;
+    WeightId projector_norm, projector_up, projector_up_bias, projector_out, projector_out_bias;
+    WeightId image_newline;
+};
+
 struct LoadOptions {
     std::filesystem::path artifact;
     std::optional<std::uint32_t> experts_per_token;
@@ -126,6 +147,7 @@ struct LoadOptions {
     std::filesystem::path engram_table;
     bool host_embedding = false; // the token table in mapped host memory, read over the bus
     bool dfly2          = false; // the artifact's draft model too, on the first device
+    VisionPlacement vision = VisionPlacement::None; // the vision tower too
 };
 
 class Model {
@@ -141,6 +163,12 @@ public:
         return dfly2_config_;
     }
     [[nodiscard]] const std::optional<Dfly2Weights>& dfly2() const noexcept { return dfly2_; }
+    // The vision tower, with LoadOptions::vision.
+    [[nodiscard]] const std::optional<VisionConfig>& vision_config() const noexcept {
+        return vision_config_;
+    }
+    [[nodiscard]] const std::optional<VisionWeights>& vision() const noexcept { return vision_; }
+    [[nodiscard]] VisionPlacement vision_placement() const noexcept { return vision_placement_; }
     [[nodiscard]] ExpertResidency expert_residency() const noexcept { return expert_residency_; }
     [[nodiscard]] bool expert_parallel() const noexcept { return !expert_owners_.empty(); }
     [[nodiscard]] std::span<const std::uint32_t> experts_held(std::size_t block,
@@ -184,6 +212,9 @@ private:
     TextWeights weights_;
     std::optional<Dfly2Config> dfly2_config_;
     std::optional<Dfly2Weights> dfly2_;
+    std::optional<VisionConfig> vision_config_;
+    std::optional<VisionWeights> vision_;
+    VisionPlacement vision_placement_ = VisionPlacement::None;
     std::vector<BoundWeight> bound_;
     qwen3_5::AuxiliaryReplicas replicas_; // of the STQ input bases, for the other ranks' experts
     FrontendResources resources_;
@@ -199,6 +230,8 @@ private:
 [[nodiscard]] bool is_hy4_flash(const artifact::Reader& reader);
 // Whether the artifact carries the draft model.
 [[nodiscard]] bool has_dfly2(const artifact::Reader& reader);
+// Whether the artifact carries the vision tower.
+[[nodiscard]] bool has_vision(const artifact::Reader& reader);
 
 [[nodiscard]] std::unique_ptr<Model> load_model(const artifact::Reader& reader,
                                                 const LoadOptions& options, DeviceContext& device,
@@ -209,6 +242,7 @@ private:
                                                        std::span<const double> speed,
                                                        std::optional<std::uint64_t> reserve = {},
                                                        bool host_embedding = false,
-                                                       bool dfly2          = false);
+                                                       bool dfly2          = false,
+                                                       bool vision         = false);
 
 } // namespace ninfer::models::hy4_flash

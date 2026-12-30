@@ -18,6 +18,9 @@ constexpr std::string_view kHy4Middle     = "<｜hy_middle:opensource｜>";
 constexpr std::string_view kHy4End        = "<｜hy_end:opensource｜>";
 constexpr std::string_view kHy4ThinkOpen  = "<think:opensource>";
 constexpr std::string_view kHy4ThinkClose = "</think:opensource>";
+constexpr std::string_view kHy4ImageStart = "<｜hy_image▁start:opensource｜>";
+constexpr std::string_view kHy4ImagePad   = "<｜hy_image▁pad:opensource｜>";
+constexpr std::string_view kHy4ImageEnd   = "<｜hy_image▁end:opensource｜>";
 
 // Flint's, DeepSeek's and Inkling's turns: a role marker and the turn's text up to the next one;
 // no marker closes a turn (DeepSeek's assistant turns end with <｜end▁of▁sentence｜>, Inkling's
@@ -356,8 +359,30 @@ PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
         pos = next;
     }
     if (hy4) {
-        if (!media.empty()) {
-            throw std::invalid_argument("Hy4-Flash text frontend takes no media");
+        // The template writes one image token per input, in input order, between the start and end
+        // tokens; the processor repeats it over the image's span.
+        for (std::size_t pos = 0; pos < source.size();) {
+            const auto pad = find_marker(output, kHy4ImagePad, pos);
+            if (pad == std::string::npos) { break; }
+            const auto end = pad + kHy4ImagePad.size();
+            if (pad < kHy4ImageStart.size() ||
+                source.substr(pad - kHy4ImageStart.size(), kHy4ImageStart.size()) !=
+                    kHy4ImageStart ||
+                source.substr(end, kHy4ImageEnd.size()) != kHy4ImageEnd) {
+                throw std::invalid_argument(
+                    "chat template image token requires Hy4-Flash's start and end tokens");
+            }
+            const auto index = result.media_placeholders.size();
+            if (index >= media.size() || media[index] != Modality::Image) {
+                throw std::invalid_argument(
+                    "chat template media placeholders must match input count, type and order");
+            }
+            result.media_placeholders.push_back(
+                {{pad, end}, Modality::Image, index, end + kHy4ImageEnd.size()});
+            pos = end;
+        }
+        if (result.media_placeholders.size() != media.size()) {
+            throw std::invalid_argument("chat template omitted an input media placeholder");
         }
         return result;
     }

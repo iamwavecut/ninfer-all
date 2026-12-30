@@ -282,6 +282,41 @@ fi::DeepSeekMediaOptions deepseek_media_options(const FrontendResources& resourc
     return out;
 }
 
+// Hy4-Flash's processor_config.json (the converter's description of the release's image
+// processing): patches of 16 merged 2 x 2, the pixel bounds and aspect bound of an image, the
+// Lanczos resize, values (x / 255 - 0.5) / 0.5.
+fi::HyMediaOptions hy_media_options(const FrontendResources& resources) {
+    constexpr std::string_view kResource = "processor_config.json";
+    const Json config = parse_resource_json(resources.processor_config_json, kResource);
+    const Json& image = require_object(config, "image_processor", kResource);
+    fi::HyMediaOptions out;
+    const auto halves = [&](const char* field) {
+        const Json& v = image.contains(field) ? image.at(field) : Json();
+        return v.is_array() && v.size() == 3 &&
+               std::all_of(v.begin(), v.end(), [](const Json& x) {
+                   return x.is_number() && x.get<double>() == 0.5;
+               });
+    };
+    if (require_integer(image, "patch_size", kResource) != out.patch ||
+        require_integer(image, "merge_size", kResource) != out.merge ||
+        require_integer(image, "max_aspect_ratio", kResource) != out.max_ratio ||
+        require_integer(image, "resample", kResource) != 1 || !halves("image_mean") ||
+        !halves("image_std") ||
+        image.value("image_token", std::string()) != fi::kHyMediaPads.image) {
+        throw std::invalid_argument(
+            "processor_config.json does not match the compiled Hy4-Flash image processing");
+    }
+    out.min_pixels = positive_u64(require_integer(image, "min_pixels", kResource), "min_pixels");
+    const std::uint64_t most =
+        positive_u64(require_integer(image, "max_pixels", kResource), "max_pixels");
+    // max_tokens holds every span within the compiled bound.
+    if (most > out.max_pixels || out.min_pixels > most) {
+        throw std::invalid_argument("processor_config.json max_pixels is out of range");
+    }
+    out.max_pixels = most;
+    return out;
+}
+
 // Inkling 2's processor_config.json (the converter's description of the release's image
 // processing): patches of 20 merged 2 x 2, the cell budget of an image, padding -1, values
 // (x / 255 - 0.5) / 0.5.
@@ -1274,7 +1309,13 @@ public:
         const bool pixtral = options.architecture == Architecture::Mistral5;
         const bool grid_media = (options.architecture == Architecture::Inkling2 || pixtral) && vision_enabled;
         const bool muse_media = options.architecture == Architecture::MuseGlimmer && vision_enabled;
-        if (muse_media) {
+        const bool hy_media = options.architecture == Architecture::Hy4Flash && vision_enabled;
+        if (hy_media) {
+            fi::HyMediaOptions& k = processor.hy.emplace(hy_media_options(resources));
+            if (options.vision_max_merged_tokens != 0) {
+                k.max_tokens = std::min(k.max_tokens, options.vision_max_merged_tokens);
+            }
+        } else if (muse_media) {
             fi::MuseMediaOptions& m = processor.muse.emplace(muse_media_options(resources));
             if (options.vision_max_merged_tokens != 0) {
                 m.image_tokens = std::min(m.image_tokens, options.vision_max_merged_tokens);
@@ -1343,12 +1384,14 @@ public:
             muse_media ? std::uint64_t(processor.muse->merge) * processor.muse->merge
             : grid_media       ? std::uint64_t(processor.image_grid->merge) * processor.image_grid->merge
             : deepseek_media ? std::uint64_t(processor.deepseek->merge) * processor.deepseek->merge
+            : hy_media       ? std::uint64_t(processor.hy->merge) * processor.hy->merge
             : gemma_media  ? std::uint64_t(processor.gemma->pooling) * processor.gemma->pooling
                            : kRawPatchesPerVisionToken;
         const std::uint64_t patch_features =
             muse_media ? std::uint64_t(6) * processor.muse->patch * processor.muse->patch
             : grid_media       ? std::uint64_t(3) * processor.image_grid->patch * processor.image_grid->patch
             : deepseek_media ? std::uint64_t(3) * processor.deepseek->patch * processor.deepseek->patch
+            : hy_media       ? std::uint64_t(3) * processor.hy->patch * processor.hy->patch
             : gemma_media  ? std::uint64_t(3) * processor.gemma->patch * processor.gemma->patch
                            : kPreparedVisionPatchFeatures;
         processor.max_vision_tokens = vision_tokens;

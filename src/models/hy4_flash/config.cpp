@@ -200,4 +200,35 @@ Dfly2Config parse_dfly2_config(const Json& value, const TextConfig& target) {
     return c;
 }
 
+VisionConfig parse_vision_config(const Json& value, const TextConfig& text) {
+    if (!value.is_object() || value.value("model_type", "") != "hy_v4_flash_vision") {
+        throw ArtifactError("expected a hy_v4_flash_vision tower config");
+    }
+    VisionConfig c;
+    c.num_hidden_layers   = positive_u32(value, "num_hidden_layers");
+    c.hidden_size         = positive_u32(value, "hidden_size");
+    c.num_attention_heads = positive_u32(value, "num_attention_heads");
+    c.intermediate_size   = positive_u32(value, "intermediate_size");
+    c.patch_size          = positive_u32(value, "patch_size");
+    c.spatial_merge       = positive_u32(value, "spatial_merge_size");
+    c.position_grid       = positive_u32(value, "position_grid");
+    c.projection_dim      = positive_u32(value, "projection_dim");
+    c.min_pixels          = positive_u32(value, "min_pixels");
+    c.max_pixels          = positive_u32(value, "max_pixels");
+    c.layer_norm_eps      = positive_f32(value, "layer_norm_eps");
+    c.rms_norm_eps        = positive_f32(value, "rms_norm_eps");
+    c.image_token_id      = std::int32_t(positive_u32(value, "image_token_id"));
+    // The tower's kernels: 16 heads of 72 values, rows of whole warps of 4-value vectors. The text
+    // model's turn 32 frequency pairs, 12, 10 and 10 by an image's axes (kImageRopePairs).
+    const bool ok = text.qk_rope_head_dim == 64 && c.num_attention_heads == 16 &&
+                    c.hidden_size == 72 * c.num_attention_heads && c.patch_size == 16 &&
+                    c.spatial_merge == 2 && c.projection_dim == text.hidden_size &&
+                    c.min_pixels <= c.max_pixels &&
+                    std::uint32_t(c.image_token_id) < text.vocab_size;
+    if (!ok) {
+        throw ArtifactError("Hy4-Flash vision config: geometry outside the implemented kernels");
+    }
+    return c;
+}
+
 } // namespace ninfer::models::hy4_flash

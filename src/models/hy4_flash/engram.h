@@ -46,7 +46,10 @@ class EngramHasher {
 public:
     static constexpr std::int32_t kDead = -1;
 
-    EngramHasher(const EngramHash& hash, std::vector<std::int32_t> token_map);
+    // `image_token` (-1: none) owns no rows, as a dead token does, but the n-grams of the tokens
+    // behind it hold its id.
+    EngramHasher(const EngramHash& hash, std::vector<std::int32_t> token_map,
+                 std::int32_t image_token = -1);
 
     [[nodiscard]] const EngramHash& hash() const noexcept { return hash_; }
     [[nodiscard]] std::uint32_t columns() const noexcept { return hash_.columns(); }
@@ -75,13 +78,14 @@ public:
     };
 
     // Writes out[t * blocks * columns + block * columns + col] and valid[t] (1 if token t is
-    // valid, 0 if dead). Advances `history` when `advance` is true.
+    // valid, 0 if dead or an image's). Advances `history` when `advance` is true.
     void rows(History& history, std::span<const std::int32_t> tokens, std::uint64_t* out,
               std::uint8_t* valid, bool advance = true) const;
 
 private:
     EngramHash hash_;
     std::vector<std::int32_t> token_map_;
+    std::int32_t image_token_ = -1;
 };
 
 } // namespace ninfer::models::hy4_flash

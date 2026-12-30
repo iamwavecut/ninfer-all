@@ -1604,6 +1604,12 @@ struct SequenceCore<Instance>::Impl {
         if constexpr (requires { executor.set_media(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt)); }) {
             executor.set_media(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt));
         }
+        if constexpr (requires {
+                          instance.set_images(
+                              s, models::qwen3_5::PreparedPromptAccess::view(r.prompt));
+                      }) {
+            instance.set_images(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt));
+        }
         slot.request    = request;
         slot.last_used  = ++use_clock;
         slot.disposable = r.disposable;

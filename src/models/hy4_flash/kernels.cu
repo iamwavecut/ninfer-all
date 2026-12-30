@@ -91,6 +91,13 @@ __global__ void gemv_f32_kernel(int m, int n, int k, const float* __restrict__ w
     }
 }
 
+__global__ void place_rows_kernel(const __nv_bfloat16* __restrict__ rows, std::int64_t n,
+                                  int hidden, float* __restrict__ h, std::int64_t stride) {
+    const std::int64_t k = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (k >= n) { return; }
+    h[k / hidden * stride + k % hidden] = __bfloat162float(rows[k]);
+}
+
 __global__ void expand_streams_kernel(float* __restrict__ h, int tokens, int streams, int hidden) {
     const std::int64_t idx   = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::int64_t total = std::int64_t(tokens) * hidden;
@@ -328,9 +335,17 @@ __global__ void rms_rows_kernel(const float* __restrict__ x, std::int64_t x_stri
     }
 }
 
+// The position that turns frequency pair `pair` of row `row`, or of its pool's first token.
+__device__ __forceinline__ float rope_position(const RopeAxes& axes, int position, int row,
+                                               int pair, bool pool = false) {
+    if (axes.values == nullptr) { return float(position); }
+    const int axis = (pool ? 3 : 0) + (pair < kImageRopePairs ? pair % 3 : 0);
+    return float(axes.values[std::int64_t(axis) * axes.stride + row]);
+}
+
 __global__ void rotate_heads_f32_kernel(float* __restrict__ x, int tokens, int heads, int dim,
                                         int rope_dim, const std::int32_t* __restrict__ positions,
-                                        const float* __restrict__ freq) {
+                                        const float* __restrict__ freq, RopeAxes axes) {
     const int pairs       = rope_dim >> 1;
     const std::int64_t id = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x;
     const std::int64_t n  = std::int64_t(tokens) * heads * pairs;
@@ -341,7 +356,7 @@ __global__ void rotate_heads_f32_kernel(float* __restrict__ x, int tokens, int h
     const int off = dim - rope_dim + 2 * p;
     float* ptr    = x + std::int64_t(th) * dim + off;
     float s, c;
-    ninfer::ops::rope_sincos(float(positions[t]), freq[p], &s, &c);
+    ninfer::ops::rope_sincos(rope_position(axes, positions[t], t, p), freq[p], &s, &c);
     const float x0 = ptr[0];
     const float x1 = ptr[1];
     ptr[0]         = x0 * c - x1 * s;
@@ -353,7 +368,7 @@ __global__ void split_rotate_q_kernel(const float* __restrict__ q, int tokens, i
                                       const std::int32_t* __restrict__ positions,
                                       const float* __restrict__ freq,
                                       __nv_bfloat16* __restrict__ q_nope_bf16,
-                                      float* __restrict__ q_pe_out) {
+                                      float* __restrict__ q_pe_out, RopeAxes axes) {
     const int th = blockIdx.x;
     if (th >= tokens * heads) { return; }
     const int t          = th / heads;
@@ -367,7 +382,7 @@ __global__ void split_rotate_q_kernel(const float* __restrict__ q, int tokens, i
     float* dst_p    = q_pe_out + std::int64_t(th) * qk_rope;
     for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
         float s, c;
-        ninfer::ops::rope_sincos(float(positions[t]), freq[p], &s, &c);
+        ninfer::ops::rope_sincos(rope_position(axes, positions[t], t, p), freq[p], &s, &c);
         const float x0   = src[qk_nope + 2 * p];
         const float x1   = src[qk_nope + 2 * p + 1];
         dst_p[2 * p]     = x0 * c - x1 * s;
@@ -438,7 +453,7 @@ __global__ void mla_kv_post_kernel(MlaKvPostArgs a) {
     const int pairs = a.qk_rope >> 1;
     for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
         float s, c;
-        ninfer::ops::rope_sincos(float(pos), a.freq[p], &s, &c);
+        ninfer::ops::rope_sincos(rope_position(a.axes, pos, t, p), a.freq[p], &s, &c);
         const float x0           = src[a.kv_lora + 2 * p];
         const float x1           = src[a.kv_lora + 2 * p + 1];
         dst[a.kv_lora + 2 * p]     = __float2half(x0 * c - x1 * s);
@@ -507,7 +522,7 @@ __global__ void indexer_pool_complete_kernel(IndexerPoolArgs a) {
     const int pairs = a.rope_dim >> 1;
     for (int p = threadIdx.x; p < pairs; p += blockDim.x) {
         float s, c;
-        ninfer::ops::rope_sincos(float(pool_start), a.freq[p], &s, &c);
+        ninfer::ops::rope_sincos(rope_position(a.axes, pool_start, t, p, true), a.freq[p], &s, &c);
         const float x0           = pooled[n_nope + 2 * p];
         const float x1           = pooled[n_nope + 2 * p + 1];
         dst[n_nope + 2 * p]     = __float2half(x0 * c - x1 * s);
@@ -1267,6 +1282,14 @@ void batched_head_gemm_bf16_f32(int tokens, int heads, int n, int k, const __nv_
     }
 }
 
+void place_rows(const __nv_bfloat16* rows, int count, int hidden, float* h, std::int64_t stride,
+                cudaStream_t stream) {
+    const std::int64_t n = std::int64_t(count) * hidden;
+    if (n <= 0) { return; }
+    place_rows_kernel<<<int((n + 255) / 256), 256, 0, stream>>>(rows, n, hidden, h, stride);
+    NINFER_CUDA_CHECK(cudaGetLastError());
+}
+
 void expand_streams(float* h, int tokens, int streams, int hidden, cudaStream_t stream) {
     const std::int64_t total = std::int64_t(tokens) * hidden;
     expand_streams_kernel<<<int((total + 255) / 256), 256, 0, stream>>>(h, tokens, streams, hidden);
@@ -1339,18 +1362,19 @@ void rms_rows(const float* x, std::int64_t x_stride, int n, int tokens, const fl
 }
 
 void rotate_heads_f32(float* x, int tokens, int heads, int dim, int rope_dim,
-                      const std::int32_t* positions, const float* freq, cudaStream_t stream) {
+                      const std::int32_t* positions, const float* freq, cudaStream_t stream,
+                      RopeAxes axes) {
     const std::int64_t n = std::int64_t(tokens) * heads * (rope_dim >> 1);
     rotate_heads_f32_kernel<<<int((n + 255) / 256), 256, 0, stream>>>(
-        x, tokens, heads, dim, rope_dim, positions, freq);
+        x, tokens, heads, dim, rope_dim, positions, freq, axes);
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 
 void split_rotate_q(const float* q, int tokens, int heads, int qk_nope, int qk_rope,
                     const std::int32_t* positions, const float* freq, __nv_bfloat16* q_nope_bf16,
-                    float* q_pe_out, cudaStream_t stream) {
+                    float* q_pe_out, cudaStream_t stream, RopeAxes axes) {
     split_rotate_q_kernel<<<tokens * heads, 256, 0, stream>>>(
-        q, tokens, heads, qk_nope, qk_rope, positions, freq, q_nope_bf16, q_pe_out);
+        q, tokens, heads, qk_nope, qk_rope, positions, freq, q_nope_bf16, q_pe_out, axes);
     NINFER_CUDA_CHECK(cudaGetLastError());
 }
 

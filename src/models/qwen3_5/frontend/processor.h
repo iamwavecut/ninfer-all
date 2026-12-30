@@ -199,7 +199,37 @@ struct MuseSize {
                                                            int width, int height, int out_width,
                                                            int out_height);
 
+// Hy4-Flash's image preprocessing (processor_config.json of the artifact's vision component): an
+// image resized (PIL Lanczos, aspect kept) to sides that are multiples of merge * patch pixels with
+// min_pixels to max_pixels pixels, values (x / 255 - 0.5) / 0.5, patches of `patch` pixels, `merge`
+// x `merge` of them a cell. Its span is a row of cells and a newline position at a time, at most
+// max_tokens positions (--vision-max-merged; the default holds every image within max_pixels of an
+// aspect up to max_ratio); a low-detail image takes at most a quarter of that. Images only.
+struct HyMediaOptions {
+    int patch                = 16;
+    int merge                = 2;
+    int max_ratio            = 200;
+    std::uint64_t min_pixels = 4096;
+    std::uint64_t max_pixels = 4'194'304;
+    std::uint32_t max_tokens = 5120;
+};
+
+// An image's plan: its pixel size after resizing, whole cells.
+struct HyImagePlan {
+    int height = 0, width = 0;
+    [[nodiscard]] std::uint64_t span_tokens(int cell) const noexcept {
+        return std::uint64_t(height / cell) * (std::uint64_t(width / cell) + 1);
+    }
+};
+
+// The release's smart_resize of an image of width x height pixels, with max_pixels lowered until
+// its span takes at most `budget` positions.
+[[nodiscard]] HyImagePlan hy_image_plan(int width, int height, const HyMediaOptions& options,
+                                        std::uint32_t budget);
+
 struct ProcessorOptions {
+    // Present for Hy4-Flash, whose images take their own geometry and placeholder.
+    std::optional<HyMediaOptions> hy;
     // Present for Gemma 4, whose media take its own geometry and placeholders.
     std::optional<GemmaMediaOptions> gemma;
     // Present for Muse Glimmer 1.5, likewise.
@@ -294,6 +324,9 @@ inline constexpr MediaPads kDeepSeekMediaPads{"<｜deepseek_image｜>", "<｜dee
 // Inkling 2 takes no video; its template writes the image token after <|content_image|>.
 inline constexpr MediaPads kMistralMediaPads{"[IMG]", "[IMG]"};
 inline constexpr MediaPads kInklingMediaPads{"<|unused_200054|>", "<|unused_200054|>"};
+// Hy4-Flash takes no video; its template writes the start and end tokens around the image token.
+inline constexpr MediaPads kHyMediaPads{"<｜hy_image▁pad:opensource｜>",
+                                        "<｜hy_image▁pad:opensource｜>"};
 inline constexpr MediaPads kMuseMediaPads{"<|patch|>", "<|video|>"};
 
 EncodedChat

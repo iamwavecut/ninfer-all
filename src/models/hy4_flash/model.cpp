@@ -20,16 +20,20 @@ using qwen3_5::loading::Bindings;
 
 constexpr std::uint64_t kRowTail = 512;
 
-FrontendResources bind_resources(artifact::Binder& binder, const TextConfig& config) {
-    const auto resource = [&](std::string_view role) {
-        const auto bytes = binder.host_object(binder.resource("text", role));
+FrontendResources bind_resources(artifact::Binder& binder, const TextConfig& config, bool vision) {
+    const auto component_resource = [&](std::string_view component, std::string_view role) {
+        const auto bytes = binder.host_object(binder.resource(component, role));
         return std::string_view(reinterpret_cast<const char*>(bytes.data()), bytes.size());
     };
+    const auto resource = [&](std::string_view role) { return component_resource("text", role); };
     FrontendResources out;
     out.tokenizer_json         = resource("tokenizer.json");
     out.tokenizer_config_json  = resource("tokenizer_config.json");
     out.chat_template_jinja    = resource("chat_template.jinja");
     out.generation_config_json = resource("generation_config.json");
+    if (vision) {
+        out.processor_config_json = component_resource("vision", "processor_config.json");
+    }
     out.tokenizer =
         std::make_shared<const qwen3_5::frontend::Tokenizer>(qwen3_5::frontend::TokenizerResources{
             out.tokenizer_json, out.tokenizer_config_json, out.generation_config_json});
@@ -125,6 +129,48 @@ Dfly2Weights bind_dfly2(Bindings& b, const artifact::Reader& reader, const TextC
     return out;
 }
 
+VisionWeights bind_vision(Bindings& b, const VisionConfig& config, artifact::Residency matrices) {
+    const std::uint64_t h = config.hidden_size, width = config.intermediate_size;
+    const std::uint64_t big = config.projection_dim, merged = config.merged_features();
+    const std::uint64_t positions = std::uint64_t(config.position_grid) * config.position_grid;
+    const auto matrix = [&](const std::string& name, std::uint64_t rows, std::uint64_t columns,
+                            const std::string& input) {
+        return b.parameter("vision/" + name, {rows, columns}, {"vision/" + input}, std::nullopt,
+                           matrices);
+    };
+    const auto vector = [&](const std::string& name, std::vector<std::uint64_t> shape) {
+        return b.direct("vision/" + name, std::move(shape), QType::FP32);
+    };
+    VisionWeights out;
+    out.patch_embedding    = matrix("patch_embedding", h, config.patch_features(), "patches");
+    out.patch_bias         = vector("patch_bias", {h});
+    out.position_embedding = vector("position_embedding", {positions, h});
+    for (std::uint32_t i = 0; i < config.num_hidden_layers; ++i) {
+        const std::string p = "layers/" + std::to_string(i) + "/";
+        VisionLayerWeights layer;
+        layer.attention_norm      = vector(p + "attention_norm", {h});
+        layer.attention_norm_bias = vector(p + "attention_norm_bias", {h});
+        layer.qkv                 = matrix(p + "attention/qkv", 3 * h, h, p + "attention_input");
+        layer.qkv_bias            = vector(p + "attention/qkv_bias", {3 * h});
+        layer.output              = matrix(p + "attention/output", h, h, p + "attention_output");
+        layer.output_bias         = vector(p + "attention/output_bias", {h});
+        layer.mlp_norm            = vector(p + "mlp_norm", {h});
+        layer.mlp_norm_bias       = vector(p + "mlp_norm_bias", {h});
+        layer.up                  = matrix(p + "mlp/up", width, h, p + "mlp_input");
+        layer.up_bias             = vector(p + "mlp/up_bias", {width});
+        layer.down                = matrix(p + "mlp/down", h, width, p + "mlp_hidden");
+        layer.down_bias           = vector(p + "mlp/down_bias", {h});
+        out.layers.push_back(layer);
+    }
+    out.projector_norm     = vector("projector/norm", {h});
+    out.projector_up       = matrix("projector/up", merged, merged, "merged");
+    out.projector_up_bias  = vector("projector/up_bias", {merged});
+    out.projector_out      = matrix("projector/out", big, merged, "projector_hidden");
+    out.projector_out_bias = vector("projector/out_bias", {big});
+    out.image_newline      = vector("image_newline", {big});
+    return out;
+}
+
 } // namespace
 
 Model::Model(TextConfig config, TextWeights weights, std::vector<BoundWeight> bound,
@@ -166,13 +212,14 @@ std::vector<double> default_expert_split(const artifact::Reader& reader,
                                          std::span<const std::uint64_t> free_bytes,
                                          std::span<const double> speed,
                                          std::optional<std::uint64_t> reserve,
-                                         bool host_embedding, bool dfly2) {
+                                         bool host_embedding, bool dfly2, bool vision) {
     return models::default_expert_split(
         reader,
-        [host_embedding, dfly2](std::string_view name) {
+        [host_embedding, dfly2, vision](std::string_view name) {
             return (name.starts_with("text/") &&
                     !(host_embedding && name == "text/token_embedding")) ||
-                   (dfly2 && name.starts_with("dfly2/"));
+                   (dfly2 && name.starts_with("dfly2/")) ||
+                   (vision && name.starts_with("vision/"));
         },
         [](std::string_view name) {
             return name.ends_with("/moe/gate_up") || name.ends_with("/moe/gate") ||
@@ -195,6 +242,10 @@ bool has_dfly2(const artifact::Reader& reader) {
     return reader.directory().components.contains("dfly2");
 }
 
+bool has_vision(const artifact::Reader& reader) {
+    return reader.directory().components.contains("vision");
+}
+
 std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOptions& options,
                                   DeviceContext& device, const StartupObserver* observer) {
     if (!is_hy4_flash(reader)) {
@@ -210,8 +261,12 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         tok_map    = engram_token_map(reader, config);
     }
 
+    const bool vision = options.vision != VisionPlacement::None;
+    if (vision && !has_vision(reader)) {
+        throw artifact::ArtifactError("the artifact carries no vision tower");
+    }
     artifact::Binder binder(reader);
-    FrontendResources resources = bind_resources(binder, config);
+    FrontendResources resources = bind_resources(binder, config, vision);
     Bindings b(binder);
     const bool offload = options.experts != ExpertResidency::Device;
     ExpertOwners owners;
@@ -432,6 +487,15 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         dfly2_config = parse_dfly2_config(reader.directory().component("dfly2").config, config);
         dfly2        = bind_dfly2(b, reader, config, *dfly2_config);
     }
+    std::optional<VisionConfig> vision_config;
+    std::optional<VisionWeights> vision_weights;
+    if (vision) {
+        vision_config = parse_vision_config(reader.directory().component("vision").config, config);
+        vision_weights = bind_vision(b, *vision_config,
+                                     options.vision == VisionPlacement::Pinned
+                                         ? artifact::Residency::Pinned
+                                         : artifact::Residency::Device);
+    }
 
     InstanceInfo info;
     info.name            = reader.directory().metadata.value("name", std::string("Hy4-Flash"));
@@ -475,6 +539,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     }
     model->dfly2_config_     = std::move(dfly2_config);
     model->dfly2_            = std::move(dfly2);
+    model->vision_config_    = std::move(vision_config);
+    model->vision_           = std::move(vision_weights);
+    model->vision_placement_ = options.vision;
     model->expert_residency_ = options.experts;
     model->expert_owners_    = std::move(owners);
     model->expert_banks_     = std::move(stored_experts).resolve(reader, model->backing_);

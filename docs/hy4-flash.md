@@ -237,7 +237,7 @@ code draws them, and the token map is the checkpoint's `lookup_table`. As there,
 counts as the padding token, and the padding token owns no n-gram. The GGUFs map those tokens
 to themselves.
 
-The checkpoint's image encoder stays out of the artifact: the engine has no code for it on this family.
+The image encoder comes from the release's mmproj ([images](#images)).
 
 The attention keeps its latent keys and values in the rotated basis of `kv_b_proj`, so queries and sums
 are multiplied by its decoded rows without another rotation. The latents are not quantized, while a
@@ -596,6 +596,47 @@ Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:
   400.
 - **Default sampling:** `temperature = 0.9`, `top_p = 1.0`, `top_k = 0` (uncapped).
 
+## Images
+
+The release's vision tower converts from the llama.cpp mmproj GGUF (projector `hy_v4_flash`) into the
+model's artifact, with `vision` among the `--components` beside `text`; `--vision` then turns it on:
+
+```bash
+python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_gguf --components text,engram,vision \
+  --source gguf=/path/to/Hy4.1-flash-00001-of-00002.gguf \
+  --source vision=/path/to/mmproj-Hy4.1-Flash.gguf --out models/hy4.1-flash.ninfer
+
+./build/apps/ninfer-serve models/hy4.1-flash.ninfer --vision
+```
+
+The checkpoint's `config.json` needs its `vision_config`. The tower's matrices are BF16, its norms,
+biases and position grid FP32.
+
+- **Size:** an image's sides are rounded to multiples of 32 pixels between 4,096 and 4,194,304 pixels
+  (Lanczos), with one side at most 200 times the other. It takes `(height / 32) * (width / 32 + 1)`
+  prompt positions, at most 4,914; `--vision-max-merged` lowers that bound.
+- **Tower:** 27 pre-LayerNorm blocks (width 1152, 16 heads) over 16 x 16 patches with a learned
+  128 x 128 position grid, resampled bilinearly to the image's own grid; a projector merges 2 x 2
+  patches into one position, and a learned row ends each row of them.
+- **Placement:** with the experts in host memory or files the tower's matrices (853 MiB) stay in pinned
+  host memory, and an encode passes the blocks' through two slots on the first device while the block
+  before computes (`--vision-residency overlay`, the default there); with the experts on the GPU they
+  are resident (`resident`). Both give the same rows bit for bit. The encode's scratch is the prompt
+  chunks' own workspace. A 1,536-patch image took 38 ms streamed and 27 ms resident on an RTX 3090,
+  128 and 41 ms on an RTX 5060 Ti behind four PCIe lanes. `cpu` is refused. With `--tensor-parallel`
+  the tower runs on the first device alone.
+- **Rotary positions:** the release's interleaved M-RoPE. Of the 32 frequency pairs of a query, key,
+  indexer query or pooled key, 12 turn by a token's time position, 10 by its height and 10 by its
+  width. A text token's three are equal; an image's positions share one time and take their row and
+  column (the newline included) from there, and the text behind the image goes on after the larger of
+  its rows and columns. The draft model follows the same positions. A prompt without images has the
+  positions it has without the tower.
+- **Text model:** image positions own no n-gram of the Engram table; the n-grams of the tokens behind
+  them hold the image token's id.
+- **Video** is refused.
+
+`tools/reference/hy4_flash_vision.py` is the FP64 reference of the tower.
+
 ## Limitations
 
 - F16 MLA KV and F16 pooled indexer caches only (`--kv-dtype bf16` or `fp16`).
@@ -604,5 +645,5 @@ Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:
   [table's rows](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table)) and the
   [DFly2 draft model](#drafts-by-the-dfly2-draft-model) are the only drafting. Several requests
   [share a round](#drafts-by-context-lookup) of at most eight rows. The multi-token-prediction block of
-  some GGUFs and the vision encoder are not read, so images are refused.
+  some GGUFs is not read.
 - No pipeline stages (`--devices` without `--tensor-parallel`).
