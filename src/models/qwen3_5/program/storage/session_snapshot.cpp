@@ -436,7 +436,7 @@ void ProgramImpl::require_branch_files(std::uint32_t lane) const {
 }
 
 // The caller pins all checkpoints and their shared path. Finish any writes before
-// exporting a record or attaching new children to a Device-only prefix.
+// attaching restored children to a Device-only prefix.
 void ProgramImpl::back_session(std::span<const pc::NodeRef> path,
                                std::span<const pc::SnapshotRef> refs) {
     auto& cache = *hybrid_;
@@ -459,26 +459,17 @@ void ProgramImpl::back_session(std::span<const pc::NodeRef> path,
 SessionSnapshot ProgramImpl::save_branch(std::uint32_t lane, std::string_view binding) {
     require_branch_files(lane);
     hybrid_->drain();
+    return resident_branch(lane, binding);
+}
+
+SessionSnapshot ProgramImpl::resident_branch(std::uint32_t lane, std::string_view binding) {
+    require_branch_files(lane);
     auto& index = hybrid_->index();
     const auto& session = hybrid_sessions_[lane];
-    const auto endpoint = session.endpoint();
-    if (!index.valid(endpoint)) { throw std::invalid_argument("slot holds no retained session"); }
-    const auto refs = session.snapshots(index);
-    std::vector<pc::NodeRef> path;
-    for (auto node = index.snapshot(endpoint).anchor; node.valid(); node = index.node(node).parent) {
-        path.push_back(node);
-    }
-    for (const auto ref : refs) { index.pin_snapshot(ref); }
-    try {
-        back_session(path, refs);
-    } catch (...) {
-        for (const auto ref : refs) { index.unpin_snapshot(ref); }
-        throw;
-    }
-    for (const auto ref : refs) { index.unpin_snapshot(ref); }
     const auto& layout = hybrid_->host_layout();
     std::vector<std::uint32_t> slabs;
-    const auto record = pc::BranchRecord::collect(index, session, slabs);
+    std::vector<pc::BranchRecord::DevicePart> parts;
+    const auto record = pc::BranchRecord::collect(index, session, slabs, layout.image_slabs, parts);
     if (record.validate(layout.image_slabs) != slabs.size()) {
         throw std::logic_error("inconsistent session host page count");
     }
@@ -511,8 +502,50 @@ SessionSnapshot ProgramImpl::save_branch(std::uint32_t lane, std::string_view bi
     // neither eviction nor a cache clear can change bytes under an outstanding write.
     HostBytes data(slabs.size() * layout.slab_bytes);
     for_each_block(slabs.size(), host_copy_threads(data.size()), [&](std::size_t n) {
-        std::memcpy(data.data() + n * layout.slab_bytes, hybrid_->slab(slabs[n]), layout.slab_bytes);
+        auto* dest = data.data() + n * layout.slab_bytes;
+        if (slabs[n] == pc::kNoId) {
+            std::memset(dest, 0, layout.slab_bytes);
+        } else {
+            std::memcpy(dest, hybrid_->slab(slabs[n]), layout.slab_bytes);
+        }
     });
+    if (!parts.empty()) {
+        // A write-through may have lost admission to a hotter branch. Read those
+        // immutable pages directly without reserving or evicting any cache entry.
+        const RankStreams streams = compute_streams;
+        DeviceReadback readback(device, streams,
+                                std::max({kSnapshotPieceBytes, layout.text.page_stride,
+                                          layout.backend ? layout.backend->page_stride : 0}),
+                                data.size());
+        for (const auto& part : parts) {
+            auto* dest = reinterpret_cast<std::byte*>(data.data()) + part.offset * layout.slab_bytes;
+            if (part.image.valid()) {
+                const auto slot = state_store->physical_slot(hybrid_->image(part.image));
+                for (std::size_t at = 0; at < layout.image_bytes;) {
+                    const auto n = std::min(readback.piece_bytes(), layout.image_bytes - at);
+                    readback.read(dest + at, n, [&](std::byte* staging) {
+                        state_images->copy_to_host_range(slot, at, n, staging, streams);
+                    });
+                    at += n;
+                }
+                continue;
+            }
+            const auto& pages = hybrid_->block(part.block);
+            const auto copy = [&](const LogicalKVPageStore& store, LogicalKVPageHandle page,
+                                  const HostKVPageLayout& format, std::size_t offset) {
+                const auto physical = store.physical(page);
+                readback.read(dest + offset, format.page_stride, [&](std::byte* staging) {
+                    store.physical_pool().copy_to_host(std::span(&physical, 1), staging, format,
+                                                       streams);
+                });
+            };
+            copy(*text_kv_pages, pages.text, layout.text, 0);
+            if (pages.backend) {
+                copy(*backend_kv_pages, *pages.backend, *layout.backend, layout.backend_offset);
+            }
+        }
+        readback.finish();
+    }
     out.bytes.append(data.share(0), data.size());
     return out;
 }
@@ -551,11 +584,13 @@ SlotState ProgramImpl::restore_branch(std::uint32_t lane, std::span<const std::u
     const auto* payload = reader.payload(reader.remaining());
     hybrid_->drain();
     auto& index = hybrid_->index();
-    hybrid_sessions_[lane] = record.adopt(index, layout.image_slabs,
+    auto restored = record.adopt(index, layout.image_slabs,
         [&](const auto& path, const auto& refs) { back_session(path, refs); },
         [&](std::uint32_t id, std::size_t offset) noexcept {
             std::memcpy(hybrid_->slab(id), payload + offset * layout.slab_bytes, layout.slab_bytes);
         });
+    if (branch_handoff_) { branch_handoff_(lane, {}); }
+    hybrid_sessions_[lane] = std::move(restored);
     advance_resource_revision();
     return hybrid_sessions_[lane].state(index);
 }

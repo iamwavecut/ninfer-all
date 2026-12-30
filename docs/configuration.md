@@ -66,7 +66,7 @@ position of `--config` on the command line. A later layer overrides an earlier o
 - `--device` with `--devices` is an error only inside one layer. One choice stays an error across
   layers: in `ninfer-serve` a hybrid prefix cache option (`--device-snapshot-slots`, `--cache-taps-per-request`,
   `--cache-tap-ladder`, `--cache-tap-min-gap`) together with an option that selects the checkpoint
-  catalog (for example, `--use-original-prefix-caching`, `--disk-kv-path` or `--auto-save-evicted`). `--prefix-cache-file` beside such an option is refused at startup, except by the
+  catalog (for example, `--use-original-prefix-caching`, `--disk-kv-path` or `--max-shared-prefixes`). `--prefix-cache-file` beside such an option is refused at startup, except by the
   families that save their own context caches to it (every family but the Qwen3.5-core models).
 
 Every switch of every program also takes a `--no-` form, so the command line can turn off a switch

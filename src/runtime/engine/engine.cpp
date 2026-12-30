@@ -1875,20 +1875,24 @@ public:
         StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
         if (options.purpose == EnginePurpose::CausalScoring) {
             core = std::make_unique<ScoringCore>(*active, device);
-        } else if (options.context_cache.mode == ContextCacheMode::Hybrid) {
-            core = std::make_unique<HybridGenerationCore>(*active, device, options,
-                                                          std::move(constructed.context_cost));
         } else {
-            auto generation = std::make_unique<GenerationCore>(
-                *active, device, options, std::move(constructed.context_cost));
-            if (options.slot_auto_save.enabled) {
-                generation->set_eviction_sink(
-                    slot_model_binding(options, load),
-                    [this](std::string path, runtime::ModelInstance::ModelContract::SessionSnapshot&& snapshot) {
-                        enqueue_write(std::move(path), std::move(snapshot));
-                    });
+            auto start_generation = [&]<class Generation>() {
+                auto generation = std::make_unique<Generation>(
+                    *active, device, options, std::move(constructed.context_cost));
+                if (options.slot_auto_save.enabled) {
+                    generation->set_eviction_sink(
+                        slot_model_binding(options, load),
+                        [this](std::string path, runtime::ModelInstance::ModelContract::SessionSnapshot&& snapshot) {
+                            enqueue_write(std::move(path), std::move(snapshot));
+                        });
+                }
+                core = std::move(generation);
+            };
+            if (options.context_cache.mode == ContextCacheMode::Hybrid) {
+                start_generation.template operator()<HybridGenerationCore>();
+            } else {
+                start_generation.template operator()<GenerationCore>();
             }
-            core = std::move(generation);
         }
         finalize_phase.complete();
     }
@@ -2732,8 +2736,12 @@ SlotSaveResult Engine::save_slot(std::uint32_t slot, const std::string& path,
     }
     if (auto* hybrid = std::get_if<std::unique_ptr<Impl::HybridGenerationCore>>(&impl_->core)) {
         auto record = (*hybrid)->save_branch(
-            slot, slot_model_binding(impl_->options, impl_->load), expected_digest);
+            slot, slot_model_binding(impl_->options, impl_->load), expected_digest, path,
+            [&] { impl_->spill_guard.claim(path); });
         result.bytes = write_snapshot_file(path, record.bytes);
+        if (impl_->options.slot_auto_save.enabled) {
+            impl_->spill_guard.note_authoritative(path, record.tokens);
+        }
         result.tokens = record.tokens;
         result.session_digest = std::move(record.session_digest);
         result.seconds =
@@ -2776,7 +2784,11 @@ SlotRestoreResult Engine::restore_slot(std::uint32_t slot, const std::string& pa
     }
     if (auto* hybrid = std::get_if<std::unique_ptr<Impl::HybridGenerationCore>>(&impl_->core)) {
         auto state = (*hybrid)->restore_branch(
-            slot, snapshot.span(), slot_model_binding(impl_->options, impl_->load));
+            slot, snapshot.span(), slot_model_binding(impl_->options, impl_->load), path,
+            [&] { impl_->spill_guard.claim(path); });
+        if (impl_->options.slot_auto_save.enabled) {
+            impl_->spill_guard.note_authoritative(path, state.prompt_tokens);
+        }
         result.tokens = state.prompt_tokens;
         result.session_digest = std::move(state.session_digest);
         result.seconds =
@@ -2806,7 +2818,9 @@ std::uint32_t Engine::erase_slot(std::uint32_t slot, const std::string& expected
         return erased;
     }
     if (auto* hybrid = std::get_if<std::unique_ptr<Impl::HybridGenerationCore>>(&impl_->core)) {
-        return (*hybrid)->erase_branch(slot, expected_digest);
+        return (*hybrid)->erase_branch(
+            slot, expected_digest,
+            [&](const std::string& path) { impl_->spill_guard.claim(path); });
     }
     return impl_->generation_core().erase_slot(
         slot, expected_digest,

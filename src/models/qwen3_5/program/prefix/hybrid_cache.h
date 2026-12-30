@@ -15,6 +15,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <deque>
 #include <filesystem>
 #include <memory>
@@ -100,6 +101,8 @@ public:
                       std::vector<HybridRestoreLayer> layers,
                       StartupPhaseScope* pin_progress = nullptr);
     ~HybridPrefixCache() override;
+
+    std::function<void(runtime::prefix_cache::SnapshotRef)> on_remove;
 
     HybridPrefixCache(const HybridPrefixCache&)            = delete;
     HybridPrefixCache& operator=(const HybridPrefixCache&) = delete;
