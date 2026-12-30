@@ -220,8 +220,8 @@ void inject_direct_graft(detail::ProgramImpl& program, const PromptGraft& graft)
         static_cast<std::size_t>(n_slots) * n_kv_heads * head_dim * 2; // BF16
 
     // Positions and K/V staging live on each rank that owns attention layers, allocated when the
-    // first of its layers is reached. A rank's next layer reuses its staging, so that rank's
-    // stream is synchronized before the overwrite.
+    // first of its layers is reached. Copies and appends share the owning stream, so the
+    // next copy reuses the staging only after the previous append has read it.
     struct RankStaging {
         DeviceBuffer positions;
         DeviceBuffer k;
@@ -267,8 +267,6 @@ void inject_direct_graft(detail::ProgramImpl& program, const PromptGraft& graft)
                 buffers.v         = DeviceBuffer(kv_layer_bytes);
                 cudaMemcpyAsync(buffers.positions.p, pos_data, positions_bytes,
                                 cudaMemcpyHostToDevice, rank_stream);
-            } else {
-                device.synchronize_rank(rank);
             }
 
             // The run's heads of every slot, packed.
@@ -287,7 +285,9 @@ void inject_direct_graft(detail::ProgramImpl& program, const PromptGraft& graft)
                             {head_dim, run.heads, static_cast<std::int32_t>(n_slots)});
             Tensor v_tensor(buffers.v.p, DType::BF16,
                             {head_dim, run.heads, static_cast<std::int32_t>(n_slots)});
-            PagedKVLayerView layer_view = kv_view.layer_view(layer, rank);
+            // Pipeline stages place a whole layer on one device. Its only KV share is
+            // indexed by zero, even when the owning device has a nonzero rank.
+            PagedKVLayerView layer_view = kv_view.layer_view(layer, runs.empty() ? 0 : rank);
             ops::kv_cache_append(k_tensor, v_tensor, positions_tensor, layer_view, rank_stream);
         }
     }

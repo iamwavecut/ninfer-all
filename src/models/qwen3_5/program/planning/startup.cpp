@@ -2414,7 +2414,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
     if (cache.enabled && cache.device_state_slots) {
         const bool hybrid          = cache.mode == ContextCacheMode::Hybrid;
         const std::uint32_t slots  = *cache.device_state_slots;
-        const std::uint32_t pinned = hybrid ? 0U : count_direct_grafts(options.grafts);
+        const std::uint32_t pinned = count_direct_grafts(options.grafts);
         const std::uint32_t fewest = hybrid ? 1U : 0U;
         if (slots < pinned + fewest) {
             throw std::logic_error("Qwen3.5 context cache options are not normalized");
@@ -2427,7 +2427,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         if (curve.state_slots > fewest) {
             SequencePlanningInputs fewer           = inputs;
             fewer.context_cache.device_state_slots = slots - 1U;
-            if (hybrid) { fewer.context_cache.hybrid.device_snapshot_slots = slots - 1U; }
+            if (hybrid) { fewer.context_cache.hybrid.device_snapshot_slots = slots - pinned - 1U; }
             const auto smaller = build_sequence_candidate(fewer, minimum_pages);
             const auto& larger = *planner->minimum;
             if (smaller->device_reservation_bytes >= larger.device_reservation_bytes) {

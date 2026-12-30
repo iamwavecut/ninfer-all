@@ -1472,7 +1472,7 @@ int main() {
                           wide_explicit.kv_capacity.explicit_tokens == 131072,
                       "a given --kv-capacity must stand past eight requests");
     // Without a named mode, what only the checkpoint catalog serves selects it: one of its
-    // options, pipeline stages or a graft.
+    // options or several devices.
     for (const std::vector<std::string>& catalog_selector :
          std::vector<std::vector<std::string>>{{"--device-state-slots", "2"},
                                                {"--host-kv-mib", "64"},
@@ -1480,8 +1480,7 @@ int main() {
                                                {"--no-endpoint-anchors"},
                                                {"--auto-prefix-grid"},
                                                {"--slot-save-path", "sessions"},
-                                               {"--devices", "0,1"},
-                                               {"--graft", "notes=notes.graft"}}) {
+                                               {"--devices", "0,1"}}) {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer"};
         arguments.insert(arguments.end(), catalog_selector.begin(), catalog_selector.end());
         const ServeOptions selected = parse(std::move(arguments));
@@ -2608,6 +2607,8 @@ int main() {
     {
         const ServeOptions grafted = parse({"ninfer-serve", "model.ninfer", "--graft",
                                             "product=C:/grafts/p.bin", "--graft", "b=b.bin"});
+        failures += check(grafted.context_cache.mode == ninfer::ContextCacheMode::Hybrid,
+                          "a graft disabled branching");
         failures += check(grafted.grafts.size() == 2 && grafted.grafts[0].name == "product" &&
                               grafted.grafts[0].path == "C:/grafts/p.bin" &&
                               grafted.grafts[1].name == "b",
