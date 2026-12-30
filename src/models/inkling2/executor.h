@@ -249,6 +249,8 @@ public:
     // The pool's pages, and those a sequence's first `tokens` positions take
     // (runtime/engine/kv_page_pool.h).
     [[nodiscard]] std::uint32_t kv_pool_pages() const noexcept;
+    // Worker only. Shared groups count once regardless of the number of logical grants.
+    [[nodiscard]] std::uint32_t occupied_pages() const noexcept;
     [[nodiscard]] std::uint32_t pages_for(std::uint32_t sequence, std::uint32_t tokens) const;
     // Logit rows of a column: the unpadded vocabulary.
     [[nodiscard]] std::uint32_t vocab() const noexcept;

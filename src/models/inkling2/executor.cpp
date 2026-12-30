@@ -5370,6 +5370,10 @@ std::uint32_t Executor::held_pages(std::uint32_t sequence) const {
 
 std::uint32_t Executor::kv_pool_pages() const noexcept { return memory().kv_pages; }
 
+std::uint32_t Executor::occupied_pages() const noexcept {
+    return impl_->mappings.capacity() - static_cast<std::uint32_t>(impl_->mappings.free_pages());
+}
+
 std::uint32_t Executor::pages_for(std::uint32_t, std::uint32_t tokens) const {
     return static_cast<std::uint32_t>((std::uint64_t(tokens) + kPagedKVPageSize - 1) /
                                       kPagedKVPageSize);

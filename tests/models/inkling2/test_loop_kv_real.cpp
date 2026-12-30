@@ -256,6 +256,9 @@ void compare_calls(const ink::Model& model, DeviceContext& device, KvCacheStorag
     if (paged) {
         const auto whole = at / ninfer::kPagedKVPageSize * ninfer::kPagedKVPageSize;
         const auto shared = shared_store.image_bytes(whole) - shared_store.image_bytes(0);
+        const auto grants = shared_store.held_pages(0) + shared_store.held_pages(1);
+        expect(shared_store.occupied_pages() == grants - whole / ninfer::kPagedKVPageSize,
+               "the physical pool counts shared pages just once");
         expect(shared > 0 && copied == bytes - shared,
                "the restored lane transfers only the tail, rings and histories");
     } else {
