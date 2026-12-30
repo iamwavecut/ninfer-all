@@ -945,6 +945,14 @@ void test_divergence() {
                                              SnapshotKind::Tap, carried);
     require(!index.snapshot(successor.snapshot).hits, "a delayed write must not revive stale credit");
     index.release_path(pressure);
+    index.note_hit(successor.snapshot);
+    const auto pending = index.supersede(successor.snapshot, Supersession::NextTap);
+    auto next = publish_at(index, backend, path, tokens, 320, SnapshotKind::Tap);
+    index.inherit_heat(next, pending);
+    index.inherit_heat(next, carried);
+    require(!index.snapshot(successor.snapshot).hits && index.snapshot(next).hits == 1,
+            "a late predecessor transfers its credit once to the published child");
+    index.check_invariants();
 
     ReuseHeat old, fresh;
     for (int i = 0; i < 16; ++i) { old.restored(0, 8); }

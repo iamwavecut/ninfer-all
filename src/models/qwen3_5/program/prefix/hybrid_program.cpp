@@ -1418,6 +1418,10 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
             lane.tap_snapshot = published.snapshot;
             lane.tap_frontier = tap.frontier;
         }
+        if (lane.lineage_heat.weight) {
+            index.inherit_heat(published.snapshot, lane.lineage_heat);
+            lane.lineage_heat = {};
+        }
         (void)hybrid_->start_snapshot_host_write(published.snapshot, lane.superseded_tap,
                                                  compute_streams, device.transfer_stream);
     }

@@ -189,6 +189,7 @@ void check_host_budget() {
         const std::vector<TokenId>& prompt_tokens;
         std::vector<std::uint32_t> shared_at;
         std::uint32_t prefilled = 0, reused = 0;
+        std::vector<ContextMediaMark> media{};
     };
     Reader reader{c, {100, 200}}, peer{c, {100, 200}};
     peer.prefilled = 100;
@@ -201,6 +202,11 @@ void check_host_budget() {
     check(store.waiting_for_prefix(reader, peer) &&
               !store.waiting_for_prefix(reader, Reader{edited, {100, 200}}),
           "wait only through matching tokens");
+    peer.media = {{135, 32, 1}};
+    reader.media = {{135, 32, 2}};
+    check(!store.waiting_for_prefix(reader, peer), "never wait for a different image");
+    reader.media = peer.media;
+    check(store.waiting_for_prefix(reader, peer), "equal media can share the next checkpoint");
     peer.prefilled = 200;
     check(!store.waiting_for_prefix(reader, peer), "the deepest common checkpoint is ready");
     check(store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1)).has_value(),

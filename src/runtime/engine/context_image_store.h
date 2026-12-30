@@ -597,8 +597,8 @@ public:
         const auto after = std::max(r.prefilled, peer.prefilled);
         for (const auto cut : r.shared_at) {
             if (cut > after && std::binary_search(peer.shared_at.begin(), peer.shared_at.end(), cut)) {
-                return std::equal(r.prompt_tokens.begin(), r.prompt_tokens.begin() + cut,
-                                  peer.prompt_tokens.begin());
+                return common_prefix(std::span<const TokenId>(r.prompt_tokens).first(cut), r.media,
+                                     peer.prompt_tokens, peer.media, true) == cut;
             }
         }
         return false;

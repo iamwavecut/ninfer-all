@@ -254,6 +254,9 @@ public:
     // which the lineage carries on to the snapshots it publishes next (0 when nothing was
     // superseded).
     ReuseHeat supersede(SnapshotRef snapshot, Supersession cause);
+    // When two captures are pending, the earlier one can still be unpublished
+    // at the time of the second capture. Transfer its credit on publication.
+    void inherit_heat(SnapshotRef successor, ReuseHeat carried);
 
     // ---- pins -----------------------------------------------------------------------------
     // `path` is a root path (path[i] is the parent of path[i+1], path[0] a root child).

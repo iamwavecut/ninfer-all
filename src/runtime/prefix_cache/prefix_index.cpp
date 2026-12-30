@@ -357,6 +357,15 @@ ReuseHeat PrefixCacheIndex::supersede(SnapshotRef snapshot, Supersession cause) 
     return carried;
 }
 
+void PrefixCacheIndex::inherit_heat(SnapshotRef successor, ReuseHeat carried) {
+    auto& entry = require(successor);
+    // Two predecessor paths can describe the same restore. Keep the larger
+    // aged count once, with its original timestamp.
+    if (carried.at(clock_, hit_window_) > entry.heat.at(clock_, hit_window_)) {
+        entry.heat = carried;
+    }
+}
+
 // ---- pins --------------------------------------------------------------------------------------
 
 void PrefixCacheIndex::acquire_path(std::span<const NodeRef> path) {
