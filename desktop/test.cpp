@@ -1612,6 +1612,33 @@ void exerciseLauncher(const fs::path& dir) {
 }
 
 void exerciseText() {
+    const string shortPath = "C:\\NInfer-all";
+    require(fitPath(shortPath, 300, 13) == shortPath && fitPath(shortPath, 1, 13).empty(),
+            "Short or very narrow folder display");
+    const string cluster = "é";
+    string longName;
+    for (int i = 0; i < 80; ++i) longName += cluster;
+    for (int width : {95, 140, 180, 240}) {
+        const auto shown = fitPath(longName + ".ini", width, 13);
+        const auto cut   = shown.find("…");
+        require(cut != string::npos && shown.ends_with(".ini") && textWidth(shown, 13) <= width,
+                "A compact path did not fit or lost its extension");
+        for (auto part : {shown.substr(0, cut), shown.substr(cut + string("…").size())}) {
+            while (part.starts_with(cluster)) part.erase(0, cluster.size());
+            require(part.empty() || part == ".ini", "Split a composed character in a folder name");
+        }
+    }
+    const string share = R"(\\Office\Shared\archives\experimental\very-long-subfolder\NInfer-all)";
+    auto unc           = fitPath(share, 232, 13);
+    require(unc.starts_with(R"(\\Office)") && unc.ends_with(R"(\NInfer-all)") &&
+                textWidth(unc, 13) <= 232,
+            "Lost the network host or last directory");
+    const string leaf = "qwen4-experimental-Q4-2026.12.30.ninfer";
+    const auto room   = textWidth("/data/…/" + leaf, 13) + 2;
+    const auto label  = fitPath("/data/" + string(160, 'a') + "/" + leaf, room, 13);
+    require(label.starts_with("/data/") && label.ends_with("/" + leaf) &&
+                textWidth(label, 13) <= room,
+            "An intermediate directory displaced a wide filename");
     TextField field;
     auto press = [&](SDL_Keycode code, SDL_Keymod mod = 0) {
         SDL_KeyboardEvent e{};
@@ -5421,6 +5448,54 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             copied("2026-12-30.9");
             app.nav(6);
             require(!app.selectedVersion, "Selection survived opening settings");
+            {
+                const auto server = app.state.server;
+                const auto lang   = app.state.language;
+                app.state.server.clear();
+                app.render(1020, 660);
+                require(!hasTarget(app.t("Скопировать путь")), "Empty server path can be copied");
+                auto pathValue   = path("/home/Local/Проекты/模型とアダプター/Настройки локального "
+                                        "сервера/Архив сборок/Сервер для работы с "
+                                        "текстом/Пользовательские настройки/NInfer-all-2026.12.30");
+                app.state.server = pathValue;
+                for (auto code : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
+                    app.state.language = code;
+                    app.theme();
+                    app.render(1020, 660);
+                    auto copy = app.t("Скопировать путь");
+                    require(hasTarget(copy) && visible("NInfer-all-2026.12.30") &&
+                                std::any_of(app.scene.items.begin(), app.scene.items.end(),
+                                            [&](const auto& item) {
+                                                if (!item.text) return false;
+                                                string line = item.text;
+                                                return line.starts_with("/home/") &&
+                                                       line.find("…") != string::npos &&
+                                                       line.ends_with("/NInfer-all-2026.12.30") &&
+                                                       textWidth(line, item.size, item.bold) <=
+                                                           item.w;
+                                            }),
+                            string("Clipped server path in ") + code);
+                    if (app.state.language == "ru") {
+                        app.focus = -1;
+                        for (size_t i = 0; i < app.targets.size(); ++i) {
+                            key(SDLK_TAB);
+                            if (app.focus >= 0 && app.targets.at(app.focus).id == copy) break;
+                        }
+                        require(app.focus >= 0 && app.targets.at(app.focus).id == copy,
+                                "Copy path is not a tab stop");
+                        key(SDLK_RETURN);
+                    } else {
+                        require(SDL_SetClipboardText("previous"), "Cannot stage clipboard");
+                        click(copy);
+                    }
+                    copied(utf8(pathValue));
+                    app.notice.clear();
+                }
+                app.state.server   = server;
+                app.state.language = lang;
+                app.focus          = -1;
+                app.theme();
+            }
             app.render(1280, 864);
             auto originalFormats = app.formats;
             click("Язык приложения");
