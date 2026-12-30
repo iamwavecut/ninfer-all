@@ -1,6 +1,7 @@
 #include "system.h"
 #include "model.h"
 #include <charconv>
+#include <chrono>
 #include <algorithm>
 #include <cstdlib>
 #include <ctime>
@@ -370,10 +371,16 @@ string regionalDate(const string& iso) {
 #else
     Locale calendar(LC_TIME_MASK, category("LC_TIME").c_str());
     if (calendar.value) {
+        // Some short date formats include the weekday or day of year.
+        // Derive both from the civil day, even if it did not exist in local time.
+        const auto y                      = std::chrono::year{year};
+        const std::chrono::sys_days civil = y / month / day;
         std::tm date{};
         date.tm_year = year - 1900;
         date.tm_mon  = month - 1;
         date.tm_mday = day;
+        date.tm_wday = std::chrono::weekday{civil}.c_encoding();
+        date.tm_yday = int((civil - std::chrono::sys_days{y / 1 / 1}).count());
         char text[128]{};
         if (strftime_l(text, sizeof(text), "%x", &date, calendar.value)) return text;
     }

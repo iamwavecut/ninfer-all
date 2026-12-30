@@ -7,6 +7,7 @@
 #include <iostream>
 #include <fstream>
 #include <cstdlib>
+#include <ctime>
 #include <cmath>
 #include <set>
 #include <tuple>
@@ -2097,6 +2098,19 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 selectLanguage({"ru_RU.UTF-8", "en"}) == "ru" &&
                 selectLanguage({"pl", "zh-MO"}) == "en",
             "Wrong interface language or Chinese script");
+#ifdef __linux__
+    // LC_TIME can include the weekday or the ordinal day in a short date.
+    // The catalog must show the same date as a local timestamp at noon.
+    std::tm leapDay{};
+    leapDay.tm_year  = 2024 - 1900;
+    leapDay.tm_mon   = 1;
+    leapDay.tm_mday  = 29;
+    leapDay.tm_hour  = 12;
+    leapDay.tm_isdst = -1;
+    const auto noon  = std::mktime(&leapDay);
+    require(regionalTimestamp(noon).starts_with(regionalDate("2024-02-29") + " "),
+            "Publication date disagrees with local calendar on leap day");
+#endif
     RegionalFormats regional;
     regional.separator = " ";
     regional.groups    = {3};
