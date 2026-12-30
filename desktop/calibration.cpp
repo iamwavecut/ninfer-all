@@ -91,46 +91,48 @@ const Inventory& App::devices() {
     return compatible;
 }
 
-void App::deviceMenu(bool measurement, float anchor, size_t offset) {
+void App::deviceMenu(bool measurement, float anchor) {
     auto& list = devices();
     if (list.devices.empty() || previewFailed) {
         diagnosticsTab(Tab::GPU);
         return;
     }
-    size_t count = std::max(3, int((h - 62) / 36) - 1);
-    auto end     = std::min(list.devices.size(), offset + count);
+    const auto& args = draftSettings();
+    auto current     = measurement && !measureId.empty() ? measureId : get(args, "device", "0");
+    if (measurement && measureId.empty() && !findDevice(list, current))
+        current = list.devices.front().number();
+    if (!measurement && (args.contains("devices") || args.contains("copies"))) current.clear();
+    int selected = -1;
     Strings labels, ids;
-    for (size_t i = offset; i < end; ++i) {
-        labels.push_back(list.devices[i].label());
-        ids.push_back(list.devices[i].number());
+    for (const auto& device : list.devices) {
+        if (device.number() == current) selected = int(labels.size());
+        labels.push_back(device.label());
+        ids.push_back(device.number());
     }
-    if (list.devices.size() > count) labels.push_back(t("Ещё видеокарты…"));
-    menu(measurement ? left : right - 530, anchor, 478, labels,
-         [this, measurement, anchor, end, ids](int index) {
-             if (size_t(index) == ids.size()) {
-                 deviceMenu(measurement, anchor, end < devices().devices.size() ? end : 0);
-                 return;
-             }
-             auto id = ids.at(index);
-             require(findDevice(devices(), id), t("Видеокарта недоступна"));
-             if (measurement) {
-                 measureId  = id;
-                 prepareReport = false;
-             } else {
-                 auto& args = state.draft.values;
-                 if (args.contains("devices") || args.contains("copies")) {
-                     if (!confirm(t("Видеокарта"), t("Заменить список видеокарт одной картой?"),
-                                  t("Заменить")))
-                         return;
-                     args.erase("devices");
-                     args.erase("copies");
-                 }
-                 args["device"] = id;
-             }
-         });
+    menu(
+        measurement ? left : right - 530, anchor, 478, std::move(labels),
+        [this, measurement, ids = std::move(ids)](int index) {
+            auto id = ids.at(index);
+            require(findDevice(devices(), id), t("Видеокарта недоступна"));
+            if (measurement) {
+                measureId     = id;
+                prepareReport = false;
+            } else {
+                auto& args = state.draft.values;
+                if (args.contains("devices") || args.contains("copies")) {
+                    if (!confirm(t("Видеокарта"), t("Заменить список видеокарт одной картой?"),
+                                 t("Заменить")))
+                        return;
+                    args.erase("devices");
+                    args.erase("copies");
+                }
+                args["device"] = id;
+            }
+        },
+        {}, selected, measurement ? MenuAnchor::Left : MenuAnchor::Right);
 }
 
-void App::deviceGroup(string key, float anchor, string selection, size_t offset) {
+void App::deviceGroup(string key, float anchor, string selection) {
     auto& list = devices();
     if (list.devices.empty() || previewFailed) {
         diagnosticsTab(Tab::GPU);
@@ -158,28 +160,22 @@ void App::deviceGroup(string key, float anchor, string selection, size_t offset)
         labels.push_back(label);
         actions.push_back(token);
     };
-    Strings choices;
-    for (auto& d : list.devices)
-        if ((common & d.backends) &&
-            (!copies || std::find(used.begin(), used.end(), d.number()) == used.end()))
-            choices.push_back(d.number());
-    if (width < 8) {
-        size_t count = std::max(3, int((h - 62) / 36) - 4);
-        for (size_t i = offset; i < std::min(offset + count, choices.size()); ++i) {
-            auto& id = choices[i];
-            add(findDevice(list, id)->label(), selection + (width ? "," : "") + id);
-        }
-        if (choices.size() > count) add(t("Ещё видеокарты…"), "more");
+    bool canAdd = false;
+    for (const auto& d : list.devices) {
+        if (!(common & d.backends) ||
+            (copies && std::find(used.begin(), used.end(), d.number()) != used.end()))
+            continue;
+        canAdd = true;
+        if (width < 8) add(d.label(), selection + (width ? "," : "") + d.number());
     }
     if (!selection.empty()) {
-        if (copies && width && groups < 8 && !choices.empty())
-            add(t("Новая копия модели"), selection + ";");
+        if (copies && width && groups < 8 && canAdd) add(t("Новая копия модели"), selection + ";");
         add(t("Убрать последнюю") + "   ·   " + fit(selection, 260, 14), "undo");
         if (!copies || (groups > 1 && !pendingCopy))
             add(t("Применить список") + "   ·   " + fit(selection, 265, 14), "apply");
     }
-    menu(right - 530, anchor, 478, labels,
-         [this, key, anchor, selection, actions, offset, count = choices.size()](int i) {
+    menu(right - 530, anchor, 478, std::move(labels),
+         [this, key, anchor, selection, actions = std::move(actions)](int i) {
              auto action = actions.at(i);
              if (action == "apply") {
                  auto& args = state.draft.values;
@@ -193,9 +189,6 @@ void App::deviceGroup(string key, float anchor, string selection, size_t offset)
                      }
                  for (auto other : {"device", "devices", "copies"}) args.erase(other);
                  args[key] = selection;
-             } else if (action == "more") {
-                 auto next = offset + std::max(3, int((h - 62) / 36) - 4);
-                 deviceGroup(key, anchor, selection, next < count ? next : 0);
              } else if (action == "undo") {
                  auto pos = selection.find_last_of(",;");
                  deviceGroup(key, anchor, pos == string::npos ? "" : selection.substr(0, pos));

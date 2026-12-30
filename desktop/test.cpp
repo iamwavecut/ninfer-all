@@ -5532,7 +5532,6 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 app.render(1280, 864);
                 click("interfaces");
                 key(SDLK_DOWN);
-                key(SDLK_DOWN);
                 key(SDLK_RETURN);
                 click("GET /health");
                 copied("http://[fd00::7]:9100/health");
@@ -5540,6 +5539,140 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 app.render(1280, 864);
                 click("GET /health");
                 copied("http://[::1]:9100/health");
+                {
+                    const auto motion = app.system.motion;
+                    app.system.motion = false;
+                    for (int i = 1; i <= 48; ++i)
+                        app.interfaces.push_back(
+                            {"enp" + std::to_string(i) + "s0", "fd00::" + std::to_string(i)});
+                    app.render(1280, 864);
+                    click("interfaces");
+                    auto before = app.destination;
+                    key(SDLK_END);
+                    app.render(1020, 660);
+                    require(visible("enp48s0   ·   fd00::48") && app.destination == before,
+                            "End did not reveal the last interface in the open list");
+                    key(SDLK_RETURN);
+                    click("GET /health");
+                    copied("http://[fd00::48]:9100/health");
+                    click("interfaces");
+                    require(visible("enp48s0   ·   fd00::48"), "Current interface outside list");
+                    auto rightOffset = app.w - app.thumbX;
+                    app.render(1020, 660);
+                    auto listTop = app.trackTop;
+                    require(app.w - app.thumbX == rightOffset, "Lost the right menu anchor");
+                    key(SDLK_ESCAPE);
+                    app.render(1020, 660);
+                    auto source = target("interfaces");
+                    require(listTop >= source.y + source.h && listTop < source.y + source.h + 24,
+                            "Menu covered the wrapped interface selector");
+                    // Lower down the page the same list must fit fewer rows.
+                    app.render(1280, 864);
+                    app.selectInterface(320);
+                    app.render(1280, 864);
+                    auto oldRows = app.menuRows;
+                    app.render(1020, 660);
+                    require(app.menuRows < oldRows && app.menuScroll == app.menuLimit,
+                            "A shorter menu hid the current choice");
+                    key(SDLK_UP);
+                    key(SDLK_RETURN);
+                    require(app.interfaceHost == "fd00::47", "Up did not step from the selection");
+                    click("interfaces");
+                    key(SDLK_HOME);
+                    key(SDLK_PAGEDOWN);
+                    shot("interfaces-scroll");
+                    key(SDLK_PAGEUP);
+                    key(SDLK_RETURN);
+                    require(app.interfaceHost == "::1", "Lost the first interface");
+                    auto scrollList = [&](float amount) {
+                        SDL_Event e{};
+                        e.type    = SDL_EVENT_MOUSE_WHEEL;
+                        e.wheel.y = amount;
+                        app.event(e);
+                        app.render(1280, 864);
+                    };
+                    const auto scale = windowScale(window) / SDL_GetWindowPixelDensity(window);
+                    auto pointer     = [&](Uint32 type, float x, float y) {
+                        SDL_Event e{};
+                        e.type = type;
+                        if (type == SDL_EVENT_MOUSE_MOTION) {
+                            e.motion.x = x * scale;
+                            e.motion.y = y * scale;
+                        } else {
+                            e.button.button = SDL_BUTTON_LEFT;
+                            e.button.x      = x * scale;
+                            e.button.y      = y * scale;
+                        }
+                        app.event(e);
+                        app.render(1280, 864);
+                    };
+                    click("interfaces");
+                    scrollList(-.125f);
+                    require(!app.menuItems.empty() && app.menuScroll > 0 &&
+                                app.menuScroll == app.menuDestination && app.destination == before,
+                            "Reduced motion dropped a fractional scroll or scrolled the page");
+                    const auto smallStep = app.menuScroll;
+                    scrollList(-.125f);
+                    require(std::abs(app.menuScroll - 2 * smallStep) < .001f,
+                            "Lost wheel precision");
+                    // Let go outside the track, after dragging beyond the bottom of the list.
+                    auto edge = app.thumbX - 7;
+                    pointer(SDL_EVENT_MOUSE_BUTTON_DOWN, edge, app.thumbTop + 6);
+                    pointer(SDL_EVENT_MOUSE_MOTION, edge - 85, app.trackBottom + 8);
+                    pointer(SDL_EVENT_MOUSE_BUTTON_UP, edge - 85, app.trackBottom + 8);
+                    require(app.menuScroll == app.menuLimit && visible("enp48s0   ·   fd00::48") &&
+                                app.interfaceHost == "::1" && !app.dragging,
+                            "Drag selected an interface");
+                    app.render(1020, 660);
+                    require(app.menuScroll > 0, "Resize undid manual scrolling");
+                    app.render(1280, 864);
+                    pointer(SDL_EVENT_MOUSE_BUTTON_DOWN, edge, app.trackTop + 5);
+                    pointer(SDL_EVENT_MOUSE_BUTTON_UP, edge, app.trackTop + 5);
+                    require(app.menuScroll < app.menuLimit && app.menuScroll > 0,
+                            "Track did not page up");
+                    key(SDLK_HOME);
+                    const auto inside = edge - 70;
+                    const auto second = app.trackTop + 54;
+                    pointer(SDL_EVENT_MOUSE_BUTTON_DOWN, inside, second);
+                    scrollList(-1);
+                    pointer(SDL_EVENT_MOUSE_BUTTON_UP, inside, second);
+                    require(!app.menuItems.empty() && app.interfaceHost == "::1",
+                            "Wheel during press chose a different row");
+                    key(SDLK_HOME);
+                    pointer(SDL_EVENT_MOUSE_BUTTON_DOWN, inside, second);
+                    app.render(1020, 660);
+                    pointer(SDL_EVENT_MOUSE_BUTTON_UP, inside, second);
+                    require(!app.menuItems.empty() && app.interfaceHost == "::1",
+                            "Resize during press chose an interface");
+                    app.system.motion = true;
+                    scrollList(-8);
+                    require(app.menuScroll == 0 && app.menuDestination > 0,
+                            "Missing scroll easing");
+                    double previous = 0;
+                    for (int n = 0; n < 180 && app.animating; ++n) {
+                        SDL_Delay(6);
+                        app.scrollFrame();
+                        require(app.menuScroll >= previous && app.menuScroll <= app.menuDestination,
+                                "List overshot its destination");
+                        previous = app.menuScroll;
+                    }
+                    require(!app.animating && app.menuScroll == app.menuDestination &&
+                                app.destination == before,
+                            "List did not settle independently");
+                    app.render(1280, 864);
+                    pointer(SDL_EVENT_MOUSE_BUTTON_DOWN, edge, app.thumbTop + 8);
+                    SDL_Event lost{};
+                    lost.type = SDL_EVENT_WINDOW_FOCUS_LOST;
+                    app.event(lost);
+                    pointer(SDL_EVENT_MOUSE_MOTION, edge, app.trackBottom);
+                    require(!app.dragging && app.menuScroll == previous, "Stuck scrollbar capture");
+                    key(SDLK_ESCAPE);
+                    require(app.interfaceHost == "::1" && app.menuItems.empty() &&
+                                app.destination == before,
+                            "Cancelling a list changed the page");
+                    app.interfaces.resize(1);
+                    app.system.motion = motion;
+                }
                 app.state.draft.values["host"] = "bad host";
                 app.render(1020, 660);
                 require(!hasTarget("GET /health"), "Invalid host copied");
@@ -5583,7 +5716,9 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         "Visible device names");
                 SDL_Delay(145);
                 shot("gpu-menu");
-                key(SDLK_DOWN);
+                auto leftOffset = app.targets.at(1).x;
+                app.render(1020, 660);
+                require(app.targets.at(1).x == leftOffset, "GPU list moved away from its button");
                 key(SDLK_DOWN);
                 key(SDLK_RETURN);
                 require(app.measureId == "2" && !app.prepareReport &&
@@ -5892,7 +6027,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                                 click("automatic-" + name);
                             else {
                                 click(name);
-                                key(SDLK_DOWN);
+                                key(SDLK_HOME);
                                 key(SDLK_RETURN);
                             }
                             const auto selected = values.at(name);
@@ -5926,7 +6061,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     findOption("kv-resident");
                     click("kv-resident");
                     require(app.menuItems.front() == "Все токены", "Missing localized token count");
-                    key(SDLK_DOWN);
+                    key(SDLK_HOME);
                     key(SDLK_RETURN);
                     require(values.at("kv-resident") == "all", "Lost the second named mode");
                     auto file = dir / "modes.ini";
@@ -6026,7 +6161,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     app.render(1280, 864);
                     click("max-context");
                     require(app.menuItems.front() == "8 192", "Preset not localized");
-                    key(SDLK_DOWN);
+                    key(SDLK_HOME);
                     key(SDLK_DOWN);
                     key(SDLK_RETURN);
                     require(app.state.draft.values.at("max-context") == "16384",
@@ -6358,6 +6493,10 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         app.query = "--suspend-snapshot";
                         app.render(1280, 864);
                         click("suspend-snapshot");
+                        key(SDLK_RETURN);
+                        require(app.menuItems.empty() && !values.contains("suspend-snapshot"),
+                                "Confirming the default added an override");
+                        click("suspend-snapshot");
                         require(app.menuItems.size() == 2 && app.menuSelected == 0 &&
                                     app.menuTokens == Strings{"pageable", "pinned"} &&
                                     app.menuItems[1] != "pinned",
@@ -6375,7 +6514,6 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         if (app.state.language == "ru" || app.state.language == "ja")
                             shot("memory-" + app.state.language);
                         key(SDLK_DOWN);
-                        key(SDLK_DOWN);
                         key(SDLK_RETURN);
                         require(values.at("suspend-snapshot") == "pinned",
                                 "Translated value in profile");
@@ -6385,7 +6523,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         click("suspend-snapshot");
                         require(app.menuSelected == 1 && app.menuItems.size() == 3,
                                 "Missing current choice or reset");
-                        key(SDLK_UP);
+                        key(SDLK_DOWN);
                         key(SDLK_RETURN);
                         require(!values.contains("suspend-snapshot"), "Menu reset wrote a default");
                         app.state.draft = draft;

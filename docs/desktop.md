@@ -416,6 +416,14 @@ identifies the current choice. The menu shows the server token beside its
 translated name. For example, select **System RAM** to set
 `--expert-residency host`. Select **Reset** to remove a profile override.
 
+Long menus open with the current choice in view. This includes installed
+models, GPU devices, network interfaces and modes from the server package.
+Scroll with the wheel or touchpad, drag the scroll bar or click its track.
+The form behind the menu stays in place. Use the arrow keys to move one row.
+Use Page Up and Page Down to move through a longer list.
+Home and End move to the first and last choices.
+Press Enter to select a choice or Escape to cancel.
+
 Select the switch or its name to change a setting with a known on or off
 value. If the default depends on the environment, neither button is
 selected until you specify a value. For example, the server decides
