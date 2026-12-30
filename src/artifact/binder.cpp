@@ -172,6 +172,13 @@ void Binder::require_device(ObjectHandle object, std::uint64_t alignment) {
     demand.alignment = std::max({demand.alignment, alignment, geometry.alignment});
 }
 
+void Binder::require_device_values(const Binding& binding) {
+    for (const auto& part : binding.parts) {
+        require_device(part.object);
+        demands_[part.object.index].startup_values = true;
+    }
+}
+
 void Binder::device_tail(ObjectHandle object, std::uint64_t bytes) {
     if (selected(object)) {
         auto& entry = selected_entry(object);
@@ -385,6 +392,7 @@ MaterializationPlan Binder::finish(std::uint64_t evictable_alignment) && {
         const auto offset   = align_up(capacity, demand.alignment, "device offset");
         plan.device_objects.push_back({ObjectHandle{index}, offset, bytes, demand.alignment,
                                        demand.transcode, rank, demand.tail, demand.panel});
+        plan.device_objects.back().startup_values = demand.startup_values;
         capacity = checked_add(checked_add(offset, bytes, "device capacity"), demand.tail,
                                "device capacity");
     };

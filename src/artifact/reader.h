@@ -21,7 +21,7 @@ struct ReadSegment {
 
 // What materialize() puts where an artifact's weights go: the files' bytes, or zeros in the same
 // places, for a startup that only measures memory (EngineOptions::memory_plan). Resources, values
-// the binder reads and NVFP4 divisors are the files' either way.
+// the binder reads, required device values and NVFP4 divisors are the files' either way.
 enum class WeightValues : std::uint8_t { Stored, Zero };
 
 // How a Reader takes the weights from its files: their values, and the reads of the blocks that

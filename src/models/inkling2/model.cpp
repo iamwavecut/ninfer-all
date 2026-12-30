@@ -239,6 +239,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         r.output_head_basis     = basis(b, head, h);
         r.token_embedding_rows  = b.direct(embedding + "/rows", {config.vocab_size}, QType::INT32);
         r.output_head_tokens    = b.direct(head + "/tokens", {config.vocab_size}, QType::INT32);
+        // RotatedWeights validates both permutations and uses the head order to lay out
+        // consecutive BF16 rows. A memory plan needs the same indices as a normal start.
+        binder.require_device_values(b.at(r.token_embedding_rows).reference.binding);
+        binder.require_device_values(b.at(r.output_head_tokens).reference.binding);
         r.vocabulary_codes      = b.direct("text/vocabulary_codes", {1024, 4}, QType::INT8);
         r.expert_codes          = b.direct("text/expert_codes", {1024, 4}, QType::INT8);
     } else {

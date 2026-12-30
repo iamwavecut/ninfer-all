@@ -118,6 +118,26 @@ void zero_weights(DeviceContext& device) {
     const std::byte* pinned = zero.pinned_parent(divisors).data;
     require(std::all_of(pinned, pinned + 8, [](std::byte b) { return b == std::byte{0}; }),
             "a zero pinned weight holds other bytes");
+
+    // A structural table can share the arena with weights. Its stored values must survive
+    // the clear, without reading the neighbouring matrix or changing either placement.
+    Reader plan_reader(fixture.entry, {}, {.values = WeightValues::Zero});
+    Binder plan_binder(plan_reader);
+    (void)plan_binder.parameter("matrix", {2, 130});
+    const auto table = plan_binder.parameter("values", {2}, Residency::Device, QType::FP32);
+    plan_binder.require_device_values(table.binding);
+    auto plan = materialize(plan_reader, std::move(plan_binder).finish(), device);
+    std::array<std::byte, 8> values{};
+    CUDA_CHECK(cudaMemcpy(values.data(), plan.device_parent(divisors).data, values.size(),
+                          cudaMemcpyDeviceToHost));
+    const auto expected = reader.read_object(divisors);
+    require(plan.stats().device_capacity_bytes == 776 && plan.stats().h2d_bytes == values.size() &&
+                std::equal(values.begin(), values.end(), expected.begin(), expected.end()),
+            "memory plan lost required device values or uploaded other weights");
+    CUDA_CHECK(cudaMemcpy(actual.data(), plan.device_parent(matrix).data, actual.size(),
+                          cudaMemcpyDeviceToHost));
+    require(std::all_of(actual.begin(), actual.end(), [](std::byte b) { return b == std::byte{0}; }),
+            "a memory plan copied weights along with required device values");
 }
 
 // Residency::PinnedOrFiles: objects that may stay in the artifact's files follow the required
