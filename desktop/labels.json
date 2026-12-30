@@ -1997,6 +1997,69 @@
     "设置",
     "設定"
   ],
+  "Нужно на диске": [
+    "Space needed",
+    "Platzbedarf",
+    "Espacio necesario",
+    "Espace requis",
+    "Espaço necessário",
+    "所需空间",
+    "必要な空き容量"
+  ],
+  "Свободно": [
+    "Available",
+    "Verfügbar",
+    "Disponible",
+    "Disponible",
+    "Disponível",
+    "可用空间",
+    "空き容量"
+  ],
+  "Версия изменилась. Откройте установку ещё раз.": [
+    "The version changed. Open the installer again.",
+    "Die Version hat sich geändert. Öffne die Installation erneut.",
+    "La versión ha cambiado. Vuelve a abrir la instalación.",
+    "La version a changé. Rouvrez l’installation.",
+    "A versão mudou. Abra a instalação novamente.",
+    "版本已更改。请重新打开安装窗口。",
+    "バージョンが変わりました。インストール画面を開き直してください。"
+  ],
+  "Проверка папки…": [
+    "Checking folder…",
+    "Ordner wird geprüft…",
+    "Comprobando carpeta…",
+    "Vérification du dossier…",
+    "Verificando pasta…",
+    "正在检查文件夹…",
+    "フォルダーを確認中…"
+  ],
+  "Архив уже скачан. Перед установкой проверим SHA-256.": [
+    "The archive is on disk. The launcher will check its SHA-256 before installation.",
+    "Das Archiv liegt bereits vor. Vor der Installation wird die SHA-256-Prüfsumme geprüft.",
+    "El archivo ya está descargado. Se comprobará su SHA-256 antes de la instalación.",
+    "L’archive est déjà téléchargée. Son empreinte SHA-256 sera vérifiée avant l’installation.",
+    "O arquivo já foi baixado. O SHA-256 será verificado antes da instalação.",
+    "压缩包已下载。安装前将验证 SHA-256。",
+    "アーカイブはダウンロード済みです。インストール前に SHA-256 を確認します。"
+  ],
+  "Расчёт учитывает скачанные части и временные файлы.": [
+    "The estimate accounts for saved parts and temporary files.",
+    "Die Schätzung berücksichtigt vorhandene Teile und temporäre Dateien.",
+    "El cálculo incluye las partes descargadas y los archivos temporales.",
+    "L’estimation tient compte des parties déjà téléchargées et des fichiers temporaires.",
+    "A estimativa considera as partes já baixadas e os arquivos temporários.",
+    "估算已考虑下载的部分和临时文件。",
+    "ダウンロード済みの部分と一時ファイルを考慮した見積もりです。"
+  ],
+  "Скачать и установить": [
+    "Download and install",
+    "Herunterladen und installieren",
+    "Descargar e instalar",
+    "Télécharger et installer",
+    "Baixar e instalar",
+    "下载并安装",
+    "ダウンロードしてインストール"
+  ],
   "Папка сервера": [
     "Server folder",
     "Serverordner",
