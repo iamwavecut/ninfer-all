@@ -73,6 +73,7 @@ const Profile& App::draftLaunch() {
 const ModelInfo& App::modelInfo() { return server.models.current(draftLaunch()); }
 
 void App::useVersion(string value) {
+    estimate.reset();
     version    = std::move(value);
     serverHelp = version.empty() ? ServerHelp{} : ServerHelp::read(state.server, catalog);
 }
@@ -102,6 +103,13 @@ void App::checkRestart() const {
                 t("Файлы настроек изменились. Проверьте параметры и перезапустите сервер."));
 }
 
+App::Estimate::Stamp App::Estimate::stamp(const fs::path& file) {
+    std::error_code ec;
+    auto size = fs::file_size(file, ec);
+    if (ec) return {};
+    return {size, fs::last_write_time(file, ec)};
+}
+
 void App::refreshViews(uint64_t now) {
     using namespace std::chrono_literals;
     if (now >= nextPreview && state.draft.values.contains("config")) {
@@ -109,6 +117,23 @@ void App::refreshViews(uint64_t now) {
         dirty = true;
     }
     if (nextPreview && server.models.poll(preview.effective, now)) dirty = true;
+    // A replacement can keep the path and the entire draft unchanged. Check
+    // file metadata off the UI thread, including while the process runs.
+    if (changedInputs.valid() && changedInputs.wait_for(0ms) == std::future_status::ready) {
+        auto stale = changedInputs.get();
+        if (estimate && !stale.empty() && stale == estimate->files) {
+            estimate.reset();
+            dirty = true;
+        }
+    }
+    if (estimate && !changedInputs.valid() && now >= nextInputCheck) {
+        nextInputCheck = now + 3000;
+        changedInputs  = std::async(std::launch::async, [files = estimate->files] {
+            for (const auto& [file, original] : files)
+                if (Estimate::stamp(file) != original) return files;
+            return Estimate::Files{};
+        });
+    }
     if (page != 4) return;
     if ((tab == Tab::Routes || tab == Tab::Clients) && now >= nextInterfaces) dirty = true;
     if (tab != Tab::Log) return;
@@ -458,6 +483,17 @@ string App::planStatus() const {
                                    : "Расчёт завершён");
 }
 
+string App::planSize(string value) const {
+    static const Args units = {{"B", "Б"},     {"KiB", "КиБ"}, {"MiB", "МиБ"}, {"GiB", "ГиБ"},
+                               {"TiB", "ТиБ"}, {"PiB", "ПиБ"}, {"EiB", "ЭиБ"}};
+    if (value.empty()) return string("—");
+    const auto space = value.find(' ');
+    auto magnitude   = value.substr(0, space);
+    if (auto pos = magnitude.find('.'); pos != string::npos)
+        magnitude.replace(pos, 1, formats.decimal);
+    return magnitude + " " + t(units.at(value.substr(space + 1)));
+}
+
 void App::memoryReport() {
     const auto span    = right - left;
     const bool running = planner.active();
@@ -491,28 +527,34 @@ void App::memoryReport() {
         }
     }
     y += 78;
-    auto size = [this](string value) {
-        static const Args units = {{"B", "Б"},     {"KiB", "КиБ"}, {"MiB", "МиБ"}, {"GiB", "ГиБ"},
-                                   {"TiB", "ТиБ"}, {"PiB", "ПиБ"}, {"EiB", "ЭиБ"}};
-        if (value.empty()) return string("—");
-        const auto space = value.find(' ');
-        auto magnitude   = value.substr(0, space);
-        if (auto pos = magnitude.find('.'); pos != string::npos)
-            magnitude.replace(pos, 1, formats.decimal);
-        return magnitude + " " + t(units.at(value.substr(space + 1)));
-    };
     auto cell = [&](float offset, float width, const string& title, string value) {
         scene.text(left + offset, y + 12, width, title, p.muted, 12);
         scene.text(left + offset, y + 32, width, std::move(value), p.text, 15, true);
     };
     const auto& summary = planSummary;
+    if (!summary.vram.empty()) {
+        if (visible(64)) {
+            const auto part = (span - 32) / 3;
+            scene.box(left, y, span, 64, p.panel, 8);
+            cell(16, part, t("Буферы в VRAM"), "≈ " + planSize(summary.vram));
+            cell(16 + part, part, t("KV-кэш"), planSize(summary.kv));
+            cell(16 + 2 * part, part, t("Токены в KV-кэше"),
+                 summary.tokens ? number(summary.tokens) : "—");
+        }
+        y += 70;
+    }
     if (summary.tokens || !summary.pinned.empty()) {
         if (visible(64)) {
             const auto part = (span - 32) / 3;
             scene.box(left, y, span, 64, p.panel, 8);
-            cell(16, part, t("Токены в KV-кэше"), summary.tokens ? number(summary.tokens) : "—");
-            cell(16 + part, part, t("Свободно"), size(summary.available));
-            cell(16 + 2 * part, part, t("Веса в ОЗУ"), size(summary.pinned));
+            if (summary.vram.empty())
+                cell(16, part, t("Токены в KV-кэше"),
+                     summary.tokens ? number(summary.tokens) : "—");
+            else
+                cell(16, part, "GPU",
+                     summary.devices.empty() ? "—" : number(summary.devices.size()));
+            cell(16 + part, part, t("Свободно"), planSize(summary.available));
+            cell(16 + 2 * part, part, t("Веса в ОЗУ"), planSize(summary.pinned));
         }
         y += 70;
     }
@@ -521,10 +563,10 @@ void App::memoryReport() {
             const float part = (span - 122) / 4;
             scene.box(left, y, span, 64, p.panel, 8);
             scene.text(left + 16, y + 23, 82, "GPU " + device.number, p.link, 14, true);
-            cell(106, part, t("Веса"), size(device.weights));
-            cell(106 + part, part, t("Состояние"), size(device.state));
-            cell(106 + 2 * part, part, t("Рабочая память"), size(device.workspace));
-            cell(106 + 3 * part, part, t("Кэш экспертов"), size(device.cache));
+            cell(106, part, t("Веса"), planSize(device.weights));
+            cell(106 + part, part, t("Состояние"), planSize(device.state));
+            cell(106 + 2 * part, part, t("Рабочая память"), planSize(device.workspace));
+            cell(106 + 3 * part, part, t("Кэш экспертов"), planSize(device.cache));
         }
         y += 70;
     }

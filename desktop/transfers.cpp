@@ -439,7 +439,7 @@ void App::pollPlan() {
     if (planner.poll()) {
         if (!planner.active()) {
             if (planner.exitStatus == 0) planSummary = MemoryPlanSummary::read(planner.log);
-            if (page != 4 || tab != Tab::Log) toast(planStatus());
+            if ((page != 4 || tab != Tab::Log) && !(estimate && page == 0)) toast(planStatus());
         }
         dirty = true;
     }
@@ -1497,6 +1497,7 @@ void App::retrieve(Retry batch, string source) {
 }
 
 void App::prepareModels(const fs::path& stage, const Json& bundle, Action apply) {
+    estimate.reset();
     auto folder = state.root / "models";
     const string action = bundle.front()[1] == "model" ? "Обновить модель" : "Обновить файлы";
     offer(

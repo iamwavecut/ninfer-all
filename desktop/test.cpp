@@ -207,10 +207,21 @@ int fixture(const Strings& args) {
             require(std::find(args.begin(), args.end(), "off") != args.end(), "Log level lost");
             return 0;
         }
-        std::cout << "2026-12-30 06:31:56.548  INFO  memory plan | Model | 1.24 s | the weights "
-                     "were left zero, not read\n"
-                  << "2026-12-30 06:31:56.549  INFO  host | 12.5 GiB of pinned weights\n"
-                  << std::flush;
+        if (path(args[0]).filename() == "estimate-inline.ninfer") {
+            auto has = [&](const string& flag, const string& value) {
+                auto i = std::find(args.begin(), args.end(), flag);
+                return i != args.end() && ++i != args.end() && *i == value;
+            };
+            require(has("--log-level", "info") && has("--max-context", "4096") &&
+                        has("--devices", "0,2") && has("--loop-adapter", "overlay.ninfer"),
+                    "Estimate lost a launch option or suppressed the report");
+        }
+        std::cout
+            << "2026-12-30 06:31:56.548  INFO  memory plan | Model | 1.24 s | the weights "
+               "were left zero, not read\n"
+            << "2026-12-30 06:31:56.549  INFO  buffers | VRAM 26.6 GiB | KV payload 1.25 GiB\n"
+            << "2026-12-30 06:31:56.549  INFO  host | 12.5 GiB of pinned weights\n"
+            << std::flush;
         if (path(args[0]).filename() == "estimate-long.ninfer") SDL_Delay(20000);
         std::cout << "2026-12-30 06:31:56.549  INFO  capacity | KV 8,192 tokens, bf16, explicit | "
                      "pages 128/33,554,431 | runtime 2.99 GiB | free 7.09 GiB\n"
@@ -2732,6 +2743,21 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         require(single.devices.size() == 1 && single.devices[0].number == "12" &&
                     single.devices[0].workspace == "32 B" && single.pinned.empty(),
                 "Color, CRLF or unknown output in memory estimate");
+        require(!single.approximateBuffers({{"device", "12"}}) && single.kv.empty(),
+                "Partial report produced a total");
+        const string rows =
+            "capacity | KV 2,048 tokens, bf16, explicit | pages 1/2 | runtime 2 GiB | free 1 GiB\n"
+            "device 3 | weights 4.25 GiB | state 384 MiB | workspace 128 MiB | expert cache 256 "
+            "MiB\n"
+            "device 1 | weights 1.50 GiB | state 256 MiB | workspace 256 MiB\n";
+        const Args pair{{"devices", "3,1"}};
+        const auto rounded = MemoryPlanSummary::read(rows);
+        require(rounded.tokens == 2048 && rounded.kv.empty() && rounded.vram.empty() &&
+                    rounded.approximateBuffers(pair) == (7ULL << 30) &&
+                    !rounded.approximateBuffers({{"devices", "3,1,2"}}) &&
+                    !MemoryPlanSummary::read(rows + "KV host tier | last 1 pages\n")
+                         .approximateBuffers(pair),
+                "Rounded allocation sizes, missing ranks or host pages misreported");
         auto draft                  = p;
         draft.model                 = utf8(dir / "estimate-ok.ninfer");
         draft.values["memory-plan"] = "on";
@@ -2777,7 +2803,8 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         require(!child.active() && child.exitStatus == 0 && report.devices.size() == 2 &&
                     report.devices[0].cache == "2.00 GiB" && report.devices[1].cache.empty() &&
                     report.tokens == 8192 && report.pinned == "12.5 GiB" &&
-                    report.available == "7.09 GiB",
+                    report.available == "7.09 GiB" && report.vram == "26.6 GiB" &&
+                    report.kv == "1.25 GiB",
                 "INI plan with occupied port: " + child.log);
         atomic_write(config, "# removed\n");
         rejects([&] { child.start(dir, catalog, draft, "Stale action", LaunchMode::MemoryPlan); });
@@ -4153,6 +4180,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                             visible(app.t("Для расчёта сначала остановите сервер.")),
                         "Plan offers a server restart");
                 rejects([&] { app.requestStart(LaunchMode::MemoryPlan); });
+                rejects([&] { app.requestStart(LaunchMode::Estimate); });
                 rejects([&] { app.requestStart(); });
                 require(app.server.pid() == pid && !app.planner.active(),
                         "Plan stopped a living server");
@@ -5041,6 +5069,103 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 app.state.draft                = p;
                 app.state.draft.model          = utf8(dir / "estimate-ok.ninfer");
                 app.state.draft.values["port"] = std::to_string(number);
+                {
+                    const auto original = app.state.draft;
+                    auto& form          = app.state.draft;
+                    app.expert          = false;
+                    form.model.clear();
+                    app.render(1280, 864);
+                    require(!hasTarget("estimate-memory"), "Cannot measure without a model");
+                    form.model                  = utf8(dir / "estimate-inline.ninfer");
+                    form.values["log-level"]    = "off";
+                    form.values["max-context"]  = "4096";
+                    form.values["devices"]      = "0,2";
+                    form.values["loop-adapter"] = "overlay.ninfer";
+                    const auto saved            = form;
+                    const auto runtime          = app.version;
+                    app.version.clear();
+                    app.render(1280, 864);
+                    require(hasTarget("estimate-install") && !hasTarget("estimate-memory"),
+                            "Missing runtime should lead to installation");
+                    app.version = runtime;
+                    shot("estimate-ready");
+                    auto finish = [&] {
+                        const auto end = SDL_GetTicks() + 5000;
+                        while (app.planner.active() && SDL_GetTicks() < end) {
+                            app.tick();
+                            SDL_Delay(10);
+                        }
+                        app.render(1280, 864);
+                        require(!app.planner.active() && app.page == 0 && !app.server.active(),
+                                "A setup estimate left the form or started a listener");
+                    };
+                    click("estimate-memory");
+                    require(hasTarget("stop-plan") && !hasTarget("estimate-memory"),
+                            "Cannot cancel the estimate from setup");
+                    finish();
+                    require(app.planner.exitStatus == 0 && form == saved &&
+                                hasTarget("start-server") && hasTarget("estimate-report") &&
+                                !visible("test-only"),
+                            "Estimate damaged the draft or changed the launch mode: " +
+                                app.planner.log);
+                    shot("estimate-basic");
+                    app.expert = true;
+                    for (string lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
+                        app.state.language = lang;
+                        app.theme();
+                        app.render(1020, 660);
+                        require(visible("26" + app.formats.decimal + "6 " + app.t("ГиБ")) &&
+                                    visible("1" + app.formats.decimal + "25 " + app.t("ГиБ")) &&
+                                    visible(app.number(8192)) && visible(app.t("KV-кэш")) &&
+                                    visible(app.t("Рассчитать память")),
+                                "Missing localized setup estimate: " + lang);
+                        if (lang == "ru" || lang == "ja") shot("estimate-expert-" + lang);
+                    }
+                    app.state.language = "ru";
+                    app.theme();
+                    app.render(1280, 864);
+                    click("estimate-report");
+                    require(app.page == 4 && hasTarget("copy-plan") && visible("GPU 2"),
+                            "No device breakdown for the estimate");
+                    shot("estimate-report");
+                    app.nav(0);
+                    form.values["max-context"] = "8192";
+                    app.render(1280, 864);
+                    require(!hasTarget("estimate-report") &&
+                                !visible("26" + app.formats.decimal + "6"),
+                            "Stale estimate after a context change");
+                    form = saved;
+                    app.render(1280, 864);
+                    click("estimate-memory");
+                    form.values.erase("loop-adapter");
+                    finish();
+                    require(!hasTarget("estimate-report"),
+                            "Stale estimate after an adapter edit in flight");
+                    form = saved;
+                    app.render(1280, 864);
+                    click("estimate-memory");
+                    finish();
+                    require(hasTarget("estimate-report"), "Repeat estimate missing");
+                    atomic_write(path(form.model), "replacement");
+                    const auto until = SDL_GetTicks() + 5000;
+                    while (app.estimate && SDL_GetTicks() < until) {
+                        app.tick();
+                        SDL_Delay(20);
+                    }
+                    app.render(1280, 864);
+                    require(!hasTarget("estimate-report"), "Replaced file kept its estimate");
+                    form       = original;
+                    form.model = utf8(dir / "estimate-fail.ninfer");
+                    app.render(1280, 864);
+                    click("estimate-memory");
+                    finish();
+                    require(visible(app.t("Не удалось рассчитать память")) &&
+                                hasTarget("estimate-report") && hasTarget("estimate-memory") &&
+                                !visible("test-only"),
+                            "Estimate error or retry missing");
+                    shot("estimate-error");
+                    form = original;
+                }
                 app.query                      = "--memory-plan";
                 app.render(1280, 864);
                 click("memory-plan");
@@ -6425,6 +6550,11 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 }
                 require(app.server.sample.running == 3 && app.server.launch == selected,
                         "Bundle launch failed");
+                // The running form replaces the estimate actions. Click the
+                // current control, not a target left over from before start().
+                app.render(1280, 864);
+                require(!hasTarget("estimate-memory") && !hasTarget("estimate-report"),
+                        "Running bundle still offers a memory estimate");
                 click("launch-qwen38-27b-dspine");
                 require(!app.state.draft.values.contains("draft-model") &&
                             !app.state.draft.values.contains("draft-tokens") &&

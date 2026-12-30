@@ -232,6 +232,7 @@ MemoryPlanSummary MemoryPlanSummary::read(const string& log) {
     static const std::regex device(R"(device ([0-9]{1,5}) \| weights )" + size + R"( \| state )" +
                                    size + R"( \| workspace )" + size + R"((?: \| expert cache )" +
                                    size + ")?");
+    static const std::regex buffers(R"(buffers \| VRAM )" + size + R"( \| KV payload )" + size);
     static const std::regex host(R"(host \| )" + size + " of pinned weights");
     static const std::regex capacity(
         R"(capacity \| KV ([0-9,]{1,26}) tokens, [^|]+ \| pages [0-9,/]+ \| runtime )" + size +
@@ -243,8 +244,12 @@ MemoryPlanSummary MemoryPlanSummary::read(const string& log) {
         // The service logger prefixes each message with a timestamp and level.
         if (auto pos = line.find("  INFO  "); pos != string::npos) line.erase(0, pos + 8);
         std::smatch match;
+        if (line.starts_with("KV host tier |")) result.hostTier = true;
         if (std::regex_match(line, match, device)) {
             result.devices.push_back({match[1], match[2], match[3], match[4], match[5]});
+        } else if (std::regex_match(line, match, buffers)) {
+            result.vram = match[1];
+            result.kv   = match[2];
         } else if (std::regex_match(line, match, host)) {
             result.pinned = match[1];
         } else if (std::regex_match(line, match, capacity)) {
@@ -259,6 +264,31 @@ MemoryPlanSummary MemoryPlanSummary::read(const string& log) {
         }
     }
     return result;
+}
+
+std::optional<uint64_t> MemoryPlanSummary::approximateBuffers(const Args& settings) const {
+    if (!vram.empty() || !tokens || hostTier || devices.empty()) return {};
+    auto expected = split(get(settings, "devices", get(settings, "device", "0")), ',');
+    if (expected.size() != devices.size()) return {};
+    static const Strings units = {"B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"};
+    double total               = 0;
+    for (const auto& device : devices) {
+        if (std::erase(expected, device.number) != 1) return {};
+        for (auto* part : {&device.weights, &device.state, &device.workspace, &device.cache}) {
+            if (part->empty()) continue;
+            const auto space = part->find(' ');
+            if (space == string::npos) return {};
+            auto unit = std::find(units.begin(), units.end(), part->substr(space + 1));
+            if (unit == units.end()) return {};
+            double value      = 0;
+            const auto end    = part->data() + space;
+            const auto parsed = std::from_chars(part->data(), end, value);
+            if (parsed.ec != std::errc{} || parsed.ptr != end) return {};
+            total += std::ldexp(value, 10 * int(unit - units.begin()));
+        }
+    }
+    if (!(total > 0 && total < 0x1p64)) return {};
+    return uint64_t(total);
 }
 
 string Server::status() const {
@@ -660,16 +690,22 @@ void Server::checkListeners(const Args& target) const {
     }
 }
 
-void Server::start(const fs::path& dir, const Catalog& catalog, const Profile& profile,
+void Server::start(const fs::path& dir, const Catalog& catalog, Profile profile,
                    string profile_name, LaunchMode mode) {
     checkInput(!child, "Сервер запущен");
     if (dir.empty() || !fs::is_regular_file(executable(dir)))
         throw TransferError(TransferError::MissingServer, "ninfer-serve not found");
+    // The setup shortcut measures a private copy. Keep both switches explicit
+    // even if the user's configuration files change while the child starts.
+    if (mode == LaunchMode::Estimate) {
+        profile.values["memory-plan"] = "on";
+        profile.values["log-level"]   = "info";
+    }
     auto activeProfile = profile.resolve(catalog).effective.absolute(catalog);
     // Resolve the files again at launch. A changed INI must never turn a restart
     // into a one-shot command, or a requested measurement into a listener.
     const bool planning = activeProfile.values.contains("memory-plan");
-    checkInput(planning == (mode == LaunchMode::MemoryPlan),
+    checkInput(planning == (mode != LaunchMode::Serve),
                "Режим запуска изменился. Проверьте параметры.", "--memory-plan");
     models.check(activeProfile);
     auto& a   = activeProfile.values;
@@ -692,7 +728,7 @@ void Server::start(const fs::path& dir, const Catalog& catalog, const Profile& p
     started     = SDL_GetTicks();
     network     = a;
     effective   = std::move(activeProfile);
-    launch      = profile;
+    launch      = std::move(profile);
     name        = std::move(profile_name);
     log.clear();
     pending.clear();

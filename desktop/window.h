@@ -46,6 +46,22 @@ struct App {
     string planModel;
     std::time_t planStarted = 0;
     MemoryPlanSummary planSummary;
+
+    struct Estimate {
+        Profile source, effective;
+        fs::path runtime;
+        string version;
+        using Stamp = std::pair<uintmax_t, fs::file_time_type>;
+        using Files = std::map<fs::path, Stamp>;
+        Files files;
+        static Stamp stamp(const fs::path& file);
+    };
+
+    std::optional<Estimate> estimate;
+    std::future<Estimate::Files> changedInputs;
+    uint64_t nextInputCheck = 0;
+    bool memoryEstimate(bool noExtras);
+    string planSize(string value) const;
     bool quietPlan = false, showPlanLog = false;
     void pollPlan();
     void calibration();

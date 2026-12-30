@@ -92,6 +92,101 @@ void App::choosePart(const Json& part, bool enable) {
     ensureFiles(Json::array({part}), next, false);
 }
 
+bool App::memoryEstimate(bool noExtras) {
+    const auto& args = preview.effective.values;
+    if (estimate &&
+        (previewFailed || estimate->source != previewSource ||
+         estimate->effective != preview.effective || state.active != planner.name ||
+         estimate->runtime != state.server || estimate->version != version || server.active()))
+        estimate.reset();
+    if (server.active() || args.contains("memory-plan") || preview.effective.model.empty() ||
+        routerMode(args) || args.contains("copies") || modelInfo().actionModel || previewFailed)
+        return false;
+
+    // Keep room for both connection controls on a standard desktop. On narrow
+    // windows the component action has its own row below the estimate.
+    const bool paired      = !expert && right - left >= 940;
+    constexpr float height = 46;
+    const auto pos         = y;
+    const bool shown       = visible(height);
+    y += height;
+    if (!shown) return paired;
+
+    const bool busy   = planner.active();
+    const bool report = estimate && !busy;
+    const auto label  = t(version.empty() ? "Установить сервер" : "Рассчитать память");
+    // Keep the component action out of the estimate button's hit area while
+    // the child runs. A second click must never open the component editor.
+    const auto width = textWidth(label, 13, true) + 52;
+    auto span        = right - left - width - 8;
+    if (paired) {
+        const auto title       = t(noExtras ? "Добавить компоненты" : "Компоненты запуска");
+        const auto buttonWidth = textWidth(title, 13, true) + 52;
+        span -= buttonWidth + 8;
+        glyphButton(
+            left + span + 8, pos + 6, buttonWidth,
+            noExtras ? CUI_ICON_PLUS : CUI_ICON_SLIDERS_HORIZONTAL, title, [this] { nav(8); },
+            false, true);
+    }
+    if (!busy) {
+        const auto before = targets.size();
+        glyphButton(
+            right - width, pos + 6, width,
+            version.empty() ? CUI_ICON_PACKAGE
+            : report        ? CUI_ICON_REFRESH_CW
+                            : CUI_ICON_CPU,
+            label,
+            [this] {
+                if (version.empty()) return nav(3);
+                requestStart(LaunchMode::Estimate);
+            },
+            false, true);
+        if (before != targets.size())
+            targets.back().id = version.empty() ? "estimate-install" : "estimate-memory";
+    }
+    if (report) {
+        if (hover(left, pos, span, height)) scene.box(left, pos, span, height, p.tint, 7);
+        scene.icon(left + span - 22, pos + 16, CUI_ICON_CHEVRON_RIGHT, p.link, 14);
+        hit(left, pos, span, height, [this] { diagnosticsTab(Tab::Log); }, "estimate-report");
+    }
+    const auto& plan = planSummary;
+    if (report && planner.exitStatus == 0 && (!plan.vram.empty() || plan.tokens)) {
+        auto vram = planSize(plan.vram);
+        if (auto approx = plan.approximateBuffers(args)) vram = amount(*approx);
+        auto title = t("Буферы в VRAM");
+        if (plan.devices.size() > 1) title += " · " + number(plan.devices.size()) + " GPU";
+        const auto part = (span - 44) / 3;
+        auto cell       = [&](int i, const string& caption, const string& value) {
+            const float x = left + 14 + i * part;
+            scene.text(x, pos + 4, part - 6, fit(caption, part - 8, 12), p.muted, 12);
+            scene.text(x, pos + 21, part - 6, fit(value, part - 8, 15, true), i ? p.text : p.link,
+                       15, true);
+        };
+        cell(0, title, vram == "—" ? vram : "≈ " + vram);
+        cell(1, t("KV-кэш"), plan.kv.empty() ? t("Нет в отчёте") : planSize(plan.kv));
+        cell(2, t("Токены в KV-кэше"), plan.tokens ? number(plan.tokens) : "—");
+        return paired;
+    }
+    const bool failed = report && planner.exitStatus.value_or(0) != 0;
+    scene.icon(left + 15, pos + 14,
+               busy     ? CUI_ICON_CLOCK
+               : failed ? CUI_ICON_TRIANGLE_ALERT
+                        : CUI_ICON_INFO,
+               failed ? p.warning : p.muted, 17);
+    const auto hint =
+        report
+            ? (planner.exitStatus == 0 ? t("Нет в отчёте") : planStatus()) + "   ·   " + t("Журнал")
+        : busy            ? planStatus() + "   ·   " + planModel
+        : version.empty() ? t("Для оценки VRAM и KV-кэша нужен сервер.")
+                          : t("VRAM и KV-кэш · Проверка временно занимает память GPU.");
+    scene.text(left + 44, pos + 14, span - 76, fit(hint, span - 78, 13),
+               failed   ? p.warning
+               : report ? p.link
+                        : p.muted,
+               13);
+    return paired;
+}
+
 void App::launchModel() {
     auto& profile      = draftLaunch();
     const auto dir     = state.root / "models";
@@ -220,15 +315,17 @@ void App::launchModel() {
         }
         y += 33;
     }
+    const bool noExtras = !expert && parts.empty() &&
+                          (!managed || (stored(base) && catalog.links(base).optional.empty() &&
+                                        catalog.links(base).required.empty()));
+    const bool paired   = memoryEstimate(noExtras);
     if (expert) {
         top = y + 9;
         return;
     }
     if (empty && parts.empty()) return;
-    bool noExtras =
-        parts.empty() && (!managed || (stored(base) && catalog.links(base).optional.empty() &&
-                                       catalog.links(base).required.empty()));
     if (noExtras) {
+        if (paired) return;
         if (visible(38))
             glyphButton(
                 right - 215, y + 3, 215, CUI_ICON_PLUS, t("Добавить компоненты"),
@@ -236,14 +333,14 @@ void App::launchModel() {
         y += 38;
         return;
     }
-    if (visible(41)) {
+    if (!paired && visible(41)) {
         scene.icon(left, y + 13, CUI_ICON_LAYERS, p.link, 16);
         scene.text(left + 25, y + 11, span - 235, t("Компоненты запуска"), p.text, 14, true);
         glyphButton(
             right - 200, y + 3, 200, CUI_ICON_SLIDERS_HORIZONTAL, t("Настроить файлы"),
             [this] { nav(8); }, false, true);
     }
-    y += 41;
+    if (!paired) y += 41;
     auto row = [&](const char* icon, string label, string detail, string status, bool on,
                    Ink color) {
         scene.box(left, y, span, 53, p.panel, 7);

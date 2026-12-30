@@ -99,24 +99,33 @@ launcher keeps the current selection.
 
 ### Estimate memory before a start
 
-1. Select one model. In **Expert**, search for `--memory-plan` and select
-   **Estimate only**. Stop the running server first. The estimate uses the
-   actual GPUs. The server does not support this option with a router,
-   `--copies` or an action model.
-2. Select **Estimate memory**. The launcher starts one process with the current
-   settings and opens the log in **Diagnostics**. The process does not open
-   a port or accept requests. You can stop the estimate from the bottom bar.
-3. Check the result. A successful [memory plan](memory.md#memory-plan) means
-   the configuration fit when the process ran. Available memory can change.
-   The launcher shows the sizes that it recognizes in the server output.
-   Select **Server output** or **Error details** to inspect the log.
-   **Copy report** copies the last 64 KiB of output with the configured API key
-   and admin token masked. If the log level hides the sizes, set
-   `--log-level info` and repeat the estimate.
-4. Select **Use server mode** to clear the option in the draft. If a
-   configuration file enables the option, use **Configuration files** to
-   review its source. Remove the flag from the file or remove the file
-   from the draft. Select **Start server** when you are ready.
+1. Stop the server. Select one model and set its options in either view of
+   the launch form. Routers, `--copies` and action models do not support this check.
+2. Select **Estimate memory** below the model. The [memory plan](memory.md#memory-plan)
+   temporarily uses the actual GPUs and can also use pinned RAM. It opens no port.
+   You can stop the estimate from the bottom bar.
+3. Read the estimated VRAM for all GPU buffers, the KV cache size and its token
+   capacity. The buffers already include device KV. Do not add the two sizes.
+   Select the result to see each GPU and the log in **Diagnostics**.
+4. If you change a setting, repeat the estimate. The launcher runs the check
+   on demand with a copy of the draft and `--log-level info`. It keeps your
+   profile, log level and launch mode. Select **Start server** when you are ready.
+
+A successful check means the configuration fit when the process ran. Available memory can change.
+If the server reports only rounded device sizes, the launcher can approximate the total
+from a complete set of rows without a host KV tier. It shows the token count separately.
+It never uses the entire state allocation as the KV size. A dash or **Not reported**
+means the server did not give enough information.
+
+In **Diagnostics**, select **Server output** or **Error details** to inspect the log.
+**Copy report** copies the last 64 KiB with the configured API key and admin token masked.
+
+You can also select **Estimate only** for `--memory-plan` in **Expert**.
+The bottom button then opens the report directly and uses your selected log level.
+If the log hides the sizes, set `--log-level info` and repeat the check.
+Select **Use server mode** to clear the option in the draft.
+For an inherited option, use **Configuration files** to find its source.
+Remove the flag from that file or remove the file from the draft.
 
 ### Check settings for a model
 
