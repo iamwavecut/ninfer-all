@@ -914,8 +914,8 @@ Option::Numeric Option::numeric() const {
     // Match whole scalar placeholders. A list, path or sampler expression has its own grammar.
     if (kind == "N" || kind == "MHZ" || kind.starts_with("N|") || kind.ends_with("|N"))
         return Numeric::Integer;
-    if (kind == "F" || kind.starts_with("F|") || kind.starts_with("X|") || kind == "P" ||
-        kind == "B" || kind == "C")
+    if (kind == "F" || kind.starts_with("F|") || kind.ends_with("|F") || kind.starts_with("X|") ||
+        kind == "P" || kind == "B" || kind == "C")
         return Numeric::Real;
     return Numeric::Text;
 }
@@ -1015,10 +1015,9 @@ void validate(const Profile& p, const Option& o, const string& val) {
 bool Profile::validNumber(const Option& o, const string& val, const ModelInfo* info) const {
     if (info && !info->accepts(o.name, val)) return false;
     if (val.empty()) return false;
-    if (o.kind.find('|') != string::npos) {
-        for (auto& choice : split(o.kind, '|'))
-            if (choice == val && choice != "N" && choice != "F" && choice != "X") return true;
-    }
+    if (o.kind.find('|') != string::npos || !o.addedChoices.empty())
+        for (const auto& mode : o.modes())
+            if (mode == val) return true;
     auto bounds     = range(*this, o, info);
     const auto last = val.data() + val.size();
     if (o.numeric() == Option::Numeric::Integer) {
@@ -1067,12 +1066,11 @@ string Option::numericLimits(NumericBounds bounds, const ModelInfo* info,
     if (name == "temperature" || name == "post-thinking-temperature") result = "≥ 0";
     if (name == "loop-halt-threshold") result = "0 ≤ x < 1";
     if (name == "prefill-chunk") result += " · ×128";
-    if (kind.find('|') != string::npos)
-        for (auto& v : split(kind, '|'))
-            if (v != "N" && v != "F" && v != "X" && (!info || info->accepts(name, v))) {
-                const auto label = choice ? choice(v) : v;
-                if (!label.empty()) result += (result.empty() ? "" : " / ") + label;
-            }
+    for (const auto& mode : modes()) {
+        if (info && !info->accepts(name, mode)) continue;
+        const auto label = choice ? choice(mode) : mode;
+        if (!label.empty()) result += (result.empty() ? "" : " / ") + label;
+    }
     return result;
 }
 

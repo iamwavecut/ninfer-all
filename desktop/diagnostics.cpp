@@ -78,12 +78,20 @@ void App::useVersion(string value) {
     serverHelp = version.empty() ? ServerHelp{} : ServerHelp::read(state.server, catalog);
     serverHelp.apply(catalog);
     nextPreview = 0;
-    if (!referenceKey.empty() && !catalog.options.contains(referenceKey)) openSheet(Sheet::None);
-    if (!editKey.empty() && !catalog.options.contains(editKey)) {
+    if (!referenceKey.empty()) {
+        if (catalog.options.contains(referenceKey))
+            layoutReference();
+        else
+            openSheet(Sheet::None);
+    }
+    if (!editKey.empty() && (!catalog.options.contains(editKey) || !serverHelp.listed(editKey))) {
         modal.clear();
         editKey.clear();
         field.reset();
         SDL_StopTextInput(window);
+    } else if (!editKey.empty()) {
+        // Keep the text being edited. Rebuild the shortcuts for the active package.
+        choices = editorChoices(catalog.options.at(editKey));
     }
     if (!menuItems.empty()) chooseMenu(-1);
 }
@@ -91,9 +99,13 @@ void App::useVersion(string value) {
 std::vector<ModelIssue> App::launchIssues() {
     const auto& profile = draftLaunch();
     auto issues         = modelInfo().issues(profile);
-    for (const auto& key : serverHelp.unlisted(profile.values))
-        issues.push_back(
-            {key, "Проверьте поддержку параметра в этой версии сервера.", 0, true, true});
+    for (const auto& key : serverHelp.unlisted(profile.values)) {
+        const auto* reason = serverHelp.listed(key) ? "Режима нет в справке сервера"
+                             : !serverHelp.changedSyntax(key).empty()
+                                 ? "Изменился формат параметра"
+                                 : "Проверьте поддержку параметра в этой версии сервера.";
+        issues.push_back({key, reason, 0, true, true});
+    }
     return issues;
 }
 
@@ -101,7 +113,9 @@ string App::helpNote(const ServerHelp& help, const Args& values) const {
     // Include option names only. A setting can contain a key, a path or a token.
     auto keys = help.unlisted(values);
     if (keys.empty()) return {};
-    string result = "\n\n" + t("В справке сервера нет этих настроек") + "\n";
+    string result =
+        "\n\n" +
+        t("Эти настройки отличаются от справки сервера. Запуск может завершиться ошибкой.") + "\n";
     for (size_t i = 0; i < keys.size() && i < 3; ++i) result += (i ? "   --" : "--") + keys[i];
     if (keys.size() > 3) result += "   +" + number(keys.size() - 3);
     return result;

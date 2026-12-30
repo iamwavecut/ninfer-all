@@ -832,7 +832,7 @@ App::ReferenceFacts App::referenceFacts() {
     const auto& key    = referenceKey;
     const auto& option = catalog.options.at(key);
     const auto& draft  = draftLaunch();
-    const auto base    = modelInfo().baseline(option, draft.values);
+    const auto base    = optionBase(option, draft.values);
     const bool numeric = option.numeric() != Option::Numeric::Text;
     ReferenceFacts facts;
     auto append = [](Strings& rows, const string& part, float width = 684) {
@@ -880,7 +880,10 @@ App::ReferenceFacts App::referenceFacts() {
 
 void App::layoutReference() {
     const auto& option = catalog.options.at(referenceKey);
-    referenceHint      = wrapText(option.hint.at(language), 684, 15, false);
+    auto hint          = optionHint(option);
+    if (!serverHelp.changedSyntax(referenceKey).empty())
+        hint += "\n" + t("Встроенная справка описывает другую версию сервера.");
+    referenceHint = wrapText(hint, 684, 15, false);
     referenceModes.clear();
     if (!referenceOriginal && referenceKey == "device-profile") layoutModes();
     referenceLines =
@@ -1254,7 +1257,7 @@ void App::dialog(const Display* display) {
     if (!editKey.empty()) {
         const auto& opt = catalog.options.at(editKey);
         limits          = secret(editKey) ? "" : optionLimits(opt, editFormats, choices);
-        const auto base = optionText(opt, modelInfo().baseline(opt, draftSettings()), editFormats);
+        const auto base = optionText(opt, optionBase(opt, draftSettings()), editFormats);
         detail          = secret(editKey) ? "--" + editKey : t("По умолчанию") + " · " + base;
         if (opt.numeric() == Option::Numeric::Real)
             detail += "     " + t("Пример") + " " +
@@ -1296,8 +1299,11 @@ void App::dialog(const Display* display) {
         const auto& opt  = catalog.options.at(editKey);
         const auto& info = modelInfo();
         const auto value = editFormats.argument(opt, field.text());
+        if (serverHelp.listed(editKey) && !serverHelp.listed(editKey, value))
+            return t(
+                "В справке сервера нет этого режима. Измените значение или сбросьте параметр.");
         if (opt.fixedChoices() || opt.binary()) {
-            auto values = opt.binary() ? Strings{"on", "off"} : split(opt.kind, '|');
+            auto values = opt.modes();
             if (std::find(values.begin(), values.end(), value) == values.end())
                 return t("Выберите одно из доступных значений.");
         }
@@ -1344,7 +1350,7 @@ void App::dialog(const Display* display) {
                 ? t("Только для этого сеанса. Введите напрямую или вставьте текст. IME отключён.")
             : !errorText.empty() ? errorText
             : inputHint          ? inputHint()
-                                 : catalog.options.at(editKey).hint.at(language);
+                                 : optionHint(catalog.options.at(editKey));
         auto lines = wrapText(hint, space, 13, false, 3);
         for (size_t i = 0; i < std::min<size_t>(2, lines.size()); ++i) {
             if (i == 1 && lines.size() > 2) lines[i] = fit(lines[i] + "…", space, 13);
@@ -1441,7 +1447,7 @@ void App::dialog(const Display* display) {
             return destinationReady() && destinationInfo.disk && destinationInfo.issue.empty();
         if (!editKey.empty() && field.text().empty()) {
             const auto& option = catalog.options.at(editKey);
-            if (option.numeric() != Option::Numeric::Text && !option.choiceTitles.empty())
+            if (option.numeric() != Option::Numeric::Text && !option.modes().empty())
                 return false; // Removing the option has its own Reset action.
         }
         if (secret(editKey) &&

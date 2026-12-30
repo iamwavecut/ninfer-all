@@ -70,6 +70,7 @@ struct Option {
     bool packageOnly() const { return group == "Server package"; }
 
     Strings addedChoices{};
+    Strings modes() const;
     bool fromPackage(const string& value) const;
 
     bool fixedChoices() const {
@@ -149,12 +150,17 @@ struct ServerHelp {
     static ServerHelp read(const fs::path&, const Catalog&);
     Strings unlisted(const Args&) const;
     bool listed(const string& key, const string& value = {}) const;
+
+    string changedSyntax(const string& key) const { return get(syntax, key); }
     void apply(Catalog&) const;
 
     bool hasExtras() const { return !extra.empty(); }
+
+    bool hasOmissions() const { return !absent.empty(); }
 private:
     std::map<string, Option> extra;
     std::map<string, Strings> added;
+    Args syntax;
     // An empty list means the option itself is missing.
     std::map<string, Strings> absent;
 };

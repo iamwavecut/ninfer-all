@@ -173,7 +173,7 @@ string App::failureText(const std::exception& error) const {
         const bool numeric = option.numeric() != Option::Numeric::Text;
         auto message =
             t(numeric ? "Проверьте число и допустимые пределы." : "Проверьте значение параметра.");
-        const auto hint = issue->reason ? t(issue->reason) : option.hint.at(language);
+        const auto hint = issue->reason ? t(issue->reason) : optionHint(option);
         message += "\n" + option.titles.at(language) + "\n" + hint + "\n\n--" + option.name;
         if (numeric) {
             // List the modes separately so they do not get split from their file syntax.
@@ -184,8 +184,8 @@ string App::failureText(const std::exception& error) const {
         }
         if (numeric || option.fixedChoices()) {
             string choices;
-            for (const auto& value : split(option.kind, '|')) {
-                if (numeric && !option.choiceTitles.contains(value)) continue;
+            for (const auto& value : option.modes()) {
+                if (!serverHelp.listed(option.name, value)) continue;
                 if (!choices.empty()) choices += " / ";
                 choices += optionMode(option, value);
             }
