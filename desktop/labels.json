@@ -6163,5 +6163,68 @@
     "As configurações mudaram. Confira a lista novamente.",
     "设置已更改。请重新检查列表。",
     "設定が変更されました。リストをもう一度確認してください。"
+  ],
+  "Параметры файла": [
+    "File settings",
+    "Dateieinstellungen",
+    "Ajustes del archivo",
+    "Paramètres du fichier",
+    "Configurações do arquivo",
+    "文件参数",
+    "ファイルの設定"
+  ],
+  "Что изменится": [
+    "What will change",
+    "Geänderte Startoptionen",
+    "Cambios en el inicio",
+    "Modifications au démarrage",
+    "Alterações na inicialização",
+    "启动参数变更",
+    "起動設定の変更"
+  ],
+  "После импорта": [
+    "After import",
+    "Nach dem Import",
+    "Tras importar",
+    "Après importation",
+    "Após a importação",
+    "导入后",
+    "インポート後"
+  ],
+  "Заменить черновик": [
+    "Replace draft",
+    "Entwurf ersetzen",
+    "Reemplazar borrador",
+    "Remplacer le brouillon",
+    "Substituir rascunho",
+    "替换草稿",
+    "下書きを置き換える"
+  ],
+  "Ключ из файла": [
+    "Key from file",
+    "Schlüssel aus Datei",
+    "Clave del archivo",
+    "Clé du fichier",
+    "Chave do arquivo",
+    "文件中的密钥",
+    "ファイル内のキー"
+  ],
+  "Не удалось сравнить параметры запуска. Проверьте настройки в файле перед импортом.": [
+    "Cannot compare launch settings. Check the file settings before you import.",
+    "Die Startoptionen lassen sich nicht vergleichen. Prüfen Sie die Einstellungen der Datei vor dem Import.",
+    "No se pueden comparar los ajustes de inicio. Revisa los ajustes del archivo antes de importar.",
+    "Impossible de comparer les paramètres de démarrage. Vérifiez le contenu du fichier avant de l’importer.",
+    "Não foi possível comparar as configurações de inicialização. Verifique o arquivo antes de importar.",
+    "无法比较启动参数。请在导入前检查文件设置。",
+    "起動設定を比較できません。インポートする前にファイルの設定を確認してください。"
+  ],
+  "Нет параметров в файле": [
+    "No settings in the file",
+    "Keine Einstellungen in der Datei",
+    "El archivo no contiene ajustes",
+    "Aucun paramètre dans le fichier",
+    "O arquivo não contém configurações",
+    "文件中没有参数",
+    "ファイルに設定がありません"
   ]
 }

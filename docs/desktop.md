@@ -208,6 +208,21 @@ Use the arrow next to **Save profile** to save a copy, import an INI or
 JSON launch configuration, or export INI. A copy includes the current
 edits and leaves the original profile as it was on disk.
 
+Before you import a profile, review **What will change**. The comparison
+includes options from linked configuration files, profile overrides and
+the working directory. It resolves relative paths. **File settings**
+shows the imported settings with their original paths and repeated
+arguments in launch order. If the launcher cannot compare the settings,
+it shows the file settings with a warning.
+
+Select **Replace draft** to use the imported settings. If the draft, a
+linked file or the imported settings change during review, check the
+updated list and confirm again.
+Import replaces the draft and removes its file links. It leaves the
+source files and the running server alone. Keys from the imported file
+apply to the current session. The preview hides their values. Select
+**Save profile** to keep the new settings.
+
 If the launcher rejects a value during import, your draft stays intact.
 The error message shows the option name, the limits for the imported
 settings and the translated modes with their file syntax. Select

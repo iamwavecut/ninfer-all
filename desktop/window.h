@@ -106,7 +106,28 @@ struct App {
                      Action callback, bool primary = false, bool flat = false);
 
 
-    enum class Sheet { None, Settings, License, Profiles, Reference, Reset };
+    enum class Sheet { None, Settings, License, Profiles, Reference, Reset, Import };
+
+    struct ImportReview {
+        fs::path file;
+        string profile;
+        Profile snapshot, incoming;
+        Strings inputDigests;
+        Profile::Entries entries;
+        std::optional<Configuration> before, after;
+        ProfileChanges changes;
+        bool fileView = false, changed = false;
+
+        size_t rows() const {
+            return entries.size() + !incoming.model.empty() + !incoming.directory.empty();
+        }
+    };
+
+    std::optional<ImportReview> importReview;
+    void reviewImport(fs::path file, Profile incoming);
+    void applyImport();
+    Strings importNotes() const;
+    void importHeader(float pos);
 
     struct ResetReview {
         string profile, section;
@@ -281,7 +302,7 @@ struct App {
     void about(const Display* display);
     void options(const Display* display);
     void changesPage(const ProfileChanges&);
-    void compareProfile(const ProfileChanges&);
+    void compareProfile(const ProfileChanges&, const ImportReview* review = nullptr);
     void row(const Option& option, bool first = false, bool last = false);
     void heading(const string& label);
     void line(string label, string detail, string action, Action click, bool primary = false);

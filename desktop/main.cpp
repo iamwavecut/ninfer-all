@@ -389,6 +389,14 @@ int run(int argc, char** argv) {
         shot("reset-undo");
         app.state.undoReset();
         require(app.state.draft == edits, "Undo lost profile settings");
+        Profile incoming;
+        incoming.values = {{"port", "9100"},
+                           {"max-concurrency", "4"},
+                           {"vision", "off"},
+                           {"branch-anchors", "on"}};
+        app.reviewImport("local.ini", std::move(incoming));
+        shot("import-review");
+        app.openSheet(App::Sheet::None);
         app.openReference("port");
         shot("port-reference");
         app.openSheet(App::Sheet::None);

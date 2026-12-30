@@ -3333,6 +3333,10 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                                 app.state.draft == initial.draft,
                             "Import help lost input or changed the draft");
                 }
+                enter(ini);
+                require(app.modal.empty() && app.sheet == App::Sheet::Import &&
+                            app.state.draft == initial.draft,
+                        "Corrected import path skipped review");
                 app.event(esc);
                 app.state.language = "ru";
                 app.theme();
@@ -3850,6 +3854,173 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 app.state      = initial;
                 app.filterDiff = 0;
                 app.expert     = expert;
+                app.theme();
+                app.nav(0);
+                app.render(1280, 864);
+            }
+            {
+                const auto initial  = app.state;
+                const auto running  = app.server.instance();
+                auto& draft         = app.state.draft;
+                const auto source   = dir / "base.ini";
+                const auto imported = dir / "office.ini";
+                const auto json     = dir / "portable.json";
+                auto base           = [&](int port) {
+                    atomic_write(
+                        source, "model = Qwen3.8-27B.ninfer\nport = " + std::to_string(port) +
+                                    "\napi-key = old-private\ntop-p = 0.90\nmax-concurrency = 2\n");
+                };
+                base(8100);
+                atomic_write(
+                    imported,
+                    "model = Qwen3.8-27B.ninfer\napi-key = new-private\nport = 9100\n"
+                    "max-concurrency = 4\ntop-p = 0.9\nvision = false\nbranch-anchors = true\n");
+                draft           = {};
+                draft.directory = dir;
+                draft.values    = {{"config", "base.ini"},
+                                   {"max-concurrency", "8"},
+                                   {"vision", "on"},
+                                   {"seed", "8"}};
+                app.state.resetOptions({"seed"});
+                const auto old                          = draft;
+                app.state.profiles.at(app.state.active) = old;
+                auto openImport                         = [&](const fs::path& file) {
+                    app.chosen(2, utf8(file));
+                    app.render(1280, 864);
+                    require(app.sheet == App::Sheet::Import && app.importReview,
+                            "Import skipped review");
+                };
+                openImport(imported);
+                key(SDLK_RETURN);
+                require(app.importReview && app.importReview->changes.count() == 5 &&
+                            !app.importReview->changes.directory &&
+                            !app.importReview->changes.model && !app.importReview->fileView &&
+                            app.importReview->rows() == 8,
+                        "Wrong number of file settings or launch changes");
+                for (string lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
+                    app.state.language = lang;
+                    app.theme();
+                    app.render(1020, 660);
+                    require(
+                        visible(app.t("Что изменится") + " · 5") &&
+                            visible(app.t("Параметры файла") + " · 8") &&
+                            visible(app.t("Ключ из файла")) && !visible("new-private") &&
+                            !visible("old-private") && visible("base.ini") &&
+                            visible(app.t("Задано в профиле")) && !visible("--top-p") &&
+                            visible("8100") && visible("9100") &&
+                            visible(app.t(
+                                "Файлы настроек будут отключены. Сами файлы останутся на диске.")),
+                        "Lost import sources, secret mask or locale: " + lang);
+                    auto cancel = target("cancel-import"), replace = target("confirm-import");
+                    require(cancel.x + cancel.w <= replace.x && replace.x + replace.w <= 1020 &&
+                                replace.y >= app.bottom && replace.y + replace.h <= 660,
+                            "Import actions overlap: " + lang);
+                    if (lang == "ru" || lang == "ja") shot("import-review-" + lang);
+                }
+                app.state.language = "ru";
+                app.theme();
+                app.render(1280, 864);
+                key(SDLK_TAB);
+                key(SDLK_TAB);
+                key(SDLK_RIGHT);
+                require(app.importReview->fileView && visible("Qwen3.8-27B.ninfer") &&
+                            visible("--top-p") && !visible("new-private") &&
+                            !visible("old-private"),
+                        "File tab omits unchanged settings or shows credentials");
+                shot("import-file-ru");
+                key(SDLK_ESCAPE);
+                require(!app.importReview && draft == old && app.state.resetCount() == 1,
+                        "Dismissed import lost reset history");
+                openImport(imported);
+                base(8300);
+                click("confirm-import");
+                require(app.importReview && draft == old && visible("8300") &&
+                            visible(app.t("Настройки изменились. Проверьте список ещё раз.")),
+                        "Linked file changed without a new review");
+                atomic_write(source,
+                             "model = Qwen3.8-27B.ninfer\nport = 8300\n"
+                             "api-key = replaced-private\ntop-p = 0.90\nmax-concurrency = 2\n");
+                click("confirm-import");
+                require(app.importReview && draft == old && !visible("replaced-private") &&
+                            app.importReview->incoming.missingKey() == "api-key",
+                        "Only a linked key changed but the old review was applied");
+                click("confirm-import");
+                require(!app.importReview && app.state.resetCount() == 0 &&
+                            draft.values.at("api-key") == "new-private" &&
+                            !draft.values.contains("config") && draft.directory == dir &&
+                            app.state.profiles.at(app.state.active) == old &&
+                            readFile(source).find("8300") != string::npos,
+                        "Import persisted the replacement or lost the session key");
+                atomic_write(json, R"({"port":9001,"admin-token":"json-private"})");
+                draft = old;
+                fs::remove(source);
+                openImport(json);
+                require(!hasTarget("import-changes") && visible("--admin-token") &&
+                            visible("9001") && !visible("json-private") &&
+                            visible(app.t("Не удалось сравнить параметры запуска. Проверьте "
+                                          "настройки в файле перед импортом.")),
+                        "Broken baseline presented as a valid comparison");
+                shot("import-unavailable-ru");
+                click("cancel-import");
+                draft                                   = {};
+                app.state.profiles.at(app.state.active) = draft;
+                openImport(json);
+                atomic_write(json, R"({"port":9002,"admin-token":"other-private"})");
+                click("confirm-import");
+                require(app.importReview && draft.values.empty() && visible("9002") &&
+                            !visible("other-private"),
+                        "Changed file bypassed review");
+                atomic_write(json, R"({"port":9002,"admin-token":"updated-private"})");
+                click("confirm-import");
+                require(app.importReview && draft.values.empty() && !visible("updated-private"),
+                        "Only the imported key changed but the old review was applied");
+                click("confirm-import");
+                require(!app.importReview && draft.values.at("port") == "9002" &&
+                            draft.values.at("admin-token") == "updated-private",
+                        "Reviewed JSON differs from the imported settings");
+                atomic_write(imported,
+                             "model = test.ninfer\nlora = a.gguf\nlora-scaled = b.gguf:0.5\n"
+                             "lora = c.gguf\nport = 8000\ntop-k = 30\nseed = 11\ntop-p = 0.9\n"
+                             "max-concurrency = 2\nvision = true\nbranch-anchors = true\napi-key = "
+                             "tail-private\n");
+                openImport(imported);
+                click("import-file");
+                require(visible("a.gguf") && visible("b.gguf:0.5") && visible("c.gguf") &&
+                            app.max_scroll > 0,
+                        "Missing repeated assignments");
+                key(SDLK_END);
+                app.scroll = app.destination = app.max_scroll;
+                app.render(1280, 864);
+                require(visible("--api-key") && !visible("tail-private"),
+                        "Missing final masked file row");
+#ifdef __linux__
+                auto answerImport = [&](std::vector<SDL_Keycode> script) {
+                    require(SDL_AddEventWatch(dialogKeys, &script), SDL_GetError());
+                    click("confirm-import");
+                    SDL_RemoveEventWatch(dialogKeys, &script);
+                    require(script.empty(), "Import skipped unsaved changes prompt");
+                };
+                answerImport({SDLK_ESCAPE});
+                require(app.importReview && draft.values.at("port") == "9002",
+                        "Cancelled a dirty import");
+                answerImport({SDLK_TAB, SDLK_RETURN});
+                require(!app.importReview && State(dir).draft.values.at("port") == "9002" &&
+                            readFile(dir / "settings.json").find("private") == string::npos &&
+                            draft.values.at("lora") == "a.gguf\nc.gguf" &&
+                            draft.entries(app.catalog)[1].first == "lora-scaled",
+                        "Saved the wrong profile or reordered imported adapters");
+                openImport(json);
+                answerImport({SDLK_TAB, SDLK_TAB, SDLK_RETURN});
+                require(!app.importReview && draft.values.at("port") == "9002" &&
+                            !State(dir).draft.values.contains("lora"),
+                        "Discard saved unsaved changes");
+#endif
+                require(app.server.instance() == running && app.server.launch == initial.draft,
+                        "Import interrupted the running server");
+                fs::remove(imported);
+                fs::remove(json);
+                app.state = initial;
+                app.state.save();
                 app.theme();
                 app.nav(0);
                 app.render(1280, 864);
