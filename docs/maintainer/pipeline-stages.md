@@ -125,16 +125,19 @@ tokens and log probabilities are those of one chunk at a time, byte for byte.
 - **What each chunk in flight owns.** The stage links hold one slot for each chunk under way. A
   DFlash or DFlash2 drafter keeps one pair of feature and position buffers for each, beside the two
   slots of every tap's link.
-- **Prefix checkpoints.** The pipeline drains at a shared checkpoint before later chunks can
-  overwrite the recurrent state. For a checkpoint inside a chunk, the preceding chunks finish
-  first. The tapped chunk can then save its intermediate state in the pass.
+- **Prefix checkpoints.** For a text prompt without draft work, each rank can copy the recurrent
+  state at a full KV block boundary on its own stream before it starts the next chunk.
+  The step publishes the checkpoints in order when the stages finish. If no image is free,
+  the stages drain at the checkpoint. A checkpoint inside the final chunk takes its
+  intermediate state in the pass and its hidden column when that chunk retires. Interior
+  checkpoints in earlier chunks still wait for the preceding chunks to finish.
 - **When a step ends.** The Engine asks after each chunk whether the step goes on
   (`overlapped_prefill_goes_on`). It does while its request is the only work, for up to 4 s. A
   waiting request that a free lane can take, or a cancellation, ends it at the next chunk.
   An admission check with an empty queue leaves the pipeline running even with free lanes. Other
   prompts and a full Engine's queue let it run four chunks a stage, which keeps about four fifths of
   the gain. While another request generates, a step stays one chunk, so that the stream waits for
-  one chunk between its tokens as on one device. Where a checkpoint is captured, the stages drain.
+  one chunk between its tokens as on one device.
 - **Qwen3.8-Flash-Next's family** (Edge0, dense Qwen4 and Qwen4-35B-A3B included) queues prompt
   steps without waiting for them. Each stage has an input buffer for every chunk under way, the MTP
   layer's embeddings wait on rank 0 for the head stage to reach their chunk, and a request that
@@ -236,7 +239,9 @@ above.
   stages hold at once, and two more that enter together, whose first tokens and log probabilities
   must also equal one device's. `ninfer_qwen4_exp_engine_real` with `NINFER_FLASH_NEXT_STAGES_ONLY=1`
   does the same for Qwen3.8-Flash-Next's family, also with observed progress.
-  `ninfer_prefill_pacing_test` checks the service a step of several chunks is charged.
+  `ninfer_prefill_pacing_test` checks that internal checkpoints and scheduling pauses share
+  the same chunk budget across single steps and runs. Only a capture offer or the end of the
+  prompt rounds a partial chunk up to one service unit.
 - `ninfer_qwen3_5_loading_real_test`: the default split covers the model, gives the head stage
   fewer layers, and gives a device with twice the memory more.
 

@@ -39,35 +39,20 @@ inline constexpr std::uint32_t kMaximumPrefillStallBudgetMs = 60'000;
     return costs.prefill_ns(make_prefill_work(prefix, tokens, 0, 0, chunk));
 }
 
-// The service quanta one prefill step charges against its request's projection, which counts one
-// per planned step of `chunk` tokens in each segment of the prompt (a capture frontier ends one).
-// `chunk` must be the step the Program runs. A step cut under the budget adds its `tokens` to
-// `carried` and charges one for each whole `chunk` they then hold. A planned step (a whole chunk,
-// or one that ends at a capture frontier or the prompt) charges one and drops the carry: a short
-// planned step already charges a whole chunk for its segment's tail. So a prompt's steps never
-// charge more than its planned steps, however cut and planned steps alternate as other lanes start
-// and stop generating; the step that ends a prompt is never cut.
-[[nodiscard]] inline std::uint64_t prefill_step_quanta(bool cut, std::uint32_t tokens,
-                                                       std::uint32_t chunk,
-                                                       std::uint32_t& carried) noexcept {
-    if (!cut || chunk == 0) {
+// Admission counts whole chunks, rounding up once per prompt segment. A
+// scheduler pause or an internal checkpoint can split a chunk even when no
+// stall cap applies. Carry the remainder across both single and multi-chunk
+// steps. Empty captures at the reuse base, zero-suffix completions and
+// branch-only passes each have their own unit in the projection.
+[[nodiscard]] inline std::uint64_t prefill_quanta(bool ends_segment, std::uint32_t tokens,
+                                                  std::uint32_t chunk,
+                                                  std::uint32_t& carried) noexcept {
+    const std::uint64_t held = std::uint64_t{carried} + tokens;
+    if (chunk == 0 || (ends_segment && held == 0)) {
         carried = 0;
         return 1;
     }
-    const std::uint64_t held = std::uint64_t{carried} + tokens;
-    carried                  = static_cast<std::uint32_t>(held % chunk);
-    return held / chunk;
-}
-
-// The service quanta of a step that ran chunk after chunk (PrefillProgress::chunks above one): one
-// for each whole `chunk` its tokens and the carry hold, and one for the rest where the step ends
-// its segment of the prompt, as the projection counts it.
-[[nodiscard]] inline std::uint64_t prefill_run_quanta(bool ends_segment, std::uint32_t tokens,
-                                                      std::uint32_t chunk,
-                                                      std::uint32_t& carried) noexcept {
-    if (chunk == 0) { return 1; }
-    const std::uint64_t held = std::uint64_t{carried} + tokens;
-    carried                  = ends_segment ? 0 : static_cast<std::uint32_t>(held % chunk);
+    carried = ends_segment ? 0 : static_cast<std::uint32_t>(held % chunk);
     return held / chunk + (ends_segment && held % chunk != 0 ? 1U : 0U);
 }
 

@@ -3831,6 +3831,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
         int t0       = 0;
         int len      = 0;
         bool is_last = false;
+        bool tapped  = false;
         bool kv_only = false;
         // TextContext::kv_only_pieces_ and pass_end_read_.
         bool kv_only_pieces = false;
@@ -3965,7 +3966,9 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                         ? matrix_window(prefill_hidden_, len)
                         : work_.alloc(DType::BF16, {dimension(config_.hidden_size), len});
         if (!pass.kv_only) { ops::rmsnorm(x, *final_norm_, config_.rms_norm_eps, true, xf, s); }
-        for (std::size_t index = 0; index < gdn_live_taps_; ++index) {
+        // A previous chunk can retire after the tapped head. Only that
+        // head's own tail supplies its continuation hidden columns.
+        for (std::size_t index = 0; pass.tapped && index < gdn_live_taps_; ++index) {
             Tensor* hidden = gdn_taps_[index].hidden;
             if (hidden == nullptr) { continue; }
             require_tensor_shape(*hidden, DType::BF16, {dimension(config_.hidden_size), 1},
@@ -4147,7 +4150,9 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
     // their widths and every stage runs them in order, so nothing computed changes. The host stays
     // at most one chunk ahead of those the stages hold: what it has issued cannot be taken back.
     const bool overlapped = prompt_proceed_ && stage_runtime_ != nullptr &&
-                            !stage_runtime_->chunk_done.empty() && gdn_tap_count_ == 0;
+                            !stage_runtime_->chunk_done.empty() &&
+                            (gdn_tap_count_ == 0 ||
+                             gdn_taps_[0].frontier > base + ((T - 1) / chunk) * chunk);
     const std::size_t stages = overlapped ? parameters_.text.rank_count : 1;
     std::vector<Pass> passes(stages);
     std::vector<Tap> taps;
@@ -4185,7 +4190,7 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                 timing.resume_submit();
                 completed = chunk_ends[last];
             }
-            if (!prompt_proceed_(completed)) { break; }
+            if (!prompt_proceed_(completed, static_cast<std::uint32_t>(t0))) { break; }
         }
         Pass& pass = passes[issued % stages];
         pass       = Pass{};
@@ -4216,7 +4221,8 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             }
             gdn_live_taps_ = inside ? gdn_tap_count_ : 0;
         }
-        tapped = gdn_live_taps_ != 0;
+        pass.tapped = gdn_live_taps_ != 0;
+        tapped      = pass.tapped;
         // The last layer as K/V only (set_last_layer_kv_only): nothing reads the chunk's final
         // hidden state, or, in a wide chunk, that of a piece.
         pass.end_read =

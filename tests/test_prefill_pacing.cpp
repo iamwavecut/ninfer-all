@@ -17,8 +17,7 @@ int check(bool condition, const char* message) {
 using ninfer::runtime::ContextMachineCostModel;
 using ninfer::runtime::PrefillPacing;
 using ninfer::runtime::predicted_prefill_step_ns;
-using ninfer::runtime::prefill_run_quanta;
-using ninfer::runtime::prefill_step_quanta;
+using ninfer::runtime::prefill_quanta;
 
 constexpr std::uint64_t kQ32 = std::uint64_t{1} << 32;
 
@@ -41,16 +40,16 @@ int main() {
     // A step of overlapped chunks: a quantum for each whole chunk its tokens and the carry hold,
     // and one for the rest where it ends its segment of the prompt.
     std::uint32_t rest = 0;
-    failures += check(prefill_run_quanta(false, 3 * 2048, 2048, rest) == 3 && rest == 0,
+    failures += check(prefill_quanta(false, 3 * 2048, 2048, rest) == 3 && rest == 0,
                       "whole chunks take a quantum each");
-    failures += check(prefill_run_quanta(false, 2048 + 700, 2048, rest) == 1 && rest == 700,
+    failures += check(prefill_quanta(false, 2048 + 700, 2048, rest) == 1 && rest == 700,
                       "a run that stops inside a chunk carries the rest");
-    failures += check(prefill_run_quanta(false, 2 * 2048 - 700, 2048, rest) == 2 && rest == 0,
+    failures += check(prefill_quanta(false, 2 * 2048 - 700, 2048, rest) == 2 && rest == 0,
                       "the carry completes the next run's chunk");
     rest = 300;
-    failures += check(prefill_run_quanta(true, 2048, 2048, rest) == 2 && rest == 0,
+    failures += check(prefill_quanta(true, 2048, 2048, rest) == 2 && rest == 0,
                       "the end of a segment takes a quantum for its rest");
-    failures += check(prefill_run_quanta(true, 2 * 2048, 2048, rest) == 2 && rest == 0,
+    failures += check(prefill_quanta(true, 2 * 2048, 2048, rest) == 2 && rest == 0,
                       "a segment of whole chunks has no rest");
 
     failures += check(predicted_prefill_step_ns(model, 0, 0) == 0, "an empty step costs nothing");
@@ -125,32 +124,33 @@ int main() {
     failures += check(!fixed.round_budget() && fixed.step_cap(0, 2048) == 512,
                       "an explicit budget must not follow the rounds");
 
-    // A cut step charges whole chunks only: three 896-token steps of a 2048-token chunk charge
-    // 0, 0 and 1, carrying 640 tokens.
-    std::uint32_t carried = 0;
-    failures += check(prefill_step_quanta(true, 896, 2048, carried) == 0 && carried == 896 &&
-                          prefill_step_quanta(true, 896, 2048, carried) == 0 &&
-                          prefill_step_quanta(true, 896, 2048, carried) == 1 && carried == 640,
-                      "cut steps must charge one quantum per whole chunk");
-    failures += check(prefill_step_quanta(false, 100, 2048, carried) == 1 && carried == 0,
-                      "a planned step charges one quantum and drops the carry");
+    // A checkpoint without an available image can end a single step just
+    // before the opener. It must not consume a unit reserved for decode.
+    for (bool overlap : {false, true}) {
+        std::uint32_t held = 0;
+        std::uint64_t charged = 0;
+        const unsigned width = overlap ? 7 : 1;
+        for (unsigned i = 0; i < 7; i += width) {
+            charged += prefill_quanta(false, width * 2048, 2048, held);
+        }
+        charged += prefill_quanta(false, 1331, 2048, held);
+        failures += check(charged == 7 && held == 1331, "carry a short checkpoint step");
+        charged += prefill_quanta(true, 7, 2048, held);
+        failures += check(charged == 8 && held == 0, "charge one unit for both sides of the cut");
+    }
+    failures += check(prefill_quanta(true, 0, 2048, rest) == 1 &&
+                          prefill_quanta(true, 0, 2048, rest) == 1 &&
+                          prefill_quanta(false, 0, 2048, rest) == 0,
+                      "empty capture and completion each have a unit, hidden replay has none");
 
-    // Two 1025-token segments, each a 1024-token cut step and a planned one-token step to its
-    // capture frontier: the projection is one quantum per segment. A carry kept across the first
-    // segment's planned step would make the second segment's cut step charge a third.
-    carried = 0;
-    const std::uint64_t segments = prefill_step_quanta(true, 1024, 2048, carried) +
-                                   prefill_step_quanta(false, 1, 2048, carried) +
-                                   prefill_step_quanta(true, 1024, 2048, carried) +
-                                   prefill_step_quanta(false, 1, 2048, carried);
-    failures += check(segments == 2, "a planned step must end its segment's carry");
+    failures += check(prefill_quanta(false, 896, 2048, rest) == 0 &&
+                          prefill_quanta(true, 128, 2048, rest) == 1 && rest == 0 &&
+                          prefill_quanta(true, 0, 2048, rest) == 1 &&
+                          prefill_quanta(true, 0, 2048, rest) == 1,
+                      "finish a partial prompt before charging branch-only passes");
 
-    // Against the projection, 1 + (segment - 1) / chunk quanta for each segment a capture frontier
-    // ends: any mix of planned steps (the chunk, or the rest of the prompt or of the segment) and
-    // steps cut to a multiple of 128 from 512 up to below the planned step, which therefore never
-    // ends the prompt, charges at least one and never more. Whether a step is cut changes from
-    // step to step, as other lanes start and stop generating; a cut step that reaches a frontier
-    // counts as cut, as the Engine counts it.
+    // Randomly interleave runs and single steps, with arbitrary internal
+    // cuts. Only the segment boundaries enter the independent projection.
     std::mt19937 random(170);
     bool within = true;
     for (int trial = 0; trial < 50'000 && within; ++trial) {
@@ -173,19 +173,15 @@ int main() {
         std::uint64_t charged  = 0;
         std::size_t segment    = 0;
         while (position != prompt) {
-            const std::uint32_t planned = std::min(prompt - position, chunk);
-            const std::uint32_t cuts    = planned > 512U ? (planned - 513U) / 128U + 1U : 0U;
-            const std::uint32_t cap =
-                cuts != 0 && random() % 2U == 0U ? 512U + 128U * (random() % cuts) : 0U;
-            const std::uint32_t tokens =
-                std::min(cap != 0 ? cap : planned, frontiers[segment] - position);
-            charged += prefill_step_quanta(cap != 0 && tokens < planned, tokens, chunk, held);
+            const auto left = frontiers[segment] - position;
+            const std::uint32_t tokens = std::min<std::uint32_t>(1 + random() % (3 * chunk), left);
+            charged += prefill_quanta(tokens == left, tokens, chunk, held);
             position += tokens;
             if (position == frontiers[segment]) { ++segment; }
         }
-        within = charged >= 1 && charged <= projected;
+        within = charged == projected && held == 0;
     }
-    failures += check(within, "a prompt's steps must not charge more than its planned steps");
+    failures += check(within, "internal cuts must preserve the projected prompt work");
 
     // A lone prompt's steps of several pieces: two at first, then as many as the time allows.
     using ninfer::runtime::PromptStepPacing;

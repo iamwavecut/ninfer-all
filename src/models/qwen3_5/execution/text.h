@@ -73,8 +73,10 @@ struct PrefillChunkResult {
 };
 
 // Asked before each further chunk of a prompt call that overlaps pipeline stages, with the tokens
-// of the call's chunks every stage has finished: whether the call takes another chunk.
-using PromptProceed = std::function<bool(std::uint32_t completed_tokens)>;
+// every stage has finished and those already queued on every rank. Only the
+// former count is progress. The latter is a stream-ordered checkpoint boundary.
+using PromptProceed =
+    std::function<bool(std::uint32_t completed_tokens, std::uint32_t issued_tokens)>;
 
 struct DFlashFeatureSink {
     static constexpr bool enabled = true;
