@@ -1655,6 +1655,24 @@
     "重置所有参数",
     "全設定をリセット"
   ],
+  "Перезапуск сервера…": [
+    "Restarting server…",
+    "Server startet neu…",
+    "Reiniciando servidor…",
+    "Redémarrage du serveur…",
+    "Reiniciando servidor…",
+    "正在重启服务器…",
+    "サーバーを再起動中…"
+  ],
+  "Сервер останавливается": [
+    "Server stopping",
+    "Server wird gestoppt",
+    "Deteniendo servidor",
+    "Arrêt du serveur",
+    "Parando servidor",
+    "正在停止服务器",
+    "サーバーを停止中"
+  ],
   "Сервер остановлен": [
     "Server stopped",
     "Server gestoppt",
@@ -1915,6 +1933,24 @@
     "Servidor ativo",
     "服务器运行中",
     "サーバー稼働中"
+  ],
+  "Отменить запуск": [
+    "Cancel start",
+    "Start abbrechen",
+    "Cancelar inicio",
+    "Annuler le démarrage",
+    "Cancelar início",
+    "取消启动",
+    "起動をキャンセル"
+  ],
+  "Запуск процесса…": [
+    "Starting process…",
+    "Prozess startet…",
+    "Iniciando proceso…",
+    "Démarrage du processus…",
+    "Iniciando processo…",
+    "正在启动进程…",
+    "プロセスを起動中…"
   ],
   "Сервер запускается": [
     "Server starting",

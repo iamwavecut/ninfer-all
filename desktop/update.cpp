@@ -36,7 +36,9 @@ DataLock::DataLock(const fs::path& root) try {
     // description. The child inherits it as its empty stdin at process creation.
     auto file = root / "desktop.lock";
     if (fs::is_symlink(file)) throw StartupError(StartupError::Folder);
-    stream = SDL_IOFromFile(utf8(file).c_str(), "a+b");
+    stream.reset(SDL_IOFromFile(utf8(file).c_str(), "a+b"), [](SDL_IOStream* file) {
+        if (file) SDL_CloseIO(file);
+    });
     if (!stream) {
 #ifdef _WIN32
         // SDL reports a string. Check sharing separately without creating a file.
@@ -50,17 +52,14 @@ DataLock::DataLock(const fs::path& root) try {
         throw StartupError(StartupError::Folder);
     }
 #ifndef _WIN32
-    auto fd = int(SDL_GetNumberProperty(SDL_GetIOProperties(stream),
+    auto fd = int(SDL_GetNumberProperty(SDL_GetIOProperties(stream.get()),
                                         SDL_PROP_IOSTREAM_FILE_DESCRIPTOR_NUMBER, -1));
     if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB) != 0) {
         bool busy = fd >= 0 && (errno == EWOULDBLOCK || errno == EAGAIN);
-        SDL_CloseIO(stream);
         throw StartupError(busy ? StartupError::Locked : StartupError::Folder);
     }
 #endif
 } catch (const fs::filesystem_error&) { throw StartupError(StartupError::Folder); }
-
-DataLock::~DataLock() { SDL_CloseIO(stream); }
 
 namespace {
 // A rename preserves the file ID. Refuse to overwrite a file the user put at a

@@ -122,6 +122,7 @@ string App::helpNote(const ServerHelp& help, const Args& values) const {
 }
 
 void App::checkRestart() const {
+    require(!server.launching() && !server.cancelling(), t("Дождитесь готовности сервера."));
     if (server.launch.values.contains("config"))
         require(server.launch.resolve(catalog).effective.absolute(catalog) == server.effective,
                 t("Файлы настроек изменились. Проверьте параметры и перезапустите сервер."));
@@ -260,19 +261,23 @@ void App::diagnostic() {
                        true);
         }
         if (!wrap) y += 43;
+        const bool listening =
+            server.active() && !server.cancelling() &&
+            server.sample.phase != Sample::Phase::Starting &&
+            !(server.sample.error && server.sample.error->code == TransferError::Listener);
         string source = server.active()
                             ? t("Текущий запуск") + "   ·   " + profileTitle(server.name)
                             : t("Предпросмотр");
         string info =
             bind.empty()
                 ? t("Неверный адрес")
-                : source + (server.active() ? "      " + t("Слушает") + "   " : "   ·   ") + bind;
+                : source + (listening ? "      " + t("Слушает") + "   " : "   ·   ") + bind;
         if (!get(a, "api-key").empty()) info += "     ·     " + t("Нужен ключ API");
         float room = wrap ? span - width - 32 : span - 23;
         scene.box(left + 3, y + 15, 8, 8,
-                  bind.empty()      ? p.warning
-                  : server.active() ? p.green
-                                    : p.muted,
+                  bind.empty() ? p.warning
+                  : listening  ? p.green
+                               : p.muted,
                   4);
         scene.text(left + 20, y + 10, room, fit(info, room - 3, 13),
                    bind.empty() ? p.warning : p.muted, 13);
@@ -494,7 +499,9 @@ void App::addressList(const Args& a) {
 }
 
 string App::planStatus() const {
-    return t(planner.active()      ? "Идёт расчёт памяти"
+    return t(planner.cancelling()  ? "Отмена операции…"
+             : planner.launching() ? "Запуск процесса…"
+             : planner.active()    ? "Идёт расчёт памяти"
              : !planner.exitStatus ? "Расчёт остановлен"
              : *planner.exitStatus ? "Не удалось рассчитать память"
                                    : "Расчёт завершён");
@@ -726,7 +733,12 @@ void App::monitorView() {
         auto address = listener(server.network);
         auto stats   = listener(server.network, true);
         if (address != stats) address += "   ·   " + stats;
-        step("Процесс сервера", "PID " + std::to_string(server.pid()), true, false);
+        auto pid = server.pid();
+        step("Процесс сервера",
+             pid                   ? "PID " + std::to_string(pid)
+             : server.cancelling() ? "—"
+                                   : t("Запуск процесса…"),
+             pid != 0, false);
         step("Адрес сервера", address, bound, failed && !bound);
         bool noLoad = s.phase == Sample::Phase::NoLoad;
         step("Готовность",

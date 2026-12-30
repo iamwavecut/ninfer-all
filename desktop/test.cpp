@@ -489,6 +489,99 @@ void exercisePrompts(App& app) {
     }
     require(!(SDL_GetWindowFlags(app.window) & SDL_WINDOW_HIDDEN), "Window not accessible");
 }
+
+void exerciseLaunchWindow(SDL_Window* window, const fs::path& dir, const Profile& profile,
+                          const string& shots) {
+    const auto root = dir / "start window";
+    App app(window, root, "ru");
+    app.state.daily  = false;
+    app.state.server = dir;
+    app.useVersion("ninfer-serve fixture (test)");
+    app.state.draft = profile;
+    app.state.store("Original");
+    app.state.save();
+    auto until = [&](auto done) {
+        const auto limit = SDL_GetTicks() + 12000;
+        while (!done() && SDL_GetTicks() < limit) {
+            app.tick();
+            SDL_Delay(5);
+        }
+        require(done(), "Launch window did not settle");
+    };
+    auto approve = [&](auto action) {
+        std::vector<SDL_Keycode> keys{SDLK_RIGHT, SDLK_RETURN};
+        require(SDL_AddEventWatch(dialogKeys, &keys), SDL_GetError());
+        action();
+        SDL_RemoveEventWatch(dialogKeys, &keys);
+        require(keys.empty(), "Missing launch confirmation");
+    };
+    app.requestStart();
+    require(app.server.launching() && !app.server.pid(), "Published a process before adoption");
+    rejects([&] { app.requestStart(); });
+    app.state.draft.values["max-concurrency"] = "6";
+    app.diagnosticsTab(App::Tab::Monitor);
+    {
+        Display display(window, false);
+        app.render(1280, 864, &display);
+        require(std::none_of(
+                    app.scene.strings.begin(), app.scene.strings.end(),
+                    [](const auto& text) { return text == "PID 0" || text == "Нужен перезапуск"; }),
+                "The pending child advertised a PID or a restart");
+        require(display.present(app.scene, 1, shots + "/starting.png"), "Launch monitor");
+    }
+    auto ready = [&] { return !app.server.cancelling() && app.server.sample.running == 3; };
+    until(ready);
+    require(app.server.launch == profile && app.state.draft.values.at("max-concurrency") == "6",
+            "Editing the draft changed a pending command");
+    const auto approved = app.state.draft;
+    approve([&] { app.requestStart(); });
+    require(app.server.cancelling(), "Manual restart did not wait for the previous process");
+    app.state.draft.values["max-concurrency"] = "5";
+    until(ready);
+    require(app.server.launch == approved && app.state.draft.values.at("max-concurrency") == "5",
+            "Restart used a later edit instead of the approved command");
+
+    // A single argument longer than Linux MAX_ARG_STRLEN passes option
+    // validation but fails in the OS. The previous command must run again.
+    app.state.draft.values["api-key"] = string(3 * 1024 * 1024, 'x');
+    approve([&] { app.requestStart(); });
+    expectFailure(TransferError::StartServer, [&] { until(ready); });
+    until(ready);
+    require(app.server.launch == approved && app.server.name == "Original" &&
+                app.state.draft.values.at("api-key").size() == 3 * 1024 * 1024,
+            "Failed manual restart lost the old process settings or the edited draft");
+    app.state.draft = profile;
+    app.server.stop();
+    auto files  = std::make_shared<Replacement>(app.state);
+    auto stage  = root / ".ninfer-stage-launch";
+    auto target = root / "version";
+    atomic_write(target, "previous");
+    atomic_write(stage / "version", "next");
+    files->prepare(stage, {{stage / "version", target}});
+    files->apply();
+    app.state.server = dir / "package";
+    app.server.start(app.state.server, app.catalog, profile, "Original");
+    app.monitor(files, profile, "Original");
+    expectFailure(TransferError::StartServer, [&] { until(ready); });
+    until(ready);
+    require(!app.pending && !fs::exists(stage) && readFile(target) == "previous" &&
+                State(root).server == dir && app.server.launch == profile,
+            "Late launch failure did not restore files, settings and server");
+    app.server.stop();
+    files = std::make_shared<Replacement>(app.state);
+    atomic_write(stage / "version", "next");
+    files->prepare(stage, {{stage / "version", target}});
+    files->apply();
+    app.server.start(app.state.server, app.catalog, profile, "Original");
+    app.monitor(files, profile, "Original");
+    app.state.draft.values["max-concurrency"] = "4";
+    approve([&] { app.close(true); });
+    require(!app.quit && app.server.cancelling(), "Exit abandoned a pending child");
+    until([&] { return app.quit; });
+    require(!app.server.active() && !app.pending && readFile(target) == "previous" &&
+                State(root).draft.values.at("max-concurrency") == "4",
+            "Exit during creation left a process or pending update behind or discarded edits");
+}
 #endif
 
 // Interactive exercise. Decline the first update, then approve the remaining prompts.
@@ -3390,8 +3483,39 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     require(listenPort(inherited.resolve(catalog).effective.values) == 9000,
             "An explicit metrics override did not resolve the file conflict");
     reserved.stop();
-    expectFailure(TransferError::StartServer,
-                  [&] { Server{}.start(package, catalog, p, "Invalid executable"); });
+    auto awaitCreation = [](Server& child) {
+        const auto limit = SDL_GetTicks() + 10000;
+        while (child.launching() && SDL_GetTicks() < limit) {
+            child.poll();
+            SDL_Delay(2);
+        }
+        require(!child.launching(), "Process creation did not finish");
+    };
+    {
+        Server child;
+        child.start(package, catalog, p, "Invalid executable");
+        require(child.active() && !child.pid(), "Published an invalid process");
+        expectFailure(TransferError::StartServer, [&] { awaitCreation(child); });
+        require(!child.active() && child.network.empty() && child.launch.values.empty(),
+                "Failed start retained the launch or credentials");
+        atomic_write(calibrationTool(package), "invalid");
+        child.calibrate(package, "1", true);
+        expectFailure(TransferError::StartCalibrator, [&] { awaitCreation(child); });
+        require(!child.active() && !child.report.available(),
+                "Failed calibration prepared a report");
+        fs::remove(calibrationTool(package));
+
+        child.calibrate(dir, "6", true);
+        rejects([&] { child.calibrate(dir, "2", false); });
+        require(child.requestStop() && child.cancelling(), "Cannot cancel process creation");
+        auto end = SDL_GetTicks() + 10000;
+        while (child.active() && SDL_GetTicks() < end) {
+            child.poll();
+            SDL_Delay(5);
+        }
+        require(!child.active() && !child.exitStatus && !child.report.available(),
+                "An early cancellation leaked a process or a report");
+    }
 #ifdef __linux__
     // Only the wildcard overlaps this address. A client loopback check would miss it.
     httplib::Server secondAddress;
@@ -3472,7 +3596,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     "Late port reservation");
             std::thread run([&] { foreign.listen_after_bind(); });
             try {
-                awaitSample(child, [](const Sample&) { return true; });
+                awaitSample(child, [](const Sample& s) { return s.error || s.healthy(); });
             } catch (...) {
                 foreign.stop();
                 run.join();
@@ -3537,7 +3661,10 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         auto lease = std::make_unique<DataLock>(dir);
         Server child(lease->input());
         child.start(dir, catalog, p, "Local 1");
-        lease.reset(); // Simulate the launcher disappearing before the first probe.
+        lease.reset(); // The worker must hold the lease until the child inherits it.
+        rejects([&] { DataLock duplicate(dir); });
+        awaitCreation(child);
+        require(child.pid() != 0, "Process creation returned without the child");
         rejects([&] { DataLock duplicate(dir); });
         awaitSample(child, [](const Sample& s) { return s.rate >= 0; });
         auto s = child.sample;
@@ -3635,6 +3762,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             } while (!software.present(sample, 1));
         }
         {
+            exerciseLaunchWindow(window, dir, p, shots);
             auto root = dir / "restore on quit";
             {
                 App first(window, root, "ru");
@@ -6080,8 +6208,11 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 require(SDL_AddEventWatch(dialogKeys, &cancel), SDL_GetError());
                 click("stop-plan");
                 SDL_RemoveEventWatch(dialogKeys, &cancel);
-                require(cancel.empty() && !app.planner.active() &&
-                            visible(app.t("Расчёт остановлен")),
+                require(cancel.empty() && app.planner.cancelling() &&
+                            visible(app.t("Отмена операции…")),
+                        "A pending measurement ignored cancellation");
+                waitPlan();
+                require(!app.planner.active() && visible(app.t("Расчёт остановлен")),
                         "Could not cancel measurement");
 #else
                 app.planner.stop();

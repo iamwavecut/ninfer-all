@@ -293,6 +293,7 @@ std::optional<uint64_t> MemoryPlanSummary::approximateBuffers(const Args& settin
 }
 
 string Server::status() const {
+    if (cancelling()) return launching() ? "Отмена операции…" : "Сервер останавливается";
     if (!active()) return exitStatus.value_or(0) ? "Сбой сервера" : "Сервер остановлен";
     if (sample.healthy()) return "Сервер запущен";
     if (sample.phase == Sample::Phase::NoLoad) return "Нет данных о нагрузке";
@@ -669,9 +670,53 @@ fs::path calibrationTool(const fs::path& dir) {
 #endif
 }
 
+void Server::create(Strings args, fs::path directory, bool separate, uint32_t error) {
+    // The OS can hold the caller in process creation for seconds. Transfer only
+    // command data and hold the directory lease until the child inherits it.
+    auto input = lease ? std::shared_ptr<SDL_IOStream>(*lease) : nullptr;
+    try {
+        creation =
+            std::async(std::launch::async,
+                       [args = std::move(args), directory = std::move(directory),
+                        input = std::move(input), separate, &cancel = cancelled]() -> SDL_Process* {
+                           if (cancel) return nullptr;
+                           return spawn(args, input.get(), directory, separate);
+                       });
+    } catch (const std::system_error& e) { throw TransferError(error, e.what()); }
+    discardOutput = false;
+    started       = SDL_GetTicks();
+    exitStatus.reset();
+    pending.clear();
+}
+
+bool Server::requestStop() {
+    if (!active()) return false;
+    // A slow tool may exit with success even after the stop timeout.
+    // Never present a cancelled plan or offer its report for submission.
+    discardOutput = calibrating || network.contains("memory-plan");
+    if (!cancelled.exchange(true) && child) signalStop();
+    return true;
+}
+
+void Server::takeProcess() {
+    try {
+        child = creation.get();
+    } catch (const std::exception& e) {
+        const bool stopped = cancelled;
+        release();
+        if (stopped) return;
+        throw TransferError(
+            calibrating ? TransferError::StartCalibrator : TransferError::StartServer, e.what());
+    }
+    if (!child) return release();
+    processStarted = SDL_GetTicks();
+    next           = processStarted + 300;
+    if (cancelled) signalStop();
+}
+
 void Server::calibrate(const fs::path& dir, const string& device, bool preview,
                        const string& output, const string& backend) {
-    checkInput(!child, "Идёт калибровка GPU");
+    checkInput(!active(), "Идёт калибровка GPU");
     require(!device.empty() && device.size() <= 9 &&
                 device.find_first_not_of("0123456789") == string::npos,
             "Invalid device number");
@@ -684,20 +729,13 @@ void Server::calibrate(const fs::path& dir, const string& device, bool preview,
     if (preview) args.push_back("--print-report");
     if (!output.empty()) args.insert(args.end(), {"--out", output});
     if (backend != "auto") args.insert(args.end(), {"--cuda-backend", backend});
-    try {
-        child = spawn(args, lease, {}, preview);
-    } catch (const std::runtime_error& error) {
-        throw TransferError(TransferError::StartCalibrator, error.what());
-    }
+    create(std::move(args), {}, preview, TransferError::StartCalibrator);
     report.discard();
     reviewing = preview;
     contribution.clear();
     calibrating = true;
-    exitStatus.reset();
-    started = SDL_GetTicks();
     log     = "ninfer-calibrate --device " + device + " --no-report" +
               (preview ? " --print-report" : "") + "\n";
-    pending.clear();
 }
 
 void Server::checkListeners(const Args& target) const {
@@ -724,7 +762,7 @@ void Server::checkListeners(const Args& target) const {
 
 void Server::start(const fs::path& dir, const Catalog& catalog, Profile profile,
                    string profile_name, LaunchMode mode) {
-    checkInput(!child, "Сервер запущен");
+    checkInput(!active(), "Сервер запущен");
     if (dir.empty() || !fs::is_regular_file(executable(dir)))
         throw TransferError(TransferError::MissingServer, "ninfer-serve not found");
     // The setup shortcut measures a private copy. Keep both switches explicit
@@ -749,22 +787,14 @@ void Server::start(const fs::path& dir, const Catalog& catalog, Profile profile,
         // Keep the command one-shot if the INI changes before the server opens it.
         args.push_back("--memory-plan");
     args.insert(args.begin(), utf8(executable(dir)));
-    try {
-        child = spawn(args, lease, profile.directory);
-    } catch (const std::runtime_error& error) {
-        throw TransferError(TransferError::StartServer, error.what());
-    }
+    create(std::move(args), profile.directory, false, TransferError::StartServer);
     calibrating = false;
     reviewing   = false;
-    exitStatus.reset();
-    started     = SDL_GetTicks();
     network     = a;
     effective   = std::move(activeProfile);
     launch      = std::move(profile);
     name        = std::move(profile_name);
     log.clear();
-    pending.clear();
-    next   = SDL_GetTicks() + 300;
     sample = {};
     rates.clear();
     ++generation;
@@ -850,6 +880,11 @@ void Server::read(bool finished) {
 }
 
 bool Server::poll() {
+    if (launching()) {
+        if (creation.wait_for(std::chrono::seconds(0)) != std::future_status::ready) return false;
+        takeProcess();
+        return true;
+    }
     if (!child) return false;
     const bool planning = network.contains("memory-plan");
     const auto previous = log.size();
@@ -857,21 +892,21 @@ bool Server::poll() {
     int status = 0;
     if (SDL_WaitProcess(child, false, &status)) {
         read(true);
-        SDL_DestroyProcess(child);
-        child = nullptr;
-        if (reviewing && status == 0) {
+        if (reviewing && !discardOutput && status == 0) {
             report.prepare(std::move(contribution));
             if (!report.available()) status = 3;
         }
-        contribution.clear();
-        exitStatus = status;
-        rates.clear();
-        if (!planning) log += "\nExit " + std::to_string(status);
-        sample = {};
-        launch = {};
-        effective = {};
-        network.clear();
+        if (!cancelled && !discardOutput) {
+            exitStatus = status;
+            if (!planning) log += "\nExit " + std::to_string(status);
+        }
+        release();
         return true;
+    }
+    if (cancelled) {
+        if (SDL_GetTicks() < stopDeadline) return false;
+        cancelled = false;
+        throw TransferError(TransferError::Stopping, "Process is still shutting down");
     }
     if (calibrating) return true;
     if (planning) return log.size() != previous;
@@ -880,7 +915,8 @@ bool Server::poll() {
         auto result = probe.get();
         if (generation == probe_generation) {
             if (result.phase == Sample::Phase::Starting &&
-                (sample.phase != Sample::Phase::Starting || SDL_GetTicks() - started >= 10000))
+                (sample.phase != Sample::Phase::Starting ||
+                 SDL_GetTicks() - processStarted >= 10000))
                 result.phase = Sample::Phase::Unavailable;
             if (result.healthy() && result.advertised.empty() && sample.version == result.version)
                 result.advertised = std::move(sample.advertised);
@@ -903,8 +939,9 @@ bool Server::poll() {
     return changed;
 }
 
-void Server::stop() {
-    if (!child) return;
+void Server::signalStop() {
+    sample = {};
+    rates.clear();
 #ifdef _WIN32
     auto id = pid();
     if (id && AttachConsole(id)) {
@@ -914,9 +951,20 @@ void Server::stop() {
 #else
     SDL_KillProcess(child, false);
 #endif
-    auto end   = SDL_GetTicks() + 8000;
+    stopDeadline = SDL_GetTicks() + 8000;
+}
+
+void Server::stop() {
+    // Transactions and destruction require a stopped child on return.
+    // Interactive requests use requestStop() and poll() between frames.
+    if (launching()) {
+        requestStop();
+        takeProcess();
+    }
+    if (!child) return;
+    if (!cancelled) signalStop();
     int status = 0;
-    while (!SDL_WaitProcess(child, false, &status) && SDL_GetTicks() < end) {
+    while (!SDL_WaitProcess(child, false, &status) && SDL_GetTicks() < stopDeadline) {
         read();
         SDL_Delay(10);
     }
@@ -924,8 +972,13 @@ void Server::stop() {
         throw TransferError(TransferError::Stopping, "Process is still shutting down");
     }
     read(true);
-    SDL_DestroyProcess(child);
+    release();
+}
+
+void Server::release() {
+    if (child) SDL_DestroyProcess(child);
     child  = nullptr;
+    cancelled = false;
     contribution.clear();
     rates.clear();
     sample = {};
