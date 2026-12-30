@@ -211,6 +211,10 @@ bool Display::present(const Scene& scene, float dpi, const std::string& capture)
 #    ifdef __linux__
     if (SDL_GetPointerProperty(SDL_GetWindowProperties(window),
                                SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr)) {
+        // A slow compositor must not pin an unlimited number of full frames.
+        // The window and dialog loops retry a missed draw with the latest scene.
+        // A requested capture already has its pixels, even without a display pump.
+        if (wayland.busy()) return !capture.empty();
         if (!wayland.present(window, pixels, w, h))
             throw std::runtime_error("Wayland shm presentation failed");
         return true;

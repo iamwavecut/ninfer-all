@@ -25,6 +25,7 @@ void WaylandPresenter::bind(wl_display* display) {
 }
 
 WaylandPresenter::~WaylandPresenter() {
+    for (auto* buffer : pending) wl_buffer_destroy(buffer);
     if (shm) wl_shm_destroy(shm);
 }
 
@@ -57,11 +58,21 @@ bool WaylandPresenter::present(SDL_Window* window, const uint32_t* pixels, int w
     auto* buffer = wl_shm_pool_create_buffer(pool, 0, w, h, w * 4, WL_SHM_FORMAT_XRGB8888);
     wl_shm_pool_destroy(pool);
     if (!buffer) return false;
+    // Weston can lose an entire frame if the client destroys the buffer
+    // immediately after commit. Keep its proxy until the compositor releases it.
+    static const wl_buffer_listener listener{[](void* data, wl_buffer* released) {
+        auto& pending = static_cast<WaylandPresenter*>(data)->pending;
+        std::erase(pending, released);
+        wl_buffer_destroy(released);
+    }};
+    if (wl_buffer_add_listener(buffer, &listener, this) != 0) {
+        wl_buffer_destroy(buffer);
+        return false;
+    }
+    pending.push_back(buffer);
     wl_surface_attach(surface, buffer, 0, 0);
     wl_surface_damage(surface, 0, 0, INT_MAX, INT_MAX);
     wl_surface_commit(surface);
-    // Each frame has independent storage. The compositor holds its own fd.
-    wl_buffer_destroy(buffer);
     return wl_display_flush(display) >= 0 || errno == EAGAIN;
 }
 } // namespace desktop
