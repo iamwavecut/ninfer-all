@@ -9,7 +9,18 @@ trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/share/applications" \
     "$stage/usr/share/doc/ninfer-desktop"
 install -m 755 "$src/ninfer-desktop" "$stage/usr/bin/"
-install -D -m 644 "$(dirname "$0")/../site/logo.svg" "$stage/usr/share/icons/hicolor/scalable/apps/ninfer-desktop.svg"
+logo="$(dirname "$0")/../site/logo.svg"
+icons="$stage/usr/share/icons/hicolor"
+install -D -m 644 "$logo" "$icons/scalable/apps/ninfer-desktop.svg"
+# Minimal desktops can lack the GdkPixbuf SVG loader. Center the 47 by 32 logo
+# on a square canvas without stretching it.
+for size in 16 22 24 32 48 64 128 256; do
+    dir="$icons/${size}x${size}/apps"
+    mkdir -p "$dir"
+    top=$(( (size * (47 - 32) + 47) / (2 * 47) ))
+    rsvg-convert --width "$size" --page-width "$size" --page-height "$size" --top "$top" \
+        --output "$dir/ninfer-desktop.png" "$logo"
+done
 # Minimal installations can exclude all documentation except the package copyright.
 (
     cd "$src/licenses"
