@@ -1,4 +1,6 @@
 #pragma once
+
+#include "core/device_probe.h"
 // The Engine core of a Muse Glimmer (MuseGlimmerForCausalLM) artifact. The model family has its own
 // load and execution (models/muse_glimmer) and serves prompts through the shared frontend in its
 // ATEM dialect.
@@ -30,6 +32,7 @@
 namespace ninfer::runtime {
 
 struct MuseGlimmerInstance {
+    DeviceRates cache_rates{};
     static constexpr auto family = "muse_glimmer";
     static constexpr bool kFloat16Cache = true;
     using Executor               = models::muse_glimmer::Executor;

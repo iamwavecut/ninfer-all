@@ -159,7 +159,8 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path, {}, weight_source(options));
     inspect.complete();
-    install_device_route_profile_for(options, device, reader.directory());
+    const auto cache_rates = install_device_route_profile_for(
+        options, device, reader.directory(), CacheProbe::Images);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     if (mtp && !models::gemma4::has_assistant(reader)) {
         throw std::invalid_argument("--spec mtp: the artifact holds no Gemma 4 assistant "
@@ -224,7 +225,8 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                                  .thinking_budget_message  = options.thinking_budget_message});
     };
     auto instance = std::make_unique<Gemma4Instance>(
-        Gemma4Instance{.model    = nullptr,
+        Gemma4Instance{.cache_rates = cache_rates,
+                       .model    = nullptr,
                        .frontend = frontend(options.vision_max_merged_tokens),
                        .executor = nullptr,
                        .capacity = options.max_context});

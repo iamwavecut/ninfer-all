@@ -281,6 +281,12 @@ requests before either has read past the point where it can save their common st
   the image must be less than the cost of reading the tokens after the last common checkpoint.
   A new cut can change rounding, as it can for an edit.
 
+For sequence images the server compares the prefill time saved since the previous checkpoint
+with one save and one restore. It uses the two transfer speeds from startup when available.
+It learns prefill time per token from full, uncached text prompts of at least one chunk that
+run alone. Until it has samples it assumes 0.2 ms per token and 12 GB/s in each direction.
+A point that does not pay for both copies or cannot fit in RAM can be skipped.
+
 For example, suppose the first 10,387 tokens match and both requests start at zero with
 2,048-token chunks. If no other checkpoint intervenes, Qwen4 can save the state at token 10,387.
 With stable prefill it can save at 10,240. The second request then reads the remaining 147 common

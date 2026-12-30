@@ -1,4 +1,6 @@
 #pragma once
+
+#include "core/device_probe.h"
 // The Engine core of a DeepSeek-V4.1-Flash (DeepseekV41ForCausalLM) artifact. The model family has
 // its own load and execution (models/deepseek_v41) and serves prompts through the shared frontend
 // in its DeepSeek dialect. Its Engram rows are read from the table's files (or RAM) for each pass.
@@ -39,6 +41,7 @@
 namespace ninfer::runtime {
 
 struct DeepSeekV41Instance {
+    DeviceRates cache_rates{};
     static constexpr auto family = "deepseek_v41";
     using Executor               = models::deepseek_v41::Executor;
     using Snapshot               = models::deepseek_v41::SequenceSnapshot;

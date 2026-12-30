@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/device_probe.h"
+
 // The Engine core of a Qwen3.8-Flash-Next (Qwen4ExpForCausalLM) artifact. The model family has its
 // own load and execution (models/qwen4_exp) and shares the Qwen3.5 frontend: prompts are prepared,
 // and output is decoded, stopped and split into reasoning and content exactly as for Qwen3.5.
@@ -35,6 +37,7 @@
 namespace ninfer::runtime {
 
 struct Qwen4ExpInstance {
+    DeviceRates cache_rates{};
     std::unique_ptr<models::qwen4_exp::Model> model;
     models::qwen3_5::Frontend frontend;
     std::unique_ptr<models::qwen4_exp::Executor> executor;

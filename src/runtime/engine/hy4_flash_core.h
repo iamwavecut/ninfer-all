@@ -1,4 +1,6 @@
 #pragma once
+
+#include "core/device_probe.h"
 // The Engine core of a Tencent Hy4-Flash (HYV4FlashForCausalLM) artifact. The model family has
 // its own load and execution (models/hy4_flash) and serves prompts through the shared frontend in
 // its Hy4 dialect.
@@ -31,6 +33,7 @@
 namespace ninfer::runtime {
 
 struct Hy4FlashInstance {
+    DeviceRates cache_rates{};
     static constexpr auto family = "hy4-flash";
     using Executor               = models::hy4_flash::Executor;
     using Snapshot               = models::hy4_flash::SequenceSnapshot;

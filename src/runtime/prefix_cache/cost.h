@@ -1,6 +1,9 @@
 #pragma once
 
+#include "core/device_probe.h"
+
 #include <algorithm>
+#include <cmath>
 #include <cstdint>
 
 namespace ninfer::runtime::prefix_cache {
@@ -30,6 +33,37 @@ struct CacheCostModel {
         if (bytes == 0) { return 0.0; }
         return transfer_batch_seconds + static_cast<double>(bytes) / h2d_bytes_per_second;
     }
+};
+
+// A speculative image must repay one save and one restore above the best known
+// checkpoint. The two directions need not have the same bandwidth. Keep the
+// original image-store estimates for a cold engine or an unavailable probe.
+class ImageCost {
+public:
+    void set_transfer_rates(const DeviceRates& rates) noexcept {
+        if (!(rates.spread >= 0 && rates.spread <= 0.30)) { return; }
+        const auto valid = [](double gbps) { return gbps >= 0.01 && gbps <= 10000; };
+        if (valid(rates.h2d)) { read_ = rates.h2d * 1e9; }
+        if (valid(rates.d2h)) { write_ = rates.d2h * 1e9; }
+    }
+
+    void observe_prefill(std::uint32_t tokens, double seconds) noexcept {
+        if (!tokens || !(seconds > 0) || !std::isfinite(seconds)) { return; }
+        const double sample = seconds / tokens;
+        per_token_ = learned_ ? (7 * per_token_ + sample) / 8 : sample;
+        learned_ = true;
+    }
+
+    [[nodiscard]] bool pays(std::uint32_t at, std::uint32_t from,
+                            std::uint64_t bytes) const noexcept {
+        if (at <= from) { return false; }
+        return double(at - from) * per_token_ > double(bytes) / read_ + double(bytes) / write_;
+    }
+
+private:
+    double read_ = 12e9, write_ = 12e9;
+    double per_token_ = 2e-4;
+    bool learned_ = false;
 };
 
 } // namespace ninfer::runtime::prefix_cache

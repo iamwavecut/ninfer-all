@@ -17,10 +17,12 @@ namespace ninfer::runtime {
 
 [[nodiscard]] EngineOptions normalize_engine_options(EngineOptions options);
 
+enum class CacheProbe { None, Images, Causal };
+
 // Install routes before resource planning. Return the primary device's measured transfer rates.
 DeviceRates install_device_route_profile_for(const EngineOptions& options, const DeviceContext& device,
                                               const artifact::Directory& directory,
-                                              bool context_transfers = false,
+                                              CacheProbe probe = CacheProbe::None,
                                               std::span<const models::qwen3_5::BoundWeight> bound = {},
                                               std::span<const models::qwen3_5::TensorShare> shares = {});
 

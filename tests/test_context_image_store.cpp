@@ -156,6 +156,25 @@ void check_disk_files_match(Store& store, const std::filesystem::path& dir) {
     check(store.disk_used() == bytes, "disk accounting matches the files on disk");
 }
 
+void check_image_cost() {
+    ninfer::runtime::prefix_cache::ImageCost price;
+    constexpr auto bytes = 120000000U;
+    check(price.pays(110, 0, bytes) && !price.pays(110, 20, bytes),
+          "a branch saves only the work after the previous checkpoint");
+    price.set_transfer_rates({.h2d = 24, .d2h = 4, .spread = 0.1});
+    check(!price.pays(110, 0, bytes) && price.pays(180, 0, bytes),
+          "a slower save raises the break-even point");
+    price.set_transfer_rates({.h2d = 48, .d2h = 48, .spread = 0.5});
+    price.observe_prefill(0, 100);
+    price.observe_prefill(4096, 0);
+    check(!price.pays(110, 0, bytes), "ignore noisy probes and empty samples");
+    price.observe_prefill(2048, 2.048);
+    check(price.pays(36, 0, bytes) && !price.pays(36, 2, bytes),
+          "a slower prompt pays for a shorter branch");
+    for (int i = 0; i < 80; ++i) { price.observe_prefill(2048, 0.2048); }
+    check(!price.pays(180, 0, bytes), "recent prompt work outweighs an old observation");
+}
+
 void check_departures() {
     const auto a = prompt(3081);
     auto b = a;
@@ -1737,6 +1756,7 @@ int main() {
     try {
         check_message_checkpoint();
         check_steps();
+        check_image_cost();
         check_departures();
         check_host_budget();
         check_retention(root);

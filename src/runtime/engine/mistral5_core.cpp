@@ -130,7 +130,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
         throw std::invalid_argument("--lm-head-draft: the artifact stores no draft head over the "
                                     "whole vocabulary");
     }
-    install_device_route_profile_for(options, device, reader.directory());
+    const auto cache_rates = install_device_route_profile_for(
+        options, device, reader.directory(), CacheProbe::Images);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     const bool stream_vision =
         options.enable_vision && options.vision_residency == VisionResidency::Overlay;
@@ -273,6 +274,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& options, DeviceConte
     };
     StartupPhaseScope front(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<Mistral5Instance>(Mistral5Instance{
+        .cache_rates = cache_rates,
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
             model->resources(), {.chat_template_path       = options.chat_template_path,

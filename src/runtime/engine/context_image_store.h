@@ -24,6 +24,7 @@
 // media units, then the image's bytes. In the prefix cache file, a record whose leading pages an
 // earlier record of the file holds names that record instead of repeating them.
 
+#include "core/device_probe.h"
 #include "core/host_copy.h"
 #include "core/host_memory.h"
 #include "core/host_pages.h"
@@ -35,6 +36,7 @@
 #include "ninfer/observability/execution.h"
 #include "ninfer/request.h"
 #include "runtime/engine/diagnostics.h"
+#include "runtime/prefix_cache/cost.h"
 #include "runtime/prefix_cache/retention.h"
 #include "runtime/prefix_cache/tap_planner.h"
 
@@ -503,6 +505,40 @@ public:
     }
 
     [[nodiscard]] bool enabled() const noexcept { return host_budget_ != 0; }
+    // The scheduler worker owns these samples. Submission threads only collect candidate
+    // boundaries. A queued copy is asynchronous, so timing its host call would overstate
+    // bandwidth. Use the startup transfer probe, then learn prefill from finished prompts.
+    void set_transfer_rates(const DeviceRates& rates) { cost_.set_transfer_rates(rates); }
+
+    // Exclude restores, scoring, media and batches. Short tails include fixed
+    // handoff overhead and are a poor estimate for a full prompt step.
+    template <class Request>
+    void observe_prefill(const Request& r, std::uint32_t rows, std::uint32_t chunk,
+                         std::uint64_t clock) {
+        const auto n = r.prompt_tokens.size();
+        if (enabled() && r.solo_since && clock == r.solo_since && rows == 1 && r.reusable &&
+            !r.reused && !r.branches && !r.scores_prompt && r.media.empty() && n >= chunk) {
+            cost_.observe_prefill(static_cast<std::uint32_t>(n),
+                std::chrono::duration<double>(r.prefill_end - r.prefill_start).count());
+        }
+    }
+
+    [[nodiscard]] bool pays(std::uint32_t at, std::uint32_t from) const {
+        if (!enabled() || at <= from) { return false; }
+        const auto bytes = image_bytes_(at);
+        if (page_rounded(bytes) > host_budget_) { return false; }
+        return cost_.pays(at, from, bytes);
+    }
+
+    void filter_candidates(std::vector<std::uint32_t>& cuts, std::uint32_t reused) const {
+        auto from = reused;
+        std::erase_if(cuts, [&](std::uint32_t cut) {
+            if (!pays(cut, from)) { return true; }
+            from = cut;
+            return false;
+        });
+    }
+
     // A request admitted before a new image arrived can now have a longer match.
     // Looking up or evicting an image cannot improve that match.
     [[nodiscard]] std::uint64_t publication() const noexcept { return publication_; }
@@ -627,7 +663,8 @@ public:
             const auto shared = stable_pages(at) * kPageBytes;
             if (!shared) { continue; }
             const auto extra = page_rounded(image_bytes_(at)) - shared;
-            if (extra > left) { continue; }
+            const auto prior = next == planned.begin() ? from : std::max(from, *(next - 1));
+            if (extra > left || !pays(at, prior)) { continue; }
             left -= extra;
             planned.insert(next, at);
         }
@@ -2019,6 +2056,7 @@ private:
     bool disk_write_           = false; // set with a disk tier
     bool pinning_stopped_   = false;
     std::uint64_t publication_ = 0;
+    prefix_cache::ImageCost cost_;
     std::uint64_t clock_       = 0;
     std::uint64_t demand_      = 0;
     std::string profile_;

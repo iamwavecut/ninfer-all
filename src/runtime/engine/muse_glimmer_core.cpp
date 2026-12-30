@@ -133,7 +133,11 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
         throw std::invalid_argument("--vision: the artifact carries no vision tower");
     }
     const bool rank_profiles = options.tensor_parallel && (options.device_profile == "auto" || options.device_profile == "startup");
-    if (!rank_profiles) { install_device_route_profile_for(options, device, reader.directory()); }
+    DeviceRates cache_rates;
+    if (!rank_profiles) {
+        cache_rates = install_device_route_profile_for(
+            options, device, reader.directory(), CacheProbe::Images);
+    }
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     mg::LoadOptions load{.artifact       = options.artifact_path,
                          .vision         = options.enable_vision,
@@ -172,7 +176,10 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     auto model = mg::load_model(reader, load, device, &options.startup_observer);
     device.synchronize();
     if (rank_profiles || (options.tensor_parallel && options.device_profile == "calibrate")) {
-        install_device_route_profile_for(options, device, reader.directory(), false, model->weight_data());
+        const auto rates = install_device_route_profile_for(
+            options, device, reader.directory(), rank_profiles ? CacheProbe::Images : CacheProbe::None,
+            model->weight_data());
+        if (rank_profiles) { cache_rates = rates; }
     }
     materialize.complete();
     // A round's drafts: the drafter's whole block less its anchor (at most kMaxDrafts) unless
@@ -235,6 +242,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& options, Devi
     }
     StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<MuseGlimmerInstance>(MuseGlimmerInstance{
+        .cache_rates = cache_rates,
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
             model->resources(), {.chat_template_path       = options.chat_template_path,
