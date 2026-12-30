@@ -4,6 +4,7 @@
 #include "devices.h"
 #include "update.h"
 #include "metadata.h"
+#include "launcher.h"
 #include <functional>
 #include <chrono>
 
@@ -26,11 +27,16 @@ struct Palette {
     void apply(bool dark, Appearance system);
 };
 
+int languageIndex(const string& code);
+string translate(const Catalog& catalog, int language, const string& key);
+void showLockError(SDL_Window* window, const fs::path& home, string language, string theme);
+
 struct App {
     SDL_Window* window;
     Catalog catalog;
     DataLock directoryLock;
     State state;
+    LauncherUpdates launcher;
     Server server{directoryLock.input()}, calibrator{directoryLock.input()};
     void calibration();
     Inventory hardware{0,{},"Поиск видеокарт…"},compatible;
@@ -119,7 +125,8 @@ struct App {
     Strings choices;
     uint32_t fileEvent;
     int manualPath = -1;
-    explicit App(SDL_Window* win, fs::path folder, const string& languageOverride = {});
+    explicit App(SDL_Window* win, fs::path folder, const string& languageOverride = {},
+                 DesktopBuild build = DesktopBuild::local());
     ~App();
     const string& interfaceLanguage() const { return state.language == "system" ? locale : state.language; }
     string t(const string&) const;
@@ -205,6 +212,7 @@ struct App {
     void dock();
     void start();
     void manage();
+    void launcherPanel();
     void catalogView();
     void components();
     void connect(const fs::path& dir);

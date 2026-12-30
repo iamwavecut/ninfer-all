@@ -16,6 +16,8 @@
 #    include <windows.h>
 #else
 #    include <arpa/inet.h>
+#    include <fcntl.h>
+#    include <unistd.h>
 #endif
 
 namespace desktop {
@@ -451,7 +453,7 @@ bool Option::repeat() const {
     return names.contains(name);
 }
 
-void atomic_write(const fs::path& file, const string& text) {
+void atomic_write(const fs::path& file, const string& text, bool durable) {
     fs::create_directories(file.parent_path());
     auto temp = file;
     temp += ".tmp";
@@ -462,11 +464,29 @@ void atomic_write(const fs::path& file, const string& text) {
         out.close();
     }
 #ifdef _WIN32
+    if (durable) {
+        auto handle = CreateFileW(temp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                                  OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        require(handle != INVALID_HANDLE_VALUE, "Cannot open update record");
+        bool flushed = FlushFileBuffers(handle);
+        CloseHandle(handle);
+        require(flushed, "Cannot flush update record");
+    }
     require(
         MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH),
         "Cannot save preferences");
 #else
+    auto flush = [](const fs::path& path) {
+        int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        bool ok = fsync(fd) == 0;
+        close(fd);
+        return ok;
+    };
+    if (durable) require(flush(temp), "Cannot flush update record");
     fs::rename(temp, file);
+    // Once rename succeeds, never tell the caller it can discard the selected slot.
+    if (durable) flush(file.parent_path());
 #endif
 }
 
@@ -496,6 +516,7 @@ State::State(fs::path folder) : root(std::move(folder)) {
     close        = doc.value("close", "ask");
     hidden       = doc.value("hidden", false);
     daily        = doc.value("daily", true);
+    autoLauncher = doc.value("auto-launcher", false);
     neutral      = doc.value("neutral", false);
     catalogOrder = doc.value("catalog-order", "recent");
     digests      = doc.value("digests", Args{});
@@ -511,6 +532,7 @@ void State::save() const {
     data["digests"]       = digests;
     if (!replacement.is_null()) data["replacement"] = replacement;
     data["neutral"]       = neutral;
+    data["auto-launcher"] = autoLauncher;
     for (auto& [name, p] : profiles) {
         auto& row = data["profiles"][name];
         row       = {{"model", p.model}, {"args", Json::object()}};

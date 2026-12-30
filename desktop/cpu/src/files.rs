@@ -224,6 +224,7 @@ pub unsafe extern "C" fn desktop_io(
                 Ok(())
             }
             2 => unpack(a, b),
+            7 => crate::launcher::unpack(a, b),
             3 => {
                 let _socket = std::net::TcpListener::bind(a)?;
                 Ok(())

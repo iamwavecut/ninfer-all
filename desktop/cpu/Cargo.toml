@@ -16,6 +16,9 @@ ureq = { version = "=3.6.1", features = ["rustls"] }
 rustls = { version = "0.23", default-features = false }
 zstd = "0.13"
 tar = "0.4"
+ring = "0.17"
+flate2 = "1"
+zip = { version = "=9.8.1", default-features = false, features = ["deflate-flate2"] }
 sevenz-rust2 = { version = "0.20", default-features = false, features = ["util"] }
 
 [profile.release]

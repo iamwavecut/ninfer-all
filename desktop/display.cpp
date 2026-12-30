@@ -158,7 +158,10 @@ bool Display::present(const Scene& scene, float dpi, const std::string& capture)
     if (!SDL_GetWindowSizeInPixels(window, &w, &h) || w <= 0 || h <= 0 ||
         SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED)
         return false;
-    if (gpu) {
+    // A tray start can verify the first frame without attaching a buffer to
+    // an unmapped Wayland surface or presenting a hidden swap chain.
+    const bool hidden = SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN;
+    if (gpu && !hidden) {
         linux_window.width  = w;
         linux_window.height = h;
         cui_set_viewport(ui, w / dpi, h / dpi, dpi);
@@ -199,6 +202,7 @@ bool Display::present(const Scene& scene, float dpi, const std::string& capture)
     if (width != uint32_t(w) || height != uint32_t(h))
         throw std::runtime_error("CPUI surface size mismatch");
     save(capture, pixels, w, h, SDL_PIXELFORMAT_ARGB8888);
+    if (hidden) return true;
 #ifdef __APPLE__
     return cocoa_pixels(SDL_GetPointerProperty(SDL_GetWindowProperties(window),
                                                SDL_PROP_WINDOW_COCOA_WINDOW_POINTER, nullptr),

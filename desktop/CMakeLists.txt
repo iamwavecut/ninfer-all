@@ -27,6 +27,8 @@ FetchContent_Declare(cui GIT_REPOSITORY https://github.com/yappologistic/CUI.git
 FetchContent_Declare(cpui_fonts GIT_REPOSITORY https://github.com/DEEIX-AI/cpui.git
   GIT_TAG 1ae45c625a4f63c00e7c4814a406711393dda7bc SOURCE_SUBDIR assets/fonts)
 FetchContent_MakeAvailable(SDL3 cui cpui_fonts)
+# The portable archive includes the application and its notices, not the CUI SDK.
+set_property(DIRECTORY "${cui_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
 if(WIN32)
   # A GUI program needs a private console group for graceful Ctrl+Break.
   set(process_dir "${sdl3_SOURCE_DIR}/src/process/windows")
@@ -132,7 +134,7 @@ install(FILES "${cui_SOURCE_DIR}/third_party/LICENSE-Unicode.txt" DESTINATION li
 if(TARGET volk)
   install(FILES "${volk_SOURCE_DIR}/LICENSE.md" DESTINATION licenses RENAME volk.txt)
 endif()
-add_library(desktop_core STATIC model.cpp model_limits.cpp process.cpp listener.cpp display.cpp update.cpp metadata.cpp
+add_library(desktop_core STATIC model.cpp model_limits.cpp process.cpp listener.cpp display.cpp update.cpp metadata.cpp launcher.cpp
   ../src/artifact/schema.cpp ../src/artifact/package.cpp ../src/core/weight_view.cpp ../src/core/tensor.cpp ../src/core/dtype.cpp
   launch.cpp ../src/product/launch_config/launch_config.cpp
   ../src/serve/serve_options.cpp ../src/text/banned_scripts.cpp ../src/runtime/engine/public_types.cpp)
@@ -160,7 +162,29 @@ endif()
 add_executable(ninfer-desktop WIN32 main.cpp)
 add_dependencies(ninfer-desktop desktop_notices)
 target_link_libraries(ninfer-desktop PRIVATE desktop_core)
-target_compile_definitions(desktop_core PUBLIC DESKTOP_VERSION="${PROJECT_VERSION}")
+set(DESKTOP_RELEASE "" CACHE STRING "Desktop release version (YYYY-MM-DD.N)")
+set(DESKTOP_UPDATE_KEY "" CACHE STRING "Desktop publisher Ed25519 public key (lowercase hex)")
+if(DESKTOP_RELEASE)
+  if(NOT DESKTOP_RELEASE MATCHES "^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9][.][1-9][0-9]*$")
+    message(FATAL_ERROR "Expected a desktop version YYYY-MM-DD.N without the tag prefix")
+  endif()
+  string(LENGTH "${DESKTOP_RELEASE}" version_length)
+  if(version_length GREATER 19 OR NOT DESKTOP_UPDATE_KEY)
+    message(FATAL_ERROR "Desktop releases require a valid version and DESKTOP_UPDATE_KEY")
+  endif()
+else()
+  set(DESKTOP_RELEASE "${PROJECT_VERSION}")
+endif()
+if(DESKTOP_UPDATE_KEY)
+  string(LENGTH "${DESKTOP_UPDATE_KEY}" key_length)
+  if(NOT key_length EQUAL 64 OR NOT DESKTOP_UPDATE_KEY MATCHES "^[0-9a-f]+$")
+    message(FATAL_ERROR "Expected the publisher's 32-byte Ed25519 public key in lowercase hex")
+  endif()
+  target_compile_definitions(desktop_core PRIVATE DESKTOP_UPDATE_KEY="${DESKTOP_UPDATE_KEY}")
+endif()
+target_compile_definitions(desktop_core PUBLIC DESKTOP_VERSION="${DESKTOP_RELEASE}")
+file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/desktop-version.txt" "${DESKTOP_RELEASE}\n")
+install(FILES "${CMAKE_CURRENT_BINARY_DIR}/desktop-version.txt" DESTINATION licenses)
 install(TARGETS ninfer-desktop RUNTIME DESTINATION .)
 install(FILES ../LICENSE "${cui_SOURCE_DIR}/THIRD_PARTY.md"
   "${cui_SOURCE_DIR}/assets/fonts/LICENSE-Geist.txt" "${cui_SOURCE_DIR}/assets/fonts/LICENSE-Inter.txt"

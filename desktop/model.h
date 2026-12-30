@@ -144,7 +144,7 @@ struct Configuration {
 struct State {
     fs::path root, server;
     string active = "Default", theme = "system", language = "system", close = "ask";
-    bool hidden = false, daily = true, neutral = false;
+    bool hidden = false, daily = true, neutral = false, autoLauncher = false;
     string catalogOrder = "recent";
     Args digests;
     Json replacement;
@@ -167,5 +167,5 @@ string routePath(string path, bool doublePrefix);
 string listener(const Args&, bool stats = false);
 string endpoint(const Args&, bool stats = false);
 fs::path executable(const fs::path&);
-void atomic_write(const fs::path&, const string&);
+void atomic_write(const fs::path&, const string&, bool durable = false);
 } // namespace desktop

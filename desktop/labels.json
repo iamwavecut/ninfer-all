@@ -1,4 +1,94 @@
 {
+  "Закройте другой лаунчер или сервер, который использует эту папку. Проверьте права доступа.": [
+    "Close the other launcher or server using this folder. Check folder permissions.",
+    "Schließen Sie den anderen Launcher oder Server, der diesen Ordner verwendet. Prüfen Sie die Zugriffsrechte.",
+    "Cierra el otro lanzador o servidor que usa esta carpeta. Comprueba los permisos de acceso.",
+    "Fermez l’autre lanceur ou serveur qui utilise ce dossier. Vérifiez les droits d’accès.",
+    "Feche o outro inicializador ou servidor que usa esta pasta. Verifique as permissões de acesso.",
+    "请关闭正在使用此文件夹的其他启动器或服务器，并检查访问权限。",
+    "このフォルダーを使用中の別のランチャーまたはサーバーを終了し、アクセス権を確認してください。"
+  ],
+  "Загрузить обновление": [
+    "Download update",
+    "Update laden",
+    "Descargar actualización",
+    "Télécharger la mise à jour",
+    "Baixar atualização",
+    "下载更新",
+    "更新をダウンロード"
+  ],
+  "Загружать обновления лаунчера автоматически": [
+    "Download launcher updates automatically",
+    "Launcher-Updates automatisch laden",
+    "Descargar automáticamente las actualizaciones del lanzador",
+    "Télécharger automatiquement les mises à jour du lanceur",
+    "Baixar atualizações do inicializador automaticamente",
+    "自动下载启动器更新",
+    "ランチャーの更新を自動でダウンロード"
+  ],
+  "Установка при следующем запуске приложения": [
+    "Installs the next time you open the app",
+    "Installation beim nächsten App-Start",
+    "Se instalará al volver a abrir la aplicación",
+    "Installation au prochain démarrage de l’application",
+    "Instalação ao abrir o aplicativo novamente",
+    "下次启动应用时安装",
+    "次回のアプリ起動時にインストール"
+  ],
+  "Подпись обновления недействительна. Файл отклонён.": [
+    "Invalid update signature. The file was rejected.",
+    "Ungültige Signatur. Die Datei wurde abgelehnt.",
+    "Firma de actualización no válida. Se rechazó el archivo.",
+    "Signature de mise à jour non valide. Fichier refusé.",
+    "Assinatura da atualização inválida. Arquivo rejeitado.",
+    "更新签名无效。已拒绝此文件。",
+    "更新の署名が無効なため、ファイルを拒否しました。"
+  ],
+  "Не удалось подготовить обновление лаунчера. Проверьте папку и место на диске.": [
+    "Could not prepare the launcher update. Check the folder and free space.",
+    "Launcher-Update fehlgeschlagen. Prüfen Sie Ordner und Speicherplatz.",
+    "No se pudo preparar la actualización. Comprueba la carpeta y el espacio disponible.",
+    "Impossible de préparer la mise à jour. Vérifiez le dossier et l’espace disponible.",
+    "Falha ao preparar a atualização. Verifique a pasta e o espaço livre.",
+    "无法准备启动器更新。请检查文件夹和可用空间。",
+    "ランチャーの更新を準備できません。フォルダーと空き容量を確認してください。"
+  ],
+  "Нет подписанного пакета для этой системы": [
+    "No signed package for this system",
+    "Kein signiertes Paket für dieses System",
+    "No hay un paquete firmado para este sistema",
+    "Aucun paquet signé pour ce système",
+    "Nenhum pacote assinado para este sistema",
+    "没有适用于此系统的已签名软件包",
+    "このシステム用の署名済みパッケージはありません"
+  ],
+  "Сбой обновления. Восстановлена предыдущая версия лаунчера.": [
+    "Update failed. Restored the previous launcher version.",
+    "Update fehlgeschlagen. Vorherige Launcher-Version wiederhergestellt.",
+    "Error de actualización. Se restauró la versión anterior del lanzador.",
+    "Échec de la mise à jour. La version précédente du lanceur a été restaurée.",
+    "Falha na atualização. A versão anterior do inicializador foi restaurada.",
+    "更新失败。已恢复之前的启动器版本。",
+    "更新に失敗したため、ランチャーを以前のバージョンに戻しました。"
+  ],
+  "Проверена подпись издателя": [
+    "Publisher signature verified",
+    "Herausgebersignatur geprüft",
+    "Firma del editor verificada",
+    "Signature de l’éditeur vérifiée",
+    "Assinatura do editor verificada",
+    "已验证发布者签名",
+    "発行元の署名を確認済み"
+  ],
+  "Локальная сборка": [
+    "Local build",
+    "Lokaler Build",
+    "Compilación local",
+    "Version locale",
+    "Compilação local",
+    "本地构建",
+    "ローカルビルド"
+  ],
   "Проверьте поддержку параметра в этой версии сервера.": [
     "Check whether this server version supports the setting.",
     "Prüfen Sie, ob diese Serverversion die Einstellung unterstützt.",
