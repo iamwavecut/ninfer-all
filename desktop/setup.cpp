@@ -146,7 +146,7 @@ void App::launchModel() {
     }
     y += 72;
     const auto& info = modelInfo();
-    auto issues      = info.issues(profile);
+    auto issues      = launchIssues();
     if (!issues.empty()) {
         auto& problem = issues.front();
         if (visible(46)) {
@@ -156,7 +156,8 @@ void App::launchModel() {
             const auto color = problem.warning ? p.link : p.warning;
             const auto label = key == "model"
                                    ? issueText(problem)
-                                   : info.name + "   ·   --" + key + "   ·   " + issueText(problem);
+                                   : (problem.fromHelp ? t("Сервер") : info.name) + "   ·   --" +
+                                         key + "   ·   " + issueText(problem);
             if (hover(left, y, span, 43)) scene.box(left, y, span, 43, p.tint, 7);
             scene.icon(left + 15, y + 13, problem.warning ? CUI_ICON_INFO : CUI_ICON_TRIANGLE_ALERT,
                        color, 17);

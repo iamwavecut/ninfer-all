@@ -163,6 +163,10 @@ struct App {
     Profile previewSource;
     Configuration preview;
     const Profile& draftLaunch();
+    ServerHelp serverHelp;
+    void useVersion(string);
+    std::vector<ModelIssue> launchIssues();
+    string helpNote(const ServerHelp&, const Args&) const;
     void checkRestart() const;
     void layers();
     void editLayer(size_t index, float anchor);

@@ -70,6 +70,30 @@ const Profile& App::draftLaunch() {
 
 const ModelInfo& App::modelInfo() { return server.models.current(draftLaunch()); }
 
+void App::useVersion(string value) {
+    version    = std::move(value);
+    serverHelp = version.empty() ? ServerHelp{} : ServerHelp::read(state.server, catalog);
+}
+
+std::vector<ModelIssue> App::launchIssues() {
+    const auto& profile = draftLaunch();
+    auto issues         = modelInfo().issues(profile);
+    for (const auto& key : serverHelp.unlisted(profile.values))
+        issues.push_back(
+            {key, "Проверьте поддержку параметра в этой версии сервера.", 0, true, true});
+    return issues;
+}
+
+string App::helpNote(const ServerHelp& help, const Args& values) const {
+    // Include option names only. A setting can contain a key, a path or a token.
+    auto keys = help.unlisted(values);
+    if (keys.empty()) return {};
+    string result = "\n\n" + t("В справке сервера нет этих настроек") + "\n";
+    for (size_t i = 0; i < keys.size() && i < 3; ++i) result += (i ? "   --" : "--") + keys[i];
+    if (keys.size() > 3) result += "   +" + number(keys.size() - 3);
+    return result;
+}
+
 void App::checkRestart() const {
     if (server.launch.values.contains("config"))
         require(server.launch.resolve(catalog).effective.absolute(catalog) == server.effective,

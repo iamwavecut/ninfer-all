@@ -335,7 +335,8 @@ void App::connect(const fs::path& dir) {
     string original = server.name;
     bool running    = server.active();
     if (running && !confirm(t("Сменить папку сервера?"),
-                            utf8(dir) + "\n" + next + "\n" + original,
+                            utf8(dir) + "\n" + next + "\n" + original +
+                                helpNote(ServerHelp::read(dir, catalog), server.effective.values),
                             t("Остановить, сменить папку и запустить"), true))
         return;
     auto originalDir = state.server;
@@ -345,7 +346,7 @@ void App::connect(const fs::path& dir) {
         changed.server = dir;
         changed.save();
         state   = std::move(changed);
-        version = next;
+        useVersion(next);
         return;
     }
     checkRestart();
@@ -358,7 +359,7 @@ void App::connect(const fs::path& dir) {
         server.start(dir, catalog, restore, original);
         state.server = dir;
         monitor(files, restore, original);
-        version = next;
+        useVersion(next);
     } catch (...) {
         server.stop();
         if (planned) {
@@ -585,7 +586,7 @@ void App::rollback(bool restart) {
     pending->undo();
     pending->retire();
     pending.reset();
-    version = check_server(state.server);
+    useVersion(check_server(state.server));
     if (restart) server.start(state.server, catalog, restartProfile, restartName);
     restartProfile = {};
     toast(t("Восстановлена предыдущая версия"));
@@ -616,7 +617,7 @@ void App::activate(const fs::path& from, const fs::path& to, const Profile& resu
         files->retire();
         throw;
     }
-    version = std::move(next);
+    useVersion(std::move(next));
     toast(t("Папка сервера") + " · " + utf8(to));
 }
 

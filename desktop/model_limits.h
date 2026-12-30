@@ -9,6 +9,7 @@ struct ModelIssue {
     string key, reason;
     uint64_t limit = 0;
     bool warning   = false;
+    bool fromHelp  = false;
 };
 
 struct ModelConflict : std::runtime_error {

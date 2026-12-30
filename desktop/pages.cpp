@@ -443,7 +443,7 @@ string App::issueText(const ModelIssue& issue) const {
 }
 
 void App::options() {
-    modelIssues = modelInfo().issues(draftLaunch());
+    modelIssues = launchIssues();
     auto& args = state.draft.values;
     if (page == 1) {
         if (visible(42)) {
@@ -1059,10 +1059,13 @@ void App::dock() {
                 require(!task.valid(), t("Проверка файлов"));
                 if (auto key = state.draft.missingKey(); !key.empty()) return editor(key);
                 state.draft.validateBundle(catalog, state.root / "models");
-                server.models.check(state.draft.resolve(catalog).effective.absolute(catalog));
+                auto next = state.draft.resolve(catalog).effective.absolute(catalog);
+                server.models.check(next);
+                serverHelp = ServerHelp::read(state.server, catalog);
                 require(!pending, "Waiting for server readiness");
                 if (!confirm("NInfer-all",
-                             t("Активные запросы прервутся.") + "\n" + profileTitle(state.active),
+                             t("Активные запросы прервутся.") + "\n" + profileTitle(state.active) +
+                                 helpNote(serverHelp, next.values),
                              t("Остановить и перезапустить")))
                     return;
                 auto before = server.launch;

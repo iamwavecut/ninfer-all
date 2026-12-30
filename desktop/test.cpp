@@ -1,4 +1,5 @@
 #include "window.h"
+#include "serve/serve_options.h"
 #include "process.h"
 #include "update.h"
 #include <cpp-httplib/httplib.h>
@@ -282,7 +283,7 @@ void exerciseUpdates(App& app, const fs::path& archive, const std::function<void
     auto marker = package / "previous-version";
     require(fs::create_directory(marker), "Cannot mark previous version");
     app.state.server = package;
-    app.version      = check_server(package);
+    app.useVersion(check_server(package));
     app.state.save();
     app.server.start(package, app.catalog, original, "Local 1");
     wait();
@@ -651,6 +652,54 @@ void metadataTests(const fs::path& root, const string& catalog) {
     updates["catalog"]      = entry(body);
     require(!readMetadata(root, get, true).catalog && readMetadata(root).catalog,
             "Invalid graph replaced cache");
+}
+
+string earlierHelp() {
+    // Older releases predate both the KV flags and the startup device profile mode.
+    auto text = ninfer::serve::serve_usage_text("ninfer-serve");
+    for (string field : {"kv-center", "kv-hadamard", "api-key"}) {
+        const auto start = text.find("\n  --" + field + " ");
+        require(start != string::npos, "Missing current flag --" + field);
+        text.erase(start, text.find('\n', start + 1) - start);
+    }
+    text.erase(text.find("startup|off|calibrate"), string("startup|").size());
+    text += "                                See --kv-center in later versions.\n";
+    return text;
+}
+
+void exerciseHelp(const fs::path& dir, const Catalog& catalog) {
+    auto root       = dir / "server help";
+    auto file       = root / "help" / "ninfer-serve.txt";
+    const Args args = {{"device-profile", "startup"}, {"kv-center", "k"}, {"kv-hadamard", "128"},
+                       {"thinking", "off"},           {"port", "8888"},   {"api-key", "test-only"}};
+    require(!ServerHelp::read(root, catalog).recognized, "Invented a help file");
+    auto text = earlierHelp();
+    atomic_write(file, text.substr(0, text.find("\nLOGGING")));
+    require(!ServerHelp::read(root, catalog).recognized, "Partial help used");
+    string crlf;
+    for (auto c : text) {
+        if (c == '\n') crlf += '\r';
+        crlf += c;
+    }
+    atomic_write(file, crlf);
+    auto help = ServerHelp::read(root, catalog);
+    require(help.recognized && help.unlisted(args) ==
+                                   Strings{"api-key", "device-profile", "kv-center", "kv-hadamard"},
+            "Missed a flag or enum difference in packaged help");
+    require(help.unlisted({{"device-profile", "off"}, {"thinking", "off"}}).empty(),
+            "Valid switch or mode flagged");
+    Profile layered;
+    layered.directory = root;
+    atomic_write(root / "model.ini", "model = example.ninfer\ndevice-profile = startup\n");
+    layered.values["config"] = "model.ini";
+    require(help.unlisted(layered.resolve(catalog).effective.values) == Strings{"device-profile"},
+            "Missing inherited warning");
+    layered.values["device-profile"] = "auto";
+    require(help.unlisted(layered.resolve(catalog).effective.values).empty(),
+            "Overridden mode still warned");
+    atomic_write(file, ninfer::serve::serve_usage_text("other-path"));
+    auto updated = ServerHelp::read(root, catalog);
+    require(updated.recognized && updated.unlisted(args).empty(), "Stale packaged help");
 }
 
 void exerciseModelLimits(const fs::path& dir) {
@@ -1438,6 +1487,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     rejects([&] { verify_package(package); });
     fs::copy_file(self, executable(dir));
     require(check_server(dir) == "ninfer-serve fixture (test)", "Version query");
+    exerciseHelp(dir, catalog);
     fs::copy_file(self, dir / ("ninfer-calibrate" + executable(dir).extension().string()));
     Server calibration;
     calibration.calibrate(dir, "2", false);
@@ -1776,7 +1826,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         "Manual path closed the component editor");
                 app.event(esc);
                 app.state   = initial;
-                app.version = version;
+                app.useVersion(version);
                 app.state.save();
                 fs::remove_all(package);
             }
@@ -1983,7 +2033,26 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 require(!hasTarget("model-issue") &&
                             app.state.draft.values.at("draft-tokens") == "5",
                         "Draft width correction");
+                auto savedVersion = app.version;
+                app.state.server  = dir / "old-package";
+                atomic_write(app.state.server / "help" / "ninfer-serve.txt", earlierHelp());
+                app.useVersion("ninfer-serve 2026-12-29.1");
+                app.state.draft.values["device-profile"] = "startup";
+                shot("server-help");
+                auto mismatches = app.launchIssues();
+                require(hasTarget("model-issue") && mismatches.size() == 1 &&
+                            mismatches.front().fromHelp && mismatches.front().warning,
+                        "Missing advisory on a server with older option choices");
+                auto note = app.helpNote(app.serverHelp, {{"api-key", "test-only"}});
+                require(note.find("--api-key") != string::npos &&
+                            note.find("test-only") == string::npos,
+                        "Restart note included a credential");
+                click("model-issue");
+                require(app.page == 4 && app.tab == App::Tab::GPU, "Wrong device mode editor");
                 app.state = std::move(before);
+                app.useVersion(savedVersion);
+                require(app.serverHelp.unlisted({{"device-profile", "startup"}}).empty(),
+                        "Reverted package kept earlier diagnostics");
                 app.theme();
                 app.nav(0);
                 app.render(1280, 864);
