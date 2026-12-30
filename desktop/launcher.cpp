@@ -116,8 +116,13 @@ Json prepare(const DesktopBuild& build, const string& version, const Package& fi
     const auto size     = archive.at("size").get<uint64_t>();
     const auto stage    = job.staging;
     job.total           = size + 194;
-    if (size > 512 * 1024 * 1024 || fs::space(stage).available / 3 <= size)
-        throw TransferError(TransferError::Space, "Not enough space for desktop package");
+    if (size > 512 * 1024 * 1024)
+        throw TransferError(TransferError::Space, "Desktop package too large");
+    uint64_t available = fs::space(stage).available;
+    reserveArchive(available, stage.parent_path(), files.proof.at("digest").get<string>().substr(7),
+                   194);
+    reserveArchive(available, stage.parent_path(), archive.at("digest").get<string>().substr(7),
+                   size);
     auto fetch = [&](const Json& asset, const fs::path& dest) {
         download(asset.at("browser_download_url"), dest, asset.at("digest").get<string>().substr(7),
                  asset.at("size"), job);
@@ -222,6 +227,7 @@ bool LauncherUpdates::automatic(const Json& release) const {
 void LauncherUpdates::start(const Json& release) {
     require(!busy() && queued().empty() && supported(release), "No matching desktop package");
     failure.reset();
+    job.archives.clear();
     job.bytes = job.total = 0;
     job.cancel            = false;
     job.staging           = folder / "incoming";
@@ -256,6 +262,7 @@ bool LauncherUpdates::poll() {
             try {
                 fs::rename(job.staging / "app", slot);
                 save(std::move(next));
+                job.acceptArchives();
             } catch (...) {
                 fs::remove_all(slot, ec);
                 if (replace) fs::rename(prior, slot, ec);

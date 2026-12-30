@@ -115,8 +115,13 @@ void App::backToLibrary() {
 void App::progress() {
     if (!task.valid()) return;
     auto total = job.total.load(), done = job.bytes.load();
-    line(status, total ? amount(done) + " / " + amount(total) : t("Проверка файлов"),
-         t(total ? "Отменить загрузку" : "Отмена"), [this] { job.cancel = true; });
+    auto detail = t("Проверка файлов");
+    if (total) {
+        const auto fraction = std::min(1., double(done) / total);
+        detail              = amount(done) + " / " + amount(total) + "   ·   " +
+                              (done < total ? number(uint64_t(fraction * 100)) + "%" : detail);
+    }
+    line(status, detail, t(total ? "Отменить загрузку" : "Отмена"), [this] { job.cancel = true; });
     if (total && visible(5)) {
         scene.box(left, y, right - left, 4, p.well, 2);
         scene.box(left, y, (right - left) * std::min(1., double(done) / total), 4, p.accent, 2);

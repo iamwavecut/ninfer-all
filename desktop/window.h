@@ -263,6 +263,8 @@ struct App {
         std::optional<TransferError> error;
 
         enum Source { Original, Mirror, Local } source = Original;
+
+        std::vector<Replacement::Move> cached;
     };
     std::optional<Retry> retry;
     void retrieve(Retry batch, string source = {});
