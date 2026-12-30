@@ -37,6 +37,7 @@
 #include "ninfer/request.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/prefix_cache/cost.h"
+#include "runtime/prefix_cache/prefix_tree.h"
 #include "runtime/prefix_cache/retention.h"
 #include "runtime/prefix_cache/tap_planner.h"
 
@@ -589,7 +590,11 @@ public:
         if (held.empty() || prompt.empty()) { return 0; }
         const auto limit = std::min(held.size(), prompt.size() - (whole ? 0U : 1U));
         const auto end = std::mismatch(held.begin(), held.begin() + limit, prompt.begin()).first;
-        auto at = static_cast<std::uint32_t>(end - held.begin());
+        return media_prefix(static_cast<std::uint32_t>(end - held.begin()), old_media, media);
+    }
+
+    static std::uint32_t media_prefix(std::uint32_t at, std::span<const ContextMediaMark> old_media,
+                                      std::span<const ContextMediaMark> media) {
         for (std::size_t i = 0; i < old_media.size() || i < media.size(); ++i) {
             const auto left = i < old_media.size() ? old_media[i].begin : at;
             const auto right = i < media.size() ? media[i].begin : at;
@@ -817,31 +822,49 @@ public:
     [[nodiscard]] std::optional<std::size_t>
     index(std::span<const TokenId> tokens, std::span<const ContextMediaMark> media,
           const ContextImageIdentity& identity = {}) const {
-        for (std::size_t i = 0; i < images_.size(); ++i) {
-            if (std::ranges::equal(images_[i].tokens, tokens) &&
-                std::ranges::equal(images_[i].media, media) &&
+        std::optional<std::size_t> found;
+        tree_.match(images_, tokens, false, [&](std::size_t i, std::uint32_t at) {
+            if (at == tokens.size() && std::ranges::equal(images_[i].media, media) &&
                 identity_of(images_[i].header) == identity) {
-                return i;
+                found = i;
             }
-        }
-        return std::nullopt;
+        });
+        return found;
     }
 
-    // The image that serves the most, by `length(image)`, of those a prompt may resume from: in
-    // host pages, or on disk when the disk tier restores and the budget has room for it. {index, 0}
-    // when none serves.
-    template <class Length>
-    [[nodiscard]] std::pair<std::size_t, std::uint32_t> best(Length&& length) const {
+    // Only complete checkpoints can resume. A longer token match can inform
+    // the next cut even if its recurrent state cannot be rewound there.
+    template <class Accept>
+    [[nodiscard]] std::pair<std::size_t, std::uint32_t> best(
+        std::span<const TokenId> prompt, std::span<const ContextMediaMark> media, bool whole,
+        Accept accept) const {
         std::pair<std::size_t, std::uint32_t> out{0, 0};
-        for (std::size_t i = 0; i < images_.size(); ++i) {
-            if (images_[i].pages.empty() &&
-                (!disk_restore_ || page_rounded(images_[i].bytes) > host_budget_)) {
-                continue;
+        if (prompt.empty()) { return out; }
+        const auto limit = prompt.size() - (whole ? 0U : 1U);
+        tree_.match(images_, prompt.first(limit), false, [&](std::size_t i, std::uint32_t at) {
+            const auto& image = images_[i];
+            if (at <= out.second || !accept(image)) { return; }
+            if (image.pages.empty() && (!disk_restore_ || page_rounded(image.bytes) > host_budget_)) {
+                return;
             }
-            const std::uint32_t served = length(images_[i]);
-            if (served > out.second) { out = {i, served}; }
-        }
+            if (media_prefix(at, image.media, media) == at) { out = {i, at}; }
+        });
         return out;
+    }
+
+    template <class Accept>
+    [[nodiscard]] std::uint32_t matched(std::span<const TokenId> prompt,
+                                        std::span<const ContextMediaMark> media, bool whole,
+                                        std::uint32_t most, Accept accept) const {
+        if (prompt.empty()) { return most; }
+        const auto limit = prompt.size() - (whole ? 0U : 1U);
+        if (most >= limit) { return most; }
+        tree_.match(images_, prompt.first(limit), true, [&](std::size_t i, std::uint32_t at) {
+            if (at > most && accept(images_[i])) {
+                most = std::max(most, media_prefix(at, images_[i].media, media));
+            }
+        });
+        return most;
     }
 
     // Keep an already selected source through the outgoing slot's best-effort saves.
@@ -996,6 +1019,7 @@ public:
             finish_write(image, Clock::now());
             remove_file(image);
             give_back(image);
+            tree_.clear();
             images_.erase(images_.begin() + static_cast<std::ptrdiff_t>(i));
         }
     }
@@ -1698,8 +1722,11 @@ private:
     }
 
     void drop_dead() {
-        std::erase_if(images_,
-                      [](const Image& image) { return image.pages.empty() && image.file.empty(); });
+        if (std::erase_if(images_, [](const Image& image) {
+                return image.pages.empty() && image.file.empty();
+            })) {
+            tree_.clear();
+        }
     }
 
     [[nodiscard]] std::uint64_t record_bytes(const Image& image) const {
@@ -2102,6 +2129,7 @@ private:
     // (record()), and the images.
     std::vector<std::shared_ptr<const std::vector<Page>>> lent_;
     std::vector<Image> images_;
+    mutable prefix_cache::PrefixTree tree_; // Worker only. Edges refer to indices in images_.
     std::unique_ptr<Writer> writer_;
 };
 

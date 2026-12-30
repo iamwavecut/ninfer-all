@@ -156,6 +156,41 @@ void check_disk_files_match(Store& store, const std::filesystem::path& dir) {
     check(store.disk_used() == bytes, "disk accounting matches the files on disk");
 }
 
+void check_prefix_paths() {
+    Store store;
+    configure(store, 20, {}, false);
+    const auto any = [](const auto&) { return true; };
+    const auto add = [&](const std::vector<TokenId>& tokens, std::vector<ContextMediaMark> media) {
+        const auto n = static_cast<std::uint32_t>(tokens.size());
+        check(store.put(tokens, media, PrefixReusePath::PrivateEndpoint, n, own(), save(n, n))
+                  .has_value(), "store a distinct branch");
+    };
+    auto a = prompt(207);
+    auto b = a;
+    b[203] = -1;
+    const auto base = prompt(72);
+    const std::vector<ContextMediaMark> left{{90, 8, 41}}, right{{90, 8, 42}};
+    add(a, left);
+    add(b, left);
+    add(base, {});
+    add(b, right);
+    check(store.best(b, left, false, any).second == 72 &&
+              store.matched(b, left, false, 0, any) == 206,
+          "an exact match up to logits is longer than its resumable image");
+    check(store.best(b, right, true, any).second == b.size(),
+          "a branched read can resume at the end of its matching media path");
+    check(store.best(a, right, true, any).second == 72 &&
+              store.matched(a, right, true, 0, any) == 203,
+          "a media mismatch does not hide a different branch with compatible media");
+    store.drop_if([&](const auto& image) { return image.tokens == b; });
+    check(store.matched(b, right, true, 0, any) == 90 && store.index(base, {}) &&
+              store.best(a, left, true, any).second == a.size(),
+          "compaction removes stale edges and preserves surviving checkpoints");
+    add(b, right);
+    check(store.matched(b, right, true, 0, any) == b.size(),
+          "a new branch can split a surviving path again");
+}
+
 void check_image_cost() {
     ninfer::runtime::prefix_cache::ImageCost price;
     constexpr auto bytes = 120000000U;
@@ -543,8 +578,8 @@ void check_refused_copies(const std::filesystem::path& root) {
         (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
         check(refused_load(store, a) && store.index(a, {}) && loads(store, a, 100, 1),
               "with a disk tier the image of a refused load reads back from its file");
-        const auto best = [&] { return store.best([](const auto&) { return 1U; }).second; };
-        check(best() == 1 && refused_load(store, a) && store.index(a, {}) &&
+        const auto best = [&] { return store.best(a, {}, true, [](const auto&) { return true; }).second; };
+        check(best() == a.size() && refused_load(store, a) && store.index(a, {}) &&
                   store.host_budget() == 0 && best() == 0 && store.copies_refused() == 2,
               "an image on disk that the smaller budget has no room for serves no prompt");
     }
@@ -632,9 +667,7 @@ void check_disk_tier(const std::filesystem::path& root) {
         check(store.host_used() <= 8 * kPage && store.host_pinned() <= 8 * kPage,
               "the evictions stay within the host budget");
         check(store.images().size() == 3, "a spilled image stays in the store");
-        const auto [served, length] = store.best([&](const Store::Image& image) {
-            return image.tokens == a ? 100U : 0U;
-        });
+        const auto [served, length] = store.best(a, {}, true, [](const auto&) { return true; });
         check(length == 0, "without restore a prompt does not resume from the disk tier");
         check(loads(store, a, 100, 1), "a spilled image reads back from its file");
         check(store.host_used() <= 8 * kPage, "reading it back stays within the budget");
@@ -660,9 +693,7 @@ void check_disk_tier(const std::filesystem::path& root) {
         Store store;
         configure(store, 8, dir, true);
         check(store.images().size() == on_disk(dir), "the scan indexes every file");
-        const auto [served, length] = store.best([&](const Store::Image& image) {
-            return image.tokens == a ? 100U : 0U;
-        });
+        const auto [served, length] = store.best(a, {}, true, [](const auto&) { return true; });
         check(length == 100, "with restore a prompt resumes from the disk tier");
         check(loads(store, a, 100, 1), "the scanned image reads back");
     }
@@ -1778,6 +1809,7 @@ int main() {
     try {
         check_message_checkpoint();
         check_steps();
+        check_prefix_paths();
         check_image_cost();
         check_departures();
         check_host_budget();

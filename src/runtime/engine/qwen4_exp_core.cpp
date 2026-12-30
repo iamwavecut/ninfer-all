@@ -2068,12 +2068,11 @@ struct Qwen4ExpCore::Impl {
                 (drafting && !instance.executor->can_draft(s))) { continue; }
             most = std::max(most, departure(held.fed, held.media, r));
         }
-        for (const auto& image : store.images()) {
-            if (image.header.lora != r.lora_key || image.header.loop_cd_off != r.loop_cd_off ||
-                (drafting && !image.header.drafter_follows)) { continue; }
-            most = std::max(most, departure(image.tokens, image.media, r));
-        }
-        return most;
+        return store.matched(r.prompt_tokens, r.media, r.branches != nullptr, most,
+                             [&](const Store::Image& image) {
+            return image.header.lora == r.lora_key && image.header.loop_cd_off == r.loop_cd_off &&
+                   (!drafting || image.header.drafter_follows);
+        });
     }
 
     // The state before r.departs, kept for the next request of the
@@ -2190,14 +2189,11 @@ struct Qwen4ExpCore::Impl {
     // request takes only a state its MTP block followed.
     [[nodiscard]] std::pair<std::size_t, std::uint32_t>
     find_stored(const Request& prompt, bool drafting, bool whole) const {
-        return store.best([&](const Store::Image& image) -> std::uint32_t {
-            if (image.header.lora != prompt.lora_key) { return std::uint32_t(0); }
-            // An explicit session save also puts the live endpoint in the store. Only
-            // prefill checkpoints can serve a new request on the fixed grid.
-            if (stable_chunk && image.path == PrefixReusePath::PrivateEndpoint) { return 0; }
-            if (drafting && !image.header.drafter_follows) { return 0; }
-            if (image.header.loop_cd_off != prompt.loop_cd_off) { return 0; }
-            return prefix_reuse(image.tokens, image.media, prompt, whole);
+        return store.best(prompt.prompt_tokens, prompt.media, whole, [&](const Store::Image& image) {
+            return image.header.lora == prompt.lora_key &&
+                   image.header.loop_cd_off == prompt.loop_cd_off &&
+                   (!drafting || image.header.drafter_follows) &&
+                   (!stable_chunk || image.path != PrefixReusePath::PrivateEndpoint);
         });
     }
 
