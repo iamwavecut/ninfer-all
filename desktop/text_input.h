@@ -51,6 +51,7 @@ public:
     void replace(const std::string& value);
     bool key(const SDL_KeyboardEvent& event, bool readOnly = false);
     void selectAll();
+    void selectBytes(size_t begin, size_t end);
     float drawLabel(Scene& scene, const Palette& palette, const Display* display, float x, float y,
                     float width, bool active);
     void press(float x, int clicks, bool extend);

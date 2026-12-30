@@ -173,8 +173,8 @@ string App::failureText(const std::exception& error) const {
         const bool numeric = option.numeric() != Option::Numeric::Text;
         auto message =
             t(numeric ? "Проверьте число и допустимые пределы." : "Проверьте значение параметра.");
-        message += "\n" + option.titles.at(language) + "\n" + option.hint.at(language) + "\n\n--" +
-                   option.name;
+        const auto hint = issue->reason ? t(issue->reason) : option.hint.at(language);
+        message += "\n" + option.titles.at(language) + "\n" + hint + "\n\n--" + option.name;
         if (numeric) {
             // List the modes separately so they do not get split from their file syntax.
             auto limits = option.numericLimits(

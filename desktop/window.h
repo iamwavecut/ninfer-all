@@ -297,6 +297,7 @@ struct App {
     string optionLimits(const Option&, const RegionalFormats&, const Strings& buttons = {},
                         bool syntax = false);
     void dialog(const Display* display);
+    void samplerFields(float x, float y, float width);
     void nav(int next);
     void setup(const Display* display);
     void launchModel();

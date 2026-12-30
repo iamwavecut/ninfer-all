@@ -6469,5 +6469,59 @@
     "Número",
     "数值",
     "数値"
+  ],
+  "Поля через запятую": [
+    "Comma-separated fields",
+    "Felder mit Komma trennen",
+    "Campos separados por comas",
+    "Champs séparés par des virgules",
+    "Campos separados por vírgulas",
+    "用逗号分隔字段",
+    "項目はコンマ区切り"
+  ],
+  "Укажите целые числа от 1 через запятую, например 16,24.": [
+    "Enter whole numbers starting at 1, separated by commas, e.g. 16,24.",
+    "Ganze Zahlen ab 1 mit Kommas trennen, z. B. 16,24.",
+    "Escribe enteros a partir de 1 separados por comas, por ejemplo 16,24.",
+    "Saisissez des entiers à partir de 1 séparés par des virgules, par exemple 16,24.",
+    "Digite números inteiros a partir de 1 separados por vírgulas, por exemplo 16,24.",
+    "请输入从 1 开始的正整数，用逗号分隔，例如 16,24。",
+    "1 以上の整数をコンマで区切って入力します。例 16,24。"
+  ],
+  "Разделите доли запятыми, например 2,1. Для дробей используйте точку. Ноль допустим только в начале списка для DeepSeek-V4.1.": [
+    "Separate shares with commas, e.g. 2,1. Use a decimal point. Only the first share for DeepSeek-V4.1 can be zero.",
+    "Anteile mit Kommas trennen, z. B. 2,1. Dezimalpunkt verwenden. Nur bei DeepSeek-V4.1 darf der erste Anteil null sein.",
+    "Separa las partes con comas, por ejemplo 2,1. Usa el punto decimal. Solo la primera parte en DeepSeek-V4.1 puede ser cero.",
+    "Séparez les parts par des virgules, par exemple 2,1. Utilisez le point décimal. Seule la première part de DeepSeek-V4.1 peut être nulle.",
+    "Separe as partes por vírgulas, por exemplo 2,1. Use o ponto decimal. Só a primeira parte do DeepSeek-V4.1 pode ser zero.",
+    "用逗号分隔各份额，例如 2,1。小数用点表示。仅 DeepSeek-V4.1 的第一项可以为零。",
+    "比率はコンマで区切り、小数点にはピリオドを使います。例 2,1。ゼロにできるのは DeepSeek-V4.1 の先頭の値だけです。"
+  ],
+  "Укажите целые числа от 0 до 15 через запятую, например 4,2,0.": [
+    "Enter whole numbers from 0 to 15, separated by commas, e.g. 4,2,0.",
+    "Ganze Zahlen von 0 bis 15 mit Kommas trennen, z. B. 4,2,0.",
+    "Escribe enteros de 0 a 15 separados por comas, por ejemplo 4,2,0.",
+    "Saisissez des entiers de 0 à 15 séparés par des virgules, par exemple 4,2,0.",
+    "Digite números inteiros de 0 a 15 separados por vírgulas, por exemplo 4,2,0.",
+    "请输入 0 到 15 之间的整数，用逗号分隔，例如 4,2,0。",
+    "0 から 15 までの整数をコンマで区切って入力します。例 4,2,0。"
+  ],
+  "Проверьте имена и пределы полей. Используйте точку для дробей и запятые между полями.": [
+    "Check the field names and ranges. Use a decimal point and separate fields with commas.",
+    "Feldnamen und Wertebereiche prüfen. Dezimalpunkt verwenden und Felder mit Kommas trennen.",
+    "Revisa los nombres y los límites. Usa el punto decimal y separa los campos con comas.",
+    "Vérifiez les noms et les limites. Utilisez le point décimal et séparez les champs par des virgules.",
+    "Confira os nomes e os limites. Use o ponto decimal e separe os campos por vírgulas.",
+    "请检查字段名和取值范围。小数用点表示，字段之间用逗号分隔。",
+    "項目名と範囲を確認してください。小数点にはピリオド、項目の区切りにはコンマを使います。"
+  ],
+  "Применить последним": [
+    "Apply last",
+    "Zuletzt anwenden",
+    "Aplicar al final",
+    "Appliquer en dernier",
+    "Aplicar por último",
+    "最后应用",
+    "最後に適用"
   ]
 }

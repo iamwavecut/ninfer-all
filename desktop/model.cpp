@@ -573,9 +573,14 @@ void Profile::validateBundle(const Catalog& c, const fs::path& dir) const {
 }
 
 bool Option::repeat() const {
-    static const std::set<string> names = {
-        "config", "lora",         "lora-scaled", "control-vector", "control-vector-scaled",
-        "graft",  "banned-script"};
+    static const std::set<string> names = {"config",
+                                           "lora",
+                                           "lora-scaled",
+                                           "control-vector",
+                                           "control-vector-scaled",
+                                           "graft",
+                                           "banned-script",
+                                           "post-thinking-sampler"};
     return names.contains(name);
 }
 
@@ -997,6 +1002,7 @@ void validate(const Profile& p, const Option& o, const string& val) {
         return;
     }
     if (val.empty() || val.find('\0') != string::npos) throw OptionError(o);
+    if (const auto* error = o.compoundError(val)) throw OptionError(o, {}, error);
     if (o.binary() || o.kind == "flag") {
         if (val != "on" && (val != "off" || o.kind == "flag")) throw OptionError(o);
     } else if (o.fixedChoices()) {

@@ -265,10 +265,11 @@ string RegionalFormats::display(const Option& option, string value, bool editing
 string RegionalFormats::argument(const Option& option, const string& value) const {
     // Commas separate entries even in a decimal-comma locale. Accept spaces
     // around separators, but never join two digits or trim a path or text.
-    if (option.kind == "A,B,..." || option.name == "copies") {
+    if (option.kind == "A,B,..." || option.name == "copies" ||
+        option.name == "post-thinking-sampler") {
         string result;
         for (size_t start = 0;;) {
-            const auto last  = value.find_first_of(",;", start);
+            const auto last  = value.find_first_of(",;\n", start);
             auto piece       = value.substr(start, last - start);
             const auto first = piece.find_first_not_of(" \t");
             if (first != string::npos)

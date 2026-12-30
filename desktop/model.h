@@ -87,6 +87,7 @@ struct Option {
 
     bool identifier() const { return name == "port" || name == "stats-port" || name == "device"; }
     bool repeat() const;
+    const char* compoundError(const string& value) const;
     bool equivalent(const string& a, const string& b) const;
 };
 
@@ -95,9 +96,12 @@ struct Option {
 struct OptionError : std::runtime_error {
     string key;
     NumericBounds bounds;
+    const char* reason;
 
-    explicit OptionError(const Option& option, NumericBounds bounds = {})
-        : std::runtime_error("--" + option.name), key(option.name), bounds(bounds) {}
+    explicit OptionError(const Option& option, NumericBounds bounds = {},
+                         const char* reason = nullptr)
+        : std::runtime_error("--" + option.name), key(option.name), bounds(bounds), reason(reason) {
+    }
 };
 
 struct ModelLinks {
