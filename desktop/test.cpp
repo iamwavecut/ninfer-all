@@ -3526,6 +3526,71 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             app.state.draft = p;
             app.nav(2);
             shot("recent");
+            {
+                const auto previous = app.state.language;
+                const auto decimal  = app.formats.decimal;
+                app.formats.decimal = ",";
+                for (string lang : {"ru", "en", "de", "fr", "es", "pt", "zh", "ja"}) {
+                    app.state.language = lang;
+                    app.theme();
+                    auto name = [&](const string& id) {
+                        return app.modelTitle(app.catalog.item(id));
+                    };
+                    const auto mouse       = app.t("управление мышью");
+                    const auto recommended = app.t("рекомендуем");
+                    const auto format      = name("hy41-flash-orbitquant-stq-2.4bit");
+                    require(format.starts_with("Hy4.1-flash OrbitQuant STQ") &&
+                                format.find("2,4 " + app.t("бит")) != string::npos &&
+                                format.ends_with(app.t("Драфтер") + " DFly2.1"),
+                            "Wrong variant name or decimal separator");
+                    require(name("qwen38-27b-dspine") == "DSpine" &&
+                                name("looped-qwen38-27b") == "v3.1.2" &&
+                                name("looped-deepseek-v41-flash-1214-titus") == "Jason Titus" &&
+                                name("hy41-flash-engram") == "Engram" &&
+                                name("edge0-ngram-fp8") == "FP8 (" + recommended + ")",
+                            "Lost component identity or recommendation");
+                    require(name("nemochonk-flash-uncensored")
+                                    .ends_with("(" + app.t("в разработке") + ")") &&
+                                name("qwen38-27b").find(app.t("официальная версия")) !=
+                                    string::npos &&
+                                name("dexter-1-int8").ends_with(mouse + " (" + recommended + ")"),
+                            "Untranslated catalog qualifier");
+                    auto external = app.catalog.item("dexter-1-int8");
+                    external[9]   = "Example 3.2, custom build";
+                    require(app.modelTitle(external) == external[9].get<string>(),
+                            "Changed an unknown model name");
+                    for (auto& row : app.catalog.models)
+                        require(!app.modelTitle(row).empty(), "Empty catalog title");
+                    auto file = [&](const string& id) {
+                        return app.fileTitle(app.catalog.item(id));
+                    };
+                    require(
+                        file("hy41-flash-engram").ends_with("Engram · Hy4.1-flash") &&
+                            file("deepseek-v41-flash-engram")
+                                .ends_with("Engram · DeepSeek-V4.1-Flash") &&
+                            file("deepseek-v41-flash-1214-engram")
+                                .ends_with("Engram · DeepSeek-V4.1-Flash-1214") &&
+                            file("looped-flash-next") ==
+                                app.t("Адаптер Loop") + " · Qwen3.8-Flash-Next" &&
+                            file("qwen38-27b-dspine").starts_with(app.t("Драфтер") + " · DSpine") &&
+                            file("hy41-flash-engram-orbitquant").ends_with("2,4 " + app.t("бит")),
+                        "Ambiguous component outside a model card");
+                    for (const auto& text :
+                         {string("mouse control"), string("УПРАВЛЕНИЕ МЫШЬЮ"), mouse}) {
+                        app.query = text;
+                        app.render(1020, 660);
+                        require(hasTarget("details-dexter-1-int8") &&
+                                    hasTarget("details-dexter-1-bf16"),
+                                "Cannot search for a catalog title in " + lang);
+                    }
+                    if (lang == "ru" || lang == "ja") shot("catalog-search-" + lang);
+                }
+                app.query.clear();
+                app.state.language  = previous;
+                app.formats.decimal = decimal;
+                app.theme();
+                app.render(1280, 864);
+            }
             click("catalog-order");
             key(SDLK_DOWN);
             key(SDLK_DOWN);
@@ -5099,16 +5164,31 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     std::promise<fs::path> result;
                     app.job.staging.clear();
                     app.task       = result.get_future();
-                    app.status     = {{}, modelTitle(app.catalog.item("qwen38-27b-iq3_s"))};
+                    app.status     = {.artifact = app.catalog.item("dexter-1-int8")};
                     app.job.total  = uint64_t(15) << 30;
                     app.job.bytes  = uint64_t(9) << 30;
                     app.job.cancel = false;
                     shot("resume");
+                    app.status = {.artifact = app.catalog.item("deepseek-v41-flash-1214-engram")};
+                    shot("component-progress");
+                    require(std::find(app.scene.strings.begin(), app.scene.strings.end(),
+                                      app.t("Таблица n-грамм") +
+                                          " · Engram · DeepSeek-V4.1-Flash-1214") !=
+                                app.scene.strings.end(),
+                            "Missing table owner during transfer");
+                    app.status = {.artifact = app.catalog.item("dexter-1-int8")};
                     for (auto lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
                         app.state.language = lang;
                         app.theme();
                         auto checkStep = [&](const char* label) {
                             app.render(1020, 660);
+                            require(std::any_of(app.scene.strings.begin(), app.scene.strings.end(),
+                                                [&](const auto& text) {
+                                                    return text.starts_with("Dexter-1 0.8B INT8") &&
+                                                           text.find(app.t("управление мышью")) !=
+                                                               string::npos;
+                                                }),
+                                    "Language switch kept previous catalog text in file progress");
                             auto prefix = app.t(label) + "   ·   " + app.formats.percent(60);
                             for (const auto& item : app.scene.items) {
                                 if (!item.text || !string(item.text).starts_with(prefix)) continue;

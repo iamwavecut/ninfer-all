@@ -12,12 +12,12 @@ string summary(const App& app, const Profile& profile) {
     for (auto& part : profile.bindings(app.catalog, app.state.root / "models")) {
         if (part.option == "draft-model")
             add(part.key.empty() ? get(profile.values, "spec", app.t("Драфтер"))
-                                 : modelTitle(app.catalog.item(part.key)));
+                                 : app.modelTitle(app.catalog.item(part.key)));
         else if (part.option == "loop-adapter")
             add("Loop");
         else if (part.option == "ngram-table")
             add(part.key.empty() ? app.t("Таблица n-грамм")
-                                 : modelTitle(app.catalog.item(part.key)));
+                                 : app.modelTitle(app.catalog.item(part.key)));
         else if (part.option.starts_with("lora"))
             add("LoRA");
         else
