@@ -1260,10 +1260,11 @@ struct SequenceCore<Instance>::Impl {
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                         const std::vector<MediaMark>& media, const ContextImageIdentity& identity) {
         auto& executor   = *instance.executor;
+        store.trim(lineages[s], instance.executor->take_image_floor(s));
         const auto bytes = store.load(
             tokens, media, lineages[s],
             [&](const typename Instance::Image& header, std::span<std::byte* const> pages,
-                std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); },
+                std::size_t page_bytes, std::size_t first) { executor.load_image(s, header, pages, page_bytes, first); },
             identity);
         if (!bytes) { return false; }
         std::lock_guard lock(stats_mutex);

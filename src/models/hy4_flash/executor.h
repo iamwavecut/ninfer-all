@@ -243,7 +243,7 @@ public:
     [[nodiscard]] std::uint64_t image_stable_bytes(std::uint32_t position) const;
     std::uint32_t take_image_floor(std::uint32_t sequence);
     void load_image(std::uint32_t sequence, const SequenceImage& image,
-                    std::span<std::byte* const> pages, std::size_t page_bytes);
+                    std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page = 0);
 
     [[nodiscard]] cudaStream_t head_stream() const noexcept;
 

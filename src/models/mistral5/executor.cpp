@@ -4532,10 +4532,10 @@ Snapshot Executor::save_image(std::uint32_t slot, const Snapshot* at,
 }
 
 void Executor::load_image(std::uint32_t slot, const Snapshot& at, std::span<std::byte* const> pages,
-                          std::size_t page_bytes) {
+                          std::size_t page_bytes, std::size_t first_page) {
     (*impl_)([&](auto& p) {
         p.back_sequence(slot, at.position);
-        copy_image(p, slot, at.position, false, pages, page_bytes, true);
+        copy_image(p, slot, at.position, false, pages, page_bytes, true, first_page);
         p.finish_load(slot, at);
     });
 }

@@ -955,10 +955,10 @@ public:
         return bytes - shared_bytes;
     }
 
-    // Copies the image of `tokens` and `media` back through `load(header, pages, page_bytes)`,
+    // Copies the image of `tokens` and `media` back through `load(header, pages, page_bytes, first)`,
     // reading it from its file first when it is only on disk; the sequence of `lineage`, which it
-    // is loaded into, holds its stable pages then. Returns its bytes, or nothing when the store no
-    // longer holds it. When the driver refuses the copy (HostCopyRefused), the image leaves the
+    // is loaded into, holds its stable pages then. Returns the bytes past that shared part, or
+    // nothing when the store no longer holds it. When the driver refuses the copy (HostCopyRefused), the image leaves the
     // host pages (for its file, with a disk tier), the sequence holds nothing of use and the
     // request error says to try again.
     template <class Load>
@@ -979,10 +979,16 @@ public:
         }
         Image& image     = images_[*at];
         const auto pages = addresses(image);
+        // The executor clipped the lineage to its lowest position since the last save.
+        // Only identical, still-owned pages prove byte identity. A disk reload, a reused
+        // allocation or a matching token path alone cannot establish residency.
+        const auto limit = std::min(lineage.pages.size(), stable_pages(image.header.position));
+        std::size_t first = 0;
+        while (first < limit && lineage.pages[first].lock() == image.pages[first]) { ++first; }
         lineage = {};
         try {
             load(static_cast<const Header&>(image.header), std::span<std::byte* const>(pages),
-                 kPageBytes);
+                 kPageBytes, first);
         } catch (const HostCopyRefused& refused) {
             if (sync_) { sync_(); }
             evict({*at});
@@ -1007,7 +1013,7 @@ public:
         lineage.votes.push_back(branch(image.anchor));
         image.reuse.restored(demand_, turnover(image));
         image.last_used = ++clock_;
-        return image.bytes;
+        return image.bytes - first * kPageBytes;
     }
 
     // Drops the images `drop(image)` names, and their files where the tier is written.

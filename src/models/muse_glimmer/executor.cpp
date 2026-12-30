@@ -3202,12 +3202,12 @@ struct Executor::Impl {
     }
 
     void load_image(std::uint32_t sequence, const SequenceImage& image,
-                    std::span<std::byte* const> pages, std::size_t page_bytes) {
+                    std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page) {
         if (image.position > options.max_context) {
             throw std::invalid_argument("muse_glimmer load_image: invalid image");
         }
         back(sequence, image.position);
-        copy_image(sequence, image.position, pages, page_bytes, false, false);
+        copy_image(sequence, image.position, pages, page_bytes, false, false, first_page);
         positions.at(sequence) = image.position;
         lora_keys.at(sequence) = image.lora;
         image_floors.loaded(sequence);
@@ -3423,16 +3423,16 @@ std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
 }
 
 void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
-                          std::span<std::byte* const> pages, std::size_t page_bytes) {
+                          std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page) {
     if (!team_) {
-        impl_->load_image(sequence, image, pages, page_bytes);
+        impl_->load_image(sequence, image, pages, page_bytes, first_page);
         return;
     }
     if (image.position > impl_->options.max_context) {
         throw std::invalid_argument("muse_glimmer load_image: invalid image");
     }
     each_rank([&](Impl& impl) { impl.back(sequence, image.position); }, false);
-    copy_team_image(sequence, image.position, pages, page_bytes, false, false, 0);
+    copy_team_image(sequence, image.position, pages, page_bytes, false, false, first_page);
     each_rank(
         [&](Impl& impl) {
             impl.positions.at(sequence) = image.position;

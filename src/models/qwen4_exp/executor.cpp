@@ -14792,6 +14792,7 @@ struct Executor::Impl {
             const auto held = static_cast<std::size_t>(
                 std::min<std::uint64_t>(region.bytes, begin > at ? begin - at : 0));
             at += held;
+            skipped += held;
             if (held == region.bytes) { return; }
             RankBinding bind(device, region.rank);
             const cudaStream_t stream = ranks[region.rank].stream;
@@ -14840,7 +14841,7 @@ struct Executor::Impl {
     }
 
     std::uint64_t load_image(std::uint32_t s, const SequenceImage& image,
-                    std::span<std::byte* const> pages, std::size_t page_bytes) {
+                    std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page) {
         SequenceState& sequence = sequences.at(s);
         if (image.position > options.max_context) {
             throw std::invalid_argument("qwen4_exp image: the image does not fit the sequence");
@@ -14855,7 +14856,9 @@ struct Executor::Impl {
         ensure_reach(s, image.position);
         const auto copied = copy_image(
             image_regions(sequence, nullptr, image.position, image_blocks(image.position), shared),
-            pages, page_bytes, false);
+            // The page table just replaced the previous mapping. Its resident blocks
+            // are already omitted by image_regions. Only fixed mappings keep the old bytes.
+            pages, page_bytes, false, kv_pages.enabled() ? 0 : first_page);
         image.prefix = kv_pages.capture(s, immutable_kv(image.position) / kPagedKVPageSize);
         forget_streamed_kv(sequence);
         sequence.position    = image.position;
@@ -15188,10 +15191,10 @@ bool Executor::can_restore_image(std::uint32_t sequence, const SequenceImage& im
 }
 
 std::uint64_t Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
-                          std::span<std::byte* const> pages, std::size_t page_bytes) {
+                          std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page) {
     lora_keys_.at(sequence) = image.lora;
     impl_->settle_mtp();
-    return impl_->load_image(sequence, image, pages, page_bytes);
+    return impl_->load_image(sequence, image, pages, page_bytes, first_page);
 }
 
 MediaRound Executor::set_media(std::uint32_t sequence, std::span<const MediaItem> items,
