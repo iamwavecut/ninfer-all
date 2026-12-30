@@ -80,7 +80,7 @@ ALT_EXTRA_FLAGS = os.environ.get("AB_ALT_EXTRA_FLAGS", ALT_CACHE_FLAG).split()
 CATALOG_ONLY_FLAGS = {
     ORIGINAL_CACHE_FLAG, "--device-state-slots", "--host-state-slots", "--host-kv-mib",
     "--max-private-continuations", "--max-shared-prefixes", "--max-long-anchors-per-continuation",
-    "--long-anchor-spacing", "--auto-long-anchors", "--auto-prefix-grid", "--context-cache-policy",
+    "--long-anchor-spacing", "--auto-prefix-grid", "--context-cache-policy",
     "--release-diverged-checkpoints", "--thorough-admission-search", "--recency-eviction",
     "--disk-kv-path", "--disk-kv-gib", "--disk-kv-restore", "--no-disk-kv-write",
     "--disk-kv-directstorage",

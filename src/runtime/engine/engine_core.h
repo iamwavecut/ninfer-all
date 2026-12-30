@@ -108,7 +108,6 @@ public:
         : instance_(instance), device_(device), max_context_(options.max_context),
           structured_output_(options.structured_output), max_concurrency_(options.max_concurrency),
           thorough_admission_search_(options.context_cache.thorough_admission_search),
-          branch_anchors_(options.context_cache.enabled && options.context_cache.branch_anchors),
           endpoint_anchors_(options.context_cache.enabled && options.context_cache.endpoint_anchors),
           recover_invariant_failures_(options.recover_invariant_failures),
           kv_lease_growth_(options.context_cache.kv_lease_growth.value_or(false)),
@@ -2887,9 +2886,12 @@ private:
             std::array<std::uint32_t, 2> anchors{};
             std::size_t anchor_count = 0;
             if constexpr (kLegacyContextCache) {
-                if (branch_anchors_) {
+                if (context_cache_enabled_) {
                     if (const std::optional<std::uint32_t> anchor =
-                            resources_.branch_anchor_frontier(*instance_.program, request->prompt)) {
+                            resources_.branch_anchor_frontier(
+                                *instance_.program, request->prompt,
+                                static_cast<std::uint32_t>(request->prompt.token_ids().size()),
+                                prefill_chunk_)) {
                         anchors[anchor_count++] = *anchor;
                     }
                 }
@@ -4104,7 +4106,6 @@ private:
     const bool structured_output_;
     const std::uint32_t max_concurrency_;
     const bool thorough_admission_search_;
-    const bool branch_anchors_;
     const bool endpoint_anchors_;
     const bool recover_invariant_failures_;
     const bool kv_lease_growth_;

@@ -22,7 +22,7 @@ BF16, INT8-G64, FP8-E4M3FN-row256, NVFP4-G16 and K8V4 caches, with no draft, MTP
 The mode also runs over pipeline stages and tensor parallelism (`--devices` with more than one
 entry), where `ninfer-serve` selects it only when `--use-alt-prefix-caching` is named. Its state
 images are sharded over the ranks like the live state, and its copies run on every rank's stream.
-The checkpoint catalog's own policies are rejected with it (`--auto-long-anchors`,
+The checkpoint catalog's own policies are rejected with it (
 `--auto-prefix-grid`, `--context-cache-policy`, `--release-diverged-checkpoints`,
 `--thorough-admission-search`, `--recency-eviction`, `--value-aware-demote`, the disk tier). Host
 restores and snapshot copies take the rank-stream form of the KV and StateImage copy routines, and a

@@ -2165,19 +2165,25 @@ void resolve_host_cache_budget(ContextCacheOptions& cache, std::uint32_t private
                                std::uint32_t shared_capacity, std::uint32_t capacity,
                                std::uint64_t state_image_bytes, std::uint64_t host_kv_group_bytes) {
     const std::uint64_t budget     = *cache.host_cache_budget_bytes;
-    const std::uint64_t configured = cache.max_long_anchors_per_continuation.value_or(0);
+    const auto configured = cache.max_long_anchors_per_continuation.value_or(
+        ContextCacheOptions::kDefaultLongAnchors);
     // The budget is the ceiling for the whole retention tier, so it decides the anchor count only
     // within the inventory it must already hold: every private owner keeps its endpoint, its
     // rewrite checkpoint and up to A long anchors.
     const auto mandatory_images = [&](std::uint64_t anchors) {
         return (2ULL + anchors) * private_capacity + shared_capacity;
     };
-    // Only automatic anchoring creates anchors beyond what clients mark, so only it can use more,
-    // and an anchor count set to zero stays disabled.
-    const std::uint64_t base_anchors = configured;
-    std::uint64_t anchors            = configured;
+    // Zero capacity disables private anchors even when the budget has room.
+    std::uint64_t base_anchors = configured;
+    if (!cache.max_long_anchors_per_continuation && state_image_bytes && private_capacity) {
+        const auto slots = budget / 2 / state_image_bytes;
+        const auto required = mandatory_images(0);
+        const auto available = slots > required ? (slots - required) / private_capacity : 0U;
+        base_anchors = std::min<std::uint64_t>(configured, available);
+    }
+    std::uint64_t anchors = base_anchors;
     const std::uint64_t base_images  = mandatory_images(base_anchors);
-    if (cache.automatic_long_anchors && configured != 0 && state_image_bytes != 0 &&
+    if (configured != 0 && state_image_bytes != 0 &&
         host_kv_group_bytes != 0 && base_images * state_image_bytes <= budget / 2) {
         // One further anchor costs one StateImage per private owner. It pays for itself only while
         // the gap it covers is worth more Main KV than the image costs, so the number of anchors
@@ -2216,6 +2222,10 @@ void resolve_host_cache_budget(ContextCacheOptions& cache, std::uint32_t private
             std::to_string(shared_capacity) + ", anchors " + std::to_string(anchors) +
             "); reduce --max-private-continuations / --max-long-anchors-per-continuation or "
             "raise --host-cache-mib");
+    }
+    if (!anchors) {
+        cache.endpoint_anchors = false;
+        cache.progress_anchor_tokens = 0;
     }
     cache.max_long_anchors_per_continuation = static_cast<std::uint32_t>(anchors);
     cache.host_state_slots                  = static_cast<std::uint32_t>(state_slots);

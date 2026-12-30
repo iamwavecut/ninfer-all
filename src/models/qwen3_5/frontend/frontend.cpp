@@ -819,7 +819,7 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
                       std::span<const VisionItem> vision_items,
                       std::optional<std::size_t> engine_tool_marker_index,
                       std::optional<std::uint32_t> leading_boundary,
-                      std::uint32_t full_prompt_frontier, std::uint32_t automatic_long_anchors,
+                      std::uint32_t full_prompt_frontier, std::uint32_t message_anchor_limit,
                       std::uint32_t long_anchor_min_spacing, std::uint32_t progress_anchor_tokens,
                       std::uint32_t graft_frontier, std::uint32_t direct_graft_slots) {
     if (hints.markers.size() > kMaximumExplicitPromptCacheMarkers) {
@@ -907,7 +907,7 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
             ? 0U
             : (full_prompt_frontier - 1U) / progress_anchor_tokens;
     out.opportunities.reserve(8U + (hints.allow_engine_prefix_grid ? kPrefixGridCandidates : 0U) +
-                              automatic_long_anchors + progress_anchors);
+                              message_anchor_limit + progress_anchors);
     const auto add_opportunity = [&](PromptCacheMarkerKind kind, SharedCandidateEvidence evidence,
                                      std::uint32_t frontier, std::uint32_t input_order) {
         // A direct graft's positions are restored whole from its pinned slot, so nothing at or
@@ -1006,7 +1006,7 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
     std::uint32_t grid_point     = full_prompt_frontier;
     std::uint64_t spacing        = long_anchor_min_spacing;
     for (std::size_t index = message_boundaries.size();
-         index > 0 && grid_positions < automatic_long_anchors; --index) {
+         index > 0 && grid_positions < message_anchor_limit; --index) {
         const std::optional<std::uint32_t> boundary = message_boundaries[index - 1];
         if (!boundary || *boundary == 0 || *boundary >= full_prompt_frontier) { continue; }
         if (static_cast<std::uint64_t>(grid_point - *boundary) < spacing) { continue; }
@@ -1259,7 +1259,7 @@ public:
                     : options.architecture == Architecture::MuseGlimmer ? fi::ProcessorOptions{}
                                                                         : processor_options(resources)),
           vision_enabled(options.vision_enabled), max_context(options.max_context),
-          automatic_long_anchors(options.automatic_long_anchors),
+          message_anchor_limit(options.message_anchor_limit),
           long_anchor_min_spacing_tokens(options.long_anchor_min_spacing_tokens),
           progress_anchor_tokens(options.progress_anchor_tokens),
           grafts(std::move(options.grafts)), steering(std::move(options.steering)),
@@ -1648,9 +1648,9 @@ public:
     // Startup-fixed, published once through Frontend::publish_long_anchor_limit while the Engine
     // is still single-threaded; atomic so the request threads that read it see the published value
     // without a data race on a const shared implementation.
-    mutable std::atomic<std::uint32_t> automatic_long_anchors{0};
+    mutable std::atomic<std::uint32_t> message_anchor_limit{0};
     std::uint32_t long_anchor_min_spacing_tokens = 0;
-    std::uint32_t progress_anchor_tokens         = 0;
+    mutable std::atomic<std::uint32_t> progress_anchor_tokens{0};
     std::vector<PromptGraft> grafts;
     std::shared_ptr<const Steering> steering;
     bool loop_cd = false;
@@ -1749,9 +1749,10 @@ const ModelSamplingDefaults& Frontend::sampling_defaults() const noexcept {
 }
 
 void Frontend::publish_long_anchor_limit(std::uint32_t anchors) noexcept {
-    // Only a frontend that anchors automatically offers the grid the resolved count sizes.
-    if (impl_->automatic_long_anchors.load(std::memory_order_relaxed) == 0) { return; }
-    impl_->automatic_long_anchors.store(anchors, std::memory_order_relaxed);
+    // The hybrid tree and a disabled catalog have no private checkpoint capacity.
+    if (impl_->message_anchor_limit.load(std::memory_order_relaxed) == 0) { return; }
+    if (!anchors) { impl_->progress_anchor_tokens.store(0, std::memory_order_relaxed); }
+    impl_->message_anchor_limit.store(anchors, std::memory_order_relaxed);
 }
 
 Frontend make_frontend(const FrontendResources& resources, FrontendOptions options) {
@@ -2107,7 +2108,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         std::move(cache_hints), message_count, message_boundaries, rendered_markers,
         cache_boundaries, result.vision_items, engine_tool_marker_index, leading_boundary,
         checked_token_count(result.token_ids.size()),
-        impl_->automatic_long_anchors.load(std::memory_order_relaxed),
+        impl_->message_anchor_limit.load(std::memory_order_relaxed),
         impl_->long_anchor_min_spacing_tokens, impl_->progress_anchor_tokens,
         (graft && !is_direct_graft) ? graft_context_slots(*graft) : 0U,
         is_direct_graft ? graft_context_slots(*graft) : 0U);

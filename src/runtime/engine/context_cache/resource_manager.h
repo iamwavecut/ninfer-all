@@ -1,5 +1,7 @@
 #pragma once
 
+#include "runtime/prefix_cache/retention.h"
+
 #include "ninfer/base.h"
 #include "ninfer/observability/execution.h"
 #include "ninfer/observability/snapshot.h"
@@ -54,7 +56,7 @@ enum class LogicalLaneState : std::uint8_t {
 
 struct RetentionObservation {
     RetentionClass retention_class   = RetentionClass::RecentPrivate;
-    std::uint64_t selected_hit_count = 0;
+    prefix_cache::ReuseHeat heat;
     std::uint64_t last_hit_epoch     = 0;
 };
 
@@ -291,17 +293,16 @@ public:
 
     // The depth at which a request should capture a branch anchor, or nothing: the deepest point
     // its prompt matches a catalogued continuation or shared prefix to (tokens and identity), when
-    // the owner's restorable checkpoints all end at least kBranchAnchorMinimumGainTokens below it.
-    // A later request that diverges from the stored content at the same point then resumes there
-    // instead of re-prefilling the matched tail from an older checkpoint. Computed before the base
-    // plan, which captures the anchor through its own capture list.
+    // no compatible owner can restore close to the split. Active sequences
+    // predict later reuse but never grant access to a mutable state.
     [[nodiscard]] std::optional<std::uint32_t>
-    branch_anchor_frontier(const Program& program, const PreparedPrompt& prompt) const {
-        std::uint32_t best   = 0;
+    branch_anchor_frontier(const Program& program, const PreparedPrompt& prompt,
+                           std::uint32_t end, std::uint32_t chunk) const {
+        if (!max_long_anchors_) { return std::nullopt; }
+        std::uint32_t best = 0, base = 0;
         const auto consider = [&](std::uint32_t tokens, std::uint32_t restorable) {
-            if (tokens >= restorable + kBranchAnchorMinimumGainTokens && tokens > best) {
-                best = tokens;
-            }
+            best = std::max(best, tokens);
+            base = std::max(base, restorable);
         };
         const auto restorable_below = [](const ContinuationSummary& summary, std::uint32_t tokens) {
             std::uint32_t restorable = 0;
@@ -326,8 +327,20 @@ public:
             const std::uint32_t frontier = entry.summary.checkpoint.ref.frontier;
             consider(tokens, frontier <= tokens ? frontier : 0U);
         }
-        if (best == 0) { return std::nullopt; }
-        return best;
+        // An active lane predicts a future fork. It cannot supply the running
+        // request with a restore, so do not split a prefill step just for it.
+        // Also avoid a tiny final step when a retained match ends within
+        // one KV block of the prompt end. Keep the deeper useful candidate.
+        const auto on_step = [base, chunk](std::uint32_t match) {
+            return chunk && match > base ? match - (match - base) % chunk : 0U;
+        };
+        const auto predicted = on_step(program.active_prefix_tokens(prompt));
+        if (best >= end) { best = 0; }
+        if (end - best < prefix_cache::kMinimumTapSeparation) { best = on_step(best); }
+        const auto at = prefix_cache::branch_frontier(std::max(best, predicted), base,
+                                                       kBranchAnchorMinimumGainTokens);
+        if (!at) { return std::nullopt; }
+        return at;
     }
 
     // The endpoint at which a request should capture an endpoint anchor, or nothing: the deepest
@@ -2824,12 +2837,12 @@ private:
                     if (observation == nullptr) {
                         throw std::logic_error("catalogued checkpoint has no policy observation");
                     }
-                    selected_hits = std::max(selected_hits, observation->selected_hit_count);
+                    selected_hits = std::max(selected_hits, recent_hits(*observation));
                     checkpoint_policies.push_back(MaterializationCheckpointPolicy{
                         .owner              = owner,
                         .checkpoint         = checkpoint.ref,
                         .retention_class    = observation->retention_class,
-                        .selected_hit_count = observation->selected_hit_count,
+                        .selected_hit_count = recent_hits(*observation),
                         .last_hit_epoch     = observation->last_hit_epoch,
                         .demand_mask =
                             demand_mask_for(checkpoint.shortlist_key, provisional_demand),
@@ -2880,7 +2893,7 @@ private:
                 owner_policies.push_back(MaterializationOwnerPolicy{
                     .owner                    = owner,
                     .retention_class          = RetentionClass::SharedStable,
-                    .selected_hit_count       = entry.observation.selected_hit_count,
+                    .selected_hit_count       = recent_hits(entry.observation),
                     .last_hit_epoch           = shared_recency_epoch(entry),
                     .private_retention_weight = 0,
                     .explicit_shared_credit   = entry.explicit_credit,
@@ -2889,7 +2902,7 @@ private:
                     .owner              = owner,
                     .checkpoint         = entry.summary.checkpoint.ref,
                     .retention_class    = RetentionClass::SharedStable,
-                    .selected_hit_count = entry.observation.selected_hit_count,
+                    .selected_hit_count = recent_hits(entry.observation),
                     .last_hit_epoch     = entry.observation.last_hit_epoch,
                     .demand_mask =
                         demand_mask_for(entry.summary.checkpoint.shortlist_key, provisional_demand),
@@ -3281,11 +3294,15 @@ private:
         }
     }
 
+    [[nodiscard]] std::uint64_t recent_hits(const RetentionObservation& observation) const noexcept {
+        return observation.heat.hits(demand_epoch_, kDemandWindowCapacity);
+    }
+
     void observe_selected_hit(const MaterializationRecord& record) noexcept {
         if (record.selected_observation) {
             RetentionObservation* selected = resolve_observation(*record.selected_observation);
             if (selected) {
-                saturating_increment(selected->selected_hit_count);
+                selected->heat.restored(demand_epoch_, kDemandWindowCapacity);
                 selected->last_hit_epoch = ++retention_epoch_;
             }
         }

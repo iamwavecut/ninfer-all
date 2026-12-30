@@ -75,14 +75,13 @@ pinned Host KV retain inactive continuations under Device pressure. Active reque
 `memory.host_state_image_bytes` regardless of the prefix depth it resumes. `--host-cache-mib N`
 replaces both with a single ceiling: the engine sizes the Host state pool from the checkpoint
 inventory the capture path creates, `(2 + max-long-anchors-per-continuation) * private
-continuations + shared prefixes` images, then, with `--auto-long-anchors` and a nonzero anchor
+continuations + shared prefixes` images, then, with a nonzero anchor
 count, spends the remaining state headroom under the half-budget cap on **more long anchors per
 continuation** — up to the count whose re-prefill gap still outweighs one StateImage — re-sizes the
 pool for the grown count, gives Host KV the remaining bytes, and refuses to start if that state
 footprint would exceed half the budget. A budget therefore never lowers the configured anchor
 count, and the count it resolves is the one the frontend grid, the ResourceManager and the Program
-all use; without automatic anchoring only client markers and the engine's endpoint and branch
-anchors create anchors, so the count stays as configured. Both unit costs and the derived split are reported in the `server_start` memory
+all use. Both unit costs and the derived split are reported in the `server_start` memory
 ledger.
 
 Other artifacts use the same command shape with their own path. For 35B-A3B DFlash, replace the MTP

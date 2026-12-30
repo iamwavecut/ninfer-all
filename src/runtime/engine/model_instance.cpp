@@ -478,11 +478,11 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         }
         if (cache.rolling_retention || cache.release_diverged_checkpoints ||
             cache.thorough_admission_search || cache.recency_eviction || cache.value_aware_demote ||
-            cache.automatic_long_anchors || cache.branch_anchors || !cache.disk_kv_path.empty()) {
+            !cache.disk_kv_path.empty()) {
             throw std::invalid_argument(
                 "the hybrid prefix cache does not accept Legacy cache policies (rolling retention, "
                 "diverged-checkpoint release, thorough admission search, recency eviction, "
-                "value-aware demotion, automatic long anchors, branch anchors, disk tier)");
+                "value-aware demotion, disk tier)");
         }
         // One pinned Host slab pool serves blocks and snapshots alike; its size is the only
         // capacity a deployment has to choose (docs/maintainer/hybrid-prefix-cache-spec.md §5.4).
@@ -567,8 +567,6 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         cache.recency_eviction             = false;
         cache.value_aware_demote           = false;
         cache.kv_lease_growth              = false;
-        cache.automatic_long_anchors       = false;
-        cache.branch_anchors               = false;
         cache.endpoint_anchors             = false;
         cache.progress_anchor_tokens       = 0;
         return options;
@@ -584,12 +582,16 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     cache.max_shared_prefixes = cache.max_shared_prefixes.value_or(std::max(
         concurrency, static_cast<std::uint32_t>(kMaximumPreparedPromptCacheCandidatesPerRequest))) +
                                 direct_grafts;
-    cache.max_long_anchors_per_continuation =
-        cache.max_long_anchors_per_continuation.value_or(cache.automatic_long_anchors ? 4U : 2U);
+    // Keep an omitted count distinct from a required inventory until the
+    // planner knows how many complete state images the host budget can hold.
+    if (!cache.host_cache_budget_bytes && !cache.host_cache_auto &&
+        !cache.max_long_anchors_per_continuation) {
+        cache.max_long_anchors_per_continuation = ContextCacheOptions::kDefaultLongAnchors;
+    }
     cache.max_cache_markers_per_request     = cache.max_cache_markers_per_request.value_or(4U);
     // Endpoint and progress anchors are long anchors: without long-anchor capacity they have
     // nowhere to stay.
-    if (*cache.max_long_anchors_per_continuation == 0) {
+    if (cache.max_long_anchors_per_continuation == 0U) {
         cache.endpoint_anchors       = false;
         cache.progress_anchor_tokens = 0;
     }
@@ -613,7 +615,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     if (address_spaces > std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("context cache address-space capacity exceeds uint32");
     }
-    if (*cache.max_long_anchors_per_continuation != 0 &&
+    if (cache.max_long_anchors_per_continuation.value_or(0) != 0 &&
         *cache.max_private_continuations >
             std::numeric_limits<std::size_t>::max() / *cache.max_long_anchors_per_continuation) {
         throw std::overflow_error("context cache long-anchor capacity exceeds size_t");
@@ -640,10 +642,8 @@ ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
            .thinking_budget_message  = options.thinking_budget_message,
            .ngram_sources_enabled    = options.speculative.ngram_draft_tokens != 0,
            .ngram_archive_enabled    = options.speculative.ngram_archive_bytes != 0,
-           .automatic_long_anchors =
-               options.context_cache.automatic_long_anchors
-                   ? options.context_cache.max_long_anchors_per_continuation.value_or(0U)
-                   : 0U,
+           .message_anchor_limit = options.context_cache.max_long_anchors_per_continuation.value_or(
+               ContextCacheOptions::kDefaultLongAnchors),
            .long_anchor_min_spacing_tokens = options.context_cache.long_anchor_min_spacing_tokens,
            .progress_anchor_tokens         = options.context_cache.progress_anchor_tokens,
            .grafts = models::qwen3_5::load_prompt_grafts(options.grafts, model->config().text),
@@ -1065,6 +1065,10 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
             if (options.context_cache.mode == ContextCacheMode::Legacy &&
                 options.context_cache.host_cache_budget_bytes == 0U) {
                 options.context_cache.host_cache_budget_bytes.reset();
+                if (!options.context_cache.max_long_anchors_per_continuation) {
+                    options.context_cache.max_long_anchors_per_continuation =
+                        ContextCacheOptions::kDefaultLongAnchors;
+                }
                 options.context_cache.host_state_slots       = 0;
                 options.context_cache.host_kv_capacity_bytes = 0;
             }

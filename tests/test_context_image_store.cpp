@@ -156,6 +156,60 @@ void check_disk_files_match(Store& store, const std::filesystem::path& dir) {
     check(store.disk_used() == bytes, "disk accounting matches the files on disk");
 }
 
+void check_departures() {
+    const auto a = prompt(3081);
+    auto b = a;
+    ++b[2049];
+    const std::vector<ContextMediaMark> x{{1025, 64, 10}}, y{{1025, 64, 11}};
+    for (bool reverse : {false, true}) {
+        const auto& first = reverse ? a : b;
+        const auto& second = reverse ? b : a;
+        check(Store::common_prefix(first, x, second, x, false) == 2049,
+              "an edit one token into the next page must keep that token");
+        check(Store::common_prefix(first, x, second, y, false) == 1025 &&
+                  Store::common_prefix(first, {}, second, x, false) == 1025,
+              "equal placeholder tokens cannot identify an image");
+    }
+    check(Store::common_prefix(a, {}, a, {}, false) == 3080 &&
+              Store::common_prefix(a, {}, a, {}, true) == 3081,
+          "only a branched read can resume at the entire prompt");
+    struct Peer {
+        std::uint32_t prefilled = 0, anchor_at = 3081;
+        std::vector<std::uint32_t> shared_at{};
+        std::vector<ContextMediaMark> media{};
+    };
+    for (bool reverse : {false, true}) {
+        Peer first, second;
+        (reverse ? first : second).shared_at = {1500};
+        auto pays = [](auto at, auto from) { return at - from >= 1024; };
+        Store::plan_peer(first, second, 1500, 1024, 2048, pays);
+        check(first.shared_at != second.shared_at, "a fixed grid must skip a partial first step");
+        Store::plan_peer(first, second, 1500, 1024, 0, pays);
+        Store::plan_peer(second, first, 1500, 1024, 0, pays);
+        Store::plan_peer(first, second, 2200, 1024, 0, pays);
+        check(first.shared_at == std::vector<std::uint32_t>{1500} &&
+                  first.shared_at == second.shared_at,
+              "share a first-step fork once and price the next cut from that fork");
+    }
+    // Two questions agree on the first digit of an entry number. The third
+    // differs one token earlier. A prediction must still serve that reader.
+    auto next = a;
+    ++next[2048];
+    const auto predicted = Store::predicted_departure(
+        Store::common_prefix(a, {}, b, {}, false), 1024, 3081, 128, 0, {}, {});
+    check(predicted > 1024 && predicted <= Store::common_prefix(a, {}, next, {}, false),
+          "a partial number must not lock out the next sibling");
+    check(Store::predicted_departure(1535, 1280, 3081, 128, 0, {}, {}) == 1535 &&
+              !Store::predicted_departure(1535, 1280, 3081, 128, 512, {}, {}) &&
+              Store::predicted_departure(2049, 0, 3081, 128, 0, x, {}) == 2048,
+          "a prediction can use a partial grain only outside a fixed grid");
+    check(Store::departure_point(2049, 0, 3081, 128, 0, x, {}) == 2049 &&
+              Store::departure_point(2049, 0, 3081, 128, 512, x, {}) == 2048 &&
+              Store::departure_point(1060, 0, 3081, 128, 0, x, {}) == 1025 &&
+              !Store::departure_point(2049, 2048, 3081, 128, 0, x, {}),
+          "only useful, media-safe checkpoints can split a prompt");
+}
+
 void check_host_budget() {
     // Two images fit in eight pages; a third drops the least recently used without a disk tier.
     Store store;
@@ -165,6 +219,7 @@ void check_host_budget() {
         const std::vector<TokenId>& prompt_tokens;
         std::vector<std::uint32_t> shared_at;
         std::uint32_t prefilled = 0, reused = 0;
+        std::vector<ContextMediaMark> media{};
     };
     Reader reader{c, {100, 200}}, peer{c, {100, 200}};
     peer.prefilled = 100;
@@ -177,6 +232,11 @@ void check_host_budget() {
     check(store.waiting_for_prefix(reader, peer) &&
               !store.waiting_for_prefix(reader, Reader{edited, {100, 200}}),
           "wait only through matching tokens");
+    peer.media = {{135, 32, 1}};
+    reader.media = {{135, 32, 2}};
+    check(!store.waiting_for_prefix(reader, peer), "never wait for a different image");
+    reader.media = peer.media;
+    check(store.waiting_for_prefix(reader, peer), "equal media can share the next checkpoint");
     peer.prefilled = 200;
     check(!store.waiting_for_prefix(reader, peer), "the deepest common checkpoint is ready");
     check(store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1)).has_value(),
@@ -1677,6 +1737,7 @@ int main() {
     try {
         check_message_checkpoint();
         check_steps();
+        check_departures();
         check_host_budget();
         check_retention(root);
         check_pin_ahead();

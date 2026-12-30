@@ -11,7 +11,10 @@ It can reuse matching prompt blocks and recurrent snapshots. Use `--host-cache-m
 A value of zero keeps that cache on the GPU.
 
 Select `--use-original-prefix-caching` for the [checkpoint catalog](https://iamwavecut.github.io/ninfer-all/docs/maintainer/resource-scheduling-and-context-cache.html).
-Options specific to the catalog, including `--disk-kv-path`, also select it.
+Options specific to the catalog, including `--disk-kv-path` and `--slot-save-path`, also select it.
+The server uses the catalog for several devices unless you select `--use-alt-prefix-caching`.
+The hybrid cache supports pipeline stages and tensor parallelism. It cannot load direct grafts or
+save individual slots. Its `--prefix-cache-file` saves the host tier when the server stops.
 For other model families, see [whole-sequence reuse](#context-cache-of-the-other-families).
 Check [cache flags](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#prefix-caching) before combining policies.
 
@@ -112,14 +115,16 @@ computed any tokens, it keeps that state. Qwen4 and Flash-Next can also share th
 sequence's [complete KV pages](#shared-pages).
 
 When space runs out, the store keeps prefixes with more recent branches first, then those with
-more successful restores, then the most recently used. Several checkpoints along one branch
+more recent restore activity. For equally popular states, it compares the tokens of prefill
+that a restore saves per byte it can reclaim. It breaks ties by recency. Cold states with no
+active branches or recent restores leave in order of last use. Several checkpoints along one branch
 count once. A restore of a descendant refreshes its branch in each ancestor. Only the restored
 state gains a new child. A lookup or a duplicate save gives no hit. A new tail can be skipped if it would
 displace a reused prefix. A requested restore or explicit session save can still make room.
 
 The store ages this history as it handles new images and restores. One window is the number of
-images of that size the host budget holds, with a minimum of eight. Each idle window halves the
-hit count (at most 16), and a branch has weight only in its first window after use. Skipped
+images of that size the host budget holds, with a minimum of eight. Each half window halves the weight of
+earlier restores. A branch has weight only in its first window after use. Skipped
 admissions also advance the clock. Leaving the server idle does not age the cache.
 
 The store skips images larger than its budget, even with a disk tier. An image of a 6,434-token
@@ -160,9 +165,12 @@ image where the last message ends and its snapshot where the prompt ends. Beyond
   then took 4.6 s instead of 13.7 s.
 - **An edit before the last message.** A prompt that departs from what a sequence or an image
   read before its last message (an earlier message edited or dropped) resumes before that
-  departure, and also keeps an image at the last multiple of 256 tokens at or before it, past where
-  it resumed and at least 1,024 tokens in (128 on Qwen3.8-Flash-Next); never inside an image or
-  video, and none within 64 tokens of another state the prompt keeps. The conversation's next
+  departure. For a future edit the server tries the last multiple of 256 tokens at or
+  before the first difference. A later question can change an earlier digit of the same number.
+  If that point adds no useful state, it tries the exact match. Two concurrent requests can
+  share up to the exact difference. Stable prefill always requires a chunk boundary.
+  The point must be at least 1,024 tokens in (128 on Qwen3.8-Flash-Next), outside all media,
+  and at least 64 tokens from another state the prompt keeps. The conversation's next
   prompt, which keeps that edit and departs after it, resumes there instead of at the shared
   prefix. Inkling 2 with host experts on an RTX 3060, three requests of a conversation whose
   fourth and then sixth message changed
@@ -232,8 +240,18 @@ rendered tokens, media and execution settings must match through the point of re
 
 The [Qwen3.5 hybrid cache](https://iamwavecut.github.io/ninfer-all/docs/maintainer/hybrid-prefix-cache-spec.html)
 indexes blocks of 64 tokens and sparse snapshots. When two continuations differ in the next
-block, even if they end inside it, the shared endpoint stays eligible for reuse. The optional checkpoint catalog keeps
+block, even if they end inside it, the shared endpoint stays eligible for reuse. The index records how many tokens match inside the next block.
+That match can guide a new checkpoint. For an edit in the last 64 tokens the planner prefers
+a complete block if it still saves enough work. A retry that matches up to the last token
+keeps its exact position. Only a complete saved state permits a restore.
+The optional checkpoint catalog saves message boundaries, observed splits and
 [endpoint anchors](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#--no-endpoint-anchors).
+
+A restore increases the weight of the state that served it. The weight halves every half window
+of cache activity. The hybrid index counts published blocks and image slabs. The catalog counts
+requests in its demand window. The image store counts image demand relative to the host budget.
+Idle time alone does not age an entry. When a different workload uses the cache, older hits
+lose weight. Active requests keep their pages. A checkpoint that no longer fits can be skipped.
 
 The other families use [sequence images](#context-cache-of-the-other-families). For a long prompt
 the server plans up to eight intermediate states before the first prompt step. It uses chunk
@@ -244,7 +262,7 @@ costs a copy, even if the chat never branches. A full tier can
 evict earlier states. A branch that finds none reads the prompt from the start. As with other
 cache hits, resuming a shorter prompt can change rounding and the generated text.
 
-Host eviction compares active branches, then recent hits, then recency. Saving a child refreshes
+Saving a child refreshes
 its immediate parent just after the child. Thus a cold leaf can leave first while another request
 can still use the parent. A long conversation does not refresh every earlier turn this way.
 New cache demand ages the votes and halves the weight of older hits. Idle time does not.
@@ -257,9 +275,11 @@ requests before either has read past the point where it can save their common st
 - On Qwen4 and Flash-Next, `--host-cache-sharing` (on by default) lets the server save the state
   where the prompts first differ if they share at least 128 tokens. With
   [stable prefill](#stable-prefill), it rounds that position down to a full chunk first.
-- The other families that store whole sequence images use the last prompt chunk boundary that
-  both requests can share. It must be at least 1,024 tokens into the prompt and the estimated
-  cost of copying the image must be less than the cost of reading that prefix again.
+- The other families that store sequence images can stop at the first difference when the
+  experts stay on the GPU. With host or disk experts they use a prompt step that both requests
+  can share. The cut must be at least 1,024 tokens into the prompt. The estimated cost of copying
+  the image must be less than the cost of reading the tokens after the last common checkpoint.
+  A new cut can change rounding, as it can for an edit.
 
 For example, suppose the first 10,387 tokens match and both requests start at zero with
 2,048-token chunks. If no other checkpoint intervenes, Qwen4 can save the state at token 10,387.

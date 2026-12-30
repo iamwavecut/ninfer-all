@@ -198,7 +198,7 @@ constexpr std::string_view kContextCapacitySettings[] = {
     "device-state-slots", "host-state-slots", "host-kv-mib", "host-cache-mib",
     "context-cache-policy", "release-diverged-checkpoints", "thorough-admission-search",
     "recency-eviction", "value-aware-demote", "kv-lease-growth", "max-private-continuations",
-    "max-shared-prefixes", "max-long-anchors-per-continuation", "auto-long-anchors",
+    "max-shared-prefixes", "max-long-anchors-per-continuation", "long-anchor-spacing",
     "max-cache-markers-per-request"};
 
 // Options of the router itself; every other option of a router's layers is each model's.
@@ -495,21 +495,15 @@ std::string serve_usage_text(const char* argv0) {
            "  --max-shared-prefixes N       shared stable-prefix catalog (default\n"
            "                                max(max-concurrency,7))\n"
            "  --max-long-anchors-per-continuation N\n"
-           "                                long anchors kept per continuation (default 2, 4\n"
-           "                                with --auto-long-anchors)\n"
-           "  --auto-long-anchors           anchor up to that many message boundaries of\n"
-           "                                every request, so a request that rewrites\n"
-           "                                earlier history resumes from the nearest anchor\n"
-           "                                instead of root (off)\n"
-           "  --branch-anchors              anchor a request where its prompt stops matching\n"
-           "                                a retained conversation, when no checkpoint lies\n"
-           "                                near that depth, so the next request diverging\n"
-           "                                there resumes from it (off)\n"
+           "                                long anchors per continuation (default 4,\n"
+           "                                fewer if the host budget requires it).\n"
+           "                                The catalog saves message boundaries and points\n"
+           "                                where requests diverge automatically.\n"
            "  --no-endpoint-anchors         do not keep the endpoint a request resumes and\n"
            "                                extends as a long anchor; a later request that\n"
            "                                diverges there (another reply, an edited last\n"
            "                                message) then re-prefills the conversation (kept)\n"
-           "  --long-anchor-spacing N       with --auto-long-anchors, minimum tokens between\n"
+           "  --long-anchor-spacing N       minimum tokens between\n"
            "                                anchors, doubling per anchor back from the\n"
            "                                prompt end (default 1024; 0 anchors every\n"
            "                                boundary)\n"
@@ -912,8 +906,8 @@ std::string serve_usage_text(const char* argv0) {
            "  Sampler defaults come from the loaded model and the resolved thinking mode;\n"
            "  server flags and request fields override individual values.\n"
            "  context cache defaults: device-state=min(max-concurrency,8), private=2x\n"
-           "  concurrency, shared=max(max-concurrency,7), anchors=2 (4 with\n"
-           "  --auto-long-anchors), Host state=8 slots, Host KV=8192 MiB.\n";
+           "  concurrency, shared=max(max-concurrency,7), anchors=4,\n"
+           "  Host state=8 slots, Host KV=8192 MiB.\n";
 }
 
 // "1,2,3" selects the ordered devices the model's pipeline stages run on; the first also holds the
@@ -1003,7 +997,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     bool host_kv_mib_explicit         = false;
     bool host_cache_budget_explicit   = false;
     bool host_cache_reserve_explicit  = false;
-    bool long_anchor_spacing_explicit = false;
     bool ngram_width_explicit         = false;
     bool draft_width_explicit = false;
     bool spec_explicit                = false;
@@ -1479,21 +1472,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             context_capacity_explicit = true;
             continue;
         }
-        if (product::switch_option(arg, "auto-long-anchors", [&](bool on) {
-                options.context_cache.automatic_long_anchors = on;
-                if (on) {
-                    legacy_cache_flag         = "--auto-long-anchors";
-                    context_capacity_explicit = true;
-                }
-            })) {
-            continue;
-        }
-        if (product::switch_option(arg, "branch-anchors", [&](bool on) {
-                options.context_cache.branch_anchors = on;
-                if (on) { legacy_cache_flag = "--branch-anchors"; }
-            })) {
-            continue;
-        }
         if (product::switch_option(arg, "endpoint-anchors", [&](bool on) {
                 options.context_cache.endpoint_anchors = on;
                 if (!on) { legacy_cache_flag = "--no-endpoint-anchors"; }
@@ -1505,7 +1483,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             options.context_cache.long_anchor_min_spacing_tokens = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--long-anchor-spacing"),
                                       "long-anchor-spacing"));
-            long_anchor_spacing_explicit = true;
+            context_capacity_explicit = true;
             continue;
         }
         if (arg == "--progress-anchor-tokens") {
@@ -2381,10 +2359,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                           "--kv-headroom-mib requires --kv-capacity auto");
         }
         options.kv_capacity = KvCapacityPolicy::automatic(*kv_headroom_mib << 20);
-    }
-    if (long_anchor_spacing_explicit && !options.context_cache.automatic_long_anchors) {
-        throw product::OptionConflict({"long-anchor-spacing", "auto-long-anchors"},
-                                      "--long-anchor-spacing requires --auto-long-anchors");
     }
     if (!options.allow_prefix_reuse) {
         if (context_capacity_explicit) {

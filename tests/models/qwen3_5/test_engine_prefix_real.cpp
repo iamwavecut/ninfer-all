@@ -160,7 +160,6 @@ ninfer::EngineOptions automatic_long_anchor_engine_options(const char* artifact)
     ninfer::EngineOptions options            = private_long_anchor_engine_options(artifact);
     options.context_cache.device_state_slots = 8;
     options.context_cache.max_long_anchors_per_continuation = 2;
-    options.context_cache.automatic_long_anchors            = true;
     // The scenario's messages are a few dozen tokens; disable the anchor spacing so both
     // interior boundaries are anchored, as the scenario asserts.
     set_anchor_spacing(options.context_cache, 0);
@@ -1506,7 +1505,7 @@ ninfer::EngineOptions automatic_anchor_engine_options(const char* artifact,
                                                       std::uint32_t device_state_slots,
                                                       std::uint32_t host_state_slots,
                                                       std::uint32_t shared_prefixes,
-                                                      bool automatic_anchors) {
+                                                      std::uint32_t capacity) {
     ninfer::EngineOptions options;
     options.artifact_path                        = artifact;
     options.max_context                          = 1024;
@@ -1524,8 +1523,7 @@ ninfer::EngineOptions automatic_anchor_engine_options(const char* artifact,
     options.context_cache.max_shared_prefixes               = shared_prefixes;
     // Every boundary of these short turns joins the grid: no spacing, and room for an anchor at
     // each of the last interior boundaries.
-    options.context_cache.max_long_anchors_per_continuation = 4;
-    options.context_cache.automatic_long_anchors            = automatic_anchors;
+    options.context_cache.max_long_anchors_per_continuation = capacity;
     options.context_cache.long_anchor_min_spacing_tokens    = 0;
     return options;
 }
@@ -1549,9 +1547,8 @@ ninfer::PromptInput automatic_anchor_conversation(const std::vector<std::string>
     return prompt;
 }
 
-// Chat Completions and Anthropic requests carry no PrivateLongAnchor marker; with
-// --auto-long-anchors the Engine places anchors at message boundaries itself. An edit below the rewrite checkpoint must then restore
-// at the anchor under the edit; with automatic anchors off the same edit has no such candidate.
+// Message boundaries allow an edit below the rewrite checkpoint to resume from a
+// private long anchor. A catalog with zero capacity cannot retain that anchor.
 // A second phase interleaves two growing conversations behind one common system prompt on one lane
 // with a one-slot Device state pool and shared prefixes enabled. The automatic anchor after the
 // system message then lands on the structural shared-prefix frontier and aliases its StateImage,
@@ -1574,8 +1571,8 @@ int exercise_automatic_private_anchors(const char* artifact) {
     std::vector<std::string> edited = original;
     edited[3] = "Mount it on the ceiling above the lathe and drop hoses to each machine.";
 
-    const auto edit_reuse = [&](bool automatic_anchors, ninfer::GenerationResult& out) {
-        ninfer::Engine engine(automatic_anchor_engine_options(artifact, 4, 4, 0, automatic_anchors));
+    const auto edit_reuse = [&](std::uint32_t capacity, ninfer::GenerationResult& out) {
+        ninfer::Engine engine(automatic_anchor_engine_options(artifact, 4, 4, 0, capacity));
         const ninfer::GenerationResult first =
             engine.generate(engine.prepare(automatic_anchor_conversation(original)), request);
         if (first.generated_token_ids.size() != 1) { return false; }
@@ -1584,7 +1581,7 @@ int exercise_automatic_private_anchors(const char* artifact) {
     };
     ninfer::GenerationResult anchored;
     ninfer::GenerationResult control;
-    if (!edit_reuse(true, anchored) || !edit_reuse(false, control)) {
+    if (!edit_reuse(4, anchored) || !edit_reuse(0, control)) {
         std::cerr << "automatic-anchor conversation did not generate\n";
         return 1;
     }
@@ -1601,7 +1598,7 @@ int exercise_automatic_private_anchors(const char* artifact) {
         return 1;
     }
 
-    ninfer::Engine engine(automatic_anchor_engine_options(artifact, 1, 4, 4, true));
+    ninfer::Engine engine(automatic_anchor_engine_options(artifact, 1, 4, 4, 4));
     std::string system =
         "You are a careful engineering assistant. Follow the house style: short sentences, units "
         "on every number, and name the assumption behind every estimate.";
@@ -1867,7 +1864,6 @@ int exercise_endpoint_adopts_unaliased_anchor(const char* artifact) {
     options.context_cache.max_private_continuations         = 6;
     options.context_cache.max_shared_prefixes               = 4;
     options.context_cache.max_long_anchors_per_continuation = 2;
-    options.context_cache.automatic_long_anchors            = true;
     ninfer::Engine engine(std::move(options));
 
     ninfer::RequestOptions request;
@@ -2730,7 +2726,7 @@ int exercise_cancelled_prefill_progress(const char* artifact) {
 
     const auto options = [&](std::uint32_t stride) {
         ninfer::EngineOptions engine_options =
-            automatic_anchor_engine_options(artifact, 4, 4, 0, false);
+            automatic_anchor_engine_options(artifact, 4, 4, 0, 4);
         engine_options.max_context = 8192;
         engine_options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(8192);
         engine_options.context_cache.progress_anchor_tokens = stride;
@@ -4794,7 +4790,6 @@ AnchorArmOutcome run_anchor_arm(const char* artifact, std::uint32_t spacing) {
     options.context_cache.max_private_continuations         = 2;
     options.context_cache.max_shared_prefixes               = 0;
     options.context_cache.max_long_anchors_per_continuation = 4;
-    options.context_cache.automatic_long_anchors            = true;
     set_anchor_spacing(options.context_cache, spacing);
     ninfer::Engine engine(std::move(options));
 

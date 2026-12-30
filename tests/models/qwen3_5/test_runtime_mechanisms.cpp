@@ -612,7 +612,16 @@ void test_prefix_identity() {
     expect(q36::detail::prefix_matches(original, ledger, resident, original.token_ids.size()),
            "identical multimodal prefix identity");
 
+    auto changed_adapter = original;
+    changed_adapter.lora_key[0] = 1;
+    expect(!resident.common_frontier(changed_adapter, ledger.size()),
+           "a sibling with different adapter scales must not wait for this prefill");
+
     q36::PreparedPromptData changed_media = identity_prompt(2);
+    expect(resident.common_frontier(changed_media, ledger.size()) == 1 &&
+               resident.common_frontier(original, 2) == 1 &&
+               resident.common_frontier(original, ledger.size()) == ledger.size(),
+           "branch before the first incompatible or partial image");
     expect(!q36::detail::prefix_matches(changed_media, ledger, resident,
                                         changed_media.token_ids.size()),
            "different media content must not reuse placeholder tokens");
@@ -623,12 +632,16 @@ void test_prefix_identity() {
 
     q36::PreparedPromptData changed_position = identity_prompt();
     changed_position.positions[0] += 1;
+    expect(resident.common_frontier(changed_position, ledger.size()) == 0,
+           "a different first position invalidates the branch");
     expect(!q36::detail::prefix_matches(changed_position, ledger, resident,
                                         changed_position.token_ids.size()),
            "different MRoPE positions must not reuse resident state");
 
     q36::PreparedPromptData changed_decomposition              = identity_prompt();
     changed_decomposition.identity.rewrite_execution_frontiers = {1};
+    expect(resident.common_frontier(changed_decomposition, ledger.size()) == 0,
+           "a changed GDN cut must stay outside the branch");
     expect(!q36::detail::prefix_matches(changed_decomposition, ledger, resident,
                                         changed_decomposition.token_ids.size()),
            "different GDN execution decomposition must not reuse resident state");

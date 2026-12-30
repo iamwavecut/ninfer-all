@@ -726,6 +726,11 @@ public:
         return base.isolated_feasible;
     }
 
+    std::uint32_t active_match = 0;
+    [[nodiscard]] std::uint32_t active_prefix_tokens(const FakePreparedPrompt&) const {
+        return active_match;
+    }
+
     // Tokens a prompt shares with an owner's ledger: matched_tokens[id] when the content keys
     // agree, else zero.
     [[nodiscard]] std::uint32_t matched_prefix_tokens(const FakeContinuationHandle& owner,
@@ -2784,15 +2789,29 @@ void test_branch_anchor_frontier_follows_the_deepest_unrestorable_match() {
     require(manager.catalog_state(0) == FakeManager::CatalogState::Catalogued,
             "terminal continuation was not catalogued");
     const FakePreparedPrompt prompt{7};
-    require(!manager.branch_anchor_frontier(program, prompt),
+    require(!manager.branch_anchor_frontier(program, prompt, 10000, 1024),
             "an owner with no measured match produced a branch anchor");
     program.matched_tokens[first.sequence.id] = 16 + ninfer::runtime::kBranchAnchorMinimumGainTokens - 1;
-    require(!manager.branch_anchor_frontier(program, prompt),
+    require(!manager.branch_anchor_frontier(program, prompt, 10000, 1024),
             "a match within the minimum gain of the endpoint produced a branch anchor");
+    program.active_match = 16 + ninfer::runtime::kBranchAnchorMinimumGainTokens - 1;
+    require(!manager.branch_anchor_frontier(program, prompt, 10000, 1024),
+            "an active match cannot override a useful retained checkpoint");
+    program.active_match = 8471;
+    require(manager.branch_anchor_frontier(program, prompt, 10000, 1024) == 8208,
+            "a prediction must use an existing full step above the retained endpoint");
+    program.active_match = 0;
+    program.matched_tokens[first.sequence.id] = 5471;
+    require(manager.branch_anchor_frontier(program, prompt, 5479, 1024) == 5136,
+            "a terminal near-match must not leave a tiny prefill suffix");
+    program.active_match = 5480;
+    require(manager.branch_anchor_frontier(program, prompt, 10000, 1024) == 5471,
+            "an approximate prediction displaced a deeper verified split");
+    program.active_match = 0;
     program.matched_tokens[first.sequence.id] = 4096;
-    const auto anchor = manager.branch_anchor_frontier(program, prompt);
+    const auto anchor = manager.branch_anchor_frontier(program, prompt, 10000, 1024);
     require(anchor && *anchor == 4096, "the deepest unrestorable match was not anchored");
-    require(!manager.branch_anchor_frontier(program, FakePreparedPrompt{8}),
+    require(!manager.branch_anchor_frontier(program, FakePreparedPrompt{8}, 10000, 1024),
             "a prompt of other content produced a branch anchor");
 }
 

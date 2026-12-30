@@ -169,6 +169,29 @@ MatchResult PrefixCacheIndex::match(std::span<const TokenId> tokens,
         parent = *child;
     }
 
+    // A miss in the next block still identifies a useful split within it.
+    // These tokens only guide future publication. Never use partial equality
+    // to restore state, and never compare media placeholders as plain tokens.
+    const auto base = static_cast<std::uint32_t>(result.path.size()) * kBlockTokens;
+    result.divergence = base;
+    if (parent.valid() && base < max_frontier) {
+        const auto compare = [&](std::span<const TokenId> other) {
+            const auto part = tokens.subspan(base, std::min<std::size_t>(max_frontier - base, other.size()));
+            const auto end = std::mismatch(part.begin(), part.end(), other.begin()).first;
+            result.divergence = std::max(result.divergence, base + static_cast<std::uint32_t>(end - part.begin()));
+        };
+        const Node& tip = nodes_[parent.index];
+        for (const auto id : tip.children) {
+            // The parent already binds its adapter and earlier media.
+            // A changed extra marks new media in the child block.
+            if (nodes_[id].extra == tip.extra) { compare(nodes_[id].tokens); }
+        }
+        for (const auto id : tip.snapshots) {
+            const auto& s = snapshots_[id];
+            if (s.tail_len) { compare(std::span(s.tail).first(s.tail_len)); }
+        }
+    }
+
     auto consider = [&](std::uint32_t snapshot_index, std::uint32_t path_blocks) {
         const Snapshot& snapshot = snapshots_[snapshot_index];
         if (snapshot.frontier > max_frontier || !snapshot_valid(snapshot) ||
@@ -236,10 +259,9 @@ void PrefixCacheIndex::note_hit(SnapshotRef snapshot) {
     Snapshot& entry = require(snapshot);
     // Requests came back to it after a pause instead of in one burst (§9.3); the hits it counted
     // before this one are those of what it was until now.
-    const bool returned = 2U * (clock_ - entry.hit_clock) >= hit_window_;
-    entry.hits          = counted_hits(entry) + 1U;
+    const bool returned = 2U * (clock_ - entry.heat.last) >= hit_window_;
+    entry.heat.restored(clock_, hit_window_);
     entry.periodic      = entry.periodic || returned;
-    entry.hit_clock = clock_;
     ++counters_.snapshot_hits;
     entry.last_hit_tick = ++tick_;
     entry.priority_base = inflation_;
@@ -308,7 +330,7 @@ bool PrefixCacheIndex::shared_below(const Snapshot& snapshot) const noexcept {
     return false;
 }
 
-std::uint32_t PrefixCacheIndex::supersede(SnapshotRef snapshot, Supersession cause) {
+ReuseHeat PrefixCacheIndex::supersede(SnapshotRef snapshot, Supersession cause) {
     Snapshot& entry = require(snapshot);
     // A boundary or endpoint serves all its branches. Supersede it only while the tree
     // shows no other conversation below it: until then it is just this lineage's snapshot. A
@@ -318,7 +340,7 @@ std::uint32_t PrefixCacheIndex::supersede(SnapshotRef snapshot, Supersession cau
         ((entry.kind == SnapshotKind::Boundary || entry.kind == SnapshotKind::Endpoint) &&
          shared_below(entry)) ||
         (cause == Supersession::Endpoint && entry.kind != SnapshotKind::Endpoint)) {
-        return 0;
+        return {};
     }
     std::vector<std::uint32_t> dependents;
     collect_retained_dependents(snapshot.index, dependents);
@@ -328,7 +350,20 @@ std::uint32_t PrefixCacheIndex::supersede(SnapshotRef snapshot, Supersession cau
     adjust_retained(entry.anchor, -1);
     // Its retained dependents now value what lies between them and the retained ancestor above.
     revalue_around(snapshot.index, dependents);
-    return counted_hits(entry);
+    // Transfer the credit once, without re-dating it at publication. A retry
+    // of the superseded state starts its own history.
+    const auto carried = entry.heat;
+    entry.heat.weight = 0;
+    return carried;
+}
+
+void PrefixCacheIndex::inherit_heat(SnapshotRef successor, ReuseHeat carried) {
+    auto& entry = require(successor);
+    // Two predecessor paths can describe the same restore. Keep the larger
+    // aged count once, with its original timestamp.
+    if (carried.at(clock_, hit_window_) > entry.heat.at(clock_, hit_window_)) {
+        entry.heat = carried;
+    }
 }
 
 // ---- pins --------------------------------------------------------------------------------------
@@ -997,7 +1032,7 @@ std::optional<std::uint32_t> PrefixCacheIndex::acquire_device_slot(double claim)
 }
 
 double PrefixCacheIndex::estimate_priority(std::uint32_t base_frontier, std::uint32_t frontier,
-                                           bool tail, std::uint32_t hits) const noexcept {
+                                           bool tail, ReuseHeat heat) const noexcept {
     // priority() of a snapshot that has not been published yet: its lineage's hits, and the
     // blocks between its nearest retained snapshot and itself are its own.
     if (frontier <= base_frontier) { return inflation_; }
@@ -1009,7 +1044,7 @@ double PrefixCacheIndex::estimate_priority(std::uint32_t base_frontier, std::uin
         static_cast<double>(tail ? config_.block_bytes : 0ULL) +
         static_cast<double>(exclusive_blocks) * static_cast<double>(config_.block_bytes);
     return inflation_ +
-           (1.0 + static_cast<double>(hits)) * std::max(0.0, saved) / std::max(size, 1.0);
+           (1.0 + static_cast<double>(heat.hits(clock_, hit_window_))) * std::max(0.0, saved) / std::max(size, 1.0);
 }
 
 double PrefixCacheIndex::retained_priority(std::span<const SnapshotRef> snapshots) const noexcept {
@@ -1033,7 +1068,7 @@ PublishResult PrefixCacheIndex::publish_snapshot(NodeRef anchor, std::uint32_t f
                                                  std::span<const TokenId> tail,
                                                  std::optional<std::uint32_t> tail_device_id,
                                                  std::uint32_t device_slot, SnapshotKind kind,
-                                                 std::uint32_t hits) {
+                                                 ReuseHeat heat) {
     if (device_slot >= slot_state_.size() || slot_state_[device_slot] != SlotState::Staging) {
         invariant("prefix cache snapshot image is not in a staging slot");
     }
@@ -1089,8 +1124,7 @@ PublishResult PrefixCacheIndex::publish_snapshot(NodeRef anchor, std::uint32_t f
     snapshot.host                   = CopyState::Absent;
     snapshot.pins                   = 0;
     snapshot.kind                   = kind;
-    snapshot.hits                   = hits;
-    snapshot.hit_clock              = clock_;
+    snapshot.heat                   = heat.weight ? heat : ReuseHeat{0, clock_};
     snapshot.last_hit_tick          = ++tick_;
     snapshot.priority_base          = inflation_;
     snapshot.superseded             = false;
@@ -1141,16 +1175,7 @@ void PrefixCacheIndex::update_priority(std::uint32_t index) {
 }
 
 std::uint32_t PrefixCacheIndex::counted_hits(const Snapshot& snapshot) const noexcept {
-    // A periodic snapshot keeps half its hits for a second window. While the working set overflows
-    // the cache, conversations that missed are prefilled again and republish their ladder taps,
-    // and the clock can pass a whole window between two questions about a document asked every
-    // round, or between two turns of a conversation; dropping all its hits there evicted it for a
-    // conversation that missed anyway (issue #248). A document asked in one burst gets no second
-    // window: it would hold the cache a window longer than the hits that earned it, against the
-    // conversations that follow (issue #222's order).
-    const std::uint64_t age = clock_ - snapshot.hit_clock;
-    if (age < hit_window_) { return snapshot.hits; }
-    return snapshot.periodic && age < 2U * hit_window_ ? snapshot.hits / 2U : 0U;
+    return snapshot.heat.hits(clock_, hit_window_);
 }
 
 double PrefixCacheIndex::priority(const Snapshot& snapshot) const noexcept {
@@ -1590,8 +1615,7 @@ PrefixCacheIndex::restore_host_snapshot(NodeRef anchor, std::uint32_t frontier,
     snapshot.host                   = CopyState::Resident;
     snapshot.pins                   = 0;
     snapshot.kind                   = kind;
-    snapshot.hits                   = hits;
-    snapshot.hit_clock              = clock_;
+    snapshot.heat                   = {double(hits), clock_};
     snapshot.last_hit_tick          = ++tick_;
     snapshot.priority_base          = inflation_;
     snapshot.superseded             = false;

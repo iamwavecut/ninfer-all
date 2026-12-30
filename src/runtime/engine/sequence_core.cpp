@@ -1054,28 +1054,12 @@ struct SequenceCore<Instance>::Impl {
 
     // Where the prompt departs from what a sequence read (`held`, with `held_media`): their
     // common prefix, at most what prefix_reuse() allows, cut back to the start of an image it
-    // would split; 0 when the images before it differ.
+    // would split or the first image whose identity differs.
     static std::uint32_t departure(const std::vector<TokenId>& held,
                                    const std::vector<MediaMark>& held_media,
                                    const Request& prompt) {
-        const auto& tokens = prompt.prompt_tokens;
-        if (held.empty() || tokens.empty()) { return 0; }
-        const std::size_t most =
-            std::min(held.size(), prompt.branches ? tokens.size() : tokens.size() - 1);
-        std::size_t at = std::size_t(
-            std::mismatch(held.begin(), held.begin() + std::ptrdiff_t(most), tokens.begin()).first -
-            held.begin());
-        for (const MediaMark& mark : held_media) {
-            if (mark.begin < at && at < mark.begin + mark.count) { at = mark.begin; }
-        }
-        std::size_t a = 0, b = 0;
-        while (a < held_media.size() && held_media[a].begin < at) { ++a; }
-        while (b < prompt.media.size() && prompt.media[b].begin < at) { ++b; }
-        if (a != b || !std::equal(held_media.begin(), held_media.begin() + std::ptrdiff_t(a),
-                                  prompt.media.begin())) {
-            return 0;
-        }
-        return static_cast<std::uint32_t>(at);
+        return Store::common_prefix(held, held_media, prompt.prompt_tokens, prompt.media,
+                                    prompt.branches != nullptr);
     }
 
     // A sequence that goes back to its first `n` tokens keeps the image spans that begin there.
@@ -1129,7 +1113,7 @@ struct SequenceCore<Instance>::Impl {
         return most;
     }
 
-    // The state before r.departs (on MessageCheckpoint's grain), kept for the next request of the
+    // The state before r.departs, kept for the next request of the
     // conversation, which likely keeps the prefix up to there and departs after it, where no
     // rewind or checkpoint would serve it (#547): placed where the prompt resumes before that
     // departure. A prompt step ends there, so with the experts off the GPU the prompt passes them
@@ -1139,59 +1123,31 @@ struct SequenceCore<Instance>::Impl {
             r.shared_at.erase(std::find(r.shared_at.begin(), r.shared_at.end(), r.departure_at));
             r.departure_at = 0;
         }
-        std::uint32_t at = r.departs / MessageCheckpoint::kGrain * MessageCheckpoint::kGrain;
-        for (const MediaMark& mark : r.media) {
-            if (at > mark.begin && at < mark.begin + mark.count) { at = mark.begin; }
-        }
-        if (at <= from || at < kMinStoredTokens || at >= r.anchor_at || !image_pays(at)) {
-            return;
-        }
-        for (const std::uint32_t other : kept_states(r)) {
-            if (other + MessageCheckpoint::kSeparation > at &&
-                at + MessageCheckpoint::kSeparation > other) {
-                return;
-            }
-        }
+        const auto at = store.predicted_departure(r.departs, from, r.anchor_at, kMinStoredTokens,
+                                                   0, r.media, kept_states(r));
+        if (!at || !image_pays(at, from)) { return; }
         r.departure_at = at;
         r.shared_at.insert(std::upper_bound(r.shared_at.begin(), r.shared_at.end(), at), at);
     }
 
-    // Two prompts that wait at the same time and part inside a message, where neither has a
-    // boundary to share: both get one at the last end of a prompt chunk before their fork, so the
-    // first saves its state there and the other goes on from it (waiting_for) instead of computing
-    // the same tokens again. A chunk ends there in both prompts anyway, so each computes in the
-    // same chunks, and to the same values, as it would alone.
+    // A resident prompt can stop at the fork. An offloaded prompt can
+    // share an existing step without bringing the experts in twice.
     void share_fork(Request& r) {
-        if (!reuse_prefixes || !r.reusable || r.branches || !r.media.empty() || !store.enabled()) {
-            return;
-        }
-        const std::uint32_t chunk = instance.executor->options().prefill_chunk;
+        if (!reuse_prefixes || !r.reusable || !store.enabled()) { return; }
         for (Slot& slot : slots) {
             if (!slot.request || slot.request.get() == &r) { continue; }
             Request& peer = *slot.request;
-            if (peer.decoding || !peer.reusable || peer.branches || !peer.media.empty() ||
+            if (peer.decoding || !peer.reusable ||
                 peer.identity != r.identity) {
                 continue;
             }
             const std::uint32_t fork = departure(peer.prompt_tokens, peer.media, r);
-            const auto last_end      = [&](const Request& q) {
-                return MessageCheckpoint::on_steps(fork, q.shared_at, q.media, chunk, q.prefilled);
-            };
-            const std::uint32_t at = last_end(r);
-            if (at < kMinStoredTokens || at != last_end(peer) || at >= r.anchor_at ||
-                at >= peer.anchor_at || !image_pays(at)) {
+            const auto at = checkpoint_on_steps(fork, r.shared_at, r.media, r.prefilled);
+            if (!at || at != checkpoint_on_steps(fork, peer.shared_at, peer.media, peer.prefilled)) {
                 continue;
             }
-            // A boundary of both past this one serves them better.
-            const bool served = std::ranges::any_of(r.shared_at, [&](std::uint32_t cut) {
-                return at < cut && cut <= fork &&
-                       std::binary_search(peer.shared_at.begin(), peer.shared_at.end(), cut);
-            });
-            if (served) { continue; }
-            for (Request* q : {&r, &peer}) {
-                const auto where = std::upper_bound(q->shared_at.begin(), q->shared_at.end(), at);
-                q->shared_at.insert(where, at);
-            }
+            store.plan_peer(r, peer, at, kMinStoredTokens, 0,
+                            [this](auto cut, auto from) { return image_pays(cut, from); });
         }
     }
 
@@ -1236,13 +1192,11 @@ struct SequenceCore<Instance>::Impl {
     }
 
     // Whether a shared prefix or a checkpoint of `tokens` is worth an image: saving it and copying
-    // it back take less time than computing its tokens again. The prompt's chunks end where such
-    // images lie, so the answer depends on the prefix alone, never on what ran before or beside it:
-    // a prompt computes in the same chunks, and to the same values, under any load.
-    [[nodiscard]] bool image_pays(std::uint32_t tokens) const {
+    // it back must cost less than computing the suffix above the previous checkpoint.
+    [[nodiscard]] bool image_pays(std::uint32_t tokens, std::uint32_t from = 0) const {
         const double copy =
             2.0 * double(instance.executor->image_bytes(tokens)) / kImageCopyBytesPerSecond;
-        return double(tokens) * kPrefillSecondsPerToken > copy;
+        return tokens > from && double(tokens - from) * kPrefillSecondsPerToken > copy;
     }
 
     // The store's identity of sequence `s`'s state, or of `at`: the cache identity of the LoRA

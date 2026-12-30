@@ -57,7 +57,7 @@ struct FrontendOptions {
     // geometrically widening grid, so a later history rewrite diverging there resumes from the
     // retained anchor instead of root. The Engine may raise it after startup through
     // Frontend::publish_long_anchor_limit.
-    std::uint32_t automatic_long_anchors = 0;
+    std::uint32_t message_anchor_limit = 0;
     // Minimum token gap between consecutive automatic anchors (and between the prompt end and the
     // first one), doubling per anchor; 0 anchors every one of the last boundaries.
     std::uint32_t long_anchor_min_spacing_tokens = 0;

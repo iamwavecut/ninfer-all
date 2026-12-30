@@ -361,6 +361,7 @@ struct HybridQuoteImpl {
     std::uint32_t reuse_frontier = 0;
     // Longest prompt prefix held as cached full blocks, reusable or not.
     std::uint32_t cached_prefix_tokens = 0;
+    std::uint32_t divergence = 0;
     std::uint32_t destination          = 0;
     std::uint64_t destination_epoch    = 0;
 };
@@ -404,9 +405,8 @@ struct HybridLaneState {
     // supersedes only an endpoint it resumed from.
     runtime::prefix_cache::SnapshotRef resume_snapshot;
     std::uint32_t resume_frontier = 0;
-    // Hits the superseded resume snapshot still counted: the snapshots this sequence publishes
-    // next start with them (§9.3).
-    std::uint32_t lineage_hits = 0;
+    // Credit moves to one successor without changing its last restore clock.
+    runtime::prefix_cache::ReuseHeat lineage_heat;
     // The newest Tap (not Boundary) this sequence published. A deeper tap of the same prompt
     // supersedes it: the lineage resumes from the deeper one, and it only serves a request
     // diverging between them. The endpoint does not, since a next turn whose template re-renders
@@ -773,6 +773,7 @@ public:
     [[nodiscard]] RequestBasePlan plan_request(const PreparedPromptData& prompt,
                                                const runtime::ResolvedExecutionOptions& options,
                                                std::span<const std::uint32_t> engine_anchors = {});
+    [[nodiscard]] std::uint32_t active_prefix_tokens(const PreparedPromptData& prompt) const;
     [[nodiscard]] std::uint32_t matched_prefix_tokens(const ContinuationHandle& owner,
                                                       const PreparedPromptData& prompt) const;
     [[nodiscard]] std::uint32_t matched_prefix_tokens(const SharedPrefixHandle& owner,

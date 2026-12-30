@@ -280,6 +280,22 @@ std::uint32_t shared_token_prefix(std::span<const TokenId> prompt, std::span<con
 
 } // namespace
 
+std::uint32_t ProgramImpl::active_prefix_tokens(const PreparedPromptData& prompt) const {
+    if (!prompt.identity.reusable || prompt.token_ids.empty()) { return 0; }
+    std::uint32_t best = 0;
+    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+        const auto slot = active_continuations[lane];
+        if (slot >= continuation_capacity || !requests[lane].publish_continuation ||
+            continuation_slots[slot].role != ContinuationSlotRole::Active) { continue; }
+        const auto& sequence = continuation_states[slot];
+        const auto n = shared_token_prefix(prompt.token_ids, sequence.ledger);
+        if (n > best && n < prompt.token_ids.size()) {
+            best = std::max(best, sequence.prefix_identity.common_frontier(prompt, n));
+        }
+    }
+    return best;
+}
+
 std::uint32_t ProgramImpl::matched_prefix_tokens(const ContinuationHandle& owner,
                                                  const PreparedPromptData& prompt) const {
     if (!valid_continuation(owner)) { return 0; }
@@ -287,11 +303,7 @@ std::uint32_t ProgramImpl::matched_prefix_tokens(const ContinuationHandle& owner
     const std::uint32_t tokens    = shared_token_prefix(prompt.token_ids, sequence.ledger);
     // Same tokens are not the same history when an earlier turn re-rendered (a stripped
     // reasoning block, media at another place): the identity chain has to agree as well.
-    if (tokens == 0 || !qwen3_5::detail::prefix_matches(prompt, sequence.ledger,
-                                                        sequence.prefix_identity, tokens)) {
-        return 0;
-    }
-    return tokens;
+    return sequence.prefix_identity.common_frontier(prompt, tokens);
 }
 
 std::uint32_t ProgramImpl::matched_prefix_tokens(const SharedPrefixHandle& owner,
@@ -300,12 +312,7 @@ std::uint32_t ProgramImpl::matched_prefix_tokens(const SharedPrefixHandle& owner
     const SharedPrefixState& shared = shared_prefix_states[ContractAccess::index(owner)];
     if (!shared.identity || shared.identity->prefix_identity() == nullptr) { return 0; }
     const std::uint32_t tokens = shared_token_prefix(prompt.token_ids, shared.identity->ledger());
-    if (tokens == 0 || !qwen3_5::detail::prefix_matches(prompt, shared.identity->ledger(),
-                                                        *shared.identity->prefix_identity(),
-                                                        tokens)) {
-        return 0;
-    }
-    return tokens;
+    return shared.identity->prefix_identity()->common_frontier(prompt, tokens);
 }
 
 RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
@@ -552,7 +559,16 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
         // given an identity and priced like a client marker. A capture added after the plan is
         // sealed has no identity, and the Engine refuses it.
         for (const std::uint32_t anchor : engine_anchors) {
-            if (anchor != 0 && anchor < base->summary.prompt_tokens) {
+            // Rounding a predicted cut to a full step can put it inside an
+            // image, including a gap between the spans of one video.
+            const auto inside = [anchor](const auto& item) {
+                if (item.token_spans.empty()) { return true; }
+                const auto& last = item.token_spans.back();
+                return item.token_spans.front().begin < anchor &&
+                       (last.begin >= anchor || last.count > anchor - last.begin);
+            };
+            if (anchor != 0 && anchor < base->summary.prompt_tokens &&
+                std::none_of(prompt.vision_items.begin(), prompt.vision_items.end(), inside)) {
                 add_capture(anchor, 0, std::nullopt, false, true, SharedCandidateEvidence::None);
             }
         }

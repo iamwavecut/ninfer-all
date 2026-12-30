@@ -30,10 +30,8 @@ constexpr std::uint64_t kGroupBytes = 1ULL << 18; // 256 KiB per Main Host KV pa
 constexpr std::uint64_t kMiB        = 1ULL << 20;
 
 ninfer::ContextCacheOptions budgeted(std::size_t budget_mib, std::uint32_t private_capacity,
-                                     std::uint32_t shared_capacity, std::uint32_t configured,
-                                     bool automatic_anchors = true) {
+                                     std::uint32_t shared_capacity, std::uint32_t configured) {
     ninfer::ContextCacheOptions cache;
-    cache.automatic_long_anchors            = automatic_anchors;
     cache.host_cache_budget_bytes           = static_cast<std::size_t>(budget_mib * kMiB);
     cache.max_private_continuations         = private_capacity;
     cache.max_shared_prefixes               = shared_capacity;
@@ -142,6 +140,22 @@ int main() {
                           "the hybrid prefix cache kept endpoint anchors");
     }
 
+    // With no explicit inventory, adding automatic checkpoints must not
+    // prevent the same budget from serving a request. Count complete
+    // state images per owner and leave at least half the budget for KV.
+    for (std::uint32_t n = 0; n <= 4; ++n) {
+        EngineOptions options;
+        options.max_concurrency = 1;
+        const auto mib = 2 * (11 + n * 2) + 1;
+        options.context_cache.host_cache_budget_bytes = mib * kMiB;
+        auto cache = normalize_engine_options(options).context_cache;
+        resolve(cache, 32768);
+        failures += check_split(cache, n, 11 + 2 * n, mib - (11 + 2 * n),
+                                "optional checkpoints exceeded the funded inventory");
+        failures += check(cache.endpoint_anchors == (n > 0),
+                          "endpoint must have a funded anchor");
+    }
+
     // A comfortable budget buys anchors. 64 MiB halves to a 32 MiB state cap; the mandatory
     // 2 + 4 per owner plus 7 shared is 19 images = 19 MiB, leaving 13 images of headroom = 6 extra
     // anchors per owner, so A = 4 + 6 = 10 and the pool holds (2 + 10) * 2 + 7 = 31 images. The
@@ -190,15 +204,6 @@ int main() {
         failures += check_split(cache, 0, 11, 53, "an explicitly disabled anchor count was grown");
     }
 
-    // Without automatic anchoring only client markers create anchors, so the budget keeps the
-    // configured count: (2 + 2) * 2 + 7 = 15 images, Host KV the other 49 MiB.
-    {
-        ninfer::ContextCacheOptions cache = budgeted(64, 2, 7, 2, false);
-        resolve(cache, 32768);
-        failures +=
-            check_split(cache, 2, 15, 49, "the budget grew anchors that no automatic grid creates");
-    }
-
     // The payoff ceiling binds before the budget: at 4096 tokens the logical space holds
     // 64 / 4 - 2 = 14 useful anchors, so a 256 MiB budget stops there and the rest stays Host KV.
     {
@@ -230,7 +235,6 @@ int main() {
         cache.max_private_continuations         = 4;
         cache.max_shared_prefixes               = 7;
         cache.max_long_anchors_per_continuation = 4;
-        cache.automatic_long_anchors            = true;
         ninfer::models::qwen3_5::detail::resolve_host_cache_budget(
             cache, *cache.max_private_continuations, *cache.max_shared_prefixes, 240000,
             195897344ULL, 2162688ULL);
