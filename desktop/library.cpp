@@ -119,7 +119,7 @@ void App::progress() {
     if (total) {
         const auto fraction = std::min(1., double(done) / total);
         detail              = amount(done) + " / " + amount(total) + "   ·   " +
-                              (done < total ? number(uint64_t(fraction * 100)) + "%" : detail);
+                              (done < total ? formats.percent(uint64_t(fraction * 100)) : detail);
     }
     line(status, detail, t(total ? "Отменить загрузку" : "Отмена"), [this] { job.cancel = true; });
     if (total && visible(5)) {

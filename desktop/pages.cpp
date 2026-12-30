@@ -703,7 +703,8 @@ void App::settings(float trim) {
     auto example = number(12345) + formats.decimal + "67";
     if (formats.numbers == formats.dates) {
         sample(left, width, t("Форматы ОС") + "   ·   " + formats.numbers,
-               example + "   ·   " + formats.example);
+               example + "   ·   " + formats.percent(85) + "   ·   " + formats.example + "   ·   " +
+                   formats.elapsed(34496));
     } else {
         scene.box(left + width / 2, y + 10, 1, 22, p.panel);
         sample(left, width / 2, t("Числа") + " · " + formats.numbers, example);
@@ -967,10 +968,10 @@ void App::dock() {
     const auto statusWidth = textWidth(status, 15, true);
     if (active && room > statusWidth + 114) {
         auto seconds = (SDL_GetTicks() - server.started) / 1000;
-        auto time    = [](uint64_t t) { return (t < 10 ? "0" : "") + std::to_string(t); };
-        scene.text(left + 65 + statusWidth, base + 14, 96,
-                   time(seconds / 3600) + ":" + time(seconds / 60 % 60) + ":" + time(seconds % 60),
-                   p.muted, 13, true);
+        auto elapsed   = formats.elapsed(seconds);
+        auto available = room - statusWidth - 16;
+        if (textWidth(elapsed, 13, true) <= available)
+            scene.text(left + 65 + statusWidth, base + 14, available, elapsed, p.muted, 13, true);
     }
     auto address     = listener(network());
     auto api         = t("Адреса API");
@@ -1019,11 +1020,10 @@ void App::dock() {
     if (active && !monitoring) {
         auto bar    = [&](int i, string label, int count, int limit, Ink color) {
             auto x               = left + i * (width + 21);
-            const string reading = count < 0
-                                       ? "—"
-                                       : number(count) + (limit == 100 && i == 1 && !s.gpus.empty()
-                                                              ? " %"
-                                                              : " / " + number(limit));
+            const string reading = count < 0 ? "—"
+                                   : i == 1 && !s.gpus.empty()
+                                       ? formats.percent(count)
+                                       : number(count) + " / " + number(limit);
             auto available       = width - textWidth(reading, 13, true) - 8;
             scene.text(x, base + 73, available, label, p.muted, 13);
             scene.endText(x, x + width, base + 73, reading, p.text, 13, true);
@@ -1243,6 +1243,12 @@ void App::render(float width, float height, const Display* display) {
     max_scroll = std::max(0.f, y + scroll - bottom);
     if (sheet == Sheet::None) scrollbar(w);
     dock();
+    // Status messages belong to the underlying page. Keep them out of the
+    // sheet's scroll area so they cannot cover its last row of controls.
+    if (!notice.empty()) {
+        raised(left, bottom - 41, right - left, 40, p.raised);
+        scene.text(left + 12, bottom - 31, right - left - 24, notice, p.text, 13, true);
+    }
     if (sheet != Sheet::None) {
         scroll = viewScroll;
         if (sheet == Sheet::Profiles)
@@ -1255,10 +1261,6 @@ void App::render(float width, float height, const Display* display) {
         scroll = max_scroll;
         render(width, height, display);
         return;
-    }
-    if (!notice.empty()) {
-        raised(left, bottom - 41, right - left, 40, p.raised);
-        scene.text(left + 12, bottom - 31, right - left - 24, notice, p.text, 13, true);
     }
     if (!modal.empty() && sheet != Sheet::Reference) dialog(display);
     if (!menuItems.empty()) popup();

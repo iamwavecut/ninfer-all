@@ -11,6 +11,7 @@
 #elif defined(__APPLE__)
 extern "C" void cocoa_numbers(char*, char*, char*, int*, int*);
 extern "C" void cocoa_date(int, int, int, char*);
+extern "C" void cocoa_readings(char*, char*, char*);
 #else
 #    include <langinfo.h>
 #    include <locale.h>
@@ -124,10 +125,29 @@ string preferred_language() {
 
 RegionalFormats regionalFormats() {
     RegionalFormats f;
+    // Use one local clock sample to find the separators. Elapsed hours can
+    // exceed 23, and must never wrap at midnight or gain an AM/PM marker.
+    string clock;
 #ifdef _WIN32
     f.numbers = f.dates = setting(LOCALE_SNAME);
     f.decimal           = setting(LOCALE_SDECIMAL);
     f.separator         = setting(LOCALE_STHOUSAND);
+    auto symbol         = setting(LOCALE_SPERCENT);
+    if (!symbol.empty()) {
+        auto pattern = setting(LOCALE_IPOSITIVEPERCENT);
+        if (pattern == "2" || pattern == "3") {
+            f.percentPrefix = symbol + (pattern == "3" ? " " : "");
+            f.percentSuffix.clear();
+        } else
+            f.percentSuffix = (pattern == "0" ? " " : "") + symbol;
+    }
+    SYSTEMTIME sample{};
+    sample.wHour   = 9;
+    sample.wMinute = 34;
+    sample.wSecond = 56;
+    wchar_t time[128]{};
+    if (GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOTIMEMARKER, &sample, nullptr, time, 128))
+        clock = utf8(time);
     auto grouping       = setting(LOCALE_SGROUPING);
     for (char c : grouping)
         if (c >= '1' && c <= '9') f.groups.push_back(c - '0');
@@ -137,6 +157,13 @@ RegionalFormats regionalFormats() {
     char name[128]{}, decimal[128]{}, separator[128]{};
     int first = 0, next = 0;
     cocoa_numbers(name, decimal, separator, &first, &next);
+    char before[128]{}, after[128]{}, time[128]{};
+    cocoa_readings(before, after, time);
+    if (*before || *after) {
+        f.percentPrefix = before;
+        f.percentSuffix = after;
+    }
+    clock     = time;
     f.numbers = f.dates = tag(name);
     f.decimal           = decimal;
     f.separator         = separator;
@@ -157,9 +184,38 @@ RegionalFormats regionalFormats() {
             f.groups.push_back(static_cast<unsigned char>(*groups));
         }
     }
+    // POSIX LC_NUMERIC has no percent pattern. Use the CLDR conventions
+    // for the supported languages, with the numeric locale's region.
+    const auto language = f.numbers.substr(0, f.numbers.find('-'));
+    if (language == "tr" || language == "eu") {
+        f.percentPrefix = language == "tr" ? "%" : "% ";
+        f.percentSuffix.clear();
+    } else if (language == "ru" ||
+               (language == "de" && f.numbers != "de-CH" && f.numbers != "de-LI") ||
+               (language == "fr" && f.numbers != "fr-CH") || f.numbers == "es" ||
+               f.numbers == "es-ES" || f.numbers == "es-GQ" || f.numbers == "es-PH" ||
+               language == "da" || language == "fi" || language == "sv" || language == "no" ||
+               language == "nb" || language == "nn" || language == "be" || language == "cs" ||
+               language == "sk" || language == "sl" || language == "ro") {
+        f.percentSuffix = " %";
+    }
     Locale calendar(LC_TIME_MASK, category("LC_TIME").c_str());
-    if (calendar.value) f.dates = tag(nl_langinfo_l(_NL_LOCALE_NAME(LC_TIME), calendar.value));
+    if (calendar.value) {
+        f.dates = tag(nl_langinfo_l(_NL_LOCALE_NAME(LC_TIME), calendar.value));
+        std::tm sample{};
+        sample.tm_hour = 9;
+        sample.tm_min  = 34;
+        sample.tm_sec  = 56;
+        char time[128]{};
+        if (strftime_l(time, sizeof(time), "%X", &sample, calendar.value)) clock = time;
+    }
 #endif
+    const auto hours = clock.find('9'), minutes = clock.find("34"), seconds = clock.find("56");
+    if (hours < minutes && minutes < seconds && seconds != string::npos) {
+        f.afterHours   = clock.substr(hours + 1, minutes - hours - 1);
+        f.afterMinutes = clock.substr(minutes + 2, seconds - minutes - 2);
+        if (clock.ends_with("秒")) f.afterSeconds = "秒";
+    }
     if (f.decimal.empty()) f.decimal = ".";
     if (f.numbers.empty()) f.numbers = "C";
     if (f.dates.empty()) f.dates = "C";
@@ -178,6 +234,16 @@ string RegionalFormats::number(uint64_t value) const {
         if (i + 1 < groups.size()) ++i;
     }
     return text;
+}
+
+string RegionalFormats::percent(uint64_t value) const {
+    return percentPrefix + number(value) + percentSuffix;
+}
+
+string RegionalFormats::elapsed(uint64_t seconds) const {
+    auto field = [](uint64_t value) { return (value < 10 ? "0" : "") + std::to_string(value); };
+    return field(seconds / 3600) + afterHours + field(seconds / 60 % 60) + afterMinutes +
+           field(seconds % 60) + afterSeconds;
 }
 
 string RegionalFormats::display(const Option& option, string value, bool editing) const {

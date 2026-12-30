@@ -59,6 +59,22 @@ void cocoa_numbers(char* name, char* decimal, char* separator, int* first, int* 
     }
 }
 
+void cocoa_readings(char* before, char* after, char* time) {
+    @autoreleasepool {
+        NSNumberFormatter* percent = [[NSNumberFormatter alloc] init];
+        percent.locale             = NSLocale.currentLocale;
+        percent.numberStyle        = NSNumberFormatterPercentStyle;
+        [percent.positivePrefix getCString:before maxLength:128 encoding:NSUTF8StringEncoding];
+        [percent.positiveSuffix getCString:after maxLength:128 encoding:NSUTF8StringEncoding];
+        NSDateFormatter* clock = [[NSDateFormatter alloc] init];
+        clock.locale           = NSLocale.currentLocale;
+        clock.timeZone         = [NSTimeZone timeZoneForSecondsFromGMT:0];
+        clock.timeStyle        = NSDateFormatterMediumStyle;
+        NSDate* sample         = [NSDate dateWithTimeIntervalSince1970:9 * 3600 + 34 * 60 + 56];
+        [[clock stringFromDate:sample] getCString:time maxLength:128 encoding:NSUTF8StringEncoding];
+    }
+}
+
 void cocoa_date(int year, int month, int day, char* text) {
     @autoreleasepool {
         NSCalendar* calendar =
