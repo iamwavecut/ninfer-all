@@ -334,6 +334,9 @@ if(MSVC)
   # dim3 constructors behind its own __cplusplus >= 201103L test, which fails to compile every
   # translation unit that builds a dim3 in a constant expression.
   add_compile_options(
+    # C++ units that instantiate the sequence engine for several model families can
+    # exceed the standard COFF section limit (MSVC C1128).
+    $<$<COMPILE_LANGUAGE:CXX>:/bigobj>
     $<$<COMPILE_LANGUAGE:C,CXX>:/Zc:preprocessor>
     $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=/Zc:preprocessor>
     $<$<COMPILE_LANGUAGE:C,CXX>:/Zc:__cplusplus>
