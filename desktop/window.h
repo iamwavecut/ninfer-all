@@ -85,7 +85,7 @@ struct App {
     bool hover(float x, float pos, float width, float height) const;
     void scrollFrame();
     int catalogTab           = 0;
-    SDL_DateFormat dateOrder = SDL_DATE_FORMAT_YYYYMMDD;
+    std::map<string, string> displayDates;
     Strings collapsed;
     string libraryQuery;
     float libraryOffset = 0;
@@ -102,13 +102,15 @@ struct App {
     void configure(const Json& item);
     void changeModel(string model);
 
-    string region, decimal = ".", thousands = ",";
+    RegionalFormats formats;
+    void refreshLocale();
     string locale, query, group, editKey, input, version, notice, modal;
     uint64_t noticeEnd = 0;
     bool expert = false, quit = false, dirty = true, selectAll = false;
     int filterDiff = 0;
     string amount(uint64_t bytes) const;
-    string number(uint64_t value) const;
+
+    string number(uint64_t value) const { return formats.number(value); }
     Action submit;
     string submitText;
     Strings choices;

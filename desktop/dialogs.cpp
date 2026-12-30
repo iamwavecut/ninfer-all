@@ -154,7 +154,8 @@ struct Dialog {
                 SDL_PushEvent(&e);
                 return 0;
             }
-            if (e.type == app.fileEvent || e.type == SDL_EVENT_SYSTEM_THEME_CHANGED) {
+            if (e.type == app.fileEvent || e.type == SDL_EVENT_SYSTEM_THEME_CHANGED ||
+                e.type == SDL_EVENT_LOCALE_CHANGED) {
                 pending.push_back(e);
                 continue;
             }

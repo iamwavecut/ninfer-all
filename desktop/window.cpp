@@ -69,21 +69,7 @@ void Palette::apply(bool d, Appearance a) {
 
 App::App(SDL_Window* win, fs::path folder, const string& languageOverride)
     : window(win), directoryLock(folder), state(std::move(folder)), system(appearance(win)),
-      locale(preferred_language()) {
-    int count    = 0;
-    auto locales = SDL_GetPreferredLocales(&count);
-    region       = count ? locales[0]->language : locale;
-    if (count && locales[0]->country) region += "-" + string(locales[0]->country);
-    SDL_free(locales);
-    SDL_GetDateTimeLocalePreferences(&dateOrder, nullptr);
-    auto lang = region.substr(0, 2);
-    if (lang == "ru" || lang == "fr" || lang == "pl" || lang == "uk") {
-        thousands = " ";
-        decimal   = ",";
-    } else if (lang == "de" || lang == "es" || lang == "pt" || lang == "it") {
-        thousands = ".";
-        decimal   = ",";
-    }
+      formats(regionalFormats()), locale(preferred_language()) {
     deviceProbe = std::async(std::launch::async, detectDevices);
     fileEvent   = SDL_RegisterEvents(1);
     if (!languageOverride.empty()) state.language = languageOverride;
@@ -145,10 +131,22 @@ string App::t(const string& key) const {
     return key;
 }
 
-string App::number(uint64_t value) const {
-    auto n = std::to_string(value);
-    for (int i = int(n.size()) - 3; i > 0; i -= 3) n.insert(i, thousands);
-    return n;
+void App::refreshLocale() {
+    auto next = regionalFormats();
+    if (formats != next) {
+        formats = std::move(next);
+        displayDates.clear();
+        dirty = true;
+    }
+    auto lang = preferred_language();
+    if (lang == locale) return;
+    locale = std::move(lang);
+    dirty  = true;
+    if (state.language == "system") {
+        menuItems.clear();
+        theme();
+        newTray();
+    }
 }
 
 void App::newTray() {
@@ -661,6 +659,8 @@ void App::event(const SDL_Event& e) {
         if (picked) chosen(e.user.code, picked.get());
     } else if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
         close(e.type == SDL_EVENT_QUIT);
+    else if (e.type == SDL_EVENT_LOCALE_CHANGED)
+        refreshLocale();
     else if (e.type == SDL_EVENT_SYSTEM_THEME_CHANGED) {
         system = appearance(window);
         theme();

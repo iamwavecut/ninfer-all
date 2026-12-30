@@ -566,6 +566,25 @@ void metadataTests(const fs::path& root, const string& catalog) {
 
 void exercise(const fs::path& dir, const fs::path& self, const string& shots,
               const fs::path& archive) {
+    require(selectLanguage({"pl_PL.UTF-8", "zh-Hant-CN", "ja-JP"}) == "ja" &&
+                selectLanguage({"zh-TW", "pt-BR"}) == "pt" &&
+                selectLanguage({"zh_HK", "de-CH"}) == "de" &&
+                selectLanguage({"zh-Hans-HK", "ja"}) == "zh" &&
+                selectLanguage({"ru_RU.UTF-8", "en"}) == "ru" &&
+                selectLanguage({"pl", "zh-MO"}) == "en",
+            "Wrong interface language or Chinese script");
+    RegionalFormats regional;
+    regional.separator = " ";
+    regional.groups    = {3};
+    require(regional.number(UINT64_MAX) == "18 446 744 073 709 551 615",
+            "Lost precision or narrow space in a localized integer");
+    regional.separator = ",";
+    regional.groups    = {3, 2};
+    require(regional.number(12345678) == "1,23,45,678", "Secondary group size");
+    regional.groups = {3, 0};
+    require(regional.number(12345678) == "12345,678", "Grouping stop");
+    regional.groups.clear();
+    require(regional.number(12345678) == "12345678", "Missing grouping rule");
     require(newerRelease("ninfer-serve 2026-12-29.9+build", "2026-12-29.10") &&
                 !newerRelease("ninfer-serve 2026-12-29.11+build", "2026-12-29.9"),
             "Release ordering");
@@ -1159,11 +1178,38 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             require(app.selectedVersion == DESKTOP_VERSION, "Version selection");
             app.nav(6);
             app.render(1280, 864);
+            auto originalFormats = app.formats;
             click("Язык приложения");
             key(SDLK_TAB);
             key(SDLK_DOWN);
             key(SDLK_RETURN);
             require(app.state.language == "ru" && app.menuItems.empty(), "Dropdown navigation");
+            require(app.formats == originalFormats, "Language change affected regional settings");
+            auto saved                     = app.state.draft;
+            auto generation                = app.server.instance();
+            auto oldFocus                  = app.focus;
+            app.locale                     = "unsupported";
+            app.formats.decimal            = "test";
+            app.displayDates["2026-12-31"] = "stale";
+            SDL_Event change{};
+            change.type = SDL_EVENT_LOCALE_CHANGED;
+            app.event(change);
+            require(app.formats == originalFormats && app.displayDates.empty() &&
+                        app.interfaceLanguage() == "ru" && app.locale == preferred_language() &&
+                        app.state.draft == saved && app.focus == oldFocus &&
+                        app.server.instance() == generation && app.sheet == App::Sheet::Settings,
+                    "Regional change lost the draft or override");
+            shot("region");
+            app.state.language = "system";
+            auto preferred     = preferred_language();
+            app.locale         = preferred == "ja" ? "fr" : "ja";
+            app.theme();
+            app.event(change);
+            require(app.interfaceLanguage() == preferred && app.state.draft == saved &&
+                        app.server.instance() == generation && app.sheet == App::Sheet::Settings,
+                    "System language did not follow the device");
+            app.state.language = "ru";
+            app.theme();
             click("Без акцента");
             click("Светлая");
             require(!app.dark() && State(dir).neutral, "Appearance not applied");
@@ -1546,6 +1592,13 @@ int main(int argc, char** argv) {
     if (argc == 4 && string(argv[1]) == "--interrupt-update") {
         interruptUpdate(path(argv[2]), argv[3]);
         return 2;
+    }
+    if (argc == 2 && string(argv[1]) == "--formats") {
+        auto formats = regionalFormats();
+        std::cout << preferred_language() << " " << formats.numbers << " "
+                  << formats.number(12345678) << formats.decimal << "90 " << formats.dates << " "
+                  << formats.example << "\n";
+        return 0;
     }
     if (argc == 3 && string(argv[1]) == "--metadata") {
         try {

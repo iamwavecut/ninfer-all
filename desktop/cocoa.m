@@ -40,3 +40,44 @@ unsigned cocoa_accent(void) {
 bool cocoa_motion(void) {
     return !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
 }
+
+void cocoa_numbers(char* name, char* decimal, char* separator, int* first, int* next) {
+    @autoreleasepool {
+        NSLocale* locale             = NSLocale.currentLocale;
+        NSNumberFormatter* formatter = [[NSNumberFormatter alloc] init];
+        formatter.locale             = locale;
+        formatter.numberStyle        = NSNumberFormatterDecimalStyle;
+        [locale.localeIdentifier getCString:name maxLength:128 encoding:NSUTF8StringEncoding];
+        [formatter.decimalSeparator getCString:decimal maxLength:128 encoding:NSUTF8StringEncoding];
+        [formatter.groupingSeparator getCString:separator
+                                      maxLength:128
+                                       encoding:NSUTF8StringEncoding];
+        if (formatter.usesGroupingSeparator) {
+            *first = (int)formatter.groupingSize;
+            *next  = (int)formatter.secondaryGroupingSize;
+        }
+    }
+}
+
+void cocoa_date(int year, int month, int day, char* text) {
+    @autoreleasepool {
+        NSCalendar* calendar =
+            [[NSCalendar alloc] initWithCalendarIdentifier:NSCalendarIdentifierGregorian];
+        calendar.timeZone          = [NSTimeZone timeZoneForSecondsFromGMT:0];
+        NSDate* date               = [calendar dateWithEra:1
+                                                      year:year
+                                                     month:month
+                                                       day:day
+                                                      hour:0
+                                                    minute:0
+                                                    second:0
+                                                nanosecond:0];
+        NSDateFormatter* formatter = [[NSDateFormatter alloc] init];
+        formatter.locale           = NSLocale.currentLocale;
+        formatter.timeZone         = calendar.timeZone;
+        formatter.dateStyle        = NSDateFormatterShortStyle;
+        [[formatter stringFromDate:date] getCString:text
+                                          maxLength:128
+                                           encoding:NSUTF8StringEncoding];
+    }
+}

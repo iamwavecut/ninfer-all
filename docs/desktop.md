@@ -85,8 +85,22 @@ arguments.
 ## Window and preferences
 
 Open **Settings** to choose a language, theme or neutral accent. The system
-language and theme are the defaults. The number separators use the region
-independently of the interface language. The launcher saves each selection.
+language and theme are the defaults. The launcher tries the preferred
+languages in order and falls back to English. For Traditional Chinese, it
+tries the next language. You can select Simplified Chinese manually.
+
+The launcher saves your selection. A language change keeps your regional
+settings. **Settings** shows a sample number and a short date. The same
+formats apply to counts, file sizes and dates in the catalog. Port numbers,
+device IDs and server arguments keep their original syntax.
+
+On Windows the launcher uses the current user's regional settings. On Linux
+it reads the session language preferences and uses the installed locales
+for numbers and dates. You can set `LC_NUMERIC` and `LC_TIME` separately.
+`LC_ALL` overrides both. If you see two regions, the first is for numbers
+and the second is for dates. A missing locale uses ungrouped numbers or
+ISO dates. Restart the launcher after changing the session environment.
+
 Use **Restore system appearance** to follow the system theme and accent again.
 Press Escape to close a menu or return from Settings to the previous view.
 
