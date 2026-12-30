@@ -352,8 +352,9 @@ void App::addressList(const Args& a) {
                            : method == "POST" ? p.link
                                               : p.warning,
                            12, true);
-            float col   = std::min(295.f, span * .295f);
             float start = method.empty() ? 44 : 79;
+            float col   = std::min(295.f, span * .295f);
+            if (method.empty()) col = std::max(col, start + textWidth(name, 14, true) + 10);
             auto issue  = unconfirmed && valid;
             scene.text(left + start, y + (issue ? 8 : 17), col - start - 5,
                        fit(name, col - start - 7, 14, true), valid ? p.text : p.muted, 14, true);
@@ -405,8 +406,8 @@ void App::addressList(const Args& a) {
     };
     if (clients) {
         heading("Базовый URL клиента");
-        row("", "OpenAI   ·   Chat & Responses", "/v1", "", false, "openai-base");
-        row("", "Anthropic   ·   Messages", "", "", false, "anthropic-base");
+        row("", "OpenAI   ·   " + t("Чат и ответы"), "/v1", "", false, "openai-base");
+        row("", "Anthropic   ·   " + t("Сообщения"), "", "", false, "anthropic-base");
         y += 9;
         if (visible(40))
             glyphButton(
@@ -429,11 +430,14 @@ void App::addressList(const Args& a) {
         auto name = t(route.title);
         if (!clients) {
             if (!routeGroup.empty() && route.group != routeGroup) continue;
-            if (!query.empty() && !SDL_strcasestr((route.method + " " + route.pattern + " " + name +
-                                                   " " + t(route.group))
-                                                      .c_str(),
-                                                  query.c_str()))
-                continue;
+            if (!query.empty()) {
+                auto search =
+                    route.method + " " + route.pattern + " " + name + " " + t(route.group);
+                if (language != languageIndex("en"))
+                    search += " " + translate(catalog, languageIndex("en"), route.title) + " " +
+                              translate(catalog, languageIndex("en"), route.group);
+                if (!SDL_strcasestr(search.c_str(), query.c_str())) continue;
+            }
         }
         auto reason = routeBlock(a, route.condition);
         bool listed = server.active() && route.advertised(sample.advertised);

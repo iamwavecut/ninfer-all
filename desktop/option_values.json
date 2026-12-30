@@ -97,8 +97,668 @@
     "webui": ["Если включён в сборку", "If included in build", "Wenn mitgeliefert", "Si está incluido", "Si inclus à la compilation", "Se incluída na versão", "构建包含时启用", "ビルドに含む場合"]
   },
   "details": {
+    "models-dir models-preset": [
+      "Для маршрутизации оставьте путь к одной модели пустым. Сервер берёт имена из файлов в папке или из названий подпапок с одной моделью. В INI укажите общие настройки в [*], а для каждой модели создайте раздел с её именем.",
+      "For routing, leave the single model path empty. The server uses file names or the names of folders with one model each. In the INI file put common settings in [*] and name a section for each model.",
+      "Für den Router lassen Sie den einzelnen Modellpfad leer. Es gelten Dateinamen oder Namen von Ordnern mit je einem Modell. In der INI-Datei stehen gemeinsame Werte unter [*] und jedes Modell hat einen eigenen Abschnitt.",
+      "Para usar el enrutador deja vacía la ruta del modelo individual. Se usan nombres de archivos o de carpetas con un solo modelo. En el INI pon los ajustes comunes en [*] y crea una sección por modelo.",
+      "Pour le routage, laissez vide le chemin du modèle unique. Les noms viennent des fichiers ou des dossiers contenant chacun un modèle. Dans le fichier INI, placez les réglages communs dans [*] et créez une section par modèle.",
+      "Para usar o roteador deixe vazio o caminho do modelo individual. Valem os nomes dos arquivos ou das pastas com um só modelo. No INI coloque as opções comuns em [*] e crie uma seção por modelo.",
+      "使用路由时请留空单个模型路径。服务器使用文件名或仅含一个模型的子目录名。在 INI 的 [*] 中填写通用设置，并为每个模型建立同名段。",
+      "ルーティング時は単一モデルのパスを空にします。ファイル名またはモデルが 1 つだけのフォルダー名を使います。INI の [*] に共通設定を置き、モデルごとに同名のセクションを作成します。"
+    ],
+    "models-max models-autoload": [
+      "При лимите 1 запрос к другой модели может вызвать переключение. Если автоматическая загрузка выключена, запрос к выгруженной модели вернёт HTTP 503. Клиент может разрешить загрузку для конкретного запроса через ?autoload=1.",
+      "With a limit of 1, requesting another model can trigger a switch. If autoload is off, an unloaded model returns HTTP 503. Clients can request loading for one call with ?autoload=1.",
+      "Beim Limit 1 kann eine Anfrage das Modell wechseln. Ohne automatisches Laden antwortet der Server für ein entladenes Modell mit HTTP 503. Mit ?autoload=1 erlaubt der Client das Laden für eine Anfrage.",
+      "Con un límite de 1, pedir otro modelo puede provocar un cambio. Sin carga automática, un modelo descargado de la memoria devuelve HTTP 503. El cliente puede permitir la carga con ?autoload=1 para esa solicitud.",
+      "Avec une limite de 1, demander un autre modèle peut déclencher un changement. Sans chargement automatique, un modèle absent de la mémoire donne HTTP 503. Le client peut autoriser le chargement pour un appel avec ?autoload=1.",
+      "Com limite de 1, pedir outro modelo pode provocar uma troca. Sem carga automática, um modelo fora da memória retorna HTTP 503. O cliente pode permitir a carga nesse pedido com ?autoload=1.",
+      "上限为 1 时，请求其他模型可能触发切换。关闭自动加载后，请求已卸载的模型会收到 HTTP 503。客户端可用 ?autoload=1 为单次请求启用加载。",
+      "上限が 1 なら別のモデルへの要求で切り替わることがあります。自動読み込みが無効で未ロードなら HTTP 503 を返します。?autoload=1 でこの要求だけ読み込みを許可できます。"
+    ],
+    "models-switch-seconds models-hold-seconds": [
+      "Когда все модели заняты, сервер учитывает оба срока. После ожидания он может закрыть приём новых запросов у давно не использовавшейся модели, если срок её защиты истёк. Текущие запросы завершаются.",
+      "When every model is busy, both timers matter. After the wait the least recently used model can stop accepting requests if its hold time has elapsed. Current requests finish.",
+      "Sind alle Modelle belegt, gelten beide Zeiten. Nach der Wartezeit kann das am längsten ungenutzte Modell nach Ablauf seiner Schutzfrist die Annahme stoppen. Laufende Anfragen enden regulär.",
+      "Si todos están ocupados se aplican ambos plazos. Tras la espera, el modelo usado hace más tiempo puede dejar de admitir solicitudes si terminó su protección. Las solicitudes en curso terminan.",
+      "Si tous les modèles sont occupés, les deux délais comptent. Après l’attente, le modèle le moins récemment utilisé peut refuser les nouvelles requêtes si sa protection a expiré. Les requêtes en cours se terminent.",
+      "Se todos estiverem ocupados, valem os dois prazos. Após a espera, o modelo há mais tempo sem uso pode parar de aceitar pedidos se a proteção tiver expirado. Os pedidos em curso terminam.",
+      "所有模型都忙时要同时考虑两个时间。等待结束且保护期已过后，最久未使用的模型可停止接收新请求。当前请求会继续完成。",
+      "全モデルが処理中なら両方の時間が関係します。待機後に保護期間も過ぎていれば、最後の利用が最も古いモデルで新しい受付を止めます。処理中の要求は完了します。"
+    ],
+    "sleep-idle-seconds unload-idle-seconds": [
+      "Сон освобождает видеопамять и сохраняет состояние для пробуждения. Выгрузка удаляет модель из памяти, и её придётся загрузить заново. Для каждого таймера 0 отключает соответствующее действие.",
+      "Sleep releases VRAM and keeps state for resumption. Unloading removes the model from memory and requires a fresh load. Set either timer to 0 to disable its action.",
+      "Der Schlafmodus gibt Grafikspeicher frei und erhält den Zustand. Entladen entfernt das Modell aus dem Speicher und erfordert erneutes Laden. 0 schaltet den jeweiligen Timer aus.",
+      "El reposo libera VRAM y conserva el estado. Retirar el modelo de la memoria exige cargarlo de nuevo. El valor 0 desactiva el temporizador correspondiente.",
+      "La veille libère la mémoire vidéo et conserve l’état. Le déchargement retire le modèle de la mémoire et impose de le recharger. La valeur 0 désactive le délai correspondant.",
+      "O repouso libera VRAM e preserva o estado. Remover o modelo da memória exige carregá-lo de novo. O valor 0 desativa o temporizador correspondente.",
+      "休眠释放显存并保留可恢复的状态。卸载会从内存中移除模型，之后需要重新加载。每个计时器均可设为 0 来关闭对应操作。",
+      "スリープでは VRAM を解放し、再開用の状態を残します。アンロードするとモデルはメモリから消え、再読み込みが必要です。各タイマーは 0 で無効にできます。"
+    ],
+    "model-suspend auto-resume": [
+      "На совместимой модели включите сон, чтобы освободить GPU между задачами. Если запретить автоматическое пробуждение, запрос к спящей модели завершится ошибкой. Сначала возобновите работу модели через API.",
+      "Enable suspend on a supported model to free the GPU between jobs. If automatic resume is off, a request to a sleeping model fails. Resume it through the API first.",
+      "Aktivieren Sie den Schlafmodus bei einem unterstützten Modell, um die GPU freizugeben. Ohne automatisches Aufwecken schlägt eine Anfrage im Schlaf fehl. Wecken Sie das Modell zuerst per API.",
+      "Activa la suspensión en modelos compatibles para liberar la GPU. Sin reanudación automática, una solicitud al modelo dormido falla. Reactívalo primero mediante la API.",
+      "Activez la veille sur un modèle compatible pour libérer le GPU. Sans réveil automatique, une requête au modèle en veille échoue. Réveillez-le d’abord par API.",
+      "Ative a suspensão em um modelo compatível para liberar a GPU. Sem retomada automática, um pedido ao modelo suspenso falha. Reative o modelo pela API antes.",
+      "支持的模型可启用休眠，在任务间释放 GPU。关闭自动唤醒后，向休眠模型发送请求会失败。请先通过 API 恢复模型。",
+      "対応モデルをスリープさせると処理の合間に GPU を解放できます。自動復帰を無効にするとスリープ中の要求は失敗します。先に API で復帰してください。"
+    ],
+    "suspend-snapshot suspend-weights": [
+      "Снимок состояния и копия весов расходуют ОЗУ по отдельности. Если памяти мало, выбирайте обычную память для снимка и чтение весов из файла. Файл должен оставаться доступным до пробуждения.",
+      "State snapshots and weight copies use RAM separately. If RAM is scarce, choose pageable snapshots and read weights from the file. Keep the file accessible until resume.",
+      "Zustand und Gewichtskopie belegen getrennt RAM. Bei wenig RAM wählen Sie auslagerbaren Speicher und lesen die Gewichte aus der Datei. Halten Sie die Datei zum Aufwecken verfügbar.",
+      "El estado y la copia de pesos ocupan RAM por separado. Con poca RAM elige memoria paginable y lee los pesos del archivo. Conserva el archivo accesible hasta la reanudación.",
+      "L’état et la copie des poids occupent chacun de la mémoire vive. Si elle manque, choisissez la mémoire paginable et lisez les poids dans le fichier. Gardez le fichier accessible pour le réveil.",
+      "O estado e a cópia dos pesos usam RAM separadamente. Com pouca RAM escolha memória paginável e leia os pesos do arquivo. Mantenha o arquivo disponível para retomar.",
+      "状态快照与权重副本分别占用内存。内存紧张时可用可分页内存保存状态，从文件读取权重。恢复前请保持文件可用。",
+      "状態と重みのコピーは別々にメモリを使います。空きが少なければページング可能なメモリとファイルからの重みの読み込みを選びます。復帰までファイルを利用可能にしてください。"
+    ],
+    "device devices stage-layers": [
+      "Для одной карты выберите её номер CUDA. Для конвейера перечислите карты по порядку, например 0,1. Если делите слои вручную, укажите по числу слоёв на каждый этап. Без списка слоёв сервер учитывает свободную память карт.",
+      "Choose one CUDA index for a single card. For a pipeline list devices in order, for example 0,1. To split layers manually, give one count per stage. Otherwise the server uses available memory on each card.",
+      "Für eine Karte wählen Sie den CUDA-Index. Für die Pipeline geben Sie die Reihenfolge an, etwa 0,1. Manuell geben Sie je Stufe eine Schichtzahl an. Sonst entscheidet der freie Speicher der Karten.",
+      "Para una tarjeta elige su índice CUDA. Para varias etapas indica el orden, por ejemplo 0,1. Si divides las capas a mano indica una cantidad por etapa. Si no, el servidor usa la memoria libre de cada tarjeta.",
+      "Pour une carte, choisissez son indice CUDA. Pour plusieurs étapes, donnez l’ordre des cartes, par exemple 0,1. En mode manuel, indiquez le nombre de couches par étape. Sinon le serveur utilise la mémoire libre de chaque carte.",
+      "Para uma placa escolha seu índice CUDA. Para vários estágios indique a ordem, por exemplo 0,1. Na divisão manual informe o número de camadas por estágio. Caso contrário o servidor usa a memória livre de cada placa.",
+      "单卡请选择 CUDA 编号。流水线按顺序列出设备，例如 0,1。手动分层时每个阶段指定一个层数。否则服务器会按各卡的可用内存分配。",
+      "1 枚なら CUDA 番号を選びます。パイプラインでは 0,1 のように順番に並べます。手動で分ける場合は各段の層数を指定します。省略時は各 GPU の空きメモリに応じて分けます。"
+    ],
+    "copies": [
+      "От 2 до 8 групп. Например, 0;1,2 создаст одну копию на GPU 0 и другую на GPU 1 и 2. Сервер направит запрос туда, где уже есть его начало или больше свободного места.",
+      "Use 2 to 8 groups. For example, 0;1,2 puts one copy on GPU 0 and another on GPUs 1 and 2. The server prefers a copy with a matching prefix or more room.",
+      "Wählen Sie 2 bis 8 Gruppen. Mit 0;1,2 liegt eine Kopie auf GPU 0 und eine auf GPU 1 und 2. Der Server bevorzugt eine Kopie mit passendem Präfix oder mehr Platz.",
+      "Usa de 2 a 8 grupos. Con 0;1,2 hay una copia en la GPU 0 y otra en las GPU 1 y 2. Se prefiere la copia con el prefijo coincidente o más espacio.",
+      "Utilisez 2 à 8 groupes. Avec 0;1,2 une copie réside sur le GPU 0 et une autre sur les GPU 1 et 2. Le serveur préfère la copie avec le bon préfixe ou plus de place.",
+      "Use de 2 a 8 grupos. Com 0;1,2 fica uma cópia na GPU 0 e outra nas GPUs 1 e 2. O servidor prefere a cópia com o prefixo correspondente ou mais espaço.",
+      "可使用 2 至 8 组。例如 0;1,2 将一个副本放在 GPU 0，另一个放在 GPU 1 和 2。服务器优先选择前缀匹配或空闲空间较多的副本。",
+      "2～8 グループを指定します。0;1,2 なら GPU 0 に 1 個、GPU 1 と 2 にもう 1 個を配置します。共通の冒頭が残るか空きが多いコピーを優先します。"
+    ],
+    "tensor-parallel tensor-split": [
+      "При тензорном параллелизме карты делят работу внутри слоя. Для двух карт доли 2,1 отдают первой примерно вдвое больше работы. Реальные границы зависят от блоков модели. Без долей сервер учитывает скорость обмена и свободную память.",
+      "With tensor parallelism the GPUs share work inside a layer. For two GPUs, 2,1 gives the first roughly twice the share of the second. Model blocks constrain the split. Omit the shares to use measured bandwidth and free memory.",
+      "Bei Tensorparallelität teilen sich die GPUs die Arbeit einer Schicht. Mit 2,1 übernimmt die erste etwa doppelt so viel wie die zweite. Modellblöcke begrenzen die Teilung. Ohne Angabe zählen Bandbreite und freier Speicher.",
+      "El paralelismo tensorial reparte el trabajo de cada capa. Con 2,1 la primera GPU recibe aproximadamente el doble que la segunda. Los bloques limitan el reparto. Sin proporciones se usan el ancho de banda y la memoria libre.",
+      "Le parallélisme tensoriel partage chaque couche. Avec 2,1 le premier GPU reçoit environ deux fois la part du second. Les blocs limitent le découpage. Sans proportions, le serveur utilise la bande passante et la mémoire libre.",
+      "O paralelismo de tensores divide o trabalho de cada camada. Com 2,1 a primeira GPU recebe cerca do dobro da segunda. Os blocos limitam a divisão. Sem proporções valem a largura de banda e a memória livre.",
+      "张量并行在层内分工。两卡设置 2,1 时，第一张卡承担约两倍的工作量。实际划分受模型块限制。省略比例后按实测带宽和可用内存分配。",
+      "テンソル並列では層内の処理を分けます。2 枚で 2,1 なら最初の GPU の分担は約 2 倍です。モデルのブロック単位で分割します。省略時は実測帯域幅と空きメモリを使います。"
+    ],
+    "tensor-attention invariant-attention": [
+      "На Qwen3.5 при тензорном параллелизме можно делить внимание по головам KV или по позициям контекста. Если важна повторяемость при изменении размера шага, фиксированный порядок суммирования настраивается отдельно через --invariant-attention.",
+      "On Qwen3.5, tensor parallel attention can split KV heads or context positions. For repeatability across step sizes, configure fixed reduction segments separately with --invariant-attention.",
+      "Bei Qwen3.5 kann die Tensorparallelität KV-Köpfe oder Kontextpositionen aufteilen. Feste Summenabschnitte für wiederholbare Ergebnisse bei verschiedenen Schrittgrößen regelt --invariant-attention.",
+      "En Qwen3.5 la atención paralela se reparte por cabezas KV o posiciones. Para repetir resultados con distintos pasos, configura la suma por segmentos fijos con --invariant-attention.",
+      "Sur Qwen3.5, le partage porte sur les têtes KV ou les positions du contexte. Pour reproduire les résultats avec plusieurs tailles de pas, réglez la somme par segments fixes avec --invariant-attention.",
+      "No Qwen3.5 a atenção paralela se divide por cabeças KV ou posições. Para repetir resultados com passos diferentes, configure a soma em segmentos fixos com --invariant-attention.",
+      "Qwen3.5 的张量并行注意力可按 KV 头或上下文位置划分。若希望改变步长后结果可重复，可单独用 --invariant-attention 设置固定的归约分段。",
+      "Qwen3.5 のテンソル並列では KV ヘッドか位置で注意計算を分けます。処理単位を変えても再現できるようにするには --invariant-attention で集計区間を固定します。"
+    ],
+    "expert-placement": [
+      "При тензорном параллелизме последовательное размещение сохраняет одинаковые диапазоны экспертов на всех слоях. Режим hot учитывает частоту вызова экспертов каждого слоя. Проверьте поддержку для выбранной модели и размещения весов.",
+      "With tensor parallelism, contiguous placement keeps the same expert ranges across layers. The hot mode uses expert frequencies per layer. Check support for the selected model and weight placement.",
+      "Bei Tensorparallelität bleiben zusammenhängende Expertenbereiche über alle Schichten gleich. Der Modus hot berücksichtigt die Nutzung je Schicht. Prüfen Sie die Unterstützung für Modell und Speicherort.",
+      "En paralelo tensorial, la distribución contigua mantiene los mismos rangos en cada capa. El modo hot usa las frecuencias de cada capa. Comprueba la compatibilidad con el modelo y la ubicación de los pesos.",
+      "En parallèle tensoriel, le placement contigu garde les mêmes plages pour toutes les couches. Le mode hot utilise les fréquences par couche. Vérifiez la compatibilité avec le modèle et la position des poids.",
+      "No paralelismo de tensores a disposição contígua mantém os mesmos intervalos de especialistas nas camadas. O modo hot considera a frequência por camada. Confira o suporte do modelo e da localização dos pesos.",
+      "张量并行连续放置时，每层使用相同的专家编号范围。hot 模式按每层专家的使用频率分配。请确认所选模型和权重位置支持该模式。",
+      "テンソル並列の連続配置では各層で同じ範囲のエキスパートを担当します。hot は層ごとの利用頻度を使います。モデルと重みの配置が対応しているか確認してください。"
+    ],
+    "tensor-parallel-transport tensor-parallel-prompt-partials": [
+      "При тензорном параллелизме GPU обмениваются частичными суммами. Прямой обмен требует поддержки со стороны карт. Передача через ОЗУ доступна и без неё. Для ввода FP32 сохраняет исходные суммы, а BF16 и INT8 сокращают трафик с округлением.",
+      "GPUs exchange partial sums. Direct transfer requires peer access. Host RAM works without it. For prompts, FP32 preserves computed sums. BF16 and INT8 reduce traffic by rounding them.",
+      "GPUs tauschen Teilsummen aus. Direkte Übertragung erfordert Peer-Zugriff. Arbeitsspeicher funktioniert auch ohne ihn. FP32 erhält die Summen der Eingabe. BF16 und INT8 sparen Daten durch Rundung.",
+      "Las GPU intercambian sumas parciales. La transferencia directa requiere acceso entre pares. La RAM funciona sin él. FP32 conserva las sumas de entrada. BF16 e INT8 reducen el tráfico al redondear.",
+      "Les GPU échangent des sommes partielles. Le transfert direct exige un accès entre pairs. La mémoire vive fonctionne sans lui. FP32 conserve les sommes de l’entrée. BF16 et INT8 réduisent le trafic par arrondi.",
+      "As GPUs trocam somas parciais. A transferência direta exige acesso entre pares. A RAM funciona sem ele. FP32 mantém as somas da entrada. BF16 e INT8 reduzem o tráfego com arredondamento.",
+      "GPU 之间交换部分和。直接传输要求设备支持对等访问，不支持时可用主机内存。处理输入时 FP32 保留原值，BF16 和 INT8 通过舍入减少传输量。",
+      "GPU 間で部分和を交換します。直接転送には相互アクセスが必要です。非対応でもホストメモリ経由なら使えます。入力時に FP32 は元の和を保ち、BF16 と INT8 は丸めて転送量を減らします。"
+    ],
+    "experts-per-token expert-token-alpha": [
+      "Чтобы воспроизвести поведение обученной модели, оставьте число экспертов по умолчанию. Нормализация корректирует веса, но выбор других экспертов всё равно может изменить ответ.",
+      "Keep the trained expert count to reproduce model behavior. Normalization adjusts weights, but selecting different experts can still change the answer.",
+      "Für das trainierte Verhalten behalten Sie die ursprüngliche Expertenzahl bei. Die Normierung passt die Gewichte an. Andere Experten können die Antwort trotzdem ändern.",
+      "Conserva el número de expertos del entrenamiento. La normalización ajusta los pesos, pero elegir otros expertos puede cambiar la respuesta.",
+      "Conservez le nombre d’experts utilisé à l’entraînement. La normalisation ajuste les poids, mais le choix d’autres experts peut modifier la réponse.",
+      "Mantenha o número de especialistas do treino. A normalização ajusta os pesos, mas selecionar outros especialistas pode mudar a resposta.",
+      "保留训练时的专家数量可复现模型原有行为。归一化会调整权重，但选择不同专家仍可能改变回答。",
+      "学習時の動作を保つには元のエキスパート数を使います。正規化で重みを調整しても、選ぶエキスパートが変わると回答も変わる場合があります。"
+    ],
+    "expert-residency embedding-residency model-io": [
+      "Если не хватает видеопамяти, проверьте, какие веса модель позволяет перенести в ОЗУ. Способ чтения при запуске влияет на файловый кэш ОС. Он не задаёт место хранения весов после загрузки.",
+      "If VRAM is tight, check which weights the model can move to RAM. Startup reads affect the OS file cache. They do not determine where weights stay after loading.",
+      "Prüfen Sie bei knappem Grafikspeicher, welche Gewichte in den RAM können. Die Lesemethode beim Start betrifft den Dateicache des Systems. Der spätere Speicherort ist unabhängig davon.",
+      "Si falta VRAM, comprueba qué pesos admite la RAM del sistema. El método de lectura afecta a la caché del sistema al arrancar. La ubicación final se elige aparte.",
+      "Si la mémoire vidéo manque, vérifiez quels poids placer en RAM. La méthode de lecture au démarrage agit sur le cache système. Le stockage des poids se règle séparément.",
+      "Se faltar memória de vídeo, veja quais pesos o modelo permite manter na RAM. A leitura inicial afeta o cache do sistema. O destino dos pesos é definido à parte.",
+      "显存不足时，先确认模型允许把哪些权重移入系统内存。启动时的读取方式影响系统文件缓存。加载后的存放位置单独设置。",
+      "VRAM が足りない場合は、RAM に移せる重みを確認します。起動時の読み込み方式は OS のファイルキャッシュに影響します。読み込み後の配置は別に指定します。"
+    ],
+    "expert-cache-mib expert-host-mib expert-locked-mib": [
+      "Кэш частых экспертов занимает видеопамять. Для экспертов в ОЗУ отдельно учитывайте память, закреплённую для передачи на GPU, и обычные страницы, которые сервер пытается защитить от выгрузки.",
+      "The cache of frequent experts uses VRAM. For host experts budget separately for memory pinned for GPU transfers and ordinary pages the server tries to keep in RAM.",
+      "Der Cache häufiger Experten belegt Grafikspeicher. Planen Sie im RAM getrennt Platz für GPU-Transfers und für normale Seiten ein, die der Server vor Auslagerung zu schützen versucht.",
+      "La caché de expertos frecuentes usa VRAM. Calcula aparte la RAM fijada para transferencias a la GPU y las páginas normales que el servidor intenta mantener en memoria.",
+      "Le cache des experts fréquents occupe la mémoire vidéo. Comptez séparément la RAM réservée aux transferts GPU et les pages ordinaires que le serveur tente de garder en mémoire.",
+      "O cache de especialistas frequentes ocupa VRAM. Reserve RAM separada para transferências à GPU e para páginas comuns que o servidor tenta manter na memória.",
+      "常用专家缓存占用显存。在主机上分别为 GPU 传输所用的固定内存和服务器尝试锁定的普通内存页预留空间。",
+      "よく使うエキスパートのキャッシュは VRAM を使います。GPU 転送用の固定メモリと、サーバーが RAM に保持しようとする通常のページは別々に見積もります。"
+    ],
+    "expert-misses expert-prefill-buffers expert-cache-adaptive": [
+      "В Flash-Next сначала проверьте длинный запрос с одним буфером. Второй позволяет копировать экспертов следующего слоя во время вычислений. При сравнении зафиксируйте политику замены экспертов.",
+      "For Flash-Next try a long prompt with one buffer first. A second can copy experts for the next layer during computation. Keep the cache replacement policy fixed for comparisons.",
+      "Testen Sie Flash-Next mit einer langen Eingabe und einem Puffer. Ein zweiter kann parallel Experten der nächsten Schicht kopieren. Behalten Sie beim Vergleich dieselbe Cache-Strategie bei.",
+      "Prueba una entrada larga en Flash-Next con un búfer. El segundo permite copiar expertos de la siguiente capa durante el cálculo. Compara con la misma política de caché.",
+      "Testez une longue entrée Flash-Next avec un tampon. Un second permet de copier les experts de la couche suivante pendant le calcul. Gardez la même politique de remplacement pour comparer.",
+      "Teste uma entrada longa no Flash-Next com um buffer. O segundo permite copiar especialistas da próxima camada durante o cálculo. Compare com a mesma política de substituição.",
+      "测试 Flash-Next 时先用单缓冲区处理长提示。第二个缓冲区可在计算期间复制下一层专家。比较时保持相同的缓存替换策略。",
+      "Flash-Next で長い入力をまず 1 バッファーで試します。2 つ目があると計算中に次の層のエキスパートをコピーできます。比較時はキャッシュの置換方法をそろえます。"
+    ],
+    "expert-dma-share expert-cpu-threads": [
+      "Потоки CPU нужны, когда процессор вычисляет часть экспертов, которых нет в кэше GPU. При полной передаче на видеокарту увеличение числа потоков эту часть работы не ускорит.",
+      "CPU threads matter when the CPU computes some experts missing from the GPU cache. If all go to the GPU, adding threads cannot speed up that work.",
+      "CPU-Threads helfen, wenn die CPU fehlende Experten berechnet. Gehen alle zur GPU, beschleunigen weitere Threads diese Arbeit nicht.",
+      "Los hilos de CPU sirven si esta calcula expertos ausentes de la caché de GPU. Si todos van a la GPU, añadir hilos no acelera ese cálculo.",
+      "Les threads CPU servent si le processeur calcule des experts absents du cache GPU. Si le GPU les traite tous, ajouter des threads n’accélère pas ce calcul.",
+      "As threads da CPU importam quando ela calcula especialistas ausentes do cache da GPU. Se todos vão para a GPU, mais threads não aceleram esse cálculo.",
+      "仅当 CPU 计算部分未命中 GPU 缓存的专家时，线程数才影响这部分计算。全部交给 GPU 时增加线程无益。",
+      "GPU キャッシュにないエキスパートを CPU が処理する場合にスレッド数が影響します。すべて GPU に渡す場合、スレッドを増やしてもこの処理は速くなりません。"
+    ],
+    "iq1m-experts bos-expert-guard": [
+      "На DeepSeek-V4.1 проверьте короткие вопросы и длинные запросы отдельно. Защита начального токена влияет на выбор экспертов. Ядро IQ1_M зависит от числа строк, направленных одному эксперту.",
+      "On DeepSeek-V4.1 test short questions and long prompts separately. The first-token guard affects expert selection. The IQ1_M kernel depends on rows routed to one expert.",
+      "Testen Sie bei DeepSeek-V4.1 kurze Fragen und lange Eingaben getrennt. Der Schutz des ersten Tokens beeinflusst die Auswahl. Der IQ1_M-Kernel hängt von der Zeilenzahl pro Experte ab.",
+      "En DeepSeek-V4.1 prueba preguntas cortas y entradas largas por separado. La protección inicial afecta a la selección de expertos. El núcleo IQ1_M depende de las filas por experto.",
+      "Avec DeepSeek-V4.1, testez séparément les questions courtes et les entrées longues. La protection initiale agit sur le choix des experts. Le noyau IQ1_M dépend du nombre de lignes par expert.",
+      "No DeepSeek-V4.1 teste perguntas curtas e entradas longas separadamente. A proteção inicial afeta a seleção de especialistas. O kernel IQ1_M depende das linhas por especialista.",
+      "在 DeepSeek-V4.1 上分别测试短问题和长提示。首个词元保护会影响专家选择。IQ1_M 内核的使用取决于分配给单个专家的行数。",
+      "DeepSeek-V4.1 では短い質問と長い入力を別々に試します。先頭トークンの保護は選択に影響します。IQ1_M カーネルの使用は各エキスパートの行数によります。"
+    ],
+    "expert-tail-skip expert-route-bias": [
+      "Пропуск экспертов и предпочтение тех, что уже на GPU, могут изменить текст ответа. Для сравнения без этих эффектов установите оба значения в ноль.",
+      "Skipping experts or favoring those already on the GPU can change the answer. Set both values to zero for a comparison without these effects.",
+      "Übersprungene oder auf der GPU bevorzugte Experten können die Antwort ändern. Setzen Sie beide Werte für den Vergleich auf null.",
+      "Omitir expertos o favorecer los que están en la GPU puede cambiar la respuesta. Pon ambos valores a cero para comparar sin estos efectos.",
+      "Ignorer des experts ou privilégier ceux du GPU peut modifier la réponse. Mettez les deux valeurs à zéro pour comparer sans ces effets.",
+      "Ignorar especialistas ou favorecer os que estão na GPU pode mudar a resposta. Zere ambos os valores para comparar sem esses efeitos.",
+      "跳过专家或优先选择已在 GPU 上的专家可能改变回答。将两项都设为零可排除这些影响。",
+      "エキスパートを省略したり GPU 上のものを優先したりすると回答が変わる場合があります。影響を除いて比較するには両方をゼロにします。"
+    ],
+    "expert-profile expert-profile-out": [
+      "Соберите статистику на типичных запросах. При следующем запуске укажите сохранённый файл для той же модели и той же конфигурации банков экспертов.",
+      "Record typical requests. On the next start use the saved counts with the same model and expert bank geometry.",
+      "Erfassen Sie typische Anfragen. Verwenden Sie die Häufigkeiten beim nächsten Start mit demselben Modell und derselben Expertenbankgeometrie.",
+      "Registra solicitudes habituales. Al reiniciar usa los recuentos con el mismo modelo y la misma geometría de bancos de expertos.",
+      "Enregistrez les fréquences sur des requêtes typiques. Au redémarrage, utilisez le même modèle et la même géométrie des banques d’experts.",
+      "Registre as contagens em pedidos típicos. Ao reiniciar use o mesmo modelo e a mesma geometria dos bancos de especialistas.",
+      "用典型请求记录使用次数。下次启动时，为同一模型和相同专家存储布局指定该文件。",
+      "代表的なリクエストで回数を記録します。次の起動時に同じモデルと同じエキスパートバンク構成で保存したファイルを指定します。"
+    ],
+    "expert-mirror expert-direct": [
+      "Для чтения с двух дисков скопируйте файлы модели на второй диск под прежними именами. Прямой путь NVMe → GPU в Linux отдельно требует модулей ядра NInfer.",
+      "For two drives copy the model files to the second drive with identical names. Direct NVMe to GPU reads on Linux separately require the NInfer kernel modules.",
+      "Kopieren Sie die Modelldateien unter gleichen Namen auf das zweite Laufwerk. Direkte Lesezugriffe von NVMe zur GPU unter Linux erfordern zusätzlich die NInfer-Kernelmodule.",
+      "Copia los archivos del modelo con los mismos nombres en la segunda unidad. La lectura directa de NVMe a GPU en Linux requiere los módulos de núcleo de NInfer.",
+      "Copiez les fichiers du modèle sous les mêmes noms sur le second disque. La lecture directe de NVMe vers le GPU sous Linux exige les modules noyau de NInfer.",
+      "Copie os arquivos do modelo com os mesmos nomes para a segunda unidade. A leitura direta de NVMe para GPU no Linux exige os módulos de kernel do NInfer.",
+      "在第二块盘上保留模型文件的原名。Linux 上从 NVMe 直接读取到 GPU 还需要 NInfer 内核模块。",
+      "2 台目には同名でモデルファイルをコピーします。Linux で NVMe から GPU に直接読み込むには別途 NInfer カーネルモジュールが必要です。"
+    ],
+    "ngram-table no-ngram-table": [
+      "Если таблица поставляется отдельно, выберите файл из того же выпуска модели. Отключение таблицы в Flash-Next меняет вычисления и может заметно ухудшить ответы.",
+      "For a separate table choose the file from the same model release. Disabling it on Flash-Next changes the computation and can substantially reduce quality.",
+      "Wählen Sie die separate Tabelle aus derselben Modellversion. Ohne Tabelle rechnet Flash-Next anders. Die Qualität kann deutlich sinken.",
+      "Usa la tabla de la misma versión del modelo. Desactivarla en Flash-Next cambia el cálculo y puede reducir mucho la calidad.",
+      "Choisissez la table de la même version du modèle. La désactiver avec Flash-Next modifie le calcul et peut fortement dégrader la qualité.",
+      "Use a tabela da mesma versão do modelo. Desativá-la no Flash-Next altera o cálculo e pode reduzir muito a qualidade.",
+      "外部表请选择同一模型版本的文件。禁用表会改变 Flash-Next 的计算，可能明显降低质量。",
+      "外部テーブルはモデルと同じリリースから選びます。Flash-Next で無効にすると計算が変わり、品質が大幅に落ちる場合があります。"
+    ],
+    "ngram-residency ngram-hot-profile ngram-ram-mib ngram-lock": [
+      "В режиме ram-hot профиль определяет, какие строки держать в памяти. В бюджет входит и индекс. Блокировку страниц включайте, только если другим процессам останется достаточно ОЗУ.",
+      "In ram-hot mode the profile selects resident rows. Include the index in the budget. Lock pages only if other processes will have enough RAM left.",
+      "Bei ram-hot wählt das Profil die Zeilen im RAM. Rechnen Sie den Index ein. Sperren Sie Seiten nur, wenn anderen Prozessen genug RAM bleibt.",
+      "En ram-hot el perfil elige las filas residentes. Incluye el índice en el límite. Bloquea páginas solo si queda RAM para otros procesos.",
+      "En mode ram-hot, le profil choisit les lignes résidentes. Comptez aussi l’index. Ne verrouillez les pages que si les autres processus disposent encore de suffisamment de RAM.",
+      "Em ram-hot o perfil escolhe as linhas residentes. Inclua o índice no limite. Bloqueie páginas apenas se sobrar RAM para outros processos.",
+      "ram-hot 按配置选择常驻行。预算应包含索引。只有其他进程仍有足够内存时才锁定页面。",
+      "ram-hot ではプロファイルが常駐行を選びます。索引も予算に含めます。他のプロセスに十分な RAM が残る場合にだけページを固定します。"
+    ],
+    "ngram-io ngram-io-depth ngram-dedupe ngram-read-ahead": [
+      "При чтении из файла сначала исключите повторные чтения одной строки. Затем сравните разную глубину очереди на длинном запросе. Упреждающее чтение Engram требует второго буфера.",
+      "For file reads deduplicate repeated rows first. Then compare queue depths on a long prompt. Engram read-ahead uses a second buffer.",
+      "Vermeiden Sie zuerst doppelte Zeilenzugriffe. Vergleichen Sie dann Warteschlangentiefen mit langer Eingabe. Engram benötigt zum Vorablesen einen zweiten Puffer.",
+      "Evita primero leer filas repetidas del archivo. Compara después distintas profundidades de cola con una entrada larga. La lectura anticipada de Engram usa otro búfer.",
+      "Évitez d’abord de relire les mêmes lignes du fichier. Comparez ensuite les profondeurs de file sur une entrée longue. La prélecture Engram utilise un second tampon.",
+      "Evite primeiro reler as mesmas linhas do arquivo. Compare profundidades de fila com uma entrada longa. A leitura antecipada do Engram usa outro buffer.",
+      "从文件读取时先去除重复行，再用长提示比较不同队列深度。Engram 预读需要第二个缓冲区。",
+      "ファイル読み込み時はまず重複行をまとめ、長い入力でキューの深さを比較します。Engram の先読みには 2 つ目のバッファーが必要です。"
+    ],
+    "kv-dtype kv-hadamard kv-center qsa-indexer-dtype": [
+      "Сравнивайте форматы на одном длинном контексте. Центрирование доступно для FP8 и INT8. Совместить его с преобразованием Адамара можно в INT8. Ключи индекса задаются отдельно.",
+      "Compare formats on the same long context. Centering supports FP8 and INT8. Use INT8 to combine it with the Hadamard transform. Index keys have a separate format.",
+      "Vergleichen Sie Formate mit demselben langen Kontext. Zentrierung ist bei FP8 und INT8 möglich, zusammen mit Hadamard bei INT8. Indexschlüssel haben ein eigenes Format.",
+      "Compara formatos con el mismo contexto largo. El centrado admite FP8 e INT8. Usa INT8 para combinarlo con Hadamard. Las claves del índice tienen otro ajuste.",
+      "Comparez les formats sur le même contexte long. Le centrage accepte FP8 et INT8. Utilisez INT8 pour le combiner avec Hadamard. Les clés d’index ont leur propre format.",
+      "Compare formatos com o mesmo contexto longo. A centralização aceita FP8 e INT8. Use INT8 para combiná-la com Hadamard. As chaves de índice têm formato próprio.",
+      "用相同的长上下文比较格式。FP8 和 INT8 支持中心化。与 Hadamard 变换同时使用时选 INT8。索引键的格式单独设置。",
+      "同じ長いコンテキストで比較します。中心化は FP8 と INT8 で使えます。Hadamard 変換と併用するには INT8 を選びます。索引キーの形式は別に指定します。"
+    ],
+    "kv-resident kv-page-budget": [
+      "Проверьте единицы. В разреженном внимании лимит позиций относится к одной последовательности. Общий пул страниц в МиБ делят все последовательности.",
+      "Check the units. The sparse attention position limit applies per sequence. All sequences share the page pool measured in MiB.",
+      "Achten Sie auf die Einheit. Das Positionslimit für Sparse Attention gilt pro Sequenz. Alle Sequenzen teilen sich den Seitenpool in MiB.",
+      "Comprueba las unidades. El límite de posiciones de atención dispersa es por secuencia. Todas comparten la reserva de páginas en MiB.",
+      "Vérifiez les unités. La limite de positions de l’attention éparse vaut par séquence. Toutes partagent la réserve de pages en Mio.",
+      "Confira as unidades. O limite de posições de atenção esparsa vale por sequência. Todas dividem a reserva de páginas em MiB.",
+      "注意单位。稀疏注意力的位置上限按单个序列计算。以 MiB 计的页池由所有序列共享。",
+      "単位に注意してください。疎な注意機構の位置数は系列ごとの上限です。MiB 単位のページプールは全系列で共有します。"
+    ],
+    "loop-kv loop-adapter loop-passes": [
+      "Подберите адаптер под структуру модели. Для сравнения с базовой моделью задайте один проход. У Inkling 2 отдельный кэш для каждого прохода требует больше памяти.",
+      "Match the adapter to the model geometry. Set one pass to compare with the base model. On Inkling 2 keeping a separate cache per pass uses more memory.",
+      "Wählen Sie einen Adapter zur Modellgeometrie. Ein Durchlauf dient zum Vergleich mit dem Basismodell. Bei Inkling 2 kostet ein eigener Cache pro Durchlauf mehr Speicher.",
+      "Elige un adaptador compatible con la estructura del modelo. Usa una pasada para comparar con el modelo base. En Inkling 2 una caché por pasada usa más memoria.",
+      "Choisissez un adaptateur adapté à la structure du modèle. Une passe permet la comparaison avec le modèle de base. Avec Inkling 2, un cache par passe prend plus de mémoire.",
+      "Escolha um adaptador compatível com a estrutura do modelo. Use uma passagem para comparar com o modelo base. No Inkling 2 um cache por passagem ocupa mais memória.",
+      "选择匹配模型结构的适配器。设为一次循环可与基础模型比较。Inkling 2 为每次循环保留独立缓存会占用更多内存。",
+      "モデルの構造に合うアダプターを選びます。基本モデルと比較するには 1 回に設定します。Inkling 2 では各回のキャッシュを個別に持つとメモリ使用量が増えます。"
+    ],
+    "loop-cd-mode loop-cd-omega loop-cd-ref": [
+      "При нулевом весе LoopCD отключён. Для сравнения выберите первый или предпоследний проход. Режим logits у Inkling 2 повторно вычисляет заключительные слои.",
+      "Zero weight disables LoopCD. Compare the last pass with the first or penultimate pass. The logits mode on Inkling 2 runs the final layers twice.",
+      "Gewicht null deaktiviert LoopCD. Vergleichen Sie den letzten mit dem ersten oder vorletzten Durchlauf. Im Modus logits berechnet Inkling 2 die letzten Schichten zweimal.",
+      "El peso cero desactiva LoopCD. Compara la última pasada con la primera o la penúltima. En modo logits Inkling 2 calcula dos veces las capas finales.",
+      "Un poids nul désactive LoopCD. Comparez la dernière passe à la première ou à l’avant-dernière. En mode logits, Inkling 2 calcule deux fois les couches finales.",
+      "Peso zero desativa o LoopCD. Compare a última passagem com a primeira ou a penúltima. Em logits o Inkling 2 calcula duas vezes as camadas finais.",
+      "权重为零会关闭 LoopCD。可将最后一次与第一次或倒数第二次比较。Inkling 2 的 logits 模式会计算两次末尾层。",
+      "重みをゼロにすると LoopCD は無効になります。最終回と初回または直前の回を比べます。Inkling 2 の logits では最終部分を 2 回計算します。"
+    ],
+    "loop-halt-threshold loop-early-exit loop-scope": [
+      "В DeepSeek-V4.1 досрочное завершение требует адаптера с оценкой остановки и ненулевого порога. Шаг можно сократить, когда остановились все его токены. Область thinking ограничивает проходы рассуждением.",
+      "DeepSeek-V4.1 early exit requires a halting head and a nonzero threshold. A step can skip passes once all its tokens halt. The thinking scope limits passes to reasoning.",
+      "Für den vorzeitigen Ausstieg bei DeepSeek-V4.1 sind ein Haltekopf und eine Schwelle über null nötig. Erst wenn alle Tokens anhalten, können Durchläufe entfallen. thinking gilt nur für die Denkphase.",
+      "La salida anticipada de DeepSeek-V4.1 requiere un cabezal de parada y un umbral positivo. Se omiten pasadas cuando todos los tokens se detienen. thinking limita las pasadas al razonamiento.",
+      "La sortie anticipée de DeepSeek-V4.1 exige une tête d’arrêt et un seuil positif. Les passes restantes peuvent être omises quand tous les jetons s’arrêtent. thinking limite les passes au raisonnement.",
+      "A saída antecipada do DeepSeek-V4.1 exige uma cabeça de parada e um limite positivo. As passagens restantes podem ser puladas quando todos os tokens param. thinking limita as passagens ao raciocínio.",
+      "DeepSeek-V4.1 提前退出需要带停止判定头的适配器和非零阈值。当前步所有词元都停止后才能跳过剩余循环。thinking 仅在思考时循环。",
+      "DeepSeek-V4.1 の早期終了には停止判定ヘッドと正のしきい値が必要です。全トークンが停止すると残りの反復を省けます。thinking は思考時だけ反復します。"
+    ],
+    "spec draft-model draft-tokens adaptive-mtp": [
+      "Выберите метод, который поддерживает модель. Для DMTP и DSpine укажите совместимый файл драфтера. При адаптивной проверке число предложений за раунд может быть меньше заданного предела.",
+      "Choose a method supported by the model. For DMTP and DSpine supply a matching drafter file. Adaptive verification can check fewer proposals per round than the limit.",
+      "Wählen Sie ein unterstütztes Verfahren. DMTP und DSpine benötigen eine passende Drafter-Datei. Die adaptive Prüfung kann je Runde weniger Vorschläge als das Limit prüfen.",
+      "Elige un método compatible. Para DMTP y DSpine indica el archivo del modelo auxiliar correspondiente. La verificación adaptativa puede revisar menos propuestas por ronda que el límite.",
+      "Choisissez une méthode compatible. Pour DMTP et DSpine, indiquez le fichier du modèle auxiliaire associé. La vérification adaptative peut examiner moins de propositions par tour que la limite.",
+      "Escolha um método compatível. Para DMTP e DSpine indique o arquivo do modelo auxiliar correspondente. A verificação adaptativa pode testar menos propostas por rodada que o limite.",
+      "选择模型支持的方式。DMTP 和 DSpine 需要匹配的草稿模型文件。自适应验证每轮检查的提议数可能低于上限。",
+      "対応する方式を選びます。DMTP と DSpine には対応するドラフトモデルのファイルが必要です。適応検証では各回の候補数が上限を下回る場合があります。"
+    ],
+    "batch-draft-tokens draft-probes draft-tree draft-min-joint-p": [
+      "У Muse Glimmer с DFlash2 для нескольких запросов действует список лимитов. Для дерева нужен один слот и незапечатанный кэш F16. Дерево отключает замеры и несовместимо с порогами вероятности.",
+      "Muse Glimmer with DFlash2 uses a list of caps for multiple requests. A tree requires one slot and unsealed F16 KV. It disables timing probes and excludes probability floors.",
+      "Muse Glimmer mit DFlash2 nutzt für mehrere Anfragen eine Liste von Grenzen. Ein Baum braucht einen Slot und unversiegeltes F16-KV. Er schließt Zeitmessungen und Wahrscheinlichkeitsschwellen aus.",
+      "Muse Glimmer con DFlash2 usa una lista de límites para varias solicitudes. El árbol requiere una ranura y KV F16 sin sellar. Desactiva las mediciones y excluye umbrales de probabilidad.",
+      "Muse Glimmer avec DFlash2 utilise une liste de limites pour plusieurs requêtes. L’arbre exige un seul emplacement et un cache KV F16 non scellé. Il désactive les chronométrages et exclut les seuils de probabilité.",
+      "Muse Glimmer com DFlash2 usa uma lista de limites para vários pedidos. A árvore exige um slot e KV F16 sem selagem. Ela desativa as medições de tempo e exclui limites de probabilidade.",
+      "Muse Glimmer 使用 DFlash2 处理多个请求时采用上限列表。树形验证需要单槽和未封存的 F16 KV。它会关闭计时探测，不能与概率下限同时使用。",
+      "Muse Glimmer の DFlash2 は複数リクエストに上限リストを使います。ツリーには単一スロットと未封印の F16 KV が必要です。時間計測は無効になり、確率下限は併用できません。"
+    ],
+    "draft-min-p": [
+      "У MTP сравнивается вероятность токена. У DFlash2 и DSpine используется уверенность драфтера. У DSpark для Inkling 2 и Gemma 4 31B оценка зависит от модели. Для DSpark на DeepSeek-V4.1 используйте --draft-confidence.",
+      "MTP checks token probability. DFlash2 and DSpine use drafter confidence. DSpark scoring differs between Inkling 2 and Gemma 4 31B. For DeepSeek-V4.1 DSpark use --draft-confidence.",
+      "MTP prüft die Tokenwahrscheinlichkeit. DFlash2 und DSpine nutzen die Konfidenz des Drafters. DSpark bewertet bei Inkling 2 und Gemma 4 31B unterschiedlich. Für DeepSeek-V4.1 mit DSpark verwenden Sie --draft-confidence.",
+      "MTP comprueba la probabilidad del token. DFlash2 y DSpine usan la confianza del modelo auxiliar. DSpark puntúa de forma distinta en Inkling 2 y Gemma 4 31B. Para DeepSeek-V4.1 con DSpark usa --draft-confidence.",
+      "MTP vérifie la probabilité du jeton. DFlash2 et DSpine utilisent la confiance du modèle auxiliaire. DSpark évalue différemment Inkling 2 et Gemma 4 31B. Pour DeepSeek-V4.1 avec DSpark, utilisez --draft-confidence.",
+      "MTP verifica a probabilidade do token. DFlash2 e DSpine usam a confiança do modelo auxiliar. A pontuação do DSpark varia entre Inkling 2 e Gemma 4 31B. Para DeepSeek-V4.1 com DSpark use --draft-confidence.",
+      "MTP 检查词元概率。DFlash2 和 DSpine 使用草稿模型置信度。DSpark 在 Inkling 2 和 Gemma 4 31B 上的评分方法不同。DeepSeek-V4.1 的 DSpark 请使用 --draft-confidence。",
+      "MTP はトークンの確率、DFlash2 と DSpine はドラフトモデルの信頼度を使います。DSpark の評価は Inkling 2 と Gemma 4 31B で異なります。DeepSeek-V4.1 の DSpark は --draft-confidence を使います。"
+    ],
+    "draft-confidence": [
+      "Для DSpark на DeepSeek-V4.1 и DFly2 на Hy4-Flash сервер сокращает проверку, когда оценка уверенности падает ниже порога. При нуле проверяются все предложения раунда.",
+      "For DSpark on DeepSeek-V4.1 and DFly2 on Hy4-Flash the server shortens verification when confidence falls below the threshold. Zero checks every proposal in the round.",
+      "Bei DSpark auf DeepSeek-V4.1 und DFly2 auf Hy4-Flash verkürzt der Server die Prüfung unterhalb der Konfidenzschwelle. Bei null prüft er alle Vorschläge der Runde.",
+      "Con DSpark en DeepSeek-V4.1 y DFly2 en Hy4-Flash se acorta la verificación cuando la confianza cae por debajo del umbral. Cero verifica todas las propuestas de la ronda.",
+      "Avec DSpark sur DeepSeek-V4.1 et DFly2 sur Hy4-Flash, le serveur réduit la vérification si la confiance passe sous le seuil. Zéro vérifie toutes les propositions du tour.",
+      "Com DSpark no DeepSeek-V4.1 e DFly2 no Hy4-Flash a verificação é reduzida quando a confiança cai abaixo do limite. Zero verifica todas as propostas da rodada.",
+      "DeepSeek-V4.1 的 DSpark 和 Hy4-Flash 的 DFly2 在置信度低于阈值时会缩短验证长度。零表示验证本轮全部提议。",
+      "DeepSeek-V4.1 の DSpark と Hy4-Flash の DFly2 は信頼度がしきい値を下回ると検証を短縮します。ゼロではその回の全候補を検証します。"
+    ],
+    "draft-experts": [
+      "Только для DSpark. Лимит применяется к каждому блоку драфтера отдельно. Драфтер выбирает экспертов среди оставленных на GPU, остальные хранятся в закреплённой ОЗУ.",
+      "DSpark only. The limit applies per drafter block. Routing selects from the experts kept on the GPU. The others stay in pinned RAM.",
+      "Nur DSpark. Die Grenze gilt pro Drafter-Block. Nur Experten auf der GPU stehen zur Auswahl. Die übrigen bleiben im fixierten RAM.",
+      "Solo DSpark. El límite se aplica a cada bloque auxiliar. Solo se eligen expertos de la GPU. El resto queda en RAM fijada.",
+      "DSpark uniquement. La limite vaut par bloc du modèle auxiliaire. Seuls les experts sur GPU participent au routage. Les autres restent en RAM verrouillée.",
+      "Só DSpark. O limite vale por bloco do modelo auxiliar. Apenas os especialistas na GPU participam da seleção. Os demais ficam na RAM fixada.",
+      "仅用于 DSpark。限制分别作用于每个草稿块。只从 GPU 上的专家中选择，其余保留在固定内存中。",
+      "DSpark 専用です。上限はドラフトモデルのブロックごとに適用されます。GPU に残したエキスパートだけを選択し、他は固定 RAM に保持します。"
+    ],
+    "lm-head-draft full-draft-head mtp-attention-window": [
+      "Для сравнения выберите одну выходную голову. У MTP ограничение окна действует при подготовке предложений. Основная модель по-прежнему проверяет их с полным вниманием.",
+      "Choose one output head for the comparison. The MTP window limits drafting. The main model still verifies proposals with full attention.",
+      "Wählen Sie zum Vergleich einen Ausgabekopf. Das MTP-Fenster begrenzt die Vorschläge. Das Hauptmodell prüft sie weiterhin mit voller Aufmerksamkeit.",
+      "Elige un cabezal de salida para comparar. La ventana MTP limita la generación de propuestas. El modelo principal las verifica con atención completa.",
+      "Choisissez une tête de sortie pour la comparaison. La fenêtre MTP limite la préparation des propositions. Le modèle principal les vérifie avec l’attention complète.",
+      "Escolha uma cabeça de saída para comparar. A janela MTP limita a geração de propostas. O modelo principal as verifica com atenção completa.",
+      "比较时选用一个输出头。MTP 窗口仅限制草稿生成。主模型仍使用完整注意力验证提议。",
+      "比較用の出力ヘッドを 1 つ選びます。MTP の窓は候補の生成だけを制限します。本体は引き続き全範囲の注意機構で検証します。"
+    ],
+    "draft-gemv-order": [
+      "Для повторяемого сравнения DFlash2 сохраните порядок суммирования и проверьте шаги по одному токену. Порядок сложения влияет на округление.",
+      "Keep the summation order fixed for repeatable DFlash2 single-token comparisons. Addition order affects rounding.",
+      "Behalten Sie bei DFlash2 für Vergleiche einzelner Tokens die Summenreihenfolge bei. Sie beeinflusst die Rundung.",
+      "Mantén el orden de suma al comparar pasos de un token en DFlash2. El orden afecta al redondeo.",
+      "Gardez le même ordre de sommation pour comparer des pas d’un jeton avec DFlash2. Il influe sur les arrondis.",
+      "Mantenha a ordem da soma ao comparar passos de um token no DFlash2. A ordem afeta o arredondamento.",
+      "比较 DFlash2 单词元步骤时保持相同的求和顺序。加法顺序会影响舍入。",
+      "DFlash2 の単一トークン処理を比較するときは加算順を固定します。順序は丸めに影響します。"
+    ],
+    "lookup-ngram lookup-draft-tokens ngram-draft-tokens ngram-min-match": [
+      "Проверьте на тексте с повторами. Чем длиннее требуемое совпадение, тем реже найдётся продолжение. Длина совпадения и число токенов, которые можно скопировать после него, задаются отдельно.",
+      "Test on repetitive text. Longer required matches leave fewer opportunities to copy. Match length and the number of tokens copied after the match are separate limits.",
+      "Testen Sie Text mit Wiederholungen. Längere Treffer sind seltener. Trefferlänge und Zahl der danach kopierten Tokens haben eigene Grenzen.",
+      "Prueba con texto repetitivo. Las coincidencias largas son menos frecuentes. Ajusta por separado la longitud mínima y los tokens que se copian después.",
+      "Essayez un texte répétitif. Les correspondances longues sont plus rares. Réglez séparément la longueur minimale et le nombre de jetons copiés ensuite.",
+      "Teste um texto repetitivo. Correspondências mais longas são mais raras. Ajuste separadamente o comprimento mínimo e os tokens copiados depois.",
+      "用有重复内容的文本测试。要求的匹配越长，复制机会越少。匹配长度与匹配后可复制的词元数分别设置。",
+      "繰り返しのある文で試します。必要な一致が長いほど候補は減ります。一致の長さと、その後にコピーするトークン数は別に指定します。"
+    ],
+    "ngram-archive-mib ngram-session-mib ngram-native-sessions": [
+      "Для повторного использования текста передавайте один X-NInfer-Draft-Session в запросах одного сеанса. Лимит сеанса не должен превышать общий размер архива в ОЗУ.",
+      "Send the same X-NInfer-Draft-Session for requests in one session to reuse text. Keep the session limit within the total RAM archive size.",
+      "Senden Sie pro Sitzung denselben Wert für X-NInfer-Draft-Session, um Text wiederzuverwenden. Die Sitzungsgrenze darf das RAM-Archiv nicht übersteigen.",
+      "Repite X-NInfer-Draft-Session en las solicitudes de una sesión para reutilizar texto. El límite por sesión no debe superar el tamaño del archivo en RAM.",
+      "Réutilisez la même valeur X-NInfer-Draft-Session dans une session pour reprendre du texte. La limite par session ne doit pas dépasser la taille de l’archive en RAM.",
+      "Use o mesmo X-NInfer-Draft-Session nos pedidos de uma sessão para reutilizar texto. O limite por sessão deve caber no arquivo em RAM.",
+      "同一会话的请求使用相同的 X-NInfer-Draft-Session 来复用文本。每个会话的上限不能超过内存归档总量。",
+      "同じセッションでは X-NInfer-Draft-Session を統一して文を再利用します。セッション上限は RAM 内のアーカイブ全体の容量以下にします。"
+    ],
+    "fast-prefill prefill-cublas prefill-cublas-projections prefill-a8": [
+      "Сравните время до первого токена и качество на одинаковых длинных запросах. Быстрые варианты обработки запроса меняют округление. Для cuBLAS учитывайте и размер блока запроса.",
+      "Compare time to first token and quality on identical long prompts. Fast prompt paths change rounding. For cuBLAS consider the prompt chunk size too.",
+      "Vergleichen Sie Zeit bis zum ersten Token und Qualität bei gleichen langen Eingaben. Schnelle Pfade ändern die Rundung. Beachten Sie bei cuBLAS auch die Blockgröße.",
+      "Compara el tiempo hasta el primer token y la calidad con las mismas entradas largas. Las vías rápidas cambian el redondeo. Con cuBLAS considera el tamaño de bloque.",
+      "Comparez le délai du premier jeton et la qualité sur les mêmes entrées longues. Les calculs rapides modifient les arrondis. Avec cuBLAS, tenez compte de la taille des blocs.",
+      "Compare o tempo até o primeiro token e a qualidade com as mesmas entradas longas. Os caminhos rápidos mudam o arredondamento. Com cuBLAS considere o tamanho do bloco.",
+      "用相同的长提示比较首词元延迟和质量。快速预处理路径会改变舍入。使用 cuBLAS 时还需考虑分块大小。",
+      "同じ長い入力で最初のトークンまでの時間と品質を比較します。高速な入力処理は丸めを変えます。cuBLAS ではチャンクのサイズも考慮します。"
+    ],
+    "gguf-shared-scales nvfp4-w4a8-int int4-w4a8 nvfp4-w4a16 mlp-a8-decode": [
+      "Сначала проверьте формат весов. В обозначении W4A8 первая цифра относится к весам, вторая к активациям. Общая шкала GGUF меняет округление сразу для 128 значений.",
+      "Check the weight format first. In W4A8 the first number is weight precision and the second is activation precision. GGUF shared scales change rounding across 128 values at once.",
+      "Prüfen Sie das Gewichtsformat. Bei W4A8 steht die erste Zahl für Gewichte, die zweite für Aktivierungen. Gemeinsame GGUF-Skalen ändern die Rundung für jeweils 128 Werte.",
+      "Comprueba el formato de pesos. En W4A8 la primera cifra indica los bits de los pesos y la segunda los de las activaciones. La escala compartida de GGUF cambia el redondeo de 128 valores a la vez.",
+      "Vérifiez le format des poids. Dans W4A8, le premier chiffre indique les bits des poids, le second ceux des activations. L’échelle partagée GGUF change l’arrondi de 128 valeurs à la fois.",
+      "Confira o formato dos pesos. Em W4A8 o primeiro número indica os bits dos pesos e o segundo os das ativações. A escala compartilhada GGUF muda o arredondamento de 128 valores por vez.",
+      "先检查权重格式。W4A8 的第一个数字是权重位数，第二个是激活位数。GGUF 共享缩放会同时改变 128 个值的舍入方式。",
+      "まず重みの形式を確認します。W4A8 の最初の数字は重み、次は活性値のビット数です。GGUF の共通スケールは 128 個ずつ丸めを変えます。"
+    ],
+    "ada-fp8 fp8-fuse-rmsnorm fp8-fuse-gated-norm": [
+      "Для FP8 на Ada нужна сборка с поддержкой sm_89. Совмещение нормализации с квантованием действует только на проекциях с подходящими активациями FP8.",
+      "FP8 on Ada needs a build with sm_89. Fusing normalization with quantization only applies to eligible FP8 activation projections.",
+      "FP8 auf Ada erfordert eine Version mit sm_89. Die kombinierte Normalisierung und Quantisierung gilt nur für geeignete Projektionen mit FP8-Aktivierungen.",
+      "FP8 en Ada requiere una compilación con sm_89. La fusión de normalización y cuantización solo afecta a proyecciones compatibles con activaciones FP8.",
+      "FP8 sur Ada exige une version avec sm_89. La fusion de la normalisation et de la quantification ne concerne que les projections compatibles avec les activations FP8.",
+      "FP8 em Ada exige uma versão com sm_89. A fusão de normalização e quantização só vale para projeções compatíveis com ativações FP8.",
+      "Ada 上的 FP8 需要支持 sm_89 的版本。归一化与量化融合仅作用于支持 FP8 激活的投影。",
+      "Ada で FP8 を使うには sm_89 対応版が必要です。正規化と量子化の融合は FP8 活性値に対応する投影だけに適用されます。"
+    ],
+    "lm-head-q4 lm-head-q6 embedding-q4 embedding-q6": [
+      "Выберите одну точность для каждой матрицы при загрузке. Сравните Q4 и Q6 по памяти и качеству отдельно для входных векторов и выходной головы.",
+      "Choose one precision per matrix at load time. Compare Q4 and Q6 memory use and quality separately for the input embeddings and output head.",
+      "Wählen Sie pro Matrix eine Genauigkeit beim Laden. Vergleichen Sie Speicher und Qualität von Q4 und Q6 getrennt für Eingabevektoren und Ausgabekopf.",
+      "Elige una precisión por matriz al cargar. Compara memoria y calidad de Q4 y Q6 por separado para los vectores de entrada y el cabezal de salida.",
+      "Choisissez une précision par matrice au chargement. Comparez mémoire et qualité en Q4 et Q6 séparément pour les vecteurs d’entrée et la tête de sortie.",
+      "Escolha uma precisão por matriz ao carregar. Compare memória e qualidade de Q4 e Q6 separadamente para os vetores de entrada e a cabeça de saída.",
+      "加载时每个矩阵选择一种精度。分别比较输入嵌入和输出头使用 Q4 与 Q6 时的内存和质量。",
+      "読み込み時に行列ごとに精度を 1 つ選択します。入力埋め込みと出力ヘッドで別々に Q4 と Q6 のメモリと品質を比較します。"
+    ],
+    "mtp-experts-q4 gdn-state-fp16": [
+      "Сжатие экспертов MTP влияет на веса модели. Экономия от FP16 для состояния GDN повторяется для каждой последовательности и её снимков. Проверьте качество при нужном числе запросов.",
+      "Compressing MTP experts affects weights. GDN FP16 state saves memory for each sequence and its snapshots. Check quality at your intended concurrency.",
+      "Komprimierte MTP-Experten betreffen Gewichte. Der GDN-Zustand in FP16 spart pro Sequenz und Sicherung Speicher. Prüfen Sie die Qualität bei der geplanten Parallelität.",
+      "Comprimir expertos MTP afecta a los pesos. El estado GDN en FP16 ahorra memoria en cada secuencia y sus capturas. Verifica la calidad con la concurrencia prevista.",
+      "Compresser les experts MTP agit sur les poids. L’état GDN en FP16 économise de la mémoire par séquence et par instantané. Vérifiez la qualité à la charge prévue.",
+      "Comprimir especialistas MTP afeta os pesos. O estado GDN em FP16 poupa memória por sequência e captura. Verifique a qualidade com a simultaneidade prevista.",
+      "压缩 MTP 专家会影响权重。FP16 的 GDN 状态为每个序列及其快照节省内存。请在目标并发数下检查质量。",
+      "MTP エキスパートの圧縮は重みに影響します。GDN 状態の FP16 化は系列とスナップショットごとにメモリを節約します。想定する同時実行数で品質を確認します。"
+    ],
+    "structured-output banned-script unconstrained-response-format structured-output-instruction": [
+      "Если клиенту нужен строгий формат или запрет письменности, включите структурированный вывод. Без него разрешение свободного ответа позволяет вернуть текст, который клиент не сможет разобрать.",
+      "Enable structured output for strict formats or script bans. Allowing an unconstrained reply without it may return text the client cannot parse.",
+      "Aktivieren Sie strukturierte Ausgabe für feste Formate oder verbotene Schriften. Eine freie Antwort kann für den Client unlesbar sein.",
+      "Activa la salida estructurada para formatos estrictos o escrituras prohibidas. Una respuesta libre podría ser imposible de procesar para el cliente.",
+      "Activez la sortie structurée pour imposer un format ou exclure une écriture. Une réponse libre risque de ne pas être lisible par le client.",
+      "Ative a saída estruturada para formatos rígidos ou escritas proibidas. Uma resposta livre pode ser ilegível para o cliente.",
+      "严格格式或禁用文字系统需要开启结构化输出。允许自由回答可能返回客户端无法解析的文本。",
+      "形式を強制したり文字体系を禁止したりするには構造化出力を有効にします。自由形式の回答はクライアントで解析できない場合があります。"
+    ],
+    "prompt-logprobs": [
+      "В запросе к /v1/completions передайте echo и logprobs вместе. Сервер вернёт логарифм вероятности каждого входного токена и наиболее вероятные альтернативы.",
+      "Send both echo and logprobs to /v1/completions. The server returns each input token’s log probability and its most likely alternatives.",
+      "Senden Sie echo und logprobs zusammen an /v1/completions. Sie erhalten die Log-Wahrscheinlichkeit jedes Eingabetokens und die wahrscheinlichsten Alternativen.",
+      "Envía echo y logprobs juntos a /v1/completions para obtener la probabilidad logarítmica de cada token de entrada y sus alternativas más probables.",
+      "Envoyez echo et logprobs ensemble à /v1/completions pour obtenir le logarithme de la probabilité de chaque jeton d’entrée et les alternatives les plus probables.",
+      "Envie echo e logprobs juntos a /v1/completions para obter o logaritmo da probabilidade de cada token de entrada e as alternativas mais prováveis.",
+      "向 /v1/completions 同时发送 echo 和 logprobs，可获得每个输入词元的对数概率和最可能的替代项。",
+      "/v1/completions に echo と logprobs を一緒に送ると、各入力トークンの対数確率と有力な代替候補が返ります。"
+    ],
+    "decision-max-cot-share decision-cot-window": [
+      "Доля решений с рассуждением общая для всех клиентов и моделей. Окно 0 учитывает все вопросы с момента запуска. Чтобы снять ограничение, выберите off для доли.",
+      "All clients and models share the reasoning limit. A window of 0 counts all questions since startup. Set the share to off to remove the limit.",
+      "Das Limit gilt für alle Clients und Modelle zusammen. Fenster 0 zählt alle Fragen seit dem Start. Mit off beim Anteil entfällt das Limit.",
+      "Todos los clientes y modelos comparten el límite. Una ventana de 0 cuenta todas las preguntas desde el inicio. Elige off en la proporción para quitar el límite.",
+      "La limite est commune à tous les clients et modèles. Une fenêtre de 0 compte toutes les questions depuis le démarrage. Choisissez off pour la part afin de lever la limite.",
+      "Todos os clientes e modelos dividem o limite. Uma janela de 0 conta todas as perguntas desde o início. Escolha off na proporção para remover o limite.",
+      "所有客户端和模型共享推理比例限制。窗口为 0 时统计启动以来的所有问题。将比例设为 off 可取消限制。",
+      "全クライアントと全モデルで上限を共有します。窓が 0 なら起動後の全質問を数えます。割合を off にすると制限が解除されます。"
+    ],
+    "assistant-prefill lenient-assistant-history lenient-image-detail": [
+      "Проверьте, что отправляет клиент. Продолжение последнего сообщения относится к Chat Completions, порядок текста после вызова функции к Responses. Незнакомое значение detail можно трактовать как auto.",
+      "Check the client payload. Continuing the last message applies to Chat Completions, and text after a function call to Responses. Unknown image detail can be treated as auto.",
+      "Prüfen Sie die Clientdaten. Fortsetzen betrifft Chat Completions, Text nach einem Funktionsaufruf betrifft Responses. Unbekannte detail-Werte können als auto gelten.",
+      "Revisa los datos del cliente. Continuar el último mensaje afecta a Chat Completions y el texto tras una función a Responses. Un valor detail desconocido puede tratarse como auto.",
+      "Vérifiez les données du client. La suite du dernier message concerne Chat Completions, le texte après un appel de fonction concerne Responses. Une valeur detail inconnue peut être traitée comme auto.",
+      "Confira os dados do cliente. Continuar a última mensagem vale para Chat Completions e texto após uma função vale para Responses. Um valor detail desconhecido pode ser tratado como auto.",
+      "检查客户端请求。续写末条消息适用于 Chat Completions，函数调用后出现文本的情况适用于 Responses。未知图片 detail 可按 auto 处理。",
+      "クライアントの送信内容を確認します。末尾の続きは Chat Completions、関数呼び出し後の文は Responses に適用されます。未知の detail は auto として扱えます。"
+    ],
+    "thinking-budget-message reasoning-loop default-reasoning-effort": [
+      "Различайте исчерпание бюджета и повторение одной мысли. В первом случае модель получает сообщение. Во втором защита может завершить рассуждение или весь ответ.",
+      "Distinguish a spent budget from repeated reasoning. At the budget the model receives a message. On repetition the guard can end reasoning or the entire reply.",
+      "Bei erschöpftem Budget erhält das Modell eine Nachricht. Bei Wiederholungen kann der Schutz die Denkphase oder die gesamte Antwort beenden.",
+      "Al agotar el presupuesto el modelo recibe un mensaje. Si se repite el razonamiento, la protección puede terminar esa fase o toda la respuesta.",
+      "Une fois le budget épuisé, le modèle reçoit un message. En cas de répétition, la protection peut arrêter le raisonnement ou la réponse entière.",
+      "Ao esgotar o orçamento o modelo recebe uma mensagem. Se o raciocínio se repetir, a proteção pode encerrar essa fase ou a resposta inteira.",
+      "预算用尽时模型会收到一条消息。推理重复时，保护机制可结束推理或整个回答。",
+      "予算を使い切るとモデルにメッセージが届きます。思考が反復した場合は保護機能が思考だけ、または回答全体を終了できます。"
+    ],
+    "vision vision-residency vision-cpu vision-offload": [
+      "Убедитесь, что в модели есть модуль обработки изображений. При нехватке видеопамяти различайте хранение весов в ОЗУ и выполнение вычислений на CPU. Доступные режимы зависят от модели.",
+      "Check that the model includes vision. When VRAM is tight, distinguish storing weights in RAM from computing on the CPU. Modes depend on the model.",
+      "Prüfen Sie, ob das Modell Bilder unterstützt. Gewichte im RAM und Berechnung auf der CPU sind getrennte Möglichkeiten. Die Modi hängen vom Modell ab.",
+      "Comprueba que el modelo incluya visión. Guardar pesos en RAM y calcular en CPU son opciones distintas. Los modos dependen del modelo.",
+      "Vérifiez que le modèle traite les images. Distinguez le stockage des poids en RAM du calcul sur CPU. Les modes dépendent du modèle.",
+      "Confira se o modelo inclui visão. Guardar pesos na RAM e calcular na CPU são opções diferentes. Os modos dependem do modelo.",
+      "先确认模型含视觉模块。显存不足时注意区分在内存中保存权重和在 CPU 上计算。可用模式取决于模型。",
+      "画像対応モデルか確認します。重みを RAM に置くことと CPU で計算することは別です。対応モードはモデルによります。"
+    ],
+    "vision-max-merged vision-min-merged vision-adaptive-video": [
+      "Минимум для увеличения маленьких изображений не должен превышать максимум на один объект. Чем больше токенов займут кадры, тем меньше контекста останется для текста.",
+      "Keep the small-image minimum within the per-item maximum. More tokens spent on frames leave less context for text.",
+      "Das Minimum für kleine Bilder darf das Maximum pro Element nicht überschreiten. Mehr Tokens für Bilder lassen weniger Kontext für Text.",
+      "El mínimo para imágenes pequeñas no debe superar el máximo por elemento. Más tokens para fotogramas dejan menos contexto para texto.",
+      "Le minimum des petites images ne doit pas dépasser le maximum par élément. Plus les images prennent de jetons, moins il reste de contexte pour le texte.",
+      "O mínimo para imagens pequenas não deve superar o máximo por item. Mais tokens para quadros deixam menos contexto para texto.",
+      "小图放大的下限不能超过单项上限。视频帧占用的词元越多，留给文本的上下文越少。",
+      "小画像の下限は項目ごとの上限以下にします。フレームのトークンが増えるほどテキスト用の文脈は減ります。"
+    ],
+    "vision-embedding-cache": [
+      "Если в нескольких запросах повторяется изображение, сохраните результат его обработки. Отключите кэш, чтобы измерить полное время кодирования при каждом запросе.",
+      "Keep encoded output when requests reuse an image. Turn caching off to measure full encoding time on every request.",
+      "Speichern Sie die Kodierung für wiederholte Bilder. Deaktivieren Sie den Cache, um pro Anfrage die volle Kodierzeit zu messen.",
+      "Guarda la codificación de imágenes repetidas. Desactiva la caché para medir el tiempo de codificación completo en cada solicitud.",
+      "Conservez l’encodage des images réutilisées. Désactivez le cache pour mesurer la durée complète de l’encodage à chaque requête.",
+      "Guarde a codificação de imagens repetidas. Desative o cache para medir o tempo total de codificação em cada pedido.",
+      "反复使用同一图片时可保存编码结果。关闭缓存可测量每次请求的完整编码时间。",
+      "同じ画像を再利用する場合は符号化結果を保持します。毎回の符号化時間を測るにはキャッシュを無効にします。"
+    ],
+    "prefix-reuse use-alt-prefix-caching use-original-prefix-caching": [
+      "Выберите один режим. Гибридный кэш делит общие блоки по 64 токена между запросами. Для опор в местах разветвления нужен каталог контрольных точек. Параметры гибридного режима с ним несовместимы.",
+      "Choose one mode. The hybrid cache shares 64-token blocks across requests. Branch anchors need the checkpoint catalog, which excludes hybrid settings.",
+      "Wählen Sie einen Modus. Der Hybridcache teilt Blöcke mit 64 Tokens zwischen Anfragen. Verzweigungsanker erfordern den Prüfpunktkatalog ohne Hybridoptionen.",
+      "Elige un modo. La caché híbrida comparte bloques de 64 tokens entre solicitudes. Las anclas de bifurcación requieren el catálogo de puntos de control sin opciones híbridas.",
+      "Choisissez un mode. Le cache hybride partage des blocs de 64 jetons entre requêtes. Les ancrages de branche exigent le catalogue de points de contrôle sans options hybrides.",
+      "Escolha um modo. O cache híbrido compartilha blocos de 64 tokens entre pedidos. As âncoras de ramificação exigem o catálogo de pontos de controle sem opções híbridas.",
+      "请选择一种模式。混合缓存跨请求共享每块 64 个词元的数据。分支锚点需要检查点目录，不能与混合设置同时使用。",
+      "モードを 1 つ選びます。ハイブリッドは 64 トークンのブロックを共有します。分岐アンカーはチェックポイント一覧が必要で、ハイブリッド設定とは併用できません。"
+    ],
+    "device-snapshot-slots cache-taps-per-request cache-tap-ladder cache-tap-min-gap": [
+      "При шаге 4096 сервер ищет места для снимков за 4096, 8192 и 16384 токена до конца запроса и далее. Число новых снимков за запрос и общая вместимость GPU задаются отдельно.",
+      "With a base of 4096, snapshot positions are 4096, 8192, 16384 tokens and so on before the prompt ends. Set new snapshots per request separately from GPU capacity.",
+      "Bei Basis 4096 liegen mögliche Sicherungen 4096, 8192, 16384 Tokens und weiter vor dem Eingabeende. Anzahl pro Anfrage und GPU-Kapazität sind getrennt.",
+      "Con base 4096 las capturas se buscan a 4096, 8192, 16384 tokens y así sucesivamente antes del final. El límite por solicitud y la capacidad de GPU se ajustan aparte.",
+      "Avec une base de 4096, les positions possibles sont à 4096, 8192, 16384 jetons et plus avant la fin. Réglez séparément la limite par requête et la capacité du GPU.",
+      "Com base 4096 as capturas ficam a 4096, 8192, 16384 tokens e assim por diante antes do fim. Ajuste o limite por pedido e a capacidade da GPU separadamente.",
+      "基数为 4096 时，候选快照距输入末尾 4096、8192、16384 个词元，以此类推。每次请求的新快照数与 GPU 总容量分别设置。",
+      "基準が 4096 なら入力末尾から 4096、8192、16384 トークンとさかのぼって候補を探します。リクエストごとの作成数と GPU の総容量は別に指定します。"
+    ],
+    "prefix-cache-file": [
+      "Остановите сервер штатно и дождитесь завершения записи. При прерывании сохранения останется предыдущий файл. При следующем запуске укажите тот же путь.",
+      "Stop the server normally and let the write finish. An interrupted save keeps the previous file. Use the same path on the next start.",
+      "Stoppen Sie den Server regulär und warten Sie auf den Schreibabschluss. Bei Abbruch bleibt die bisherige Datei. Nutzen Sie beim Neustart denselben Pfad.",
+      "Detén el servidor normalmente y espera a que termine la escritura. Si se interrumpe, se conserva el archivo anterior. Usa la misma ruta al reiniciar.",
+      "Arrêtez le serveur normalement et attendez la fin de l’écriture. Une interruption conserve le fichier précédent. Réutilisez le même chemin au démarrage.",
+      "Pare o servidor normalmente e aguarde o fim da gravação. Se houver interrupção, o arquivo anterior será mantido. Use o mesmo caminho ao reiniciar.",
+      "正常停止服务器并等待写入结束。保存中断时会保留原文件。下次启动时使用相同路径。",
+      "通常の停止操作で書き込みの完了を待ちます。保存が中断されても前のファイルは残ります。次の起動で同じパスを指定します。"
+    ],
+    "device-state-slots host-state-slots host-kv-mib host-cache-mib": [
+      "При общем лимите ОЗУ оставьте место хотя бы для одного снимка состояния. В гибридном режиме снимки и блоки KV делят один пул, а нулевой бюджет оставляет кэш только на GPU.",
+      "Allow room for at least one state snapshot in a nonzero RAM budget. Hybrid snapshots and KV blocks share a pool. Zero keeps the cache on the GPU only.",
+      "Ein positives RAM-Budget muss mindestens eine Zustandssicherung fassen. Im Hybridmodus teilen sich Sicherungen und KV-Blöcke den Speicher. Null behält nur den GPU-Cache.",
+      "Un límite positivo de RAM debe permitir al menos una captura de estado. En modo híbrido las capturas comparten espacio con los bloques KV. Cero deja solo la caché de GPU.",
+      "Un budget RAM positif doit contenir au moins un instantané. Le mode hybride partage la réserve entre instantanés et blocs KV. Zéro garde le cache sur GPU uniquement.",
+      "Um limite positivo de RAM deve comportar pelo menos uma captura de estado. No modo híbrido as capturas e os blocos KV dividem o espaço. Zero mantém o cache só na GPU.",
+      "非零内存预算至少要能容纳一个状态快照。混合模式下快照和 KV 块共享内存池。设为零时仅使用 GPU 缓存。",
+      "正の RAM 予算には状態スナップショットが最低 1 つ必要です。ハイブリッドでは KV ブロックと領域を共有します。ゼロでは GPU のみに保持します。"
+    ],
+    "host-cache-reserve-mib host-cache-max-mib host-cache-percent": [
+      "Эти ограничения действуют при автоматическом выборе размера кэша. Резерв оставляет ОЗУ для новых запросов. Процент считают от меньшего из двух объёмов, физической памяти и лимита cgroup.",
+      "These limits apply to automatic cache sizing. Reserve RAM for new requests. The percentage uses the lower of physical memory and the cgroup limit.",
+      "Diese Grenzen gelten bei automatischer Größe. Reservieren Sie RAM für neue Anfragen. Der Prozentsatz bezieht sich auf den kleineren Wert aus RAM und cgroup-Limit.",
+      "Estos límites se aplican al tamaño automático. Reserva RAM para nuevas solicitudes. El porcentaje usa el menor valor entre memoria física y límite de cgroup.",
+      "Ces limites concernent le réglage automatique. Réservez de la RAM pour les nouvelles requêtes. Le pourcentage prend la plus petite valeur entre mémoire physique et limite cgroup.",
+      "Esses limites valem no modo automático. Reserve RAM para novos pedidos. A porcentagem usa o menor valor entre memória física e limite do cgroup.",
+      "这些限制适用于自动缓存大小。为新请求预留内存。计算百分比时取物理内存与 cgroup 上限中的较小值。",
+      "自動設定時の制限です。新しいリクエスト用に RAM を残します。割合は物理メモリと cgroup 上限の小さい方を基準にします。"
+    ],
+    "stable-prefill host-cache-sharing": [
+      "Проверяйте на диалоге с растущей историей. Стабильная обработка повторно использует только полные блоки. Совместное хранение страниц префикса в ОЗУ недоступно для ядра Qwen3.5.",
+      "Test with a growing conversation. Stable prefill only reuses complete chunks. Models using the Qwen3.5 core cannot share host prefix pages.",
+      "Testen Sie mit wachsendem Dialog. Stabile Vorverarbeitung nutzt nur ganze Blöcke erneut. Der Qwen3.5-Kern unterstützt keine gemeinsamen Präfixseiten im RAM.",
+      "Prueba una conversación creciente. El procesamiento estable solo reutiliza bloques completos. El núcleo Qwen3.5 no admite compartir páginas de prefijo en RAM.",
+      "Testez une conversation qui s’allonge. Le prétraitement stable ne réutilise que des blocs entiers. Le cœur Qwen3.5 ne partage pas les pages de préfixe en RAM.",
+      "Teste uma conversa crescente. O processamento estável reutiliza apenas blocos inteiros. O núcleo Qwen3.5 não permite compartilhar páginas de prefixo na RAM.",
+      "用逐渐增长的对话测试。稳定预填充只复用完整分块。Qwen3.5 核心不支持共享主机内存中的前缀页。",
+      "履歴が増える会話で試します。安定した入力処理は完全なチャンクのみ再利用します。Qwen3.5 コアでは RAM の接頭辞ページを共有できません。"
+    ],
+    "slot-save-path auto-save-evicted": [
+      "Укажите папку для операций сохранения, восстановления и удаления через POST /slots/{id}. При вытеснении сервер может записать сеанс в уже связанный с ним файл.",
+      "Choose a folder for save, restore and erase via POST /slots/{id}. On eviction the server can write a session back to its bound file.",
+      "Wählen Sie für Speichern, Laden und Löschen über POST /slots/{id} einen Ordner. Bei Verdrängung kann die Sitzung in ihre zugeordnete Datei zurückgeschrieben werden.",
+      "Elige una carpeta para guardar, restaurar y borrar mediante POST /slots/{id}. Al expulsar una sesión, el servidor puede escribirla en su archivo asociado.",
+      "Choisissez un dossier pour enregistrer, restaurer et effacer via POST /slots/{id}. À l’éviction, le serveur peut réécrire la session dans son fichier associé.",
+      "Escolha uma pasta para salvar, restaurar e apagar via POST /slots/{id}. Ao remover uma sessão o servidor pode gravá-la no arquivo associado.",
+      "为 POST /slots/{id} 的保存、恢复和删除操作选择目录。会话被换出时可写回已关联的文件。",
+      "POST /slots/{id} で保存、復元、削除するフォルダーを指定します。追い出し時にセッションを関連付け済みのファイルへ書き戻せます。"
+    ],
+    "disk-kv-path disk-kv-gib disk-kv-restore disk-kv-write disk-kv-directstorage": [
+      "Лимит на диске относится к текущей модели и профилю. Для чтения готового кэша включите восстановление и отключите запись. DirectStorage требует специальной сборки Windows и пока не проверен.",
+      "The disk budget covers this model and profile. To reuse files read-only, enable restore and disable writes. DirectStorage needs a special Windows build and remains untested.",
+      "Das Speicherlimit gilt für dieses Modell und Profil. Zum reinen Lesen aktivieren Sie die Wiederherstellung und deaktivieren das Schreiben. DirectStorage braucht einen speziellen Windows-Build und ist ungetestet.",
+      "El límite de disco se aplica a este modelo y perfil. Para solo lectura activa la restauración y desactiva la escritura. DirectStorage requiere una versión especial de Windows sin probar.",
+      "Le quota disque concerne ce modèle et ce profil. Pour la lecture seule, activez la restauration et désactivez l’écriture. DirectStorage exige une compilation Windows spéciale et reste à tester.",
+      "O limite de disco vale para este modelo e perfil. Para só ler, ative a restauração e desative a gravação. DirectStorage exige uma compilação especial para Windows e ainda não foi testado.",
+      "磁盘预算仅针对当前模型和配置。只读时开启恢复并关闭写入。DirectStorage 需要专用 Windows 版本，尚未测试。",
+      "ディスク上限は現在のモデルとプロファイルに適用されます。読み取り専用にするには復元を有効にし、書き込みを無効にします。DirectStorage は専用の Windows ビルドが必要で未検証です。"
+    ],
+    "context-cache-policy recency-eviction value-aware-demote release-diverged-checkpoints": [
+      "При нехватке кэша важны время последнего обращения, стоимость пересчёта и то, продолжает ли запрос прежнюю ветку. Сравните повтор того же диалога и правку раннего сообщения.",
+      "Under cache pressure consider last use, rebuild cost and whether the conversation still follows the saved branch. Compare replaying a chat with editing an earlier message.",
+      "Bei knappem Cache zählen letzte Nutzung, Aufwand und Fortsetzung des Zweigs. Vergleichen Sie das Wiederholen eines Chats mit dem Bearbeiten einer früheren Nachricht.",
+      "Con poca caché importan el último uso, el coste de reconstrucción y la rama seguida. Compara repetir el chat con editar un mensaje anterior.",
+      "Quand le cache manque, tenez compte du dernier usage, du coût de recalcul et de la branche suivie. Comparez la reprise du dialogue à la modification d’un ancien message.",
+      "Com pouco cache considere o último uso, o custo de reconstrução e a ramificação seguida. Compare repetir a conversa com editar uma mensagem anterior.",
+      "缓存紧张时需考虑最近使用时间、重算成本和对话是否沿用原分支。可比较重复对话和修改早期消息两种情况。",
+      "キャッシュ不足時は最終使用時刻、再計算の負荷、会話の分岐が関係します。会話を再現する場合と以前のメッセージを編集する場合を比較します。"
+    ],
+    "concurrent-prefill kv-lease-growth thorough-admission-search": [
+      "Проверьте поступление длинного запроса во время генерации. Постепенное резервирование KV оставляет место другим запросам. Подробный поиск плана может занять до 250 мс на каждой границе.",
+      "Test a long prompt arriving during generation. Gradual KV reservation leaves room for other requests. A thorough plan search can take up to 250 ms at each boundary.",
+      "Testen Sie eine lange Eingabe während der Ausgabe. Schrittweise KV-Reservierung lässt Raum für andere Anfragen. Eine gründliche Plansuche kann je Grenze bis zu 250 ms dauern.",
+      "Prueba una entrada larga durante la generación. La reserva gradual de KV deja espacio para otras solicitudes. Una búsqueda exhaustiva puede tardar hasta 250 ms en cada límite.",
+      "Testez une longue entrée pendant la génération. La réservation progressive de KV laisse de la place aux autres requêtes. Une recherche approfondie peut prendre 250 ms à chaque étape.",
+      "Teste uma entrada longa durante a geração. A reserva gradual de KV deixa espaço para outros pedidos. A busca detalhada pode levar até 250 ms em cada limite.",
+      "测试生成期间到达的长请求。逐步预留 KV 可为其他请求留出空间。每次到达调度边界时，完整搜索方案可能耗时 250 毫秒。",
+      "生成中に長い入力が届く場合を試します。段階的な KV 確保は他のリクエストに余地を残します。詳細な計画探索には各境界で最大 250 ミリ秒かかります。"
+    ],
+    "thinking chat-template preserve-thinking": [
+      "Сохранённые рассуждения занимают место в следующих запросах. Если меняете шаблон Jinja, проверьте историю диалога и сохраните исходный порядок изображений и видео.",
+      "Retained reasoning uses context in later requests. When changing the Jinja template check conversation history and preserve the original image and video order.",
+      "Gespeicherte Gedanken belegen später Kontext. Prüfen Sie beim Wechsel der Jinja-Vorlage den Verlauf und behalten Sie die Reihenfolge von Bildern und Videos bei.",
+      "El razonamiento conservado ocupa contexto en solicitudes posteriores. Al cambiar la plantilla Jinja revisa el historial y conserva el orden de imágenes y vídeos.",
+      "Le raisonnement conservé occupe du contexte ensuite. En changeant le modèle Jinja, vérifiez l’historique et gardez l’ordre des images et vidéos.",
+      "O raciocínio mantido ocupa contexto nos próximos pedidos. Ao trocar o modelo Jinja confira o histórico e preserve a ordem de imagens e vídeos.",
+      "保留的推理会占用后续请求的上下文。更改 Jinja 模板时检查对话历史并保留图片和视频的原始顺序。",
+      "保持した思考は次の入力の文脈を使います。Jinja テンプレートを変更するときは履歴を確認し、画像と動画の順序を保ちます。"
+    ],
+    "temperature top-p top-k min-p": [
+      "Температура меняет распределение вероятностей. Top K ограничивает число кандидатов, Top P их суммарную вероятность, Min P отсеивает слабые варианты относительно лучшего. Для Top K ноль означает 64.",
+      "Temperature changes the distribution. Top K limits candidate count, Top P uses cumulative probability, and Min P filters relative to the best candidate. Top K zero means 64.",
+      "Temperatur ändert die Verteilung. Top K begrenzt die Anzahl, Top P nutzt die kumulierte Wahrscheinlichkeit und Min P filtert relativ zum besten Kandidaten. Top K null bedeutet 64.",
+      "La temperatura cambia la distribución. Top K limita la cantidad, Top P usa la probabilidad acumulada y Min P filtra respecto al mejor candidato. Top K cero equivale a 64.",
+      "La température modifie la distribution. Top K limite le nombre, Top P utilise la probabilité cumulée et Min P filtre par rapport au meilleur candidat. Top K à zéro vaut 64.",
+      "A temperatura altera a distribuição. Top K limita a quantidade, Top P usa a probabilidade acumulada e Min P filtra em relação ao melhor candidato. Top K zero equivale a 64.",
+      "温度改变概率分布。Top K 限制候选数量，Top P 使用累计概率，Min P 相对最佳候选筛选。Top K 为零时表示 64。",
+      "温度は分布を変えます。Top K は候補数、Top P は累積確率、Min P は最有力候補との比で絞ります。Top K のゼロは 64 を意味します。"
+    ],
+    "presence-penalty frequency-penalty": [
+      "Для штрафа за присутствие достаточно одного появления токена. Штраф за частоту учитывает каждое повторение. При положительных значениях проверьте, сохраняются ли нужные повторы имён и терминов.",
+      "Presence counts a token once. Frequency counts each occurrence. With positive penalties check that necessary names and terms still repeat.",
+      "Präsenz zählt ein Token einmal, Häufigkeit jedes Vorkommen. Prüfen Sie bei positiven Werten nötige Wiederholungen von Namen und Begriffen.",
+      "La presencia cuenta un token una vez y la frecuencia cada aparición. Con penalizaciones positivas comprueba las repeticiones necesarias de nombres y términos.",
+      "La présence compte un jeton une fois, la fréquence compte chaque occurrence. Avec des pénalités positives, vérifiez les répétitions nécessaires de noms et de termes.",
+      "Presença conta um token uma vez e frequência conta cada ocorrência. Com penalidades positivas confira as repetições necessárias de nomes e termos.",
+      "存在惩罚只计一次，频率惩罚计算每次出现。使用正值时检查必要的名称和术语能否重复。",
+      "存在ペナルティは 1 回だけ、頻度ペナルティは出現ごとに数えます。正の値では必要な名前や用語を繰り返せるか確認します。"
+    ],
+    "seed gumbel-sampling greedy": [
+      "Для сравнения случайной выборки зафиксируйте начальное значение и метод. Значение из запроса имеет приоритет. Жадный режим всегда выбирает токен с максимальной оценкой.",
+      "Fix the seed and method when comparing random sampling. A request seed takes priority. Greedy mode always selects the highest scoring token.",
+      "Fixieren Sie Startwert und Verfahren für Stichprobenvergleiche. Der Wert der Anfrage hat Vorrang. Greedy wählt immer das höchstbewertete Token.",
+      "Fija semilla y método para comparar muestreos. La semilla de la solicitud tiene prioridad. El modo voraz siempre elige el token con mayor puntuación.",
+      "Fixez la graine et la méthode pour comparer les tirages. La graine de la requête prime. Le mode glouton choisit toujours le jeton au meilleur score.",
+      "Fixe a semente e o método para comparar amostragens. A semente do pedido tem prioridade. O modo guloso sempre escolhe o token de maior pontuação.",
+      "比较随机采样时固定种子和方法。请求中的种子优先。贪心模式始终选择得分最高的词元。",
+      "無作為抽出を比較するときはシードと方式を固定します。リクエストのシードが優先されます。貪欲法では常に最高得点のトークンを選びます。"
+    ],
+    "post-thinking post-thinking-temperature post-thinking-top-p post-thinking-top-k post-thinking-sampler": [
+      "Эти параметры меняют выбор токенов ответа после завершения рассуждения. Можно задать их одной строкой, например temp=0.7,top_p=0.9,top_k=20. Любое из этих значений включает режим.",
+      "These settings change sampling after reasoning ends. Set them together as temp=0.7,top_p=0.9,top_k=20. Any of these overrides enables the mode.",
+      "Diese Werte ändern die Auswahl nach der Denkphase. Eine gemeinsame Angabe ist temp=0.7,top_p=0.9,top_k=20. Jeder dieser Werte aktiviert den Modus.",
+      "Cambian el muestreo tras razonar. Puedes agruparlos como temp=0.7,top_p=0.9,top_k=20. Cualquiera de estos ajustes activa el modo.",
+      "Ces réglages changent le tirage après le raisonnement. Regroupez-les avec temp=0.7,top_p=0.9,top_k=20. Chaque réglage active le mode.",
+      "Mudam a amostragem após o raciocínio. Use uma linha como temp=0.7,top_p=0.9,top_k=20. Qualquer ajuste ativa o modo.",
+      "这些设置改变推理结束后的采样。可以合并为 temp=0.7,top_p=0.9,top_k=20。指定任意一项都会启用此模式。",
+      "思考後の回答のサンプリングを変えます。temp=0.7,top_p=0.9,top_k=20 のようにまとめられます。いずれかを指定すると有効になります。"
+    ],
     "branch-anchors": [
-      "Включите, если часто пробуете разные продолжения длинного диалога. Сервер ищет конец общей части запроса и сохранённой истории или общего префикса. Если от ближайшей доступной точки восстановления до этого места не меньше 1024 токенов, он сохраняет здесь состояние. Следующий запрос с тем же началом сможет продолжить с этой точки.\n\nВключение выбирает каталог контрольных точек. Сервер просматривает его при каждом запросе. Сохранение прерывает обработку ввода на границе ветки и занимает одно место в лимите --max-long-anchors-per-continuation.",
+      "Включите, если часто пробуете разные продолжения длинного диалога. Сервер ищет конец общей части запроса и сохранённой истории или общего префикса. Сервер сохраняет состояние в месте разветвления, если с ближайшей доступной точки восстановления прошло не менее 1024 токенов. Следующий запрос с тем же началом сможет продолжить с этой точки.\n\nПри включении сервер переходит на каталог контрольных точек и просматривает его при каждом запросе. Сохранение прерывает обработку ввода на границе ветки и занимает одно место в лимите --max-long-anchors-per-continuation.",
       "Enable this if you often try different continuations of a long chat. The server finds where a new prompt diverges from a stored conversation or shared prefix. If the nearest earlier restore point is at least 1024 tokens behind, it saves the state here. The next request with the same prefix can resume at that point.\n\nThis selects the checkpoint catalog and scans it for each request. Saving splits the input step at the branch and uses one state snapshot within --max-long-anchors-per-continuation.",
       "Aktivieren Sie dies für Varianten eines langen Chats. Der Server sucht die Stelle, an der die Eingabe von einem gespeicherten Gespräch oder gemeinsamen Präfix abweicht. Liegt der letzte nutzbare Wiederherstellungspunkt mindestens 1024 Token zurück, speichert er hier den Zustand. Eine weitere Variante kann dort ansetzen.\n\nDas aktiviert den Prüfpunktkatalog. Der Server durchsucht ihn bei jeder Anfrage. Das Speichern teilt den Eingabeschritt und belegt einen Platz unter --max-long-anchors-per-continuation.",
       "Actívalo si pruebas distintas continuaciones de una conversación larga. El servidor busca dónde se separa la entrada de una conversación guardada o de un prefijo compartido. Si el último punto recuperable está al menos 1024 tokens atrás, guarda el estado ahí. Otra variante puede continuar desde ese punto.\n\nEsto activa el catálogo de puntos de control y lo consulta en cada solicitud. Guardar divide el paso de entrada y ocupa una plaza de --max-long-anchors-per-continuation.",
