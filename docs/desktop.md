@@ -241,6 +241,11 @@ For example, with German formats, enter `0,75` or `0.75` for `--top-p`.
 The launcher keeps the number format that was active when you opened the
 field. Correct a number outside the displayed limits before you apply it.
 The limits can depend on other options, such as the active draft method.
+If a setting accepts a number or a named mode, the editor shows the
+numeric range next to the default or below it. Select a mode with the
+buttons below the input field. For example, for `--prefill-tail`, you can
+select `exact` or `full`, or enter a row count. A row count changes the
+output of DeepSeek-V4.1.
 
 In **Expert**, open the value menu to see the choices. A check mark
 identifies the current choice. The menu shows the server token beside its

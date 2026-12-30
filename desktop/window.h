@@ -163,7 +163,7 @@ struct App {
                 bool password = false);
     void editor(const string& key);
     string optionText(const Option&, const string&, const RegionalFormats&) const;
-    string optionLimits(const Option&, const RegionalFormats&);
+    string optionLimits(const Option&, const RegionalFormats&, const Strings& buttons = {});
     void dialog(const Display* display);
     void nav(int next);
     void setup();

@@ -191,7 +191,7 @@
   "prefill-cublas": ["cuBLAS при вводе", "cuBLAS for prefill", "cuBLAS für Prefill", "cuBLAS en la entrada", "cuBLAS à l’entrée", "cuBLAS na entrada", "预填充使用 cuBLAS", "入力処理に cuBLAS を使用"],
   "prefill-cublas-projections": ["Входные проекции в cuBLAS", "cuBLAS input projections", "Eingabeprojektionen mit cuBLAS", "Proyecciones de entrada cuBLAS", "Projections d’entrée cuBLAS", "Projeções de entrada cuBLAS", "cuBLAS 输入投影", "cuBLAS の入力射影"],
   "prefill-stall-budget-ms": ["Лимит паузы на ввод, мс", "Prefill stall limit (ms)", "Maximale Eingabepause (ms)", "Pausa máxima de entrada (ms)", "Pause maximale de saisie (ms)", "Pausa máxima de entrada (ms)", "预填充停顿上限 (毫秒)", "入力処理の停止上限 (ミリ秒)"],
-  "prefill-tail": ["Конец ввода в памяти", "Retained prompt tail", "Gespeichertes Eingabeende", "Final de entrada retenido", "Fin de l’entrée conservée", "Final da entrada mantido", "保留的输入尾部", "保持する入力末尾の長さ"],
+  "prefill-tail": ["Обработка конца запроса", "Prompt tail processing", "Verarbeitung des Eingabeendes", "Procesamiento del final de la entrada", "Traitement de la fin de l’entrée", "Processamento do fim da entrada", "输入尾部处理", "入力末尾の処理"],
   "prefix-cache-file": ["Файл кэша префиксов", "Prefix cache file", "Präfixcache-Datei", "Archivo de caché de prefijos", "Fichier de cache de préfixes", "Arquivo de cache de prefixos", "前缀缓存文件", "接頭辞キャッシュのファイル"],
   "prefix-reuse": "Повторное использование префикса",
   "presence-penalty": ["Штраф за повтор токена", "Presence penalty", "Präsenzstrafe", "Penalización por presencia", "Pénalité de présence", "Penalidade de presença", "存在惩罚", "出現ペナルティ"],
