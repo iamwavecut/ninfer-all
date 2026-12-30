@@ -110,14 +110,13 @@ fs::path ServerPackage::fetch(const fs::path& stage, Job& job) const {
 }
 
 namespace {
-fs::path unpack(const fs::path& archive) {
+fs::path unpack(const fs::path& archive, StagedFiles& files) {
     auto stage = archive.parent_path();
     auto name  = utf8(archive.filename());
     const string suffix = name.ends_with(".7z") ? ".7z" : ".tar.zst";
     if (!name.ends_with(suffix))
         throw TransferError(TransferError::Archive, "Unexpected archive type");
-    file_io(2, archive, utf8(stage));
-    fs::remove(archive);
+    files.extractPackage(archive);
     auto root = stage / path(name.substr(0, name.size() - string(suffix).size()));
     if (!fs::is_regular_file(executable(root)) || !fs::is_directory(root / "help") ||
         !fs::is_directory(root / "backends"))
@@ -953,12 +952,10 @@ void App::prepareRuntime(const fs::path& archive, const fs::path& target, string
                            try {
                                if (update) verify_package(old, PackageSource::Installed, &job);
                                if (job.cancel) throw std::runtime_error("Cancelled");
-                               auto root = unpack(archive);
+                               auto root = unpack(archive, workFiles);
                                verify_package(root, PackageSource::Download, &job);
-                               workFiles.rememberPackage(stage, root);
                                return root;
                            } catch (...) {
-                               // Keep unverified extraction output, including unrelated files.
                                try {
                                    workFiles.discard(stage);
                                } catch (const std::exception& e) { SDL_Log("%s", e.what()); }

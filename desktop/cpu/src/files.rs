@@ -2,7 +2,6 @@ use sha2::{Digest, Sha256};
 use std::ffi::{CStr, c_char, c_void};
 use std::fs::File;
 use std::io::{Read, Write};
-use std::path::Path;
 use std::time::Duration;
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
@@ -43,6 +42,7 @@ enum Fault {
     Write = 8,
     Checksum = 9,
     Response = 10,
+    Space = 12,
     Busy = 21,
     Denied = 22,
     Unavailable = 23,
@@ -57,6 +57,13 @@ impl std::error::Error for Fault {}
 
 fn code(error: &(dyn std::error::Error + 'static)) -> u32 {
     use ureq::Error;
+    let io = match error.downcast_ref::<sevenz_rust2::Error>() {
+        Some(sevenz_rust2::Error::Io(e, _) | sevenz_rust2::Error::MaybeBadPassword(e)) => Some(e),
+        _ => error.downcast_ref::<std::io::Error>(),
+    };
+    if io.is_some_and(|e| e.kind() == std::io::ErrorKind::StorageFull) {
+        return Fault::Space as u32;
+    }
     let fault = match error.downcast_ref::<Error>() {
         Some(Error::StatusCode(status)) => return u32::from(*status),
         Some(Error::HostNotFound) => Fault::Dns,
@@ -227,23 +234,6 @@ fn get(
     Ok(())
 }
 
-fn unpack(file: &str, dir: &str) -> Result<()> {
-    if file.ends_with(".7z") {
-        sevenz_rust2::decompress_file(file, dir)?;
-    } else {
-        let source = zstd::stream::read::Decoder::new(File::open(file)?)?;
-        let mut archive = tar::Archive::new(source);
-        for entry in archive.entries()? {
-            let mut item = entry?;
-            let ty = item.header().entry_type();
-            if !(ty.is_file() || ty.is_dir()) || !item.unpack_in(Path::new(dir))? {
-                return Err("Unexpected server archive entry".into());
-            }
-        }
-    }
-    Ok(())
-}
-
 /// # Safety
 /// Caller retains all strings and the callback context until this returns.
 /// error points to 512 writable bytes. Operations are synchronous.
@@ -292,7 +282,9 @@ pub unsafe extern "C" fn desktop_io(
                 }
                 Ok(())
             }
-            2 => unpack(a, b),
+            2 => crate::archive::unpack(a, b, |name| unsafe {
+                writer(user, name.as_ptr(), name.len())
+            }),
             7 => crate::launcher::unpack(a, b),
             3 => {
                 use std::io::ErrorKind;
@@ -320,7 +312,7 @@ pub unsafe extern "C" fn desktop_io(
         let _ = write!(buf, "{e}");
         unsafe { *error.add(511) = 0 };
         let status = code(e.as_ref());
-        // Only downloads write to disk. Other callbacks enforce a response size limit.
+        // Only the download callback returns Write for a local disk error.
         if status == Fault::Write as u32 && op != 4 {
             return Fault::Response as u32;
         }

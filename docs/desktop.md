@@ -186,9 +186,11 @@ server checks the complete model, device and configuration at startup.
 
 ### If an installation fails
 
-- If the launcher cannot unpack the server, check the free disk space and
-  write access to the destination. If the server was running, the launcher
-  tries to start the previous version with its original settings.
+- If the disk fills up while the launcher unpacks the server, free space on
+  the destination disk. Start the download again. For other extraction
+  errors, also check write access to the destination. If the server was
+  running, the launcher tries to start the previous version with its
+  original settings.
 - If the downloaded package has missing or unexpected files, check for
   updates and download it again. If the **installed** files do not match
   `SHA256SUMS.txt`, keep your files and choose a different empty folder.
@@ -658,8 +660,10 @@ checksum fails, it removes the damaged download. A prepared update has
 separate temporary files. If you discard that update, you may need to download
 the files again. If you add or change a file while a confirmation or source
 prompt is open, the launcher can leave the temporary folder in place.
-Move unrelated files out of the folder before you try again. A failed
-archive extraction can also leave unverified files in that folder.
+If extraction fails, the launcher removes the staged archive and the files
+it created, including an incomplete file. If it finds a changed or unexpected
+file, it leaves the folder in place. Move unrelated files out of the
+folder before you try again.
 
 ## Model components
 

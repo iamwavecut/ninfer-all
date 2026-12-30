@@ -37,7 +37,7 @@ public:
     bool contains(const string& name) const { return contents.contains(name); }
 
     StagedFiles copyPackage(const fs::path& source, const fs::path& dest, Job& job);
-    void rememberPackage(const fs::path& stage, const fs::path& package);
+    void extractPackage(const fs::path& archive);
     void check(const fs::path& stage) const;
     void discard(const fs::path& stage) const;
 };
