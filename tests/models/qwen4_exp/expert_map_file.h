@@ -35,7 +35,7 @@ struct ExpertMapFile {
         std::memcpy(counts.data(), bytes.data() + sizeof(header), counts.size() * 8);
     }
 
-    // An expert's routes: from the cache, copied, by the CPU.
+    // An expert's counts: cache hits, cache misses, CPU-computed token pairs.
     [[nodiscard]] std::array<std::uint64_t, 3> of(std::size_t layer, std::size_t expert) const {
         const auto* at = &counts.at((layer * header.experts + expert) * ExpertMap::kServed);
         return {at[0], at[1], at[2]};
@@ -49,7 +49,7 @@ struct ExpertMapFile {
 
     [[nodiscard]] std::uint64_t routes() const {
         const auto all = sums();
-        return all[0] + all[1] + all[2];
+        return all[0] + all[1];
     }
 };
 

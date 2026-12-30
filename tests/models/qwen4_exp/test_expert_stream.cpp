@@ -221,8 +221,9 @@ int run(int devices, bool direct, bool mirror) {
     } catch (const std::runtime_error&) { refused = true; }
     require(refused, "a call that needs more experts than its own slots is refused");
     {
-        // The map: each need where the statistics count it, a served call's misses once served()
-        // names the CPU's, and a call whose experts left before it was counted by its `missing`.
+        // The map: each need where the statistics count it (Cached / Missed), including a call
+        // whose experts left before it was counted (`missing` decides); CPU pairs are counted
+        // separately by ExpertMisses.
         const auto map_path = test::expert_map_path();
         ExpertMaps maps(map_path, std::vector<ExpertMaps::Layer>(3, {0, kExperts}));
         ExpertStream fresh(device, paths, stream_layers(), budget, false, reads);
@@ -232,22 +233,22 @@ int run(int devices, bool direct, bool mirror) {
         fresh.prepare(0, Ids{3, 7, 3}, SpanCall::None);
         fresh.prepare(0, Ids{3}, SpanCall::None);
         fresh.observe(0, Ids{3, 9, 9, 12}, 2);
-        require(test::ExpertMapFile(map_path).of(0, 9) == Counts{0, 0, 0},
-                "a served call's misses wait for who served them");
-        fresh.served(0, Ids{12});
-        fresh.observe(1, Ids{5}, 1); // fails: nobody says who served it
+        require(test::ExpertMapFile(map_path).of(0, 9) == Counts{0, 1, 0} &&
+                    test::ExpertMapFile(map_path).of(0, 12) == Counts{0, 1, 0},
+                "a served call's misses enter the map immediately");
+        fresh.observe(1, Ids{5}, 1);
         fresh.observe(1, Ids{6}, 0); // resident when it ran, though no slot holds it now
         fresh.prepare(1, Ids{6}, SpanCall::None);
         fresh.observe(1, Ids{6, 8}, 1);
-        fresh.served(1, {});
         device.synchronize();
         const test::ExpertMapFile map(map_path);
         require(map.of(0, 3) == Counts{2, 1, 0} && map.of(0, 7) == Counts{0, 1, 0} &&
-                    map.of(0, 9) == Counts{0, 1, 0} && map.of(0, 12) == Counts{0, 0, 1} &&
+                    map.of(0, 9) == Counts{0, 1, 0} && map.of(0, 12) == Counts{0, 1, 0} &&
                     map.of(1, 5) == Counts{0, 1, 0} && map.of(1, 6) == Counts{2, 1, 0} &&
                     map.of(1, 8) == Counts{0, 1, 0} && map.header.calls == 7,
-                "the map counts each need by who served it");
-        require(map.sums()[0] == fresh.stats().hits && map.routes() == fresh.stats().routes,
+                "the map counts each need as a cache hit or miss");
+        require(map.sums()[0] == fresh.stats().hits && map.routes() == fresh.stats().routes &&
+                    map.sums()[2] == 0,
                 "the map's sums are the stream's");
     }
     {

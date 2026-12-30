@@ -289,12 +289,14 @@ void run(DeviceContext& device, std::array<int, 3> bits, bool a8, bool panel,
             "hybrid route partition does not cover every routed expert");
     const ninfer::test::ExpertMapFile map(map_path);
     const auto served = map.sums();
-    require(served[0] == hybrid.stats().hits && served[1] == hybrid.stats().dma_routes &&
-                served[2] == hybrid.stats().cpu_routes,
+    require(served[0] == hybrid.stats().hits &&
+                served[1] == hybrid.stats().dma_routes + hybrid.stats().cpu_routes &&
+                map.routes() == hybrid.stats().routes && served[2] == hybrid.stats().cpu_routes,
             "the expert map's sums differ from the hybrid's counts");
     for (int e = 0; e < E; ++e) {
         const auto by = map.of(0, e);
-        require(by[0] + by[1] + by[2] == routed[e], "the expert map counts an expert's routes wrong");
+        require(by[0] + by[1] == routed[e] && by[2] <= by[1],
+                "the expert map counts an expert's routes wrong");
     }
     require((share < 1) == (hybrid.stats().cpu_routes > 0), "hybrid did not execute its selected CPU share");
     require(hybrid.stats().dma_routes > 0, "hybrid did not stream uncached prefill experts");

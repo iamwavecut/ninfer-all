@@ -481,16 +481,17 @@ bool map_matches(const std::filesystem::path& file, const ExpertDeliveryStats& s
     bool ok = header.layers == kLayers && header.experts == kExperts && header.calls == stats.requests;
     std::uint64_t sums[ExpertMap::kServed]{};
     for (std::size_t at = 0; at < kCells; at += ExpertMap::kServed) {
-        std::uint64_t got = 0;
-        for (std::size_t by = 0; by < ExpertMap::kServed; ++by) {
-            got += cells[at + by];
-            sums[by] += cells[at + by];
-        }
-        ok = ok && got == routes[at / ExpertMap::kServed % kExperts];
+        const std::uint64_t cached = cells[at + 0];
+        const std::uint64_t missed = cells[at + 1];
+        const std::uint64_t cpu    = cells[at + 2];
+        sums[0] += cached;
+        sums[1] += missed;
+        sums[2] += cpu;
+        ok = ok && cached + missed == routes[at / ExpertMap::kServed % kExperts] && cpu <= missed;
     }
-    ok = ok && sums[0] == stats.pair_hits && sums[2] == stats.cpu_pairs &&
-         sums[0] + sums[1] + sums[2] == stats.pairs;
-    std::printf("expert map calls=%llu cached=%llu copied=%llu cpu=%llu of %llu %s\n",
+    ok = ok && sums[0] == stats.pair_hits && sums[0] + sums[1] == stats.pairs &&
+         sums[2] == stats.cpu_pairs;
+    std::printf("expert map calls=%llu cached=%llu missed=%llu cpu=%llu of %llu %s\n",
                 (unsigned long long)header.calls, (unsigned long long)sums[0],
                 (unsigned long long)sums[1], (unsigned long long)sums[2],
                 (unsigned long long)stats.pairs, ok ? "PASS" : "FAIL");

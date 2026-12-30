@@ -1830,15 +1830,10 @@ struct Executor::Impl {
     std::vector<std::uint8_t> row_bytes_host;
     // Reads of the host experts that pinned memory does not hold (partly_pinned_experts()).
     std::unique_ptr<ExpertFiles> expert_files;
-    // --expert-map, which the cache, the stream or the native experts below count in; the CPU's
-    // pairs beside the cache, by expert, for its next counts; and the routes that /stats leaves
-    // out: the warm-up's.
+    // --expert-map, which the cache, the stream, the misses or the native experts below count in,
+    // and the routes that /stats leaves out: the warm-up's.
     std::unique_ptr<ExpertMaps> maps;
-    std::vector<std::vector<std::uint32_t>> cpu_routes;
     ExpertCacheStats warmed;
-    // Beside the cache, the CPU's pairs that count: they enter with their pass's routes
-    // (settle_routes). `cpu_seen` is the misses' own total then.
-    std::uint64_t cpu_counted = 0, cpu_seen = 0;
     // Expert cache (host-resident experts): every layer's routes of the last pass, on its device
     // and in pinned host memory, and how many tokens they cover.
     std::unique_ptr<ExpertCache> cache;
@@ -6241,10 +6236,7 @@ struct Executor::Impl {
                                               profile ? &*profile : nullptr,
                                               expert.size() > text_experts(), ExpertTierOptions{},
                                               expert_files.get());
-        if (make_maps(mapped)) {
-            cache->map_routes(maps.get());
-            for (const auto& layer : mapped) { cpu_routes.emplace_back(layer.experts); }
-        }
+        if (make_maps(mapped)) { cache->map_routes(maps.get()); }
         for (std::size_t r = 0; r < bytes.size(); ++r) {
             memory.ranks[r].expert_cache_bytes += cache->base_bytes(r);
         }
@@ -6257,13 +6249,6 @@ struct Executor::Impl {
         if (options.hybrid_experts.map.empty()) { return false; }
         maps = std::make_unique<ExpertMaps>(options.hybrid_experts.map, mapped);
         return true;
-    }
-
-    // Drops the CPU's pairs of passes whose routes nothing counts, once those have ended.
-    void drop_cpu_routes() {
-        if (!misses || !cache) { return; }
-        cpu_seen = misses->take_cpu_routes(cpu_routes);
-        for (auto& layer : cpu_routes) { std::fill(layer.begin(), layer.end(), 0); }
     }
 
     // Whether the disk stream's decode and verification calls take the staged misses, which admit
@@ -6393,7 +6378,7 @@ struct Executor::Impl {
         miss.cpu_threads    = options.hybrid_experts.cpu_threads;
         miss.staging_bytes  = staging_bytes();
         miss.tail_skip_rank = options.hybrid_experts.tail_skip_rank;
-        miss.cpu_routes     = maps != nullptr;
+        miss.map            = maps.get();
         miss.disk = ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct};
         // A decode call of up to kReadAheadMissTokens tokens reads ahead beside its wait for the
         // misses (run_segment), and then its copies run as its own kernel; a wider call copies
@@ -6737,28 +6722,18 @@ struct Executor::Impl {
             // The tier learns from decode and verification passes; a prompt chunk, which routes
             // nearly every expert, only counts toward the statistics.
             const bool decode = pending_decode;
-            const bool shares = misses && !cpu_routes.empty();
-            if (misses) {
-                const std::uint64_t seen = misses->take_cpu_routes(cpu_routes);
-                cpu_counted += seen - std::exchange(cpu_seen, seen);
-            }
-            const auto cpu = [&](std::size_t layer) {
-                return shares ? std::span(cpu_routes[layer]) : std::span<std::uint32_t>{};
-            };
             // Each visit's routes count toward its stored layer's experts.
             if (pending_routes > 0) {
                 for (std::size_t i = 0; i < pending_route_layers; ++i) {
-                    cache->observe(expert_of(i), std::span(host + i * pairs, used), decode,
-                                   cpu(expert_of(i)));
+                    cache->observe(expert_of(i), std::span(host + i * pairs, used), decode);
                 }
             }
             if (mtp_routes > 0) {
                 cache->observe(text_experts(),
                                std::span(host + layers.size() * pairs,
                                          std::size_t(config.num_experts_per_tok) * mtp_routes),
-                               true, cpu(text_experts()));
+                               true);
             }
-            for (auto& layer : cpu_routes) { std::fill(layer.begin(), layer.end(), 0); }
             if (decode) { cache->adapt(); }
         }
         pending_routes = 0;
@@ -12313,7 +12288,6 @@ struct Executor::Impl {
         warming = false;
         // The counts start here: the disk stream's and the CPU's hold the warm-up's.
         if (misses) { misses->count_routes(); }
-        drop_cpu_routes();
         if (maps) { maps->reset(); }
         warmed = expert_stats();
     }
@@ -15365,7 +15339,7 @@ ExpertCacheStats Executor::Impl::expert_stats() const noexcept {
     ExpertCacheStats out = cache ? cache->stats() : ExpertCacheStats{};
     if (misses) {
         const auto staged = misses->stats();
-        out.cpu_routes += cpu_counted;
+        out.cpu_routes += staged.cpu_pairs;
         out.copied_bytes += staged.staged_bytes;
         out.miss_requests   = staged.requests;
         out.miss_service_ns = std::uint64_t(staged.service_seconds * 1e9);
@@ -15448,7 +15422,6 @@ void Executor::abort(std::uint32_t sequence) {
     impl_->pending_routes = 0;
     impl_->pending_decode = true;
     impl_->mtp_routes = 0;
-    impl_->drop_cpu_routes();
     impl_->verifying = false;
     impl_->verified.clear();
     impl_->reset(sequence);

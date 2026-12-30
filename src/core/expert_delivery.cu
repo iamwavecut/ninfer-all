@@ -2565,10 +2565,11 @@ struct ExpertDelivery::Impl {
             for (std::size_t e = 0; e < layers[call_layer].source.experts.size(); ++e) {
                 if (!call_routed[e]) { continue; }
                 map->add(call_layer, e,
-                         call_hit[e]   ? ExpertMap::Served::Cached
-                         : call_cpu[e] ? ExpertMap::Served::Cpu
-                                       : ExpertMap::Served::Copied,
+                         call_hit[e] ? ExpertMap::Served::Cached : ExpertMap::Served::Missed,
                          call_count[e]);
+                if (call_cpu[e]) {
+                    map->add(call_layer, e, ExpertMap::Served::Cpu, call_count[e]);
+                }
             }
             map->end_call();
         }

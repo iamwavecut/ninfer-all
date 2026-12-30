@@ -40,6 +40,7 @@
 #include "core/weight.h"
 #include "models/qwen4_exp/expert_cache.h"
 #include "models/qwen4_exp/expert_location.h"
+#include "models/qwen4_exp/expert_maps.h"
 #include "ninfer/ops/moe_experts.h"
 
 #include <array>
@@ -153,9 +154,9 @@ struct MissOptions {
     // beside their wait for the service (the executor's weight read-ahead). Where nothing else
     // asks for the copy kernel, it then serves those calls only.
     bool read_ahead = false;
-    // For the expert map: whether take_cpu_routes() has the CPU's pairs by expert, and the stream
-    // hears which experts the CPU took (ExpertStream::served).
-    bool cpu_routes = false;
+    // For the expert map: every CPU-computed pair is counted in `map` (Served::Cpu) where it runs,
+    // separately from the cache/stream lookup counts. Must outlive ExpertMisses.
+    ExpertMaps* map = nullptr;
 };
 
 struct MissStats {
@@ -234,10 +235,6 @@ public:
     // entries in the device ranges set_resident keeps).
     [[nodiscard]] ExpertRouteBias route_bias(std::size_t layer, float bias) const;
     [[nodiscard]] MissStats stats() const;
-    // With MissOptions::cpu_routes: swaps `out` ([layer][expert], zeros) with the pairs the CPU
-    // computed since the last swap. A call's are there before the device goes past its await().
-    // Returns MissStats::cpu_pairs as of the swap, with or without the option.
-    std::uint64_t take_cpu_routes(std::vector<std::vector<std::uint32_t>>& out);
     [[nodiscard]] bool cpu_enabled() const noexcept;
     // Whether the service itself submits the device work of a narrow request of `tokens` tokens
     // (copies and the table patch on the rank's copy stream) while the call waits on the device;

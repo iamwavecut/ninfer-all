@@ -1122,8 +1122,8 @@ void landed_by_giving_back(DeviceContext& device, bool elastic) {
             label + ": a hit's table entry points at its slot on the device");
 }
 
-// Each observe() enters the map where it enters the statistics: by layer, by expert and by who
-// served it, the CPU's pairs taken from the misses' counts.
+// Each observe() enters cache lookups (Cached, Missed) into the map where it enters the
+// statistics; CPU pairs are counted separately by ExpertMisses.
 void mapped(DeviceContext& device) {
     Model model;
     const auto path = test::expert_map_path();
@@ -1134,30 +1134,25 @@ void mapped(DeviceContext& device) {
     std::vector<unsigned char> in_use(kExperts);
     ExpertCache::Admitted admitted;
     require(cache.admit(0, 3, in_use, admitted), "the map's test has a free slot");
-    // Expert 3 was admitted during the call, so its routes were misses. The CPU computed two pairs
-    // of 5 and more of 9 than this call routed: those stay for the call that did.
-    std::vector<std::uint32_t> cpu(kExperts);
-    cpu[5] = 2;
-    cpu[9] = 4;
+    // Expert 3 was admitted during the call, so its routes were misses on this call and hits next.
     using Counts = std::array<std::uint64_t, 3>;
-    cache.observe(0, std::vector<std::int32_t>{3, 3, 5, 5, 5, 9, -1, kExperts}, true, cpu);
-    require(cpu[5] == 0 && cpu[9] == 3, "a call takes no more CPU pairs than it missed");
+    cache.observe(0, std::vector<std::int32_t>{3, 3, 5, 5, 5, 9, -1, kExperts}, true);
     {
         const test::ExpertMapFile map(path);
-        require(map.of(0, 3) == Counts{0, 2, 0} && map.of(0, 5) == Counts{0, 1, 2} &&
-                    map.of(0, 9) == Counts{0, 0, 1},
-                "the map splits a call's misses between the GPU and the CPU");
+        require(map.of(0, 3) == Counts{0, 2, 0} && map.of(0, 5) == Counts{0, 3, 0} &&
+                    map.of(0, 9) == Counts{0, 1, 0},
+                "the map counts a call's cache hits and misses");
     }
-    cache.observe(0, std::vector<std::int32_t>{3, 9, 9}, true, cpu);
+    cache.observe(0, std::vector<std::int32_t>{3, 9, 9}, true);
     cache.observe(1, std::vector<std::int32_t>{3}, false);
     const test::ExpertMapFile map(path);
     require(map.header.layers == 2 && map.header.experts == kExperts && map.header.calls == 3,
             "the map has the cache's layers and one call for each observe");
-    require(map.of(0, 3) == Counts{1, 2, 0} && map.of(0, 9) == Counts{0, 0, 3} &&
+    require(map.of(0, 3) == Counts{1, 2, 0} && map.of(0, 9) == Counts{0, 3, 0} &&
                 map.of(1, 3) == Counts{0, 1, 0},
             "the map counts by layer and expert");
     const auto stats = cache.stats();
-    require(map.sums()[0] == stats.hits && map.routes() == stats.routes,
+    require(map.sums()[0] == stats.hits && map.routes() == stats.routes && map.sums()[2] == 0,
             "the map's sums are the cache's");
 }
 

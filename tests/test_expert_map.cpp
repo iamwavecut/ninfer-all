@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iterator>
 #include <string>
+#include <thread>
 #include <vector>
 
 using ninfer::ExpertMap;
@@ -73,7 +74,7 @@ int main() {
         map->add(0, 0, ExpertMap::Served::Cached, 7);
         map->add(2, 4, ExpertMap::Served::Cpu, 0xffffffffU);
         map->add(2, 4, ExpertMap::Served::Cpu, 1);
-        map->add(1, 3, ExpertMap::Served::Copied, 9);
+        map->add(1, 3, ExpertMap::Served::Missed, 9);
         map->end_call();
         bytes = bytes_of(file);
         std::memcpy(&header, bytes.data(), sizeof(header));
@@ -89,6 +90,27 @@ int main() {
         sum = header.calls;
         for (std::size_t c = 0; c < kCells; ++c) { sum += count(bytes, c); }
         check(sum == 0 && header.layers == kLayers, "a reset map's counts are not zero");
+
+        // Concurrent writers (e.g. cache lookups and CPU miss workers) lose no updates.
+        constexpr int kThreads = 4, kIters = 1000;
+        std::vector<std::thread> writers;
+        for (int t = 0; t < kThreads; ++t) {
+            writers.emplace_back([&] {
+                for (int i = 0; i < kIters; ++i) {
+                    map->add(1, 2, ExpertMap::Served::Missed, 1);
+                    map->add(1, 2, ExpertMap::Served::Cpu, 2);
+                    map->end_call();
+                }
+            });
+        }
+        for (auto& w : writers) { w.join(); }
+        bytes = bytes_of(file);
+        std::memcpy(&header, bytes.data(), sizeof(header));
+        const std::size_t cell = (1 * kExperts + 2) * ExpertMap::kServed;
+        check(header.calls == std::uint64_t(kThreads * kIters) &&
+                  count(bytes, cell + 1) == std::uint64_t(kThreads * kIters) &&
+                  count(bytes, cell + 2) == std::uint64_t(2 * kThreads * kIters),
+              "concurrent updates lost a count");
     }
     check(!fs::exists(file), "the map outlived its server");
     {

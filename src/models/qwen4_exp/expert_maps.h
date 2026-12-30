@@ -1,10 +1,11 @@
 #pragma once
 
 // --expert-map over this family's expert caches: one core/expert_map.h file per device with routed
-// experts. The cache that serves a call counts its routes here where it counts them in its own
-// statistics (ExpertCache::observe, ExpertStream, HybridExperts), so that a file's sums are the
-// totals of /stats. A route is what those statistics count: a token's use of an expert, and over
-// disk experts (ExpertStream) a call's need of one.
+// experts. Cache lookups (Cached, Missed) are counted where each cache counts its own statistics
+// (ExpertCache::observe, ExpertStream, HybridExperts); CPU-computed token pairs (Cpu) are counted
+// separately where they run (ExpertMisses, HybridExperts), so that the files' sums match /stats
+// `hits`, `routes` (Cached + Missed), and `cpu_routes` (Cpu). A lookup is a token's use of an
+// expert, or over disk / row-scaled FP8 experts (ExpertStream) a call's need of one.
 
 #include "core/expert_map.h"
 
@@ -41,7 +42,7 @@ public:
         }
     }
 
-    // One thread at a time writes a device's file: the caches call these under their locks.
+    // Safe from concurrent writers (cache/stream lookups and ExpertMisses CPU workers).
     void add(std::size_t layer, std::size_t expert, ExpertMap::Served by,
              std::uint32_t routes) noexcept {
         if (ExpertMap* const file = file_of(layer); file != nullptr && routes != 0) {

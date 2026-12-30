@@ -171,13 +171,11 @@ void ExpertMap::reset() noexcept {
 
 void ExpertMap::add(std::size_t layer, std::size_t expert, Served by, std::uint32_t routes) noexcept {
     const std::size_t at = (layer * experts_ + expert) * kServed + std::size_t(by);
-    std::atomic_ref count(counts_[at]);
-    count.store(count.load(std::memory_order_relaxed) + routes, std::memory_order_relaxed);
+    std::atomic_ref(counts_[at]).fetch_add(routes, std::memory_order_relaxed);
 }
 
 void ExpertMap::end_call() noexcept {
-    std::atomic_ref calls(header_->calls);
-    calls.store(calls.load(std::memory_order_relaxed) + 1, std::memory_order_release);
+    std::atomic_ref(header_->calls).fetch_add(1, std::memory_order_release);
 }
 
 } // namespace ninfer

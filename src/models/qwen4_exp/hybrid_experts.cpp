@@ -615,11 +615,12 @@ struct HybridExperts::Impl {
                 if (gpu[e]) { ++counters.dma_routes; } else { ++counters.cpu_routes; }
             }
             if (observe && maps != nullptr) {
+                const bool cached = layer.slot_of[e] >= 0;
                 maps->add(index, std::size_t(e),
-                          layer.slot_of[e] >= 0 ? ExpertMap::Served::Cached
-                          : gpu[e]              ? ExpertMap::Served::Copied
-                                                : ExpertMap::Served::Cpu,
-                          1);
+                          cached ? ExpertMap::Served::Cached : ExpertMap::Served::Missed, 1);
+                if (!cached && !gpu[e]) {
+                    maps->add(index, std::size_t(e), ExpertMap::Served::Cpu, 1);
+                }
             }
         }
         if (observe && maps != nullptr) { maps->end_call(index); }

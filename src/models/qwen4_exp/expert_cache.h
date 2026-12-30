@@ -119,10 +119,8 @@ public:
 
     // The routes one pass took through `layer`: `ids` holds every (token, slot) pair's expert.
     // `learn`: a decode or verification pass, whose routes the tier counts (a prompt chunk's only
-    // feed the statistics and the recorded totals). `cpu`, for the map: the pairs of each expert
-    // that the CPU computed (ExpertMisses::take_cpu_routes), less those this call accounts for.
-    void observe(std::size_t layer, std::span<const std::int32_t> ids, bool learn,
-                 std::span<std::uint32_t> cpu = {});
+    // feed the statistics and the recorded totals).
+    void observe(std::size_t layer, std::span<const std::int32_t> ids, bool learn);
     // Every later observe() also counts in `maps`, which outlives the cache.
     void map_routes(ExpertMaps* maps) { maps_ = maps; }
     // Ends a decode pass: tables of candidates whose copies have landed move to their slots, every

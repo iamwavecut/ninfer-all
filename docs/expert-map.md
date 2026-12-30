@@ -1,9 +1,10 @@
 # Expert map
 
-`--expert-map FILE` counts every routed expert's work while the server runs, in a file that another
-process maps and reads: which experts of which layers a prompt or a reply uses, and whether the
-device cache, a copy to the GPU or the CPU served them. `/stats` has the same counts summed over the
-model. The map changes no result and no placement.
+`--expert-map FILE` counts every routed expert's cache lookups and CPU-computed token pairs while
+the server runs, in a file that another process maps and reads: which experts of which layers a
+prompt or a reply uses, whether the device cache hit or missed, and how many token pairs the CPU
+computed. `/stats` has the same counts summed over the model. The map changes no result and no
+placement.
 
 It needs `--expert-residency host` or `disk` and covers every family that has them: native Qwen MoE
 models, Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5, and
@@ -30,12 +31,19 @@ in the host's byte order.
 | 36 | 28 | reserved, 0 |
 | 64 | | counts `[layer][expert][3]` |
 
-The three counts of an expert are the token routes that the cache served, that the GPU served after
-a miss, and that the CPU computed. A route is one token's use of one expert. Summed over the files
-they are `hits`, the rest of `routes`, and `cpu_routes` of `experts` in `/stats`, prompts included.
-The counts start over once, when the engine's own warm-up ends, and then only grow: they include the
-short request that the server sends itself before it is ready. For a rate, read twice and subtract.
-A reader can see some counts one call newer than others.
+The three counts of an expert are:
+
+0. **Cached**: cache lookups served from the device cache.
+1. **Missed**: cache lookups that missed the device cache (whether copied to the GPU, computed on
+   the CPU, or skipped by `--expert-tail-skip`).
+2. **Cpu**: token pairs computed on the CPU, counted separately from cache lookups.
+
+Summed over the files, `Cached` is `hits`, `Cached + Missed` is `routes`, and `Cpu` is `cpu_routes`
+of `experts` in `/stats`, prompts included. Where cache lookups are token pairs (the shared delivery
+path and native hybrid experts), `Missed - Cpu` is the GPU-served misses for each expert. The counts
+start over once, when the engine's own warm-up ends, and then only grow: they include the short
+request that the server sends itself before it is ready. For a rate, read twice and subtract. A
+reader can see some counts one call newer than others.
 
 Each further device has a file of its own, `FILE.1`, `FILE.2` and so on. With `--tensor-parallel`
 its experts count from the first one that device holds. With `--copies`, the copies after the first
@@ -47,22 +55,25 @@ the delivery, as DeepSeek-V4.1 with `--tensor-parallel` may.
 
 ## Flash-Next, Qwen4-35B-A3B and Edge0
 
-The map counts where these families' own caches count, so its sums are `hits` and `routes` of
-`experts` in `/stats` here too, with what those leave out:
+The map counts cache lookups (`Cached` and `Missed`) where these families' own caches count, and
+counts `Cpu` token pairs directly where the CPU computes them. Across all paths, prompts, drafts
+and disk experts, the files' sums match `/stats` `experts`: `Cached` equals `hits`, `Cached + Missed`
+equals `routes`, and `Cpu` equals `cpu_routes`.
+
+Because `Cpu` is counted separately from cache lookups, `Cpu` can exceed `Missed` on these paths:
 
 - **Host GGUF experts, long prompts**: of the chunks that run through the layers together, `/stats`
-  and the map count the last. If the CPU computed misses of the others, `/stats` still adds those
-  pairs to `cpu_routes`, and which of the last chunk's misses the CPU served is approximate in the
-  map.
-- **Host GGUF experts, MTP drafts**: draft steps that replay a CUDA Graph count no routes. `/stats`
-  still adds the pairs that the CPU computed for them to `cpu_routes`, so `cpu_routes` can exceed the
-  map's. In the MTP block, the last layer, which misses the CPU served is approximate while such
-  steps run.
-- **Disk experts, and host experts in row-scaled FP8**: a route is one call's need of an expert,
-  however many of its tokens use it, and a prompt that reads whole layers ahead needs every expert of
-  them. `cpu_routes` counts token pairs all the same, so it is not the map's sum.
+  `routes`/`hits` and columns 0 and 1 count the last chunk; column 2 and `cpu_routes` count the CPU
+  token pairs computed across every chunk, attributed to each expert that ran.
+- **Host GGUF experts, MTP drafts**: draft steps that replay a CUDA Graph add no cache lookups to
+  `/stats` `routes`/`hits` or columns 0 and 1; column 2 and `cpu_routes` still count every CPU token
+  pair they compute, attributed to the MTP block's experts.
+- **Disk experts, and host experts in row-scaled FP8**: cache lookups (columns 0 and 1, `/stats`
+  `hits` and `routes`) count one call's distinct need of an expert, however many tokens use it, and
+  a prompt that reads whole layers ahead needs every expert of them. Column 2 and `cpu_routes` count
+  CPU-computed token pairs.
 
-An expert that `--expert-tail-skip` leaves out counts as served by the GPU after a miss.
+An expert that `--expert-tail-skip` leaves out counts in `Missed`.
 `--expert-cache-mib 0` leaves GGUF host experts no cache to count in, and startup refuses the map
 with it. Native host experts count without a cache too.
 

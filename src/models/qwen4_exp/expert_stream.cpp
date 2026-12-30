@@ -154,8 +154,6 @@ struct ExpertStream::Impl {
         bool stale           = false;
         // ExpertStream::prefetched().
         bool whole = false;
-        // For the map: the missing experts of the call observed last, until served().
-        std::vector<std::int32_t> owed;
 
         [[nodiscard]] bool fixed(std::size_t expert) const {
             return fixed_count != 0 && spec.fixed[0][expert] != nullptr;
@@ -933,7 +931,7 @@ struct ExpertStream::Impl {
             } else {
                 missing.push_back(expert);
             }
-            map(index, expert, slot >= 0 ? ExpertMap::Served::Cached : ExpertMap::Served::Copied);
+            map(index, expert, slot >= 0 ? ExpertMap::Served::Cached : ExpertMap::Served::Missed);
         }
         if (maps != nullptr) { maps->end_call(index); }
         if (missing.empty()) { return; }
@@ -962,7 +960,7 @@ struct ExpertStream::Impl {
             ++stats.routes;
             const std::int32_t slot = layer.slot_of[e];
             map(index, std::int32_t(e),
-                layer.fixed(e) || slot >= 0 ? ExpertMap::Served::Cached : ExpertMap::Served::Copied);
+                layer.fixed(e) || slot >= 0 ? ExpertMap::Served::Cached : ExpertMap::Served::Missed);
             if (layer.fixed(e)) {
                 ++stats.hits;
                 continue;
@@ -1184,31 +1182,19 @@ struct ExpertStream::Impl {
         stats.hits += needed.size() - missed;
         stats.served += missed;
         if (maps == nullptr) { return; }
-        serve(index, {}); // a call that failed before served()
         // Which were missing: a call's admissions follow its count, but a call without any may be
         // counted once its experts have left their slots (reclaim()), so `missing` decides.
         std::partition(needed.begin(), needed.end(), [&](std::int32_t e) {
             return layer.slot_of[std::size_t(e)] < 0 && !layer.fixed(std::size_t(e));
         });
         const auto held = needed.begin() + std::ptrdiff_t(missed);
-        layer.owed.assign(needed.begin(), held);
+        for (auto e = needed.begin(); e != held; ++e) { map(index, *e, ExpertMap::Served::Missed); }
         for (auto e = held; e != needed.end(); ++e) { map(index, *e, ExpertMap::Served::Cached); }
         maps->end_call(index);
     }
 
     void map(std::size_t index, std::int32_t expert, ExpertMap::Served by) const {
         if (maps != nullptr) { maps->add(index, std::size_t(expert), by, 1); }
-    }
-
-    // ExpertStream::served().
-    void serve(std::size_t index, std::span<const std::int32_t> cpu) {
-        auto& owed = layers.at(index).owed;
-        for (const std::int32_t e : owed) {
-            map(index, e,
-                std::find(cpu.begin(), cpu.end(), e) != cpu.end() ? ExpertMap::Served::Cpu
-                                                                  : ExpertMap::Served::Copied);
-        }
-        owed.clear();
     }
 
     void revoke(std::size_t index, std::span<const std::int32_t> experts) {
@@ -1282,11 +1268,6 @@ void ExpertStream::observe(std::size_t layer, std::span<const std::int32_t> ids,
                            std::uint32_t missing) {
     std::lock_guard lock(impl_->mutex);
     impl_->observe(layer, ids, missing);
-}
-
-void ExpertStream::served(std::size_t layer, std::span<const std::int32_t> cpu) {
-    std::lock_guard lock(impl_->mutex);
-    impl_->serve(layer, cpu);
 }
 
 void ExpertStream::map_routes(ExpertMaps* maps) {

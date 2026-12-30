@@ -136,9 +136,6 @@ public:
     // before the call's admissions: they join the layer's shares, and its distinct experts the
     // counts (stats()), as prepare() counts a call's; `missing` of them the device did not hold.
     void observe(std::size_t layer, std::span<const std::int32_t> ids, std::uint32_t missing);
-    // For the map, once the misses have placed the missing experts of the call of `layer` observed
-    // last: the CPU computed those of `cpu`, the GPU ran the others.
-    void served(std::size_t layer, std::span<const std::int32_t> cpu);
     // Every later call also counts in `maps`, which outlives the stream.
     void map_routes(ExpertMaps* maps);
     // Outside any CUDA Graph capture, before a pass the misses serve: the device tables of every

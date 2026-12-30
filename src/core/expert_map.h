@@ -7,18 +7,23 @@
 
 namespace ninfer {
 
-// The routes every expert of one ExpertDelivery took, in a file that a viewer in another process
-// maps and reads while the server runs (--expert-map). The file is Header, then 64-bit counts
+// The routes every expert of one device took, in a file that a viewer in another process maps and
+// reads while the server runs (--expert-map). The file is Header, then 64-bit counts
 // [layer][expert][Served] in the host's byte order, of the calls since warm-up.
-// Summed over the file, Cached is ExpertDeliveryStats::pair_hits, Cpu is cpu_pairs, and all three
-// are pairs.
+//
+// Cached and Missed count cache lookups (Cached + Missed == total lookups); Cpu counts token pairs
+// computed on the CPU, separately from cache lookups. Summed over the file(s), Cached matches
+// /stats `experts.hits`, Cached + Missed matches `experts.routes`, and Cpu matches
+// `experts.cpu_routes` (for ExpertDelivery: pair_hits, pairs and cpu_pairs).
 //
 // A viewer never costs an answer: nothing here blocks or throws once the map exists, and create()
 // returns null where the file cannot be made.
 class ExpertMap {
 public:
-    // Who served a call's pairs of an expert: the cache, the GPU after a miss, or the CPU.
-    enum class Served : std::size_t { Cached, Copied, Cpu };
+    // Cache lookup outcomes (Cached, Missed) and CPU-computed token pairs (Cpu, separate from
+    // lookups). Where cache lookups are token pairs (ExpertDelivery, HybridExperts), Missed - Cpu
+    // is the GPU-served misses.
+    enum class Served : std::size_t { Cached, Missed, Cpu };
     static constexpr std::size_t kServed = 3;
 
     struct Header {
@@ -49,7 +54,8 @@ public:
     // Every count and the number of calls start over: once warm-up is done (ExpertDelivery::prime).
     void reset() noexcept;
 
-    // One thread writes. A reader sees whole counts, some a call newer than others.
+    // Safe from concurrent writers (e.g. cache lookups and CPU miss workers); a reader sees whole
+    // counts, some a call newer than others.
     void add(std::size_t layer, std::size_t expert, Served by, std::uint32_t routes) noexcept;
     void end_call() noexcept;
 
