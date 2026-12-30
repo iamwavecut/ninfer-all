@@ -147,7 +147,7 @@ struct App {
     void modelMenu(float anchor);
     void choosePart(const Json& part, bool enable);
     void ensureFiles(const Json& files, std::optional<Profile> selection, bool returnToSetup);
-    void settings();
+    void settings(float trim);
     enum class Tab { Clients, Routes, Log, Monitor, GPU };
     Tab tab = Tab::Clients;
     bool statsPort = false, doublePrefix = false;

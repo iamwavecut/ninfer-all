@@ -561,12 +561,12 @@ void App::profiles() {
     line(t("Профиль"), "INI", t("Экспорт профиля"), [this] { choose(3); });
 }
 
-void App::settings() {
+void App::settings(float trim) {
     const float width = right - left;
     auto separator    = [&] {
-        y += 14;
+        y += 14 - trim;
         scene.box(left, y, width, 1, p.back);
-        y += 16;
+        y += 16 - trim;
     };
     auto label = [&](const string& text) { scene.text(left, y, width, t(text), p.text, 14, true); };
     auto select = [&](string key, float bw, string value, Strings labels,
@@ -596,7 +596,7 @@ void App::settings() {
         state.save();
         newTray();
     });
-    y += 12;
+    y += 12 - trim;
     scene.box(left, y, width, 42, p.well, 6);
     auto sample = [&](float x, float w, string label, const string& value) {
         const auto end   = x + w - 12;
@@ -614,7 +614,7 @@ void App::settings() {
         sample(left, width / 2, t("Числа") + " · " + formats.numbers, example);
         sample(left + width / 2, width / 2, t("Дата") + " · " + formats.dates, formats.example);
     }
-    y += 62;
+    y += 62 - trim;
     auto radio = [&](float x, float bw, string text, bool active, Action choose) {
         if (hover(x, y, bw, 34)) scene.box(x - 6, y, bw, 34, p.tint, 6);
         scene.box(x, y + 9, 16, 16, active ? p.accent : p.muted, 8);
@@ -638,7 +638,7 @@ void App::settings() {
     mode(left, 186, "Как в системе", "system");
     mode(left + 186, 152, "Светлая", "light");
     mode(left + 338, width - 338, "Тёмная", "dark");
-    y += 44;
+    y += 44 - trim;
     label("Акцентный цвет");
     y += 24;
     auto accent = [this](bool neutral) {
@@ -669,7 +669,7 @@ void App::settings() {
     y += 36;
     separator();
     label("Окно и системный трей");
-    y += 28;
+    y += 28 - trim;
     if (tray) {
         Strings actions = {t("Спрашивать"), t("Свернуть в трей"), t("Выйти из приложения")};
         select("Если сервер остановлен", 232,
@@ -705,9 +705,9 @@ void App::settings() {
     scene.text(left, y, width - 60, t("Проверка обновлений сервера и лаунчера"), p.text, 14, true);
     scene.text(left, y + 23, width - 60, t(state.daily ? "Раз в сутки" : "Только вручную"), p.muted,
                13);
-    hit(left, y, width - 48, 42, daily);
+    hit(left, y, width - 48, 42, daily, "daily-releases");
     toggle(right - 42, y + 9, state.daily, daily);
-    y += 52;
+    y += 52 - trim;
 }
 
 void App::logo(float x, float pos, float height) {

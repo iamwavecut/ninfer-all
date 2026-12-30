@@ -1213,8 +1213,20 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             click("Без акцента");
             click("Светлая");
             require(!app.dark() && State(dir).neutral, "Appearance not applied");
-            app.render(1020, 660);
+            for (float height : {660.f, 679.f, 720.f, 800.f}) {
+                app.render(1020, height);
+                require(app.max_scroll == 0 && target("daily-releases").h == 42 &&
+                            target("Язык приложения").h == 38 && target("close-panel").h == 36,
+                        "Settings clipped a control within the supported window size");
+            }
+            app.render(1020, 580);
             require(app.max_scroll > 0, "Short settings sheet cannot scroll");
+            app.scroll = app.destination = app.max_scroll;
+            app.render(1020, 580);
+            require(target("daily-releases").h == 42, "Last setting cannot scroll into view");
+            app.render(1020, 660);
+            require(app.scroll == 0 && app.destination == 0 && target("Язык приложения").h == 38,
+                    "Settings kept a stale scroll offset after resize");
             key(SDLK_ESCAPE);
             require(app.page == 7 && app.sheet == App::Sheet::None && app.server.active() &&
                         app.state.draft == p,
