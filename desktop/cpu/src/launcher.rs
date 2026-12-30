@@ -36,11 +36,22 @@ pub unsafe extern "C" fn desktop_signature(
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-// Both portable formats have the executable and licenses at the root.
+// Keep the signed macOS bundle intact. Windows and Linux use a flat layout.
 // Write files ourselves, with no archive permissions, links or overwrites.
 pub fn unpack(archive: &str, destination: &str) -> Result<()> {
     let zip = archive.ends_with(".zip");
-    let program = if zip {
+    let mac = zip
+        && Path::new(archive)
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().contains("-macos-"));
+    let licenses = if mac {
+        "NInfer-all.app/Contents/Resources/licenses"
+    } else {
+        "licenses"
+    };
+    let program = if mac {
+        "NInfer-all.app/Contents/MacOS/ninfer-desktop"
+    } else if zip {
         "ninfer-desktop.exe"
     } else {
         "ninfer-desktop"
@@ -51,7 +62,11 @@ pub fn unpack(archive: &str, destination: &str) -> Result<()> {
         if !name.components().all(|c| {
             matches!(c, Component::Normal(part)
             if !part.to_string_lossy().contains([':', '\\']))
-        }) || (name != Path::new(program) && !name.starts_with("licenses"))
+        }) || !(name == Path::new(program)
+            || name.starts_with(licenses)
+            || (mac
+                && (name == Path::new("NInfer-all.app/Contents/Info.plist")
+                    || name == Path::new("NInfer-all.app/Contents/_CodeSignature/CodeResources"))))
         {
             return Err("Unexpected desktop package entry".into());
         }
@@ -91,7 +106,7 @@ pub fn unpack(archive: &str, destination: &str) -> Result<()> {
             store(&item.path()?.into_owned(), &mut item)?;
         }
     }
-    if !root.join(program).is_file() || !root.join("licenses/LICENSE").is_file() {
+    if !root.join(program).is_file() || !root.join(licenses).join("LICENSE").is_file() {
         return Err("Incomplete desktop archive".into());
     }
     #[cfg(unix)]

@@ -1,10 +1,34 @@
-# NInfer-all desktop preview
+# NInfer-all Desktop
 
 The desktop launcher controls one local `ninfer-serve` process. The
 [desktop source](https://github.com/iamwavecut/ninfer-all/tree/master/desktop)
 builds separately from the inference engine. The launcher includes its interface,
 fonts, option descriptions and model catalog. You can edit profiles offline.
 The server package, model files and GPU driver are separate.
+
+## Install the launcher
+
+Open the [Desktop releases](https://github.com/iamwavecut/ninfer-all/releases?q=desktop-).
+Select the newest release with a tag that starts with `desktop-`.
+The default GitHub download points to the server.
+
+| System | x64 | ARM64 |
+|---|---|---|
+| Windows | `windows-x64.zip` | `windows-arm64.zip` |
+| Debian 13 | `amd64.deb` | `arm64.deb` |
+| Linux portable | `linux-x64.tar.gz` | `linux-arm64.tar.gz` |
+| macOS 26 or later | `macos-x64.zip` | `macos-arm64.zip` |
+
+Each file starts with `NInfer-all-<version>-`. Extract the entire archive
+or install the Debian package. On Windows, open `ninfer-desktop.exe`.
+On Linux, run `ninfer-desktop`. On macOS, move `NInfer-all.app` to
+Applications. The macOS application has an ad hoc signature and no Apple
+notarization. The publisher signature on the download is separate from
+the operating system's trust checks.
+
+The published CUDA server packages require Windows x64 or Linux x64 and a
+compatible NVIDIA GPU. You can use the launcher on the other targets to
+edit profiles, browse the catalog and inspect settings.
 
 ## Build the application
 
@@ -29,12 +53,12 @@ cmake --install build/desktop --prefix build/desktop-dist
 build/desktop-dist/ninfer-desktop
 ```
 
-On Windows x64, run the same CMake and CTest commands in a developer shell
+On Windows x64 or ARM64, run the same CMake and CTest commands in a developer shell
 with Ninja, the Windows SDK and a matching Rust target. Start
 `build\desktop-dist\ninfer-desktop.exe`. The Windows build links the compiler
 runtime statically. Distribute the `licenses` directory with the executable.
 
-To package the Debian 13 amd64 build, install `librsvg2-bin` on the build host.
+To package the Debian 13 amd64 or arm64 build, install `librsvg2-bin` on the build host.
 Run `sh desktop/package-debian.sh build/desktop-dist build/ninfer-desktop.deb`.
 The package adds an application menu entry in the `Utility` category.
 In Xfce, select **Applications → Accessories → NInfer-all**.
@@ -983,6 +1007,24 @@ unreadable, the installed application opens. Download the update again
 to select a verified version. Do not start the files in the data directory
 directly.
 
+### Publish a Desktop release
+
+The [Desktop workflow](https://github.com/iamwavecut/ninfer-all/actions/workflows/desktop.yml)
+checks pull requests and builds on six native runners. A push to master
+compares the launcher and its build inputs with the tag of the last
+published Desktop release. A failed build, a draft or a server release
+does not advance this baseline. Catalog changes alone do not publish
+Desktop. A manual run builds all targets and can publish only from master
+when Desktop inputs have changed.
+
+The workflow checks each native executable and both Debian packages.
+The publisher job needs the `DESKTOP_SIGNING_KEY` environment secret
+in `desktop-publisher` on master. This is an Ed25519 PEM private key.
+Keep the corresponding public key in `desktop/publisher.hex`. The job
+checks the key pair, signs all packages and compares the uploaded files
+with the local digests before it publishes the draft. It sets
+`make_latest` to `false`. A release reserves a daily sequence number in UTC.
+
 ### Signed Desktop packages
 
 For a release build, set `DESKTOP_RELEASE` to `YYYY-MM-DD.N` and
@@ -992,12 +1034,12 @@ does not accept a replacement key from the download service.
 
 Use the [Desktop release channel](https://github.com/iamwavecut/ninfer-all/blob/master/catalog/README.md)
 and the tag `desktop-YYYY-MM-DD.N`. Keep the original versioned asset names.
-Provide one `NInfer-all-…` archive for each target, with `-windows-x64` or
-`-linux-x64` in the name, followed by the extension or a hyphen and the build
-identifier. Put `ninfer-desktop.exe` and `licenses/` at the root of the ZIP
-file for Windows. Put `ninfer-desktop` and `licenses/` at the root of the
-`.tar.gz` file for Linux. Include `licenses/LICENSE`. A Debian installer
-is a separate asset.
+Use the target suffixes in [Install the launcher](#install-the-launcher).
+On Windows and Linux, put the executable and `licenses/` at the archive
+root. On macOS, keep the application bundle with the executable under
+`Contents/MacOS/` and the licenses under `Contents/Resources/licenses/`.
+Include `licenses/LICENSE`. A Debian installer uses the same executable
+and signing target as its portable archive.
 
 Publish a second asset with `.sig` appended to each archive name. Its first
 line is the SHA-256 digest of the final executable in the archive. Its second
@@ -1018,9 +1060,9 @@ manifest. It verifies the signature before it downloads the archive. It checks
 the extracted executable against the signed digest and repeats the signature
 and executable checks before launch.
 
-## Preview limits
+## Limitations
 
-No Desktop release or publisher key ships with the preview.
+Local builds without the publisher key cannot install signed updates.
 The original server reference and parser diagnostics are in English.
 Process logs and low-level system messages keep their original language.
 The server makes the final decision about model-specific limits.
