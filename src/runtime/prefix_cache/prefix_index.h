@@ -173,9 +173,7 @@ struct SnapshotView {
     std::span<const std::uint32_t> host_slabs; // image slabs, then the tail slab when tail_len>0
     std::uint32_t pins = 0;
     SnapshotKind kind  = SnapshotKind::Tap;
-    // Hits GDSF counts now (§9.3): all of them until a third of the index's block capacity was
-    // published since the last hit or publication; a periodic snapshot's half for another third;
-    // then none.
+    // GDSF rounds the decayed restore weight for this view (§9.3).
     std::uint32_t hits = 0;
     bool superseded    = false;
     bool branch_point  = false;

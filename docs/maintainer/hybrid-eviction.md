@@ -224,25 +224,22 @@ F(s)  = 1 + hits(s)                             // hits counted now, see Hits be
   stuck resume point, 24 subagent turns prefilled from the root beside a cached 19.8K-token
   shared prefix).
 - `C` uses the same calibrated model as §6.2, so eviction and admission agree about value.
-- **Hits.** A snapshot's hits count only while they are recent. A clock advances by one for every
-  block inserted into the tree and by `image_slabs` for every snapshot published: by the slabs of
-  new content, so the cache turns over once in about `max_nodes` (Device pages plus Host slabs)
-  units. Once a third of that has passed since a snapshot's last hit (or its publication or
-  restore, §5.5), its hits count as zero, except that a *periodic* snapshot counts half of them for
-  another third; a hit adds one to the hits still counted. A snapshot becomes periodic when a hit
-  comes at least half a window after the hit or publication before it (§5.5 saves the flag):
-  requests return to it after a pause, such as a document asked about once per round of other
-  conversations, or a conversation resumed once per round. The half step keeps such a snapshot
-  when the working set overflows the cache: conversations that missed are prefilled again and
-  republish their ladder taps, so one round can pass a whole window, and dropping every hit there
-  evicted the document for a conversation that missed anyway (issue #248: a 115,210-token
-  document asked once per round of a four-conversation rotation on an RTX 4090 with an 8 GiB Host
-  tier was recomputed three times out of eight). A snapshot hit only in one burst gets no half
-  step: a document asked about ten times in a row would hold the cache a window longer than the
-  hits that earned it, against the conversations that follow (issue #222's order). When a
-  request supersedes the snapshot it resumed from, that snapshot's counted hits pass to the
-  snapshots the request publishes next and to their claims (§9.2): a conversation is resumed once
-  per turn, but each turn publishes new snapshots, which otherwise start again at `F = 1`.
+- **Hits.** The logical clock advances by one per inserted KV block and by `image_slabs` per
+  published snapshot. The window is a third of the usable node capacity, at least one unit.
+  A restore adds one to the previous weight after exponential decay. Each half window halves
+  the weight. The index keeps the fraction and rounds only when it needs a hit count. Probes
+  and publications earn no hits. Idle time does not advance this clock.
+- When a request supersedes the snapshot it resumed from, the successor can inherit that weight
+  once, with its original timestamp. If the successor already exists, it keeps the larger of
+  the two decayed weights. A late capture can inherit credit after the first publication.
+  The periodic flag in a saved file records a return after half a window. It gives no extra
+  eviction credit.
+
+#### Earlier measurements with a discrete hit window
+
+The following measurements used a cutoff at one window. The periodic variant kept half the
+hits of a returning document for one more window. These results describe that experiment.
+
 - Aging comes from `L` and from the hit window, so snapshots that are no longer hit fall behind new
   ones without timers. With `F` growing for good, a document hit nine times kept its rank long after
   its questions stopped (issue #222): a four-conversation rotation that followed it on an

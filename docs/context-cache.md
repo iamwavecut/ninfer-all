@@ -11,7 +11,10 @@ It can reuse matching prompt blocks and recurrent snapshots. Use `--host-cache-m
 A value of zero keeps that cache on the GPU.
 
 Select `--use-original-prefix-caching` for the [checkpoint catalog](https://iamwavecut.github.io/ninfer-all/docs/maintainer/resource-scheduling-and-context-cache.html).
-Options specific to the catalog, including `--disk-kv-path`, also select it.
+Options specific to the catalog, including `--disk-kv-path` and `--slot-save-path`, also select it.
+The server uses the catalog for several devices unless you select `--use-alt-prefix-caching`.
+The hybrid cache supports pipeline stages and tensor parallelism. It cannot load direct grafts or
+save individual slots. Its `--prefix-cache-file` saves the host tier when the server stops.
 For other model families, see [whole-sequence reuse](#context-cache-of-the-other-families).
 Check [cache flags](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#prefix-caching) before combining policies.
 
@@ -112,14 +115,16 @@ computed any tokens, it keeps that state. Qwen4 and Flash-Next can also share th
 sequence's [complete KV pages](#shared-pages).
 
 When space runs out, the store keeps prefixes with more recent branches first, then those with
-more successful restores, then the most recently used. Several checkpoints along one branch
+more recent restore activity. For equally popular states, it compares the tokens of prefill
+that a restore saves per byte it can reclaim. It breaks ties by recency. Cold states with no
+active branches or recent restores leave in order of last use. Several checkpoints along one branch
 count once. A restore of a descendant refreshes its branch in each ancestor. Only the restored
 state gains a new child. A lookup or a duplicate save gives no hit. A new tail can be skipped if it would
 displace a reused prefix. A requested restore or explicit session save can still make room.
 
 The store ages this history as it handles new images and restores. One window is the number of
-images of that size the host budget holds, with a minimum of eight. Each idle window halves the
-hit count (at most 16), and a branch has weight only in its first window after use. Skipped
+images of that size the host budget holds, with a minimum of eight. Each half window halves the weight of
+earlier restores. A branch has weight only in its first window after use. Skipped
 admissions also advance the clock. Leaving the server idle does not age the cache.
 
 The store skips images larger than its budget, even with a disk tier. An image of a 6,434-token
@@ -160,9 +165,10 @@ image where the last message ends and its snapshot where the prompt ends. Beyond
   then took 4.6 s instead of 13.7 s.
 - **An edit before the last message.** A prompt that departs from what a sequence or an image
   read before its last message (an earlier message edited or dropped) resumes before that
-  departure, and also keeps an image at the last multiple of 256 tokens at or before it, past where
-  it resumed and at least 1,024 tokens in (128 on Qwen3.8-Flash-Next); never inside an image or
-  video, and none within 64 tokens of another state the prompt keeps. The conversation's next
+  departure. The server can keep an image at the first difference if it saves enough prefill
+  above the restored point. With stable prefill, the point moves back to a chunk boundary.
+  The point must be at least 1,024 tokens in (128 on Qwen3.8-Flash-Next), outside all media,
+  and at least 64 tokens from another state the prompt keeps. The conversation's next
   prompt, which keeps that edit and departs after it, resumes there instead of at the shared
   prefix. Inkling 2 with host experts on an RTX 3060, three requests of a conversation whose
   fourth and then sixth message changed
@@ -252,7 +258,7 @@ costs a copy, even if the chat never branches. A full tier can
 evict earlier states. A branch that finds none reads the prompt from the start. As with other
 cache hits, resuming a shorter prompt can change rounding and the generated text.
 
-Host eviction compares active branches, then recent hits, then recency. Saving a child refreshes
+Saving a child refreshes
 its immediate parent just after the child. Thus a cold leaf can leave first while another request
 can still use the parent. A long conversation does not refresh every earlier turn this way.
 New cache demand ages the votes and halves the weight of older hits. Idle time does not.
