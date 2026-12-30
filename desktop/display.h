@@ -5,6 +5,8 @@
 #include <cstdint>
 #include <algorithm>
 #ifdef __linux__
+#    include <array>
+#    include <memory>
 #    include <wayland-client.h>
 #endif
 #include <string>
@@ -72,12 +74,17 @@ struct Scene {
 };
 #ifdef __linux__
 class WaylandPresenter {
-    struct wl_shm* shm = nullptr;
-    std::vector<wl_buffer*> pending;
+    struct Buffer;
+    std::array<std::unique_ptr<Buffer>, 3> frames;
+    wl_shm* shm        = nullptr;
+    uint64_t lastFrame = 0;
     void bind(wl_display*);
+
 public:
+    WaylandPresenter();
     ~WaylandPresenter();
-    bool busy() const { return pending.size() >= 3; }
+    bool busy() const;
+    void trim(bool hidden);
     bool present(SDL_Window*, const uint32_t*, int, int);
 };
 #endif
@@ -106,6 +113,9 @@ public:
     bool usesCpuFont(bool japanese) const { return !gpu && cpu && japanese == cpuJapanese; }
 
     float advance(const std::string& value, float size, bool japanese, bool bold = false) const;
+#ifdef __linux__
+    void trimBuffers(bool hidden) { wayland.trim(hidden); }
+#endif
     void fallback();
     bool present(const Scene& scene, float dpi, const std::string& capture = {});
 };

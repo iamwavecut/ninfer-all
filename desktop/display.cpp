@@ -200,6 +200,11 @@ bool Display::present(const Scene& scene, float dpi, const std::string& capture)
         SDL_Log("CUI unavailable, switching to CPUI");
         fallback();
     }
+#ifdef __linux__
+    // Retry with the latest scene after the compositor releases a frame.
+    // A capture still needs its pixels, even if it cannot be submitted.
+    if (!hidden && capture.empty() && wayland.busy()) return false;
+#endif
     if (!cpu || w != pw || h != ph || scale != dpi || cpuJapanese != scene.japanese) {
         cpu_drop(cpu);
         cpuJapanese = scene.japanese;
@@ -223,10 +228,7 @@ bool Display::present(const Scene& scene, float dpi, const std::string& capture)
 #    ifdef __linux__
     if (SDL_GetPointerProperty(SDL_GetWindowProperties(window),
                                SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr)) {
-        // A slow compositor must not pin an unlimited number of full frames.
-        // The window and dialog loops retry a missed draw with the latest scene.
-        // A requested capture already has its pixels, even without a display pump.
-        if (wayland.busy()) return !capture.empty();
+        if (wayland.busy()) return true;
         if (!wayland.present(window, pixels, w, h))
             throw std::runtime_error("Wayland shm presentation failed");
         return true;
