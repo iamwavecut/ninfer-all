@@ -42,8 +42,8 @@ inline constexpr std::uint32_t kMaximumPrefillStallBudgetMs = 60'000;
 // Admission counts whole chunks, rounding up once per prompt segment. A
 // scheduler pause or an internal checkpoint can split a chunk even when no
 // stall cap applies. Carry the remainder across both single and multi-chunk
-// steps. An empty capture at the reuse base and a zero-suffix completion
-// each have a separate unit in the projection.
+// steps. Empty captures at the reuse base, zero-suffix completions and
+// branch-only passes each have their own unit in the projection.
 [[nodiscard]] inline std::uint64_t prefill_quanta(bool ends_segment, std::uint32_t tokens,
                                                   std::uint32_t chunk,
                                                   std::uint32_t& carried) noexcept {

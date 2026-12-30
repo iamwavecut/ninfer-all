@@ -2613,11 +2613,6 @@ private:
         ++cumulative_stats_.host_work.prefill_units;
         ++request->host_timing.prefill_units;
         cumulative_stats_.computed_prefill_tokens += progress.processed_prompt_tokens;
-        if (const auto quanta = prefill_quanta(progress.complete || progress.capture.has_value(),
-                                               progress.processed_prompt_tokens, prefill_chunk_,
-                                               request->carried_prefill_tokens)) {
-            Scheduling::consume_service_work(*request, quanta);
-        }
         if (!request->admitted_begin) {
             throw std::logic_error("prefill progress has no committed admission summary");
         }
@@ -2631,6 +2626,15 @@ private:
             throw std::logic_error("prefill unit exceeded the admitted prompt suffix");
         }
         request->computed_prompt_tokens += progress.processed_prompt_tokens;
+        // A shared pass can reach the prompt end with branches still
+        // outstanding. The prompt rounds up here. Each later branch-only
+        // pass has its own service unit, even before completion.
+        const bool ends_segment = progress.capture.has_value() ||
+                                  request->computed_prompt_tokens == suffix_tokens;
+        if (const auto quanta = prefill_quanta(ends_segment, progress.processed_prompt_tokens,
+                                               prefill_chunk_, request->carried_prefill_tokens)) {
+            Scheduling::consume_service_work(*request, quanta);
+        }
         for (const auto& record : progress.prompt_logprobs) {
             request->prompt_logprobs.push_back(instance_.frontend.token_logprob(record));
         }

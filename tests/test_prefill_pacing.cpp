@@ -143,6 +143,12 @@ int main() {
                           prefill_quanta(false, 0, 2048, rest) == 0,
                       "empty capture and completion each have a unit, hidden replay has none");
 
+    failures += check(prefill_quanta(false, 896, 2048, rest) == 0 &&
+                          prefill_quanta(true, 128, 2048, rest) == 1 && rest == 0 &&
+                          prefill_quanta(true, 0, 2048, rest) == 1 &&
+                          prefill_quanta(true, 0, 2048, rest) == 1,
+                      "finish a partial prompt before charging branch-only passes");
+
     // Randomly interleave runs and single steps, with arbitrary internal
     // cuts. Only the segment boundaries enter the independent projection.
     std::mt19937 random(170);
