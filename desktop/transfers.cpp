@@ -85,7 +85,8 @@ fs::path unpack(const fs::path& archive) {
 string App::amount(uint64_t bytes) const {
     const bool large = bytes >= 1073741824;
     auto tenths      = uint64_t(std::round(bytes * 10. / (large ? 1073741824. : 1048576.)));
-    return number(tenths / 10) + decimal + std::to_string(tenths % 10) + (large ? " GiB" : " MiB");
+    return number(tenths / 10) + formats.decimal + std::to_string(tenths % 10) +
+           (large ? " GiB" : " MiB");
 }
 
 string App::failureText(const TransferError& error) const {
@@ -179,6 +180,7 @@ void App::useMetadata(Metadata data, bool startup) {
     if (data.desktop) desktopRelease = std::move(*data.desktop);
     if (data.catalog) {
         catalog = std::move(*data.catalog);
+        displayDates.clear();
         if (!baseModel.empty()) {
             if (!catalog.graph.contains(baseModel) || catalog.item(baseModel)[1] != "model")
                 nav(2);
@@ -230,6 +232,10 @@ void App::tick() {
         auto a    = appearance(window);
         nextTheme = now + 3000;
         refreshTray();
+#ifdef _WIN32
+        // SDL does not forward the Windows regional settings notification.
+        refreshLocale();
+#endif
         if (a != system) {
             system = a;
             theme();
@@ -698,7 +704,7 @@ void App::manage() {
                  "GitHub",
                  [this] { SDL_OpenURL(desktopRelease.at("html_url").get<string>().c_str()); });
     }
-    location(CUI_ICON_CLOCK, t("Сервер и лаунчер"),
+    location(CUI_ICON_CLOCK, t("Проверка обновлений сервера и лаунчера"),
              t(state.daily ? "Раз в сутки" : "Только вручную"), t("Настройки"), [this] { nav(6); });
     if (metadataIssues.empty() && offerDownload && !checking.valid() && visible(48))
         glyphButton(

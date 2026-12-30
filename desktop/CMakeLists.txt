@@ -180,7 +180,7 @@ add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/resources.inc"
   DEPENDS resources.py ../LICENSE routes.json labels.json ../docs/server-options.md ../catalog/models.json
     ../src/serve/serve_options.cpp ${option_headers} VERBATIM)
 target_sources(desktop_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/resources.inc")
-target_sources(desktop_core PRIVATE system.cpp)
+target_sources(desktop_core PRIVATE system.cpp regional.cpp)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
   find_package(PkgConfig REQUIRED)
   pkg_check_modules(DBUS REQUIRED IMPORTED_TARGET dbus-1 wayland-client)

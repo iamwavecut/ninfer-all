@@ -598,10 +598,22 @@ void App::settings() {
     });
     y += 12;
     scene.box(left, y, width, 42, p.well, 6);
-    scene.text(left + 12, y + 13, width / 2, t("Форматы ОС") + "   ·   " + region, p.muted, 13,
-               true);
-    scene.endText(left + width / 2, right - 12, y + 13,
-                  number(12345) + decimal + "67   ·   " + number(1234567), p.muted);
+    auto sample = [&](float x, float w, string label, const string& value) {
+        const auto end   = x + w - 12;
+        const auto start = end - textWidth(value, 13) - 6;
+        scene.text(x + 12, y + 13, start - x - 18, fit(label, start - x - 20, 13, true), p.muted,
+                   13, true);
+        scene.endText(start, end, y + 13, value, p.muted);
+    };
+    auto example = number(12345) + formats.decimal + "67";
+    if (formats.numbers == formats.dates) {
+        sample(left, width, t("Форматы ОС") + "   ·   " + formats.numbers,
+               example + "   ·   " + formats.example);
+    } else {
+        scene.box(left + width / 2, y + 10, 1, 22, p.panel);
+        sample(left, width / 2, t("Числа") + " · " + formats.numbers, example);
+        sample(left + width / 2, width / 2, t("Дата") + " · " + formats.dates, formats.example);
+    }
     y += 62;
     auto radio = [&](float x, float bw, string text, bool active, Action choose) {
         if (hover(x, y, bw, 34)) scene.box(x - 6, y, bw, 34, p.tint, 6);
@@ -690,7 +702,7 @@ void App::settings() {
         state.save();
         if (state.daily) nextCheck = 0;
     };
-    scene.text(left, y, width - 60, t("Сервер и лаунчер"), p.text, 14, true);
+    scene.text(left, y, width - 60, t("Проверка обновлений сервера и лаунчера"), p.text, 14, true);
     scene.text(left, y + 23, width - 60, t(state.daily ? "Раз в сутки" : "Только вручную"), p.muted,
                13);
     hit(left, y, width - 48, 42, daily);

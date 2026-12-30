@@ -90,22 +90,6 @@ std::vector<LocalAddress> addresses(bool ipv6) {
     return result;
 }
 
-std::string preferred_language() {
-    int count        = 0;
-    auto list        = SDL_GetPreferredLocales(&count);
-    std::string lang = "en";
-    for (int i = 0; i < count; ++i) {
-        std::string code = list[i]->language;
-        if (code == "en" || code == "ru" || code == "de" || code == "fr" || code == "es" ||
-            code == "pt" || code == "zh" || code == "ja") {
-            lang = code;
-            break;
-        }
-    }
-    SDL_free(list);
-    return lang;
-}
-
 void title_theme(SDL_Window* window, bool dark) {
 #ifdef _WIN32
     HWND hwnd  = static_cast<HWND>(SDL_GetPointerProperty(

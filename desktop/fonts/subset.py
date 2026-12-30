@@ -50,7 +50,8 @@ def main():
     sources = parser.parse_args().sources
     labels = json.loads((HERE.parent / "labels.json").read_text(encoding="utf-8"))
     for style, (column, digest) in SOURCES.items():
-        text = "中文日本語" + "".join(row[column] for row in labels.values())
+        # The short calendar date in these locales can include year, month and day.
+        text = "中文日本語年月日" + "".join(row[column] for row in labels.values())
         points = {ord(c) for c in text if ord(c) >= 0x3000}
         dest = HERE / f"UI-{style}.ttf"
         if sources:

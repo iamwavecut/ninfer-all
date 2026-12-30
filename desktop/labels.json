@@ -3239,15 +3239,6 @@
     "在浏览器中搜索",
     "ブラウザで検索"
   ],
-  "Сервер и лаунчер": [
-    "Server and launcher",
-    "Server und Launcher",
-    "Servidor y lanzador",
-    "Serveur et lanceur",
-    "Servidor e inicializador",
-    "服务器和启动器",
-    "サーバーとランチャー"
-  ],
   "Контрольная сумма SHA-256 не совпадает": [
     "SHA-256 checksum mismatch",
     "SHA-256-Prüfsumme stimmt nicht überein",
@@ -3472,5 +3463,32 @@
     "Outras fontes",
     "其他来源",
     "他の入手先"
+  ],
+  "Числа": [
+    "Numbers",
+    "Zahlen",
+    "Números",
+    "Nombres",
+    "Números",
+    "数字",
+    "数値"
+  ],
+  "Дата": [
+    "Date",
+    "Datum",
+    "Fecha",
+    "Date",
+    "Data",
+    "日期",
+    "日付"
+  ],
+  "Проверка обновлений сервера и лаунчера": [
+    "Check for server and launcher updates",
+    "Server und Launcher auf Updates prüfen",
+    "Buscar actualizaciones del servidor y del lanzador",
+    "Vérifier les mises à jour du serveur et du lanceur",
+    "Verificar atualizações do servidor e do inicializador",
+    "检查服务器和启动器更新",
+    "サーバーとランチャーの更新確認"
   ]
 }
