@@ -1929,7 +1929,18 @@ int exercise_endpoint_adopts_unaliased_anchor(const char* artifact) {
 // saved from: the continuation reuses the restored prefix, and greedy output matches a control
 // Engine that never evicted it token for token. Digest preconditions, corrupt files, and the
 // auto-save spill on involuntary eviction are checked on the same artifact.
-int exercise_slot_persistence(const char* artifact) {
+int exercise_slot_persistence(const char* artifact, bool branching) {
+    auto options = [&](bool auto_save, std::vector<ninfer::SlotAutoSaveEvent>* events,
+                       std::mutex* events_mutex) {
+        auto setup = slot_engine_options(artifact, auto_save, events, events_mutex);
+        if (branching) {
+            setup.context_cache = {};
+            setup.context_cache.mode = ninfer::ContextCacheMode::Hybrid;
+            setup.context_cache.hybrid.session_files = true;
+            setup.context_cache.host_cache_budget_bytes = std::size_t{768} << 20U;
+        }
+        return setup;
+    };
     const std::filesystem::path directory =
         std::filesystem::temp_directory_path() / "ninfer-slot-persistence-test";
     std::filesystem::remove_all(directory);
@@ -1954,7 +1965,7 @@ int exercise_slot_persistence(const char* artifact) {
     // Control: the warm session continues without ever leaving the device.
     std::vector<ninfer::TokenId> control_tokens;
     {
-        ninfer::Engine control(slot_engine_options(artifact, false, nullptr, nullptr));
+        ninfer::Engine control(options(false, nullptr, nullptr));
         const ninfer::GenerationResult reply =
             control.generate(control.prepare(slot_conversation(first)), request);
         const ninfer::GenerationResult next =
@@ -1972,7 +1983,7 @@ int exercise_slot_persistence(const char* artifact) {
     std::uint32_t saved_tokens = 0;
     std::vector<std::string> continued;
     {
-        ninfer::Engine engine(slot_engine_options(artifact, true, &events, &events_mutex));
+        ninfer::Engine engine(options(true, &events, &events_mutex));
         const ninfer::GenerationResult reply =
             engine.generate(engine.prepare(slot_conversation(first)), request);
         if (reply.slot < 0 || reply.session_digest.size() != 16) {
@@ -2028,7 +2039,7 @@ int exercise_slot_persistence(const char* artifact) {
     // Restore the explicit first-turn snapshot into a fresh Engine and continue it.
     const std::string first_file = (directory / "first.bin").string();
     {
-        ninfer::Engine writer(slot_engine_options(artifact, false, nullptr, nullptr));
+        ninfer::Engine writer(options(false, nullptr, nullptr));
         const ninfer::GenerationResult reply =
             writer.generate(writer.prepare(slot_conversation(first)), request);
         const ninfer::SlotSaveResult saved =
@@ -2038,7 +2049,7 @@ int exercise_slot_persistence(const char* artifact) {
             return 1;
         }
     }
-    ninfer::Engine engine(slot_engine_options(artifact, false, nullptr, nullptr));
+    ninfer::Engine engine(options(false, nullptr, nullptr));
     {
         std::ofstream corrupt((directory / "corrupt.bin").string(), std::ios::binary);
         corrupt << "not a snapshot";
@@ -4941,7 +4952,8 @@ int run() {
         } else if (scenario == "endpoint-anchor-adoption") {
             result = exercise_endpoint_adopts_unaliased_anchor(artifact);
         } else if (scenario == "slot-persistence") {
-            result = exercise_slot_persistence(artifact);
+            result = exercise_slot_persistence(artifact, false);
+            if (result == 0) { result = exercise_slot_persistence(artifact, true); }
         } else if (scenario == "slot-restore-pressure") {
             result = exercise_slot_restore_pressure(artifact);
         } else if (scenario == "worker-failure-recovery") {

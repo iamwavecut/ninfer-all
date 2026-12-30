@@ -932,6 +932,8 @@ public:
                                                                const RequestBasePlan& base);
     // Device pages a prefetch could fill now: free ones and host-backed cached ones.
     [[nodiscard]] std::uint32_t hybrid_prefetch_room() const noexcept;
+    void set_branch_handoff(BranchHandoff observer);
+    [[nodiscard]] SessionSnapshot resident_branch(std::uint32_t lane, std::string_view binding);
     [[nodiscard]] SlotState hybrid_slot_state(std::uint32_t lane) const;
     void back_session(std::span<const runtime::prefix_cache::NodeRef> path,
                       std::span<const runtime::prefix_cache::SnapshotRef> refs);
@@ -1541,6 +1543,7 @@ private:
     // Hybrid prefix cache (null in Legacy mode).
     std::unique_ptr<HybridPrefixCache> hybrid_;
     std::array<HybridLaneState, kMaximumConcurrency> hybrid_lanes_;
+    BranchHandoff branch_handoff_;
     std::array<runtime::prefix_cache::Session, kMaximumConcurrency> hybrid_sessions_;
     runtime::prefix_cache::CacheCostModel hybrid_cost_;
     double hybrid_coalesce_wait_seconds_ = 0.0;

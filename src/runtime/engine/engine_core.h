@@ -213,6 +213,9 @@ public:
     ~EngineCore() noexcept {
         stop();
         if (worker_.joinable()) { worker_.join(); }
+        if constexpr (!kLegacyContextCache) {
+            if (eviction_sink_ && instance_.program) { instance_.program->set_branch_handoff({}); }
+        }
     }
 
     // Refuses new submissions. At its next unit boundary the worker ends every queued and active
@@ -559,27 +562,45 @@ public:
     }
 
     [[nodiscard]] typename ModelContract::SessionSnapshot
-    save_branch(std::uint32_t lane, std::string_view binding, std::string_view expected) {
+    save_branch(std::uint32_t lane, std::string_view binding, std::string_view expected,
+                std::string_view path, const std::function<void()>& claim) {
         std::scoped_lock lock(execution_mutex_);
         settle_branch(lane, expected);
-        return instance_.program->save_branch(lane, binding);
+        auto snapshot = instance_.program->save_branch(lane, binding);
+        if (eviction_sink_) {
+            claim();
+            bind_slot_session(lane, path);
+            bound_depth_[lane] = snapshot.tokens;
+        }
+        return snapshot;
     }
 
     [[nodiscard]] SlotState restore_branch(std::uint32_t lane,
                                            std::span<const std::uint8_t> bytes,
-                                           std::string_view binding) {
+                                           std::string_view binding, std::string_view path,
+                                           const std::function<void()>& claim) {
         std::scoped_lock lock(execution_mutex_);
         settle_branch(lane, {});
         auto state = instance_.program->restore_branch(lane, bytes, binding);
+        if (eviction_sink_) {
+            claim();
+            bind_slot_session(lane, path);
+            bound_depth_[lane] = state.prompt_tokens;
+        }
         request_admission_check();
         publish_runtime_stats();
         return state;
     }
 
-    std::uint32_t erase_branch(std::uint32_t lane, std::string_view expected) {
+    std::uint32_t erase_branch(std::uint32_t lane, std::string_view expected,
+                               const std::function<void(const std::string&)>& claim) {
         std::scoped_lock lock(execution_mutex_);
         const auto depth = settle_branch(lane, expected);
         instance_.program->erase_branch(lane);
+        if (eviction_sink_ && !slot_session_paths_[lane].empty()) {
+            claim(slot_session_paths_[lane]);
+            clear_slot_session(lane);
+        }
         request_admission_check();
         publish_runtime_stats();
         return depth;
@@ -746,6 +767,14 @@ public:
         std::scoped_lock lock(execution_mutex_);
         eviction_model_binding_ = std::move(model_binding);
         eviction_sink_          = std::move(sink);
+        if constexpr (!kLegacyContextCache) {
+            slot_session_paths_.resize(max_concurrency_);
+            bound_depth_.resize(max_concurrency_);
+            instance_.program->set_branch_handoff(
+                [this](std::uint32_t lane, std::span<const std::uint32_t> sources) noexcept {
+                    handoff_branch(lane, sources);
+                });
+        }
     }
 
     void reset_memory_peaks() noexcept {
@@ -1115,6 +1144,35 @@ private:
                 : std::string();
         if (digest != expected_digest) {
             throw SlotSessionMismatch("slot session does not match if_digest");
+        }
+    }
+
+    // Called with the execution mutex held, while a displaced endpoint can still be
+    // read. Never allocate cache pages from a reclamation callback. The writer owns
+    // a frozen copy only for a branch that has grown since the explicit save/restore.
+    void handoff_branch(std::uint32_t lane, std::span<const std::uint32_t> sources) noexcept {
+        // Several slots can observe the same restored endpoint. Only an owner of a
+        // binding can pass it on, preferring the destination's own binding.
+        std::optional<std::uint32_t> source;
+        for (const auto slot : sources) {
+            if (slot_session_paths_[slot].empty()) { continue; }
+            if (slot == lane) { return; }
+            if (!source) { source = slot; }
+        }
+        auto& path = slot_session_paths_[lane];
+        if (!path.empty()) {
+            try {
+                const auto state = instance_.program->hybrid_slot_state(lane);
+                if (state.retained && state.prompt_tokens > bound_depth_[lane]) {
+                    auto record = instance_.program->resident_branch(lane, eviction_model_binding_);
+                    eviction_sink_(path, std::move(record));
+                }
+            } catch (...) {}
+            path.clear();
+        }
+        if (source) {
+            path.swap(slot_session_paths_[*source]);
+            bound_depth_[lane] = bound_depth_[*source];
         }
     }
 
@@ -3728,6 +3786,9 @@ private:
             leaked = cleanup == ProgramCleanup::Shutdown ? instance_.program->shutdown_cleanup()
                                                          : instance_.program->fail_all_cleanup();
         } catch (...) {}
+        if constexpr (!kLegacyContextCache) {
+            for (auto& path : slot_session_paths_) { path.clear(); }
+        }
         try { resources_.clear_after_program_cleanup(); } catch (...) {}
         if (leaked) {
             publish_diagnostic(diagnostics_, DiagnosticLevel::Warning,
@@ -4221,6 +4282,7 @@ private:
         std::vector<SlotCheckpoint> checkpoints;
     };
     std::vector<std::string> slot_session_paths_;
+    std::vector<std::uint32_t> bound_depth_;
     std::vector<SlotDigestCacheEntry> slot_digest_cache_;
     std::string eviction_model_binding_;
     std::function<void(std::string, typename ModelContract::SessionSnapshot&&)> eviction_sink_;

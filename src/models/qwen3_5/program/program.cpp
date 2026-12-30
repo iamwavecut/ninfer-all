@@ -768,6 +768,14 @@ std::uint32_t Program::hybrid_prefetch_room() const noexcept {
     return impl_->hybrid_prefetch_room();
 }
 
+void Program::set_branch_handoff(BranchHandoff observer) {
+    impl_->set_branch_handoff(std::move(observer));
+}
+
+SessionSnapshot Program::resident_branch(std::uint32_t lane, std::string_view binding) {
+    return impl_->resident_branch(lane, binding);
+}
+
 SlotState Program::hybrid_slot_state(std::uint32_t lane) const {
     return impl_->hybrid_slot_state(lane);
 }

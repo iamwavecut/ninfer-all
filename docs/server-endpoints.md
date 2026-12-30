@@ -343,13 +343,13 @@ pins cache pages nor counts as a cache hit.
 With `--slot-save-path`, the hybrid cache keeps endpoints even for short replies. A file
 contains the session tokens, full blocks once, and the surviving checkpoints with their
 partial pages. Save needs temporary RAM for one file image. Restore shares matching blocks
-and checkpoints, and loads only the missing pages into the host cache. Each operation can
-fail if the path and its checkpoints do not fit. Keep the same build, artifact path and
+and checkpoints, and loads only the missing pages into the host cache. Restore requires room in the host cache.
+Save reads any device-only pages directly into the file image. Keep the same build, artifact path and
 modification time, adapters and execution settings. Erase removes the slot association and
 its exclusive checkpoints. Other branches can still reuse shared pages.
 
 Use `--use-original-prefix-caching` to read catalog files. The formats are separate.
-`--auto-save-evicted` and `--slot-save-path` with `--host-cache-mib 0` select the catalog.
+`--slot-save-path` with `--host-cache-mib 0` selects the catalog.
 Slot files require prefix reuse. The disk tier (`--disk-kv-path`) uses the prompt digest
 to identify evicted conversations.
 
@@ -385,7 +385,9 @@ A failed restore leaves the slot empty.
 With `--auto-save-evicted`, a session last saved to or restored from a file is written back to that
 file, on a background thread, before an involuntary eviction destroys it, whether a request or
 another session's restore takes its room. Continuing the conversation keeps the binding, so the file
-tracks its newest turn. An explicit erase never writes.
+tracks its newest turn. The hybrid cache follows an exact continuation from a bound
+endpoint, including its last sampled token. Reassigning the lane or evicting its endpoint
+writes the session only if it grew. An explicit erase never writes.
 A spill never replaces a file with a shallower copy of the session than the last save or restore
 recorded, and at most two spills wait for the writer. An explicit save, restore or erase of a file
 supersedes every spill of it still waiting (a restore first writes the waiting spills of the file it

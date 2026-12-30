@@ -855,17 +855,17 @@ void HybridPrefixCache::release_device_block(std::uint32_t device_id) noexcept {
 }
 
 void HybridPrefixCache::release_snapshot(SnapshotRef snapshot) noexcept {
+    if (on_remove) { on_remove(snapshot); }
+    drop_snapshot_device_image(snapshot);
+}
+
+void HybridPrefixCache::drop_snapshot_device_image(SnapshotRef snapshot) noexcept {
     if (snapshot.index >= images_.size()) { std::terminate(); }
     StateImageHandle& image = images_[snapshot.index];
     if (image.valid()) {
         if (!states_->release(image)) { std::terminate(); }
         image = {};
     }
-}
-
-void HybridPrefixCache::drop_snapshot_device_image(SnapshotRef snapshot) noexcept {
-    // The snapshot survives on its Host slabs; its Device StateImage is released outright.
-    release_snapshot(snapshot);
 }
 
 } // namespace ninfer::models::qwen3_5::detail

@@ -35,7 +35,7 @@ Coexistence rules:
   `--use-original-prefix-caching` is given or an option only the catalog serves selects the
   catalog: its capacities (`--device-state-slots`, `--host-state-slots`, `--host-kv-mib`,
   `--max-private-continuations`, `--max-shared-prefixes`, `--max-long-anchors-per-continuation`),
-  anchors and policies, the disk tier, `--auto-save-evicted` or slot files with the Host tier
+  anchors and policies, the disk tier or slot files with the Host tier
   disabled. With a Host tier, explicit saves serialize the retained path and its surviving taps.
   Import pins the existing path, backs Device-only ancestors and attaches missing Host slabs.
   It restores hit counts and branch and periodic markers for new checkpoints. An explicit `--use-alt-prefix-caching`

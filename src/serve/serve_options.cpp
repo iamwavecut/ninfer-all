@@ -459,7 +459,7 @@ std::string serve_usage_text(const char* argv0) {
            "CONTEXT CACHE\n"
            "  The hybrid prefix cache is the default on one or more devices.\n"
            "  Catalog options (state slots, host KV, catalogs, anchors, prefix grid,\n"
-           "  session keys, cache policies, disk tier and eviction saves) select the\n"
+           "  session keys, cache policies and disk tier) select the\n"
            "  checkpoint catalog.\n"
            "  --no-prefix-reuse             disable compatible-prefix caching (on by\n"
            "                                default); excludes the options below\n"
@@ -1883,7 +1883,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::switch_option(arg, "auto-save-evicted", [&](bool on) {
                 options.auto_save_evicted = on;
-                if (on) { legacy_cache_flag = "--auto-save-evicted"; }
             })) {
             continue;
         }

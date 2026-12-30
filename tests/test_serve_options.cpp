@@ -1384,7 +1384,7 @@ int main() {
     const auto files = parse({"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching",
                               "--slot-save-path", "sessions", "--prefix-cache-file", "file.cache"});
     failures += check(files.context_cache.hybrid.session_files &&
-                          slots.context_cache.mode == ninfer::ContextCacheMode::Legacy,
+                          slots.context_cache.mode == ninfer::ContextCacheMode::Hybrid,
                       "slot files and automatic eviction saves selected the wrong caches");
     failures += check(parse({"ninfer-serve", "model.ninfer", "--slot-save-path", "sessions",
                              "--host-cache-mib", "0"}).context_cache.mode ==

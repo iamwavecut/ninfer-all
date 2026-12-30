@@ -44,8 +44,16 @@ struct BranchRecord {
         return slabs;
     }
 
+    struct DevicePart {
+        std::size_t offset;
+        SnapshotRef image;
+        std::uint32_t block = kNoId;
+    };
+
     [[nodiscard]] static BranchRecord collect(const PrefixCacheIndex& index, const Session& session,
-                                               std::vector<std::uint32_t>& slabs) {
+                                               std::vector<std::uint32_t>& slabs,
+                                               std::uint32_t image_slabs,
+                                               std::vector<DevicePart>& device) {
         const auto refs = session.snapshots(index);
         if (refs.empty()) { throw std::invalid_argument("slot holds no retained session"); }
         BranchRecord record;
@@ -58,11 +66,14 @@ struct BranchRecord {
         for (std::size_t n = full; n > 0; --n) {
             const auto view = index.node(node);
             if (view.host != CopyState::Resident) {
-                throw RequestError(RequestErrorKind::Overloaded, "session path exceeds host cache");
+                if (view.device != CopyState::Resident) {
+                    throw RequestError(RequestErrorKind::Overloaded, "session page is in flight");
+                }
+                device.push_back({n - 1, {}, view.device_id});
             }
             const auto id = index.block_identity(node);
             record.extras[n - 1] = id.extra;
-            slabs[n - 1] = view.host_slab;
+            slabs[n - 1] = view.host == CopyState::Resident ? view.host_slab : kNoId;
             std::copy(id.tokens.begin(), id.tokens.end(), record.tokens.begin() + (n - 1) * kBlockTokens);
             node = id.parent;
         }
@@ -70,11 +81,21 @@ struct BranchRecord {
         if (session.sampled()) { record.tokens.push_back(*session.sampled()); }
         for (const SnapshotRef ref : refs) {
             const auto view = index.snapshot(ref);
-            if (view.host != CopyState::Resident) {
-                throw RequestError(RequestErrorKind::Overloaded, "session image exceeds host cache");
-            }
             record.points.push_back({view.frontier, view.kind, view.hits, view.branch_point, view.periodic});
-            slabs.insert(slabs.end(), view.host_slabs.begin(), view.host_slabs.end());
+            if (view.host == CopyState::Resident) {
+                slabs.insert(slabs.end(), view.host_slabs.begin(), view.host_slabs.end());
+                continue;
+            }
+            if (view.device_slot == kNoId ||
+                (view.tail_len && view.tail_device_copy != CopyState::Resident)) {
+                throw RequestError(RequestErrorKind::Overloaded, "session image is in flight");
+            }
+            device.push_back({slabs.size(), ref});
+            slabs.insert(slabs.end(), image_slabs, kNoId);
+            if (view.tail_len) {
+                device.push_back({slabs.size(), {}, view.tail_device});
+                slabs.push_back(kNoId);
+            }
         }
         return record;
     }

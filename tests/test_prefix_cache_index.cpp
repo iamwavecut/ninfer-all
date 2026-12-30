@@ -476,7 +476,9 @@ void test_live_import() {
     const auto one = source.adopt(index, 4, backed, load);
     require(reads.size() == 11 && one.state(index).retained, "first session did not restore");
     std::vector<std::uint32_t> slabs;
-    const auto saved = BranchRecord::collect(index, one, slabs);
+    std::vector<BranchRecord::DevicePart> device;
+    const auto saved = BranchRecord::collect(index, one, slabs, 4, device);
+    require(device.empty(), "host export requested a device transfer");
     require(saved.points.front().hits == 7 && saved.points.front().periodic &&
                 saved.points.front().branch_point, "session lost branch point protection");
     require(saved.tokens == source.tokens && saved.extras == source.extras &&
@@ -553,6 +555,14 @@ void test_session_view() {
     Session session;
     session.capture(index, end, refs, tokens);
     const auto state = session.state(index);
+    std::vector<std::uint32_t> slabs;
+    std::vector<BranchRecord::DevicePart> parts;
+    const auto record = BranchRecord::collect(index, session, slabs, 4, parts);
+    require(record.tokens == tokens && parts.size() == 5 && slabs.size() == 11 &&
+                parts[2].image == tap && parts[2].offset == 2 &&
+                parts[3].image == end && parts[3].offset == 6 &&
+                parts[4].block == index.snapshot(end).tail_device && parts[4].offset == 10,
+            "device-only export lost a page, image or private tail");
     require(state.retained && state.prompt_tokens == 192 && state.cached_tokens == 192 &&
                 state.session_digest == runtime::session_digest(tokens),
             "a completed session includes the last sampled token");

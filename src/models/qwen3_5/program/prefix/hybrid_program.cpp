@@ -171,6 +171,22 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
     if (phase) { phase->complete(host_bytes, host_bytes); }
 }
 
+void ProgramImpl::set_branch_handoff(BranchHandoff observer) {
+    branch_handoff_ = std::move(observer);
+    if (!hybrid_) { return; }
+    if (!branch_handoff_) {
+        hybrid_->on_remove = {};
+        return;
+    }
+    hybrid_->on_remove = [this](pc::SnapshotRef ref) noexcept {
+        for (std::uint32_t slot = 0; slot < max_concurrency; ++slot) {
+            if (hybrid_sessions_[slot].endpoint() == ref) {
+                try { branch_handoff_(slot, {}); } catch (...) {}
+            }
+        }
+    };
+}
+
 void ProgramImpl::set_hybrid_cost(const pc::CacheCostModel& cost) {
     hybrid_cost_              = cost;
     hybrid_cost_.chunk_tokens = prefill_chunk;
@@ -1265,6 +1281,22 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
 
         // The lane takes over the staged path pins; nothing below throws.
         HybridLaneState& lane_state = hybrid_lanes_[lane];
+        if (branch_handoff_) {
+            // The chosen snapshot already accounts for media, adapters and request
+            // identity. Check the sampled token too: it lies beyond the executed path.
+            std::array<std::uint32_t, kMaximumConcurrency> sources;
+            std::size_t count = 0;
+            if (cached) {
+                for (std::uint32_t slot = 0; slot < max_concurrency; ++slot) {
+                    const auto& session = hybrid_sessions_[slot];
+                    if (session.endpoint() != quote.snapshot) { continue; }
+                    if (session.sampled() && (reuse >= sequence.ledger.size() ||
+                        sequence.ledger[reuse] != *session.sampled())) { continue; }
+                    sources[count++] = slot;
+                }
+            }
+            try { branch_handoff_(lane, std::span(sources).first(count)); } catch (...) {}
+        }
         hybrid_sessions_[lane]      = {};
         lane_state                  = HybridLaneState{};
         lane_state.taps.swap(taps);
