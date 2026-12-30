@@ -1472,7 +1472,7 @@ int main() {
                           wide_explicit.kv_capacity.explicit_tokens == 131072,
                       "a given --kv-capacity must stand past eight requests");
     // Without a named mode, what only the checkpoint catalog serves selects it: one of its
-    // options, pipeline stages, disabled prefix reuse or a graft.
+    // options, pipeline stages or a graft.
     for (const std::vector<std::string>& catalog_selector :
          std::vector<std::vector<std::string>>{{"--device-state-slots", "2"},
                                                {"--host-kv-mib", "64"},
@@ -1481,7 +1481,6 @@ int main() {
                                                {"--auto-prefix-grid"},
                                                {"--slot-save-path", "sessions"},
                                                {"--devices", "0,1"},
-                                               {"--no-prefix-reuse"},
                                                {"--graft", "notes=notes.graft"}}) {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer"};
         arguments.insert(arguments.end(), catalog_selector.begin(), catalog_selector.end());

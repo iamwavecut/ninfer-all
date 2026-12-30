@@ -116,6 +116,11 @@ int main() {
         options.max_concurrency        = 1;
         options.context_cache.enabled  = false;
         const EngineOptions normalized = normalize_engine_options(options);
+        failures += check(normalized.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
+                              !normalized.context_cache.enabled &&
+                              normalized.context_cache.hybrid.device_snapshot_slots == 0 &&
+                              normalized.context_cache.hybrid.max_new_taps == 0,
+                          "disabled generation must admit from the root without snapshot storage");
         failures += check(*normalized.context_cache.max_shared_prefixes == 0,
                           "disabled context cache did not normalize shared-prefix capacity to zero");
         failures += check(!normalized.context_cache.endpoint_anchors,

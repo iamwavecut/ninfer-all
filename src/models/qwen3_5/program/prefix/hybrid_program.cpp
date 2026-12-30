@@ -118,8 +118,7 @@ PrefixReusePath reuse_path_for(pc::SnapshotKind kind) noexcept {
 // ---- construction ------------------------------------------------------------------------------
 
 void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
-    if (context_cache.mode != ContextCacheMode::Hybrid || !context_cache.enabled ||
-        causal_scoring) {
+    if (context_cache.mode != ContextCacheMode::Hybrid || causal_scoring) {
         return;
     }
     const DeviceKVPagePool& text_pool = text_kv_pages->physical_pool();
@@ -131,13 +130,13 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
         hybrid_host_slabs(host, context_cache.host_cache_budget_bytes.value_or(0U));
     const std::uint32_t device_slots        = context_cache.device_state_slots.value_or(0U);
     const HybridPrefixCacheOptions& options = context_cache.hybrid;
-    if (device_slots == 0 || !options.max_new_taps || !options.tap_ladder_tokens ||
+    if ((context_cache.enabled && !device_slots) || !options.max_new_taps || !options.tap_ladder_tokens ||
         !options.tap_min_gap_tokens) {
         throw std::logic_error("hybrid prefix cache options are not normalized");
     }
     pc::PrefixIndexConfig config;
     // Every node holds a Device page bundle or a Host slab.
-    config.max_nodes             = text_pool.capacity_pages() + slabs + 1U;
+    config.max_nodes             = context_cache.enabled ? text_pool.capacity_pages() + slabs + 1U : 1U;
     config.max_snapshots         = device_slots + slabs / host.image_slabs + 1U;
     config.host_slabs            = slabs;
     config.image_slabs           = host.image_slabs;

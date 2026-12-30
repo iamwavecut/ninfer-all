@@ -457,7 +457,7 @@ std::string serve_usage_text(const char* argv0) {
            std::string(product::kLoopDepthHelp) +
            "\n"
            "CONTEXT CACHE\n"
-           "  The hybrid prefix cache is the default. Pipeline --devices, --no-prefix-reuse,\n"
+           "  The hybrid prefix cache is the default. Pipeline --devices,\n"
            "  --graft and each checkpoint catalog option below (state slots, host KV,\n"
            "  catalogs, anchors, prefix grid, session keys, cache policies, disk tier, slot\n"
            "  files) select the checkpoint catalog instead; --use-alt-prefix-caching keeps\n"
@@ -2276,15 +2276,12 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             "caching systems");
     }
     // The hybrid prefix cache is the default. What only the checkpoint catalog serves selects the
-    // catalog instead: one of its options, several devices, disabled prefix reuse (the hybrid
-    // cache cannot be off) or a graft (a direct graft lives in a catalog shared-prefix slot).
+    // catalog instead: one of its options, several devices
+    // or a graft (a direct graft lives in a catalog shared-prefix slot).
     // A named --use-alt-prefix-caching keeps the hybrid cache, also over several devices, and
     // rejects the others below.
     const char* catalog_option = legacy_cache_flag;
     if (catalog_option == nullptr && options.devices.size() > 1) { catalog_option = "--devices"; }
-    if (catalog_option == nullptr && !options.allow_prefix_reuse) {
-        catalog_option = "--no-prefix-reuse";
-    }
     if (catalog_option == nullptr && !options.grafts.empty()) { catalog_option = "--graft"; }
     options.context_cache.mode =
         hybrid_cache_selected || (!original_cache_selected && catalog_option == nullptr)
@@ -2296,7 +2293,8 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         // shares one --max-context window among up to eight requests; past eight that window
         // holds too few pages to give each request one (2048 tokens are 32 pages of 64), so the
         // pool takes free VRAM too, up to a window per request.
-        options.kv_capacity = options.context_cache.mode == ContextCacheMode::Hybrid ||
+        options.kv_capacity = (options.allow_prefix_reuse &&
+                               options.context_cache.mode == ContextCacheMode::Hybrid) ||
                                       options.max_concurrency > kMaximumSpeculativeRows
                                   ? KvCapacityPolicy::automatic()
                                   : KvCapacityPolicy::explicit_capacity(options.max_context);
@@ -2307,7 +2305,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                         " configures the checkpoint catalog and cannot be "
                                         "combined with --use-alt-prefix-caching");
         }
-        if (!options.allow_prefix_reuse) {
+        if (!options.allow_prefix_reuse && (hybrid_cache_selected || hybrid_option_flag)) {
             throw product::OptionConflict(
                 {"use-alt-prefix-caching", "prefix-reuse"},
                 "--use-alt-prefix-caching cannot be combined with --no-prefix-reuse");

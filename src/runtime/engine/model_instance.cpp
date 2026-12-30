@@ -541,7 +541,15 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         return options;
     }
     if (!cache.enabled) {
-        cache.mode = ContextCacheMode::Legacy;
+        // Uncached generation uses the same lane and lease transactions as a cache miss.
+        // It has no snapshot capacity and cannot publish a continuation.
+        if (options.purpose == EnginePurpose::Generation) {
+            cache.mode                          = ContextCacheMode::Hybrid;
+            cache.hybrid.device_snapshot_slots = 0;
+            cache.hybrid.max_new_taps           = 0;
+            cache.hybrid.tap_ladder_tokens      = 0;
+            cache.hybrid.tap_min_gap_tokens     = 0;
+        }
         if ((cache.device_state_slots && *cache.device_state_slots != 0) ||
             (cache.max_private_continuations && *cache.max_private_continuations != concurrency) ||
             (cache.max_shared_prefixes && *cache.max_shared_prefixes != 0) ||
