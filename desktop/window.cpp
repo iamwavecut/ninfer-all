@@ -6,6 +6,19 @@
 #include <fstream>
 
 namespace desktop {
+// Respect the OS scale while a complete layout fits. Smaller work areas
+// still need the same logical space for menus, fields and confirmation sheets.
+float layoutScale(int width, int height, float scale) {
+    if (width <= 0 || height <= 0) return scale;
+    return std::min({scale, float(width) / layoutWidth, float(height) / layoutHeight});
+}
+
+float windowScale(SDL_Window* window) {
+    int w = 0, h = 0;
+    SDL_GetWindowSizeInPixels(window, &w, &h);
+    return layoutScale(w, h, SDL_GetWindowDisplayScale(window));
+}
+
 namespace {
 #ifdef _WIN32
 extern "C" bool desktop_tray_registered(SDL_Tray* tray);
@@ -299,7 +312,7 @@ void App::hideToTray() {
 
 void App::show() {
     SDL_ShowWindow(window);
-    SDL_RestoreWindow(window);
+    if (SDL_GetWindowFlags(window) & SDL_WINDOW_MINIMIZED) SDL_RestoreWindow(window);
     SDL_RaiseWindow(window);
     dirty = true;
 }
@@ -1194,7 +1207,7 @@ void App::event(const SDL_Event& e) {
     else if (e.type == SDL_EVENT_SYSTEM_THEME_CHANGED) {
         refreshAppearance(true);
     } else if (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
-        float factor = SDL_GetWindowPixelDensity(window) / SDL_GetWindowDisplayScale(window);
+        float factor = SDL_GetWindowPixelDensity(window) / windowScale(window);
         mx           = (e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.x : e.button.x) * factor;
         my           = (e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.y : e.button.y) * factor;
         if (selectedVersion && selectedVersion->dragging() && e.type == SDL_EVENT_MOUSE_MOTION) {
@@ -1243,7 +1256,7 @@ void App::event(const SDL_Event& e) {
                 pressed = target;
         }
     } else if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_LEFT) {
-        float factor = SDL_GetWindowPixelDensity(window) / SDL_GetWindowDisplayScale(window);
+        float factor = SDL_GetWindowPixelDensity(window) / windowScale(window);
         mx           = e.button.x * factor;
         my           = e.button.y * factor;
         if (selectedVersion && selectedVersion->dragging()) {

@@ -515,6 +515,11 @@ Run the script again with the directory of the two source fonts as its
 argument. Include the updated subsets with the translations. Ordinary builds
 use the checked-in subsets and do not require fonttools.
 
+The launcher uses the system display scale when the window can show the
+full form. If the work area is too small, the launcher opens maximized and
+reduces the scale to keep all controls accessible. On Windows, confirmation
+dialogs use the system controls. Press Escape to cancel.
+
 On Linux, the launcher uses its own fonts for confirmation and error messages
 in a separate window. Press Escape to cancel. Enter selects Cancel until
 you move the selection with Tab or the arrow keys. Use the mouse wheel,

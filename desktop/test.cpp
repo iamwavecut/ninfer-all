@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <set>
+#include <tuple>
 using namespace desktop;
 
 namespace {
@@ -2843,6 +2844,18 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     fs::copy_file(self, executable(dir));
     require(check_server(dir) == "ninfer-serve fixture (test)", "Version query");
     exerciseHelp(dir, catalog);
+    for (auto [width, height, osScale] : {std::tuple{800, 521, 1.f},
+                                          {1024, 688, 1.f},
+                                          {1366, 680, 1.25f},
+                                          {1920, 1040, 1.5f},
+                                          {2560, 1440, 2.f}}) {
+        const float scale = layoutScale(width, height, osScale);
+        require(scale > 0 && scale <= osScale && width / scale >= 1019.99f &&
+                    height / scale >= 659.99f,
+                "Clipped minimum layout");
+        if (width >= 1020 * osScale && height >= 660 * osScale)
+            require(scale == osScale, "Reduced text size despite enough room");
+    }
     fs::copy_file(self, dir / ("ninfer-calibrate" + executable(dir).extension().string()));
     Server calibration;
     calibration.calibrate(dir, "2", false);
@@ -3798,8 +3811,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             };
             auto click = [&](const string& id, bool releaseOutside = false) {
                 auto button = target(id);
-                const auto scale =
-                    SDL_GetWindowDisplayScale(window) / SDL_GetWindowPixelDensity(window);
+                const auto scale = windowScale(window) / SDL_GetWindowPixelDensity(window);
                 SDL_Event e{};
                 e.type          = SDL_EVENT_MOUSE_BUTTON_DOWN;
                 e.button.button = SDL_BUTTON_LEFT;
@@ -4567,8 +4579,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                             offset > 0,
                         "Missing candidate position");
                 auto point = [&](SDL_EventType kind, float dx, int clicks = 1) {
-                    auto x  = area.x + dx * SDL_GetWindowDisplayScale(window) /
-                                           SDL_GetWindowPixelDensity(window);
+                    auto x  = area.x + dx * windowScale(window) / SDL_GetWindowPixelDensity(window);
                     float y = area.y + area.h / 2;
                     SDL_Event e{};
                     e.type = kind;
@@ -4918,8 +4929,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 });
                 require(row != items.end(), "Missing server version");
                 checkDigits("about-version", label, row->w, row->size, row->bold);
-                const auto scale =
-                    SDL_GetWindowDisplayScale(window) / SDL_GetWindowPixelDensity(window);
+                const auto scale  = windowScale(window) / SDL_GetWindowPixelDensity(window);
                 const auto button = target("server-version");
                 const float end   = row->x + row->w;
                 auto edge         = [&](size_t i) {
