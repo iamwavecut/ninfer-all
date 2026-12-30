@@ -197,6 +197,22 @@ private:
     std::future<void> upload;
 };
 
+// Use the precision printed by the server. Rounded memory sizes cannot be
+// converted back to byte counts or summed without inventing precision.
+struct MemoryPlanSummary {
+    struct Device {
+        string number, weights, state, workspace, cache;
+    };
+
+    std::vector<Device> devices;
+    string pinned, available;
+    uint64_t tokens = 0;
+    static string plainLine(string line);
+    static MemoryPlanSummary read(const string& log);
+};
+
+enum class LaunchMode { Serve, MemoryPlan };
+
 class Server {
     SDL_Process* child = nullptr;
     SDL_IOStream* lease;
@@ -230,7 +246,7 @@ public:
     string status() const;
     void checkListeners(const Args& target) const;
     void start(const fs::path& dir, const Catalog& catalog, const Profile& profile,
-               string profile_name);
+               string profile_name, LaunchMode mode = LaunchMode::Serve);
     void stop();
     bool poll();
 };

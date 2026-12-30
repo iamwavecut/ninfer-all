@@ -97,6 +97,27 @@ launcher keeps the current selection.
    A restart uses the profile from the running process, including its unsaved
    options. Edits you made after startup stay in the editor.
 
+### Estimate memory before a start
+
+1. Select one model. In **Expert**, search for `--memory-plan` and select
+   **Estimate only**. Stop the running server first. The estimate uses the
+   actual GPUs. The server does not support this option with a router,
+   `--copies` or an action model.
+2. Select **Estimate memory**. The launcher starts one process with the current
+   settings and opens the log in **Diagnostics**. The process does not open
+   a port or accept requests. You can stop the estimate from the bottom bar.
+3. Check the result. A successful [memory plan](memory.md#memory-plan) means
+   the configuration fit when the process ran. Available memory can change.
+   The launcher shows the sizes that it recognizes in the server output.
+   Select **Server output** or **Error details** to inspect the log.
+   **Copy report** copies the last 64 KiB of output with the configured API key
+   and admin token masked. If the log level hides the sizes, set
+   `--log-level info` and repeat the estimate.
+4. Select **Use server mode** to clear the option in the draft. If a
+   configuration file enables the option, use **Configuration files** to
+   review its source. Remove the flag from the file or remove the file
+   from the draft. Select **Start server** when you are ready.
+
 ### Check settings for a model
 
 When you select a local model, the launcher reads its v3 or v4 directory

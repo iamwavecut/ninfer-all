@@ -39,7 +39,13 @@ struct App {
     DataLock directoryLock;
     State state;
     LauncherUpdates launcher;
-    Server server{directoryLock.input()}, calibrator{directoryLock.input()};
+    Server server{directoryLock.input()}, calibrator{directoryLock.input()},
+        planner{directoryLock.input()};
+    string planModel;
+    std::time_t planStarted = 0;
+    MemoryPlanSummary planSummary;
+    bool quietPlan = false, showPlanLog = false;
+    void pollPlan();
     void calibration();
     void reviewCalibration();
     Strings reportLines;
@@ -260,8 +266,12 @@ struct App {
     void heading(const string& label);
     void line(string label, string detail, string action, Action click, bool primary = false);
     void dock();
-    void start();
-    void requestStart();
+    void start(LaunchMode mode = LaunchMode::Serve);
+    void requestStart(LaunchMode mode = LaunchMode::Serve);
+    void commandButton(float x, float y);
+    void memoryDock(float base);
+    string planStatus() const;
+    void memoryReport();
     string listenMessage(ListenError::Code code) const;
     void manage();
     void launcherPanel();

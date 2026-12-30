@@ -248,6 +248,7 @@ void App::progress(bool showHint) {
 }
 
 void App::organize(const Args& sources) {
+    checkRecovery();
     require(!server.active(), t("Сначала остановите сервер"));
     if (!confirm(t("Разложить по папкам"),
                  utf8(state.root / "models") + "\n" +

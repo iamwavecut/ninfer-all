@@ -71,6 +71,10 @@ ModelInfo describe(const ninfer::artifact::Directory& dir) {
     if (entries == config.end() || !entries->is_array() || entries->size() != 1 ||
         !entries->front().is_string())
         return {};
+    if (entries->front() == "DexterPolicy") {
+        out.actionModel = true;
+        return out;
+    }
     using M = ModelInfo;
     static const std::map<string, std::pair<M::Family, string>> names{
         {"Qwen3_5ForCausalLM", {M::Qwen, "Qwen3.5"}},
@@ -381,6 +385,8 @@ uint64_t ModelInfo::ceiling(const string& key, const Args& args) const {
 std::vector<ModelIssue> ModelInfo::issues(const Profile& profile) const {
     std::vector<ModelIssue> out;
     if (!known()) {
+        if (actionModel && profile.values.contains("memory-plan"))
+            out.push_back({"memory-plan", "Для Dexter расчёт памяти недоступен."});
         if (!draftKind.empty() && components.contains(draftKind))
             out.push_back({"model", "Выберите основную модель"});
         return out;

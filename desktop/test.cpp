@@ -193,6 +193,33 @@ int fixture(const Strings& args) {
     require(port != args.end() &&
                 std::find(args.begin(), args.end(), "--no-thinking") != args.end(),
             "Missing arguments");
+    if (path(args[0]).filename().string().starts_with("estimate-")) {
+        const auto count = std::count(args.begin(), args.end(), "--memory-plan");
+        require(count == 1, "The child must always receive one explicit --memory-plan");
+        if (auto config = std::find(args.begin(), args.end(), "--config"); config != args.end())
+            require(readFile(path(*std::next(config))) == "memory-plan = true\n",
+                    "Lost configuration source");
+        if (path(args[0]).filename() == "estimate-fail.ninfer") {
+            std::cerr << "\x1b[31mallocation failed\x1b[0m test-only\n";
+            return 1;
+        }
+        if (path(args[0]).filename() == "estimate-quiet.ninfer") {
+            require(std::find(args.begin(), args.end(), "off") != args.end(), "Log level lost");
+            return 0;
+        }
+        std::cout << "2026-12-30 06:31:56.548  INFO  memory plan | Model | 1.24 s | the weights "
+                     "were left zero, not read\n"
+                  << "2026-12-30 06:31:56.549  INFO  host | 12.5 GiB of pinned weights\n"
+                  << std::flush;
+        if (path(args[0]).filename() == "estimate-long.ninfer") SDL_Delay(20000);
+        std::cout << "2026-12-30 06:31:56.549  INFO  capacity | KV 8,192 tokens, bf16, explicit | "
+                     "pages 128/33,554,431 | runtime 2.99 GiB | free 7.09 GiB\n"
+                  << "2026-12-30 06:31:56.550  INFO  device 0 | weights 11.6 GiB | state 769 MiB | "
+                     "workspace 913 MiB | expert cache 2.00 GiB\n"
+                  << "2026-12-30 06:31:56.551  INFO  device 2 | weights 9.84 GiB | state 780 MiB | "
+                     "workspace 815 MiB\n";
+        return 0;
+    }
     if (path(args[0]).filename() == "cwd.ninfer") {
         require(fs::is_regular_file("marker.txt"), "Wrong working directory");
         std::cout << "working directory verified" << std::endl;
@@ -1141,6 +1168,9 @@ void exerciseModelLimits(const fs::path& dir) {
     rejects([&] { probe.check(layered.resolve(catalog).effective.absolute(catalog)); });
     layered.values["max-concurrency"] = "4";
     probe.check(layered.resolve(catalog).effective.absolute(catalog));
+    model("action");
+    probe.check(profile);
+    refuses("memory-plan", "on");
     require(!model("Future").known() && !model("bad").known(), "Invented constraints");
     profile.values["max-concurrency"] = "auto";
     probe.check(profile);
@@ -2435,6 +2465,78 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         throw std::runtime_error("Server started with invalid listener settings");
     };
     expectListenError(p, ListenError::Busy, "port", std::to_string(port));
+    {
+        const auto single =
+            MemoryPlanSummary::read("2026-12-30 09:00:00.001  \x1b[32mINFO \x1b[0m device 12 | "
+                                    "weights 4.25 GiB | state 2 MiB | workspace 32 B\r\n"
+                                    "device 0 | weights 9 GiB | state 1 MiB | workspace unknown\n");
+        require(single.devices.size() == 1 && single.devices[0].number == "12" &&
+                    single.devices[0].workspace == "32 B" && single.pinned.empty(),
+                "Color, CRLF or unknown output in memory estimate");
+        auto draft                  = p;
+        draft.model                 = utf8(dir / "estimate-ok.ninfer");
+        draft.values["memory-plan"] = "on";
+        auto command                = draft.argv(catalog, true);
+        require(std::count(command.begin(), command.end(), "--memory-plan") == 1 &&
+                    std::find(command.begin(), command.end(), "on") == command.end(),
+                "A one-way flag takes no value");
+        auto copies             = draft;
+        copies.values["copies"] = "0;1";
+        rejects([&] { copies.resolve(catalog); });
+        auto router = draft;
+        router.model.clear();
+        router.values["models-dir"] = utf8(dir);
+        rejects([&] { router.resolve(catalog); });
+        auto noModel = draft;
+        noModel.model.clear();
+        rejects([&] { noModel.resolve(catalog); });
+        auto config = dir / "plan.ini";
+        draft.values.erase("memory-plan");
+        draft.values["config"] = utf8(config);
+        atomic_write(config, "memory-plan = true\n");
+        auto pinned                  = draft;
+        pinned.values["memory-plan"] = "on";
+        // The flag moves from the file layer to the command line. The order
+        // of the other arguments (including repeated adapters) must be identical.
+        auto otherArgs = [&](const Profile& source) {
+            auto args = source.resolve(catalog).effective.argv(catalog, true);
+            require(std::erase(args, "--memory-plan") == 1, "Missing or duplicate effective mode");
+            return args;
+        };
+        require(otherArgs(pinned) == otherArgs(draft),
+                "Pinning the inherited launch mode changed effective settings");
+        Server child;
+        rejects([&] { child.start(dir, catalog, draft, "Restart"); });
+        require(!child.active(), "Restart triggered a measurement");
+        child.start(dir, catalog, draft, "From file", LaunchMode::MemoryPlan);
+        auto deadline = SDL_GetTicks() + 5000;
+        while (child.active() && SDL_GetTicks() < deadline) {
+            child.poll();
+            SDL_Delay(5);
+        }
+        auto report = MemoryPlanSummary::read(child.log);
+        require(!child.active() && child.exitStatus == 0 && report.devices.size() == 2 &&
+                    report.devices[0].cache == "2.00 GiB" && report.devices[1].cache.empty() &&
+                    report.tokens == 8192 && report.pinned == "12.5 GiB" &&
+                    report.available == "7.09 GiB",
+                "INI plan with occupied port: " + child.log);
+        atomic_write(config, "# removed\n");
+        rejects([&] { child.start(dir, catalog, draft, "Stale action", LaunchMode::MemoryPlan); });
+        require(!child.active(), "Stale measurement started a listener");
+        draft.values.erase("config");
+        draft.model                 = utf8(dir / "estimate-long.ninfer");
+        draft.values["memory-plan"] = "on";
+        child.start(dir, catalog, draft, "Cancel", LaunchMode::MemoryPlan);
+        while (SDL_GetTicks() - child.started < 650) {
+            child.poll();
+            SDL_Delay(10);
+        }
+        require(child.active() && child.log.find("host |") != string::npos && child.rates.empty() &&
+                    child.sample.phase == Sample::Phase::Starting,
+                "Measurement lost output or probed API");
+        child.stop();
+        require(!child.active() && !child.exitStatus, "Cancellation reported success");
+    }
     auto invalid                 = p;
     invalid.values["stats-port"] = "0" + std::to_string(port);
     expectListenError(invalid, ListenError::SamePort, "stats-port");
@@ -3168,6 +3270,23 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 httplib::Server occupied;
                 int busy = occupied.bind_to_any_port("127.0.0.1");
                 require(busy > 0, "Cannot reserve port for restart");
+                app.state.draft.values["memory-plan"] = "on";
+                app.state.language                    = "ru";
+                app.theme();
+                app.nav(0);
+                app.render(1280, 864);
+                require(!hasTarget("start-plan") && !hasTarget(app.t("Нужен перезапуск")) &&
+                            visible(app.t("Для расчёта сначала остановите сервер.")),
+                        "Plan offers a server restart");
+                rejects([&] { app.requestStart(LaunchMode::MemoryPlan); });
+                rejects([&] { app.requestStart(); });
+                require(app.server.pid() == pid && !app.planner.active(),
+                        "Plan stopped a living server");
+                for (auto& item : app.scene.items)
+                    if (item.text && item.text == app.t("Для расчёта сначала остановите сервер."))
+                        require(item.y + item.size + 10 <= app.h, "Clipped running server hint");
+                shot("memory-plan-running-server");
+                app.state.draft.values.erase("memory-plan");
                 app.state.draft.values["stats-port"] = std::to_string(busy);
                 app.state.language                   = "ru";
                 app.state.theme                      = "dark";
@@ -4033,6 +4152,128 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 key(SDLK_RETURN);
                 require(app.editKey == "host", "Accepted a URL as a host name");
                 key(SDLK_ESCAPE);
+                auto priorExpert   = app.expert;
+                app.expert         = true;
+                app.state.language = "ru";
+                app.state.theme    = "dark";
+                app.theme();
+                app.nav(0);
+                app.state.draft                = p;
+                app.state.draft.model          = utf8(dir / "estimate-ok.ninfer");
+                app.state.draft.values["port"] = std::to_string(number);
+                app.query                      = "--memory-plan";
+                app.render(1280, 864);
+                click("memory-plan");
+                require(hasTarget("start-plan") && !hasTarget("start-server") &&
+                            !hasTarget("api-addresses"),
+                        "A one-shot launch offers an API");
+                shot("memory-plan-setup");
+                click("reference-memory-plan");
+                require(visible("Рассчитать память") && visible("--copies") &&
+                            !app.referenceOriginal,
+                        "Missing estimate instructions");
+                shot("memory-plan-help");
+                key(SDLK_ESCAPE);
+                auto estimate = app.state.draft;
+                auto waitPlan = [&] {
+                    auto until = SDL_GetTicks() + 5000;
+                    while (app.planner.active() && SDL_GetTicks() < until) {
+                        app.tick();
+                        SDL_Delay(10);
+                    }
+                    app.render(1280, 864);
+                    require(!app.server.active() && !app.planner.active() && app.page == 4 &&
+                                app.tab == App::Tab::Log,
+                            "One-shot job did not finish in the log");
+                };
+                click("start-plan");
+                require(app.planner.active() && !app.server.active() && hasTarget("stop-plan"),
+                        "Missing memory plan process");
+                rejects([&] { app.start(); });
+                rejects([&] { app.connect(dir); });
+                waitPlan();
+                require(app.planner.exitStatus == 0 && app.state.draft == estimate &&
+                            hasTarget("copy-plan") && app.planSummary.devices.size() == 2 &&
+                            !visible("test-only"),
+                        "Plan result or profile changed: " + app.planner.log);
+                for (string lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
+                    app.state.language = lang;
+                    app.theme();
+                    app.render(1020, 660);
+                    require(visible(app.t("Расчёт завершён")) && visible(app.number(8192)) &&
+                                visible("GPU 2") && visible(regionalTimestamp(app.planStarted)) &&
+                                visible("11" + app.formats.decimal + "6 " + app.t("ГиБ")) &&
+                                !visible("weights 11") && !visible("test-only"),
+                            "Missing localized plan: " + lang);
+                    for (auto& item : app.scene.items) {
+                        if (!item.text || item.y < app.top || item.x < app.left) continue;
+                        const string label = item.text;
+                        if (item.y >= app.bottom || label == app.t("Рабочая память") ||
+                            label == app.t("Кэш экспертов") || label == app.t("Токены в KV-кэше") ||
+                            label == app.t("Копировать отчёт"))
+                            require(textWidth(label, item.size, item.bold) <= item.w + 0.5f,
+                                    "Clipped plan control: " + lang + " " + label);
+                    }
+                    if (lang == "ru" || lang == "ja") shot("memory-plan-" + lang);
+                }
+                app.state.language = "ru";
+                app.theme();
+                app.render(1280, 864);
+                click("copy-plan");
+                copied(app.planner.log);
+                click("plan-details");
+                require(visible("weights 11.6 GiB"), "Original memory plan unavailable");
+                click("leave-plan");
+                require(!app.state.draft.values.contains("memory-plan") &&
+                            hasTarget("start-server"),
+                        "Cannot return to serving");
+                app.state.draft       = estimate;
+                app.state.draft.model = utf8(dir / "estimate-fail.ninfer");
+                app.render(1280, 864);
+                click("start-plan");
+                waitPlan();
+                require(app.planner.exitStatus == 1 && visible(app.t("Подробности ошибки")) &&
+                            !visible("allocation failed"),
+                        "Raw server text replaced localized error");
+                shot("memory-plan-error");
+                click("plan-details");
+                require(visible("allocation failed") && !visible("\x1b") && visible("<redacted>") &&
+                            !visible("test-only") && app.planSummary.devices.empty(),
+                        "Stale plan or unmasked error");
+                shot("memory-plan-error-details");
+                app.state.draft.model               = utf8(dir / "estimate-quiet.ninfer");
+                app.state.draft.values["log-level"] = "off";
+                click("start-plan");
+                waitPlan();
+                require(visible("--log-level info") && !hasTarget("copy-plan"),
+                        "Missing quiet log hint");
+                app.state.draft       = estimate;
+                app.state.draft.model = utf8(dir / "estimate-long.ninfer");
+                app.render(1280, 864);
+                click("start-plan");
+                shot("memory-plan-wait");
+#ifdef __linux__
+                std::vector<SDL_Keycode> cancel{SDLK_RIGHT, SDLK_RETURN};
+                require(SDL_AddEventWatch(dialogKeys, &cancel), SDL_GetError());
+                click("stop-plan");
+                SDL_RemoveEventWatch(dialogKeys, &cancel);
+                require(cancel.empty() && !app.planner.active() &&
+                            visible(app.t("Расчёт остановлен")),
+                        "Could not cancel measurement");
+#else
+                app.planner.stop();
+#endif
+                app.state.draft = p;
+                atomic_write(file, "memory-plan = true\n");
+                app.state.draft.values["config"] = utf8(file);
+                app.render(1280, 864);
+                require(hasTarget("start-plan") && visible(app.t("Файлы настроек")),
+                        "Missing inherited plan");
+                click("leave-plan");
+                require(app.page == 9 && app.state.draft.values.contains("config"),
+                        "Changed an INI flag silently");
+                app.expert = priorExpert;
+                app.notice.clear();
                 busy.stop();
                 app.state = std::move(before);
                 app.theme();
