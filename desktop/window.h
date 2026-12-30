@@ -99,6 +99,7 @@ struct App {
     bool refreshAppearance(bool force = false);
     Palette p;
     SDL_Tray* tray = nullptr;
+    string trayOwner;
     uint64_t nextTrayRetry = 0;
     void refreshTray(bool rebuild = false);
     void hideToTray();

@@ -290,14 +290,16 @@ void App::newTray(bool host) {
 }
 
 void App::refreshTray(bool rebuild) {
-    const bool host = trayHost(window);
-    if (!rebuild) {
-        if (!host && !tray) {
-            nextTrayRetry = 0;
-            return;
-        }
-        if (host && (tray ? registered(tray) : SDL_GetTicks() < nextTrayRetry)) return;
+    // A fast panel restart can leave both the old XEmbed fallback and
+    // the new StatusNotifier icon visible. Rebind once to the new owner.
+    auto owner = trayHost(window);
+    if (owner != trayOwner) {
+        trayOwner     = std::move(owner);
+        nextTrayRetry = 0;
+        rebuild       = true;
     }
+    const bool host = !trayOwner.empty();
+    if (!rebuild && (!host || (tray ? registered(tray) : SDL_GetTicks() < nextTrayRetry))) return;
     // A shell can already own the panel but still refuse the icon. Retry on
     // the next desktop check, then back off if the tray backend is missing.
     const bool wasHidden = tray && (SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN);

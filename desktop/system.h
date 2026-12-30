@@ -49,7 +49,8 @@ private:
 #endif
 };
 
-bool trayHost(SDL_Window* window);
+// Empty if there is no tray. Linux distinguishes panel replacements between checks.
+std::string trayHost(SDL_Window* window);
 void title_theme(SDL_Window* window, bool dark);
 
 struct Option;

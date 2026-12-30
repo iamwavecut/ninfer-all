@@ -103,9 +103,9 @@ void title_theme(SDL_Window* window, bool dark) {
 #ifdef __linux__
 // AppIndicator can create its menu without a desktop to display it. Check
 // the panel separately. A watcher can also exist before a host registers.
-static bool indicatorHost() {
+static std::string indicatorHost() {
     auto bus = dbus_bus_get(DBUS_BUS_SESSION, nullptr);
-    if (!bus) return false;
+    if (!bus) return {};
     dbus_connection_set_exit_on_disconnect(bus, false);
     const char* watcher = "org.kde.StatusNotifierWatcher";
     const char* registered = "IsStatusNotifierHostRegistered";
@@ -120,7 +120,7 @@ static bool indicatorHost() {
         dbus_message_unref(request);
     }
     dbus_connection_unref(bus);
-    if (!reply) return false;
+    if (!reply) return {};
     dbus_bool_t available = false;
     if (dbus_message_has_signature(reply, "v")) {
         DBusMessageIter outer, value;
@@ -129,27 +129,31 @@ static bool indicatorHost() {
         if (dbus_message_iter_get_arg_type(&value) == DBUS_TYPE_BOOLEAN)
             dbus_message_iter_get_basic(&value, &available);
     }
+    // The reply already identifies the watcher. Copy its unique bus name
+    // while the message is alive, without another synchronous call.
+    const char* sender = dbus_message_get_sender(reply);
+    std::string owner  = available && sender ? sender : "";
     dbus_message_unref(reply);
-    return available;
+    return owner;
 }
 
 // GTK can also use an XEmbed tray. Keep Xlib optional on Wayland.
-static bool xembedHost(SDL_Window* window) {
+static std::string xembedHost(SDL_Window* window) {
     auto props = SDL_GetWindowProperties(window);
     auto* display = static_cast<::Display*>(
         SDL_GetPointerProperty(props, SDL_PROP_WINDOW_X11_DISPLAY_POINTER, nullptr));
-    if (!display) return false;
+    if (!display) return {};
     auto* x11 = SDL_LoadObject("libX11.so.6");
-    if (!x11) return false;
+    if (!x11) return {};
     auto intern = reinterpret_cast<decltype(&XInternAtom)>(SDL_LoadFunction(x11, "XInternAtom"));
     auto owner = reinterpret_cast<decltype(&XGetSelectionOwner)>(
         SDL_LoadFunction(x11, "XGetSelectionOwner"));
     auto screen = SDL_GetNumberProperty(props, SDL_PROP_WINDOW_X11_SCREEN_NUMBER, 0);
     auto name = "_NET_SYSTEM_TRAY_S" + std::to_string(screen);
     auto selection = intern ? intern(display, name.c_str(), True) : None;
-    bool available = selection && owner && owner(display, selection) != None;
+    auto panel     = selection && owner ? owner(display, selection) : None;
     SDL_UnloadObject(x11);
-    return available;
+    return panel == None ? "" : std::to_string(panel);
 }
 
 namespace {
@@ -218,14 +222,16 @@ void AppearanceSource::disconnect() {
     serial = 0;
 }
 #endif
-bool trayHost(SDL_Window* window) {
+std::string trayHost(SDL_Window* window) {
 #ifdef __linux__
-    return indicatorHost() || xembedHost(window);
+    auto watcher = indicatorHost();
+    if (!watcher.empty()) return watcher;
+    return xembedHost(window);
 #elif defined(_WIN32)
     // SDL registers the icon again when Explorer broadcasts TaskbarCreated.
-    return FindWindowW(L"Shell_TrayWnd", nullptr) != nullptr;
+    return FindWindowW(L"Shell_TrayWnd", nullptr) ? "Explorer" : "";
 #else
-    return true;
+    return "Cocoa";
 #endif
 }
 
