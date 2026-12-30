@@ -13,6 +13,92 @@ float layoutScale(int width, int height, float scale) {
     return std::min({scale, float(width) / layoutWidth, float(height) / layoutHeight});
 }
 
+bool workAreaEvent(const SDL_Event& e, SDL_WindowID window) {
+    if (e.type >= SDL_EVENT_DISPLAY_FIRST && e.type <= SDL_EVENT_DISPLAY_LAST) return true;
+    return (e.type == SDL_EVENT_WINDOW_DISPLAY_CHANGED ||
+            e.type == SDL_EVENT_WINDOW_DISPLAY_SCALE_CHANGED || e.type == SDL_EVENT_WINDOW_SHOWN ||
+            e.type == SDL_EVENT_WINDOW_RESTORED) &&
+           e.window.windowID == window;
+}
+
+SDL_Point WindowFit::size(SDL_DisplayID screen, SDL_Point current, SDL_Point area, float units,
+                          bool wayland, bool initial) {
+    auto frame = [units](int n) { return static_cast<int>(std::ceil(n * units)); };
+    int width  = std::max(1, area.x - frame(20));
+    int height = std::max(1, area.y - frame(56));
+    // Restore a constrained size only on its original display. Growing on
+    // entry to another output can move a Wayland surface back across the
+    // boundary and trigger alternating enter/leave events indefinitely.
+    if (initial)
+        preferred = {std::min(width, frame(1280)), std::min(height, frame(864))};
+    else if (screen != display || current.x != fitted.x || current.y != fitted.y)
+        preferred = current;
+    display = screen;
+    fitted  = preferred;
+    // On Wayland a tile can occupy the entire output. Only constrain
+    // oversize surfaces there. Elsewhere allow room for the native frame.
+    if (!wayland || preferred.x > area.x || preferred.y > area.y) {
+        // A Wayland compositor can keep the old origin when the output
+        // shrinks. Allow some space since clients cannot center a top-level.
+        if (wayland) {
+            width  = std::min(width, area.x - area.x / 8);
+            height = std::min(height, area.y - area.y / 8);
+        }
+        fitted = {std::min(width, preferred.x), std::min(height, preferred.y)};
+    }
+    return fitted;
+}
+
+void WindowFit::update(SDL_Window* window, bool initial) {
+    const auto flags = SDL_GetWindowFlags(window);
+    if (flags & (SDL_WINDOW_MINIMIZED | SDL_WINDOW_MAXIMIZED | SDL_WINDOW_FULLSCREEN)) return;
+    const auto screen = SDL_GetDisplayForWindow(window);
+    SDL_Rect bounds{};
+    if (!SDL_GetDisplayUsableBounds(screen, &bounds)) {
+        if (initial) SDL_SetWindowMinimumSize(window, layoutWidth, layoutHeight);
+        return;
+    }
+    int w, h;
+    if (!SDL_GetWindowSize(window, &w, &h) || w <= 0 || h <= 0 || bounds.w <= 0 || bounds.h <= 0)
+        return;
+    auto units = SDL_GetWindowDisplayScale(window) / SDL_GetWindowPixelDensity(window);
+    if (!(units > 0) || !std::isfinite(units)) units = 1;
+    // A single RandR mode switch can send multiple display notifications
+    // before X11 applies our first resize. The old size is not a user edit.
+    const bool same = screen == display && SDL_RectsEqual(&work, &bounds);
+    if (same && previousUnits == units) return;
+    const bool changed = screen == display && !same;
+    work               = bounds;
+    previousUnits      = units;
+    const bool wayland = SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+                                                SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr);
+    const auto target  = size(screen, {w, h}, {bounds.w, bounds.h}, units, wayland, initial);
+    const int minW     = std::min(layoutWidth, target.x);
+    const int minH     = std::min(layoutHeight, target.y);
+    // SDL also submits a resize when changing the minimum size.
+    int oldW, oldH;
+    if (SDL_GetWindowMinimumSize(window, &oldW, &oldH) && (oldW != minW || oldH != minH))
+        SDL_SetWindowMinimumSize(window, minW, minH);
+    if (initial || w != target.x || h != target.y) {
+        SDL_SetWindowSize(window, target.x, target.y);
+        if (!wayland)
+            SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED_DISPLAY(screen),
+                                  SDL_WINDOWPOS_CENTERED_DISPLAY(screen));
+    } else if (changed && !wayland) {
+        // A smaller desktop can cut off a window that still fits at its
+        // current size. Move it only as far as necessary to expose the frame.
+        int x, y, top, left, bottom, right;
+        if (SDL_GetWindowPosition(window, &x, &y)) {
+            SDL_GetWindowBordersSize(window, &top, &left, &bottom, &right);
+            int nextX = std::max(bounds.x + left, std::min(x, bounds.x + bounds.w - w - right));
+            int nextY = std::max(bounds.y + top, std::min(y, bounds.y + bounds.h - h - bottom));
+            if (nextX != x || nextY != y) SDL_SetWindowPosition(window, nextX, nextY);
+        }
+    }
+    if (initial && (target.x < layoutWidth * units || target.y < layoutHeight * units))
+        SDL_MaximizeWindow(window);
+}
+
 float windowScale(SDL_Window* window) {
     int w = 0, h = 0;
     SDL_GetWindowSizeInPixels(window, &w, &h);

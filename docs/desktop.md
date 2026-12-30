@@ -497,6 +497,13 @@ preferences. The available settings depend on your desktop. Without a system
 accent, the launcher uses a neutral colour. The launcher adjusts low-contrast
 colours so that you can read the labels.
 
+If the desktop gets smaller, the launcher reduces an oversized window.
+If the same display has enough space again, the launcher restores the
+previous size. A manual resize or a move to another display cancels this
+restore. On Wayland, the compositor controls the window position. If part
+of a floating window stays outside the display, use the desktop's move
+command to bring the window into view.
+
 Windows contrast themes use the system colours for text, buttons and
 selections. While a contrast theme is active, it takes precedence over
 your appearance preferences. When you turn it off, your preferences apply
@@ -994,6 +1001,9 @@ retention across a switch to software drawing. It does not start inference.
 On Wayland, also run `SDL_VIDEO_DRIVER=wayland ninfer-desktop --cpu --data-dir build/ui-test`
 in a desktop session. Take a screenshot with the desktop's screenshot tool.
 Check that the window shows its contents on startup, after a resize and after
-you restore it from the notification area. The launcher's capture reads the
-frame before the compositor displays it. It cannot detect an empty window
-on the desktop.
+you restore it from the notification area. Change the display scale with
+an unsaved setting and check that the setting and the server controls stay
+visible. Repeat with the window hidden. Restore it from the notification
+area and move it between displays with different scales.
+The launcher captures each frame before the compositor displays it. A
+capture cannot detect an empty window on the desktop.
