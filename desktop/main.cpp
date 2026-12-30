@@ -212,6 +212,7 @@ int run(int argc, char** argv) {
             shot("about-gpu");
         }
         app.nav(2);
+        SDL_PumpEvents();
         require(draw(), "Cannot present model catalog");
         SDL_Event swipe{};
         swipe.type    = SDL_EVENT_MOUSE_WHEEL;

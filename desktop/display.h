@@ -73,9 +73,11 @@ struct Scene {
 #ifdef __linux__
 class WaylandPresenter {
     struct wl_shm* shm = nullptr;
+    std::vector<wl_buffer*> pending;
     void bind(wl_display*);
 public:
     ~WaylandPresenter();
+    bool busy() const { return pending.size() >= 3; }
     bool present(SDL_Window*, const uint32_t*, int, int);
 };
 #endif

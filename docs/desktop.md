@@ -539,3 +539,10 @@ for window captures, for example
 `ninfer-desktop --data-dir build/ui-test --capture build/shots --language en --theme dark`.
 The capture checks rendering during resize, scroll motion, the option menu and draft
 retention across a switch to software drawing. It does not start inference.
+
+On Wayland, also run `SDL_VIDEO_DRIVER=wayland ninfer-desktop --cpu --data-dir build/ui-test`
+in a desktop session. Take a screenshot with the desktop's screenshot tool.
+Check that the window shows its contents on startup, after a resize and after
+you restore it from the notification area. The launcher's capture reads the
+frame before the compositor displays it. It cannot detect an empty window
+on the desktop.
