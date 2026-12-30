@@ -37,6 +37,13 @@ def digest(file):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def write_checksums(folder):
+    # The update service accepts a Desktop release only with this exact manifest name.
+    manifest = folder / "SHA256SUMS.txt"
+    sums = "".join(f"{digest(p)}  {p.name}\n" for p in sorted(folder.iterdir()) if p != manifest)
+    manifest.write_bytes(sums.encode())
+
+
 def inspect_archive(archive, target, version):
     binary, licenses = paths(target)
     if target.startswith("linux-"):
