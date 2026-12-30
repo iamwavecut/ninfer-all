@@ -35,7 +35,9 @@ with Ninja, the Windows SDK and a matching Rust target. Start
 runtime statically. Distribute the `licenses` directory with the executable.
 
 For a Debian 13 amd64 build, `sh desktop/package-debian.sh build/desktop-dist build/ninfer-desktop.deb`
-adds a desktop entry. The package uses the system C and C++ libraries, D-Bus
+adds a desktop entry under **Utilities**. The package puts the project license and
+third-party notices in `/usr/share/doc/ninfer-desktop/copyright`.
+It uses the system C and C++ libraries, D-Bus
 and the Wayland client library. It does not require FUSE. The notification area
 requires a desktop with indicator support. On Debian, install
 `libayatana-appindicator3-1` for the native tray menu. The desktop must

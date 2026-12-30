@@ -10,7 +10,15 @@ mkdir -p "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/share/applications" \
     "$stage/usr/share/doc/ninfer-desktop"
 install -m 755 "$src/ninfer-desktop" "$stage/usr/bin/"
 install -D -m 644 "$(dirname "$0")/../site/logo.svg" "$stage/usr/share/icons/hicolor/scalable/apps/ninfer-desktop.svg"
-cp -r "$src/licenses" "$stage/usr/share/doc/ninfer-desktop/"
+# Minimal installations can exclude all documentation except the package copyright.
+(
+    cd "$src/licenses"
+    cat LICENSE
+    find . -type f ! -path ./LICENSE -print | LC_ALL=C sort | while IFS= read -r notice; do
+        printf '\n\n===== %s =====\n\n' "${notice#./}"
+        cat "$notice"
+    done
+) >"$stage/usr/share/doc/ninfer-desktop/copyright"
 cat >"$stage/usr/share/applications/ninfer-desktop.desktop" <<'ENTRY'
 [Desktop Entry]
 Name=NInfer-all
@@ -19,7 +27,7 @@ Exec=ninfer-desktop
 Icon=ninfer-desktop
 Type=Application
 Terminal=false
-Categories=Development;Utility;
+Categories=Utility;
 StartupNotify=true
 ENTRY
 version=$(cat "$src/licenses/desktop-version.txt")
