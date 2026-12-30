@@ -99,12 +99,13 @@ struct PlannedTap {
     return (count < full ? count : full) * chunk;
 }
 
-// A page-aligned history snapshot can be copied on each rank's own stream
-// between two chunk heads. Carry at most one extra image until the call retires.
-// Keep exact taps in their original chunks and their original order.
+// Save a complete history point on each rank's stream before issuing the
+// next head. Exact taps stay inside a single chunk. When that chunk ends
+// the prompt, its head can follow the earlier heads without a drain.
 struct PipelineStep {
     std::uint32_t tokens;
-    std::uint32_t save_after = 0;
+    bool stream_copy = false;
+    bool last_chunk_taps = false;
 };
 
 [[nodiscard]] constexpr PipelineStep pipeline_step(std::uint32_t cursor,
@@ -113,16 +114,35 @@ struct PipelineStep {
                                                     std::span<const PlannedTap> taps,
                                                     bool stream_copy) {
     if (taps.empty()) { return {remaining}; }
-    const auto first = pipeline_span(cursor, remaining, chunk, taps.front());
-    if (!stream_copy || !chunk || first >= remaining ||
-        taps.front().placement != TapPlacement::Flexible ||
-        (cursor + first) % kBlockTokens != 0 || taps.front().position > cursor + first ||
-        first < kMinimumTapSeparation) {
-        return {first};
+    if (!stream_copy || chunk < kMinimumTapSeparation || remaining <= chunk ||
+        chunk % kBlockTokens || cursor % kBlockTokens) {
+        return {pipeline_span(cursor, remaining, chunk, taps.front())};
     }
-    const auto end = taps.size() == 1 ? remaining :
-                     pipeline_span(cursor, remaining, chunk, taps[1]);
-    return end > first ? PipelineStep{end, first} : PipelineStep{first};
+    const auto last_start = cursor + ((remaining - 1) / chunk) * chunk;
+    for (const auto& tap : taps) {
+        if (tap.placement == TapPlacement::Exact) {
+            if (tap.position > last_start && tap.position < cursor + remaining) {
+                return {remaining, true, true};
+            }
+            return {pipeline_span(cursor, remaining, chunk, tap), true};
+        }
+    }
+    return {remaining, true};
+}
+
+// A flexible tap in the final chunk belongs at the preceding chunk end.
+// Several hints can name the same state. Do not consume an exact boundary.
+[[nodiscard]] constexpr std::size_t pipeline_history(std::span<const PlannedTap> taps,
+                                                      std::uint32_t frontier,
+                                                      std::uint32_t prompt_tokens,
+                                                      std::uint32_t chunk) {
+    std::size_t n = 0;
+    for (const auto& tap : taps) {
+        if (tap.placement == TapPlacement::Exact ||
+            (tap.position > frontier && prompt_tokens - frontier > chunk)) { break; }
+        ++n;
+    }
+    return n;
 }
 
 // A small change at the end of a prompt can move by a token when the

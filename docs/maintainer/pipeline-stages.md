@@ -127,9 +127,10 @@ tokens and log probabilities are those of one chunk at a time, byte for byte.
   slots of every tap's link.
 - **Prefix checkpoints.** For a text prompt without draft work, each rank can copy the recurrent
   state at a full KV block boundary on its own stream before it starts the next chunk.
-  One such history checkpoint can wait for the step to finish. If no image is free, the
-  stages drain at the checkpoint. For a checkpoint inside a chunk, the preceding chunks finish
-  first. The tapped chunk can then save its intermediate state in the pass.
+  The step publishes the checkpoints in order when the stages finish. If no image is free,
+  the stages drain at the checkpoint. A checkpoint inside the final chunk takes its
+  intermediate state in the pass and its hidden column when that chunk retires. Interior
+  checkpoints in earlier chunks still wait for the preceding chunks to finish.
 - **When a step ends.** The Engine asks after each chunk whether the step goes on
   (`overlapped_prefill_goes_on`). It does while its request is the only work, for up to 4 s. A
   waiting request that a free lane can take, or a cancellation, ends it at the next chunk.

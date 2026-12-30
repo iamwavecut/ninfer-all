@@ -1899,14 +1899,22 @@ void test_pipeline_taps() {
     std::array<PlannedTap, 2> taps{{{3100, TapPlacement::Flexible},
                                      {6200, TapPlacement::Exact}}};
     const auto step = pipeline_step(0, 9000, 2048, taps, true);
-    require(step.tokens == 6144 && step.save_after == 4096,
-            "save a history tap before the next head without crossing an exact tap");
+    require(step.tokens == 6144 && step.stream_copy && !step.last_chunk_taps,
+            "a history checkpoint does not cross an interior exact tap");
     require(pipeline_step(0, 9000, 2048, taps, false).tokens == 4096 &&
-                !pipeline_step(1, 9000, 2048, taps, true).save_after,
+                !pipeline_step(1, 9000, 2048, taps, true).stream_copy,
             "drain when a tail or a draft needs the checkpoint");
-    taps[1].position = 4097;
-    require(!pipeline_step(0, 9000, 2048, taps, true).save_after,
-            "an exact tap in the following chunk needs its own pass");
+    taps[1].position = 8990;
+    const auto last = pipeline_step(0, 9000, 2048, taps, true);
+    require(last.tokens == 9000 && last.last_chunk_taps &&
+                pipeline_history(taps, 2048, 9000, 2048) == 0 &&
+                pipeline_history(taps, 4096, 9000, 2048) == 1 &&
+                pipeline_history(taps, 8192, 9000, 2048) == 1,
+            "only the final head can own the late exact tap");
+    taps[1].placement = TapPlacement::Flexible;
+    require(pipeline_history(taps, 8192, 9000, 2048) == 2 &&
+                pipeline_history(taps, 6144, 9000, 2048) == 1,
+            "coalesce history hints and retain the final chunk's starting state");
     taps[0].placement = TapPlacement::Exact;
     require(pipeline_step(0, 9000, 2048, taps, true).tokens == 2048,
             "never turn an exact tap into a stream copy");
