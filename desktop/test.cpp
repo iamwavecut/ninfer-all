@@ -3158,6 +3158,53 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     require(badPort.starts_with(app.t("Проверьте число и допустимые пределы.")) &&
                                 badPort.ends_with("--port 1–65535"),
                             "Missing localized port limits");
+                    const auto previous   = app.formats;
+                    app.formats.groups    = {3};
+                    app.formats.separator = " ";
+                    const auto& tail      = app.catalog.options.at("prefill-tail");
+                    auto rejected         = dir / "wrong-value.ini";
+                    atomic_write(rejected, "api-key = test-only\nprefill-tail = 12\n");
+                    auto message = failure([&] { invalid.import(app.catalog, rejected); });
+                    require(message.find(tail.titles.at(app.language)) != string::npos &&
+                                message.find(tail.hint.at(app.language)) != string::npos &&
+                                message.find("128–16 777 216") != string::npos &&
+                                message.find(app.optionText(tail, "exact", app.formats)) !=
+                                    string::npos &&
+                                message.find(app.optionText(tail, "full", app.formats)) !=
+                                    string::npos &&
+                                message.find(" / exact / full") == string::npos,
+                            "Import help lost localized range or named modes");
+                    atomic_write(rejected, "max-context = 16384\nkv-capacity = 4096\n");
+                    message = failure([&] { invalid.import(app.catalog, rejected); });
+                    require(message.find("--kv-capacity 16 384–2 147 483 647") != string::npos &&
+                                message.find(app.t("Авто")) != string::npos &&
+                                invalid.values == Args{{"port", "70000"}},
+                            "Import used the open draft's limits or changed the destination");
+                    atomic_write(rejected, "vision = test-only\n");
+                    message = failure([&] { invalid.import(app.catalog, rejected); });
+                    require(message.find(app.t("Обработка изображений")) != string::npos &&
+                                message.find("--vision") != string::npos,
+                            "Switch error lost the setting name");
+                    rejected = dir / "wrong-value.json";
+                    atomic_write(rejected, R"({"expert-residency":"test-only"})");
+                    message               = failure([&] { invalid.import(app.catalog, rejected); });
+                    const auto& placement = app.catalog.options.at("expert-residency");
+                    for (auto value : {"host", "device", "disk"})
+                        require(message.find(app.optionText(placement, value, app.formats)) !=
+                                        string::npos &&
+                                    message.find(value) != string::npos,
+                                "Missing localized choices or file syntax");
+                    invalid.values    = {{"prefill-stall-budget-ms", "60001"}};
+                    message           = failure([&] { invalid.argv(app.catalog); });
+                    const auto& stall = app.catalog.options.at("prefill-stall-budget-ms");
+                    require(message.find("0–60 000") != string::npos &&
+                                message.find(app.optionText(stall, "round", app.formats)) !=
+                                    string::npos,
+                            "Untranslated stall interval");
+                    invalid.values = {{"port", "70000"}};
+                    require(failure([&] { invalid.argv(app.catalog); }).ends_with("--port 1–65535"),
+                            "Grouping changed the port syntax");
+                    app.formats = previous;
                     invalid.values.clear();
                     require(failure([&] { invalid.resolve(app.catalog); })
                                 .starts_with(app.t(
@@ -3237,6 +3284,58 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 esc.type    = SDL_EVENT_KEY_DOWN;
                 esc.key.key = SDLK_ESCAPE;
                 app.event(esc);
+                auto rejected = package / "invalid.ini";
+                atomic_write(rejected, "prefill-tail = 12\n");
+                failedPicker(2);
+                for (auto lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
+                    app.state.language = lang;
+                    app.theme();
+                    auto attempt = [&](std::vector<SDL_Keycode> keys) {
+                        try {
+                            enter(rejected);
+                        } catch (const OptionError& error) {
+                            require(SDL_AddEventWatch(dialogKeys, &keys), SDL_GetError());
+                            app.showError(error);
+                            SDL_RemoveEventWatch(dialogKeys, &keys);
+                            require(keys.empty(), "Missing value error dialog");
+                            return;
+                        }
+                        throw std::logic_error("Imported an invalid value");
+                    };
+                    attempt({SDLK_ESCAPE});
+                    require(app.sheet == App::Sheet::None, "Cancel opened a guide");
+                    attempt({SDLK_TAB, SDLK_RETURN});
+                    app.render(1020, 660);
+                    const auto& option = app.catalog.options.at("prefill-tail");
+                    require(app.sheet == App::Sheet::Reference && !app.referenceOriginal &&
+                                app.referenceKey == option.name &&
+                                app.referenceLines ==
+                                    wrapText(option.details.at(app.language), 684, 14, false),
+                            "Import error opened the wrong guide");
+                    for (auto mode : {"exact", "full"}) {
+                        const auto label =
+                            app.optionText(option, mode, app.formats) + " (" + mode + ")";
+                        require(std::any_of(app.scene.strings.begin(), app.scene.strings.end(),
+                                            [&](const auto& text) {
+                                                return text.find(label) != string::npos;
+                                            }),
+                                "Guide lost the name or file syntax of a mode");
+                    }
+                    if (app.state.language == "ru" || app.state.language == "ja") {
+                        app.render(1280, 864, &preview);
+                        require(
+                            preview.present(app.scene, 1, shots + "/value-help-" + lang + ".png"),
+                            "Cannot capture import help");
+                    }
+                    app.event(esc);
+                    require(!app.modal.empty() && app.manualPath == 2 &&
+                                app.field.text() == utf8(rejected) &&
+                                app.state.draft == initial.draft,
+                            "Import help lost input or changed the draft");
+                }
+                app.event(esc);
+                app.state.language = "ru";
+                app.theme();
                 failedPicker(8);
                 enter(ini);
                 require(app.state.draft.directory == package &&

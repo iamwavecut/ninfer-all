@@ -59,7 +59,9 @@ void decode(const Catalog& schema, const Strings& args, Accept accept) {
         const auto& opt = schema.options.at(key);
         checkInput(!neg || opt.kind == "switch", "Проверьте значение параметра.", "--no-" + key);
         string v = neg ? "off" : "on";
-        if (opt.kind != "switch" && opt.kind != "flag") {
+        if (opt.kind == "switch" || opt.kind == "flag") {
+            if (i + 1 < args.size() && !args[i + 1].starts_with("--")) throw OptionError(opt);
+        } else {
             checkInput(i + 1 < args.size(), "Укажите значение параметра.", "--" + key);
             v = args[++i];
             if (opt.kind == "START END") {

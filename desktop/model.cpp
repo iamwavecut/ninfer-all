@@ -889,7 +889,7 @@ Option::Numeric Option::numeric() const {
 namespace {
 using Bounds = std::pair<uint64_t, uint64_t>;
 
-std::optional<Bounds> range(const Profile& p, const Option& o, const ModelInfo* info) {
+NumericBounds range(const Profile& p, const Option& o, const ModelInfo* info) {
     constexpr uint64_t imax                       = 2147483647;
     static const std::map<string, Bounds> special = {{"port", {1, 65535}},
                                                      {"stats-port", {0, 65535}},
@@ -960,21 +960,16 @@ std::optional<Bounds> range(const Profile& p, const Option& o, const ModelInfo* 
 }
 
 void validate(const Profile& p, const Option& o, const string& val) {
-    auto subject = "--" + o.name;
-    checkInput(!val.empty() && val.find('\0') == string::npos, "Проверьте значение параметра.",
-               subject);
-    if (o.binary() || o.kind == "flag") {
-        checkInput(val == "on" || (val == "off" && o.kind != "flag"),
-                   "Проверьте значение параметра.", subject);
+    if (o.numeric() != Option::Numeric::Text) {
+        if (!p.validNumber(o, val)) throw OptionError(o, range(p, o, nullptr));
         return;
     }
-    if (o.numeric() != Option::Numeric::Text) {
-        checkInput(p.validNumber(o, val), "Проверьте число и допустимые пределы.",
-                   subject + " " + p.limits(o));
+    if (val.empty() || val.find('\0') != string::npos) throw OptionError(o);
+    if (o.binary() || o.kind == "flag") {
+        if (val != "on" && (val != "off" || o.kind == "flag")) throw OptionError(o);
     } else if (o.fixedChoices()) {
         const auto choices = split(o.kind, '|');
-        checkInput(std::find(choices.begin(), choices.end(), val) != choices.end(),
-                   "Проверьте значение параметра.", subject);
+        if (std::find(choices.begin(), choices.end(), val) == choices.end()) throw OptionError(o);
     }
 }
 } // namespace
@@ -1017,22 +1012,26 @@ string Profile::limits(const Option& o, const std::function<string(uint64_t)>& f
             if (info->accepts(o.name, v)) choices += (choices.empty() ? "" : "|") + v;
         return choices;
     }
-    auto show = [&](uint64_t n) {
-        return format && !o.identifier() ? format(n) : std::to_string(n);
-    };
+    return o.numericLimits(range(*this, o, info), info, format, choice);
+}
+
+string Option::numericLimits(NumericBounds bounds, const ModelInfo* info,
+                             const std::function<string(uint64_t)>& format,
+                             const std::function<string(const string&)>& choice) const {
+    auto show = [&](uint64_t n) { return format && !identifier() ? format(n) : std::to_string(n); };
     string result;
-    if (auto r = range(*this, o, info)) {
-        auto first = o.name == "progress-anchor-tokens"
+    if (auto r = bounds) {
+        auto first = name == "progress-anchor-tokens"
                          ? "0 / " + show(ninfer::kMinimumProgressAnchorTokens)
                          : show(r->first);
         result     = first + "–" + show(r->second);
     }
-    if (o.name == "temperature" || o.name == "post-thinking-temperature") result = "≥ 0";
-    if (o.name == "loop-halt-threshold") result = "0 ≤ x < 1";
-    if (o.name == "prefill-chunk") result += " · ×128";
-    if (o.kind.find('|') != string::npos)
-        for (auto& v : split(o.kind, '|'))
-            if (v != "N" && v != "F" && v != "X" && (!info || info->accepts(o.name, v))) {
+    if (name == "temperature" || name == "post-thinking-temperature") result = "≥ 0";
+    if (name == "loop-halt-threshold") result = "0 ≤ x < 1";
+    if (name == "prefill-chunk") result += " · ×128";
+    if (kind.find('|') != string::npos)
+        for (auto& v : split(kind, '|'))
+            if (v != "N" && v != "F" && v != "X" && (!info || info->accepts(name, v))) {
                 const auto label = choice ? choice(v) : v;
                 if (!label.empty()) result += (result.empty() ? "" : " / ") + label;
             }

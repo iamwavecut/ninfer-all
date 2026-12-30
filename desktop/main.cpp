@@ -505,6 +505,9 @@ int run(int argc, char** argv) {
             }
             app.scrollFrame();
             app.tick();
+        } catch (const OptionError& e) {
+            // The rejected option can be different from the one currently being edited.
+            app.showError(e);
         } catch (const ParserError& e) {
             if (app.prompt("NInfer-all", app.failureText(e),
                            {app.t("Закрыть"), app.t("Текст ошибки на английском")}) == 1)

@@ -126,7 +126,19 @@ string App::optionText(const Option& o, const string& value, const RegionalForma
     return result;
 }
 
-string App::optionLimits(const Option& o, const RegionalFormats& region, const Strings& buttons) {
+string App::optionMode(const Option& option, const string& value) const {
+    const auto entry = option.choiceTitles.find(value);
+    if (entry == option.choiceTitles.end()) return value;
+    const auto title = optionText(option, value, formats);
+    // Format names such as BF16 have the same spelling in every language.
+    if (title == value || std::all_of(entry->second.begin(), entry->second.end(),
+                                      [&](const auto& text) { return text == title; }))
+        return value;
+    return title + " (" + value + ")";
+}
+
+string App::optionLimits(const Option& o, const RegionalFormats& region, const Strings& buttons,
+                         bool syntax) {
     const auto& info = modelInfo();
     if (o.name == "lookup-draft-tokens" && info.qwen35()) return t("Недоступно");
     if (o.fixedChoices()) return {};
@@ -135,7 +147,7 @@ string App::optionLimits(const Option& o, const RegionalFormats& region, const S
         [&](const string& value) {
             // The editor already displays these modes as named buttons.
             if (std::find(buttons.begin(), buttons.end(), value) != buttons.end()) return string{};
-            return optionText(o, value, region);
+            return syntax ? optionMode(o, value) : optionText(o, value, region);
         });
     if (o.name == "max-context" && !info.ceiling(o.name, draftSettings())) {
         if (info.native)

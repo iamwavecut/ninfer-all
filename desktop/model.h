@@ -57,6 +57,9 @@ struct ParserError : std::invalid_argument {
 string readFile(const fs::path&);
 Strings split(const string&, char separator);
 
+struct ModelInfo;
+using NumericBounds = std::optional<std::pair<uint64_t, uint64_t>>;
+
 struct Option {
     string name, group, kind, base, help;
     Strings titles;
@@ -72,12 +75,24 @@ struct Option {
 
     enum class Numeric { Text, Integer, Real };
     Numeric numeric() const;
+    string numericLimits(NumericBounds bounds, const ModelInfo* info,
+                         const std::function<string(uint64_t)>& format,
+                         const std::function<string(const string&)>& choice) const;
 
     bool identifier() const { return name == "port" || name == "stats-port" || name == "device"; }
     bool repeat() const;
     bool equivalent(const string& a, const string& b) const;
 };
 
+// Keep the range from the rejected profile. The draft can have different
+// limits. Never keep the rejected value or the profile in the exception.
+struct OptionError : std::runtime_error {
+    string key;
+    NumericBounds bounds;
+
+    explicit OptionError(const Option& option, NumericBounds bounds = {})
+        : std::runtime_error("--" + option.name), key(option.name), bounds(bounds) {}
+};
 
 struct ModelLinks {
     string published, family;
@@ -140,7 +155,6 @@ struct Binding {
 enum class FileEdit { Add, Update, Remove, Up, Down };
 Strings vectorLayers(const string& text);
 
-struct ModelInfo;
 struct Configuration;
 
 struct ProfileChanges {

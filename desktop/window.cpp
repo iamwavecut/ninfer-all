@@ -569,7 +569,7 @@ App::ReferenceFacts App::referenceFacts() {
     facts.defaults.push_back("--" + key);
     if (referenceOriginal) append(facts.defaults, t("Оригинал на английском"));
     append(facts.defaults, t("По умолчанию") + "   " + optionText(option, base, formats));
-    if (numeric) append(facts.defaults, optionLimits(option, formats));
+    if (numeric) append(facts.defaults, optionLimits(option, formats, {}, true));
 
     // Only show typed scalars and known choices. Never echo paths, free text or credentials.
     auto source = [&](string label, const string& value) {

@@ -208,10 +208,15 @@ Use the arrow next to **Save profile** to save a copy, import an INI or
 JSON launch configuration, or export INI. A copy includes the current
 edits and leaves the original profile as it was on disk.
 
-If the launcher rejects an option, check the option names and limits in
-the message. For a configuration file error, check the file path. If the
-server parser reports an error, select **Original error message** to read
-its diagnostic in English. A JSON syntax error omits the input text.
+If the launcher rejects a value during import, your draft stays intact.
+The error message shows the option name, the limits for the imported
+settings and the translated modes with their file syntax. Select
+**Documentation** to open the guide for that option. The guide shows
+defaults and sources for your current draft.
+
+For a configuration file error, check the file path. If the server
+parser reports an error, select **Original error message** to read its
+diagnostic in English. A JSON syntax error omits the input text.
 
 ### Review changes
 
@@ -375,8 +380,9 @@ Select the flag below the parameter name to read about the setting without
 changing it. This also works for a switch or an unavailable setting.
 The first paragraph explains the setting in your interface language.
 Below the summary, check the server default and the available numeric
-range. A separate row shows values from the configuration file and the
-profile. For example, the default port is 8080. If the file sets 9001
+range. For settings that also accept named modes, each translated
+mode includes its spelling in a configuration file. A separate row shows
+values from the configuration file and the profile. For example, the default port is 8080. If the file sets 9001
 and the profile sets 9101, clients connect to port 9101. Reset the profile
 option to use 9001. **Pinned** identifies an explicit value that matches
 the value after a reset. For secrets, paths and free text, the row shows

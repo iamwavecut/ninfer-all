@@ -163,6 +163,31 @@ string App::failureText(const std::exception& error) const {
     auto input = [&](const auto& issue) {
         return t(issue.label) + (issue.subject.empty() ? "" : "   " + issue.subject);
     };
+    if (auto* issue = dynamic_cast<const OptionError*>(&error)) {
+        const auto& option = catalog.options.at(issue->key);
+        const bool numeric = option.numeric() != Option::Numeric::Text;
+        auto message =
+            t(numeric ? "Проверьте число и допустимые пределы." : "Проверьте значение параметра.");
+        message += "\n" + option.titles.at(language) + "\n" + option.hint.at(language) + "\n\n--" +
+                   option.name;
+        if (numeric) {
+            // List the modes separately so they do not get split from their file syntax.
+            auto limits = option.numericLimits(
+                issue->bounds, nullptr, [&](uint64_t n) { return number(n); },
+                [](const string&) { return string{}; });
+            if (!limits.empty()) message += " " + limits;
+        }
+        if (numeric || option.fixedChoices()) {
+            string choices;
+            for (const auto& value : split(option.kind, '|')) {
+                if (numeric && !option.choiceTitles.contains(value)) continue;
+                if (!choices.empty()) choices += " / ";
+                choices += optionMode(option, value);
+            }
+            if (!choices.empty()) message += "\n" + choices;
+        }
+        return message;
+    }
     if (auto* issue = dynamic_cast<const InputError*>(&error)) return input(*issue);
     if (auto* issue = dynamic_cast<const ParserError*>(&error)) return input(*issue);
     if (auto* issue = dynamic_cast<const ListenError*>(&error))
