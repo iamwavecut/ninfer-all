@@ -3562,5 +3562,68 @@
     "Parcela de trabalho da GPU ao carregar especialistas.",
     "加载专家时由显卡承担的工作比例。",
     "エキスパートの読み込み時に GPU が担当する割合です。"
+  ],
+  "Выбор профиля": [
+    "Choose a profile",
+    "Profil auswählen",
+    "Elegir perfil",
+    "Choisir un profil",
+    "Escolher perfil",
+    "选择配置",
+    "プロファイルを選択"
+  ],
+  "Поиск по профилю или модели": [
+    "Search profiles or models",
+    "Profil oder Modell suchen",
+    "Buscar perfil o modelo",
+    "Chercher un profil ou un modèle",
+    "Buscar perfil ou modelo",
+    "搜索配置或模型",
+    "プロファイルまたはモデルを検索"
+  ],
+  "Сохранить правки в текущем профиле?": [
+    "Save changes to the current profile?",
+    "Änderungen am aktuellen Profil speichern?",
+    "¿Guardar los cambios en el perfil actual?",
+    "Enregistrer les modifications du profil actuel ?",
+    "Salvar as alterações no perfil atual?",
+    "保存当前配置的更改吗？",
+    "現在のプロファイルの変更を保存しますか？"
+  ],
+  "Отбросить правки": [
+    "Discard changes",
+    "Verwerfen",
+    "Descartar cambios",
+    "Ignorer les modifications",
+    "Descartar alterações",
+    "放弃更改",
+    "変更を破棄"
+  ],
+  "Укажите имя профиля": [
+    "Enter a profile name",
+    "Profilnamen eingeben",
+    "Introduce un nombre de perfil",
+    "Saisissez un nom de profil",
+    "Digite o nome do perfil",
+    "输入配置名称",
+    "プロファイル名を入力してください"
+  ],
+  "Это имя уже занято": [
+    "Name already in use",
+    "Name bereits vergeben",
+    "El nombre ya existe",
+    "Ce nom est déjà utilisé",
+    "Nome já utilizado",
+    "名称已被使用",
+    "この名前は既に使われています"
+  ],
+  "Модель не выбрана": [
+    "No model selected",
+    "Kein Modell ausgewählt",
+    "Sin modelo seleccionado",
+    "Aucun modèle sélectionné",
+    "Nenhum modelo selecionado",
+    "未选择模型",
+    "モデル未選択"
   ]
 }

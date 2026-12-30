@@ -292,8 +292,12 @@ void App::chosen(int kind, const string& value) {
     }
     if (kind == 1) connect(path(value));
     if (kind == 2) {
-        if (!state.dirty() || confirm("NInfer-all", t("Отменить правки?"), t("Выбрать профиль")))
-            state.draft.import(catalog, path(value));
+        Profile imported;
+        imported.import(catalog, path(value));
+        auto choice = draftChoice();
+        if (choice == DraftChoice::Cancel) return;
+        if (choice == DraftChoice::Save) state.store(state.active);
+        state.draft = std::move(imported);
     }
     if (kind == 3) state.draft.export_to(catalog, path(value));
     if ((kind == 4 || kind == 5) && !modal.empty()) input = value;
@@ -465,7 +469,19 @@ void App::prompt(string title, string value, string label, Action apply, Strings
 
 void App::openSheet(Sheet next) {
     if (sheet == Sheet::None) pageScroll = scroll;
+    if (sheet == Sheet::Profiles) {
+        SDL_StopTextInput(window);
+        input.clear();
+        matches.clear();
+    }
     sheet = next;
+    if (sheet == Sheet::Profiles) {
+        input.clear();
+        editKey.clear();
+        selectAll = false;
+        filterProfiles();
+        SDL_StartTextInput(window);
+    }
     focus = pressed = -1;
     selectedVersion.clear();
     menuItems.clear();
@@ -690,6 +706,7 @@ void App::event(const SDL_Event& e) {
         dirty = true;
     };
     dirty = true;
+    const bool searching = sheet == Sheet::Profiles && modal.empty();
     if (e.type == fileEvent) {
         std::unique_ptr<char, decltype(&SDL_free)> picked(static_cast<char*>(e.user.data1),
                                                           SDL_free);
@@ -756,15 +773,18 @@ void App::event(const SDL_Event& e) {
 #endif
         scrollTo(destination - e.wheel.y * step);
         focus = -1;
-    } else if (e.type == SDL_EVENT_TEXT_INPUT && !modal.empty()) {
+    } else if (e.type == SDL_EVENT_TEXT_INPUT && (!modal.empty() || searching)) {
         if (selectAll) input.clear();
         selectAll = false;
         input += e.text.text;
+        if (searching) filterProfiles();
     } else if (e.type == SDL_EVENT_DROP_FILE && e.drop.data)
         chosen(0, e.drop.data);
     else if (e.type == SDL_EVENT_KEY_DOWN) {
         auto key = e.key.key;
         bool mod = e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI);
+        if (searching && (key == SDLK_RETURN || key == SDLK_KP_ENTER) && e.key.repeat) return;
+        if (searching && profileKey(key)) return;
         if (key == SDLK_ESCAPE) {
             if (!menuItems.empty()) {
                 menuItems.clear();
@@ -807,7 +827,7 @@ void App::event(const SDL_Event& e) {
                 selectAll = false;
             } else
                 invoke(focus < 0 && !modal.empty() ? int(targets.size()) - 1 : focus);
-        } else if (!modal.empty()) {
+        } else if (!modal.empty() || searching) {
             if (key == SDLK_BACKSPACE || key == SDLK_DELETE) {
                 if (selectAll)
                     input.clear();
@@ -817,6 +837,7 @@ void App::event(const SDL_Event& e) {
                     input.resize(i);
                 }
                 selectAll = false;
+                if (searching) filterProfiles();
             } else if (mod && key == SDLK_A)
                 selectAll = true;
             else if (mod && key == SDLK_C && !secret(editKey))
@@ -827,6 +848,7 @@ void App::event(const SDL_Event& e) {
                     if (selectAll) input.clear();
                     input += v;
                     SDL_free(v);
+                    if (searching) filterProfiles();
                 }
                 selectAll = false;
             }

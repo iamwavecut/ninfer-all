@@ -465,8 +465,7 @@ State::State(fs::path folder) : root(std::move(folder)) {
         auto& profile = profiles[name];
         p.at("model").get_to(profile.model);
         p.at("args").get_to(profile.values);
-        profile.values.erase("api-key");
-        profile.values.erase("admin-token");
+        profile = profile.saved();
     }
     theme        = doc.value("theme", "system");
     language     = doc.value("language", "system");
@@ -490,10 +489,7 @@ void State::save() const {
     if (!replacement.is_null()) data["replacement"] = replacement;
     data["neutral"]       = neutral;
     for (auto& [name, p] : profiles) {
-        auto args = p.values;
-        args.erase("api-key");
-        args.erase("admin-token");
-        data["profiles"][name] = {{"model", p.model}, {"args", args}};
+        data["profiles"][name] = {{"model", p.model}, {"args", p.saved().values}};
     }
     atomic_write(root / "settings.json", data.dump(2));
 }
@@ -581,12 +577,27 @@ void State::organize(const Catalog& catalog, const Args& sources) {
         if (fs::equivalent(path(from), path(to))) fs::remove(path(from));
 }
 
+Profile Profile::saved() const {
+    auto copy = *this;
+    std::erase_if(copy.values, [](const auto& entry) { return secret(entry.first); });
+    return copy;
+}
+
+// Commit the previous profile and the new active selection in one settings write.
+// A failed write must leave the unsaved draft and the active name together.
+void State::activate(const string& name, bool savePrevious, bool create) {
+    State next = *this;
+    if (savePrevious) next.profiles.at(active) = draft.saved();
+    if (create) require(next.profiles.try_emplace(name).second, "Profile name already in use");
+    next.load(name);
+    next.save();
+    *this = std::move(next);
+}
+
 void State::store(const string& name) {
     require(name.find_first_not_of(" \t") != string::npos, "Enter a profile name");
     State next          = *this;
-    next.profiles[name] = draft;
-    next.profiles[name].values.erase("api-key");
-    next.profiles[name].values.erase("admin-token");
+    next.profiles[name] = draft.saved();
     next.active = name;
     next.save();
     *this = std::move(next);

@@ -120,20 +120,22 @@ int fixture(const Strings& args) {
 
 #ifdef __linux__
 // Drive the real child window without depending on a particular window manager.
+bool dialogKeys(void* data, SDL_Event* e) {
+    if (e->type != SDL_EVENT_WINDOW_SHOWN) return true;
+    auto& script = *static_cast<std::vector<SDL_Keycode>*>(data);
+    for (auto k : script) {
+        SDL_Event input{};
+        input.type         = SDL_EVENT_KEY_DOWN;
+        input.key.windowID = e->window.windowID;
+        input.key.key      = k;
+        SDL_PeepEvents(&input, 1, SDL_ADDEVENT, 0, 0);
+    }
+    script.clear();
+    return true;
+}
+
 void exercisePrompts(App& app) {
-    auto keys = [](void* data, SDL_Event* e) -> bool {
-        if (e->type != SDL_EVENT_WINDOW_SHOWN) return true;
-        auto& script = *static_cast<std::vector<SDL_Keycode>*>(data);
-        for (auto k : script) {
-            SDL_Event input{};
-            input.type         = SDL_EVENT_KEY_DOWN;
-            input.key.windowID = e->window.windowID;
-            input.key.key      = k;
-            SDL_PeepEvents(&input, 1, SDL_ADDEVENT, 0, 0);
-        }
-        script.clear();
-        return true;
-    };
+    auto keys = dialogKeys;
     SDL_Event file{};
     file.type      = app.fileEvent;
     file.user.code = 42;
@@ -765,6 +767,29 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     require(!loaded.draft.values.contains("api-key") &&
                 !loaded.draft.values.contains("admin-token"),
             "Persisted credentials");
+    {
+        const auto folder = dir / "profile changes";
+        State prefs(folder);
+        prefs.draft = p;
+        prefs.store("Serving");
+        prefs.draft.values["port"] = "9090";
+        fs::create_directory(folder / "settings.json.tmp");
+        rejects([&] { prefs.activate("New", true, true); });
+        require(prefs.active == "Serving" && prefs.dirty() && !prefs.profiles.contains("New") &&
+                    State(folder).draft.values.at("port") == "65535",
+                "Failed write lost the active draft or changed the saved profile");
+        fs::remove(folder / "settings.json.tmp");
+        prefs.activate("New", true, true);
+        State reopened(folder);
+        require(reopened.active == "New" && reopened.draft == Profile{} &&
+                    reopened.profiles.at("Serving").values.at("port") == "9090" &&
+                    !reopened.profiles.at("Serving").values.contains("api-key") &&
+                    !reopened.profiles.at("Serving").values.contains("admin-token"),
+                "Profile switch did not commit both selections without credentials");
+        reopened.draft.values["port"] = "8888";
+        reopened.activate("Serving", false, false);
+        require(State(folder).profiles.at("New") == Profile{}, "Discarded draft was saved");
+    }
     auto ini = dir / "config.ini";
     p.export_to(catalog, ini);
     Profile imported;
@@ -1161,6 +1186,101 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 return std::any_of(app.targets.begin(), app.targets.end(),
                                    [&](auto& t) { return t.id == id; });
             };
+            {
+                const auto initial     = app.state;
+                const auto instance    = app.server.instance();
+                const auto launch      = app.server.launch;
+                const auto runningName = app.server.name;
+                auto type              = [&](const char* text) {
+                    SDL_Event input{};
+                    input.type      = SDL_EVENT_TEXT_INPUT;
+                    input.text.text = text;
+                    app.event(input);
+                    app.render(1280, 864);
+                };
+                app.state.draft.model = "Qwen3.8-27B.ninfer";
+                app.state.store("Рабочий");
+                app.state.profiles.clear();
+                app.state.profiles["Рабочий"]            = app.state.draft.saved();
+                app.state.profiles["Для кода"].model     = "Qwen4-35B-A3B.ninfer";
+                app.state.profiles["Эксперименты"].model = "Gemma 4 26B.ninfer";
+                app.render(1280, 864);
+                click("choose-profile");
+                shot("profile-picker");
+                type("КОДА");
+                require(app.matches.size() == 1 && app.matches.front().key == "Для кода",
+                        "Profile name lookup");
+                key(SDLK_ESCAPE);
+                require(app.matches.size() == 3 && app.sheet == App::Sheet::Profiles,
+                        "Escape did not clear the profile search");
+                key(SDLK_ESCAPE);
+                require(app.sheet == App::Sheet::None, "Escape did not close the profile search");
+                for (int i = 0; i < 97; ++i)
+                    app.state.profiles["Local " + std::to_string(i)].model = "draft.ninfer";
+                click("choose-profile");
+                app.render(1020, 660);
+                require(app.matches.size() == 100 && app.max_scroll > 0, "Large profile list");
+                key(SDLK_END);
+                require(app.destination == app.max_scroll, "Cannot reach the last profile");
+                app.scroll = app.destination;
+                shot("profile-list");
+                type("No results");
+                key(SDLK_RETURN);
+                require(app.sheet == App::Sheet::Profiles && app.matches.empty(),
+                        "Empty match selected");
+                key(SDLK_ESCAPE);
+                type("35b");
+                shot("profile-search");
+                key(SDLK_RETURN);
+                require(app.state.active == "Для кода" && State(dir).active == "Для кода",
+                        "Select the first matching model");
+                click("choose-profile");
+                type("Рабоч");
+                click("profile-Рабочий");
+                require(app.state.active == "Рабочий", "Mouse selection");
+                click("save-menu");
+                key(SDLK_DOWN);
+                key(SDLK_RETURN);
+                type("Сравнение");
+                key(SDLK_RETURN);
+                require(app.state.active == "Сравнение" &&
+                            app.state.draft == app.state.profiles.at("Рабочий"),
+                        "Copy profile");
+                app.state.draft.values["port"] = "9013";
+#ifdef __linux__
+                auto answer = [&](std::vector<SDL_Keycode> script) {
+                    require(SDL_AddEventWatch(dialogKeys, &script), SDL_GetError());
+                    key(SDLK_RETURN);
+                    SDL_RemoveEventWatch(dialogKeys, &script);
+                    require(script.empty(), "Missing draft prompt");
+                };
+                click("choose-profile");
+                type("Gemma");
+                answer({SDLK_ESCAPE});
+                require(app.state.active == "Сравнение" && app.state.dirty() &&
+                            app.sheet == App::Sheet::Profiles,
+                        "Cancel lost edits");
+                answer({SDLK_RIGHT, SDLK_RETURN});
+                require(State(dir).profiles.at("Сравнение").values.at("port") == "9013" &&
+                            app.state.active == "Эксперименты",
+                        "Save before switching");
+                app.state.draft.values["port"] = "9015";
+                click("choose-profile");
+                click("new-profile");
+                type("Чистый");
+                answer({SDLK_LEFT, SDLK_RETURN});
+                require(app.state.active == "Чистый" && app.state.draft == Profile{} &&
+                            !State(dir).profiles.at("Эксперименты").values.contains("port"),
+                        "Discard before creating empty profile");
+#endif
+                require(app.server.instance() == instance && app.server.name == runningName &&
+                            app.server.launch == launch,
+                        "Profile edits changed the running server");
+                app.state = initial;
+                app.state.save();
+                app.nav(0);
+                app.render(1280, 864);
+            }
             app.state.draft.values["port"] = "9999";
             click("api-addresses");
             shot("clients-running");
