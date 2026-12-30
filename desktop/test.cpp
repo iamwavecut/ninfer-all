@@ -990,11 +990,11 @@ void exerciseLauncher(const fs::path& dir) {
                 "Interrupted trial lost the settings snapshot");
         restored = false;
         require(!updates.dispatch({}, restored) && !restored, "Repeated failed trial");
-        atomic_write(folder / "trial.json", record.dump());
+        atomic_write(folder / "recovery.json", record.dump());
         atomic_write(file, "{");
         atomic_write(root / "settings.json", "interrupted");
         require(!updates.dispatch({}, restored) && restored &&
-                    State(root).draft.model == "snapshot" && !fs::exists(folder / "trial.json"),
+                    State(root).draft.model == "snapshot" && !fs::exists(folder / "recovery.json"),
                 "Interrupted trial with a damaged selection lost settings");
         for (auto damaged : {"", R"({"next":{}})"}) {
             atomic_write(file, damaged);
@@ -1003,6 +1003,38 @@ void exerciseLauncher(const fs::path& dir) {
                         State(root).draft.model == "snapshot",
                     "Broken selection prevented startup");
         }
+        updates.start(launcherRelease(root, target));
+        awaitUpdate(updates);
+        require(!updates.failure, "Cannot stage confirmed update");
+        record          = Json::parse(std::ifstream(file));
+        record["trial"] = nullptr;
+        atomic_write(file, record.dump());
+        DesktopBuild installed{updateVersion, target, testIssuer};
+        require(!LauncherUpdates(root, installed).opened(updateVersion),
+                "First launch reported an unexpected rollback");
+        require(Json::parse(std::ifstream(folder / "recovery.json")) ==
+                    Json{{"current", record.at("next")}},
+                "Recovery kept trial state after acceptance");
+        for (auto damaged : {false, true}) {
+            if (damaged)
+                atomic_write(file, "{");
+            else
+                fs::remove(file);
+            require(!LauncherUpdates(root, installed).opened(updateVersion) && fs::exists(binary),
+                    "Lost the confirmed desktop selection");
+        }
+        atomic_write(file, "{");
+        atomic_write(folder / "recovery.json", "");
+        restored = false;
+        require(!updates.dispatch({}, restored) && restored && fs::exists(binary),
+                "Unreadable records removed the installed desktop");
+        restored = false;
+        require(!updates.dispatch({}, restored) && !restored && fs::exists(binary),
+                "Reopening removed an unrecognized desktop");
+        updates.start(launcherRelease(root, target));
+        awaitUpdate(updates);
+        require(!updates.failure && updates.queued() == updateVersion && fs::exists(binary),
+                "Cannot reinstall a desktop with unreadable records");
     }
 }
 
