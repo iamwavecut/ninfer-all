@@ -1549,6 +1549,32 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 rejects([&] { enter(path("relative")); });
                 require(app.state.server == initial.server && !app.modal.empty(),
                         "Invalid folder changed the server");
+                auto empty = dir / "empty-install";
+                fs::create_directories(empty);
+                for (auto lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
+                    app.state.language = lang;
+                    app.theme();
+                    string reason;
+                    try {
+                        enter(empty);
+                    } catch (const std::exception& e) { reason = app.failureText(e); }
+                    require(reason.find("ninfer-serve") != string::npos &&
+                                reason.find("not found") == string::npos &&
+                                reason == app.t("Выберите папку с файлом ninfer-serve.") &&
+                                app.state.server == initial.server && !app.modal.empty(),
+                            "Invalid installation lost the path or the localized explanation");
+                }
+                app.state.language = initial.language;
+                app.theme();
+                atomic_write(executable(empty), "not executable");
+                string denied;
+                try {
+                    enter(empty);
+                } catch (const std::exception& e) { denied = app.failureText(e); }
+                require(denied.find("ninfer-serve") != string::npos &&
+                            denied != app.t("Выберите папку с файлом ninfer-serve.") &&
+                            app.state.server == initial.server && !app.modal.empty(),
+                        "Cannot distinguish a missing server from a failed version check");
                 enter(package);
                 require(app.modal.empty() && State(dir).server == package &&
                             app.version == check_server(package),

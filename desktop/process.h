@@ -31,7 +31,9 @@ struct TransferError : std::runtime_error {
         LocalFile,
         Metadata,
         Cache,
-        Listener
+        Listener,
+        MissingServer,
+        ServerVersion
     };
 
     uint32_t code;

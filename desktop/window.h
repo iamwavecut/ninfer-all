@@ -264,7 +264,7 @@ struct App {
     void useMetadata(Metadata data, bool startup = false);
     Json release, desktopRelease;
     std::vector<MetadataIssue> metadataIssues;
-    string failureText(const TransferError& error) const;
+    string failureText(const std::exception& error) const;
     string checkDetails() const;
     void transferNotice(string title, string detail, string action, Action click,
                         bool primary = false);

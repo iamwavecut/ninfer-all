@@ -89,7 +89,7 @@ App::App(SDL_Window* win, fs::path folder, const string& languageOverride)
     if (!state.server.empty()) {
         try {
             version = check_server(state.server);
-        } catch (const std::exception& e) { toast(e.what()); }
+        } catch (const std::exception& e) { toast(failureText(e)); }
     }
     if (state.hidden && tray) SDL_HideWindow(window);
 }
