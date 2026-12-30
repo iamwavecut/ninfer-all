@@ -988,7 +988,7 @@ struct SequenceCore<Instance>::Impl {
     void persist() noexcept {
         if (failed) { return; }
         persist_context_cache(store, cache_file, cache_identity, cache_save, diagnostics, [&] {
-            for (std::uint32_t s = 0; s < slots.size(); ++s) { retire(s); }
+            retire_in_use_order(slots, [&](std::uint32_t s) { retire(s); });
         });
     }
 
