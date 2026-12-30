@@ -317,6 +317,27 @@ Pirate Face, open it in your browser and select the downloaded file on disk. Onl
 contact the mirror or search service. The launcher checks the file size and
 SHA-256 before installation. It keeps your original local file.
 
+### Resume a download
+
+Select **Cancel download** to stop a transfer. To continue after cancellation,
+a failed connection or an exit, select the same download in the same folder.
+For a model, use the same launcher data directory. Select a local source file
+again if the launcher asks for it.
+
+The launcher keeps network downloads in `.ninfer-<sha256>.part` files.
+It stores these files next to the server folder or in the top-level model
+folder. It keeps completed volumes until it assembles the server archive.
+For a model with components, it keeps each download until the full set
+passes verification. These files use disk space. To discard them, close
+the launcher and remove only the unwanted `.part` files.
+
+The progress bar includes saved bytes when the source accepts a request for
+the remaining data. If the source rejects the range, the launcher requests
+the full file. It checks the size and SHA-256 before installation. If the
+checksum fails, it removes the damaged download. A prepared update has
+separate temporary files. If you discard that update, you may need to download
+the files again.
+
 ## Model components
 
 ### Choose files for a profile

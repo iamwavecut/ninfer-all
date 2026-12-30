@@ -280,16 +280,36 @@ void file_io(unsigned op, const fs::path& file, const string& target) {
     io(op, utf8(file), target, collect, nullptr);
 }
 
-void download(const string& url, const fs::path& dest, const string& hash, uint64_t size,
-              Job& progress) {
+static fs::path partialFile(const fs::path& folder, const string& hash) {
     require(hash.size() == 64 && hash.find_first_not_of("0123456789abcdef") == string::npos,
             "Invalid digest");
-    const auto temp = dest.parent_path().parent_path() / (".ninfer-" + hash + ".part");
+    return folder / (".ninfer-" + hash + ".part");
+}
+
+static uint64_t downloaded(const fs::path& folder, const string& hash, uint64_t size) {
+    const auto temp = partialFile(folder, hash);
     require(!fs::is_symlink(temp), "Invalid partial file");
     auto prior = fs::exists(temp) ? fs::file_size(temp) : 0;
-    if (prior > size) prior = 0;
+    return prior <= size ? prior : 0;
+}
+
+void reserveArchive(uint64_t& available, const fs::path& folder, const string& hash,
+                    uint64_t size) {
+    // Reserve room for assembly and extraction. Existing bytes already occupy disk space.
+    const auto missing = size - downloaded(folder, hash, size);
+    if (missing > available || (available - missing) / 2 < size)
+        throw TransferError(TransferError::Space, "Insufficient disk space");
+    available -= missing + 2 * size;
+}
+
+fs::path downloadCached(const string& url, const fs::path& folder, const string& hash,
+                        uint64_t size, Job& progress) {
+    if (progress.cancel) throw std::runtime_error("Cancelled");
+    auto prior      = downloaded(folder, hash, size);
+    const auto temp = partialFile(folder, hash);
     if (prior < size) {
-        if (fs::space(dest.parent_path()).available < size - prior)
+        if (url.empty()) throw TransferError(TransferError::Size, "Incomplete cached file");
+        if (fs::space(folder).available < size - prior)
             throw TransferError(TransferError::Space, "Insufficient disk space");
 
         struct Output {
@@ -297,11 +317,12 @@ void download(const string& url, const fs::path& dest, const string& hash, uint6
             Job& progress;
             const fs::path& file;
             uint64_t remaining;
-            bool append, tooLarge = false;
+            uint64_t offset;
+            bool tooLarge = false;
         };
 
         auto receive = [&](uint64_t offset) {
-            Output out{{}, progress, temp, size - offset, offset > 0};
+            Output out{{}, progress, temp, size - offset, offset};
             auto write = [](void* user, const uint8_t* bytes, size_t count) {
                 auto& sink = *static_cast<Output*>(user);
                 if (sink.progress.cancel) return false;
@@ -314,12 +335,14 @@ void download(const string& url, const fs::path& dest, const string& hash, uint6
                     if (!sink.stream.is_open())
                         sink.stream.open(sink.file,
                                          std::ios::binary |
-                                             (sink.append ? std::ios::app : std::ios::trunc));
+                                             (sink.offset ? std::ios::app : std::ios::trunc));
                     sink.stream.write(reinterpret_cast<const char*>(bytes), count);
                 } catch (...) { return false; }
                 if (!sink.stream) return false;
                 sink.remaining -= count;
-                sink.progress.bytes += count;
+                // Credit the saved prefix only once, after the source accepted Range.
+                sink.progress.bytes += count + sink.offset;
+                sink.offset = 0;
                 return true;
             };
             try {
@@ -336,20 +359,35 @@ void download(const string& url, const fs::path& dest, const string& hash, uint6
             receive(prior);
         } catch (const TransferError& e) {
             if (!prior || e.code != TransferError::Range || progress.cancel) throw;
-            prior = 0;
             receive(0);
         }
+    } else {
+        progress.bytes += prior;
     }
-    progress.bytes += prior;
     if (fs::file_size(temp) != size) throw TransferError(TransferError::Size, "Incomplete file");
     try {
         file_io(1, temp, hash);
-    } catch (...) {
-        fs::remove(temp);
+    } catch (const TransferError& e) {
+        if (e.code == TransferError::Checksum) fs::remove(temp);
         throw;
     }
     if (progress.cancel) throw std::runtime_error("Cancelled");
-    fs::rename(temp, dest);
+    return temp;
+}
+
+void download(const string& url, const fs::path& dest, const string& hash, uint64_t size,
+              Job& progress) {
+    auto cached = downloadCached(url, dest.parent_path().parent_path(), hash, size, progress);
+    progress.archives.push_back(cached);
+    std::error_code ec;
+    fs::create_hard_link(cached, dest, ec);
+    if (ec) fs::copy_file(cached, dest);
+}
+
+void Job::acceptArchives() {
+    std::error_code ec;
+    for (const auto& file : archives) fs::remove(file, ec);
+    archives.clear();
 }
 
 string check_server(const fs::path& folder) {

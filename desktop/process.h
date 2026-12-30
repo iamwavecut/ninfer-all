@@ -89,9 +89,17 @@ struct Job {
     fs::path staging;
     std::atomic<uint64_t> bytes = 0, total = 0;
     std::atomic<bool> cancel = false;
+    // Keep resume data until the UI accepts the worker's result.
+    std::vector<fs::path> archives;
+    void acceptArchives();
 };
 
 void file_io(unsigned operation, const fs::path& input, const string& target);
+// Completed members stay alongside partial downloads until the set is ready.
+void reserveArchive(uint64_t& available, const fs::path& folder, const string& hash, uint64_t size);
+fs::path downloadCached(const string& url, const fs::path& folder, const string& hash,
+                        uint64_t size, Job& progress);
+fs::path fetchServerArchive(const Json& release, const fs::path& stage, Job& job);
 void download(const string& url, const fs::path& dest, const string& hash, uint64_t size,
               Job& progress);
 string check_server(const fs::path& folder);

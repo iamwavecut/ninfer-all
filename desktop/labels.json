@@ -2069,6 +2069,15 @@
     "退出时将删除暂存的文件。",
     "終了時に一時ファイルを削除します。"
   ],
+  "Чтобы продолжить, выберите ту же загрузку. Скачанные данные сохранятся после выхода.": [
+    "Select the same download to resume. Downloaded data stays on disk when you quit.",
+    "Wählen Sie denselben Download, um ihn fortzusetzen. Die Daten bleiben nach dem Beenden gespeichert.",
+    "Selecciona la misma descarga para reanudarla. Los datos descargados se conservan al salir.",
+    "Sélectionnez le même téléchargement pour le reprendre. Les données téléchargées sont conservées à la fermeture.",
+    "Escolha o mesmo download para continuar. Os dados baixados ficam salvos ao sair.",
+    "重新选择同一下载即可继续。退出后会保留已下载的数据。",
+    "同じダウンロードを選ぶと再開できます。終了後もダウンロード済みのデータは残ります。"
+  ],
   "Отменить обновление": [
     "Discard update",
     "Update verwerfen",

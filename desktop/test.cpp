@@ -260,6 +260,9 @@ int fixture(const Strings& args) {
     server.Get("/file", [](const httplib::Request&, httplib::Response& out) {
         out.set_content("abc", "application/octet-stream");
     });
+    server.Get("/tail", [](const httplib::Request&, httplib::Response& out) {
+        out.set_content("def", "application/octet-stream");
+    });
     server.Get("/whole", [](const httplib::Request& req, httplib::Response& out) {
         if (req.has_header("Range"))
             out.status = 416;
@@ -1088,11 +1091,15 @@ void exerciseLauncher(const fs::path& dir) {
                     updates.queued().empty(),
                 "Changed signature accepted");
         updates.start(launcherRelease(root, target));
+        auto deadline = SDL_GetTicks() + 5000;
+        while (!fs::exists(updates.job.staging / "app") && SDL_GetTicks() < deadline) SDL_Delay(1);
+        require(fs::exists(updates.job.staging / "app"), "Launcher did not finish its download");
         updates.cancel();
         awaitUpdate(updates);
         require(!updates.failure && updates.queued().empty() && !updates.automatic(release),
                 "Cancelled desktop download restarted");
-        updates.start(launcherRelease(root, target));
+        // Both downloads must still be present. The original URLs are unreachable.
+        updates.start(release);
         awaitUpdate(updates);
         require(!updates.failure && updates.queued() == updateVersion &&
                     LauncherUpdates(root, build).queued() == updateVersion,
@@ -1221,6 +1228,125 @@ void exerciseText() {
     field.reset();
     press(SDLK_Z, SDL_KMOD_CTRL);
     require(field.text().empty(), "History survived opening a different field");
+}
+
+void exerciseDownloads(const fs::path& dir, const string& base) {
+    auto root  = dir / "volumes";
+    auto stage = root / ".ninfer-stage-parts";
+    fs::create_directories(stage);
+#ifdef _WIN32
+    const string file = "ninfer-windows-x64-cuda12.9-13.4-0123456789ab.7z";
+#else
+    const string file = "ninfer-linux-x64-cuda12.9-13.4-0123456789ab.tar.zst";
+#endif
+    const auto a = digestText("abc"), b = digestText("def");
+    const auto first  = root / (".ninfer-" + a + ".part"),
+               second = root / (".ninfer-" + b + ".part");
+    auto volume       = [&](string suffix, string hash, string url) {
+        return Json{{"name", file + suffix},
+                    {"size", uint64_t(3)},
+                    {"digest", "sha256:" + hash},
+                    {"browser_download_url", base + url}};
+    };
+    auto release = Json{
+        {"assets", Json::array({volume(".002", b, "/interrupted"), volume(".001", a, "/file")})}};
+    Job failed;
+    expectFailure(503, [&] { fetchServerArchive(release, stage, failed); });
+    fs::remove_all(stage);
+    file_io(1, first, a);
+    require(failed.total == 6 && failed.bytes == 3 && !fs::exists(second),
+            "Lost completed first volume");
+    fs::create_directories(stage);
+    release["assets"] = Json::array({volume(".002", b, "/tail"), volume(".001", a, "/missing")});
+    atomic_write(second, "d");
+    uint64_t available = 14;
+    reserveArchive(available, root, a, 3);
+    reserveArchive(available, root, b, 3);
+    require(!available, "Counted saved bytes twice");
+    Job resumed;
+    auto archive = fetchServerArchive(release, stage, resumed);
+    file_io(1, archive, digestText("abcdef"));
+    fs::remove_all(stage);
+    file_io(1, first, a);
+    file_io(1, second, b);
+    fs::create_directories(stage);
+    release["assets"][0]["browser_download_url"] = base + "/missing";
+    Job reopened;
+    file_io(1, fetchServerArchive(release, stage, reopened), digestText("abcdef"));
+    reopened.acceptArchives();
+    require(archive == stage / file && resumed.total == 6 && resumed.bytes == 6 &&
+                !fs::exists(first) && !fs::exists(second),
+            "Resumed archive mismatch");
+    fs::remove(archive);
+    atomic_write(first, "bad");
+    Job damaged;
+    expectFailure(TransferError::Checksum, [&] { fetchServerArchive(release, stage, damaged); });
+    require(!fs::exists(archive) && !fs::exists(first), "Accepted corrupt cached volume");
+    release["assets"][1]["size"] = UINT64_MAX;
+    Job full;
+    expectFailure(TransferError::Space, [&] { fetchServerArchive(release, stage, full); });
+    Job shortFile;
+    auto hash = digestText("abcd");
+    expectFailure(TransferError::Size,
+                  [&] { download(base + "/file", stage / "short", hash, 4, shortFile); });
+    file_io(1, root / (".ninfer-" + hash + ".part"), a);
+    require(!fs::exists(stage / "short"), "Activated truncated download");
+    Job single;
+    release["assets"] = Json::array({volume("", a, "/file")});
+    file_io(1, fetchServerArchive(release, stage, single), a);
+    require(single.bytes == 3 && single.total == 3, "Single archive mismatch");
+    fs::remove_all(stage);
+    file_io(1, first, a);
+    fs::create_directories(stage);
+    release["assets"][0]["browser_download_url"] = base + "/missing";
+    Job retry;
+    file_io(1, fetchServerArchive(release, stage, retry), a);
+    retry.acceptArchives();
+    require(!fs::exists(first), "Kept accepted server download");
+
+    // Send half of a resumed file, observe progress before EOF, then cancel.
+    constexpr size_t block = 64 * 1024;
+    const string content(4 * block, 'x');
+    hash               = digestText(content);
+    const auto pending = root / (".ninfer-" + hash + ".part");
+    atomic_write(pending, content.substr(0, block));
+    Job transfer;
+    httplib::Server receiver;
+    int port = receiver.bind_to_any_port("127.0.0.1");
+    require(port > 0, "Cannot start download fixture");
+    const auto url = "http://127.0.0.1:" + std::to_string(port) + "/data";
+    receiver.Get("/data", [&](auto&, httplib::Response& out) {
+        out.set_content_provider(content.size(), "application/octet-stream",
+                                 [&](size_t offset, size_t length, httplib::DataSink& sink) {
+                                     if (offset != block)
+                                         return sink.write(content.data() + offset, length);
+                                     if (!sink.write(content.data() + offset, block)) return false;
+                                     auto until = SDL_GetTicks() + 5000;
+                                     while (transfer.bytes < 2 * block && SDL_GetTicks() < until)
+                                         SDL_Delay(2);
+                                     transfer.cancel = true;
+                                     return true;
+                                 });
+    });
+    std::thread listener([&] { receiver.listen_after_bind(); });
+    try {
+        rejects([&] { download(url, stage / "data", hash, content.size(), transfer); });
+        require(transfer.cancel && transfer.bytes == 2 * block &&
+                    fs::file_size(pending) == 2 * block && !fs::exists(stage / "data"),
+                "Wrong in-flight progress or cancelled prefix");
+        Job next;
+        download(url, stage / "data", hash, content.size(), next);
+        next.acceptArchives();
+        require(next.bytes == content.size() && !fs::exists(pending),
+                "Wrong progress after cancellation");
+        file_io(1, stage / "data", hash);
+    } catch (...) {
+        receiver.stop();
+        listener.join();
+        throw;
+    }
+    receiver.stop();
+    listener.join();
 }
 
 void exercise(const fs::path& dir, const fs::path& self, const string& shots,
@@ -2049,8 +2175,10 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             fs::create_directory(stage);
             Job job;
             download(endpoint(p.values) + "/file", stage / "out", digest, 3, job);
+            job.acceptArchives();
             require(job.bytes == 3 && fs::file_size(stage / "out") == 3, "Resume download");
             const auto base    = endpoint(p.values);
+            exerciseDownloads(dir, base);
             const auto partial = dir / (".ninfer-" + digest + ".part");
             atomic_write(partial, "x");
             Job restart;
@@ -3429,6 +3557,20 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 app.nextCheck   = SDL_GetTicks() + 86400000;
                 shot("updates");
                 {
+                    std::promise<fs::path> result;
+                    app.job.staging.clear();
+                    app.task       = result.get_future();
+                    app.status     = modelTitle(app.catalog.item("qwen38-27b-iq3_s"));
+                    app.job.total  = uint64_t(15) << 30;
+                    app.job.bytes  = uint64_t(9) << 30;
+                    app.job.cancel = false;
+                    shot("resume");
+                    result.set_value({});
+                    click("Отменить загрузку");
+                    require(app.job.cancel, "Download not cancelled");
+                    app.tick();
+                }
+                {
                     const auto draft   = app.state.draft;
                     auto release       = launcherRelease(dir, "linux-x64");
                     app.desktopRelease = release;
@@ -3532,7 +3674,93 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 require(!app.retry && installed && fs::exists(source) &&
                             fs::exists(root / app.catalog.file(localRow)),
                         "Valid local file not installed");
+                // The checkpoint must survive a failed drafter and a cancelled retry.
+                auto checkpoint      = app.catalog.item("qwen38-27b-iq3_s");
+                auto drafter         = app.catalog.item("qwen38-27b-dspine");
+                const auto mainFile  = root / app.catalog.file(checkpoint);
+                const auto draftFile = root / app.catalog.file(drafter);
+                fs::remove(mainFile);
+                fs::remove(draftFile);
+                checkpoint[5] = drafter[5] = 3;
+                checkpoint[6]              = digestText("abc");
+                drafter[6]                 = digestText("def");
+                auto mainCache             = root / (".ninfer-" + digestText("abc") + ".part");
+                auto draftCache            = root / (".ninfer-" + digestText("def") + ".part");
+                auto pair                  = Json::array({checkpoint, drafter});
+                auto begin = [&] { app.retrieve({pair, [&] { installed = true; }, {}}); };
+                installed  = false;
+                atomic_write(mainCache, "abc");
+                atomic_write(draftCache, "xyz");
+                begin();
+                drain();
+                require(app.retry && app.retry->index == 1 && !installed && fs::exists(mainCache) &&
+                            !fs::exists(draftCache) && !fs::exists(mainFile),
+                        "Failed bundle lost checkpoint");
+                // The cache can change while the source prompt is open.
+                atomic_write(mainCache, "xyz");
+                atomic_write(draftCache, "def");
+                app.restartTransfer("");
+                drain();
+                require(app.retry && app.retry->index == 0 && !installed &&
+                            !fs::exists(mainCache) && !fs::exists(draftFile),
+                        "Reused damaged checkpoint");
+                app.cancelRetry();
+                atomic_write(mainCache, "abc");
+                begin();
+                app.task.wait();
+                app.job.cancel = true;
+                drain();
+                require(!installed && !fs::exists(mainFile) && !fs::exists(draftFile) &&
+                            fs::exists(mainCache) && fs::exists(draftCache) &&
+                            !fs::exists(app.job.staging),
+                        "Cancelled bundle was activated or lost");
+                file_io(1, root / app.catalog.file(localRow), digestText("abc"));
+                file_io(1, source, digestText("abc"));
+                // A failed copy can leave a short file under the second name of one digest.
+                auto duplicate       = pair;
+                duplicate[1][6]      = duplicate[0][6];
+                const auto stageCopy = root / ".ninfer-stage-copy";
+                auto partialCopy     = stageCopy / path(drafter[4]);
+                fs::create_directory(stageCopy);
+                atomic_write(partialCopy, "a");
+                app.retrieve({duplicate, [&] { installed = true; }, stageCopy, 1});
+                drain();
+                require(app.retry && !installed && !fs::exists(partialCopy) &&
+                            !fs::exists(draftFile),
+                        "Installed truncated staged copy");
+                app.restartTransfer("");
+                app.task.wait();
+                file_io(1, partialCopy, digestText("abc"));
+                app.job.cancel = true;
+                drain();
+                atomic_write(draftCache, "xyz");
+                begin();
+                drain();
+                require(app.retry && app.retry->index == 1 && fs::exists(mainCache),
+                        "No retry on exit");
             }
+        }
+        if (archive.empty()) {
+            App reopened(window, dir);
+            reopened.state.daily = false;
+            const auto root      = dir / "models";
+            auto checkpoint      = reopened.catalog.item("qwen38-27b-iq3_s");
+            auto drafter         = reopened.catalog.item("qwen38-27b-dspine");
+            checkpoint[5] = drafter[5] = 3;
+            checkpoint[6]              = digestText("abc");
+            drafter[6]                 = digestText("def");
+            const auto saved           = root / (".ninfer-" + digestText("abc") + ".part");
+            file_io(1, saved, digestText("abc"));
+            atomic_write(root / (".ninfer-" + digestText("def") + ".part"), "def");
+            bool installed = false;
+            reopened.retrieve({Json::array({checkpoint, drafter}), [&] { installed = true; }, {}});
+            reopened.task.wait();
+            reopened.tick();
+            require(installed && !reopened.retry && reopened.job.total == 6 &&
+                        reopened.job.bytes == 6 && !fs::exists(saved),
+                    "Did not resume after reopening");
+            file_io(1, root / reopened.catalog.file(checkpoint), digestText("abc"));
+            file_io(1, root / reopened.catalog.file(drafter), digestText("def"));
         }
         SDL_DestroyWindow(window);
     }
