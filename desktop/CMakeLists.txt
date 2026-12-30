@@ -133,7 +133,9 @@ if(TARGET volk)
   install(FILES "${volk_SOURCE_DIR}/LICENSE.md" DESTINATION licenses RENAME volk.txt)
 endif()
 add_library(desktop_core STATIC model.cpp process.cpp display.cpp update.cpp metadata.cpp
-  ../src/product/launch_config/launch_config.cpp)
+  launch.cpp ../src/product/launch_config/launch_config.cpp
+  ../src/serve/serve_options.cpp ../src/text/banned_scripts.cpp ../src/runtime/engine/public_types.cpp)
+target_include_directories(desktop_core PRIVATE ../include)
 add_dependencies(desktop_core desktop_bridge)
 target_include_directories(desktop_core PUBLIC ../third_party ../src "${CMAKE_CURRENT_BINARY_DIR}")
 target_link_libraries(desktop_core PUBLIC SDL3::SDL3-static desktop_gpu "${bridge}")

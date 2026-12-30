@@ -23,7 +23,6 @@ string summary(const App& app, const Profile& profile) {
         else
             add("--" + part.option);
     }
-    if (profile.values.contains("config")) add("--config");
     return label;
 }
 } // namespace
@@ -31,7 +30,7 @@ string summary(const App& app, const Profile& profile) {
 void App::modelMenu(float anchor) {
     Strings keys, labels;
     auto dir     = state.root / "models";
-    auto current = catalog.identify(dir, state.draft.model);
+    auto current = catalog.identify(dir, draftLaunch().model);
     size_t limit = std::max(3, int((h - 48) / 36) - 3);
     for (auto index : catalog.newest) {
         auto& row = catalog.models[index];
@@ -66,7 +65,7 @@ void App::choosePart(const Json& part, bool enable) {
     auto dir     = state.root / "models";
     auto next    = state.draft;
     string key   = part[0];
-    auto owner   = catalog.identify(dir, next.model);
+    auto owner   = catalog.identify(dir, draftLaunch().model);
     auto& owners = catalog.links(part).owners;
     require(std::find(owners.begin(), owners.end(), owner) != owners.end(),
             t("Выберите основную модель"));
@@ -94,7 +93,7 @@ void App::choosePart(const Json& part, bool enable) {
 }
 
 void App::launchModel() {
-    auto& profile      = state.draft;
+    auto& profile      = draftLaunch();
     const auto dir     = state.root / "models";
     const auto id      = catalog.identify(dir, profile.model);
     const bool managed = !id.empty() && catalog.item(id)[1] == "model";
@@ -123,6 +122,9 @@ void App::launchModel() {
                     : empty ? t("Модели из каталога или локальный файл")
                             : profile.model;
         auto list = summary(*this, profile);
+        if (!preview.modelSource.empty())
+            hint = t("Из файла настроек") + "   ·   " + utf8(path(preview.modelSource).filename()) +
+                   (managed ? "   ·   " + t(stored(base) ? "На диске" : "Файл отсутствует") : "");
         if (expert && !list.empty())
             hint = managed ? t(stored(base) ? "На диске" : "Файл отсутствует") + "   ·   " + list
                            : list;
@@ -142,15 +144,36 @@ void App::launchModel() {
                     [this] { choose(0); });
     }
     y += 72;
-    if (server.active() &&
-        (server.launch.model != profile.model || server.launch.bindings(catalog, dir) != parts ||
-         get(server.launch.values, "spec") != get(profile.values, "spec"))) {
+    if (state.draft.values.contains("config") || !state.draft.directory.empty()) {
+        if (visible(38)) {
+            auto count = split(get(state.draft.values, "config"), '\n').size();
+            string title =
+                count ? t("Файлы настроек") + "  ·  " + number(count) : t("Рабочая папка");
+            auto color = previewFailed ? p.warning : p.link;
+            if (hover(left, y, span, 38)) scene.box(left, y, span, 38, p.tint, 7);
+            scene.icon(left + 16, y + 11, CUI_ICON_LAYERS, color, 16);
+            float offset = std::min(span * .45f, textWidth(title, 13, true) + 22);
+            scene.text(left + 44, y + 10, offset, fit(title, offset - 6, 13, true), color, 13,
+                       true);
+            scene.text(
+                left + 44 + offset, y + 10, span - offset - 93,
+                fit(previewFailed ? t("Проверьте файл настроек") : utf8(state.draft.directory),
+                    span - offset - 96, 13),
+                previewFailed ? p.warning : p.muted, 13);
+            scene.icon(right - 32, y + 11, CUI_ICON_CHEVRON_RIGHT, p.link, 16);
+            hit(left, y, span, 38, [this] { nav(9); }, "open-layers");
+        }
+        y += 40;
+    }
+    if (server.active() && (server.effective.model != profile.model ||
+                            server.effective.bindings(catalog, dir) != parts ||
+                            get(server.effective.values, "spec") != get(profile.values, "spec"))) {
         if (visible(33)) {
             scene.icon(left + 6, y + 9, CUI_ICON_CLOCK, p.warning, 15);
-            auto running = catalog.identify(dir, server.launch.model);
-            auto caption = running.empty() ? utf8(path(server.launch.model).filename())
+            auto running = catalog.identify(dir, server.effective.model);
+            auto caption = running.empty() ? utf8(path(server.effective.model).filename())
                                            : modelTitle(catalog.item(running));
-            auto active  = summary(*this, server.launch);
+            auto active  = summary(*this, server.effective);
             if (!active.empty()) caption += "   ·   " + active;
             auto msg = t("Сейчас запущено") + "   " + caption;
             scene.text(left + 30, y + 8, span - 34, fit(msg, span - 40, 13, true), p.warning, 13,
@@ -226,7 +249,11 @@ void App::launchModel() {
                 std::error_code ec;
                 bool present =
                     !file.empty() && (known ? stored(table) : fs::is_regular_file(path(file), ec));
-                row(CUI_ICON_DATABASE, text, known ? utf8(path(file).filename()) : amount(table[5]),
+                string source = get(preview.sources, disabled ? "no-ngram-table" : "ngram-table");
+                row(CUI_ICON_DATABASE, text,
+                    !source.empty() ? utf8(path(source).filename())
+                    : known         ? utf8(path(file).filename())
+                                    : amount(table[5]),
                     t(disabled  ? "Отключено"
                       : present ? "Обязательно"
                                 : "Нужен файл"),
@@ -274,10 +301,9 @@ void App::launchModel() {
                                   : loop ? "Повторяет часть слоёв модели."
                                          : "Изменяет поведение модели.");
             if (on && !it->scale.empty()) label += "   × " + it->scale;
-            if (on && draft && spec == "dspine" &&
-                (!profile.values.contains("config") || profile.values.contains("draft-tokens")))
+            if (on && draft && spec == "dspine")
                 label += "   ·   " + t("Глубина") + " " + get(profile.values, "draft-tokens", "7");
-            if (on && kind == "lora" && profile.values.contains("lora-init-without-apply"))
+            if (on && kind == "lora" && get(profile.values, "lora-init-without-apply") == "on")
                 detail += "   ·   " + t("Без применения");
             bool invalid = on && (vision || conflict || !incompatible.empty() ||
                                   (draft && get(profile.values, "spec") != spec));
@@ -285,6 +311,10 @@ void App::launchModel() {
                 detail = t("Конфликт") + "   ·   " + incompatible;
             else if (vision || conflict)
                 detail = t(vision ? "DMTP и Vision несовместимы" : "DMTP и Loop несовместимы");
+            bool inherited = on && preview.sources.contains(it->option);
+            if (inherited && !invalid)
+                detail = t("Из файла настроек") + "   ·   " +
+                         utf8(path(preview.sources.at(it->option)).filename());
             if (visible(55)) {
                 auto status = invalid   ? t("Конфликт")
                               : present ? (on ? string{} : t("На диске"))
@@ -297,7 +327,18 @@ void App::launchModel() {
                     : present && on  ? p.green
                     : !present && on ? p.warning
                                      : p.muted);
-                if (blocked)
+                if (inherited) {
+                    if (!present && !task.valid())
+                        glyphButton(right - 190, y + 9, 176, CUI_ICON_DOWNLOAD, t("Скачать"),
+                                    [this, part] {
+                                        ensureFiles(Json::array({part}), std::nullopt, false);
+                                    });
+                    else
+                        scene.icon(right - 52, y + 18, CUI_ICON_LOCK, p.link, 16);
+                    hit(
+                        left, y, present ? span : span - 197, 53, [this] { nav(9); },
+                        "source-" + key);
+                } else if (blocked)
                     scene.icon(right - 52, y + 18, CUI_ICON_LOCK, p.warning, 16);
                 else if (!task.valid()) {
                     auto change = [this, part, on] { choosePart(part, !on); };
@@ -329,12 +370,156 @@ void App::launchModel() {
                                                                     : "Graft";
             row(CUI_ICON_FILE, name + "   ·   " + utf8(path(part.file).filename()),
                 "--" + part.option + (part.scale.empty() ? "" : "   × " + part.scale),
-                t("Локальный файл"), true, p.link);
+                preview.sources.contains(part.option)
+                    ? utf8(path(preview.sources.at(part.option)).filename())
+                    : t("Локальный файл"),
+                true, p.link);
             glyphButton(
                 right - 190, y + 9, 176, CUI_ICON_PENCIL, t("Изменить"),
-                [this, k = part.option] { editor(k); }, false, true);
+                [this, k = part.option] {
+                    if (preview.sources.contains(k))
+                        nav(9);
+                    else
+                        editor(k);
+                },
+                false, true);
         }
         y += 56;
     }
 }
+
+namespace {
+string sourceName(const string& filename) { return utf8(path(filename).filename()); }
+
+void setLayers(Profile& profile, const Strings& files) {
+    profile.values.erase("config");
+    for (auto& file : files) {
+        auto& current = profile.values["config"];
+        if (!current.empty()) current += '\n';
+        current += file;
+    }
+}
+} // namespace
+
+void App::editLayer(size_t index, float anchor) {
+    auto files = split(get(state.draft.values, "config"), '\n');
+    Strings labels, actions;
+    auto add = [&](string key, string title) {
+        labels.push_back(t(title));
+        actions.push_back(key);
+    };
+    if (index) add("up", "Переместить выше");
+    if (index + 1 < files.size()) add("down", "Переместить ниже");
+    add("copy", "Скопировать путь");
+    add("remove", "Убрать из профиля");
+    menu(right - 260, anchor, 260, labels, [this, index, files, actions](int choice) mutable {
+        auto action = actions.at(choice);
+        if (action == "copy") return copyText(utf8(state.draft.directory / path(files.at(index))));
+        if (action == "remove")
+            files.erase(files.begin() + index);
+        else
+            std::swap(files[index], files[action == "up" ? index - 1 : index + 1]);
+        setLayers(state.draft, files);
+    });
+}
+
+void App::layers() {
+    auto& profile    = draftLaunch();
+    auto& draft      = state.draft;
+    auto files       = split(get(draft.values, "config"), '\n');
+    const float span = right - left;
+    auto dir         = draft.directory.empty() ? fs::current_path() : draft.directory;
+    if (visible(68)) {
+        scene.box(left, y, span, 62, p.panel, 8);
+        scene.icon(left + 16, y + 20, CUI_ICON_FOLDER_OPEN, p.link, 20);
+        scene.text(left + 50, y + 10, span - 255, t("Рабочая папка"), p.text, 14, true);
+        scene.text(left + 50, y + 33, span - 255, fit(utf8(dir), span - 256, 13), p.muted, 13);
+        glyphButton(right - 188, y + 14, 175, CUI_ICON_FOLDER, t("Сменить папку"),
+                    [this] { choose(7); });
+        hit(left, y, span - 195, 62, [this] { choose(7); }, "working-directory");
+    }
+    y += 72;
+    if (visible(59)) {
+        scene.text(left, y + 5, span - 235, t("Порядок применения"), p.text, 15, true);
+        scene.text(
+            left, y + 28, span - 235,
+            fit(t("Следующий файл заменяет предыдущие значения. Профиль применяется последним."),
+                span - 235, 13),
+            p.muted, 13);
+        glyphButton(
+            right - 213, y + 6, 213, CUI_ICON_PLUS, t("Добавить файл"), [this] { choose(8); },
+            true);
+    }
+    y += 57;
+    for (size_t i = 0; i < files.size(); ++i) {
+        if (visible(57)) {
+            auto file = dir / path(files[i]);
+            std::error_code ec;
+            bool available = fs::is_regular_file(file, ec);
+            scene.box(left, y, span, 55, hover(left, y, span, 55) ? p.raised : p.panel, 7);
+            scene.text(left + 17, y + 18, 36, number(i + 1), p.link, 15, true);
+            scene.text(left + 53, y + 8, span - 113,
+                       fit(sourceName(files[i]), span - 113, 14, true), p.text, 14, true);
+            scene.text(
+                left + 53, y + 29, span - 113,
+                fit(available ? utf8(file.parent_path()) : t("Файл отсутствует"), span - 113, 12),
+                available ? p.muted : p.warning, 12);
+            scene.icon(right - 40, y + 17, CUI_ICON_ELLIPSIS, p.link, 20);
+            hit(
+                left, y, span, 55, [this, i, anchor = y + 43] { editLayer(i, anchor); },
+                "layer-" + std::to_string(i));
+        }
+        y += 57;
+    }
+    if (files.empty()) return;
+    if (previewFailed) {
+        line(t("Проверьте файл настроек"), "--config", t("Повторить проверку"), [this] {
+            nextPreview = 0;
+            state.draft.resolve(catalog, true);
+        });
+        return;
+    }
+    y += 12;
+    if (visible(51)) {
+        scene.text(left, y + 11, span - 324, t("Параметры запуска"), p.text, 15, true);
+        glyphButton(right - 318, y + 2, 318, CUI_ICON_COPY, t("Перенести значения в профиль"),
+                    [this] {
+                        if (!confirm(t("Перенести значения в профиль"),
+                                     t("Связь с файлами будет удалена. Исходные файлы сохранятся. "
+                                       "Ключи из файлов потребуется ввести заново."),
+                                     t("Применить значение")))
+                            return;
+                        auto next = state.draft.resolve(catalog, true).effective;
+                        for (auto& [key, v] : next.values)
+                            if (secret(key)) v = get(state.draft.values, key);
+                        state.draft = std::move(next);
+                        nav(0);
+                    });
+        if (!targets.empty()) targets.back().id = "detach-layers";
+    }
+    y += 44;
+    auto item = [&](const string& label, string value, const string& source) {
+        if (visible(38)) {
+            const float name = span * .31f, tag = span * .26f;
+            scene.box(left, y, span, 37, p.panel, 4);
+            scene.text(left + 14, y + 10, name - 22, fit(label, name - 22, 13), p.muted, 13);
+            scene.text(left + name, y + 10, span - name - tag - 18,
+                       fit(value, span - name - tag - 18, 13, true), p.text, 13, true);
+            scene.endText(right - tag, right - 15, y + 10,
+                          fit(source.empty() ? t("Профиль") : sourceName(source), tag - 18, 13),
+                          source.empty() ? p.link : p.muted, 13);
+        }
+        y += 38;
+    };
+    if (!profile.model.empty()) item(t("Модель"), sourceName(profile.model), preview.modelSource);
+    for (const auto& [key, value] : profile.entries(catalog)) {
+        const auto& opt = catalog.options.at(key);
+        auto shown      = secret(key) ? "••••••" : optionText(opt, value, formats);
+        if (opt.kind == "PATH" || opt.kind == "FILE" || key == "loop-adapter" || key == "lora" ||
+            key == "control-vector")
+            shown = sourceName(value);
+        item("--" + key, shown, get(preview.sources, key));
+    }
+}
+
 } // namespace desktop

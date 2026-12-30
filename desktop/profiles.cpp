@@ -48,8 +48,12 @@ void App::filterProfiles() {
     matches.clear();
     auto add = [&](const string& key, const Profile& profile) {
         auto title = profileTitle(key);
-        auto id    = catalog.identify(state.root / "models", profile.model);
-        auto model = !id.empty()             ? modelTitle(catalog.item(id))
+        auto id    = catalog.identify(
+            state.root / "models",
+            profile.model.empty() ? string{} : utf8(profile.directory / path(profile.model)));
+        auto model = !id.empty() ? modelTitle(catalog.item(id))
+                     : profile.model.empty() && profile.values.contains("config")
+                         ? t("Из файла настроек")
                      : profile.model.empty() ? t("Модель не выбрана")
                                              : utf8(path(profile.model).filename());
         if (!input.empty() && !SDL_strcasestr(title.c_str(), input.c_str()) &&

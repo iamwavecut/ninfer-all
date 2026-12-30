@@ -1,0 +1,284 @@
+#include "model.h"
+#include "serve/serve_options.h"
+#include <algorithm>
+#include <sstream>
+
+namespace desktop {
+namespace {
+using namespace ninfer;
+
+product::CommandLine readLayer(const fs::path& file) {
+    auto name          = utf8(file);
+    const char* args[] = {"ninfer-serve", "--config", name.c_str()};
+    try {
+        return product::read_command_line(3, args, product::PositionalArtifact::Taken);
+    } catch (const std::invalid_argument& e) {
+        // A JSON syntax diagnostic can contain part of an unfinished key or token.
+        if (string(e.what()).find("invalid launch JSON:") != string::npos)
+            throw std::invalid_argument("Invalid launch JSON: " + name);
+        throw;
+    }
+}
+
+void append(Profile& dst, const Catalog& catalog, const string& key, const string& value) {
+    require(value.find('\0') == string::npos, "Invalid --" + key);
+    if (key == "ngram-table" || key == "no-ngram-table") {
+        const string opposite = key == "ngram-table" ? "no-ngram-table" : "ngram-table";
+        dst.values.erase(opposite);
+        std::erase(dst.order, opposite);
+    }
+    if (catalog.options.at(key).repeat()) {
+        require(value.find_first_of("\r\n") == string::npos, "Invalid --" + key);
+        if (dst.values.contains(key)) dst.values[key] += "\n";
+        dst.values[key] += value;
+    } else {
+        std::erase(dst.order, key);
+        dst.values[key] = value;
+    }
+    dst.order.push_back(key);
+}
+
+template <class Accept>
+void decode(const Catalog& schema, const Strings& args, Accept accept) {
+    for (size_t i = 0; i < args.size(); ++i) {
+        require(args[i].starts_with("--"), "Expected a launch option");
+        auto key = args[i].substr(2);
+        if (key == "vram-headroom-mib") key = "kv-headroom-mib";
+        bool neg = key.starts_with("no-") && !schema.options.contains(key);
+        if (neg) key.erase(0, 3);
+        require(schema.options.contains(key), "Unsupported option --" + key);
+        const auto& opt = schema.options.at(key);
+        require(!neg || opt.kind == "switch", "Invalid --no-" + key);
+        string v = neg ? "off" : "on";
+        if (opt.kind != "switch" && opt.kind != "flag") {
+            require(i + 1 < args.size(), "Missing value for --" + key);
+            v = args[++i];
+            if (opt.kind == "START END") {
+                std::istringstream range(v);
+                string first, last, extra;
+                range >> first;
+                if (!(range >> last)) {
+                    require(i + 1 < args.size(), "Expected two layer numbers");
+                    last = args[++i];
+                }
+                require(!(range >> extra), "Expected two layer numbers");
+                v = first + " " + last;
+            }
+        }
+        accept(key, v, i);
+    }
+}
+
+string absoluteFile(const fs::path& dir, const string& file, bool hub = false) {
+    if (file.empty() || path(file).is_absolute()) return file;
+    const auto full = dir / path(file);
+    std::error_code ec;
+    const auto repo = file.substr(0, file.find(':'));
+    if (hub && !repo.starts_with(".") && std::count(repo.begin(), repo.end(), '/') == 1 &&
+        (file != repo || !repo.ends_with(".ninfer")) && !fs::exists(full, ec))
+        return file;
+    return utf8(full);
+}
+
+string absoluteValue(const Option& o, const fs::path& dir, const string& value) {
+    if (o.name == "loop-adapter") return absoluteFile(dir, value, true);
+    if (o.kind == "PATH" || o.kind == "FILE" || o.kind == "DIR") return absoluteFile(dir, value);
+    if (o.name == "graft") {
+        auto sep = value.find('=');
+        if (sep != string::npos)
+            return value.substr(0, sep + 1) + absoluteFile(dir, value.substr(sep + 1));
+    }
+    if (o.name == "lora" || o.name == "control-vector" || o.name == "lora-scaled" ||
+        o.name == "control-vector-scaled") {
+        string result;
+        for (auto& entry : split(value, ',')) {
+            auto pos = o.name.ends_with("-scaled") ? entry.rfind(':') : string::npos;
+            if (!result.empty()) result += ',';
+            result += absoluteFile(dir, entry.substr(0, pos));
+            if (pos != string::npos) result += entry.substr(pos);
+        }
+        return result;
+    }
+    return value;
+}
+
+void compactOrder(Profile& profile) {
+    if (std::is_sorted(profile.order.begin(), profile.order.end())) profile.order.clear();
+}
+} // namespace
+
+Profile::Entries Profile::entries(const Catalog& schema) const {
+    Entries result;
+    std::map<string, Strings> rows;
+    for (const auto& [key, val] : values) {
+        auto& list = rows[key];
+        list       = schema.options.contains(key) && schema.options.at(key).repeat() && !val.empty()
+                         ? split(val, '\n')
+                         : Strings{val};
+        std::reverse(list.begin(), list.end());
+    }
+    auto take = [&](const string& key) {
+        auto& list = rows.at(key);
+        result.emplace_back(key, std::move(list.back()));
+        list.pop_back();
+    };
+    for (const auto& key : order)
+        if (rows.contains(key) && !rows.at(key).empty()) take(key);
+    for (const auto& [key, list] : rows)
+        while (!list.empty()) take(key);
+    return result;
+}
+
+Profile Profile::absolute(const Catalog& schema) const {
+    if (directory.empty()) return *this;
+    require(directory.is_absolute(), "Expected an absolute working directory");
+    Profile result;
+    result.model = absoluteFile(directory, model, true);
+    for (const auto& [key, val] : entries(schema))
+        append(result, schema, key, absoluteValue(schema.options.at(key), directory, val));
+    compactOrder(result);
+    return result;
+}
+
+void Profile::import(const Catalog& schema, const fs::path& file) {
+    auto parsed = readLayer(file);
+    Profile next;
+    next.model = parsed.artifact.value_or("");
+    decode(
+        schema, parsed.layers.front().arguments,
+        [&](const string& key, const string& value, size_t) { append(next, schema, key, value); });
+    if (parsed.cuda_backend) next.values["cuda-backend"] = *parsed.cuda_backend;
+    compactOrder(next);
+    next.directory = fs::absolute(file).parent_path();
+    auto expanded  = next.absolute(schema);
+    if (expanded.values == next.values && expanded.model == next.model) next.directory.clear();
+    next.argv(schema);
+    *this = std::move(next);
+}
+
+Configuration Profile::resolve(const Catalog& schema, bool preview) const {
+    using namespace ninfer;
+    Configuration out;
+    auto& result     = out.effective;
+    result.directory = directory;
+    if (!directory.empty())
+        require(directory.is_absolute() && fs::is_directory(directory),
+                "Invalid working directory: " + utf8(directory));
+    product::CommandLine command;
+    command.program = "ninfer-serve";
+    // The parser opens these files itself. Resolve them without changing the GUI process cwd.
+    bool router   = false;
+    auto addLayer = [&](product::ArgumentLayer layer) {
+        auto& args = layer.arguments;
+        decode(schema, args, [&](const string& key, const string& value, size_t index) {
+            router |= key == "models-dir" || key == "models-preset";
+            if (!directory.empty() && (key == "prefix-cache-file" || key == "ui-config-file"))
+                args[index] = absoluteFile(directory, value);
+        });
+        command.layers.push_back(std::move(layer));
+    };
+    for (const auto& file : split(get(values, "config"), '\n')) {
+        auto parsed = readLayer(directory / path(file));
+        if (parsed.artifact) {
+            require(parsed.artifact->find('\0') == string::npos, "Invalid model");
+            command.artifact = parsed.artifact;
+            out.modelSource  = file;
+        }
+        if (parsed.cuda_backend) {
+            result.values["cuda-backend"] = *parsed.cuda_backend;
+            out.sources["cuda-backend"]   = file;
+        }
+        addLayer(std::move(parsed.layers.front()));
+    }
+    if (!model.empty()) {
+        command.artifact = model;
+        out.modelSource.clear();
+    }
+    result.model  = command.artifact.value_or("");
+    auto evaluate = [&](bool base) {
+        auto input = command;
+        // Allow editing a profile before choosing a model.
+        if ((base || preview) && !input.artifact && !router) input.artifact.emplace();
+        std::vector<product::LayeredOption> selected;
+        serve::parse_serve_options(input, &selected);
+        return selected;
+    };
+    if (preview && !command.layers.empty()) {
+        Profile inherited;
+        inherited.values     = result.values;
+        out.inheritedSources = out.sources;
+        try {
+            for (const auto& opt : evaluate(true))
+                decode(schema, opt.arguments, [&](const string& key, const string& v, size_t) {
+                    append(inherited, schema, key, secret(key) ? "set" : v);
+                    out.inheritedSources[key] = command.layers.at(opt.layer).source;
+                });
+            out.inherited = std::move(inherited.values);
+        } catch (const std::exception&) {
+            // Incomplete layers can depend on the command line. Do not invent a baseline.
+            out.baselineKnown = false;
+            out.inheritedSources.clear();
+        }
+    }
+    Profile direct = *this;
+    if (values.contains("cuda-backend")) {
+        result.values["cuda-backend"] = values.at("cuda-backend");
+        out.sources.erase("cuda-backend");
+        direct.values.erase("cuda-backend");
+    }
+    auto arguments = direct.argv(schema, preview);
+    if (!model.empty()) arguments.erase(arguments.begin());
+    Strings flags;
+    for (size_t i = 0; i < arguments.size(); ++i) {
+        if (arguments[i] == "--config")
+            ++i;
+        else
+            flags.push_back(arguments[i]);
+    }
+    addLayer({"", std::move(flags)});
+    for (const auto& opt : evaluate(false)) {
+        const auto& source = command.layers.at(opt.layer).source;
+        decode(schema, opt.arguments, [&](const string& key, const string& v, size_t) {
+            append(result, schema, key, preview && secret(key) ? "set" : v);
+            if (!source.empty()) out.sources[key] = source;
+        });
+    }
+    compactOrder(result);
+    std::erase_if(out.sources, [&](auto& kv) { return !result.values.contains(kv.first); });
+    if (result.values.contains("cuda-backend")) {
+        const auto& backend = result.values.at("cuda-backend");
+        require(backend == "auto" || backend == "12" || backend == "13", "Invalid --cuda-backend");
+    }
+    return out;
+}
+
+void Profile::export_to(const Catalog& schema, const fs::path& file) const {
+    for (const auto& source : split(get(values, "config"), '\n')) {
+        std::error_code ec;
+        require(!fs::equivalent(directory / path(source), file, ec),
+                "Choose a different file for export");
+    }
+    auto flat = values.contains("config") ? resolve(schema, true).effective : *this;
+    flat      = flat.absolute(schema);
+    flat.argv(schema, true);
+    std::ostringstream text;
+    auto put = [&](const string& k, const string& v) {
+        require(v.find_first_of("\r\n") == string::npos, "Multiline config value");
+        text << k << " = \"" << v << "\"\n";
+    };
+    if (!flat.model.empty()) put("model", flat.model);
+    for (auto& [k, item] : flat.entries(schema)) {
+        if (secret(k)) continue;
+        const auto& o = schema.options.at(k);
+        if (o.kind == "switch" || o.kind == "flag")
+            item = item == "on" ? "true" : "false";
+        else if (k != "cuda-backend") {
+            Strings probe;
+            ninfer::product::append_config_option(probe, k, k, item);
+            require(probe.size() == 2, "Cannot export a literal boolean for --" + k);
+        }
+        put(k, item);
+    }
+    atomic_write(file, text.str());
+}
+} // namespace desktop

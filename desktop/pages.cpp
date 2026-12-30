@@ -8,7 +8,8 @@ namespace {
 const Strings pages                   = {"Запуск сервера", "Изменения",   "Каталог моделей",
                                          "Обновления",     "Диагностика", "Профили",
                                          "Настройки",      "О программе", "Компоненты"};
-const std::map<string, string> labels = {{"max-context", "Размер контекста"},
+const std::map<string, string> labels = {{"config", "Файлы настроек"},
+                                         {"max-context", "Размер контекста"},
                                          {"temperature", "Температура"},
                                          {"api-key", "Ключ API"},
                                          {"admin-token", "Токен администратора"},
@@ -37,13 +38,36 @@ string displayName(string k) {
     return k;
 }
 
-string joined(const Strings& args) {
-    string out = "ninfer-serve";
-    for (auto& a : args) {
-        out += " '";
-        for (auto c : a) out += c == '\'' ? "'\\''" : string(1, c);
-        out += "'";
-    }
+string commandPreview(const State& state, const Catalog& catalog) {
+    auto quote = [](const string& arg) {
+        string out = "'";
+        for (auto c : arg) {
+            if (c != '\'')
+                out += c;
+#ifdef _WIN32
+            else
+                out += "''";
+#else
+            else
+                out += "'\\''";
+#endif
+        }
+        return out + "'";
+    };
+    const auto& dir = state.draft.directory;
+    string out;
+#ifdef _WIN32
+    if (!dir.empty())
+        out = "Push-Location -LiteralPath " + quote(utf8(dir)) + " -ErrorAction Stop; try { ";
+    out += "& ";
+#else
+    if (!dir.empty()) out = "cd " + quote(utf8(dir)) + " && ";
+#endif
+    out += state.server.empty() ? "ninfer-serve" : quote(utf8(executable(state.server)));
+    for (auto& arg : state.draft.argv(catalog, true)) out += " " + quote(arg);
+#ifdef _WIN32
+    if (!dir.empty()) out += " } finally { Pop-Location }";
+#endif
     return out;
 }
 } // namespace
@@ -96,6 +120,7 @@ void App::line(string label, string detail, string action, Action click, bool pr
 }
 
 string App::optionText(const Option& o, const string& value, const RegionalFormats& region) const {
+    if (value == "unset") return t("Не задано");
     if (value == "on" || value == "off" || value == "auto")
         return t(value == "on" ? "Вкл." : value == "off" ? "Выкл." : "Авто");
     if (o.numeric() != Option::Numeric::Text) {
@@ -107,8 +132,8 @@ string App::optionText(const Option& o, const string& value, const RegionalForma
     return region.display(o, value);
 }
 
-string App::optionLimits(const Option& o, const RegionalFormats& region) const {
-    auto text = state.draft.limits(o, [&](uint64_t n) { return region.number(n); });
+string App::optionLimits(const Option& o, const RegionalFormats& region) {
+    auto text = draftLaunch().limits(o, [&](uint64_t n) { return region.number(n); });
     if (o.numeric() == Option::Numeric::Text) return text;
     if (text.ends_with("auto")) text.replace(text.size() - 4, 4, t("Авто"));
     if (text.ends_with("off")) text.replace(text.size() - 3, 3, t("Выкл."));
@@ -116,6 +141,7 @@ string App::optionLimits(const Option& o, const RegionalFormats& region) const {
 }
 
 void App::editor(const string& key) {
+    if (key == "config") return nav(9);
     if (key == "device-profile") {
         diagnosticsTab(Tab::GPU);
         return;
@@ -139,10 +165,11 @@ void App::editor(const string& key) {
     if (key == "max-context") choices = {"8192", "16384", "32768", "65536", "131072"};
     if (key == "max-concurrency")
         for (int n : {1, 2, 4, 8, 16, 32, 64})
-            if (n <= state.draft.lanes()) choices.push_back(std::to_string(n));
+            if (n <= draftLaunch().lanes()) choices.push_back(std::to_string(n));
     if (key == "host") choices = {"127.0.0.1", "0.0.0.0", "::1"};
     if (key == "port") choices = {"8080", "9000", "11434"};
     auto v = get(state.draft.values, key);
+    if (v.empty() && !secret(key)) v = get(draftSettings(), key);
     if (v.empty() && o.base.find_first_of(" \n") == string::npos && o.base != "unset" &&
         o.base != "off" && o.base != "none")
         v = o.base;
@@ -175,12 +202,16 @@ void App::row(const Option& o, bool first, bool last) {
     auto& values = state.draft.values;
     string k     = o.name;
     bool changed = values.contains(k);
-    auto value   = get(values, k, o.base);
+    auto& effective = draftSettings();
+    auto inherited  = preview.sources.contains(k);
+    auto base       = get(preview.inherited, k, o.base);
+    auto value      = get(values, k, get(effective, k, o.base));
     if (secret(k))
-        value = !changed         ? "—"
-                : !value.empty() ? "••••••"
-                                 : t(k == "api-key" ? "Ввести ключ" : "Ввести токен");
-    bool pinned    = changed && value == o.base;
+        value = !changed && !inherited ? "—"
+                : !value.empty()       ? "••••••"
+                                       : t(k == "api-key" ? "Ввести ключ" : "Ввести токен");
+    bool pinned    = changed && !secret(k) && !previewFailed && preview.baselineKnown &&
+                     o.equivalent(value, base);
     bool special   = k == "device" || k == "device-profile" || k == "devices" || k == "copies";
     const auto x   = right - (special ? std::min(356.f, (right - left) * .45f) + 52 : 254);
     const auto mid = y + height / 2;
@@ -194,7 +225,7 @@ void App::row(const Option& o, bool first, bool last) {
     auto name = t(displayName(k));
     scene.text(left + 17, y + (full ? 9 : 8), x - left - 24, name, p.text, 14, true);
     auto pretty = [&](string v) {
-        if (secret(k) && v == o.base) return t("Не задано");
+        if (secret(k)) return v == o.base ? t("Не задано") : string("••••••");
         if (k == "device-profile") return modeTitle(v);
         if (k == "device") return "GPU " + v;
         if (k == "devices" || k == "copies") return t("Не задано");
@@ -202,7 +233,17 @@ void App::row(const Option& o, bool first, bool last) {
         return optionText(o, v, formats);
     };
     string original = t("По умолчанию");
-    if (changed || full) original += " · " + pretty(o.base);
+    if (inherited)
+        original = utf8(path(preview.sources.at(k)).filename());
+    else if (previewFailed)
+        original = t("Проверьте файл настроек");
+    else if (!preview.baselineKnown)
+        original = t("Из файла настроек");
+    else if (changed || full) {
+        if (preview.inherited.contains(k))
+            original = utf8(path(preview.inheritedSources.at(k)).filename());
+        original += " · " + pretty(base);
+    }
     if (full) {
         scene.text(left + 17, y + 32, x - left - 25, "--" + k, p.muted, 12);
         float shift = pinned ? 116 : 0;
@@ -225,8 +266,8 @@ void App::row(const Option& o, bool first, bool last) {
         if (k == "max-context") desc = t("От 1") + " · " + t("максимум зависит от модели");
         bool unavailable = k == "device" && devices().devices.empty();
         if (unavailable) desc = t(devices().issue);
-        bool showDefault = changed || (over && !unavailable);
-        if (pinned) original = t("Закреплено") + "   ·   " + pretty(o.base);
+        bool showDefault = changed || inherited || (over && !unavailable);
+        if (pinned) original = t("Закреплено") + "   ·   " + pretty(base);
         if (k == "host" && value != "127.0.0.1") desc = t("Адрес сервера");
         float room      = x - left - 36;
         float hintWidth = showDefault ? std::min(room * .45f, textWidth(original, 12) + 8) : 0;
@@ -238,7 +279,11 @@ void App::row(const Option& o, bool first, bool last) {
 
         if (o.kind != "flag") hit(left, y, x - left, height, [this, k] { editor(k); });
     }
-    if (special)
+    if (k == "config") {
+        glyphButton(x, mid - 17, 202, CUI_ICON_LAYERS,
+                    t("Файлы настроек") + " · " + number(split(get(values, k), '\n').size()),
+                    [this] { nav(9); });
+    } else if (special)
         gpuSetting(k, mid);
     else if (o.binary() && (value == "on" || value == "off")) {
         bool on     = value == "on";
@@ -248,7 +293,7 @@ void App::row(const Option& o, bool first, bool last) {
                       on ? p.link : p.muted, 13);
         hit(right - 186, mid - 18, 90, 36, change);
     } else if (o.kind == "flag") {
-        auto toggleFlag = [this, k, changed] {
+        Action toggleFlag = [this, k, changed] {
             auto& args = state.draft.values;
             if (changed) {
                 args.erase(k);
@@ -263,8 +308,10 @@ void App::row(const Option& o, bool first, bool last) {
             args[k] = "on";
         };
 
-        scene.box(x, mid - 10, 20, 20, changed ? p.accent : dark() ? 0x48515d : 0xd7dfe9, 5);
-        if (changed) scene.icon(x + 3, mid - 7, CUI_ICON_CHECK, p.onAccent, 15);
+        bool checked = changed || inherited;
+        if (inherited) toggleFlag = [this] { nav(9); };
+        scene.box(x, mid - 10, 20, 20, checked ? p.accent : dark() ? 0x48515d : 0xd7dfe9, 5);
+        if (checked) scene.icon(x + 3, mid - 7, CUI_ICON_CHECK, p.onAccent, 15);
         scene.text(x + 29, mid - 8, 173,
                    k == "no-ngram-table" ? t("Отключить при запуске") : "--" + k, p.text, 13);
         hit(left, y, x + 202 - left, height, toggleFlag, k);
@@ -307,7 +354,7 @@ void App::row(const Option& o, bool first, bool last) {
             x + (automatic ? 61 : 0), fy, automatic ? 141 : 202, 34,
             [this, k, x, fy] {
                 editor(k);
-                if (choices.empty()) return;
+                if (k == "config" || choices.empty()) return;
                 auto& option = catalog.options.at(k);
                 Strings items;
                 for (auto& choice : choices) items.push_back(optionText(option, choice, formats));
@@ -357,6 +404,7 @@ void App::options() {
             });
         }
         y += 50;
+        draftLaunch();
         const auto& saved = state.profiles.at(state.active);
         for (auto& [key, v] : args) {
             auto it = catalog.options.find(key);
@@ -366,8 +414,11 @@ void App::options() {
                 continue;
             }
             const auto& opt = it->second;
-            if (!filterDiff || (filterDiff == 1 && v != opt.base) ||
-                (filterDiff == 2 && get(saved.values, key) != v))
+            if (!filterDiff ||
+                (filterDiff == 1 && (secret(key) || previewFailed || !preview.baselineKnown ||
+                                     !opt.equivalent(v, get(preview.inherited, key, opt.base)))) ||
+                (filterDiff == 2 &&
+                 (!saved.values.contains(key) || (!secret(key) && saved.values.at(key) != v))))
                 row(opt);
         }
         if (filterDiff == 2) {
@@ -375,13 +426,16 @@ void App::options() {
                 if (!args.contains(key))
                     line("--" + key, t("По умолчанию"), t("Отменить правки?"),
                          [this, key, v] { state.draft.values[key] = v; });
+            if (saved.directory != state.draft.directory)
+                line(t("Рабочая папка"), utf8(state.draft.directory), t("Отменить правки?"),
+                     [this] { state.draft.directory = state.profiles.at(state.active).directory; });
             if (saved.model != state.draft.model)
                 line(t("Файл модели"), state.draft.model, t("Отменить правки?"),
                      [this] { changeModel(state.profiles.at(state.active).model); });
         }
         heading("Команда запуска");
         try {
-            const auto command = joined(state.draft.argv(catalog, true));
+            const auto command = commandPreview(state, catalog);
             line(
                 "ninfer-serve", command, t("Скопировать команду"),
                 [command] { SDL_SetClipboardText(command.c_str()); }, false);
@@ -881,7 +935,7 @@ void App::dock() {
     if (wide)
         glyphButton(right - (active ? 518 : 382), base + 16, 181, CUI_ICON_TERMINAL,
                     t("Команда запуска"), [this] {
-                        prompt(t("Команда запуска"), joined(state.draft.argv(catalog, true)),
+                        prompt(t("Команда запуска"), commandPreview(state, catalog),
                                t("Копировать"), [this] {
                                    SDL_SetClipboardText(input.c_str());
                                    toast(t("Скопировано"));
@@ -925,14 +979,16 @@ void App::dock() {
         scene.text(right - width, base + 73, width - textWidth(rate, 13, true) - 8, t("Генерация"),
                    p.muted, 13);
         scene.endText(right - width, right, base + 73, rate, p.text, 13, true);
-        if (server.launch != state.draft)
+        if (server.launch != state.draft ||
+            (state.draft.values.contains("config") &&
+             (previewFailed || draftLaunch().saved() != server.effective.saved())))
             button(
                 left + 3 * (width + 21), base + 93, width, t("Нужен перезапуск"),
                 [this] {
                     require(!task.valid(), t("Проверка файлов"));
                     if (auto key = state.draft.missingKey(); !key.empty()) return editor(key);
                     state.draft.validateBundle(catalog, state.root / "models");
-                    state.draft.argv(catalog);
+                    state.draft.resolve(catalog);
                     require(!pending, "Waiting for server readiness");
                     if (!confirm("NInfer-all",
                                  t("Активные запросы прервутся.") + "\n" +
@@ -977,7 +1033,7 @@ void App::render(float width, float height) {
         int i = index++;
         if (i == 5 || i == 8) continue;
         float pos   = i >= 6 ? h - 106 + (i - 6) * 42 : 72 + i * 41;
-        bool active = page == i || (page == 8 && i == 2);
+        bool active = page == i || (page == 8 && i == 2) || (page == 9 && i == 0);
         if (active || (mx >= 10 && mx < side - 10 && my >= pos && my < pos + 38))
             scene.box(10, pos, side - 20, 38, p.tint, 8);
         if (active) scene.box(10, pos + 8, 3, 22, p.accent, 2);
@@ -992,7 +1048,7 @@ void App::render(float width, float height) {
         hit(10, pos, side - 20, 38, [this, i] { nav(i); });
     }
     const bool launch = page == 0 || page == 1;
-    auto title        = t(pages.at(page));
+    auto title        = page == 9 ? t("Файлы настроек") : t(pages.at(page));
     float titleWidth =
         launch ? std::min(std::max(204.f, textWidth(title, 21, true) + 25), right - left - 520)
         : page == 2 || page == 8 ? 211
@@ -1050,8 +1106,9 @@ void App::render(float width, float height) {
                 [this] {
                     menu(right - 265, 57, 265,
                          {t("Сохранить копию профиля…"), t("Новый профиль"), t("Импорт профиля"),
-                          t("Экспорт профиля")},
+                          t("Экспорт профиля"), t("Файлы настроек")},
                          [this](int i) {
+                             if (i == 4) return nav(9);
                              if (i >= 2) {
                                  choose(i);
                                  return;
@@ -1069,7 +1126,7 @@ void App::render(float width, float height) {
         glyphButton(
             right - 203, 18, 203, CUI_ICON_ARROW_LEFT, t("В каталог"), [this] { backToLibrary(); },
             false, true);
-    if (page == 7 || page == 4)
+    if (page == 7 || page == 4 || page == 9)
         glyphButton(
             right - 200, 18, 200, CUI_ICON_SLIDERS_HORIZONTAL, t("К настройкам запуска"),
             [this] { nav(0); }, false, true);
@@ -1096,6 +1153,9 @@ void App::render(float width, float height) {
         break;
     case 7:
         about();
+        break;
+    case 9:
+        layers();
         break;
     case 8:
         components();

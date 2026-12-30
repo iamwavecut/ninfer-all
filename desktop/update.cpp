@@ -313,7 +313,7 @@ bool in_use(const Profile& profile, const fs::path& file) {
     };
     if (same(profile.model)) return true;
     for (auto& [key, value] : profile.values) {
-        if (key == "models-dir" || key == "models-preset" || key == "config") return true;
+        if (key == "models-dir" || key == "models-preset") return true;
         for (auto& option : split(value, '\n')) {
             if (same(option)) return true;
             if (key == "graft" && same(option.substr(option.find('=') + 1))) return true;

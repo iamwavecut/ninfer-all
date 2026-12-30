@@ -46,6 +46,11 @@ int fixture(const Strings& args) {
     require(port != args.end() &&
                 std::find(args.begin(), args.end(), "--no-thinking") != args.end(),
             "Missing arguments");
+    if (path(args[0]).filename() == "cwd.ninfer") {
+        require(fs::is_regular_file("marker.txt"), "Wrong working directory");
+        std::cout << "working directory verified" << std::endl;
+        return 0;
+    }
     if (path(args[0]).filename() == "session.ninfer") {
         std::cout << "Starting test-" << std::flush;
         SDL_Delay(50);
@@ -206,6 +211,9 @@ void exerciseUpdates(App& app, const fs::path& archive, const std::function<void
     };
     auto original  = app.server.launch;
     original.model = utf8(model);
+    original.directory        = root;
+    original.values["config"] = "live.ini";
+    atomic_write(root / "live.ini", "max-context = 2048\n");
     app.server.stop();
     auto package = root / "fixture";
     file_io(2, archive, utf8(root));
@@ -237,6 +245,12 @@ void exerciseUpdates(App& app, const fs::path& archive, const std::function<void
     wait();
     rejects([&] { app.checkInstance(id); });
     auto restarted = app.server.instance();
+    atomic_write(root / "live.ini", "max-context = 8192\n");
+    rejects([&] { app.checkRestart(); });
+    require(app.server.instance() == restarted &&
+                app.server.effective.values.at("max-context") == "2048",
+            "A changed config altered the running process");
+    atomic_write(root / "live.ini", "max-context = 2048\n");
     std::cout << "Apply the server update" << std::endl;
     app.applyPrepared();
     require(!app.prepared && !app.server.active() && app.installing, "Server not stopped");
@@ -319,7 +333,13 @@ void exerciseUpdates(App& app, const fs::path& archive, const std::function<void
                 app.server.instance() == before && app.server.launch == original,
             "Selection or running snapshot lost");
     app.server.stop();
-    app.server.start(app.state.server, cat, app.state.draft, "Shared");
+    auto external      = app.state.draft;
+    external.directory = root / "models";
+    external.values.erase("draft-model");
+    external.values["config"] = "shared.ini";
+    atomic_write(external.directory / "shared.ini",
+                 "draft-model = " + utf8(cat.file(draft)) + "\n");
+    app.server.start(app.state.server, cat, external, "Shared");
     wait();
     auto launched   = app.server.launch;
     auto instance   = app.server.instance();
@@ -332,6 +352,8 @@ void exerciseUpdates(App& app, const fs::path& archive, const std::function<void
     app.acquire(Json::array({draft}), false);
     wait();
     require(app.server.instance() != instance && app.server.launch == launched &&
+                app.server.effective.values.at("draft-model") ==
+                    utf8(external.directory / cat.file(draft)) &&
                 app.state.draft == edited && !app.different(base),
             "Active shared component update");
     file_io(1, root / "models" / cat.file(draft), draft[6]);
@@ -843,25 +865,143 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             "JSON options");
     Profile layered;
     layered.values["config"] = utf8(dir / "options.json");
-    require(layered.effectiveSettings(catalog).at("port") == "9001", "Config network");
+    require(layered.resolve(catalog, true).effective.values.at("port") == "9001", "Config network");
     layered.values["port"] = "9100";
-    require(layered.effectiveSettings(catalog).at("port") == "9100", "Network precedence");
+    require(layered.resolve(catalog, true).effective.values.at("port") == "9100",
+            "Network precedence");
     atomic_write(dir / "gpu.ini", "device-profile = startup\ndevice = 2\ndevice-profile-path = "
                                   "custom.json\ncuda-backend = 12\n");
     layered.values["config"] += "\n" + utf8(dir / "gpu.ini");
-    auto settings = layered.effectiveSettings(catalog);
+    auto settings = layered.resolve(catalog, true).effective.values;
     require(settings.at("device-profile") == "startup" && settings.at("device") == "2" &&
                 settings.at("device-profile-path") == "custom.json" &&
                 settings.at("cuda-backend") == "12",
             "GPU configuration layers");
     layered.values["device-profile"] = "off";
     layered.values["devices"]        = "2,0";
-    settings                         = layered.effectiveSettings(catalog);
+    settings                         = layered.resolve(catalog, true).effective.values;
     require(settings.at("device-profile") == "off" && !settings.contains("device"),
             "GPU overrides");
+    {
+        auto folder = dir / path("Профиль A");
+        atomic_write(folder / "base.ini",
+                     "model = original.ninfer\nlora = stale.gguf\nlora = old.gguf\n"
+                     "ngram-table = old.table\ndevice = 1\nport = 9000\napi-key = config-private\n"
+                     "spec = dspine\ndraft-model = old.ninfer\ndraft-tokens = 5\n");
+        atomic_write(
+            folder / "overrides.json",
+            R"({"artifact":"Модель 7.ninfer","lora-scaled":"first.gguf:0.9","port":9999,"no-ngram-table":true,"devices":"2,3","control-vector":"move.gguf","control-vector-layer-range":"2  4"})");
+        Profile draft;
+        draft.directory = folder;
+        draft.values    = {{"config", "base.ini\noverrides.json"},
+                           {"port", "9500"},
+                           {"spec", "none"},
+                           {"stats-port", "9999"}};
+        auto resolved   = draft.resolve(catalog, true);
+        require(resolved.inheritedSources.at("port").ends_with("overrides.json") &&
+                    resolved.effective.lanes() == 64,
+                "Superseded draft settings constrained the profile");
+        require(catalog.options.at("top-p").equivalent("0.90", "0.9") &&
+                    !seed.equivalent("18446744073709551614", "18446744073709551615"),
+                "Typed override comparison");
+        const auto& merged = resolved.effective;
+        require(
+            merged.model == "Модель 7.ninfer" && resolved.modelSource == "overrides.json" &&
+                resolved.inherited.at("port") == "9999" && !resolved.sources.contains("port") &&
+                merged.values.at("port") == "9500" && merged.values.at("stats-port") == "9999" &&
+                merged.values.at("devices") == "2,3" && !merged.values.contains("device") &&
+                merged.values.at("control-vector-layer-range") == "2 4" &&
+                merged.values.contains("no-ngram-table") &&
+                !merged.values.contains("ngram-table") && !merged.values.contains("lora") &&
+                merged.values.at("lora-scaled") == "first.gguf:0.9" &&
+                !merged.values.contains("draft-model") && !merged.values.contains("draft-tokens"),
+            "Layer precedence, conflicts and grouped replacements");
+        require(merged.values.at("api-key") == "set" && resolved.inherited.at("api-key") == "set" &&
+                    draft.resolve(catalog).effective.values.at("api-key") == "config-private",
+                "Configuration key masking");
+        atomic_write(folder / "first.gguf", "first");
+        atomic_write(folder / "old.gguf", "old");
+        auto expanded = merged.absolute(catalog);
+        require(in_use(expanded, folder / "first.gguf") && !in_use(expanded, folder / "old.gguf"),
+                "Inactive adapter required a restart");
+        draft.export_to(catalog, dir / "combined.ini");
+        Profile combined;
+        combined.import(catalog, dir / "combined.ini");
+        expanded.values.erase("api-key");
+        require(combined.values == expanded.values &&
+                    combined.model == utf8(folder / path("Модель 7.ninfer")),
+                "Portable flattened profile");
+        atomic_write(folder / "mixed.ini",
+                     "model = base.ninfer\nlora-scaled = first.gguf:1\nlora = second.gguf\n"
+                     "lora-scaled = third.gguf:0.6\nmodel-id = \"  name  \"\n");
+        Profile mixed;
+        mixed.import(catalog, folder / "mixed.ini");
+        State prefs(dir / "layers");
+        prefs.draft = mixed;
+        prefs.store("mixed");
+        auto reopened = State(prefs.root).draft;
+        require(reopened.directory == folder &&
+                    reopened.argv(catalog) == Strings{"base.ninfer", "--lora-scaled",
+                                                      "first.gguf:1", "--lora", "second.gguf",
+                                                      "--lora-scaled", "third.gguf:0.6",
+                                                      "--model-id", "  name  "},
+                "Interleaved LoRA IDs after save");
+        reopened.export_to(catalog, dir / "mixed.ini");
+        combined.import(catalog, dir / "mixed.ini");
+        require(combined.argv(catalog) == mixed.absolute(catalog).argv(catalog),
+                "INI moved adapter IDs");
+        mixed.values["model-id"] = "false";
+        rejects([&] { mixed.export_to(catalog, dir / "mixed.ini"); });
+        combined.import(catalog, dir / "mixed.ini");
+        require(combined.values.at("model-id") == "  name  ",
+                "Invalid export overwrote a good file");
+        draft.values.erase("port");
+        auto byPort = draft.resolve(catalog).effective;
+        require(!byPort.values.contains("port") && byPort.values.at("stats-port") == "9999",
+                "Later stats port conflicted with an earlier listener");
+        auto adapters = reopened.bindings(catalog, folder);
+        require(adapters.size() == 3 && adapters[0].file == "first.gguf" &&
+                    adapters[1].file == "second.gguf" && adapters[2].file == "third.gguf",
+                "Adapter ID order changed in the preview");
+        atomic_write(folder / "table.ini",
+                     "model = folder/base.ninfer\nno-ngram-table = true\nngram-table = "
+                     "selected.table\nport = 9000\nmax-context = 2048\n");
+        Profile narrow;
+        narrow.directory = folder;
+        narrow.values = {{"config", "table.ini"}, {"stats-port", "8080"}, {"kv-capacity", "4096"}};
+        auto resolvedTable = narrow.resolve(catalog).effective;
+        require(resolvedTable.absolute(catalog).model == utf8(folder / "folder/base.ninfer") &&
+                    resolvedTable.values.at("ngram-table") == "selected.table" &&
+                    !resolvedTable.values.contains("no-ngram-table") &&
+                    resolvedTable.values.at("stats-port") == "8080",
+                "Later table assignment or config-dependent defaults lost");
+        rejects([&] { narrow.export_to(catalog, folder / "table.ini"); });
+        narrow.export_to(catalog, dir / "table-export.ini");
+        combined.import(catalog, dir / "table-export.ini");
+        require(combined.values.at("ngram-table") == utf8(folder / "selected.table"),
+                "Table export");
+        draft.values["port"] = "9999";
+        rejects([&] { draft.resolve(catalog); });
+    }
     atomic_write(dir / "abc", "abc");
     file_io(1, dir / "abc", "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     rejects([&] { file_io(1, dir / "abc", string(64, '0')); });
+    size_t recipes = 0;
+    for (const auto& file :
+         fs::directory_iterator(path(CATALOG_FILE).parent_path().parent_path() / "configs")) {
+        if (file.path().extension() != ".ini") continue;
+        ++recipes;
+        Profile recipe;
+        recipe.directory        = file.path().parent_path().parent_path();
+        recipe.values["config"] = utf8(file.path());
+        auto linked             = recipe.resolve(catalog).effective;
+        Profile editable;
+        editable.import(catalog, file.path());
+        editable.directory = recipe.directory;
+        require(editable.resolve(catalog).effective == linked,
+                "Import changed " + utf8(file.path()));
+    }
+    require(recipes > 0, "Missing launch configurations");
     std::ifstream catalog_file(CATALOG_FILE, std::ios::binary);
     string text((std::istreambuf_iterator<char>(catalog_file)), {});
     exerciseRecovery(dir / "recovery", self);
@@ -1012,6 +1152,18 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     require(scaled.values.at("lora-scaled") == "local.gguf:2" &&
                 scaled.values.at("lora") == retain.values.at("lora"),
             "Local files lost");
+    Profile localParts;
+    localParts.directory = dir;
+    localParts.values    = {{"lora-scaled", utf8(catalog.file(lora)) + ":0.4\nlast.gguf:0.2"},
+                            {"lora", "middle.gguf"},
+                            {"loop-adapter", utf8(catalog.file(loop))}};
+    localParts.order     = {"lora-scaled", "lora", "lora-scaled"};
+    localParts.setPart(catalog, dir, lora, false);
+    localParts.setPart(catalog, dir, loop, false);
+    auto remaining = localParts.bindings(catalog, dir);
+    require(remaining.size() == 2 && remaining[0].file == "middle.gguf" &&
+                remaining[1].file == "last.gguf",
+            "Removing a relative component lost adapter IDs");
     for (auto& row : catalog.models)
         require(catalog.identify(dir, utf8(dir / catalog.file(row))) == row[0].get<string>(),
                 "Unrecognized managed path");
@@ -1100,6 +1252,19 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         auto pending = p.saved();
         rejects([&] { probe.start(dir, catalog, pending, "Missing credentials"); });
         require(!probe.active(), "Launched without a required session value");
+        auto working      = p;
+        working.model     = utf8(dir / "cwd.ninfer");
+        working.directory = dir / path("Профиль A");
+        atomic_write(working.directory / "marker.txt", "check");
+        working.values["config"] = "mixed.ini";
+        probe.start(dir, catalog, working, "Paths");
+        auto until = SDL_GetTicks() + 5000;
+        while (probe.active() && SDL_GetTicks() < until) {
+            probe.poll();
+            SDL_Delay(5);
+        }
+        require(!probe.active() && probe.log.find("working directory verified") != string::npos,
+                "Child directory: " + probe.log);
         auto failure                  = p;
         failure.model                 = utf8(dir / "session.ninfer");
         failure.values["admin-token"] = "test-only-admin";
@@ -1774,6 +1939,97 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         "Missing components");
                 app.state.store("Local 1");
                 require(State(dir).draft == selected.saved(), "Selection lost");
+                {
+                    auto direct = app.state.draft;
+                    auto folder = dir / "models";
+                    auto rel    = [&](const string& key) {
+                        return utf8(catalog.file(catalog.item(key)));
+                    };
+                    atomic_write(folder / "base.ini",
+                                 "model = " + rel("qwen38-27b") +
+                                     "\nmax-context = 16384\nport = 9080\nthinking = "
+                                     "false\nloop-adapter = " +
+                                     rel("looped-qwen38-27b") + "\n");
+                    Json extra = {{"spec", "dspine"},
+                                  {"draft-tokens", 5},
+                                  {"draft-model", rel("qwen38-27b-dspine")},
+                                  {"max-context", 32768}};
+                    atomic_write(folder / "draft.json", extra.dump());
+                    app.state.draft = {};
+                    app.chosen(8, utf8(folder / "base.ini"));
+                    app.chosen(8, utf8(folder / "draft.json"));
+                    app.state.draft.values["port"]        = "9100";
+                    app.state.draft.values["max-context"] = "32768";
+                    shot("layers-setup");
+                    require(!app.previewFailed && app.draftLaunch().model == selected.model &&
+                                app.selectedExtras(qwen).size() == 2 &&
+                                app.preview.inherited.at("max-context") == "32768" &&
+                                app.preview.inherited.at("port") == "9080" &&
+                                !app.state.draft.values.contains("draft-model"),
+                            "Layered model preview");
+                    target("source-qwen38-27b-dspine");
+                    require(app.optionLimits(catalog.options.at("max-concurrency"), app.formats)
+                                .starts_with("1–8"),
+                            "Inherited drafter did not limit the concurrency field");
+                    click("open-layers");
+                    shot("layers-order");
+                    app.state.theme = "light";
+                    app.theme();
+                    shot("layers-light");
+                    app.state.theme = "dark";
+                    app.theme();
+                    click("layer-1");
+                    key(SDLK_DOWN);
+                    key(SDLK_RETURN);
+                    require(app.preview.inherited.at("max-context") == "16384",
+                            "Move configuration up");
+                    app.nav(1);
+                    app.filterDiff = 1;
+                    shot("layers-changed");
+                    app.state.draft.values.erase("max-context");
+                    require(app.draftSettings().at("max-context") == "16384",
+                            "Reset to inherited value");
+#ifdef __linux__
+                    extra["admin-token"] = "file-token";
+                    atomic_write(folder / "draft.json", extra.dump());
+                    auto attached   = app.state.draft;
+                    app.nextPreview = 0;
+                    app.nav(9);
+                    app.render(1280, 864);
+                    std::vector<SDL_Keycode> approve = {SDLK_TAB, SDLK_RETURN};
+                    require(SDL_AddEventWatch(dialogKeys, &approve), SDL_GetError());
+                    click("detach-layers");
+                    SDL_RemoveEventWatch(dialogKeys, &approve);
+                    require(approve.empty() && !app.state.draft.values.contains("config") &&
+                                app.state.draft.missingKey() == "admin-token" &&
+                                app.draftLaunch().model == selected.model &&
+                                fs::exists(folder / "draft.json"),
+                            "Detach did not preserve the selection and key prompt");
+                    click("launch-qwen38-27b-dspine");
+                    require(!app.state.draft.values.contains("draft-model"),
+                            "Relative component still attached");
+                    app.state.draft = attached;
+                    app.nav(9);
+                    app.render(1280, 864);
+                    click("layer-0");
+                    key(SDLK_UP);
+                    key(SDLK_RETURN);
+                    require(app.state.draft.values.at("config") == utf8(folder / "base.ini") &&
+                                !app.draftSettings().contains("draft-model"),
+                            "Removed layer retained its settings");
+                    app.state.draft = attached;
+#endif
+                    fs::remove(folder / "draft.json");
+                    app.nextPreview = 0;
+                    app.nav(0);
+                    app.render(1280, 864);
+                    require(app.previewFailed, "Missing layer retained stale values");
+                    rejects([&] { app.start(); });
+                    require(!app.server.active(), "Invalid layers started a server");
+                    app.state.draft = direct;
+                    app.filterDiff  = 0;
+                    app.render(1280, 864);
+                }
                 shot("setup-qwen");
                 require(target("port").h == 34, "Setup clipped the port control");
                 app.render(1020, 660);

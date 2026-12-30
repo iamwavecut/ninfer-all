@@ -29,12 +29,19 @@ bool collect(void* user, const uint8_t* bytes, size_t count) {
     return true;
 }
 
-SDL_Process* spawn(const Strings& args, SDL_IOStream* lease = nullptr) {
+SDL_Process* spawn(const Strings& args, SDL_IOStream* lease = nullptr,
+                   const fs::path& directory = {}) {
     std::vector<const char*> ptrs;
     for (auto& s : args) ptrs.push_back(s.c_str());
     ptrs.push_back(nullptr);
     auto props = SDL_CreateProperties();
     SDL_SetPointerProperty(props, SDL_PROP_PROCESS_CREATE_ARGS_POINTER, ptrs.data());
+    if (!directory.empty() &&
+        !SDL_SetStringProperty(props, SDL_PROP_PROCESS_CREATE_WORKING_DIRECTORY_STRING,
+                               utf8(directory).c_str())) {
+        SDL_DestroyProperties(props);
+        throw std::runtime_error(SDL_GetError());
+    }
     if (lease) {
         if (!SDL_SetNumberProperty(props, SDL_PROP_PROCESS_CREATE_STDIN_NUMBER,
                                    SDL_PROCESS_STDIO_REDIRECT) ||
@@ -309,10 +316,8 @@ void Server::start(const fs::path& dir, const Catalog& catalog, const Profile& p
     require(!child, "Server already running");
     require(!dir.empty() && fs::is_regular_file(executable(dir)),
             "Select the folder containing ninfer-serve");
-    auto a = profile.effectiveSettings(catalog);
-    require(!profile.model.empty() || profile.values.contains("config") ||
-                a.contains("models-dir") || a.contains("models-preset"),
-            "Select a model");
+    auto activeProfile = profile.resolve(catalog).effective.absolute(catalog);
+    auto& a            = activeProfile.values;
     auto args = profile.argv(catalog);
     require(!profile.model.starts_with('-'), "Use an absolute model path");
     require(get(a, "host").find_first_of(" /?#@\\\r\n") == string::npos, "Invalid host");
@@ -323,10 +328,11 @@ void Server::start(const fs::path& dir, const Catalog& catalog, const Profile& p
         io(3, address.substr(7), "", collect, nullptr);
     }
     args.insert(args.begin(), utf8(executable(dir)));
-    child       = spawn(args, lease);
+    child       = spawn(args, lease, profile.directory);
     calibrating = false;
     started     = SDL_GetTicks();
-    network     = std::move(a);
+    network     = a;
+    effective   = std::move(activeProfile);
     launch      = profile;
     name        = std::move(profile_name);
     log.clear();
@@ -375,6 +381,7 @@ bool Server::poll() {
         log += "\nExit " + std::to_string(status);
         sample = {};
         launch = {};
+        effective = {};
         network.clear();
         return true;
     }
@@ -423,6 +430,7 @@ void Server::stop() {
     child  = nullptr;
     sample = {};
     launch = {};
+    effective = {};
     network.clear();
 }
 
