@@ -63,8 +63,12 @@ string App::modeTitle(const string& key) const {
 
 void App::layoutModes() {
     for (const auto& mode : modes)
+        if (serverHelp.listed("device-profile", mode.key))
+            referenceModes.push_back(
+                {mode.key, t(mode.name), wrapText(t(mode.detail), 460, 14, false)});
+    for (const auto& key : catalog.options.at("device-profile").addedChoices)
         referenceModes.push_back(
-            {mode.key, t(mode.name), wrapText(t(mode.detail), 460, 14, false)});
+            {key, key, wrapText(t("Параметр из справки установленного сервера"), 460, 14, false)});
 }
 
 void App::refreshDevices() {
@@ -399,7 +403,8 @@ void App::calibration() {
         }
     }
     heading("При запуске сервера");
-    for (auto& item : modes) {
+    auto drawMode = [&](const Mode& item) {
+        if (!serverHelp.listed("device-profile", item.key)) return;
         bool selected = !previewFailed && mode == item.key;
         auto detail   = t(item.detail);
         float room    = span - 70;
@@ -431,7 +436,8 @@ void App::calibration() {
                       : over   ? p.raised
                                : p.panel,
                       7);
-            scene.text(left + 49, y + 9, room, t(item.name), selected ? p.link : p.text, 14, true);
+            scene.text(left + 49, y + 9, room, item.name ? t(item.name) : string(item.key),
+                       selected ? p.link : p.text, 14, true);
             float ly = y + 32;
             for (auto& text : lines) {
                 scene.text(left + 49, ly, room + 2, text, p.muted, 13);
@@ -443,7 +449,10 @@ void App::calibration() {
                 "mode-" + string(item.key));
         }
         y += height + 3;
-    }
+    };
+    for (const auto& item : modes) drawMode(item);
+    for (const auto& key : catalog.options.at("device-profile").addedChoices)
+        drawMode({key.c_str(), nullptr, "Параметр из справки установленного сервера"});
     y += 7;
     heading("Разовая калибровка");
     scene.text(left + 2, y, span - 4,

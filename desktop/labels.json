@@ -6298,5 +6298,95 @@
     "O arquivo não contém configurações",
     "文件中没有参数",
     "ファイルに設定がありません"
+  ],
+  "В этой версии": [
+    "In this version",
+    "In dieser Version",
+    "En esta versión",
+    "Dans cette version",
+    "Nesta versão",
+    "此版本",
+    "このバージョン"
+  ],
+  "Задаёт сервер": [
+    "Set by the server",
+    "Vom Server festgelegt",
+    "Lo decide el servidor",
+    "Défini par le serveur",
+    "Definido pelo servidor",
+    "由服务器决定",
+    "サーバーが決定"
+  ],
+  "Обновите приложение": [
+    "Update the app",
+    "App aktualisieren",
+    "Actualiza la aplicación",
+    "Mettez à jour l’application",
+    "Atualize o aplicativo",
+    "请更新应用",
+    "アプリを更新してください"
+  ],
+  "Параметр из справки установленного сервера": [
+    "Option from the installed server’s help",
+    "Option aus der Hilfe des installierten Servers",
+    "Opción de la ayuda del servidor instalado",
+    "Option de l’aide du serveur installé",
+    "Opção da ajuda do servidor instalado",
+    "已安装服务器帮助中的选项",
+    "インストール済みサーバーのヘルプにある設定"
+  ],
+  "Для этого формата обновите приложение. Синтаксис указан в исходной справке.": [
+    "Update the app to edit this format. See the original help for the syntax.",
+    "Aktualisieren Sie die App für dieses Format. Die Syntax steht in der Originalhilfe.",
+    "Actualiza la aplicación para editar este formato. Consulta la sintaxis en la ayuda original.",
+    "Mettez à jour l’application pour modifier ce format. Consultez la syntaxe dans l’aide d’origine.",
+    "Atualize o aplicativo para editar esse formato. Veja a sintaxe na ajuda original.",
+    "请更新应用以编辑此格式。语法请参阅原始帮助。",
+    "この形式を編集するにはアプリを更新してください。構文は元のヘルプに記載されています。"
+  ],
+  "Значение проверит установленный сервер. Сброс убирает аргумент из команды.": [
+    "The installed server checks this value. Reset removes the argument from the command.",
+    "Der installierte Server prüft den Wert. Beim Zurücksetzen entfällt das Argument im Befehl.",
+    "El servidor instalado verifica este valor. Al restablecerlo se elimina el argumento del comando.",
+    "Le serveur installé vérifie cette valeur. La réinitialisation retire l’argument de la commande.",
+    "O servidor instalado verifica este valor. A redefinição remove o argumento do comando.",
+    "已安装的服务器将检查此值。重置会从命令中移除此参数。",
+    "インストール済みのサーバーが値を検証します。リセットするとコマンドから引数が削除されます。"
+  ],
+  "Включить при запуске": [
+    "Enable at startup",
+    "Beim Start aktivieren",
+    "Activar al iniciar",
+    "Activer au démarrage",
+    "Ativar ao iniciar",
+    "启动时启用",
+    "起動時に有効にする"
+  ],
+  "Выбор режима": [
+    "Mode selection",
+    "Modusauswahl",
+    "Selección de modo",
+    "Choix du mode",
+    "Seleção do modo",
+    "模式选择",
+    "モードの選択"
+  ],
+  "Целое число": [
+    "Whole number",
+    "Ganze Zahl",
+    "Número entero",
+    "Nombre entier",
+    "Número inteiro",
+    "整数",
+    "整数"
+  ],
+  "Число": [
+    "Number",
+    "Zahl",
+    "Número",
+    "Nombre",
+    "Número",
+    "数值",
+    "数値"
   ]
 }

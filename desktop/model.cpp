@@ -981,6 +981,7 @@ NumericBounds range(const Profile& p, const Option& o, const ModelInfo* info) {
             return Bounds{1, ceiling && ceiling < 7 ? ceiling : 7};
         return Bounds{1, ceiling ? ceiling : 15};
     }
+    if (o.packageOnly() && o.numeric() == Option::Numeric::Integer) return Bounds{0, UINT64_MAX};
     if (o.name == "seed") return Bounds{0, UINT64_MAX};
     if (special.contains(o.name)) return special.at(o.name);
     if (o.name.ends_with("-mib")) return Bounds{0, 17592186044415};
@@ -989,6 +990,8 @@ NumericBounds range(const Profile& p, const Option& o, const ModelInfo* info) {
 }
 
 void validate(const Profile& p, const Option& o, const string& val) {
+    if (o.kind == "unsupported") throw OptionError(o);
+    if (!o.packageOnly() && o.fromPackage(val)) return;
     if (o.numeric() != Option::Numeric::Text) {
         if (!p.validNumber(o, val)) throw OptionError(o, range(p, o, nullptr));
         return;

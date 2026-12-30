@@ -76,6 +76,16 @@ void App::useVersion(string value) {
     estimate.reset();
     version    = std::move(value);
     serverHelp = version.empty() ? ServerHelp{} : ServerHelp::read(state.server, catalog);
+    serverHelp.apply(catalog);
+    nextPreview = 0;
+    if (!referenceKey.empty() && !catalog.options.contains(referenceKey)) openSheet(Sheet::None);
+    if (!editKey.empty() && !catalog.options.contains(editKey)) {
+        modal.clear();
+        editKey.clear();
+        field.reset();
+        SDL_StopTextInput(window);
+    }
+    menuItems.clear();
 }
 
 std::vector<ModelIssue> App::launchIssues() {

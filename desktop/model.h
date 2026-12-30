@@ -66,6 +66,12 @@ struct Option {
     std::map<string, Strings> choiceTitles;
     Strings baseTitle, hint, details;
 
+    // A package can describe simple scalar arguments that postdate this build.
+    bool packageOnly() const { return group == "Server package"; }
+
+    Strings addedChoices{};
+    bool fromPackage(const string& value) const;
+
     bool fixedChoices() const {
         return kind.find('|') != string::npos &&
                kind.find_first_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") == string::npos;
@@ -138,7 +144,13 @@ struct ServerHelp {
     bool recognized = false, reportPreview = false;
     static ServerHelp read(const fs::path&, const Catalog&);
     Strings unlisted(const Args&) const;
+    bool listed(const string& key, const string& value = {}) const;
+    void apply(Catalog&) const;
+
+    bool hasExtras() const { return !extra.empty(); }
 private:
+    std::map<string, Option> extra;
+    std::map<string, Strings> added;
     // An empty list means the option itself is missing.
     std::map<string, Strings> absent;
 };

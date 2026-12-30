@@ -994,6 +994,21 @@ string earlierHelp() {
     return text;
 }
 
+string newerHelp() {
+    auto text = ninfer::serve::serve_usage_text("ninfer-serve");
+    text.insert(text.find("\nLOGGING"), "\n  --future-limit N              an integer\n"
+                                        "  --future-toggle               enable one feature\n"
+                                        "  --future-plan first|second    select a plan\n"
+                                        "  --future-range N N            two operands\n"
+                                        "  --future-auth TOKEN           private text\n");
+    text.insert(text.find("--device-profile auto|startup|off|calibrate") +
+                    string("--device-profile auto|startup|off|calibrate").size(),
+                "|measure");
+    text.insert(text.find("--kv-center off|k|v|kv") + string("--kv-center off|k|v|kv").size(),
+                "|new-mode");
+    return text;
+}
+
 void exerciseHelp(const fs::path& dir, const Catalog& catalog) {
     auto root       = dir / "server help";
     auto file       = root / "help" / "ninfer-serve.txt";
@@ -1027,6 +1042,91 @@ void exerciseHelp(const fs::path& dir, const Catalog& catalog) {
     atomic_write(file, ninfer::serve::serve_usage_text("other-path"));
     auto updated = ServerHelp::read(root, catalog);
     require(updated.recognized && updated.unlisted(args).empty(), "Stale packaged help");
+    require(!updated.hasExtras() && !help.listed("kv-center") &&
+                !help.listed("device-profile", "startup") && help.listed("device-profile", "off"),
+            "Confused removed options and retired modes");
+    atomic_write(file, newerHelp());
+    auto next      = ServerHelp::read(root, catalog);
+    Catalog active = catalog;
+    next.apply(active);
+    require(next.hasExtras() && active.options.size() == catalog.options.size() + 5 &&
+                active.options.at("future-auth").kind == "unsupported" &&
+                active.options.at("future-range").kind == "unsupported",
+            "Guessed an unknown or multi-operand syntax");
+    Profile profile;
+    profile.directory  = root;
+    profile.model      = "demo.ninfer";
+    profile.values     = {{"future-limit", "64"},
+                          {"future-toggle", "on"},
+                          {"future-plan", "second"},
+                          {"port", "9148"},
+                          {"kv-center", "new-mode"}};
+    const auto command = profile.argv(active);
+    require(command == Strings{"demo.ninfer", "--future-limit", "64", "--future-plan", "second",
+                               "--future-toggle", "--kv-center", "new-mode", "--port", "9148"} &&
+                profile.resolve(active).effective.values == profile.values,
+            "The embedded parser lost an option from the package");
+    auto config = root / "future.ini";
+    profile.export_to(active, config);
+    Profile imported;
+    imported.import(active, config);
+    require(imported.values == profile.values, "Extra options lost in export");
+    auto disabled = root / "disabled.ini";
+    atomic_write(disabled, "future-toggle = false\n");
+    Profile inactive;
+    inactive.import(active, disabled);
+    require(inactive.argv(active) == Strings{"--no-future-toggle"} &&
+                inactive.resolve(active, true).effective.values.at("future-toggle") == "off",
+            "A disabled package switch did not survive INI import");
+    inactive.export_to(active, disabled);
+    require(readFile(disabled).find("future-toggle = \"false\"") != string::npos,
+            "The INI export lost an explicit off value");
+    Profile layers;
+    layers.directory = root;
+    layers.values    = {{"config", "future.ini"}, {"future-limit", "8"}, {"kv-center", "off"}};
+    auto effective   = layers.resolve(active, true);
+    require(effective.effective.values.at("future-limit") == "8" &&
+                effective.inherited.at("future-limit") == "64" &&
+                !effective.sources.contains("future-limit") &&
+                effective.sources.at("future-plan") == utf8(config) &&
+                effective.effective.values.at("kv-center") == "off",
+            "Lost config precedence for a package option");
+    atomic_write(config, R"({"model":"example.ninfer","future-limit":9,"kv-center":"off"})");
+    layers.values.erase("future-limit");
+    layers.values["kv-center"] = "new-mode";
+    auto json                  = layers.resolve(active, true);
+    require(json.effective.values.at("future-limit") == "9" &&
+                json.effective.values.at("kv-center") == "new-mode" &&
+                !json.sources.contains("kv-center"),
+            "JSON or direct mode lost");
+    auto oneWayHelp = newerHelp();
+    oneWayHelp.erase(oneWayHelp.find("Every switch below"), string("Every switch below").size());
+    atomic_write(file, oneWayHelp + "\n  --future-one-way           report and exit\n"
+                                    "  --no-future-toggle         disable one feature\n");
+    auto older = ServerHelp::read(root, active);
+    older.apply(active);
+    require(active.options.at("future-one-way").kind == "flag" &&
+                !active.options.contains("no-future-toggle") &&
+                inactive.argv(active) == Strings{"--no-future-toggle"},
+            "Confused paired and one-way arguments");
+    next.apply(active);
+    auto invalid = [&](string key, string value) {
+        auto wrong        = profile;
+        wrong.values[key] = value;
+        try {
+            wrong.resolve(active);
+        } catch (const std::exception&) { return true; }
+        return false;
+    };
+    require(invalid("future-auth", "example") && invalid("future-limit", "word") &&
+                invalid("future-plan", "other") && invalid("port", "65536"),
+            "A malformed package or embedded option was accepted");
+    updated.apply(active);
+    require(active.options.size() == catalog.options.size() && invalid("future-limit", "1") &&
+                profile.values.contains("future-plan"),
+            "Server rollback changed the profile or retained a stale option");
+    next.apply(active);
+    require(profile.argv(active) == command, "Re-selecting the package lost a value");
 }
 
 void exerciseModelLimits(const fs::path& dir) {
@@ -4375,6 +4475,47 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         "Restart note included a credential");
                 click("model-issue");
                 require(app.page == 4 && app.tab == App::Tab::GPU, "Wrong device mode editor");
+                app.render(1280, 864);
+                require(!hasTarget("mode-startup") && hasTarget("mode-off"),
+                        "Retired device mode was offered");
+                atomic_write(app.state.server / "help" / "ninfer-serve.txt", newerHelp());
+                app.useVersion("ninfer-serve 2099-01-01.1");
+                app.server.launch.values["future-limit"] = "16";
+                try {
+                    app.connect(dir);
+                    throw std::runtime_error(
+                        "Restart allowed an argument from a different package");
+                } catch (const InputError& e) {
+                    require(e.subject == "--future-limit" && app.server.instance() == instance &&
+                                app.server.active() && app.catalog.options.contains("future-limit"),
+                            "A rejected server change interrupted the previous version");
+                }
+                app.server.launch.values.erase("future-limit");
+                app.render(1280, 864);
+                require(hasTarget("mode-measure"), "Added GPU mode missing");
+                click("mode-measure");
+                require(app.state.draft.values.at("device-profile") == "measure",
+                        "Added mode ignored");
+                app.nav(0);
+                app.expert = true;
+                app.query.clear();
+                app.group                              = "В этой версии";
+                app.state.draft.values["future-limit"] = "32";
+                shot("version-options");
+                require(hasTarget("reset-future-limit") && hasTarget("future-toggle=on") &&
+                            !hasTarget("future-auth"),
+                        "Missing package editor or unsafe text field");
+                click("future-toggle=on");
+                require(app.state.draft.values.at("future-toggle") == "on", "Package flag ignored");
+                click("reset-future-limit");
+                require(!app.state.draft.values.contains("future-limit"), "Package reset ignored");
+                app.openReference("future-limit");
+                app.useVersion({});
+                require(app.referenceKey.empty() &&
+                            app.state.draft.values.contains("future-toggle"),
+                        "Stale package reference or lost draft");
+                app.expert = false;
+                app.group.clear();
                 app.state = std::move(before);
                 app.useVersion(savedVersion);
                 require(app.serverHelp.unlisted({{"device-profile", "startup"}}).empty(),
