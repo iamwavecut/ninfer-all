@@ -80,6 +80,25 @@ struct PlannedTap {
     [[nodiscard]] friend bool operator==(PlannedTap, PlannedTap) noexcept = default;
 };
 
+// Chunks in flight update one recurrent state. Drain at a checkpoint before
+// any later chunk can overwrite it. An interior exact tap stays in its own
+// chunk so the in-pass capture can take it without changing chunk widths.
+[[nodiscard]] constexpr std::uint32_t pipeline_span(std::uint32_t cursor,
+                                                    std::uint32_t remaining,
+                                                    std::uint32_t chunk, PlannedTap tap) {
+    if (remaining <= chunk || !chunk) { return remaining; }
+    if (tap.position <= cursor) { return chunk; }
+    const auto distance = tap.position - cursor;
+    if (tap.placement == TapPlacement::Exact) {
+        const auto whole = distance - distance % chunk;
+        return whole == 0 ? chunk : whole < remaining ? whole : remaining;
+    }
+    // A flexible tap in the final chunk belongs at the previous chunk end.
+    const auto full = (remaining - 1) / chunk;
+    const auto count = (distance - 1) / chunk + 1;
+    return (count < full ? count : full) * chunk;
+}
+
 // A small change at the end of a prompt can move by a token when the
 // client edits the same field again. Prefer a complete KV block there.
 // Keep a measured cut inside an earlier message, or when rounding would

@@ -125,6 +125,9 @@ tokens and log probabilities are those of one chunk at a time, byte for byte.
 - **What each chunk in flight owns.** The stage links hold one slot for each chunk under way. A
   DFlash or DFlash2 drafter keeps one pair of feature and position buffers for each, beside the two
   slots of every tap's link.
+- **Prefix checkpoints.** The pipeline drains at a shared checkpoint before later chunks can
+  overwrite the recurrent state. For a checkpoint inside a chunk, the preceding chunks finish
+  first. The tapped chunk can then save its intermediate state in the pass.
 - **When a step ends.** The Engine asks after each chunk whether the step goes on
   (`overlapped_prefill_goes_on`). It does while its request is the only work, for up to 4 s. A
   waiting request that a free lane can take, or a cancellation, ends it at the next chunk.
