@@ -220,8 +220,8 @@ void inject_direct_graft(detail::ProgramImpl& program, const PromptGraft& graft)
         static_cast<std::size_t>(n_slots) * n_kv_heads * head_dim * 2; // BF16
 
     // Positions and K/V staging live on each rank that owns attention layers, allocated when the
-    // first of its layers is reached. A rank's next layer reuses its staging, so that rank's
-    // stream is synchronized before the overwrite.
+    // first of its layers is reached. Copies and appends share the owning stream, so the
+    // next copy reuses the staging only after the previous append has read it.
     struct RankStaging {
         DeviceBuffer positions;
         DeviceBuffer k;
@@ -267,8 +267,6 @@ void inject_direct_graft(detail::ProgramImpl& program, const PromptGraft& graft)
                 buffers.v         = DeviceBuffer(kv_layer_bytes);
                 cudaMemcpyAsync(buffers.positions.p, pos_data, positions_bytes,
                                 cudaMemcpyHostToDevice, rank_stream);
-            } else {
-                device.synchronize_rank(rank);
             }
 
             // The run's heads of every slot, packed.
