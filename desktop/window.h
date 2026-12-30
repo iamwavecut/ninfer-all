@@ -19,6 +19,8 @@ struct Target {
     Action click;
     string id;
     TextField* selectable = nullptr;
+    string modeGroup{};
+    bool tabStop = true, option = false;
 };
 
 struct Palette {
@@ -202,11 +204,11 @@ struct App {
                 bool flat = false, float height = 34);
     void hit(float x, float y, float width, float height, Action action, string id = {},
              TextField* selectable = nullptr);
-    void toggle(float x, float y, bool on, Action action);
+    void toggle(float x, float y, bool on, Action action, string option = {});
     // Keep translation keys while the field is open. User text and number syntax stay as entered.
     void prompt(string title, string text, string label, Action apply, Strings items = {},
                 bool password = false);
-    void editor(const string& key);
+    void editor(const string& key, bool customNumber = false);
     string optionText(const Option&, const string&, const RegionalFormats&) const;
     string optionLimits(const Option&, const RegionalFormats&, const Strings& buttons = {});
     void dialog(const Display* display);

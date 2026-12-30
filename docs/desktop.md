@@ -318,8 +318,23 @@ In **Expert**, open the value menu to see the choices. A check mark
 identifies the current choice. The menu shows the server token beside its
 translated name. For example, select **System RAM** to set
 `--expert-residency host`. Select **Reset** to remove a profile override.
-For a parameter that also accepts a number, select **Custom value** to
-enter one. You can also select the parameter name to open the editor.
+
+Select the switch or its name to change a setting with a known on or off
+value. If the default depends on the environment, neither button is
+selected until you specify a value. For example, the server decides
+whether to use log colours based on the output device. **Reset** returns
+that decision to the server or the configuration file. **Auto** appears
+only if the server accepts it as an explicit value.
+
+Use Tab to move to a switch or a group of buttons. Press Space to select
+the focused value. In a group, use the arrow keys to select another value.
+
+For a setting that accepts both numbers and named modes, select the
+value field or the parameter name to enter a number. The field starts
+empty for a named mode. To discard an override, use **Reset**. Select
+the arrow to see presets and other modes, such as **All tokens** for
+`--kv-resident`.
+
 Select the flag below the parameter name to read about the setting without
 changing it. This also works for a switch or an unavailable setting.
 The first paragraph explains the setting in your interface language.

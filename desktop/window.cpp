@@ -408,7 +408,7 @@ void App::segment(float x, float y, float width, string label, Action click, boo
     hit(x, y, width, 30, std::move(click));
 }
 
-void App::toggle(float x, float pos, bool on, Action action) {
+void App::toggle(float x, float pos, bool on, Action action, string option) {
 #ifdef _WIN32
     constexpr float size = 22, pad = 4;
 #else
@@ -425,12 +425,17 @@ void App::toggle(float x, float pos, bool on, Action action) {
               size / 2);
     scene.box(x + (42 - size) * progress + pad, pos + pad, size - 2 * pad, size - 2 * pad,
               mix(dark() ? 0xffffff : 0x556171, p.onAccent, int(100 * progress)), size / 2);
-    hit(x - 5, pos - 5, 56, size + 10, [this, x, pos, action] {
+    auto change = [this, x, pos, action] {
         toggleTime = SDL_GetTicks();
         toggleX    = x;
         toggleY    = pos;
         action();
-    });
+    };
+    if (option.empty())
+        hit(x - 5, pos - 5, 56, size + 10, change);
+    else
+        // One keyboard stop for the label, value and switch.
+        hit(left, pos - 14, x + 50 - left, 52, change, std::move(option));
 }
 
 void App::scrollTo(float value) {
@@ -963,6 +968,11 @@ void App::dialog(const Display* display) {
     auto allowed = [this] {
         if (installPrompt)
             return destinationReady() && destinationInfo.disk && destinationInfo.issue.empty();
+        if (!editKey.empty() && field.text().empty()) {
+            const auto& option = catalog.options.at(editKey);
+            if (option.numeric() != Option::Numeric::Text && !option.choiceTitles.empty())
+                return false; // Removing the option has its own Reset action.
+        }
         if (secret(editKey) &&
             (field.text().empty() || field.text().find_first_of("\r\n") != string::npos))
             return false;
@@ -1124,7 +1134,7 @@ void App::event(const SDL_Event& e) {
         pressed  = -1;
         if (i >= 0 && i < int(targets.size())) {
             const auto& b = targets[i];
-            if (hover(b.x, b.y, b.w, b.h)) invoke(i);
+            if (b.option ? hoverTarget() == i : hover(b.x, b.y, b.w, b.h)) invoke(i);
         }
     } else if (e.type == SDL_EVENT_WINDOW_FOCUS_LOST) {
         field.release();
@@ -1221,6 +1231,16 @@ void App::event(const SDL_Event& e) {
                 scroll = destination = 0;
             }
             focus = -1;
+        } else if (focus >= 0 && focus < int(targets.size()) && !targets[focus].modeGroup.empty() &&
+                   (key == SDLK_LEFT || key == SDLK_RIGHT || key == SDLK_UP || key == SDLK_DOWN)) {
+            const auto& group = targets[focus].modeGroup;
+            int first = focus, last = focus;
+            while (first > 0 && targets[first - 1].modeGroup == group) --first;
+            while (last + 1 < int(targets.size()) && targets[last + 1].modeGroup == group) ++last;
+            const bool backwards = key == SDLK_LEFT || key == SDLK_UP;
+            focus                = backwards ? (focus == first ? last : focus - 1)
+                                             : (focus == last ? first : focus + 1);
+            invoke(focus);
         } else if (!targets.empty() &&
                    (key == SDLK_TAB ||
                     (!menuItems.empty() && (key == SDLK_UP || key == SDLK_DOWN)))) {
@@ -1255,9 +1275,11 @@ void App::event(const SDL_Event& e) {
             const int end   = int(targets.size());
             const bool backwards =
                 key == SDLK_UP || (key == SDLK_TAB && (e.key.mod & SDL_KMOD_SHIFT));
-            if (end > first)
-                focus = backwards ? (focus <= first ? end - 1 : focus - 1)
+            for (int i = first; i < end; ++i) {
+                focus = backwards ? (focus <= first || focus >= end ? end - 1 : focus - 1)
                                   : (focus < first || focus + 1 >= end ? first : focus + 1);
+                if (targets[focus].tabStop) break;
+            }
         } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER ||
                    (key == SDLK_SPACE && focus >= 0)) {
             if (e.key.repeat) return;

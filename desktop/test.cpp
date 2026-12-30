@@ -4536,6 +4536,235 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     app.state.draft = saved;
                 }
                 {
+                    const auto draft      = app.state.draft;
+                    const auto formats    = app.formats;
+                    app.state.draft       = {};
+                    app.state.draft.model = utf8(dir / "fixture.ninfer");
+                    app.formats.decimal   = ",";
+                    app.formats.separator = " ";
+                    app.formats.groups    = {3};
+                    auto& values          = app.state.draft.values;
+                    auto findOption       = [&](const string& name) {
+                        app.query  = "--" + name;
+                        app.focus  = -1;
+                        app.scroll = app.destination = 0;
+                        app.render(1280, 864);
+                    };
+                    auto focused = [&] {
+                        return app.focus >= 0 && app.focus < int(app.targets.size())
+                                   ? app.targets[app.focus].id
+                                   : string{};
+                    };
+                    auto reach = [&](string id) {
+                        app.focus = -1;
+                        for (size_t i = 0; i < app.targets.size(); ++i) {
+                            key(SDLK_TAB);
+                            if (focused() == id) return;
+                        }
+                        throw std::runtime_error("Unreachable with Tab: " + id);
+                    };
+                    app.expert = false;
+                    app.render(1280, 864);
+                    reach("thinking");
+                    key(SDLK_SPACE);
+                    require(focused() == "thinking" && values.at("thinking") == "off",
+                            "Section reset moved focus off the switch");
+                    key(SDLK_SPACE);
+                    require(focused() == "thinking" && values.at("thinking") == "on" &&
+                                app.modal.empty(),
+                            "Space opened a token editor");
+                    values.clear();
+                    app.expert = true;
+                    findOption("branch-anchors");
+                    click("reference-branch-anchors");
+                    require(visible("Опоры в точках ветвления") && visible("разветвления") &&
+                                values.empty(),
+                            "Opening localized switch help changed its value");
+                    shot("option-help-ru");
+                    key(SDLK_ESCAPE);
+                    click("branch-anchors");
+                    require(values.at("branch-anchors") == "on" && app.modal.empty(),
+                            "Clicking switch label opened an editor");
+                    values.clear();
+                    findOption("log-colours");
+                    require(!hasTarget("log-colours=auto") && !hasTarget("reset-log-colours"),
+                            "Offered auto for an on/off option");
+                    reach("log-colours=on");
+                    key(SDLK_RIGHT);
+                    require(values.at("log-colours") == "off" && focused() == "log-colours=off",
+                            "Conditional mode lost focus");
+                    click("reset-log-colours");
+                    require(values.empty(), "Reset wrote a conditional value");
+                    values["log-colours"] = "unknown";
+                    findOption("log-colours");
+                    reach("log-colours=on");
+                    key(SDLK_SPACE);
+                    require(values.at("log-colours") == "on", "Could not correct unknown mode");
+                    click("reset-log-colours");
+                    findOption("expert-direct");
+                    reach("expert-direct=auto");
+                    key(SDLK_SPACE);
+                    require(values.at("expert-direct") == "auto" && visible(app.t("Закреплено")),
+                            "Explicit auto was not pinned");
+                    key(SDLK_RIGHT);
+                    key(SDLK_TAB);
+                    require(focused() == "reference-expert-direct",
+                            "Extra stops inside mode group");
+                    send(SDLK_TAB, SDL_KMOD_SHIFT);
+                    require(focused() == "expert-direct=on" && values.at("expert-direct") == "on",
+                            "Back tab lost the selected mode");
+                    key(SDLK_LEFT);
+                    key(SDLK_LEFT);
+                    require(values.at("expert-direct") == "off", "Could not wrap to off");
+                    values["thinking"] = "off";
+                    app.nav(1);
+                    app.filterDiff = 0;
+                    app.render(1280, 864);
+                    reach("reset-expert-direct");
+                    key(SDLK_SPACE);
+                    key(SDLK_SPACE);
+                    require(values.size() == 1 && values.at("thinking") == "off",
+                            "Reset moved Space onto a different setting");
+                    values.clear();
+                    app.nav(0);
+
+                    for (const auto& [name, option] : app.catalog.options) {
+                        if (option.binary()) {
+                            findOption(name);
+                            const bool paired = hasTarget(name + "=on");
+                            for (string choice : {"on", "off"}) {
+                                if (paired)
+                                    click(name + "=" + choice);
+                                else {
+                                    click(name);
+                                    if (values.at(name) != choice) click(name);
+                                }
+                                Strings expected{app.state.draft.model, "--" + name};
+                                if (option.kind != "switch")
+                                    expected.push_back(choice);
+                                else if (choice == "off")
+                                    expected.back() = "--no-" + name;
+                                require(app.state.draft.argv(app.catalog, true) == expected &&
+                                            !hasTarget(name + "=auto"),
+                                        "Wrong switch: " + name);
+                            }
+                        } else if (option.numeric() != Option::Numeric::Text &&
+                                   !option.choiceTitles.empty()) {
+                            findOption(name);
+                            const bool automatic = option.choiceTitles.contains("auto");
+                            if (automatic)
+                                click("automatic-" + name);
+                            else {
+                                click(name);
+                                key(SDLK_DOWN);
+                                key(SDLK_RETURN);
+                            }
+                            const auto selected = values.at(name);
+                            require(automatic ? selected == "auto"
+                                              : option.choiceTitles.contains(selected),
+                                    "Expected a named mode: " + name);
+                            click("custom-" + name);
+                            require(app.editKey == name && app.field.text().empty(),
+                                    "Named mode in number field: " + name);
+                            key(SDLK_RETURN);
+                            require(app.editKey == name && values.at(name) == selected,
+                                    "Empty number changed the launch mode: " + name);
+                            const bool real     = option.numeric() == Option::Numeric::Real;
+                            const string number = real                        ? "0.5"
+                                                  : name == "max-concurrency" ? "4"
+                                                                              : "8192";
+                            app.field.reset(real ? "0,5" : number);
+                            key(SDLK_RETURN);
+                            require(app.modal.empty() &&
+                                        app.state.draft.argv(app.catalog, true) ==
+                                            Strings{app.state.draft.model, "--" + name, number},
+                                    "Custom argument: " + name);
+                            click("custom-" + name);
+                            require(!app.field.text().empty(), "Lost number in editor: " + name);
+                            key(SDLK_ESCAPE);
+                        } else
+                            continue;
+                        click("reset-" + name);
+                        require(values.empty(), "Reset left an argument: " + name);
+                    }
+                    findOption("kv-resident");
+                    click("kv-resident");
+                    require(app.menuItems.front() == "Все токены", "Missing localized token count");
+                    key(SDLK_DOWN);
+                    key(SDLK_RETURN);
+                    require(values.at("kv-resident") == "all", "Lost the second named mode");
+                    auto file = dir / "modes.ini";
+                    atomic_write(file, "log-colours = off\nmax-concurrency = 2\n");
+                    values = {{"config", utf8(file)}};
+                    findOption("log-colours");
+                    click("log-colours");
+                    require(values.at("log-colours") == "on", "Failed to override file switch");
+                    click("reset-log-colours");
+                    findOption("max-concurrency");
+                    click("automatic-max-concurrency");
+                    click("custom-max-concurrency");
+                    shot("option-number-ru");
+                    key(SDLK_ESCAPE);
+                    click("reset-max-concurrency");
+                    require(values.size() == 1 &&
+                                app.draftSettings().at("max-concurrency") == "2" &&
+                                app.draftSettings().at("log-colours") == "off",
+                            "Reset did not restore file settings");
+                    values = {{"expert-cache-mib", "auto"},
+                              {"expert-direct", "on"},
+                              {"expert-dma-share", "0.5"}};
+                    for (string lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
+                        app.state.language = lang;
+                        app.theme();
+                        app.query = "--expert-direct";
+                        app.render(1020, 660);
+                        for (string mode : {"auto", "on", "off"}) {
+                            const auto& opt  = app.catalog.options.at("expert-direct");
+                            const auto label = app.optionText(opt, mode, app.formats);
+                            require(target("expert-direct=" + mode).w >=
+                                        textWidth(label, 13, true) + 6,
+                                    "Clipped mode " + lang + " " + mode);
+                        }
+                        app.query = "--expert-cache-mib";
+                        app.render(1020, 660);
+                        const auto automatic = target("automatic-expert-cache-mib");
+                        const auto custom    = target("custom-expert-cache-mib");
+                        require(automatic.x + automatic.w <= custom.x &&
+                                    custom.x + custom.w <= target("expert-cache-mib").x &&
+                                    visible(app.t("Задать…")),
+                                "Clipped custom value " + lang);
+                        if (lang == "ru" || lang == "pt") {
+                            app.query = "--expert-";
+                            shot("option-modes-" + lang);
+                        }
+                        auto fits = [&](string name, string value) {
+                            values[name] = value;
+                            app.query    = "--" + name;
+                            app.render(1020, 660);
+                            const auto box = target("custom-" + name);
+                            const auto text =
+                                app.optionText(app.catalog.options.at(name), value, app.formats);
+                            require(std::any_of(app.scene.items.begin(), app.scene.items.end(),
+                                                [&](const auto& item) {
+                                                    return item.text && text == item.text &&
+                                                           item.x >= box.x &&
+                                                           item.x + textWidth(text, 13, true) <=
+                                                               box.x + box.w;
+                                                }),
+                                    "Truncated mode or grouped number: " + name + " " + lang);
+                            values.erase(name);
+                        };
+                        fits("kv-resident", "all");
+                        fits("expert-cache-mib", "17592186044415");
+                        values["expert-cache-mib"] = "auto";
+                    }
+                    app.formats        = formats;
+                    app.state.draft    = draft;
+                    app.state.language = "ru";
+                    app.theme();
+                    app.nav(0);
+                }
+                {
                     const auto previous   = app.formats;
                     const auto draft      = app.state.draft;
                     app.formats.decimal   = ",";
@@ -5011,10 +5240,13 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 key(SDLK_RETURN);
                 require(app.state.draft.values.at("copies") == "0;2", "Replica groups");
                 app.state.draft.values.erase("copies");
-                app.query = "профиль видеокарты";
-                app.render(1280, 864);
-                click("device-profile");
-                require(app.tab == App::Tab::GPU && app.page == 4, "Profile help from expert");
+                for (auto action : {"device-profile", "edit-device-profile"}) {
+                    app.nav(0);
+                    app.query = "профиль видеокарты";
+                    app.render(1280, 864);
+                    click(action);
+                    require(app.tab == App::Tab::GPU && app.page == 4, "Profile help from expert");
+                }
                 app.expert = false;
                 app.nav(0);
                 app.state.draft = p;
