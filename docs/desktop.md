@@ -213,6 +213,22 @@ the message. For a configuration file error, check the file path. If the
 server parser reports an error, select **Original error message** to read
 its diagnostic in English. A JSON syntax error omits the input text.
 
+### Review changes
+
+Select **Saved** or **Unsaved changes** under the page title to compare
+**Saved** and **Draft** side by side. The count includes the model, working
+directory, added or removed options and the order of related arguments. Select an option
+name for help. Select **Revert** to restore one row or **Revert all edits**
+to restore the whole saved profile after confirmation. The running server
+keeps its settings. The comparison hides session keys. If you remove a key
+and restore its prompt, enter the key again before launch.
+
+**Changes** also lists **Overrides** and **Non-default** settings. An
+explicit value counts as an override even when it matches the inherited
+value. Equivalent numbers such as `0.90` and `0.9` compare equal. The
+order of devices and adapters matters. **Reset all settings** removes
+the overrides and keeps the selected model and working directory.
+
 ### Configuration files
 
 Select the arrow next to **Save profile**, then **Configuration files**.

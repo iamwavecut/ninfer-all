@@ -214,6 +214,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
 
 } // namespace
 
+std::string serve_option_setting(std::string_view flag) {
+    return product::option_setting(flag, kSettingAliases);
+}
+
 std::string serve_usage_text(const char* argv0) {
     return std::string("usage: ") + argv0 +
            " <model.ninfer> [options]\n"

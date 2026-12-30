@@ -2,6 +2,10 @@
 #include "serve/serve_options.h"
 #include "product/option_layers.h"
 #include "product/steering_options.h"
+#include "product/speculative_options.h"
+#include "product/tensor_split_options.h"
+#include <charconv>
+#include <cmath>
 #include <algorithm>
 #include <fstream>
 #include <sstream>
@@ -212,6 +216,176 @@ Strings vectorLayers(const string& text) {
     return {first, last};
 }
 
+bool Option::equivalent(const string& a, const string& b) const {
+    if (a == b) return true;
+    if (a.find('\0') != string::npos || b.find('\0') != string::npos) return false;
+    auto number = []<typename T>(const string& text, T& out) {
+        const auto* end   = text.data() + text.size();
+        auto [pos, error] = std::from_chars(text.data(), end, out);
+        return error == std::errc{} && pos == end;
+    };
+    if (numeric() == Numeric::Integer) {
+        uint64_t x, y;
+        return number(a, x) && number(b, y) && x == y;
+    }
+    if (numeric() == Numeric::Real) {
+        double x, y;
+        return number(a, x) && number(b, y) && std::isfinite(x) && x == y;
+    }
+    try {
+        using namespace ninfer;
+        if (name == "devices") return serve::parse_device_list(a) == serve::parse_device_list(b);
+        if (name == "copies") {
+            const auto one = serve::parse_copies(a), two = serve::parse_copies(b);
+            return std::equal(one.begin(), one.end(), two.begin(), two.end(),
+                              [](const auto& x, const auto& y) {
+                                  return serve::parse_device_list(x) == serve::parse_device_list(y);
+                              });
+        }
+        if (name == "stage-layers")
+            return serve::parse_stage_layers(a) == serve::parse_stage_layers(b);
+        if (name == "tensor-split")
+            return product::parse_tensor_split(a) == product::parse_tensor_split(b);
+        if (name == "batch-draft-tokens")
+            return product::parse_batch_draft_tokens(a) == product::parse_batch_draft_tokens(b);
+        if (name == "control-vector-layer-range") {
+            const auto first = vectorLayers(a), second = vectorLayers(b);
+            return !first.empty() &&
+                   std::equal(first.begin(), first.end(), second.begin(), second.end(),
+                              [&](const string& x, const string& y) {
+                                  uint64_t m, n;
+                                  return number(x, m) && number(y, n) && m == n;
+                              });
+        }
+    } catch (const std::invalid_argument&) {
+        // A malformed draft must remain visible and editable.
+        return false;
+    }
+    return false;
+}
+
+namespace {
+// Aliases write to the same setting. The two compound switches below
+// also set fields that can be supplied separately on the command line.
+string orderGroup(const string& key) {
+    auto setting = ninfer::serve::serve_option_setting(key);
+    if (setting.starts_with("post-thinking-")) return "post-thinking";
+    if (setting == "vision-residency") return "vision";
+    return setting;
+}
+} // namespace
+
+ProfileChanges Profile::changes(const Catalog& catalog, const Profile& baseline,
+                                Compare mode) const {
+    ProfileChanges diff;
+    diff.model     = model != baseline.model;
+    diff.directory = directory != baseline.directory;
+    for (const auto& [key, value] : values) {
+        auto old = baseline.values.find(key);
+        if (old != baseline.values.end()) {
+            if (value == old->second || (secret(key) && mode == Compare::Saved)) continue;
+            auto opt = catalog.options.find(key);
+            if (opt != catalog.options.end() && opt->second.equivalent(value, old->second))
+                continue;
+        }
+        diff.keys.push_back(key);
+    }
+    for (const auto& [key, value] : baseline.values)
+        if (!values.contains(key)) diff.keys.push_back(key);
+
+    if (order != baseline.order) {
+        // A reordering only matters within a setting. Compare occurrences
+        // present on both sides. Otherwise adding or removing a row could
+        // count twice, or moving an independent --port could demand a restart.
+        const auto now = entries(catalog), then = baseline.entries(catalog);
+        auto common = [](const Entries& one, const Entries& other) {
+            std::map<string, Strings> groups;
+            std::map<string, size_t> remaining;
+            for (const auto& [key, value] : other) ++remaining[key];
+            for (const auto& [key, value] : one) {
+                if (remaining[key] == 0) continue;
+                --remaining[key];
+                groups[orderGroup(key)].push_back(key);
+            }
+            // The individual sampler fields and ordinary vision settings
+            // commute unless a compound flag also writes to those fields.
+            if (auto it = groups.find("vision"); it != groups.end()) {
+                auto& keys = it->second;
+                if (std::find(keys.begin(), keys.end(), "vision-cpu") == keys.end())
+                    std::erase(keys, "vision");
+            }
+            if (auto it = groups.find("post-thinking"); it != groups.end()) {
+                auto& keys = it->second;
+                if (std::find(keys.begin(), keys.end(), "post-thinking-sampler") == keys.end() &&
+                    std::find(keys.begin(), keys.end(), "post-thinking") == keys.end())
+                    keys.clear();
+            }
+            return groups;
+        };
+        const auto current = common(now, then);
+        for (const auto& [group, saved] : common(then, now)) {
+            const auto& actual = current.at(group);
+            if (saved == actual) continue;
+            diff.savedOrder.insert(diff.savedOrder.end(), saved.begin(), saved.end());
+            diff.currentOrder.insert(diff.currentOrder.end(), actual.begin(), actual.end());
+        }
+    }
+    return diff;
+}
+
+bool Configuration::pinned(const Option& option, const string& value,
+                           const string& baseline) const {
+    return baselineKnown && !secret(option.name) &&
+           std::find(reordered.begin(), reordered.end(), option.name) == reordered.end() &&
+           option.equivalent(value, baseline);
+}
+
+void State::revertOrder(const Catalog& catalog, const Strings& sequence) {
+    // Restore only the shared slots. Leave other settings and new
+    // occurrences in their current positions.
+    std::map<string, Strings> slots;
+    std::map<string, size_t> remaining;
+    for (auto it = sequence.rbegin(); it != sequence.rend(); ++it) {
+        slots[orderGroup(*it)].push_back(*it);
+        ++remaining[*it];
+    }
+    Strings order;
+    for (const auto& [key, value] : draft.entries(catalog)) {
+        if (remaining[key]) {
+            --remaining[key];
+            auto& group = slots.at(orderGroup(key));
+            order.push_back(group.back());
+            group.pop_back();
+        } else
+            order.push_back(key);
+    }
+    draft.order = std::move(order);
+    compactOrder(draft);
+}
+
+void State::revertOption(const Catalog& catalog, const string& key) {
+    const auto& saved = profiles.at(active).values;
+    auto& args        = draft.values;
+    if (!saved.contains(key)) {
+        args.erase(key);
+        return;
+    }
+    const auto count = [&](const Args& values) {
+        auto it = values.find(key);
+        return it == values.end() ? 0 : 1 + std::count(it->second.begin(), it->second.end(), '\n');
+    };
+    const bool restoringSlots = count(args) != count(saved);
+    if (key == "ngram-table") args.erase("no-ngram-table");
+    if (key == "no-ngram-table") args.erase("ngram-table");
+    args[key] = saved.at(key);
+    if (restoringSlots) {
+        auto sequence    = changes(catalog).savedOrder;
+        const auto group = orderGroup(key);
+        std::erase_if(sequence, [&](const string& other) { return orderGroup(other) != group; });
+        if (!sequence.empty()) revertOrder(catalog, sequence);
+    }
+}
+
 Profile::Entries Profile::entries(const Catalog& schema) const {
     Entries result;
     std::map<string, Strings> rows;
@@ -353,6 +527,7 @@ Configuration Profile::resolve(const Catalog& schema, bool preview) const {
                     append(inherited, schema, key, secret(key) ? "set" : v);
                     out.inheritedSources[key] = command.layers.at(opt.layer).source;
                 });
+            out.reordered = changes(schema, inherited).currentOrder;
             out.inherited = std::move(inherited.values);
         } catch (const std::exception&) {
             // Incomplete layers can depend on the command line. Do not invent a baseline.

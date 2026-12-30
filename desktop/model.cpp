@@ -814,6 +814,15 @@ void State::store(const string& name) {
     *this = std::move(next);
 }
 
+void State::revert() {
+    auto restored = profiles.at(active);
+    // Disk stores a prompt, never a secret. Keep this session's answer if
+    // both versions need the key. An already removed value stays forgotten.
+    for (auto key : {"api-key", "admin-token"})
+        if (restored.values.contains(key)) restored.values[key] = get(draft.values, key);
+    draft = std::move(restored);
+}
+
 void State::load(const string& name) {
     draft  = profiles.at(name);
     active = name;
@@ -825,21 +834,6 @@ int Profile::lanes() const {
     static const std::set<string> block = {"dmtp",   "dflash", "dflash2", "dspark",
                                            "dspine", "dfly2",  "eagle3"};
     return block.contains(spec) ? ninfer::kMaximumSpeculativeRows : ninfer::kMaximumConcurrency;
-}
-
-bool Option::equivalent(const string& a, const string& b) const {
-    if (a == b) return true;
-    auto equal = [&]<typename T>(T x, T y) {
-        auto parse = [](const string& text, T& out) {
-            const auto* end   = text.data() + text.size();
-            auto [pos, error] = std::from_chars(text.data(), end, out);
-            return error == std::errc{} && pos == end;
-        };
-        return parse(a, x) && parse(b, y) && x == y;
-    };
-    if (numeric() == Numeric::Integer) return equal(uint64_t{}, uint64_t{});
-    if (numeric() == Numeric::Real) return equal(double{}, double{});
-    return false;
 }
 
 Option::Numeric Option::numeric() const {

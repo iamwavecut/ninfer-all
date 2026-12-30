@@ -2591,15 +2591,6 @@
     "配置中指定",
     "プロファイルで指定"
   ],
-  "Изменено в профиле": [
-    "Profile edits",
-    "Profiländerungen",
-    "Cambios del perfil",
-    "Modifications du profil",
-    "Alterações no perfil",
-    "配置更改",
-    "変更した項目"
-  ],
   "GPU и CUDA": [
     "GPU and CUDA",
     "GPU und CUDA",
@@ -6019,5 +6010,86 @@
     "Definir…",
     "设置…",
     "指定…"
+  ],
+  "Не сохранено": [
+    "Unsaved changes",
+    "Ungespeichert",
+    "Sin guardar",
+    "Non enregistré",
+    "Não salvo",
+    "未保存的更改",
+    "未保存の変更"
+  ],
+  "Нет изменений": [
+    "No changes",
+    "Keine Änderungen",
+    "Sin cambios",
+    "Aucune modification",
+    "Sem alterações",
+    "无更改",
+    "変更なし"
+  ],
+  "Вернуть сохранённое": [
+    "Revert all edits",
+    "Alle Änderungen verwerfen",
+    "Deshacer cambios",
+    "Annuler les modifications",
+    "Desfazer alterações",
+    "还原全部更改",
+    "変更をすべて戻す"
+  ],
+  "Вернуть": [
+    "Revert",
+    "Zurücksetzen",
+    "Revertir",
+    "Rétablir",
+    "Reverter",
+    "还原",
+    "元に戻す"
+  ],
+  "Параметр": [
+    "Setting",
+    "Einstellung",
+    "Parámetro",
+    "Paramètre",
+    "Parâmetro",
+    "设置项",
+    "設定項目"
+  ],
+  "Сохранено": [
+    "Saved",
+    "Gespeichert",
+    "Guardado",
+    "Enregistré",
+    "Salvo",
+    "已保存",
+    "保存済み"
+  ],
+  "Черновик": [
+    "Draft",
+    "Entwurf",
+    "Borrador",
+    "Brouillon",
+    "Rascunho",
+    "草稿",
+    "下書き"
+  ],
+  "Порядок аргументов": [
+    "Argument order",
+    "Argumentreihenfolge",
+    "Orden de los argumentos",
+    "Ordre des arguments",
+    "Ordem dos argumentos",
+    "参数顺序",
+    "引数の順序"
+  ],
+  "Не удалось сравнить с файлом настроек. Показаны все параметры профиля.": [
+    "Cannot compare with the configuration file. Showing all profile options.",
+    "Vergleich mit der Konfigurationsdatei nicht möglich. Alle Profiloptionen werden angezeigt.",
+    "No se puede comparar con el archivo de configuración. Se muestran todas las opciones del perfil.",
+    "Comparaison avec le fichier de configuration impossible. Toutes les options du profil sont affichées.",
+    "Não foi possível comparar com o arquivo de configuração. Todas as opções do perfil são exibidas.",
+    "无法与配置文件比较。已显示此配置的所有选项。",
+    "設定ファイルと比較できません。プロファイルのすべての設定を表示します。"
   ]
 }
