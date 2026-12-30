@@ -43,6 +43,7 @@ struct ModelInfo {
     std::map<string, uint64_t> blocks;
     uint64_t width = 0, vocab = 0, layers = 0, experts = 0;
     bool dmtp = false, wrongDraft = false, latent = false;
+    bool actionModel = false;
     string draftKind;
     bool operator==(const ModelInfo&) const = default;
 

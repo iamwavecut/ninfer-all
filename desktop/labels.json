@@ -5776,5 +5776,239 @@
     "O relatório ainda não está pronto",
     "报告尚未就绪",
     "レポートがまだ準備できていません"
+  ],
+  "Расчёт памяти": [
+    "Memory estimate",
+    "Speicherbedarf",
+    "Estimación de memoria",
+    "Estimation de mémoire",
+    "Estimativa de memória",
+    "内存估算",
+    "メモリ見積もり"
+  ],
+  "Режим запуска изменился. Проверьте параметры.": [
+    "The launch mode changed. Check the settings.",
+    "Der Startmodus hat sich geändert. Einstellungen prüfen.",
+    "Cambió el modo de inicio. Revisa los ajustes.",
+    "Le mode de démarrage a changé. Vérifiez les paramètres.",
+    "O modo de arranque mudou. Verifique as definições.",
+    "启动模式已更改。请检查设置。",
+    "起動モードが変わりました。設定を確認してください。"
+  ],
+  "Только расчёт": [
+    "Estimate only",
+    "Nur berechnen",
+    "Solo estimar",
+    "Estimation seule",
+    "Apenas estimar",
+    "仅估算",
+    "見積もりのみ"
+  ],
+  "Рассчитать память": [
+    "Estimate memory",
+    "Speicher berechnen",
+    "Estimar memoria",
+    "Estimer la mémoire",
+    "Estimar memória",
+    "估算内存",
+    "メモリを見積もる"
+  ],
+  "К запуску сервера": [
+    "Use server mode",
+    "Zum Servermodus",
+    "Ir al modo servidor",
+    "Mode serveur",
+    "Modo de servidor",
+    "切回服务器模式",
+    "サーバーモードに戻る"
+  ],
+  "Без запуска сервера и открытия порта": [
+    "No server or port will open",
+    "Kein Serverstart, kein offener Port",
+    "No inicia el servidor ni abre el puerto",
+    "Sans démarrer le serveur ni ouvrir le port",
+    "Não inicia o servidor nem abre a porta",
+    "不启动服务器，也不打开端口",
+    "サーバーは起動せず、ポートも開きません"
+  ],
+  "Для расчёта сначала остановите сервер.": [
+    "Stop the server before estimating memory.",
+    "Vor der Berechnung den Server stoppen.",
+    "Detén el servidor antes de estimar la memoria.",
+    "Arrêtez le serveur avant d’estimer la mémoire.",
+    "Pare o servidor antes de estimar a memória.",
+    "请先停止服务器，再估算内存。",
+    "メモリを見積もる前にサーバーを停止してください。"
+  ],
+  "Идёт расчёт памяти": [
+    "Estimating memory",
+    "Speicherbedarf wird berechnet",
+    "Estimando memoria",
+    "Estimation en cours",
+    "A estimar memória",
+    "正在估算内存",
+    "メモリを見積もり中"
+  ],
+  "Остановить расчёт памяти?": [
+    "Stop the memory estimate?",
+    "Speicherberechnung stoppen?",
+    "¿Detener la estimación de memoria?",
+    "Arrêter l’estimation de mémoire ?",
+    "Parar a estimativa de memória?",
+    "要停止内存估算吗？",
+    "メモリの見積もりを停止しますか？"
+  ],
+  "Расчёт остановлен": [
+    "Memory estimate stopped",
+    "Berechnung gestoppt",
+    "Estimación detenida",
+    "Estimation arrêtée",
+    "Estimativa interrompida",
+    "内存估算已停止",
+    "メモリの見積もりを停止しました"
+  ],
+  "Расчёт завершён": [
+    "Memory estimate complete",
+    "Speicherbedarf berechnet",
+    "Estimación completada",
+    "Estimation terminée",
+    "Estimativa concluída",
+    "内存估算已完成",
+    "メモリの見積もりが完了しました"
+  ],
+  "Не удалось рассчитать память": [
+    "Memory estimate failed",
+    "Speicherberechnung fehlgeschlagen",
+    "No se pudo estimar la memoria",
+    "Échec de l’estimation de mémoire",
+    "Não foi possível estimar a memória",
+    "内存估算失败",
+    "メモリの見積もりに失敗しました"
+  ],
+  "Копировать отчёт": [
+    "Copy report",
+    "Bericht kopieren",
+    "Copiar informe",
+    "Copier le rapport",
+    "Copiar relatório",
+    "复制报告",
+    "レポートをコピー"
+  ],
+  "Токены в KV-кэше": [
+    "KV token capacity",
+    "KV-Kapazität in Token",
+    "Capacidad KV en tokens",
+    "Capacité KV en jetons",
+    "Capacidade de tokens KV",
+    "KV 缓存令牌容量",
+    "KV のトークン数"
+  ],
+  "Веса в ОЗУ": [
+    "Pinned weights in RAM",
+    "Fixierte Gewichte im RAM",
+    "Pesos fijados en RAM",
+    "Poids en RAM verrouillée",
+    "Pesos fixos na RAM",
+    "锁页内存中的权重",
+    "固定 RAM 上の重み"
+  ],
+  "Веса": [
+    "Weights",
+    "Gewichte",
+    "Pesos",
+    "Poids",
+    "Pesos",
+    "权重",
+    "重み"
+  ],
+  "Состояние": [
+    "State",
+    "Zustand",
+    "Estado",
+    "État",
+    "Estado",
+    "状态",
+    "状態"
+  ],
+  "Рабочая память": [
+    "Workspace",
+    "Arbeitsbereich",
+    "Área de trabajo",
+    "Espace de travail",
+    "Área de trabalho",
+    "工作区",
+    "作業領域"
+  ],
+  "Кэш экспертов": [
+    "Expert cache",
+    "Experten-Cache",
+    "Caché de expertos",
+    "Cache des experts",
+    "Cache de peritos",
+    "专家缓存",
+    "エキスパートキャッシュ"
+  ],
+  "Чтобы увидеть объёмы памяти, задайте --log-level info и повторите расчёт.": [
+    "Set --log-level info and repeat the estimate to see memory sizes.",
+    "Für Größenangaben --log-level info einstellen und erneut berechnen.",
+    "Para ver los tamaños, usa --log-level info y repite la estimación.",
+    "Pour afficher les volumes, choisissez --log-level info et relancez l’estimation.",
+    "Para ver os tamanhos, use --log-level info e repita a estimativa.",
+    "要查看内存用量，请设置 --log-level info 并重新估算。",
+    "メモリ量を表示するには --log-level info を指定し、再度見積もってください。"
+  ],
+  "Вывод сервера": [
+    "Server output",
+    "Serverausgabe",
+    "Salida del servidor",
+    "Sortie du serveur",
+    "Saída do servidor",
+    "服务器输出",
+    "サーバー出力"
+  ],
+  "ТиБ": [
+    "TiB",
+    "TiB",
+    "TiB",
+    "Tio",
+    "TiB",
+    "TiB",
+    "TiB"
+  ],
+  "ПиБ": [
+    "PiB",
+    "PiB",
+    "PiB",
+    "Pio",
+    "PiB",
+    "PiB",
+    "PiB"
+  ],
+  "ЭиБ": [
+    "EiB",
+    "EiB",
+    "EiB",
+    "Eio",
+    "EiB",
+    "EiB",
+    "EiB"
+  ],
+  "Для Dexter расчёт памяти недоступен.": [
+    "Memory estimates are unavailable for Dexter.",
+    "Für Dexter ist keine Speicherschätzung verfügbar.",
+    "No se puede estimar la memoria para Dexter.",
+    "Estimation de mémoire indisponible pour Dexter.",
+    "Não é possível estimar a memória para Dexter.",
+    "Dexter 不支持内存估算。",
+    "Dexter ではメモリを見積もれません。"
+  ],
+  "Подробности ошибки": [
+    "Error details",
+    "Fehlerdetails",
+    "Detalles del error",
+    "Détails de l’erreur",
+    "Detalhes do erro",
+    "错误详情",
+    "エラーの詳細"
   ]
 }

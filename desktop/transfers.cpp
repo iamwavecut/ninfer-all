@@ -152,6 +152,8 @@ string App::listenMessage(ListenError::Code code) const {
 }
 
 void App::checkRecovery() const {
+    // The memory plan holds the same runtime, model files and GPU as a server.
+    require(!planner.active(), t("Идёт расчёт памяти"));
     // A failed rollback leaves the journal for the next launch. Keep profile
     // editing available, but never start a process from an unverified set.
     if (!pending && Replacement::unfinished(state)) throw UpdateError(UpdateError::Pending, {});
@@ -408,6 +410,16 @@ void App::run(TaskTitle title, std::function<fs::path()> work, Action done) {
     task       = std::async(std::launch::async, std::move(work));
 }
 
+void App::pollPlan() {
+    if (planner.poll()) {
+        if (!planner.active()) {
+            if (planner.exitStatus == 0) planSummary = MemoryPlanSummary::read(planner.log);
+            if (page != 4 || tab != Tab::Log) toast(planStatus());
+        }
+        dirty = true;
+    }
+}
+
 void App::tick() {
     using namespace std::chrono_literals;
     auto now = SDL_GetTicks();
@@ -433,6 +445,7 @@ void App::tick() {
     }
     refreshDevices();
     refreshViews(now);
+    pollPlan();
     if (calibrator.poll()) {
         if (page == 4) dirty = true;
         if (!calibrator.active() && calibrator.report.available()) {

@@ -7,6 +7,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <utility>
+#include <regex>
 #ifdef _WIN32
 #    include <fcntl.h>
 #    include <io.h>
@@ -215,6 +216,49 @@ uint32_t Server::pid() const {
     return child ? uint32_t(SDL_GetNumberProperty(SDL_GetProcessProperties(child),
                                                   SDL_PROP_PROCESS_PID_NUMBER, 0))
                  : 0;
+}
+
+string MemoryPlanSummary::plainLine(string line) {
+    static const std::regex colors(R"(\x1b\[[0-9;]{0,40}m)");
+    if (line.find('\x1b') != string::npos) line = std::regex_replace(line, colors, "");
+    if (line.ends_with('\r')) line.pop_back();
+    return line;
+}
+
+MemoryPlanSummary MemoryPlanSummary::read(const string& log) {
+    // Only the exit code decides success. A different server's log format
+    // remains available verbatim even if none of its rows match.
+    static const string size = R"(([0-9]{1,4}(?:\.[0-9]{1,3})? (?:B|KiB|MiB|GiB|TiB|PiB|EiB)))";
+    static const std::regex device(R"(device ([0-9]{1,5}) \| weights )" + size + R"( \| state )" +
+                                   size + R"( \| workspace )" + size + R"((?: \| expert cache )" +
+                                   size + ")?");
+    static const std::regex host(R"(host \| )" + size + " of pinned weights");
+    static const std::regex capacity(
+        R"(capacity \| KV ([0-9,]{1,26}) tokens, [^|]+ \| pages [0-9,/]+ \| runtime )" + size +
+        R"( \| free )" + size);
+    MemoryPlanSummary result;
+    for (auto line : split(log, '\n')) {
+        if (line.size() > 1024) continue;
+        line = plainLine(std::move(line));
+        // The service logger prefixes each message with a timestamp and level.
+        if (auto pos = line.find("  INFO  "); pos != string::npos) line.erase(0, pos + 8);
+        std::smatch match;
+        if (std::regex_match(line, match, device)) {
+            result.devices.push_back({match[1], match[2], match[3], match[4], match[5]});
+        } else if (std::regex_match(line, match, host)) {
+            result.pinned = match[1];
+        } else if (std::regex_match(line, match, capacity)) {
+            string digits = match[1];
+            std::erase(digits, ',');
+            uint64_t tokens = 0;
+            if (std::from_chars(digits.data(), digits.data() + digits.size(), tokens).ec ==
+                std::errc{}) {
+                result.tokens    = tokens;
+                result.available = match[3];
+            }
+        }
+    }
+    return result;
 }
 
 string Server::status() const {
@@ -617,16 +661,25 @@ void Server::checkListeners(const Args& target) const {
 }
 
 void Server::start(const fs::path& dir, const Catalog& catalog, const Profile& profile,
-                   string profile_name) {
+                   string profile_name, LaunchMode mode) {
     checkInput(!child, "Сервер запущен");
     if (dir.empty() || !fs::is_regular_file(executable(dir)))
         throw TransferError(TransferError::MissingServer, "ninfer-serve not found");
     auto activeProfile = profile.resolve(catalog).effective.absolute(catalog);
+    // Resolve the files again at launch. A changed INI must never turn a restart
+    // into a one-shot command, or a requested measurement into a listener.
+    const bool planning = activeProfile.values.contains("memory-plan");
+    checkInput(planning == (mode == LaunchMode::MemoryPlan),
+               "Режим запуска изменился. Проверьте параметры.", "--memory-plan");
     models.check(activeProfile);
     auto& a   = activeProfile.values;
     auto args = profile.argv(catalog);
     checkInput(!profile.model.starts_with('-'), "Укажите полный путь к файлу модели.");
-    checkListeners(a);
+    if (!planning)
+        checkListeners(a);
+    else if (!profile.values.contains("memory-plan"))
+        // Keep the command one-shot if the INI changes before the server opens it.
+        args.push_back("--memory-plan");
     args.insert(args.begin(), utf8(executable(dir)));
     try {
         child = spawn(args, lease, profile.directory);
@@ -692,6 +745,8 @@ void Server::read(bool finished) {
 
 bool Server::poll() {
     if (!child) return false;
+    const bool planning = network.contains("memory-plan");
+    const auto previous = log.size();
     read();
     int status = 0;
     if (SDL_WaitProcess(child, false, &status)) {
@@ -705,7 +760,7 @@ bool Server::poll() {
         contribution.clear();
         exitStatus = status;
         rates.clear();
-        log += "\nExit " + std::to_string(status);
+        if (!planning) log += "\nExit " + std::to_string(status);
         sample = {};
         launch = {};
         effective = {};
@@ -713,6 +768,7 @@ bool Server::poll() {
         return true;
     }
     if (calibrating) return true;
+    if (planning) return log.size() != previous;
     bool changed = false;
     if (probe.valid() && probe.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         auto result = probe.get();

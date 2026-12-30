@@ -451,7 +451,120 @@ void App::addressList(const Args& a) {
     if (!clients && y == top - scroll) heading("Ничего не найдено");
 }
 
+string App::planStatus() const {
+    return t(planner.active()      ? "Идёт расчёт памяти"
+             : !planner.exitStatus ? "Расчёт остановлен"
+             : *planner.exitStatus ? "Не удалось рассчитать память"
+                                   : "Расчёт завершён");
+}
+
+void App::memoryReport() {
+    const auto span    = right - left;
+    const bool running = planner.active();
+    const bool failed  = planner.exitStatus.value_or(0) != 0;
+    const auto color   = running              ? p.link
+                         : failed             ? p.warning
+                         : planner.exitStatus ? p.green
+                                              : p.muted;
+    const auto icon    = running              ? CUI_ICON_CLOCK
+                         : failed             ? CUI_ICON_TRIANGLE_ALERT
+                         : planner.exitStatus ? CUI_ICON_CIRCLE_CHECK
+                                              : CUI_ICON_X;
+    if (visible(70)) {
+        const auto copy  = t("Копировать отчёт");
+        const auto width = textWidth(copy, 13, true) + 52;
+        const auto room  = span - width - 95;
+        scene.box(left, y, span, 70, p.panel, 9);
+        scene.icon(left + 16, y + 24, icon, color, 21);
+        auto status = planStatus();
+        if (failed)
+            status += "   ·   " + t("Код выхода") + " " + std::to_string(*planner.exitStatus);
+        scene.text(left + 51, y + 14, room, fit(status, room, 15, true), color, 15, true);
+        auto detail = profileTitle(planner.name) + "   ·   " + planModel;
+        if (const auto stamp = regionalTimestamp(planStarted); !stamp.empty())
+            detail = stamp + "   ·   " + detail;
+        scene.text(left + 51, y + 38, room, fit(detail, room, 13), p.muted, 13);
+        if (!planner.log.empty()) {
+            glyphButton(right - width - 14, y + 18, width, CUI_ICON_COPY, copy,
+                        [this] { copyText(planner.log); });
+            targets.back().id = "copy-plan";
+        }
+    }
+    y += 78;
+    auto size = [this](string value) {
+        static const Args units = {{"B", "Б"},     {"KiB", "КиБ"}, {"MiB", "МиБ"}, {"GiB", "ГиБ"},
+                                   {"TiB", "ТиБ"}, {"PiB", "ПиБ"}, {"EiB", "ЭиБ"}};
+        if (value.empty()) return string("—");
+        const auto space = value.find(' ');
+        auto magnitude   = value.substr(0, space);
+        if (auto pos = magnitude.find('.'); pos != string::npos)
+            magnitude.replace(pos, 1, formats.decimal);
+        return magnitude + " " + t(units.at(value.substr(space + 1)));
+    };
+    auto cell = [&](float offset, float width, const string& title, string value) {
+        scene.text(left + offset, y + 12, width, title, p.muted, 12);
+        scene.text(left + offset, y + 32, width, std::move(value), p.text, 15, true);
+    };
+    const auto& summary = planSummary;
+    if (summary.tokens || !summary.pinned.empty()) {
+        if (visible(64)) {
+            const auto part = (span - 32) / 3;
+            scene.box(left, y, span, 64, p.panel, 8);
+            cell(16, part, t("Токены в KV-кэше"), summary.tokens ? number(summary.tokens) : "—");
+            cell(16 + part, part, t("Свободно"), size(summary.available));
+            cell(16 + 2 * part, part, t("Веса в ОЗУ"), size(summary.pinned));
+        }
+        y += 70;
+    }
+    for (const auto& device : summary.devices) {
+        if (visible(64)) {
+            const float part = (span - 122) / 4;
+            scene.box(left, y, span, 64, p.panel, 8);
+            scene.text(left + 16, y + 23, 82, "GPU " + device.number, p.link, 14, true);
+            cell(106, part, t("Веса"), size(device.weights));
+            cell(106 + part, part, t("Состояние"), size(device.state));
+            cell(106 + 2 * part, part, t("Рабочая память"), size(device.workspace));
+            cell(106 + 3 * part, part, t("Кэш экспертов"), size(device.cache));
+        }
+        y += 70;
+    }
+    if (!running && quietPlan && planner.exitStatus) {
+        const auto tip =
+            t("Чтобы увидеть объёмы памяти, задайте --log-level info и повторите расчёт.");
+        for (auto& line : wrapText(tip, span - 16, 13, false)) {
+            if (visible(24)) scene.text(left + 4, y + 3, span - 12, line, p.muted, 13);
+            y += 24;
+        }
+    }
+    if (!planner.log.empty()) {
+        if (visible(36)) {
+            const auto label = t(failed ? "Подробности ошибки" : "Вывод сервера");
+            glyphButton(
+                left - 4, y, textWidth(label, 13, true) + 52,
+                showPlanLog ? CUI_ICON_CHEVRON_DOWN : CUI_ICON_CHEVRON_RIGHT, label,
+                [this] { showPlanLog = !showPlanLog; }, false, true);
+            targets.back().id = "plan-details";
+        }
+        y += 42;
+        if (showPlanLog) {
+            // Keep the report readable in a narrow window and copy the original lines.
+            auto lines         = split(planner.log, '\n');
+            const size_t first = running && lines.size() > 8 ? lines.size() - 8 : 0;
+            for (size_t i = first; i < lines.size(); ++i) {
+                lines[i] = MemoryPlanSummary::plainLine(std::move(lines[i]));
+                for (auto& row : wrapText(lines[i], span - 32, 13, false)) {
+                    if (visible(21))
+                        scene.text(left + 16, y, span - 32, std::move(row), p.text, 13);
+                    y += 21;
+                }
+            }
+        }
+    }
+    y += 18;
+}
+
 void App::sessionLog(const Args& a) {
+    if (!server.active() && !planner.name.empty()) memoryReport();
     auto span    = right - left;
     auto section = [&](string title, string value, int limit) {
         if (visible(38) && !value.empty())

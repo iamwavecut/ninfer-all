@@ -377,8 +377,10 @@ void App::row(const Option& o, bool first, bool last) {
         if (inherited) toggleFlag = [this] { nav(9); };
         scene.box(x, mid - 10, 20, 20, checked ? p.accent : dark() ? 0x48515d : 0xd7dfe9, 5);
         if (checked) scene.icon(x + 3, mid - 7, CUI_ICON_CHECK, p.onAccent, 15);
-        scene.text(x + 29, mid - 8, 173,
-                   k == "no-ngram-table" ? t("Отключить при запуске") : "--" + k, p.text, 13);
+        const auto label = k == "no-ngram-table" ? t("Отключить при запуске")
+                           : k == "memory-plan"  ? t("Только расчёт")
+                                                 : "--" + k;
+        scene.text(x + 29, mid - 8, 173, label, p.text, 13);
         hit(x, mid - 20, 202, 40, toggleFlag, k);
     } else if (o.kind == "auto|on|off" || o.binary()) {
         float bx = x + 3;
@@ -967,8 +969,13 @@ void App::about(const Display* display) {
     y += 18;
 }
 
-void App::start() {
+void App::start(LaunchMode mode) {
     checkRecovery();
+    const bool planning = mode == LaunchMode::MemoryPlan;
+    if (planning) {
+        require(!server.active(), t("Сначала остановите сервер"));
+        require(!pending && !prepared && !retry, t("Дождитесь завершения обновления"));
+    }
     require(!installing, t("Установка сервера"));
     require(!calibrator.active(), t("Идёт калибровка GPU"));
     if (server.active()) {
@@ -980,17 +987,27 @@ void App::start() {
         require(!task.valid(), t("Проверка файлов"));
         if (auto key = state.draft.missingKey(); !key.empty()) return editor(key);
         state.draft.validateBundle(catalog, state.root / "models");
-        server.start(state.server, catalog, state.draft, state.active);
+        if (!planning) return server.start(state.server, catalog, state.draft, state.active);
+        planner.start(state.server, catalog, state.draft, state.active, mode);
+        planModel        = utf8(path(planner.effective.model).filename());
+        planStarted      = std::time(nullptr);
+        const auto level = get(planner.network, "log-level", "info");
+        quietPlan        = level != "info" && level != "trace" && level != "debug";
+        planSummary      = {};
+        showPlanLog      = false;
+        notice.clear();
+        diagnosticsTab(Tab::Log);
     }
 }
 
-void App::requestStart() {
+void App::requestStart(LaunchMode mode) {
     try {
-        if (!server.active()) return start();
+        if (!server.active() || mode == LaunchMode::MemoryPlan) return start(mode);
         require(!task.valid(), t("Проверка файлов"));
         if (auto key = state.draft.missingKey(); !key.empty()) return editor(key);
         state.draft.validateBundle(catalog, state.root / "models");
         auto next = state.draft.resolve(catalog).effective.absolute(catalog);
+        require(!next.values.contains("memory-plan"), t("Сначала остановите сервер"));
         server.models.check(next);
         server.checkListeners(next.values);
         serverHelp = ServerHelp::read(state.server, catalog);
@@ -1019,6 +1036,79 @@ void App::requestStart() {
     }
 }
 
+void App::commandButton(float x, float y) {
+    glyphButton(x, y, 181, CUI_ICON_TERMINAL, t("Команда запуска"), [this] {
+        prompt("Команда запуска", commandPreview(state, catalog), "Копировать",
+               [this] { copyText(field.text()); });
+    });
+}
+
+void App::memoryDock(float base) {
+    const bool running     = planner.active();
+    const bool unsupported = !running && modelInfo().actionModel;
+    float edge             = right;
+    auto action            = [&](const char* glyph, const string& title, string id, Action click,
+                                 bool primary) {
+        const float width = textWidth(title, 13, true) + 52;
+        glyphButton(edge - width, base + 16, width, glyph, title, std::move(click), primary);
+        targets.back().id = std::move(id);
+        edge -= width + 12;
+    };
+    if (running) {
+        action(
+            CUI_ICON_X, t("Остановить"), "stop-plan",
+            [this] {
+                pollPlan();
+                if (planner.active() &&
+                    confirm("NInfer-all", t("Остановить расчёт памяти?"), t("Остановить"))) {
+                    pollPlan();
+                    if (planner.active()) {
+                        planner.stop();
+                        toast(planStatus());
+                    }
+                }
+            },
+            false);
+        if (page != 4 || tab != Tab::Log)
+            action(
+                CUI_ICON_FILE_TEXT, t("Журнал"), "show-plan", [this] { diagnosticsTab(Tab::Log); },
+                false);
+    } else {
+        const auto key = state.draft.missingKey();
+        if (!unsupported)
+            action(
+                key.empty() ? CUI_ICON_CPU : CUI_ICON_KEY_ROUND,
+                t(key.empty()        ? "Рассчитать память"
+                  : key == "api-key" ? "Ввести ключ"
+                                     : "Ввести токен"),
+                "start-plan", [this] { requestStart(LaunchMode::MemoryPlan); }, true);
+        const bool inherited =
+            preview.inherited.contains("memory-plan") || preview.sources.contains("memory-plan");
+        action(
+            CUI_ICON_SLIDERS_HORIZONTAL, t(inherited ? "Файлы настроек" : "К запуску сервера"),
+            "leave-plan",
+            [this, inherited] {
+                if (inherited) return nav(9);
+                state.draft.values.erase("memory-plan");
+                nav(0);
+            },
+            false);
+        if (edge - left >= 538) {
+            commandButton(edge - 181, base + 16);
+            edge -= 193;
+        }
+    }
+    const auto room = edge - left - 56;
+    scene.box(left, base + 15, 38, 38, p.tint, 12);
+    scene.icon(left + 9, base + 24, running ? CUI_ICON_CLOCK : CUI_ICON_CPU, p.link, 20);
+    const auto title  = t(running ? "Идёт расчёт памяти" : "Расчёт памяти");
+    const auto detail = running       ? planModel
+                        : unsupported ? t("Для Dexter расчёт памяти недоступен.")
+                                      : t("Без запуска сервера и открытия порта");
+    scene.text(left + 49, base + 13, room, fit(title, room, 15, true), p.text, 15, true);
+    scene.text(left + 49, base + 36, room, fit(detail, room, 13), p.muted, 13);
+}
+
 void App::dock() {
     auto& s     = server.sample;
     auto active = server.active();
@@ -1038,6 +1128,8 @@ void App::dock() {
         targets.back().id = "recover-update";
         return;
     }
+    const bool planning = draftSettings().contains("memory-plan");
+    if (planner.active() || (planning && !active && !version.empty())) return memoryDock(base);
     auto color = active ? (s.healthy() ? p.green : p.warning) : p.muted;
     scene.box(left, base + 15, 38, 38, active ? p.tint : p.well, 12);
     if (active)
@@ -1045,10 +1137,10 @@ void App::dock() {
     else
         scene.box(left + 13, base + 28, 12, 12, p.muted, 2);
     const bool monitoring = active && onMonitor(*this);
-    const bool restart =
-        active && (server.launch != state.draft ||
-                   (state.draft.values.contains("config") &&
-                    (previewFailed || draftLaunch().saved() != server.effective.saved())));
+    const bool restart = active && !planning &&
+                         (server.launch != state.draft ||
+                          (state.draft.values.contains("config") &&
+                           (previewFailed || draftLaunch().saved() != server.effective.saved())));
     const bool wide =
         right - left > (monitoring && restart ? 920 : 845) && (page != 0 || expert) && page != 3;
     // The full monitor already shows the readings. Its footer keeps the process
@@ -1111,13 +1203,7 @@ void App::dock() {
     if (active && !monitoring)
         glyphButton(right - 325, base + 16, 124, CUI_ICON_ACTIVITY, t("Монитор"),
                     [this] { diagnosticsTab(Tab::Monitor); });
-    if (wide)
-        glyphButton(commandLeft, base + 16, 181, CUI_ICON_TERMINAL, t("Команда запуска"), [this] {
-            prompt("Команда запуска", commandPreview(state, catalog), "Копировать", [this] {
-                SDL_SetClipboardText(field.text().c_str());
-                toast(t("Скопировано"));
-            });
-        });
+    if (wide) commandButton(commandLeft, base + 16);
     const float width = (right - left - 63) / 4;
     if (active && !monitoring) {
         // Keep the columns still across samples. At narrow widths the percentage
@@ -1161,6 +1247,10 @@ void App::dock() {
         scene.text(x, base + 73, available, fit(t("Генерация"), available, 13), p.muted, 13);
         scene.endText(x, right, base + 73, rate, p.text, 13, true);
     }
+    if (active && planning && !monitoring) {
+        auto hint = t("Для расчёта сначала остановите сервер.");
+        scene.endText(left, right, base + 115, hint, p.warning, 12, true);
+    }
     if (restart)
         button(
             monitoring ? right - controls : right - width, base + (monitoring ? 16 : 93),
@@ -1178,7 +1268,8 @@ void App::render(float width, float height, const Display* display) {
     left   = side + 38;
     right  = w - 38;
     top    = 81;
-    bottom         = h - (server.active() && !onMonitor(*this) ? 138 : 80);
+    const bool stats = server.active() && !onMonitor(*this);
+    bottom           = h - (stats ? (draftSettings().contains("memory-plan") ? 150 : 138) : 80);
     scene.box(0, 0, w, h, p.back);
     scene.box(0, 0, side, h, p.side);
     scene.box(side - 1, 0, 1, h, p.edge);

@@ -280,6 +280,11 @@ void App::close(bool exit) {
         !confirm("NInfer-all", t("При выходе несохранённые правки будут потеряны."),
                  t("Выйти из приложения")))
         return;
+    if (planner.active()) {
+        if (!confirm("NInfer-all", t("Остановить расчёт памяти?"), t("Выйти из приложения")))
+            return;
+        planner.stop();
+    }
     if (calibrator.active()) {
         if (!confirm("NInfer-all", t("Остановить профилирование?"), t("Выйти из приложения")))
             return;

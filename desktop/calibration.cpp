@@ -455,7 +455,7 @@ void App::calibration() {
     auto gpu   = findDevice(list, id);
     if (!gpu && !list.devices.empty() && measureId.empty()) gpu = &list.devices.front();
     bool running = calibrator.active();
-    bool blocked = server.active() || pending || task.valid() || prepared;
+    bool blocked = server.active() || planner.active() || pending || task.valid() || prepared;
     std::error_code ec;
     bool setup = state.server.empty() || !fs::is_regular_file(calibrationTool(state.server), ec);
     bool badConfig = previewFailed;
@@ -463,6 +463,7 @@ void App::calibration() {
                      : !list.issue.empty() ? t(list.issue)
                      : badConfig           ? t("Проверьте файл настроек")
                      : setup               ? t("Утилита калибровки не установлена")
+                     : planner.active()    ? t("Идёт расчёт памяти")
                      : blocked             ? t(server.active() ? "Сначала остановите сервер"
                                                                : "Дождитесь завершения обновления")
                      : !gpu                ? t("Видеокарта недоступна")

@@ -147,7 +147,7 @@
   "media-live-mib": ["Память активных медиа, МиБ", "Active media memory (MiB)", "Speicher aktiver Medien (MiB)", "Memoria multimedia activa (MiB)", "Mémoire des médias actifs (Mio)", "Memória de mídia ativa (MiB)", "活动媒体内存 (MiB)", "使用中のメディアメモリ (MiB)"],
   "media-preprocess-threads": ["Потоки подготовки медиа", "Media processing threads", "Threads für Medienverarbeitung", "Hilos de procesamiento multimedia", "Threads de traitement multimédia", "Threads de processamento de mídia", "媒体预处理线程", "メディア処理スレッド数"],
   "media-urls": ["Медиа по ссылкам", "Media from URLs", "Medien von URLs", "Multimedia desde URL", "Médias à partir d’URL", "Mídia por URL", "通过网址加载媒体", "URL からのメディア"],
-  "memory-plan": ["Показать расчёт памяти и выйти", "Print memory plan and exit", "Speicherplan zeigen und beenden", "Mostrar plan de memoria y salir", "Afficher le plan mémoire et quitter", "Mostrar plano de memória e sair", "显示内存规划后退出", "メモリ計画を表示して終了"],
+  "memory-plan": "Расчёт памяти",
   "min-p": ["Min P", "Min P", "Min P", "Min P", "Min P", "Min P", "Min P", "Min P"],
   "mlp-a8-decode": ["MLP A8 при генерации", "A8 MLP decoding", "A8-MLP beim Dekodieren", "MLP A8 al decodificar", "MLP A8 au décodage", "MLP A8 na decodificação", "解码时使用 A8 MLP", "生成時の A8 MLP"],
   "model-id": ["Имя модели в API", "API model name", "Modellname in der API", "Nombre del modelo en la API", "Nom du modèle dans l’API", "Nome do modelo na API", "API 模型名称", "API でのモデル名"],

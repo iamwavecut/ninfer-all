@@ -72,6 +72,7 @@ def fixtures(root, version):
                 "text": dict(text, latent_moe={"groups": 8}, hidden_size=2560)
             })
 
+    write_entry(root / "action.ninfer", version, {"text": {"architectures": ["DexterPolicy"]}})
     for layers in (40, 48):
         write_entry(root / f"draft-{layers}.ninfer", version, {
             "dspine": {"architectures": ["DSpineDraftModel"], "model_type": "qwen3",
