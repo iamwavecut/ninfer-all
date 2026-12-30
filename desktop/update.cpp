@@ -20,12 +20,12 @@ std::vector<std::pair<string, string>> archiveParts(const string& filename, cons
     for (auto& [file, hash] : hashes) {
         std::ostringstream numbered;
         numbered << filename << "." << std::setw(3) << std::setfill('0') << parts.size() + 1;
-        require(hash.size() == 64 && hash.find_first_not_of("0123456789abcdef") == string::npos &&
-                    ((hashes.size() == 1 && file == filename) || file == numbered.str()),
-                "Missing or invalid archive volume");
+        if (hash.size() != 64 || hash.find_first_not_of("0123456789abcdef") != string::npos ||
+            !((hashes.size() == 1 && file == filename) || file == numbered.str()))
+            throw TransferError(TransferError::Metadata, "Missing or invalid archive volume");
         parts.emplace_back(file, hash);
     }
-    require(!parts.empty(), "Empty archive manifest");
+    if (parts.empty()) throw TransferError(TransferError::Metadata, "Empty archive manifest");
     return parts;
 }
 
@@ -269,25 +269,31 @@ bool Replacement::recover(State& state) {
     return rollback;
 }
 
-void verify_package(const fs::path& dir) {
+void verify_package(const fs::path& dir, PackageSource source) {
+    auto check = [source](bool ok, const char* reason) {
+        if (!ok)
+            throw TransferError(source == PackageSource::Download ? TransferError::PackageContents
+                                                                  : TransferError::ServerFiles,
+                                reason);
+    };
     std::set<fs::path> expected;
     for (const auto& item : fs::recursive_directory_iterator(dir)) {
-        require(!item.is_symlink() && (item.is_directory() || item.is_regular_file()),
-                "Unsupported package entry");
+        check(!item.is_symlink() && (item.is_directory() || item.is_regular_file()),
+              "Unsupported package entry");
         if (item.is_regular_file()) expected.insert(item.path());
     }
     auto manifest = dir / "SHA256SUMS.txt";
     std::ifstream in(manifest);
-    require(in.good() && expected.erase(manifest) && expected.contains(executable(dir)),
-            "Missing package checksum manifest or executable");
+    check(in.good() && expected.erase(manifest) && expected.contains(executable(dir)),
+          "Missing package checksum manifest or executable");
     for (string line; std::getline(in, line);) {
         if (line.ends_with('\r')) line.pop_back();
-        require(line.size() > 66 && line.substr(64, 2) == "  ", "Invalid runtime manifest");
+        check(line.size() > 66 && line.substr(64, 2) == "  ", "Invalid runtime manifest");
         auto name = path(line.substr(66));
-        require(!name.has_root_path() && expected.erase(dir / name) == 1, "Invalid runtime entry");
+        check(!name.has_root_path() && expected.erase(dir / name) == 1, "Invalid runtime entry");
         file_io(1, dir / name, line.substr(0, 64));
     }
-    require(in.eof() && expected.empty(), "Unlisted files in package. Choose a separate folder.");
+    check(in.eof() && expected.empty(), "Unlisted files in package. Choose a separate folder.");
 }
 
 string releaseTag(const string& version) {

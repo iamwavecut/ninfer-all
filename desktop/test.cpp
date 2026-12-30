@@ -7,6 +7,7 @@
 #include <iostream>
 #include <fstream>
 #include <cstdlib>
+#include <set>
 using namespace desktop;
 
 namespace {
@@ -1251,6 +1252,12 @@ void exerciseDownloads(const fs::path& dir, const string& base) {
     auto release = Json{
         {"assets", Json::array({volume(".002", b, "/interrupted"), volume(".001", a, "/file")})}};
     Job failed;
+    expectFailure(TransferError::NoPackage,
+                  [&] { fetchServerArchive(Json{{"assets", Json::array()}}, stage, failed); });
+    expectFailure(TransferError::Metadata, [&] {
+        fetchServerArchive(Json{{"assets", Json::array({volume(".002", b, "/file")})}}, stage,
+                           failed);
+    });
     expectFailure(503, [&] { fetchServerArchive(release, stage, failed); });
     fs::remove_all(stage);
     file_io(1, first, a);
@@ -2040,7 +2047,15 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                      utf8(executable(package).filename()) + "\n");
     verify_package(package);
     atomic_write(package / "user-file", "keep");
-    rejects([&] { verify_package(package); });
+    expectFailure(TransferError::ServerFiles, [&] { verify_package(package); });
+    expectFailure(TransferError::PackageContents,
+                  [&] { verify_package(package, PackageSource::Download); });
+    require(fs::is_regular_file(package / "user-file"), "Verification removed a user file");
+    auto damagedArchive = dir / "bad.tar.zst";
+    atomic_write(damagedArchive, "invalid");
+    expectFailure(TransferError::Archive, [&] { file_io(2, damagedArchive, utf8(package)); });
+    expectFailure(TransferError::MissingServer, [&] { Server{}.start(dir, catalog, p, "Absent"); });
+    expectFailure(TransferError::StartCalibrator, [&] { Server{}.calibrate(package, "1", false); });
     fs::copy_file(self, executable(dir));
     require(check_server(dir) == "ninfer-serve fixture (test)", "Version query");
     exerciseHelp(dir, catalog);
@@ -2104,6 +2119,8 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     require(listenPort(inherited.resolve(catalog).effective.values) == 9000,
             "An explicit metrics override did not resolve the file conflict");
     reserved.stop();
+    expectFailure(TransferError::StartServer,
+                  [&] { Server{}.start(package, catalog, p, "Invalid executable"); });
 #ifdef __linux__
     // Only the wildcard overlaps this address. A client loopback check would miss it.
     httplib::Server secondAddress;
@@ -2363,10 +2380,29 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         "Invalid folder changed the server");
                 auto empty = dir / "empty-install";
                 fs::create_directories(empty);
+                std::set<string> archiveErrors;
                 for (auto lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
                     app.state.language = lang;
                     app.theme();
                     string reason;
+                    try {
+                        file_io(2, damagedArchive, utf8(empty));
+                    } catch (const std::exception& e) { reason = app.failureText(e); }
+                    require(!reason.empty() && reason != app.t("Ошибка запроса") &&
+                                archiveErrors.insert(reason).second && fs::is_empty(empty),
+                            "Missing localized archive error or partial extraction");
+                    try {
+                        app.install("relative", false);
+                    } catch (const std::exception& e) { reason = app.failureText(e); }
+                    require(
+                        reason ==
+                            app.t("Укажите полный путь к папке. Корень диска использовать нельзя."),
+                        "Untranslated install path error");
+                    try {
+                        app.install(initial.server, true);
+                    } catch (const std::exception& e) { reason = app.failureText(e); }
+                    require(reason == app.t("Выберите отдельную папку вне папки сервера."),
+                            "Move into the same server folder was not explained");
                     try {
                         enter(empty);
                     } catch (const std::exception& e) { reason = app.failureText(e); }
@@ -3213,6 +3249,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 httplib::Server busy;
                 int number = busy.bind_to_any_port("127.0.0.1");
                 require(number > 0, "Cannot reserve port for start");
+                app.notice.clear();
                 app.state.draft = p;
                 app.state.draft.values.erase("port");
                 auto file = dir / "occupied.ini";

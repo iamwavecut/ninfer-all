@@ -948,7 +948,7 @@ void App::requestStart() {
         server.models.check(next);
         server.checkListeners(next.values);
         serverHelp = ServerHelp::read(state.server, catalog);
-        require(!pending, "Waiting for server readiness");
+        require(!pending, t("Дождитесь готовности сервера."));
         if (!confirm("NInfer-all",
                      t("Активные запросы прервутся.") + "\n" + profileTitle(state.active) +
                          helpNote(serverHelp, next.values),
