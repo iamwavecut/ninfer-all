@@ -11,6 +11,9 @@
 #include <cmath>
 #include <set>
 #include <tuple>
+#ifdef _WIN32
+#    include <windows.h>
+#endif
 using namespace desktop;
 
 namespace {
@@ -8558,6 +8561,11 @@ int main(int argc, char** argv) {
         fs::temp_directory_path() / path("NInfer проверка " + std::to_string(SDL_GetTicksNS()) +
                                          " " + std::to_string(SDL_GetPerformanceCounter()));
     try {
+#ifdef _WIN32
+        // The GUI starts without a console. Only detach the test driver: the
+        // server fixture needs its own console for the launcher's Ctrl+Break.
+        require(FreeConsole() != 0, "Cannot detach test driver from the CTest console");
+#endif
         require(fs::create_directory(dir), "Cannot create test folder");
         checkPalette();
         exercise(dir, fs::absolute(argv[0]), shots, archive);
@@ -8566,7 +8574,9 @@ int main(int argc, char** argv) {
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";
-        fs::remove_all(dir);
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        if (ec) std::cerr << "Test folder cleanup failed: " << ec.message() << "\n";
         SDL_Quit();
         return 1;
     }
