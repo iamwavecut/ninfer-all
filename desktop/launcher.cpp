@@ -1,20 +1,11 @@
 #include "launcher.h"
 #include "update.h"
-#include <fstream>
 #include <memory>
 #include <regex>
 
 namespace desktop {
 namespace {
 extern "C" bool desktop_signature(const char*, const char*, const char*);
-
-string readFile(const fs::path& file) {
-    std::ifstream input(file, std::ios::binary);
-    input.exceptions(std::ios::failbit | std::ios::badbit);
-    string bytes(fs::file_size(file), '\0');
-    input.read(bytes.data(), bytes.size());
-    return bytes;
-}
 
 bool validSelection(const Json& data) {
     if (!data.is_object() || (data.contains("skip") && !data.at("skip").is_string())) return false;
@@ -344,7 +335,6 @@ bool LauncherUpdates::dispatch(const Strings& args, bool& restored) {
         reject();
     else if (repair)
         save(selection);
-    auto settings = home / "settings.json";
     auto launch   = [&](const fs::path& exe, const string& version) {
         Strings cmd{utf8(exe), "--desktop-child", version};
         cmd.insert(cmd.end(), args.begin(), args.end());
@@ -371,12 +361,12 @@ bool LauncherUpdates::dispatch(const Strings& args, bool& restored) {
             next.erase("next");
             save(std::move(next));
         } else {
-            auto backup = fs::exists(settings) ? Json(readFile(settings)) : Json(nullptr);
             // Recover an interrupted server or model transaction with the same
-            // launcher that started it, before making a settings snapshot.
-            if (backup.is_null() || !Json::parse(backup.get<string>()).contains("replacement")) {
+            // launcher that started it. Validate settings before staging a trial.
+            std::optional<string> backup;
+            if (State(home, &backup).replacement.is_null()) {
                 auto trial     = selection;
-                trial["trial"] = backup;
+                trial["trial"] = backup ? Json(*backup) : Json(nullptr);
                 save(std::move(trial));
                 auto& receipt = selection.at("next");
                 try {

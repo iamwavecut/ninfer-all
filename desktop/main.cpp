@@ -129,13 +129,6 @@ int run(int argc, char** argv) {
     Host host;
     if (!SDL_Init(SDL_INIT_VIDEO))
         throw std::runtime_error(string("Cannot open a graphical session: ") + SDL_GetError());
-    if (home.empty()) {
-        auto* pref = SDL_GetPrefPath("WaveCut", "NInfer-all");
-        if (!pref) throw std::runtime_error(SDL_GetError());
-        home = path(pref);
-        SDL_free(pref);
-    }
-    fs::create_directories(home);
     auto* window = host.window =
         SDL_CreateWindow("NInfer-all", 1280, 864,
                          SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN);
@@ -147,14 +140,20 @@ int run(int argc, char** argv) {
     bool restored = false;
     std::unique_ptr<App> application;
     try {
+        if (home.empty()) {
+            auto* pref = SDL_GetPrefPath("WaveCut", "NInfer-all");
+            if (!pref) throw StartupError(StartupError::Folder);
+            home = path(pref);
+            SDL_free(pref);
+        }
         std::optional<DataLock> starting;
         if (pictures.empty() && child.empty() && DesktopBuild::local().enabled()) {
             starting.emplace(home / "launcher");
             if (LauncherUpdates(home).dispatch(Strings(argv + 1, argv + argc), restored)) return 0;
         }
         application = std::make_unique<App>(window, home, language);
-    } catch (const DataLockError&) {
-        showLockError(window, home, language, theme);
+    } catch (const StartupError& e) {
+        showStartupError(window, e.code, home, language, theme);
         return 1;
     }
     auto& app = *application;

@@ -4,10 +4,6 @@
 
 namespace desktop {
 // Only the owner of the data directory may perform startup recovery or save settings.
-struct DataLockError : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
 class DataLock {
     SDL_IOStream* stream;
 public:
