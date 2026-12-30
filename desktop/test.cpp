@@ -1399,6 +1399,20 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     }
     Catalog catalog;
     require(!catalog.models.empty() && !catalog.routes.empty(), "Missing catalog");
+    require(wrapText("GPU 使用量。", textWidth("GPU 使用量", 13) + 1, 13, false) ==
+                Strings{"GPU 使用", "量。"},
+            "Mixed text left the GPU name or final punctuation on a separate line");
+    require(wrapText("GPU メモリの上限", textWidth("GPU メモリ", 13) + 1, 13, false) ==
+                Strings{"GPU メモリ", "の上限"},
+            "Kana did not wrap after a Latin name");
+    for (const auto& [key, opt] : catalog.options) {
+        require(opt.hint.size() == 8 && !opt.help.empty(), "Missing option help for " + key);
+        for (const auto& hint : opt.hint) {
+            const auto lines = wrapText(hint, 582, 13, false, 3);
+            require(!lines.empty() && lines.size() <= 2,
+                    "Editor hint does not fit: " + key + " " + hint);
+        }
+    }
     {
         ModelInfo info;
         auto initial = [&](string key, const Args& args = {}) {
@@ -3364,6 +3378,14 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                             "Open field reinterpreted after a locale switch");
                     app.query = "--no-ngram-table";
                     app.render(1280, 864);
+                    const auto beforeHelp = app.state.draft.values;
+                    click("reference-no-ngram-table");
+                    require(app.sheet == App::Sheet::Reference && app.modal.empty() &&
+                                app.state.draft.values == beforeHelp,
+                            "Flag help changed the draft");
+                    key(SDLK_ESCAPE);
+                    require(app.query == "--no-ngram-table" && !SDL_TextInputActive(window),
+                            "Closing flag help entered edit mode");
                     bool present = app.state.draft.values.contains("no-ngram-table");
                     click("no-ngram-table");
                     require(app.modal.empty() &&
@@ -3389,6 +3411,30 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                                                   label) != app.scene.strings.end(),
                                     "Missing translated title for " + term);
                         }
+                        app.query = "--gpu-clock-floor";
+                        app.render(1280, 864);
+                        click("reference-gpu-clock-floor");
+                        const auto& clock = app.catalog.options.at("gpu-clock-floor");
+                        auto shown        = [&](const string& text) {
+                            return std::find(app.scene.strings.begin(), app.scene.strings.end(),
+                                             text) != app.scene.strings.end();
+                        };
+                        const auto& hint = clock.hint.at(app.language);
+                        require(app.sheet == App::Sheet::Reference && !app.referenceLines.empty() &&
+                                    shown(wrapText(hint, 684, 15, false).front()) &&
+                                    shown("--gpu-clock-floor   ·   English"),
+                                "Missing localized flag help");
+                        if (app.state.language == "ru" || app.state.language == "ja")
+                            shot("reference-" + app.state.language);
+                        key(SDLK_ESCAPE);
+                        app.editor("gpu-clock-floor");
+                        app.render(1020, 660);
+                        require(shown(wrapText(hint, 582, 13, false).front()),
+                                "Missing editor hint");
+                        if (app.state.language == "ru" || app.state.language == "ja")
+                            shot("clock-" + app.state.language);
+                        key(SDLK_ESCAPE);
+                        app.render(1020, 660);
                         const auto reset = app.t("Сбросить раздел");
                         require(std::any_of(app.scene.items.begin(), app.scene.items.end(),
                                             [&](const auto& item) {
@@ -3480,6 +3526,15 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                                 app.field.text() == "disk",
                             "Reference lost the pending edit");
                     key(SDLK_ESCAPE);
+                    app.query = "--prefill-tail";
+                    app.editor("prefill-tail");
+                    shot("prefill-tail");
+                    key(SDLK_ESCAPE);
+                    app.query = "--expert-tail-skip";
+                    app.editor("expert-tail-skip");
+                    shot("expert-skip");
+                    key(SDLK_ESCAPE);
+                    app.query = "--expert-host-mib";
                     app.editor("expert-host-mib");
                     app.render(1280, 864);
                     click(app.t("Документация"));

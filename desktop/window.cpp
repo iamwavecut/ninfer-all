@@ -123,6 +123,9 @@ int languageIndex(const string& code) {
 
 void App::theme() {
     language                   = languageIndex(interfaceLanguage());
+    if (sheet == Sheet::Reference)
+        referenceHint =
+            wrapText(catalog.options.at(referenceKey).hint.at(language), 684, 15, false);
     auto style                 = system;
     if (state.neutral && !style.contrast) style.accent = dark() ? 0xb9c3cf : 0x455362;
     p.apply(dark(), style);
@@ -522,6 +525,14 @@ void App::prompt(string title, string value, string label, Action apply, Strings
     dirty = true;
 }
 
+void App::openReference(const string& key) {
+    const auto& option = catalog.options.at(key);
+    referenceKey       = key;
+    referenceHint      = wrapText(option.hint.at(language), 684, 15, false);
+    referenceLines     = wrapText(option.help, 684, 14, false);
+    openSheet(Sheet::Reference);
+}
+
 void App::openSheet(Sheet next) {
     if (sheet == Sheet::None) pageScroll = scroll;
     if (sheet == Sheet::Profiles) {
@@ -530,11 +541,12 @@ void App::openSheet(Sheet next) {
         matches.clear();
     }
     if (next == Sheet::Reference) {
-        field.focus(window, false);
-        referenceLines = wrapText(catalog.options.at(editKey).help, 684, 14, false);
+        if (!modal.empty()) field.focus(window, false);
     } else if (sheet == Sheet::Reference) {
+        referenceKey.clear();
+        referenceHint.clear();
         referenceLines.clear();
-        field.focus(window, true);
+        if (!modal.empty()) field.focus(window, true);
     }
     sheet = next;
     if (sheet == Sheet::Profiles) {
@@ -570,9 +582,10 @@ void App::panel() {
     // At 660 px keep the last switch above the footer, including with a tray.
     // Reduce only whitespace: 4 units outside, 5 in the header/footer and
     // 11 in the body (three separators and five gaps). Smaller viewports scroll.
-    const float full   = reference ? std::min(570.f, 16.f + 21 * referenceLines.size())
-                         : prefs   ? 535 + (tray ? 65 : 0)
-                                   : 570;
+    const float full =
+        reference ? std::min(570.f, 56.f + 22 * referenceHint.size() + 21 * referenceLines.size())
+        : prefs   ? 535 + (tray ? 65 : 0)
+                  : 570;
     const float trim   = prefs ? std::clamp(std::ceil((full + 180 - h) / 20), 0.f, 6.f) : 0;
     const float header = 64 - 2 * trim, footer = 68 - 3 * trim;
     const float content = full - 11 * trim;
@@ -587,7 +600,7 @@ void App::panel() {
     bottom = pos + height - footer;
     scene.text(left, pos + header / 2 - 11, width - 104,
                prefs       ? t("Настройки")
-               : reference ? "--" + editKey + "   ·   English"
+               : reference ? catalog.options.at(referenceKey).titles.at(language)
                            : "Apache License 2.0",
                p.text, 20, true);
     auto closePanel = [this] { openSheet(Sheet::None); };
@@ -606,8 +619,20 @@ void App::panel() {
     if (prefs)
         settings(trim);
     else {
+        if (reference) {
+            for (const auto& line : referenceHint) {
+                if (visible(21)) scene.text(left, y, right - left, line, p.text, 15);
+                y += 22;
+            }
+            y += 14;
+            if (visible(20))
+                scene.text(left, y, right - left, "--" + referenceKey + "   ·   English", p.link,
+                           13, true);
+            y += 26;
+        }
         for (auto& line : reference ? referenceLines : catalog.license) {
-            if (visible(20)) scene.text(left, y, right - left, line, p.text, 14);
+            if (visible(20))
+                scene.text(left, y, right - left, line, reference ? p.muted : p.text, 14);
             y += line.empty() ? 12 : 21;
         }
     }
@@ -682,20 +707,6 @@ void App::dialog(const Display* display) {
     const auto errorText = optionError();
     if (!editKey.empty()) {
         const auto& opt = catalog.options.at(editKey);
-        static const Args help = {
-            {"device-profile-path", "Сервер и утилита калибровки используют один файл."},
-            {"max-concurrency", "Сколько запросов модель обрабатывает параллельно."},
-            {"max-context", "Общий лимит токенов для запроса и ответа."},
-            {"draft-tokens", "Сколько токенов драфтер предлагает за один шаг."},
-            {"spec", "Метод зависит от модели и доступных компонентов."},
-            {"port", "Порт для подключения клиентов к API."},
-            {"stats-port", "Отдельный порт для проверки состояния и чтения метрик."},
-            {"models-max", "Сколько моделей держать в памяти одновременно. 0 снимает ограничение."},
-            {"temperature", "При нуле сервер всегда выбирает самый вероятный токен."},
-            {"top-p", "Доля вероятности для отбора самых вероятных токенов."},
-            {"kv-capacity", "Общий запас токенов для всех одновременных запросов."},
-            {"prefill-chunk", "Один шаг равен 128 токенам."},
-            {"expert-dma-share", "Доля работы для видеокарты при загрузке экспертов."}};
         const auto limits = secret(editKey) ? "" : optionLimits(opt, editFormats);
         const auto base = optionText(opt, modelInfo().baseline(opt, draftSettings()), editFormats);
         auto detail       = secret(editKey) ? "--" + editKey : t("По умолчанию") + " · " + base;
@@ -711,11 +722,8 @@ void App::dialog(const Display* display) {
         auto hint =
             secret(editKey)
                 ? t("Только для этого сеанса. Введите напрямую или вставьте текст. IME отключён.")
-            : !errorText.empty()     ? errorText
-            : !opt.hint.empty()      ? opt.hint.at(language)
-            : help.contains(editKey) ? t(help.at(editKey))
-                                     : opt.help;
-        // Preserve the full reference offline. Limit work per frame on long paragraphs.
+            : !errorText.empty() ? errorText
+                                 : opt.hint.at(language);
         auto lines = wrapText(hint, space, 13, false, 3);
         for (size_t i = 0; i < std::min<size_t>(2, lines.size()); ++i) {
             if (i == 1 && lines.size() > 2) lines[i] = fit(lines[i] + "…", space, 13);
@@ -787,8 +795,8 @@ void App::dialog(const Display* display) {
             false, true);
     if (!editKey.empty() && !secret(editKey) && !catalog.options.at(editKey).help.empty())
         button(
-            x + 152, pos + height - 56, 153, t("Документация"),
-            [this] { openSheet(Sheet::Reference); }, false, true);
+            x + 152, pos + height - 56, 153, t("Документация"), [this] { openReference(editKey); },
+            false, true);
     button(x + width - 308, pos + height - 56, 100, t("Отмена"), dismiss);
     auto allowed = [this] {
         if (secret(editKey) &&

@@ -4130,15 +4130,6 @@
     "保留概率最高的词元，直到达到此累计概率。",
     "累積確率がこの値に達するまで、確率の高いトークンを残します。"
   ],
-  "Один шаг равен 128 токенам.": [
-    "Each step is 128 tokens.",
-    "Ein Schritt entspricht 128 Token.",
-    "Cada paso equivale a 128 tokens.",
-    "Chaque pas vaut 128 jetons.",
-    "Cada passo equivale a 128 tokens.",
-    "每步为 128 个词元。",
-    "128 トークン単位で指定します。"
-  ],
   "Общий запас токенов для всех одновременных запросов.": [
     "Total token capacity across concurrent requests.",
     "Token-Kapazität für alle gleichzeitigen Anfragen.",
@@ -4147,15 +4138,6 @@
     "Capacidade total de tokens para as solicitações simultâneas.",
     "所有并发请求共用的词元总容量。",
     "同時リクエスト全体で使用できるトークン数です。"
-  ],
-  "Доля работы для видеокарты при загрузке экспертов.": [
-    "GPU share of the work when loading experts.",
-    "GPU-Anteil an der Arbeit beim Laden der Experten.",
-    "Parte del trabajo de la GPU al cargar expertos.",
-    "Part du travail du GPU au chargement des experts.",
-    "Parcela de trabalho da GPU ao carregar especialistas.",
-    "加载专家时由显卡承担的工作比例。",
-    "エキスパートの読み込み時に GPU が担当する割合です。"
   ],
   "Выбор профиля": [
     "Choose a profile",
