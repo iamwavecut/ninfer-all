@@ -59,14 +59,6 @@ std::uint64_t all_vision_key(std::span<const VisionTokenRange> ranges,
     return cumulative;
 }
 
-// A snapshot inside the first block hangs from the root, whose key carries no block extra, so the
-// adapter key cannot tell its prompts apart: only prompts without adapter scales keep or resume
-// from one.
-bool root_snapshot_allowed(const std::array<std::uint64_t, 2>& lora_key,
-                           std::uint32_t anchor_blocks) noexcept {
-    return anchor_blocks != 0 || lora_key == std::array<std::uint64_t, 2>{};
-}
-
 // What a prompt is matched by. A branched read may resume at its whole prompt, since its branches
 // follow the frontier: its lookup reads one branch token past the prompt.
 class PromptLookup {
@@ -168,17 +160,20 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
     hybrid_ = std::make_unique<HybridPrefixCache>(
         device, config, taps, *text_kv_pages, backend_kv_pages.get(), *state_store, *state_images,
         host, std::move(layers), phase ? &*phase : nullptr);
+    if (disk_kv_write || branch_handoff_) { set_branch_handoff(std::move(branch_handoff_)); }
     if (phase) { phase->complete(host_bytes, host_bytes); }
 }
 
 void ProgramImpl::set_branch_handoff(BranchHandoff observer) {
     branch_handoff_ = std::move(observer);
     if (!hybrid_) { return; }
-    if (!branch_handoff_) {
+    if (!branch_handoff_ && !disk_kv_write) {
         hybrid_->on_remove = {};
         return;
     }
     hybrid_->on_remove = [this](pc::SnapshotRef ref) noexcept {
+        if (disk_kv_write) { spill_branch(ref); }
+        if (!branch_handoff_) { return; }
         for (std::uint32_t slot = 0; slot < max_concurrency; ++slot) {
             if (hybrid_sessions_[slot].endpoint() == ref) {
                 try { branch_handoff_(slot, {}); } catch (...) {}
@@ -216,6 +211,29 @@ HybridCachePersistence ProgramImpl::attach_hybrid_cache_file(const std::filesyst
                                                              std::string fingerprint,
                                                              const StartupObserver& observer) {
     if (!hybrid_) { return {.message = "the hybrid prefix cache is not enabled"}; }
+    // Equal byte counts need not mean equal layout. Linear convolution channels
+    // are packed by tensor part, and the same KV stride can cover different heads.
+    fingerprint += ";linear";
+    for (const auto& shard : state_images->linear_shards()) {
+        fingerprint += "/" + std::to_string(shard.first_layer) + "," +
+                       std::to_string(shard.layers) + "," + std::to_string(shard.part) + "," +
+                       std::to_string(shard.value_heads) + "," + std::to_string(shard.conv_channels);
+    }
+    const auto planes = [&](const HostKVPageLayout& pages) {
+        fingerprint += ";kvplanes=" + std::to_string(pages.page_stride);
+        for (const auto& plane : pages.planes) {
+            fingerprint += "/" + std::to_string(plane.offset) + "," +
+                           std::to_string(plane.page_payload_bytes) + "," +
+                           std::to_string(plane.head_payload_bytes);
+        }
+    };
+    const auto& layout = hybrid_->host_layout();
+    planes(layout.text);
+    if (layout.backend) { planes(*layout.backend); }
+    hybrid_disk_seed_ = pc::kRootLookupHash;
+    for (const unsigned char byte : fingerprint) {
+        hybrid_disk_seed_ = pc::block_lookup_hash(hybrid_disk_seed_, {}, byte);
+    }
     if (path.empty()) {
         hybrid_fingerprint_ = std::move(fingerprint);
         return {};
@@ -395,7 +413,11 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
             }
             return result;
         };
-        pc::MatchResult match      = usable_match();
+        pc::MatchResult match = usable_match();
+        if (disk_kv_restore && may_wait && !plan.branches &&
+            load_disk_branch(prompt, match.candidates.empty() ? 0U : match.candidates.front().frontier)) {
+            match = usable_match();
+        }
         pc::AdmissionChoice choice = index.choose(match, lookup.tokens());
         if (choice.candidate && match.candidates[*choice.candidate].filling()) {
             // Another admission or a prefetch (§6.6) is copying what this prompt resumes from.

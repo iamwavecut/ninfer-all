@@ -1,0 +1,143 @@
+name: Desktop
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Keep one publisher at a time. A later push checks the last successful Desktop
+# release, even if a run failed or a pending push was replaced.
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      publish: ${{ steps.plan.outputs.publish }}
+      version: ${{ steps.plan.outputs.version }}
+      baseline: ${{ steps.plan.outputs.baseline }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: python .github/scripts/desktop_release.py plan | tee -a "$GITHUB_OUTPUT"
+        shell: bash
+      - if: steps.plan.outputs.build == 'true'
+        run: python -m unittest discover -s tests/release -p test_desktop.py
+
+  build:
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {runner: ubuntu-24.04, target: linux-x64, arch: x64}
+          - {runner: ubuntu-24.04-arm, target: linux-arm64, arch: arm64}
+          - {runner: windows-2025, target: windows-x64, arch: x64}
+          - {runner: windows-11-arm, target: windows-arm64, arch: arm64}
+          - {runner: macos-26-intel, target: macos-x64, arch: x64}
+          - {runner: macos-26, target: macos-arm64, arch: arm64}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    env:
+      VERSION: ${{ needs.plan.outputs.version }}
+      TARGET: ${{ matrix.target }}
+      PYTHONUTF8: '1'
+    steps:
+      - if: runner.os == 'Windows'
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+          architecture: ${{ matrix.arch }}
+      - if: runner.os == 'Linux'
+        run: |
+          .github/scripts/install-ubuntu-packages.sh ninja-build pkg-config libdbus-1-dev \
+            libvulkan-dev libwayland-dev wayland-protocols libxkbcommon-dev libegl-dev \
+            libdecor-0-dev libx11-dev libxext-dev libxrandr-dev libxfixes-dev libxi-dev \
+            libxss-dev libxcursor-dev libxtst-dev libfontconfig1-dev libibus-1.0-dev librsvg2-bin
+      - if: runner.os == 'macOS'
+        run: echo "MACOSX_DEPLOYMENT_TARGET=26.0" >> "$GITHUB_ENV"
+      - name: Configure Visual Studio and Rust
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=${{ matrix.arch }} -host_arch=${{ matrix.arch }}'
+          foreach ($var in 'PATH','INCLUDE','LIB','LIBPATH','WindowsSdkDir','WindowsSDKVersion','VCToolsInstallDir') {
+            "$var=$([Environment]::GetEnvironmentVariable($var))" >> $env:GITHUB_ENV
+          }
+          $toolchain = if ('${{ matrix.arch }}' -eq 'arm64') {'aarch64'} else {'x86_64'}
+          rustup default "stable-$toolchain-pc-windows-msvc"
+      - name: Build native launcher
+        shell: bash
+        run: |
+          rustc -vV
+          cmake -S desktop -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DDESKTOP_RELEASE="$VERSION" -DDESKTOP_UPDATE_KEY="$(cat desktop/publisher.hex)"
+          cmake --build build -j
+      - name: Test and package
+        shell: bash
+        run: |
+          ctest --test-dir build --output-on-failure --timeout 240
+          cmake --install build --prefix "$PWD/installed"
+          python .github/scripts/desktop_package.py "$TARGET" "$VERSION" installed packages
+      - uses: actions/upload-artifact@v7
+        with:
+          name: desktop-${{ matrix.target }}
+          path: packages/*
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: [plan, build]
+    if: needs.plan.outputs.publish == 'true' && github.event_name != 'pull_request' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    environment: desktop-publisher
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          filter: blob:none
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.11'
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: packages
+      - name: Sign, verify the draft and publish without changing Server latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DESKTOP_SIGNING_KEY: ${{ secrets.DESKTOP_SIGNING_KEY }}
+          BASELINE: ${{ needs.plan.outputs.baseline }}
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: python .github/scripts/desktop_release.py publish packages "$VERSION"

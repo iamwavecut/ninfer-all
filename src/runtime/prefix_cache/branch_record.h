@@ -171,7 +171,13 @@ struct BranchRecord {
             const auto block = index.restore_host_block(
                 parent, hashes[n], ids.subspan(n * kBlockTokens, kBlockTokens), extras[n]);
             if (!block) { throw std::logic_error("reserved session block was unavailable"); }
-            load(block->slab, n);
+            try {
+                load(block->slab, n);
+            } catch (...) {
+                // A failed read must never leave a searchable, partially filled page.
+                index.abort_import_block(block->node);
+                throw;
+            }
             path.push_back(block->node);
             parent = block->node;
         }
@@ -189,7 +195,12 @@ struct BranchRecord {
                 points[i].kind, points[i].hits, points[i].branch_point, points[i].periodic);
             if (!ref) { throw std::logic_error("reserved session image was unavailable"); }
             refs[i] = *ref;
-            for (const auto id : index.snapshot(*ref).host_slabs) { load(id, cursor++); }
+            try {
+                for (const auto id : index.snapshot(*ref).host_slabs) { load(id, cursor++); }
+            } catch (...) {
+                index.erase_snapshot(*ref);
+                throw;
+            }
         }
         if (cursor != payload) { throw std::logic_error("session payload length mismatch"); }
         Session session;

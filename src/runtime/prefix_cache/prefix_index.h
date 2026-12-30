@@ -377,6 +377,8 @@ public:
     [[nodiscard]] bool reserve_import(std::uint32_t blocks, std::uint32_t snapshots,
                                       std::uint32_t tails);
     void erase_snapshot(SnapshotRef snapshot);
+    void abort_import_block(NodeRef block);
+    [[nodiscard]] std::vector<SnapshotRef> live_snapshots() const;
 
     // ---- views
     // ------------------------------------------------------------------------------------

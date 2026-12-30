@@ -145,6 +145,20 @@ int main() {
                           "the hybrid prefix cache kept endpoint anchors");
     }
 
+    // A zero budget turns off both Host pools without taking Device anchors away.
+    for (const auto count : {0U, 2U, ninfer::ContextCacheOptions::kDefaultLongAnchors}) {
+        EngineOptions options;
+        options.context_cache.host_cache_budget_bytes = 0;
+        if (count != ninfer::ContextCacheOptions::kDefaultLongAnchors) {
+            options.context_cache.max_long_anchors_per_continuation = count;
+        }
+        auto cache = normalize_engine_options(options).context_cache;
+        resolve(cache, 4096);
+        failures += check_split(cache, count, 0, 0, "zero budget kept a host pool");
+        failures += check(cache.endpoint_anchors == (count > 0),
+                          "host budget changed the device anchor policy");
+    }
+
     // With no explicit inventory, adding automatic checkpoints must not
     // prevent the same budget from serving a request. Count complete
     // state images per owner and leave at least half the budget for KV.

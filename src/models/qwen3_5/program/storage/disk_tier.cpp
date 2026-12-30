@@ -3,6 +3,7 @@
 
 #include "core/device.h"
 #include "core/device_wait.h"
+#include "runtime/prefix_cache/branch_record.h"
 
 #include <algorithm>
 #include <chrono>
@@ -98,6 +99,7 @@ void ProgramImpl::open_disk_tier(const SequencePlanImpl& plan) {
         .read_only           = !plan.context_cache.disk_kv_write,
         .direct_storage      = plan.context_cache.disk_kv_directstorage,
     };
+    if (context_cache.mode == ContextCacheMode::Hybrid) { options.base_path += "_branches"; }
     try {
         disk_kv = std::make_unique<DiskKVBridge>(std::move(options));
     } catch (const std::exception& error) {
@@ -108,6 +110,189 @@ void ProgramImpl::open_disk_tier(const SequencePlanImpl& plan) {
     }
     disk_kv_restore = plan.context_cache.disk_kv_restore;
     disk_kv_write   = plan.context_cache.disk_kv_write;
+}
+
+namespace pc = runtime::prefix_cache;
+
+namespace {
+
+// Use exactly the block identity of the in-memory tree, including semantic extras.
+// The disk namespace separates bundles from the catalog's shifted backend keys.
+DiskKVIdentity extend_key(DiskKVIdentity parent, std::span<const TokenId> tokens,
+                          std::uint64_t extra) {
+    return {.lo = pc::block_lookup_hash(parent.lo, tokens, extra),
+            .hi = pc::block_lookup_hash(parent.hi, tokens, extra),
+            .tag = parent.tag,
+            .frontier = parent.frontier + static_cast<std::uint32_t>(tokens.size())};
+}
+
+DiskKVIdentity branch_root(std::uint32_t tag, std::uint64_t key) {
+    return {.lo = key, .hi = ~key, .tag = tag};
+}
+
+} // namespace
+
+// Called before the last image reference disappears. Never reserve a cache entry here.
+// The existing disk arena stages at most one bundle and one recurrent image at a time.
+void ProgramImpl::spill_branch(pc::SnapshotRef ref) noexcept {
+    if (!disk_kv_write || !hybrid_ || !disk_kv || hybrid_disk_paused_) { return; }
+    try {
+        const auto& index = hybrid_->index();
+        const auto snapshot = index.snapshot(ref);
+        const auto& layout = hybrid_->host_layout();
+        std::vector<pc::NodeRef> path(snapshot.frontier / pc::kBlockTokens);
+        auto node = snapshot.anchor;
+        for (auto it = path.rbegin(); it != path.rend(); ++it) {
+            *it = node;
+            node = index.node(node).parent;
+        }
+        const auto deadline = std::chrono::steady_clock::now() + kReleaseSpillBudget;
+        auto id = branch_root(capture_identity_tag(), hybrid_disk_seed_);
+        const auto bundle = [&](pc::CopyState host, std::uint32_t slab, std::uint32_t block) {
+            const auto one = [&](DiskKVKind kind, LogicalKVPageStore& pages,
+                                 HostKVAllocation& allocation, std::size_t offset,
+                                 std::size_t stride) {
+                if (disk_kv->contains(id, kind)) { return true; }
+                const std::byte* bytes;
+                if (host == pc::CopyState::Resident) {
+                    bytes = hybrid_->slab(slab) + offset;
+                } else {
+                    if (block == pc::kNoId) { return false; }
+                    const auto& pair = hybrid_->block(block);
+                    auto page = pages.physical(kind == DiskKVKind::MainKV ? pair.text : *pair.backend);
+                    auto view = disk_staging_arena->writable_view(allocation).subview(0, 1);
+                    pages.physical_pool().copy_to_host(std::span(&page, 1), view, compute_streams);
+                    synchronize(compute_streams);
+                    bytes = view.data();
+                }
+                return disk_kv->spill_page_wait(id, kind, {bytes, stride},
+                                                std::chrono::milliseconds(0));
+            };
+            return one(DiskKVKind::MainKV, *text_kv_pages, *disk_main_staging, 0,
+                       layout.text.page_stride) &&
+                   (!layout.backend || one(DiskKVKind::BackendKV, *backend_kv_pages,
+                                           *disk_backend_staging, layout.backend_offset,
+                                           layout.backend->page_stride));
+        };
+        for (const auto block : path) {
+            const auto word = index.block_identity(block);
+            id = extend_key(id, word.tokens, word.extra);
+            const auto view = index.node(block);
+            if (std::chrono::steady_clock::now() > deadline ||
+                !bundle(view.host, view.host_slab, view.device_id)) { return; }
+        }
+        if (snapshot.tail_len) {
+            id = extend_key(id, snapshot.tail, 0);
+            if (!bundle(snapshot.host, snapshot.host_slabs.empty() ? pc::kNoId
+                                                                   : snapshot.host_slabs.back(),
+                        snapshot.tail_device)) { return; }
+        }
+        if (disk_kv->contains(id, DiskKVKind::StateImage)) { return; }
+        auto image = disk_state_staging_pool->writable_view(*disk_state_staging);
+        if (snapshot.host == pc::CopyState::Resident) {
+            for (std::size_t i = 0; i < layout.image_slabs; ++i) {
+                const auto at = i * layout.slab_bytes;
+                std::memcpy(image.data + at, hybrid_->slab(snapshot.host_slabs[i]),
+                            std::min(layout.image_bytes - at, layout.slab_bytes));
+            }
+        } else {
+            state_images->copy_to_host(state_store->physical_slot(hybrid_->image(ref)), image,
+                                        compute_streams);
+            synchronize(compute_streams);
+        }
+        (void)disk_kv->spill_page_sync(id, DiskKVKind::StateImage, {image.data, layout.image_bytes});
+    } catch (...) {
+        // Eviction is best effort. A missing page forces a fresh prefill.
+        try { synchronize(compute_streams); } catch (...) {}
+    }
+}
+
+bool ProgramImpl::load_disk_branch(const PreparedPromptData& prompt,
+                                   std::uint32_t resident) noexcept {
+    if (!disk_kv_restore || !disk_kv || !hybrid_ || !hybrid_->host_tier() ||
+        has_context_transaction() || hybrid_->restore_open() || prompt.has_media() ||
+        prompt.graft_frontier || prompt.token_ids.size() <= resident + 1U) {
+        return false;
+    }
+    try {
+        auto frontiers = disk_kv->live_state_frontiers();
+        std::erase_if(frontiers, [&](auto at) {
+            return at <= resident || at >= prompt.token_ids.size() ||
+                   !root_snapshot_allowed(prompt.lora_key, at / pc::kBlockTokens);
+        });
+        if (frontiers.empty()) { return false; }
+        std::sort(frontiers.begin(), frontiers.end(), std::greater<>());
+        const auto ids = std::span<const TokenId>(prompt.token_ids);
+        const auto& layout = hybrid_->host_layout();
+        auto& index = hybrid_->index();
+        const auto extra = [&](std::size_t i) {
+            return prompt.block_extras.empty() ? std::uint64_t{0} : prompt.block_extras.at(i);
+        };
+        std::vector<DiskKVIdentity> keys{branch_root(capture_identity_tag(), hybrid_disk_seed_)};
+        for (std::size_t i = 0; i < frontiers.front() / pc::kBlockTokens; ++i) {
+            keys.push_back(extend_key(keys.back(), ids.subspan(i * pc::kBlockTokens,
+                                                               pc::kBlockTokens), extra(i)));
+        }
+        const auto deadline = std::chrono::steady_clock::now() + kRestoreBudget;
+        auto image = disk_state_staging_pool->writable_view(*disk_state_staging);
+        for (const auto frontier : frontiers) {
+            if (std::chrono::steady_clock::now() >= deadline) { return false; }
+            const auto blocks = frontier / pc::kBlockTokens;
+            const auto tail = frontier % pc::kBlockTokens;
+            const auto id = tail ? extend_key(keys[blocks], ids.subspan(frontier - tail, tail), 0)
+                                 : keys[blocks];
+            if (!disk_kv->contains(id, DiskKVKind::StateImage)) { continue; }
+            const auto present = [&](const DiskKVIdentity& key) {
+                return disk_kv->contains(key, DiskKVKind::MainKV) &&
+                       (!layout.backend || disk_kv->contains(key, DiskKVKind::BackendKV));
+            };
+            if ((tail && !present(id)) ||
+                !std::all_of(keys.begin() + 1, keys.begin() + 1 + blocks, present)) { continue; }
+            if (blocks + layout.image_slabs + (tail != 0) >
+                hybrid_host_slabs(layout, context_cache.host_cache_budget_bytes.value_or(0))) {
+                continue;
+            }
+            pc::BranchRecord record;
+            record.tokens.assign(ids.begin(), ids.begin() + frontier);
+            for (std::size_t i = 0; i < blocks; ++i) { record.extras.push_back(extra(i)); }
+            record.points.push_back({frontier, pc::SnapshotKind::Endpoint});
+            hybrid_->drain();
+            struct Pause {
+                bool& flag;
+                ~Pause() { flag = false; }
+            } pause{hybrid_disk_paused_};
+            const auto load = [&](std::uint32_t slab, std::size_t offset) {
+                // Capacity eviction can use the staging image until this point. Once
+                // adoption starts, a failed read must never spill its partial image.
+                hybrid_disk_paused_ = true;
+                auto* dest = hybrid_->slab(slab);
+                if (offset == blocks &&
+                    !disk_kv->restore_pages(std::span(&id, 1), DiskKVKind::StateImage,
+                                             {image.data, layout.image_bytes})) {
+                    throw std::runtime_error("incomplete disk state");
+                }
+                if (offset >= blocks && offset < blocks + layout.image_slabs) {
+                    const auto at = (offset - blocks) * layout.slab_bytes;
+                    const auto bytes = std::min(layout.image_bytes - at, layout.slab_bytes);
+                    std::memcpy(dest, image.data + at, bytes);
+                    std::memset(dest + bytes, 0, layout.slab_bytes - bytes);
+                    return;
+                }
+                const auto& key = offset < blocks ? keys[offset + 1] : id;
+                if (std::chrono::steady_clock::now() >= deadline ||
+                    !disk_kv->restore_pages(std::span(&key, 1), DiskKVKind::MainKV, {dest, layout.text.page_stride}) ||
+                    (layout.backend && !disk_kv->restore_pages(std::span(&key, 1), DiskKVKind::BackendKV,
+                        {dest + layout.backend_offset, layout.backend->page_stride}))) {
+                    throw std::runtime_error("incomplete disk branch");
+                }
+            };
+            (void)record.adopt(index, layout.image_slabs,
+                               [&](const auto& path, const auto& refs) { back_session(path, refs); },
+                               load);
+            return true;
+        }
+    } catch (...) {}
+    return false;
 }
 
 DiskKVIdentity ProgramImpl::disk_identity(const qwen3_5::detail::PrefixShortlistDigests& digests,

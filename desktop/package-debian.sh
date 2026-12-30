@@ -1,9 +1,13 @@
 #!/bin/sh
-# Usage: sh package-debian.sh <installed-linux-x64-directory> <output.deb>
+# Usage: sh package-debian.sh <installed-linux-directory> <output.deb>
 set -eu
 src=${1:?missing installation directory}
 output=${2:?missing output file}
-readelf -h "$src/ninfer-desktop" | grep -q 'X86-64'
+case "$(LC_ALL=C readelf -h "$src/ninfer-desktop" | grep 'Machine:')" in
+    *X86-64*) arch=amd64 ;;
+    *AArch64*) arch=arm64 ;;
+    *) echo "Unsupported desktop architecture" >&2; exit 1 ;;
+esac
 stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 mkdir -p "$stage/DEBIAN" "$stage/usr/bin" "$stage/usr/share/applications" \
@@ -47,7 +51,7 @@ Package: ninfer-desktop
 Version: $version
 Section: utils
 Priority: optional
-Architecture: amd64
+Architecture: $arch
 Maintainer: NInfer-all <iamwavecut@users.noreply.github.com>
 Depends: libc6 (>= 2.39), libstdc++6 (>= 13.2), libgcc-s1, libdbus-1-3, libwayland-client0
 Suggests: libayatana-appindicator3-1, libdecor-0-plugin-1-gtk

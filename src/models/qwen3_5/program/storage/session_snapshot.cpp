@@ -611,7 +611,17 @@ void ProgramImpl::erase_branch(std::uint32_t lane) {
                                         [&](const auto& other) {
             return index.valid(other.endpoint()) && other.references(ref);
         });
-        if (!shared && index.valid(ref)) { index.erase_snapshot(ref); }
+        if (!shared && index.valid(ref)) {
+            // Explicit erasure does not publish an evicted copy on disk.
+            hybrid_disk_paused_ = true;
+            try {
+                index.erase_snapshot(ref);
+            } catch (...) {
+                hybrid_disk_paused_ = false;
+                throw;
+            }
+            hybrid_disk_paused_ = false;
+        }
     }
     advance_resource_revision();
 }

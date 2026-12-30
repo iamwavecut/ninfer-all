@@ -459,7 +459,7 @@ std::string serve_usage_text(const char* argv0) {
            "CONTEXT CACHE\n"
            "  The hybrid prefix cache is the default on one or more devices.\n"
            "  Catalog options (state slots, host KV, catalogs, anchors, prefix grid,\n"
-           "  session keys, cache policies and disk tier) select the\n"
+           "  session keys and cache policies) select the\n"
            "  checkpoint catalog.\n"
            "  --no-prefix-reuse             disable compatible-prefix caching (on by\n"
            "                                default); excludes the options below\n"
@@ -1364,7 +1364,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--disk-kv-path") {
-            legacy_cache_flag                  = "--disk-kv-path";
             options.context_cache.disk_kv_path = require_value("--disk-kv-path");
             if (options.context_cache.disk_kv_path.empty()) {
                 throw std::invalid_argument("--disk-kv-path must not be empty");
@@ -2271,9 +2270,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             "--use-original-prefix-caching and --use-alt-prefix-caching select different prefix "
             "caching systems");
     }
-    if (!options.slot_save_path.empty() && options.context_cache.host_cache_budget_bytes == 0 &&
-        !options.context_cache.host_cache_auto) {
-        legacy_cache_flag = "--slot-save-path with --host-cache-mib 0";
+    if (options.context_cache.host_cache_budget_bytes == 0 && !options.context_cache.host_cache_auto) {
+        if (!options.slot_save_path.empty()) { legacy_cache_flag = "--slot-save-path with --host-cache-mib 0"; }
+        if (!options.context_cache.disk_kv_path.empty()) { legacy_cache_flag = "--disk-kv-path with --host-cache-mib 0"; }
     }
     options.context_cache.mode =
         hybrid_cache_selected || (!original_cache_selected && legacy_cache_flag == nullptr)

@@ -11,6 +11,9 @@
 #include <cmath>
 #include <set>
 #include <tuple>
+#ifdef _WIN32
+#    include <windows.h>
+#endif
 using namespace desktop;
 
 namespace {
@@ -8426,6 +8429,28 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
 } // namespace
 
 int main(int argc, char** argv) {
+    // Exercise the updater on a whole release without executing the downloaded program.
+    if (argc == 5 && string(argv[1]) == "--check-update") {
+        try {
+            auto build    = DesktopBuild::local();
+            build.version = "0.1.0";
+            build.target  = argv[3];
+            LauncherUpdates updates(path(argv[2]), build);
+            auto release = Json::parse(readFile(path(argv[4])));
+            updates.start(release);
+            const auto deadline = SDL_GetTicks() + 60000;
+            while (!updates.poll()) {
+                require(updates.busy() && SDL_GetTicks() < deadline, "Update timed out");
+                SDL_Delay(10);
+            }
+            require(!updates.failure && !updates.queued().empty(), "Update did not stage");
+            std::cout << build.target << " " << updates.queued() << "\n";
+            return 0;
+        } catch (const std::exception& e) {
+            std::cerr << e.what() << "\n";
+            return 1;
+        }
+    }
     if (argc == 4 && string(argv[1]) == "--interrupt-update") {
         interruptUpdate(path(argv[2]), argv[3]);
         return 2;
@@ -8536,6 +8561,11 @@ int main(int argc, char** argv) {
         fs::temp_directory_path() / path("NInfer проверка " + std::to_string(SDL_GetTicksNS()) +
                                          " " + std::to_string(SDL_GetPerformanceCounter()));
     try {
+#ifdef _WIN32
+        // The GUI starts without a console. Only detach the test driver: the
+        // server fixture needs its own console for the launcher's Ctrl+Break.
+        require(FreeConsole() != 0, "Cannot detach test driver from the CTest console");
+#endif
         require(fs::create_directory(dir), "Cannot create test folder");
         checkPalette();
         exercise(dir, fs::absolute(argv[0]), shots, archive);
@@ -8544,7 +8574,9 @@ int main(int argc, char** argv) {
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";
-        fs::remove_all(dir);
+        std::error_code ec;
+        fs::remove_all(dir, ec);
+        if (ec) std::cerr << "Test folder cleanup failed: " << ec.message() << "\n";
         SDL_Quit();
         return 1;
     }

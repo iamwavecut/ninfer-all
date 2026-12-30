@@ -53,7 +53,7 @@ bool newer(const string& current, const string& next) {
 }
 
 bool packageName(const string& name, const string& target) {
-    const auto ext = target == "windows-x64" ? ".zip" : ".tar.gz";
+    const auto ext = target.starts_with("linux-") ? ".tar.gz" : ".zip";
     auto end       = name.find("-" + target);
     if (end == string::npos) return false;
     end += 1 + target.size();
@@ -99,7 +99,8 @@ void signature(const DesktopBuild& build, const Json& receipt) {
 }
 
 fs::path program(const string& target) {
-    return target == "windows-x64" ? "ninfer-desktop.exe" : "ninfer-desktop";
+    if (target.starts_with("macos-")) return "NInfer-all.app/Contents/MacOS/ninfer-desktop";
+    return target.starts_with("windows-") ? "ninfer-desktop.exe" : "ninfer-desktop";
 }
 
 Json prepare(const DesktopBuild& build, const string& version, const Package& files, Job& job) {
@@ -140,12 +141,18 @@ Json prepare(const DesktopBuild& build, const string& version, const Package& fi
 
 DesktopBuild DesktopBuild::local() {
     string target;
-#if defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
+#if defined(_WIN64) && (defined(_M_ARM64) || defined(__aarch64__))
+    target = "windows-arm64";
+#elif defined(_WIN64) && (defined(_M_X64) || defined(__x86_64__))
     target = "windows-x64";
 #elif defined(__linux__) && defined(__x86_64__)
     target = "linux-x64";
 #elif defined(__linux__) && defined(__aarch64__)
     target = "linux-arm64";
+#elif defined(__APPLE__) && defined(__aarch64__)
+    target = "macos-arm64";
+#elif defined(__APPLE__) && defined(__x86_64__)
+    target = "macos-x64";
 #endif
 #ifdef DESKTOP_UPDATE_KEY
     return {DESKTOP_VERSION, target, DESKTOP_UPDATE_KEY};

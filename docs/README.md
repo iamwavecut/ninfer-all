@@ -14,7 +14,7 @@ Run a model on an NVIDIA GPU. Use the same `.ninfer` artifact for a single comma
 | Task | Guide |
 |---|---|
 | Build from source | [Linux](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html) · [Windows](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html) · [Build options](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html) |
-| Configure a local server | [Desktop preview](https://iamwavecut.github.io/ninfer-all/docs/desktop.html) |
+| Configure a local server | [NInfer-all Desktop](https://iamwavecut.github.io/ninfer-all/docs/desktop.html) |
 | Use your own client | [HTTP server](https://iamwavecut.github.io/ninfer-all/docs/serving.html) · [Chat Completions](https://iamwavecut.github.io/ninfer-all/docs/chat-completions.html) · [Responses](https://iamwavecut.github.io/ninfer-all/docs/responses.html) · [Messages](https://iamwavecut.github.io/ninfer-all/docs/messages.html) |
 | Control generation | [Structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html) · [Typed decisions](https://iamwavecut.github.io/ninfer-all/docs/decisions.html) · [Images and video](https://iamwavecut.github.io/ninfer-all/docs/media.html) |
 | Choose flags | [Launch files](https://iamwavecut.github.io/ninfer-all/docs/configuration.html) · [CLI options](https://iamwavecut.github.io/ninfer-all/docs/options.html) · [Server options](https://iamwavecut.github.io/ninfer-all/docs/server-options.html) |

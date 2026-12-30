@@ -1,6 +1,6 @@
 # HTTP serving
 
-You can configure and start the local server from the [desktop preview](https://iamwavecut.github.io/ninfer-all/docs/desktop.html).
+You can configure and start the local server from the [desktop launcher](https://iamwavecut.github.io/ninfer-all/docs/desktop.html).
 
 Start `ninfer-serve` with a [launch recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html) for your model.
 The default address is `http://127.0.0.1:8080`. [Check readiness](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#startup-readiness) before sending a request.

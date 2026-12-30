@@ -473,6 +473,22 @@ void test_live_import() {
     const auto backed = [](const auto&, const auto&) {};
     std::vector<std::uint32_t> reads;
     const auto load = [&](std::uint32_t, std::size_t offset) { reads.push_back(offset); };
+    for (const auto failure : {1U, 5U}) {
+        PrefixCacheIndex interrupted(small_config(13, 2), backend);
+        try {
+            (void)source.adopt(interrupted, 4, backed, [&](std::uint32_t, std::size_t offset) {
+                if (offset == failure) { throw std::runtime_error("short read"); }
+            });
+        } catch (const std::runtime_error&) {}
+        interrupted.check_invariants();
+        require(interrupted.live_snapshots().empty(), "an incomplete image survived a failed read");
+        reads.clear();
+        const auto retried = source.adopt(interrupted, 4, backed, load);
+        require(retried.state(interrupted).retained &&
+                    std::find(reads.begin(), reads.end(), failure) != reads.end(),
+                "retry used an incomplete page or state image");
+    }
+    reads.clear();
     const auto one = source.adopt(index, 4, backed, load);
     require(reads.size() == 11 && one.state(index).retained, "first session did not restore");
     std::vector<std::uint32_t> slabs;
