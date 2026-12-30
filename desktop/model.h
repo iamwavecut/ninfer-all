@@ -34,6 +34,26 @@ inline void require(bool test, const string& reason) {
     if (!test) throw std::runtime_error(reason);
 }
 
+// Keep translation keys separate from paths and option names. Values may contain credentials.
+struct InputError : std::runtime_error {
+    string label, subject;
+
+    InputError(const string& label, const string& subject = {})
+        : std::runtime_error(label + " " + subject), label(label), subject(subject) {}
+};
+
+inline void checkInput(bool valid, const char* label, const string& subject = {}) {
+    if (!valid) throw InputError(label, subject);
+}
+
+// Only the explicit details action shows the parser's original diagnostic.
+struct ParserError : std::invalid_argument {
+    string label, subject;
+
+    ParserError(const string& message, string label, string subject = {})
+        : std::invalid_argument(message), label(std::move(label)), subject(std::move(subject)) {}
+};
+
 string readFile(const fs::path&);
 Strings split(const string&, char separator);
 

@@ -139,9 +139,20 @@ string App::optionLimits(const Option& o, const RegionalFormats& region, const S
         if (info.family == ModelInfo::Muse) return "0 / 512–" + region.number(4096) + " · ×128";
     }
     if (o.numeric() == Option::Numeric::Text) {
-        static const Args types = {{"DIR", "Папка"},  {"FILE", "Файл"}, {"PATH", "Путь"},
-                                   {"KEY", "Ключ"},   {"NAME", "Имя"},  {"SIZE", "Размер"},
-                                   {"TEXT", "Текст"}, {"MHZ", "МГц"}};
+        static const Args types = {{"DIR", "Папка"},
+                                   {"FILE", "Файл"},
+                                   {"PATH", "Путь"},
+                                   {"KEY", "Ключ"},
+                                   {"NAME", "Имя"},
+                                   {"SIZE", "Размер"},
+                                   {"TEXT", "Текст"},
+                                   {"MHZ", "МГц"},
+                                   {"FNAME[,FNAME...]", "Пути через запятую"},
+                                   {"FNAME[,...]", "Пути через запятую"},
+                                   {"FNAME:SCALE[,...]", "Файл и вес через двоеточие"},
+                                   {"START END", "Первый и последний слой"},
+                                   {"PATH|OWNER/REPO[:FILE]", "Путь или репозиторий"}};
+        if (text == "NAME=PATH") return t("Имя") + "=" + t("Путь");
         return types.contains(text) ? t(types.at(text)) : text;
     }
     return text;
@@ -511,7 +522,7 @@ void App::options(const Display* display) {
             const auto command = commandPreview(state, catalog);
             line(
                 "ninfer-serve", command, t("Скопировать команду"),
-                [command] { SDL_SetClipboardText(command.c_str()); }, false);
+                [this, command] { copyText(command); }, false);
         } catch (const std::exception& e) {
             line("ninfer-serve", failureText(e), t("Эксперт"), [this] {
                 expert = true;
@@ -929,7 +940,8 @@ void App::about(const Display* display) {
                 if (url.empty())
                     openSheet(Sheet::License);
                 else if (!SDL_OpenURL(url.c_str()))
-                    showError(SDL_GetError());
+                    showError(t("Не удалось открыть ссылку. Проверьте браузер по умолчанию.") +
+                              "\n" + url);
             },
             url.empty() ? "license" : url);
         y += 52;

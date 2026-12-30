@@ -63,7 +63,7 @@ void CalibrationReport::prepare(string data) {
 }
 
 void CalibrationReport::discard() {
-    require(!busy(), "Report in progress");
+    checkInput(!busy(), "Сначала завершите работу с текущим отчётом.");
     failure.reset();
     accepted = false;
     body.clear();
@@ -84,7 +84,7 @@ ninfer::calibrate::ReportResponse CalibrationReport::post(const string& url, con
 }
 
 void CalibrationReport::send() {
-    require(available() && !busy(), "No pending report");
+    checkInput(available() && !busy(), "Отчёт ещё не готов");
     failure.reset();
     upload = std::async(std::launch::async, [data = body, transport = transport] {
         ninfer::calibrate::deliver_report(

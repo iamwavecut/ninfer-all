@@ -20,7 +20,8 @@ string joinLines(const Strings& lines) {
 } // namespace
 
 void App::copyText(const string& text) {
-    require(!text.empty() && SDL_SetClipboardText(text.c_str()), SDL_GetError());
+    require(!text.empty() && SDL_SetClipboardText(text.c_str()),
+            t("Не удалось скопировать. Проверьте доступ к буферу обмена."));
     toast(t("Скопировано"));
 }
 

@@ -294,7 +294,7 @@ void App::chosen(int kind, const string& value) {
     }
     if (kind == 8) {
         auto& draft = state.draft;
-        require(value.find_first_of("\r\n") == string::npos, "Invalid --config");
+        require(value.find_first_of("\r\n") == string::npos, t("Проверьте файл настроек"));
         if (draft.directory.empty()) draft.directory = path(value).parent_path();
         auto& files = draft.values["config"];
         if (!files.empty()) files += '\n';

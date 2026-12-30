@@ -18,20 +18,22 @@ product::CommandLine readLayer(const fs::path& file) {
     } catch (const std::invalid_argument& e) {
         // A JSON syntax diagnostic can contain part of an unfinished key or token.
         if (string(e.what()).find("invalid launch JSON:") != string::npos)
-            throw std::invalid_argument("Invalid launch JSON: " + name);
-        throw;
+            throw ParserError("Invalid launch JSON: " + name,
+                              "Проверьте формат JSON в файле настроек.", name);
+        throw ParserError(e.what(), "Проверьте файл настроек", name);
     }
 }
 
 void append(Profile& dst, const Catalog& catalog, const string& key, const string& value) {
-    require(value.find('\0') == string::npos, "Invalid --" + key);
+    checkInput(value.find('\0') == string::npos, "Проверьте значение параметра.", "--" + key);
     if (key == "ngram-table" || key == "no-ngram-table") {
         const string opposite = key == "ngram-table" ? "no-ngram-table" : "ngram-table";
         dst.values.erase(opposite);
         std::erase(dst.order, opposite);
     }
     if (catalog.options.at(key).repeat()) {
-        require(value.find_first_of("\r\n") == string::npos, "Invalid --" + key);
+        checkInput(value.find_first_of("\r\n") == string::npos, "Проверьте значение параметра.",
+                   "--" + key);
         if (dst.values.contains(key)) dst.values[key] += "\n";
         dst.values[key] += value;
     } else {
@@ -44,27 +46,29 @@ void append(Profile& dst, const Catalog& catalog, const string& key, const strin
 template <class Accept>
 void decode(const Catalog& schema, const Strings& args, Accept accept) {
     for (size_t i = 0; i < args.size(); ++i) {
-        require(args[i].starts_with("--"), "Expected a launch option");
+        checkInput(args[i].starts_with("--"), "Проверьте файл настроек");
         auto key = args[i].substr(2);
         if (key == "vram-headroom-mib") key = "kv-headroom-mib";
         bool neg = key.starts_with("no-") && !schema.options.contains(key);
         if (neg) key.erase(0, 3);
-        require(schema.options.contains(key), "Unsupported option --" + key);
+        checkInput(schema.options.contains(key), "Неизвестный параметр запуска", "--" + key);
         const auto& opt = schema.options.at(key);
-        require(!neg || opt.kind == "switch", "Invalid --no-" + key);
+        checkInput(!neg || opt.kind == "switch", "Проверьте значение параметра.", "--no-" + key);
         string v = neg ? "off" : "on";
         if (opt.kind != "switch" && opt.kind != "flag") {
-            require(i + 1 < args.size(), "Missing value for --" + key);
+            checkInput(i + 1 < args.size(), "Укажите значение параметра.", "--" + key);
             v = args[++i];
             if (opt.kind == "START END") {
                 std::istringstream range(v);
                 string first, last, extra;
                 range >> first;
                 if (!(range >> last)) {
-                    require(i + 1 < args.size(), "Expected two layer numbers");
+                    checkInput(i + 1 < args.size(), "Введите два номера через пробел. Первый слой "
+                                                    "от 1, последний не меньше первого.");
                     last = args[++i];
                 }
-                require(!(range >> extra), "Expected two layer numbers");
+                checkInput(!(range >> extra), "Введите два номера через пробел. Первый слой от 1, "
+                                              "последний не меньше первого.");
                 v = first + " " + last;
             }
         }
@@ -232,7 +236,8 @@ Profile::Entries Profile::entries(const Catalog& schema) const {
 
 Profile Profile::absolute(const Catalog& schema) const {
     if (directory.empty()) return *this;
-    require(directory.is_absolute(), "Expected an absolute working directory");
+    checkInput(directory.is_absolute(), "Укажите полный путь к существующей рабочей папке.",
+               utf8(directory));
     Profile result;
     result.model = absoluteFile(directory, model, true);
     for (const auto& [key, val] : entries(schema))
@@ -263,8 +268,8 @@ Configuration Profile::resolve(const Catalog& schema, bool preview) const {
     auto& result     = out.effective;
     result.directory = directory;
     if (!directory.empty())
-        require(directory.is_absolute() && fs::is_directory(directory),
-                "Invalid working directory: " + utf8(directory));
+        checkInput(directory.is_absolute() && fs::is_directory(directory),
+                   "Укажите полный путь к существующей рабочей папке.", utf8(directory));
     product::CommandLine command;
     command.program = "ninfer-serve";
     // The parser opens these files itself. Resolve them without changing the GUI process cwd.
@@ -281,7 +286,8 @@ Configuration Profile::resolve(const Catalog& schema, bool preview) const {
     for (const auto& file : split(get(values, "config"), '\n')) {
         auto parsed = readLayer(directory / path(file));
         if (parsed.artifact) {
-            require(parsed.artifact->find('\0') == string::npos, "Invalid model");
+            checkInput(parsed.artifact->find('\0') == string::npos,
+                       "Укажите полный путь к файлу модели.");
             command.artifact = parsed.artifact;
             out.modelSource  = file;
         }
@@ -306,7 +312,34 @@ Configuration Profile::resolve(const Catalog& schema, bool preview) const {
         } catch (const product::OptionConflict& e) {
             if (e.settings() == Strings{"stats-port", "port"})
                 throw ListenError(ListenError::SamePort, "stats-port");
-            throw;
+            string keys;
+            for (const auto& key : e.settings()) keys += (keys.empty() ? "--" : " · --") + key;
+            throw ParserError(e.what(), "Проверьте сочетание параметров.", keys);
+        } catch (const std::invalid_argument& e) {
+            const string diagnostic = e.what();
+            // The JSON parser includes bytes read before the syntax error. Neither the
+            // localized message nor the optional diagnostic should display those bytes.
+            if (diagnostic.starts_with("--ui-config-file:")) {
+                const auto syntax = diagnostic.find(": [json.exception.");
+                if (syntax != string::npos)
+                    throw ParserError(diagnostic.substr(0, syntax) + ": Invalid JSON",
+                                      "Проверьте формат JSON в файле настроек.",
+                                      diagnostic.substr(0, syntax));
+                throw ParserError(diagnostic, "Проверьте файл настроек", "--ui-config-file");
+            }
+            if (diagnostic.starts_with("--")) {
+                const auto key = diagnostic.substr(2, diagnostic.find_first_of(" :\t\n", 2) - 2);
+                if (schema.options.contains(key))
+                    throw ParserError(diagnostic, "Проверьте значение параметра.", "--" + key);
+            }
+            if (!input.artifact && !router)
+                throw ParserError(e.what(),
+                                  "Выберите модель или задайте папку либо список моделей.",
+                                  "--models-dir · --models-preset");
+            if (input.artifact && !input.artifact->empty() && router)
+                throw ParserError(e.what(), "Для маршрутизации очистите путь к отдельной модели.",
+                                  "--models-dir · --models-preset");
+            throw ParserError(e.what(), "Проверьте параметры запуска");
         }
         return selected;
     };
@@ -354,7 +387,8 @@ Configuration Profile::resolve(const Catalog& schema, bool preview) const {
     std::erase_if(out.sources, [&](auto& kv) { return !result.values.contains(kv.first); });
     if (result.values.contains("cuda-backend")) {
         const auto& backend = result.values.at("cuda-backend");
-        require(backend == "auto" || backend == "12" || backend == "13", "Invalid --cuda-backend");
+        checkInput(backend == "auto" || backend == "12" || backend == "13",
+                   "Проверьте значение параметра.", "--cuda-backend");
     }
     return out;
 }
@@ -362,15 +396,17 @@ Configuration Profile::resolve(const Catalog& schema, bool preview) const {
 void Profile::export_to(const Catalog& schema, const fs::path& file) const {
     for (const auto& source : split(get(values, "config"), '\n')) {
         std::error_code ec;
-        require(!fs::equivalent(directory / path(source), file, ec),
-                "Choose a different file for export");
+        checkInput(!fs::equivalent(directory / path(source), file, ec),
+                   "Для экспорта выберите другой файл. Этот файл используется в профиле.",
+                   utf8(file));
     }
     auto flat = values.contains("config") ? resolve(schema, true).effective : *this;
     flat      = flat.absolute(schema);
     flat.argv(schema, true);
     std::ostringstream text;
     auto put = [&](const string& k, const string& v) {
-        require(v.find_first_of("\r\n") == string::npos, "Multiline config value");
+        checkInput(v.find_first_of("\r\n") == string::npos, "Значение должно занимать одну строку.",
+                   "--" + k);
         text << k << " = \"" << v << "\"\n";
     };
     if (!flat.model.empty()) put("model", flat.model);
@@ -382,7 +418,8 @@ void Profile::export_to(const Catalog& schema, const fs::path& file) const {
         else if (k != "cuda-backend") {
             Strings probe;
             ninfer::product::append_config_option(probe, k, k, item);
-            require(probe.size() == 2, "Cannot export a literal boolean for --" + k);
+            checkInput(probe.size() == 2,
+                       "Формат настроек не позволяет сохранить это значение как текст.", "--" + k);
         }
         put(k, item);
     }
