@@ -273,6 +273,15 @@ void Profile::replaceModel(string file) {
     model = std::move(file);
 }
 
+string Catalog::fileOption(const string& key) const {
+    const auto& kind = item(key).at(1).get<string>();
+    if (kind == "model") return "model";
+    if (kind == "table") return "ngram-table";
+    if (kind == "adapter") return "loop-adapter";
+    if (kind == "drafter") return "draft-model";
+    return "lora";
+}
+
 string Catalog::identify(const fs::path& dir, const string& filename) const {
     if (filename.empty()) return {};
     auto file    = path(filename).lexically_normal();
@@ -288,30 +297,134 @@ string Catalog::identify(const fs::path& dir, const string& filename) const {
     return {};
 }
 
+string Binding::family() const {
+    return option.ends_with("-scaled") ? option.substr(0, option.size() - 7) : option;
+}
+
+namespace {
+bool steering(const string& option) {
+    return option == "lora" || option == "lora-scaled" || option == "control-vector" ||
+           option == "control-vector-scaled";
+}
+
+Binding parseBinding(const string& option, string file) {
+    Binding part;
+    part.option = option;
+    if (option.ends_with("-scaled")) {
+        if (auto pos = file.rfind(':'); pos != string::npos) {
+            part.scale = file.substr(pos + 1);
+            file.resize(pos);
+        }
+    } else if (option == "graft") {
+        if (auto pos = file.find('='); pos != string::npos) {
+            part.alias = file.substr(0, pos);
+            file.erase(0, pos + 1);
+        }
+    }
+    part.file = std::move(file);
+    return part;
+}
+} // namespace
+
 std::vector<Binding> Profile::bindings(const Catalog& c, const fs::path& dir) const {
     std::vector<Binding> result;
-    static const std::set<string> components = {
-        "ngram-table", "loop-adapter",   "draft-model",           "lora",
-        "lora-scaled", "control-vector", "control-vector-scaled", "graft"};
+    std::map<string, size_t> indices;
     for (const auto& [name, line] : entries(c)) {
-        if (!components.contains(name)) continue;
-        for (auto file : name.starts_with("lora") || name.starts_with("control-vector")
-                             ? split(line, ',')
-                             : Strings{line}) {
-            string scale;
-            if (name.ends_with("-scaled")) {
-                if (auto pos = file.rfind(':'); pos != string::npos) {
-                    scale = file.substr(pos + 1);
-                    file.resize(pos);
-                }
-            }
-            if (name == "graft") {
-                if (auto pos = file.find('='); pos != string::npos) file.erase(0, pos + 1);
-            }
-            result.push_back({name, file, scale, c.identify(dir, file)});
+        if (!steering(name) && name != "ngram-table" && name != "loop-adapter" &&
+            name != "draft-model" && name != "graft")
+            continue;
+        for (auto file : steering(name) ? split(line, ',') : Strings{line}) {
+            auto part  = parseBinding(name, std::move(file));
+            part.key   = c.identify(dir, utf8(directory / path(part.file)));
+            part.index = indices[part.family()]++;
+            result.push_back(std::move(part));
         }
     }
     return result;
+}
+
+void Profile::changeBinding(const Catalog& c, const Binding& part, FileEdit edit) {
+    const auto family = part.family();
+    if (!part.adjustable() && family != "graft") {
+        require(edit == FileEdit::Remove && values.contains(family), "Missing component");
+        values.erase(family);
+        if (family == "loop-adapter") clearLoop(values);
+        if (family == "draft-model" &&
+            (get(values, "spec") == "dmtp" || get(values, "spec") == "dspine")) {
+            values.erase("spec");
+            values.erase("draft-tokens");
+        }
+        return;
+    }
+    // Address occurrences, never paths. The same file can occur at several scales.
+    // Split only this option family, keeping the original (possibly relative) paths.
+    Entries rows;
+    std::vector<size_t> positions;
+    const auto scaled = family + "-scaled";
+    for (auto& [name, line] : entries(c)) {
+        if (name != family && name != scaled) {
+            rows.emplace_back(name, line);
+            continue;
+        }
+        for (auto& value : steering(name) ? split(line, ',') : Strings{line}) {
+            positions.push_back(rows.size());
+            rows.emplace_back(name, value);
+        }
+    }
+    auto row = [&](size_t index) -> Entries::value_type& { return rows.at(positions.at(index)); };
+    if (edit == FileEdit::Up || edit == FileEdit::Down) {
+        std::swap(row(part.index), row(edit == FileEdit::Up ? part.index - 1 : part.index + 1));
+    } else {
+        const bool adding = edit == FileEdit::Add;
+        if (adding && family == "lora" && positions.size() >= ninfer::kMaximumLoraAdapters)
+            throw ModelConflict({"lora", "Максимум", ninfer::kMaximumLoraAdapters});
+        auto old = adding ? part : parseBinding(row(part.index).first, row(part.index).second);
+        if (edit == FileEdit::Remove) {
+            rows.erase(rows.begin() + positions.at(part.index));
+            if (positions.size() == 1) {
+                if (family == "control-vector") values.erase("control-vector-layer-range");
+                if (family == "lora") values.erase("lora-init-without-apply");
+            }
+        } else {
+            auto& target = adding ? rows.emplace_back() : row(part.index);
+            if (family == "graft")
+                target = {family, part.alias + "=" + old.file};
+            else if (part.scale.empty())
+                target = {family, old.file};
+            else
+                target = {scaled, old.file + ":" + part.scale};
+        }
+        if (!adding && !old.alias.empty() && get(values, "default-graft") == old.alias) {
+            if (edit == FileEdit::Remove)
+                values.erase("default-graft");
+            else
+                values["default-graft"] = part.alias;
+        }
+    }
+    values.erase(family);
+    values.erase(scaled);
+    order.clear();
+    for (const auto& [name, value] : rows) {
+        if (name == family || name == scaled) {
+            if (values.contains(name)) values[name] += '\n';
+            values[name] += value;
+        }
+        if (values.contains(name)) order.push_back(name);
+    }
+    if (std::is_sorted(order.begin(), order.end())) order.clear();
+}
+
+void Profile::selectDrafter(const Catalog& catalog, const string& file, const string& mode,
+                            const string& inheritedWidth) {
+    values["draft-model"] = file;
+    values["spec"]        = mode;
+    const auto width      = get(values, "draft-tokens", inheritedWidth);
+    // Keep an explicit compatible width. DMTP defaults to seven, DSpine requires a width.
+    if (width.empty()) {
+        if (mode == "dspine") values["draft-tokens"] = "7";
+    } else if (!validNumber(catalog.options.at("draft-tokens"), width)) {
+        values["draft-tokens"] = "7";
+    }
 }
 
 void Profile::setPart(const Catalog& c, const fs::path& dir, const Json& part, bool enable) {
@@ -331,6 +444,7 @@ void Profile::setPart(const Catalog& c, const fs::path& dir, const Json& part, b
             sequence.push_back(opt);
         };
         bool removed = false;
+        size_t count = 0;
         for (const auto& [opt, line] : entries(c)) {
             if (opt != "lora" && opt != "lora-scaled") {
                 sequence.push_back(opt);
@@ -344,11 +458,14 @@ void Profile::setPart(const Catalog& c, const fs::path& dir, const Json& part, b
                     removed = true;
                     continue;
                 }
+                ++count;
                 if (!row.empty()) row += ",";
                 row += value;
             }
             if (!row.empty()) add(opt, row);
         }
+        if (enable && count >= ninfer::kMaximumLoraAdapters)
+            throw ModelConflict({"lora", "Максимум", ninfer::kMaximumLoraAdapters});
         if (enable)
             add("lora", file);
         else if (!removed)
@@ -356,13 +473,16 @@ void Profile::setPart(const Catalog& c, const fs::path& dir, const Json& part, b
         values.erase("lora");
         values.erase("lora-scaled");
         values.merge(retained);
+        if (!enable && !count) values.erase("lora-init-without-apply");
         if (std::is_sorted(sequence.begin(), sequence.end())) sequence.clear();
         order = std::move(sequence);
         return;
     }
-    string opt = kind == "table"     ? "ngram-table"
-                 : kind == "adapter" ? "loop-adapter"
-                                     : "draft-model";
+    const auto opt = c.fileOption(part.at(0).get<string>());
+    if (kind == "drafter" && enable) {
+        selectDrafter(c, file, c.companions.at("links").at(part[0].get<string>()).at("spec"));
+        return;
+    }
     if (!enable && !matches(get(values, opt))) return;
     if (enable)
         values[opt] = file;
@@ -372,11 +492,7 @@ void Profile::setPart(const Catalog& c, const fs::path& dir, const Json& part, b
     if (kind == "table" && enable) values.erase("no-ngram-table");
     if (kind == "drafter") {
         string spec = c.companions.at("links").at(part[0].get<string>()).at("spec");
-        if (enable) {
-            values["spec"] = spec;
-            // DSpine has no default proposal width in ninfer-serve.
-            if (spec == "dspine") values.try_emplace("draft-tokens", "7");
-        } else if (get(values, "spec") == spec) {
+        if (get(values, "spec") == spec) {
             values.erase("spec");
             values.erase("draft-tokens");
         }
@@ -403,6 +519,20 @@ void Profile::validateBundle(const Catalog& c, const fs::path& dir) const {
         resolve(c).effective.absolute(c).validateBundle(c, dir);
         return;
     }
+    const auto files = bindings(c, dir);
+    for (const auto& file : files) {
+        if (file.family() == "lora" && file.index >= ninfer::kMaximumLoraAdapters)
+            throw ModelConflict({file.option, "Максимум", ninfer::kMaximumLoraAdapters});
+        if (!file.key.empty() && file.family() != c.fileOption(file.key))
+            throw ModelConflict({file.option, "Тип файла в каталоге не соответствует компоненту."});
+    }
+    const auto spec = get(values, "spec");
+    if ((spec == "dmtp" || spec == "dspine") != values.contains("draft-model"))
+        throw ModelConflict(
+            {"draft-model", "Для драфтера выберите DSpine или DMTP и файл этой модели."});
+    if (values.contains("control-vector-layer-range") && !values.contains("control-vector") &&
+        !values.contains("control-vector-scaled"))
+        throw ModelConflict({"control-vector-layer-range", "Выберите файл вектора управления."});
     auto key = c.identify(dir, model);
     if (key.empty()) return;
     auto& base = c.graph.at(key);
@@ -418,16 +548,8 @@ void Profile::validateBundle(const Catalog& c, const fs::path& dir) const {
         auto conflict = loopConflict(c, key);
         require(conflict.empty(), "--loop-adapter conflicts with " + conflict);
     }
-    {
-        auto spec = get(values, "spec");
-        require((spec == "dmtp" || spec == "dspine") == values.contains("draft-model"),
-                "--draft-model requires --spec dspine or dmtp and vice versa");
-        require(!values.contains("control-vector-layer-range") ||
-                    values.contains("control-vector") || values.contains("control-vector-scaled"),
-                "Select a control vector");
-    }
     Strings selected;
-    for (auto& part : bindings(c, dir)) {
+    for (const auto& part : files) {
         if (part.key.empty()) {
             // Loop overlays also accept an OWNER/REPO[:FILE] reference.
             if (part.option != "loop-adapter" || path(part.file).is_absolute() ||
@@ -435,16 +557,7 @@ void Profile::validateBundle(const Catalog& c, const fs::path& dir) const {
                 present(part.file);
             continue;
         }
-        auto row      = c.item(part.key);
-        string kind   = row[1];
-        string option = kind == "table"     ? "ngram-table"
-                        : kind == "adapter" ? "loop-adapter"
-                        : kind == "drafter" ? "draft-model"
-                                            : "lora";
-        require(kind != "model" &&
-                    (option == part.option || (kind == "lora" && part.option == "lora-scaled")),
-                "Incorrect component option: --" + part.option);
-        if (kind == "drafter") {
+        if (part.option == "draft-model") {
             string spec = c.companions.at("links").at(part.key).at("spec");
             require(get(values, "spec") == spec, "Expected --spec " + spec);
         }
@@ -890,8 +1003,8 @@ Strings Profile::argv(const Catalog& schema, bool masked) const {
             args.push_back("--" + key);
             if (opt.kind == "flag") continue;
             if (opt.kind == "START END") {
-                auto pair = split(item, ' ');
-                require(pair.size() == 2, "Expected two layer numbers");
+                auto pair = vectorLayers(item);
+                require(!pair.empty(), "Expected an inclusive layer range starting at 1 or higher");
                 args.insert(args.end(), pair.begin(), pair.end());
             } else
                 args.push_back(item);

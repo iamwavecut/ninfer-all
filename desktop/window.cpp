@@ -303,20 +303,7 @@ void App::chosen(int kind, const string& value) {
     }
     if (kind == 6 && retry) restartTransfer(value);
     if (kind == 0) changeModel(value);
-    if (kind >= 10) {
-        static const Strings types = {
-            "loop-adapter",          "lora",        "lora-scaled", "control-vector",
-            "control-vector-scaled", "draft-model", "ngram-table", "graft"};
-        auto key     = types.at(kind - 10);
-        auto current = get(state.draft.values, key);
-        if (!current.empty() && catalog.options.at(key).repeat())
-            current += "\n";
-        else
-            current.clear();
-        editor(key);
-        field.reset(current + (kind == 17 ? utf8(path(value).stem()) + "=" : "") + value +
-                    (kind == 12 || kind == 14 ? ":1" : ""));
-    }
+    if (kind >= 10) addComponent(kind, value);
     if (kind == 1) connect(path(value));
     if (kind == 2) {
         Profile imported;
@@ -524,6 +511,9 @@ void App::prompt(string title, string value, string label, Action apply, Strings
     editKey.clear();
     rejectedValue.clear();
     editWarning.clear();
+    inputHint.clear();
+    inputDetail.clear();
+    inputError = {};
     focus = -1;
     field.focus(window, true);
     dirty = true;
@@ -726,12 +716,12 @@ void App::panel() {
 void App::dialog(const Display* display) {
     targets.clear();
     float width = std::min(630.f, w - 70), x = (w - width) / 2;
-    const int columns = choices.size() > 24 ? 4 : 3;
+    const int columns = choices.size() > 24 || (inputError && choices.size() == 4) ? 4 : 3;
     int rows          = (int(choices.size()) + columns - 1) / columns;
     if (!previewPattern.empty()) rows += 2;
     const float baseHeight = manualPath >= 0 || !previewPattern.empty() ? 210.f : 180.f;
     const float space      = width - 48;
-    string limits, detail;
+    string limits, detail = inputDetail;
     if (!editKey.empty()) {
         const auto& opt = catalog.options.at(editKey);
         limits          = secret(editKey) ? "" : optionLimits(opt, editFormats, choices);
@@ -743,7 +733,7 @@ void App::dialog(const Display* display) {
     }
     const float limitWidth = textWidth(limits, 13, true) + 4;
     const bool stacked = !limits.empty() && textWidth(detail, 13, true) + 20 + limitWidth > space;
-    const float hintHeight = editKey.empty() ? 0 : stacked ? 99 : 78;
+    const float hintHeight = editKey.empty() && inputHint.empty() ? 0 : stacked ? 99 : 78;
     float height = std::min(baseHeight + rows * 39 + hintHeight, h - 24), pos = (h - height) / 2;
     auto elapsed = SDL_GetTicks() - transition;
     if (elapsed < 160 && system.motion) {
@@ -767,7 +757,7 @@ void App::dialog(const Display* display) {
     // SDL can deliver a text change and Enter before another frame is drawn.
     // Use the current value for both the visual state and the action.
     auto optionError = [this]() -> string {
-        if (editKey.empty()) return {};
+        if (editKey.empty()) return inputError ? inputError() : string{};
         if (!editWarning.empty() && field.text() == rejectedValue) return editWarning;
         if (field.text().empty()) return {};
         const auto& opt  = catalog.options.at(editKey);
@@ -781,6 +771,9 @@ void App::dialog(const Display* display) {
         if (!info.accepts(editKey, value)) return t("Параметр несовместим с моделью.");
         if (opt.numeric() != Option::Numeric::Text && !draftLaunch().validNumber(opt, value, &info))
             return t("Проверьте число и допустимые пределы.");
+        if (editKey == "control-vector-layer-range" && vectorLayers(value).empty())
+            return t(
+                "Введите два номера через пробел. Первый слой от 1, последний не меньше первого.");
         if (editKey == "host" && listener({{"host", value}}).empty())
             return listenMessage(ListenError::InvalidHost);
         if (editKey == "port" || editKey == "stats-port") {
@@ -791,8 +784,7 @@ void App::dialog(const Display* display) {
         return {};
     };
     const auto errorText = optionError();
-    if (!editKey.empty()) {
-        const auto& opt = catalog.options.at(editKey);
+    if (hintHeight) {
         const auto detailWidth = stacked || limits.empty() ? space : space - limitWidth - 16;
         scene.text(x + 24, lineY, detailWidth, fit(detail, detailWidth, 13, true), p.link, 13,
                    true);
@@ -805,7 +797,8 @@ void App::dialog(const Display* display) {
             secret(editKey)
                 ? t("Только для этого сеанса. Введите напрямую или вставьте текст. IME отключён.")
             : !errorText.empty() ? errorText
-                                 : opt.hint.at(language);
+            : !inputHint.empty() ? inputHint
+                                 : catalog.options.at(editKey).hint.at(language);
         auto lines = wrapText(hint, space, 13, false, 3);
         for (size_t i = 0; i < std::min<size_t>(2, lines.size()); ++i) {
             if (i == 1 && lines.size() > 2) lines[i] = fit(lines[i] + "…", space, 13);

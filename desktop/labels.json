@@ -1,4 +1,166 @@
 {
+  "В этой модели Loop несовместим с LoRA, векторами и Graft.": [
+    "This model cannot combine Loop with LoRAs, control vectors or grafts.",
+    "Dieses Modell kann Loop nicht mit LoRA, Steuervektoren oder Grafts kombinieren.",
+    "Este modelo no admite Loop junto con LoRA, vectores de control o Graft.",
+    "Ce modèle ne permet pas de combiner Loop avec des LoRA, des vecteurs de contrôle ou des Grafts.",
+    "Este modelo não combina Loop com LoRA, vetores de controle ou Graft.",
+    "此模型的 Loop 无法与 LoRA、控制向量或 Graft 同时使用。",
+    "このモデルでは Loop と LoRA、制御ベクトル、Graft を併用できません。"
+  ],
+  "В модель уже встроена правка. Для LoRA выберите исходную модель.": [
+    "This model has an embedded edit. To use a LoRA, choose the original model.",
+    "Dieses Modell enthält eine Änderung. Wählen Sie für LoRA das Originalmodell.",
+    "El modelo ya tiene una modificación integrada. Para usar LoRA, elige el modelo original.",
+    "Ce modèle intègre déjà une modification. Pour utiliser un LoRA, choisissez le modèle d’origine.",
+    "Este modelo já inclui uma alteração. Para usar LoRA, escolha o modelo original.",
+    "此模型已内置修改。要使用 LoRA，请选择原始模型。",
+    "このモデルは変更済みです。LoRA を使うには元のモデルを選択してください。"
+  ],
+  "Тип файла в каталоге не соответствует компоненту.": [
+    "The catalog file type does not match the component.",
+    "Der Dateityp im Katalog passt nicht zur Komponente.",
+    "El tipo de archivo del catálogo no coincide con el componente.",
+    "Le type du fichier dans le catalogue ne correspond pas au composant.",
+    "O tipo de arquivo do catálogo não corresponde ao componente.",
+    "目录中的文件类型与组件不匹配。",
+    "カタログのファイル形式がコンポーネントと一致しません。"
+  ],
+  "Для драфтера выберите DSpine или DMTP и файл этой модели.": [
+    "Select DSpine or DMTP and the matching drafter file.",
+    "Wählen Sie DSpine oder DMTP und die passende Drafter-Datei.",
+    "Elige DSpine o DMTP y el archivo de borrador correspondiente.",
+    "Sélectionnez DSpine ou DMTP et le fichier de brouillon correspondant.",
+    "Selecione DSpine ou DMTP e o arquivo de rascunho correspondente.",
+    "请选择 DSpine 或 DMTP 以及对应的草稿模型文件。",
+    "DSpine または DMTP と対応するドラフトモデルのファイルを選択してください。"
+  ],
+  "Выберите файл вектора управления.": [
+    "Choose a control vector file.",
+    "Wählen Sie eine Steuervektordatei.",
+    "Elige un archivo de vectores de control.",
+    "Sélectionnez un fichier de vecteurs de contrôle.",
+    "Escolha um arquivo de vetores de controle.",
+    "请选择控制向量文件。",
+    "制御ベクトルのファイルを選択してください。"
+  ],
+  "Сбросить коэффициент": [
+    "Reset scale",
+    "Faktor zurücksetzen",
+    "Restablecer escala",
+    "Réinitialiser le facteur",
+    "Redefinir escala",
+    "重置系数",
+    "倍率をリセット"
+  ],
+  "Изменить диапазон": [
+    "Edit layer range",
+    "Schichtbereich ändern",
+    "Editar intervalo de capas",
+    "Modifier la plage de couches",
+    "Editar intervalo de camadas",
+    "更改层范围",
+    "レイヤー範囲を変更"
+  ],
+  "Коэффициент": [
+    "Scale",
+    "Faktor",
+    "Escala",
+    "Facteur",
+    "Escala",
+    "系数",
+    "倍率"
+  ],
+  "Имя Graft": [
+    "Graft name",
+    "Graft-Name",
+    "Nombre del Graft",
+    "Nom du Graft",
+    "Nome do Graft",
+    "Graft 名称",
+    "Graft 名"
+  ],
+  "Файлы модели": [
+    "Model files",
+    "Modelldateien",
+    "Archivos del modelo",
+    "Fichiers du modèle",
+    "Arquivos do modelo",
+    "模型文件",
+    "モデルファイル"
+  ],
+  "Укажите уникальное имя без знака равенства.": [
+    "Enter a unique name without an equals sign.",
+    "Geben Sie einen eindeutigen Namen ohne Gleichheitszeichen ein.",
+    "Escribe un nombre único sin el signo igual.",
+    "Saisissez un nom unique sans signe égal.",
+    "Digite um nome único sem o sinal de igual.",
+    "请输入不含等号的唯一名称。",
+    "等号を含まない一意の名前を入力してください。"
+  ],
+  "Выберите файл без запятой в пути.": [
+    "Choose a file with no commas in its path.",
+    "Wählen Sie eine Datei ohne Komma im Pfad.",
+    "Elige un archivo sin comas en la ruta.",
+    "Choisissez un fichier dont le chemin ne contient pas de virgule.",
+    "Escolha um arquivo sem vírgulas no caminho.",
+    "请选择路径中没有逗号的文件。",
+    "パスにカンマを含まないファイルを選択してください。"
+  ],
+  "При 1 используется исходная сила. При 0 файл загружается без применения.": [
+    "Use 1 for full strength. With 0, the server loads the file and leaves it inactive.",
+    "1 steht für volle Stärke. Bei 0 lädt der Server die Datei, lässt sie aber inaktiv.",
+    "Usa 1 para aplicar el efecto completo. Con 0, el servidor carga el archivo sin aplicarlo.",
+    "Utilisez 1 pour le plein effet. Avec 0, le serveur charge le fichier sans l’appliquer.",
+    "Use 1 para o efeito completo. Com 0, o servidor carrega o arquivo sem aplicá-lo.",
+    "1 表示原始强度。设为 0 时，服务器加载文件但不应用。",
+    "1 は元の強度です。0 ではファイルを読み込んでも適用しません。"
+  ],
+  "Использовать по умолчанию": [
+    "Set as default",
+    "Als Standard verwenden",
+    "Usar de forma predeterminada",
+    "Définir par défaut",
+    "Usar como padrão",
+    "设为默认值",
+    "既定に設定"
+  ],
+  "Снять выбор по умолчанию": [
+    "Clear default",
+    "Standardauswahl aufheben",
+    "Quitar valor predeterminado",
+    "Effacer le choix par défaut",
+    "Remover padrão",
+    "清除默认值",
+    "既定の設定を解除"
+  ],
+  "Выберите тип компонента и его файл. Для другой версии модели смените саму модель.": [
+    "Choose a component type and its file. For a different model checkpoint, change the base model.",
+    "Wählen Sie Komponententyp und Datei. Wechseln Sie für einen anderen Checkpoint das Basismodell.",
+    "Elige el tipo de componente y su archivo. Para usar otro punto de control, cambia el modelo base.",
+    "Choisissez le type de composant et son fichier. Pour un autre point de contrôle, changez de modèle de base.",
+    "Escolha o tipo de componente e o arquivo. Para usar outro checkpoint, mude o modelo base.",
+    "请选择组件类型和文件。如需更换模型检查点，请更改基础模型。",
+    "コンポーネントの種類とファイルを選択します。別のチェックポイントを使う場合は基本モデルを変更してください。"
+  ],
+  "Введите два номера через пробел. Первый слой от 1, последний не меньше первого.": [
+    "Separate two layer numbers with a space. The first must be at least 1. The last must be at least the first.",
+    "Zwei Zahlen mit Leerzeichen trennen. Die erste muss mindestens 1 sein, die zweite mindestens so groß wie die erste.",
+    "Separa dos números con un espacio. El primero debe ser al menos 1 y el último no puede ser menor.",
+    "Séparez deux numéros par un espace. Le premier vaut au moins 1, le dernier au moins autant que le premier.",
+    "Separe dois números com um espaço. O primeiro deve ser pelo menos 1 e o último não pode ser menor.",
+    "用空格分隔两个层号。起始层至少为 1，结束层不得小于起始层。",
+    "層番号を空白で区切って入力します。開始層は 1 以上、終了層は開始層以上です。"
+  ],
+  "Введите два номера через пробел, например 2 8. Диапазон включает оба слоя и действует на все векторы.": [
+    "Enter two layer numbers separated by a space, such as 2 8. All vectors use this range, including both end layers.",
+    "Zwei Nummern mit Leerzeichen eingeben, z. B. 2 8. Der Bereich gilt für alle Vektoren und schließt beide Grenzen ein.",
+    "Separa los números con un espacio, por ejemplo 2 8. El intervalo incluye ambos extremos y se aplica a todos los vectores.",
+    "Séparez les numéros par un espace, par exemple 2 8. La plage inclut les deux bornes et concerne tous les vecteurs.",
+    "Separe os números com um espaço, como 2 8. O intervalo inclui os dois limites e vale para todos os vetores.",
+    "用空格分隔两个层号，例如 2 8。范围包含两端的层，适用于所有向量。",
+    "例のように空白で区切って入力します「2 8」。両端の層を含み、すべてのベクトルに適用されます。"
+  ],
   "Справка сервера на английском": [
     "Original server reference",
     "Serverhilfe auf Englisch",

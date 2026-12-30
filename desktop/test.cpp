@@ -943,7 +943,20 @@ void exerciseModelLimits(const fs::path& dir) {
     profile.values["rope-yarn-factor"] = "2";
     profile.values["max-context"]      = "150000";
     probe.check(profile);
+    model("embedded-loop");
+    refuses("lora", "adapter.gguf");
+    refuses("control-vector-scaled", "vector.gguf:1");
+    model("Qwen3_5");
+    profile.values["loop-adapter"] = file("loop");
+    refuses("graft", "g=prefix.bin");
+    model("embedded-edit");
+    refuses("lora-scaled", "adapter.gguf:0.1");
+    require(model("MuseGlimmer").accepts("lora", "adapter.gguf"), "Base Muse lost LoRA");
+    model("large");
+    refuses("lora", "adapter.gguf");
+    require(model("Qwen4Exp").accepts("lora-scaled", "adapter.gguf:0.5"), "Qwen4 LoRA");
     model("Qwen4");
+    refuses("lora", "adapter.gguf");
     refuses("expert-residency", "disk");
     refuses("spec", "mtp");
     refuses("loop-adapter", file("loop"));
@@ -1007,6 +1020,8 @@ void exerciseModelLimits(const fs::path& dir) {
     refuses("draft-tokens", "6");
     profile.values = {{"spec", "dmtp"}, {"draft-model", file("pair")}, {"max-context", "262144"}};
     probe.check(profile);
+    refuses("draft-tokens", "1");
+    refuses("draft-tokens", "8");
     refuses("max-context", "262145");
     refuses("draft-model", file("wrong"));
     refuses("embedding-residency", "host");
@@ -2048,6 +2063,98 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 "Unrecognized managed path");
     require(catalog.identify(dir, utf8(dir / catalog.file(qwen).filename())).empty(),
             "Guessed model by filename");
+    {
+        Profile files;
+        files.model  = "combined.ninfer";
+        files.values = {{"lora", "repeat.gguf,repeat.gguf"},
+                        {"lora-scaled", R"(D:\dir\a.gguf:0.2)"
+                                        "\nlast.gguf:2"},
+                        {"control-vector", "red.gguf,blue.gguf"},
+                        {"control-vector-layer-range", "2  8"},
+                        {"graft", "g=one=two.bin\nh=other.bin"},
+                        {"default-graft", "g"},
+                        {"api-key", ""},
+                        {"banned-script", "Han\nArabic"}};
+        files.order  = {"lora-scaled", "control-vector", "lora", "lora-scaled"};
+        auto rows    = files.bindings(catalog, dir);
+        require(rows[0].file == R"(D:\dir\a.gguf)" && rows[0].scale == "0.2" &&
+                    rows[4].index == 2 && rows[5].index == 3 && rows[6].alias == "g" &&
+                    rows[6].file == "one=two.bin",
+                "Lost component identity");
+        auto second  = rows[4];
+        second.scale = "-0.25";
+        files.changeBinding(catalog, second, FileEdit::Update);
+        files.changeBinding(catalog, second, FileEdit::Up);
+        files.changeBinding(catalog, rows[3], FileEdit::Down);
+        files.changeBinding(catalog, rows[3], FileEdit::Remove);
+        auto extra = rows[3];
+        extra.file = "added.gguf";
+        files.changeBinding(catalog, extra, FileEdit::Add);
+        require(files.values.at("lora") == "added.gguf" &&
+                    files.values.at("lora-scaled") == R"(D:\dir\a.gguf:0.2)"
+                                                      "\nrepeat.gguf:-0.25\nlast.gguf:2" &&
+                    files.values.at("control-vector") == "red.gguf,blue.gguf" &&
+                    files.missingKey() == "api-key" &&
+                    files.values.at("banned-script") == "Han\nArabic",
+                "Editing one adapter changed an unrelated file or setting");
+        auto graft  = rows[6];
+        graft.alias = "new";
+        files.changeBinding(catalog, graft, FileEdit::Update);
+        require(files.values.at("graft") == "new=one=two.bin\nh=other.bin" &&
+                    files.values.at("default-graft") == "new",
+                "Graft rename lost the default");
+        files.changeBinding(catalog, graft, FileEdit::Remove);
+        require(!files.values.contains("default-graft") &&
+                    files.values.at("graft") == "h=other.bin",
+                "Removed graft still selected");
+        files.changeBinding(catalog, rows[1], FileEdit::Remove);
+        require(files.values.at("control-vector") == "blue.gguf" &&
+                    vectorLayers(files.values.at("control-vector-layer-range")) ==
+                        Strings{"2", "8"},
+                "Layer range did not survive partial removal");
+        for (auto bad : {"0 1", "3 2", "1 4294967296", "5", "1 x", "2 3 4"}) {
+            files.values["control-vector-layer-range"] = bad;
+            rejects([&] { files.argv(catalog, true); });
+        }
+        files.changeBinding(catalog, rows[1], FileEdit::Remove);
+        require(!files.values.contains("control-vector-layer-range"), "Orphaned layer range");
+        files.values.erase("api-key");
+        files.values.erase("banned-script");
+        auto effective = files.resolve(catalog).effective;
+        auto finalRows = effective.bindings(catalog, dir);
+        require(finalRows.size() == 5 && finalRows[0].file == R"(D:\dir\a.gguf)" &&
+                    finalRows[1].scale == "-0.25" && finalRows[2].file == "last.gguf" &&
+                    finalRows.back().file == "added.gguf",
+                "Server parser changed adapter IDs");
+    }
+    {
+        Profile local;
+        local.model                 = "local.ninfer";
+        local.values["draft-model"] = "draft.ninfer";
+        rejects([&] { local.validateBundle(catalog, dir); });
+        local.values["spec"] = "dspine";
+        local.validateBundle(catalog, dir);
+        for (auto width : {"1", "2", "7", "8", "15"}) {
+            auto changed                   = local;
+            changed.values["draft-tokens"] = width;
+            changed.setPart(catalog, dir, catalog.item("qwen4-35b-a3b-dmtp"), true);
+            require(changed.values.at("draft-tokens") == (string(width) == "2" ? "2" : "7"),
+                    "DMTP width transition");
+        }
+        local.values.erase("draft-model");
+        rejects([&] { local.validateBundle(catalog, dir); });
+        local.values = {{"lora", "a,b,c,d\ne,f"}, {"lora-scaled", "g:0,h:1"}};
+        local.validateBundle(catalog, dir);
+        const auto unchanged = local;
+        rejects([&] { local.setPart(catalog, dir, lora, true); });
+        auto file = local.bindings(catalog, dir).front();
+        rejects([&] { local.changeBinding(catalog, file, FileEdit::Add); });
+        require(local == unchanged, "Ninth LoRA changed the profile");
+        local.values["lora-scaled"] += ",i:1";
+        rejects([&] { local.validateBundle(catalog, dir); });
+        local.changeBinding(catalog, file, FileEdit::Remove);
+        local.validateBundle(catalog, dir);
+    }
     auto noWidth = first;
     noWidth.values.erase("draft-tokens");
     auto defaultArgs = noWidth.argv(catalog);
@@ -2507,13 +2614,13 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 app.event(esc);
                 auto part = package / path("Проверка адаптера.ninfer");
                 atomic_write(part, "fixture");
-                failedPicker(12);
+                failedPicker(10);
                 app.field.reset(utf8(part));
                 app.render(1280, 864);
                 Display preview(window, false);
                 require(preview.present(app.scene, 1, shots + "/manual-path.png"), "Path dialog");
                 enter(part);
-                require(app.editKey == "lora-scaled" && app.field.text() == utf8(part) + ":1" &&
+                require(app.inputDetail == utf8(part.filename()) && app.field.text() == "1" &&
                             !app.modal.empty(),
                         "Manual path closed the component editor");
                 app.event(esc);
@@ -4012,6 +4119,142 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 };
                 for (auto name : {"qwen38-27b", "qwen38-27b-dspine", "looped-qwen38-27b"})
                     install(name);
+                {
+                    const auto draft      = app.state.draft;
+                    auto previous         = app.formats;
+                    app.formats.decimal   = ",";
+                    app.formats.separator = " ";
+                    auto& files           = app.state.draft;
+                    files                 = {};
+                    files.model           = "Qwen3.8-27B.ninfer";
+                    files.values          = {{"lora", "adapters/style.gguf,adapters/tone.gguf"},
+                                             {"control-vector-scaled", "vectors/focus.gguf:-0.25"},
+                                             {"graft", "chat=grafts/dialog.bin"}};
+                    app.nav(8);
+                    app.render(1280, 864);
+                    click("add-component");
+                    require(app.menuItems.front().starts_with("LoRA") &&
+                                app.menuItems.front().ends_with("2 / 8") &&
+                                app.menuItems.size() == 6,
+                            "File types");
+                    key(SDLK_ESCAPE);
+                    click("file-lora-1");
+                    auto before = files;
+                    app.field.reset("nan");
+                    key(SDLK_RETURN);
+                    require(!app.modal.empty() && files == before, "Accepted a non-finite scale");
+                    app.field.reset("0,75");
+                    SDL_Delay(165);
+                    shot("component-scale");
+                    key(SDLK_RETURN);
+                    require(files.values.at("lora") == "adapters/style.gguf" &&
+                                files.values.at("lora-scaled") == "adapters/tone.gguf:0.75",
+                            "Localized LoRA edit");
+                    click("more-lora-1");
+                    key(SDLK_DOWN);
+                    key(SDLK_RETURN);
+                    const auto moved = files.bindings(catalog, root);
+                    require(std::any_of(moved.begin(), moved.end(),
+                                        [](const auto& file) {
+                                            return file.family() == "lora" && file.index == 0 &&
+                                                   file.file == "adapters/tone.gguf";
+                                        }),
+                            "LoRA move");
+                    click("file-control-vector-0");
+                    require(app.field.text() == "-0,25", "Vector scale");
+                    key(SDLK_ESCAPE);
+                    click(app.t("Изменить диапазон"));
+                    app.field.reset("5 1");
+                    key(SDLK_RETURN);
+                    require(!app.modal.empty() &&
+                                !files.values.contains("control-vector-layer-range"),
+                            "Descending range");
+                    app.field.reset("2 8");
+                    key(SDLK_RETURN);
+                    require(files.values.at("control-vector-layer-range") == "2 8", "Layer range");
+                    click("more-graft-0");
+                    key(SDLK_DOWN);
+                    key(SDLK_RETURN);
+                    click("file-graft-0");
+                    app.field.reset("a=b");
+                    key(SDLK_RETURN);
+                    require(!app.modal.empty() && files.values.at("default-graft") == "chat",
+                            "Invalid name");
+                    app.field.reset("support");
+                    key(SDLK_RETURN);
+                    require(files.values.at("default-graft") == "support", "Default graft");
+                    shot("component-files");
+                    for (string scale : {"× 0,75", "× -0,25"})
+                        require(std::any_of(app.scene.items.begin(), app.scene.items.end(),
+                                            [&](const auto& item) {
+                                                return item.text &&
+                                                       string(item.text).ends_with(scale) &&
+                                                       textWidth(item.text, item.size, item.bold) <=
+                                                           item.w;
+                                            }),
+                                "Scale clipped: " + scale);
+                    click("lora-init-without-apply");
+                    require(files.values.at("lora-init-without-apply") == "on",
+                            "Inactive at startup");
+                    app.state.theme = "light";
+                    app.theme();
+                    shot("component-light");
+                    click("more-lora-1");
+                    SDL_Delay(150);
+                    shot("component-actions");
+                    key(SDLK_DOWN);
+                    key(SDLK_DOWN);
+                    key(SDLK_DOWN);
+                    key(SDLK_RETURN);
+                    require(!files.values.contains("lora") && files.values.contains("lora-scaled"),
+                            "File removal");
+                    app.state.theme = "dark";
+                    app.theme();
+                    app.chosen(10, "adapters/extra.gguf");
+                    app.render(1280, 864);
+                    key(SDLK_RETURN);
+                    require(files.values.at("lora") == "adapters/extra.gguf",
+                            "Adding at scale one");
+                    rejects([&] { app.chosen(11, "a,b.gguf"); });
+                    rejects([&] { app.chosen(10, utf8(root / catalog.file(qwen))); });
+                    app.chosen(14, "draft.ninfer");
+                    app.render(1280, 864);
+                    require(app.menuItems.front().starts_with("DSpine"), "Missing draft mode");
+                    key(SDLK_DOWN);
+                    key(SDLK_RETURN);
+                    require(files.values.at("spec") == "dspine" &&
+                                files.values.at("draft-model") == "draft.ninfer" &&
+                                files.values.at("draft-tokens") == "7",
+                            "Draft pairing");
+                    files.values["draft-tokens"] = "15";
+                    app.chosen(14, "pair.ninfer");
+                    app.render(1280, 864);
+                    require(app.menuItems.back().find("15 → 7") != string::npos,
+                            "Missing DMTP width change");
+                    key(SDLK_DOWN);
+                    key(SDLK_DOWN);
+                    key(SDLK_RETURN);
+                    require(files.values.at("spec") == "dmtp" &&
+                                files.values.at("draft-tokens") == "7",
+                            "Kept incompatible DSpine width");
+                    files.values["lora"] = "a,b,c,d,e,f,g";
+                    rejects([&] { app.chosen(10, "ninth.gguf"); });
+                    files = {};
+                    atomic_write(dir / "parts.ini",
+                                 "model = base.ninfer\nlora-scaled = base.gguf:1.2\n");
+                    app.chosen(8, utf8(dir / "parts.ini"));
+                    app.render(1280, 864);
+                    click("source-lora-0");
+                    require(app.page == 9 && !files.values.contains("lora-scaled"),
+                            "Inherited adapter");
+                    app.nav(8);
+                    app.chosen(10, "new.gguf");
+                    require(app.page == 9 && !files.values.contains("lora"),
+                            "Replaced inherited list");
+                    app.nav(0);
+                    app.formats = previous;
+                    files       = draft;
+                }
                 shot("setup-empty");
                 click("launch-model");
                 require(app.menuItems.front().starts_with("Qwen3.8-27B"),

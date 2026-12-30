@@ -144,6 +144,8 @@ struct App {
     TextField field;
     string locale, query, group, editKey, version, notice, modal;
     string rejectedValue, editWarning;
+    string inputDetail, inputHint;
+    std::function<string()> inputError;
     uint64_t noticeEnd = 0;
     bool expert = false, quit = false, dirty = true;
     int filterDiff = 0;
@@ -249,6 +251,12 @@ struct App {
     void launcherPanel();
     void catalogView();
     void components();
+    string coefficient(const Binding&) const;
+    void componentRow(const Binding&, size_t count);
+    void componentMenu(Binding, size_t count, float anchor);
+    void componentEditor(Binding, bool adding);
+    void addComponent(int kind, const string& file);
+    string componentTitle(const string&) const;
     void connect(const fs::path& dir);
     void newTray();
 

@@ -390,6 +390,18 @@ int run(int argc, char** argv) {
         app.nav(0);
         app.expert = false;
         auto draft = app.state.draft;
+        app.state.draft        = {};
+        app.state.draft.model  = "Qwen3.8-27B.ninfer";
+        app.state.draft.values = {{"lora-scaled", "adapters/tone.gguf:0.75"},
+                                  {"lora", "adapters/style.gguf"},
+                                  {"control-vector-scaled", "vectors/focus.gguf:-0.25"},
+                                  {"control-vector-layer-range", "2 8"},
+                                  {"graft", "support=grafts/dialog.bin"},
+                                  {"default-graft", "support"}};
+        app.nav(8);
+        shot("component-files");
+        app.nav(0);
+        app.state.draft = draft;
         app.state.draft.attach(app.catalog,
                                app.catalog.bundle(app.catalog.item("qwen38-27b"),
                                                   {"qwen38-27b-dspine", "looped-qwen38-27b"}),

@@ -55,8 +55,15 @@ def fixtures(root, version):
             components.update(mtp={}, vision={})
         if name == "DeepseekV41":
             components["dspark"] = {"block_size": 5}
+        if name == "Qwen3_5":
+            write_entry(root / "embedded-loop.ninfer", version, {**components, "loop": {}})
         if name == "MuseGlimmer":
             components["dflash2"] = {"block_size": 16}
+            write_entry(root / "embedded-edit.ninfer", version, {
+                **components, "ablation": {"architectures": ["MuseGlimmerAblation"]}
+            })
+        if name == "Qwen4Exp":
+            write_entry(root / "large.ninfer", version, {"text": dict(text, num_experts=512)})
         if name == "HYV4Flash":
             components["dfly2"] = {"block_size": 6}
         write_entry(root / (name + ".ninfer"), version, components)

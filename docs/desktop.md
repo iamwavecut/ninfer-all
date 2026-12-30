@@ -288,6 +288,7 @@ changing it. This also works for a switch or an unavailable setting.
 The first paragraph explains the setting in your interface language.
 The calibration, CUDA backend, graph, GPU clock and Windows GPU memory
 settings also show details in that language, including the default.
+LoRA, control vector and prompt graft settings include the same help.
 For **GPU profile**, compare the four modes on this page or in
 **Diagnostics**. To read the original English text, select
 **Original server reference**. For other settings, the English text
@@ -330,7 +331,8 @@ enter its Russian key from `desktop/labels.json` in place of the array.
 Use the same order in `desktop/option_values.json` for named choices,
 default descriptions, short editor hints and detailed explanations.
 The `details` section covers the **Calibration** and **Graphs and device
-clocks** groups in the server reference. In `desktop/resources.py`,
+clocks** groups and the eight LoRA, control vector and graft options
+in the server reference. In `desktop/resources.py`,
 keep literal values separate from descriptions. The resource generator
 checks the names, named choices, default values and hints at build time.
 Supply a short explanation for each option in all eight languages. Include
@@ -451,6 +453,54 @@ without changing the draft, use **Files** in the catalog.
 Save the profile to keep the selection. Changing the draft leaves an active
 server on its original files. Review the running selection and confirm the
 restart to use the new draft.
+
+### Edit individual files
+
+Select **Configure files** in **Basic** or **Components** in **Expert**.
+For a model with no components, select **Add components**. To see the
+download options of a catalog model, select **Model files**.
+
+1. Select **Add file**, then the type of component. Choose the file.
+   For a different model checkpoint, use the model selector in **Basic**.
+   The launcher checks the role of files from the catalog. For a local
+   Muse Glimmer model with an embedded ablation, select the original
+   model before you add a LoRA. The launcher reads the component list
+   from the model header. It cannot detect edits merged into the weights.
+2. Enter a scale for a LoRA or control vector. You can use the decimal
+   separator of your operating system. The server uses 1 by default.
+   At 0, the file stays in the profile with no effect at startup.
+   The path cannot contain a comma because the server uses commas
+   to separate files. For a graft, enter a unique name without `=`.
+   Keep the JSON file for the graft beside the selected file.
+   For an external drafter, select **DSpine** or **DMTP** after you
+   choose the file. The menu shows the modes available for this model.
+   DMTP accepts 2 to 7 drafts. If your previous width falls outside
+   this range, the menu shows the change to 7 before you select DMTP.
+3. Select a row to change its scale or name. Open its **…** menu to
+   move the file within its type, copy its path or remove it from this
+   profile. Removing a file leaves it on disk. Use **Reset scale** to
+   restore the scale of 1.
+4. Save the profile. Check the LoRA IDs in your client after a change
+   to the file order. The server numbers the adapters from 0 in launch
+   order, including adapters with custom scales. The limit is eight
+   LoRA adapters per model.
+
+**Load LoRA without applying** sets all startup scales to 0. The profile
+keeps your scales. Clients can set a scale for each adapter in a request.
+For control vectors, **Control vector layer range** applies to all files.
+Enter two layer numbers with a space between them. For example, `2 8`
+includes layers 2 through 8. The first number must be at least 1.
+The server requires at least one vector in the selected range.
+
+In the graft menu, select **Set as default** to use that graft for
+requests that omit `graft`. **Clear default** removes the selection.
+With LoRAs or control vectors, use only a `prefill_kv` graft.
+See [Grafts and adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html)
+for file formats and model support.
+
+For a locked list, open [Configuration files](#configuration-files).
+Use **Copy settings into profile** to edit the list independently.
+The launcher preserves the original files.
 
 ### Storage and compatibility
 

@@ -92,6 +92,7 @@ ModelInfo describe(const ninfer::artifact::Directory& dir) {
     out.width  = dimension(config, "hidden_size");
     out.vocab  = dimension(config, "vocab_size");
     out.layers = dimension(config, "num_hidden_layers");
+    out.experts = dimension(config, "num_experts");
     out.latent = out.family == M::FlashNext && config.contains("latent_moe");
     if (out.latent) out.name = "Edge0";
     if (out.family == M::Inkling) {
@@ -106,7 +107,7 @@ ModelInfo describe(const ninfer::artifact::Directory& dir) {
     }
     out.dmtp = out.family == M::FlashNext && !out.latent && out.components.contains("mtp") &&
                out.width == 2048 && out.layers == 40 && out.vocab == 248320 &&
-               dimension(config, "hc_count") == 4 && dimension(config, "num_experts") == 256 &&
+               dimension(config, "hc_count") == 4 && out.experts == 256 &&
                dimension(config, "moe_intermediate_size") == 512 &&
                !out.components.contains("loop");
     return out;
@@ -318,8 +319,11 @@ bool ModelInfo::accepts(const string& key, const string& value) const {
         return family == DeepSeek;
     if (key == "loop-kv" && value != "per-pass") return family == Inkling;
     if (key == "loop-cd-mode" && value != "hidden") return family == Inkling;
-    if (key == "lora" || key == "lora-scaled")
+    if (key == "lora" || key == "lora-scaled") {
+        if (family == Qwen4 || (family == FlashNext && experts && experts != 256)) return false;
+        if (family == Muse && components.contains("ablation")) return false;
         return family != Flint && family != Hy4 && family != Gemma;
+    }
     if (key == "control-vector" || key == "control-vector-scaled" || key == "graft" ||
         (key == "prefill-stall-budget-ms" && number(value)) ||
         (key == "kv-recall" && number(value)) || (key == "kv-host-mib" && value != "0"))
@@ -345,6 +349,7 @@ uint64_t ModelInfo::ceiling(const string& key, const Args& args) const {
     }
     const auto spec = get(args, "spec");
     if (key == "draft-tokens") {
+        if (spec == "dmtp") return 7;
         if (family == Mistral) return 3;
         uint64_t maximum = (family == Gemma || family == Flint || family == Inkling ||
                             family == DeepSeek || family == Hy4 || (qwen4() && spec == "dflash2"))
@@ -384,15 +389,25 @@ std::vector<ModelIssue> ModelInfo::issues(const Profile& profile) const {
     if (!draftKind.empty() && (draftKind != get(args, "spec") || wrongDraft))
         out.push_back({"draft-model", "Драфтер не подходит к этой модели."});
     for (auto& [key, value] : args) {
-        if (!accepts(key, value) ||
-            (key == "embedding-residency" && value == "host" && get(args, "spec") == "dmtp")) {
+        if (qwen35() && (components.contains("loop") || args.contains("loop-adapter")) &&
+            (key == "lora" || key == "lora-scaled" || key == "control-vector" ||
+             key == "control-vector-scaled" || key == "graft")) {
+            out.push_back({key, "В этой модели Loop несовместим с LoRA, векторами и Graft."});
+        } else if (family == Muse && components.contains("ablation") &&
+                   (key == "lora" || key == "lora-scaled")) {
+            out.push_back(
+                {key, "В модель уже встроена правка. Для LoRA выберите исходную модель."});
+        } else if (!accepts(key, value) || (key == "embedding-residency" && value == "host" &&
+                                            get(args, "spec") == "dmtp")) {
             const char* text = key == "max-concurrency" ? "Укажите число запросов вручную."
                                : key == "vision" ? "В этой модели нет модуля обработки изображений."
                                : key == "spec"   ? "Выберите доступный способ черновой генерации."
                                : key == "kv-dtype" ? "Выберите доступный формат KV."
                                                    : "Параметр несовместим с моделью.";
             out.push_back({key, text});
-        } else if (auto limit = ceiling(key, args); limit && number(value) > limit)
+        } else if (key == "draft-tokens" && get(args, "spec") == "dmtp" && number(value) < 2)
+            out.push_back({key, "Минимум для модели", 2});
+        else if (auto limit = ceiling(key, args); limit && number(value) > limit)
             out.push_back({key, "Максимум", limit});
     }
     const auto spec = get(args, "spec");
