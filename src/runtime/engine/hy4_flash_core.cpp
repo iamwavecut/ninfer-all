@@ -200,7 +200,8 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                                     "draft model (--source dfly2=FILE --components text,dfly2,engram)");
     }
     inspect.complete();
-    install_device_route_profile_for(options, device, reader.directory());
+    const auto cache_rates = install_device_route_profile_for(
+        options, device, reader.directory(), CacheProbe::Images);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     models::hy4_flash::LoadOptions load{.artifact            = options.artifact_path,
                                         .experts_per_token   = hybrid.experts_per_token,
@@ -242,6 +243,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
 
     StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<Hy4FlashInstance>(Hy4FlashInstance{
+        .cache_rates = cache_rates,
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
             model->resources(),

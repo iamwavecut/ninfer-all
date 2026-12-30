@@ -156,6 +156,28 @@ void check_disk_files_match(Store& store, const std::filesystem::path& dir) {
     check(store.disk_used() == bytes, "disk accounting matches the files on disk");
 }
 
+void check_image_cost() {
+    ninfer::runtime::prefix_cache::ImageCost price;
+    constexpr auto bytes = 120000000U;
+    check(price.pays(110, 0, bytes) && !price.pays(110, 20, bytes),
+          "a branch saves only the work after the previous checkpoint");
+    price.set_transfer_rates({.h2d = 24, .d2h = 4, .spread = 0.1});
+    check(!price.pays(110, 0, bytes) && price.pays(180, 0, bytes),
+          "a slower save raises the break-even point");
+    check(price.pays(110, 20, bytes, 60000000, 100000000) &&
+              !price.pays(110, 20, bytes, 0, 100000000),
+          "a waiting reader replaces a shorter restore but still pays for private state");
+    price.set_transfer_rates({.h2d = 48, .d2h = 48, .spread = 0.5});
+    price.observe_prefill(0, 100);
+    price.observe_prefill(4096, 0);
+    check(!price.pays(110, 0, bytes), "ignore noisy probes and empty samples");
+    price.observe_prefill(2048, 2.048);
+    check(price.pays(36, 0, bytes) && !price.pays(36, 2, bytes),
+          "a slower prompt pays for a shorter branch");
+    for (int i = 0; i < 80; ++i) { price.observe_prefill(2048, 0.2048); }
+    check(!price.pays(180, 0, bytes), "recent prompt work outweighs an old observation");
+}
+
 void check_departures() {
     const auto a = prompt(3081);
     auto b = a;
@@ -1231,6 +1253,25 @@ struct Chat {
 };
 
 void check_conversation_tree() {
+    {
+        Store local;
+        ContextImageStoreOptions options;
+        options.host_budget = 8 * kPage;
+        options.stable_bytes = Chat::stable;
+        local.configure(options, "delta", Chat::bytes, {});
+        Chat branch{{7, 8, 9}};
+        const auto a = prompt(200);
+        branch.save(local, a, 200);
+        std::vector<std::uint32_t> cuts{205, 210};
+        local.filter_candidates(cuts, 200, &branch.lineage);
+        check(cuts == std::vector<std::uint32_t>{205},
+              "a retained parent pays only for the delta, a planned cut does not");
+        auto rewound = branch.lineage;
+        local.trim(rewound, 100);
+        check(!local.pays_after_resume(205, 200, &rewound),
+              "a rewind invalidates credit for a previously restored image");
+    }
+
     Store store;
     ContextImageStoreOptions options;
     options.host_budget  = 8 * kPage;
@@ -1737,6 +1778,7 @@ int main() {
     try {
         check_message_checkpoint();
         check_steps();
+        check_image_cost();
         check_departures();
         check_host_budget();
         check_retention(root);

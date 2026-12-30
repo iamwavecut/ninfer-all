@@ -776,7 +776,7 @@ calibration::StartupWork startup_work(
 
 DeviceRates install_device_route_profile_for(const EngineOptions& options, const DeviceContext& device,
                                               const artifact::Directory& directory,
-                                              bool context_transfers,
+                                              CacheProbe probe,
                                               std::span<const models::qwen3_5::BoundWeight> bound,
                                               std::span<const models::qwen3_5::TensorShare> shares) {
     ops::gguf::set_matrix_shared_scales(false);
@@ -789,13 +789,13 @@ DeviceRates install_device_route_profile_for(const EngineOptions& options, const
         if (!installed.insert(id).second) { continue; }
         const bool supplement = options.device_profile == "calibrate" && !bound.empty();
         auto work = (options.device_profile == "auto" || options.device_profile == "startup") || supplement
-            ? startup_work(options, directory, context_transfers, bound, shares, device, rank)
+            ? startup_work(options, directory, probe == CacheProbe::Causal, bound, shares, device, rank)
             : calibration::StartupWork{};
         DeviceBinding bind(id);
         if (supplement && (!work.rank_shares() || !ops::current_device_blackwell())) continue;
         const auto rates = install_startup_profile(
             id, options.device_profile, path, std::move(work),
-            !supplement && context_transfers && options.context_cache.enabled && id == device.device,
+            !supplement && probe != CacheProbe::None && options.context_cache.enabled && id == device.device,
             [&](bool warning, const std::string& line) {
                 publish_diagnostic(options.diagnostic_observer,
                                    warning ? DiagnosticLevel::Warning : DiagnosticLevel::Info,
@@ -938,7 +938,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     DeviceRates rates;
     const bool rank_profiles = options.tensor_parallel && (options.device_profile == "auto" || options.device_profile == "startup");
     if (!rank_profiles) {
-        rates = install_device_route_profile_for(options, device, reader.directory(), true);
+        rates = install_device_route_profile_for(options, device, reader.directory(), CacheProbe::Causal);
     }
     // An automatic draft head is the artifact's optimized proposal head when it stores one: it
     // projects drafts onto a shortlist of the vocabulary instead of all of it.
@@ -1050,7 +1050,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         device.synchronize();
         if (rank_profiles || (options.tensor_parallel && options.device_profile == "calibrate")) {
             const auto rank_rates = install_device_route_profile_for(
-                options, device, reader.directory(), true, model->weight_data(),
+                options, device, reader.directory(), CacheProbe::Causal, model->weight_data(),
                 model->weights().text.tensor_shares);
             if (rank_profiles) { rates = rank_rates; }
         }

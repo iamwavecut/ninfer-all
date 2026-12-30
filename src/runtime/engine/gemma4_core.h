@@ -1,4 +1,6 @@
 #pragma once
+
+#include "core/device_probe.h"
 // The Engine core of a Gemma 4 (Gemma4ForCausalLM) artifact. The model family has its own load and
 // execution (models/gemma4) and serves prompts through the shared frontend in its Gemma dialect.
 //
@@ -42,6 +44,7 @@ struct VisionItem;
 namespace ninfer::runtime {
 
 struct Gemma4Instance {
+    DeviceRates cache_rates{};
     static constexpr auto family = "gemma4";
     using Executor               = models::gemma4::Executor;
     using Snapshot               = models::gemma4::SequenceSnapshot;

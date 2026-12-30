@@ -489,7 +489,8 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         }
     }
     inspect.complete();
-    install_device_route_profile_for(options, device, reader.directory());
+    const auto cache_rates = install_device_route_profile_for(
+        options, device, reader.directory(), CacheProbe::Images);
     models::qwen4_exp::LoadOptions load;
     load.artifact     = options.artifact_path;
     load.experts_per_token = options.hybrid_experts.experts_per_token;
@@ -595,6 +596,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                                 geometry.num_hidden_layers, options.lora_adapters, *steering);
     StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<Qwen4ExpInstance>(Qwen4ExpInstance{
+        .cache_rates = cache_rates,
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
             model->resources(),
@@ -649,7 +651,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     if (options.tensor_parallel && options.device_profile == "calibrate") {
         auto rank_options = options;
         rank_options.prefill_chunk = executor.prefill_chunk;
-        install_device_route_profile_for(rank_options, device, reader.directory(), false,
+        install_device_route_profile_for(rank_options, device, reader.directory(), CacheProbe::None,
                                          model->weight_data());
     }
     instance->ngram_table_digest = ngram ? ngram->table_digest : std::string();
@@ -1259,6 +1261,7 @@ struct Qwen4ExpCore::Request {
     // layer-major spans, as a step passes (prompt_step).
     std::vector<std::uint32_t> shared_at;
     // Last image publication considered before the first prompt step.
+    std::uint64_t solo_since = 0; // Admission clock if the prompt started alone.
     std::uint64_t seen_publication = 0;
     // The checkpoint of the prompt's last messages among them (MessageCheckpoint), 0 for none.
     std::uint32_t checkpoint_at = 0;
@@ -1646,6 +1649,7 @@ struct Qwen4ExpCore::Impl {
                                             }),
                 profile,
                 [executor](std::uint32_t position) { return executor->image_bytes(position); }, {});
+            store.set_transfer_rates(i.cache_rates);
             lineages.resize(slots.size());
             host_refused = store.pin_reserve();
             if (pin_images_ahead) {
@@ -2082,7 +2086,9 @@ struct Qwen4ExpCore::Impl {
         }
         const auto at = store.predicted_departure(r.departs, from, r.anchor_at, kMinStoredTokens,
                                                    stable_chunk, r.media, r.shared_at);
-        if (!at) { return; }
+        if (!at || !store.pays_after_resume(at, from, store.enabled() ? &lineages[r.slot] : nullptr)) {
+            return;
+        }
         r.departure_at = at;
         r.shared_at.insert(std::upper_bound(r.shared_at.begin(), r.shared_at.end(), at), at);
     }
@@ -2103,7 +2109,7 @@ struct Qwen4ExpCore::Impl {
             }
             const auto fork = departure(peer.prompt_tokens, peer.media, r);
             store.plan_peer(r, peer, fork, kMinStoredTokens, stable_chunk,
-                            [](std::uint32_t, std::uint32_t) { return true; });
+                            [this](auto at, auto from) { return store.pays(at, from, true); });
         }
     }
 
@@ -2548,6 +2554,16 @@ struct Qwen4ExpCore::Impl {
         slot.disposable  = stable_chunk || r.disposable;
         r.reused = r.prefilled = reused;
         r.seen_publication = store.publication();
+        if (store.enabled() && !reused &&
+            std::none_of(slots.begin(), slots.end(), [&](const Slot& other) {
+                return other.request && &other != &slot;
+            })) {
+            r.solo_since = use_clock;
+        }
+        store.filter_candidates(r.shared_at, reused, store.enabled() ? &lineages[s] : nullptr);
+        if (!std::binary_search(r.shared_at.begin(), r.shared_at.end(), r.checkpoint_at)) {
+            r.checkpoint_at = 0;
+        }
         place_departure(r, reused);
         skip_drafter(r);
         share_prompt(r);
@@ -3772,6 +3788,7 @@ struct Qwen4ExpCore::Impl {
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
         CUDA_CHECK(ninfer::wait_for_stream(executor.head_stream()));
         r.prefill_end = Clock::now();
+        store.observe_prefill(r, rows, executor.options().prefill_chunk, use_clock);
         count_prefill(r, prompt_n - r.reused, r.prefill_end);
         const auto& exec = r.options.execution;
         if (exec.requested_output_tokens == 0) {

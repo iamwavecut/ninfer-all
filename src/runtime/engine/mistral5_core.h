@@ -1,5 +1,7 @@
 #pragma once
 
+#include "core/device_probe.h"
+
 #include "models/mistral5/executor.h"
 #include "models/mistral5/pipeline_cache.h"
 #include "runtime/engine/context_image_store.h"
@@ -15,6 +17,7 @@
 namespace ninfer::runtime {
 
 struct Mistral5Instance {
+    DeviceRates cache_rates{};
     static constexpr auto family = "mistral5";
     using Executor               = models::mistral5::Executor;
     using Snapshot               = models::mistral5::Snapshot;

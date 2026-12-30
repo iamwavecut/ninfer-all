@@ -1,4 +1,6 @@
 #pragma once
+
+#include "core/device_probe.h"
 // The Engine core of an Inkling 2 (Inkling2ForCausalLM) artifact. The model family has its own
 // load and execution (models/inkling2) and serves prompts through the shared frontend in its
 // Inkling dialect.
@@ -39,6 +41,7 @@
 namespace ninfer::runtime {
 
 struct Inkling2Instance {
+    DeviceRates cache_rates{};
     static constexpr auto family = "inkling2";
     using Executor               = models::inkling2::Executor;
     using Snapshot               = models::inkling2::SequenceSnapshot;

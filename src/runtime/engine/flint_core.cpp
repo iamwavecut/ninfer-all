@@ -141,7 +141,8 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
     const artifact::Reader reader(options.artifact_path, {}, weight_source(options));
     inspect.complete();
-    install_device_route_profile_for(options, device, reader.directory());
+    const auto cache_rates = install_device_route_profile_for(
+        options, device, reader.directory(), CacheProbe::Images);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
     models::flint::LoadOptions load{.artifact          = options.artifact_path,
                                     .experts_per_token = hybrid.experts_per_token,
@@ -182,6 +183,7 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
 
     StartupPhaseScope frontend_phase(options.startup_observer, StartupPhase::FrontendInitialize);
     auto instance = std::make_unique<FlintInstance>(FlintInstance{
+        .cache_rates = cache_rates,
         .model    = nullptr,
         .frontend = models::qwen3_5::make_frontend(
             model->resources(), {.chat_template_path      = options.chat_template_path,

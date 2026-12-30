@@ -1,4 +1,6 @@
 #pragma once
+
+#include "core/device_probe.h"
 // The Engine core of a Flint (FlintForCausalLM) artifact. The model family has its own load and
 // execution (models/flint) and serves prompts through the shared frontend in its Flint dialect.
 //
@@ -40,6 +42,7 @@
 namespace ninfer::runtime {
 
 struct FlintInstance {
+    DeviceRates cache_rates{};
     static constexpr auto family = "flint";
     static constexpr bool kFloat16Cache = true;
     using Executor               = models::flint::Executor;
