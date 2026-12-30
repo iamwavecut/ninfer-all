@@ -316,7 +316,8 @@ on disk, in host memory and on the GPU.
 Reported by @spk-c in [iamwavecut/ninfer-all#96](https://github.com/iamwavecut/ninfer-all/issues/96)
 and its [follow-up](https://github.com/iamwavecut/ninfer-all/issues/96#issuecomment-6297428000),
 17 to 20 October 2026: Qwen Code sessions with tool calls on an RTX 4090 (24 GB) under Windows.
-Both setups below name `--derive-session-keys` and `--auto-long-anchors`, which select the
+Both setups used automatic message checkpoints. The commands below use the current syntax.
+The `--derive-session-keys` option selects the
 checkpoint catalog instead of the default hybrid prefix cache
 ([`--use-alt-prefix-caching`](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#server-options)).
 
@@ -331,7 +332,7 @@ The first session served Qwen3.8-27B GSQ-RCO IQ3_S with:
   --max-context 131072 --kv-capacity 131072 --kv-dtype rk8v4 `
   --gdn-state-fp16 --max-concurrency 1 `
   --spec dflash2 --draft-tokens 5 `
-  --kv-lease-growth --derive-session-keys --auto-long-anchors `
+  --kv-lease-growth --derive-session-keys `
   --vision --vision-residency overlay
 ```
 
@@ -360,7 +361,7 @@ speculation differ, so this is no controlled comparison.
 The later sessions used build `5ed86dff` (`89`, CUDA 13.4) with a locally calibrated RTX 4090
 profile, Huihui's Qwen3.8-27B Swift 1.5 GSQ-RCO IQ3_S artifact with its DFlash2 drafter, Qwen
 Code 0.25.3, a 176,128-token window, `rk4v4` with `--kv-capacity auto`, `--host-cache-mib 16384`,
-`--max-concurrency 2`, `--derive-session-keys`, `--auto-long-anchors`, `--kv-lease-growth`,
+`--max-concurrency 2`, `--derive-session-keys`, `--kv-lease-growth`,
 `--gdn-state-fp16` and Vision overlay. Each column is one long session with its own task mix:
 
 | Measure | DFlash2 5 | DFlash2 7 | DFlash2 7, cuBLAS prefill 2,048 |

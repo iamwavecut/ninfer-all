@@ -363,7 +363,7 @@ struct SlotAutoSaveOptions {
 struct ContextCacheOptions {
     // Engine resolves every optional once at construction. With C=max_concurrency, the enabled
     // defaults are H=min(C,8) (kDefaultCheckpointImages), R=8, Host KV=8 GiB, P=2C, S=max(C,7)
-    // and L=2 (4 with automatic anchors); Engine::options() returns those effective values.
+    // and L=4; Engine::options() returns those effective values.
     bool enabled = true;
     ContextCacheMode mode = ContextCacheMode::Legacy;
     HybridPrefixCacheOptions hybrid;
@@ -463,23 +463,10 @@ struct ContextCacheOptions {
     // (a reservation of every request's whole output budget would hold most of the pool out of
     // use), off otherwise for that reason; Engine::options() reports the value.
     std::optional<bool> kv_lease_growth;
-    // The engine anchors message boundaries itself: every request offers private long anchors at
-    // up to L message boundaries, on the grid long_anchor_min_spacing_tokens sets, so a later
-    // request that rewrites history there resumes from the anchor instead of root. L then defaults
-    // to 4. Off by default: each anchor costs a prefill split and a StateImage whether or not the
-    // client ever rewrites its history.
-    bool automatic_long_anchors = false;
     // Minimum token gap between automatic long anchors, doubling per anchor walking back from the
     // prompt end (gap k >= spacing * 2^k), so the grid is sparse near the end and still reaches
     // deep history. Zero anchors every one of the last L message boundaries.
     std::uint32_t long_anchor_min_spacing_tokens = 1024;
-    // Branch anchors: before a request is planned, the engine finds the deepest point at which its
-    // prompt matches a retained continuation or shared prefix token for token, and when no
-    // checkpoint of that owner lies at or near that depth, the request captures a private long
-    // anchor there, so the next request that diverges at the same point resumes from it instead of
-    // from an older checkpoint. Costs a scan of the catalog per planned request and, where it
-    // fires, a prefill split and a StateImage. Off by default.
-    bool branch_anchors = false;
     // Endpoint anchors: a request that resumes a retained conversation at its endpoint and
     // extends it keeps that endpoint as a private long anchor, taken from the resumed state
     // before the new suffix is prefilled. Resuming moves the endpoint with the conversation, so a

@@ -232,8 +232,16 @@ rendered tokens, media and execution settings must match through the point of re
 
 The [Qwen3.5 hybrid cache](https://iamwavecut.github.io/ninfer-all/docs/maintainer/hybrid-prefix-cache-spec.html)
 indexes blocks of 64 tokens and sparse snapshots. When two continuations differ in the next
-block, even if they end inside it, the shared endpoint stays eligible for reuse. The optional checkpoint catalog keeps
+block, even if they end inside it, the shared endpoint stays eligible for reuse. The index records how many tokens match inside the next block.
+That match can guide a new checkpoint. Only a complete saved state permits a restore.
+The optional checkpoint catalog saves message boundaries, observed splits and
 [endpoint anchors](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#--no-endpoint-anchors).
+
+A restore increases the weight of the state that served it. The weight halves every half window
+of cache activity. The hybrid index counts published blocks and image slabs. The catalog counts
+requests in its demand window. The image store counts image demand relative to the host budget.
+Idle time alone does not age an entry. When a different workload uses the cache, older hits
+lose weight. Active requests keep their pages. A checkpoint that no longer fits can be skipped.
 
 The other families use [sequence images](#context-cache-of-the-other-families). For a long prompt
 the server plans up to eight intermediate states before the first prompt step. It uses chunk

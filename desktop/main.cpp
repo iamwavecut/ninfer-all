@@ -288,9 +288,9 @@ int run(int argc, char** argv) {
         app.state.draft.values["vision"]          = "on";
         app.state.draft.values["expert-direct"]   = "auto";
         shot("expert");
-        app.query = "--branch-anchors";
-        app.openReference("branch-anchors");
-        shot("branch-anchors");
+        app.query = "--auto-prefix-grid";
+        app.openReference("auto-prefix-grid");
+        shot("auto-prefix-grid");
         app.openSheet(App::Sheet::None);
         app.query.clear();
         if (gpu) {
@@ -393,7 +393,7 @@ int run(int argc, char** argv) {
         incoming.values = {{"port", "9100"},
                            {"max-concurrency", "4"},
                            {"vision", "off"},
-                           {"branch-anchors", "on"}};
+                           {"auto-prefix-grid", "on"}};
         app.reviewImport("local.ini", std::move(incoming));
         shot("import-review");
         app.openSheet(App::Sheet::None);

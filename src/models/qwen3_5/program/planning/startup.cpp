@@ -2172,12 +2172,11 @@ void resolve_host_cache_budget(ContextCacheOptions& cache, std::uint32_t private
     const auto mandatory_images = [&](std::uint64_t anchors) {
         return (2ULL + anchors) * private_capacity + shared_capacity;
     };
-    // Only automatic anchoring creates anchors beyond what clients mark, so only it can use more,
-    // and an anchor count set to zero stays disabled.
+    // Zero capacity disables private anchors even when the budget has room.
     const std::uint64_t base_anchors = configured;
     std::uint64_t anchors            = configured;
     const std::uint64_t base_images  = mandatory_images(base_anchors);
-    if (cache.automatic_long_anchors && configured != 0 && state_image_bytes != 0 &&
+    if (configured != 0 && state_image_bytes != 0 &&
         host_kv_group_bytes != 0 && base_images * state_image_bytes <= budget / 2) {
         // One further anchor costs one StateImage per private owner. It pays for itself only while
         // the gap it covers is worth more Main KV than the image costs, so the number of anchors

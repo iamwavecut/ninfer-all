@@ -1500,8 +1500,6 @@ int main() {
                                                {"--max-shared-prefixes", "4"},
                                                {"--max-long-anchors-per-continuation", "2"},
                                                {"--long-anchor-spacing", "0"},
-                                               {"--auto-long-anchors"},
-                                               {"--branch-anchors"},
                                                {"--no-endpoint-anchors"},
                                                {"--progress-anchor-tokens", "4096"},
                                                {"--auto-prefix-grid"},
@@ -1728,9 +1726,6 @@ int main() {
     failures +=
         check(serve_usage_text("ninfer-serve").find("--auto-prefix-grid") != std::string::npos,
               "serve help omits --auto-prefix-grid");
-    failures +=
-        check(serve_usage_text("ninfer-serve").find("--auto-long-anchors") != std::string::npos,
-              "serve help omits --auto-long-anchors");
 
     // --devices selects the ordered CUDA devices the model's pipeline stages run on. Only the shape
     // is parsed here; matching compute capability is the engine's to validate, because it needs real
@@ -1931,11 +1926,9 @@ int main() {
                                         "--admin-token",
                                         "--api-key",
                                         "--assistant-prefill",
-                                        "--auto-long-anchors",
                                         "--auto-prefix-grid",
                                         "--auto-save-evicted",
                                         "--banned-script",
-                                        "--branch-anchors",
                                         "--cache-tap-ladder",
                                         "--cache-tap-min-gap",
                                         "--cache-taps-per-request",
@@ -2550,23 +2543,6 @@ int main() {
             (void)parse({"ninfer-serve", "model.ninfer", "--log-colours", "auto"});
         } catch (const std::invalid_argument&) { bad_colours_rejected = true; }
         failures += check(bad_colours_rejected, "--log-colours accepted a value other than on|off");
-        const ServeOptions automatic_anchors =
-            parse({"ninfer-serve", "model.ninfer", "--auto-long-anchors", "--long-anchor-spacing",
-                   "4096"});
-        failures +=
-            check(!parse({"ninfer-serve", "model.ninfer"}).context_cache.automatic_long_anchors &&
-                      parse({"ninfer-serve", "model.ninfer"})
-                              .context_cache.long_anchor_min_spacing_tokens == 1024U &&
-                      automatic_anchors.context_cache.automatic_long_anchors &&
-                      automatic_anchors.context_cache.long_anchor_min_spacing_tokens == 4096U &&
-                      parse({"ninfer-serve", "model.ninfer", "--auto-long-anchors",
-                             "--long-anchor-spacing", "0"})
-                              .context_cache.long_anchor_min_spacing_tokens == 0U,
-                  "--auto-long-anchors was not an off-by-default switch carrying its spacing");
-        failures += check(!parse({"ninfer-serve", "model.ninfer"}).context_cache.branch_anchors &&
-                              parse({"ninfer-serve", "model.ninfer", "--branch-anchors"})
-                                  .context_cache.branch_anchors,
-                          "--branch-anchors was not an off-by-default switch");
         failures += check(parse({"ninfer-serve", "model.ninfer"}).context_cache.endpoint_anchors &&
                               !parse({"ninfer-serve", "model.ninfer", "--no-endpoint-anchors"})
                                    .context_cache.endpoint_anchors,
@@ -2584,12 +2560,9 @@ int main() {
         } catch (const std::invalid_argument&) { fine_stride_rejected = true; }
         failures +=
             check(fine_stride_rejected, "a progress-anchor stride below 256 tokens was accepted");
-        bool spacing_without_anchors_rejected = false;
-        try {
-            (void)parse({"ninfer-serve", "model.ninfer", "--long-anchor-spacing", "512"});
-        } catch (const std::invalid_argument&) { spacing_without_anchors_rejected = true; }
-        failures += check(spacing_without_anchors_rejected,
-                          "--long-anchor-spacing was accepted without --auto-long-anchors");
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--long-anchor-spacing", "512"})
+                              .context_cache.long_anchor_min_spacing_tokens == 512,
+                          "the catalog ignored the message spacing");
         failures += check(parse({"ninfer-serve", "model.ninfer", "--assistant-prefill"}).assistant_prefill &&
                               !parse({"ninfer-serve", "model.ninfer"}).assistant_prefill,
                           "--assistant-prefill was not an off-by-default switch");

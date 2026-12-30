@@ -25,6 +25,9 @@ public:
 
     [[nodiscard]] std::size_t size() const noexcept { return token_types_.size(); }
 
+    // Largest compatible frontier within the token match. A media item is indivisible.
+    [[nodiscard]] std::uint32_t common_frontier(const PreparedPromptData& prompt,
+                                                 std::uint32_t matched) const;
     [[nodiscard]] bool matches(const PreparedPromptData& prompt, std::size_t count) const;
     [[nodiscard]] bool equals(const ResidentPrefixIdentity& other) const;
     [[nodiscard]] bool prefix_equals(const ResidentPrefixIdentity& other, std::size_t count) const;

@@ -30,10 +30,8 @@ constexpr std::uint64_t kGroupBytes = 1ULL << 18; // 256 KiB per Main Host KV pa
 constexpr std::uint64_t kMiB        = 1ULL << 20;
 
 ninfer::ContextCacheOptions budgeted(std::size_t budget_mib, std::uint32_t private_capacity,
-                                     std::uint32_t shared_capacity, std::uint32_t configured,
-                                     bool automatic_anchors = true) {
+                                     std::uint32_t shared_capacity, std::uint32_t configured) {
     ninfer::ContextCacheOptions cache;
-    cache.automatic_long_anchors            = automatic_anchors;
     cache.host_cache_budget_bytes           = static_cast<std::size_t>(budget_mib * kMiB);
     cache.max_private_continuations         = private_capacity;
     cache.max_shared_prefixes               = shared_capacity;
@@ -190,15 +188,6 @@ int main() {
         failures += check_split(cache, 0, 11, 53, "an explicitly disabled anchor count was grown");
     }
 
-    // Without automatic anchoring only client markers create anchors, so the budget keeps the
-    // configured count: (2 + 2) * 2 + 7 = 15 images, Host KV the other 49 MiB.
-    {
-        ninfer::ContextCacheOptions cache = budgeted(64, 2, 7, 2, false);
-        resolve(cache, 32768);
-        failures +=
-            check_split(cache, 2, 15, 49, "the budget grew anchors that no automatic grid creates");
-    }
-
     // The payoff ceiling binds before the budget: at 4096 tokens the logical space holds
     // 64 / 4 - 2 = 14 useful anchors, so a 256 MiB budget stops there and the rest stays Host KV.
     {
@@ -230,7 +219,6 @@ int main() {
         cache.max_private_continuations         = 4;
         cache.max_shared_prefixes               = 7;
         cache.max_long_anchors_per_continuation = 4;
-        cache.automatic_long_anchors            = true;
         ninfer::models::qwen3_5::detail::resolve_host_cache_budget(
             cache, *cache.max_private_continuations, *cache.max_shared_prefixes, 240000,
             195897344ULL, 2162688ULL);

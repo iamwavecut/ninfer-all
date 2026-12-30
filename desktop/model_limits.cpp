@@ -252,7 +252,7 @@ string ModelInfo::baseline(const Option& option, const Args& args) const {
         return std::to_string(std::max<uint64_t>(7, count));
     }
     if (key == "max-long-anchors-per-continuation" && get(args, "prefix-reuse") != "off")
-        return get(args, "auto-long-anchors") == "on" ? "4" : "2";
+        return "4";
     if (key == "cache-taps-per-request") {
         auto host = get(args, "host-cache-mib", "auto");
         return host == "auto" || number(host) ? "8" : "2";

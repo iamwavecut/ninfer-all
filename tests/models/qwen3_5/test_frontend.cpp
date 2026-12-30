@@ -2684,7 +2684,7 @@ int test_engine_automatic_long_anchor_opportunities() {
     FrontendOptions options;
     options.vision_enabled         = false;
     options.max_context            = std::numeric_limits<std::uint32_t>::max();
-    options.automatic_long_anchors = 2;
+    options.message_anchor_limit = 2;
     const Frontend frontend        = make_frontend(resources(), options);
 
     const auto user_message = [](std::string_view text) {
@@ -2774,7 +2774,7 @@ int test_engine_automatic_long_anchor_opportunities() {
     }
 
     FrontendOptions disabled        = options;
-    disabled.automatic_long_anchors = 0;
+    disabled.message_anchor_limit = 0;
     const Frontend plain_frontend   = make_frontend(resources(), disabled);
     const auto plain_prepared       = plain_frontend.prepare(
         input({"first message body", "second message body", "third message body"}));
@@ -2886,7 +2886,7 @@ int test_engine_automatic_long_anchor_spacing() {
         FrontendOptions options;
         options.vision_enabled                 = false;
         options.max_context                    = std::numeric_limits<std::uint32_t>::max();
-        options.automatic_long_anchors         = 16;
+        options.message_anchor_limit         = 16;
         options.long_anchor_min_spacing_tokens = spacing;
         return make_frontend(resources(), options);
     };

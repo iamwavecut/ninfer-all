@@ -734,13 +734,12 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
         // engaged host-cache budget has already resolved the Host state and anchor counts.
         logger_->info(
             "context cache | {} active + {} cached device states | host {} states, {} KV | "
-            "private {} | shared {} | anchors {}{}",
+            "private {} | shared {} | anchors {}",
             engine.max_concurrency, *cache.device_state_slots,
             product::format_pretty_count(memory.host_state_capacity_slots),
             product::format_pretty_bytes(memory.host_kv_capacity_bytes),
             *cache.max_private_continuations, *cache.max_shared_prefixes,
-            *cache.max_long_anchors_per_continuation,
-            cache.automatic_long_anchors ? " automatic" : "");
+            *cache.max_long_anchors_per_continuation);
         if (memory.host_cache_budget_bytes != 0) {
             // Both unit costs and the count the budget bought, so an operator can check the split
             // against the RAM they granted rather than reconstruct it from the slot count.

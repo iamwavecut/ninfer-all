@@ -35,6 +35,7 @@
 #include "ninfer/observability/execution.h"
 #include "ninfer/request.h"
 #include "runtime/engine/diagnostics.h"
+#include "runtime/prefix_cache/retention.h"
 #include "runtime/prefix_cache/tap_planner.h"
 
 #include <algorithm>
@@ -472,8 +473,7 @@ public:
         std::shared_ptr<FileWrite> write; // while its file is being written
         std::uint64_t bytes     = 0;
         std::uint64_t last_used = 0;
-        std::uint64_t last_hit  = 0;
-        std::uint32_t hits      = 0;
+        prefix_cache::ReuseHeat reuse;
         std::shared_ptr<Anchor> anchor;
         Votes ancestors;
     };
@@ -512,6 +512,48 @@ public:
     [[nodiscard]] bool keep_branch_base(std::uint32_t resumed, std::uint32_t stored,
                                         bool disposable, bool at_anchor) const {
         return enabled() && resumed > stored && (!disposable || at_anchor);
+    }
+
+    // An unequal media identity ends the common prefix at its first token,
+    // even if all placeholder tokens compare equal. Either stream may end
+    // inside the media unit. No cut may include part of a media embedding.
+    [[nodiscard]] static std::uint32_t common_prefix(
+        std::span<const TokenId> held, std::span<const ContextMediaMark> old_media,
+        std::span<const TokenId> prompt, std::span<const ContextMediaMark> media, bool whole) {
+        if (held.empty() || prompt.empty()) { return 0; }
+        const auto limit = std::min(held.size(), prompt.size() - (whole ? 0U : 1U));
+        const auto end = std::mismatch(held.begin(), held.begin() + limit, prompt.begin()).first;
+        auto at = static_cast<std::uint32_t>(end - held.begin());
+        for (std::size_t i = 0; i < old_media.size() || i < media.size(); ++i) {
+            const auto left = i < old_media.size() ? old_media[i].begin : at;
+            const auto right = i < media.size() ? media[i].begin : at;
+            const auto begin = std::min(left, right);
+            if (begin >= at) { break; }
+            if (left != right || old_media[i] != media[i] || at - begin < old_media[i].count) {
+                return begin;
+            }
+        }
+        return at;
+    }
+
+    // A measured divergence is already a useful frontier. Rounding to a
+    // speculative message grid would make every retry redo the partial page.
+    [[nodiscard]] static std::uint32_t departure_point(
+        std::uint32_t matched, std::uint32_t from, std::uint32_t end, std::uint32_t minimum,
+        std::uint32_t grid, std::span<const ContextMediaMark> media,
+        std::span<const std::uint32_t> kept) {
+        for (const auto& mark : media) {
+            if (mark.begin < matched && matched - mark.begin < mark.count) { matched = mark.begin; }
+        }
+        const auto at = prefix_cache::branch_frontier(matched, from, MessageCheckpoint::kSeparation, grid);
+        if (!at || at < minimum || at >= end) { return 0; }
+        for (const auto& mark : media) {
+            if (mark.begin < at && at - mark.begin < mark.count) { return 0; }
+        }
+        for (const auto other : kept) {
+            if (std::max(at, other) - std::min(at, other) < MessageCheckpoint::kSeparation) { return 0; }
+        }
+        return at;
     }
 
     // A prompt call can span many chunks, and a tail executor may omit rows unless
@@ -723,7 +765,6 @@ public:
                                      const ContextImageIdentity& identity = {}) {
         if (!enabled()) { return std::nullopt; }
         if (const auto known = index(tokens, media, identity)) {
-            images_[*known].last_used = ++clock_;
             return std::nullopt;
         }
         const std::uint64_t bytes = image_bytes_(position);
@@ -766,7 +807,6 @@ public:
         std::shared_ptr<Anchor> parent;
         for (const auto& vote : lineage.votes) {
             if (auto at = vote->anchor.lock(); at && at->position < position) {
-                vote->used = demand_;
                 image.ancestors.push_back(vote);
                 if (!parent || parent->position < at->position) { parent = std::move(at); }
             }
@@ -832,8 +872,7 @@ public:
             }
         }
         lineage.votes.push_back(branch(image.anchor));
-        image.hits      = std::min(16U, heat(image) + 1U);
-        image.last_hit  = demand_;
+        image.reuse.restored(demand_, turnover(image));
         image.last_used = ++clock_;
         return image.bytes;
     }
@@ -1388,18 +1427,12 @@ private:
 
     // Age by cache demand, not by idle time. An unrelated miss puts pressure on
     // every old branch once, not once per candidate examined during the lookup.
-    [[nodiscard]] std::uint64_t age(const Image& image, std::uint64_t used) const {
-        const auto window = std::max<std::uint64_t>(8, host_budget_ / page_rounded(image.bytes));
-        return (demand_ - used) / window;
+    [[nodiscard]] std::uint64_t turnover(const Image& image) const {
+        return std::max<std::uint64_t>(8, host_budget_ / page_rounded(image.bytes));
     }
 
-    // Count successful restores, never lookups or duplicate writes. Like the hybrid index,
-    // age the hits in cache turnovers. Rejected writes advance demand too, so a burst cannot
-    // lock out the next working set. Private endpoints can themselves become useful prefixes.
     [[nodiscard]] std::uint32_t heat(const Image& image) const {
-        if (image.hits == 0) { return 0; }
-        const auto elapsed = age(image, image.last_hit);
-        return elapsed < 5 ? image.hits >> elapsed : 0U;
+        return image.reuse.hits(demand_, turnover(image));
     }
 
     // One writer alone is not evidence of reuse. Count extra branches before recent hits.
@@ -1407,9 +1440,24 @@ private:
         if (!image.anchor) { return 0; }
         std::size_t active = 0;
         for (const auto& weak : image.anchor->branches) {
-            if (const auto vote = weak.lock(); vote && age(image, vote->used) == 0) { ++active; }
+            if (const auto vote = weak.lock(); vote && demand_ - vote->used < turnover(image)) { ++active; }
         }
         return active > 1 ? active - 1 : 0;
+    }
+
+    // Resolve equal demand by the work that would be lost per reclaimable
+    // byte. The nearest surviving checkpoint bounds the replay. A shared
+    // page cannot fund a new allocation until its last owner releases it.
+    [[nodiscard]] static double density(const Image& image, bool host) {
+        std::uint32_t base = 0;
+        for (const auto& vote : image.ancestors) {
+            if (auto ancestor = vote->anchor.lock()) { base = std::max(base, ancestor->position); }
+        }
+        const auto bytes = host ? kPageBytes * std::count_if(image.pages.begin(), image.pages.end(),
+                                  [](const Page& page) { return page.use_count() == 1; })
+                                : image.bytes;
+        const auto replay = image.header.position - std::min(base, image.header.position);
+        return double(replay) / double(std::max<std::uint64_t>(1, bytes));
     }
 
     [[nodiscard]] bool colder(const Image& a, const Image& b, bool host = false) const {
@@ -1417,6 +1465,10 @@ private:
         if (left != right) { return left < right; }
         const auto x = heat(a), y = heat(b);
         if (x != y) { return x < y; }
+        if (x || left) {
+            const auto first = density(a, host), second = density(b, host);
+            if (first != second) { return first < second; }
+        }
         const auto recent = [host](const Image& image) {
             return host && image.anchor ? std::max(image.last_used, image.anchor->last_child)
                                         : image.last_used;

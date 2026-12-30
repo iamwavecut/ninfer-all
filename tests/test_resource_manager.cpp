@@ -726,6 +726,11 @@ public:
         return base.isolated_feasible;
     }
 
+    std::uint32_t active_match = 0;
+    [[nodiscard]] std::uint32_t active_prefix_tokens(const FakePreparedPrompt&) const {
+        return active_match;
+    }
+
     // Tokens a prompt shares with an owner's ledger: matched_tokens[id] when the content keys
     // agree, else zero.
     [[nodiscard]] std::uint32_t matched_prefix_tokens(const FakeContinuationHandle& owner,
@@ -2789,6 +2794,13 @@ void test_branch_anchor_frontier_follows_the_deepest_unrestorable_match() {
     program.matched_tokens[first.sequence.id] = 16 + ninfer::runtime::kBranchAnchorMinimumGainTokens - 1;
     require(!manager.branch_anchor_frontier(program, prompt),
             "a match within the minimum gain of the endpoint produced a branch anchor");
+    program.active_match = 16 + ninfer::runtime::kBranchAnchorMinimumGainTokens - 1;
+    require(!manager.branch_anchor_frontier(program, prompt),
+            "an active match cannot override a useful retained checkpoint");
+    program.active_match = 8192;
+    require(manager.branch_anchor_frontier(program, prompt) == 8192,
+            "a deeper active match must predict the split");
+    program.active_match = 0;
     program.matched_tokens[first.sequence.id] = 4096;
     const auto anchor = manager.branch_anchor_frontier(program, prompt);
     require(anchor && *anchor == 4096, "the deepest unrestorable match was not anchored");

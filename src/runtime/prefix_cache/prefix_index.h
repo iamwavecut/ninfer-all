@@ -2,6 +2,7 @@
 
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/cost.h"
+#include "runtime/prefix_cache/retention.h"
 
 #include <array>
 #include <cstddef>
@@ -127,6 +128,7 @@ struct MatchCandidate {
 };
 
 struct MatchResult {
+    std::uint32_t divergence = 0; // token match, never a restore entitlement
     std::vector<NodeRef> path;              // matched full blocks in prompt order
     std::vector<MatchCandidate> candidates; // valid snapshots, deepest first
 };
@@ -251,7 +253,7 @@ public:
     // in the first block after its saved tokens. Returns the hits the superseded snapshot counted,
     // which the lineage carries on to the snapshots it publishes next (0 when nothing was
     // superseded).
-    std::uint32_t supersede(SnapshotRef snapshot, Supersession cause);
+    ReuseHeat supersede(SnapshotRef snapshot, Supersession cause);
 
     // ---- pins -----------------------------------------------------------------------------
     // `path` is a root path (path[i] is the parent of path[i+1], path[0] a root child).
@@ -332,7 +334,7 @@ public:
     // is at `base_frontier` and which alone keeps the blocks between them, carrying `hits` of its
     // lineage (§9.3).
     [[nodiscard]] double estimate_priority(std::uint32_t base_frontier, std::uint32_t frontier,
-                                           bool tail, std::uint32_t hits = 0) const noexcept;
+                                           bool tail, ReuseHeat heat = {}) const noexcept;
     // Highest GDSF priority among the valid retained (not superseded) snapshots in `snapshots`,
     // -infinity when there is none: the claim a lane's block write-through makes for the
     // snapshots it published (begin_host_fill).
@@ -348,7 +350,7 @@ public:
                                                  std::span<const TokenId> tail,
                                                  std::optional<std::uint32_t> tail_device_id,
                                                  std::uint32_t device_slot, SnapshotKind kind,
-                                                 std::uint32_t hits = 0);
+                                                 ReuseHeat heat = {});
 
     // ---- persistence ---------------------------------------------------------------------------
     // What a saved Host tier keeps: every Host-resident snapshot whose anchor path is Host-resident
@@ -418,10 +420,7 @@ private:
         CopyState host                = CopyState::Absent;
         std::uint32_t pins            = 0;
         SnapshotKind kind             = SnapshotKind::Tap;
-        // Hits counted at hit_clock, none once hit_window_ has passed since; a periodic snapshot
-        // keeps half of them until twice that (counted_hits).
-        std::uint32_t hits            = 0;
-        std::uint64_t hit_clock       = 0; // clock_ at the last publication or hit
+        ReuseHeat heat;
         double value                  = 0.0; // GDSF C / Z
         double priority_base          = 0.0; // GDSF inflation at the last publication or hit
         std::uint64_t last_hit_tick   = 0;
@@ -531,8 +530,7 @@ private:
     void set_slot(std::uint32_t slot, SlotState state) noexcept;
     // Recomputes the snapshot's GDSF value C / Z.
     void update_priority(std::uint32_t snapshot);
-    // Hits GDSF counts now: all within hit_window_ of the last hit or publication, a periodic
-    // snapshot's half within twice that, then none.
+    // Whole restore equivalents after exponential decay.
     [[nodiscard]] std::uint32_t counted_hits(const Snapshot& snapshot) const noexcept;
     // GDSF H = L at the last publication or hit + (1 + counted hits) * C / Z.
     [[nodiscard]] double priority(const Snapshot& snapshot) const noexcept;
@@ -566,9 +564,8 @@ private:
     std::uint32_t device_resident_ = 0;
     std::uint32_t free_slots_      = 0;
     std::uint64_t tick_            = 0;
-    // Cache time for hits (§9.3): blocks the index has published, an image counting as
-    // image_slabs blocks. A hit counts fully while less than hit_window_ (a third of the block
-    // capacity, Device pages plus Host slabs) has passed since, and half for another window.
+    // Each published block costs one tick and each image costs image_slabs.
+    // The decay window covers a third of the combined block capacity.
     std::uint64_t clock_           = 0;
     std::uint64_t hit_window_      = 1;
     double inflation_              = 0.0;

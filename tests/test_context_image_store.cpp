@@ -156,6 +156,30 @@ void check_disk_files_match(Store& store, const std::filesystem::path& dir) {
     check(store.disk_used() == bytes, "disk accounting matches the files on disk");
 }
 
+void check_departures() {
+    const auto a = prompt(3081);
+    auto b = a;
+    ++b[2049];
+    const std::vector<ContextMediaMark> x{{1025, 64, 10}}, y{{1025, 64, 11}};
+    for (bool reverse : {false, true}) {
+        const auto& first = reverse ? a : b;
+        const auto& second = reverse ? b : a;
+        check(Store::common_prefix(first, x, second, x, false) == 2049,
+              "an edit one token into the next page must keep that token");
+        check(Store::common_prefix(first, x, second, y, false) == 1025 &&
+                  Store::common_prefix(first, {}, second, x, false) == 1025,
+              "equal placeholder tokens cannot identify an image");
+    }
+    check(Store::common_prefix(a, {}, a, {}, false) == 3080 &&
+              Store::common_prefix(a, {}, a, {}, true) == 3081,
+          "only a branched read can resume at the entire prompt");
+    check(Store::departure_point(2049, 0, 3081, 128, 0, x, {}) == 2049 &&
+              Store::departure_point(2049, 0, 3081, 128, 512, x, {}) == 2048 &&
+              Store::departure_point(1060, 0, 3081, 128, 0, x, {}) == 1025 &&
+              !Store::departure_point(2049, 2048, 3081, 128, 0, x, {}),
+          "only useful, media-safe checkpoints can split a prompt");
+}
+
 void check_host_budget() {
     // Two images fit in eight pages; a third drops the least recently used without a disk tier.
     Store store;
@@ -1677,6 +1701,7 @@ int main() {
     try {
         check_message_checkpoint();
         check_steps();
+        check_departures();
         check_host_budget();
         check_retention(root);
         check_pin_ahead();

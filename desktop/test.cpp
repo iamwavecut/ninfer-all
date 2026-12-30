@@ -4059,7 +4059,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 atomic_write(
                     imported,
                     "model = Qwen3.8-27B.ninfer\napi-key = new-private\nport = 9100\n"
-                    "max-concurrency = 4\ntop-p = 0.9\nvision = false\nbranch-anchors = true\n");
+                    "max-concurrency = 4\ntop-p = 0.9\nvision = false\nauto-prefix-grid = true\n");
                 draft           = {};
                 draft.directory = dir;
                 draft.values    = {{"config", "base.ini"},
@@ -4166,7 +4166,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 atomic_write(imported,
                              "model = test.ninfer\nlora = a.gguf\nlora-scaled = b.gguf:0.5\n"
                              "lora = c.gguf\nport = 8000\ntop-k = 30\nseed = 11\ntop-p = 0.9\n"
-                             "max-concurrency = 2\nvision = true\nbranch-anchors = true\napi-key = "
+                             "max-concurrency = 2\nvision = true\nauto-prefix-grid = true\napi-key = "
                              "tail-private\n");
                 openImport(imported);
                 require(visible(app.t("В черновике")) && !visible(app.t("Задано в профиле")),
@@ -5660,15 +5660,15 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                             "Space opened a token editor");
                     values.clear();
                     app.expert = true;
-                    findOption("branch-anchors");
-                    click("reference-branch-anchors");
-                    require(visible("Опоры в точках ветвления") && visible("разветвления") &&
+                    findOption("auto-prefix-grid");
+                    click("reference-auto-prefix-grid");
+                    require(visible("Сетка общих префиксов") && visible("запросы") &&
                                 values.empty(),
                             "Opening localized switch help changed its value");
                     shot("option-help-ru");
                     key(SDLK_ESCAPE);
-                    click("branch-anchors");
-                    require(values.at("branch-anchors") == "on" && app.modal.empty(),
+                    click("auto-prefix-grid");
+                    require(values.at("auto-prefix-grid") == "on" && app.modal.empty(),
                             "Clicking switch label opened an editor");
                     values.clear();
                     findOption("log-colours");
@@ -6000,7 +6000,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                             app.nav(page);
                             app.render(1280, 864);
                             click(page ? "model-search" : "option-search");
-                            const string term = page ? "qwen" : "--branch-anchors";
+                            const string term = page ? "qwen" : "--auto-prefix-grid";
                             app.field.reset(term);
                             app.render(1280, 864);
                             require(shown(app.t("Найти")) && !shown("OK"),
@@ -6010,18 +6010,18 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                             require(app.modal.empty() && app.query == term, "Search lost query");
                         }
                         app.render(1020, 660);
-                        click("reference-branch-anchors");
-                        const auto& branch = app.catalog.options.at("branch-anchors");
+                        click("reference-auto-prefix-grid");
+                        const auto& branch = app.catalog.options.at("auto-prefix-grid");
                         require(shown(source) && !app.referenceOriginal &&
                                     app.referenceLines ==
                                         wrapText(branch.details.at(app.language), 684, 14, false),
-                                "Branch anchors opened in the wrong language");
+                                "Prefix grid opened in the wrong language");
                         if (app.state.language == "ru" || app.state.language == "ja")
-                            shot("branch-anchors-" + app.state.language);
+                            shot("auto-prefix-grid-" + app.state.language);
                         click(source);
                         require(shown(back) &&
                                     app.referenceLines == wrapText(branch.help, 684, 14, false),
-                                "Original branch anchor help unavailable");
+                                "Original prefix grid help unavailable");
                         click(back);
                         require(shown(source) && !app.referenceOriginal,
                                 "Cannot return to translated anchor help");

@@ -141,7 +141,7 @@ with the card full); the startup log warns when the second exceeds the first.
 request-local, and `--ngram-session-mib`), and `ngram_native_sessions`. Its `context_cache` object
 records the resolved capacities and the `rolling_retention`, `release_diverged_checkpoints`,
 `thorough_admission_search`, `recency_eviction`, `value_aware_demote`, `kv_lease_growth`,
-`automatic_long_anchors`, `branch_anchors`, `endpoint_anchors` and `long_anchor_min_spacing_tokens` settings, the
+`endpoint_anchors` and `long_anchor_min_spacing_tokens` settings, the
 cache `mode` (`legacy` or `hybrid`), the
 `host_cache_budget_bytes`, and with the hybrid prefix cache a `hybrid` object with the resolved
 snapshot slots, taps per request, tap ladder and minimum gap and whether the Host tier persists.

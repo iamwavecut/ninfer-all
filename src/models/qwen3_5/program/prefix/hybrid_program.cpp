@@ -378,6 +378,12 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
             hybrid_->settle_restores(path, source.snapshot);
             match = usable_match();
         }
+        quote->divergence = match.divergence;
+        for (const auto& range : exclusions) {
+            if (range.begin < quote->divergence && quote->divergence < range.end) {
+                quote->divergence = range.begin;
+            }
+        }
         quote->cached_prefix_tokens = static_cast<std::uint32_t>(match.path.size()) * kBlock;
         std::erase_if(match.candidates,
                       [](const pc::MatchCandidate& candidate) { return candidate.filling(); });
@@ -1113,6 +1119,17 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                     return hint.kind == pc::TapHintKind::GenerationOpener;
                 });
             }
+            // Capture an observed divergence only when re-reading to it costs
+            // more than a split. The tap planner also enforces exclusions,
+            // the request budget and separation from existing boundaries.
+            const auto split = pc::branch_frontier(quote.divergence, reuse,
+                                                    hybrid_->taps().min_gap_tokens);
+            if (split && split < n && !prompt.tap_hints.disposable && !pc::inside_exclusion(split, exclusions) &&
+                hybrid_cost_.prefill_seconds(reuse, split - reuse) >
+                    hybrid_cost_.chunk_seconds +
+                        hybrid_cost_.restore_seconds(hybrid_->host_layout().image_bytes)) {
+                hints.push_back({split, pc::TapHintKind::Structural});
+            }
             const std::array<std::uint32_t, 1> existing{reuse};
             // A branched read's prompt frontier is a tap position: its branches follow it, and its
             // explicit boundary is what the next read of the same state resumes from.
@@ -1379,7 +1396,8 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
             tap.endpoint   ? pc::SnapshotKind::Endpoint
             : tap.boundary ? pc::SnapshotKind::Boundary
                            : pc::SnapshotKind::Tap,
-            lane.lineage_hits);
+            lane.lineage_heat);
+        if (published.created) { lane.lineage_heat = {}; }
         if (!published.created) {
             (void)state_store->release(tap.image);
             ++counters.taps_skipped;
@@ -1417,7 +1435,7 @@ void ProgramImpl::hybrid_capture_tap(SequenceState& sequence, std::uint32_t fron
     hybrid_supersede_resume(lane, frontier, pc::Supersession::Resumed);
     hybrid_supersede_tap(lane, frontier);
     const std::optional<std::uint32_t> slot = hybrid_tap_slot(index.estimate_priority(
-        lane.last_capture, frontier, frontier % kBlock != 0, lane.lineage_hits));
+        lane.last_capture, frontier, frontier % kBlock != 0, lane.lineage_heat));
     if (!slot) {
         ++counters.taps_skipped;
         return;
@@ -1458,7 +1476,7 @@ std::optional<HybridPendingTap> ProgramImpl::hybrid_hold_reserve(SequenceState& 
     }
     pc::PrefixCacheIndex& index             = hybrid_->index();
     const std::optional<std::uint32_t> slot = index.acquire_device_slot(index.estimate_priority(
-        lane.deepest_snapshot, frontier, frontier % kBlock != 0, lane.lineage_hits));
+        lane.deepest_snapshot, frontier, frontier % kBlock != 0, lane.lineage_heat));
     if (!slot) { return std::nullopt; }
     const std::optional<StateImageHandle> image = state_store->reserve_destination();
     if (!image) {
@@ -1678,7 +1696,7 @@ std::optional<HybridPendingTap> ProgramImpl::hybrid_in_pass_reserve(SequenceStat
         return std::nullopt;
     }
     const std::optional<std::uint32_t> slot = hybrid_tap_slot(index.estimate_priority(
-        lane.last_capture, frontier, frontier % kBlock != 0, lane.lineage_hits));
+        lane.last_capture, frontier, frontier % kBlock != 0, lane.lineage_heat));
     if (!slot) { return std::nullopt; }
     const std::optional<StateImageHandle> image = state_store->reserve_destination();
     if (!image) {
@@ -1714,7 +1732,7 @@ void ProgramImpl::hybrid_supersede_resume(HybridLaneState& lane, std::uint32_t f
         !index.valid(lane.resume_snapshot)) {
         return;
     }
-    lane.lineage_hits    = index.supersede(lane.resume_snapshot, cause);
+    lane.lineage_heat    = index.supersede(lane.resume_snapshot, cause);
     lane.resume_snapshot = {};
 }
 
@@ -1724,7 +1742,8 @@ void ProgramImpl::hybrid_supersede_tap(HybridLaneState& lane, std::uint32_t fron
         !index.valid(lane.tap_snapshot)) {
         return;
     }
-    index.supersede(lane.tap_snapshot, pc::Supersession::NextTap);
+    const auto carried = index.supersede(lane.tap_snapshot, pc::Supersession::NextTap);
+    if (carried.weight) { lane.lineage_heat = carried; }
     if (index.snapshot(lane.tap_snapshot).superseded) { lane.superseded_tap = lane.tap_snapshot; }
     lane.tap_snapshot = {};
 }
@@ -1814,7 +1833,7 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                 hybrid_supersede_resume(lane_state, frontier, pc::Supersession::Endpoint);
                 const std::optional<std::uint32_t> slot = index.acquire_device_slot(
                     index.estimate_priority(lane_state.deepest_snapshot, frontier,
-                                            frontier % kBlock != 0, lane_state.lineage_hits));
+                                            frontier % kBlock != 0, lane_state.lineage_heat));
                 if (slot) {
                     const std::uint32_t tail = frontier % kBlock;
                     std::optional<std::uint32_t> tail_id;
@@ -1846,7 +1865,7 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                         anchor_blocks == 0 ? pc::NodeRef{} : lane_state.path[anchor_blocks - 1U];
                     const pc::PublishResult published =
                         index.publish_snapshot(anchor, frontier, tail_tokens, tail_id, *slot,
-                                               pc::SnapshotKind::Endpoint, lane_state.lineage_hits);
+                                               pc::SnapshotKind::Endpoint, lane_state.lineage_heat);
                     if (published.snapshot.valid()) {
                         lane_state.deepest_snapshot =
                             std::max(lane_state.deepest_snapshot, frontier);

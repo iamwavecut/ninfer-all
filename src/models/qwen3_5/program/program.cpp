@@ -338,6 +338,10 @@ Program::Program(std::unique_ptr<detail::ProgramImpl> impl) noexcept : impl_(std
 
 Program::~Program() noexcept = default;
 
+std::uint32_t Program::active_prefix_tokens(const PreparedPrompt& prompt) const {
+    return impl_->active_prefix_tokens(PreparedPromptAccess::view(prompt));
+}
+
 std::uint32_t Program::matched_prefix_tokens(const ContinuationHandle& owner,
                                              const PreparedPrompt& prompt) const {
     return impl_->matched_prefix_tokens(owner, PreparedPromptAccess::view(prompt));

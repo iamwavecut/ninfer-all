@@ -280,6 +280,22 @@ std::uint32_t shared_token_prefix(std::span<const TokenId> prompt, std::span<con
 
 } // namespace
 
+std::uint32_t ProgramImpl::active_prefix_tokens(const PreparedPromptData& prompt) const {
+    if (!prompt.identity.reusable || prompt.token_ids.empty()) { return 0; }
+    std::uint32_t best = 0;
+    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+        const auto slot = active_continuations[lane];
+        if (slot >= continuation_capacity || !requests[lane].publish_continuation ||
+            continuation_slots[slot].role != ContinuationSlotRole::Active) { continue; }
+        const auto& sequence = continuation_states[slot];
+        const auto n = shared_token_prefix(prompt.token_ids, sequence.ledger);
+        if (n > best && n < prompt.token_ids.size()) {
+            best = std::max(best, sequence.prefix_identity.common_frontier(prompt, n));
+        }
+    }
+    return best;
+}
+
 std::uint32_t ProgramImpl::matched_prefix_tokens(const ContinuationHandle& owner,
                                                  const PreparedPromptData& prompt) const {
     if (!valid_continuation(owner)) { return 0; }
@@ -287,11 +303,7 @@ std::uint32_t ProgramImpl::matched_prefix_tokens(const ContinuationHandle& owner
     const std::uint32_t tokens    = shared_token_prefix(prompt.token_ids, sequence.ledger);
     // Same tokens are not the same history when an earlier turn re-rendered (a stripped
     // reasoning block, media at another place): the identity chain has to agree as well.
-    if (tokens == 0 || !qwen3_5::detail::prefix_matches(prompt, sequence.ledger,
-                                                        sequence.prefix_identity, tokens)) {
-        return 0;
-    }
-    return tokens;
+    return sequence.prefix_identity.common_frontier(prompt, tokens);
 }
 
 std::uint32_t ProgramImpl::matched_prefix_tokens(const SharedPrefixHandle& owner,
@@ -300,12 +312,7 @@ std::uint32_t ProgramImpl::matched_prefix_tokens(const SharedPrefixHandle& owner
     const SharedPrefixState& shared = shared_prefix_states[ContractAccess::index(owner)];
     if (!shared.identity || shared.identity->prefix_identity() == nullptr) { return 0; }
     const std::uint32_t tokens = shared_token_prefix(prompt.token_ids, shared.identity->ledger());
-    if (tokens == 0 || !qwen3_5::detail::prefix_matches(prompt, shared.identity->ledger(),
-                                                        *shared.identity->prefix_identity(),
-                                                        tokens)) {
-        return 0;
-    }
-    return tokens;
+    return shared.identity->prefix_identity()->common_frontier(prompt, tokens);
 }
 
 RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,

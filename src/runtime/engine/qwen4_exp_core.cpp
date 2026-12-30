@@ -2044,43 +2044,35 @@ struct Qwen4ExpCore::Impl {
 
     // Where the prompt departs from what a sequence read (`held`, with `held_media`): their
     // common prefix below the prompt's last token, cut back to the start of a media unit it would
-    // split; 0 when the media units before it differ.
+    // split; stop before the first differing media unit.
     static std::uint32_t departure(const std::vector<TokenId>& held,
                                    const std::vector<MediaMark>& held_media,
                                    const Request& prompt) {
-        const auto& tokens = prompt.prompt_tokens;
-        if (held.empty() || tokens.empty()) { return 0; }
-        const std::size_t most = std::min(held.size(), tokens.size() - 1);
-        std::size_t at = std::size_t(
-            std::mismatch(held.begin(), held.begin() + std::ptrdiff_t(most), tokens.begin()).first -
-            held.begin());
-        for (const MediaMark& mark : held_media) {
-            if (mark.begin < at && at < mark.begin + mark.count) { at = mark.begin; }
-        }
-        std::size_t a = 0, b = 0;
-        while (a < held_media.size() && held_media[a].begin < at) { ++a; }
-        while (b < prompt.media.size() && prompt.media[b].begin < at) { ++b; }
-        if (a != b || !std::equal(held_media.begin(), held_media.begin() + std::ptrdiff_t(a),
-                                  prompt.media.begin())) {
-            return 0;
-        }
-        return static_cast<std::uint32_t>(at);
+        return Store::common_prefix(held, held_media, prompt.prompt_tokens, prompt.media,
+                                    prompt.branches != nullptr);
     }
 
     // Where the prompt departs furthest into what any sequence or stored image read (departure).
     [[nodiscard]] std::uint32_t furthest_departure(const Request& r) const {
         std::uint32_t most = 0;
-        for (const Slot& held : slots) {
-            if (held.request && !held.request->reusable) { continue; }
+        const bool drafting = drafts_for(r);
+        for (std::uint32_t s = 0; s < slots.size(); ++s) {
+            const Slot& held = slots[s];
+            if ((held.request && !held.request->reusable) ||
+                instance.executor->lora_key(s) != r.lora_key ||
+                instance.executor->loop_cd_off(s) != r.loop_cd_off ||
+                (drafting && !instance.executor->can_draft(s))) { continue; }
             most = std::max(most, departure(held.fed, held.media, r));
         }
         for (const auto& image : store.images()) {
+            if (image.header.lora != r.lora_key || image.header.loop_cd_off != r.loop_cd_off ||
+                (drafting && !image.header.drafter_follows)) { continue; }
             most = std::max(most, departure(image.tokens, image.media, r));
         }
         return most;
     }
 
-    // The state before r.departs (on MessageCheckpoint's grain), kept for the next request of the
+    // The state before r.departs, kept for the next request of the
     // conversation, which likely keeps the prefix up to there and departs after it, where no
     // checkpoint would serve it: placed where the prompt resumes before that departure.
     void place_departure(Request& r, std::uint32_t from) const {
@@ -2088,18 +2080,9 @@ struct Qwen4ExpCore::Impl {
             r.shared_at.erase(std::find(r.shared_at.begin(), r.shared_at.end(), r.departure_at));
             r.departure_at = 0;
         }
-        const auto grain = stable_chunk ? stable_chunk : MessageCheckpoint::kGrain;
-        std::uint32_t at = r.departs / grain * grain;
-        for (const MediaMark& mark : r.media) {
-            if (at > mark.begin && at < mark.begin + mark.count) { at = mark.begin; }
-        }
-        if (at <= from || at < kMinStoredTokens || at >= r.anchor_at) { return; }
-        for (const std::uint32_t other : r.shared_at) {
-            if (other + MessageCheckpoint::kSeparation > at &&
-                at + MessageCheckpoint::kSeparation > other) {
-                return;
-            }
-        }
+        const auto at = store.departure_point(r.departs, from, r.anchor_at, kMinStoredTokens,
+                                               stable_chunk, r.media, r.shared_at);
+        if (!at) { return; }
         r.departure_at = at;
         r.shared_at.insert(std::upper_bound(r.shared_at.begin(), r.shared_at.end(), at), at);
     }
@@ -2108,18 +2091,20 @@ struct Qwen4ExpCore::Impl {
     // an agent's tools and repository instructions). Neither may have fed a token yet.
     // With a fixed grid the last complete chunk before the fork is safe for both readers.
     void share_prompt(Request& r) {
-        if (!reuse_prefixes || !r.reusable || r.branches || !store.enabled() ||
-            !r.media.empty() || !instance.executor->options().image_blocks) { return; }
+        if (!reuse_prefixes || !r.reusable || !store.enabled() ||
+            !instance.executor->options().image_blocks) { return; }
         for (auto& slot : slots) {
             if (!slot.request || slot.request.get() == &r) { continue; }
             auto& peer = *slot.request;
-            if (peer.decoding || !peer.reusable || peer.branches || !peer.media.empty() ||
+            if (peer.decoding || !peer.reusable ||
                 peer.lora_key != r.lora_key || peer.loop_cd_off != r.loop_cd_off ||
                 drafts_for(peer) != drafts_for(r)) {
                 continue;
             }
             const auto fork = departure(peer.prompt_tokens, peer.media, r);
-            const auto at   = stable_chunk ? fork / stable_chunk * stable_chunk : fork;
+            const auto at = store.departure_point(fork, std::max(r.prefilled, peer.prefilled),
+                                                   std::min(r.anchor_at, peer.anchor_at),
+                                                   kMinStoredTokens, stable_chunk, r.media, {});
             if (at < kMinStoredTokens || at >= r.anchor_at || at >= peer.anchor_at ||
                 at <= std::max(r.prefilled, peer.prefilled)) { continue; }
             const auto nearby = [at](const Request& q) {

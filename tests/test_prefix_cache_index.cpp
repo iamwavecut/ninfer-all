@@ -897,12 +897,70 @@ void test_unshared_boundary() {
     index.check_invariants();
 }
 
-// Hits count only while they are recent (§9.3): once a third of the block capacity (Device pages
-// plus Host slabs) has been published since a snapshot's last hit, half of them count, and after
-// two thirds GDSF values it as never hit. A document asked about nine times and then left must not
-// outrank the conversations that follow it for good (issue #222), while one still being asked
-// about keeps its rank even when a round of conversations that missed passes one window between
-// two of its questions (issue #248).
+// A short pause retains evidence. Sustained turnover must eventually displace
+// both a one-time burst (#222) and a periodically reused document (#248).
+void test_divergence() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(64, 6), backend);
+    const auto tokens = make_tokens(6 * 64, 91);
+    const auto path = insert_sequence(index, backend, tokens);
+    for (std::uint32_t cut = 64; cut < tokens.size(); ++cut) {
+        auto edited = tokens;
+        ++edited[cut];
+        const auto result = index.match(edited, block_lookup_hashes(edited, {}), {}, edited.size());
+        require(result.divergence == cut && result.path.size() == cut / 64 &&
+                    result.candidates.empty(),
+                "a partial block predicts the cut but cannot restore a running state");
+    }
+    index.release_path(path);
+    index.check_invariants();
+
+    std::vector<std::uint64_t> extras(tokens.size() / kBlockTokens, 17);
+    const auto hashes = block_lookup_hashes(tokens, extras);
+    std::vector<NodeRef> tagged;
+    NodeRef parent;
+    for (std::size_t i = 0; i < hashes.size(); ++i) {
+        parent = index.insert_block(parent, hashes[i], std::span(tokens).subspan(i * 64, 64),
+                                    extras[i], backend.allocate()).node;
+        tagged.push_back(parent);
+    }
+    auto edit = tokens;
+    ++edit[199];
+    require(index.match(edit, block_lookup_hashes(edit, extras), extras, edit.size()).divergence == 199,
+            "an adapter must allow a cut inside a block of the same identity");
+    std::fill(extras.begin(), extras.end(), 23);
+    require(!index.match(edit, block_lookup_hashes(edit, extras), extras, edit.size()).divergence,
+            "other adapter keys must not contribute a match");
+    index.release_path(tagged);
+    index.check_invariants();
+
+    auto source = publish_at(index, backend, path, tokens, 128, SnapshotKind::Tap);
+    index.note_hit(source);
+    const auto carried = index.supersede(source, Supersession::Resumed);
+    require(!index.snapshot(source).hits, "a transferred hit must not stay on the ancestor");
+    auto pressure = insert_sequence(index, backend, make_tokens(64 * 64, 92));
+    const auto slot = index.acquire_device_slot();
+    require(slot.has_value(), "no slot for the aged successor");
+    auto successor = index.publish_snapshot(path[3], 256, {}, std::nullopt, *slot,
+                                             SnapshotKind::Tap, carried);
+    require(!index.snapshot(successor.snapshot).hits, "a delayed write must not revive stale credit");
+    index.release_path(pressure);
+
+    ReuseHeat old, fresh;
+    for (int i = 0; i < 16; ++i) { old.restored(0, 8); }
+    require(old.at(4, 8) == 8 && old.at(8, 8) == 4 && old.at(0, 8) == 16,
+            "a probe must neither consume nor warm a hit");
+    fresh.restored(16, 8);
+    fresh.restored(17, 8);
+    require(fresh.hits(17, 8) > old.hits(17, 8) && !old.hits(UINT64_MAX, 8),
+            "old demand must yield to the new working set");
+    require(branch_frontier(1027, 0, 64) == 1027 &&
+                branch_frontier(1027, 0, 64, 256) == 1024 &&
+                !branch_frontier(1027, 1024, 64) &&
+                !branch_frontier(1027, UINT32_MAX, 64),
+            "fixed-shape and exact frontiers must both advance beyond the ancestor");
+}
+
 void test_hits_expire() {
     enum class Age { Recent, OneWindow, TwoWindows };
     // Plain: a conversation's own snapshot hit right after its publication. Burst: a branch point
@@ -942,29 +1000,23 @@ void test_hits_expire() {
                 publish_at(index, backend, chat_path, chat, 64 * 4, SnapshotKind::Endpoint);
             backup_snapshot(index, document);
             backup_snapshot(index, conversation);
-            // A periodic snapshot keeps half its hits for a second window, a branch point or not;
-            // one hit in a burst keeps none past the first, so it does not hold the cache longer
-            // than the hits that earned it.
-            const std::uint32_t half = paused ? 4U : 0U;
             if (age != Age::Recent) {
-                // The document's hits, counted at clock 56, count fully until 141 (56 + 85) and a
-                // periodic snapshot's half until 226. The conversation brings the clock to 64;
-                // 72 blocks bring it to 136, 157 to 221; the next snapshot adds 8.
-                const std::uint32_t blocks = age == Age::OneWindow ? 72U : 157U;
+                // Nine hits at block 56. Clock 136 leaves 2.44 hits, clock
+                // 239 leaves 0.46. Only whole hits enter the density ranking.
+                const std::uint32_t blocks = age == Age::OneWindow ? 72U : 175U;
                 const auto other           = make_tokens(64 * blocks, 82);
                 const auto other_path      = insert_sequence(index, backend, other);
-                require(index.snapshot(document).hits == (age == Age::OneWindow ? 9U : half),
-                        "the window has not passed yet, or a periodic snapshot's half counts");
+                require(index.snapshot(document).hits == (age == Age::OneWindow ? 2U : 0U),
+                        "the burst must decay even for a periodic branch");
                 index.release_path(other_path);
             }
             const auto next      = make_tokens(64 * 4, 83);
             const auto next_path = insert_sequence(index, backend, next);
             const SnapshotRef fresh =
                 publish_at(index, backend, next_path, next, 64 * 4, SnapshotKind::Endpoint);
-            const std::uint32_t counted = age == Age::Recent ? 9U : age == Age::OneWindow ? half : 0U;
+            const std::uint32_t counted = age == Age::Recent ? 7U : age == Age::OneWindow ? 2U : 0U;
             require(index.snapshot(document).hits == counted,
-                    "all hits count within one window, a periodic snapshot's half within two, "
-                    "none after");
+                    "restore weights follow the published block clock");
             backup_snapshot(index, fresh);
             // Equal C / Z: the counted hits decide while there are any, and recency once they expired.
             const bool kept = counted > 0;
@@ -1000,8 +1052,8 @@ void test_lineage_hits() {
     SnapshotRef resume = publish_at(index, backend, path, tokens, 64 * 2, SnapshotKind::Tap);
     for (std::uint32_t turn = 1; turn <= 3; ++turn) {
         index.note_hit(resume);
-        const std::uint32_t carried = index.supersede(resume, Supersession::Resumed);
-        require(carried == turn, "a superseded snapshot passes on the hits it counted");
+        const auto carried = index.supersede(resume, Supersession::Resumed);
+        require(std::uint32_t(carried.weight + 0.5) == turn, "a superseded snapshot passes on the hits it counted");
         require(index.estimate_priority(64 * 2 * turn, 64 * 2 * (turn + 1), false, carried) >
                     index.estimate_priority(64 * 2 * turn, 64 * 2 * (turn + 1), false),
                 "a lineage's hits raise the claim of its next snapshot");
@@ -1017,15 +1069,15 @@ void test_lineage_hits() {
     index.note_hit(resume);
     const SnapshotRef endpoint =
         publish_at(index, backend, path, tokens, 64 * 9 + 7, SnapshotKind::Endpoint);
-    require(index.supersede(resume, Supersession::Endpoint) == 0 &&
+    require(index.supersede(resume, Supersession::Endpoint).weight == 0 &&
                 !index.snapshot(resume).superseded,
             "an endpoint must not supersede the tap a re-rendering client resumes from");
     // An echoing client resumes from the endpoint, and its next endpoint moves past it.
     index.note_hit(endpoint);
-    require(index.supersede(endpoint, Supersession::Endpoint) == 1 &&
+    require(index.supersede(endpoint, Supersession::Endpoint).weight == 1 &&
                 index.snapshot(endpoint).superseded,
             "an endpoint must supersede the endpoint its lineage resumed from");
-    require(index.supersede(endpoint, Supersession::Endpoint) == 0,
+    require(index.supersede(endpoint, Supersession::Endpoint).weight == 0,
             "a superseded snapshot passes on nothing again");
     index.release_path(path);
     index.check_invariants();
@@ -1949,6 +2001,7 @@ int main() {
         test_endpoint_tails();
         test_shared_endpoint();
         test_unshared_boundary();
+        test_divergence();
         test_hits_expire();
         test_lineage_hits();
         test_host_only_reattach();

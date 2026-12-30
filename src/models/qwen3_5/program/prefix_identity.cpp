@@ -256,6 +256,52 @@ void ResidentPrefixIdentity::truncate(std::size_t tokens) {
                                        rewrite_execution_frontiers_.end());
 }
 
+std::uint32_t ResidentPrefixIdentity::common_frontier(const PreparedPromptData& prompt,
+                                                        std::uint32_t matched) const {
+    const auto n = prompt.token_ids.size();
+    if (!matched || matched > n || prompt.lora_key != lora_key_ ||
+        prompt.token_types.size() != n || prompt.positions.size() != 3 * n) { return 0; }
+    auto at = std::min<std::size_t>(matched, size());
+    const auto compare = [&](auto first, auto resident) {
+        const auto end = std::mismatch(first, first + at, resident).first;
+        at = static_cast<std::size_t>(end - first);
+    };
+    compare(prompt.token_types.begin(), token_types_.begin());
+    for (std::size_t axis = 0; axis < positions_.size(); ++axis) {
+        compare(prompt.positions.begin() + axis * n, positions_[axis].begin());
+    }
+    const auto& cuts = prompt.identity.rewrite_execution_frontiers;
+    const auto& saved = rewrite_execution_frontiers_;
+    const auto mismatch = std::mismatch(cuts.begin(), cuts.end(), saved.begin(), saved.end());
+    const auto stop_before = [&](std::uint32_t frontier) {
+        if (frontier <= at) { at = frontier ? frontier - 1U : 0U; }
+    };
+    if (mismatch.first != cuts.end()) { stop_before(*mismatch.first); }
+    if (mismatch.second != saved.end()) { stop_before(*mismatch.second); }
+
+    const auto& media = prompt.vision_items;
+    for (std::size_t i = 0; i < media.size() || i < vision_items_.size(); ++i) {
+        const auto first = [at, i](const auto& items) -> std::size_t {
+            if (i == items.size()) { return at; }
+            return items[i].token_spans.empty() ? 0 : items[i].token_spans.front().begin;
+        };
+        const auto begin = std::min(first(media), first(vision_items_));
+        if (begin >= at) { break; }
+        if (!begin && ((i < media.size() && media[i].token_spans.empty()) ||
+                       (i < vision_items_.size() && vision_items_[i].token_spans.empty()))) { return 0; }
+        if (i >= media.size() || i >= vision_items_.size() || !same_item(media[i], vision_items_[i])) {
+            at = begin;
+            break;
+        }
+        const auto& last = media[i].token_spans.back();
+        if (last.begin >= at || last.count > at - last.begin) {
+            at = begin;
+            break;
+        }
+    }
+    return static_cast<std::uint32_t>(at);
+}
+
 bool ResidentPrefixIdentity::matches(const PreparedPromptData& prompt, std::size_t count) const {
     const std::size_t prompt_tokens = prompt.token_ids.size();
     if (count > prompt_tokens || count > size() || prompt.token_types.size() != prompt_tokens ||
