@@ -185,6 +185,12 @@ struct Profile {
     Strings order;
     using Entries = std::vector<std::pair<string, string>>;
     Entries entries(const Catalog&) const;
+
+    struct Vision {
+        string enabledBy, cpuBy;
+    };
+
+    Vision vision() const;
     Profile absolute(const Catalog&) const;
     Configuration resolve(const Catalog&, bool preview = false) const;
     bool operator==(const Profile&) const = default;

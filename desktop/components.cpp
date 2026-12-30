@@ -56,7 +56,7 @@ void App::addComponent(int kind, const string& file) {
             if (!key.empty() && catalog.companions.at("links").at(key).at("spec") != mode) continue;
             if (!modelInfo().accepts("spec", mode)) continue;
             if (mode == "dmtp" && (draftSettings().contains("loop-adapter") ||
-                                   get(draftSettings(), "vision") == "on"))
+                                   !draftLaunch().vision().enabledBy.empty()))
                 continue;
             modes.push_back(mode);
             auto next = state.draft;

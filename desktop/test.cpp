@@ -1266,8 +1266,10 @@ void exerciseModelLimits(const fs::path& dir) {
     auto gemma = model("Gemma4");
     require(gemma.accepts("vision", "on") && gemma.accepts("vision-residency", "cpu"),
             "Missing Gemma vision");
-    profile.values["spec"] = "mtp";
-    auto missing           = gemma.issues(profile);
+    profile.values["vision-cpu"] = "on";
+    probe.check(profile.resolve(catalog).effective);
+    profile.values = {{"spec", "mtp"}};
+    auto missing   = gemma.issues(profile);
     require(missing.size() == 1 && missing[0].key == "draft-tokens", "Missing width not reported");
     profile.values = {{"spec", "mtp"}, {"draft-tokens", "7"}};
     probe.check(profile);
@@ -1300,7 +1302,26 @@ void exerciseModelLimits(const fs::path& dir) {
     refuses("draft-tokens", "6");
     refuses("kv-dtype", "int8");
     refuses("vision", "on");
+    refuses("vision-cpu", "on");
     model("hy4-vision");
+    refuses("vision-cpu", "on");
+    {
+        Profile switches;
+        switches.model  = profile.model;
+        switches.values = {{"vision-cpu", "on"}, {"vision-residency", "overlay"}};
+        probe.check(switches.resolve(catalog).effective);
+        switches.order = {"vision-residency", "vision-cpu"};
+        auto reversed  = switches.resolve(catalog).effective;
+        rejects([&] { probe.check(reversed); });
+        switches.values = {{"vision", "on"}, {"vision-offload", "on"}, {"vision-residency", "cpu"}};
+        switches.order  = {"vision-residency"};
+        probe.check(switches.resolve(catalog).effective);
+        switches.order.clear();
+        rejects([&] { probe.check(switches); });
+        switches.values = {{"vision", "on"}, {"vision-cpu", "off"}, {"vision-residency", "cpu"}};
+        switches.order  = {"vision-residency", "vision-cpu"};
+        probe.check(switches.resolve(catalog).effective);
+    }
     profile.values = {{"vision", "on"}};
     probe.check(profile);
     for (auto mode : {"resident", "overlay", "auto"}) {
@@ -1335,6 +1356,26 @@ void exerciseModelLimits(const fs::path& dir) {
     refuses("draft-model", file("wrong"));
     refuses("embedding-residency", "host");
     refuses("draft-model", file("draft-40"));
+    {
+        auto pair                       = profile;
+        pair.values["draft-tokens"]     = "3";
+        pair.values["vision-cpu"]       = "on";
+        pair.values["vision-residency"] = "resident";
+        rejects([&] { pair.argv(catalog); });
+        pair.values["vision"] = "off";
+        pair.order            = {"vision-cpu", "vision"};
+        probe.check(pair.resolve(catalog).effective);
+
+        // A configuration file can enable Vision independently of the direct draft settings.
+        atomic_write(dir / "vision.ini", "vision-cpu = true\nvision-residency = resident\n");
+        auto layered                   = profile;
+        layered.values["draft-tokens"] = "3";
+        layered.values["config"]       = utf8(dir / "vision.ini");
+        auto combined                  = layered.resolve(catalog).effective;
+        rejects([&] { probe.check(combined); });
+        layered.values["vision-residency"] = "auto";
+        probe.check(layered.resolve(catalog).effective);
+    }
 
     for (auto file : {"draft-40", "pair", "table", "loop"}) {
         auto wrong    = model(file);
@@ -2523,6 +2564,26 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         require(combined.values == expanded.values &&
                     combined.model == utf8(folder / path("Модель 7.ninfer")),
                 "Portable flattened profile");
+        auto repeated = folder / "vision.ini";
+        Profile fromFile, importedVision;
+        fromFile.values["config"] = utf8(repeated);
+        atomic_write(repeated, "model = base.ninfer\nvision-cpu = true\nvision-cpu = false\n");
+        importedVision.import(catalog, repeated);
+        auto enabled = fromFile.resolve(catalog, true);
+        require(importedVision.argv(catalog) ==
+                        Strings{"base.ninfer", "--vision", "--no-vision-cpu"} &&
+                    enabled.effective.values == importedVision.values &&
+                    enabled.inherited == importedVision.values &&
+                    enabled.sources.at("vision") == utf8(repeated) &&
+                    enabled.inheritedSources.at("vision") == utf8(repeated),
+                "Turning off CPU placement lost implicit Vision or its source");
+        atomic_write(
+            repeated,
+            "model = base.ninfer\nvision-cpu = true\nvision = false\nvision-cpu = false\n");
+        importedVision.import(catalog, repeated);
+        require(importedVision.vision().enabledBy.empty() &&
+                    fromFile.resolve(catalog).effective.vision().enabledBy.empty(),
+                "Repeated CPU switch overrode an explicit Vision disable");
         atomic_write(folder / "mixed.ini",
                      "model = base.ninfer\nlora-scaled = first.gguf:1\nlora = second.gguf\n"
                      "lora-scaled = third.gguf:0.6\nmodel-id = \"  name  \"\n");
