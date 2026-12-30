@@ -2107,7 +2107,7 @@ struct Qwen4ExpCore::Impl {
             }
             const auto fork = departure(peer.prompt_tokens, peer.media, r);
             store.plan_peer(r, peer, fork, kMinStoredTokens, stable_chunk,
-                            [this](auto at, auto from) { return store.pays(at, from); });
+                            [this](auto at, auto from) { return store.pays(at, from, true); });
         }
     }
 

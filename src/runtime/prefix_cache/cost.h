@@ -55,9 +55,13 @@ public:
     }
 
     [[nodiscard]] bool pays(std::uint32_t at, std::uint32_t from,
-                            std::uint64_t bytes) const noexcept {
+                            std::uint64_t bytes, std::uint64_t already_saved = 0,
+                            std::uint64_t already_read = 0) const noexcept {
         if (at <= from) { return false; }
-        return double(at - from) * per_token_ > double(bytes) / read_ + double(bytes) / write_;
+        const auto write_bytes = bytes - std::min(bytes, already_saved);
+        const auto read_bytes = bytes - std::min(bytes, already_read);
+        return double(at - from) * per_token_ >
+               double(read_bytes) / read_ + double(write_bytes) / write_;
     }
 
 private:

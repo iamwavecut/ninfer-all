@@ -523,10 +523,18 @@ public:
         }
     }
 
-    [[nodiscard]] bool pays(std::uint32_t at, std::uint32_t from) const {
+    [[nodiscard]] bool pays(std::uint32_t at, std::uint32_t from,
+                            bool common_checkpoint = false) const {
         if (!enabled() || at <= from) { return false; }
         const auto bytes = image_bytes_(at);
         if (page_rounded(bytes) > host_budget_) { return false; }
+        // A live sibling already needs the common checkpoint. A later one replaces its
+        // read and writes only the private state and pages beyond the shared prefix.
+        // For a speculative cut, from alone does not guarantee a retained ancestor.
+        if (common_checkpoint && from) {
+            const auto stable = std::min(stable_pages(from), stable_pages(at)) * kPageBytes;
+            return cost_.pays(at, from, bytes, stable, image_bytes_(from));
+        }
         return cost_.pays(at, from, bytes);
     }
 

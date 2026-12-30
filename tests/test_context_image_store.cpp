@@ -164,6 +164,9 @@ void check_image_cost() {
     price.set_transfer_rates({.h2d = 24, .d2h = 4, .spread = 0.1});
     check(!price.pays(110, 0, bytes) && price.pays(180, 0, bytes),
           "a slower save raises the break-even point");
+    check(price.pays(110, 20, bytes, 60000000, 100000000) &&
+              !price.pays(110, 20, bytes, 0, 100000000),
+          "a waiting reader replaces a shorter restore but still pays for private state");
     price.set_transfer_rates({.h2d = 48, .d2h = 48, .spread = 0.5});
     price.observe_prefill(0, 100);
     price.observe_prefill(4096, 0);

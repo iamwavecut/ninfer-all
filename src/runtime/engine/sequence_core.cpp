@@ -1142,7 +1142,7 @@ struct SequenceCore<Instance>::Impl {
                 continue;
             }
             store.plan_peer(r, peer, at, kMinStoredTokens, 0,
-                            [this](auto cut, auto from) { return store.pays(cut, from); });
+                            [this](auto cut, auto from) { return store.pays(cut, from, true); });
         }
     }
 
