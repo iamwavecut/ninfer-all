@@ -2070,8 +2070,51 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     auto port = reserved.bind_to_any_port("127.0.0.1");
     require(port > 0, "Cannot reserve port");
     p.values["port"] = std::to_string(port);
-    rejects([&] { Server{}.start(dir, catalog, p, "Local 1"); });
+    auto expectListenError = [&](const Profile& draft, ListenError::Code code, string key,
+                                 string number = {}) {
+        Server probe;
+        try {
+            probe.start(dir, catalog, draft, "Unavailable listener");
+        } catch (const ListenError& error) {
+            require(!probe.active() && error.code == code && error.key == key &&
+                        error.port == number,
+                    "Incorrect listener failure: " + string(error.what()));
+            return;
+        }
+        throw std::runtime_error("Server started with invalid listener settings");
+    };
+    expectListenError(p, ListenError::Busy, "port", std::to_string(port));
+    auto invalid                 = p;
+    invalid.values["stats-port"] = "0" + std::to_string(port);
+    expectListenError(invalid, ListenError::SamePort, "stats-port");
+    invalid = p;
+    for (auto host : {"http://127.0.0.1", "*", "[::1]"}) {
+        invalid.values["host"] = host;
+        expectListenError(invalid, ListenError::InvalidHost, "host");
+    }
+    auto config    = dir / "listeners.ini";
+    auto inherited = p;
+    inherited.values.erase("port");
+    inherited.values["config"] = utf8(config);
+    atomic_write(config, "port = " + std::to_string(port) + "\nstats-port = 0\n");
+    expectListenError(inherited, ListenError::Busy, "port", std::to_string(port));
+    atomic_write(config, "port = 9000\nstats-port = 9000\n");
+    expectListenError(inherited, ListenError::SamePort, "stats-port");
+    inherited.values["stats-port"] = "0";
+    require(listenPort(inherited.resolve(catalog).effective.values) == 9000,
+            "An explicit metrics override did not resolve the file conflict");
     reserved.stop();
+#ifdef __linux__
+    // Only the wildcard overlaps this address. A client loopback check would miss it.
+    httplib::Server secondAddress;
+    int external = secondAddress.bind_to_any_port("127.0.0.2");
+    require(external > 0, "Cannot reserve second loopback address");
+    auto wildcard           = p;
+    wildcard.values["host"] = "0.0.0.0";
+    wildcard.values["port"] = std::to_string(external);
+    expectListenError(wildcard, ListenError::Busy, "port", std::to_string(external));
+    secondAddress.stop();
+#endif
     {
         Server probe;
         auto pending = p.saved();
@@ -2121,7 +2164,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         require(statsPort > 0 && statsPort != port, "Cannot reserve stats port");
         auto separate                 = p;
         separate.values["stats-port"] = std::to_string(statsPort);
-        rejects([&] { Server{}.start(dir, catalog, separate, "Busy statistics port"); });
+        expectListenError(separate, ListenError::Busy, "stats-port", std::to_string(statsPort));
         reserve.stop();
         // Another process binds one of the two ports after preflight. It must not
         // receive a request, even if the child serves valid health on the other one.
@@ -2564,6 +2607,55 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 return std::any_of(app.targets.begin(), app.targets.end(),
                                    [&](auto& t) { return t.id == id; });
             };
+            {
+                auto initial  = app.state;
+                auto instance = app.server.instance();
+                auto pid      = app.server.pid();
+                httplib::Server occupied;
+                int busy = occupied.bind_to_any_port("127.0.0.1");
+                require(busy > 0, "Cannot reserve port for restart");
+                app.state.draft.values["stats-port"] = std::to_string(busy);
+                app.state.language                   = "ru";
+                app.state.theme                      = "dark";
+                app.theme();
+                app.nav(0);
+                app.render(1280, 864);
+                click("Нужен перезапуск");
+                require(app.editKey == "stats-port" && app.field.text() == std::to_string(busy) &&
+                            visible("Порт уже занят") && visible("--stats-port"),
+                        "Busy metrics port did not open the correct editor");
+                shot("metrics-busy");
+                key(SDLK_RETURN);
+                require(app.editKey == "stats-port", "Accepted the rejected port without an edit");
+                app.field.reset("0" + std::to_string(port));
+                key(SDLK_RETURN);
+                require(app.editKey == "stats-port" && visible("разные порты"),
+                        "Accepted the API port as a metrics port");
+                shot("port-conflict");
+                app.field.reset("0");
+                key(SDLK_RETURN);
+                require(app.modal.empty() && app.state.draft.values.at("stats-port") == "0" &&
+                            app.server.pid() == pid && app.server.instance() == instance &&
+                            Json::parse(request(endpoint(p.values) + "/health")).at("status") ==
+                                "ok",
+                        "Editing a busy port interrupted the original server");
+                app.server.checkListeners(app.state.draft.values);
+#ifdef __linux__
+                auto changed    = app.state.draft.values;
+                changed["host"] = "0.0.0.0";
+                app.server.checkListeners(changed);
+                httplib::Server neighbor;
+                require(neighbor.bind_to_port("127.0.0.2", port),
+                        "Cannot reserve adjacent listener");
+                rejects([&] { app.server.checkListeners(changed); });
+                changed["host"] = "127.0.0.2";
+                rejects([&] { app.server.checkListeners(changed); });
+                neighbor.stop();
+#endif
+                occupied.stop();
+                app.state = std::move(initial);
+                app.theme();
+            }
             {
                 auto before         = app.state;
                 const auto instance = app.server.instance();
@@ -3117,6 +3209,40 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             if (!archive.empty()) exerciseUpdates(app, archive, shot);
             app.server.stop();
             if (archive.empty()) {
+                auto before = app.state;
+                httplib::Server busy;
+                int number = busy.bind_to_any_port("127.0.0.1");
+                require(number > 0, "Cannot reserve port for start");
+                app.state.draft = p;
+                app.state.draft.values.erase("port");
+                auto file = dir / "occupied.ini";
+                atomic_write(file, "port = " + std::to_string(number) + "\n");
+                app.state.draft.values["config"] = utf8(file);
+                app.state.theme                  = "light";
+                app.nav(0);
+                for (string lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
+                    app.state.language = lang;
+                    app.theme();
+                    app.render(1280, 864);
+                    click("start-server");
+                    auto warning = app.listenMessage(ListenError::Busy);
+                    require(app.editKey == "port" && app.field.text() == std::to_string(number) &&
+                                !warning.empty() &&
+                                visible(wrapText(warning, 150, 13, false).front()) &&
+                                !visible("test-only") && !app.server.active(),
+                            "Missing localized start error for " + lang);
+                    if (lang == "ru" || lang == "ja") shot("port-busy-" + lang);
+                    key(SDLK_ESCAPE);
+                }
+                app.editor("host");
+                app.field.reset("https://localhost:9000");
+                app.render(1280, 864);
+                key(SDLK_RETURN);
+                require(app.editKey == "host", "Accepted a URL as a host name");
+                key(SDLK_ESCAPE);
+                busy.stop();
+                app.state = std::move(before);
+                app.theme();
                 app.state.draft.values = {{"host", "::"}, {"port", "9321"}, {"stats-port", "9100"}};
                 app.nav(4);
                 app.render(1280, 864);

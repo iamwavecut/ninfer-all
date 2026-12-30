@@ -4,6 +4,7 @@
 #include <functional>
 #include <map>
 #include <vector>
+#include <utility>
 #include <string>
 #include <optional>
 #include <stdexcept>
@@ -173,6 +174,21 @@ struct State {
 string routeUrl(const string& pattern, const string& id);
 string routeBlock(const Args&, const string& condition);
 string routePath(string path, bool doublePrefix);
+
+struct ListenError : std::runtime_error {
+    // Bind errors 21..23 match Fault in cpu/src/files.rs.
+    enum Code { Busy = 21, Denied, Unavailable, Bind, InvalidHost, SamePort };
+
+    Code code;
+    string key, port;
+
+    ListenError(Code code, string key, string port = {})
+        : std::runtime_error("Cannot listen on --" + key + (port.empty() ? "" : " " + port)),
+          code(code), key(std::move(key)), port(std::move(port)) {}
+};
+
+int listenPort(const Args&, bool stats = false);
+bool conflictingPorts(const Args&);
 string listener(const Args&, bool stats = false);
 string endpoint(const Args&, bool stats = false);
 fs::path executable(const fs::path&);

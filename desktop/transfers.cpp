@@ -112,7 +112,29 @@ string App::amount(uint64_t bytes) const {
                                : " GiB");
 }
 
+string App::listenMessage(ListenError::Code code) const {
+    switch (code) {
+    case ListenError::Busy:
+        return t("Порт уже занят. Выберите другой номер или освободите порт и повторите запуск.");
+    case ListenError::Denied:
+        return t("Система запретила использовать этот порт. Выберите другой номер.");
+    case ListenError::Unavailable:
+        return t("Адрес недоступен на этом компьютере. Для локального запуска укажите 127.0.0.1.");
+    case ListenError::InvalidHost:
+        return t("Укажите IP-адрес или имя компьютера без протокола и порта.");
+    case ListenError::SamePort:
+        return t("Для API и метрик нужны разные порты. Укажите 0 в поле порта метрик, чтобы "
+                 "отключить отдельный порт.");
+    case ListenError::Bind:
+        return t("Не удалось открыть порт. Проверьте адрес сервера и номер порта.");
+    }
+    return {};
+}
+
 string App::failureText(const std::exception& error) const {
+    if (auto* issue = dynamic_cast<const ListenError*>(&error))
+        return "--" + issue->key + (issue->port.empty() ? "" : " " + issue->port) + "\n" +
+               listenMessage(issue->code);
     if (auto* conflict = dynamic_cast<const ModelConflict*>(&error))
         return "--" + conflict->issue.key + "\n" + issueText(conflict->issue);
     const auto* cause = dynamic_cast<const TransferError*>(&error);

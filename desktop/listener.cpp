@@ -25,23 +25,35 @@ struct Sockets {
     int api, stats;
     MonitorTargets result;
     bool ambiguous = false;
+    bool checkOverlap = false, overlap = false, foreign = false;
 
     bool wanted(int port) const { return port == api || port == stats; }
 
-    void add(int family, const void* address, int port) {
-        if (!wanted(port)) return;
+    void add(int family, const void* address, int port, bool child = true) {
+        if (!wanted(port) || (!child && !checkOverlap)) return;
         char ip[INET6_ADDRSTRLEN]{};
         if (!inet_ntop(family, address, ip, sizeof ip)) return;
         // Pin a hostname to the address the child bound. Never resolve it again for
         // the authenticated requests. Preserve an explicit IPv6 interface scope.
         string host = get(args, "host", "127.0.0.1");
-        if (host.starts_with('[') && host.ends_with(']')) host = host.substr(1, host.size() - 2);
-        if (host == "*") host = "0.0.0.0";
         auto zone = host.find('%');
         in6_addr expected{};
         for (auto af : {AF_INET, AF_INET6}) {
             if (inet_pton(af, host.substr(0, zone).c_str(), &expected) != 1) continue;
-            if (af != family || std::memcmp(&expected, address, af == AF_INET ? 4 : 16)) return;
+            if (af != family) return;
+            auto size = af == AF_INET ? 4 : 16;
+            if (checkOverlap) {
+                in6_addr any{};
+                if (!std::memcmp(&expected, &any, size) || !std::memcmp(address, &any, size)) break;
+            }
+            if (std::memcmp(&expected, address, size)) return;
+        }
+        if (checkOverlap) {
+            if (child)
+                overlap = true;
+            else
+                foreign = true;
+            return;
         }
         auto& target = port == api ? result.api : result.stats;
         if (!target.empty()) ambiguous = true;
@@ -67,15 +79,15 @@ void listeners(uint32_t pid, Sockets& sockets) {
                 auto* table = reinterpret_cast<const MIB_TCPTABLE_OWNER_PID*>(bytes.data());
                 for (DWORD i = 0; i < table->dwNumEntries; ++i) {
                     auto& row = table->table[i];
-                    if (row.dwOwningPid == pid)
-                        sockets.add(family, &row.dwLocalAddr, ntohs(u_short(row.dwLocalPort)));
+                    sockets.add(family, &row.dwLocalAddr, ntohs(u_short(row.dwLocalPort)),
+                                row.dwOwningPid == pid);
                 }
             } else {
                 auto* table = reinterpret_cast<const MIB_TCP6TABLE_OWNER_PID*>(bytes.data());
                 for (DWORD i = 0; i < table->dwNumEntries; ++i) {
                     auto& row = table->table[i];
-                    if (row.dwOwningPid == pid)
-                        sockets.add(family, row.ucLocalAddr, ntohs(u_short(row.dwLocalPort)));
+                    sockets.add(family, row.ucLocalAddr, ntohs(u_short(row.dwLocalPort)),
+                                row.dwOwningPid == pid);
                 }
             }
             break;
@@ -128,8 +140,9 @@ void listeners(uint32_t pid, Sockets& sockets) {
             string skip, local, state, inode;
             if (!(row >> skip >> local >> skip >> state)) continue;
             if (state != "0A") break; // procfs lists listening sockets first.
-            if (!(row >> skip >> skip >> skip >> skip >> skip >> inode) || !owned.contains(inode))
-                continue;
+            if (!(row >> skip >> skip >> skip >> skip >> skip >> inode)) continue;
+            const auto child = owned.contains(inode);
+            if (!child && !sockets.checkOverlap) continue;
             // Each eight-digit address word is printed in native byte order.
             size_t digits = family == AF_INET ? 8 : 32;
             if (local.size() != digits + 5 || local[digits] != ':') continue;
@@ -142,17 +155,26 @@ void listeners(uint32_t pid, Sockets& sockets) {
             if (!parse(digits + 1, 4, port) || !sockets.wanted(port)) continue;
             size_t i = 0;
             while (i < digits && parse(i, 8, words[i / 8])) i += 8;
-            if (i == digits) sockets.add(family, words, port);
+            if (i == digits) sockets.add(family, words, port, child);
         }
     }
 }
 #endif
 } // namespace
 
+bool childOwnsConflict(uint32_t pid, const Args& target, int port) {
+    if (!pid) return false;
+    // A wildcard can overlap both the server and another process on a different interface.
+    // Only the child can release its own listener on restart.
+    Sockets sockets{target, port, 0, {}};
+    sockets.checkOverlap = true;
+    listeners(pid, sockets);
+    return sockets.overlap && !sockets.foreign;
+}
+
 MonitorTargets monitorTargets(uint32_t pid, const Args& args) {
     if (!pid) return {};
-    Sockets sockets{
-        args, std::stoi(get(args, "port", "8080")), std::stoi(get(args, "stats-port", "0")), {}};
+    Sockets sockets{args, listenPort(args), listenPort(args, true), {}};
     listeners(pid, sockets);
     if (sockets.ambiguous) return {};
     if (!sockets.stats) sockets.result.stats = sockets.result.api;

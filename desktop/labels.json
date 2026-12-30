@@ -1,4 +1,58 @@
 {
+  "Порт уже занят. Выберите другой номер или освободите порт и повторите запуск.": [
+    "This port is in use. Choose another number or free the port and try again.",
+    "Der Port ist belegt. Wählen Sie eine andere Nummer oder geben Sie den Port frei und starten Sie erneut.",
+    "El puerto está ocupado. Elige otro número o libera el puerto y vuelve a iniciar el servidor.",
+    "Ce port est occupé. Choisissez un autre numéro ou libérez le port et réessayez.",
+    "A porta está em uso. Escolha outro número ou libere a porta e tente novamente.",
+    "端口已被占用。请选择其他端口号，或释放端口后重试。",
+    "ポートは使用中です。別の番号を選ぶか、ポートを解放してから再試行してください。"
+  ],
+  "Система запретила использовать этот порт. Выберите другой номер.": [
+    "The system denied access to this port. Choose another number.",
+    "Das System verweigert den Zugriff auf diesen Port. Wählen Sie eine andere Nummer.",
+    "El sistema ha denegado el acceso a este puerto. Elige otro número.",
+    "Le système refuse l’accès à ce port. Choisissez un autre numéro.",
+    "O sistema negou acesso a esta porta. Escolha outro número.",
+    "系统拒绝访问此端口。请选择其他端口号。",
+    "このポートへのアクセスが拒否されました。別の番号を選んでください。"
+  ],
+  "Адрес недоступен на этом компьютере. Для локального запуска укажите 127.0.0.1.": [
+    "This address is unavailable on this computer. Use 127.0.0.1 for local access.",
+    "Die Adresse ist auf diesem Computer nicht verfügbar. Verwenden Sie für lokalen Zugriff 127.0.0.1.",
+    "La dirección no está disponible en este equipo. Usa 127.0.0.1 para el acceso local.",
+    "Cette adresse est indisponible sur cet ordinateur. Utilisez 127.0.0.1 pour un accès local.",
+    "O endereço não está disponível neste computador. Use 127.0.0.1 para acesso local.",
+    "此计算机上无法使用该地址。如需本地访问，请使用 127.0.0.1。",
+    "このコンピューターではこのアドレスを使用できません。ローカル接続には 127.0.0.1 を指定してください。"
+  ],
+  "Укажите IP-адрес или имя компьютера без протокола и порта.": [
+    "Enter an IP address or host name without a protocol or port.",
+    "Geben Sie eine IP-Adresse oder einen Hostnamen ohne Protokoll und Port ein.",
+    "Escribe una dirección IP o un nombre de equipo sin protocolo ni puerto.",
+    "Indiquez une adresse IP ou un nom d’hôte sans protocole ni port.",
+    "Insira um endereço IP ou nome de host sem protocolo nem porta.",
+    "请输入 IP 地址或主机名，不要包含协议和端口。",
+    "プロトコルとポートを除いた IP アドレスまたはホスト名を入力してください。"
+  ],
+  "Для API и метрик нужны разные порты. Укажите 0 в поле порта метрик, чтобы отключить отдельный порт.": [
+    "API and metrics ports must differ. Set the metrics port to 0 to disable the separate port.",
+    "API und Metriken brauchen verschiedene Ports. Mit 0 deaktivieren Sie den separaten Metrikport.",
+    "La API y las métricas requieren puertos distintos. Usa 0 para desactivar el puerto de métricas independiente.",
+    "Les ports de l’API et des métriques doivent être différents. Réglez le port des métriques sur 0 pour désactiver le port séparé.",
+    "A API e as métricas precisam de portas diferentes. Use 0 na porta de métricas para desativar a porta separada.",
+    "API 和指标必须使用不同的端口。将指标端口设为 0 可关闭独立端口。",
+    "API とメトリクスには異なるポートが必要です。メトリクス専用ポートを無効にするには 0 を指定してください。"
+  ],
+  "Не удалось открыть порт. Проверьте адрес сервера и номер порта.": [
+    "Could not open the port. Check the server address and port number.",
+    "Der Port konnte nicht geöffnet werden. Prüfen Sie Serveradresse und Portnummer.",
+    "No se pudo abrir el puerto. Comprueba la dirección del servidor y el número de puerto.",
+    "Impossible d’ouvrir le port. Vérifiez l’adresse du serveur et le numéro de port.",
+    "Não foi possível abrir a porta. Verifique o endereço do servidor e o número da porta.",
+    "无法打开端口。请检查服务器地址和端口号。",
+    "ポートを開けませんでした。サーバーアドレスとポート番号を確認してください。"
+  ],
   "Закройте другой лаунчер или сервер, который использует эту папку. Проверьте права доступа.": [
     "Close the other launcher or server using this folder. Check folder permissions.",
     "Schließen Sie den anderen Launcher oder Server, der diesen Ordner verwendet. Prüfen Sie die Zugriffsrechte.",

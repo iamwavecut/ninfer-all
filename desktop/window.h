@@ -124,6 +124,7 @@ struct App {
     void refreshLocale();
     TextField field;
     string locale, query, group, editKey, version, notice, modal;
+    string rejectedValue, editWarning;
     uint64_t noticeEnd = 0;
     bool expert = false, quit = false, dirty = true;
     int filterDiff = 0;
@@ -222,6 +223,8 @@ struct App {
     void line(string label, string detail, string action, Action click, bool primary = false);
     void dock();
     void start();
+    void requestStart();
+    string listenMessage(ListenError::Code code) const;
     void manage();
     void launcherPanel();
     void catalogView();

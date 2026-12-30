@@ -892,9 +892,7 @@ Strings Profile::argv(const Catalog& schema, bool masked) const {
             "Conflicting n-gram options");
     require(!values.contains("devices") || !values.contains("device"),
             "Choose --device or --devices");
-    if (!values.contains("config") || values.contains("port"))
-        require(get(values, "stats-port", "0") != get(values, "port", "8080"),
-                "API and statistics need different ports");
+    if (conflictingPorts(values)) throw ListenError(ListenError::SamePort, "stats-port");
     return args;
 }
 
@@ -955,8 +953,9 @@ string routePath(string path, bool doublePrefix) {
     return path;
 }
 
-namespace {
-int portNumber(const string& s, int low) {
+int listenPort(const Args& a, bool stats) {
+    auto s        = stats ? get(a, "stats-port", "0") : get(a, "port", "8080");
+    const int low = stats ? 0 : 1;
     int value;
     auto [end, error] = std::from_chars(s.data(), s.data() + s.size(), value);
     return error == std::errc{} && end == s.data() + s.size() && value >= low && value <= 65535
@@ -964,13 +963,19 @@ int portNumber(const string& s, int low) {
                : -1;
 }
 
+bool conflictingPorts(const Args& a) {
+    // A lower layer can supply a non-default API port. Let the server parser resolve it.
+    if (a.contains("config") && !a.contains("port")) return false;
+    auto port = listenPort(a);
+    return port > 0 && port == listenPort(a, true);
+}
+
+namespace {
 string authority(const Args& a, bool stats, bool connect) {
     auto host  = get(a, "host", "127.0.0.1");
-    auto port  = portNumber(get(a, "port", "8080"), 1);
-    auto extra = portNumber(get(a, "stats-port", "0"), 0);
+    auto port  = listenPort(a);
+    auto extra = listenPort(a, true);
     if (host.empty() || host.size() > 253 || port < 0 || extra < 0 || port == extra) return {};
-    if (host.starts_with("[") && host.ends_with("]") && host.find(':') != string::npos)
-        host = host.substr(1, host.size() - 2);
     constexpr auto safe = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._";
     if (host.find(':') != string::npos) {
         auto zone = host.find('%');
@@ -986,7 +991,6 @@ string authority(const Args& a, bool stats, bool connect) {
         if (IN6_IS_ADDR_UNSPECIFIED(&ip)) host = connect ? "::1" : "::";
         host = "[" + host + "]";
     } else {
-        if (host == "*") host = "0.0.0.0";
         if (host.find_first_not_of(safe) != string::npos || host.starts_with(".") ||
             host.find("..") != string::npos)
             return {};

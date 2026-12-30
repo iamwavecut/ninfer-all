@@ -520,6 +520,8 @@ void App::prompt(string title, string value, string label, Action apply, Strings
     submitText = std::move(label);
     submit     = std::move(apply);
     editKey.clear();
+    rejectedValue.clear();
+    editWarning.clear();
     focus = -1;
     field.focus(window, true);
     dirty = true;
@@ -703,7 +705,9 @@ void App::dialog(const Display* display) {
     // SDL can deliver a text change and Enter before another frame is drawn.
     // Use the current value for both the visual state and the action.
     auto optionError = [this]() -> string {
-        if (field.text().empty() || editKey.empty()) return {};
+        if (editKey.empty()) return {};
+        if (!editWarning.empty() && field.text() == rejectedValue) return editWarning;
+        if (field.text().empty()) return {};
         const auto& opt  = catalog.options.at(editKey);
         const auto& info = modelInfo();
         const auto value = editFormats.argument(opt, field.text());
@@ -715,6 +719,13 @@ void App::dialog(const Display* display) {
         if (!info.accepts(editKey, value)) return t("Параметр несовместим с моделью.");
         if (opt.numeric() != Option::Numeric::Text && !draftLaunch().validNumber(opt, value, &info))
             return t("Проверьте число и допустимые пределы.");
+        if (editKey == "host" && listener({{"host", value}}).empty())
+            return listenMessage(ListenError::InvalidHost);
+        if (editKey == "port" || editKey == "stats-port") {
+            auto direct     = state.draft.values;
+            direct[editKey] = value;
+            if (conflictingPorts(direct)) return listenMessage(ListenError::SamePort);
+        }
         return {};
     };
     const auto errorText = optionError();
