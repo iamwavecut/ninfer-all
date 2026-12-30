@@ -1845,7 +1845,7 @@ private:
         request->backfill_epoch           = 0;
         request->backfill_class           = BackfillClass::None;
         request->computed_prompt_tokens   = 0;
-        request->paced_prefill_tokens     = 0;
+        request->carried_prefill_tokens   = 0;
         request->retained_slot            = -1;
         request->retained_session_digest.clear();
         request->deadline = park ? Clock::time_point::max() : Clock::now() + pending_timeout_;
@@ -2606,22 +2606,16 @@ private:
         (void)progress_context_transaction(false);
     }
 
-    // `paced` marks a step cut under the stall budget or to its pieces' time, which charges its
-    // request's projection by whole chunks (prefill_step_quanta).
     void resolve_prefill_progress(
         const std::shared_ptr<Request>& request, typename ModelContract::PrefillProgress&& progress,
-        const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start, bool paced = false) {
+        const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
         EnginePhaseScope phase(*this, EngineHostPhase::CommitOutput);
         ++cumulative_stats_.host_work.prefill_units;
         ++request->host_timing.prefill_units;
         cumulative_stats_.computed_prefill_tokens += progress.processed_prompt_tokens;
-        if (const std::uint64_t quanta =
-                progress.chunks > 1
-                    ? prefill_run_quanta(progress.complete || progress.capture.has_value(),
-                                         progress.processed_prompt_tokens, prefill_chunk_,
-                                         request->paced_prefill_tokens)
-                    : prefill_step_quanta(paced, progress.processed_prompt_tokens, prefill_chunk_,
-                                          request->paced_prefill_tokens)) {
+        if (const auto quanta = prefill_quanta(progress.complete || progress.capture.has_value(),
+                                               progress.processed_prompt_tokens, prefill_chunk_,
+                                               request->carried_prefill_tokens)) {
             Scheduling::consume_service_work(*request, quanta);
         }
         if (!request->admitted_begin) {
@@ -2900,7 +2894,7 @@ private:
         if (progress.complete && consume_armed_numerical_fault(armed_prefill_numerical_faults)) {
             throw runtime::NumericalFault("injected numerical fault at the end of a prompt");
         }
-        resolve_prefill_progress(request, std::move(progress), cancelled_at_unit_start, paced);
+        resolve_prefill_progress(request, std::move(progress), cancelled_at_unit_start);
         // A completed prefill already re-arms admission (owner cleared above). Re-arm again when
         // the request keeps prefilling: each prefill boundary is an admission point, so a waiting
         // request can be admitted to a free lane while another request is still prefilling.

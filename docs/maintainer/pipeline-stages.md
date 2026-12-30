@@ -239,7 +239,9 @@ above.
   stages hold at once, and two more that enter together, whose first tokens and log probabilities
   must also equal one device's. `ninfer_qwen4_exp_engine_real` with `NINFER_FLASH_NEXT_STAGES_ONLY=1`
   does the same for Qwen3.8-Flash-Next's family, also with observed progress.
-  `ninfer_prefill_pacing_test` checks the service a step of several chunks is charged.
+  `ninfer_prefill_pacing_test` checks that internal checkpoints and scheduling pauses share
+  the same chunk budget across single steps and runs. Only a capture offer or the end of the
+  prompt rounds a partial chunk up to one service unit.
 - `ninfer_qwen3_5_loading_real_test`: the default split covers the model, gives the head stage
   fewer layers, and gives a device with twice the memory more.
 
