@@ -276,7 +276,7 @@ void App::close(bool exit) {
         !confirm("NInfer-all", t(installing ? "Отменить обновление" : "Отменить загрузку") + "?",
                  t("Выйти из приложения")))
         return;
-    if (state.dirty() &&
+    if (state.dirty(catalog) &&
         !confirm("NInfer-all", t("При выходе несохранённые правки будут потеряны."),
                  t("Выйти из приложения")))
         return;
@@ -584,8 +584,8 @@ App::ReferenceFacts App::referenceFacts() {
     else if (preview.sources.contains(key))
         source(t("Из файла настроек"), get(draft.values, key));
     if (auto entry = state.draft.values.find(key); entry != state.draft.values.end()) {
-        const auto pinned = !secret(key) && !previewFailed && preview.baselineKnown &&
-                            option.equivalent(entry->second, get(preview.inherited, key, base));
+        const auto pinned = !previewFailed && preview.pinned(option, entry->second,
+                                                             get(preview.inherited, key, base));
         source(t(pinned ? "Закреплено" : "Задано в профиле"), entry->second);
     }
     return facts;

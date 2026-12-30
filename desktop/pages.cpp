@@ -117,6 +117,7 @@ void App::line(string label, string detail, string action, Action click, bool pr
 string App::optionText(const Option& o, const string& value, const RegionalFormats& region) const {
     if (value.empty()) return o.baseTitle.empty() ? t("Не задано") : o.baseTitle.at(language);
     if (o.name == "device-profile") return modeTitle(value);
+    if (o.name == "no-ngram-table" && value == "on") return t("Отключить при запуске");
     if (auto title = o.choiceTitles.find(value); title != o.choiceTitles.end())
         return title->second.at(language);
     auto result = region.display(o, value);
@@ -259,8 +260,7 @@ void App::row(const Option& o, bool first, bool last) {
         value = !changed && !inherited ? "—"
                 : !value.empty()       ? "••••••"
                                        : t(k == "api-key" ? "Ввести ключ" : "Ввести токен");
-    bool pinned    = changed && !secret(k) && !previewFailed && preview.baselineKnown &&
-                     o.equivalent(value, base);
+    bool pinned            = changed && !previewFailed && preview.pinned(o, value, base);
     bool special   = k == "device" || k == "device-profile" || k == "devices" || k == "copies";
     const bool mixed     = full && o.numeric() != Option::Numeric::Text && !o.choiceTitles.empty();
     const bool automatic = mixed && o.choiceTitles.contains("auto") && info.accepts(k, "auto");
@@ -522,70 +522,97 @@ string App::issueText(const ModelIssue& issue) const {
     return message;
 }
 
-void App::options(const Display* display) {
-    modelIssues = launchIssues();
+void App::changesPage(const ProfileChanges& edits) {
     auto& args = state.draft.values;
-    if (page == 1) {
-        if (visible(42)) {
-            button(
-                left, y, 195, t("Задано вручную") + " · " + std::to_string(args.size()),
-                [this] { filterDiff = false; }, !filterDiff);
-            button(
-                left + 201, y, 140, t("Отличаются"), [this] { filterDiff = 1; }, filterDiff == 1);
-            button(
-                left + 347, y, 168, t("Изменено в профиле"), [this] { filterDiff = 2; },
-                filterDiff == 2);
-            button(right - 220, y, 220, t("Сбросить все параметры"), [this] {
-                if (confirm("NInfer-all", t("Сбросить все параметры?"), t("Сбросить")))
+    draftLaunch();
+    modelIssues        = launchIssues();
+    const bool unknown = previewFailed || !preview.baselineKnown;
+    Strings different;
+    for (const auto& [key, value] : args) {
+        auto it = catalog.options.find(key);
+        if (unknown || it == catalog.options.end() ||
+            !preview.pinned(
+                it->second, value,
+                get(preview.inherited, key, modelInfo().baseline(it->second, draftSettings()))))
+            different.push_back(key);
+    }
+    const Strings names  = {t("Задано вручную") + " · " + number(args.size()),
+                            t("Отличаются") + " · " + (unknown ? "?" : number(different.size())),
+                            t("Не сохранено") + " · " + number(edits.count())};
+    const bool comparing = filterDiff == 2;
+    const auto action    = t(comparing ? "Вернуть сохранённое" : "Сбросить все параметры");
+    const auto width     = std::ceil(textWidth(action, 13, true)) + 48;
+    float x              = left;
+    for (int i = 0; i < int(names.size()); ++i) {
+        const float span = std::ceil(textWidth(names[i], 13, true)) + 34;
+        button(
+            x, top, span, names[i],
+            [this, i] {
+                filterDiff = i;
+                scroll = destination = 0;
+            },
+            filterDiff == i);
+        targets.back().id = "filter-" + std::to_string(i);
+        x += span + 6;
+    }
+    if (comparing ? edits.count() != 0 : !args.empty()) {
+        if (right - width < x) top += 40;
+        glyphButton(
+            right - width, top, width, CUI_ICON_ROTATE_CCW, action,
+            [this, comparing] {
+                if (comparing) {
+                    if (confirm(profileTitle(state.active), t("Отменить правки?"),
+                                t("Вернуть сохранённое")))
+                        state.revert();
+                } else if (confirm("NInfer-all", t("Сбросить все параметры?"), t("Сбросить")))
                     state.draft.values.clear();
-            });
+            },
+            false, true);
+        targets.back().id = comparing ? "revert-profile" : "reset-all";
+    }
+    top += 48;
+    scene.clip(top, bottom);
+    y = top - scroll;
+    if (comparing)
+        compareProfile(edits);
+    else {
+        if (filterDiff == 1 && unknown) {
+            scene.text(left, y + 3, right - left,
+                       t("Не удалось сравнить с файлом настроек. Показаны все параметры профиля."),
+                       p.warning, 13);
+            y += 30;
         }
-        y += 50;
-        draftLaunch();
-        const auto& saved = state.profiles.at(state.active);
-        for (auto& [key, v] : args) {
+        for (const auto& [key, value] : args) {
+            if (filterDiff == 1 && !std::binary_search(different.begin(), different.end(), key))
+                continue;
             auto it = catalog.options.find(key);
-            if (it == catalog.options.end()) {
+            if (it != catalog.options.end())
+                row(it->second);
+            else
                 line("--" + key, "?", t("Сбросить"),
                      [this, key] { state.draft.values.erase(key); });
-                continue;
-            }
-            const auto& opt = it->second;
-            if (!filterDiff ||
-                (filterDiff == 1 &&
-                 (secret(key) || previewFailed || !preview.baselineKnown ||
-                  !opt.equivalent(v, get(preview.inherited, key,
-                                         modelInfo().baseline(opt, draftSettings()))))) ||
-                (filterDiff == 2 &&
-                 (!saved.values.contains(key) || (!secret(key) && saved.values.at(key) != v))))
-                row(opt);
         }
-        if (filterDiff == 2) {
-            for (auto& [key, v] : saved.values)
-                if (!args.contains(key))
-                    line("--" + key, t("По умолчанию"), t("Отменить правки?"),
-                         [this, key, v] { state.draft.values[key] = v; });
-            if (saved.directory != state.draft.directory)
-                line(t("Рабочая папка"), utf8(state.draft.directory), t("Отменить правки?"),
-                     [this] { state.draft.directory = state.profiles.at(state.active).directory; });
-            if (saved.model != state.draft.model)
-                line(t("Файл модели"), state.draft.model, t("Отменить правки?"),
-                     [this] { changeModel(state.profiles.at(state.active).model); });
-        }
-        heading("Команда запуска");
-        try {
-            const auto command = commandPreview(state, catalog);
-            line(
-                "ninfer-serve", command, t("Скопировать команду"),
-                [this, command] { copyText(command); }, false);
-        } catch (const std::exception& e) {
-            line("ninfer-serve", failureText(e), t("Эксперт"), [this] {
-                expert = true;
-                nav(0);
-            });
-        }
-        return;
     }
+    heading("Команда запуска");
+    try {
+        const auto command = commandPreview(state, catalog);
+        const auto label   = t("Скопировать команду");
+        const auto buttonWidth =
+            std::clamp(textWidth(label, 13, true) + 32, 112.f, (right - left) * .45f);
+        line(
+            "ninfer-serve", fit(command, right - left - buttonWidth - 48, 12), label,
+            [this, command] { copyText(command); }, false);
+    } catch (const std::exception& e) {
+        line("ninfer-serve", failureText(e), t("Эксперт"), [this] {
+            expert = true;
+            nav(0);
+        });
+    }
+}
+
+void App::options(const Display* display) {
+    modelIssues             = launchIssues();
+    auto& args              = state.draft.values;
     const auto resetSection = t("Сбросить раздел");
     const auto resetWidth   = textWidth(resetSection, 13, true) + 47;
     if (!expert) {
@@ -1181,10 +1208,11 @@ void App::dock() {
     else
         scene.box(left + 13, base + 28, 12, 12, p.muted, 2);
     const bool monitoring = active && onMonitor(*this);
-    const bool restart = active && !planning &&
-                         (server.launch != state.draft ||
-                          (state.draft.values.contains("config") &&
-                           (previewFailed || draftLaunch().saved() != server.effective.saved())));
+    const bool restart =
+        active && !planning &&
+        (state.draft.changes(catalog, server.launch, Profile::Compare::Running).count() ||
+         (state.draft.values.contains("config") &&
+          (previewFailed || draftLaunch().changes(catalog, server.effective).count())));
     const bool wide =
         right - left > (monitoring && restart ? 920 : 845) && (page != 0 || expert) && page != 3;
     // The full monitor already shows the readings. Its footer keeps the process
@@ -1355,10 +1383,23 @@ void App::render(float width, float height, const Display* display) {
         launch ? std::min(std::max(204.f, textWidth(title, 21, true) + 25), right - left - 520)
         : page == 2 || page == 8 ? 211
                                  : right - left - 218;
-    scene.text(left, launch && state.dirty() ? 11 : 21, titleWidth,
-               fit(title, titleWidth - 12, 21, true), p.text, 21, true);
-    if (launch && state.dirty()) {
-        scene.text(left, 39, titleWidth - 8, t("Правки в профиле"), p.warning, 12);
+    const auto edits = launch ? state.changes(catalog) : ProfileChanges{};
+    scene.text(left, launch ? 11 : 21, titleWidth, fit(title, titleWidth - 12, 21, true), p.text,
+               21, true);
+    if (launch) {
+        const auto count = edits.count();
+        const auto text  = count ? t("Не сохранено") + " · " + number(count) : t("Сохранено");
+        const auto color = count ? p.warning : p.muted;
+        const auto width = std::min(titleWidth - 31, std::ceil(textWidth(text, 12, true)) + 3);
+        scene.text(left, 40, width, fit(text, width, 12, true), color, 12, true);
+        scene.icon(left + width + 3, 41, CUI_ICON_ARROW_RIGHT, color, 13);
+        hit(
+            left, 35, width + 22, 27,
+            [this] {
+                filterDiff = 2;
+                nav(1);
+            },
+            count ? "unsaved" : "saved");
     }
     if (launch || page == 2 || page == 8) {
         auto name     = profileTitle(state.active);
@@ -1445,7 +1486,7 @@ void App::render(float width, float height, const Display* display) {
         setup(display);
         break;
     case 1:
-        options(display);
+        changesPage(edits);
         break;
     case 2:
         catalogView();

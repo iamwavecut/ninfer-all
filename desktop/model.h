@@ -143,6 +143,14 @@ Strings vectorLayers(const string& text);
 struct ModelInfo;
 struct Configuration;
 
+struct ProfileChanges {
+    Strings keys;
+    bool model = false, directory = false;
+    Strings savedOrder, currentOrder;
+
+    size_t count() const { return keys.size() + model + directory + (savedOrder != currentOrder); }
+};
+
 struct Profile {
     string model;
     Args values;
@@ -154,6 +162,10 @@ struct Profile {
     Profile absolute(const Catalog&) const;
     Configuration resolve(const Catalog&, bool preview = false) const;
     bool operator==(const Profile&) const = default;
+    // Keep exact equality for snapshots and cache invalidation. An edit is
+    // compared by its typed value. Only a running process holds live keys.
+    enum class Compare { Saved, Running };
+    ProfileChanges changes(const Catalog&, const Profile& baseline, Compare = Compare::Saved) const;
     Strings argv(const Catalog& schema, bool masked = false) const;
     void import(const Catalog&, const fs::path&);
     void export_to(const Catalog&, const fs::path&) const;
@@ -179,6 +191,8 @@ struct Profile {
 struct Configuration {
     Profile effective;
     Args sources, inherited, inheritedSources;
+    Strings reordered;
+    bool pinned(const Option&, const string& value, const string& baseline) const;
     bool baselineKnown = true;
     string modelSource;
 };
@@ -213,7 +227,15 @@ struct State {
     void load(const string& name);
     void activate(const string& name, bool savePrevious, bool create);
 
-    bool dirty() const { return draft.saved() != profiles.at(active); }
+    ProfileChanges changes(const Catalog& catalog) const {
+        return draft.changes(catalog, profiles.at(active));
+    }
+
+    bool dirty(const Catalog& catalog) const { return changes(catalog).count() != 0; }
+
+    void revert();
+    void revertOption(const Catalog&, const string& key);
+    void revertOrder(const Catalog&, const Strings& sequence);
 };
 
 string routeUrl(const string& pattern, const string& id);

@@ -16,8 +16,100 @@ float profileViewport(float height, size_t count) {
 }
 } // namespace
 
+void App::compareProfile(const ProfileChanges& edits) {
+    if (!edits.count()) {
+        heading("Нет изменений");
+        return;
+    }
+    const auto& saved      = state.profiles.at(state.active);
+    const auto& draft      = state.draft;
+    const auto action      = t("Вернуть");
+    const auto buttonWidth = std::ceil(textWidth(action, 13, true)) + 42;
+    const float span       = right - left - buttonWidth - 36;
+    const float titleWidth = std::min(span * .37f, 322.f);
+    const float cell       = (span - titleWidth) / 2;
+    const float a = left + 16, b = a + titleWidth, c = b + cell;
+    scene.text(a, top, titleWidth - 12, t("Параметр"), p.muted, 13, true);
+    scene.text(b, top, cell - 12, t("Сохранено"), p.muted, 13, true);
+    scene.text(c, top, cell - 12, t("Черновик"), p.muted, 13, true);
+    top += 26;
+    scene.clip(top, bottom);
+    y = top - scroll;
+
+    auto entry = [&](const string& id, const string& title, const string& oldValue,
+                     const string& newValue, Action undo, const string& flag = {}) {
+        auto lines = [&](const string& text) {
+            if (text.empty()) return Strings{t("Не задано")};
+            if (text.find('\n') == string::npos && textWidth(text, 13) <= cell - 19)
+                return Strings{text};
+            return wrapText(text, cell - 19, 13, false);
+        };
+        auto oldLines = lines(oldValue), newLines = lines(newValue);
+        const float height = std::max(62.f, 24.f + 19 * std::max(oldLines.size(), newLines.size()));
+        if (visible(height)) {
+            scene.box(left, y, right - left, height, p.panel, 8);
+            scene.text(a, y + (flag.empty() ? height / 2 - 9 : 11), titleWidth - 12,
+                       fit(title, titleWidth - 15, 14, true), p.text, 14, true);
+            auto first = targets.size();
+            if (!flag.empty()) {
+                scene.text(a, y + 34, titleWidth - 12, fit("--" + flag, titleWidth - 15, 12),
+                           p.link, 12);
+                hit(
+                    left, y, titleWidth, height, [this, flag] { openReference(flag); },
+                    "reference-" + flag);
+            }
+            auto paint = [&](float x, const Strings& text, Ink ink) {
+                float pos = y + (height - text.size() * 19) / 2 + 1;
+                for (const auto& line : text) {
+                    if (pos + 19 > top && pos < bottom)
+                        scene.text(x, pos, cell - 16, line, ink, 13);
+                    pos += 19;
+                }
+            };
+            paint(b, oldLines, p.muted);
+            paint(c, newLines, p.text);
+            const auto before = targets.size();
+            glyphButton(right - buttonWidth - 10, y + height / 2 - 17, buttonWidth,
+                        CUI_ICON_ROTATE_CCW, action, std::move(undo), false, true);
+            if (targets.size() != before) targets.back().id = "revert-" + id;
+            for (size_t i = first; i < targets.size(); ++i) targets[i].option = true;
+        }
+        y += height + 3;
+    };
+    if (edits.model)
+        entry("model", t("Файл модели"), saved.model, draft.model,
+              [this] { state.draft.model = state.profiles.at(state.active).model; });
+    if (edits.directory)
+        entry("directory", t("Рабочая папка"), utf8(saved.directory), utf8(draft.directory),
+              [this] { state.draft.directory = state.profiles.at(state.active).directory; });
+    if (edits.savedOrder != edits.currentOrder) {
+        auto describe = [](const Strings& keys) {
+            string text;
+            for (auto& key : keys) text += (text.empty() ? "--" : " · --") + key;
+            return text;
+        };
+        entry("order", t("Порядок аргументов"), describe(edits.savedOrder),
+              describe(edits.currentOrder),
+              [this, order = edits.savedOrder] { state.revertOrder(catalog, order); });
+    }
+    for (const auto& key : edits.keys) {
+        const auto opt   = catalog.options.find(key);
+        const bool known = opt != catalog.options.end();
+        auto show        = [&](const Profile& profile) {
+            auto it = profile.values.find(key);
+            if (it == profile.values.end()) return string{};
+            if (secret(key)) return t("При запуске сервера");
+            if (!known) return string("••••••");
+            return optionText(opt->second, it->second, formats);
+        };
+        entry(
+            key, known ? opt->second.titles.at(language) : "--" + key, show(saved), show(draft),
+            [this, key] { state.revertOption(catalog, key); }, known ? key : "");
+    }
+}
+
 App::DraftChoice App::draftChoice() {
-    if (!state.dirty()) return DraftChoice::Discard;
+    if (!state.dirty(catalog)) return DraftChoice::Discard;
     const int choice = prompt(
         "NInfer-all", t("Сохранить правки в текущем профиле?") + "\n" + profileTitle(state.active),
         {t("Отмена"), t("Сохранить профиль"), t("Отбросить правки")});

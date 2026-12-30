@@ -262,6 +262,21 @@ string RegionalFormats::display(const Option& option, string value, bool editing
 }
 
 string RegionalFormats::argument(const Option& option, const string& value) const {
+    // Commas separate entries even in a decimal-comma locale. Accept spaces
+    // around separators, but never join two digits or trim a path or text.
+    if (option.kind == "A,B,..." || option.name == "copies") {
+        string result;
+        for (size_t start = 0;;) {
+            const auto last  = value.find_first_of(",;", start);
+            auto piece       = value.substr(start, last - start);
+            const auto first = piece.find_first_not_of(" \t");
+            if (first != string::npos)
+                result += piece.substr(first, piece.find_last_not_of(" \t") - first + 1);
+            if (last == string::npos) return result;
+            result += value[last];
+            start = last + 1;
+        }
+    }
     const auto type = option.numeric();
     if (type == Option::Numeric::Text || option.identifier()) return value;
     const bool real = type == Option::Numeric::Real;

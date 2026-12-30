@@ -314,6 +314,12 @@ struct ServeOptions {
                          .lenient_image_detail      = options.lenient_image_detail};
 }
 
+// Shared by the server parser and the launcher's profile comparison.
+std::string serve_option_setting(std::string_view flag);
+std::vector<int> parse_device_list(std::string_view value);
+std::vector<std::string> parse_copies(std::string_view value);
+std::vector<std::uint32_t> parse_stage_layers(std::string_view text);
+
 // argv, with its --config files (product::read_command_line).
 ServeOptions parse_serve_options(int argc, char** argv);
 // One run's artifact and option layers: a router's model.

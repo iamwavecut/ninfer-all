@@ -1623,6 +1623,130 @@ void exerciseDownloads(const fs::path& dir, const string& base) {
     listener.join();
 }
 
+void compareProfiles(const fs::path& dir, const Catalog& catalog) {
+    auto root = dir / "typed profiles";
+    fs::create_directories(root);
+    State state(root);
+    auto& p     = state.draft;
+    p.model     = "test.ninfer";
+    p.directory = dir;
+    p.values = {{"top-p", "0.90"},          {"port", "8080"},    {"seed", "18446744073709551614"},
+                {"api-key", "session-one"}, {"model-id", "001"}, {"config", "base.ini\nlast.ini"}};
+    state.store("Local");
+    const auto disk   = readFile(root / "settings.json");
+    const auto launch = p;
+    p.values["port"]  = "08080";
+    p.values["top-p"] = "9e-1";
+    require(!state.dirty(catalog) && !p.changes(catalog, launch, Profile::Compare::Running).count(),
+            "Numeric spelling changed a profile or active session");
+    p.values["api-key"] = "session-two";
+    require(!state.dirty(catalog) &&
+                p.changes(catalog, launch, Profile::Compare::Running).keys == Strings{"api-key"},
+            "Confused session keys with disk markers");
+    p.values["seed"]          = "18446744073709551615";
+    p.values["model-id"]      = "1";
+    p.values["config"]        = "last.ini\nbase.ini";
+    p.values["expert-direct"] = "auto";
+    p.values.erase("port");
+    p.model = "another.ninfer";
+    p.directory.clear();
+    auto edits = state.changes(catalog);
+    require(edits.count() == 7 && edits.model && edits.directory &&
+                edits.keys == Strings{"config", "expert-direct", "model-id", "seed", "port"},
+            "Lost a source, explicit default, identifier, removed field or full-width seed");
+    state.revert();
+    require(!state.dirty(catalog) && p.saved() == launch.saved() &&
+                p.values.at("api-key") == "session-two" && readFile(root / "settings.json") == disk,
+            "Restoring draft changed disk or discarded a session value");
+    p.values.erase("api-key");
+    p.values["admin-token"] = "temporary";
+    require(state.changes(catalog).count() == 2, "Session prompt presence must be saved");
+    state.revert();
+    require(p.missingKey() == "api-key" && !p.values.contains("admin-token"),
+            "Revert recovered a forgotten secret or kept an added key");
+
+    RegionalFormats region;
+    region.decimal = ",";
+    auto same      = [&](const string& key, const string& before, const string& input,
+                         const string& expected) {
+        const auto& option = catalog.options.at(key);
+        auto after         = region.argument(option, input);
+        require(after == expected && option.equivalent(before, after),
+                "Numeric list comparison " + key);
+    };
+    same("devices", "1, 2", "01 , 02", "01,02");
+    same("copies", "0;2,3", "00 ; 02 , 3", "00;02,3");
+    same("tensor-split", "1,2.50", "1.0, 2.5", "1.0,2.5");
+    same("stage-layers", "02,3", " 2, 03 ", "2,03");
+    same("batch-draft-tokens", "04,0", "4, 00", "4,00");
+    same("control-vector-layer-range", "2 4", "02   4", "02   4");
+    require(!catalog.options.at("copies").equivalent("0;2,3", "0,2;3") &&
+                !catalog.options.at("devices").equivalent("1,2", "2,1") &&
+                !catalog.options.at("stage-layers").equivalent("2,", "2") &&
+                !catalog.options.at("tensor-split").equivalent("1,2", "1, 2") &&
+                !catalog.options.at("batch-draft-tokens").equivalent("01,16", "1,16") &&
+                !catalog.options.at("top-p").equivalent("nan", "NaN") &&
+                region.argument(catalog.options.at("devices"), "1 2, 3") == "1 2,3" &&
+                region.argument(catalog.options.at("lora"), "a, b") == "a, b",
+            "A malformed number, different grouping or path compared equal");
+    Profile adapters;
+    adapters.values     = {{"lora", "a.gguf\nb.gguf"}, {"lora-scaled", "c.gguf:0.5"}};
+    const auto original = adapters;
+    adapters.order      = {"lora", "unused", "lora", "lora-scaled"};
+    require(!adapters.changes(catalog, original).count(), "Stale slots counted as edits");
+    adapters.order  = {"lora", "lora-scaled", "lora"};
+    const auto diff = adapters.changes(catalog, original);
+    require(diff.count() == 1 && diff.keys.empty() && diff.currentOrder == adapters.order &&
+                adapters.argv(catalog) != original.argv(catalog),
+            "Missed interleaved adapter IDs");
+    adapters.values["lora"] = "a.gguf";
+    require(adapters.changes(catalog, original).count() == 1,
+            "Removing one repetition also reported a reorder");
+
+    auto& saved  = state.profiles.at(state.active);
+    saved        = {};
+    saved.values = {{"top-p", "0.9"}, {"port", "9100"}};
+    p            = saved;
+    p.order      = {"top-p", "port"};
+    require(!state.dirty(catalog) && !p.changes(catalog, saved, Profile::Compare::Running).count(),
+            "Moving a port relative to a sampler changed the launch");
+    saved.values     = {{"lora", "a.gguf\nb.gguf"},
+                        {"lora-scaled", "c.gguf:0.5"},
+                        {"port", "9100"},
+                        {"control-vector", "a.vec"},
+                        {"control-vector-scaled", "b.vec:0.5"}};
+    saved.order      = {"control-vector", "control-vector-scaled", "lora", "lora-scaled", "lora"};
+    p                = saved;
+    p.order          = {"port", "control-vector-scaled", "control-vector", "lora", "lora-scaled"};
+    p.values["lora"] = "a.gguf";
+    state.revertOption(catalog, "lora");
+    edits = state.changes(catalog);
+    require(edits.count() == 1 &&
+                edits.currentOrder == Strings{"control-vector-scaled", "control-vector"},
+            "Reverting a removed adapter changed another list");
+    state.revertOrder(catalog, edits.savedOrder);
+    require(!state.dirty(catalog), "Failed to restore vector order");
+    p.values.erase("lora-scaled");
+    p.order.clear();
+    state.revertOption(catalog, "lora-scaled");
+    require(!state.dirty(catalog) && p.argv(catalog) == saved.argv(catalog),
+            "Lost the scale slot on restoring an adapter");
+    saved.values = {{"no-ngram-table", "on"}};
+    saved.order.clear();
+    p.values = {{"ngram-table", "test.table"}};
+    state.revertOption(catalog, "no-ngram-table");
+    require(!state.dirty(catalog) && p.argv(catalog) == Strings{"--no-ngram-table"},
+            "Restored a conflicting pair of table options");
+    saved.values = {{"post-thinking", "off"}, {"post-thinking-top-p", "0.5"}};
+    p            = saved;
+    p.order      = {"post-thinking-top-p", "post-thinking"};
+    require(state.changes(catalog).count() == 1, "Lost sampler reset order");
+    saved.values = {{"vision", "off"}, {"vision-cpu", "on"}};
+    p            = saved;
+    p.order      = {"vision-cpu", "vision"};
+    require(state.changes(catalog).count() == 1, "Lost vision CPU override order");
+}
+
 void exercise(const fs::path& dir, const fs::path& self, const string& shots,
               const fs::path& archive) {
     exerciseText();
@@ -1673,6 +1797,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     }
     Catalog catalog;
     require(!catalog.models.empty() && !catalog.routes.empty(), "Missing catalog");
+    compareProfiles(dir, catalog);
     require(wrapText("GPU 使用量。", textWidth("GPU 使用量", 13) + 1, 13, false) ==
                 Strings{"GPU 使用", "量。"},
             "Mixed text left the GPU name or final punctuation on a separate line");
@@ -1891,7 +2016,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     state.server   = dir;
     state.store("Local 1");
     State loaded(dir);
-    require(!state.dirty() && loaded.theme == "dark" && loaded.language == "ru" &&
+    require(!state.dirty(catalog) && loaded.theme == "dark" && loaded.language == "ru" &&
                 loaded.active == "Local 1" && loaded.server == dir,
             "Preferences");
     auto stored     = Json::parse(std::ifstream(dir / "settings.json"));
@@ -1925,7 +2050,8 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         prefs.draft.values["port"] = "9090";
         fs::create_directory(folder / "settings.json.tmp");
         rejects([&] { prefs.activate("New", true, true); });
-        require(prefs.active == "Serving" && prefs.dirty() && !prefs.profiles.contains("New") &&
+        require(prefs.active == "Serving" && prefs.dirty(catalog) &&
+                    !prefs.profiles.contains("New") &&
                     State(folder).draft.values.at("port") == "65535",
                 "Failed write lost the active draft or changed the saved profile");
         fs::remove(folder / "settings.json.tmp");
@@ -2048,6 +2174,17 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                                                       "--lora-scaled", "third.gguf:0.6",
                                                       "--model-id", "  name  "},
                 "Interleaved LoRA IDs after save");
+        auto withFile             = reopened;
+        withFile.values["config"] = "mixed.ini";
+        auto pinned               = [&](const string& key) {
+            auto preview = withFile.resolve(catalog, true);
+            return preview.pinned(catalog.options.at(key), withFile.values.at(key),
+                                  preview.inherited.at(key));
+        };
+        require(pinned("lora") && pinned("lora-scaled"), "Equal adapter list was not pinned");
+        withFile.order.clear();
+        require(!pinned("lora") && !pinned("lora-scaled") && pinned("model-id"),
+                "Interleaved adapter order confused with inherited order");
         reopened.export_to(catalog, dir / "mixed.ini");
         combined.import(catalog, dir / "mixed.ini");
         require(combined.argv(catalog) == mixed.absolute(catalog).argv(catalog),
@@ -3136,7 +3273,8 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             require(SDL_SetClipboardText("other-secret"), "Window test needs a working clipboard");
             send(SDLK_V, SDL_KMOD_CTRL);
             send(SDLK_RETURN);
-            require(app.state.draft == p && !app.state.dirty(), "Session edit changed the profile");
+            require(app.state.draft == p && !app.state.dirty(app.catalog),
+                    "Session edit changed the profile");
             app.start();
             auto until = SDL_GetTicks() + 5000;
             while (SDL_GetTicks() < until && app.server.sample.rate < 0) {
@@ -3263,6 +3401,121 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 return std::any_of(app.targets.begin(), app.targets.end(),
                                    [&](auto& t) { return t.id == id; });
             };
+            {
+                const auto initial  = app.state;
+                const auto previous = app.formats;
+                const auto running  = app.server.instance();
+                app.state.language  = "ru";
+                app.theme();
+                app.nav(0);
+                app.state.draft.values["max-concurrency"] = "08";
+                app.render(1280, 864);
+                require(!hasTarget("unsaved") && !hasTarget(app.t("Нужен перезапуск")),
+                        "Integer padding alone requires a save or restart");
+                click("saved");
+                require(app.page == 1 && app.filterDiff == 2 && visible("Нет изменений") &&
+                            !hasTarget("revert-profile"),
+                        "Wrong saved profile status");
+                app.nav(0);
+                app.state.draft.values["api-key"] = "different-session-value";
+                app.render(1280, 864);
+                require(!hasTarget("unsaved") && hasTarget(app.t("Нужен перезапуск")),
+                        "Session value must only affect restart");
+                app.state.active                = "Local";
+                auto& saved                     = app.state.profiles[app.state.active];
+                saved                           = initial.draft.saved();
+                saved.model                     = "Qwen3.8-27B.ninfer";
+                saved.values["port"]            = "8100";
+                app.state.draft.model           = "Qwen4-35B-A3B.ninfer";
+                app.state.draft.values["port"]  = "9001";
+                app.state.draft.values["top-p"] = "0.95";
+                app.state.draft.values.erase("thinking");
+                app.state.draft.values.erase("admin-token");
+                app.formats.decimal = ",";
+                app.render(1280, 864);
+                require(visible("Не сохранено · 5"), "Incorrect header edit count");
+                click("unsaved");
+                require(app.page == 1 && app.filterDiff == 2 && hasTarget("revert-port") &&
+                            hasTarget("revert-model") && !hasTarget("revert-max-concurrency") &&
+                            !hasTarget("revert-api-key") && visible("0,95") && visible("8100"),
+                        "Unsaved page omitted an edit or included equal values");
+                for (string lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
+                    app.state.language = lang;
+                    app.theme();
+                    app.render(1020, 660);
+                    require(visible(app.t("Не сохранено") + " · 5") &&
+                                visible(app.t("Сохранено")) && visible(app.t("Черновик")) &&
+                                !visible("different-session-value") && !visible("test-only") &&
+                                !visible("other-secret"),
+                            "Wrong comparison labels or exposed session text: " + lang);
+                    auto last = target("filter-2"), all = target("revert-profile");
+                    require(last.x + last.w <= all.x || last.y + last.h <= all.y,
+                            "Filters overlap revert action: " + lang);
+                    for (const auto& item : app.scene.items)
+                        if (item.text && item.bold && item.size == 13 && item.y >= 80 &&
+                            item.y < app.top && item.x >= app.side)
+                            require(textWidth(item.text, 13, true) <= item.w,
+                                    "Clipped comparison control " + lang + " " + item.text);
+                    if (lang == "ru" || lang == "de") shot("profile-edits-" + lang);
+                }
+                app.state.language = "ru";
+                app.theme();
+                app.render(1280, 864);
+                click("reference-port");
+                require(app.sheet == App::Sheet::Reference && app.referenceKey == "port",
+                        "Saved comparison lost help");
+                key(SDLK_ESCAPE);
+                click("revert-port");
+                click("revert-thinking");
+                click("revert-top-p");
+                require(app.state.draft.values.at("port") == "8100" &&
+                            app.state.draft.values.at("thinking") == "off" &&
+                            !app.state.draft.values.contains("top-p") &&
+                            visible("Не сохранено · 2"),
+                        "Reverted the wrong profile values");
+#ifdef __linux__
+                auto answer = [&](std::vector<SDL_Keycode> script) {
+                    require(SDL_AddEventWatch(dialogKeys, &script), SDL_GetError());
+                    click("revert-profile");
+                    SDL_RemoveEventWatch(dialogKeys, &script);
+                    require(script.empty(), "Missing revert confirmation");
+                };
+                answer({SDLK_ESCAPE});
+                require(visible("Не сохранено · 2"), "Cancelling reverted the profile");
+                answer({SDLK_TAB, SDLK_RETURN});
+                require(!hasTarget("unsaved") && !hasTarget("revert-profile") &&
+                            app.state.draft.model == saved.model &&
+                            app.state.draft.missingKey() == "admin-token" &&
+                            app.state.draft.values.at("api-key") == "different-session-value",
+                        "Revert lost session state or left edits");
+                shot("profile-clean-ru");
+                app.state.draft.values.erase("no-ngram-table");
+                app.render(1280, 864);
+                require(visible("Отключить при запуске"), "Table disable flag read as enabled");
+                click("revert-no-ngram-table");
+#endif
+                app.state.draft        = saved;
+                app.state.draft.values = {{"lora", "a.gguf\nb.gguf"},
+                                          {"lora-scaled", "c.gguf:0.5"}};
+                saved                  = app.state.draft;
+                app.state.draft.order  = {"lora", "lora-scaled", "lora"};
+                app.render(1280, 864);
+                require(hasTarget("revert-order") && visible("Не сохранено · 1"),
+                        "No undo for adapter order");
+                shot("profile-order-ru");
+                click("revert-order");
+                require(!hasTarget("unsaved") &&
+                            app.state.draft.argv(app.catalog) == saved.argv(app.catalog),
+                        "Adapter order was not restored");
+                require(app.server.instance() == running && app.server.launch == initial.draft,
+                        "Comparing edits affected the active server");
+                app.state      = initial;
+                app.formats    = previous;
+                app.filterDiff = 0;
+                app.theme();
+                app.nav(0);
+                app.render(1280, 864);
+            }
             {
                 auto initial  = app.state;
                 auto instance = app.server.instance();
@@ -3450,7 +3703,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 app.editor("api-key");
                 app.render(1280, 864);
                 click("Убрать из профиля");
-                require(app.state.dirty() && !app.state.draft.values.contains("api-key"),
+                require(app.state.dirty(app.catalog) && !app.state.draft.values.contains("api-key"),
                         "Explicit removal did not clear the session requirement");
                 app.state              = initial;
                 app.state.draft.model = "Qwen3.8-27B.ninfer";
@@ -3617,16 +3870,21 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     require(SDL_AddEventWatch(dialogKeys, &script), SDL_GetError());
                     key(SDLK_RETURN);
                     SDL_RemoveEventWatch(dialogKeys, &script);
-                    require(script.empty(), "Missing draft prompt for " + action +
-                                                ", matches=" + std::to_string(app.matches.size()) +
-                                                ", cursor=" + std::to_string(app.profileCursor) +
-                                                ", modal=" + std::to_string(!app.modal.empty()) +
-                                                ", dirty=" + std::to_string(app.state.dirty()));
+                    require(script.empty(),
+                            "Missing draft prompt for " + action +
+                                ", matches=" + std::to_string(app.matches.size()) +
+                                ", cursor=" + std::to_string(app.profileCursor) +
+                                ", modal=" + std::to_string(!app.modal.empty()) +
+                                ", dirty=" + std::to_string(app.state.dirty(app.catalog)));
                 };
+                app.render(1280, 864);
                 click("choose-profile");
                 type("Gemma");
+                require(app.sheet == App::Sheet::Profiles && app.matches.size() == 1 &&
+                            app.matches.front().key == "Эксперименты",
+                        "Cannot find destination after editing");
                 answer("cancel switch", {SDLK_ESCAPE});
-                require(app.state.active == "Сравнение" && app.state.dirty() &&
+                require(app.state.active == "Сравнение" && app.state.dirty(app.catalog) &&
                             app.sheet == App::Sheet::Profiles,
                         "Cancel lost edits");
                 answer("save before switch", {SDLK_RIGHT, SDLK_RETURN});
@@ -3634,6 +3892,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                             app.state.active == "Эксперименты",
                         "Save before switching");
                 app.state.draft.values["port"] = "9015";
+                app.render(1280, 864);
                 click("choose-profile");
                 click("new-profile");
                 type("Чистый");
