@@ -1,4 +1,5 @@
-#include "model.h"
+#include "model_limits.h"
+#include "ninfer/base.h"
 #include "resources.inc"
 #include <algorithm>
 #include <charconv>
@@ -651,7 +652,7 @@ int Profile::lanes() const {
     if (std::atoi(get(values, "ngram-draft-tokens").c_str()) > 15) return 1;
     static const std::set<string> block = {"dmtp",   "dflash", "dflash2", "dspark",
                                            "dspine", "dfly2",  "eagle3"};
-    return block.contains(spec) ? 8 : 64;
+    return block.contains(spec) ? ninfer::kMaximumSpeculativeRows : ninfer::kMaximumConcurrency;
 }
 
 bool Option::equivalent(const string& a, const string& b) const {
@@ -682,7 +683,7 @@ Option::Numeric Option::numeric() const {
 namespace {
 using Bounds = std::pair<uint64_t, uint64_t>;
 
-std::optional<Bounds> range(const Profile& p, const Option& o) {
+std::optional<Bounds> range(const Profile& p, const Option& o, const ModelInfo* info) {
     constexpr uint64_t imax                       = 2147483647;
     static const std::map<string, Bounds> special = {{"port", {1, 65535}},
                                                      {"stats-port", {0, 65535}},
@@ -726,6 +727,10 @@ std::optional<Bounds> range(const Profile& p, const Option& o) {
                                                      {"ngram-ram-mib", {0, 1073741824}},
                                                      {"cache-tap-ladder", {64, imax}},
                                                      {"cache-tap-min-gap", {64, imax}}};
+    if (info && info->qwen35() && o.name == "lookup-draft-tokens") return Bounds{0, 0};
+    const auto ceiling = info ? info->ceiling(o.name, p.values) : 0;
+    if (ceiling && o.name != "draft-tokens")
+        return Bounds{special.at(o.name).first, std::min(special.at(o.name).second, ceiling)};
     if (o.name == "max-concurrency") return Bounds{1, p.lanes()};
     if (o.name == "ngram-draft-tokens")
         return Bounds{0, get(p.values, "max-concurrency", "1") == "1" ? 63 : 15};
@@ -737,8 +742,9 @@ std::optional<Bounds> range(const Profile& p, const Option& o) {
     if (o.name == "draft-tokens") {
         auto spec = get(p.values, "spec");
         if (spec == "dmtp") return Bounds{2, 7};
-        if (spec == "dfly2" || spec == "eagle3") return Bounds{1, 7};
-        return Bounds{1, 15};
+        if (spec == "dfly2" || spec == "eagle3")
+            return Bounds{1, ceiling && ceiling < 7 ? ceiling : 7};
+        return Bounds{1, ceiling ? ceiling : 15};
     }
     if (o.name == "seed") return Bounds{0, UINT64_MAX};
     if (special.contains(o.name)) return special.at(o.name);
@@ -764,13 +770,14 @@ void validate(const Profile& p, const Option& o, const string& val) {
 }
 } // namespace
 
-bool Profile::validNumber(const Option& o, const string& val) const {
+bool Profile::validNumber(const Option& o, const string& val, const ModelInfo* info) const {
+    if (info && !info->accepts(o.name, val)) return false;
     if (val.empty()) return false;
     if (o.kind.find('|') != string::npos) {
         for (auto& choice : split(o.kind, '|'))
             if (choice == val && choice != "N" && choice != "F" && choice != "X") return true;
     }
-    auto bounds     = range(*this, o);
+    auto bounds     = range(*this, o, info);
     const auto last = val.data() + val.size();
     if (o.numeric() == Option::Numeric::Integer) {
         uint64_t n;
@@ -788,20 +795,28 @@ bool Profile::validNumber(const Option& o, const string& val) const {
     return !bounds || (n >= bounds->first && n <= bounds->second);
 }
 
-string Profile::limits(const Option& o, const std::function<string(uint64_t)>& format) const {
-    if (o.numeric() == Option::Numeric::Text)
-        return o.kind == "switch" || o.kind == "flag" || o.kind.size() == 1 ? "" : o.kind;
+string Profile::limits(const Option& o, const std::function<string(uint64_t)>& format,
+                       const ModelInfo* info) const {
+    if (o.numeric() == Option::Numeric::Text) {
+        if (o.kind == "switch" || o.kind == "flag" || o.kind.size() == 1) return {};
+        if (!info || o.kind.find('|') == string::npos) return o.kind;
+        string choices;
+        for (auto& v : split(o.kind, '|'))
+            if (info->accepts(o.name, v)) choices += (choices.empty() ? "" : "|") + v;
+        return choices;
+    }
     auto show = [&](uint64_t n) {
         return format && !o.identifier() ? format(n) : std::to_string(n);
     };
     string result;
-    if (auto r = range(*this, o)) result = show(r->first) + "–" + show(r->second);
+    if (auto r = range(*this, o, info)) result = show(r->first) + "–" + show(r->second);
     if (o.name == "temperature" || o.name == "post-thinking-temperature") result = "≥ 0";
     if (o.name == "loop-halt-threshold") result = "0 ≤ x < 1";
     if (o.name == "prefill-chunk") result += " · ×128";
     if (o.kind.find('|') != string::npos)
         for (auto& v : split(o.kind, '|'))
-            if (v != "N" && v != "F" && v != "X") result += (result.empty() ? "" : " / ") + v;
+            if (v != "N" && v != "F" && v != "X" && (!info || info->accepts(o.name, v)))
+                result += (result.empty() ? "" : " / ") + v;
     return result;
 }
 

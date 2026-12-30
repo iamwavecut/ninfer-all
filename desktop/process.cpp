@@ -420,7 +420,8 @@ void Server::start(const fs::path& dir, const Catalog& catalog, const Profile& p
     require(!dir.empty() && fs::is_regular_file(executable(dir)),
             "Select the folder containing ninfer-serve");
     auto activeProfile = profile.resolve(catalog).effective.absolute(catalog);
-    auto& a            = activeProfile.values;
+    models.check(activeProfile);
+    auto& a   = activeProfile.values;
     auto args = profile.argv(catalog);
     require(!profile.model.starts_with('-'), "Use an absolute model path");
     require(get(a, "host").find_first_of(" /?#@\\\r\n") == string::npos, "Invalid host");

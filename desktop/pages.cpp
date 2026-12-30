@@ -10,6 +10,9 @@ const Strings pages                   = {"Запуск сервера", "Изм�
                                          "Настройки",      "О программе", "Компоненты"};
 const std::map<string, string> labels = {{"config", "Файлы настроек"},
                                          {"max-context", "Размер контекста"},
+                                         {"draft-tokens", "Черновые токены"},
+                                         {"draft-model", "Драфтер"},
+                                         {"spec", "Способ черновой генерации"},
                                          {"temperature", "Температура"},
                                          {"api-key", "Ключ API"},
                                          {"admin-token", "Токен администратора"},
@@ -135,7 +138,18 @@ string App::optionText(const Option& o, const string& value, const RegionalForma
 }
 
 string App::optionLimits(const Option& o, const RegionalFormats& region) {
-    auto text = draftLaunch().limits(o, [&](uint64_t n) { return region.number(n); });
+    const auto& info = modelInfo();
+    if (o.name == "lookup-draft-tokens" && info.qwen35()) return t("Недоступно");
+    auto text = draftLaunch().limits(o, [&](uint64_t n) { return region.number(n); }, &info);
+    if (o.name == "max-context" && !info.ceiling(o.name, draftSettings())) {
+        if (info.native)
+            return t("От 1") + " · " + t("Исходный контекст") + " " + region.number(info.native);
+        return t("От 1") + " · " + t("максимум зависит от модели");
+    }
+    if (o.name == "prefill-chunk") {
+        if (info.family == ModelInfo::DeepSeek) return "0–" + region.number(4096) + " · ×128";
+        if (info.family == ModelInfo::Muse) return "0 / 512–" + region.number(4096) + " · ×128";
+    }
     if (o.numeric() == Option::Numeric::Text) return text;
     if (text.ends_with("auto")) text.replace(text.size() - 4, 4, t("Авто"));
     if (text.ends_with("off")) text.replace(text.size() - 3, 3, t("Выкл."));
@@ -168,17 +182,28 @@ void App::editor(const string& key) {
     if (key == "max-concurrency")
         for (int n : {1, 2, 4, 8, 16, 32, 64})
             if (n <= draftLaunch().lanes()) choices.push_back(std::to_string(n));
+    const auto& info = modelInfo();
+    if (key == "draft-tokens") {
+        for (int n = 1; n <= 15; ++n) choices.push_back(std::to_string(n));
+    }
+    std::erase_if(choices, [&](const string& value) {
+        return !info.accepts(key, value) || (o.numeric() != Option::Numeric::Text &&
+                                             !draftLaunch().validNumber(o, value, &info));
+    });
     if (key == "host") choices = {"127.0.0.1", "0.0.0.0", "::1"};
     if (key == "port") choices = {"8080", "9000", "11434"};
     auto v = get(state.draft.values, key);
     if (v.empty() && !secret(key)) v = get(draftSettings(), key);
-    if (v.empty() && o.base.find_first_of(" \n") == string::npos && o.base != "unset" &&
-        o.base != "off" && o.base != "none")
-        v = o.base;
+    const auto base = info.baseline(o, draftSettings());
+    if (v.empty() && base.find_first_of(" \n") == string::npos && base != "unset" &&
+        base != "off" && base != "none" && key != "spec" && info.accepts(key, base))
+        v = base;
     editFormats = formats;
+    auto title  = secret(key) ? t(displayName(key)) : "--" + key;
+    if (key == "draft-tokens" || key == "spec" || key == "draft-model")
+        title = t(displayName(key)) + "   ·   " + title;
     prompt(
-        secret(key) ? t(displayName(key)) : "--" + key, editFormats.display(o, v, true),
-        t("Применить значение"),
+        title, editFormats.display(o, v, true), t("Применить значение"),
         [this, key] {
             Profile next = state.draft;
             if (secret(key) && input.empty()) return;
@@ -206,8 +231,14 @@ void App::row(const Option& o, bool first, bool last) {
     bool changed = values.contains(k);
     auto& effective = draftSettings();
     auto inherited  = preview.sources.contains(k);
-    auto base       = get(preview.inherited, k, o.base);
-    auto value      = get(values, k, get(effective, k, o.base));
+    const auto& info    = modelInfo();
+    auto base           = get(preview.inherited, k, info.baseline(o, effective));
+    const auto issue    = std::find_if(modelIssues.begin(), modelIssues.end(),
+                                       [&](const ModelIssue& item) { return item.key == k; });
+    const bool problem  = issue != modelIssues.end();
+    auto value          = get(values, k, get(effective, k, base));
+    const bool noVision = k == "vision" && value != "on" && !info.accepts(k, "on");
+    const bool disabled = noVision || (k == "lookup-draft-tokens" && info.qwen35() && !problem);
     if (secret(k))
         value = !changed && !inherited ? "—"
                 : !value.empty()       ? "••••••"
@@ -223,7 +254,8 @@ void App::row(const Option& o, bool first, bool last) {
     scene.box(left, y, right - left, height, fill, first || last ? 9 : 0);
     if (first && !last) scene.box(left, y + height - 9, right - left, 9, fill);
     if (last && !first) scene.box(left, y, right - left, 9, fill);
-    if (changed) scene.box(left, y + 11, 3, height - 22, p.accent, 2);
+    if (changed || problem)
+        scene.box(left, y + 11, 3, height - 22, problem ? p.warning : p.accent, 2);
     auto name = t(displayName(k));
     scene.text(left + 17, y + (full ? 9 : 8), x - left - 24, name, p.text, 14, true);
     auto pretty = [&](string v) {
@@ -246,6 +278,10 @@ void App::row(const Option& o, bool first, bool last) {
             original = utf8(path(preview.inheritedSources.at(k)).filename());
         original += " · " + pretty(base);
     }
+    if (problem) {
+        original = issueText(*issue);
+        pinned   = false;
+    }
     if (full) {
         scene.text(left + 17, y + 32, x - left - 25, "--" + k, p.muted, 12);
         float shift = pinned ? 116 : 0;
@@ -253,8 +289,13 @@ void App::row(const Option& o, bool first, bool last) {
             scene.icon(left + 17, y + 52, CUI_ICON_CHECK, p.link, 13);
             scene.text(left + 36, y + 51, 99, t("Закреплено"), p.link, 12, true);
         }
-        scene.text(left + 17 + shift, y + 51, x - left - 24 - shift, original, p.muted, 12);
-        if (o.kind != "flag") hit(left, y, x - left, height, [this, k] { editor(k); });
+        if (noVision)
+            original = t("В этой модели нет модуля обработки изображений.");
+        else if (disabled)
+            original = t("Параметр несовместим с моделью.");
+        scene.text(left + 17 + shift, y + 51, x - left - 24 - shift,
+                   fit(original, x - left - 26 - shift, 12), problem ? p.warning : p.muted, 12);
+        if (o.kind != "flag" && !disabled) hit(left, y, x - left, height, [this, k] { editor(k); });
     } else {
         static const std::map<string, string> help = {
             {"device", "На какой видеокарте запустить модель."},
@@ -265,12 +306,17 @@ void App::row(const Option& o, bool first, bool last) {
             {"host", "127.0.0.1 доступен только на этом компьютере."},
             {"port", "Порт для подключения клиентов к API."}};
         string desc = t(help.at(k));
-        if (k == "max-context") desc = t("От 1") + " · " + t("максимум зависит от модели");
+        if (k == "max-context") desc = optionLimits(o, formats);
         bool unavailable = k == "device" && devices().devices.empty();
         if (unavailable) desc = t(devices().issue);
         bool showDefault = changed || inherited || (over && !unavailable);
         if (pinned) original = t("Закреплено") + "   ·   " + pretty(base);
         if (k == "host" && value != "127.0.0.1") desc = t("Адрес сервера");
+        if (noVision) desc = t("В этой модели нет модуля обработки изображений.");
+        if (problem) {
+            desc        = original;
+            showDefault = false;
+        }
         float room      = x - left - 36;
         float hintWidth = showDefault ? std::min(room * .45f, textWidth(original, 12) + 8) : 0;
         scene.text(left + 17, y + 30, room - hintWidth, fit(desc, room - hintWidth - 4, 12),
@@ -279,7 +325,7 @@ void App::row(const Option& o, bool first, bool last) {
             scene.endText(x - 18 - hintWidth, x - 18, mid - 8, fit(original, hintWidth - 1, 12),
                           p.muted, 12);
 
-        if (o.kind != "flag") hit(left, y, x - left, height, [this, k] { editor(k); });
+        if (o.kind != "flag" && !disabled) hit(left, y, x - left, height, [this, k] { editor(k); });
     }
     if (k == "config") {
         glyphButton(x, mid - 17, 202, CUI_ICON_LAYERS,
@@ -287,6 +333,8 @@ void App::row(const Option& o, bool first, bool last) {
                     [this] { nav(9); });
     } else if (special)
         gpuSetting(k, mid);
+    else if (disabled)
+        scene.endText(right - 248, right - 54, mid - 8, t("Недоступно"), p.muted, 13);
     else if (o.binary() && (value == "on" || value == "off")) {
         bool on     = value == "on";
         auto change = [this, k, on] { state.draft.values[k] = on ? "off" : "on"; };
@@ -329,11 +377,10 @@ void App::row(const Option& o, bool first, bool last) {
         }
     } else {
         auto limits = optionLimits(o, formats);
-        if (k == "max-context") limits = t("От 1") + " · " + t("максимум зависит от модели");
         bool hint = !limits.empty() && textWidth(limits, 11) <= 202;
         float fy  = mid - (hint && full ? 25 : 17);
-        const bool automatic =
-            full && o.kind.find("auto") != string::npos && o.numeric() != Option::Numeric::Text;
+        const bool automatic = full && o.kind.find("auto") != string::npos &&
+                               o.numeric() != Option::Numeric::Text && info.accepts(k, "auto");
 
         scene.box(x, fy, 202, 34, p.well, 6);
         if (automatic) {
@@ -346,7 +393,8 @@ void App::row(const Option& o, bool first, bool last) {
         auto shown  = value == "auto" && automatic ? t("Своё значение…") : pretty(value);
         scene.text(x + offset, fy + 9, 176 - offset, fit(shown, 173 - offset, 13, true),
                    value == "auto" && automatic ? p.muted : p.text, 13, true);
-        if (o.kind.find('|') != string::npos || k == "max-context" || k == "port" || k == "host")
+        if (o.kind.find('|') != string::npos || k == "max-context" || k == "draft-tokens" ||
+            k == "port" || k == "host")
             scene.icon(x + 180, fy + 10, CUI_ICON_CHEVRON_DOWN, p.muted, 13);
         if (hint && full)
             scene.endText(x, x + 202, fy + 38, limits, p.muted, 11);
@@ -388,7 +436,14 @@ void App::row(const Option& o, bool first, bool last) {
     y += height + 1;
 }
 
+string App::issueText(const ModelIssue& issue) const {
+    auto message = t(issue.reason);
+    if (issue.limit) message += " " + number(issue.limit);
+    return message;
+}
+
 void App::options() {
+    modelIssues = modelInfo().issues(draftLaunch());
     auto& args = state.draft.values;
     if (page == 1) {
         if (visible(42)) {
@@ -1004,7 +1059,7 @@ void App::dock() {
                 require(!task.valid(), t("Проверка файлов"));
                 if (auto key = state.draft.missingKey(); !key.empty()) return editor(key);
                 state.draft.validateBundle(catalog, state.root / "models");
-                state.draft.resolve(catalog);
+                server.models.check(state.draft.resolve(catalog).effective.absolute(catalog));
                 require(!pending, "Waiting for server readiness");
                 if (!confirm("NInfer-all",
                              t("Активные запросы прервутся.") + "\n" + profileTitle(state.active),

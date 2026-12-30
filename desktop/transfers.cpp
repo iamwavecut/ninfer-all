@@ -90,6 +90,8 @@ string App::amount(uint64_t bytes) const {
 }
 
 string App::failureText(const std::exception& error) const {
+    if (auto* conflict = dynamic_cast<const ModelConflict*>(&error))
+        return "--" + conflict->issue.key + "\n" + issueText(conflict->issue);
     const auto* cause = dynamic_cast<const TransferError*>(&error);
     if (!cause) return error.what();
     const auto code = cause->code;

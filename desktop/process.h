@@ -1,5 +1,5 @@
 #pragma once
-#include "model.h"
+#include "model_limits.h"
 #include <SDL3/SDL.h>
 #include <future>
 #include <atomic>
@@ -101,6 +101,7 @@ class Server {
     string pending;
     void read(bool finished = false);
 public:
+    ModelProbe models;
     Profile launch, effective;
     Args network;
     string name, log;

@@ -92,6 +92,7 @@ struct Binding {
     bool operator==(const Binding&) const = default;
 };
 
+struct ModelInfo;
 struct Configuration;
 
 struct Profile {
@@ -118,8 +119,9 @@ struct Profile {
     string loopConflict(const Catalog&, const string& owner) const;
     void validateBundle(const Catalog&, const fs::path& dir) const;
     void attach(const Catalog&, const Json&, const fs::path&);
-    bool validNumber(const Option&, const string&) const;
-    string limits(const Option&, const std::function<string(uint64_t)>& format = {}) const;
+    bool validNumber(const Option&, const string&, const ModelInfo* = nullptr) const;
+    string limits(const Option&, const std::function<string(uint64_t)>& format = {},
+                  const ModelInfo* = nullptr) const;
 };
 
 struct Configuration {
