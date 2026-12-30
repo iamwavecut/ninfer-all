@@ -89,8 +89,10 @@ string App::amount(uint64_t bytes) const {
            (large ? " GiB" : " MiB");
 }
 
-string App::failureText(const TransferError& error) const {
-    const auto code = error.code;
+string App::failureText(const std::exception& error) const {
+    const auto* cause = dynamic_cast<const TransferError*>(&error);
+    if (!cause) return error.what();
+    const auto code = cause->code;
     if (code >= 400 && code <= 599) {
         const auto reason = code == 401                  ? "Требуется авторизация"
                             : code == 403                ? "Доступ запрещён"
@@ -101,6 +103,10 @@ string App::failureText(const TransferError& error) const {
         return "HTTP " + std::to_string(code) + " · " + t(reason);
     }
     switch (code) {
+    case TransferError::MissingServer:
+        return t("Выберите папку с файлом ninfer-serve.");
+    case TransferError::ServerVersion:
+        return t("Не удалось проверить версию сервера. Проверьте права на запуск ninfer-serve.");
     case TransferError::Listener:
         return t("Не удалось подтвердить, что сервер слушает выбранные порты. Проверьте журнал.");
     case TransferError::Dns:
@@ -295,17 +301,14 @@ void App::tick() {
                     fs::remove_all(job.staging);
                 }
             } catch (const std::exception& e) {
-                if (!job.cancel) {
-                    auto* cause = dynamic_cast<const TransferError*>(&e);
-                    error       = cause ? failureText(*cause) : e.what();
-                }
+                if (!job.cancel) error = failureText(e);
             }
             if (recover) {
                 try {
                     recover();
                 } catch (const std::exception& e) {
                     if (!error.empty()) error += "\n";
-                    error += e.what();
+                    error += failureText(e);
                 }
             }
             if (!error.empty()) {
@@ -596,7 +599,7 @@ void App::activate(const fs::path& from, const fs::path& to, const Profile& resu
     files->prepare(from.parent_path(), {{from, to}});
     try {
         files->apply();
-        require(check_server(to) == next, "Server version changed");
+        require(check_server(to) == next, t("Версия сервера изменилась во время переноса."));
         state.server = to;
         if (running) {
             server.start(to, catalog, resume, name);

@@ -351,9 +351,18 @@ void download(const string& url, const fs::path& dest, const string& hash, uint6
 
 string check_server(const fs::path& folder) {
     auto exe = executable(folder);
-    require(!folder.empty() && fs::is_regular_file(exe), "ninfer-serve not found");
-    std::unique_ptr<SDL_Process, decltype(&SDL_DestroyProcess)> proc(
-        spawn({utf8(exe), "--version"}), SDL_DestroyProcess);
+    std::error_code ec;
+    if (folder.empty() || !fs::is_regular_file(exe, ec)) {
+        if (ec && ec != std::errc::no_such_file_or_directory)
+            throw TransferError(TransferError::LocalFile, ec.message());
+        throw TransferError(TransferError::MissingServer, "ninfer-serve not found");
+    }
+    std::unique_ptr<SDL_Process, decltype(&SDL_DestroyProcess)> proc(nullptr, SDL_DestroyProcess);
+    try {
+        proc.reset(spawn({utf8(exe), "--version"}));
+    } catch (const std::runtime_error& e) {
+        throw TransferError(TransferError::ServerVersion, e.what());
+    }
     string result;
     auto until = SDL_GetTicks() + 5000;
     while (SDL_GetTicks() < until) {
@@ -367,13 +376,14 @@ string check_server(const fs::path& folder) {
             result.resize(result.find_first_of("\r\n") == string::npos
                               ? result.size()
                               : result.find_first_of("\r\n"));
-            require(status == 0 && !result.empty(), "Server version check failed");
+            if (status != 0 || result.empty())
+                throw TransferError(TransferError::ServerVersion, "Server version check failed");
             return result;
         }
         SDL_Delay(10);
     }
     SDL_KillProcess(proc.get(), true);
-    throw std::runtime_error("Server version check timed out");
+    throw TransferError(TransferError::Timeout, "Server version check timed out");
 }
 
 fs::path calibrationTool(const fs::path& dir) {

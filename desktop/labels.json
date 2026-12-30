@@ -1,4 +1,31 @@
 {
+  "Выберите папку с файлом ninfer-serve.": [
+    "Choose the folder that contains ninfer-serve.",
+    "Wählen Sie den Ordner mit der Datei ninfer-serve aus.",
+    "Elige la carpeta que contiene ninfer-serve.",
+    "Sélectionnez le dossier qui contient ninfer-serve.",
+    "Selecione a pasta que contém o arquivo ninfer-serve.",
+    "请选择包含 ninfer-serve 的文件夹。",
+    "ninfer-serve があるフォルダーを選択してください。"
+  ],
+  "Не удалось проверить версию сервера. Проверьте права на запуск ninfer-serve.": [
+    "Could not check the server version. Check permission to run ninfer-serve.",
+    "Die Serverversion konnte nicht geprüft werden. Prüfen Sie die Ausführungsrechte für ninfer-serve.",
+    "No se pudo comprobar la versión del servidor. Comprueba los permisos para ejecutar ninfer-serve.",
+    "Impossible de vérifier la version du serveur. Vérifiez les droits d’exécution de ninfer-serve.",
+    "Não foi possível verificar a versão do servidor. Verifique a permissão para executar ninfer-serve.",
+    "无法检查服务器版本。请检查是否有权限运行 ninfer-serve。",
+    "サーバーのバージョンを確認できません。ninfer-serve の実行権限を確認してください。"
+  ],
+  "Версия сервера изменилась во время переноса.": [
+    "The server version changed during the transfer.",
+    "Die Serverversion hat sich während der Übertragung geändert.",
+    "La versión del servidor cambió durante la transferencia.",
+    "La version du serveur a changé pendant le transfert.",
+    "A versão do servidor mudou durante a transferência.",
+    "传输过程中服务器版本已更改。",
+    "転送中にサーバーのバージョンが変わりました。"
+  ],
   "Нет данных о нагрузке": [
     "Load data unavailable",
     "Keine Lastdaten",

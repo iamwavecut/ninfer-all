@@ -333,7 +333,7 @@ int run(int argc, char** argv) {
             }
             app.scrollFrame();
             app.tick();
-        } catch (const std::exception& e) { app.showError(e.what()); }
+        } catch (const std::exception& e) { app.showError(app.failureText(e)); }
         if (app.dirty && !(SDL_GetWindowFlags(window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)))
             draw();
     }
