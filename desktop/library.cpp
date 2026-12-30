@@ -35,7 +35,10 @@ string catalogName(const App& app, string name, int lang) {
         if (value.find_first_of(" ,") != string::npos) return {};
         return value;
     };
-    if (auto method = qualifier(", with ", " drafts"); !method.empty()) {
+    if (auto method = qualifier(", with Vision and ", ""); method.starts_with("DFly")) {
+        strip(", with Vision and " + method);
+        note = " · " + t("Изображения") + " · " + t("Драфтер") + " " + method + note;
+    } else if (auto method = qualifier(", with ", " drafts"); !method.empty()) {
         note = " · " + t("Драфтер") + " " + method + note;
         strip(", with " + method + " drafts");
     }
@@ -49,6 +52,26 @@ string catalogName(const App& app, string name, int lang) {
         return name + " · " + bits + " " + t("бит") + note;
     }
     return name + note;
+}
+
+// Keep the variant and component descriptions intact in a narrow catalog.
+// Only break between descriptors, never inside a model or drafter name.
+bool catalogTitle(App& app, const string& title, float x, float y, float width, float font) {
+    const string divider = " · ";
+    if (textWidth(title, font, true) > width) {
+        auto at = title.rfind(divider);
+        while (at != string::npos && at) {
+            auto first = title.substr(0, at), last = title.substr(at + divider.size());
+            if (textWidth(first, font, true) <= width && textWidth(last, font, true) <= width) {
+                app.scene.text(x, y - 7, width + 4, first, app.p.text, font, true);
+                app.scene.text(x, y + 12, width + 4, last, app.p.text, font, true);
+                return true;
+            }
+            at = title.rfind(divider, at - 1);
+        }
+    }
+    app.scene.text(x, y, width + 4, fit(title, width, font, true), app.p.text, font, true);
+    return false;
 }
 
 } // namespace
@@ -484,10 +507,10 @@ void App::catalogView() {
                 for (size_t pos = 0; (pos = label.find("   ·   ", pos)) != string::npos;)
                     label.replace(pos, string("   ·   ").size(), " · ");
             }
-            scene.text(left + 54, y + 15, labelWidth, fit(name, labelWidth - 5, font, true), p.text,
-                       font, true);
-            scene.text(left + 54, y + 42, labelWidth, fit(label, labelWidth - 5, 13),
-                       update ? p.warning : p.muted, 13);
+            const bool twoLines =
+                catalogTitle(*this, name, left + 54, y + 15, labelWidth - 5, font);
+            scene.text(left + 54, y + (twoLines ? 50 : 42), labelWidth,
+                       fit(label, labelWidth - 5, 13), update ? p.warning : p.muted, 13);
             scene.endText(details, details + 119, y + 15,
                           amount(ready ? item[5].get<uint64_t>() : remaining), p.text, 13, true);
             auto caption = t("Состав");
@@ -524,10 +547,9 @@ void App::modelDetails(const Json& model) {
         scene.icon(left + 18, y + 20, CUI_ICON_FOLDER, p.link, 21);
         const auto name = modelTitle(model);
         const auto font = textWidth(name, 18, true) > span - 312 ? 15.f : 18.f;
-        scene.text(left + 52, y + 15, span - 304, fit(name, span - 312, font, true), p.text, font,
-                   true);
-        scene.text(left + 52, y + 48, span - 304, utf8(path("models") / root.file.parent_path()),
-                   p.muted, 13);
+        const bool twoLines = catalogTitle(*this, name, left + 52, y + 15, span - 312, font);
+        scene.text(left + 52, y + (twoLines ? 57 : 48), span - 304,
+                   utf8(path("models") / root.file.parent_path()), p.muted, 13);
         scene.endText(right - 240, right - 18, y + 14, t("Всего") + "   " + amount(total), p.text,
                       13, true);
         if (!task.valid())

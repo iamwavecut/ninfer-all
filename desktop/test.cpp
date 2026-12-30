@@ -5197,11 +5197,21 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     };
                     const auto mouse       = app.t("управление мышью");
                     const auto recommended = app.t("рекомендуем");
-                    const auto format      = name("hy41-flash-orbitquant-stq-2.4bit");
-                    require(format.starts_with("Hy4.1-flash OrbitQuant STQ") &&
-                                format.find("2,4 " + app.t("бит")) != string::npos &&
-                                format.ends_with(app.t("Драфтер") + " DFly2.1"),
-                            "Wrong variant name or decimal separator");
+                    const auto drafter     = app.t("Драфтер") + " DFly2.1";
+                    for (auto bits : {"2", "2.4"}) {
+                        const string id = string("hy41-flash-orbitquant-stq-") + bits + "bit";
+                        auto count      = string(bits) == "2" ? "2 " : "2,4 ";
+                        require(name(id) == "Hy4.1-flash OrbitQuant STQ · " + string(count) +
+                                                app.t("бит") + " · " + app.t("Изображения") +
+                                                " · " + drafter,
+                                "Missing images, drafter or localized bit depth for " + id);
+                    }
+                    app.query = app.t("Изображения") + " · " + drafter;
+                    app.render(1020, 660);
+                    require(hasTarget("details-hy41-flash-orbitquant-stq-2bit") &&
+                                hasTarget("details-hy41-flash-orbitquant-stq-2.4bit") &&
+                                visible("2,4 " + app.t("бит")) && visible(drafter),
+                            "Clipped or unsearchable variant in " + lang);
                     require(name("qwen38-27b-dspine") == "DSpine" &&
                                 name("looped-qwen38-27b") == "v3.1.2" &&
                                 name("looped-deepseek-v41-flash-1214-titus") == "Jason Titus" &&
@@ -5215,6 +5225,10 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                                 name("dexter-1-int8").ends_with(mouse + " (" + recommended + ")"),
                             "Untranslated catalog qualifier");
                     auto external = app.catalog.item("dexter-1-int8");
+                    external[9]   = "Example, 2.4 bits, with DFly2.1 drafts";
+                    require(app.modelTitle(external) ==
+                                "Example · 2,4 " + app.t("бит") + " · " + drafter,
+                            "Assigned Vision to a model with a drafter only");
                     external[9]   = "Example 3.2, custom build";
                     require(app.modelTitle(external) == external[9].get<string>(),
                             "Changed an unknown model name");
