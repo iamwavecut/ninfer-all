@@ -461,15 +461,17 @@ void App::calibration() {
     std::error_code ec;
     bool setup = state.server.empty() || !fs::is_regular_file(calibrationTool(state.server), ec);
     bool badConfig = previewFailed;
-    string reason  = running               ? t("В работе")
-                     : !list.issue.empty() ? t(list.issue)
-                     : badConfig           ? t("Проверьте файл настроек")
-                     : setup               ? t("Утилита калибровки не установлена")
-                     : planner.active()    ? t("Идёт расчёт памяти")
-                     : blocked             ? t(server.active() ? "Сначала остановите сервер"
-                                                               : "Дождитесь завершения обновления")
-                     : !gpu                ? t("Видеокарта недоступна")
-                                           : t("Для измерения освободите GPU");
+    string reason  = calibrator.cancelling()  ? t("Отмена операции…")
+                     : calibrator.launching() ? t("Запуск процесса…")
+                     : running                ? t("В работе")
+                     : !list.issue.empty()    ? t(list.issue)
+                     : badConfig              ? t("Проверьте файл настроек")
+                     : setup                  ? t("Утилита калибровки не установлена")
+                     : planner.active()       ? t("Идёт расчёт памяти")
+                     : blocked ? t(server.active() ? "Сначала остановите сервер"
+                                                   : "Дождитесь завершения обновления")
+                     : !gpu    ? t("Видеокарта недоступна")
+                               : t("Для измерения освободите GPU");
     if (!gpu || blocked || badConfig || setup || !serverHelp.reportPreview) prepareReport = false;
     bool ready = !running && !blocked && gpu && !setup && !badConfig;
     if (!list.devices.empty() || running) {
@@ -484,11 +486,13 @@ void App::calibration() {
                 left, y, width, 37, [this, anchor = y + 42] { deviceMenu(true, anchor); },
                 "measure-device");
         }
-        if (running)
-            button(right - 190, y + 1, 190, t("Остановить"), [this] {
-                if (confirm("ninfer-calibrate", t("Остановить профилирование?"), t("Остановить")))
-                    calibrator.stop();
-            });
+        if (running && !calibrator.cancelling())
+            button(right - 190, y + 1, 190,
+                   t(calibrator.launching() ? "Отменить запуск" : "Остановить"), [this] {
+                       if (confirm("ninfer-calibrate", t("Остановить профилирование?"),
+                                   t("Остановить")))
+                           calibrator.requestStop();
+                   });
         else if (ready && visible(34)) {
             button(
                 right - 208, y + 1, 208, t("Начать калибровку"),

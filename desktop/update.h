@@ -1,19 +1,18 @@
 #pragma once
 #include "model.h"
 #include <SDL3/SDL_iostream.h>
+#include <memory>
 
 namespace desktop {
 // Only the owner of the data directory may perform startup recovery or save settings.
 class DataLock {
-    SDL_IOStream* stream;
+    std::shared_ptr<SDL_IOStream> stream;
 public:
     explicit DataLock(const fs::path& root);
     DataLock(const DataLock&)            = delete;
     DataLock& operator=(const DataLock&) = delete;
 
-    SDL_IOStream* input() const { return stream; }
-
-    ~DataLock();
+    std::weak_ptr<SDL_IOStream> input() const { return stream; }
 };
 
 struct UpdateError : std::runtime_error {

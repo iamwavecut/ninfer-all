@@ -1215,7 +1215,7 @@ void App::about(const Display* display) {
     y += 18;
 }
 
-void App::start(LaunchMode mode, bool reviewed) {
+void App::start(LaunchMode mode) {
     checkRecovery();
     const bool planning = mode != LaunchMode::Serve;
     if (planning) {
@@ -1225,15 +1225,16 @@ void App::start(LaunchMode mode, bool reviewed) {
     require(!installing, t("Установка сервера"));
     require(!calibrator.active(), t("Идёт калибровка GPU"));
     if (server.active()) {
-        server.stop();
-        if (pending) rollback(false);
+        restoreOnLaunchError = {};
+        server.requestStop();
+        dirty = true;
     } else if (version.empty())
         nav(3);
     else {
         require(!task.valid(), t("Проверка файлов"));
         if (auto key = state.draft.missingKey(); !key.empty()) return editor(key);
         state.draft.validateBundle(catalog, state.root / "models");
-        if (!reviewed && serverHelp.hasOmissions()) {
+        if (serverHelp.hasOmissions()) {
             auto values = state.draft.resolve(catalog).effective.values;
             if (mode == LaunchMode::Estimate) {
                 values["memory-plan"] = "on";
@@ -1282,6 +1283,7 @@ void App::start(LaunchMode mode, bool reviewed) {
 void App::requestStart(LaunchMode mode) {
     try {
         if (!server.active() || mode != LaunchMode::Serve) return start(mode);
+        require(!server.launching() && !server.cancelling(), t("Дождитесь готовности сервера."));
         require(!task.valid(), t("Проверка файлов"));
         if (auto key = state.draft.missingKey(); !key.empty()) return editor(key);
         useVersion(version);
@@ -1296,15 +1298,25 @@ void App::requestStart(LaunchMode mode) {
                          helpNote(serverHelp, next.values),
                      t("Остановить и перезапустить")))
             return;
-        auto before = server.launch;
-        auto name   = server.name;
-        server.stop();
-        try {
-            start(LaunchMode::Serve, true);
-        } catch (...) {
+        Action restore = [this, before = server.launch, name = server.name] {
             server.start(state.server, catalog, before, name);
-            throw;
-        }
+        };
+        // The user can keep editing while the old process releases its ports.
+        // Launch exactly the selection that the user approved.
+        afterStop = [this, profile = state.draft, name = state.active,
+                     restore = std::move(restore)]() mutable {
+            try {
+                profile.validateBundle(catalog, state.root / "models");
+                server.start(state.server, catalog, profile, name);
+                estimate.reset();
+            } catch (...) {
+                restore();
+                throw;
+            }
+            restoreOnLaunchError = std::move(restore);
+        };
+        server.requestStop();
+        dirty = true;
     } catch (const ListenError& error) {
         editor(error.key);
         if (!error.port.empty()) field.reset(error.port, true);
@@ -1334,20 +1346,16 @@ void App::memoryDock(float base) {
         edge -= width + 12;
     };
     if (running) {
-        action(
-            CUI_ICON_X, t("Остановить"), "stop-plan",
-            [this] {
-                pollPlan();
-                if (planner.active() &&
-                    confirm("NInfer-all", t("Остановить расчёт памяти?"), t("Остановить"))) {
-                    pollPlan();
-                    if (planner.active()) {
-                        planner.stop();
-                        toast(planStatus());
+        if (!planner.cancelling())
+            action(
+                CUI_ICON_X, t(planner.launching() ? "Отменить запуск" : "Остановить"), "stop-plan",
+                [this] {
+                    if (planner.active() &&
+                        confirm("NInfer-all", t("Остановить расчёт памяти?"), t("Остановить"))) {
+                        planner.requestStop();
                     }
-                }
-            },
-            false);
+                },
+                false);
         if (page != 4 || tab != Tab::Log)
             action(
                 CUI_ICON_FILE_TEXT, t("Журнал"), "show-plan", [this] { diagnosticsTab(Tab::Log); },
@@ -1380,7 +1388,7 @@ void App::memoryDock(float base) {
     const auto room = edge - left - 56;
     scene.box(left, base + 15, 38, 38, p.tint, 12);
     scene.icon(left + 9, base + 24, running ? CUI_ICON_CLOCK : CUI_ICON_CPU, p.link, 20);
-    const auto title  = t(running ? "Идёт расчёт памяти" : "Расчёт памяти");
+    const auto title  = running ? planStatus() : t("Расчёт памяти");
     const auto detail = running       ? planModel
                         : unsupported ? t("Для Dexter расчёт памяти недоступен.")
                                       : t("Без запуска сервера и открытия порта");
@@ -1425,15 +1433,16 @@ void App::dock() {
     }
     const bool planning = draftSettings().contains("memory-plan");
     if (planner.active() || (planning && !active && !version.empty())) return memoryDock(base);
-    auto color = active ? (s.healthy() ? p.green : p.warning) : p.muted;
+    const bool waiting = s.phase == Sample::Phase::Starting || s.phase == Sample::Phase::Loading;
+    auto color         = !active ? p.muted : waiting ? p.link : s.healthy() ? p.green : p.warning;
     scene.box(left, base + 15, 38, 38, active ? p.tint : p.well, 12);
     if (active)
-        scene.icon(left + 9, base + 24, CUI_ICON_ACTIVITY, color, 20);
+        scene.icon(left + 9, base + 24, waiting ? CUI_ICON_CLOCK : CUI_ICON_ACTIVITY, color, 20);
     else
         scene.box(left + 13, base + 28, 12, 12, p.muted, 2);
     const bool monitoring = active && onMonitor(*this);
     const bool restart =
-        active && !planning &&
+        active && !server.launching() && !server.cancelling() && !planning &&
         (state.draft.changes(catalog, server.launch, Profile::Compare::Running).count() ||
          (state.draft.values.contains("config") &&
           (previewFailed || draftLaunch().changes(catalog, server.effective).count())));
@@ -1445,7 +1454,8 @@ void App::dock() {
     if (monitoring) controls = restart ? 390 : 189;
     float commandLeft = right - controls - 193;
     const auto room   = (wide ? commandLeft : right - controls) - left - 64;
-    auto status = monitoring && s.healthy()
+    auto status = afterStop ? t("Перезапуск сервера…")
+                  : monitoring && s.healthy()
                       ? "PID " + std::to_string(server.pid())
                       : t(!active && version.empty() ? "Сервер не настроен" : server.status());
     scene.text(left + 49, base + 13, room, fit(status, room, 15, true),
@@ -1476,7 +1486,11 @@ void App::dock() {
     hit(
         apiX - 4, base + 31, target + 6, 30, [this] { diagnosticsTab(Tab::Clients); },
         "api-addresses");
-    if (active) {
+    if (server.cancelling()) {
+        if (server.pid())
+            scene.endText(right - 189, right - 12, base + 25, "PID " + std::to_string(server.pid()),
+                          p.muted, 13);
+    } else if (active) {
         scene.box(right - 189, base + 16, 189, 36,
                   system.contrast ? p.button
                   : dark()        ? 0x493438
@@ -1484,8 +1498,9 @@ void App::dock() {
                   7);
         auto red = system.contrast ? p.buttonText : dark() ? 0xff9a9b : 0xaf2833;
         scene.box(right - 175, base + 29, 10, 10, red, 2);
-        scene.text(right - 155, base + 25, 150, t("Остановить сервер"), red, 13, true);
-        hit(right - 189, base + 16, 189, 36, [this] { start(); });
+        auto action = t(server.launching() ? "Отменить запуск" : "Остановить сервер");
+        scene.text(right - 155, base + 25, 150, fit(action, 150, 13, true), red, 13, true);
+        hit(right - 189, base + 16, 189, 36, [this] { start(); }, "stop-server");
     } else if (page == 3 && version.empty()) {
         glyphButton(right - 205, base + 16, 205, CUI_ICON_SLIDERS_HORIZONTAL,
                     t("К настройкам запуска"), [this] { nav(0); }, false, true);

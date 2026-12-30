@@ -108,6 +108,24 @@ launcher keeps the current selection.
    A restart uses the profile from the running process, including its unsaved
    options. Edits you made after startup stay in the editor.
 
+### While a process starts
+
+The launcher creates the server, memory check or calibration process in the
+background. You can continue to edit the draft. The command keeps the
+settings you selected at startup. **Diagnostics → Monitor** shows the
+server process ID when the operating system returns it.
+
+Select **Cancel start** to cancel a pending launch. If the operating system
+already started the process, the launcher requests a stop and waits for it
+to exit. During this time, you cannot start a second process. If you choose
+to exit the launcher, it also waits for this cancellation.
+
+When you confirm a manual restart, the launcher waits for the old process
+to exit in the background. The next process uses the settings you confirmed.
+Changes you make during the wait stay in the draft.
+If the operating system rejects a manual restart, the launcher tries to
+start the previous profile again.
+
 ### Move the server to another disk
 
 In **Settings**, check **Server folder** before you move the server.

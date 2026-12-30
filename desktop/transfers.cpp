@@ -425,6 +425,7 @@ void App::useMetadata(Metadata data, bool startup) {
 
 void App::run(TaskTitle title, std::function<fs::path()> work, Action done) {
     checkRecovery();
+    require(!afterStop, t("Дождитесь готовности сервера."));
     require(!calibrator.active(), t("Идёт калибровка GPU"));
     require(!pending, t("Дождитесь готовности сервера."));
     require(!prepared, t("Сначала примените или удалите готовое обновление."));
@@ -451,8 +452,67 @@ void App::pollPlan() {
     }
 }
 
+void App::pollServer(uint64_t now) {
+    const bool starting  = server.launching();
+    const bool cancelled = server.cancelling();
+    bool changed;
+    try {
+        changed = server.poll();
+    } catch (const TransferError& error) {
+        dirty     = true;
+        afterStop = {};
+        if (error.code == TransferError::StartServer) {
+            if (pending)
+                rollback();
+            else if (auto restore = std::exchange(restoreOnLaunchError, {}))
+                restore();
+        }
+        throw;
+    }
+    if (changed) {
+        dirty = true;
+        // A manual restart can restore the old launch only until the OS
+        // accepts the new one. An update waits for the matching health response.
+        if (starting) {
+            restoreOnLaunchError = {};
+            if (pending) deadline = now + 600000;
+        }
+        if (afterStop && !server.active())
+            std::exchange(afterStop, {})();
+        else if (pending && !server.active())
+            rollback(!cancelled);
+        else if (pending) {
+            if (server.sample.confirms(version, expectedModel, routerMode(server.network)))
+                accept();
+        } else if (!server.active() && !cancelled) {
+            toast(t(server.status()));
+            diagnosticsTab(Tab::Log);
+        }
+    }
+    if (pending && !server.launching() && !server.cancelling() && now >= deadline) {
+        deadline = now + 60000;
+        server.stop();
+        rollback();
+    }
+}
+
 void App::tick() {
     using namespace std::chrono_literals;
+    if (closingProcess) {
+        try {
+            server.poll();
+            planner.poll();
+            calibrator.poll();
+            if (server.active() || planner.active() || calibrator.active()) return;
+            if (pending) rollback(false);
+            quit = true;
+        } catch (...) {
+            closingProcess = false;
+            dirty          = true;
+            throw;
+        }
+        return;
+    }
     auto now = SDL_GetTicks();
     if (installPrompt || movePrompt() || !inspecting.empty()) inspectDestination();
     refreshAppearance(now > nextTheme);
@@ -487,23 +547,7 @@ void App::tick() {
         if (page == 4 && tab == Tab::GPU) scroll = destination = 0;
         toast(t(calibrator.report.accepted ? "Отчёт принят" : "Получение отчёта не подтверждено"));
     }
-    if (server.poll()) {
-        if (pending && !server.active())
-            rollback();
-        else if (pending) {
-            if (server.sample.confirms(version, expectedModel, routerMode(server.network)))
-                accept();
-        } else if (!server.active()) {
-            toast(t(server.status()));
-            diagnosticsTab(Tab::Log);
-        }
-        dirty = true;
-    }
-    if (pending && now >= deadline) {
-        deadline = now + 60000;
-        server.stop();
-        rollback();
-    }
+    pollServer(now);
     if (launcher.poll()) {
         if (launcher.failure)
             toast(t("Лаунчер") + " · " + failureText(*launcher.failure));
@@ -568,6 +612,7 @@ void App::tick() {
 
 void App::connect(const fs::path& dir) {
     checkRecovery();
+    require(!server.launching() && !server.cancelling(), t("Дождитесь готовности сервера."));
     require(!calibrator.active(), t("Идёт калибровка GPU"));
     require(!pending, t("Дождитесь готовности сервера."));
     require(!prepared, t("Сначала примените или удалите готовое обновление."));
@@ -812,6 +857,7 @@ string App::interruption() const {
 }
 
 void App::checkInstance(uint64_t expected) {
+    require(!server.launching() && !server.cancelling(), t("Дождитесь готовности сервера."));
     server.poll();
     require(expected == server.instance(), t("Состояние сервера изменилось. Повторите действие."));
 }
@@ -982,6 +1028,7 @@ void App::prepareRuntime(const fs::path& archive, const fs::path& target, string
 }
 
 void App::monitor(std::shared_ptr<Replacement> files, Profile snapshot, string name) {
+    restartVersion = version;
     deadline       = SDL_GetTicks() + 600000;
     pending        = std::move(files);
     restartProfile = std::move(snapshot);
@@ -1044,6 +1091,7 @@ void App::accept() {
     retire();
     pending.reset();
     restartProfile = {};
+    restartVersion.clear();
     finishMove();
     if (afterReady) {
         auto action = std::move(afterReady);
@@ -1063,8 +1111,11 @@ void App::rollback(bool restart) {
     }
     files->undo();
     retire();
-    useVersion({});
-    if (!state.server.empty()) useVersion(check_server(state.server));
+    // The transaction restores the very files verified before the swap.
+    // Do not launch another --version process while handling a failed start.
+    auto previous = std::exchange(restartVersion, {});
+    if (previous.empty() && !state.server.empty()) previous = check_server(state.server);
+    useVersion(std::move(previous));
     if (restart) server.start(state.server, catalog, restartProfile, restartName);
     restartProfile = {};
     toast(t("Восстановлена предыдущая версия"));

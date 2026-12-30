@@ -251,6 +251,7 @@ struct App {
     std::function<string()> inputHint, inputError;
     uint64_t noticeEnd = 0;
     bool expert = false, quit = false, dirty = true;
+    bool closingProcess = false;
     int filterDiff = 0;
     string amount(uint64_t bytes) const;
     string tokenRate(double value) const;
@@ -359,8 +360,10 @@ struct App {
     void heading(const string& label);
     void line(string label, string detail, string action, Action click, bool primary = false);
     void dock();
-    void start(LaunchMode mode = LaunchMode::Serve, bool reviewed = false);
+    void start(LaunchMode mode = LaunchMode::Serve);
     void requestStart(LaunchMode mode = LaunchMode::Serve);
+    Action afterStop, restoreOnLaunchError;
+    void pollServer(uint64_t now);
     void commandButton(float x, float y);
     void memoryDock(float base);
     string planStatus() const;
@@ -471,7 +474,7 @@ struct App {
     void cancelRetry();
     std::shared_ptr<Replacement> pending;
     Profile restartProfile;
-    string restartName;
+    string restartName, restartVersion;
     void monitor(std::shared_ptr<Replacement> files, Profile snapshot, string name);
     std::exception_ptr cleanupError;
     void retire();

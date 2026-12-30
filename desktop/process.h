@@ -3,6 +3,7 @@
 #include "../apps/calibrate/submission.h"
 #include <SDL3/SDL.h>
 #include <future>
+#include <memory>
 #include <algorithm>
 #include <atomic>
 #include <mutex>
@@ -222,7 +223,15 @@ enum class LaunchMode { Serve, MemoryPlan, Estimate };
 
 class Server {
     SDL_Process* child = nullptr;
-    SDL_IOStream* lease;
+    std::optional<std::weak_ptr<SDL_IOStream>> lease;
+    std::future<SDL_Process*> creation;
+    std::atomic<bool> cancelled = false;
+    bool discardOutput          = false;
+    uint64_t stopDeadline = 0, processStarted = 0;
+    void create(Strings args, fs::path directory, bool separate, uint32_t error);
+    void takeProcess();
+    void signalStop();
+    void release();
     std::future<Sample> probe;
     uint64_t next = 0, generation = 0, probe_generation = 0;
     string pending, contribution;
@@ -238,11 +247,19 @@ public:
     static constexpr size_t historyLimit = 30;
     std::vector<double> rates;
     uint32_t pid() const;
-    explicit Server(SDL_IOStream* lease = nullptr) : lease(lease) {}
+    Server() = default;
+
+    explicit Server(std::weak_ptr<SDL_IOStream> input) : lease(std::move(input)) {}
     Server(const Server&) = delete;
     ~Server();
 
-    bool active() const { return child; }
+    bool launching() const { return creation.valid(); }
+
+    bool cancelling() const { return cancelled; }
+
+    bool active() const { return child || launching(); }
+
+    bool requestStop();
     uint64_t instance() const { return active() ? generation : 0; }
 
     CalibrationReport report;

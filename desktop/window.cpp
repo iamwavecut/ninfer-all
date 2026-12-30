@@ -420,6 +420,7 @@ void App::toast(string text) {
 }
 
 void App::close(bool exit) {
+    if (closingProcess) return;
     refreshTray();
     if (!server.active() && !exit && state.close == "tray") {
         if (tray) return hideToTray();
@@ -430,9 +431,11 @@ void App::close(bool exit) {
         Strings actions{t("Отмена"),
                         t(server.active() ? "Остановить сервер и выйти" : "Выйти из приложения")};
         if (tray) actions.push_back(t("Свернуть в трей"));
-        string body = server.active() ? t("Сервер работает") + "\n" + interruption()
-                                      : t("Свернуть в трей") + "?";
-        int id = prompt("NInfer-all", body, actions, server.active());
+        const bool starting = server.launching() || server.cancelling();
+        string body         = starting ? t(server.status()) + "\n" + profileTitle(server.name)
+                              : server.active() ? t("Сервер работает") + "\n" + interruption()
+                                                : t("Свернуть в трей") + "?";
+        int id              = prompt("NInfer-all", body, actions, server.active() && !starting);
         if (id < 1) return;
         if (id == 2) return hideToTray();
     }
@@ -460,10 +463,15 @@ void App::close(bool exit) {
                      t("Выйти без сохранения")))
             return;
     }
-    if (planner.active()) planner.stop();
-    if (calibrator.active()) calibrator.stop();
     job.cancel = true;
-    server.stop();
+    // At most one process owns the runtime. Keep pumping until the OS
+    // returns its handle, including when a replacement needs an undo.
+    if (server.requestStop() || planner.requestStop() || calibrator.requestStop()) {
+        afterStop            = {};
+        restoreOnLaunchError = {};
+        closingProcess = dirty = true;
+        return;
+    }
     if (pending) rollback(false);
     quit = true;
 }
@@ -1493,6 +1501,12 @@ void App::dialog(const Display* display) {
 }
 
 void App::event(const SDL_Event& e) {
+    if (closingProcess) {
+        if (e.type == fileEvent) SDL_free(e.user.data1);
+        if (e.type == SDL_EVENT_WINDOW_EXPOSED || e.type == SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED)
+            dirty = true;
+        return;
+    }
     auto invoke = [this](int i) {
         if (i < 0 || i >= int(targets.size())) return;
         auto fn = targets[i].click;
