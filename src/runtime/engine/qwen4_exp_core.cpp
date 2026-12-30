@@ -2080,8 +2080,8 @@ struct Qwen4ExpCore::Impl {
             r.shared_at.erase(std::find(r.shared_at.begin(), r.shared_at.end(), r.departure_at));
             r.departure_at = 0;
         }
-        const auto at = store.departure_point(r.departs, from, r.anchor_at, kMinStoredTokens,
-                                               stable_chunk, r.media, r.shared_at);
+        const auto at = store.predicted_departure(r.departs, from, r.anchor_at, kMinStoredTokens,
+                                                   stable_chunk, r.media, r.shared_at);
         if (!at) { return; }
         r.departure_at = at;
         r.shared_at.insert(std::upper_bound(r.shared_at.begin(), r.shared_at.end(), at), at);

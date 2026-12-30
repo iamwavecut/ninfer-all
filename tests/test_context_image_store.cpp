@@ -191,6 +191,18 @@ void check_departures() {
                   first.shared_at == second.shared_at,
               "share a first-step fork once and price the next cut from that fork");
     }
+    // Two questions agree on the first digit of an entry number. The third
+    // differs one token earlier. A prediction must still serve that reader.
+    auto next = a;
+    ++next[2048];
+    const auto predicted = Store::predicted_departure(
+        Store::common_prefix(a, {}, b, {}, false), 1024, 3081, 128, 0, {}, {});
+    check(predicted > 1024 && predicted <= Store::common_prefix(a, {}, next, {}, false),
+          "a partial number must not lock out the next sibling");
+    check(Store::predicted_departure(1535, 1280, 3081, 128, 0, {}, {}) == 1535 &&
+              !Store::predicted_departure(1535, 1280, 3081, 128, 512, {}, {}) &&
+              Store::predicted_departure(2049, 0, 3081, 128, 0, x, {}) == 2048,
+          "a prediction can use a partial grain only outside a fixed grid");
     check(Store::departure_point(2049, 0, 3081, 128, 0, x, {}) == 2049 &&
               Store::departure_point(2049, 0, 3081, 128, 512, x, {}) == 2048 &&
               Store::departure_point(1060, 0, 3081, 128, 0, x, {}) == 1025 &&

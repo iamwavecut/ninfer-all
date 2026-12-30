@@ -1123,8 +1123,8 @@ struct SequenceCore<Instance>::Impl {
             r.shared_at.erase(std::find(r.shared_at.begin(), r.shared_at.end(), r.departure_at));
             r.departure_at = 0;
         }
-        const auto at = store.departure_point(r.departs, from, r.anchor_at, kMinStoredTokens,
-                                               0, r.media, kept_states(r));
+        const auto at = store.predicted_departure(r.departs, from, r.anchor_at, kMinStoredTokens,
+                                                   0, r.media, kept_states(r));
         if (!at || !image_pays(at, from)) { return; }
         r.departure_at = at;
         r.shared_at.insert(std::upper_bound(r.shared_at.begin(), r.shared_at.end(), at), at);

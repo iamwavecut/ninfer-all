@@ -165,8 +165,10 @@ image where the last message ends and its snapshot where the prompt ends. Beyond
   then took 4.6 s instead of 13.7 s.
 - **An edit before the last message.** A prompt that departs from what a sequence or an image
   read before its last message (an earlier message edited or dropped) resumes before that
-  departure. The server can keep an image at the first difference if it saves enough prefill
-  above the restored point. With stable prefill, the point moves back to a chunk boundary.
+  departure. For a future edit the server tries the last multiple of 256 tokens at or
+  before the first difference. A later question can change an earlier digit of the same number.
+  If that point adds no useful state, it tries the exact match. Two concurrent requests can
+  share up to the exact difference. Stable prefill always requires a chunk boundary.
   The point must be at least 1,024 tokens in (128 on Qwen3.8-Flash-Next), outside all media,
   and at least 64 tokens from another state the prompt keeps. The conversation's next
   prompt, which keeps that edit and departs after it, resumes there instead of at the shared

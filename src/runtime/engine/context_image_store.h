@@ -537,8 +537,8 @@ public:
         return at;
     }
 
-    // A measured divergence is already a useful frontier. Rounding to a
-    // speculative message grid would make every retry redo the partial page.
+    // Two known peers can share right up to their first difference. A fixed
+    // grid is a constraint of the executor, even for known peers.
     [[nodiscard]] static std::uint32_t departure_point(
         std::uint32_t matched, std::uint32_t from, std::uint32_t end, std::uint32_t minimum,
         std::uint32_t grid, std::span<const ContextMediaMark> media,
@@ -555,6 +555,21 @@ public:
             if (std::max(at, other) - std::min(at, other) < MessageCheckpoint::kSeparation) { return 0; }
         }
         return at;
+    }
+
+    // Two past prompts may agree on part of the word or number the next
+    // request edits. Keep the last message grain before that difference.
+    // If it would add no useful checkpoint, try the exact match instead.
+    [[nodiscard]] static std::uint32_t predicted_departure(
+        std::uint32_t matched, std::uint32_t from, std::uint32_t end, std::uint32_t minimum,
+        std::uint32_t grid, std::span<const ContextMediaMark> media,
+        std::span<const std::uint32_t> kept) {
+        if (!grid && matched < end) {
+            const auto prior = matched - matched % MessageCheckpoint::kGrain;
+            const auto at = departure_point(prior, from, end, minimum, 0, media, kept);
+            if (at) { return at; }
+        }
+        return departure_point(matched, from, end, minimum, grid, media, kept);
     }
 
     // A peer may already have the desired cut. Add it only to the missing
