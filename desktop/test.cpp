@@ -489,7 +489,7 @@ void exerciseUpdates(App& app, const fs::path& archive, const std::function<void
     fs::create_directory(stage);
     fs::copy_file(archive, incoming);
     std::cout << "Decline the server update" << std::endl;
-    app.prepareRuntime(incoming, package, false, "fixture");
+    app.prepareRuntime(incoming, package, "fixture");
     require(app.prepared && app.server.instance() == id && fs::exists(incoming) &&
                 !fs::exists(stage / "fixture") && !app.task.valid(),
             "Update was not deferred");
@@ -521,16 +521,32 @@ void exerciseUpdates(App& app, const fs::path& archive, const std::function<void
             "The new runtime did not replace the previous package");
     std::cout << "Apply a corrupt archive, then dismiss the error" << std::endl;
     atomic_write(incoming, "bad archive");
-    app.prepareRuntime(incoming, package, false, "invalid");
+    app.prepareRuntime(incoming, package, "invalid");
     require(!app.server.active() && app.installing, "Server not stopped on second attempt");
     wait();
     check();
-    std::cout << "Approve the transfer to a different directory" << std::endl;
     auto moved = root / "moved";
+    auto live  = app.server.instance();
+    app.install(moved, true);
+    require(app.server.instance() == live && app.task.valid(), "Stopped before copying");
+    app.job.cancel = true;
+    wait();
+    require(app.server.instance() == live && !app.prepared && !fs::exists(moved) &&
+                !fs::exists(app.job.staging),
+            "Cancelled move interrupted the server or leaked files");
+    std::cout << "Defer the server move" << std::endl;
     app.install(moved, true);
     wait();
+    require(app.server.instance() == live && app.prepared && !fs::exists(moved) &&
+                app.state.server == package,
+            "Declining the move interrupted the server");
+    shot("move-ready");
+    std::cout << "Approve the transfer to a different directory" << std::endl;
+    app.applyPrepared();
+    wait();
     check();
-    require(!fs::exists(package) && app.state.server == moved && State(root).server == moved,
+    require(app.server.instance() != live && !fs::exists(package) && app.state.server == moved &&
+                State(root).server == moved,
             "Server move incomplete");
     std::cout << "Approve the active checkpoint update" << std::endl;
     stage = model.parent_path() / ".ninfer-stage-checkpoint";
@@ -2831,6 +2847,73 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                  "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  " +
                      utf8(executable(package).filename()) + "\n");
     verify_package(package);
+    {
+        auto source = dir / "move-source";
+        auto stage  = dir / ".ninfer-stage-copy";
+        auto copy   = stage / "server";
+        auto file   = executable(source);
+        auto help   = source / "help" / path("Путь к файлу.txt");
+        atomic_write(file, "abc");
+        atomic_write(help, "help");
+        fs::create_directory(source / "empty");
+#ifndef _WIN32
+        fs::permissions(file, fs::perms::owner_exec, fs::perm_options::add);
+        fs::permissions(source, fs::perms::owner_all);
+        fs::permissions(source / "help",
+                        fs::perms::owner_all | fs::perms::group_read | fs::perms::group_exec);
+#endif
+        auto manifest = source / "SHA256SUMS.txt";
+        atomic_write(manifest, digestText("abc") + "  " + utf8(file.filename()) + "\n" +
+                                   digestText("help") + "  help/Путь к файлу.txt\n");
+        auto bytes = fs::file_size(manifest) + 7;
+        require(packageBytes(source) == bytes, "Move size excludes part of the package");
+        auto inspect = [&](const fs::path& target) {
+            App::Destination check{nullptr, source, utf8(target)};
+            check.inspect();
+            return check;
+        };
+        auto next    = dir / "missing parent" / "new server";
+        auto preview = inspect(next);
+        require(preview.issue.empty() && preview.disk && preview.disk->required == bytes &&
+                    !fs::exists(next.parent_path()),
+                "Incorrect move preview or early writes");
+        for (auto target : {source, source / "foo" / "server", package, path("relative")})
+            require(!inspect(target).issue.empty(), "Unsafe server destination");
+        Job job;
+        StagedFiles files;
+        fs::create_directory(stage);
+        auto before = files.copyPackage(source, copy, job);
+        require(fs::is_directory(copy / "empty") && packageBytes(copy) == bytes,
+                "Incomplete package copy");
+#ifndef _WIN32
+        for (auto relative : {path("."), path("help"), file.filename()})
+            require(fs::status(source / relative).permissions() ==
+                        fs::status(copy / relative).permissions(),
+                    "Copy lost source permissions");
+#endif
+        auto previous = dir / "old-server";
+        fs::rename(source, previous);
+        atomic_write(previous / "personal", "keep");
+        updateFailure(UpdateError::Extra, previous / "personal", [&] { before.discard(previous); });
+        require(fs::exists(previous / "personal"), "Cleanup adopted a new file after rename");
+        fs::remove(previous / "personal");
+        fs::rename(previous, source);
+        atomic_write(help, "edit");
+        updateFailure(UpdateError::Changed, help, [&] { before.check(source); });
+        auto personal = copy / "personal";
+        atomic_write(personal, "keep");
+        updateFailure(UpdateError::Extra, personal, [&] { files.discard(stage); });
+        require(fs::exists(personal), "Discard removed an unrelated file");
+        fs::remove(personal);
+        files.discard(stage);
+        fs::create_directory(stage);
+        expectFailure(TransferError::Checksum, [&] { files.copyPackage(source, copy, job); });
+        files.discard(stage);
+        require(!fs::exists(stage) && fs::exists(file) && fs::exists(help),
+                "Failed move left partial files or removed the source");
+        atomic_write(source / "personal", "keep");
+        require(!inspect(next).issue.empty(), "Preview accepted unlisted files");
+    }
     atomic_write(package / "user-file", "keep");
     expectFailure(TransferError::ServerFiles, [&] { verify_package(package); });
     expectFailure(TransferError::PackageContents,
@@ -7062,6 +7145,37 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         app.render(1020, 660);
                     };
                     auto fresh = dir / path("Новая папка") / "server";
+                    auto portable    = dir / "NInfer-all" / "server";
+                    app.state.server = portable;
+                    app.version      = "ninfer-serve 2026-12-29.5";
+                    atomic_write(executable(portable), "abc");
+                    atomic_write(portable / "SHA256SUMS.txt",
+                                 digestText("abc") + "  " + utf8(executable(portable).filename()) +
+                                     "\n");
+                    for (auto lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
+                        app.state.language = lang;
+                        app.theme();
+                        app.reviewDestination(true);
+                        app.chosen(4, utf8(fresh));
+                        waitDisk();
+                        require(app.destinationInfo.disk && app.destinationInfo.issue.empty() &&
+                                    app.destinationInfo.disk->required == packageBytes(portable) &&
+                                    hasTarget(app.t("Подготовить перенос")),
+                                "Missing move preview or localized action");
+                        if (app.state.language == "ru" || app.state.language == "ja")
+                            shot("move-" + app.state.language);
+                        app.field.reset(utf8(portable / "nested"));
+                        key(SDLK_RETURN);
+                        waitDisk();
+                        require(!app.modal.empty() && !app.task.valid() &&
+                                    !app.destinationInfo.issue.empty() &&
+                                    !fs::exists(portable / "nested"),
+                                "Stale input started a move");
+                        if (app.state.language == "ru") shot("move-nested");
+                        key(SDLK_ESCAPE);
+                    }
+                    app.version.clear();
+                    app.state.server.clear();
                     for (auto lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
                         app.state.language = lang;
                         app.theme();

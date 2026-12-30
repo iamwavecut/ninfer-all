@@ -947,10 +947,8 @@ void App::settings(float trim) {
             left + 247, y, width - 247, CUI_ICON_DOWNLOAD, t("Установить сервер"),
             [this] { nav(3); }, false, true);
     else
-        glyphButton(left + 247, y, width - 247, CUI_ICON_MOVE, t("Перенести сервер…"), [this] {
-            prompt("Перенести сервер", "", "Перенести сервер",
-                   [this] { install(path(field.text()), true); });
-        });
+        glyphButton(left + 247, y, width - 247, CUI_ICON_MOVE, t("Перенести сервер…"),
+                    [this] { reviewDestination(true); });
     y += 36;
     separator();
     label("Окно и системный трей");

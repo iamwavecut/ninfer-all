@@ -59,7 +59,7 @@ ServerPackage ServerPackage::select(const Json& release, const string& target) {
     return result;
 }
 
-ServerPackage::Space ServerPackage::space(const fs::path& folder) const {
+static uint64_t availableSpace(const fs::path& folder) {
     // Staging is a sibling of the server folder. The user can type a path
     // whose parents do not yet exist. Inspect its disk without creating it.
     auto parent = folder;
@@ -70,8 +70,12 @@ ServerPackage::Space ServerPackage::space(const fs::path& folder) const {
     }
     if (!fs::is_directory(parent))
         throw TransferError(TransferError::LocalFile, "Invalid directory");
+    return fs::space(parent).available;
+}
+
+ServerPackage::Space ServerPackage::space(const fs::path& folder) const {
     Space result;
-    result.available = fs::space(parent).available;
+    result.available = availableSpace(folder);
     uint64_t budget  = UINT64_MAX;
     for (const auto& part : parts)
         result.download += reserveArchive(budget, folder, part.digest, part.bytes);
@@ -449,7 +453,7 @@ void App::pollPlan() {
 void App::tick() {
     using namespace std::chrono_literals;
     auto now = SDL_GetTicks();
-    if (installPrompt || !inspecting.empty()) inspectDestination();
+    if (installPrompt || movePrompt() || !inspecting.empty()) inspectDestination();
     refreshAppearance(now > nextTheme);
     if (now > nextTheme) {
         nextTheme = now + 3000;
@@ -627,30 +631,65 @@ fs::path installTarget(const fs::path& dir) {
 bool vacant(const fs::path& folder) {
     return !fs::exists(folder) || (fs::is_directory(folder) && fs::is_empty(folder));
 }
+
+string destinationIssue(const fs::path& installed, const fs::path& target, bool moving) {
+    if (target.empty()) return "Укажите полный путь к папке. Корень диска использовать нельзя.";
+    if (moving) {
+        if (installed.empty() || fs::is_symlink(installed) || !installed.has_filename() ||
+            installed == installed.root_path())
+            return "Для переноса нужна отдельная папка сервера без символических ссылок.";
+        // Compare existing ancestors by identity too. Case and drive aliases
+        // can hide a target inside the source on Windows.
+        for (auto p = target;; p = p.parent_path()) {
+            if (fs::exists(p) && fs::equivalent(installed, p))
+                return "Выберите отдельную папку вне папки сервера.";
+            if (p == p.root_path()) break;
+        }
+    } else if (!installed.empty() && target == fs::weakly_canonical(installed)) {
+        return {};
+    }
+    return vacant(target) ? "" : "Выберите пустую папку.";
+}
 } // namespace
 
 void App::Destination::inspect() {
     try {
         auto target = installTarget(path(input));
-        if (target.empty()) {
-            issue = "Укажите полный путь к папке. Корень диска использовать нельзя.";
-            return;
-        }
-        if ((installed.empty() || target != fs::weakly_canonical(installed)) && !vacant(target)) {
-            issue = "Выберите пустую папку.";
-            return;
-        }
-        disk = package->space(target.parent_path());
+        issue       = destinationIssue(installed, target, !package);
+        if (!issue.empty()) return;
+        if (package)
+            disk = package->space(target.parent_path());
+        else
+            disk = ServerPackage::Space{0, packageBytes(installed),
+                                        availableSpace(target.parent_path())};
         if (disk->required > disk->available) issue = "Недостаточно места на диске";
     } catch (const TransferError& e) {
         issue = e.code == TransferError::Space ? "Недостаточно места на диске"
-                                               : "Проверьте доступ к файлу и папке";
+                : e.code == TransferError::ServerFiles
+                    ? "Файлы сервера не совпадают со списком в SHA256SUMS.txt. Установите сервер в "
+                      "отдельную пустую папку."
+                    : "Проверьте доступ к файлу и папке";
     } catch (const std::exception&) { issue = "Проверьте доступ к файлу и папке"; }
 }
 
+void App::reviewDestination(bool moving) {
+    auto title = moving            ? "Перенести сервер"
+                 : version.empty() ? "Установить сервер"
+                                   : "Обновить сервер";
+    prompt(title, moving ? "" : utf8(state.server.empty() ? state.root / "server" : state.server),
+           moving ? "Подготовить перенос" : title,
+           [this, moving] { install(path(field.text()), moving); });
+    if (!moving) installPrompt = release;
+    destinationInfo = {};
+    lastDestination = field.text();
+    inputChanged    = 0;
+    inspectDestination();
+}
+
 bool App::matchesDestination(const Destination& check) const {
-    return installPrompt && release == installPrompt && check.package == installPrompt &&
-           check.input == field.text() && check.installed == state.server;
+    return (movePrompt() || (installPrompt && release == installPrompt)) &&
+           check.package == installPrompt && check.input == field.text() &&
+           check.installed == state.server;
 }
 
 bool App::destinationReady() const { return matchesDestination(destinationInfo); }
@@ -673,7 +712,7 @@ void App::inspectDestination() {
         }
         it = inspecting.erase(it);
     }
-    if (!installPrompt || release != installPrompt) return;
+    if (!movePrompt() && (!installPrompt || release != installPrompt)) return;
     if (lastDestination != field.text()) {
         lastDestination = field.text();
         inputChanged    = now;
@@ -697,56 +736,46 @@ void App::inspectDestination() {
 void App::showDestination(float x, float top, float width) {
     const bool ready  = destinationReady();
     const auto* disk  = ready && destinationInfo.disk ? &*destinationInfo.disk : nullptr;
-    const auto column = std::floor(width / 3);
+    const auto column = std::floor(width / (movePrompt() ? 2 : 3));
     auto value        = [&](int index, const char* name, uint64_t bytes, bool warning = false) {
         auto left = x + index * column;
         scene.text(left, top, column - 8, t(name), p.muted, 12);
         scene.text(left, top + 20, column - 8, disk ? amount(bytes) : "—",
                    warning ? p.warning : p.text, 16, true);
     };
-    value(0, "К загрузке", disk ? disk->download : 0);
-    value(1, "Нужно на диске", disk ? disk->required : 0);
-    value(2, "Свободно", disk ? disk->available : 0, disk && disk->required > disk->available);
-    auto message = installPrompt != release ? t("Версия изменилась. Откройте установку ещё раз.")
-                   : !ready                 ? t("Проверка папки…")
-                   : !destinationInfo.issue.empty() ? t(destinationInfo.issue)
-                   : disk && disk->download == 0
-                       ? t("Архив уже скачан. Перед установкой проверим SHA-256.")
-                       : t("Расчёт учитывает скачанные части и временные файлы.");
+    int first = movePrompt() ? 0 : 1;
+    if (first) value(0, "К загрузке", disk ? disk->download : 0);
+    value(first, "Нужно на диске", disk ? disk->required : 0);
+    value(first + 1, "Свободно", disk ? disk->available : 0,
+          disk && disk->required > disk->available);
+    bool stale = installPrompt && installPrompt != release;
+    auto message =
+        stale                            ? t("Версия изменилась. Откройте установку ещё раз.")
+        : !ready                         ? t("Проверка папки…")
+        : !destinationInfo.issue.empty() ? t(destinationInfo.issue)
+        : movePrompt() ? t("После проверки копии лаунчер запросит подтверждение переноса.")
+        : disk && disk->download == 0 ? t("Архив уже скачан. Перед установкой проверим SHA-256.")
+                                      : t("Расчёт учитывает скачанные части и временные файлы.");
     auto lines   = wrapText(message, width, 13, false, 2);
     for (size_t i = 0; i < lines.size(); ++i)
         scene.text(x, top + 51 + i * 18, width, lines[i],
-                   installPrompt != release || (ready && !destinationInfo.issue.empty()) ? p.warning
-                                                                                         : p.muted,
-                   13);
+                   stale || (ready && !destinationInfo.issue.empty()) ? p.warning : p.muted, 13);
 }
 
 void App::install(const fs::path& dir, bool moving) {
     checkRecovery();
     auto target = installTarget(dir);
-    require(!target.empty(), t("Укажите полный путь к папке. Корень диска использовать нельзя."));
     auto old    = state.server;
-    bool update = !old.empty() && target == fs::weakly_canonical(old);
+    if (auto issue = destinationIssue(old, target, moving); !issue.empty())
+        throw std::runtime_error(t(issue));
     if (!moving) {
         require(!platformName(launcher.build.target).empty(),
                 t("Пакеты сервера доступны для Windows x64 и Linux x64."));
         require(bool(release), t("Сначала проверьте наличие обновлений сервера."));
     }
     if (moving) {
-        require(!fs::is_symlink(old) && old.has_filename() && old != old.root_path(),
-                t("Для переноса нужна отдельная папка сервера без символических ссылок."));
-        auto src = fs::canonical(old);
-        require(!update && (target.lexically_relative(src).generic_string().starts_with("../") ||
-                            target.root_name() != src.root_name()),
-                t("Выберите отдельную папку вне папки сервера."));
-    }
-    require(update || vacant(target), t("Выберите пустую папку."));
-    if (moving) {
-        require(!prepared && !pending && !task.valid() && !calibrator.active(),
-                t("Дождитесь завершения обновления"));
-        // The source is copied only after the user approves the move.
-        auto stage = scratch(target.parent_path());
-        prepareRuntime(stage / "server", target, true, version);
+        stageMove(old, target);
+        nav(3);
         return;
     }
     auto package = release;
@@ -768,7 +797,7 @@ void App::install(const fs::path& dir, bool moving) {
         [this, target, package] {
             workFiles.check(job.staging);
             job.acceptArchives();
-            prepareRuntime(result, target, false, package->tag);
+            prepareRuntime(result, target, package->tag);
         });
 }
 
@@ -787,9 +816,13 @@ void App::checkInstance(uint64_t expected) {
 }
 
 void App::offer(PreparedUpdate update, const Strings& files) {
+    update.snapshot.remember(update.stage, files);
+    offer(std::move(update));
+}
+
+void App::offer(PreparedUpdate update) {
     require(!prepared && !pending && !task.valid() && !calibrator.active(),
             t("Дождитесь завершения обновления"));
-    update.snapshot.remember(update.stage, files);
     prepared = std::move(update);
     applyPrepared();
 }
@@ -811,23 +844,86 @@ void App::discardPrepared() {
     dirty = true;
 }
 
-void App::prepareRuntime(const fs::path& archive, const fs::path& target, bool moving, string tag) {
-    auto old   = state.server;
-    const string title = moving        ? "Перенести сервер"
-                         : old.empty() ? "Установить сервер"
-                                       : "Обновить сервер";
+void App::stageMove(const fs::path& old, const fs::path& target) {
+    auto source    = std::make_shared<MoveSource>();
+    source->folder = old;
+    run(
+        {"Подготовить перенос", {}},
+        [this, source, target, expected = version] {
+            auto stage  = scratch(target.parent_path());
+            job.staging = stage;
+            auto copy   = stage / "server";
+            try {
+                source->files = workFiles.copyPackage(source->folder, copy, job);
+                if (check_server(copy) != expected)
+                    throw TransferError(TransferError::SourceChanged, "Server version changed");
+                return copy;
+            } catch (...) {
+                try {
+                    workFiles.discard(stage);
+                } catch (const std::exception& e) { SDL_Log("%s", e.what()); }
+                throw;
+            }
+        },
+        [this, source, target] {
+            offer({job.staging, "Перенести сервер", version + "   " + utf8(target),
+                   [this, source, target, copy = result] {
+                       const auto& old = source->folder;
+                       require(old == state.server,
+                               t("Состояние сервера изменилось. Повторите действие."));
+                       const auto instance = server.instance();
+                       auto message        = utf8(old) + "\n→ " + utf8(target) + "\n" + version;
+                       if (instance) message += "\n" + interruption();
+                       if (!confirm(t("Перенести сервер?"), message,
+                                    t(instance ? "Остановить, перенести и запустить"
+                                               : "Перенести сервер"),
+                                    instance != 0))
+                           return;
+                       checkInstance(instance);
+                       if (auto issue = destinationIssue(old, target, true); !issue.empty())
+                           throw std::runtime_error(t(issue));
+                       source->files.check(old);
+                       prepared->snapshot.check(prepared->stage);
+                       auto resume = server.launch;
+                       auto name   = instance ? server.name : string{};
+                       if (instance) {
+                           checkRestart();
+                           expectedModel = server.sample.model;
+                           server.stop();
+                       }
+                       auto snapshot = std::move(prepared->snapshot);
+                       prepared.reset();
+                       try {
+                           activate(copy, target, resume, name);
+                       } catch (...) {
+                           if (!Replacement::unfinished(state)) {
+                               try {
+                                   snapshot.discard(copy.parent_path());
+                               } catch (const std::exception& e) { SDL_Log("%s", e.what()); }
+                               if (instance && !server.active())
+                                   server.start(old, catalog, resume, name);
+                           }
+                           throw;
+                       }
+                       moveSource = source;
+                       if (!instance) finishMove();
+                   },
+                   std::move(workFiles)});
+        });
+}
+
+void App::prepareRuntime(const fs::path& archive, const fs::path& target, string tag) {
+    auto old           = state.server;
+    const string title = old.empty() ? "Установить сервер" : "Обновить сервер";
     offer({archive.parent_path(), title, tag + "   " + utf8(target),
-           [this, archive, target, moving, tag, old, title] {
+           [this, archive, target, tag, old, title] {
                require(old == state.server, t("Состояние сервера изменилось. Повторите действие."));
                const auto instance = server.instance();
                string message      = version + " → " + tag + "\n" + utf8(target);
-               if (moving) message = utf8(old) + "\n→ " + utf8(target) + "\n" + version;
                if (instance) message += "\n" + interruption();
                if ((instance || !old.empty()) &&
                    !confirm(t(title), message,
-                            instance ? t(moving ? "Остановить, перенести и запустить"
-                                                : "Остановить, обновить и запустить сервер")
-                                     : t(title),
+                            instance ? t("Остановить, обновить и запустить сервер") : t(title),
                             instance != 0))
                    return;
                checkInstance(instance);
@@ -850,25 +946,15 @@ void App::prepareRuntime(const fs::path& archive, const fs::path& target, bool m
                prepared.reset();
                try {
                    run(
-                       {moving ? "Перенести сервер" : "Установка сервера", {}},
-                       [this, old, archive, stage, moving, update, snapshot] {
+                       {"Установка сервера", {}},
+                       [this, old, archive, stage, update, snapshot] {
                            job.staging = stage;
                            workFiles   = snapshot;
                            try {
-                               if (update || moving)
-                                   verify_package(old, PackageSource::Installed, &job);
+                               if (update) verify_package(old, PackageSource::Installed, &job);
                                if (job.cancel) throw std::runtime_error("Cancelled");
-                               fs::path root;
-                               if (moving) {
-                                   root = archive;
-                                   fs::copy(old, root, fs::copy_options::recursive);
-                               } else {
-                                   root = unpack(archive);
-                               }
-                               verify_package(root,
-                                              moving ? PackageSource::Installed
-                                                     : PackageSource::Download,
-                                              &job);
+                               auto root = unpack(archive);
+                               verify_package(root, PackageSource::Download, &job);
                                workFiles.rememberPackage(stage, root);
                                return root;
                            } catch (...) {
@@ -879,15 +965,11 @@ void App::prepareRuntime(const fs::path& archive, const fs::path& target, bool m
                                throw;
                            }
                        },
-                       [this, target, old, moving, resume, name] {
+                       [this, target, old, resume, name] {
                            require(!server.active() && old == state.server,
                                    t("Состояние сервера изменилось. Повторите действие."));
                            workFiles.check(job.staging);
                            activate(result, target, resume, name);
-                           if (moving) {
-                               moveSource = old;
-                               if (name.empty()) finishMove();
-                           }
                        });
                    installing  = true;
                    interrupted = std::move(restore);
@@ -896,7 +978,7 @@ void App::prepareRuntime(const fs::path& archive, const fs::path& target, bool m
                    throw;
                }
            }},
-          moving ? Strings{} : Strings{utf8(archive.filename())});
+          {utf8(archive.filename())});
 }
 
 void App::monitor(std::shared_ptr<Replacement> files, Profile snapshot, string name) {
@@ -907,13 +989,13 @@ void App::monitor(std::shared_ptr<Replacement> files, Profile snapshot, string n
 }
 
 void App::finishMove() {
-    if (moveSource.empty()) return;
-    auto old = moveSource;
-    moveSource.clear();
+    if (!moveSource) return;
+    auto source = std::exchange(moveSource, {});
     auto dest = state.server;
     run(
         {"Перенести сервер", {}},
-        [this, old, dest] {
+        [this, source, dest] {
+            const auto& old = source->folder;
             auto manifest = [](const fs::path& dir) {
                 std::ifstream input(dir / "SHA256SUMS.txt");
                 if (!input.good())
@@ -926,12 +1008,15 @@ void App::finishMove() {
                                     "Source changed. Kept original package.");
             verify_package(old, PackageSource::Installed, &job);
             if (!job.cancel) {
+                source->files.check(old);
                 auto stage = scratch(old.parent_path());
                 auto moved = stage / "previous";
                 fs::rename(old, moved);
-                StagedFiles previous;
-                previous.rememberPackage(stage, moved);
-                previous.discard(stage);
+                // Rename preserves identity. Never adopt a file added between
+                // the last source check and the rename as part of this move.
+                source->files.check(moved);
+                source->files.discard(moved);
+                fs::remove(stage);
             }
             return dest;
         },
@@ -969,7 +1054,7 @@ void App::accept() {
 
 void App::rollback(bool restart) {
     afterReady = {};
-    moveSource.clear();
+    moveSource.reset();
     auto files = std::exchange(pending, {});
     if (!files) {
         // Manual retry after the user resolved a file conflict.
@@ -1142,14 +1227,17 @@ void App::manage() {
         return;
     }
     if (prepared) {
-        heading("Готово к установке");
+        const bool moving = prepared->title == "Перенести сервер";
+        heading(moving ? "Копия проверена" : "Готово к установке");
         line(
-            t(prepared->title), prepared->detail, t("Применить обновление"),
-            [this] { applyPrepared(); }, true);
-        line(t("Обновление отложено"), t("При выходе подготовленные файлы будут удалены."),
-             t("Отменить обновление"), [this] { discardPrepared(); });
+            t(prepared->title), prepared->detail,
+            t(moving ? "Перенести сервер" : "Применить обновление"), [this] { applyPrepared(); },
+            true);
+        line(t(moving ? "Перенос отложен" : "Обновление отложено"),
+             t("При выходе подготовленные файлы будут удалены."),
+             t(moving ? "Отменить перенос" : "Отменить обновление"), [this] { discardPrepared(); });
+        return;
     }
-    if (prepared) return;
     if (!metadataIssues.empty() && !checking.valid() && !task.valid())
         transferNotice(t("Ошибка проверки"), checkDetails(), t("Повторить проверку"),
                        [this] { check(); });
@@ -1190,18 +1278,11 @@ void App::manage() {
             glyphButton(
                 right - bw - 18, y + 25 + extra / 2, bw,
                 !offerDownload ? CUI_ICON_REFRESH_CW : CUI_ICON_DOWNLOAD, action,
-                [this, label, offerDownload] {
-                    if (!offerDownload) {
+                [this, offerDownload] {
+                    if (offerDownload)
+                        reviewDestination(false);
+                    else
                         check();
-                        return;
-                    }
-                    prompt(label, utf8(state.server.empty() ? state.root / "server" : state.server),
-                           label, [this] { install(path(field.text()), false); });
-                    installPrompt   = release;
-                    destinationInfo = {};
-                    lastDestination = field.text();
-                    inputChanged    = 0;
-                    inspectDestination();
                 },
                 true);
             targets.back().id = offerDownload ? "review-package" : "check-server";

@@ -108,6 +108,24 @@ launcher keeps the current selection.
    A restart uses the profile from the running process, including its unsaved
    options. Edits you made after startup stay in the editor.
 
+### Move the server to another disk
+
+1. Open **Settings**. Select **Move server**.
+2. Select an empty folder outside the current server folder. You can also enter a new path.
+3. Compare **Space needed** with **Available**. The estimate includes the files in the server package.
+   The file system can require more space for directories and allocation.
+4. Select **Prepare move**. The launcher checks the files against `SHA256SUMS.txt` and verifies the copy.
+   A running server continues to serve requests. You can cancel the copy or verification in **Updates**.
+5. Check the source, destination and current requests in the confirmation dialog.
+   Select **Stop, move and restart** for a running server. For a stopped server, select **Move server**.
+
+To postpone the move, cancel the confirmation dialog. In **Updates**, select **Move server** to continue
+or **Discard move** to remove the copy. The launcher also removes the staged copy when you quit.
+
+The launcher restarts the server with its original settings. It keeps later edits in the draft.
+After a successful restart, the launcher checks the original files again before it removes them.
+If you moved a stopped server, it stays stopped.
+
 ### Estimate memory before a start
 
 1. Stop the server. Select one model and set its options in either view of

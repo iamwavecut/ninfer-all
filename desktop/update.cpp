@@ -354,7 +354,16 @@ bool Replacement::recover(State& state) try {
     throw UpdateError(UpdateError::Record, {});
 }
 
-void verify_package(const fs::path& dir, PackageSource source, Job* job) {
+namespace {
+// Inspect the manifest without hashing large files while the user edits a path.
+struct PackageContents {
+    uint64_t bytes = 0;
+    std::map<fs::path, string> files;
+    std::vector<fs::path> directories;
+};
+
+PackageContents packageContents(const fs::path& dir, PackageSource source) {
+    PackageContents result;
     auto check = [source](bool ok, const char* reason) {
         if (!ok)
             throw TransferError(source == PackageSource::Download ? TransferError::PackageContents
@@ -365,7 +374,15 @@ void verify_package(const fs::path& dir, PackageSource source, Job* job) {
     for (const auto& item : fs::recursive_directory_iterator(dir)) {
         check(!item.is_symlink() && (item.is_directory() || item.is_regular_file()),
               "Unsupported package entry");
-        if (item.is_regular_file()) expected.insert(item.path());
+        if (item.is_directory()) {
+            result.directories.push_back(item.path());
+        } else {
+            auto size = item.file_size();
+            if (size > UINT64_MAX - result.bytes)
+                throw TransferError(TransferError::Space, "Package too large");
+            result.bytes += size;
+            expected.insert(item.path());
+        }
     }
     auto manifest = dir / "SHA256SUMS.txt";
     std::ifstream in(manifest);
@@ -376,12 +393,73 @@ void verify_package(const fs::path& dir, PackageSource source, Job* job) {
         check(line.size() > 66 && line.substr(64, 2) == "  ", "Invalid runtime manifest");
         auto name = path(line.substr(66));
         check(!name.has_root_path() && expected.erase(dir / name) == 1, "Invalid runtime entry");
-        if (job)
-            job->verify(dir / name, line.substr(0, 64));
-        else
-            file_io(1, dir / name, line.substr(0, 64));
+        result.files.emplace(dir / name, line.substr(0, 64));
     }
     check(in.eof() && expected.empty(), "Unlisted files in package. Choose a separate folder.");
+    return result;
+}
+} // namespace
+
+uint64_t packageBytes(const fs::path& folder) {
+    return packageContents(folder, PackageSource::Installed).bytes;
+}
+
+void verify_package(const fs::path& dir, PackageSource source, Job* job) {
+    for (const auto& [file, digest] : packageContents(dir, source).files) {
+        if (job)
+            job->verify(file, digest);
+        else
+            file_io(1, file, digest);
+    }
+}
+
+// Both snapshots outlive the worker. A deferred move must not switch to a
+// changed copy or silently move an installation the user replaced meanwhile.
+StagedFiles StagedFiles::copyPackage(const fs::path& source, const fs::path& dest, Job& job) {
+    auto stage = dest.parent_path();
+    remember(stage, {});
+    StagedFiles original;
+    original.contents = inventory(source);
+    auto package      = packageContents(source, PackageSource::Installed);
+    if (package.bytes > fs::space(stage).available)
+        throw TransferError(TransferError::Space, "Insufficient disk space");
+    auto track = [&](const fs::path& file) {
+        contents.emplace(utf8(file.lexically_relative(stage)), identity(file));
+    };
+    auto directory = [&](const fs::path& dir) {
+        if (job.cancel) throw std::runtime_error("Cancelled");
+        if (!fs::create_directory(dir)) throw UpdateError(UpdateError::Extra, dir);
+        track(dir);
+#ifndef _WIN32
+        fs::permissions(dir, fs::perms::owner_all);
+#endif
+    };
+    directory(dest);
+    for (const auto& dir : package.directories) directory(dest / dir.lexically_relative(source));
+    auto copy = [&](const fs::path& file) {
+        auto target = dest / file.lexically_relative(source);
+        job.copy(file, target, fs::file_size(file));
+        track(target);
+#ifndef _WIN32
+        fs::permissions(target, fs::status(file).permissions() & fs::perms::all);
+#endif
+    };
+    copy(source / "SHA256SUMS.txt");
+    for (const auto& [file, digest] : package.files) {
+        job.verify(file, digest);
+        copy(file);
+    }
+    verify_package(dest, PackageSource::Installed, &job);
+#ifndef _WIN32
+    // Restore directory modes from the leaves up, after writing the files.
+    for (auto it = package.directories.rbegin(); it != package.directories.rend(); ++it)
+        fs::permissions(dest / it->lexically_relative(source),
+                        fs::status(*it).permissions() & fs::perms::all);
+    fs::permissions(dest, fs::status(source).permissions() & fs::perms::all);
+#endif
+    original.check(source);
+    check(stage);
+    return original;
 }
 
 string releaseTag(const string& version) {

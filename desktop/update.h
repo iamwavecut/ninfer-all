@@ -28,6 +28,7 @@ struct UpdateError : std::runtime_error {
 
 // Track files while a confirmation or a source prompt is open, before the
 // installation record exists. Only the offered files belong to this update.
+struct Job;
 class StagedFiles {
     Args contents;
 public:
@@ -35,6 +36,7 @@ public:
 
     bool contains(const string& name) const { return contents.contains(name); }
 
+    StagedFiles copyPackage(const fs::path& source, const fs::path& dest, Job& job);
     void rememberPackage(const fs::path& stage, const fs::path& package);
     void check(const fs::path& stage) const;
     void discard(const fs::path& stage) const;
@@ -61,7 +63,7 @@ public:
 
 std::vector<std::pair<string, string>> archiveParts(const string& filename, const Args& hashes);
 enum class PackageSource { Installed, Download };
-struct Job;
+uint64_t packageBytes(const fs::path& folder);
 void verify_package(const fs::path& folder, PackageSource source = PackageSource::Installed,
                     Job* job = nullptr);
 string releaseTag(const string& version);
