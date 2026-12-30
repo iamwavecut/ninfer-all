@@ -434,10 +434,75 @@ the CUDA backend selected for the draft. To submit the
 select the report option and confirm that run. The utility handles submission.
 The launcher does not retain consent.
 
+## Update the launcher
+
+A build that includes the publisher's public key can install signed Desktop
+updates. Local preview builds without a key show a link to the release on
+GitHub when the index lists a newer version. They cannot install it.
+
+1. Open **Updates**. Check the launcher version, the proposed version and the
+   download size. Select **Download update**. To download future updates when
+   a version check finds one, turn on **Download launcher updates automatically**.
+   This option is off by default. **Settings** controls the check interval.
+2. Keep using the server. You can cancel the download or cancel a prepared
+   update. A cancellation skips automatic downloads of that version. You can
+   select it again manually.
+3. Exit the application and open it again with the same data directory.
+   Closing to the tray keeps the current version. The usual exit confirmation
+   applies if the server is running.
+
+The installed executable starts a verified copy under `launcher/<platform>`
+in the data directory. This also works with a read-only installation. The
+Debian package manager still owns the original executable. The version in
+**About** is the running version. The `--version` switch reports the version
+of the executable you specify.
+
+The launcher keeps the previous copy and a snapshot of `settings.json` until
+the candidate draws its first frame. For a tray start, the launcher draws
+this frame off screen. If the candidate exits early, fails verification or
+does not draw a frame within 60 seconds, the launcher restores the snapshot
+and starts the previous version. After an interrupted trial, open the launcher
+again for recovery. A pending server or model recovery takes priority.
+Do not start the files in the data directory directly.
+
+### Signed Desktop packages
+
+For a release build, set `DESKTOP_RELEASE` to `YYYY-MM-DD.N` and
+`DESKTOP_UPDATE_KEY` to the 32-byte Ed25519 public key in lowercase hex
+when you configure CMake. The key must come from the publisher. The launcher
+does not accept a replacement key from the download service.
+
+Use the [Desktop release channel](https://github.com/iamwavecut/ninfer-all/blob/master/catalog/README.md)
+and the tag `desktop-YYYY-MM-DD.N`. Keep the original versioned asset names.
+Provide one `NInfer-all-…` archive for each target, with `-windows-x64` or
+`-linux-x64` in the name, followed by the extension or a hyphen and the build
+identifier. Put `ninfer-desktop.exe` and `licenses/` at the root of the ZIP
+file for Windows. Put `ninfer-desktop` and `licenses/` at the root of the
+`.tar.gz` file for Linux. Include `licenses/LICENSE`. A Debian installer
+is a separate asset.
+
+Publish a second asset with `.sig` appended to each archive name. Its first
+line is the SHA-256 digest of the final executable in the archive. Its second
+line is the Ed25519 signature. Use lowercase hex and terminate each line with
+LF (194 bytes in total). Sign the following UTF-8 fields in order, with LF
+after each field, including the last one.
+
+1. Literal `NInfer-all desktop v1`
+2. Full Desktop tag
+3. Target, for example `windows-x64`
+4. Exact archive file name
+5. Archive size in bytes as decimal digits
+6. Archive SHA-256 in lowercase hex
+7. Executable SHA-256 in lowercase hex
+
+The launcher checks the size and SHA-256 of both assets against the release
+manifest. It verifies the signature before it downloads the archive. It checks
+the extracted executable against the signed digest and repeats the signature
+and executable checks before launch.
+
 ## Preview limits
 
-The launcher shows a link to the Desktop release when the index lists one.
-This preview cannot install a launcher update.
+No Desktop release or publisher key ships with the preview.
 Some validation and help text comes from the English server interface.
 The server makes the final decision about model-specific limits.
 A process restart ends active requests.

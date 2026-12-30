@@ -22,7 +22,7 @@ Terminal=false
 Categories=Development;Utility;
 StartupNotify=true
 ENTRY
-version=$(sed -n 's/^project(NInferDesktop VERSION \([^ ]*\) .*/\1/p' "$(dirname "$0")/CMakeLists.txt")
+version=$(cat "$src/licenses/desktop-version.txt")
 cat >"$stage/DEBIAN/control" <<CONTROL
 Package: ninfer-desktop
 Version: $version

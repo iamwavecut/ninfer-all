@@ -69,9 +69,10 @@ void Palette::apply(bool d, Appearance a) {
     warning  = d ? 0xffba57 : 0x994504;
 }
 
-App::App(SDL_Window* win, fs::path folder, const string& languageOverride)
-    : window(win), directoryLock(folder), state(std::move(folder)), system(appearance(win)),
-      formats(regionalFormats()), locale(preferred_language()) {
+App::App(SDL_Window* win, fs::path folder, const string& languageOverride, DesktopBuild build)
+    : window(win), directoryLock(folder), state(std::move(folder)),
+      launcher(state.root, std::move(build)), system(appearance(win)), formats(regionalFormats()),
+      locale(preferred_language()) {
     deviceProbe = std::async(std::launch::async, detectDevices);
     fileEvent   = SDL_RegisterEvents(1);
     if (!languageOverride.empty()) state.language = languageOverride;
@@ -114,11 +115,14 @@ App::~App() {
     if (tray) SDL_DestroyTray(tray);
 }
 
-void App::theme() {
+int languageIndex(const string& code) {
     static const Strings langs = {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"};
-    const auto& lang           = interfaceLanguage();
-    auto it                    = std::find(langs.begin(), langs.end(), lang);
-    language                   = it == langs.end() ? 1 : int(it - langs.begin());
+    auto it                    = std::find(langs.begin(), langs.end(), code);
+    return it == langs.end() ? 1 : int(it - langs.begin());
+}
+
+void App::theme() {
+    language                   = languageIndex(interfaceLanguage());
     auto style                 = system;
     if (state.neutral && !style.contrast) style.accent = dark() ? 0xb9c3cf : 0x455362;
     p.apply(dark(), style);
@@ -126,7 +130,9 @@ void App::theme() {
     dirty = true;
 }
 
-string App::t(const string& key) const {
+string App::t(const string& key) const { return translate(catalog, language, key); }
+
+string translate(const Catalog& catalog, int language, const string& key) {
     if (!language) return key;
     auto it = catalog.labels.find(key);
     if (it != catalog.labels.end()) return it->at(language - 1).get<string>();
@@ -245,7 +251,7 @@ void App::close(bool exit) {
         if (id < 1) return;
         if (id == 2) return hideToTray();
     }
-    if (task.valid() &&
+    if ((task.valid() || launcher.busy()) &&
         !confirm("NInfer-all", t(installing ? "Отменить обновление" : "Отменить загрузку") + "?",
                  t("Выйти из приложения")))
         return;

@@ -37,19 +37,22 @@ struct ActionButton {
 };
 
 struct Dialog {
-    const App& app;
+    const Palette& p;
+    bool japanese;
+    Uint32 fileEvent;
     float width, height, scale, area;
     Strings lines, alert;
     std::vector<ActionButton> buttons;
     int offset = 0, focus = 0, over = -1, down = -1, rows;
     bool warning;
 
-    Dialog(const App& owner, const string& body, const Strings& options, const string& caution)
-        : app(owner) {
-        auto display = SDL_GetDisplayForWindow(app.window);
+    Dialog(SDL_Window* window, const Palette& palette, bool jp, Uint32 event, const string& body,
+           const Strings& options, const string& caution)
+        : p(palette), japanese(jp), fileEvent(event) {
+        auto display = SDL_GetDisplayForWindow(window);
         SDL_Rect bounds{};
         if (!SDL_GetDisplayUsableBounds(display, &bounds)) bounds = {0, 0, 1024, 768};
-        scale = SDL_GetWindowDisplayScale(app.window) / SDL_GetWindowPixelDensity(app.window);
+        scale = SDL_GetWindowDisplayScale(window) / SDL_GetWindowPixelDensity(window);
         if (!(scale > 0)) scale = 1;
         width           = std::clamp(bounds.w / scale - 48, 300.f, 570.f);
         float available = width - 2 * pad;
@@ -101,8 +104,7 @@ struct Dialog {
     int last() const { return std::max(0, int(lines.size()) - rows); }
 
     void draw(Scene& s) const {
-        s.japanese = app.interfaceLanguage() == "ja";
-        auto& p = app.p;
+        s.japanese = japanese;
         s.box(0, 0, width + 1, height + 1, p.panel);
         s.icon(pad, pad + 1, warning ? CUI_ICON_TRIANGLE_ALERT : CUI_ICON_INFO,
                warning ? p.warning : p.link, 19);
@@ -154,7 +156,7 @@ struct Dialog {
                 SDL_PushEvent(&e);
                 return 0;
             }
-            if (e.type == app.fileEvent || e.type == SDL_EVENT_SYSTEM_THEME_CHANGED ||
+            if (e.type == fileEvent || e.type == SDL_EVENT_SYSTEM_THEME_CHANGED ||
                 e.type == SDL_EVENT_LOCALE_CHANGED) {
                 pending.push_back(e);
                 continue;
@@ -211,22 +213,15 @@ struct Dialog {
 
     ~Dialog() {
         for (auto& e : pending)
-            if (!SDL_PushEvent(&e) && e.type == app.fileEvent) SDL_free(e.user.data1);
+            if (!SDL_PushEvent(&e) && e.type == fileEvent) SDL_free(e.user.data1);
     }
 };
-} // namespace
-#endif
 
-int App::prompt(const string& title, const string& message, const Strings& buttons,
-                bool interrupts) {
-    auto caution = interrupts ? t("Активные запросы прервутся.") : string{};
-    auto body    = interrupts ? message + "\n" + caution : message;
-    dirty        = true;
-    dragging     = false;
-    pressed      = -1;
-#ifdef __linux__
+std::optional<int> linuxDialog(SDL_Window* window, const Palette& p, bool jp, Uint32 fileEvent,
+                               const string& title, const string& message, const Strings& buttons,
+                               const string& caution, const string& body) {
     try {
-        Dialog dialog(*this, message, buttons, caution);
+        Dialog dialog(window, p, jp, fileEvent, message, buttons, caution);
         std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> child(
             SDL_CreateWindow(title.c_str(), int(std::ceil(dialog.width * dialog.scale)),
                              int(std::ceil(dialog.height * dialog.scale)),
@@ -242,6 +237,22 @@ int App::prompt(const string& title, const string& message, const Strings& butto
     } catch (const std::exception& e) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "%s", e.what());
     }
+    return {};
+}
+} // namespace
+#endif
+
+int App::prompt(const string& title, const string& message, const Strings& buttons,
+                bool interrupts) {
+    auto caution = interrupts ? t("Активные запросы прервутся.") : string{};
+    auto body    = interrupts ? message + "\n" + caution : message;
+    dirty        = true;
+    dragging     = false;
+    pressed      = -1;
+#ifdef __linux__
+    if (auto choice = linuxDialog(window, p, interfaceLanguage() == "ja", fileEvent, title, message,
+                                  buttons, caution, body))
+        return *choice;
 #endif
     if (buttons.size() == 1) {
         SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title.c_str(), body.c_str(), window);
@@ -259,6 +270,29 @@ int App::prompt(const string& title, const string& message, const Strings& butto
                            int(actions.size()),    actions.data(), nullptr};
     int id = 0;
     return SDL_ShowMessageBox(&box, &id) ? id : 0;
+}
+
+void showLockError(SDL_Window* window, const fs::path& home, string language, string theme) {
+    // A competing instance must never write the directory it failed to acquire.
+    try {
+        State settings(home);
+        if (language.empty()) language = settings.language;
+        if (theme.empty()) theme = settings.theme;
+    } catch (const std::exception&) {}
+    if (language.empty() || language == "system") language = preferred_language();
+    Catalog catalog;
+    auto t    = [&](const string& key) { return translate(catalog, languageIndex(language), key); };
+    auto body = t("Закройте другой лаунчер или сервер, который использует эту папку. Проверьте "
+                  "права доступа.") +
+                "\n" + utf8(home);
+#ifdef __linux__
+    auto system = appearance(window);
+    Palette p;
+    p.apply(theme.empty() || theme == "system" ? system.dark : theme == "dark", system);
+    if (linuxDialog(window, p, language == "ja", 0, "NInfer-all", body, {t("Закрыть")}, {}, body))
+        return;
+#endif
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "NInfer-all", body.c_str(), nullptr);
 }
 
 void App::showError(const string& message) { prompt("NInfer-all", message, {t("Закрыть")}); }

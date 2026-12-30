@@ -33,7 +33,9 @@ struct TransferError : std::runtime_error {
         Cache,
         Listener,
         MissingServer,
-        ServerVersion
+        ServerVersion,
+        Signature,
+        Launcher
     };
 
     uint32_t code;

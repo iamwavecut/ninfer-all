@@ -2,6 +2,7 @@
 #include <SDL3/SDL_main.h>
 #include <algorithm>
 #include <iostream>
+#include <memory>
 #include <cmath>
 #include <exception>
 #include <utility>
@@ -78,11 +79,15 @@ struct WindowFrames {
 
 int run(int argc, char** argv) {
     bool cpu = false;
-    string pictures, language, theme;
+    string pictures, language, theme, child;
     fs::path home;
     for (int i = 1; i < argc; i++) {
         string arg = argv[i];
-        if (arg == "--cpu")
+        if (i == 1 && arg == "--desktop-child" && i + 1 < argc) {
+            child = argv[++i];
+            require(child == DESKTOP_VERSION && DesktopBuild::local().enabled(),
+                    "Launcher version mismatch");
+        } else if (arg == "--cpu")
             cpu = true;
         else if (arg == "--capture" && i + 1 < argc)
             pictures = argv[++i];
@@ -128,10 +133,24 @@ int run(int argc, char** argv) {
     SDL_Rect bounds;
     if (SDL_GetDisplayUsableBounds(SDL_GetDisplayForWindow(window), &bounds))
         SDL_SetWindowSize(window, std::min(1280, bounds.w), std::min(864, bounds.h - 56));
-    App app(window, home, language);
+    bool restored = false;
+    std::unique_ptr<App> application;
+    try {
+        std::optional<DataLock> starting;
+        if (pictures.empty() && child.empty() && DesktopBuild::local().enabled()) {
+            starting.emplace(home / "launcher");
+            if (LauncherUpdates(home).dispatch(Strings(argv + 1, argv + argc), restored)) return 0;
+        }
+        application = std::make_unique<App>(window, home, language);
+    } catch (const DataLockError&) {
+        showLockError(window, home, language, theme);
+        return 1;
+    }
+    auto& app = *application;
     if (!theme.empty()) app.state.theme = theme;
     app.theme();
-    if (!app.state.hidden || !app.tray || !pictures.empty()) SDL_ShowWindow(window);
+    if (!app.state.hidden || !app.tray || !pictures.empty())
+        require(SDL_ShowWindow(window), SDL_GetError());
     Display display(window, !cpu);
     WindowFrames presenter(window, app, display);
     auto draw = [&](const string& file = {}) { return presenter.draw(file); };
@@ -318,6 +337,12 @@ int run(int argc, char** argv) {
         shot("updates");
         return 0;
     }
+    if (!child.empty()) {
+        require(draw(), "Cannot present the updated launcher");
+        restored = app.launcher.opened(child);
+    }
+    if (restored)
+        app.showError(app.t("Сбой обновления. Восстановлена предыдущая версия лаунчера."));
     app.check(false);
     while (!app.quit) {
         SDL_Event event{};
@@ -345,9 +370,6 @@ int run(int argc, char** argv) {
 int main(int argc, char** argv) {
     try {
         return desktop::run(argc, argv);
-    } catch (const desktop::DataLockError& e) {
-        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "NInfer-all", e.what(), nullptr);
-        return 1;
     } catch (const std::exception& e) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "%s", e.what());
         return 1;

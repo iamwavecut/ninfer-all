@@ -858,9 +858,157 @@ void exerciseModelLimits(const fs::path& dir) {
     require(model("Qwen4").family == ModelInfo::Qwen4, "Wrong result after a rapid model switch");
 }
 
+// Signed fixtures contain "simulation" and a test license. The disposable
+// issuer's public key is part of desktop_test only. No signing tool is needed.
+const string testIssuer      = "2ce6e9c61b3b1614ed9dd46e53050b669643748858cd7b817795a24bf9dcd062";
+constexpr auto updateVersion = "2026-12-30.10";
+
+Json launcherRelease(const fs::path& root, const string& target, bool damaged = false) {
+    const bool zip    = target == "windows-x64";
+    const string name = "NInfer-all-" + target + "-aabbcc112233" + (zip ? ".zip" : ".tar.gz");
+    const string hex =
+        zip ? "504b0304140000000800000021007b46dacb0c0000000a000000120000006e696e6665722d646573"
+              "6b746f702e6578652bcecc2dcd492cc9cccf0300504b030414000000080000002100eda359fe0e00"
+              "00000c000000100000006c6963656e7365732f4c4943454e53452b492d2e51c8c94c4ecd2b4e0500"
+              "504b01021403140000000800000021007b46dacb0c0000000a000000120000000000000000000000"
+              "8001000000006e696e6665722d6465736b746f702e657865504b0102140314000000080000002100"
+              "eda359fe0e0000000c00000010000000000000000000000080013c0000006c6963656e7365732f4c"
+              "4943454e5345504b050600000000020002007e000000780000000000"
+            : "1f8b0800000000000013edd3410ac2301085e11ea517109392f602d285206e3c41d108c19a4a27bd"
+              "7fab08423703a222e5ff3613c223d9cc8b219e7dbf3a79b9a4ee967d859954ce3de6643e8db1c5eb"
+              "7cbfb7a6b236cb8df6f0270c929a7efa5ecb2d9484ebd0362974514b6289da70f451bcac77db4dbd"
+              "3fd45afe1d7affddbcff6559d0ff5f485e52fe5c022d0b000000000000000000000080ff3302a982"
+              "886b00280000";
+    string archive;
+    for (size_t i = 0; i < hex.size(); i += 2)
+        archive.push_back(char(std::stoi(hex.substr(i, 2), nullptr, 16)));
+    string proof =
+        digestText("simulation") + "\n" +
+        (zip ? "6da36fa23aa28e0c9a59d2de3de0649dab8b55e468856e564cdf74a886482d030531bf3e7a8577df"
+               "a1952a2303e90a96d7c8a590cd37c6861984abd102bbc00e"
+             : "294f4725462d080596ef7c3ddaf17ea3373bcde3e5c8e7c24b7ef0635805b320d85c7e28b05274b2"
+               "443e7c3f5e57ad28fe103eb783849e703272c1d5e1c06304") +
+        "\n";
+    if (damaged) proof[65] = 'f';
+    // Complete partial files exercise the real download and digest checks offline.
+    auto seed = [&](string file, const string& data) -> Json {
+        auto hash =
+            file == name
+                ? string(zip ? "9ac46e1a60fbc639129cb37130d4ccca3fc052c009131c9fbe331c2d7f9154b9"
+                             : "485d3240131853f85f162b2bcb849c7143e9b754af93580a18e7142958a1be91")
+                : digestText(data);
+        atomic_write(root / "launcher" / target / (".ninfer-" + hash + ".part"), data);
+        return {{"name", file},
+                {"digest", "sha256:" + hash},
+                {"size", data.size()},
+                {"browser_download_url", "https://invalid.invalid/" + file}};
+    };
+    return {{"tag_name", string("desktop-") + updateVersion},
+            {"assets", {seed(name, archive), seed(name + ".sig", proof)}}};
+}
+
+void awaitUpdate(LauncherUpdates& updates) {
+    auto until = SDL_GetTicks() + 5000;
+    while (!updates.poll()) {
+        require(SDL_GetTicks() < until && updates.busy(), "Missing desktop transfer");
+        SDL_Delay(1);
+    }
+}
+
+void exerciseLauncher(const fs::path& dir) {
+    for (string target : {"linux-x64", "windows-x64"}) {
+        const auto root = dir / target;
+        DesktopBuild build{"2026-12-30.9", target, testIssuer};
+        LauncherUpdates updates(root, build);
+        auto release = launcherRelease(root, target);
+        auto other   = launcherRelease(root, target == "linux-x64" ? "windows-x64" : "linux-x64");
+        require(!LauncherUpdates(root, {build.version, target, {}}).supported(release) &&
+                    !updates.supported(other) && updates.automatic(release),
+                "Wrong desktop target");
+        auto invalid = release;
+        invalid["assets"].erase(1);
+        require(!updates.supported(invalid), "Unsigned desktop offered");
+        invalid = release;
+        invalid["assets"].push_back(release.at("assets").front());
+        require(!updates.supported(invalid), "Ambiguous desktop offered");
+        invalid             = release;
+        invalid["tag_name"] = "desktop-2026-12-30.8";
+        require(!updates.supported(invalid), "Desktop downgrade");
+        invalid["tag_name"] = "desktop-2026-12-30.11";
+        updates.start(invalid);
+        awaitUpdate(updates);
+        require(updates.failure && updates.failure->code == TransferError::Signature,
+                "Reused signature for another release");
+        updates.start(launcherRelease(root, target, true));
+        awaitUpdate(updates);
+        require(updates.failure && updates.failure->code == TransferError::Signature &&
+                    updates.queued().empty(),
+                "Changed signature accepted");
+        updates.start(launcherRelease(root, target));
+        updates.cancel();
+        awaitUpdate(updates);
+        require(!updates.failure && updates.queued().empty() && !updates.automatic(release),
+                "Cancelled desktop download restarted");
+        updates.start(launcherRelease(root, target));
+        awaitUpdate(updates);
+        require(!updates.failure && updates.queued() == updateVersion &&
+                    LauncherUpdates(root, build).queued() == updateVersion,
+                "Desktop update not persisted");
+        updates.cancel();
+        require(!updates.automatic(release) && updates.queued().empty(),
+                "Cancelled install persisted");
+        auto folder = root / "launcher" / target;
+        auto file   = folder / "selection.json";
+        updates.start(launcherRelease(root, target));
+        awaitUpdate(updates);
+        auto record = Json::parse(std::ifstream(file));
+        auto slot   = folder / path("slot-" + record["next"]["sha256"].get<string>());
+        auto binary = slot / (target == "windows-x64" ? "ninfer-desktop.exe" : "ninfer-desktop");
+        require(fs::is_regular_file(slot / "licenses/LICENSE"), "Missing package notices");
+        atomic_write(binary, "changed");
+        bool restored = false;
+        {
+            DataLock held(root);
+            rejects([&] { updates.dispatch({}, restored); });
+        }
+        require(!updates.dispatch({}, restored) && restored && !fs::exists(slot) &&
+                    !updates.automatic(release),
+                "Changed staged program did not roll back");
+        State state(root);
+        state.autoLauncher                 = true;
+        state.active                       = "Saved";
+        state.profiles[state.active].model = "snapshot";
+        state.save();
+        std::ifstream input(root / "settings.json", std::ios::binary);
+        record["trial"] = string(std::istreambuf_iterator<char>(input), {});
+        input.close();
+        atomic_write(file, record.dump());
+        atomic_write(root / "settings.json", "interrupted");
+        restored = false;
+        require(!updates.dispatch({}, restored) && restored &&
+                    State(root).draft.model == "snapshot" && State(root).autoLauncher,
+                "Interrupted trial lost the settings snapshot");
+        restored = false;
+        require(!updates.dispatch({}, restored) && !restored, "Repeated failed trial");
+        atomic_write(folder / "trial.json", record.dump());
+        atomic_write(file, "{");
+        atomic_write(root / "settings.json", "interrupted");
+        require(!updates.dispatch({}, restored) && restored &&
+                    State(root).draft.model == "snapshot" && !fs::exists(folder / "trial.json"),
+                "Interrupted trial with a damaged selection lost settings");
+        for (auto damaged : {"", R"({"next":{}})"}) {
+            atomic_write(file, damaged);
+            restored = false;
+            require(!LauncherUpdates(root, build).dispatch({}, restored) && restored &&
+                        State(root).draft.model == "snapshot",
+                    "Broken selection prevented startup");
+        }
+    }
+}
 
 void exercise(const fs::path& dir, const fs::path& self, const string& shots,
               const fs::path& archive) {
+    exerciseLauncher(dir / "desktop updates");
     require(selectLanguage({"pl_PL.UTF-8", "zh-Hant-CN", "ja-JP"}) == "ja" &&
                 selectLanguage({"zh-TW", "pt-BR"}) == "pt" &&
                 selectLanguage({"zh_HK", "de-CH"}) == "de" &&
@@ -1721,7 +1869,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         auto* window = SDL_CreateWindow("Launcher fixture", 1280, 864, 0);
         require(window != nullptr, SDL_GetError());
         {
-            App app(window, dir);
+            App app(window, dir, {}, {"2026-12-30.9", "linux-x64", testIssuer});
             app.state.daily = false;
             app.state.draft = p;
 #ifdef __linux__
@@ -2329,6 +2477,25 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     "Lost context under settings");
             click("open-updates");
             require(app.page == 3, "About link missed");
+            {
+                app.render(1280, 864);
+                click("auto-launcher");
+                require(State(dir).autoLauncher, "Opt-in was not saved");
+                Metadata received;
+                received.desktop = launcherRelease(dir, "linux-x64");
+                app.useMetadata(std::move(received));
+                require(app.launcher.busy(), "Missing background launcher update");
+                awaitUpdate(app.launcher);
+                require(app.launcher.queued() == updateVersion && app.state.draft == saved &&
+                            app.server.instance() == generation && app.server.active(),
+                        "Preparing the launcher interrupted the active server or draft");
+                app.notice.clear();
+                shot("launcher-running");
+                click("Отменить обновление");
+                click("auto-launcher");
+                app.desktopRelease = nullptr;
+                require(!State(dir).autoLauncher, "Opt-out was not saved");
+            }
             app.diagnosticsTab(App::Tab::Monitor);
             app.notice.clear();
             app.state.neutral = false;
@@ -2782,6 +2949,34 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 app.state.daily = true;
                 app.nextCheck   = SDL_GetTicks() + 86400000;
                 shot("updates");
+                {
+                    const auto draft   = app.state.draft;
+                    auto release       = launcherRelease(dir, "linux-x64");
+                    app.desktopRelease = release;
+                    shot("launcher-offer");
+                    click("Загрузить обновление");
+                    require(app.launcher.busy(), "Manual update did not start");
+                    awaitUpdate(app.launcher);
+                    require(!app.launcher.failure && app.launcher.queued() == updateVersion &&
+                                app.state.draft == draft && !app.state.autoLauncher,
+                            "Draft or policy changed");
+                    app.notice.clear();
+                    shot("launcher-ready");
+                    click("Отменить обновление");
+                    require(app.launcher.queued().empty(), "Launcher remained queued");
+                    app.render(1280, 864);
+                    click("auto-launcher");
+                    require(State(dir).autoLauncher && !app.launcher.busy(),
+                            "Lost cancellation or policy");
+                    Metadata received;
+                    received.desktop = release;
+                    app.useMetadata(std::move(received));
+                    require(!app.launcher.busy(), "Automatic retry after cancellation");
+                    app.render(1280, 864);
+                    click("auto-launcher");
+                    app.desktopRelease = nullptr;
+                    app.notice.clear();
+                }
                 auto previous = app.catalog.catalogDigest;
                 Metadata blocked;
                 blocked.errors = {{"catalog", {TransferError::Dns, "private lookup detail"}},

@@ -105,6 +105,10 @@ string App::failureText(const std::exception& error) const {
         return "HTTP " + std::to_string(code) + " · " + t(reason);
     }
     switch (code) {
+    case TransferError::Signature:
+        return t("Подпись обновления недействительна. Файл отклонён.");
+    case TransferError::Launcher:
+        return t("Не удалось подготовить обновление лаунчера. Проверьте папку и место на диске.");
     case TransferError::MissingServer:
         return t("Выберите папку с файлом ninfer-serve.");
     case TransferError::ServerVersion:
@@ -211,8 +215,11 @@ void App::useMetadata(Metadata data, bool startup) {
     auto tag = release.is_object() ? release.value("tag_name", "") : "";
     if (data.server && newerRelease(version, tag)) toast(t("Обновления") + " · " + tag);
     if (data.desktop && desktopRelease.is_object()) {
-        auto next = releaseTag(desktopRelease.at("tag_name"));
-        if (newerRelease(DESKTOP_VERSION, next)) toast(t("Лаунчер") + " · " + next);
+        auto next = launcher.offer(desktopRelease);
+        if (state.autoLauncher && launcher.automatic(desktopRelease))
+            launcher.start(desktopRelease);
+        else if (!next.empty() && launcher.queued().empty() && !launcher.busy())
+            toast(t("Лаунчер") + " · " + next);
     }
     if (data.catalog && !state.digests.empty() &&
         std::any_of(catalog.models.begin(), catalog.models.end(),
@@ -274,6 +281,16 @@ void App::tick() {
         deadline = now + 60000;
         server.stop();
         rollback();
+    }
+    if (launcher.poll()) {
+        if (launcher.failure)
+            toast(t("Лаунчер") + " · " + failureText(*launcher.failure));
+        else if (!launcher.queued().empty())
+            toast(t("Проверена подпись издателя") + " · " + launcher.queued());
+        dirty = true;
+    } else if (launcher.busy() && page == 3 && now >= nextProgress) {
+        dirty        = true;
+        nextProgress = now + 200;
     }
     if (state.daily && now >= nextCheck) check(false);
     if (!task.valid() && !prepared && !pending && !retry && menuItems.empty() && modal.empty() &&
@@ -621,6 +638,90 @@ void App::activate(const fs::path& from, const fs::path& to, const Profile& resu
     toast(t("Папка сервера") + " · " + utf8(to));
 }
 
+void App::launcherPanel() {
+    const auto& build      = launcher.build;
+    const auto offer       = launcher.offer(desktopRelease);
+    const auto ready       = launcher.queued();
+    const auto width       = right - left;
+    const bool downloading = launcher.busy();
+    const bool supported   = launcher.supported(desktopRelease);
+    auto title             = t("Лаунчер") + "   " + build.version;
+    string detail, action;
+    Action click;
+    if (downloading) {
+        detail = amount(launcher.job.bytes) + " / " + amount(launcher.job.total);
+        action = t("Отменить загрузку");
+        click  = [this] { launcher.cancel(); };
+    } else if (!ready.empty()) {
+        title += "   →   " + ready;
+        detail = t("Установка при следующем запуске приложения");
+        action = t("Отменить обновление");
+        click  = [this] { launcher.cancel(); };
+    } else if (!offer.empty()) {
+        title += "   →   " + offer;
+        if (supported) {
+            detail = amount(launcher.size(desktopRelease)) + "   ·   " +
+                     t("Установка при следующем запуске приложения");
+            action = t("Загрузить обновление");
+            click  = [this] { launcher.start(desktopRelease); };
+        } else {
+            detail = t(build.enabled() ? "Нет подписанного пакета для этой системы"
+                                       : "Локальная сборка");
+            action = "GitHub";
+            click  = [this] { SDL_OpenURL(desktopRelease.at("html_url").get<string>().c_str()); };
+        }
+    } else if (!build.enabled())
+        detail = t("Локальная сборка");
+    else if (desktopRelease.is_object())
+        detail = t("Нет обновлений");
+
+    if (visible(68)) {
+        const auto bw   = action.empty()
+                              ? 0.f
+                              : std::clamp(textWidth(action, 13, true) + 36, 120.f, width * .42f);
+        const auto room = width - bw - 90;
+        scene.box(left, y, width, 67, p.panel, 7);
+        scene.icon(left + 17, y + 23, ready.empty() ? CUI_ICON_MONITOR : CUI_ICON_CIRCLE_CHECK,
+                   ready.empty() ? p.link : p.green, 19);
+        scene.text(left + 50, y + (detail.empty() ? 24 : 12), room, fit(title, room, 14, true),
+                   p.text, 14, true);
+        scene.text(left + 50, y + 37, room, fit(detail, room, 13), p.muted, 13);
+        if (click) button(right - bw - 15, y + 16, bw, action, std::move(click));
+        if (downloading && launcher.job.total) {
+            float ratio = std::min(1.f, float(launcher.job.bytes) / float(launcher.job.total));
+            scene.box(left + 5, y + 64, (width - 10) * ratio, 3, p.accent, 1);
+        }
+    }
+    y += 68;
+    if (launcher.failure && supported && !downloading) {
+        const auto lines = wrapText(failureText(*launcher.failure), width - 52, 13, false);
+        const float h    = 16 + lines.size() * 19;
+        if (visible(h)) {
+            scene.icon(left + 14, y + 9, CUI_ICON_CIRCLE_ALERT, p.warning, 15);
+            for (size_t i = 0; i < lines.size(); ++i)
+                scene.text(left + 38, y + 8 + 19 * i, width - 52, lines[i], p.text, 13);
+        }
+        y += h;
+    }
+    if (!build.enabled()) return;
+    if (visible(48)) {
+        auto change = [this] {
+            auto next         = state;
+            next.autoLauncher = !next.autoLauncher;
+            next.save();
+            state.autoLauncher = next.autoLauncher;
+            if (state.autoLauncher && launcher.automatic(desktopRelease))
+                launcher.start(desktopRelease);
+        };
+        scene.box(left, y, width, 47, p.panel, 7);
+        scene.text(left + 50, y + 14, width - 125, t("Загружать обновления лаунчера автоматически"),
+                   p.text, 14);
+        hit(left, y, width - 67, 47, change, "auto-launcher");
+        toggle(right - 58, y + 12, state.autoLauncher, change);
+    }
+    y += 48;
+}
+
 void App::manage() {
     if (retry) {
         alternatives();
@@ -643,7 +744,10 @@ void App::manage() {
         line(status,
              installing ? t("Проверка файлов") : amount(job.bytes) + " / " + amount(job.total),
              t(installing ? "Отмена" : "Отменить загрузку"), [this] { job.cancel = true; });
-    if (task.valid()) return;
+    if (task.valid()) {
+        if (launcher.busy() || !launcher.queued().empty()) launcherPanel();
+        return;
+    }
     const auto width         = right - left;
     const auto tag           = release.is_object() ? release.value("tag_name", "") : "";
     const auto label         = t(version.empty() ? "Установить сервер" : "Обновить сервер");
@@ -697,16 +801,11 @@ void App::manage() {
     location(CUI_ICON_FOLDER_OPEN, t("Папка сервера"), utf8(state.server),
              t("Подключить из папки…"), [this] { choose(1); });
     heading("Проверка версий");
+    launcherPanel();
     auto stamp = t("Модели") + " · " + number(catalog.newest.size()) + "   ·   SHA-256 " +
                  catalog.catalogDigest.substr(0, 12);
     location(CUI_ICON_PACKAGE, t("Каталог моделей"), stamp,
              t(checking.valid() ? "Проверка версий" : "Обновить каталог"), [this] { check(); });
-    if (desktopRelease.is_object()) {
-        auto tag = releaseTag(desktopRelease.at("tag_name"));
-        location(CUI_ICON_MONITOR, t("Лаунчер"), string(DESKTOP_VERSION) + "   ·   " + tag,
-                 "GitHub",
-                 [this] { SDL_OpenURL(desktopRelease.at("html_url").get<string>().c_str()); });
-    }
     location(CUI_ICON_CLOCK, t("Проверка обновлений сервера и лаунчера"),
              t(state.daily ? "Раз в сутки" : "Только вручную"), t("Настройки"), [this] { nav(6); });
     if (metadataIssues.empty() && offerDownload && !checking.valid() && visible(48))
