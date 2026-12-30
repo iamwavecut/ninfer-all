@@ -88,7 +88,7 @@ App::App(SDL_Window* win, fs::path folder, const string& languageOverride)
     useMetadata(readMetadata(state.root), true);
     if (!state.server.empty()) {
         try {
-            version = check_server(state.server);
+            useVersion(check_server(state.server));
         } catch (const std::exception& e) { toast(failureText(e)); }
     }
     if (state.hidden && tray) SDL_HideWindow(window);

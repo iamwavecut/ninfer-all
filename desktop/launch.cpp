@@ -1,6 +1,7 @@
 #include "model.h"
 #include "serve/serve_options.h"
 #include <algorithm>
+#include <fstream>
 #include <sstream>
 
 namespace desktop {
@@ -106,6 +107,84 @@ void compactOrder(Profile& profile) {
     if (std::is_sorted(profile.order.begin(), profile.order.end())) profile.order.clear();
 }
 } // namespace
+
+namespace {
+using Declarations = std::map<string, Strings>;
+
+Declarations declarations(const string& text) {
+    // Match option declarations, never mentions in continuation lines or examples.
+    Declarations entries;
+    std::istringstream input(text);
+    string line;
+    while (std::getline(input, line)) {
+        if (!line.starts_with("  --")) continue;
+        auto end = line.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-", 4);
+        if (end != string::npos && line[end] != ' ' && line[end] != ',' && line[end] != '\r')
+            continue;
+        auto& choices = entries[line.substr(4, end - 4)];
+        if (end == string::npos || line[end] != ' ') continue;
+        const auto token = line.substr(end + 1, line.find_first_of(" \t\r", end + 1) - end - 1);
+        // Only compare explicit, closed alternatives. N|auto is an open numeric domain.
+        if (token.find('|') != string::npos &&
+            token.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_|") == string::npos)
+            choices = split(token, '|');
+    }
+    return entries;
+}
+} // namespace
+
+ServerHelp ServerHelp::read(const fs::path& folder, const Catalog& catalog) {
+    ServerHelp result;
+    if (folder.empty()) return result;
+    // The portable server prints exactly this file on --help, before CUDA selection.
+    const auto file = folder / "help" / "ninfer-serve.txt";
+    std::error_code ec;
+    if (!fs::is_regular_file(file, ec)) return result;
+    const auto bytes = fs::file_size(file, ec);
+    if (ec || !bytes || bytes > (1U << 20)) return result;
+    string text(bytes, '\0');
+    std::ifstream input(file, std::ios::binary);
+    if (!input.read(text.data(), bytes) || !text.starts_with("usage: ") ||
+        text.find("\nNOTES") == string::npos)
+        return result;
+    for (auto section : {"\nMODEL & CONTEXT", "\nNETWORK & LIMITS", "\nLOGGING"})
+        if (text.find(section) == string::npos) return result;
+    const auto installed = declarations(text);
+    for (auto key : {"help", "version", "max-context", "port", "log-level"})
+        if (!installed.contains(key)) return result;
+    static const auto current = declarations(ninfer::serve::serve_usage_text("ninfer-serve"));
+    result.recognized         = true;
+    for (const auto& [key, option] : catalog.options) {
+        auto find = [&](const Declarations& list) {
+            auto pos = list.find(key);
+            if (pos == list.end() && option.kind == "switch") pos = list.find("no-" + key);
+            return pos;
+        };
+        auto expected = find(current);
+        if (expected == current.end()) continue;
+        auto actual = find(installed);
+        if (actual == installed.end()) {
+            result.absent.emplace(key, Strings{});
+        } else if (!actual->second.empty()) {
+            for (const auto& choice : expected->second)
+                if (std::find(actual->second.begin(), actual->second.end(), choice) ==
+                    actual->second.end())
+                    result.absent[key].push_back(choice);
+        }
+    }
+    return result;
+}
+
+Strings ServerHelp::unlisted(const Args& values) const {
+    Strings keys;
+    for (const auto& [key, choices] : absent) {
+        auto it = values.find(key);
+        if (it != values.end() && (choices.empty() || std::find(choices.begin(), choices.end(),
+                                                                it->second) != choices.end()))
+            keys.push_back(key);
+    }
+    return keys;
+}
 
 Profile::Entries Profile::entries(const Catalog& schema) const {
     Entries result;

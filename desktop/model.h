@@ -87,6 +87,16 @@ struct Catalog {
     Catalog();
 };
 
+// An absent help entry is advisory. Only the server can reject an option.
+struct ServerHelp {
+    bool recognized = false;
+    static ServerHelp read(const fs::path&, const Catalog&);
+    Strings unlisted(const Args&) const;
+private:
+    // An empty list means the option itself is missing.
+    std::map<string, Strings> absent;
+};
+
 struct Binding {
     string option, file, scale, key;
     bool operator==(const Binding&) const = default;

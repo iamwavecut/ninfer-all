@@ -1,4 +1,22 @@
 {
+  "Проверьте поддержку параметра в этой версии сервера.": [
+    "Check whether this server version supports the setting.",
+    "Prüfen Sie, ob diese Serverversion die Einstellung unterstützt.",
+    "Comprueba si esta versión del servidor admite el ajuste.",
+    "Vérifiez que cette version du serveur accepte ce réglage.",
+    "Verifique se esta versão do servidor aceita a configuração.",
+    "请检查此版本的服务器是否支持该设置。",
+    "このサーバーのバージョンが設定に対応しているか確認してください。"
+  ],
+  "В справке сервера нет этих настроек": [
+    "Settings missing from the server help",
+    "In der Serverhilfe nicht aufgeführte Einstellungen",
+    "Ajustes ausentes de la ayuda del servidor",
+    "Réglages absents de l’aide du serveur",
+    "Configurações ausentes da ajuda do servidor",
+    "服务器帮助中未列出的设置",
+    "サーバーのヘルプにない設定"
+  ],
   "Черновые токены": [
     "Draft tokens",
     "Entwurfstokens",

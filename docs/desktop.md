@@ -112,6 +112,20 @@ unreadable directories and directories larger than 64 MiB to the server.
 A file name or catalog label does not determine the limits. The installed
 server checks the complete model, device and configuration at startup.
 
+### Check options against the server package
+
+A portable server includes its command help in `help/ninfer-serve.txt`.
+The launcher compares option names and explicit lists of choices in that
+file with its own help. If a selected option or choice is absent from the
+package help, select the message below the model to review the setting.
+This check includes settings inherited from launch files. The confirmation
+for a manual restart also lists the affected option names.
+
+This message is advisory. Some accepted settings do not appear in the help.
+A matching name does not guarantee identical defaults, limits or behavior.
+The launcher skips the comparison if it cannot recognize the packaged help.
+It does not start a second server or send the profile over the network.
+
 ## Profiles
 
 Select the profile name above the launch settings or the catalog. Type part
