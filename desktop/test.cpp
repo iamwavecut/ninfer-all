@@ -46,6 +46,12 @@ int fixture(const Strings& args) {
     require(port != args.end() &&
                 std::find(args.begin(), args.end(), "--no-thinking") != args.end(),
             "Missing arguments");
+    if (path(args[0]).filename() == "session.ninfer") {
+        std::cout << "Starting test-" << std::flush;
+        SDL_Delay(50);
+        std::cout << "only\ntest-only-admin" << std::flush;
+        return 2;
+    }
     if (path(args[0]).filename() == "qwen3_8_27b.ninfer") {
         auto value = [&](string name) {
             auto it = std::find(args.begin(), args.end(), name);
@@ -764,9 +770,29 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     require(!state.dirty() && loaded.theme == "dark" && loaded.language == "ru" &&
                 loaded.active == "Local 1" && loaded.server == dir,
             "Preferences");
-    require(!loaded.draft.values.contains("api-key") &&
-                !loaded.draft.values.contains("admin-token"),
+    auto stored     = Json::parse(std::ifstream(dir / "settings.json"));
+    const auto& row = stored.at("profiles").at("Local 1");
+    require(loaded.draft.missingKey() == "api-key" &&
+                loaded.draft.values.at("admin-token").empty() &&
+                !row.at("args").contains("api-key") && !row.at("args").contains("admin-token") &&
+                stored.dump().find("test-only") == string::npos &&
+                stored.dump().find("other-secret") == string::npos,
             "Persisted credentials");
+    require(loaded.draft.argv(catalog, true) == masked, "Session markers lost in preview");
+    rejects([&] { loaded.draft.argv(catalog); });
+    auto session              = loaded.draft;
+    session.values["api-key"] = "test-only";
+    require(session.missingKey() == "admin-token", "Second key not required");
+    rejects([&] { session.argv(catalog); });
+    session.values["admin-token"] = "other-secret";
+    require(session.argv(catalog) == p.argv(catalog), "Session values changed the launch");
+    session.values["api-key"] = "test-only\ninvalid";
+    try {
+        session.argv(catalog);
+        throw std::logic_error("Multiline session value accepted");
+    } catch (const std::runtime_error& error) {
+        require(string(error.what()).find("test-only") == string::npos, "Session value in error");
+    }
     {
         const auto folder = dir / "profile changes";
         State prefs(folder);
@@ -783,8 +809,8 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         State reopened(folder);
         require(reopened.active == "New" && reopened.draft == Profile{} &&
                     reopened.profiles.at("Serving").values.at("port") == "9090" &&
-                    !reopened.profiles.at("Serving").values.contains("api-key") &&
-                    !reopened.profiles.at("Serving").values.contains("admin-token"),
+                    reopened.profiles.at("Serving").values.at("api-key").empty() &&
+                    reopened.profiles.at("Serving").values.at("admin-token").empty(),
                 "Profile switch did not commit both selections without credentials");
         reopened.draft.values["port"] = "8888";
         reopened.activate("Serving", false, false);
@@ -794,7 +820,23 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     p.export_to(catalog, ini);
     Profile imported;
     imported.import(catalog, ini);
-    require(imported == loaded.draft, "INI round trip");
+    auto withoutKeys = loaded.draft;
+    withoutKeys.values.erase("api-key");
+    withoutKeys.values.erase("admin-token");
+    require(imported == withoutKeys, "INI round trip");
+    loaded.draft.export_to(catalog, dir / "session.ini");
+    imported.import(catalog, dir / "session.ini");
+    require(imported == withoutKeys, "Session prompts leaked into INI");
+    atomic_write(dir / "incomplete.json", R"({"api-key":"test-only)");
+    try {
+        imported.import(catalog, dir / "incomplete.json");
+        throw std::logic_error("Accepted incomplete JSON");
+    } catch (const std::invalid_argument& e) {
+        require(string(e.what()).find("test-only") == string::npos &&
+                    string(e.what()).find("incomplete.json") != string::npos &&
+                    imported == withoutKeys,
+                "Invalid JSON exposed a session value or changed the draft");
+    }
     atomic_write(dir / "options.json", R"({"port":9001,"thinking":false})");
     imported.import(catalog, dir / "options.json");
     require(imported.values.at("thinking") == "off" && imported.values.at("port") == "9001",
@@ -1053,6 +1095,26 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     p.values["port"] = std::to_string(port);
     rejects([&] { Server{}.start(dir, catalog, p, "Local 1"); });
     reserved.stop();
+    {
+        Server probe;
+        auto pending = p.saved();
+        rejects([&] { probe.start(dir, catalog, pending, "Missing credentials"); });
+        require(!probe.active(), "Launched without a required session value");
+        auto failure                  = p;
+        failure.model                 = utf8(dir / "session.ninfer");
+        failure.values["admin-token"] = "test-only-admin";
+        probe.start(dir, catalog, failure, "Session");
+        auto deadline = SDL_GetTicks() + 5000;
+        while (probe.active() && SDL_GetTicks() < deadline) {
+            probe.poll();
+            SDL_Delay(5);
+        }
+        require(!probe.active() && probe.log.find("Starting <redacted>") != string::npos &&
+                    probe.log.find("<redacted>\nExit 2") != string::npos &&
+                    probe.log.find("test-only") == string::npos &&
+                    probe.log.find("-admin") == string::npos,
+                "Partial line or overlapping keys in log");
+    }
     for (int round = 0; round < 2; round++) {
         auto lease = std::make_unique<DataLock>(dir);
         Server child(lease->input());
@@ -1125,6 +1187,35 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             app.state.daily = false;
             app.state.draft = p;
             app.state.store("Local 1");
+            app.state.load("Local 1");
+            app.start();
+            require(!app.server.active() && app.editKey == "api-key",
+                    "Expected the first session prompt before starting");
+            app.render(1280, 864);
+            auto send = [&](SDL_Keycode key, SDL_Keymod mod = 0) {
+                SDL_Event e{};
+                e.type    = SDL_EVENT_KEY_DOWN;
+                e.key.key = key;
+                e.key.mod = mod;
+                app.event(e);
+                app.render(1280, 864);
+            };
+            send(SDLK_RETURN);
+            require(!app.modal.empty() && app.state.draft.missingKey() == "api-key",
+                    "Empty input removed a key");
+            app.input = "test-only";
+            SDL_SetClipboardText("before");
+            send(SDLK_C, SDL_KMOD_CTRL);
+            char* previous = SDL_GetClipboardText();
+            require(previous && string(previous) == "before", "Copied a session value");
+            SDL_free(previous);
+            send(SDLK_RETURN);
+            app.start();
+            require(!app.server.active() && app.editKey == "admin-token", "Missing admin prompt");
+            app.input = "other-secret";
+            app.render(1280, 864);
+            send(SDLK_RETURN);
+            require(app.state.draft == p && !app.state.dirty(), "Session edit changed the profile");
             app.start();
             auto until = SDL_GetTicks() + 5000;
             while (SDL_GetTicks() < until && app.server.sample.running < 0) {
@@ -1191,6 +1282,21 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 const auto instance    = app.server.instance();
                 const auto launch      = app.server.launch;
                 const auto runningName = app.server.name;
+                app.state.load("Local 1");
+                app.render(1280, 864);
+                click("Нужен перезапуск");
+                require(app.editKey == "api-key", "Restart stopped before checking keys");
+                shot("session-prompt");
+                key(SDLK_ESCAPE);
+                require(app.server.instance() == instance &&
+                            app.state.draft.missingKey() == "api-key",
+                        "Cancel interrupted the running server");
+                app.editor("api-key");
+                app.render(1280, 864);
+                click("Убрать из профиля");
+                require(app.state.dirty() && !app.state.draft.values.contains("api-key"),
+                        "Explicit removal did not clear the session requirement");
+                app.state              = initial;
                 auto type              = [&](const char* text) {
                     SDL_Event input{};
                     input.type      = SDL_EVENT_TEXT_INPUT;
@@ -1667,10 +1773,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                             get(selected.values, "draft-tokens") == "7",
                         "Missing components");
                 app.state.store("Local 1");
-                auto persisted = selected;
-                persisted.values.erase("api-key");
-                persisted.values.erase("admin-token");
-                require(State(dir).draft == persisted, "Selection lost");
+                require(State(dir).draft == selected.saved(), "Selection lost");
                 shot("setup-qwen");
                 require(target("port").h == 34, "Setup clipped the port control");
                 app.render(1020, 660);

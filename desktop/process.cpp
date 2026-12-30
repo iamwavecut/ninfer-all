@@ -336,7 +336,7 @@ void Server::start(const fs::path& dir, const Catalog& catalog, const Profile& p
     ++generation;
 }
 
-void Server::read() {
+void Server::read(bool finished) {
     char buf[8192];
     auto stream = SDL_GetProcessOutput(child);
     for (int i = 0; stream && i < 32; ++i) {
@@ -344,12 +344,15 @@ void Server::read() {
         if (!n) break;
         pending.append(buf, n);
     }
-    auto pos = pending.rfind('\n');
-    if (pos != string::npos) {
-        string lines = pending.substr(0, pos + 1);
-        pending.erase(0, pos + 1);
-        for (auto key : {"api-key", "admin-token"}) {
-            auto value = get(network, key);
+    // Buffer split lines until the delimiter or process exit. Mask the longer key first
+    // when the user chose one as a prefix of the other.
+    auto count = finished ? pending.size() : pending.rfind('\n') + 1;
+    if (count) {
+        string lines = pending.substr(0, count);
+        pending.erase(0, count);
+        Strings keys = {get(network, "api-key"), get(network, "admin-token")};
+        if (keys[0].size() < keys[1].size()) std::swap(keys[0], keys[1]);
+        for (const auto& value : keys) {
             if (value.empty()) continue;
             for (size_t i = 0; (i = lines.find(value, i)) != string::npos; i += 10)
                 lines.replace(i, value.size(), "<redacted>");
@@ -365,7 +368,7 @@ bool Server::poll() {
     read();
     int status = 0;
     if (SDL_WaitProcess(child, false, &status)) {
-        read();
+        read(true);
         SDL_DestroyProcess(child);
         child = nullptr;
         if (calibrating) calibrationExit = status;
@@ -415,7 +418,7 @@ void Server::stop() {
     if (!SDL_WaitProcess(child, false, &status)) {
         throw std::runtime_error("Server is still shutting down. No files have been replaced.");
     }
-    read();
+    read(true);
     SDL_DestroyProcess(child);
     child  = nullptr;
     sample = {};

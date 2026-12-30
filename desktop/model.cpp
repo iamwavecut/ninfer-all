@@ -371,7 +371,7 @@ void Profile::attach(const Catalog& c, const Json& files, const fs::path& dir) {
         auto conflict = loopConflict(c, base[0]);
         require(conflict.empty(), "--loop-adapter conflicts with " + conflict);
     }
-    argv(c);
+    argv(c, true);
 }
 
 void Profile::validateBundle(const Catalog& c, const fs::path& dir) const {
@@ -466,6 +466,10 @@ State::State(fs::path folder) : root(std::move(folder)) {
         p.at("model").get_to(profile.model);
         p.at("args").get_to(profile.values);
         profile = profile.saved();
+        for (auto& key : p.value("ask", Strings{})) {
+            require(secret(key), "Invalid session option");
+            profile.values[key] = "";
+        }
     }
     theme        = doc.value("theme", "system");
     language     = doc.value("language", "system");
@@ -489,7 +493,14 @@ void State::save() const {
     if (!replacement.is_null()) data["replacement"] = replacement;
     data["neutral"]       = neutral;
     for (auto& [name, p] : profiles) {
-        data["profiles"][name] = {{"model", p.model}, {"args", p.saved().values}};
+        auto& row = data["profiles"][name];
+        row       = {{"model", p.model}, {"args", Json::object()}};
+        for (auto& [key, val] : p.values) {
+            if (secret(key))
+                row["ask"].push_back(key);
+            else
+                row["args"][key] = val;
+        }
     }
     atomic_write(root / "settings.json", data.dump(2));
 }
@@ -577,9 +588,16 @@ void State::organize(const Catalog& catalog, const Args& sources) {
         if (fs::equivalent(path(from), path(to))) fs::remove(path(from));
 }
 
+string Profile::missingKey() const {
+    for (auto key : {"api-key", "admin-token"})
+        if (values.contains(key) && values.at(key).empty()) return key;
+    return {};
+}
+
 Profile Profile::saved() const {
     auto copy = *this;
-    std::erase_if(copy.values, [](const auto& entry) { return secret(entry.first); });
+    for (auto& [key, value] : copy.values)
+        if (secret(key)) value.clear();
     return copy;
 }
 
@@ -774,6 +792,13 @@ Strings Profile::argv(const Catalog& schema, bool masked) const {
     if (!model.empty()) args.push_back(model);
     for (auto& [key, value] : values) {
         const auto& opt = schema.options.at(key);
+        if (secret(key)) {
+            require(value.find_first_of("\r\n") == string::npos, "Invalid --" + key);
+            if (masked) {
+                args.insert(args.end(), {"--" + key, "<redacted>"});
+                continue;
+            }
+        }
         for (auto& item : opt.repeat() ? split(value, '\n') : Strings{value}) {
             validate(*this, opt, item);
             if (opt.kind == "switch") {
@@ -786,7 +811,7 @@ Strings Profile::argv(const Catalog& schema, bool masked) const {
                     require(pair.size() == 2, "Expected two layer numbers");
                     args.insert(args.end(), pair.begin(), pair.end());
                 } else
-                    args.push_back(masked && secret(key) ? "<redacted>" : item);
+                    args.push_back(item);
             }
         }
     }
@@ -810,8 +835,18 @@ Strings Profile::argv(const Catalog& schema, bool masked) const {
 void Profile::import(const Catalog& schema, const fs::path& file) {
     string name        = utf8(file);
     const char* args[] = {"ninfer-serve", "--config", name.c_str()};
-    auto parsed =
-        ninfer::product::read_command_line(3, args, ninfer::product::PositionalArtifact::Taken);
+    ninfer::product::CommandLine parsed;
+    try {
+        parsed =
+            ninfer::product::read_command_line(3, args, ninfer::product::PositionalArtifact::Taken);
+    } catch (const std::invalid_argument& e) {
+        // The shared JSON reader appends the parser diagnostic, which can include a
+        // credential from the unfinished token. Retain the file and error category.
+        const string message = e.what();
+        if (message.find("invalid launch JSON:") != string::npos)
+            throw std::invalid_argument("Invalid launch JSON: " + name);
+        throw;
+    }
     Profile next;
     next.model = parsed.artifact.value_or("");
     if (parsed.cuda_backend) next.values["cuda-backend"] = *parsed.cuda_backend;
@@ -838,7 +873,7 @@ void Profile::import(const Catalog& schema, const fs::path& file) {
 }
 
 void Profile::export_to(const Catalog& schema, const fs::path& file) const {
-    argv(schema);
+    argv(schema, true);
     std::ostringstream text;
     auto put = [&](const string& k, const string& v) {
         require(v.find_first_of("\r\n") == string::npos, "Multiline config value");

@@ -3625,5 +3625,59 @@
     "Nenhum modelo selecionado",
     "未选择模型",
     "モデル未選択"
+  ],
+  "Ключ API": [
+    "API key",
+    "API-Schlüssel",
+    "Clave de API",
+    "Clé API",
+    "Chave de API",
+    "API 密钥",
+    "API キー"
+  ],
+  "Токен администратора": [
+    "Admin token",
+    "Admin-Token",
+    "Token de administrador",
+    "Jeton administrateur",
+    "Token de administrador",
+    "管理员令牌",
+    "管理者トークン"
+  ],
+  "Ввести ключ": [
+    "Enter key",
+    "Schlüssel eingeben",
+    "Introducir clave",
+    "Saisir la clé",
+    "Inserir chave",
+    "输入密钥",
+    "キーを入力"
+  ],
+  "Ввести токен": [
+    "Enter token",
+    "Token eingeben",
+    "Introducir token",
+    "Saisir le jeton",
+    "Inserir token",
+    "输入令牌",
+    "トークンを入力"
+  ],
+  "Только для этого сеанса. В профиле сохраняется запрос на ввод.": [
+    "Only for this session. The profile remembers to ask again.",
+    "Nur für diese Sitzung. Das Profil fragt beim nächsten Mal erneut.",
+    "Solo para esta sesión. El perfil volverá a solicitarlo.",
+    "Pour cette session uniquement. Le profil redemandera la valeur.",
+    "Só nesta sessão. O perfil pedirá o valor novamente.",
+    "仅用于本次会话。下次加载配置时将再次要求输入。",
+    "このセッションでのみ使用し、次回の起動時に再入力を求めます。"
+  ],
+  "Убрать из профиля": [
+    "Remove from profile",
+    "Aus Profil entfernen",
+    "Quitar del perfil",
+    "Retirer du profil",
+    "Remover do perfil",
+    "从配置移除",
+    "プロファイルから削除"
   ]
 }
