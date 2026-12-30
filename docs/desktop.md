@@ -47,11 +47,16 @@ requires a desktop with indicator support. On Debian, install
 `libayatana-appindicator3-1` for the native tray menu. The desktop must
 provide a StatusNotifier host or an X11 system tray.
 
-If no tray is available, the launcher opens the window even when you selected
-a hidden start. If the panel disappears while the window is hidden, the
-launcher shows the window at the next desktop check. Your preferences and
-the running server stay intact. Use **Show window** in the tray menu to
-restore the window yourself.
+If the system tray is unavailable, the launcher opens the window even if
+you selected a hidden start. If the tray disappears while the window is
+hidden, the launcher shows the window at the next desktop check. Your
+preferences stay intact and the server continues to run.
+
+The launcher tries to register the icon again when the panel returns.
+If the panel refuses the icon, the launcher tries again after 3 seconds.
+Further attempts are at least 30 seconds apart. When the icon returns,
+the window stays open. Use **Show window** in the tray menu to restore
+a window you hid.
 
 ## Choose a file or directory
 

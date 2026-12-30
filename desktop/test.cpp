@@ -3272,6 +3272,22 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
 #endif
         {
             App app(window, dir, {}, {"2026-12-30.9", "linux-x64", testIssuer});
+            if (app.tray) {
+                // A missing icon on an otherwise live panel must not require
+                // a panel restart. Exercise the recovered menu's actual action.
+                SDL_DestroyTray(app.tray);
+                app.tray = nullptr;
+                app.refreshTray();
+                require(app.tray, "No retry on an available tray host");
+                app.hideToTray();
+                require(SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN, "Tray did not hide window");
+                int count    = 0;
+                auto entries = SDL_GetTrayEntries(SDL_GetTrayMenu(app.tray), &count);
+                require(entries && count && entries[0], "Recovered tray has no show action");
+                SDL_ClickTrayEntry(const_cast<SDL_TrayEntry*>(entries[0]));
+                require(!(SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN),
+                        "Recovered tray could not show the window");
+            }
             app.state.daily = false;
             app.state.draft = p;
 #ifdef __linux__

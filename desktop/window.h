@@ -99,8 +99,8 @@ struct App {
     bool refreshAppearance(bool force = false);
     Palette p;
     SDL_Tray* tray = nullptr;
-    bool hasTrayHost = false;
-    void refreshTray();
+    uint64_t nextTrayRetry = 0;
+    void refreshTray(bool rebuild = false);
     void hideToTray();
     Scene scene;
     std::vector<Target> targets;
@@ -357,7 +357,7 @@ struct App {
     void addComponent(int kind, const string& file);
     string componentTitle(const string&) const;
     void connect(const fs::path& dir);
-    void newTray();
+    void newTray(bool host);
 
     bool visible(float height) const { return y < bottom && y + height > scene.top; }
 
