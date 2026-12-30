@@ -946,9 +946,14 @@ void Server::signalStop() {
     rates.clear();
 #ifdef _WIN32
     auto id = pid();
-    if (id && AttachConsole(id)) {
-        GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, id);
+    if (id) {
+        // SDL can attach to the parent's console on the first log message,
+        // even in a GUI process. Windows allows only one console at a time.
         FreeConsole();
+        if (AttachConsole(id)) {
+            GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, id);
+            FreeConsole();
+        }
     }
 #else
     SDL_KillProcess(child, false);
