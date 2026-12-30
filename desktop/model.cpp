@@ -808,13 +808,52 @@ void State::activate(const string& name, bool savePrevious, bool create) {
 void State::store(const string& name) {
     checkInput(name.find_first_not_of(" \t") != string::npos, "Укажите имя профиля");
     State next          = *this;
+    next.forgetReset();
     next.profiles[name] = draft.saved();
     next.active = name;
     next.save();
     *this = std::move(next);
 }
 
+void State::resetOptions(const Strings& keys) {
+    Reset step;
+    step.after = draft.saved();
+    for (const auto& key : keys) {
+        auto slot = step.after.values.extract(key);
+        if (slot) step.removed.insert(std::move(slot));
+    }
+    if (step.removed.empty()) return;
+    step.order = draft.order;
+    std::erase_if(step.after.order, [&](const string& k) { return step.removed.contains(k); });
+    draft.order = step.after.order;
+    for (const auto& [key, _] : step.removed) draft.values.erase(key);
+    lastReset = std::move(step);
+}
+
+size_t State::resetCount() {
+    // Drop stale history at the next edit, including one made by a transfer.
+    if (!lastReset) return 0;
+    const auto& expected = lastReset->after;
+    if (draft.model == expected.model && draft.directory == expected.directory &&
+        draft.order == expected.order &&
+        std::equal(draft.values.begin(), draft.values.end(), expected.values.begin(),
+                   expected.values.end(), [](const auto& a, const auto& b) {
+                       return a.first == b.first && (secret(a.first) || a.second == b.second);
+                   }))
+        return lastReset->removed.size();
+    forgetReset();
+    return 0;
+}
+
+void State::undoReset() {
+    if (!resetCount()) return;
+    draft.values.merge(lastReset->removed);
+    draft.order = std::move(lastReset->order);
+    forgetReset();
+}
+
 void State::revert() {
+    forgetReset();
     auto restored = profiles.at(active);
     // Disk stores a prompt, never a secret. Keep this session's answer if
     // both versions need the key. An already removed value stays forgotten.
@@ -824,6 +863,7 @@ void State::revert() {
 }
 
 void State::load(const string& name) {
+    forgetReset();
     draft  = profiles.at(name);
     active = name;
 }

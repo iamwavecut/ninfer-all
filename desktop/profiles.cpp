@@ -16,6 +16,97 @@ float profileViewport(float height, size_t count) {
 }
 } // namespace
 
+void App::reviewReset(string section, Strings keys, Strings hidden) {
+    if (section.empty())
+        for (const auto& [key, _] : state.draft.values) keys.push_back(key);
+    if (keys.empty()) return;
+    resetReview = {state.active, std::move(section), state.draft.saved(), std::move(keys),
+                   std::move(hidden)};
+    openSheet(Sheet::Reset);
+}
+
+void App::applyReset() {
+    // A transfer can finish while the list is open.
+    if (state.active != resetReview.profile || state.draft.saved() != resetReview.snapshot)
+        toast(t("Настройки изменились. Проверьте список ещё раз."));
+    else
+        state.resetOptions(resetReview.keys);
+    openSheet(Sheet::None);
+}
+
+Strings App::resetNotes() const {
+    const auto& keys = resetReview.keys;
+    Strings lines;
+    auto add = [&](const string& text) {
+        for (auto& line : wrapText(t(text), 686, 13, false)) lines.push_back(std::move(line));
+    };
+    add("Изменится только черновик.");
+    if (std::find(keys.begin(), keys.end(), "config") != keys.end())
+        add("Файлы настроек будут отключены. Сами файлы останутся на диске.");
+    if (std::any_of(keys.begin(), keys.end(), secret))
+        add("После отмены сброса ключи нужно ввести заново.");
+    return lines;
+}
+
+void App::resetList() {
+    const auto& review    = resetReview;
+    const auto badge      = t("Вне поиска");
+    const auto badgeWidth = std::ceil(textWidth(badge, 12, true)) + 20;
+    for (size_t i = 0; i < review.keys.size(); ++i) {
+        if (visible(52)) {
+            const bool hidden = i >= review.keys.size() - review.hidden.size();
+            const auto& key   = review.keys[i];
+            const auto item   = catalog.options.find(key);
+            const auto name   = item == catalog.options.end() ? t("Неизвестный параметр запуска")
+                                                              : item->second.titles.at(language);
+            // Show only understood numeric values and named modes. Free text,
+            // paths and credentials do not belong in the reset list.
+            string value;
+            if (item != catalog.options.end() && !secret(key)) {
+                const auto& option = item->second;
+                const auto& raw    = review.snapshot.values.at(key);
+                if (option.choiceTitles.contains(raw) ||
+                    (option.numeric() != Option::Numeric::Text && raw.size() <= 32 &&
+                     review.snapshot.validNumber(option, raw)))
+                    value = optionText(option, raw, formats);
+            }
+            const auto edge = right - 14 - (hidden ? badgeWidth + 10 : 0);
+            const auto span =
+                value.empty() ? 0.f : std::min(235.f, std::ceil(textWidth(value, 13, true)) + 15);
+            const auto room = edge - left - 16 - span;
+            scene.box(left, y, right - left, 50, p.back, 6);
+            scene.text(left + 13, y + 6, room, fit(name, room - 3, 14, true), p.text, 14, true);
+            scene.text(left + 13, y + 27, room, "--" + key, p.muted, 12);
+            if (!value.empty())
+                scene.endText(edge - span, edge, y + 17, fit(value, span - 10, 13, true), p.text,
+                              13, true);
+            if (hidden) {
+                scene.box(right - badgeWidth - 12, y + 13, badgeWidth, 24, p.tint, 6);
+                scene.text(right - badgeWidth - 2, y + 18, badgeWidth - 13, badge, p.link, 12,
+                           true);
+            }
+        }
+        y += 52;
+    }
+}
+
+void App::resetUndo(size_t count) {
+    // Keep the action out of the list so a reset never moves the next row.
+    const auto pos   = h - 176;
+    const auto label = t("Отменить сброс");
+    scene.box(10, pos, side - 20, 58, hover(10, pos, side - 20, 58) ? p.tint : p.raised, 8);
+    scene.icon(20, pos + 21, CUI_ICON_ROTATE_CCW, p.link, 16);
+    scene.text(46, pos + 10, side - 66, t("Сброшено") + " · " + number(count), p.muted, 12);
+    scene.text(46, pos + 30, side - 66, label, p.link, 13, true);
+    hit(
+        10, pos, side - 20, 58,
+        [this] {
+            state.undoReset();
+            focus = -1;
+        },
+        "undo-reset");
+}
+
 void App::compareProfile(const ProfileChanges& edits) {
     if (!edits.count()) {
         heading("Нет изменений");

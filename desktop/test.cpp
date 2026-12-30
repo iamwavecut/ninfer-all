@@ -1623,6 +1623,60 @@ void exerciseDownloads(const fs::path& dir, const string& base) {
     listener.join();
 }
 
+void resetProfiles(const fs::path& dir, const Catalog& catalog) {
+    auto root = dir / "reset profile";
+    fs::create_directories(root);
+    State state(root);
+    auto& p     = state.draft;
+    p.directory = dir;
+    p.model     = "current.ninfer";
+    p.values    = {{"port", "9012"},
+                   {"api-key", "forgotten"},
+                   {"admin-token", "keep"},
+                   {"lora", "a.gguf\nb.gguf"},
+                   {"lora-scaled", "c.gguf:0.5"},
+                   {"config", "first.ini\nlast.ini"}};
+    p.order     = {"lora", "lora-scaled", "lora", "port"};
+    state.store("Local");
+    const auto disk     = readFile(root / "settings.json");
+    p.values["port"]    = "9007";
+    const auto original = p;
+    state.resetOptions({"port", "lora-scaled", "api-key", "absent", "port"});
+    require(state.resetCount() == 3 && !p.values.contains("port") &&
+                !p.values.contains("lora-scaled") && !p.values.contains("api-key") &&
+                p.order == Strings{"lora", "lora"} && p.values.at("admin-token") == "keep",
+            "Reset escaped its section or left stale argument slots");
+    p.values["admin-token"] = "replacement";
+    state.undoReset();
+    require(p.values.at("admin-token") == "replacement", "Undo replaced a live session answer");
+    p.values["admin-token"] = "keep";
+    require(p.saved() == original.saved() &&
+                p.argv(catalog, true) == original.argv(catalog, true) &&
+                p.missingKey() == "api-key" && p.values.at("admin-token") == "keep" &&
+                !state.resetCount() && readFile(root / "settings.json") == disk,
+            "Undo lost an edit, reordered adapters, recovered a secret or wrote to disk");
+    state.resetOptions({"config"});
+    require(p.model == original.model && p.directory == dir && p.values.contains("lora"),
+            "Resetting layers changed the model or directory");
+    state.undoReset();
+    require(p.saved() == original.saved(), "Lost layer order");
+    state.resetOptions({"port"});
+    p.values["port"] = "9013";
+    state.undoReset();
+    require(p.values.at("port") == "9013" && !state.resetCount(), "Stale undo replaced an edit");
+    state.resetOptions({"port"});
+    state.store("Copy");
+    require(!state.resetCount(), "Save kept undo history");
+    state.load("Local");
+    state.resetOptions({"port"});
+    state.load("Copy");
+    state.undoReset();
+    require(!p.values.contains("port"), "Undo crossed profiles");
+    state.resetOptions({"lora"});
+    state.revert();
+    require(!state.resetCount() && p == state.profiles.at("Copy"), "Revert kept undo history");
+}
+
 void compareProfiles(const fs::path& dir, const Catalog& catalog) {
     auto root = dir / "typed profiles";
     fs::create_directories(root);
@@ -1797,6 +1851,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     }
     Catalog catalog;
     require(!catalog.models.empty() && !catalog.routes.empty(), "Missing catalog");
+    resetProfiles(dir, catalog);
     compareProfiles(dir, catalog);
     require(wrapText("GPU 使用量。", textWidth("GPU 使用量", 13) + 1, 13, false) ==
                 Strings{"GPU 使用", "量。"},
@@ -3512,6 +3567,190 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 app.state      = initial;
                 app.formats    = previous;
                 app.filterDiff = 0;
+                app.theme();
+                app.nav(0);
+                app.render(1280, 864);
+            }
+            {
+                const auto initial = app.state;
+                const auto running = app.server.instance();
+                const bool expert  = app.expert;
+                app.state.language = "ru";
+                app.theme();
+                app.nav(0);
+                app.expert        = false;
+                auto& draft       = app.state.draft;
+                auto& args        = draft.values;
+                args              = {{"port", "9007"},
+                                     {"host", "127.0.0.1"},
+                                     {"max-context", "4096"},
+                                     {"vision", "off"},
+                                     {"api-key", "never-display-this"}};
+                const auto before = draft;
+                app.render(1280, 864);
+                click("reset-section-Вычисления");
+                require(app.sheet == App::Sheet::Reset &&
+                            app.resetReview.keys == Strings{"max-context", "vision"} &&
+                            !hasTarget("reset-all"),
+                        "Basic reset leaked to another group");
+                shot("reset-basic-ru");
+                key(SDLK_ESCAPE);
+                require(app.sheet == App::Sheet::None && draft == before &&
+                            !hasTarget("undo-reset"),
+                        "Escape committed a reset");
+                click("reset-section-Вычисления");
+                click("confirm-reset");
+                require(args.size() == 3 && args.at("port") == "9007" &&
+                            !hasTarget("reset-section-Вычисления"),
+                        "Wrong basic reset");
+                click("undo-reset");
+                require(draft == before && !hasTarget("undo-reset"), "Undo lost draft values");
+                app.expert = true;
+                app.nav(0);
+                app.render(1280, 864);
+                require(
+                    std::none_of(app.targets.begin(), app.targets.end(),
+                                 [](const auto& t) { return t.id.starts_with("reset-section-"); }),
+                    "Common shortcuts have no single reset scope");
+                click("reset-max-context");
+                require(!args.contains("max-context") && hasTarget("undo-reset"), "No row undo");
+                send(SDLK_Z, SDL_KMOD_CTRL);
+                require(draft == before, "Keyboard undo did not restore the row");
+                app.query = "--port";
+                app.render(1280, 864);
+                click("reset-section-Сервер и API");
+                require(app.resetReview.keys.size() == 3 &&
+                            app.resetReview.keys.front() == "port" &&
+                            app.resetReview.hidden == Strings{"api-key", "host"} &&
+                            !hasTarget("reset-max-context"),
+                        "Search hid part of the reset scope");
+                for (string lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
+                    app.state.language = lang;
+                    app.theme();
+                    app.render(1020, 660);
+                    require(visible(app.t("Вне поиска") + " · 2") &&
+                                visible(app.t("Сбросить") + " · 3") && visible("--api-key") &&
+                                visible("--host") && !visible("never-display-this") &&
+                                visible(app.t("После отмены сброса ключи нужно ввести заново.")),
+                            "Untranslated reset scope or secret in preview: " + lang);
+                    require(std::any_of(app.scene.items.begin(), app.scene.items.end(),
+                                        [&](const auto& item) {
+                                            return item.text && item.alignEnd &&
+                                                   item.y >= app.top && item.y < app.bottom &&
+                                                   string(item.text) == "9007" &&
+                                                   textWidth(item.text, 13, true) <= item.w;
+                                        }),
+                            "Missing current value in reset preview: " + lang);
+                    const auto cancel = target("cancel-reset"), apply = target("confirm-reset");
+                    require(cancel.x + cancel.w <= apply.x && apply.x + apply.w <= 1020 &&
+                                apply.y >= app.bottom && apply.y + apply.h <= 660,
+                            "Clipped reset footer: " + lang);
+                    if (lang == "ru" || lang == "ja") shot("reset-search-" + lang);
+                }
+                app.state.language = "ru";
+                app.theme();
+                app.render(1280, 864);
+                click("cancel-reset");
+                require(draft == before && app.query == "--port", "Cancel lost a searched draft");
+                click("reset-section-Сервер и API");
+                key(SDLK_RETURN);
+                require(draft == before && app.sheet == App::Sheet::Reset,
+                        "Enter confirmed without a focus");
+                click("confirm-reset");
+                require(args.size() == 2 && args.at("max-context") == "4096" &&
+                            args.at("vision") == "off" &&
+                            !hasTarget("reset-section-Сервер и API") && hasTarget("undo-reset"),
+                        "Search reset changed unrelated settings");
+                shot("reset-undo-ru");
+                for (string lang : {"en", "de", "es", "fr", "pt", "zh", "ja", "ru"}) {
+                    app.state.language = lang;
+                    app.theme();
+                    app.render(1020, 660);
+                    auto undo = target("undo-reset");
+                    int lines = 0;
+                    for (const auto& item : app.scene.items) {
+                        if (!item.text || item.icon || item.x >= app.side || item.y < undo.y ||
+                            item.y >= undo.y + undo.h)
+                            continue;
+                        require(textWidth(item.text, item.size, item.bold) <= item.w,
+                                "Clipped undo label: " + lang);
+                        ++lines;
+                    }
+                    require(lines == 2 && visible(app.t("Отменить сброс")),
+                            "Missing undo label: " + lang);
+                }
+                app.render(1280, 864);
+                click("undo-reset");
+                require(draft.saved() == before.saved() && draft.missingKey() == "api-key",
+                        "Forgotten key restored or unrelated draft lost");
+                app.query                  = "device";
+                args["device"]             = "0";
+                args["device-state-slots"] = "1";
+                args["prefix-reuse"]       = "on";
+                app.render(1280, 864);
+                click("reset-section-Кэш префиксов");
+                require(std::find(app.resetReview.keys.begin(), app.resetReview.keys.end(),
+                                  "device") == app.resetReview.keys.end() &&
+                            visible("--prefix-reuse"),
+                        "Cross-section results were reset together");
+                args["prefix-reuse"] = "off";
+                click("confirm-reset");
+                require(args.at("prefix-reuse") == "off" && !hasTarget("undo-reset"),
+                        "Confirmed a stale preview");
+                app.notice.clear();
+                app.expert = false;
+                app.nav(0);
+                draft = before;
+                app.render(1280, 864);
+                app.scroll = app.destination = app.max_scroll;
+                app.render(1280, 864);
+                click("reset-all");
+                require(app.resetReview.keys.size() == before.values.size(),
+                        "Basic global reset missed overrides");
+                key(SDLK_ESCAPE);
+                app.nav(1);
+                app.filterDiff   = 1;
+                const auto layer = dir / "reset-test.ini";
+                atomic_write(layer, "port = 9007\n");
+                args["config"]      = utf8(layer);
+                args["seed"]        = "11";
+                args["top-p"]       = "0.9";
+                args["top-k"]       = "20";
+                args["temperature"] = "0.8";
+                args["min-p"]       = "0.05";
+                args["lora"]        = "a.gguf\nb.gguf";
+                args["lora-scaled"] = "c.gguf:0.5";
+                draft.order         = {"lora", "lora-scaled", "lora"};
+                const auto layered  = draft.saved();
+                app.render(1280, 864);
+                require(!app.previewFailed && app.preview.inherited.at("port") == "9007" &&
+                            app.preview.pinned(app.catalog.options.at("port"), args.at("port"),
+                                               app.preview.inherited.at("port")) &&
+                            !hasTarget("reset-port"),
+                        "File value should be pinned");
+                click("reset-all");
+                require(app.resetReview.keys.size() == args.size() && app.max_scroll > 0 &&
+                            visible(app.t(
+                                "Файлы настроек будут отключены. Сами файлы останутся на диске.")),
+                        "Global reset hid pinned values or layer removal");
+                shot("reset-all-ru");
+                key(SDLK_END);
+                app.scroll = app.destination = app.max_scroll;
+                app.render(1280, 864);
+                require(visible("--vision"), "Bottom of reset list unreachable");
+                click("confirm-reset");
+                require(args.empty() && draft.order.empty() && draft.model == layered.model &&
+                            draft.directory == layered.directory &&
+                            readFile(layer) == "port = 9007\n" &&
+                            app.server.instance() == running && app.server.launch == initial.draft,
+                        "Global reset touched the model, layer file or process");
+                click("undo-reset");
+                require(draft == layered && draft.missingKey() == "api-key",
+                        "Cannot recover pre-reset unsaved options and layer order");
+                fs::remove(layer);
+                app.state      = initial;
+                app.filterDiff = 0;
+                app.expert     = expert;
                 app.theme();
                 app.nav(0);
                 app.render(1280, 864);
@@ -5344,6 +5583,9 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                                 "Lost editor when closing original help");
                         key(SDLK_ESCAPE);
                         app.render(1020, 660);
+                        const auto beforeReset                    = app.state.draft;
+                        app.state.draft.values["gpu-clock-floor"] = "1730";
+                        app.render(1020, 660);
                         const auto reset = app.t("Сбросить раздел");
                         require(std::any_of(app.scene.items.begin(), app.scene.items.end(),
                                             [&](const auto& item) {
@@ -5351,6 +5593,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                                                        item.w >= textWidth(reset, 13, true);
                                             }),
                                 "Reset label clipped");
+                        app.state.draft = beforeReset;
                         app.query = "--no-cuda-graph";
                         app.render(1020, 660);
                         require(std::find(app.scene.strings.begin(), app.scene.strings.end(),
