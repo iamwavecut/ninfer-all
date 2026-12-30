@@ -1075,9 +1075,8 @@ struct SequenceCore<Instance>::Impl {
 
     // The stored image that serves the most of the prompt, and how much.
     [[nodiscard]] std::pair<std::size_t, std::uint32_t> find_stored(const Request& prompt) const {
-        return store.best([&](const typename Store::Image& image) {
-            return same_identity(image, prompt) ? prefix_reuse(image.tokens, image.media, prompt) : 0;
-        });
+        return store.best(prompt.prompt_tokens, prompt.media, prompt.branches != nullptr,
+                          [&](const auto& image) { return same_identity(image, prompt); });
     }
 
     // The message checkpoint at a prompt step's end when the steps copy or read the experts
@@ -1101,11 +1100,8 @@ struct SequenceCore<Instance>::Impl {
             if ((held.request && !held.request->reusable) || !same_identity(s, r)) { continue; }
             most = std::max(most, departure(held.fed, held.media, r));
         }
-        for (const auto& image : store.images()) {
-            if (!same_identity(image, r)) { continue; }
-            most = std::max(most, departure(image.tokens, image.media, r));
-        }
-        return most;
+        return store.matched(r.prompt_tokens, r.media, r.branches != nullptr, most,
+                             [&](const auto& image) { return same_identity(image, r); });
     }
 
     // The state before r.departs, kept for the next request of the
