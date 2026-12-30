@@ -3967,7 +3967,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     // Keep the button pressed as the profile popup slides into place.
                     for (int ms = 0; ms <= 130; ++ms) {
                         app.transition = SDL_GetTicks() - ms;
-                        app.render(1280, 864);
+                        app.render(app.w, app.h);
                         require(app.pressed >= 0 && size_t(app.pressed) < app.targets.size() &&
                                     app.targets[app.pressed].id == id,
                                 "New profile lost the click during the opening animation at " +
@@ -3975,11 +3975,11 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     }
                     app.system.motion = motion;
                 }
-                app.render(1280, 864);
+                app.render(app.w, app.h);
                 e.type = SDL_EVENT_MOUSE_BUTTON_UP;
                 if (releaseOutside) e.button.x = 0;
                 app.event(e);
-                app.render(1280, 864);
+                app.render(app.w, app.h);
             };
             auto key = [&](SDL_Keycode code) {
                 SDL_Event e{};
@@ -7350,8 +7350,53 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         checkStep("Скачивание");
                         require(hasTarget(app.t("Отменить загрузку")), "Missing cancel action");
                     }
-                    app.state.language = "ru";
-                    app.theme();
+                    app.status     = {"Установка сервера", "2026-12-30.1"};
+                    app.installing = true;
+                    app.job.total = app.job.bytes = 0;
+                    {
+                        Job::Step step(app.job, Job::Progress::Extract, 0);
+                        step.advance(uint64_t(2) << 30);
+                        for (auto lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
+                            app.state.language = lang;
+                            app.theme();
+                            app.render(1020, 660);
+                            auto detail =
+                                app.t("Распаковано") + "   ·   " + app.amount(uint64_t(2) << 30);
+                            require(
+                                !hasTarget("start-server") && !hasTarget("install-server") &&
+                                    !hasTarget("installation-progress") &&
+                                    visible(app.t("После установки запустите сервер вручную.")) &&
+                                    hasTarget(app.t("Отменить распаковку")) &&
+                                    std::any_of(app.scene.items.begin(), app.scene.items.end(),
+                                                [&](const auto& item) {
+                                                    return item.text && item.text == detail &&
+                                                           textWidth(item.text, item.size) <=
+                                                               item.w;
+                                                }),
+                                "Missing extraction progress for " + string(lang));
+                            if (app.state.language == "ru" || app.state.language == "ja")
+                                shot("extract-" + app.state.language);
+                        }
+                        app.state.language = "ru";
+                        app.theme();
+                        app.interrupted = [] {};
+                        app.nav(4);
+                        shot("extract-return");
+                        app.render(1020, 660);
+                        require(!hasTarget("start-server") && !hasTarget("install-server") &&
+                                    visible(app.t("Перезапуск с прежними настройками")),
+                                "Wrong restart state during installation");
+                        click("installation-progress");
+                        require(app.page == 3, "Did not return to the active installation");
+                        app.interrupted = {};
+                        click("Отменить распаковку");
+                        require(!step.advance(1), "Did not stop extraction");
+                    }
+                    app.installing = false;
+                    app.job.cancel = false;
+                    app.job.total  = uint64_t(15) << 30;
+                    app.job.bytes  = uint64_t(9) << 30;
+                    app.status     = {.artifact = app.catalog.item("dexter-1-int8")};
                     app.render(1280, 864);
                     result.set_value({});
                     click("Отменить загрузку");
@@ -7695,7 +7740,8 @@ int main(int argc, char** argv) {
             return 1;
         }
     }
-    if (argc == 4 && string(argv[1]) == "unpack") {
+    if (argc == 4 && (string(argv[1]) == "unpack" || string(argv[1]) == "cancel-unpack")) {
+        const bool cancel = string(argv[1]) == "cancel-unpack";
         try {
             auto root = path(argv[3]);
             fs::create_directories(root);
@@ -7705,12 +7751,31 @@ int main(int argc, char** argv) {
             fs::copy_file(path(argv[2]), archive);
             StagedFiles files;
             files.remember(stage, {utf8(archive.filename())});
+            uint64_t written = 0;
+            bool stopped     = false;
             try {
-                files.extractPackage(archive);
+                files.extractPackage(archive, [&](size_t n) {
+                    written += n;
+                    stopped = cancel && written >= 1024 * 1024;
+                    return !stopped;
+                });
+            } catch (const TransferError& e) {
+                if (stopped && e.code == TransferError::Archive) {
+                    // This fixture contains one large file. The progress callback must
+                    // stop the write inside that file and still track its final size.
+                    auto bytes = fs::file_size(stage / "server" / "ninfer-serve");
+                    files.discard(stage);
+                    require(bytes == written && bytes < 4 * 1024 * 1024,
+                            "Extraction continued after cancellation");
+                    return 0;
+                }
+                files.discard(stage);
+                throw;
             } catch (...) {
                 files.discard(stage);
                 throw;
             }
+            require(!cancel, "Did not cancel extraction");
             for (const auto& entry : fs::directory_iterator(stage)) {
                 auto target = root / entry.path().filename();
                 require(!fs::exists(target), "Test target exists");

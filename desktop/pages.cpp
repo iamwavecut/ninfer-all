@@ -1284,6 +1284,22 @@ void App::dock() {
     float base  = bottom + 8;
 
     scene.box(side, base, w - side, h - base, p.panel);
+    if (installing) {
+        const auto room = right - left - 56 - (page == 3 ? 0 : 205);
+        scene.box(left, base + 15, 38, 38, p.tint, 12);
+        scene.icon(left + 9, base + 24, CUI_ICON_PACKAGE, p.link, 20);
+        auto title  = t(job.cancel ? "Отмена операции…" : "Установка сервера");
+        auto detail = t(interrupted ? "Перезапуск с прежними настройками"
+                                    : "После установки запустите сервер вручную.");
+        scene.text(left + 49, base + 13, room, fit(title, room, 15, true), p.text, 15, true);
+        scene.text(left + 49, base + 36, room, fit(detail, room, 13), p.muted, 13);
+        if (page != 3) {
+            glyphButton(right - 189, base + 16, 189, CUI_ICON_DOWNLOAD, t("Обновления"),
+                        [this] { nav(3); });
+            targets.back().id = "installation-progress";
+        }
+        return;
+    }
     if (!active && !pending && Replacement::unfinished(state)) {
         auto action = t("Повторить проверку");
         auto width  = textWidth(action, 13, true) + 60;

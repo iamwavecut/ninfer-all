@@ -2960,6 +2960,24 @@
     "正在安装服务器",
     "サーバーのインストール中"
   ],
+  "Перезапуск с прежними настройками": [
+    "Restart with the previous settings",
+    "Neustart mit den bisherigen Einstellungen",
+    "Reinicio con los ajustes anteriores",
+    "Redémarrage avec les paramètres précédents",
+    "Reinício com as configurações anteriores",
+    "将使用原设置重新启动",
+    "以前の設定で再起動します"
+  ],
+  "После установки запустите сервер вручную.": [
+    "Start the server manually after installation.",
+    "Starten Sie den Server nach der Installation manuell.",
+    "Inicia el servidor manualmente después de la instalación.",
+    "Démarrez le serveur manuellement après l’installation.",
+    "Inicie o servidor manualmente após a instalação.",
+    "安装后请手动启动服务器。",
+    "インストール後にサーバーを手動で起動してください。"
+  ],
   "Скачивание": [
     "Downloading",
     "Download",
@@ -2986,6 +3004,15 @@
     "Cópia",
     "正在复制",
     "コピー中"
+  ],
+  "Распаковано": [
+    "Extracted",
+    "Entpackt",
+    "Descomprimido",
+    "Données extraites",
+    "Extraído",
+    "已解压",
+    "展開済み"
   ],
   "Сборка архива": [
     "Joining volumes",
@@ -3031,6 +3058,24 @@
     "Cancelar cópia",
     "取消复制",
     "コピーをキャンセル"
+  ],
+  "После отмены распаковки архив придётся скачать заново.": [
+    "If you cancel extraction, you will need to download the archive again.",
+    "Wenn Sie das Entpacken abbrechen, müssen Sie das Archiv erneut herunterladen.",
+    "Si cancelas la extracción, tendrás que volver a descargar el archivo.",
+    "Si vous annulez l’extraction, vous devrez télécharger à nouveau l’archive.",
+    "Se cancelar a extração, você precisará baixar o arquivo novamente.",
+    "如果取消解压，需要重新下载安装包。",
+    "展開をキャンセルすると、アーカイブを再度ダウンロードする必要があります。"
+  ],
+  "Отменить распаковку": [
+    "Cancel extraction",
+    "Entpacken abbrechen",
+    "Cancelar extracción",
+    "Annuler l’extraction",
+    "Cancelar extração",
+    "取消解压",
+    "展開をキャンセル"
   ],
   "Отменить сборку": [
     "Cancel assembly",

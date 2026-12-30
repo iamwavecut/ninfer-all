@@ -660,10 +660,17 @@ checksum fails, it removes the damaged download. A prepared update has
 separate temporary files. If you discard that update, you may need to download
 the files again. If you add or change a file while a confirmation or source
 prompt is open, the launcher can leave the temporary folder in place.
-If extraction fails, the launcher removes the staged archive and the files
-it created, including an incomplete file. If it finds a changed or unexpected
-file, it leaves the folder in place. Move unrelated files out of the
-folder before you try again.
+
+During server installation, **Extracted** shows how much data the launcher
+wrote to disk. The archive size does not tell you the size of the extracted files.
+Select **Cancel extraction** to stop the installation. You must download the
+archive again for the next attempt. If the launcher stopped a running server
+for the update, it tries to restart that server with its original settings.
+
+If you cancel extraction or extraction fails, the launcher removes the staged
+archive and the files it created, including an incomplete file.
+If the launcher finds a changed or unexpected file, it leaves the folder
+in place. Move unrelated files out of the folder before you try again.
 
 ## Model components
 

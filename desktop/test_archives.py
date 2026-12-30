@@ -6,8 +6,8 @@ import sys
 import tempfile
 
 
-def unpack(archive, destination, expected):
-    result = subprocess.run([sys.argv[1], "unpack", archive, destination], capture_output=True)
+def unpack(archive, destination, expected, command="unpack"):
+    result = subprocess.run([sys.argv[1], command, archive, destination], capture_output=True)
     if result.returncode != expected:
         raise AssertionError((archive, result.returncode, result.stderr))
 
@@ -52,6 +52,13 @@ with tempfile.TemporaryDirectory() as folder:
         pack("../keep", cwd=source)
         rejected()
 
+        # Cancel inside one file. No partial tree or archive can block a retry.
+        program.write_bytes(b"x" * (4 * 1024 * 1024))
+        pack("server/ninfer-serve")
+        unpack(archive, out, 0, "cancel-unpack")
+        assert list(out.iterdir()) == [note] and note.read_bytes() == b"unchanged"
+
+        program.write_bytes(b"program")
         pack("server")
         unpack(archive, out, 0)
         installed = out / "server"

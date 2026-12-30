@@ -196,6 +196,7 @@ void App::backToLibrary() {
 string App::progressText(Job::Progress state, bool cancelling) const {
     if (cancelling) return t("Отмена операции…");
     using Phase = Job::Progress;
+    if (state.phase == Phase::Extract) return t("Распаковано") + "   ·   " + amount(state.done);
     if (state.phase == Phase::Transfer && !state.size) return t("Проверка файлов");
     const auto phase = state.phase == Phase::Verify     ? "Проверка SHA-256"
                        : state.phase == Phase::Copy     ? "Копирование"
@@ -214,6 +215,7 @@ string App::cancelText(Job::Progress state) const {
     return t(state.phase == Phase::Verify     ? "Отменить проверку"
              : state.phase == Phase::Copy     ? "Отменить копирование"
              : state.phase == Phase::Assemble ? "Отменить сборку"
+             : state.phase == Phase::Extract  ? "Отменить распаковку"
              : state.size                     ? "Отменить загрузку"
                                               : "Отмена");
 }
@@ -229,10 +231,13 @@ void App::progress(bool showHint) {
         scene.box(left, y, (right - left) * frame.fraction(), 4, p.accent, 2);
     }
     y += 12;
-    if (!showHint || !job.total || job.cancel) return;
     using Phase = Job::Progress;
-    const auto hint = frame.phase == Phase::Verify ? "При отмене скачанные файлы сохранятся. При "
-                                                     "следующей попытке проверка начнётся заново."
+    if (!showHint || job.cancel || (!job.total && frame.phase != Phase::Extract)) return;
+    const auto hint = frame.phase == Phase::Extract
+                          ? "После отмены распаковки архив придётся скачать заново."
+                      : frame.phase == Phase::Verify
+                          ? "При отмене скачанные файлы сохранятся. При следующей попытке "
+                            "проверка начнётся заново."
                       : frame.phase == Phase::Copy
                           ? "При отмене исходный файл сохранится. Неполная копия будет удалена."
                       : frame.phase == Phase::Assemble

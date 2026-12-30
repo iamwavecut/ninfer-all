@@ -207,13 +207,14 @@ void StagedFiles::remember(const fs::path& stage, const Strings& names, bool par
     }
 }
 
-void StagedFiles::extractPackage(const fs::path& archive) {
+void StagedFiles::extractPackage(const fs::path& archive,
+                                 const std::function<bool(size_t)>& advance) {
     const auto stage = archive.parent_path();
     const auto name  = utf8(archive.filename());
     if (!contents.contains(name)) throw UpdateError(UpdateError::Prepare, archive);
     check(stage);
     string writing;
-    extract_archive(archive, stage, [&](const string& member) {
+    auto track = [&](const string& member) {
         auto file = stage / path(member);
         // Directories arrive once. Files arrive at creation and again after
         // close. Never adopt a replacement or inventory an unverified tree.
@@ -229,7 +230,8 @@ void StagedFiles::extractPackage(const fs::path& archive) {
             opened = identity(file);
             writing.clear();
         }
-    });
+    };
+    extract_archive(archive, stage, track, advance);
     check(stage);
     fs::remove(archive);
     contents.erase(name);

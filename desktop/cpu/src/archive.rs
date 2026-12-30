@@ -1,18 +1,33 @@
 use std::collections::HashSet;
 use std::fs::{File, create_dir};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 // Both package formats use the same exclusive writer. Report new directories once
 // and files at open and close, including short writes, to the staging owner.
-pub fn unpack(file: &str, dir: &str, mut record: impl FnMut(&str) -> bool) -> Result<()> {
+pub fn unpack(
+    file: &str,
+    dir: &str,
+    mut record: impl FnMut(&str) -> bool,
+    mut advance: impl FnMut(usize) -> bool,
+) -> Result<()> {
+    // Limit the work between cancellation checks even for a single large backend.
+    let mut buffer = vec![0; 256 * 1024];
+    let mut progress = |n| {
+        if advance(n) {
+            Ok(())
+        } else {
+            Err(io::Error::other("Extraction cancelled"))
+        }
+    };
     let root = Path::new(dir);
     let mut created = HashSet::new();
     let mut package = None;
     let mut extract =
         |name: &Path, mode: Option<u32>, size: u64, input: &mut dyn Read| -> io::Result<()> {
+            progress(0)?;
             let invalid = || io::Error::other("Unexpected server archive entry");
             // Activation moves exactly one package directory out of staging.
             // A second root would be left outside the replacement record.
@@ -47,7 +62,20 @@ pub fn unpack(file: &str, dir: &str, mut record: impl FnMut(&str) -> bool) -> Re
                     return Err(invalid());
                 }
                 let result = (|| {
-                    if io::copy(input, &mut output)? != size {
+                    let mut written = 0;
+                    loop {
+                        let n = match input.read(&mut buffer) {
+                            Ok(0) => break,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            result => result?,
+                        };
+                        output.write_all(&buffer[..n])?;
+                        written += n as u64;
+                        // Exit through the normal close callback so the owner can
+                        // identify and discard even a partially written file.
+                        progress(n)?;
+                    }
+                    if written != size {
                         return Err(io::Error::new(
                             io::ErrorKind::UnexpectedEof,
                             "Incomplete server file",
