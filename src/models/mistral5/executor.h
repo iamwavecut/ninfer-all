@@ -246,7 +246,7 @@ public:
     Snapshot save_image(std::uint32_t seq, const Snapshot* at, std::span<std::byte* const> pages,
                         std::size_t page_bytes, std::size_t first_page = 0);
     void load_image(std::uint32_t seq, const Snapshot& at, std::span<std::byte* const> pages,
-                    std::size_t page_bytes);
+                    std::size_t page_bytes, std::size_t first_page = 0);
 
 private:
     struct Impl;

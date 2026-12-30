@@ -345,7 +345,7 @@ public:
     std::uint32_t take_image_floor(std::uint32_t sequence);
     // Makes the sequence hold the image's state.
     void load_image(std::uint32_t sequence, const SequenceImage& image,
-                    std::span<std::byte* const> pages, std::size_t page_bytes);
+                    std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page = 0);
 
 private:
     struct Impl;

@@ -2260,11 +2260,12 @@ struct Qwen4ExpCore::Impl {
             }
         }
         std::uint64_t copied = 0;
+        store.trim(lineages[s], executor.take_image_floor(s));
         const auto bytes     = store.load(
             tokens, media, lineages[s],
             [&](const models::qwen4_exp::SequenceImage& header, std::span<std::byte* const> pages,
-                std::size_t page_bytes) {
-                copied = executor.load_image(s, header, pages, page_bytes);
+                std::size_t page_bytes, std::size_t first) {
+                copied = executor.load_image(s, header, pages, page_bytes, first);
             },
             identity);
         if (!bytes) { return false; }

@@ -323,6 +323,11 @@ once and shares it again when it is read back; the disk tier's and the slots' fi
 images. Images written with and without sharing do not load into each other. A resumed prompt
 continues from the same bytes either way.
 
+When a sequence restores an earlier branch, it can still hold the beginning of that image.
+The engine skips complete pages that belong to both the sequence and the saved image, up to
+the earliest position the sequence rewound to. It copies the rest, including the mutable state.
+A remapped device page table uses its own resident page references for this check.
+
 Two chats that took turns on one sequence, with a 12 GiB budget on an RTX 3090 (DeepSeek-V4.1
 without its Engram table): the images' host memory after five turns of each chat, and the prefix
 cache file after 18 requests, the later ones also on a branch of one chat.

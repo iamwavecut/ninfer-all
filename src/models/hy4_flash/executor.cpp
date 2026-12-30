@@ -3891,14 +3891,14 @@ SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapsho
 }
 
 void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
-                          std::span<std::byte* const> pages, std::size_t page_bytes) {
+                          std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first_page) {
     const std::uint32_t pos = image.position;
     if (page_bytes == 0 || std::uint64_t(pages.size()) * page_bytes < image_bytes(pos)) {
         throw std::invalid_argument("Hy4-Flash load_image: truncated page storage");
     }
     impl_->device.activate_rank(0);
     impl_->back(sequence, pos);
-    impl_->copy_image(sequence, pos, pages, page_bytes, false, false);
+    impl_->copy_image(sequence, pos, pages, page_bytes, false, false, first_page);
     impl_->positions.at(sequence)     = pos;
     impl_->forget_state(sequence);
     impl_->rewind_floors.at(sequence) = pos;

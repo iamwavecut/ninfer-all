@@ -99,7 +99,7 @@ bool loads(Store& store, const std::vector<TokenId>& tokens, std::uint32_t posit
     bool same        = true;
     const auto bytes = store.load(
         tokens, {}, own(),
-        [&](const Header& header, std::span<std::byte* const> pages, std::size_t pb) {
+        [&](const Header& header, std::span<std::byte* const> pages, std::size_t pb, std::size_t) {
             same = header.position == position;
             for (std::uint64_t at = 0; same && at < image_bytes(position); ++at) {
                 same = pages[at / pb][at % pb] == pattern(seed, at);
@@ -323,7 +323,7 @@ void check_retention(const std::filesystem::path& root) {
         return store.put(tokens, {}, PrefixReusePath::PrivateEndpoint, n, writer, save(n, n));
     };
     const auto read = [](Store& store, const auto& tokens, Store::Lineage& lineage) {
-        check(store.load(tokens, {}, lineage, [](auto&, auto, auto) {}).has_value(),
+        check(store.load(tokens, {}, lineage, [](auto&, auto, auto, std::size_t) {}).has_value(),
               "a requested image restores");
     };
     for (bool branch : {false, true}) {
@@ -521,7 +521,7 @@ void check_refused_copies(const std::filesystem::path& root) {
     const auto refused_load = [](Store& store, const std::vector<TokenId>& tokens) {
         try {
             (void)store.load(tokens, {}, own(),
-                             [](const Header&, std::span<std::byte* const>, std::size_t) {
+                             [](const Header&, std::span<std::byte* const>, std::size_t, std::size_t) {
                                  throw HostCopyRefused();
                              });
         } catch (const ninfer::RequestError& error) {
@@ -1107,7 +1107,7 @@ void check_records(const std::filesystem::path& root) {
               "an adopted record keeps its tokens and media");
         bool same        = false;
         const auto bytes = store.load(a, media, own(),
-                                      [&](const Header& h, auto pages, std::size_t pb) {
+                                      [&](const Header& h, auto pages, std::size_t pb, std::size_t) {
             same = h.position == 150;
             for (std::uint64_t i = 0; same && i < image_bytes(150); ++i) {
                 same = pages[i / pb][i % pb] == pattern(5, i);
@@ -1290,7 +1290,7 @@ struct Chat {
         bool same        = true;
         const auto found = store.load(
             tokens, {}, lineage,
-            [&](const Header& header, std::span<std::byte* const> host, std::size_t page) {
+            [&](const Header& header, std::span<std::byte* const> host, std::size_t page, std::size_t) {
                 same = header.position == position;
                 for (std::uint64_t i = 0; same && i < bytes(position); ++i) {
                     same = host[i / page][i % page] == saved.at(position, i);
@@ -1309,6 +1309,7 @@ void check_conversation_tree() {
         local.configure(options, "delta", Chat::bytes, {});
         Chat branch{{7, 8, 9}};
         const auto a = prompt(200);
+        const auto b = prompt(300);
         branch.save(local, a, 200);
         std::vector<std::uint32_t> cuts{205, 210};
         local.filter_candidates(cuts, 200, &branch.lineage);
@@ -1318,6 +1319,27 @@ void check_conversation_tree() {
         local.trim(rewound, 100);
         check(!local.pays_after_resume(205, 200, &rewound),
               "a rewind invalidates credit for a previously restored image");
+        branch.save(local, b, 300);
+        const auto restore = [&](const auto& tokens, std::size_t skip) {
+            const auto used = local.load(tokens, {}, branch.lineage,
+                [&](const Header& header, auto pages, std::size_t page, std::size_t first) {
+                    check(first == skip, "restore skips only immutable pages on the same lane");
+                    for (auto i = first * page; i < Chat::bytes(header.position); ++i) {
+                        if (pages[i / page][i % page] != branch.at(header.position, i)) {
+                            check(false, "branch restore returned the wrong tail");
+                            break;
+                        }
+                    }
+                });
+            check(used && *used == Chat::bytes(tokens.size()) - skip * kPage,
+                  "restore traffic excludes resident pages");
+        };
+        restore(a, 2);
+        restore(b, 2);
+        local.trim(branch.lineage, 150);
+        restore(a, 1);
+        local.trim(branch.lineage, 0);
+        restore(b, 0);
     }
 
     Store store;
@@ -1612,7 +1634,7 @@ void check_identity(const std::filesystem::path& root) {
         bool same        = true;
         const auto bytes = store.load(
             tokens, {}, lineage,
-            [&](const KeyedHeader& header, std::span<std::byte* const> pages, std::size_t pb) {
+            [&](const KeyedHeader& header, std::span<std::byte* const> pages, std::size_t pb, std::size_t) {
                 same = header.key == key;
                 for (std::uint64_t at = 0; same && at < image_bytes(100); ++at) {
                     same = pages[at / pb][at % pb] == pattern(seed, at);
@@ -1781,7 +1803,7 @@ void check_history(const std::filesystem::path& root) {
     std::optional<Image> back;
     (void)store.load(
         a, {}, lineage,
-        [&](const Image& image, std::span<std::byte* const>, std::size_t) { back = image; });
+        [&](const Image& image, std::span<std::byte* const>, std::size_t, std::size_t) { back = image; });
     check(back && back->position == 100 && back->history.count == 5 &&
               std::memcmp(back->history.ids, saved.history.ids, sizeof(saved.history.ids)) == 0,
           "an image comes back from the disk tier with its n-gram history");
