@@ -138,10 +138,29 @@ private:
 
 void file_io(unsigned operation, const fs::path& input, const string& target);
 // Completed members stay alongside partial downloads until the set is ready.
-void reserveArchive(uint64_t& available, const fs::path& folder, const string& hash, uint64_t size);
+uint64_t reserveArchive(uint64_t& available, const fs::path& folder, const string& hash,
+                        uint64_t size);
 fs::path downloadCached(const string& url, const fs::path& folder, const string& hash,
                         uint64_t size, Job& progress);
-fs::path fetchServerArchive(const Json& release, const fs::path& stage, Job& job);
+
+// The offer, disk estimate and eventual download share the same ordered assets.
+struct ServerPackage {
+    struct Part {
+        string url, digest;
+        uint64_t bytes;
+    };
+
+    struct Space {
+        uint64_t download = 0, required = 0, available = 0;
+    };
+
+    string tag, filename, platform;
+    uint64_t bytes = 0;
+    std::vector<Part> parts;
+    static ServerPackage select(const Json& release, const string& target);
+    Space space(const fs::path& folder) const;
+    fs::path fetch(const fs::path& stage, Job& job) const;
+};
 void download(const string& url, const fs::path& dest, const string& hash, uint64_t size,
               Job& progress);
 string check_server(const fs::path& folder);

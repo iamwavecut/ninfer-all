@@ -59,7 +59,18 @@ launcher keeps the current selection.
 
 1. Open **Updates**. Select the directory that contains `ninfer-serve`, or
    select **Check for updates** and choose a directory for the portable package.
-   Use an empty directory for a new installation. Keep your models outside it.
+   Check the version, platform and total archive size. Select **Install server**
+   to review the destination. Use an empty directory or enter a new path.
+   Keep your models outside it. The launcher checks the disk that contains
+   the parent directory without creating the new path.
+
+   **To download** excludes saved bytes. **Space needed** includes the
+   remaining download and a reserve of twice the archive size for assembly
+   and extraction. **Available** shows the free space on the selected disk.
+   The estimate cannot guarantee that the unpacked files will fit. Select
+   **Download and install** to continue, or **Install server** if all parts
+   are already on disk. The launcher checks each part before use. You can
+   cancel the dialog and set up profiles without a server.
 2. Open **Select model** in **Server setup**. Choose an installed model
    by name. To get a new one, open **Model catalog**, select **Download model**
    and confirm the size and destination. Select **Select model** when the files

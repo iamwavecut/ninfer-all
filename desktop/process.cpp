@@ -398,13 +398,14 @@ static uint64_t downloaded(const fs::path& folder, const string& hash, uint64_t 
     return prior <= size ? prior : 0;
 }
 
-void reserveArchive(uint64_t& available, const fs::path& folder, const string& hash,
-                    uint64_t size) {
+uint64_t reserveArchive(uint64_t& available, const fs::path& folder, const string& hash,
+                        uint64_t size) {
     // Reserve room for assembly and extraction. Existing bytes already occupy disk space.
     const auto missing = size - downloaded(folder, hash, size);
     if (missing > available || (available - missing) / 2 < size)
         throw TransferError(TransferError::Space, "Insufficient disk space");
     available -= missing + 2 * size;
+    return missing;
 }
 
 fs::path downloadCached(const string& url, const fs::path& folder, const string& hash,

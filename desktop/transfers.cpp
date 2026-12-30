@@ -5,16 +5,15 @@
 #include <iomanip>
 #include <regex>
 #include <utility>
+#include <thread>
 
 namespace desktop {
 namespace {
-#if defined(_WIN32)
-constexpr auto platform = "windows-x64";
-constexpr auto suffix   = ".7z";
-#else
-constexpr auto platform = "linux-x64";
-constexpr auto suffix   = ".tar.zst";
-#endif
+string platformName(const string& target) {
+    if (target == "windows-x64") return "Windows x64";
+    if (target == "linux-x64") return "Linux x64";
+    return {};
+}
 
 fs::path scratch(const fs::path& dir) {
     fs::create_directories(dir);
@@ -26,50 +25,80 @@ fs::path scratch(const fs::path& dir) {
 
 } // namespace
 
-fs::path fetchServerArchive(const Json& release, const fs::path& stage, Job& job) {
-    std::map<string, string> urls;
-    std::map<string, uint64_t> sizes;
-    string prefix = string("ninfer-") + platform + "-cuda12.9-13.4-";
-    string filename;
-    std::map<string, string> hashes;
-    for (auto& asset : release.at("assets")) {
+ServerPackage ServerPackage::select(const Json& release, const string& target) {
+    if (platformName(target).empty())
+        throw TransferError(TransferError::NoPackage, "Unsupported platform");
+    const auto suffix = target == "windows-x64" ? ".7z" : ".tar.zst";
+    const auto prefix = "ninfer-" + target + "-cuda12.9-13.4-";
+    ServerPackage result;
+    result.tag      = release.at("tag_name");
+    result.platform = platformName(target);
+    std::map<string, Part> assets;
+    Args hashes;
+    for (const auto& asset : release.at("assets")) {
         string name = asset.at("name");
         if (!name.starts_with(prefix)) continue;
         string base = name.substr(0, prefix.size() + 12);
-        if (!std::regex_match(base.substr(prefix.size()), std::regex("[a-f0-9]{12}")) ||
-            (!filename.empty() && filename != base + suffix))
+        static const std::regex commit("[a-f0-9]{12}");
+        if (!std::regex_match(base.substr(prefix.size()), commit) ||
+            (!result.filename.empty() && result.filename != base + suffix))
             throw TransferError(TransferError::Metadata, "Invalid release name");
-        filename     = base + suffix;
-        urls[name]   = asset.at("browser_download_url");
-        sizes[name]  = asset.at("size");
-        hashes[name] = asset.at("digest").get<string>().substr(7);
+        result.filename = base + suffix;
+        auto digest     = asset.at("digest").get<string>().substr(7);
+        auto size       = asset.at("size").get<uint64_t>();
+        if (size > UINT64_MAX - result.bytes)
+            throw TransferError(TransferError::Space, "Archive too large");
+        result.bytes += size;
+        hashes[name] = digest;
+        assets[name] = {asset.at("browser_download_url"), digest, size};
     }
-    if (filename.empty())
+    if (result.filename.empty())
         throw TransferError(TransferError::NoPackage, "No compatible server package");
-    auto parts = archiveParts(filename, hashes);
-    uint64_t remaining = fs::space(stage).available;
-    const auto folder  = stage.parent_path();
-    for (auto& [name, digest] : parts) {
-        const auto size = sizes.at(name);
-        reserveArchive(remaining, folder, digest, size);
-        job.total += size;
+    for (auto& [name, digest] : archiveParts(result.filename, hashes))
+        result.parts.push_back(std::move(assets.at(name)));
+    return result;
+}
+
+ServerPackage::Space ServerPackage::space(const fs::path& folder) const {
+    // Staging is a sibling of the server folder. The user can type a path
+    // whose parents do not yet exist. Inspect its disk without creating it.
+    auto parent = folder;
+    while (!fs::exists(parent)) {
+        auto up = parent.parent_path();
+        if (up == parent) throw TransferError(TransferError::LocalFile, "No parent directory");
+        parent = up;
     }
+    if (!fs::is_directory(parent))
+        throw TransferError(TransferError::LocalFile, "Invalid directory");
+    Space result;
+    result.available = fs::space(parent).available;
+    uint64_t budget  = UINT64_MAX;
+    for (const auto& part : parts)
+        result.download += reserveArchive(budget, folder, part.digest, part.bytes);
+    result.required = UINT64_MAX - budget;
+    return result;
+}
+
+fs::path ServerPackage::fetch(const fs::path& stage, Job& job) const {
+    const auto folder = stage.parent_path();
+    const auto disk   = space(folder);
+    if (disk.required > disk.available)
+        throw TransferError(TransferError::Space, "Insufficient disk space");
+    job.total    = bytes;
     auto archive = stage / filename;
     if (parts.size() == 1) {
-        auto& [name, digest] = parts.front();
-        if (job.cancel) throw std::runtime_error("Cancelled");
-        download(urls.at(name), archive, digest, sizes.at(name), job);
-        if (fs::file_size(archive) != sizes.at(name))
+        const auto& part = parts.front();
+        download(part.url, archive, part.digest, part.bytes, job);
+        if (fs::file_size(archive) != part.bytes)
             throw TransferError(TransferError::Size, "Wrong archive size");
         return archive;
     }
     // A failed later volume must not invalidate an earlier one. Keep the
     // individual files until the assembled archive has closed successfully.
     std::vector<Job::Part> inputs;
-    for (auto& [name, digest] : parts) {
-        auto size = sizes.at(name);
-        inputs.emplace_back(downloadCached(urls.at(name), folder, digest, size, job), size);
-    }
+    for (const auto& part : parts)
+        inputs.emplace_back(downloadCached(part.url, folder, part.digest, part.bytes, job),
+                            part.bytes);
     if (fs::exists(fs::symlink_status(archive))) throw UpdateError(UpdateError::Extra, archive);
     job.assemble(inputs, archive);
     for (auto& part : inputs) job.archives.push_back(std::move(part.first));
@@ -80,6 +109,7 @@ namespace {
 fs::path unpack(const fs::path& archive) {
     auto stage = archive.parent_path();
     auto name  = utf8(archive.filename());
+    const string suffix = name.ends_with(".7z") ? ".7z" : ".tar.zst";
     if (!name.ends_with(suffix))
         throw TransferError(TransferError::Archive, "Unexpected archive type");
     file_io(2, archive, utf8(stage));
@@ -290,7 +320,18 @@ void App::check(bool force) {
 }
 
 void App::useMetadata(Metadata data, bool startup) {
-    if (data.server) release = std::move(*data.server);
+    if (data.server && !platformName(launcher.build.target).empty()) {
+        try {
+            release = std::make_shared<ServerPackage>(
+                ServerPackage::select(*data.server, launcher.build.target));
+        } catch (const std::exception& e) {
+            // The server manifest did arrive, but no asset is usable. A network
+            // failure without a new manifest keeps the previous verified offer.
+            release.reset();
+            data.errors.push_back({"server", TransferError::capture(e, TransferError::Metadata)});
+            data.server.reset();
+        }
+    }
     if (data.desktop) desktopRelease = std::move(*data.desktop);
     if (data.catalog) {
         catalog = std::move(*data.catalog);
@@ -312,7 +353,7 @@ void App::useMetadata(Metadata data, bool startup) {
         showError(t("Ошибка проверки") + "\n" + checkDetails());
     if (manualCheck && data.catalog && metadataIssues.empty())
         toast(t("Каталог проверен") + " · " + catalog.catalogDigest.substr(0, 12));
-    auto tag = release.is_object() ? release.value("tag_name", "") : "";
+    auto tag = release ? release->tag : "";
     if (data.server && newerRelease(version, tag)) toast(t("Обновления") + " · " + tag);
     if (data.desktop && desktopRelease.is_object()) {
         auto next = launcher.offer(desktopRelease);
@@ -348,6 +389,7 @@ void App::run(TaskTitle title, std::function<fs::path()> work, Action done) {
 void App::tick() {
     using namespace std::chrono_literals;
     auto now = SDL_GetTicks();
+    if (installPrompt || !inspecting.empty()) inspectDestination();
     if (now > nextTheme) {
         auto a    = appearance(window);
         nextTheme = now + 3000;
@@ -506,19 +548,124 @@ void App::connect(const fs::path& dir) {
     }
 }
 
+namespace {
+fs::path installTarget(const fs::path& dir) {
+    if (!dir.is_absolute() || utf8(dir).find_first_of("\r\n") != string::npos) return {};
+    auto target = fs::weakly_canonical(dir);
+    // A trailing separator must not move staging inside the installation.
+    if (!target.has_filename()) target = target.parent_path();
+    if (target == target.root_path()) return {};
+    return target;
+}
+
+bool vacant(const fs::path& folder) {
+    return !fs::exists(folder) || (fs::is_directory(folder) && fs::is_empty(folder));
+}
+} // namespace
+
+void App::Destination::inspect() {
+    try {
+        auto target = installTarget(path(input));
+        if (target.empty()) {
+            issue = "Укажите полный путь к папке. Корень диска использовать нельзя.";
+            return;
+        }
+        if ((installed.empty() || target != fs::weakly_canonical(installed)) && !vacant(target)) {
+            issue = "Выберите пустую папку.";
+            return;
+        }
+        disk = package->space(target.parent_path());
+        if (disk->required > disk->available) issue = "Недостаточно места на диске";
+    } catch (const TransferError& e) {
+        issue = e.code == TransferError::Space ? "Недостаточно места на диске"
+                                               : "Проверьте доступ к файлу и папке";
+    } catch (const std::exception&) { issue = "Проверьте доступ к файлу и папке"; }
+}
+
+bool App::matchesDestination(const Destination& check) const {
+    return installPrompt && release == installPrompt && check.package == installPrompt &&
+           check.input == field.text() && check.installed == state.server;
+}
+
+bool App::destinationReady() const { return matchesDestination(destinationInfo); }
+
+void App::inspectDestination() {
+    using namespace std::chrono_literals;
+    const auto now = SDL_GetTicks();
+    bool pending   = false;
+    for (auto it = inspecting.begin(); it != inspecting.end();) {
+        const bool current = matchesDestination(it->request);
+        if (it->result.wait_for(0ms) != std::future_status::ready) {
+            pending |= current;
+            ++it;
+            continue;
+        }
+        if (current) {
+            destinationInfo = it->result.get();
+            refreshSpace    = now + 5000;
+            dirty           = true;
+        }
+        it = inspecting.erase(it);
+    }
+    if (!installPrompt || release != installPrompt) return;
+    if (lastDestination != field.text()) {
+        lastDestination = field.text();
+        inputChanged    = now;
+    }
+    if (pending || inspecting.size() >= 2 || (inputChanged && now < inputChanged + 150) ||
+        (destinationReady() && now < refreshSpace))
+        return;
+
+    // Filesystem queries can block on a disconnected share. Leave room for
+    // a corrected path. Each read-only worker owns its input, never the UI.
+    Destination request{installPrompt, state.server, field.text()};
+    std::packaged_task<Destination()> task([check = request]() mutable {
+        check.inspect();
+        return std::move(check);
+    });
+    auto result = task.get_future();
+    std::thread(std::move(task)).detach();
+    inspecting.push_back({std::move(request), std::move(result)});
+}
+
+void App::showDestination(float x, float top, float width) {
+    const bool ready  = destinationReady();
+    const auto* disk  = ready && destinationInfo.disk ? &*destinationInfo.disk : nullptr;
+    const auto column = std::floor(width / 3);
+    auto value        = [&](int index, const char* name, uint64_t bytes, bool warning = false) {
+        auto left = x + index * column;
+        scene.text(left, top, column - 8, t(name), p.muted, 12);
+        scene.text(left, top + 20, column - 8, disk ? amount(bytes) : "—",
+                   warning ? p.warning : p.text, 16, true);
+    };
+    value(0, "К загрузке", disk ? disk->download : 0);
+    value(1, "Нужно на диске", disk ? disk->required : 0);
+    value(2, "Свободно", disk ? disk->available : 0, disk && disk->required > disk->available);
+    auto message = installPrompt != release ? t("Версия изменилась. Откройте установку ещё раз.")
+                   : !ready                 ? t("Проверка папки…")
+                   : !destinationInfo.issue.empty() ? t(destinationInfo.issue)
+                   : disk && disk->download == 0
+                       ? t("Архив уже скачан. Перед установкой проверим SHA-256.")
+                       : t("Расчёт учитывает скачанные части и временные файлы.");
+    auto lines   = wrapText(message, width, 13, false, 2);
+    for (size_t i = 0; i < lines.size(); ++i)
+        scene.text(x, top + 51 + i * 18, width, lines[i],
+                   installPrompt != release || (ready && !destinationInfo.issue.empty()) ? p.warning
+                                                                                         : p.muted,
+                   13);
+}
+
 void App::install(const fs::path& dir, bool moving) {
     checkRecovery();
-    require(dir.is_absolute() && dir != dir.root_path(),
-            t("Укажите полный путь к папке. Корень диска использовать нельзя."));
-    auto target = fs::weakly_canonical(dir);
+    auto target = installTarget(dir);
+    require(!target.empty(), t("Укажите полный путь к папке. Корень диска использовать нельзя."));
     auto old    = state.server;
     bool update = !old.empty() && target == fs::weakly_canonical(old);
-#if !(defined(_WIN64) || (defined(__linux__) && defined(__x86_64__)))
-    require(moving, t("Пакеты сервера доступны для Windows x64 и Linux x64."));
-#endif
-    if (!moving)
-        require(release.contains("tag_name") && release.at("tag_name").is_string(),
-                t("Сначала проверьте наличие обновлений сервера."));
+    if (!moving) {
+        require(!platformName(launcher.build.target).empty(),
+                t("Пакеты сервера доступны для Windows x64 и Linux x64."));
+        require(bool(release), t("Сначала проверьте наличие обновлений сервера."));
+    }
     if (moving) {
         require(!fs::is_symlink(old) && old.has_filename() && old != old.root_path(),
                 t("Для переноса нужна отдельная папка сервера без символических ссылок."));
@@ -527,8 +674,7 @@ void App::install(const fs::path& dir, bool moving) {
                             target.root_name() != src.root_name()),
                 t("Выберите отдельную папку вне папки сервера."));
     }
-    require(update || !fs::exists(target) || (fs::is_directory(target) && fs::is_empty(target)),
-            t("Выберите пустую папку."));
+    require(update || vacant(target), t("Выберите пустую папку."));
     if (moving) {
         require(!prepared && !pending && !task.valid() && !calibrator.active(),
                 t("Дождитесь завершения обновления"));
@@ -537,14 +683,14 @@ void App::install(const fs::path& dir, bool moving) {
         prepareRuntime(stage / "server", target, true, version);
         return;
     }
-    auto tag = release;
+    auto package = release;
     run(
-        {"Сервер", tag.at("tag_name").get<string>()},
-        [this, target, tag] {
+        {"Сервер", package->tag},
+        [this, target, package] {
             auto stage  = scratch(target.parent_path());
             job.staging = stage;
             try {
-                auto archive = fetchServerArchive(tag, stage, job);
+                auto archive = package->fetch(stage, job);
                 workFiles.remember(stage, {utf8(archive.filename())});
                 return archive;
             } catch (...) {
@@ -553,10 +699,10 @@ void App::install(const fs::path& dir, bool moving) {
                 throw;
             }
         },
-        [this, target, tag] {
+        [this, target, package] {
             workFiles.check(job.staging);
             job.acceptArchives();
-            prepareRuntime(result, target, false, tag.at("tag_name"));
+            prepareRuntime(result, target, false, package->tag);
         });
 }
 
@@ -919,7 +1065,7 @@ void App::manage() {
     }
     heading("Сервер");
     const auto width         = right - left;
-    const auto tag           = release.is_object() ? release.value("tag_name", "") : "";
+    const auto tag           = release ? release->tag : "";
     const auto label         = t(version.empty() ? "Установить сервер" : "Обновить сервер");
     const bool offerDownload = !tag.empty() && (version.empty() || releaseTag(version).empty() ||
                                                 newerRelease(version, tag));
@@ -931,10 +1077,12 @@ void App::manage() {
         scene.icon(left + 29, y + 31, CUI_ICON_SERVER, p.link, 22);
         scene.text(left + 78, y + 19, width - bw - 116,
                    version.empty() ? t("Сервер не настроен") : version, p.text, 16, true);
-        scene.text(left + 78, y + 47, width - bw - 116,
-                   string(platform) + "   ·   CUDA 12.9 / 13.4" +
-                       (tag.empty() ? "" : "   ·   " + tag),
-                   p.muted, 13);
+        auto systemName = platformName(launcher.build.target);
+        auto detail = systemName.empty() ? t("Пакеты сервера доступны для Windows x64 и Linux x64.")
+                                         : systemName + "   ·   CUDA 12.9 / 13.4";
+        if (release) detail += "   ·   " + tag + "   ·   " + amount(release->bytes);
+        scene.text(left + 78, y + 47, width - bw - 116, fit(detail, width - bw - 116, 13), p.muted,
+                   13);
         if (checking.valid()) {
             scene.endText(right - bw - 18, right - 18, y + 33, t("Проверка версий") + "…", p.link);
         } else if (offerDownload || metadataIssues.empty()) {
@@ -948,8 +1096,14 @@ void App::manage() {
                     }
                     prompt(label, utf8(state.server.empty() ? state.root / "server" : state.server),
                            label, [this] { install(path(field.text()), false); });
+                    installPrompt   = release;
+                    destinationInfo = {};
+                    lastDestination = field.text();
+                    inputChanged    = 0;
+                    inspectDestination();
                 },
                 true);
+            targets.back().id = offerDownload ? "review-package" : "check-server";
         }
     }
     y += 96;

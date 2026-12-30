@@ -1343,8 +1343,10 @@ void exerciseDownloads(const fs::path& dir, const string& base) {
     auto stage = root / ".ninfer-stage-parts";
     fs::create_directories(stage);
 #ifdef _WIN32
+    const string target = "windows-x64";
     const string file = "ninfer-windows-x64-cuda12.9-13.4-0123456789ab.7z";
 #else
+    const string target = "linux-x64";
     const string file = "ninfer-linux-x64-cuda12.9-13.4-0123456789ab.tar.zst";
 #endif
     const auto a = digestText("abc"), b = digestText("def");
@@ -1357,15 +1359,50 @@ void exerciseDownloads(const fs::path& dir, const string& base) {
                     {"browser_download_url", base + url}};
     };
     auto release = Json{
+        {"tag_name", "2026-12-29.6"},
         {"assets", Json::array({volume(".002", b, "/interrupted"), volume(".001", a, "/file")})}};
     Job failed;
-    expectFailure(TransferError::NoPackage,
-                  [&] { fetchServerArchive(Json{{"assets", Json::array()}}, stage, failed); });
-    expectFailure(TransferError::Metadata, [&] {
-        fetchServerArchive(Json{{"assets", Json::array({volume(".002", b, "/file")})}}, stage,
-                           failed);
+    expectFailure(TransferError::NoPackage, [&] { ServerPackage::select(release, "linux-arm64"); });
+    expectFailure(TransferError::NoPackage, [&] {
+        ServerPackage::select(release, target == "windows-x64" ? "linux-x64" : "windows-x64");
     });
-    expectFailure(503, [&] { fetchServerArchive(release, stage, failed); });
+    expectFailure(TransferError::Metadata, [&] {
+        auto broken = release;
+        broken["assets"].erase(1);
+        ServerPackage::select(broken, target);
+    });
+    const auto fresh = ServerPackage::select(release, target).space(root / "not created");
+    require(fresh.download == 6 && fresh.required == 18 && fresh.available &&
+                !fs::exists(root / "not created"),
+            "Inspecting a new destination created it");
+    auto both         = release;
+    auto windows      = volume("", a, "/file");
+    windows["name"]   = "ninfer-windows-x64-cuda12.9-13.4-0123456789ab.7z";
+    auto linuxPart    = volume("", a, "/file");
+    linuxPart["name"] = "ninfer-linux-x64-cuda12.9-13.4-0123456789ab.tar.zst";
+    linuxPart["size"] = 5;
+    both["assets"]    = Json::array({windows, linuxPart});
+    const auto win    = ServerPackage::select(both, "windows-x64");
+    const auto debian = ServerPackage::select(both, "linux-x64");
+    require(win.bytes == 3 && win.filename.ends_with(".7z") && debian.bytes == 5 &&
+                debian.filename.ends_with(".tar.zst"),
+            "Wrong package size or platform");
+    for (auto os : {"windows-x64", "linux-x64"}) {
+        auto split = both;
+        for (auto& asset : split["assets"]) asset["name"] = asset["name"].get<string>() + ".001";
+        auto next = split["assets"];
+        for (auto asset : next) {
+            asset["name"] =
+                asset["name"].get<string>().substr(0, asset["name"].get<string>().size() - 1) + "2";
+            asset["digest"] = "sha256:" + b;
+            split["assets"].push_back(asset);
+        }
+        auto selected = ServerPackage::select(split, os);
+        require(selected.parts.size() == 2 &&
+                    selected.bytes == (string(os) == "windows-x64" ? 6 : 10),
+                "Incorrect sum for platform volumes");
+    }
+    expectFailure(503, [&] { ServerPackage::select(release, target).fetch(stage, failed); });
     fs::remove_all(stage);
     file_io(1, first, a);
     require(failed.total == 6 && failed.bytes == 3 && !fs::exists(second),
@@ -1376,9 +1413,11 @@ void exerciseDownloads(const fs::path& dir, const string& base) {
     uint64_t available = 14;
     reserveArchive(available, root, a, 3);
     reserveArchive(available, root, b, 3);
-    require(!available, "Counted saved bytes twice");
+    const auto estimate = ServerPackage::select(release, target).space(root);
+    require(!available && estimate.download == 2 && estimate.required == 14,
+            "Counted saved bytes twice");
     Job resumed;
-    auto archive = fetchServerArchive(release, stage, resumed);
+    auto archive = ServerPackage::select(release, target).fetch(stage, resumed);
     file_io(1, archive, digestText("abcdef"));
     fs::remove_all(stage);
     file_io(1, first, a);
@@ -1386,7 +1425,10 @@ void exerciseDownloads(const fs::path& dir, const string& base) {
     fs::create_directories(stage);
     release["assets"][0]["browser_download_url"] = base + "/missing";
     Job reopened;
-    file_io(1, fetchServerArchive(release, stage, reopened), digestText("abcdef"));
+    auto cached = ServerPackage::select(release, target);
+    require(cached.space(root).download == 0 && cached.space(root).required == 12,
+            "Cached volumes credited twice");
+    file_io(1, cached.fetch(stage, reopened), digestText("abcdef"));
     reopened.acceptArchives();
     require(archive == stage / file && resumed.total == 6 && resumed.bytes == 6 &&
                 !fs::exists(first) && !fs::exists(second),
@@ -1394,11 +1436,13 @@ void exerciseDownloads(const fs::path& dir, const string& base) {
     fs::remove(archive);
     atomic_write(first, "bad");
     Job damaged;
-    expectFailure(TransferError::Checksum, [&] { fetchServerArchive(release, stage, damaged); });
+    expectFailure(TransferError::Checksum,
+                  [&] { ServerPackage::select(release, target).fetch(stage, damaged); });
     require(!fs::exists(archive) && !fs::exists(first), "Accepted corrupt cached volume");
     release["assets"][1]["size"] = UINT64_MAX;
     Job full;
-    expectFailure(TransferError::Space, [&] { fetchServerArchive(release, stage, full); });
+    expectFailure(TransferError::Space,
+                  [&] { ServerPackage::select(release, target).fetch(stage, full); });
     Job shortFile;
     auto hash = digestText("abcd");
     expectFailure(TransferError::Size,
@@ -1407,7 +1451,7 @@ void exerciseDownloads(const fs::path& dir, const string& base) {
     require(!fs::exists(stage / "short"), "Activated truncated download");
     Job single;
     release["assets"] = Json::array({volume("", a, "/file")});
-    file_io(1, fetchServerArchive(release, stage, single), a);
+    file_io(1, ServerPackage::select(release, target).fetch(stage, single), a);
     require(single.bytes == 3 && single.total == 3, "Single archive mismatch");
     fs::remove_all(stage);
     file_io(1, first, a);
@@ -1432,7 +1476,7 @@ void exerciseDownloads(const fs::path& dir, const string& base) {
     rejects([&] { retry.verify(first, a); });
     require(!fs::exists(copied), "Cancelled copy left behind");
     retry.cancel = false;
-    file_io(1, fetchServerArchive(release, stage, retry), a);
+    file_io(1, ServerPackage::select(release, target).fetch(stage, retry), a);
     retry.acceptArchives();
     require(!fs::exists(first), "Kept accepted server download");
 
@@ -4840,11 +4884,151 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 rejects([&] { app.start(); });
                 require(!app.server.active(), "Incomplete bundle launched");
                 app.nav(3);
-                app.release     = {{"tag_name", "2026-12-29.6"}};
-                app.version     = "ninfer-serve 2026-12-29.5";
+                const string assetName = "ninfer-linux-x64-cuda12.9-13.4-0123456789ab.tar.zst";
+                const string digest    = digestText("archive");
+                const uint64_t assetSize =
+                    std::min<uint64_t>(1342177280, fs::space(dir).available / 5);
+                Json pkg = {
+                    {"tag_name", "2026-12-29.6"},
+                    {"assets",
+                     Json::array({Json{{"name", assetName},
+                                       {"size", uint64_t(assetSize)},
+                                       {"browser_download_url", "http://127.0.0.1:1/missing"},
+                                       {"digest", "sha256:" + digest}}})}};
+                Metadata available;
+                available.server = pkg;
+                app.useMetadata(std::move(available), true);
                 app.state.daily = true;
                 app.nextCheck   = SDL_GetTicks() + 86400000;
+                {
+                    auto installed = app.state.server;
+                    auto draft     = app.state.draft;
+                    app.state.server.clear();
+                    app.version.clear();
+                    app.notice.clear();
+                    auto waitDisk = [&] {
+                        auto limit = SDL_GetTicks() + 5000;
+                        while (!app.destinationReady() && SDL_GetTicks() < limit) {
+                            app.tick();
+                            SDL_Delay(1);
+                        }
+                        require(app.destinationReady(), "No destination estimate");
+                        app.render(1020, 660);
+                    };
+                    auto fresh = dir / path("Новая папка") / "server";
+                    for (auto lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
+                        app.state.language = lang;
+                        app.theme();
+                        app.render(1280, 864);
+                        click("review-package");
+                        app.chosen(4, utf8(fresh));
+                        waitDisk();
+                        require(app.destinationInfo.disk &&
+                                    app.destinationInfo.disk->download == assetSize &&
+                                    app.destinationInfo.disk->required == 3 * assetSize &&
+                                    !fs::exists(fresh.parent_path()),
+                                "Wrong first-install preview or unexpected disk writes");
+                        for (auto label :
+                             {"Свободно", "Нужно на диске", "К загрузке", "Папка сервера"}) {
+                            auto text = app.t(label);
+                            auto it   = std::find_if(app.scene.items.begin(), app.scene.items.end(),
+                                                     [&](const auto& item) {
+                                                       return item.text && text == item.text &&
+                                                              item.size <= 13;
+                                                     });
+                            require(it != app.scene.items.end() &&
+                                        textWidth(text, it->size, it->bold) <= it->w,
+                                    "Missing or clipped space estimate for " + text);
+                        }
+                        require(hasTarget(app.t("Скачать и установить")) ||
+                                    app.destinationInfo.disk->available <
+                                        app.destinationInfo.disk->required,
+                                "Missing first install action");
+                        if (app.state.language == "ru" || app.state.language == "ja")
+                            shot("install-" + app.state.language);
+                        // A new value and Enter can arrive in the same frame.
+                        app.field.reset("relative");
+                        key(SDLK_RETURN);
+                        waitDisk();
+                        require(!app.modal.empty() && !app.task.valid() &&
+                                    !app.destinationInfo.issue.empty() &&
+                                    !hasTarget(app.t("Скачать и установить")),
+                                "Stale selection started a download");
+                        key(SDLK_ESCAPE);
+                    }
+                    app.state.language = "ru";
+                    app.theme();
+                    app.render(1280, 864);
+                    click("review-package");
+                    app.chosen(4, utf8(dir));
+                    waitDisk();
+                    require(!app.destinationInfo.disk && !app.destinationInfo.issue.empty(),
+                            "Nonempty folder accepted");
+                    shot("install-occupied");
+                    // The previous volume can still be waiting on a disconnected share.
+                    std::promise<App::Destination> delayed;
+                    app.inspecting.push_back({app.destinationInfo, delayed.get_future()});
+                    app.chosen(4, utf8(fresh));
+                    waitDisk();
+                    require(app.destinationInfo.disk && app.destinationInfo.issue.empty(),
+                            "Path correction did not recover");
+                    delayed.set_value({});
+                    app.tick();
+                    require(app.destinationReady() && app.destinationInfo.disk,
+                            "Older folder replaced current estimate");
+                    key(SDLK_ESCAPE);
+                    require(app.state.server.empty() && app.state.draft == draft &&
+                                !app.task.valid() && !fs::exists(fresh.parent_path()),
+                            "Cancelled installation changed local state");
+                    const auto previous         = app.release;
+                    auto tooBig                 = pkg;
+                    tooBig["assets"][0]["size"] = uint64_t(fs::space(dir).capacity / 2 + 1);
+                    Metadata huge;
+                    huge.server = tooBig;
+                    app.useMetadata(std::move(huge), true);
+                    app.render(1280, 864);
+                    click("review-package");
+                    app.chosen(4, utf8(fresh));
+                    waitDisk();
+                    require(app.destinationInfo.disk &&
+                                app.destinationInfo.issue == "Недостаточно места на диске",
+                            "Insufficient space was not reported");
+                    key(SDLK_RETURN);
+                    require(!app.modal.empty() && !app.task.valid(),
+                            "Disk check bypassed with Enter");
+                    shot("install-full");
+                    key(SDLK_ESCAPE);
+                    app.release      = previous;
+                    app.state.server = installed;
+                }
+                app.version = "ninfer-serve 2026-12-29.5";
                 shot("updates");
+                click("review-package");
+                {
+                    auto deadline = SDL_GetTicks() + 5000;
+                    while (!app.destinationReady() && SDL_GetTicks() < deadline) {
+                        app.tick();
+                        SDL_Delay(1);
+                    }
+                    require(app.destinationReady() && app.destinationInfo.disk &&
+                                app.destinationInfo.issue.empty(),
+                            "Existing installation rejected");
+                    shot("update-folder");
+                    Metadata missing;
+                    missing.server = pkg;
+                    (*missing.server)["assets"][0]["name"] =
+                        "ninfer-windows-x64-cuda12.9-13.4-0123456789ab.7z";
+                    app.useMetadata(std::move(missing), true);
+                    key(SDLK_RETURN);
+                    require(!app.release && !app.task.valid() && !app.modal.empty(),
+                            "Removed package was still offered");
+                    key(SDLK_ESCAPE);
+                    require(!hasTarget("review-package") && hasTarget(app.t("Повторить проверку")),
+                            "Incompatible release kept an install action");
+                    Metadata restored;
+                    restored.server = pkg;
+                    app.useMetadata(std::move(restored), true);
+                }
                 {
                     std::promise<fs::path> result;
                     app.job.staging.clear();
@@ -4935,7 +5119,8 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 blocked.errors = {{"catalog", {TransferError::Dns, "private lookup detail"}},
                                   {"server", {503, "private service detail"}}};
                 app.useMetadata(std::move(blocked));
-                require(previous == app.catalog.catalogDigest && app.release.is_object(),
+                require(previous == app.catalog.catalogDigest && app.release &&
+                            app.release->bytes == assetSize,
                         "Offline check lost the last catalog or release");
                 string russian = app.checkDetails();
                 for (string lang : {"ru", "en", "de", "fr", "es", "pt", "zh", "ja"}) {

@@ -502,6 +502,7 @@ void App::prompt(string title, string value, string label, Action apply, Strings
     transition = SDL_GetTicks();
     previewPattern.clear();
     manualPath = -1;
+    installPrompt.reset();
     modal      = std::move(title);
     field.reset(std::move(value), true, password);
     choices    = std::move(items);
@@ -767,7 +768,8 @@ void App::dialog(const Display* display) {
     const int columns = choices.size() > 24 || (inputError && choices.size() == 4) ? 4 : 3;
     int rows          = (int(choices.size()) + columns - 1) / columns;
     if (!previewPattern.empty()) rows += 2;
-    const float baseHeight = manualPath >= 0 || !previewPattern.empty() ? 210.f : 180.f;
+    const float baseHeight = (manualPath >= 0 || !previewPattern.empty() ? 210.f : 180.f) +
+                             (installPrompt ? 155.f : 0.f);
     const float space      = width - 48;
     string limits, detail = inputDetail;
     if (!editKey.empty()) {
@@ -855,8 +857,15 @@ void App::dialog(const Display* display) {
         }
         lineY += hintHeight;
     }
-    const bool folder = modal == t("Перенести сервер") || modal == t("Установить сервер") ||
-                        modal == t("Обновить сервер");
+    if (installPrompt) {
+        auto detail = installPrompt->tag + "   ·   " + installPrompt->platform +
+                      "   ·   CUDA 12.9 / 13.4   ·   " + amount(installPrompt->bytes);
+        scene.text(x + 24, lineY - 5, space, detail, p.link, 13, true);
+        scene.text(x + 24, lineY + 27, space, t("Папка сервера"), p.text, 13, true);
+        lineY += 51;
+        showDestination(x + 24, lineY + (manualPath >= 0 ? 91 : 61), space);
+    }
+    const bool folder = installPrompt || modal == t("Перенести сервер");
     const bool browse = folder && manualPath < 0;
     const auto iw     = width - 48 - (browse ? 117 : 0);
     if (manualPath >= 0) {
@@ -900,6 +909,7 @@ void App::dialog(const Display* display) {
         i++;
     }
     auto dismiss = [this] {
+        installPrompt.reset();
         manualPath = -1;
         modal.clear();
         field.reset();
@@ -920,8 +930,17 @@ void App::dialog(const Display* display) {
         button(
             x + 152, pos + height - 56, 153, t("Документация"), [this] { openReference(editKey); },
             false, true);
-    button(x + width - 308, pos + height - 56, 100, t("Отмена"), dismiss);
+    string actionText = submitText;
+    if (installPrompt && destinationReady() && destinationInfo.disk &&
+        destinationInfo.disk->download)
+        actionText = t(version.empty() ? "Скачать и установить" : "Загрузить обновление");
+    const auto actionWidth =
+        installPrompt ? std::max(176.f, textWidth(actionText, 13, true) + 32) : 176.f;
+    const auto actionX = x + width - 24 - actionWidth;
+    button(actionX - 108, pos + height - 56, 100, t("Отмена"), dismiss);
     auto allowed = [this] {
+        if (installPrompt)
+            return destinationReady() && destinationInfo.disk && destinationInfo.issue.empty();
         if (secret(editKey) &&
             (field.text().empty() || field.text().find_first_of("\r\n") != string::npos))
             return false;
@@ -956,11 +975,12 @@ void App::dialog(const Display* display) {
         dismiss();
     };
     if (!allowed() || !errorText.empty()) {
-        scene.text(x + width - 180, pos + height - 47, 150, submitText, p.muted, 13, true);
-        hit(x + width - 200, pos + height - 56, 176, 34, apply);
+        scene.text(actionX + 16, pos + height - 47, actionWidth - 24, actionText, p.muted, 13,
+                   true);
+        hit(actionX, pos + height - 56, actionWidth, 34, apply);
         return;
     }
-    button(x + width - 200, pos + height - 56, 176, submitText, apply, true);
+    button(actionX, pos + height - 56, actionWidth, actionText, apply, true);
 }
 
 void App::event(const SDL_Event& e) {
@@ -1160,6 +1180,7 @@ void App::event(const SDL_Event& e) {
             if (sheet == Sheet::Reference) {
                 openSheet(Sheet::None);
             } else if (!modal.empty()) {
+                installPrompt.reset();
                 manualPath = -1;
                 modal.clear();
                 field.reset();

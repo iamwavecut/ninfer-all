@@ -855,7 +855,7 @@ void App::about(const Display* display) {
     scene.text(left + 96, y + 8, span - 96, "NInfer-all", p.text, 30, true);
     scene.text(left + 96, y + 50, span - 96, t("Локальный сервер для языковых моделей"), p.muted);
     y += 92;
-    const string tag = release.is_object() ? release.value("tag_name", "") : "";
+    const string tag = release ? release->tag : "";
     const bool newer = newerRelease(version, tag);
     auto versionRow  = [&](const char* glyph, string title, string hint, const string& value,
                            Ink color, TextField& row, const char* id) {

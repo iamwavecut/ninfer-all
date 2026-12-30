@@ -304,6 +304,30 @@ struct App {
     string progressText(Job::Progress state, bool cancelling) const;
     fs::path result;
     void run(TaskTitle title, std::function<fs::path()> work, Action done);
+
+    struct Destination {
+        std::shared_ptr<const ServerPackage> package;
+        fs::path installed;
+        string input;
+        std::optional<ServerPackage::Space> disk;
+        string issue;
+        void inspect();
+    };
+
+    struct DiskQuery {
+        Destination request;
+        std::future<Destination> result;
+    };
+
+    std::shared_ptr<const ServerPackage> installPrompt;
+    std::vector<DiskQuery> inspecting;
+    Destination destinationInfo;
+    string lastDestination;
+    uint64_t refreshSpace = 0, inputChanged = 0;
+    bool matchesDestination(const Destination&) const;
+    bool destinationReady() const;
+    void inspectDestination();
+    void showDestination(float x, float y, float width);
     void install(const fs::path& dir, bool moving);
     void prepareRuntime(const fs::path& archive, const fs::path& target, bool moving, string tag);
     void activate(const fs::path& from, const fs::path& to, const Profile& resume,
@@ -344,7 +368,8 @@ struct App {
     string expectedModel;
     void check(bool force = true);
     void useMetadata(Metadata data, bool startup = false);
-    Json release, desktopRelease;
+    std::shared_ptr<const ServerPackage> release;
+    Json desktopRelease;
     std::vector<MetadataIssue> metadataIssues;
     void checkRecovery() const;
     string failureText(const std::exception& error) const;
