@@ -184,25 +184,8 @@ int run(int argc, char** argv) {
         SDL_CreateWindow("NInfer-all", 1280, 864,
                          SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIDDEN);
     if (!window) throw videoError("Не удалось создать окно приложения.");
-    const auto screen = SDL_GetDisplayForWindow(window);
-    SDL_Rect bounds{};
-    if (SDL_GetDisplayUsableBounds(screen, &bounds)) {
-        // Leave room for the native window frame. Center the final size,
-        // not the larger hidden window that SDL created initially.
-        auto units = SDL_GetWindowDisplayScale(window) / SDL_GetWindowPixelDensity(window);
-        if (!(units > 0)) units = 1;
-        auto frame       = [units](int n) { return static_cast<int>(std::ceil(n * units)); };
-        const int width  = std::clamp(bounds.w - frame(20), 1, frame(1280));
-        const int height = std::clamp(bounds.h - frame(56), 1, frame(864));
-        SDL_SetWindowMinimumSize(window, std::min(width, layoutWidth),
-                                 std::min(height, layoutHeight));
-        SDL_SetWindowSize(window, width, height);
-        SDL_SetWindowPosition(window, SDL_WINDOWPOS_CENTERED_DISPLAY(screen),
-                              SDL_WINDOWPOS_CENTERED_DISPLAY(screen));
-        if (width < frame(layoutWidth) || height < frame(layoutHeight)) SDL_MaximizeWindow(window);
-    } else {
-        SDL_SetWindowMinimumSize(window, layoutWidth, layoutHeight);
-    }
+    WindowFit placement;
+    placement.update(window, true);
     bool restored = false;
     std::unique_ptr<App> application;
     try {
@@ -529,6 +512,7 @@ int run(int argc, char** argv) {
             const int timeout = hidden ? 100 : app.animating ? 7 : app.dirty ? 16 : 100;
             if (presenter.pump([&] { return SDL_WaitEventTimeout(&event, timeout); })) {
                 do {
+                    if (workAreaEvent(event, presenter.id)) placement.update(window);
                     app.event(event);
                     if (event.type != SDL_EVENT_MOUSE_MOTION && event.type != SDL_EVENT_MOUSE_WHEEL)
                         break;

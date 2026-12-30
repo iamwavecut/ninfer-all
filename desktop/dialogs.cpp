@@ -49,6 +49,7 @@ struct Dialog {
     const Palette& p;
     bool japanese;
     Uint32 fileEvent;
+    SDL_WindowID parent;
     float width, height, scale, area;
     Strings lines, alert;
     std::vector<ActionButton> buttons;
@@ -57,7 +58,7 @@ struct Dialog {
 
     Dialog(SDL_Window* window, const Palette& palette, bool jp, Uint32 event, const string& body,
            const Strings& options, const string& caution)
-        : p(palette), japanese(jp), fileEvent(event) {
+        : p(palette), japanese(jp), fileEvent(event), parent(SDL_GetWindowID(window)) {
         auto display = SDL_GetDisplayForWindow(window);
         SDL_Rect bounds{};
         if (!SDL_GetDisplayUsableBounds(display, &bounds)) bounds = {0, 0, 1024, 768};
@@ -167,7 +168,7 @@ struct Dialog {
                 return 0;
             }
             if (e.type == fileEvent || e.type == SDL_EVENT_SYSTEM_THEME_CHANGED ||
-                e.type == SDL_EVENT_LOCALE_CHANGED) {
+                e.type == SDL_EVENT_LOCALE_CHANGED || workAreaEvent(e, parent)) {
                 pending.push_back(e);
                 continue;
             }

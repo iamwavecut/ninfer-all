@@ -2844,6 +2844,29 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     fs::copy_file(self, executable(dir));
     require(check_server(dir) == "ninfer-serve fixture (test)", "Version query");
     exerciseHelp(dir, catalog);
+    {
+        WindowFit placement;
+        const SDL_Point large{1440, 960}, small{1024, 720}, manual{1241, 822};
+        auto constrained = placement.size(1, manual, small, 1, true);
+        require(constrained.x + (large.x - manual.x) / 2 <= small.x &&
+                    constrained.y + (large.y - manual.y) / 2 <= small.y,
+                "Clipped after a scale change");
+        auto again    = placement.size(1, constrained, small, 1, true);
+        auto restored = placement.size(1, again, large, 1, true);
+        require(restored.x == manual.x && restored.y == manual.y, "Lost floating size");
+        placement.size(1, manual, small, 1, true);
+        auto edited = placement.size(1, {922, 642}, large, 1, true);
+        require(edited.x == 922 && edited.y == 642, "Overrode a manual resize");
+        auto other = placement.size(2, manual, small, 1, true);
+        auto back  = placement.size(1, other, large, 1, true);
+        require(back.x == other.x && back.y == other.y, "Resize loop at display boundary");
+        auto tile = placement.size(2, {1022, 718}, small, 1, true);
+        require(tile.x == 1022 && tile.y == 718, "Resized a compositor tile");
+        auto frame = placement.size(3, {1280, 864}, {1280, 864}, 1.f, false);
+        require(frame.x < 1280 && frame.y < 864, "No room for window decorations");
+        auto desktop = placement.size(3, {1920, 1080}, {1280, 720}, 1.5f, false);
+        require(desktop.x <= 1280 - 30 && desktop.y <= 720 - 84, "Clipped scaled window frame");
+    }
     for (auto [width, height, osScale] : {std::tuple{800, 521, 1.f},
                                           {1024, 688, 1.f},
                                           {1366, 680, 1.25f},

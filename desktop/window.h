@@ -14,6 +14,21 @@ using Action = std::function<void()>;
 inline constexpr int layoutWidth = 1020, layoutHeight = 660;
 float layoutScale(int widthPixels, int heightPixels, float systemScale);
 float windowScale(SDL_Window*);
+
+bool workAreaEvent(const SDL_Event&, SDL_WindowID);
+
+class WindowFit {
+    SDL_DisplayID display = 0;
+    SDL_Point preferred{}, fitted{};
+    SDL_Rect work{};
+    float previousUnits = 0;
+
+public:
+    SDL_Point size(SDL_DisplayID screen, SDL_Point current, SDL_Point area, float units,
+                   bool wayland, bool initial = false);
+    void update(SDL_Window*, bool initial = false);
+};
+
 string fit(string text, float width, float size, bool bold = false);
 Strings wrapText(const string& body, float width, float size, bool bold, size_t limit = SIZE_MAX);
 
