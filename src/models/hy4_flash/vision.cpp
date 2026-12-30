@@ -54,20 +54,18 @@ void attention(__nv_bfloat16* qkv, int n, int h, __nv_bfloat16* attended, cudaSt
 // The scratch of one encode, as encode() allocates it: the residual and a block's input, then the
 // largest of its phases (each in its own scope). With pinned matrices the blocks' phases have two
 // slots of `slot` bytes beside them, and the others their own matrices.
-std::size_t scratch_bytes(const VisionConfig& c, std::size_t n, std::size_t slot) {
+std::size_t scratch_bytes(const VisionConfig& c, std::size_t n, std::size_t slot, std::size_t patch_bytes,
+                          std::size_t up_bytes, std::size_t out_bytes) {
     const std::size_t h = c.hidden_size, w = c.intermediate_size, big = c.projection_dim;
     const std::size_t merged = c.merged_features(), cells = n / (c.spatial_merge * c.spatial_merge);
     const std::size_t rows = std::min<std::size_t>(n, VisionTower::kRows);
-    const auto matrix      = [&](std::size_t r, std::size_t k) {
-        return slot ? round_up(r * k * 2) : 0;
-    };
-    const std::size_t embed = round_up(n * h * 4) + matrix(h, c.patch_features());
+    const std::size_t embed = round_up(n * h * 4) + round_up(patch_bytes);
     const std::size_t attention =
         round_up(rows * 3 * h * 4) + round_up(n * 3 * h * 2) + round_up(n * h * 2);
     const std::size_t mlp       = round_up(rows * w * 4) + round_up(rows * w * 2);
     const std::size_t projector = round_up(cells * merged * 2) + round_up(cells * merged * 4) +
                                   round_up(cells * merged * 2) + round_up(cells * big * 4) +
-                                  matrix(merged, merged) + matrix(big, merged);
+                                  round_up(up_bytes) + round_up(out_bytes);
     return round_up(n * h * 4) + round_up(n * h * 2) +
            std::max({embed, 2 * round_up(slot) + std::max(attention, mlp), projector});
 }
@@ -86,9 +84,9 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches)
     const int merged = int(config_.merged_features()), width = int(config_.intermediate_size);
     const auto matrix = [&](WeightId id, int n, int k) {
         const Weight weight = ops::prepare_linear_weight(model.input(id)).weight;
-        if (weight.qtype != QType::BF16 || weight.n != n || weight.k != k) {
+        if ((weight.qtype != QType::BF16 && !is_stq(weight.qtype)) || weight.n != n || weight.k != k) {
             throw std::invalid_argument(model.weight(id).name +
-                                        ": the tower runs BF16 matrices of its geometry");
+                                        ": the tower runs BF16 or STQ matrices of its geometry");
         }
         return weight;
     };
@@ -119,9 +117,13 @@ VisionTower::VisionTower(const Model& model, std::uint32_t max_patches)
         layers_.push_back(layer);
     }
     if (streamed_) {
-        const Layer& first = layers_.front(); // every block has the same shapes
-        for (const Weight* m : {&first.qkv, &first.output, &first.up, &first.down}) {
-            slot_bytes_ += round_up(staged_bytes(*m));
+        // A later block can use more bits per row even when all shapes match.
+        for (const Layer& layer : layers_) {
+            std::size_t bytes = 0;
+            for (const Weight* m : {&layer.qkv, &layer.output, &layer.up, &layer.down}) {
+                bytes += round_up(staged_bytes(*m));
+            }
+            slot_bytes_ = std::max(slot_bytes_, bytes);
         }
         for (int i = 0; i < 2; ++i) {
             CUDA_CHECK(cudaEventCreateWithFlags(&copied_[i], cudaEventDisableTiming));
@@ -142,7 +144,20 @@ VisionTower::~VisionTower() {
 }
 
 std::size_t VisionTower::workspace_bytes() const {
-    return scratch_bytes(config_, max_patches_, slot_bytes_) + (std::size_t(1) << 20);
+    const std::size_t cells = max_patches_ / (config_.spatial_merge * config_.spatial_merge);
+    const auto bytes = [&](const Weight& w) { return streamed_ ? staged_bytes(w) : 0; };
+    const auto scratch = scratch_bytes(config_, max_patches_, slot_bytes_, bytes(patch_embedding_),
+                                       bytes(projector_up_), bytes(projector_out_));
+    auto product = std::max({stq_product_bytes(patch_embedding_, max_patches_),
+                             stq_product_bytes(projector_up_, cells),
+                             stq_product_bytes(projector_out_, cells)});
+    const auto rows = std::min<std::size_t>(max_patches_, kRows);
+    for (const Layer& layer : layers_) {
+        for (const Weight* m : {&layer.qkv, &layer.output, &layer.up, &layer.down}) {
+            product = std::max(product, stq_product_bytes(*m, rows));
+        }
+    }
+    return scratch + round_up(product) + (std::size_t(1) << 20);
 }
 
 VisionTower::Layer VisionTower::staged(std::size_t i, void* slot) const {
@@ -173,7 +188,11 @@ Weight VisionTower::fetch(const Weight& w, WorkspaceArena& workspace, cudaStream
 }
 
 void VisionTower::gemm(const __nv_bfloat16* x, int tokens, const Weight& w, float* out,
-                       cudaStream_t stream) const {
+                       WorkspaceArena& workspace, cudaStream_t stream) const {
+    if (is_stq(w.qtype)) {
+        stq_product(x, tokens, w, out, w.n, workspace, stream);
+        return;
+    }
     check_blas(cublasSetStream(blas_, stream), "cublasSetStream");
     const float alpha = 1.0f, beta = 0.0f;
     check_blas(cublasGemmEx(blas_, CUBLAS_OP_T, CUBLAS_OP_N, w.n, tokens, w.k, &alpha, w.qdata,
@@ -210,7 +229,7 @@ void VisionTower::encode(const __nv_bfloat16* patches, int grid_w, int grid_h, _
     {
         auto embed_scope = workspace.scope();
         float* projected = f32(std::size_t(n) * h);
-        gemm(patches, n, fetch(patch_embedding_, workspace, stream), projected, stream);
+        gemm(patches, n, fetch(patch_embedding_, workspace, stream), projected, workspace, stream);
         vk::embed(projected, patch_bias_, positions_, int(config_.position_grid), grid_w, grid_h, h,
                   residual, stream);
     }
@@ -222,13 +241,13 @@ void VisionTower::encode(const __nv_bfloat16* patches, int grid_w, int grid_h, _
             float* wide          = f32(std::size_t(step) * 3 * h);
             __nv_bfloat16* qkv   = bf16(std::size_t(n) * 3 * h);
             parts([&](std::int64_t at, int count) {
-                gemm(x + at * h, count, layer.qkv, wide, stream);
+                gemm(x + at * h, count, layer.qkv, wide, workspace, stream);
                 vk::add_bias(wide, layer.qkv_bias, count, 3 * h, qkv + at * 3 * h, stream);
             });
             __nv_bfloat16* attended = bf16(std::size_t(n) * h);
             attention(qkv, n, h, attended, stream);
             parts([&](std::int64_t at, int count) {
-                gemm(attended + at * h, count, layer.output, wide, stream);
+                gemm(attended + at * h, count, layer.output, wide, workspace, stream);
                 vk::accumulate(residual + at * h, wide, layer.output_bias, count, h, stream);
             });
         }
@@ -238,9 +257,9 @@ void VisionTower::encode(const __nv_bfloat16* patches, int grid_w, int grid_h, _
             float* wide        = f32(std::size_t(step) * width);
             __nv_bfloat16* mid = bf16(std::size_t(step) * width);
             parts([&](std::int64_t at, int count) {
-                gemm(x + at * h, count, layer.up, wide, stream);
+                gemm(x + at * h, count, layer.up, wide, workspace, stream);
                 vk::gelu_tanh(wide, layer.up_bias, count, width, mid, stream);
-                gemm(mid, count, layer.down, wide, stream);
+                gemm(mid, count, layer.down, wide, workspace, stream);
                 vk::accumulate(residual + at * h, wide, layer.down_bias, count, h, stream);
             });
         }
@@ -270,10 +289,10 @@ void VisionTower::encode(const __nv_bfloat16* patches, int grid_w, int grid_h, _
     vk::merge(x, grid_w, grid_h, h, m, merge, stream);
     float* up          = f32(std::size_t(cells) * merged);
     __nv_bfloat16* mid = bf16(std::size_t(cells) * merged);
-    gemm(merge, cells, fetch(projector_up_, workspace, stream), up, stream);
+    gemm(merge, cells, fetch(projector_up_, workspace, stream), up, workspace, stream);
     vk::gelu_erf(up, projector_up_bias_, cells, merged, mid, stream);
     float* projected = f32(std::size_t(cells) * big);
-    gemm(mid, cells, fetch(projector_out_, workspace, stream), projected, stream);
+    gemm(mid, cells, fetch(projector_out_, workspace, stream), projected, workspace, stream);
     vk::span(projected, projector_out_bias_, image_newline_, rows, columns, big, out, stream);
 }
 

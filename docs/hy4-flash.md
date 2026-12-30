@@ -609,8 +609,13 @@ python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_gguf --components t
 ./build/apps/ninfer-serve models/hy4.1-flash.ninfer --vision
 ```
 
-The checkpoint's `config.json` needs its `vision_config`. The tower's matrices are BF16, its norms,
-biases and position grid FP32.
+The checkpoint's `config.json` must include `vision_config`. The converter stores the matrices
+in BF16 and the norms, biases and position grid in FP32. With `hy4_flash_gguf`, add
+`--source orbitquant=FOLDER` to replace selected matrices with
+[calibrated STQ tiles](https://iamwavecut.github.io/ninfer-all/docs/weight-conversion.html).
+Use the artifact names, for example `vision/layers/0/attention/qkv` for the combined projection.
+STQ products use rotated INT8 inputs. The tower can mix bit widths across blocks. Both resident
+and streamed execution use the stored products.
 
 - **Size:** an image's sides are rounded to multiples of 32 pixels between 4,096 and 4,194,304 pixels
   (Lanczos), with one side at most 200 times the other. It takes `(height / 32) * (width / 32 + 1)`
@@ -618,7 +623,7 @@ biases and position grid FP32.
 - **Tower:** 27 pre-LayerNorm blocks (width 1152, 16 heads) over 16 x 16 patches with a learned
   128 x 128 position grid, resampled bilinearly to the image's own grid; a projector merges 2 x 2
   patches into one position, and a learned row ends each row of them.
-- **Placement:** with the experts in host memory or files the tower's matrices (853 MiB) stay in pinned
+- **Placement:** with the experts in host memory or files the tower's matrices (853 MiB in BF16) stay in pinned
   host memory, and an encode passes the blocks' through two slots on the first device while the block
   before computes (`--vision-residency overlay`, the default there); with the experts on the GPU they
   are resident (`resident`). Both give the same rows bit for bit. The encode's scratch is the prompt
