@@ -27,6 +27,31 @@ Ink mix(Ink a, Ink b, int amount) {
     return result;
 }
 
+// Compare sRGB colours after linearization, including the offset in the contrast ratio.
+double brightness(Ink color) {
+    auto channel = [](unsigned byte) {
+        const double s = (byte & 255) / 255.0;
+        return s <= .04045 ? s / 12.92 : std::pow((s + .055) / 1.055, 2.4);
+    };
+    return .05 + .2126 * channel(color >> 16) + .7152 * channel(color >> 8) +
+           .0722 * channel(color);
+}
+
+double contrast(Ink a, Ink b) {
+    const auto x = brightness(a), y = brightness(b);
+    return std::max(x, y) / std::min(x, y);
+}
+
+Ink readable(Ink ink, Ink toward, std::initializer_list<Ink> surfaces, double minimum) {
+    for (int step = 0; step < 100; step += 2) {
+        const auto color = mix(ink, toward, step);
+        if (std::all_of(surfaces.begin(), surfaces.end(),
+                        [&](Ink surface) { return contrast(color, surface) >= minimum; }))
+            return color;
+    }
+    return toward;
+}
+
 struct Selection {
     Uint32 event;
     int kind;
@@ -45,7 +70,7 @@ void SDLCALL selected(void* data, const char* const* files, int) {
 }
 } // namespace
 
-void Palette::apply(bool d, Appearance a) {
+void Palette::apply(bool d, const Appearance& a, bool neutral) {
     back   = d ? 0x14171c : 0xf5f6f8;
     side   = d ? 0x191e25 : 0xeef2f7;
     panel  = d ? 0x22272e : 0xffffff;
@@ -54,26 +79,53 @@ void Palette::apply(bool d, Appearance a) {
     text   = d ? 0xf0f3f8 : 0x192331;
     muted  = d ? 0xb7bfca : 0x526170;
     edge   = d ? 0x11151c : 0xd9e0e9;
-    if (a.contrast) {
-        panel = back = side = well = d ? 0 : 0xffffff;
-        muted = edge = text = d ? 0xffffff : 0;
+    if (a.colors) {
+        const auto& c = *a.colors;
+        back = panel = side = well = c.background;
+        muted = edge = text = c.foreground;
+        button              = c.button;
+        buttonText          = c.buttonText;
+        accent              = c.highlight;
+        onAccent            = c.highlightText;
+        link                = c.link;
+    } else {
+        if (a.contrast) {
+            panel = back = side = well = d ? 0 : 0xffffff;
+            muted = edge = text = d ? 0xffffff : 0;
+        }
+        button     = raised;
+        buttonText = text;
+        const Ink base =
+            neutral && !a.contrast ? (d ? 0xb9c3cf : 0x455362) : a.accent.value_or(text);
+        // Keep the OS colour unless a filled control disappears against its surface.
+        accent   = readable(base, text, {back, panel, well, side}, a.contrast ? 4.5 : 3.0);
+        onAccent = contrast(accent, 0xffffff) >= 4.5 ? 0xffffff : 0;
+        link     = a.contrast ? accent : mix(base, text, d ? 47 : 38);
     }
-    accent = a.accent ? a.accent : 0x3584e4;
-    const auto luma =
-        ((accent >> 16) * 299 + ((accent >> 8) & 255) * 587 + (accent & 255) * 114) / 1000;
-    onAccent = luma > 150 ? 0x101419 : 0xffffff;
-    tint     = mix(panel, accent, d ? 17 : 10);
-    edited   = mix(panel, accent, d ? 6 : 4);
-    link     = mix(accent, text, d ? 47 : 38);
-    selection = mix(panel, link, d ? 50 : 39);
-    green    = d ? 0x52dca4 : 0x077454;
-    warning  = d ? 0xffba57 : 0x994504;
+    if (a.contrast) {
+        // The highlight pair is for selected controls. Secondary actions and other
+        // text use the user's button and window pairs, even on a non-grey desktop.
+        raised = mix(panel, text, 12);
+        if (!a.colors) button = raised;
+        offTrack = text;
+        offThumb = panel;
+    } else {
+        offTrack = d ? 0x454e5a : 0xdce2e9;
+        offThumb = d ? 0xffffff : 0x556171;
+    }
+    tint                = mix(panel, accent, d ? 17 : 10);
+    edited              = mix(panel, accent, d ? 6 : 4);
+    const auto surfaces = {back, side, panel, well, raised, tint, edited};
+    link                = readable(link, text, surfaces, 4.5);
+    selection           = readable(mix(panel, link, d ? 50 : 39), panel, {text}, 4.5);
+    green   = a.contrast ? text : readable(d ? 0x52dca4 : 0x077454, text, surfaces, 4.5);
+    warning = a.contrast ? text : readable(d ? 0xffba57 : 0x994504, text, surfaces, 4.5);
 }
 
 App::App(SDL_Window* win, fs::path folder, const string& languageOverride, DesktopBuild build)
     : window(win), directoryLock(folder), state(std::move(folder)),
-      launcher(state.root, std::move(build)), system(appearance(win)), formats(regionalFormats()),
-      locale(preferred_language()) {
+      launcher(state.root, std::move(build)), system(appearance.read(true)),
+      formats(regionalFormats()), locale(preferred_language()) {
     deviceProbe = std::async(std::launch::async, detectDevices);
     fileEvent   = SDL_RegisterEvents(1);
     if (!languageOverride.empty()) state.language = languageOverride;
@@ -122,6 +174,14 @@ int languageIndex(const string& code) {
     return it == langs.end() ? 1 : int(it - langs.begin());
 }
 
+bool App::refreshAppearance(bool force) {
+    auto updated = appearance.read(force);
+    if (system == updated) return false;
+    system = updated;
+    theme();
+    return true;
+}
+
 void App::theme() {
     const int previous = language;
     language           = languageIndex(interfaceLanguage());
@@ -129,9 +189,7 @@ void App::theme() {
         referenceOriginal = false;
         layoutReference();
     }
-    auto style = system;
-    if (state.neutral && !style.contrast) style.accent = dark() ? 0xb9c3cf : 0x455362;
-    p.apply(dark(), style);
+    p.apply(dark(), system, state.neutral);
     title_theme(window, dark());
     dirty = true;
 }
@@ -340,7 +398,7 @@ void App::chosen(int kind, const string& value) {
 }
 
 void App::hit(float x, float pos, float width, float height, Action action, string id,
-              TextField* selectable) {
+              TextField* selectable, std::optional<Ink> focusInk) {
     if (inBody) {
         auto end = std::min(pos + height, scene.bottom);
         pos      = std::max(pos, scene.top);
@@ -348,7 +406,8 @@ void App::hit(float x, float pos, float width, float height, Action action, stri
         if (height <= 0) return;
     }
     if (int(targets.size()) == focus)
-        scene.box(x + 6, pos + height - 3, std::min(28.f, width - 12), 2, p.link, 1);
+        scene.box(x + 6, pos + height - 3, std::min(28.f, width - 12), 2, focusInk.value_or(p.link),
+                  1);
     targets.push_back({x, pos, width, height, std::move(action), std::move(id), selectable});
 }
 
@@ -366,7 +425,9 @@ int App::hoverTarget() const {
 
 void App::raised(float x, float y, float width, float height, Ink color, float radius) {
     // Only floating surfaces cast a shadow. Inline controls use a change of fill.
-    if (!system.contrast && height > 60)
+    if (system.contrast && height > 60)
+        scene.box(x - 1, y - 1, width + 2, height + 2, p.edge, radius + 1);
+    else if (height > 60)
         scene.shadow(x, y, width, height, radius, 22, 7, dark() ? .32f : .14f);
     scene.box(x, y, width, height, color, radius);
 }
@@ -375,39 +436,38 @@ void App::button(float x, float pos, float width, string label, Action action, b
                  bool flat, float height) {
     const bool over = hover(x, pos, width, height);
     const bool down = over && pressed == int(targets.size());
-    auto fill       = primary ? p.accent : flat ? p.tint : p.raised;
-    if (!flat || primary || over)
-        scene.box(x, pos, width, height,
-                  mix(fill, primary ? p.onAccent : p.text,
-                      down   ? 12
-                      : over ? 5
-                             : 0),
-                  6);
-    auto ink    = primary ? p.onAccent : flat ? p.link : p.text;
+    auto fill       = primary ? p.accent : flat ? p.tint : p.button;
+    auto ink        = primary ? p.onAccent : flat ? p.link : p.buttonText;
+    if (!flat || primary || over) {
+        // A hover colour must not wash out the label. Leave forced colour pairs intact.
+        if (!system.contrast && over && !flat)
+            fill = mix(fill, brightness(ink) > brightness(fill) ? 0 : 0xffffff, down ? 12 : 5);
+        scene.box(x, pos, width, height, fill, 6);
+    }
     auto offset = std::max(8.f, (width - textWidth(label, 13, true)) / 2);
     scene.text(x + offset, pos + (height - 16) / 2 + down, width - offset - 5, label, ink, 13,
                true);
-    hit(x, pos, width, height, std::move(action), label);
+    hit(x, pos, width, height, std::move(action), label, nullptr, ink);
 }
 
 void App::glyphButton(float x, float y, float width, const char* glyph, string label,
                       Action callback, bool primary, bool flat) {
     const bool down = hover(x, y, width, 34) && pressed == int(targets.size());
     button(x, y, width, "", std::move(callback), primary, flat);
-    auto color   = primary ? p.onAccent : flat ? p.link : p.text;
+    auto color   = primary ? p.onAccent : flat ? p.link : p.buttonText;
     float offset = std::max(8.f, (width - 23 - textWidth(label, 13, true)) / 2);
     scene.icon(x + offset, y + 9 + down, glyph, color, 15);
     scene.text(x + offset + 23, y + 9 + down, width - offset - 27, label, color, 13, true);
 }
 
 void App::segment(float x, float y, float width, string label, Action click, bool selected) {
-    const bool accent = inBody && page == 0 && expert;
+    const bool accent = system.contrast || (inBody && page == 0 && expert);
     if (selected || hover(x, y, width, 30))
         scene.box(x, y, width, 30, selected ? (accent ? p.accent : p.raised) : p.tint, 5);
     float offset = std::max(4.f, (width - textWidth(label, 13, true)) / 2);
     scene.text(x + offset, y + 7, width - offset - 2, label,
                selected ? (accent ? p.onAccent : p.link) : p.muted, 13, true);
-    hit(x, y, width, 30, std::move(click));
+    hit(x, y, width, 30, std::move(click), {}, nullptr, selected && accent ? p.onAccent : p.link);
 }
 
 void App::toggle(float x, float pos, bool on, Action action, string option) {
@@ -423,10 +483,9 @@ void App::toggle(float x, float pos, bool on, Action action, string option) {
         progress   = on ? 1 - ease : ease;
         animating  = true;
     }
-    scene.box(x, pos, 42, size, mix(dark() ? 0x454e5a : 0xdce2e9, p.accent, int(100 * progress)),
-              size / 2);
+    scene.box(x, pos, 42, size, mix(p.offTrack, p.accent, int(100 * progress)), size / 2);
     scene.box(x + (42 - size) * progress + pad, pos + pad, size - 2 * pad, size - 2 * pad,
-              mix(dark() ? 0xffffff : 0x556171, p.onAccent, int(100 * progress)), size / 2);
+              mix(p.offThumb, p.onAccent, int(100 * progress)), size / 2);
     auto change = [this, x, pos, action] {
         toggleTime = SDL_GetTicks();
         toggleX    = x;
@@ -1133,8 +1192,7 @@ void App::event(const SDL_Event& e) {
     else if (e.type == SDL_EVENT_LOCALE_CHANGED)
         refreshLocale();
     else if (e.type == SDL_EVENT_SYSTEM_THEME_CHANGED) {
-        system = appearance(window);
-        theme();
+        refreshAppearance(true);
     } else if (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
         float factor = SDL_GetWindowPixelDensity(window) / SDL_GetWindowDisplayScale(window);
         mx           = (e.type == SDL_EVENT_MOUSE_MOTION ? e.motion.x : e.button.x) * factor;

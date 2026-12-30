@@ -37,6 +37,10 @@ unsigned cocoa_accent(void) {
     }
 }
 
+bool cocoa_contrast(void) {
+    return NSWorkspace.sharedWorkspace.accessibilityDisplayShouldIncreaseContrast;
+}
+
 bool cocoa_motion(void) {
     return !NSWorkspace.sharedWorkspace.accessibilityDisplayShouldReduceMotion;
 }

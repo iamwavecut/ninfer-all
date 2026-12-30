@@ -133,8 +133,8 @@ struct Dialog {
         for (int i = 0; i < int(buttons.size()); ++i) {
             auto& b        = buttons[i];
             bool highlight = focus == i;
-            Ink fill       = highlight ? p.accent : over == i ? p.tint : p.raised;
-            Ink ink        = highlight ? p.onAccent : over == i ? p.link : p.text;
+            Ink fill       = highlight ? p.accent : over == i ? p.tint : p.button;
+            Ink ink        = highlight ? p.onAccent : over == i ? p.link : p.buttonText;
             float press    = (over == i && down == i) ? 1 : 0;
             s.box(b.x, b.y + press, b.w, b.h - press, fill, 7);
             float y = b.y + 10 + press;
@@ -146,11 +146,12 @@ struct Dialog {
         }
     }
 
-    int run(SDL_Window* child, const string& body) {
+    int run(SDL_Window* child, const string& body, const std::function<bool()>& refresh) {
         Display display(child, false);
         bool dirty      = true;
         const int count = int(buttons.size());
         for (;;) {
+            if (refresh()) dirty = true;
             if (dirty) {
                 Scene s;
                 draw(s);
@@ -228,7 +229,8 @@ struct Dialog {
 
 std::optional<int> linuxDialog(SDL_Window* window, const Palette& p, bool jp, Uint32 fileEvent,
                                const string& title, const string& message, const Strings& buttons,
-                               const string& caution, const string& body) {
+                               const string& caution, const string& body,
+                               const std::function<bool()>& refresh) {
     try {
         Dialog dialog(window, p, jp, fileEvent, message, buttons, caution);
         std::unique_ptr<SDL_Window, decltype(&SDL_DestroyWindow)> child(
@@ -241,7 +243,7 @@ std::optional<int> linuxDialog(SDL_Window* window, const Palette& p, bool jp, Ui
                 SDL_SetWindowParent(child.get(), window);
                 SDL_SetWindowModal(child.get(), true);
             }
-            if (SDL_ShowWindow(child.get())) return dialog.run(child.get(), body);
+            if (SDL_ShowWindow(child.get())) return dialog.run(child.get(), body, refresh);
         }
     } catch (const std::exception& e) {
         SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "%s", e.what());
@@ -260,7 +262,7 @@ int App::prompt(const string& title, const string& message, const Strings& butto
     pressed      = -1;
 #ifdef __linux__
     if (auto choice = linuxDialog(window, p, interfaceLanguage() == "ja", fileEvent, title, message,
-                                  buttons, caution, body))
+                                  buttons, caution, body, [this] { return refreshAppearance(); }))
         return *choice;
 #endif
     if (buttons.size() == 1) {
@@ -284,11 +286,13 @@ int App::prompt(const string& title, const string& message, const Strings& butto
 void showStartupError(SDL_Window* window, StartupError::Code code, const fs::path& home,
                       string language, string theme) {
     // A competing instance must never write the directory it failed to acquire.
+    [[maybe_unused]] bool neutral = false;
     if (code == StartupError::Locked) {
         try {
             State settings(home);
             if (language.empty()) language = settings.language;
             if (theme.empty()) theme = settings.theme;
+            neutral = settings.neutral;
         } catch (const StartupError&) {}
     }
     if (language.empty() || language == "system") language = preferred_language();
@@ -311,10 +315,19 @@ void showStartupError(SDL_Window* window, StartupError::Code code, const fs::pat
     if (!home.empty())
         body += "\n" + utf8(code == StartupError::Settings ? home / "settings.json" : home);
 #ifdef __linux__
-    auto system = appearance(window);
+    AppearanceSource appearance;
+    std::optional<Appearance> last;
     Palette p;
-    p.apply(theme.empty() || theme == "system" ? system.dark : theme == "dark", system);
-    if (linuxDialog(window, p, language == "ja", 0, "NInfer-all", body, {t("Закрыть")}, {}, body))
+    auto refresh = [&] {
+        auto updated = appearance.read();
+        if (last == updated) return false;
+        last = updated;
+        p.apply(theme.empty() || theme == "system" ? updated.dark : theme == "dark", updated,
+                neutral);
+        return true;
+    };
+    if (linuxDialog(window, p, language == "ja", 0, "NInfer-all", body, {t("Закрыть")}, {}, body,
+                    refresh))
         return;
 #endif
     SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "NInfer-all", body.c_str(), nullptr);

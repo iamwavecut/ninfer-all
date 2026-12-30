@@ -459,6 +459,17 @@ the numeric locale. It uses a percent sign after the digits for an unknown
 locale. Restart the launcher after changing the session environment.
 
 Use **Restore system appearance** to follow the system theme and accent again.
+The launcher updates the window and open confirmations when the system
+appearance changes. It keeps your draft and the running server. On Linux,
+the desktop settings portal supplies the theme, accent, contrast and motion
+preferences. The available settings depend on your desktop. Without a system
+accent, the launcher uses a neutral colour. The launcher adjusts low-contrast
+colours so that you can read the labels.
+
+Windows contrast themes use the system colours for text, buttons and
+selections. While a contrast theme is active, it takes precedence over
+your appearance preferences. When you turn it off, your preferences apply
+again.
 Press Escape to close a menu or return from Settings to the previous view.
 
 The launcher includes the Chinese and Japanese characters in its translations
