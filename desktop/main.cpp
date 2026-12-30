@@ -331,6 +331,9 @@ int run(int argc, char** argv) {
         if (gpu) resize();
         app.nav(1);
         shot("changes");
+        app.openReference("port");
+        shot("port-reference");
+        app.openSheet(App::Sheet::None);
         app.nav(4);
         shot("diagnostics");
         app.diagnosticsTab(App::Tab::Routes);

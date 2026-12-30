@@ -518,6 +518,52 @@ void App::prompt(string title, string value, string label, Action apply, Strings
     dirty = true;
 }
 
+// Keep the default, range and each source together when a translation needs a second line.
+// Resolve these on display because the model or an external configuration can change while open.
+App::ReferenceFacts App::referenceFacts() {
+    const auto& key    = referenceKey;
+    const auto& option = catalog.options.at(key);
+    const auto& draft  = draftLaunch();
+    const auto base    = modelInfo().baseline(option, draft.values);
+    const bool numeric = option.numeric() != Option::Numeric::Text;
+    ReferenceFacts facts;
+    auto append = [](Strings& rows, const string& part, float width = 684) {
+        if (part.empty()) return;
+        if (!rows.empty()) {
+            auto combined = rows.back() + "   ·   " + part;
+            if (textWidth(combined, 13, true) <= width) {
+                rows.back() = std::move(combined);
+                return;
+            }
+        }
+        rows.push_back(part);
+    };
+    facts.defaults.push_back("--" + key);
+    if (referenceOriginal) append(facts.defaults, "English");
+    append(facts.defaults, t("По умолчанию") + "   " + optionText(option, base, formats));
+    if (numeric) append(facts.defaults, optionLimits(option, formats));
+
+    // Only show typed scalars and known choices. Never echo paths, free text or credentials.
+    auto source = [&](string label, const string& value) {
+        if (!secret(key) && (option.choiceTitles.contains(value) ||
+                             (numeric && value.size() <= 32 && draft.validNumber(option, value))))
+            label += "   " + optionText(option, value, formats);
+        append(facts.sources, label, 660);
+    };
+    if (previewFailed)
+        append(facts.sources, t("Проверьте файл настроек"), 660);
+    else if (preview.inherited.contains(key))
+        source(t("Из файла настроек"), preview.inherited.at(key));
+    else if (preview.sources.contains(key))
+        source(t("Из файла настроек"), get(draft.values, key));
+    if (auto entry = state.draft.values.find(key); entry != state.draft.values.end()) {
+        const auto pinned = !secret(key) && !previewFailed && preview.baselineKnown &&
+                            option.equivalent(entry->second, get(preview.inherited, key, base));
+        source(t(pinned ? "Закреплено" : "Задано в профиле"), entry->second);
+    }
+    return facts;
+}
+
 void App::layoutReference() {
     const auto& option = catalog.options.at(referenceKey);
     referenceHint      = wrapText(option.hint.at(language), 684, 15, false);
@@ -596,8 +642,10 @@ void App::panel() {
     // Reduce only whitespace: 4 units outside, 5 in the header/footer and
     // 11 in the body (three separators and five gaps). Smaller viewports scroll.
     float full = prefs ? 535 + (tray ? 65 : 0) : 570;
+    ReferenceFacts facts;
     if (reference) {
-        float body = 56 + 22 * referenceHint.size();
+        facts      = referenceFacts();
+        float body = 36 + facts.height() + 22 * referenceHint.size();
         for (const auto& mode : referenceModes) body += mode.height();
         for (const auto& line : referenceLines) body += line.empty() ? 12 : 21;
         full = std::min(570.f, body);
@@ -641,23 +689,24 @@ void App::panel() {
                 y += 22;
             }
             y += 14;
-            if (visible(20)) {
-                const auto& option = catalog.options.at(referenceKey);
-                string header      = "--" + referenceKey + "   ·   ";
-                if (referenceOriginal)
-                    header += "English";
-                else {
-                    header +=
-                        t("По умолчанию") + "   " +
-                        optionText(option, modelInfo().baseline(option, draftSettings()), formats);
-                    if (option.numeric() != Option::Numeric::Text) {
-                        auto limits = optionLimits(option, formats);
-                        if (!limits.empty()) header += "   ·   " + limits;
+            for (const auto& fact : facts.defaults) {
+                if (visible(20)) scene.text(left, y, right - left, fact, p.link, 13, true);
+                y += 20;
+            }
+            if (!facts.sources.empty()) {
+                const float block = 10 + 20 * facts.sources.size();
+                if (visible(block + 4)) {
+                    scene.box(left, y + 2, right - left, block, p.edited, 6);
+                    scene.box(left, y + 6, 3, block - 8, previewFailed ? p.warning : p.accent, 2);
+                    float line = y + 7;
+                    for (const auto& source : facts.sources) {
+                        scene.text(left + 12, line, right - left - 24, source, p.text, 13, true);
+                        line += 20;
                     }
                 }
-                scene.text(left, y, right - left, header, p.link, 13, true);
+                y += block + 4;
             }
-            y += 26;
+            y += 6;
             for (const auto& mode : referenceModes) {
                 if (visible(mode.height())) {
                     scene.text(left, y + 6, 212, mode.title, p.text, 14, true);
