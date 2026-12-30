@@ -823,7 +823,10 @@ void App::about() {
     const string tag = release.is_object() ? release.value("tag_name", "") : "";
     const bool newer = newerRelease(version, tag);
     auto versionRow  = [&](const char* glyph, string title, string hint, string value, Ink color) {
-        float width   = std::min(span * .46f, textWidth(value, 14, true));
+        // Size the selection from the estimated advance, but let each
+        // renderer align the shaped version within the full value column.
+        const float column = span * .46f;
+        const float width  = std::min(column, textWidth(value, 14, true));
         const float x = right - 20 - width;
         scene.icon(left + 20, y + 18, glyph, p.link);
         scene.text(left + 50, y + 17, 176, t(title), p.text, 14, true);
@@ -831,7 +834,7 @@ void App::about() {
         if (!value.empty()) {
             if (value == selectedVersion || hover(x - 6, y + 5, width + 14, 42))
                 scene.box(x - 6, y + 10, width + 12, 31, p.tint, 5);
-            scene.endText(x, right - 20, y + 17, value, p.text, 14, true);
+            scene.endText(right - 20 - column, right - 20, y + 17, value, p.text, 14, true);
             hit(
                 x - 6, y + 5, width + 14, 42, [this, value] { selectedVersion = value; },
                 "version");
@@ -839,7 +842,7 @@ void App::about() {
         y += 52;
     };
     scene.box(left, y, span, 156, p.panel, 9);
-    versionRow(CUI_ICON_MONITOR, "Лаунчер", "", DESKTOP_VERSION, p.muted);
+    versionRow(CUI_ICON_MONITOR, "Лаунчер", "", launcher.build.version, p.muted);
     scene.box(left + 18, y, span - 36, 1, p.back);
     string build = server.sample.version.empty() ? version : server.sample.version;
     if (build.starts_with("ninfer-serve ")) build.erase(0, 13);

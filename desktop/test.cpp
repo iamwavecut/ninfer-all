@@ -2055,16 +2055,16 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         "Cannot draw scenario");
             };
             shot("running");
-            // Compare an address with a free-standing reference. Measuring the
-            // CPUI clip with CUI advances used to cut off its final port digit.
-            {
+            // Compare the actual right-aligned slot with a free-standing label.
+            // CPUI and CUI can give the same digits different advances.
+            auto checkDigits = [&](const string& name, const string& value, float width, float size,
+                                   bool bold) {
                 Scene probe;
                 probe.box(0, 0, 1280, 864, 0xffffff);
-                string address = "127.0.0.1:64343";
-                probe.text(20, 20, 400, address, 0, 13);
-                probe.endText(20, 420, 60, address, 0, 13);
-                auto file = shots + "/monitor-address.png";
-                require(display.present(probe, 1, file), "Address sample capture");
+                probe.text(20, 20, 400, value, 0, size, bold);
+                probe.endText(420 - width, 420, 60, value, 0, size, bold);
+                auto file = shots + "/" + name + ".png";
+                require(display.present(probe, 1, file), "Digit sample capture");
                 std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> image(
                     SDL_LoadPNG(file.c_str()), SDL_DestroySurface);
                 require(image != nullptr, SDL_GetError());
@@ -2074,7 +2074,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         for (int y = top; y < top + 25; ++y) {
                             Uint8 r, g, b, a;
                             require(SDL_ReadSurfacePixel(image.get(), x, y, &r, &g, &b, &a),
-                                    "Address pixels");
+                                    "Digit pixels");
                             if (r < 160) {
                                 first = std::min(first, x);
                                 last  = std::max(last, x);
@@ -2082,10 +2082,11 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         }
                     return std::pair{last - first, last};
                 };
-                auto [width, end] = bounds(60);
-                require(end >= 417 && end < 420 && std::abs(width - bounds(20).first) <= 1,
-                        "Clipped port digit");
-            }
+                auto [inkWidth, end] = bounds(60);
+                require(end >= 417 && end < 420 && std::abs(inkWidth - bounds(20).first) <= 1,
+                        "Clipped digit in " + name);
+            };
+            checkDigits("monitor-address", "127.0.0.1:64343", 400, 13, false);
             // Full-width glyphs occupy one em, with optical tracking from CUI.
             for (bool bold : {false, true})
                 for (auto glyph : {"中", "文", "日", "本", "語"})
@@ -2444,6 +2445,19 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             require(app.page == 2 && app.catalogTab == 2 && app.query == "qwen38-27b",
                     "Lost catalog filter");
             app.nav(7);
+            {
+                const auto saved          = app.server.sample.version;
+                const string label        = "2026-12-30.10";
+                app.server.sample.version = "ninfer-serve " + label;
+                app.render(1020, 660);
+                const auto& items = app.scene.items;
+                auto row          = std::find_if(items.begin(), items.end(), [&](const Item& item) {
+                    return item.text && item.alignEnd && item.text == label;
+                });
+                require(row != items.end(), "Missing server version");
+                checkDigits("about-version", label, row->w, row->size, row->bold);
+                app.server.sample.version = saved;
+            }
             shot("about-running");
             click("license", true);
             require(app.sheet == App::Sheet::None, "Drag outside activated a link");
@@ -2451,7 +2465,9 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             require(app.sheet == App::Sheet::License && app.max_scroll > 0, "Missing license");
             key(SDLK_ESCAPE);
             click("version");
-            require(app.selectedVersion == DESKTOP_VERSION, "Version selection");
+            require(app.selectedVersion == "2026-12-30.9", "Version selection");
+            send(SDLK_C, SDL_KMOD_CTRL);
+            copied("2026-12-30.9");
             app.nav(6);
             app.render(1280, 864);
             auto originalFormats = app.formats;
