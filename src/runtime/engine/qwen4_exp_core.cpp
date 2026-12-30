@@ -2102,23 +2102,8 @@ struct Qwen4ExpCore::Impl {
                 continue;
             }
             const auto fork = departure(peer.prompt_tokens, peer.media, r);
-            const auto at = store.departure_point(fork, std::max(r.prefilled, peer.prefilled),
-                                                   std::min(r.anchor_at, peer.anchor_at),
-                                                   kMinStoredTokens, stable_chunk, r.media, {});
-            if (at < kMinStoredTokens || at >= r.anchor_at || at >= peer.anchor_at ||
-                at <= std::max(r.prefilled, peer.prefilled)) { continue; }
-            const auto nearby = [at](const Request& q) {
-                return std::ranges::any_of(q.shared_at, [at](std::uint32_t cut) {
-                    return cut != at && std::max(cut, at) - std::min(cut, at) <
-                                            MessageCheckpoint::kSeparation;
-                });
-            };
-            if (nearby(r) || nearby(peer)) { continue; }
-            for (auto* q : {&r, &peer}) {
-                auto& cuts = q->shared_at;
-                const auto where = std::lower_bound(cuts.begin(), cuts.end(), at);
-                if (where == cuts.end() || *where != at) { cuts.insert(where, at); }
-            }
+            store.plan_peer(r, peer, fork, kMinStoredTokens, stable_chunk,
+                            [](std::uint32_t, std::uint32_t) { return true; });
         }
     }
 

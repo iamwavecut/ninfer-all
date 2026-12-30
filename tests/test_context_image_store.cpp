@@ -173,6 +173,24 @@ void check_departures() {
     check(Store::common_prefix(a, {}, a, {}, false) == 3080 &&
               Store::common_prefix(a, {}, a, {}, true) == 3081,
           "only a branched read can resume at the entire prompt");
+    struct Peer {
+        std::uint32_t prefilled = 0, anchor_at = 3081;
+        std::vector<std::uint32_t> shared_at{};
+        std::vector<ContextMediaMark> media{};
+    };
+    for (bool reverse : {false, true}) {
+        Peer first, second;
+        (reverse ? first : second).shared_at = {1500};
+        auto pays = [](auto at, auto from) { return at - from >= 1024; };
+        Store::plan_peer(first, second, 1500, 1024, 2048, pays);
+        check(first.shared_at != second.shared_at, "a fixed grid must skip a partial first step");
+        Store::plan_peer(first, second, 1500, 1024, 0, pays);
+        Store::plan_peer(second, first, 1500, 1024, 0, pays);
+        Store::plan_peer(first, second, 2200, 1024, 0, pays);
+        check(first.shared_at == std::vector<std::uint32_t>{1500} &&
+                  first.shared_at == second.shared_at,
+              "share a first-step fork once and price the next cut from that fork");
+    }
     check(Store::departure_point(2049, 0, 3081, 128, 0, x, {}) == 2049 &&
               Store::departure_point(2049, 0, 3081, 128, 512, x, {}) == 2048 &&
               Store::departure_point(1060, 0, 3081, 128, 0, x, {}) == 1025 &&

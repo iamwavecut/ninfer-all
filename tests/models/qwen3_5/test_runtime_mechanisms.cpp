@@ -612,6 +612,11 @@ void test_prefix_identity() {
     expect(q36::detail::prefix_matches(original, ledger, resident, original.token_ids.size()),
            "identical multimodal prefix identity");
 
+    auto changed_adapter = original;
+    changed_adapter.lora_key[0] = 1;
+    expect(!resident.common_frontier(changed_adapter, ledger.size()),
+           "a sibling with different adapter scales must not wait for this prefill");
+
     q36::PreparedPromptData changed_media = identity_prompt(2);
     expect(resident.common_frontier(changed_media, ledger.size()) == 1 &&
                resident.common_frontier(original, 2) == 1 &&

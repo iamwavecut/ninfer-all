@@ -265,9 +265,11 @@ requests before either has read past the point where it can save their common st
 - On Qwen4 and Flash-Next, `--host-cache-sharing` (on by default) lets the server save the state
   where the prompts first differ if they share at least 128 tokens. With
   [stable prefill](#stable-prefill), it rounds that position down to a full chunk first.
-- The other families that store whole sequence images use the last prompt chunk boundary that
-  both requests can share. It must be at least 1,024 tokens into the prompt and the estimated
-  cost of copying the image must be less than the cost of reading that prefix again.
+- The other families that store sequence images can stop at the first difference when the
+  experts stay on the GPU. With host or disk experts they use a prompt step that both requests
+  can share. The cut must be at least 1,024 tokens into the prompt. The estimated cost of copying
+  the image must be less than the cost of reading the tokens after the last common checkpoint.
+  A new cut can change rounding, as it can for an edit.
 
 For example, suppose the first 10,387 tokens match and both requests start at zero with
 2,048-token chunks. If no other checkpoint intervenes, Qwen4 can save the state at token 10,387.

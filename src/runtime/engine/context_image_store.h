@@ -556,6 +556,34 @@ public:
         return at;
     }
 
+    // A peer may already have the desired cut. Add it only to the missing
+    // side, and price the extra work above any common checkpoint.
+    template <class Request, class Pays>
+    static void plan_peer(Request& r, Request& peer, std::uint32_t matched,
+                          std::uint32_t minimum, std::uint32_t grid, Pays pays) {
+        auto from = std::max(r.prefilled, peer.prefilled);
+        for (const auto cut : r.shared_at) {
+            if (cut > matched) { break; }
+            if (cut > from && std::binary_search(peer.shared_at.begin(), peer.shared_at.end(), cut)) {
+                from = cut;
+            }
+        }
+        const auto at = departure_point(matched, from, std::min(r.anchor_at, peer.anchor_at),
+                                        minimum, grid, r.media, {});
+        if (!at || !pays(at, from)) { return; }
+        for (const auto* q : {&r, &peer}) {
+            for (const auto cut : q->shared_at) {
+                if (cut != at && std::max(cut, at) - std::min(cut, at) <
+                                     MessageCheckpoint::kSeparation) { return; }
+            }
+        }
+        for (auto* q : {&r, &peer}) {
+            auto& cuts = q->shared_at;
+            const auto where = std::lower_bound(cuts.begin(), cuts.end(), at);
+            if (where == cuts.end() || *where != at) { cuts.insert(where, at); }
+        }
+    }
+
     // A prompt call can span many chunks, and a tail executor may omit rows unless
     // it knows its next checkpoint in advance. Choose existing chunk ends before the
     // first call. For offloaded experts stay on whole steps to avoid extra transfers.

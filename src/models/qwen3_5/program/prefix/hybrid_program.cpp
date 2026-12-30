@@ -554,7 +554,7 @@ std::uint32_t ProgramImpl::hybrid_prefetch_room() const noexcept {
 
 bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::uint32_t reuse,
                                        std::uint32_t destination) {
-    if (hybrid_coalesce_wait_seconds_ <= 0.0 || !prompt.vision_items.empty()) { return false; }
+    if (hybrid_coalesce_wait_seconds_ <= 0.0 || prompt.token_ids.size() < 2) { return false; }
     const auto n = static_cast<std::uint32_t>(prompt.token_ids.size());
 
     struct Wait {
@@ -572,16 +572,16 @@ bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::ui
             continue;
         }
         const RequestControl::Prefill& prefill = *request.prefill;
-        // Vision placeholders are equal tokens for different media, so token equality proves
-        // nothing there.
-        if (!prefill.prompt.vision_items.empty()) { continue; }
-        // The waiting request keeps at least one prompt token to prefill.
+        // A prefill lane installs the entire prompt identity before the first
+        // chunk. Token equality alone cannot identify media or adapter scales.
+        const auto& identity = active_sequence(lane).prefix_identity;
+        if (identity.lora_key() != prompt.lora_key) { continue; }
         const std::size_t limit = std::min<std::size_t>(n - 1U, prefill.prompt.token_ids.size());
-        const auto shared       = static_cast<std::uint32_t>(
+        const auto matched = static_cast<std::uint32_t>(
             std::mismatch(prompt.token_ids.begin(), prompt.token_ids.begin() + limit,
-                          prefill.prompt.token_ids.begin())
-                .first -
-            prompt.token_ids.begin());
+                          prefill.prompt.token_ids.begin()).first - prompt.token_ids.begin());
+        if (matched <= reuse) { continue; }
+        const auto shared = identity.common_frontier(prompt, matched);
         if (shared <= reuse) { continue; }
         const auto consider = [&](const Wait& wait) {
             if (!best || wait.target > best->target) { best = wait; }
