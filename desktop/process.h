@@ -3,7 +3,9 @@
 #include "../apps/calibrate/submission.h"
 #include <SDL3/SDL.h>
 #include <future>
+#include <algorithm>
 #include <atomic>
+#include <mutex>
 
 namespace desktop {
 fs::path calibrationTool(const fs::path& dir);
@@ -101,6 +103,37 @@ struct Job {
     // Keep resume data until the UI accepts the worker's result.
     std::vector<fs::path> archives;
     void acceptArchives();
+
+    // Network bytes count the complete bundle. A local pass has its own
+    // denominator and must never credit the same download twice.
+    struct Progress {
+        enum Phase { Transfer, Verify, Copy, Assemble } phase;
+
+        uint64_t done, size;
+
+        double fraction() const { return size ? std::min(1., double(done) / size) : 0.; }
+    };
+
+    Progress progress() const;
+    void verify(const fs::path& file, const string& digest);
+    void copy(const fs::path& source, const fs::path& dest, uint64_t size);
+    using Part = std::pair<fs::path, uint64_t>;
+    void assemble(const std::vector<Part>& inputs, const fs::path& dest);
+
+    struct Step {
+        Step(Job& job, Progress::Phase phase, uint64_t size);
+        Step(const Step&)            = delete;
+        Step& operator=(const Step&) = delete;
+        ~Step();
+        bool advance(size_t count);
+
+    private:
+        Job& job;
+    };
+
+private:
+    mutable std::mutex guard;
+    std::optional<Progress> local;
 };
 
 void file_io(unsigned operation, const fs::path& input, const string& target);

@@ -431,8 +431,16 @@ For a model with components, it keeps each download until the full set
 passes verification. These files use disk space. To discard them, close
 the launcher and remove only the unwanted `.part` files.
 
-The progress bar includes saved bytes when the source accepts a request for
-the remaining data. If the source rejects the range, the launcher requests
+During a download, the progress bar shows the total for the set of files.
+It includes saved bytes when the source accepts a request for the remaining
+data. **Checking SHA-256**, **Copying** and **Joining volumes** each show
+separate progress for the current file or archive. The cancel button
+names the current step. Cancelling any step stops the entire operation.
+A cancelled check keeps the downloaded file. The next attempt checks
+it again from the start. If the file system cannot create a hard link, the
+launcher needs space for a second copy of the archive.
+
+If the source rejects the range, the launcher requests
 the full file. It checks the size and SHA-256 before installation. If the
 checksum fails, it removes the damaged download. A prepared update has
 separate temporary files. If you discard that update, you may need to download

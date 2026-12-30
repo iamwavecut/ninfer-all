@@ -133,7 +133,7 @@ Json prepare(const DesktopBuild& build, const string& version, const Package& fi
     fetch(archive, file);
     const auto output = stage / "app";
     file_io(7, file, utf8(output));
-    file_io(1, output / program(build.target), receipt.at("executable"));
+    job.verify(output / program(build.target), receipt.at("executable"));
     return receipt;
 }
 } // namespace

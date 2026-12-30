@@ -2591,6 +2591,114 @@
     "正在安装服务器",
     "サーバーのインストール中"
   ],
+  "Скачивание": [
+    "Downloading",
+    "Download",
+    "Descarga",
+    "Téléchargement",
+    "Download",
+    "正在下载",
+    "ダウンロード中"
+  ],
+  "Проверка SHA-256": [
+    "Checking SHA-256",
+    "SHA-256-Prüfung",
+    "Verificación SHA-256",
+    "Vérification SHA-256",
+    "Verificação SHA-256",
+    "正在验证 SHA-256",
+    "SHA-256 を確認中"
+  ],
+  "Копирование": [
+    "Copying",
+    "Kopieren",
+    "Copia",
+    "Copie",
+    "Cópia",
+    "正在复制",
+    "コピー中"
+  ],
+  "Сборка архива": [
+    "Joining volumes",
+    "Archiv erstellen",
+    "Unión de partes",
+    "Assemblage des parties",
+    "Junção das partes",
+    "正在合并分卷",
+    "分割ファイルを結合中"
+  ],
+  "Отмена операции…": [
+    "Cancelling…",
+    "Abbruch läuft…",
+    "Cancelando…",
+    "Annulation…",
+    "Cancelando…",
+    "正在取消…",
+    "キャンセル中…"
+  ],
+  "Завершение загрузки": [
+    "Finishing download",
+    "Download abschließen",
+    "Finalizando la descarga",
+    "Fin du téléchargement",
+    "Concluindo o download",
+    "正在完成下载",
+    "ダウンロードを完了中"
+  ],
+  "Отменить проверку": [
+    "Cancel check",
+    "Prüfung abbrechen",
+    "Cancelar verificación",
+    "Annuler la vérification",
+    "Cancelar verificação",
+    "取消验证",
+    "確認をキャンセル"
+  ],
+  "Отменить копирование": [
+    "Cancel copy",
+    "Kopieren abbrechen",
+    "Cancelar copia",
+    "Annuler la copie",
+    "Cancelar cópia",
+    "取消复制",
+    "コピーをキャンセル"
+  ],
+  "Отменить сборку": [
+    "Cancel assembly",
+    "Erstellen abbrechen",
+    "Cancelar unión",
+    "Annuler l’assemblage",
+    "Cancelar junção",
+    "取消合并",
+    "結合をキャンセル"
+  ],
+  "При отмене скачанные файлы сохранятся. При следующей попытке проверка начнётся заново.": [
+    "If you cancel, downloaded files stay on disk. The next attempt checks them again from the start.",
+    "Beim Abbruch bleiben heruntergeladene Dateien erhalten. Beim nächsten Versuch beginnt die Prüfung von vorn.",
+    "Si cancelas, se conservarán los archivos descargados. La próxima vez se verificarán desde el principio.",
+    "En cas d’annulation, les fichiers téléchargés sont conservés. La vérification reprendra depuis le début au prochain essai.",
+    "Se você cancelar, os arquivos baixados serão mantidos. Na próxima tentativa, a verificação recomeçará do início.",
+    "取消后已下载的文件会保留。下次尝试时会从头开始验证。",
+    "キャンセルしてもダウンロード済みのファイルは残ります。次回は最初から確認します。"
+  ],
+  "При отмене исходный файл сохранится. Неполная копия будет удалена.": [
+    "If you cancel, the original file stays on disk. The launcher removes the incomplete copy.",
+    "Beim Abbruch bleibt die Originaldatei erhalten. Die unvollständige Kopie wird gelöscht.",
+    "Si cancelas, se conservará el archivo original y se eliminará la copia incompleta.",
+    "En cas d’annulation, le fichier d’origine est conservé et la copie incomplète est supprimée.",
+    "Se você cancelar, o arquivo original será mantido e a cópia incompleta será excluída.",
+    "取消后会保留原始文件并删除不完整的副本。",
+    "キャンセルすると元のファイルは残り、不完全なコピーは削除されます。"
+  ],
+  "При отмене скачанные части сохранятся. При следующей попытке архив будет собран заново.": [
+    "If you cancel, the downloaded parts stay on disk. The next attempt joins them again.",
+    "Beim Abbruch bleiben die heruntergeladenen Teile erhalten. Beim nächsten Versuch wird das Archiv neu erstellt.",
+    "Si cancelas, se conservarán las partes descargadas. El próximo intento las volverá a unir.",
+    "En cas d’annulation, les parties téléchargées sont conservées. Elles seront à nouveau assemblées au prochain essai.",
+    "Se você cancelar, as partes baixadas serão mantidas. Na próxima tentativa, serão reunidas novamente.",
+    "取消后已下载的分卷会保留。下次尝试时会重新合并。",
+    "キャンセルしてもダウンロード済みの分割ファイルは残ります。次回は最初から結合します。"
+  ],
   "Проверка файлов": [
     "Checking files",
     "Dateien werden geprüft",

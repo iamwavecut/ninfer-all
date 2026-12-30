@@ -354,7 +354,7 @@ bool Replacement::recover(State& state) try {
     throw UpdateError(UpdateError::Record, {});
 }
 
-void verify_package(const fs::path& dir, PackageSource source) {
+void verify_package(const fs::path& dir, PackageSource source, Job* job) {
     auto check = [source](bool ok, const char* reason) {
         if (!ok)
             throw TransferError(source == PackageSource::Download ? TransferError::PackageContents
@@ -376,7 +376,10 @@ void verify_package(const fs::path& dir, PackageSource source) {
         check(line.size() > 66 && line.substr(64, 2) == "  ", "Invalid runtime manifest");
         auto name = path(line.substr(66));
         check(!name.has_root_path() && expected.erase(dir / name) == 1, "Invalid runtime entry");
-        file_io(1, dir / name, line.substr(0, 64));
+        if (job)
+            job->verify(dir / name, line.substr(0, 64));
+        else
+            file_io(1, dir / name, line.substr(0, 64));
     }
     check(in.eof() && expected.empty(), "Unlisted files in package. Choose a separate folder.");
 }

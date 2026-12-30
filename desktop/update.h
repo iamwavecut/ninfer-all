@@ -61,7 +61,9 @@ public:
 
 std::vector<std::pair<string, string>> archiveParts(const string& filename, const Args& hashes);
 enum class PackageSource { Installed, Download };
-void verify_package(const fs::path& folder, PackageSource source = PackageSource::Installed);
+struct Job;
+void verify_package(const fs::path& folder, PackageSource source = PackageSource::Installed,
+                    Job* job = nullptr);
 string releaseTag(const string& version);
 bool newerRelease(const string& version, const string& tag);
 bool in_use(const Profile& profile, const fs::path& file);
