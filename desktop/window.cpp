@@ -568,19 +568,39 @@ void App::dialog() {
     raised(x, pos, width, height, p.panel, 12);
     scene.text(x + 24, pos + 21, width - 48, modal, p.text, 20, true);
     float lineY = pos + 60;
+    bool invalid = false;
     if (!editKey.empty()) {
         const auto& opt = catalog.options.at(editKey);
-        scene.text(x + 24, lineY, width - 48,
-                   t("По умолчанию") + " · " +
-                       (editKey == "device-profile-path"
-                            ? t("Кэш пользователя")
-                            : opt.base + "     " + state.draft.limits(opt)),
-                   p.link, 13, true);
-        scene.text(x + 24, lineY + 23, width - 48,
-                   editKey == "device-profile-path"
-                       ? t("Сервер и утилита калибровки используют один файл.")
-                       : opt.help,
-                   p.muted, 13);
+        static const Args help = {
+            {"device-profile-path", "Сервер и утилита калибровки используют один файл."},
+            {"max-concurrency", "Сколько запросов модель обрабатывает параллельно."},
+            {"max-context", "Общий лимит токенов для запроса и ответа."},
+            {"port", "Порт для подключения клиентов к API."},
+            {"temperature", "При нуле сервер всегда выбирает самый вероятный токен."},
+            {"top-p", "Доля вероятности для отбора самых вероятных токенов."},
+            {"kv-capacity", "Общий запас токенов для всех одновременных запросов."},
+            {"prefill-chunk", "Один шаг равен 128 токенам."},
+            {"expert-dma-share", "Доля работы для видеокарты при загрузке экспертов."}};
+        const auto limits = optionLimits(opt, editFormats);
+        const auto base = editKey == "device-profile-path" ? t("Кэш пользователя")
+                                                           : optionText(opt, opt.base, editFormats);
+        auto detail     = t("По умолчанию") + " · " + base;
+        if (opt.numeric() != Option::Numeric::Text) {
+            invalid =
+                !input.empty() && !state.draft.validNumber(opt, editFormats.argument(opt, input));
+            if (opt.numeric() == Option::Numeric::Real)
+                detail += "     " + t("Пример") + " " +
+                          editFormats.display(opt, editKey.starts_with("rope-") ? "1.5" : "0.75");
+        }
+        const float space     = width - 48;
+        const auto limitWidth = std::min(space * .55f, textWidth(limits, 13, true) + 2);
+        scene.text(x + 24, lineY, space - limitWidth - 12,
+                   fit(detail, space - limitWidth - 12, 13, true), p.link, 13, true);
+        scene.endText(x + width - 24 - limitWidth, x + width - 24, lineY, limits, p.link, 13, true);
+        const auto hint = invalid ? t("Проверьте число и допустимые пределы.")
+                                  : (help.contains(editKey) ? t(help.at(editKey)) : opt.help);
+        scene.text(x + 24, lineY + 23, space, fit(hint, space, 13), invalid ? p.warning : p.muted,
+                   13);
         lineY += 58;
     }
     const bool folder = modal == t("Перенести сервер") || modal == t("Установить сервер") ||
@@ -615,13 +635,19 @@ void App::dialog() {
         auto bw  = (width - 40 - columns * 8) / columns;
         float cy = lineY + 52 + (i / columns) * 39;
         if (cy > pos + height - 100) break;
+        auto label = c, raw = c;
+        if (!editKey.empty()) {
+            const auto& opt = catalog.options.at(editKey);
+            label           = optionText(opt, c, editFormats);
+            raw             = editFormats.display(opt, c, true);
+        }
         button(
-            x + 24 + (i % columns) * (bw + 8), cy, bw, c,
-            [this, c] {
-                input     = c;
+            x + 24 + (i % columns) * (bw + 8), cy, bw, label,
+            [this, raw] {
+                input     = raw;
                 selectAll = true;
             },
-            input == c);
+            input == raw);
         i++;
     }
     if (!editKey.empty())
@@ -637,7 +663,7 @@ void App::dialog() {
         modal.clear();
         SDL_StopTextInput(window);
     });
-    if (!previewPattern.empty() && routeUrl(previewPattern, input).empty()) {
+    if (invalid || (!previewPattern.empty() && routeUrl(previewPattern, input).empty())) {
         scene.text(x + width - 180, pos + height - 47, 150, submitText, p.muted, 13, true);
         hit(x + width - 200, pos + height - 56, 176, 34, [] {});
         return;

@@ -19,11 +19,14 @@ Appearance appearance(SDL_Window* window);
 bool trayHost(SDL_Window* window);
 void title_theme(SDL_Window* window, bool dark);
 
+struct Option;
 struct RegionalFormats {
     std::string numbers, dates, decimal, separator, example;
     std::vector<unsigned> groups;
     bool operator==(const RegionalFormats&) const = default;
     std::string number(uint64_t value) const;
+    std::string display(const Option&, std::string value, bool editing = false) const;
+    std::string argument(const Option&, const std::string& value) const;
 };
 
 RegionalFormats regionalFormats();

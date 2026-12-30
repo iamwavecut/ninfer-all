@@ -1,6 +1,7 @@
 #pragma once
 #include <nlohmann/json.hpp>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <vector>
 #include <string>
@@ -39,6 +40,10 @@ struct Option {
 
     bool binary() const { return kind == "switch" || kind == "on|off" || kind == "off|on"; }
 
+    enum class Numeric { Text, Integer, Real };
+    Numeric numeric() const;
+
+    bool identifier() const { return name == "port" || name == "stats-port" || name == "device"; }
     bool repeat() const;
 };
 
@@ -101,7 +106,8 @@ struct Profile {
     void validateBundle(const Catalog&, const fs::path& dir) const;
     void attach(const Catalog&, const Json&, const fs::path&);
     Args effectiveSettings(const Catalog&) const;
-    string limits(const Option&) const;
+    bool validNumber(const Option&, const string&) const;
+    string limits(const Option&, const std::function<string(uint64_t)>& format = {}) const;
 };
 
 struct State {

@@ -601,6 +601,67 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     }
     Catalog catalog;
     require(!catalog.models.empty() && !catalog.routes.empty(), "Missing catalog");
+    const auto& seed      = catalog.options.at("seed");
+    const auto& frequency = catalog.options.at("frequency-penalty");
+    regional.groups       = {3, 2};
+    regional.decimal      = ".";
+    require(regional.argument(seed, "1,23,45,678") == "12345678" &&
+                regional.argument(seed, "123,45,678") != "12345678",
+            "Grouped paste");
+    regional.separator = " ";
+    regional.groups    = {3};
+    regional.decimal   = ",";
+    require(regional.display(seed, "18446744073709551615") == "18 446 744 073 709 551 615" &&
+                regional.argument(seed, "18 446 744 073 709 551 615") == "18446744073709551615" &&
+                regional.argument(seed, "12 34") != "1234",
+            "Localized seed");
+    require(regional.display(frequency, "-0.0123400e-3") == "-0,0123400e-3" &&
+                regional.argument(frequency, "-0,0123400e-3") == "-0.0123400e-3",
+            "Decimal fidelity");
+    regional.separator = ".";
+    require(regional.argument(frequency, "-1.234,500") == "-1234.500" &&
+                regional.argument(frequency, "1.234") == "1.234" &&
+                regional.argument(seed, "1.234") == "1234",
+            "Decimal or grouping");
+    for (string field : {"host", "api-key", "port", "stats-port", "device", "lora-scaled", "config",
+                         "post-thinking-sampler", "devices", "batch-draft-tokens"}) {
+        const auto& opt = catalog.options.at(field);
+        for (string raw : {"1.234", "12000", "1,25", "0,1,2", "d:/v1.0/model:0.9"})
+            require(regional.display(opt, raw) == raw && regional.argument(opt, raw) == raw,
+                    "Unexpected number conversion for --" + field);
+    }
+    Profile typed;
+    for (auto [key, val] : Args{{"seed", "18446744073709551616"},
+                                {"expert-route-bias", "-0.1"},
+                                {"temperature", "-1"},
+                                {"post-thinking-temperature", "-1"},
+                                {"loop-cd-omega", "nan"},
+                                {"loop-halt-threshold", "0.999999999"},
+                                {"draft-min-joint-p", "1.1"},
+                                {"draft-min-p", "P"},
+                                {"draft-confidence", "C"},
+                                {"expert-dma-share", "2"},
+                                {"mtp-attention-window", "1.3"},
+                                {"gpu-clock-floor", "1.5"},
+                                {"decision-max-cot-share", "-1"},
+                                {"draft-tree", "32"},
+                                {"prefill-chunk", "129"},
+                                {"lookup-draft-tokens", "128"},
+                                {"peer-prefill-span-chunks", "9"},
+                                {"pending-timeout-ms", "0"},
+                                {"max-request-mib", "0"}}) {
+        typed.values = {{key, val}};
+        rejects([&] { typed.argv(catalog); });
+    }
+    typed.values = {{"seed", "18446744073709551615"}, {"top-p", "0.750"},
+                    {"loop-cd-omega", "-1.25"},       {"loop-halt-threshold", "0.99"},
+                    {"expert-dma-share", "auto"},     {"decision-max-cot-share", "off"},
+                    {"mtp-attention-window", "auto"}, {"prefill-tail", "full"}};
+    typed.argv(catalog);
+    typed.export_to(catalog, dir / "numeric.ini");
+    Profile roundTrip;
+    roundTrip.import(catalog, dir / "numeric.ini");
+    require(roundTrip == typed, "INI changed numeric argument syntax");
     Inventory cards{13000,
                     {{12, "NVIDIA GeForce RTX 5090", 120},
                      {1, "Old card", 52},
@@ -1364,6 +1425,49 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 shot("gpu-setup");
                 app.expert = true;
                 app.state.draft.values.erase("device");
+                {
+                    const auto previous   = app.formats;
+                    const auto draft      = app.state.draft;
+                    app.formats.decimal   = ",";
+                    app.formats.separator = " ";
+                    app.formats.groups    = {3};
+                    app.query             = "--max-context";
+                    app.render(1280, 864);
+                    click("max-context");
+                    require(app.menuItems.front() == "8 192", "Preset not localized");
+                    key(SDLK_DOWN);
+                    key(SDLK_DOWN);
+                    key(SDLK_RETURN);
+                    require(app.state.draft.values.at("max-context") == "16384",
+                            "Preset changed CLI");
+                    app.editor("max-context");
+                    app.input = "32 768";
+                    app.render(1280, 864);
+                    key(SDLK_RETURN);
+                    require(app.state.draft.values.at("max-context") == "32768", "Pasted count");
+                    app.query = "--top-p";
+                    app.render(1280, 864);
+                    click("top-p");
+                    app.input = "1,5";
+                    shot("numeric-invalid");
+                    key(SDLK_RETURN);
+                    require(!app.modal.empty() && !app.state.draft.values.contains("top-p"),
+                            "Invalid probability accepted");
+                    app.input   = "0,750";
+                    app.formats = previous;
+                    shot("numeric-edit");
+                    key(SDLK_RETURN);
+                    require(app.modal.empty() && app.state.draft.values.at("top-p") == "0.750",
+                            "Open field reinterpreted after a locale switch");
+                    app.query = "--no-ngram-table";
+                    app.render(1280, 864);
+                    bool present = app.state.draft.values.contains("no-ngram-table");
+                    click("no-ngram-table");
+                    require(app.modal.empty() &&
+                                app.state.draft.values.contains("no-ngram-table") != present,
+                            "One-way flag opened a text field");
+                    app.state.draft = draft;
+                }
                 app.query = "--devices";
                 app.render(1280, 864);
                 click("devices");
