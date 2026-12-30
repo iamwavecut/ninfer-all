@@ -1,11 +1,21 @@
 #pragma once
 #include "display.h"
 #include <ctime>
+#include <optional>
+#ifdef __linux__
+struct DBusConnection;
+#endif
 #include <string>
 
 namespace desktop {
+struct ContrastColors {
+    Ink background, foreground, button, buttonText, highlight, highlightText, link;
+    bool operator==(const ContrastColors&) const = default;
+};
+
 struct Appearance {
-    Ink accent = 0;
+    std::optional<Ink> accent;
+    std::optional<ContrastColors> colors;
     bool dark = false, contrast = false, motion = true;
     bool operator==(const Appearance&) const = default;
 };
@@ -16,7 +26,29 @@ struct LocalAddress {
 };
 std::vector<LocalAddress> addresses(bool ipv6);
 
-Appearance appearance(SDL_Window* window);
+// Own the settings subscription for the lifetime of the window, including its modal loop.
+class AppearanceSource {
+public:
+    AppearanceSource();
+    ~AppearanceSource();
+    AppearanceSource(const AppearanceSource&)            = delete;
+    AppearanceSource& operator=(const AppearanceSource&) = delete;
+    Appearance read(bool refresh = false);
+
+private:
+    Appearance value;
+#ifdef __linux__
+    DBusConnection* bus = nullptr;
+    uint32_t serial     = 0;
+    bool initial        = true;
+    uint64_t nextCheck = 0, retry = 0;
+    std::optional<bool> dark;
+    void disconnect();
+#elif defined(_WIN32)
+    bool changed = true;
+#endif
+};
+
 bool trayHost(SDL_Window* window);
 void title_theme(SDL_Window* window, bool dark);
 

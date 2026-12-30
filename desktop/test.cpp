@@ -7,6 +7,7 @@
 #include <iostream>
 #include <fstream>
 #include <cstdlib>
+#include <cmath>
 #include <set>
 using namespace desktop;
 
@@ -1876,6 +1877,53 @@ void compareProfiles(const fs::path& dir, const Catalog& catalog) {
     p            = saved;
     p.order      = {"vision-cpu", "vision"};
     require(state.changes(catalog).count() == 1, "Lost vision CPU override order");
+}
+
+void checkPalette() {
+    auto luminance = [](Ink rgb) {
+        double sum = .05;
+        for (auto weight : {.0722, .7152, .2126}) {
+            double c = (rgb % 256) / 255.;
+            sum += weight * (c < .04045 ? c / 12.92 : std::pow((c + .055) / 1.055, 2.4));
+            rgb /= 256;
+        }
+        return sum;
+    };
+    auto visible = [&](Ink a, Ink b, double ratio) {
+        auto x = luminance(a), y = luminance(b);
+        return std::max(x, y) >= ratio * std::min(x, y);
+    };
+    Palette p;
+    for (bool dark : {false, true}) {
+        for (bool high : {false, true}) {
+            Appearance source;
+            source.contrast = high;
+            p.apply(dark, source);
+            require(p.accent == p.text, "Missing OS accent invented a colour");
+            for (Ink color : {0, 0xffffff, 0x008f82, 0x48cb97, 0x3584e4, 0xff2288, 0x11ff00,
+                              0x101010, 0x7237ac, 0xffbe44, 0xe7e7e7}) {
+                source.accent = color;
+                p.apply(dark, source);
+                require(visible(p.accent, p.panel, 3) && visible(p.accent, p.onAccent, 4.5) &&
+                            visible(p.button, p.buttonText, 4.5) &&
+                            visible(p.selection, p.text, 4.5),
+                        "Unreadable selection or button");
+                for (auto surface : {p.panel, p.back, p.side, p.raised, p.tint, p.edited, p.well})
+                    require(visible(p.link, surface, 4.5), "Unreadable accent text");
+                if (!high && (color == (dark ? 0xffffff : 0) || color == 0x3584e4))
+                    require(p.accent == color, "Readable system accent changed");
+            }
+        }
+    }
+    Appearance system;
+    system.contrast = true;
+    system.colors =
+        ContrastColors{0x141d2a, 0xffefdc, 0x040608, 0xefffff, 0xf0cd75, 0x161100, 0x98f6ff};
+    p.apply(true, system, true);
+    require(p.panel == 0x141d2a && p.text == 0xffefdc && p.button == 0x040608 &&
+                p.buttonText == 0xefffff && p.accent == 0xf0cd75 && p.onAccent == 0x161100 &&
+                p.link == 0x98f6ff,
+            "The application neutral override replaced forced system colours");
 }
 
 void exercise(const fs::path& dir, const fs::path& self, const string& shots,
@@ -4854,6 +4902,38 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             auto saved                     = app.state.draft;
             auto generation                = app.server.instance();
             auto oldFocus                  = app.focus;
+            {
+                auto original     = app.system;
+                auto mode         = app.state.theme;
+                auto neutral      = app.state.neutral;
+                app.state.theme   = "system";
+                app.state.neutral = false;
+                app.system        = {};
+                app.system.dark   = true;
+                app.system.accent = 0x48cb97;
+                app.system.motion = false;
+                app.theme();
+                app.render(1280, 864);
+                require(app.dark() && app.p.accent == 0x48cb97 && app.focus == oldFocus &&
+                            app.state.draft == saved && app.sheet == App::Sheet::Settings &&
+                            app.server.active() && app.server.instance() == generation,
+                        "Theme change interrupted the settings or active server");
+                app.state.theme   = "light";
+                app.system.accent = 0;
+                app.theme();
+                require(!app.dark() && app.p.accent == 0, "Manual theme overwrote black accent");
+                app.state.neutral = true;
+                app.theme();
+                auto gray         = app.p.accent;
+                app.system.accent = 0x72549a;
+                app.theme();
+                require(!app.dark() && app.p.accent == gray && gray != 0,
+                        "A system change replaced the neutral override");
+                app.system        = original;
+                app.state.theme   = mode;
+                app.state.neutral = neutral;
+                app.theme();
+            }
             app.locale                     = "unsupported";
             app.formats.decimal            = "test";
             app.displayDates["2026-12-31"] = "stale";
@@ -7170,6 +7250,7 @@ int main(int argc, char** argv) {
                                          " " + std::to_string(SDL_GetPerformanceCounter()));
     try {
         require(fs::create_directory(dir), "Cannot create test folder");
+        checkPalette();
         exercise(dir, fs::absolute(argv[0]), shots, archive);
         fs::remove_all(dir);
         SDL_Quit();

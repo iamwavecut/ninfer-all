@@ -396,7 +396,13 @@ void App::row(const Option& o, bool first, bool last) {
 
         bool checked = changed || inherited;
         if (inherited) toggleFlag = [this] { nav(9); };
-        scene.box(x, mid - 10, 20, 20, checked ? p.accent : dark() ? 0x48515d : 0xd7dfe9, 5);
+        scene.box(x, mid - 10, 20, 20,
+                  checked           ? p.accent
+                  : system.contrast ? p.text
+                  : dark()          ? 0x48515d
+                                    : 0xd7dfe9,
+                  5);
+        if (!checked && system.contrast) scene.box(x + 2, mid - 8, 16, 16, p.panel, 3);
         if (checked) scene.icon(x + 3, mid - 7, CUI_ICON_CHECK, p.onAccent, 15);
         const auto label = k == "no-ngram-table" ? t("Отключить при запуске")
                            : k == "memory-plan"  ? t("Только расчёт")
@@ -441,7 +447,7 @@ void App::row(const Option& o, bool first, bool last) {
                        value == "auto" ? p.onAccent : p.link, 13, true);
             hit(
                 x, fy, autoWidth, 34, [this, k] { state.draft.values[k] = "auto"; },
-                "automatic-" + k);
+                "automatic-" + k, nullptr, value == "auto" ? p.onAccent : p.link);
         }
         if (mixed) {
             // Keep the menu for presets, a second named mode and reset. The
@@ -1310,8 +1316,12 @@ void App::dock() {
         apiX - 4, base + 31, target + 6, 30, [this] { diagnosticsTab(Tab::Clients); },
         "api-addresses");
     if (active) {
-        scene.box(right - 189, base + 16, 189, 36, dark() ? 0x493438 : 0xf9e4e6, 7);
-        auto red = dark() ? 0xff9a9b : 0xaf2833;
+        scene.box(right - 189, base + 16, 189, 36,
+                  system.contrast ? p.button
+                  : dark()        ? 0x493438
+                                  : 0xf9e4e6,
+                  7);
+        auto red = system.contrast ? p.buttonText : dark() ? 0xff9a9b : 0xaf2833;
         scene.box(right - 175, base + 29, 10, 10, red, 2);
         scene.text(right - 155, base + 25, 150, t("Остановить сервер"), red, 13, true);
         hit(right - 189, base + 16, 189, 36, [this] { start(); });
@@ -1480,7 +1490,11 @@ void App::render(float width, float height, const Display* display) {
                 "choose-profile");
         }
         if (page == 0) {
-            scene.box(right - 401, 16, 178, 38, dark() ? 0x292f38 : 0xe1e7ee, 8);
+            scene.box(right - 401, 16, 178, 38,
+                      system.contrast ? p.panel
+                      : dark()        ? 0x292f38
+                                      : 0xe1e7ee,
+                      8);
             segment(
                 right - 398, 20, 91, t("Основные"),
                 [this] {

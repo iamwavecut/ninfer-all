@@ -449,8 +449,8 @@ void App::tick() {
     using namespace std::chrono_literals;
     auto now = SDL_GetTicks();
     if (installPrompt || !inspecting.empty()) inspectDestination();
+    refreshAppearance(now > nextTheme);
     if (now > nextTheme) {
-        auto a    = appearance(window);
         nextTheme = now + 3000;
         refreshTray();
 #ifdef _WIN32
@@ -459,10 +459,6 @@ void App::tick() {
 #else
         if (page == 3 || (page == 2 && catalogTab == 3)) refreshCheckTimes();
 #endif
-        if (a != system) {
-            system = a;
-            theme();
-        }
     }
     if (!notice.empty() && now > noticeEnd) {
         notice.clear();

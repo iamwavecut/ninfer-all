@@ -26,8 +26,8 @@ struct Target {
 struct Palette {
     Ink back, side, panel, well, raised, text, muted, edge, accent, onAccent, tint, link, green,
         warning;
-    Ink edited, selection;
-    void apply(bool dark, Appearance system);
+    Ink edited, selection, button, buttonText, offTrack, offThumb;
+    void apply(bool dark, const Appearance& system, bool neutral = false);
 };
 
 int languageIndex(const string& code);
@@ -91,7 +91,9 @@ struct App {
     const ModelInfo& modelInfo();
     std::vector<ModelIssue> modelIssues;
     string issueText(const ModelIssue&) const;
+    AppearanceSource appearance;
     Appearance system;
+    bool refreshAppearance(bool force = false);
     Palette p;
     SDL_Tray* tray = nullptr;
     bool hasTrayHost = false;
@@ -254,7 +256,7 @@ struct App {
     void button(float x, float y, float width, string label, Action action, bool primary = false,
                 bool flat = false, float height = 34);
     void hit(float x, float y, float width, float height, Action action, string id = {},
-             TextField* selectable = nullptr);
+             TextField* selectable = nullptr, std::optional<Ink> focusInk = {});
     void toggle(float x, float y, bool on, Action action, string option = {});
     // Keep translation keys while the field is open. User text and number syntax stay as entered.
     void prompt(string title, string text, string label, Action apply, Strings items = {},
@@ -345,7 +347,9 @@ struct App {
 
     bool visible(float height) const { return y < bottom && y + height > scene.top; }
 
-    bool dark() const { return state.theme == "system" ? system.dark : state.theme == "dark"; }
+    bool dark() const {
+        return system.colors || state.theme == "system" ? system.dark : state.theme == "dark";
+    }
 
     std::future<fs::path> task;
     Job job;
