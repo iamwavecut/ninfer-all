@@ -376,7 +376,7 @@ void adopt_concurrency(EngineOptions& options, std::uint32_t concurrency) {
     if (cache.enabled && cache.mode == ContextCacheMode::Hybrid &&
         cache.hybrid.fit_device_snapshot_slots) {
         cache.hybrid.device_snapshot_slots = std::min(concurrency, kDefaultCheckpointImages) + 2U;
-        cache.device_state_slots           = cache.hybrid.device_snapshot_slots;
+        cache.device_state_slots = *cache.hybrid.device_snapshot_slots + cache.max_shared_prefixes.value_or(0U);
     }
 }
 
@@ -465,10 +465,6 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         throw std::invalid_argument(
             "direct grafts are held in the context cache, which is disabled");
     }
-    if (cache.enabled && cache.mode == ContextCacheMode::Hybrid && direct_grafts != 0) {
-        // A direct graft lives in a pinned Legacy shared-prefix slot; the hybrid tree has none.
-        throw std::invalid_argument("direct grafts require the legacy context cache");
-    }
     if (cache.enabled && cache.mode == ContextCacheMode::Hybrid) {
         if (cache.device_state_slots || cache.max_private_continuations ||
             cache.max_shared_prefixes || cache.max_long_anchors_per_continuation) {
@@ -527,10 +523,10 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         // The hybrid tree keeps no catalog of owners: every lane holds one active continuation
         // and retained context lives in the Program's prefix index. The Legacy Host pools are
         // replaced by the hybrid slab pool.
-        cache.device_state_slots                = hybrid.device_snapshot_slots;
+        cache.device_state_slots                = *hybrid.device_snapshot_slots + direct_grafts;
         cache.max_cache_markers_per_request     = cache.max_cache_markers_per_request.value_or(4U);
         cache.max_private_continuations         = concurrency;
-        cache.max_shared_prefixes               = 0;
+        cache.max_shared_prefixes               = direct_grafts;
         cache.max_long_anchors_per_continuation = 0;
         cache.host_state_slots                  = 0;
         cache.host_kv_capacity_bytes            = 0;
@@ -562,7 +558,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         cache.host_state_slots                  = 0;
         cache.host_kv_capacity_bytes            = 0;
         cache.max_private_continuations         = concurrency;
-        cache.max_shared_prefixes               = 0;
+        cache.max_shared_prefixes               = direct_grafts;
         cache.max_long_anchors_per_continuation = 0;
         cache.max_cache_markers_per_request     = cache.max_cache_markers_per_request.value_or(4U);
         // Without a catalog no continuation is ever evicted or restored.
@@ -1318,7 +1314,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                     "only default hybrid device snapshot slots yield to the KV capacity");
             }
             cache.device_state_slots           = slots - fitted.yielded_state_slots;
-            cache.hybrid.device_snapshot_slots = cache.device_state_slots;
+            cache.hybrid.device_snapshot_slots = *cache.device_state_slots - cache.max_shared_prefixes.value_or(0U);
             plan_sequences();
         }
     };

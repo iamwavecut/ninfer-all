@@ -187,7 +187,7 @@ struct PreparedPromptData {
     std::string graft_name;
     std::uint32_t graft_frontier = 0;
     // The request's scale for each loaded LoRA adapter (frontend/steering.h), zero past them, and
-    // what the scales add to the prompt's cache identity: zero when every scale is zero.
+    // the cache identity of the active adapter (scales, loop mode or direct graft).
     std::array<float, kMaximumLoraAdapters> lora_scales{};
     std::array<std::uint64_t, 2> lora_key{};
     // A chat request with thinking off on a model whose loop adapter contrasts its last pass: it

@@ -2204,11 +2204,12 @@ int test_direct_graft_context_cache() {
         graft.name            = std::move(name);
         graft.kind            = GraftKind::DirectKV;
         graft.n_slots         = static_cast<std::uint32_t>(ids.size());
+        graft.payload_sha256 = std::string(64, graft.name == "first" ? 'a' : 'b');
         graft.placeholder_ids = std::move(ids);
         return graft;
     };
     const auto first  = make_graft("first", {101, 102, 103, 104, 105, 106});
-    const auto second = make_graft("second", {201, 202, 203, 204, 205, 206});
+    const auto second = make_graft("second", first.placeholder_ids);
     const std::size_t n = first.n_slots;
     ninfer::models::qwen3_5::FrontendOptions options;
     options.max_context = std::numeric_limits<std::uint32_t>::max();
@@ -2242,9 +2243,9 @@ int test_direct_graft_context_cache() {
                           std::equal(plain.token_ids.begin(), plain.token_ids.end(),
                                      grafted.token_ids.begin() + n),
                       "direct graft prompt is not its placeholder ids followed by the plain prompt");
-    failures += check(!std::equal(grafted.token_ids.begin(), grafted.token_ids.begin() + n,
-                                  other.token_ids.begin()),
-                      "two direct grafts share placeholder ids");
+    failures += check(grafted.token_ids == other.token_ids && grafted.lora_key != other.lora_key &&
+                          grafted.lora_key != plain.lora_key,
+                      "matching placeholders hid a different injected state");
     failures += check(grafted.identity.rewrite_checkpoint && plain.identity.rewrite_checkpoint &&
                           grafted.identity.rewrite_checkpoint->frontier ==
                               plain.identity.rewrite_checkpoint->frontier + n,

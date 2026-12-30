@@ -728,6 +728,13 @@ void apply_direct_graft(const PromptGraft& graft, PreparedPromptData& prompt,
     for (std::optional<std::uint32_t>& boundary : cache_boundaries) {
         if (boundary) { boundary = shifted(*boundary); }
     }
+    // A short sequence of placeholder ids can also occur in ordinary text. Tag every block,
+    // including the first one, with the injected state. The same adapter identity protects
+    // tail-only matches and persisted sessions. Direct injection excludes LoRA and LoopCD.
+    prompt.lora_key = {0x47524146544b5601ULL, n_slots};
+    for (const unsigned char byte : graft.payload_sha256) {
+        prompt.lora_key[1] = (prompt.lora_key[1] ^ byte) * 0x100000001b3ULL;
+    }
     prompt.graft_name     = graft.name;
     prompt.graft_frontier = static_cast<std::uint32_t>(n_slots);
 }
@@ -1899,6 +1906,7 @@ BranchedPrompt split_branches(std::vector<PreparedPrompt> prompts) {
     if (data.graft_frontier > prefix) {
         data.graft_name.clear();
         data.graft_frontier = 0;
+        data.lora_key = {};
     }
     // A read drafts nothing: it takes no n-gram index or archive views.
     data.ngram_archive_sources.clear();

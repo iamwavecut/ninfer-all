@@ -35,12 +35,15 @@ Coexistence rules:
   `--use-original-prefix-caching` is given or an option only the catalog serves selects the
   catalog: its capacities (`--device-state-slots`, `--host-state-slots`, `--host-kv-mib`,
   `--max-private-continuations`, `--max-shared-prefixes`, `--max-long-anchors-per-continuation`),
-  anchors and policies, the disk tier, slot files, several `--devices` or a
-  `--graft`. With `--use-alt-prefix-caching` named, several `--devices` keep Hybrid and the other
+  anchors and policies, the disk tier, slot files or several `--devices`. With `--use-alt-prefix-caching` named, several `--devices` keep Hybrid and the other
   options are rejected instead; Hybrid-only
   options are rejected with the catalog. `--host-cache-mib` applies to both modes (in Hybrid mode
   it sizes the Host slab pool). Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2,
   Mistral 5 Nano, Muse Glimmer and Qwen3.8-Flash-Next run context caches of their own, and their Engine reports the Legacy mode.
+- A direct graft reserves a state image and a prefix slot outside the snapshot budget.
+  Its payload digest contributes to the adapter key. On a miss, the request forks the pinned
+  prefix and runs only the suffix. A deeper snapshot of that graft can resume the same request.
+  Cache clear reinstalls the pinned roots. A token graft follows the ordinary prefill path.
 - Hybrid mode reuses the active-execution machinery unchanged: `LogicalKVPageStore`,
   `KVAddressSpaceStore`, execution rows, the active `StateStore` images, prefill/decode/speculative
   paths. It replaces only admission-source selection, retention, capture and pressure. Tree nodes

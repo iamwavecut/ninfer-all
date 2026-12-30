@@ -343,6 +343,8 @@ struct CapturePressureCandidateImpl : ResourceCandidateState {};
 // Hybrid prefix cache admission decision (docs/maintainer/hybrid-prefix-cache-spec.md §6). The
 // base-plan facts the start path needs are copied so the quote outlives the Engine's base plan.
 struct HybridQuoteImpl {
+    // A direct graft is the immutable starting state when there is no deeper cached match.
+    std::optional<std::uint32_t> graft_slot;
     runtime::RequestPlanSummary summary;
     ops::SamplingConfig sampling;
     std::shared_ptr<text::GrammarState> grammar;
@@ -380,6 +382,7 @@ struct HybridPendingTap {
 
 // Per-lane hybrid bookkeeping for the active sequence.
 struct HybridLaneState {
+    std::uint32_t graft_blocks = 0;
     bool active  = false;
     bool publish = false;
     // PreparedTapHints::disposable: the snapshot it resumed from is never superseded.

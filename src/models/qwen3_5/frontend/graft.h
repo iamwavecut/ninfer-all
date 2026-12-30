@@ -74,8 +74,7 @@ struct PromptGraft {
     std::optional<GraftTensors> tensors;      // tensor data (direct_kv / softprompt_kv)
     std::uint32_t n_slots = 0;                // slot count (all kinds)
     // direct_kv / softprompt_kv: the n_slots ids standing in for the injected positions in a
-    // prepared prompt. Derived from payload_sha256, so the cache tells two grafts, and a graft
-    // from no graft, apart by token identity alone.
+    // prepared prompt. The adapter identity also includes the payload digest.
     std::vector<TokenId> placeholder_ids;
     std::string payload_sha256;
 };

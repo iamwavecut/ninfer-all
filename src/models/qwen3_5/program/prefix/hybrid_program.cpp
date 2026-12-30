@@ -128,7 +128,7 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
                                                           state_images->host_layout().image_bytes);
     const std::uint32_t slabs =
         hybrid_host_slabs(host, context_cache.host_cache_budget_bytes.value_or(0U));
-    const std::uint32_t device_slots        = context_cache.device_state_slots.value_or(0U);
+    const std::uint32_t device_slots        = context_cache.hybrid.device_snapshot_slots.value_or(0U);
     const HybridPrefixCacheOptions& options = context_cache.hybrid;
     if ((context_cache.enabled && !device_slots) || !options.max_new_taps || !options.tap_ladder_tokens ||
         !options.tap_min_gap_tokens) {
@@ -279,13 +279,30 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
     quote->destination                 = destination.value;
     quote->destination_epoch           = lane_epochs[destination.value];
 
+    // The pinned root is required even for a request that declines reusable snapshots.
+    // Feeding the placeholder ids to the model would corrupt both the answer and future hits.
+    std::optional<std::uint32_t> graft;
+    if (!prompt.graft_name.empty()) {
+        const auto it = graft_prefix_slots.find(prompt.graft_name);
+        if (it == graft_prefix_slots.end() || it->second.slot_index >= shared_prefix_capacity) {
+            throw std::logic_error("direct graft is not resident");
+        }
+        graft = it->second.slot_index;
+        const auto& slot = shared_prefix_slots[*graft];
+        const auto& source = shared_prefix_states[*graft];
+        if (slot.role != SharedPrefixSlotRole::Pinned || slot.generation != it->second.generation ||
+            !source.kv || !source.frontier || source.frontier != prompt.graft_frontier ||
+            source.frontier >= n || !is_pinned_graft(source)) {
+            throw std::logic_error("invalid direct graft prefix");
+        }
+    }
     pc::PrefixCacheIndex& index = hybrid_->index();
     const bool backend_pool     = backend_kv_pages != nullptr;
     // Every unpinned Device-resident cache entry owns its page bundle exclusively, so evicting
     // one returns exactly one page to each pool. Pages this admission must newly take: the fork
     // entitlement beyond the shared full blocks, plus one per block or tail restored from Host.
     const auto fits = [&](const pc::MatchCandidate* candidate, std::span<const pc::NodeRef> path) {
-        const std::uint32_t frontier = candidate != nullptr ? candidate->frontier : 0U;
+        const std::uint32_t frontier = candidate != nullptr ? candidate->frontier : prompt.graft_frontier;
         const std::uint32_t restored =
             candidate != nullptr ? candidate->host_only_blocks +
                                        (candidate->tail && !candidate->tail_on_device ? 1U : 0U)
@@ -343,7 +360,8 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
         const auto usable_match = [&] {
             pc::MatchResult result = lookup.match(index);
             std::erase_if(result.candidates, [&](const pc::MatchCandidate& candidate) {
-                return (candidate.restore_bytes != 0 && hybrid_restores_paused()) ||
+                return candidate.frontier < prompt.graft_frontier ||
+                       (candidate.restore_bytes != 0 && hybrid_restores_paused()) ||
                        pc::inside_exclusion(candidate.frontier, exclusions) ||
                        !root_snapshot_allowed(prompt.lora_key, candidate.path_blocks);
             });
@@ -404,7 +422,7 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
 
     // Coalescing only defers a quote that could otherwise be admitted now.
     if (plan.allow_prefix_reuse && prompt.identity.reusable && (selected || fits(nullptr, {})) &&
-        hybrid_await_sibling(prompt, selected ? selected->frontier : 0U, destination.value)) {
+        hybrid_await_sibling(prompt, selected ? selected->frontier : prompt.graft_frontier, destination.value)) {
         return blocked();
     }
     if (selected) {
@@ -413,8 +431,11 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
         quote->summary.reusable_prompt_tokens = selected->frontier;
         quote->summary.prefix_reuse_path = reuse_path_for(index.snapshot(selected->snapshot).kind);
     } else if (fits(nullptr, {})) {
-        quote->summary.reusable_prompt_tokens = 0;
-        quote->summary.prefix_reuse_path      = PrefixReusePath::Root;
+        quote->graft_slot = graft;
+        quote->reuse_frontier = prompt.graft_frontier;
+        quote->summary.reusable_prompt_tokens = quote->reuse_frontier;
+        quote->summary.prefix_reuse_path = graft ? PrefixReusePath::SharedStablePrefix
+                                                 : PrefixReusePath::Root;
     } else if (may_wait && hybrid_->transfers_pending()) {
         // Blocks pinned only by their in-flight Host writes become evictable once those land.
         hybrid_->drain();
@@ -787,7 +808,13 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
 
     std::vector<pc::NodeRef> path;
     pc::SnapshotView snapshot;
-    if (reuse != 0) {
+    const bool cached = reuse && !quote.graft_slot;
+    if (quote.graft_slot) {
+        const auto it = graft_prefix_slots.find(prompt.graft_name);
+        if (it == graft_prefix_slots.end() || it->second.slot_index != *quote.graft_slot ||
+            prompt.graft_frontier != reuse) { return false; }
+    }
+    if (cached) {
         if (!index.valid(quote.snapshot)) { return false; }
         snapshot = index.snapshot(quote.snapshot);
         const pc::MatchResult match = PromptLookup(prompt, quote.branches.get()).match(index);
@@ -800,7 +827,7 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
     index.acquire_path(path);
     transaction.path   = std::move(path);
     transaction.staged = true;
-    if (reuse != 0) {
+    if (cached) {
         index.pin_snapshot(quote.snapshot);
         transaction.snapshot_pinned = true;
     }
@@ -815,8 +842,8 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
         }
     }
     if (tail != 0 && snapshot.tail_device_copy == pc::CopyState::Filling) { return false; }
-    const bool tail_restore  = tail != 0 && snapshot.tail_device_copy == pc::CopyState::Absent;
-    const bool image_restore = reuse != 0 && snapshot.device_slot == pc::kNoId;
+    const bool tail_restore  = cached && tail != 0 && snapshot.tail_device_copy == pc::CopyState::Absent;
+    const bool image_restore = cached && snapshot.device_slot == pc::kNoId;
     const bool backend_pool  = backend_kv_pages != nullptr;
     const auto restored = static_cast<std::uint32_t>(host_only.size()) + (tail_restore ? 1U : 0U);
     const std::uint32_t text_need = quote.text_kv_page_entitlement - full + restored;
@@ -902,9 +929,12 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
     const std::uint32_t full    = reuse / kBlock;
     const std::uint32_t tail    = reuse % kBlock;
     const std::span<const pc::NodeRef> path(transaction.path);
+    const SharedPrefixState* graft =
+        quote.graft_slot ? &shared_prefix_states[*quote.graft_slot] : nullptr;
+    const bool cached = reuse != 0 && !graft;
     const pc::SnapshotView snapshot =
-        reuse != 0 ? index.snapshot(quote.snapshot) : pc::SnapshotView{};
-    if (reuse != 0 && tail != 0 && snapshot.tail_device_copy == pc::CopyState::Absent) {
+        cached ? index.snapshot(quote.snapshot) : pc::SnapshotView{};
+    if (cached && tail != 0 && snapshot.tail_device_copy == pc::CopyState::Absent) {
         throw std::logic_error("hybrid admission tail is not on the Device");
     }
 
@@ -935,7 +965,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
         } else if (transaction.state_restored) {
             state_store->activate_copied(state);
         } else {
-            const StateImageHandle image = hybrid_->image(quote.snapshot);
+            const StateImageHandle image = graft ? graft->state : hybrid_->image(quote.snapshot);
             state_images->copy_slot(state_store->physical_slot(image),
                                     state_store->physical_slot(state), compute_streams);
             state_store->activate_copied(state);
@@ -957,12 +987,20 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                 std::vector<LogicalKVPageHandle> shared;
                 shared.reserve(full_pages);
                 for (std::uint32_t page = 0; page < full_pages; ++page) {
+                    if (graft) {
+                        shared.push_back(addresses.logical_page(
+                            backend ? graft->kv->backend.value() : graft->kv->text, page));
+                        continue;
+                    }
                     const HybridBlockPages& block =
                         hybrid_->block(index.node(path[page]).device_id);
                     shared.push_back(backend ? *block.backend : block.text);
                 }
                 std::optional<LogicalKVPageHandle> tail_source;
-                if (tail_columns != 0) {
+                if (tail_columns && graft) {
+                    tail_source = addresses.logical_page(
+                        backend ? graft->kv->backend.value() : graft->kv->text, full_pages);
+                } else if (tail_columns != 0) {
                     const HybridBlockPages& block =
                         full_pages < full ? hybrid_->block(index.node(path[full_pages]).device_id)
                                           : hybrid_->block(snapshot.tail_device);
@@ -1113,7 +1151,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
             // split an exact tap costs. Otherwise the history is re-rendered (for example with
             // reasoning stripped) and the next turn diverges at the opener.
             std::vector<pc::TapHint> hints = prompt.tap_hints.hints;
-            if (reuse != 0 && snapshot.kind == pc::SnapshotKind::Endpoint) {
+            if (cached && snapshot.kind == pc::SnapshotKind::Endpoint) {
                 std::erase_if(hints, [](const pc::TapHint& hint) {
                     return hint.kind == pc::TapHintKind::GenerationOpener;
                 });
@@ -1162,7 +1200,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
         }
         const bool disposable = prompt.tap_hints.disposable;
         const std::uint64_t path_hash =
-            full == 0 ? pc::kRootLookupHash : transaction.hashes[full - 1U];
+            transaction.path.empty() ? pc::kRootLookupHash : transaction.hashes[full - 1U];
         const std::uint64_t trailing = all_vision_key(ranges, prompt_extra_seed(prompt));
 
         RequestControl::Prefill prefill{
@@ -1229,13 +1267,14 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
         lane_state.exclusions.swap(exclusions);
         lane_state.prompt_extras.swap(transaction.extras);
         lane_state.path.swap(transaction.path);
+        lane_state.graft_blocks = graft ? full : 0U;
         lane_state.active                 = true;
         lane_state.publish                = publish;
         lane_state.disposable             = disposable;
         lane_state.path_hash              = path_hash;
         lane_state.trailing_extra         = trailing;
         lane_state.deepest_snapshot       = reuse;
-        lane_state.resume_snapshot        = reuse != 0 ? quote.snapshot : pc::SnapshotRef{};
+        lane_state.resume_snapshot        = cached ? quote.snapshot : pc::SnapshotRef{};
         lane_state.resume_frontier        = reuse;
         lane_state.last_capture           = reuse;
         lane_state.restore_ticket         = transaction.restore_ticket;
@@ -1247,7 +1286,8 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
 
         HybridCacheCounters& counters = hybrid_->counters();
         ++counters.admissions;
-        if (reuse != 0) {
+        if (graft) { counters.reused_tokens += reuse; }
+        if (cached) {
             index.note_hit(quote.snapshot);
             ++counters.snapshot_hits;
             counters.reused_tokens += reuse;
@@ -1295,6 +1335,11 @@ void ProgramImpl::hybrid_publish_blocks(SequenceState& sequence) {
         const pc::NodeRef parent      = lane.path.empty() ? pc::NodeRef{} : lane.path.back();
         const pc::InsertResult result = hybrid_->insert_block(parent, hash, tokens, extra, pages);
         lane.path.push_back(result.node);
+        // Full graft pages remain owned by their startup slot. A device eviction could
+        // never recover them. Hold a single extra pin until the whole index is cleared.
+        if (block < lane.graft_blocks && result.device_attached) {
+            hybrid_->index().pin_node(result.node);
+        }
         lane.path_hash = hash;
     }
     if (!lane.pending.empty()) { hybrid_publish_pending(sequence, false); }

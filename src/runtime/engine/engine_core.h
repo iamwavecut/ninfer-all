@@ -84,7 +84,7 @@ public:
     using AdmissionGrant     = typename Scheduling::AdmissionGrant;
     using ResourceManagement = Manager;
     using ResourceInspection = typename ResourceManagement::Inspection;
-    // Session slots, grafts and the private catalog exist only in the Legacy context cache.
+    // Session slots and the private catalog exist only in the Legacy context cache.
     static constexpr bool kLegacyContextCache =
         std::is_same_v<Manager, ResourceManager<ModelContract>>;
     using Clock              = std::chrono::steady_clock;
@@ -685,11 +685,9 @@ public:
         cleanup_program_locked();
         try {
             instance_.program->clear_disk_tier();
-            if constexpr (kLegacyContextCache) {
-                instance_.inject_pinned_grafts();
-                device_.synchronize();
-                catalog_pinned_grafts();
-            }
+            instance_.inject_pinned_grafts();
+            device_.synchronize();
+            if constexpr (kLegacyContextCache) { catalog_pinned_grafts(); }
         } catch (...) {
             // An Engine without its grafts does not serve what it was configured with.
             fail_all_locked(std::current_exception());
@@ -3624,11 +3622,11 @@ private:
         if (materializing_request != nullptr) {
             force_complete_error(materializing_request, error);
         }
-        if constexpr (kLegacyContextCache) {
+        {
             try {
                 instance_.inject_pinned_grafts();
                 device_.synchronize();
-                catalog_pinned_grafts();
+                if constexpr (kLegacyContextCache) { catalog_pinned_grafts(); }
             } catch (...) {
                 publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
                                    "worker recovery: startup grafts could not be reinstalled - "
