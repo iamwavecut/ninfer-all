@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <mutex>
+#include <thread>
 
 namespace desktop {
 fs::path calibrationTool(const fs::path& dir);
@@ -226,6 +227,7 @@ class Server {
     uint64_t next = 0, generation = 0, probe_generation = 0;
     string pending, contribution;
     bool reviewing = false;
+    std::jthread reportReader;
     void read(bool finished = false);
 public:
     ModelProbe models;
