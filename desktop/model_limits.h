@@ -41,7 +41,7 @@ struct ModelInfo {
     uint64_t native = 0;
     std::set<string> components;
     std::map<string, uint64_t> blocks;
-    uint64_t width = 0, vocab = 0, layers = 0;
+    uint64_t width = 0, vocab = 0, layers = 0, experts = 0;
     bool dmtp = false, wrongDraft = false, latent = false;
     string draftKind;
     bool operator==(const ModelInfo&) const = default;

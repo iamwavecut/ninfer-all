@@ -191,6 +191,9 @@ void App::editor(const string& key) {
         },
         choices, secret(key));
     editKey = key;
+    if (key == "control-vector-layer-range")
+        inputHint = t("Введите два номера через пробел, например 2 8. Диапазон включает оба слоя и "
+                      "действует на все векторы.");
 }
 
 void App::row(const Option& o, bool first, bool last) {
@@ -1138,7 +1141,8 @@ void App::render(float width, float height, const Display* display) {
         int i = index++;
         if (i == 5 || i == 8) continue;
         float pos   = i >= 6 ? h - 106 + (i - 6) * 42 : 72 + i * 41;
-        bool active = page == i || (page == 8 && i == 2) || (page == 9 && i == 0);
+        bool active =
+            page == i || (page == 8 && i == (baseModel.empty() ? 0 : 2)) || (page == 9 && i == 0);
         if (active || (mx >= 10 && mx < side - 10 && my >= pos && my < pos + 38))
             scene.box(10, pos, side - 20, 38, p.tint, 8);
         if (active) scene.box(10, pos + 8, 3, 22, p.accent, 2);

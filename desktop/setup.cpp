@@ -199,9 +199,14 @@ void App::launchModel() {
         }
         y += 40;
     }
+    auto changedOptions = [&] {
+        for (auto key : {"spec", "draft-tokens", "loop-passes", "default-graft",
+                         "lora-init-without-apply", "control-vector-layer-range"})
+            if (get(server.effective.values, key) != get(profile.values, key)) return true;
+        return false;
+    };
     if (server.active() && (server.effective.model != profile.model ||
-                            server.effective.bindings(catalog, dir) != parts ||
-                            get(server.effective.values, "spec") != get(profile.values, "spec"))) {
+                            server.effective.bindings(catalog, dir) != parts || changedOptions())) {
         if (visible(33)) {
             scene.icon(left + 6, y + 9, CUI_ICON_CLOCK, p.warning, 15);
             auto running = catalog.identify(dir, server.effective.model);
@@ -334,7 +339,8 @@ void App::launchModel() {
             string detail     = t(draft  ? "Предлагает токены для проверки основной моделью."
                                   : loop ? "Повторяет часть слоёв модели."
                                          : "Изменяет поведение модели.");
-            if (on && !it->scale.empty()) label += "   × " + it->scale;
+            if (on && kind == "lora")
+                label = "LoRA #" + number(it->index) + "   ·   " + modelTitle(part);
             if (on && draft && spec == "dspine")
                 label += "   ·   " + t("Глубина") + " " + get(profile.values, "draft-tokens", "7");
             if (on && kind == "lora" && get(profile.values, "lora-init-without-apply") == "on")
@@ -353,6 +359,7 @@ void App::launchModel() {
                 auto status = invalid   ? t("Конфликт")
                               : present ? (on ? string{} : t("На диске"))
                                         : amount(part[5]);
+                if (on && kind == "lora" && present && !invalid && !inherited) status.clear();
                 row(draft  ? CUI_ICON_ZAP
                     : loop ? CUI_ICON_REPEAT
                            : CUI_ICON_LAYERS,
@@ -377,6 +384,11 @@ void App::launchModel() {
                 else if (!task.valid()) {
                     auto change = [this, part, on] { choosePart(part, !on); };
                     if (present || on) {
+                        if (on && present && kind == "lora") {
+                            auto edit = [this, file = *it] { componentEditor(file, false); };
+                            button(right - 198, y + 9, 96, "× " + coefficient(*it), edit, false,
+                                   true);
+                        }
                         toggle(right - (present ? 94 : 65), y + 15, on, change);
                         if (on && !present)
                             glyphButton(
@@ -395,30 +407,9 @@ void App::launchModel() {
         if ((managed && part.option == "ngram-table" && !catalog.links(base).required.empty()) ||
             std::find(shown.begin(), shown.end(), part.key) != shown.end())
             continue;
-        if (visible(55)) {
-            auto name = part.option.starts_with("lora")             ? "LoRA"
-                        : part.option == "draft-model"              ? t("Драфтер")
-                        : part.option == "loop-adapter"             ? t("Адаптер Loop")
-                        : part.option == "ngram-table"              ? t("Таблица n-грамм")
-                        : part.option.starts_with("control-vector") ? t("Вектор управления")
-                                                                    : "Graft";
-            row(CUI_ICON_FILE, name + "   ·   " + utf8(path(part.file).filename()),
-                "--" + part.option + (part.scale.empty() ? "" : "   × " + part.scale),
-                preview.sources.contains(part.option)
-                    ? utf8(path(preview.sources.at(part.option)).filename())
-                    : t("Локальный файл"),
-                true, p.link);
-            glyphButton(
-                right - 190, y + 9, 176, CUI_ICON_PENCIL, t("Изменить"),
-                [this, k = part.option] {
-                    if (preview.sources.contains(k))
-                        nav(9);
-                    else
-                        editor(k);
-                },
-                false, true);
-        }
-        y += 56;
+        componentRow(part, std::count_if(parts.begin(), parts.end(), [&](const auto& file) {
+                         return file.family() == part.family();
+                     }));
     }
 }
 

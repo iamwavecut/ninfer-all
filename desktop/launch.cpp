@@ -1,6 +1,7 @@
 #include "model.h"
 #include "serve/serve_options.h"
 #include "product/option_layers.h"
+#include "product/steering_options.h"
 #include <algorithm>
 #include <fstream>
 #include <sstream>
@@ -192,6 +193,19 @@ Strings ServerHelp::unlisted(const Args& values) const {
             keys.push_back(key);
     }
     return keys;
+}
+
+Strings vectorLayers(const string& text) {
+    std::istringstream input(text);
+    string first, last, extra;
+    if (!(input >> first >> last) || (input >> extra)) return {};
+    try {
+        ninfer::product::SteeringFlags flags;
+        const auto value = first + " " + last;
+        ninfer::product::parse_steering_flag(
+            "--control-vector-layer-range", [&] { return value; }, flags);
+    } catch (const std::invalid_argument&) { return {}; }
+    return {first, last};
 }
 
 Profile::Entries Profile::entries(const Catalog& schema) const {

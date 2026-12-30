@@ -97,6 +97,86 @@
     "webui": ["Если включён в сборку", "If included in build", "Wenn mitgeliefert", "Si está incluido", "Si inclus à la compilation", "Se incluída na versão", "构建包含时启用", "ビルドに含む場合"]
   },
   "details": {
+    "lora": [
+      "Выберите совместимый файл GGUF. Коэффициент по умолчанию равен 1. Сервер нумерует LoRA с нуля в порядке загрузки, включая файлы с отдельными коэффициентами. При смене порядка обновите номера в запросах.",
+      "Choose a compatible GGUF file. Its scale is 1. The server assigns IDs from 0 in load order, including files with custom scales. If you change the order, update the IDs in your requests.",
+      "Wählen Sie eine passende GGUF-Datei. Der Faktor ist 1. Der Server vergibt IDs ab 0 in Ladereihenfolge, auch für Dateien mit eigenem Faktor. Passen Sie nach einer Änderung der Reihenfolge die IDs in Anfragen an.",
+      "Elige un archivo GGUF compatible. La escala es 1. El servidor asigna ID desde 0 en orden de carga, incluidos los archivos con escala propia. Si cambias el orden, actualiza los ID de las solicitudes.",
+      "Choisissez un fichier GGUF compatible. Le facteur vaut 1. Le serveur attribue les identifiants à partir de 0 dans l’ordre de chargement, même aux fichiers avec un facteur personnalisé. Si cet ordre change, adaptez les requêtes.",
+      "Escolha um arquivo GGUF compatível. A escala é 1. O servidor atribui IDs a partir de 0 na ordem de carga, incluindo arquivos com escala própria. Se mudar a ordem, atualize os IDs nas solicitações.",
+      "选择兼容的 GGUF 文件。默认系数为 1。服务器按加载顺序从 0 开始分配 ID，包括自定义系数的文件。调整顺序后，请更新请求中的 ID。",
+      "対応する GGUF ファイルを選択します。倍率は 1 です。倍率を指定したファイルも含め、読み込み順に 0 から ID が付きます。順番を変えたらリクエストの ID も更新してください。"
+    ],
+    "lora-scaled": [
+      "Укажите коэффициент для каждого файла. Сервер применяет его при запросах без поля lora, если включено применение при запуске. Для отдельного запроса клиент может передать другой коэффициент по номеру адаптера.",
+      "Set a scale for each file. Requests without the lora field use these scales unless you load adapters without applying them. A client can override a scale for one request by adapter ID.",
+      "Legen Sie pro Datei einen Faktor fest. Anfragen ohne lora verwenden diese Faktoren, außer wenn die Adapter inaktiv starten. Der Client kann den Faktor für eine Anfrage per Adapter-ID ändern.",
+      "Define la escala de cada archivo. Las solicitudes sin lora usan esas escalas salvo que los adaptadores se carguen inactivos. El cliente puede cambiar la escala por ID en una solicitud.",
+      "Réglez le facteur de chaque fichier. Les requêtes sans champ lora utilisent ces facteurs sauf si les adaptateurs démarrent inactifs. Un client peut changer un facteur pour une requête avec l’identifiant de l’adaptateur.",
+      "Defina a escala de cada arquivo. Solicitações sem lora usam essas escalas, exceto quando os adaptadores começam inativos. O cliente pode alterar a escala pelo ID em uma solicitação.",
+      "为每个文件设置系数。未指定 lora 的请求使用这些系数，除非加载时停用适配器。客户端可按适配器 ID 为单次请求指定其他系数。",
+      "ファイルごとに倍率を指定します。起動時に適用を無効にしない限り、lora のないリクエストにはこの倍率を使います。個別のリクエストでは ID ごとに倍率を指定できます。"
+    ],
+    "lora-init-without-apply": [
+      "При запуске сервер загружает все LoRA с нулевым коэффициентом. Значения в профиле сохраняются. Чтобы применить адаптер, передайте его id и scale в массиве lora. Пустой массив отключает все адаптеры для этого запроса.",
+      "The server loads all LoRAs with scale 0. The profile keeps your scales. To apply an adapter, send its id and scale in the lora array. An empty array disables all adapters for that request.",
+      "Der Server lädt alle LoRAs mit Faktor 0. Ihre Faktoren bleiben im Profil. Senden Sie id und scale im Array lora, um einen Adapter zu nutzen. Ein leeres Array deaktiviert alle Adapter für diese Anfrage.",
+      "El servidor carga todos los LoRA con escala 0. El perfil conserva tus escalas. Envía id y scale en la lista lora para aplicar un adaptador. Una lista vacía desactiva todos los adaptadores en esa solicitud.",
+      "Le serveur charge tous les LoRA avec un facteur nul. Le profil conserve vos facteurs. Envoyez id et scale dans le tableau lora pour activer un adaptateur. Un tableau vide désactive tous les adaptateurs pour cette requête.",
+      "O servidor carrega todos os LoRAs com escala 0. O perfil mantém as escalas. Envie id e scale na lista lora para aplicar um adaptador. Uma lista vazia desativa todos os adaptadores nessa solicitação.",
+      "服务器以系数 0 加载所有 LoRA。配置仍保留原系数。在 lora 数组中发送 id 和 scale 即可启用适配器。空数组会为本次请求停用所有适配器。",
+      "すべての LoRA を倍率 0 で読み込みます。プロファイルの倍率は保持されます。適用するには lora 配列で id と scale を送ります。空の配列でそのリクエストの全アダプターを無効にします。"
+    ],
+    "control-vector": [
+      "Выберите файл GGUF с векторами управления llama.cpp. Сервер складывает векторы всех файлов для каждого слоя и применяет их ко всем запросам. Коэффициент равен 1. Общий диапазон слоёв можно сузить.",
+      "Choose a GGUF file with llama.cpp control vectors. The server adds the vectors from all files at each layer for all requests. The scale is 1. You can restrict the layer range for all files.",
+      "Wählen Sie eine GGUF-Datei mit Steuervektoren von llama.cpp. Der Server addiert die Vektoren aller Dateien pro Schicht für alle Anfragen. Der Faktor ist 1. Sie können den Schichtbereich für alle Dateien begrenzen.",
+      "Elige un GGUF con vectores de control de llama.cpp. El servidor suma los vectores de todos los archivos por capa para cada solicitud. La escala es 1. Puedes limitar las capas para todos los archivos.",
+      "Choisissez un fichier GGUF de vecteurs de contrôle llama.cpp. Le serveur additionne les vecteurs de tous les fichiers par couche pour chaque requête. Le facteur vaut 1. Vous pouvez limiter les couches pour tous les fichiers.",
+      "Escolha um GGUF com vetores de controle do llama.cpp. O servidor soma os vetores de todos os arquivos por camada em cada solicitação. A escala é 1. É possível limitar as camadas para todos os arquivos.",
+      "选择含有 llama.cpp 控制向量的 GGUF 文件。服务器在每层累加各文件的向量，对所有请求生效。系数为 1。可以为所有文件限制层范围。",
+      "llama.cpp 制御ベクトルを含む GGUF を選びます。サーバーは層ごとに全ファイルのベクトルを加算し、全リクエストに適用します。倍率は 1 です。対象の層をまとめて制限できます。"
+    ],
+    "control-vector-scaled": [
+      "Сервер умножает векторы каждого файла на его коэффициент перед сложением. Отрицательный коэффициент меняет направление. Ноль убирает вклад файла без удаления из профиля.",
+      "The server multiplies each file’s vectors by its scale before it adds them. A negative scale reverses the direction. Zero removes the effect and keeps the file in the profile.",
+      "Der Server multipliziert die Vektoren jeder Datei vor der Addition mit ihrem Faktor. Ein negativer Faktor kehrt die Richtung um. Bei 0 bleibt die Datei ohne Wirkung im Profil.",
+      "El servidor multiplica los vectores de cada archivo por su escala antes de sumarlos. Una escala negativa invierte la dirección. Con 0, el archivo queda en el perfil sin efecto.",
+      "Le serveur multiplie les vecteurs de chaque fichier par son facteur avant de les additionner. Un facteur négatif inverse le sens. Avec 0, le fichier reste dans le profil sans effet.",
+      "O servidor multiplica os vetores de cada arquivo pela escala antes de somá-los. Uma escala negativa inverte a direção. Com 0, o arquivo fica no perfil sem efeito.",
+      "服务器将各文件的向量乘以对应系数后再相加。负值会反转方向。设为 0 可保留文件但使其不生效。",
+      "ファイルごとの倍率をベクトルに掛けてから加算します。負の倍率で方向が反転します。0 にすると効果がなくなり、ファイルはプロファイルに残ります。"
+    ],
+    "control-vector-layer-range": [
+      "Укажите два номера через пробел. Например, 2 8 включает слои со второго по восьмой для всех файлов. Минимальный номер равен 1. Сервер не запустится, если в этом диапазоне нет векторов. Сброс возвращает все слои из файлов.",
+      "Enter two layer numbers with a space between them. For example, 2 8 includes layers 2 through 8 in all files. The minimum is 1. The server cannot start if the range contains no vectors. Reset to include every layer in the files.",
+      "Geben Sie zwei Nummern mit Leerzeichen ein. 2 8 umfasst Schicht 2 bis 8 in allen Dateien. Die kleinste Nummer ist 1. Ohne Vektoren im Bereich startet der Server nicht. Zurücksetzen wählt alle Schichten der Dateien.",
+      "Separa dos números con un espacio. Por ejemplo, 2 8 incluye las capas 2 a 8 en todos los archivos. El mínimo es 1. El servidor no arranca si no hay vectores en el intervalo. Restablece para incluir todas las capas.",
+      "Entrez deux numéros séparés par un espace. Par exemple, 2 8 inclut les couches 2 à 8 de tous les fichiers. Le minimum est 1. Sans vecteurs dans cet intervalle, le serveur ne démarre pas. Réinitialisez pour inclure toutes les couches.",
+      "Separe dois números com um espaço. Por exemplo, 2 8 inclui as camadas de 2 a 8 em todos os arquivos. O mínimo é 1. O servidor não inicia se não houver vetores no intervalo. Redefina para incluir todas as camadas.",
+      "用空格分隔两个层号。例如 2 8 包含所有文件的第 2 至 8 层。最小值为 1。如果范围内没有向量，服务器无法启动。重置可恢复文件中的所有层。",
+      "層番号を空白で区切ります。例として 2 8 は全ファイルの第 2 層から第 8 層までを含みます。最小値は 1 です。範囲内にベクトルがないと起動できません。リセットすると全層が対象になります。"
+    ],
+    "graft": [
+      "Graft добавляет скрытые сообщения перед запросом. Задайте каждому файлу своё имя и оставьте рядом с ним одноимённый JSON. Клиент выбирает имя в поле graft. При использовании LoRA или векторов подходит только формат prefill_kv.",
+      "A graft adds hidden messages before the request. Give each file a unique name. Keep its matching JSON file beside it. The client selects a name in the graft field. With LoRAs or control vectors, use only prefill_kv grafts.",
+      "Ein Graft stellt der Anfrage verborgene Nachrichten voran. Geben Sie jeder Datei einen eigenen Namen. Lassen Sie die zugehörige JSON-Datei daneben. Der Client wählt den Namen im Feld graft. Mit LoRA oder Steuervektoren ist nur prefill_kv möglich.",
+      "Un Graft añade mensajes ocultos antes de la solicitud. Asigna un nombre único a cada archivo y conserva su JSON al lado. El cliente elige el nombre en graft. Con LoRA o vectores de control usa solo prefill_kv.",
+      "Un Graft place des messages cachés avant la requête. Attribuez un nom unique à chaque fichier et gardez son JSON à côté. Le client choisit le nom dans le champ graft. Avec des LoRA ou des vecteurs de contrôle, utilisez uniquement prefill_kv.",
+      "Um Graft adiciona mensagens ocultas antes da solicitação. Dê a cada arquivo um nome único e mantenha seu JSON ao lado. O cliente seleciona o nome no campo graft. Com LoRAs ou vetores de controle, use apenas prefill_kv.",
+      "Graft 在请求前添加隐藏消息。为每个文件指定唯一名称，并把配套 JSON 放在同一目录。客户端在 graft 字段中选择名称。使用 LoRA 或控制向量时仅支持 prefill_kv。",
+      "Graft はリクエストの先頭に非表示のメッセージを追加します。各ファイルに固有の名前を付け、対応する JSON を同じ場所に置きます。クライアントは graft で名前を指定します。LoRA や制御ベクトルと併用できるのは prefill_kv だけです。"
+    ],
+    "default-graft": [
+      "Выберите имя загруженного Graft. Сервер применит его к запросам без поля graft. В этом поле клиент может выбрать другое имя или передать пустую строку для запроса без Graft. Неизвестное имя по умолчанию помешает запуску.",
+      "Choose a loaded graft by name. The server uses it when the request omits graft. A client can supply a different name or an empty string to skip the graft. An unknown default name prevents startup.",
+      "Wählen Sie den Namen eines geladenen Grafts. Der Server verwendet ihn bei Anfragen ohne graft. Der Client kann einen anderen Namen oder eine leere Zeichenfolge für keinen Graft senden. Ein unbekannter Standardname verhindert den Start.",
+      "Elige el nombre de un Graft cargado. Se usará en solicitudes sin graft. El cliente puede indicar otro nombre o una cadena vacía para no usar ninguno. Un nombre predeterminado desconocido impide el inicio.",
+      "Choisissez le nom d’un Graft chargé. Le serveur l’utilise si la requête omet graft. Le client peut fournir un autre nom ou une chaîne vide pour désactiver le Graft. Un nom par défaut inconnu empêche le démarrage.",
+      "Escolha o nome de um Graft carregado. O servidor o usa quando a solicitação omite graft. O cliente pode enviar outro nome ou uma cadeia vazia para não usar o Graft. Um nome padrão desconhecido impede a inicialização.",
+      "请选择已加载的 Graft 名称。请求未指定 graft 时将使用它。客户端可指定其他名称或传入空字符串以停用 Graft。默认名称不存在会导致启动失败。",
+      "読み込んだ Graft の名前を選びます。graft を省略したリクエストに適用されます。別の名前を指定するか、空文字列を送って無効にできます。既定の名前が存在しないと起動できません。"
+    ],
     "device-profile": [
       "При запуске в режиме auto сервер ограничивает время на замеры. На Blackwell между запросами он проверяет только прямые запуски ядер. Если важна предсказуемая задержка, выберите startup.",
       "In auto mode the server limits the time it spends on startup measurements. On Blackwell it tests only direct kernel launches between requests. Select startup if you need predictable latency.",

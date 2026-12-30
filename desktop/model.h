@@ -90,6 +90,7 @@ struct Catalog {
     Strings license;
     void setModels(Json);
     Json item(const string&) const;
+    string fileOption(const string& key) const;
     string identify(const fs::path& dir, const string& filename) const;
     Json related(const Json&) const;
     bool conflict(const string& first, const string& second) const;
@@ -108,9 +109,16 @@ private:
 };
 
 struct Binding {
-    string option, file, scale, key;
+    string option, file, scale, key, alias;
+    size_t index = 0;
+    string family() const;
+
+    bool adjustable() const { return family() == "lora" || family() == "control-vector"; }
     bool operator==(const Binding&) const = default;
 };
+
+enum class FileEdit { Add, Update, Remove, Up, Down };
+Strings vectorLayers(const string& text);
 
 struct ModelInfo;
 struct Configuration;
@@ -135,6 +143,9 @@ struct Profile {
     int lanes() const;
     void replaceModel(string file);
     std::vector<Binding> bindings(const Catalog&, const fs::path& dir) const;
+    void selectDrafter(const Catalog&, const string& file, const string& mode,
+                       const string& inheritedWidth = {});
+    void changeBinding(const Catalog&, const Binding&, FileEdit);
     void setPart(const Catalog&, const fs::path& dir, const Json& part, bool enable);
     string loopConflict(const Catalog&, const string& owner) const;
     void validateBundle(const Catalog&, const fs::path& dir) const;

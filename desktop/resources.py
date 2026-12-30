@@ -141,7 +141,9 @@ suffix = {
 if options.keys() != values["hints"].keys():
     raise ValueError(f"Check desktop option hints for {sorted(options.keys() ^ values['hints'].keys())}")
 detail_keys = {key for key, option in options.items()
-               if option[0] in {"Calibration", "Graphs and device clocks"}}
+               if option[0] in {"Calibration", "Graphs and device clocks"}
+               or key in {"lora", "lora-scaled", "lora-init-without-apply", "control-vector",
+                          "control-vector-scaled", "control-vector-layer-range", "graft", "default-graft"}}
 if detail_keys != values["details"].keys():
     raise ValueError(f"Check desktop option details for {sorted(detail_keys ^ values['details'].keys())}")
 for keys in (descriptions, literals, suffix):
