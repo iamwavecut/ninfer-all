@@ -1435,6 +1435,11 @@ void App::dock() {
 }
 
 void App::render(float width, float height, const Display* display) {
+    if (w != width || h != height) {
+        // A popup can flip sides and reuse the pressed row for a different item.
+        if (!menuItems.empty()) pressed = -1;
+        dragging = false;
+    }
     w = width;
     h = height;
     // A new override can insert a reset action before the focused control,

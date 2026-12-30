@@ -87,8 +87,8 @@ struct App {
 
     std::vector<ReferenceMode> referenceModes;
     void layoutModes();
-    void deviceMenu(bool measurement,float anchor,size_t offset=0);
-    void deviceGroup(string key,float anchor,string selection={},size_t offset=0);
+    void deviceMenu(bool measurement, float anchor);
+    void deviceGroup(string key, float anchor, string selection = {});
     void gpuSetting(const string& key,float mid);
     const Args& draftSettings();
     const ModelInfo& modelInfo();
@@ -114,12 +114,20 @@ struct App {
     uint64_t toggleTime = 0;
     bool inBody = false, prepareReport = false;
     void scrollTo(float value);
+    enum class MenuAnchor { Left, Right };
+    MenuAnchor menuAnchor = MenuAnchor::Right;
     void menu(float x, float y, float width, Strings labels, std::function<void(int)> callback,
-              Strings tokens = {}, int selected = -1);
+              Strings tokens = {}, int selected = -1, MenuAnchor anchor = MenuAnchor::Right);
     std::function<void(int)> selectItem;
     Strings menuItems, menuTokens;
-    int menuSelected = -1;
-    float menuX = 0, menuY = 0, menuWidth = 0;
+    int menuSelected = -1, menuFocus = -1, menuRows = 0;
+    float menuScroll = 0, menuDestination = 0, menuLimit = 0;
+    void chooseMenu(int index);
+    bool menuSelectionVisible() const;
+    void revealMenu(int index);
+    void menuKey(const SDL_KeyboardEvent& key);
+    string menuSource;
+    float menuX = 0, menuY = 0, menuGap = 0, menuWidth = 0;
     void popup();
     void segment(float x, float y, float width, string label, Action callback, bool selected);
     void raised(float x, float y, float width, float height, Ink color, float radius = 7);
@@ -188,7 +196,10 @@ struct App {
     void dragVersion(float x);
     void openSheet(Sheet next);
     void panel();
+    float trackTop = 0, trackBottom = 0;
     void scrollbar(float edge);
+    void scrollbar(float edge, float first, float last, float position, float limit);
+    void dragScroll();
     void logo(float x, float y, float height);
     bool hover(float x, float pos, float width, float height) const;
     int hoverTarget() const;
@@ -299,7 +310,7 @@ struct App {
     void diagnostic();
     void diagnosticsTab(Tab);
     void addressList(const Args& a);
-    void selectInterface(float anchor, size_t offset=0);
+    void selectInterface(float anchor);
     void sessionLog(const Args& a);
     void monitorView();
     void copyText(const string&);

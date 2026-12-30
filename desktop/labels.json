@@ -3851,15 +3851,6 @@
     "健康状态",
     "稼働状況"
   ],
-  "Ещё интерфейсы…": [
-    "More interfaces…",
-    "Weitere Schnittstellen…",
-    "Más interfaces…",
-    "Autres interfaces…",
-    "Mais interfaces…",
-    "更多接口…",
-    "他のインターフェース…"
-  ],
   "Журнал запросов": [
     "Request log",
     "Anfrageprotokoll",
@@ -4444,15 +4435,6 @@
     "GPU indisponível",
     "GPU 不可用",
     "GPU が利用できません"
-  ],
-  "Ещё видеокарты…": [
-    "More GPUs…",
-    "Weitere GPUs…",
-    "Más GPU…",
-    "Autres GPU…",
-    "Mais GPUs…",
-    "更多显卡…",
-    "その他の GPU…"
   ],
   "Несколько видеокарт": [
     "Multiple GPUs",

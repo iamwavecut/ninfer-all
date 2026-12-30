@@ -240,7 +240,7 @@ void App::refreshLocale() {
     locale = std::move(lang);
     dirty  = true;
     if (state.language == "system") {
-        menuItems.clear();
+        if (!menuItems.empty()) chooseMenu(-1);
         theme();
         newTray();
     }
@@ -513,8 +513,14 @@ void App::toggle(float x, float pos, bool on, Action action, string option) {
 }
 
 void App::scrollTo(float value) {
-    destination = std::clamp(value, 0.f, max_scroll);
-    if (!system.motion) scroll = destination;
+    if (menuItems.empty()) {
+        destination = std::clamp(value, 0.f, max_scroll);
+        if (!system.motion) scroll = destination;
+    } else {
+        menuFocus       = -1;
+        menuDestination = std::clamp(value, 0.f, menuLimit);
+        if (!system.motion) menuScroll = menuDestination;
+    }
     animating = dirty = true;
 }
 
@@ -525,18 +531,25 @@ void App::scrollFrame() {
     if (!animating) return;
     animating = false;
     dirty     = true;
-    if (std::abs(destination - scroll) < .12f || !system.motion)
-        scroll = destination;
+    auto& position  = menuItems.empty() ? scroll : menuScroll;
+    const auto goal = menuItems.empty() ? destination : menuDestination;
+    if (std::abs(goal - position) < .12f || !system.motion)
+        position = goal;
     else {
-        scroll += (destination - scroll) * (1 - std::exp(-delta * 22.f));
+        position += (goal - position) * (1 - std::exp(-delta * 22.f));
         animating = true;
     }
 }
 
 void App::menu(float x, float y, float width, Strings labels, std::function<void(int)> callback,
-               Strings tokens, int selected) {
+               Strings tokens, int selected, MenuAnchor anchor) {
+    destination = scroll;
+    dragging    = false;
+    menuScroll = menuDestination = menuLimit = 0;
+    menuRows                                 = 0;
+    menuFocus                                = -1;
     menuTokens   = std::move(tokens);
-    menuSelected = selected;
+    menuSelected = selected >= 0 && size_t(selected) < labels.size() ? selected : -1;
     if (!menuTokens.empty()) {
         menuTokens.resize(labels.size());
         for (size_t i = 0; i < labels.size(); ++i) {
@@ -548,51 +561,149 @@ void App::menu(float x, float y, float width, Strings labels, std::function<void
     selectItem = std::move(callback);
     focus      = -1;
     menuWidth  = width;
-    // The value column follows the right edge during a live resize.
-    menuX      = menuTokens.empty() ? x : w - x;
+    menuSource.clear();
+    menuAnchor = anchor;
+    menuX      = anchor == MenuAnchor::Right ? w - x : x;
     menuY      = y;
     transition = SDL_GetTicks();
 }
 
+constexpr float menuRow = 36;
+
+void App::chooseMenu(int index) {
+    auto fn     = std::move(selectItem);
+    auto source = std::move(menuSource);
+    menuItems.clear();
+    focus = pressed = -1;
+    dragging        = false;
+    if (index >= 0) fn(index);
+    // A follow-up GPU choice still belongs to the original form control.
+    if (!menuItems.empty()) menuSource = std::move(source);
+}
+
+bool App::menuSelectionVisible() const {
+    return menuSelected >= 0 && menuSelected * menuRow >= menuScroll &&
+           (menuSelected + 1) * menuRow <= menuScroll + menuRows * menuRow;
+}
+
+void App::revealMenu(int index) {
+    auto first = index * menuRow;
+    menuScroll = menuDestination = std::clamp(menuScroll, first - (menuRows - 1) * menuRow, first);
+}
+
+void App::menuKey(const SDL_KeyboardEvent& key) {
+    const int count    = int(menuItems.size());
+    const int pageSize = std::max(1, menuRows - 1);
+    int current        = menuFocus;
+    if (current < 0 && menuSelectionVisible()) current = menuSelected;
+    pressed = -1;
+    if (key.key == SDLK_ESCAPE) return chooseMenu(-1);
+    if (dragging || !menuRows) return;
+    switch (key.key) {
+    case SDLK_RETURN:
+    case SDLK_KP_ENTER:
+    case SDLK_SPACE:
+        // Confirming an untouched default must not turn it into an override.
+        if (!key.repeat && current >= 0) chooseMenu(menuFocus);
+        return;
+    case SDLK_HOME:
+        menuFocus = 0;
+        break;
+    case SDLK_END:
+        menuFocus = count - 1;
+        break;
+    case SDLK_PAGEUP:
+    case SDLK_PAGEDOWN: {
+        int step = key.key == SDLK_PAGEUP ? -pageSize : pageSize;
+        if (current < 0) current = int(menuScroll / menuRow);
+        menuFocus  = std::clamp(current + step, 0, count - 1);
+        menuScroll = std::clamp(menuScroll + step * menuRow, 0.f, menuLimit);
+        break;
+    }
+    case SDLK_TAB:
+    case SDLK_UP:
+    case SDLK_DOWN: {
+        bool back = key.key == SDLK_UP || (key.key == SDLK_TAB && (key.mod & SDL_KMOD_SHIFT));
+        if (current >= 0)
+            menuFocus = (current + (back ? count - 1 : 1)) % count;
+        else
+            menuFocus = back ? int((menuScroll + menuRows * menuRow) / menuRow) - 1
+                             : int(std::ceil(menuScroll / menuRow));
+        break;
+    }
+    default:
+        return;
+    }
+    revealMenu(menuFocus);
+}
+
 void App::popup() {
-    auto items = menuItems;
+    // A toolbar can wrap onto two lines while the menu stays open.
+    if (!menuSource.empty()) {
+        auto source = std::find_if(targets.begin(), targets.end(),
+                                   [this](const Target& t) { return t.id == menuSource; });
+        if (source != targets.end()) menuY = source->y + menuGap;
+    }
     targets.clear();
-    hit(0, 0, w, h, [this] {
-        menuItems.clear();
-        focus = -1;
-    });
-    auto fraction = std::min(1.f, (SDL_GetTicks() - transition) / 130.f);
+    hit(0, 0, w, h, [this] { chooseMenu(-1); });
     const auto width = std::min(menuWidth, w - 30.f);
-    const auto edge  = std::clamp(menuTokens.empty() ? menuX : w - menuX, 15.f, w - width - 15);
-    float pos        = std::clamp(menuY, 12.f, std::max(12.f, h - 24 - items.size() * 36.f));
+    const auto edge =
+        std::clamp(menuAnchor == MenuAnchor::Right ? w - menuX : menuX, 15.f, w - width - 15);
+    const int count = int(menuItems.size());
+    // Keep the source control visible. Leave a margin at the window edge and
+    // show complete rows on the side with more space if the list does not fit.
+    const float anchor = std::clamp(menuY, 12.f, h);
+    const float below = h - anchor - 24, above = anchor - 46 - 24;
+    const int preferred = std::min(12, count);
+    const bool upwards  = below < preferred * menuRow && above > below;
+    const int rows      = std::clamp(int((upwards ? above : below) / menuRow), 1, preferred);
+    menuLimit           = (count - rows) * menuRow;
+    if (rows != menuRows) {
+        const bool opening       = menuRows == 0;
+        const bool keepSelection = menuSelectionVisible();
+        menuRows                 = rows;
+        menuScroll = menuDestination = std::min(menuScroll, menuLimit);
+        if (menuFocus >= 0)
+            revealMenu(menuFocus);
+        else if (keepSelection)
+            revealMenu(menuSelected);
+        else if (opening && menuSelected >= 0)
+            menuScroll = menuDestination =
+                std::clamp((menuSelected - rows / 2) * menuRow, 0.f, menuLimit);
+    }
+    float height        = menuRow * rows;
+    float pos           = upwards ? anchor - 46 - 12 - height : anchor;
+    const auto fraction = std::min(1.f, (SDL_GetTicks() - transition) / 130.f);
     if (system.motion && fraction < 1) {
-        pos -= 7 * (1 - fraction) * (1 - fraction);
+        pos += (upwards ? 7 : -7) * (1 - fraction) * (1 - fraction);
         animating = true;
     }
-    raised(edge, pos, width, 12 + 36 * items.size(), p.panel, 10);
-    int i = 0;
-    for (auto& text : items) {
-        float row = pos + 6 + i * 36;
-        if (focus == i + 1 || hover(edge, row, width, 36))
-            scene.box(edge + 6, row, width - 12, 35, p.tint, 6);
-        const float start = menuTokens.empty() ? 17 : 38;
-        auto room         = width - start - 17;
+    raised(edge, pos, width, 12 + height, p.panel, 10);
+    const float start = menuTokens.empty() && menuSelected < 0 ? 17 : 38;
+    const float end   = edge + width - (menuLimit > 0 ? 18 : 6);
+    const float first = pos + 6;
+    scene.clip(first, first + height);
+    inBody = true;
+    for (int i = int(menuScroll / menuRow); i < count; ++i) {
+        float row = first + i * menuRow - menuScroll;
+        if (row >= first + height) break;
+        if (menuFocus == i || (menuFocus < 0 && !dragging && hover(edge, row, end - edge, menuRow)))
+            scene.box(edge + 6, row, end - edge - 6, menuRow - 1, p.tint, 6);
+        if (menuFocus == i) scene.box(edge + 6, row + 8, 3, 20, p.link, 1.5f);
         if (menuSelected == i) scene.icon(edge + 14, row + 10, CUI_ICON_CHECK, p.link, 15);
+        float room = end - 11 - (edge + start);
         if (!menuTokens.empty() && !menuTokens[i].empty()) {
-            auto right = edge + width - 17;
-            auto size  = textWidth(menuTokens[i], 12) + 2;
-            scene.endText(right - size, right, row + 10, menuTokens[i], p.muted, 12);
+            auto token = fit(menuTokens[i], room * .48f, 12);
+            auto size  = textWidth(token, 12) + 2;
+            scene.endText(end - 11 - size, end - 11, row + 10, token, p.muted, 12);
             room -= size + 18;
         }
-        scene.text(edge + start, row + 9, room, text, p.text, 14);
-        hit(edge + 6, row, width - 12, 36, [this, i] {
-            auto fn = selectItem;
-            menuItems.clear();
-            focus = -1;
-            fn(i);
-        });
-        ++i;
+        scene.text(edge + start, row + 9, room, fit(menuItems[i], room, 14), p.text, 14);
+        hit(edge + 6, row, end - edge - 6, menuRow, [this, i] { chooseMenu(i); });
     }
+    inBody = false;
+    scene.clip();
+    scrollbar(edge + width, first, first + height, menuScroll, menuLimit);
 }
 
 void App::prompt(string title, string value, string label, Action apply, Strings items,
@@ -733,14 +844,30 @@ void App::dragVersion(float x) {
 }
 
 void App::scrollbar(float edge) {
+    if (menuItems.empty()) scrollbar(edge, top, bottom, scroll, max_scroll);
+}
+
+void App::scrollbar(float edge, float first, float last, float position, float limit) {
     thumbX = edge;
-    if (max_scroll <= 0) return;
-    auto track  = bottom - top;
-    thumbHeight = std::max(40.f, track * track / (max_scroll + track));
-    thumbTop    = top + (track - thumbHeight) * scroll / max_scroll;
-    bool over   = dragging || (mx > edge - 18 && mx <= edge);
+    trackTop    = first;
+    trackBottom = last;
+    if (limit <= 0) return;
+    auto track  = last - first;
+    thumbHeight = std::max(40.f, track * track / (limit + track));
+    thumbTop    = first + (track - thumbHeight) * position / limit;
+    bool over   = dragging || hover(edge - 18, first, 18, track);
     scene.box(edge - (over ? 12 : 9), thumbTop, over ? 8 : 4, thumbHeight,
               mix(p.panel, p.muted, over ? 82 : 50), 4);
+}
+
+void App::dragScroll() {
+    float limit  = menuItems.empty() ? max_scroll : menuLimit;
+    float travel = std::max(1.f, trackBottom - trackTop - thumbHeight);
+    auto next    = std::clamp((my - thumbOffset - trackTop) / travel, 0.f, 1.f) * limit;
+    if (menuItems.empty())
+        scroll = destination = next;
+    else
+        menuScroll = menuDestination = next;
 }
 
 void App::panel() {
@@ -1166,7 +1293,12 @@ void App::event(const SDL_Event& e) {
     auto invoke = [this](int i) {
         if (i < 0 || i >= int(targets.size())) return;
         auto fn = targets[i].click;
+        const bool fromPage = menuItems.empty();
         fn();
+        if (fromPage && !menuItems.empty() && i < int(targets.size())) {
+            menuSource = targets[i].id;
+            menuGap    = menuY - targets[i].y;
+        }
         dirty = true;
     };
     dirty = true;
@@ -1218,23 +1350,29 @@ void App::event(const SDL_Event& e) {
             field.drag(mx);
             return;
         }
-        if (dragging && e.type == SDL_EVENT_MOUSE_MOTION) {
-            scroll = destination = std::clamp((my - thumbOffset - top) * max_scroll /
-                                                  std::max(1.f, bottom - top - thumbHeight),
-                                              0.f, max_scroll);
-            return;
-        }
+        if (dragging && e.type == SDL_EVENT_MOUSE_MOTION) return dragScroll();
+        if (e.type == SDL_EVENT_MOUSE_MOTION && (e.motion.xrel || e.motion.yrel)) menuFocus = -1;
         if (e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT) {
             if (field.composing()) {
                 field.cancelComposition(window);
                 pressed = -1;
                 return;
             }
-            if ((modal.empty() || sheet == Sheet::Reference) && menuItems.empty() &&
-                mx >= thumbX - 18 && mx <= thumbX && my >= thumbTop &&
-                my < thumbTop + thumbHeight && max_scroll > 0) {
-                dragging    = true;
-                thumbOffset = my - thumbTop;
+            const bool popupOpen = !menuItems.empty();
+            auto limit           = popupOpen ? menuLimit : max_scroll;
+            auto position        = popupOpen ? menuScroll : scroll;
+            if (popupOpen) menuDestination = menuScroll;
+            if ((modal.empty() || sheet == Sheet::Reference || popupOpen) && limit > 0 &&
+                mx >= thumbX - 18 && mx <= thumbX && my >= trackTop && my < trackBottom) {
+                pressed = focus = menuFocus = -1;
+                if (my >= thumbTop && my < thumbTop + thumbHeight) {
+                    dragging    = true;
+                    thumbOffset = my - thumbTop;
+                    if (!popupOpen) destination = scroll;
+                } else {
+                    auto distance = std::max(1.f, trackBottom - trackTop - 36);
+                    scrollTo(position + (my < thumbTop ? -distance : distance));
+                }
                 return;
             }
             focus = pressed = -1;
@@ -1275,7 +1413,10 @@ void App::event(const SDL_Event& e) {
             field.release();
             return;
         }
-        dragging = false;
+        if (dragging) {
+            dragging = false;
+            return dragScroll();
+        }
         int i    = pressed;
         pressed  = -1;
         if (i >= 0 && i < int(targets.size())) {
@@ -1290,17 +1431,14 @@ void App::event(const SDL_Event& e) {
         pressed  = -1;
     } else if (e.type == SDL_EVENT_MOUSE_WHEEL && (modal.empty() || sheet == Sheet::Reference)) {
         pressed = -1;
-        if (!menuItems.empty()) {
-            menuItems.clear();
-            return;
-        }
+        if (dragging || e.wheel.y == 0 || (!menuItems.empty() && menuLimit <= 0)) return;
         // SDL already supplies the direction chosen in OS settings.
 #ifdef __APPLE__
         float step = 16.f;
 #else
         float step = 43.f;
 #endif
-        scrollTo(destination - e.wheel.y * step);
+        scrollTo((menuItems.empty() ? destination : menuDestination) - e.wheel.y * step);
         focus = -1;
     } else if (e.type == SDL_EVENT_TEXT_EDITING && typing && SDL_TextInputActive(window)) {
         field.compose(e.edit);
@@ -1313,6 +1451,7 @@ void App::event(const SDL_Event& e) {
                sheet != Sheet::Import)
         chosen(0, e.drop.data);
     else if (e.type == SDL_EVENT_KEY_DOWN) {
+        if (!menuItems.empty()) return menuKey(e.key);
         auto key = e.key.key;
         bool mod = e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI);
         if (searching && (key == SDLK_RETURN || key == SDLK_KP_ENTER) && e.key.repeat) return;
@@ -1351,11 +1490,6 @@ void App::event(const SDL_Event& e) {
                 return;
         }
         if (key == SDLK_ESCAPE) {
-            if (!menuItems.empty()) {
-                menuItems.clear();
-                focus = -1;
-                return;
-            }
             if (sheet == Sheet::Reference) {
                 openSheet(Sheet::None);
             } else if (!modal.empty()) {
@@ -1388,10 +1522,8 @@ void App::event(const SDL_Event& e) {
             focus                = backwards ? (focus == first ? last : focus - 1)
                                              : (focus == last ? first : focus + 1);
             invoke(focus);
-        } else if (!targets.empty() &&
-                   (key == SDLK_TAB ||
-                    (!menuItems.empty() && (key == SDLK_UP || key == SDLK_DOWN)))) {
-            if (editing && menuItems.empty()) {
+        } else if (!targets.empty() && key == SDLK_TAB) {
+            if (editing) {
                 // -1 is the active editor. Skip popup backdrops and map the
                 // text target back to -1 when cycling through the buttons.
                 const bool backwards = e.key.mod & SDL_KMOD_SHIFT;
@@ -1417,14 +1549,11 @@ void App::event(const SDL_Event& e) {
                 field.focus(window, focus < 0);
                 return;
             }
-            // The first popup target is its dismissible backdrop.
-            const int first = menuItems.empty() ? 0 : 1;
-            const int end   = int(targets.size());
-            const bool backwards =
-                key == SDLK_UP || (key == SDLK_TAB && (e.key.mod & SDL_KMOD_SHIFT));
-            for (int i = first; i < end; ++i) {
-                focus = backwards ? (focus <= first || focus >= end ? end - 1 : focus - 1)
-                                  : (focus < first || focus + 1 >= end ? first : focus + 1);
+            const int end        = int(targets.size());
+            const bool backwards = e.key.mod & SDL_KMOD_SHIFT;
+            for (int i = 0; i < end; ++i) {
+                focus = backwards ? (focus <= 0 || focus >= end ? end - 1 : focus - 1)
+                                  : (focus < 0 || focus + 1 >= end ? 0 : focus + 1);
                 if (targets[focus].tabStop) break;
             }
         } else if (key == SDLK_RETURN || key == SDLK_KP_ENTER ||
@@ -1438,7 +1567,7 @@ void App::event(const SDL_Event& e) {
         } else if (editing) {
             return;
         } else if (mod && key == SDLK_Z && !e.key.repeat && sheet == Sheet::None &&
-                   menuItems.empty() && (page == 0 || page == 1) && !(e.key.mod & SDL_KMOD_SHIFT)) {
+                   (page == 0 || page == 1) && !(e.key.mod & SDL_KMOD_SHIFT)) {
             state.undoReset();
             focus = -1;
         } else if (mod && key == SDLK_S && sheet == Sheet::None)

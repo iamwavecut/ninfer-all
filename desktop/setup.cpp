@@ -31,34 +31,34 @@ void App::modelMenu(float anchor) {
     Strings keys, labels;
     auto dir     = state.root / "models";
     auto current = catalog.identify(dir, draftLaunch().model);
-    size_t limit = std::max(3, int((h - 48) / 36) - 3);
+    int selected = -1;
     for (auto index : catalog.newest) {
         auto& row = catalog.models[index];
         if (!stored(row)) continue;
-        if (keys.size() >= limit) break;
         string key = row[0];
+        if (current == key) selected = int(keys.size());
         keys.push_back(key);
         labels.push_back(fit(modelTitle(row), 400, 14) + "   ·   " +
-                         row[2].get<string>().substr(0, row[2].get<string>().find('/')) +
-                         (current == key ? "   ✓" : ""));
+                         row[2].get<string>().substr(0, row[2].get<string>().find('/')));
     }
-    if (keys.size() == limit) labels.push_back(t("Все модели на диске"));
+    if (!keys.empty()) labels.push_back(t("Все модели на диске"));
+    const int openCatalog = int(labels.size());
     labels.push_back(t("Открыть каталог"));
     labels.push_back(t("Ввести путь…"));
-    menu(left, anchor, 566, labels, [this, keys, limit](int i) {
-        if (size_t(i) < keys.size()) {
-            auto row = catalog.item(keys.at(i));
-            acquire(catalog.bundle(row, selectedExtras(row)), true);
-        } else if (size_t(i) == keys.size() && keys.size() == limit) {
-            catalogTab = 1;
-            nav(2);
-        } else if (size_t(i) == keys.size() + (keys.size() == limit)) {
-            catalogTab = 0;
-            nav(2);
-        } else
-            prompt("Файл модели", state.draft.model, "Выбрать модель",
-                   [this] { changeModel(field.text()); });
-    });
+    menu(
+        left, anchor, 566, std::move(labels),
+        [this, keys = std::move(keys), openCatalog](int i) {
+            if (size_t(i) < keys.size()) {
+                auto row = catalog.item(keys.at(i));
+                acquire(catalog.bundle(row, selectedExtras(row)), true);
+            } else if (i <= openCatalog) {
+                catalogTab = i == openCatalog ? 0 : 1;
+                nav(2);
+            } else
+                prompt("Файл модели", state.draft.model, "Выбрать модель",
+                       [this] { changeModel(field.text()); });
+        },
+        {}, selected, MenuAnchor::Left);
 }
 
 void App::choosePart(const Json& part, bool enable) {

@@ -85,7 +85,7 @@ void App::useVersion(string value) {
         field.reset();
         SDL_StopTextInput(window);
     }
-    menuItems.clear();
+    if (!menuItems.empty()) chooseMenu(-1);
 }
 
 std::vector<ModelIssue> App::launchIssues() {
@@ -168,24 +168,17 @@ void App::refreshViews(uint64_t now) {
     }
 }
 
-void App::selectInterface(float anchor, size_t offset) {
-    size_t count  = std::max(3, int((h - 56) / 36) - 1);
-    auto snapshot = interfaces;
-    auto limit    = std::min(snapshot.size(), offset + count);
-    Strings labels;
-    for (auto i = offset; i < limit; ++i) {
-        auto& addr = snapshot.at(i);
+void App::selectInterface(float anchor) {
+    Strings labels, hosts;
+    int current = -1;
+    for (const auto& addr : interfaces) {
+        if (addr.host == interfaceHost) current = int(labels.size());
         labels.push_back(fit(addr.name, 115, 14) + "   ·   " + addr.host);
+        hosts.push_back(addr.host);
     }
-    if (snapshot.size() > count) labels.push_back(t("Ещё интерфейсы…"));
-    menu(right - 535, anchor, 535, labels, [this, snapshot, offset, limit, anchor](int i) {
-        auto n = offset + size_t(i);
-        if (n == limit) {
-            selectInterface(anchor, limit < interfaces.size() ? limit : 0);
-            return;
-        }
-        interfaceHost = snapshot.at(n).host;
-    });
+    menu(
+        right - 535, anchor, 535, std::move(labels),
+        [this, hosts = std::move(hosts)](int i) { interfaceHost = hosts.at(i); }, {}, current);
 }
 
 void App::diagnostic() {
