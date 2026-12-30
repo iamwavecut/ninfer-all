@@ -948,7 +948,9 @@ bool Profile::validNumber(const Option& o, const string& val, const ModelInfo* i
         uint64_t n;
         auto [end, ec] = std::from_chars(val.data(), last, n);
         return ec == std::errc{} && end == last && n >= bounds->first && n <= bounds->second &&
-               (o.name != "prefill-chunk" || n % 128 == 0);
+               (o.name != "prefill-chunk" || n % 128 == 0) &&
+               (o.name != "progress-anchor-tokens" || n == 0 ||
+                n >= ninfer::kMinimumProgressAnchorTokens);
     }
     double n;
     auto [end, ec] = std::from_chars(val.data(), last, n);
@@ -975,7 +977,12 @@ string Profile::limits(const Option& o, const std::function<string(uint64_t)>& f
         return format && !o.identifier() ? format(n) : std::to_string(n);
     };
     string result;
-    if (auto r = range(*this, o, info)) result = show(r->first) + "–" + show(r->second);
+    if (auto r = range(*this, o, info)) {
+        auto first = o.name == "progress-anchor-tokens"
+                         ? "0 / " + show(ninfer::kMinimumProgressAnchorTokens)
+                         : show(r->first);
+        result     = first + "–" + show(r->second);
+    }
     if (o.name == "temperature" || o.name == "post-thinking-temperature") result = "≥ 0";
     if (o.name == "loop-halt-threshold") result = "0 ≤ x < 1";
     if (o.name == "prefill-chunk") result += " · ×128";
