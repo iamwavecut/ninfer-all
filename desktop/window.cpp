@@ -37,8 +37,10 @@ void SDLCALL selected(void* data, const char* const* files, int) {
     SDL_Event e{};
     e.type      = s->event;
     e.user.code = s->kind;
-    if (!files || !files[0]) return;
-    e.user.data1 = SDL_strdup(files[0]);
+    // SDL returns an empty list on cancellation and a null list on failure.
+    // Only the latter should offer the manual path field on the UI thread.
+    if (files && !files[0]) return;
+    if (files) e.user.data1 = SDL_strdup(files[0]);
     if (!SDL_PushEvent(&e)) SDL_free(e.user.data1);
 }
 } // namespace
@@ -468,6 +470,7 @@ void App::popup() {
 void App::prompt(string title, string value, string label, Action apply, Strings items) {
     transition = SDL_GetTicks();
     previewPattern.clear();
+    manualPath = -1;
     modal      = std::move(title);
     input      = std::move(value);
     choices    = std::move(items);
@@ -636,10 +639,29 @@ void App::dialog() {
     }
     const bool folder = modal == t("Перенести сервер") || modal == t("Установить сервер") ||
                         modal == t("Обновить сервер");
-    const auto iw     = width - 48 - (folder ? 117 : 0);
+    const bool browse = folder && manualPath < 0;
+    const auto iw     = width - 48 - (browse ? 117 : 0);
+    if (manualPath >= 0) {
+        const bool directory = folder || manualPath == 1 || manualPath == 7;
+        auto message = t(directory ? "Выбор папки недоступен. Введите полный путь к папке."
+                                   : "Выбор файла недоступен. Введите полный путь к файлу.");
+        scene.text(x + 24, lineY + 51, iw, fit(message, iw, 13), p.muted, 13);
+    }
     scene.box(x + 24, lineY, iw, 40, p.well, 7);
     string shown = secret(editKey) ? string(input.size(), '*') : input;
     std::replace(shown.begin(), shown.end(), '\n', ';');
+    if ((folder || manualPath >= 0) && textWidth(shown, 14) > iw - 36) {
+        // Keep the filename and the insertion point visible on long paths.
+        auto end   = shown.c_str() + shown.size();
+        auto start = end;
+        while (start != shown.c_str()) {
+            auto prev = start;
+            SDL_StepBackUTF8(shown.c_str(), &prev);
+            if (textWidth(prev, 14) > iw - 54) break;
+            start = prev;
+        }
+        shown = string("…") + start;
+    }
     if (selectAll && !shown.empty()) scene.box(x + 31, lineY + 6, iw - 14, 27, p.tint, 3);
     scene.text(x + 35, lineY + 10, iw - 20, shown + (selectAll ? "" : "│"), p.text);
     hit(x + 24, lineY, iw, 40, [this] {
@@ -660,7 +682,7 @@ void App::dialog() {
             }
         }
     }
-    if (folder) button(x + width - 130, lineY + 3, 105, t("Обзор…"), [this] { choose(4); });
+    if (browse) button(x + width - 130, lineY + 3, 105, t("Обзор…"), [this] { choose(4); });
     int i = 0;
     for (auto& c : choices) {
         auto bw  = (width - 40 - columns * 8) / columns;
@@ -682,6 +704,7 @@ void App::dialog() {
         i++;
     }
     auto dismiss = [this] {
+        manualPath = -1;
         modal.clear();
         input.clear();
         editKey.clear();
@@ -707,6 +730,30 @@ void App::dialog() {
     button(
         x + width - 200, pos + height - 56, 176, submitText,
         [this, dismiss] {
+            if (manualPath >= 0 && manualPath != 4 && manualPath != 5) {
+                const auto kind  = manualPath;
+                const auto value = input;
+                auto file        = path(value);
+                const auto error = t("Проверьте доступ к файлу и папке");
+                require(file.is_absolute() && value.find_first_of("\r\n") == string::npos, error);
+                if (kind == 3) {
+                    require(file.has_filename() && fs::is_directory(file.parent_path()), error);
+                    if (fs::exists(file)) {
+                        require(fs::is_regular_file(file), error);
+                        if (!confirm(t("Заменить существующий файл?"), value, t("Заменить")))
+                            return;
+                    }
+                } else {
+                    require(kind == 1 || kind == 7 ? fs::is_directory(file)
+                                                   : fs::is_regular_file(file),
+                            error);
+                }
+                // A component opens its own editor, which must keep text input.
+                if (kind >= 10) dismiss();
+                chosen(kind, value);
+                if (kind < 10) dismiss();
+                return;
+            }
             Action action = submit;
             action();
             dismiss();
@@ -726,7 +773,30 @@ void App::event(const SDL_Event& e) {
     if (e.type == fileEvent) {
         std::unique_ptr<char, decltype(&SDL_free)> picked(static_cast<char*>(e.user.data1),
                                                           SDL_free);
-        if (picked) chosen(e.user.code, picked.get());
+        const int kind = e.user.code;
+        if (picked)
+            chosen(kind, picked.get());
+        else if (kind == 4 || kind == 5) {
+            // Browse is part of the existing installation or move dialog.
+            if (!modal.empty() && editKey.empty()) {
+                manualPath = kind;
+                focus      = -1;
+            }
+        } else if (modal.empty()) {
+            const char* title = kind == 0   ? "Файл модели"
+                                : kind == 1 ? "Папка сервера"
+                                : kind == 2 ? "Импорт профиля"
+                                : kind == 3 ? "Экспорт профиля"
+                                : kind == 7 ? "Рабочая папка"
+                                : kind == 8 ? "Файлы настроек"
+                                            : "Локальный файл";
+            prompt(t(title), {},
+                   t(kind == 0   ? "Выбрать модель"
+                     : kind == 8 ? "Добавить файл"
+                                 : "Продолжить"),
+                   {});
+            manualPath = kind;
+        }
     } else if (e.type == SDL_EVENT_QUIT || e.type == SDL_EVENT_WINDOW_CLOSE_REQUESTED)
         close(e.type == SDL_EVENT_QUIT);
     else if (e.type == SDL_EVENT_LOCALE_CHANGED)
@@ -808,6 +878,7 @@ void App::event(const SDL_Event& e) {
                 return;
             }
             if (!modal.empty()) {
+                manualPath = -1;
                 modal.clear();
                 input.clear();
                 editKey.clear();

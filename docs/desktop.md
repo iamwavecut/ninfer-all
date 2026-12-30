@@ -47,6 +47,14 @@ launcher shows the window at the next desktop check. Your preferences and
 the running server stay intact. Use **Show window** in the tray menu to
 restore the window yourself.
 
+## Choose a file or directory
+
+The launcher uses the system file picker. On a minimal Linux desktop, the
+file picker can be unavailable. If it cannot open, enter or paste the full
+path in the launcher. For a profile export, include the file name. Confirm
+before you replace an existing file. If you cancel a system picker, the
+launcher keeps the current selection.
+
 ## Start a server
 
 1. Open **Updates**. Select the directory that contains `ninfer-serve`, or
