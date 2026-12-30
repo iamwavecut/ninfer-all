@@ -106,7 +106,20 @@ struct App {
                      Action callback, bool primary = false, bool flat = false);
 
 
-    enum class Sheet { None, Settings, License, Profiles, Reference };
+    enum class Sheet { None, Settings, License, Profiles, Reference, Reset };
+
+    struct ResetReview {
+        string profile, section;
+        Profile snapshot;
+        Strings keys, hidden;
+    };
+
+    ResetReview resetReview;
+    void reviewReset(string section = {}, Strings keys = {}, Strings hidden = {});
+    Strings resetNotes() const;
+    void resetList();
+    void applyReset();
+    void resetUndo(size_t count);
     string referenceKey;
     Strings referenceHint, referenceLines;
     bool referenceOriginal = false;

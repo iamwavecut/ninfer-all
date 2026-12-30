@@ -380,6 +380,15 @@ int run(int argc, char** argv) {
         if (gpu) resize();
         app.nav(1);
         shot("changes");
+        const auto edits = app.state.draft.saved();
+        app.reviewReset();
+        shot("reset-review");
+        app.applyReset();
+        require(app.state.draft.values.empty() && app.state.resetCount() == edits.values.size(),
+                "Reset missed part of the draft");
+        shot("reset-undo");
+        app.state.undoReset();
+        require(app.state.draft == edits, "Undo lost profile settings");
         app.openReference("port");
         shot("port-reference");
         app.openSheet(App::Sheet::None);

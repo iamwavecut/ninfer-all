@@ -233,9 +233,25 @@ struct State {
 
     bool dirty(const Catalog& catalog) const { return changes(catalog).count() != 0; }
 
+    // One undo step, scoped to this draft. Undo never stores session answers.
+    void resetOptions(const Strings& keys);
+    size_t resetCount();
+    void undoReset();
+
+    void forgetReset() { lastReset.reset(); }
+
     void revert();
     void revertOption(const Catalog&, const string& key);
     void revertOrder(const Catalog&, const Strings& sequence);
+
+private:
+    struct Reset {
+        Args removed;
+        Strings order;
+        Profile after;
+    };
+
+    std::optional<Reset> lastReset;
 };
 
 string routeUrl(const string& pattern, const string& id);

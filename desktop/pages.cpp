@@ -218,10 +218,8 @@ void App::editor(const string& key, bool customNumber) {
         [this, key] {
             Profile next = state.draft;
             if (secret(key) && field.text().empty()) return;
-            if (field.text().empty())
-                next.values.erase(key);
-            else
-                next.values[key] = editFormats.argument(catalog.options.at(key), field.text());
+            if (field.text().empty()) return state.resetOptions({key});
+            next.values[key] = editFormats.argument(catalog.options.at(key), field.text());
             if (key == "ngram-table" && !field.text().empty()) next.values.erase("no-ngram-table");
             next.argv(catalog, true);
             state.draft = std::move(next);
@@ -483,11 +481,9 @@ void App::row(const Option& o, bool first, bool last) {
                             editor(k, true);
                             return;
                         }
+                        if (size_t(i) >= raw.size()) return state.resetOptions({k});
                         auto next = state.draft;
-                        if (size_t(i) >= raw.size())
-                            next.values.erase(k);
-                        else
-                            next.values[k] = raw.at(i);
+                        next.values[k] = raw.at(i);
                         next.argv(catalog, true);
                         state.draft = std::move(next);
                     },
@@ -510,7 +506,7 @@ void App::row(const Option& o, bool first, bool last) {
     }
     if (changed) {
         scene.icon(right - 34, mid - 8, CUI_ICON_ROTATE_CCW, p.link, 16);
-        hit(right - 47, mid - 20, 44, 40, [this, k] { state.draft.values.erase(k); }, "reset-" + k);
+        hit(right - 47, mid - 20, 44, 40, [this, k] { state.resetOptions({k}); }, "reset-" + k);
     }
     for (size_t i = firstTarget; i < targets.size(); ++i) targets[i].option = true;
     y += height + 1;
@@ -564,8 +560,8 @@ void App::changesPage(const ProfileChanges& edits) {
                     if (confirm(profileTitle(state.active), t("Отменить правки?"),
                                 t("Вернуть сохранённое")))
                         state.revert();
-                } else if (confirm("NInfer-all", t("Сбросить все параметры?"), t("Сбросить")))
-                    state.draft.values.clear();
+                } else
+                    reviewReset();
             },
             false, true);
         targets.back().id = comparing ? "revert-profile" : "reset-all";
@@ -589,8 +585,7 @@ void App::changesPage(const ProfileChanges& edits) {
             if (it != catalog.options.end())
                 row(it->second);
             else
-                line("--" + key, "?", t("Сбросить"),
-                     [this, key] { state.draft.values.erase(key); });
+                line("--" + key, "?", t("Сбросить"), [this, key] { state.resetOptions({key}); });
         }
     }
     heading("Команда запуска");
@@ -615,19 +610,33 @@ void App::options(const Display* display) {
     auto& args              = state.draft.values;
     const auto resetSection = t("Сбросить раздел");
     const auto resetWidth   = textWidth(resetSection, 13, true) + 47;
+    auto sectionReset       = [&](const string& title, const Strings& section, const Strings& shown,
+                                  float pos) {
+        Strings keys, hidden;
+        for (const auto& k : section) {
+            if (!args.contains(k)) continue;
+            if (std::find(shown.begin(), shown.end(), k) == shown.end())
+                hidden.push_back(k);
+            else
+                keys.push_back(k);
+        }
+        if (keys.empty() && hidden.empty()) return;
+        keys.insert(keys.end(), hidden.begin(), hidden.end());
+        auto before = targets.size();
+        glyphButton(
+            right - resetWidth, pos, resetWidth, CUI_ICON_ROTATE_CCW, resetSection,
+            [this, title, keys, hidden] { reviewReset(title, keys, hidden); }, false, true);
+        if (targets.size() != before) {
+            targets.back().id     = "reset-section-" + title;
+            targets.back().option = true;
+        }
+    };
     if (!expert) {
         auto section = [&](string title, const char* glyph, Strings keys) {
             if (visible(40)) {
                 scene.icon(left + 1, y + 12, glyph, p.muted, 16);
                 scene.text(left + 25, y + 11, 300, t(title), p.text, 14, true);
-                if (std::any_of(keys.begin(), keys.end(),
-                                [&](const auto& k) { return args.contains(k); }))
-                    glyphButton(
-                        right - resetWidth, y + 3, resetWidth, CUI_ICON_ROTATE_CCW, resetSection,
-                        [this, keys] {
-                            for (auto& k : keys) state.draft.values.erase(k);
-                        },
-                        false, true);
+                sectionReset(title, keys, keys, y + 3);
             }
             y += 40;
             for (size_t i = 0; i < keys.size(); ++i)
@@ -646,13 +655,13 @@ void App::options(const Display* display) {
                     nav(1);
                 },
                 false, true);
+            const auto caption = t("Сбросить все параметры");
+            const auto width   = textWidth(caption, 13, true) + 47;
+            const auto before  = targets.size();
             glyphButton(
-                right - 211, y + 9, 211, CUI_ICON_ROTATE_CCW, t("Сбросить все параметры"),
-                [this] {
-                    if (confirm("NInfer-all", t("Сбросить все параметры?"), t("Сбросить")))
-                        state.draft.values.clear();
-                },
-                false, true);
+                right - width, y + 9, width, CUI_ICON_ROTATE_CCW, caption,
+                [this] { reviewReset(); }, false, true);
+            if (targets.size() != before) targets.back().id = "reset-all";
         }
         y += 49;
         return;
@@ -729,36 +738,50 @@ void App::options(const Display* display) {
     left += 202;
     scene.clip(top, bottom);
     y         = top - scroll;
-    auto keys = fields.at(group);
-    if (!query.empty()) {
-        keys.clear();
+    auto results = [&](const string& title, const Strings& keys) {
+        const bool common = title == categories.front().first;
+        if (visible(42)) {
+            const auto heading = t(common ? "Частые настройки" : title) +
+                                 (query.empty() ? "" : " · " + number(keys.size()));
+            const float room   = right - left - (common ? 0 : resetWidth + 8);
+            scene.text(left, y + 8, room, fit(heading, room - 4, 15, true), p.text, 15, true);
+            if (!common) sectionReset(title, fields.at(title), keys, y);
+        }
+        y += 43;
+        for (size_t i = 0; i < keys.size(); ++i)
+            row(catalog.options.at(keys[i]), i == 0, i + 1 == keys.size());
+    };
+    if (query.empty())
+        results(group, fields.at(group));
+    else {
+        // Search is global. Keep each result with its original section, so
+        // a reset cannot apply to matches from unrelated sections.
         auto matches = [&](const string& text) {
             return SDL_strcasestr(text.c_str(), query.c_str()) != nullptr;
         };
-        for (const auto& [key, opt] : catalog.options) {
-            auto words = key;
-            std::replace(words.begin(), words.end(), '-', ' ');
-            if (matches("--" + key) || matches(words) || matches(opt.titles[0]) ||
-                matches(opt.titles[1]) || matches(opt.titles.at(language)) ||
-                (opt.kind == "switch" && matches("--no-" + key)))
-                keys.push_back(key);
+        std::vector<std::pair<string, Strings>> found;
+        for (const auto& [title, groups] : categories) {
+            if (groups.empty()) continue;
+            Strings keys;
+            bool exact = false;
+            for (const auto& key : fields.at(title)) {
+                const auto& opt = catalog.options.at(key);
+                auto words      = key;
+                std::replace(words.begin(), words.end(), '-', ' ');
+                if (query == "--" + key || (opt.kind == "switch" && query == "--no-" + key)) {
+                    exact = true;
+                    keys.insert(keys.begin(), key);
+                } else if (matches("--" + key) || matches(words) || matches(opt.titles[0]) ||
+                           matches(opt.titles[1]) || matches(opt.titles.at(language)) ||
+                           (opt.kind == "switch" && matches("--no-" + key)))
+                    keys.push_back(key);
+            }
+            if (!keys.empty())
+                found.emplace(exact ? found.begin() : found.end(), title, std::move(keys));
         }
+        if (found.empty()) heading("Ничего не найдено");
+        for (const auto& [title, keys] : found) results(title, keys);
     }
-    if (visible(42)) {
-        scene.text(left, y + 8, right - left - resetWidth - 8,
-                   query.empty() ? t(group == categories.front().first ? "Частые настройки" : group)
-                                 : query + " · " + std::to_string(keys.size()),
-                   p.text, 15, true);
-        glyphButton(
-            right - resetWidth, y, resetWidth, CUI_ICON_ROTATE_CCW, resetSection,
-            [this, keys] {
-                for (auto& k : keys) state.draft.values.erase(k);
-            },
-            false, true);
-    }
-    y += 43;
-    for (size_t i = 0; i < keys.size(); ++i)
-        row(catalog.options.at(keys[i]), i == 0, i + 1 == keys.size());
     left = start;
 }
 
@@ -1512,6 +1535,8 @@ void App::render(float width, float height, const Display* display) {
     max_scroll = std::max(0.f, y + scroll - bottom);
     if (sheet == Sheet::None) scrollbar(w);
     dock();
+    const auto reset = state.resetCount();
+    if (launch && reset) resetUndo(reset);
     // Status messages belong to the underlying page. Keep them out of the
     // sheet's scroll area so they cannot cover its last row of controls.
     if (!notice.empty()) {

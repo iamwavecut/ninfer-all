@@ -229,6 +229,26 @@ value. Equivalent numbers such as `0.90` and `0.9` compare equal. The
 order of devices and adapters matters. **Reset all settings** removes
 the overrides and keeps the selected model and working directory.
 
+### Reset settings
+
+Use **Reset** on one row to remove its override. In the basic view,
+**Reset section** lists only the overrides in the displayed group.
+In the expert view, search results are grouped by section. **Reset section**
+lists all overrides in that section. **Outside search** identifies entries
+that did not match your search. The frequent settings list has individual
+reset buttons only.
+
+Review the list and the count on the **Reset** button. Press Esc to
+cancel. **Reset all settings** also detaches configuration files and
+removes session key prompts. The files stay on disk. A model supplied
+only by a detached file no longer applies. Resetting the draft does not
+change a running server.
+
+Select **Undo reset** in the sidebar or press Ctrl+Z (Command+Z on macOS)
+outside an editor to restore the previous draft, including unsaved edits.
+This restores the last reset until you edit, save, replace or switch the
+profile. If the reset removed a session key, enter it again before launch.
+
 ### Configuration files
 
 Select the arrow next to **Save profile**, then **Configuration files**.

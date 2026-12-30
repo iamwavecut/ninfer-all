@@ -6091,5 +6091,77 @@
     "Não foi possível comparar com o arquivo de configuração. Todas as opções do perfil são exibidas.",
     "无法与配置文件比较。已显示此配置的所有选项。",
     "設定ファイルと比較できません。プロファイルのすべての設定を表示します。"
+  ],
+  "Сбросить раздел?": [
+    "Reset section?",
+    "Abschnitt zurücksetzen?",
+    "¿Restablecer la sección?",
+    "Réinitialiser la section ?",
+    "Redefinir seção?",
+    "重置此部分？",
+    "このセクションをリセットしますか？"
+  ],
+  "Отменить сброс": [
+    "Undo reset",
+    "Rückgängig",
+    "Deshacer",
+    "Annuler l’action",
+    "Desfazer",
+    "撤销重置",
+    "リセットを元に戻す"
+  ],
+  "Вне поиска": [
+    "Outside search",
+    "Außerhalb der Suche",
+    "Fuera de la búsqueda",
+    "Hors recherche",
+    "Fora da busca",
+    "搜索外",
+    "検索対象外"
+  ],
+  "Изменится только черновик.": [
+    "Only the draft will change.",
+    "Nur der Entwurf wird geändert.",
+    "Solo se modificará el borrador.",
+    "Seul le brouillon sera modifié.",
+    "Só o rascunho será alterado.",
+    "只会更改草稿。",
+    "変更されるのは下書きだけです。"
+  ],
+  "Файлы настроек будут отключены. Сами файлы останутся на диске.": [
+    "Configuration files will be detached. The files will stay on disk.",
+    "Die Konfigurationsdateien werden getrennt und bleiben auf dem Datenträger.",
+    "Se desvincularán los archivos de configuración. Seguirán en el disco.",
+    "Les fichiers de configuration seront dissociés et resteront sur le disque.",
+    "Os arquivos de configuração serão desvinculados e permanecerão no disco.",
+    "将取消关联配置文件。文件会保留在磁盘上。",
+    "設定ファイルのリンクを解除します。ファイルはディスクに残ります。"
+  ],
+  "После отмены сброса ключи нужно ввести заново.": [
+    "If you undo the reset, enter the keys again.",
+    "Nach dem Rückgängigmachen müssen Sie die Schlüssel erneut eingeben.",
+    "Si deshaces el cambio, tendrás que volver a introducir las claves.",
+    "Si vous annulez la réinitialisation, vous devrez saisir à nouveau les clés.",
+    "Se desfizer a redefinição, você precisará inserir as chaves novamente.",
+    "撤销重置后，需要重新输入密钥。",
+    "リセットを元に戻した場合はキーを再入力してください。"
+  ],
+  "Сброшено": [
+    "Settings reset",
+    "Zurückgesetzt",
+    "Restablecidos",
+    "Réinitialisés",
+    "Redefinidos",
+    "已重置",
+    "リセット済み"
+  ],
+  "Настройки изменились. Проверьте список ещё раз.": [
+    "Settings changed. Review the list again.",
+    "Die Einstellungen haben sich geändert. Prüfen Sie die Liste erneut.",
+    "Los ajustes han cambiado. Revisa la lista de nuevo.",
+    "Les paramètres ont changé. Vérifiez à nouveau la liste.",
+    "As configurações mudaram. Confira a lista novamente.",
+    "设置已更改。请重新检查列表。",
+    "設定が変更されました。リストをもう一度確認してください。"
   ]
 }
