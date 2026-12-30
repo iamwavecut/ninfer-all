@@ -54,6 +54,13 @@ string reportFixture(int count = 1) {
     return body.dump();
 }
 
+// Keep both boundary cases canonical and valid apart from the transport limit.
+string sizedReport(size_t bytes) {
+    auto body = reportFixture();
+    body.insert(body.find("unknown"), bytes - body.size(), 'a');
+    return body;
+}
+
 void exerciseReport(const fs::path& dir, Server& calibration) {
     const auto body = reportFixture(1400);
     auto& report    = calibration.report;
@@ -65,13 +72,44 @@ void exerciseReport(const fs::path& dir, Server& calibration) {
             calibration.poll();
             SDL_Delay(5);
         }
-        require(!calibration.active(), "Blocked calibration pipe");
+        require(!calibration.active(), "Blocked calibration pipe for device " + device);
     };
     for (string device : {"3", "4", "5"}) {
         run(device);
         require(!report.available() && calibration.exitStatus != 0, "Invalid process output");
         rejects([&] { report.send(); });
     }
+    // A native dialog can suspend the UI loop while the process writes stdout.
+    // Once the first bytes arrive, the writer must be able to finish independently.
+    auto begin = [&](const string& output) {
+        calibration.calibrate(dir, "6", true, output);
+        const auto until = SDL_GetTicks() + 10000;
+        while (calibration.active() && calibration.log.find("writing report") == string::npos &&
+               SDL_GetTicks() < until) {
+            calibration.poll();
+            SDL_Delay(5);
+        }
+        require(calibration.log.find("writing report") != string::npos, "Missing report marker");
+        // The first stdout read can precede the marker on stderr.
+        calibration.poll();
+        return until;
+    };
+    const auto done  = dir / "report-written";
+    const auto until = begin(utf8(done));
+    while (!fs::exists(done) && SDL_GetTicks() < until) SDL_Delay(5);
+    require(fs::exists(done), "Calibration output depends on UI polling");
+    while (calibration.active() && SDL_GetTicks() < until) {
+        calibration.poll();
+        SDL_Delay(5);
+    }
+    require(!calibration.active() && calibration.exitStatus == 0 &&
+                report.json() == sizedReport(2 * 1024 * 1024),
+            "Clipped report at the size limit");
+    report.discard();
+    begin({});
+    require(calibration.active(), "Calibration exited before cancellation");
+    calibration.stop();
+    require(!calibration.active() && !report.available(), "Cancelled report available");
     for (auto key : {"uuid", "host", "path"}) {
         auto invalid = Json::parse(body);
         invalid[key] = "private";
@@ -170,9 +208,14 @@ int fixture(const Strings& args) {
             std::cerr << "stored at private-path\n";
             if (args[1] == "3")
                 std::cout << "{";
-            else if (args[1] == "4")
-                std::cout << string(2 * 1024 * 1024 + 1, ' ');
-            else
+            else if (args[1] == "4" || args[1] == "6") {
+                const auto data = sizedReport(2 * 1024 * 1024 + (args[1] == "4"));
+                std::cout.put(data.front()).flush();
+                std::cerr << "writing report\n";
+                if (args[1] == "6" && args.size() == 4) SDL_Delay(1500);
+                std::cout.write(data.data() + 1, data.size() - 1).flush();
+                if (args.size() == 6 && args[4] == "--out") atomic_write(path(args[5]), "done");
+            } else
                 std::cout << reportFixture(1400);
             return args[1] == "5" ? 1 : 0;
         }

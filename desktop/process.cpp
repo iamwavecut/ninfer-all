@@ -770,22 +770,60 @@ void Server::start(const fs::path& dir, const Catalog& catalog, Profile profile,
     ++generation;
 }
 
+namespace {
+constexpr size_t reportLimit = 2 * 1024 * 1024;
+
+// Keep one excess byte to reject oversized reports, but drain the rest so the
+// child can finish. Only the owner of stdout may touch the buffer.
+bool readReportChunk(SDL_IOStream* stream, string& data) {
+    char buf[8192];
+    const auto n = SDL_ReadIO(stream, buf, sizeof buf);
+    if (n && data.size() <= reportLimit)
+        data.append(buf, std::min(n, reportLimit + 1 - data.size()));
+    return n != 0;
+}
+
+void readReport(SDL_IOStream* stream, string& data, std::jthread& reader, bool finished) {
+    // Join before the final drain and before SDL destroys the stream, including
+    // when the user stopped calibration.
+    if (finished) reader = {};
+    if (!stream || reader.joinable()) return;
+
+    // Short reports already in the pipe need neither a thread nor a full buffer.
+    int chunks = 0;
+    while ((finished || chunks < 32) && readReportChunk(stream, data)) ++chunks;
+    if (finished) {
+        if (data.size() > reportLimit) data.clear();
+        return;
+    }
+    if (!chunks || SDL_GetIOStatus(stream) == SDL_IO_STATUS_EOF) return;
+
+    // Only start the reader once output is in flight. A small pipe can fill
+    // after 512 bytes. Waiting for the next UI tick can stall each write.
+    data.reserve(reportLimit + 1);
+    reader = std::jthread([stream, &data](std::stop_token stop) {
+        Uint64 delay = SDL_US_TO_NS(100);
+        while (!stop.stop_requested()) {
+            if (readReportChunk(stream, data)) {
+                delay = SDL_US_TO_NS(100);
+            } else if (SDL_GetIOStatus(stream) == SDL_IO_STATUS_NOT_READY) {
+                SDL_DelayNS(delay);
+                delay = std::min(delay * 2, SDL_MS_TO_NS(4));
+            } else {
+                break;
+            }
+        }
+    });
+}
+} // namespace
+
 void Server::read(bool finished) {
     char buf[8192];
     auto stream = SDL_GetProcessOutput(child);
     if (reviewing) {
-        // Keep stdout isolated from stderr, truncation and log redaction.
-        // Drain both pipes even after rejecting an oversized contribution.
-        constexpr size_t limit = 2 * 1024 * 1024;
-        for (int i = 0; stream && (finished || i < 32); ++i) {
-            auto n = SDL_ReadIO(stream, buf, sizeof buf);
-            if (!n) break;
-            if (contribution.size() <= limit)
-                contribution.append(buf, std::min(n, limit + 1 - contribution.size()));
-        }
+        readReport(stream, contribution, reportReader, finished);
         stream = static_cast<SDL_IOStream*>(SDL_GetPointerProperty(
             SDL_GetProcessProperties(child), SDL_PROP_PROCESS_STDERR_POINTER, nullptr));
-        if (contribution.size() > limit && finished) contribution.clear();
     }
     for (int i = 0; stream && i < 32; ++i) {
         auto n = SDL_ReadIO(stream, buf, sizeof buf);
