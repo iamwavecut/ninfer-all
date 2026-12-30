@@ -103,6 +103,9 @@ public:
 
     bool accelerated() const { return gpu != nullptr; }
 
+    bool usesCpuFont(bool japanese) const { return !gpu && cpu && japanese == cpuJapanese; }
+
+    float advance(const std::string& value, float size, bool japanese) const;
     void fallback();
     bool present(const Scene& scene, float dpi, const std::string& capture = {});
 };

@@ -276,7 +276,7 @@ void App::addressList(const Args& a) {
             left, y, searchWidth - (query.empty() ? 0 : 32), 35,
             [this, placeholder] {
                 prompt(placeholder, query, t("Найти"), [this] {
-                    query  = input;
+                    query  = field.text();
                     scroll = destination = 0;
                 });
             },
@@ -390,7 +390,7 @@ void App::addressList(const Args& a) {
                                      : url.find("{response}") != string::npos ? "ID ответа"
                                                                               : "ID модели";
                         prompt(t(title), "", t("Копировать URL"), [this, url] {
-                            auto text = routeUrl(url, input);
+                            auto text = routeUrl(url, field.text());
                             require(!text.empty(), t("Введите корректный ID"));
                             copyText(text);
                         });

@@ -1,5 +1,6 @@
 #pragma once
 #include "system.h"
+#include "text_input.h"
 #include "process.h"
 #include "devices.h"
 #include "update.h"
@@ -92,6 +93,7 @@ struct App {
     void scrollbar(float edge);
     void logo(float x, float y, float height);
     bool hover(float x, float pos, float width, float height) const;
+    int hoverTarget() const;
     void scrollFrame();
     int catalogTab           = 0;
     std::map<string, string> displayDates;
@@ -113,9 +115,10 @@ struct App {
 
     RegionalFormats formats, editFormats;
     void refreshLocale();
-    string locale, query, group, editKey, input, version, notice, modal;
+    TextField field;
+    string locale, query, group, editKey, version, notice, modal;
     uint64_t noticeEnd = 0;
-    bool expert = false, quit = false, dirty = true, selectAll = false;
+    bool expert = false, quit = false, dirty = true;
     int filterDiff = 0;
     string amount(uint64_t bytes) const;
 
@@ -132,7 +135,7 @@ struct App {
     string t(const string&) const;
     string profileTitle(const string& key) const {return key=="Default"?t("Базовый"):key;}
     void theme();
-    void render(float width, float height);
+    void render(float width, float height, const Display* display = nullptr);
     void event(const SDL_Event&);
     void tick();
     void close(bool exit);
@@ -149,11 +152,12 @@ struct App {
                 bool flat = false, float height = 34);
     void hit(float x, float y, float width, float height, Action action, string id = {});
     void toggle(float x, float y, bool on, Action action);
-    void prompt(string title, string text, string label, Action apply, Strings items = {});
+    void prompt(string title, string text, string label, Action apply, Strings items = {},
+                bool password = false);
     void editor(const string& key);
     string optionText(const Option&, const string&, const RegionalFormats&) const;
     string optionLimits(const Option&, const RegionalFormats&);
-    void dialog();
+    void dialog(const Display* display);
     void nav(int next);
     void setup();
     void launchModel();
@@ -199,7 +203,7 @@ struct App {
     int profileCursor = -1;
     void filterProfiles();
     bool profileKey(SDL_Keycode key);
-    void profiles();
+    void profiles(const Display* display);
     void createProfile(bool copy);
     void selectProfile(const string& name, bool create = false);
     enum class DraftChoice { Cancel, Save, Discard };

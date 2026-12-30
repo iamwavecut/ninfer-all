@@ -9,6 +9,7 @@ crate-type = ["staticlib"]
 
 [dependencies]
 cpui-render = "=0.4.3"
+unicode-segmentation = "1"
 sha2 = "0.10"
 # The resolver uses ureq's unversioned API. Match its TLS dependency to
 # recognize certificate errors wrapped in a socket read or write.

@@ -206,16 +206,16 @@ void App::editor(const string& key) {
         title, editFormats.display(o, v, true), t("Применить значение"),
         [this, key] {
             Profile next = state.draft;
-            if (secret(key) && input.empty()) return;
-            if (input.empty())
+            if (secret(key) && field.text().empty()) return;
+            if (field.text().empty())
                 next.values.erase(key);
             else
-                next.values[key] = editFormats.argument(catalog.options.at(key), input);
-            if (key == "ngram-table" && !input.empty()) next.values.erase("no-ngram-table");
+                next.values[key] = editFormats.argument(catalog.options.at(key), field.text());
+            if (key == "ngram-table" && !field.text().empty()) next.values.erase("no-ngram-table");
             next.argv(catalog, true);
             state.draft = std::move(next);
         },
-        choices);
+        choices, secret(key));
     editKey = key;
 }
 
@@ -411,6 +411,7 @@ void App::row(const Option& o, bool first, bool last) {
                 items.push_back(t("Своё значение…"));
                 if (state.draft.values.contains(k)) items.push_back(t("Сбросить"));
                 modal.clear();
+                field.reset();
                 SDL_StopTextInput(window);
                 menu(x - 12, fy + 39, 218, items, [this, k, raw = choices](int i) {
                     if (size_t(i) == raw.size()) {
@@ -578,7 +579,7 @@ void App::options() {
     scene.text(right - 223, top + 10, 45, std::to_string(catalog.options.size()), p.muted, 12);
     hit(left, top, right - left - 177, 36, [this] {
         prompt(t("Поиск параметров"), query, "OK", [this] {
-            query  = input;
+            query  = field.text();
             scroll = destination = 0;
         });
     });
@@ -759,7 +760,7 @@ void App::settings(float trim) {
     else
         glyphButton(left + 247, y, width - 247, CUI_ICON_MOVE, t("Перенести сервер…"), [this] {
             prompt(t("Перенести сервер"), "", t("Перенести сервер"),
-                   [this] { install(path(input), true); });
+                   [this] { install(path(field.text()), true); });
         });
     y += 36;
     separator();
@@ -1009,14 +1010,12 @@ void App::dock() {
         glyphButton(right - 325, base + 16, 124, CUI_ICON_ACTIVITY, t("Монитор"),
                     [this] { diagnosticsTab(Tab::Monitor); });
     if (wide)
-        glyphButton(commandLeft, base + 16, 181, CUI_ICON_TERMINAL, t("Команда запуска"),
-                    [this] {
-                        prompt(t("Команда запуска"), commandPreview(state, catalog),
-                               t("Копировать"), [this] {
-                                   SDL_SetClipboardText(input.c_str());
-                                   toast(t("Скопировано"));
-                               });
-                    });
+        glyphButton(commandLeft, base + 16, 181, CUI_ICON_TERMINAL, t("Команда запуска"), [this] {
+            prompt(t("Команда запуска"), commandPreview(state, catalog), t("Копировать"), [this] {
+                SDL_SetClipboardText(field.text().c_str());
+                toast(t("Скопировано"));
+            });
+        });
     const float width = (right - left - 63) / 4;
     if (active && !monitoring) {
         auto bar    = [&](int i, string label, int count, int limit, Ink color) {
@@ -1084,7 +1083,7 @@ void App::dock() {
             false, !monitoring, monitoring ? 36 : 26);
 }
 
-void App::render(float width, float height) {
+void App::render(float width, float height, const Display* display) {
     w = width;
     h = height;
     targets.clear();
@@ -1248,21 +1247,21 @@ void App::render(float width, float height) {
     if (sheet != Sheet::None) {
         scroll = viewScroll;
         if (sheet == Sheet::Profiles)
-            profiles();
+            profiles(display);
         else
             panel();
     }
     destination = std::clamp(destination, 0.f, max_scroll);
     if (scroll > max_scroll + .1f) {
         scroll = max_scroll;
-        render(width, height);
+        render(width, height, display);
         return;
     }
     if (!notice.empty()) {
         raised(left, bottom - 41, right - left, 40, p.raised);
         scene.text(left + 12, bottom - 31, right - left - 24, notice, p.text, 13, true);
     }
-    if (!modal.empty()) dialog();
+    if (!modal.empty()) dialog(display);
     if (!menuItems.empty()) popup();
     dirty = false;
 }

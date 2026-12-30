@@ -399,6 +399,7 @@ dependencies = [
  "sevenz-rust2",
  "sha2",
  "tar",
+ "unicode-segmentation",
  "ureq",
  "zip",
  "zstd",

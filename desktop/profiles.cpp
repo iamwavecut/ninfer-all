@@ -41,14 +41,15 @@ void App::createProfile(bool copy) {
     if (sheet == Sheet::Profiles) openSheet(Sheet::None);
     prompt(t(copy ? "Сохранить копию профиля…" : "Новый профиль"), "", t("Сохранить профиль"),
            [this, copy] {
-               require(input.find_first_not_of(" \t\r\n") != string::npos &&
-                           input.find_first_of("\r\n") == string::npos,
+               require(field.text().find_first_not_of(" \t\r\n") != string::npos &&
+                           field.text().find_first_of("\r\n") == string::npos,
                        t("Укажите имя профиля"));
-               require(!state.profiles.contains(input) && (!state.profiles.contains("Default") ||
-                                                           input != profileTitle("Default")),
+               require(!state.profiles.contains(field.text()) &&
+                           (!state.profiles.contains("Default") ||
+                            field.text() != profileTitle("Default")),
                        t("Это имя уже занято"));
-               if (!copy) return selectProfile(input, true);
-               state.store(input);
+               if (!copy) return selectProfile(field.text(), true);
+               state.store(field.text());
                nav(0);
            });
 }
@@ -65,9 +66,9 @@ void App::filterProfiles() {
                          ? t("Из файла настроек")
                      : profile.model.empty() ? t("Модель не выбрана")
                                              : utf8(path(profile.model).filename());
-        if (!input.empty() && !SDL_strcasestr(title.c_str(), input.c_str()) &&
-            !SDL_strcasestr(model.c_str(), input.c_str()) &&
-            !SDL_strcasestr(profile.model.c_str(), input.c_str()))
+        if (!field.text().empty() && !SDL_strcasestr(title.c_str(), field.text().c_str()) &&
+            !SDL_strcasestr(model.c_str(), field.text().c_str()) &&
+            !SDL_strcasestr(profile.model.c_str(), field.text().c_str()))
             return;
         matches.push_back({key, title, model});
     };
@@ -80,9 +81,8 @@ void App::filterProfiles() {
 }
 
 bool App::profileKey(SDL_Keycode key) {
-    if (key == SDLK_ESCAPE && !input.empty()) {
-        input.clear();
-        selectAll = false;
+    if (key == SDLK_ESCAPE && !field.text().empty()) {
+        field.reset();
         filterProfiles();
         return true;
     }
@@ -116,7 +116,7 @@ bool App::profileKey(SDL_Keycode key) {
     return true;
 }
 
-void App::profiles() {
+void App::profiles(const Display* display) {
     targets.clear();
     const float width  = std::min(w - 26, 384.f);
     const float x      = std::clamp(profileX, 13.f, w - width - 13);
@@ -139,15 +139,10 @@ void App::profiles() {
     hit(edge - 44, pos + 6, 36, 36, close, "close-picker");
     scene.box(x + 14, pos + 48, width - 28, 36, p.well, 6);
     scene.icon(x + 24, pos + 58, CUI_ICON_SEARCH, p.muted, 16);
-    if (selectAll && !input.empty()) scene.box(x + 44, pos + 53, width - 94, 26, p.tint, 4);
-    const auto label = input.empty() ? t("Поиск по профилю или модели") : input;
-    scene.text(x + 48, pos + 58, width - 98, fit(label, width - 98, 13),
-               input.empty() ? p.muted : p.text, 13);
-    hit(x + 14, pos + 48, width - 28, 36, [this] {
-        selectAll = false;
-        focus     = -1;
-    });
-    if (!input.empty()) {
+    field.draw(scene, p, window, display, x + 48, pos + 58, width - 98, 13, focus < 0,
+               t("Поиск по профилю или модели"));
+    hit(x + 14, pos + 48, width - 28, 36, [this] { focus = -1; }, "text-input");
+    if (!field.text().empty()) {
         scene.icon(edge - 40, pos + 59, CUI_ICON_X, p.link, 14);
         hit(edge - 50, pos + 48, 36, 36, [this] { profileKey(SDLK_ESCAPE); }, "clear-profiles");
     }
