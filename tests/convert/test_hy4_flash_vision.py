@@ -84,7 +84,7 @@ def write_mmproj(path: Path, *, extra: bool = False, **changed) -> dict:
 
 
 def convert(tmp_path: Path, mmproj: Path | None, config: dict | None = None,
-            components: str = "text,engram,vision"):
+            components: str = "text,engram,vision", *, stq: Path | None = None):
     """The synthetic release of test_hy4_flash with the tower's config, and the tower from `mmproj`."""
 
     root = tmp_path / "release"
@@ -96,6 +96,8 @@ def convert(tmp_path: Path, mmproj: Path | None, config: dict | None = None,
     (hf / "config.json").write_text(json.dumps(config or hf_config()))
     out = tmp_path / (components.replace(",", "-") + ".ninfer")
     tower = () if mmproj is None else ("--source", f"vision={mmproj}")
+    if stq is not None:
+        tower += ("--source", f"orbitquant={stq}")
     run = subprocess.run(
         [sys.executable, "-m", "tools.convert", "--model", str(hf), "--recipe", "hy4_flash_gguf",
          "--components", components, "--source", f"gguf={shard}", *tower, "--out", str(out),
@@ -208,3 +210,30 @@ def test_another_tower_is_refused(tmp_path, changed, message):
     run, out = convert(tmp_path, tmp_path / "mmproj.gguf")
     assert run.returncode != 0 and message in run.stderr
     assert not out.exists()
+
+
+def test_mixed_vision_precision(tmp_path):
+    pytest.importorskip("orbitquant")
+    from tests.convert.test_orbitquant_folder import Rows, stq_folder, words
+
+    mmproj = tmp_path / "mmproj.gguf"
+    write_mmproj(mmproj)
+    # A wider second layer also exercises the layout needed for streamed blocks.
+    matrices = {"vision/layers/0/attention/qkv": (3 * WIDTH, WIDTH, 48),
+                "vision/layers/1/attention/qkv": (3 * WIDTH, WIDTH, 80),
+                "vision/projector/up": (MERGED, MERGED, 64)}
+    folder = tmp_path / "stq"
+    stored = stq_folder(folder, matrices, {})
+    run, out = convert(tmp_path, mmproj, stq=folder)
+    assert run.returncode == 0, run.stderr
+    rows = Rows(out)
+    with rows.artifact as artifact:
+        based = {u["parameter"] for u in artifact.directory.uses
+                 if "rpbh_signs" in u.get("auxiliaries", {})}
+        assert based == set(matrices)
+        for name, (n, _, rate) in matrices.items():
+            rates, tiles, norms = rows.stq(name)
+            assert rates == [rate] * n
+            assert np.array_equal(tiles, words(stored[f"{name}.codes_n{rate}"]))
+            assert np.array_equal(norms, words(stored[name + ".norms"]))
+        assert rows.bytes("vision/layers/0/mlp/down")[0][0] == "bf16"

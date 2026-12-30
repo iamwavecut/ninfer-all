@@ -6,7 +6,8 @@
 // bias, softmax attention with scale 1/sqrt(72) over the image's patches without positions, the
 // output projection with bias) and its tanh-GELU MLP. The projector RMS-norms the patches, merges
 // 2 x 2 of them and maps each cell through an erf-GELU MLP into the text model's width. Matrices
-// multiply BF16 inputs into FP32 results (cuBLAS), the wide ones kRows patches at a time.
+// use BF16 products or STQ tiles with rotated INT8 inputs. Both write FP32 results.
+// Wide products process up to kRows patches at a time.
 //
 // The rows: each row of cells, then the learned newline row, rounded to BF16. The image's start and
 // end markers are the prompt's own tokens.
@@ -68,7 +69,7 @@ private:
 
     // out[t][j] = sum_k w[j][k] x[t][k] (FP32) for the w.n rows of w.
     void gemm(const __nv_bfloat16* x, int tokens, const Weight& w, float* out,
-              cudaStream_t stream) const;
+              WorkspaceArena& workspace, cudaStream_t stream) const;
     // Layer i with its matrices in `slot`, and their copy there on the copy stream.
     [[nodiscard]] Layer staged(std::size_t i, void* slot) const;
     void upload(std::size_t i, int slot, void* memory) const;
