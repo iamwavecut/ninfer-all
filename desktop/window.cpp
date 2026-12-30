@@ -487,11 +487,16 @@ void App::scrollbar(float edge) {
 }
 
 void App::panel() {
-    const bool prefs       = sheet == Sheet::Settings;
-    const float width      = prefs ? 558 : 742;
-    constexpr float header = 64, footer = 68;
-    const float content = prefs ? 538 + (tray ? 65 : 0) : 570;
-    const float height  = std::min(h - 48, header + content + footer);
+    const bool prefs  = sheet == Sheet::Settings;
+    const float width = prefs ? 558 : 742;
+    // At 660 px keep the last switch above the footer, including with a tray.
+    // Reduce only whitespace: 4 units outside, 5 in the header/footer and
+    // 11 in the body (three separators and five gaps). Smaller viewports scroll.
+    const float full   = prefs ? 535 + (tray ? 65 : 0) : 570;
+    const float trim   = prefs ? std::clamp(std::ceil((full + 180 - h) / 20), 0.f, 6.f) : 0;
+    const float header = 64 - 2 * trim, footer = 68 - 3 * trim;
+    const float content = full - 11 * trim;
+    const float height  = std::min(h - 48 + 4 * trim, header + content + footer);
     float x = std::round((w - width) / 2), pos = std::round((h - height) / 2);
     targets.clear();
     for (auto& item : scene.items) item.color = mix(item.color, 0x06090d, dark() ? 48 : 25);
@@ -500,17 +505,23 @@ void App::panel() {
     right  = x + width - 26;
     top    = pos + header;
     bottom = pos + height - footer;
-    scene.text(left, pos + 21, width - 104, prefs ? t("Настройки") : "Apache License 2.0", p.text,
-               20, true);
+    scene.text(left, pos + header / 2 - 11, width - 104,
+               prefs ? t("Настройки") : "Apache License 2.0", p.text, 20, true);
     auto closePanel = [this] { openSheet(Sheet::None); };
-    if (hover(right - 25, pos + 15, 36, 36)) scene.box(right - 25, pos + 15, 36, 36, p.tint, 6);
-    scene.icon(right - 16, pos + 24, CUI_ICON_X, p.muted, 18);
-    hit(right - 25, pos + 15, 36, 36, closePanel, "close-panel");
+    const float closeY = pos + header / 2 - 18;
+    if (hover(right - 25, closeY, 36, 36)) scene.box(right - 25, closeY, 36, 36, p.tint, 6);
+    scene.icon(right - 16, closeY + 9, CUI_ICON_X, p.muted, 18);
+    hit(right - 25, closeY, 36, 36, closePanel, "close-panel");
     inBody = true;
     scene.clip(top, bottom);
+    if (prefs) {
+        const float limit = std::max(0.f, content - (bottom - top));
+        scroll            = std::min(scroll, limit);
+        destination       = std::min(destination, limit);
+    }
     y = top - scroll;
     if (prefs)
-        settings();
+        settings(trim);
     else {
         for (auto& line : catalog.license) {
             if (visible(20)) scene.text(left, y, right - left, line, p.text, 14);
@@ -521,7 +532,7 @@ void App::panel() {
     scene.clip();
     max_scroll = std::max(0.f, y + scroll - bottom);
     scrollbar(x + width - 2);
-    const float fy = pos + height - 51;
+    const float fy = pos + height - std::round(footer / 2) - 17;
     if (prefs)
         glyphButton(
             right - 368, fy, 255, CUI_ICON_ROTATE_CCW, t("Вернуть тему и акцент ОС"),
