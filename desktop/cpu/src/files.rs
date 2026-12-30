@@ -273,7 +273,20 @@ pub unsafe extern "C" fn desktop_io(
             1 => {
                 let mut hash = Sha256::new();
                 let mut file = File::open(a)?;
-                std::io::copy(&mut file, &mut hash)?;
+                // A download can be many GiB. Report each hashed block and
+                // stop before comparing an incomplete hash with the manifest.
+                let mut chunk = vec![0; 1024 * 1024];
+                loop {
+                    let n = match file.read(&mut chunk) {
+                        Ok(0) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        result => result?,
+                    };
+                    hash.update(&chunk[..n]);
+                    if !user.is_null() && !unsafe { writer(user, chunk.as_ptr(), n) } {
+                        return Err("File verification cancelled".into());
+                    }
+                }
                 if format!("{:x}", hash.finalize()) != b.to_ascii_lowercase() {
                     return Err(Fault::Checksum.into());
                 }

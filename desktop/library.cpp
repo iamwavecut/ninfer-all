@@ -112,19 +112,57 @@ void App::backToLibrary() {
     scroll = destination = libraryOffset;
 }
 
-void App::progress() {
+string App::progressText(Job::Progress state, bool cancelling) const {
+    if (cancelling) return t("Отмена операции…");
+    using Phase = Job::Progress;
+    if (state.phase == Phase::Transfer && !state.size) return t("Проверка файлов");
+    const auto phase = state.phase == Phase::Verify     ? "Проверка SHA-256"
+                       : state.phase == Phase::Copy     ? "Копирование"
+                       : state.phase == Phase::Assemble ? "Сборка архива"
+                       : state.done < state.size        ? "Скачивание"
+                                                        : "Завершение загрузки";
+    auto detail      = t(phase);
+    if (state.size)
+        detail += "   ·   " + formats.percent(uint64_t(state.fraction() * 100)) + "   ·   " +
+                  amount(state.done) + " / " + amount(state.size);
+    return detail;
+}
+
+string App::cancelText(Job::Progress state) const {
+    using Phase = Job::Progress;
+    return t(state.phase == Phase::Verify     ? "Отменить проверку"
+             : state.phase == Phase::Copy     ? "Отменить копирование"
+             : state.phase == Phase::Assemble ? "Отменить сборку"
+             : state.size                     ? "Отменить загрузку"
+                                              : "Отмена");
+}
+
+void App::progress(bool showHint) {
     if (!task.valid()) return;
-    auto total = job.total.load(), done = job.bytes.load();
-    auto detail = t("Проверка файлов");
-    if (total) {
-        const auto fraction = std::min(1., double(done) / total);
-        detail              = amount(done) + " / " + amount(total) + "   ·   " +
-                              (done < total ? formats.percent(uint64_t(fraction * 100)) : detail);
-    }
-    line(status, detail, t(total ? "Отменить загрузку" : "Отмена"), [this] { job.cancel = true; });
-    if (total && visible(5)) {
+    auto frame = job.progress();
+    auto title = t(status.key);
+    if (!title.empty() && !status.name.empty()) title += "   ·   ";
+    title += status.name;
+    line(title, progressText(frame, job.cancel), cancelText(frame), [this] { job.cancel = true; });
+    if (frame.size && visible(5)) {
         scene.box(left, y, right - left, 4, p.well, 2);
-        scene.box(left, y, (right - left) * std::min(1., double(done) / total), 4, p.accent, 2);
+        scene.box(left, y, (right - left) * frame.fraction(), 4, p.accent, 2);
+    }
+    y += 12;
+    if (!showHint || !job.total || job.cancel) return;
+    using Phase = Job::Progress;
+    const auto hint = frame.phase == Phase::Verify ? "При отмене скачанные файлы сохранятся. При "
+                                                     "следующей попытке проверка начнётся заново."
+                      : frame.phase == Phase::Copy
+                          ? "При отмене исходный файл сохранится. Неполная копия будет удалена."
+                      : frame.phase == Phase::Assemble
+                          ? "При отмене скачанные части сохранятся. При следующей попытке архив "
+                            "будет собран заново."
+                          : "Чтобы продолжить, выберите ту же загрузку. Скачанные данные "
+                            "сохранятся после выхода.";
+    for (const auto& text : wrapText(t(hint), right - left - 32, 12, false)) {
+        if (visible(18)) scene.text(left + 16, y, right - left - 32, text, p.muted, 12);
+        y += 18;
     }
     y += 12;
 }
@@ -140,11 +178,11 @@ void App::organize(const Args& sources) {
     for (auto& [key, name] : sources)
         checks[state.root / "models" / path(name)] = state.digests.at(name);
     run(
-        t("Проверка файлов"),
+        {"Проверка файлов", {}},
         [this, checks] {
             for (auto& [file, digest] : checks) {
                 if (job.cancel) break;
-                file_io(1, file, digest);
+                job.verify(file, digest);
             }
             return fs::path{};
         },

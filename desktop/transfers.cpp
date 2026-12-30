@@ -65,35 +65,14 @@ fs::path fetchServerArchive(const Json& release, const fs::path& stage, Job& job
     }
     // A failed later volume must not invalidate an earlier one. Keep the
     // individual files until the assembled archive has closed successfully.
-    std::vector<fs::path> inputs;
-    for (auto& [name, digest] : parts)
-        inputs.push_back(downloadCached(urls.at(name), folder, digest, sizes.at(name), job));
-    if (fs::exists(fs::symlink_status(archive))) throw UpdateError(UpdateError::Extra, archive);
-    try {
-        std::ofstream output(archive, std::ios::binary);
-        std::vector<char> buffer(1024 * 1024);
-        for (size_t i = 0; i < inputs.size(); ++i) {
-            std::ifstream input(inputs[i], std::ios::binary);
-            auto left = sizes.at(parts[i].first);
-            while (left) {
-                if (job.cancel) throw std::runtime_error("Cancelled");
-                auto count = std::min<uint64_t>(left, buffer.size());
-                if (!input.read(buffer.data(), count))
-                    throw TransferError(TransferError::LocalFile, "Cannot read server volume");
-                if (!output.write(buffer.data(), count))
-                    throw TransferError(TransferError::Write, "Cannot assemble server volumes");
-                left -= count;
-            }
-        }
-        output.close();
-        if (!output) throw TransferError(TransferError::Write, "Cannot close server archive");
-        if (job.cancel) throw std::runtime_error("Cancelled");
-    } catch (...) {
-        std::error_code ec;
-        fs::remove(archive, ec);
-        throw;
+    std::vector<Job::Part> inputs;
+    for (auto& [name, digest] : parts) {
+        auto size = sizes.at(name);
+        inputs.emplace_back(downloadCached(urls.at(name), folder, digest, size, job), size);
     }
-    job.archives = std::move(inputs);
+    if (fs::exists(fs::symlink_status(archive))) throw UpdateError(UpdateError::Extra, archive);
+    job.assemble(inputs, archive);
+    for (auto& part : inputs) job.archives.push_back(std::move(part.first));
     return archive;
 }
 
@@ -348,7 +327,7 @@ void App::useMetadata(Metadata data, bool startup) {
         toast(t("Файл отличается от каталога"));
 }
 
-void App::run(string title, std::function<fs::path()> work, Action done) {
+void App::run(TaskTitle title, std::function<fs::path()> work, Action done) {
     checkRecovery();
     require(!calibrator.active(), t("Идёт калибровка GPU"));
     require(!pending, t("Дождитесь готовности сервера."));
@@ -446,7 +425,7 @@ void App::tick() {
             auto recover = std::exchange(interrupted, {});
             const bool changingServer = std::exchange(installing, false);
             dirty        = true;
-            status.clear();
+            status                    = {};
             string error;
             try {
                 result = task.get();
@@ -560,7 +539,7 @@ void App::install(const fs::path& dir, bool moving) {
     }
     auto tag = release;
     run(
-        t("Сервер") + "   ·   " + tag.at("tag_name").get<string>(),
+        {"Сервер", tag.at("tag_name").get<string>()},
         [this, target, tag] {
             auto stage  = scratch(target.parent_path());
             job.staging = stage;
@@ -658,12 +637,13 @@ void App::prepareRuntime(const fs::path& archive, const fs::path& target, bool m
                prepared.reset();
                try {
                    run(
-                       t(moving ? "Перенести сервер" : "Установка сервера"),
+                       {moving ? "Перенести сервер" : "Установка сервера", {}},
                        [this, old, archive, stage, moving, update, snapshot] {
                            job.staging = stage;
                            workFiles   = snapshot;
                            try {
-                               if (update || moving) verify_package(old);
+                               if (update || moving)
+                                   verify_package(old, PackageSource::Installed, &job);
                                if (job.cancel) throw std::runtime_error("Cancelled");
                                fs::path root;
                                if (moving) {
@@ -672,8 +652,10 @@ void App::prepareRuntime(const fs::path& archive, const fs::path& target, bool m
                                } else {
                                    root = unpack(archive);
                                }
-                               verify_package(root, moving ? PackageSource::Installed
-                                                           : PackageSource::Download);
+                               verify_package(root,
+                                              moving ? PackageSource::Installed
+                                                     : PackageSource::Download,
+                                              &job);
                                workFiles.rememberPackage(stage, root);
                                return root;
                            } catch (...) {
@@ -717,7 +699,7 @@ void App::finishMove() {
     moveSource.clear();
     auto dest = state.server;
     run(
-        t("Перенести сервер"),
+        {"Перенести сервер", {}},
         [this, old, dest] {
             auto manifest = [](const fs::path& dir) {
                 std::ifstream input(dir / "SHA256SUMS.txt");
@@ -729,7 +711,7 @@ void App::finishMove() {
             if (fs::is_symlink(old) || fs::equivalent(old, dest) || manifest(old) != manifest(dest))
                 throw TransferError(TransferError::SourceChanged,
                                     "Source changed. Kept original package.");
-            verify_package(old);
+            verify_package(old, PackageSource::Installed, &job);
             if (!job.cancel) {
                 auto stage = scratch(old.parent_path());
                 auto moved = stage / "previous";
@@ -830,9 +812,10 @@ void App::launcherPanel() {
     auto title             = t("Лаунчер") + "   " + build.version;
     string detail, action;
     Action click;
+    const auto frame = launcher.job.progress();
     if (downloading) {
-        detail = amount(launcher.job.bytes) + " / " + amount(launcher.job.total);
-        action = t("Отменить загрузку");
+        detail = progressText(frame, launcher.job.cancel);
+        action = cancelText(frame);
         click  = [this] { launcher.cancel(); };
     } else if (!ready.empty()) {
         title += "   →   " + ready;
@@ -869,9 +852,8 @@ void App::launcherPanel() {
                    p.text, 14, true);
         scene.text(left + 50, y + 37, room, fit(detail, room, 13), p.muted, 13);
         if (click) button(right - bw - 15, y + 16, bw, action, std::move(click));
-        if (downloading && launcher.job.total) {
-            float ratio = std::min(1.f, float(launcher.job.bytes) / float(launcher.job.total));
-            scene.box(left + 5, y + 64, (width - 10) * ratio, 3, p.accent, 1);
+        if (downloading && frame.size) {
+            scene.box(left + 5, y + 64, (width - 10) * frame.fraction(), 3, p.accent, 1);
         }
     }
     y += 68;
@@ -931,16 +913,7 @@ void App::manage() {
         transferNotice(t("Ошибка проверки"), checkDetails(), t("Повторить проверку"),
                        [this] { check(); });
     if (task.valid()) {
-        progress();
-        if (job.total && !job.cancel) {
-            for (const auto& text : wrapText(t("Чтобы продолжить, выберите ту же загрузку. "
-                                               "Скачанные данные сохранятся после выхода."),
-                                             right - left - 32, 12, false)) {
-                if (visible(18)) scene.text(left + 16, y, right - left - 32, text, p.muted, 12);
-                y += 18;
-            }
-            y += 12;
-        }
+        progress(true);
         if (launcher.busy() || !launcher.queued().empty()) launcherPanel();
         return;
     }
@@ -1048,7 +1021,7 @@ void App::ensureFiles(const Json& bundle, std::optional<Profile> selection, bool
     std::vector<fs::path> paths;
     for (auto& row : bundle) paths.push_back(folder / catalog.file(row));
     run(
-        "SHA-256 · " + bundle.front()[9].get<string>(),
+        {{}, bundle.front()[9].get<string>()},
         [this, bundle, folder, needed, paths] {
             for (size_t i = 0; i < bundle.size(); i++) {
                 auto& entry      = bundle[i];
@@ -1059,7 +1032,7 @@ void App::ensureFiles(const Json& bundle, std::optional<Profile> selection, bool
                     throw UpdateError(UpdateError::Path, dest);
                 if (fs::is_regular_file(dest) && fs::file_size(dest) == entry[5].get<uint64_t>()) {
                     try {
-                        file_io(1, dest, entry[6]);
+                        job.verify(dest, entry[6]);
                         continue;
                     } catch (const TransferError& e) {
                         if (e.code != TransferError::Checksum) throw;
@@ -1167,7 +1140,7 @@ void App::retrieve(Retry batch, string source) {
     auto work   = std::make_shared<Retry>(std::move(batch));
     work->error.reset();
     run(
-        modelTitle(work->bundle.front()),
+        {{}, modelTitle(work->bundle.front())},
         [this, folder, work, source] {
             if (work->stage.empty()) work->stage = scratch(folder);
             auto stage  = work->stage;
@@ -1192,7 +1165,7 @@ void App::retrieve(Retry batch, string source) {
                         try {
                             if (fs::file_size(dest) != size)
                                 throw TransferError(TransferError::Size, "Incomplete staged file");
-                            file_io(1, dest, entry[6]);
+                            job.verify(dest, entry[6]);
                         } catch (...) {
                             fs::remove(dest);
                             throw;
@@ -1211,31 +1184,15 @@ void App::retrieve(Retry batch, string source) {
                             throw TransferError(TransferError::LocalFile, "Cannot open file");
                         if (fs::file_size(from) != size)
                             throw TransferError(TransferError::Size, "Wrong checkpoint size");
-                        if (fs::space(stage).available < size)
-                            throw TransferError(TransferError::Space, "Insufficient disk space");
+                        job.copy(from, dest, size);
                         try {
-                            std::ifstream input(from, std::ios::binary);
-                            std::ofstream output(dest, std::ios::binary);
-                            output.exceptions(std::ios::failbit | std::ios::badbit);
-                            std::vector<char> buffer(1024 * 1024);
-                            uint64_t remaining = size;
-                            while (remaining > 0 && !job.cancel) {
-                                auto count = std::min<uint64_t>(remaining, buffer.size());
-                                if (!input.read(buffer.data(), count))
-                                    throw TransferError(TransferError::LocalFile,
-                                                        "Incomplete file");
-                                output.write(buffer.data(), count);
-                                remaining -= count;
-                                job.bytes += count;
-                            }
-                            output.close();
-                            copied.push_back(entry.at(4));
-                            if (job.cancel) break;
-                            file_io(1, dest, entry[6]);
+                            job.verify(dest, entry[6]);
                         } catch (...) {
                             fs::remove(dest);
                             throw;
                         }
+                        copied.push_back(entry.at(4));
+                        job.bytes += size;
                     } else {
                         auto url = (chosen.empty() ? "https://huggingface.co/" : chosen) +
                                    entry[2].get<string>() + "/resolve/" + entry[3].get<string>() +
@@ -1246,12 +1203,7 @@ void App::retrieve(Retry batch, string source) {
                         // extra copies before moving the last reference.
                         if (std::any_of(work->cached.begin(), work->cached.end(),
                                         [&](const auto& m) { return m.first == saved; })) {
-                            std::error_code ec;
-                            fs::copy_file(saved, dest, ec);
-                            if (ec) {
-                                fs::remove(dest);
-                                throw TransferError(TransferError::Write, "Cannot copy component");
-                            }
+                            job.copy(saved, dest, size);
                             copied.push_back(entry.at(4));
                         } else
                             work->cached.emplace_back(saved, dest);

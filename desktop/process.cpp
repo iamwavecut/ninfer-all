@@ -4,7 +4,13 @@
 #include <memory>
 #include <charconv>
 #include <cmath>
+#include <cerrno>
+#include <cstdio>
+#include <utility>
 #ifdef _WIN32
+#    include <fcntl.h>
+#    include <io.h>
+#    include <sys/stat.h>
 #    include <windows.h>
 #endif
 
@@ -290,6 +296,95 @@ void file_io(unsigned op, const fs::path& file, const string& target) {
     io(op, utf8(file), target, collect, nullptr);
 }
 
+Job::Progress Job::progress() const {
+    std::lock_guard lock(guard);
+    if (local) return *local;
+    return {Progress::Transfer, bytes.load(), total.load()};
+}
+
+Job::Step::Step(Job& job, Progress::Phase phase, uint64_t size) : job(job) {
+    if (job.cancel) throw std::runtime_error("Cancelled");
+    std::lock_guard lock(job.guard);
+    job.local = Progress{phase, 0, size};
+}
+
+Job::Step::~Step() {
+    std::lock_guard lock(job.guard);
+    job.local.reset();
+}
+
+bool Job::Step::advance(size_t count) {
+    std::lock_guard lock(job.guard);
+    job.local->done += count;
+    return !job.cancel;
+}
+
+void Job::verify(const fs::path& file, const string& digest) {
+    Step step(*this, Progress::Verify, fs::file_size(file));
+    auto tick = [](void* context, const uint8_t*, size_t count) {
+        return static_cast<Step*>(context)->advance(count);
+    };
+    io(1, utf8(file), digest, tick, &step);
+    if (cancel) throw std::runtime_error("Cancelled");
+}
+
+static TransferError writeFailure(int error) {
+    return TransferError(error == ENOSPC ? TransferError::Space : TransferError::Write,
+                         "Cannot write staged file");
+}
+
+void Job::copy(const fs::path& source, const fs::path& dest, uint64_t size) {
+    assemble({{source, size}}, dest);
+}
+
+void Job::assemble(const std::vector<Part>& inputs, const fs::path& dest) {
+    auto available = fs::space(dest.parent_path()).available;
+    uint64_t size  = 0;
+    for (const auto& part : inputs) {
+        if (part.second > available - size)
+            throw TransferError(TransferError::Space, "Insufficient disk space");
+        size += part.second;
+    }
+    Step step(*this, inputs.size() == 1 ? Progress::Copy : Progress::Assemble, size);
+    // Only remove an incomplete file if this operation created it.
+#ifdef _WIN32
+    int fd = _wopen(dest.c_str(), _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY, _S_IREAD | _S_IWRITE);
+    if (fd < 0) throw writeFailure(errno);
+    auto output = _fdopen(fd, "wb");
+    if (!output) _close(fd);
+#else
+    auto output = std::fopen(dest.c_str(), "wbx");
+    if (!output) throw writeFailure(errno);
+#endif
+    try {
+        if (!output) throw writeFailure(errno);
+        std::vector<char> buffer(1024 * 1024);
+        for (const auto& [source, length] : inputs) {
+            std::ifstream input(source, std::ios::binary);
+            if (!input) throw TransferError(TransferError::LocalFile, "Cannot read file");
+            auto left = length;
+            while (left) {
+                if (cancel) throw std::runtime_error("Cancelled");
+                auto count = std::min<uint64_t>(left, buffer.size());
+                if (!input.read(buffer.data(), count))
+                    throw TransferError(TransferError::LocalFile, "Cannot read file");
+                if (std::fwrite(buffer.data(), 1, count, output) != count)
+                    throw writeFailure(errno);
+                left -= count;
+                if (!step.advance(count)) throw std::runtime_error("Cancelled");
+            }
+            if (input.peek() != std::char_traits<char>::eof())
+                throw TransferError(TransferError::Size, "File too large");
+        }
+        if (std::fclose(std::exchange(output, nullptr))) throw writeFailure(errno);
+    } catch (...) {
+        if (output) std::fclose(output);
+        std::error_code ec;
+        fs::remove(dest, ec);
+        throw;
+    }
+}
+
 static fs::path partialFile(const fs::path& folder, const string& hash) {
     require(hash.size() == 64 && hash.find_first_not_of("0123456789abcdef") == string::npos,
             "Invalid digest");
@@ -329,9 +424,11 @@ fs::path downloadCached(const string& url, const fs::path& folder, const string&
             uint64_t remaining;
             uint64_t offset;
             bool tooLarge = false;
+            int error     = 0;
         };
 
         auto receive = [&](uint64_t offset) {
+            const auto before = progress.bytes.load();
             Output out{{}, progress, temp, size - offset, offset};
             auto write = [](void* user, const uint8_t* bytes, size_t count) {
                 auto& sink = *static_cast<Output*>(user);
@@ -342,28 +439,47 @@ fs::path downloadCached(const string& url, const fs::path& folder, const string&
                 }
                 // A failed full retry must not truncate the partial download.
                 try {
+                    errno = 0;
                     if (!sink.stream.is_open())
                         sink.stream.open(sink.file,
                                          std::ios::binary |
                                              (sink.offset ? std::ios::app : std::ios::trunc));
                     sink.stream.write(reinterpret_cast<const char*>(bytes), count);
                 } catch (...) { return false; }
-                if (!sink.stream) return false;
+                if (!sink.stream) {
+                    sink.error = errno;
+                    return false;
+                }
                 sink.remaining -= count;
                 // Credit the saved prefix only once, after the source accepted Range.
                 sink.progress.bytes += count + sink.offset;
                 sink.offset = 0;
                 return true;
             };
+            auto finish = [&] {
+                if (!out.stream.is_open()) {
+                    if (out.error) throw writeFailure(out.error);
+                    return;
+                }
+                errno = 0;
+                out.stream.close();
+                if (out.stream) return;
+                const int error = out.error ? out.error : errno;
+                // A short write can persist just part of the last network block.
+                std::error_code ec;
+                auto saved = fs::file_size(temp, ec);
+                if (!ec && saved <= size) progress.bytes = before + saved;
+                throw writeFailure(error);
+            };
             try {
                 io(4, url, std::to_string(offset), write, &out);
             } catch (const TransferError&) {
+                finish();
                 if (out.tooLarge) throw TransferError(TransferError::Size, "File too large");
                 throw;
             }
             if (!out.stream.is_open()) throw TransferError(TransferError::Size, "Empty file");
-            out.stream.close();
-            if (!out.stream) throw TransferError(TransferError::Write, "Download write failed");
+            finish();
         };
         try {
             receive(prior);
@@ -376,7 +492,7 @@ fs::path downloadCached(const string& url, const fs::path& folder, const string&
     }
     if (fs::file_size(temp) != size) throw TransferError(TransferError::Size, "Incomplete file");
     try {
-        file_io(1, temp, hash);
+        progress.verify(temp, hash);
     } catch (const TransferError& e) {
         if (e.code == TransferError::Checksum) fs::remove(temp);
         throw;
@@ -391,7 +507,7 @@ void download(const string& url, const fs::path& dest, const string& hash, uint6
     progress.archives.push_back(cached);
     std::error_code ec;
     fs::create_hard_link(cached, dest, ec);
-    if (ec) fs::copy_file(cached, dest);
+    if (ec) progress.copy(cached, dest, size);
 }
 
 void Job::acceptArchives() {

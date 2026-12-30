@@ -1414,6 +1414,24 @@ void exerciseDownloads(const fs::path& dir, const string& base) {
     fs::create_directories(stage);
     release["assets"][0]["browser_download_url"] = base + "/missing";
     Job retry;
+    // A copy on a filesystem without hard links must preserve unrelated
+    // destinations, discard incomplete output, and keep the verified input.
+    const auto copied = stage / "copy";
+    retry.copy(first, copied, 3);
+    file_io(1, copied, a);
+    atomic_write(copied, "personal");
+    expectFailure(TransferError::Write, [&] { retry.copy(first, copied, 3); });
+    require(readFile(copied) == "personal", "Overwrote existing destination");
+    fs::remove(copied);
+    expectFailure(TransferError::LocalFile, [&] { retry.copy(first, copied, 4); });
+    require(!fs::exists(copied) && !retry.bytes, "Incomplete copy left behind");
+    expectFailure(TransferError::Size, [&] { retry.copy(first, copied, 2); });
+    require(!fs::exists(copied), "Oversized source accepted");
+    retry.cancel = true;
+    rejects([&] { retry.copy(first, copied, 3); });
+    rejects([&] { retry.verify(first, a); });
+    require(!fs::exists(copied), "Cancelled copy left behind");
+    retry.cancel = false;
     file_io(1, fetchServerArchive(release, stage, retry), a);
     retry.acceptArchives();
     require(!fs::exists(first), "Kept accepted server download");
@@ -4831,14 +4849,57 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     std::promise<fs::path> result;
                     app.job.staging.clear();
                     app.task       = result.get_future();
-                    app.status     = modelTitle(app.catalog.item("qwen38-27b-iq3_s"));
+                    app.status     = {{}, modelTitle(app.catalog.item("qwen38-27b-iq3_s"))};
                     app.job.total  = uint64_t(15) << 30;
                     app.job.bytes  = uint64_t(9) << 30;
                     app.job.cancel = false;
                     shot("resume");
+                    for (auto lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
+                        app.state.language = lang;
+                        app.theme();
+                        auto checkStep = [&](const char* label) {
+                            app.render(1020, 660);
+                            auto prefix = app.t(label) + "   ·   " + app.formats.percent(60);
+                            for (const auto& item : app.scene.items) {
+                                if (!item.text || !string(item.text).starts_with(prefix)) continue;
+                                require(textWidth(item.text, item.size) <= item.w,
+                                        "Clipped progress for " + string(lang) + " " + label);
+                                return;
+                            }
+                            throw std::runtime_error("Missing progress for " + string(lang) + " " +
+                                                     label);
+                        };
+                        checkStep("Скачивание");
+                        for (auto [phase, label] :
+                             {std::pair{Job::Progress::Verify, "Проверка SHA-256"},
+                              std::pair{Job::Progress::Copy, "Копирование"},
+                              std::pair{Job::Progress::Assemble, "Сборка архива"}}) {
+                            Job::Step step(app.job, phase, uint64_t(5) << 30);
+                            step.advance(uint64_t(3) << 30);
+                            checkStep(label);
+                            auto cancel = phase == Job::Progress::Verify ? "Отменить проверку"
+                                          : phase == Job::Progress::Copy ? "Отменить копирование"
+                                                                         : "Отменить сборку";
+                            require(hasTarget(app.t(cancel)) &&
+                                        !hasTarget(app.t("Отменить загрузку")),
+                                    "Wrong cancel action during local step");
+                            if (phase == Job::Progress::Verify &&
+                                (app.state.language == "ru" || app.state.language == "ja"))
+                                shot("verify-" + app.state.language);
+                        }
+                        checkStep("Скачивание");
+                        require(hasTarget(app.t("Отменить загрузку")), "Missing cancel action");
+                    }
+                    app.state.language = "ru";
+                    app.theme();
+                    app.render(1280, 864);
                     result.set_value({});
                     click("Отменить загрузку");
                     require(app.job.cancel, "Download not cancelled");
+                    app.render(1020, 660);
+                    require(std::find(app.scene.strings.begin(), app.scene.strings.end(),
+                                      app.t("Отмена операции…")) != app.scene.strings.end(),
+                            "Missing cancellation feedback");
                     app.tick();
                 }
                 {

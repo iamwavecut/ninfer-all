@@ -139,7 +139,8 @@ struct App {
     bool fromLibrary    = false;
     void backToLibrary();
     Strings selectedExtras(const Json& model);
-    void progress();
+    void progress(bool showHint = false);
+    string cancelText(Job::Progress state) const;
     void organize(const Args& sources);
     void modelDetails(const Json& model);
     bool stored(const Json& entry) const;
@@ -294,9 +295,15 @@ struct App {
     string interruption() const;
     void checkInstance(uint64_t expected);
     bool installing = false;
-    string status;
+
+    struct TaskTitle {
+        string key, name;
+    };
+
+    TaskTitle status;
+    string progressText(Job::Progress state, bool cancelling) const;
     fs::path result;
-    void run(string title, std::function<fs::path()> work, Action done);
+    void run(TaskTitle title, std::function<fs::path()> work, Action done);
     void install(const fs::path& dir, bool moving);
     void prepareRuntime(const fs::path& archive, const fs::path& target, bool moving, string tag);
     void activate(const fs::path& from, const fs::path& to, const Profile& resume,
