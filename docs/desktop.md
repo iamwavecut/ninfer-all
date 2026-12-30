@@ -340,6 +340,11 @@ indications. The server can still be running when the model is unavailable.
 A router can be ready before it loads a model. Monitoring does not load or
 wake a model. With a router, the readings refer to the current default model.
 
+When the server is ready, the footer on **Monitor** shows its process ID,
+uptime and API address. After a change to the launch settings, use the
+restart button in the footer to apply the change. The launcher asks for
+confirmation before it stops the process.
+
 The chart shows up to 30 consecutive readings. Point at a bar to see its
 rate. The launcher divides the increase in committed decode tokens by the
 elapsed server time between two `/v1/load` samples. A zero means that the
