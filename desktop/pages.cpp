@@ -878,7 +878,7 @@ void App::settings(float trim) {
         state.language = codes.at(i);
         theme();
         state.save();
-        newTray();
+        refreshTray(true);
     });
     y += 12 - trim;
     scene.box(left, y, width, 42, p.well, 6);

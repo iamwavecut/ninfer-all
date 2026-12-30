@@ -156,7 +156,7 @@ App::App(SDL_Window* win, fs::path folder, const string& languageOverride, Deskt
             if (prompt("NInfer-all", failureText(e), actions) != 1) throw;
         }
     }
-    newTray();
+    refreshTray(true);
     useMetadata(readMetadata(state.root), true);
     if (!state.server.empty()) {
         try {
@@ -242,14 +242,13 @@ void App::refreshLocale() {
     if (state.language == "system") {
         if (!menuItems.empty()) chooseMenu(-1);
         theme();
-        newTray();
+        refreshTray(true);
     }
 }
 
-void App::newTray() {
+void App::newTray(bool host) {
     if (tray) SDL_DestroyTray(tray);
-    tray        = nullptr;
-    hasTrayHost = trayHost(window);
+    tray      = nullptr;
     auto icon = SDL_CreateSurface(32, 32, SDL_PIXELFORMAT_RGBA32);
     if (!icon) return;
     SDL_ClearSurface(icon, 0, 0, 0, 0);
@@ -259,7 +258,7 @@ void App::newTray() {
             SDL_FillSurfaceRect(icon, &r, SDL_MapSurfaceRGB(icon, 34, 105 + i * 29, 228 - i * 40));
         }
     SDL_SetWindowIcon(window, icon);
-    if (hasTrayHost) tray = SDL_CreateTray(icon, "NInfer-all");
+    if (host) tray = SDL_CreateTray(icon, "NInfer-all");
     SDL_DestroySurface(icon);
     if (!tray) return;
     auto menu = registered(tray) ? SDL_CreateTrayMenu(tray) : nullptr;
@@ -290,13 +289,22 @@ void App::newTray() {
     });
 }
 
-void App::refreshTray() {
-    // When the panel starts after GTK, the old indicator may appear with
-    // no usable menu. Bind a fresh indicator to the new host.
-    if (hasTrayHost == trayHost(window) && (!tray || registered(tray))) return;
-    newTray();
+void App::refreshTray(bool rebuild) {
+    const bool host = trayHost(window);
+    if (!rebuild) {
+        if (!host && !tray) {
+            nextTrayRetry = 0;
+            return;
+        }
+        if (host && (tray ? registered(tray) : SDL_GetTicks() < nextTrayRetry)) return;
+    }
+    // A shell can already own the panel but still refuse the icon. Retry on
+    // the next desktop check, then back off if the tray backend is missing.
+    const bool wasHidden = tray && (SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN);
+    newTray(host);
+    nextTrayRetry = host && !tray ? SDL_GetTicks() + (nextTrayRetry ? 30000 : 3000) : 0;
     dirty = true;
-    if (!tray && (SDL_GetWindowFlags(window) & SDL_WINDOW_HIDDEN)) {
+    if (!tray && wasHidden) {
         show();
         toast(t("Системный трей недоступен"));
     }
