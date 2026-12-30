@@ -786,12 +786,12 @@ void App::about() {
     scene.box(left + 18, y, span - 36, 1, p.back);
     string build = server.sample.version.empty() ? version : server.sample.version;
     if (build.starts_with("ninfer-serve ")) build.erase(0, 13);
-    const bool live = server.active() && server.sample.healthy;
+    const bool live = server.active() && server.sample.healthy();
     versionRow(CUI_ICON_SERVER, "Сервер",
-               t(live              ? "Запущен"
-                 : server.active() ? "Запускается"
-                 : version.empty() ? "Сервер не настроен"
-                                   : "Остановлен"),
+               t(live                                               ? "Запущен"
+                 : server.active() || server.exitStatus.value_or(0) ? server.status()
+                 : version.empty()                                  ? "Сервер не настроен"
+                                                                    : "Остановлен"),
                build.empty() ? "—" : build, live ? p.green : p.muted);
     const bool over = hover(left, y, span, 52);
     scene.box(left, y, span, 52, over ? p.raised : p.tint, 8);
@@ -877,7 +877,7 @@ void App::dock() {
     float base  = bottom + 8;
 
     scene.box(side, base, w - side, h - base, p.panel);
-    auto color = active ? (s.healthy ? p.green : p.warning) : p.muted;
+    auto color = active ? (s.healthy() ? p.green : p.warning) : p.muted;
     scene.box(left, base + 15, 38, 38, active ? p.tint : p.well, 12);
     if (active)
         scene.icon(left + 9, base + 24, CUI_ICON_ACTIVITY, color, 20);
@@ -885,10 +885,11 @@ void App::dock() {
         scene.box(left + 13, base + 28, 12, 12, p.muted, 2);
     const bool wide = right - left > 845 && (page != 0 || expert) && page != 3;
     scene.text(left + 49, base + 13, right - left - 432,
-               t(active            ? (s.healthy ? "Сервер запущен" : "Сервер запускается")
-                 : version.empty() ? "Сервер не настроен"
-                                   : "Сервер остановлен"),
-               active ? color : p.text, 15, true);
+               t(!active && version.empty() ? "Сервер не настроен" : server.status()),
+               active                          ? color
+               : server.exitStatus.value_or(0) ? p.warning
+                                               : p.text,
+               15, true);
     if (active && right - left > 934) {
         auto seconds = (SDL_GetTicks() - server.started) / 1000;
         auto time    = [](uint64_t t) { return (t < 10 ? "0" : "") + std::to_string(t); };
@@ -972,10 +973,8 @@ void App::dock() {
                 p.green);
         else
             bar(1, t("Очередь"), s.running < 0 ? -1 : s.waiting, s.queue, p.green);
-        bar(2, "VRAM · MiB", total ? int(used / 1048576) : -1, int(total / 1048576),
-            dark() ? 0x4abde4 : 0x0076a7);
-        auto rate =
-            s.running < 0 ? "—" : number(uint64_t(std::max(0., std::round(s.rate)))) + " tok/s";
+        bar(2, "VRAM · MiB", total ? int(used / 1048576) : -1, int(total / 1048576), p.link);
+        auto rate = s.rate < 0 ? "—" : number(uint64_t(std::round(s.rate))) + " tok/s";
         scene.text(right - width, base + 73, width - textWidth(rate, 13, true) - 8, t("Генерация"),
                    p.muted, 13);
         scene.endText(right - width, right, base + 73, rate, p.text, 13, true);

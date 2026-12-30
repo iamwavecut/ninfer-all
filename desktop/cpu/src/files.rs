@@ -77,6 +77,7 @@ type Callback = unsafe extern "C" fn(*mut c_void, *const u8, usize) -> bool;
 fn get(
     url: &str,
     key: &str,
+    monitor: bool,
     offset: u64,
     etag: Option<&str>,
     writer: Callback,
@@ -85,6 +86,9 @@ fn get(
     let local = url.starts_with("http://");
     let config = ureq::Agent::config_builder()
         .proxy(None)
+        // The monitor distinguishes model_loading from a failed engine by the 503 body.
+        // A router with no model in memory also identifies that state in a 404 body.
+        .http_status_as_error(!monitor)
         .max_redirects(if local { 0 } else { 8 })
         .timeout_connect(Some(Duration::from_secs(if local { 1 } else { 10 })))
         .timeout_global(if local {
@@ -142,7 +146,12 @@ fn get(
     {
         return Err(Fault::Range.into());
     }
-    if !response.status().is_success() {
+    let status = response.status();
+    if monitor && (status.is_client_error() || status.is_server_error()) {
+        if !matches!(status.as_u16(), 404 | 503) {
+            return Err(ureq::Error::StatusCode(status.as_u16()).into());
+        }
+    } else if !status.is_success() {
         return Err(Fault::Redirect.into());
     }
     let mut body = response.body_mut().as_reader();
@@ -155,6 +164,9 @@ fn get(
         if !unsafe { writer(user, chunk.as_ptr(), n) } {
             return Err(Fault::Write.into());
         }
+    }
+    if !status.is_success() {
+        return Err(ureq::Error::StatusCode(status.as_u16()).into());
     }
     Ok(())
 }
@@ -192,9 +204,9 @@ pub unsafe extern "C" fn desktop_io(
         let a = unsafe { CStr::from_ptr(first) }.to_str()?;
         let b = unsafe { CStr::from_ptr(second) }.to_str()?;
         match op {
-            0 => get(a, b, 0, None, writer, user),
-            4 => get(a, "", b.parse()?, None, writer, user),
-            5 => get(a, "", 0, Some(b), writer, user),
+            0 => get(a, b, true, 0, None, writer, user),
+            4 => get(a, "", false, b.parse()?, None, writer, user),
+            5 => get(a, "", false, 0, Some(b), writer, user),
             6 => {
                 let digest = format!("{:x}", Sha256::digest(a.as_bytes()));
                 if !unsafe { writer(user, digest.as_ptr(), digest.len()) } {

@@ -19,7 +19,7 @@ struct Item {
     Ink color;
     const char* text;
     float size;
-    bool bold, icon;
+    bool bold, icon, alignEnd;
     float top, bottom;
     float blur = 0, offset = 0, opacity = 1;
 };
@@ -39,33 +39,35 @@ struct Scene {
 
     void icon(float x, float y, const char* glyph, Ink color, float size = 16) {
         if (glyph)
-            items.push_back(
-                {x, y, size + 4, size * 1.5f, 0, color, glyph, size, false, true, top, bottom});
+            items.push_back({x, y, size + 4, size * 1.5f, 0, color, glyph, size, false, true, false,
+                             top, bottom});
     }
 
     void shadow(float x, float y, float width, float height, float radius, float blur, float offset,
                 float opacity) {
-        items.push_back({x, y, width, height, radius, 0, nullptr, 0, false, false, top, bottom,
-                         blur, offset, opacity});
+        items.push_back({x, y, width, height, radius, 0, nullptr, 0, false, false, false, top,
+                         bottom, blur, offset, opacity});
     }
 
     void box(float x, float y, float w, float h, Ink color, float radius = 0) {
         if (w > 0 && h > 0)
-            items.push_back({x, y, w, h, radius, color, nullptr, 0, false, false, top, bottom});
+            items.push_back(
+                {x, y, w, h, radius, color, nullptr, 0, false, false, false, top, bottom});
     }
 
     void endText(float left, float end, float y, const std::string& label, Ink color,
                  float size = 13, bool bold = false) {
-        float x = std::max(left, end - textWidth(label, size, bold));
-        text(x, y, end - x + 2, label, color, size, bold);
+        // Each renderer measures the shaped run in its own font. Keep the
+        // full layout slot for the clip, including the last digit of a port.
+        text(left, y, end - left, label, color, size, bold, true);
     }
 
     void text(float x, float y, float w, std::string label, Ink color, float size = 14,
-              bool bold = false) {
+              bool bold = false, bool alignEnd = false) {
         if (w <= 0 || label.empty()) return;
         items.push_back({x, y, w, size * 1.65f, 0, color,
-                         strings.emplace_back(std::move(label)).c_str(), size, bold, false, top,
-                         bottom});
+                         strings.emplace_back(std::move(label)).c_str(), size, bold, false,
+                         alignEnd, top, bottom});
     }
 };
 #ifdef __linux__

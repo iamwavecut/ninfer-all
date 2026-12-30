@@ -1,4 +1,130 @@
 {
+  "Нет данных о нагрузке": [
+    "Load data unavailable",
+    "Keine Lastdaten",
+    "Sin datos de carga",
+    "Charge indisponible",
+    "Sem dados de carga",
+    "暂无负载数据",
+    "負荷データなし"
+  ],
+  "Запросы": [
+    "Requests",
+    "Anfragen",
+    "Solicitudes",
+    "Requêtes",
+    "Pedidos",
+    "请求",
+    "リクエスト"
+  ],
+  "Роутер готов. Сейчас нет загруженных моделей.": [
+    "The router is ready. No models are loaded.",
+    "Der Router ist bereit. Kein Modell geladen.",
+    "El enrutador está listo. No hay modelos cargados.",
+    "Le routeur est prêt. Aucun modèle n’est chargé.",
+    "O encaminhador está pronto. Nenhum modelo carregado.",
+    "路由器已就绪。当前未加载模型。",
+    "ルーターの準備ができました。読み込み済みのモデルはありません。"
+  ],
+  "Последние 30 замеров": [
+    "Last 30 samples",
+    "Letzte 30 Messungen",
+    "Últimas 30 muestras",
+    "30 dernières mesures",
+    "Últimas 30 medições",
+    "最近 30 次采样",
+    "直近 30 回の測定"
+  ],
+  "Пик": [
+    "Peak",
+    "Spitze",
+    "Pico",
+    "Pic",
+    "Pico",
+    "峰值",
+    "ピーク"
+  ],
+  "Процесс сервера": [
+    "Server process",
+    "Serverprozess",
+    "Proceso del servidor",
+    "Processus du serveur",
+    "Processo do servidor",
+    "服务器进程",
+    "サーバープロセス"
+  ],
+  "Код выхода": [
+    "Exit code",
+    "Exitcode",
+    "Código de salida",
+    "Code de sortie",
+    "Código de saída",
+    "退出代码",
+    "終了コード"
+  ],
+  "Данные GPU недоступны": [
+    "GPU readings unavailable",
+    "Keine GPU-Messwerte verfügbar",
+    "Métricas de GPU no disponibles",
+    "Mesures GPU indisponibles",
+    "Medições da GPU indisponíveis",
+    "无法读取 GPU 数据",
+    "GPU の測定値を取得できません"
+  ],
+  "Загрузка модели": [
+    "Loading model",
+    "Modell wird geladen",
+    "Cargando modelo",
+    "Chargement du modèle",
+    "A carregar o modelo",
+    "正在加载模型",
+    "モデルを読み込み中"
+  ],
+  "Сервер недоступен": [
+    "Server unavailable",
+    "Server nicht verfügbar",
+    "Servidor no disponible",
+    "Serveur indisponible",
+    "Servidor indisponível",
+    "服务器不可用",
+    "サーバーを利用できません"
+  ],
+  "Сбой сервера": [
+    "Server failed",
+    "Serverfehler",
+    "Error del servidor",
+    "Erreur du serveur",
+    "Falha do servidor",
+    "服务器出错",
+    "サーバーエラー"
+  ],
+  "Не удалось подтвердить, что сервер слушает выбранные порты. Проверьте журнал.": [
+    "Cannot confirm that the server is listening on the selected ports. Check the log.",
+    "Es ist unklar, ob der Server die gewählten Ports überwacht. Prüfen Sie das Protokoll.",
+    "No se pudo confirmar que el servidor escucha en los puertos elegidos. Consulte el registro.",
+    "Impossible de vérifier si le serveur écoute sur les ports choisis. Consultez le journal.",
+    "Não foi possível confirmar se o servidor escuta nas portas escolhidas. Consulte o registo.",
+    "无法确认服务器是否正在侦听所选端口。请查看日志。",
+    "サーバーが指定のポートで待ち受けているか確認できません。ログを確認してください。"
+  ],
+  "Модель загружается. Показатели появятся после запуска.": [
+    "The model is loading. Readings will appear when it is ready.",
+    "Das Modell wird geladen. Messwerte erscheinen nach dem Start.",
+    "El modelo se está cargando. Las métricas aparecerán cuando esté listo.",
+    "Le modèle se charge. Les mesures apparaîtront dès qu’il sera prêt.",
+    "O modelo está a carregar. Os dados aparecem quando estiver pronto.",
+    "模型正在加载，就绪后会显示监控数据。",
+    "モデルを読み込んでいます。準備ができると測定値が表示されます。"
+  ],
+  "Модель недоступна. Проверьте журнал.": [
+    "The model is unavailable. Check the log.",
+    "Modell nicht verfügbar. Prüfen Sie das Protokoll.",
+    "El modelo no está disponible. Consulte el registro.",
+    "Le modèle est indisponible. Consultez le journal.",
+    "Modelo indisponível. Consulte o registo.",
+    "模型不可用。请查看日志。",
+    "モデルを利用できません。ログを確認してください。"
+  ],
   "Файлы настроек": [
     "Configuration files",
     "Konfigurationsdateien",

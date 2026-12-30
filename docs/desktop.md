@@ -325,6 +325,30 @@ An unconfirmed route can depend on the build.
 up to eight complete events from the last 128 KiB of that file. The event
 list excludes request text. Check process output before sharing it.
 
+## Server monitor
+
+Open **Diagnostics** and select **Monitor**. During startup, check the
+process ID, the listening address and the model status. The launcher checks
+that its child process owns the API listener and the separate statistics
+listener, if configured, before each poll. On Linux, this check needs access
+to the child's socket descriptors and TCP tables in `/proc`. If the launcher
+cannot confirm the listeners, it skips the poll. Use **Log** to check startup.
+
+An HTTP 503 with `model_loading` means that startup is in progress.
+An unavailable model, a connection error and a process exit have separate
+indications. The server can still be running when the model is unavailable.
+A router can be ready before it loads a model. Monitoring does not load or
+wake a model. With a router, the readings refer to the current default model.
+
+The chart shows up to 30 consecutive readings. Point at a bar to see its
+rate. The launcher divides the increase in committed decode tokens by the
+elapsed server time between two `/v1/load` samples. A zero means that the
+counter did not advance. A dash means that the launcher needs a second
+sample. A new process, a change of model, a missing sample or a counter
+reset clears the chart. The request and queue bars use the limits reported
+by the server. GPU readings depend on the driver. VRAM includes memory
+used by other processes.
+
 ## GPU measurements
 
 The GPU list shows NVIDIA devices in CUDA order. The number beside each
@@ -372,8 +396,11 @@ does not kill another process during recovery.
 
 Before it replaces a server folder or model files, the launcher records
 the file names and identities in `settings.json`. It keeps the original
-files until the replacement server reports that it is ready. If the
-server was stopped, it commits the change after file verification.
+files until the replacement server reports the expected build and passes
+the health check. A single-model server must return its load report and
+match the previous model ID when known. A router must return its API
+index and either a load report or an idle model status. If the server
+was stopped, the launcher commits the change after file verification.
 
 After a launcher crash, open the launcher with the same data directory.
 It restores an uncommitted set of files and the previous server path.

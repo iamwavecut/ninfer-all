@@ -75,44 +75,137 @@ void metrics(Sample& sample, const string& body) {
     }
 }
 
-Sample measure(const Args& a, bool readIndex) {
+string errorCode(const Json& reply) {
+    auto error = reply.find("error");
+    if (error == reply.end() || !error->is_object()) return {};
+    auto code = error->find("code");
+    return code != error->end() && code->is_string() ? code->get<string>() : string{};
+}
+
+Sample measure(uint32_t pid, const Args& a, bool readIndex) {
     Sample state;
     try {
-        const auto addr   = endpoint(a, true);
-        const auto health = Json::parse(request(addr + "/health"));
+        const auto targets = monitorTargets(pid, a);
+        const auto& addr   = targets.stats;
+        if (targets.api.empty() || addr.empty()) {
+            state.error.emplace(TransferError::Listener, "Waiting for child listeners");
+            return state;
+        }
+        state.phase = Sample::Phase::Unavailable;
+        string body;
+        try {
+            io(0, addr + "/health", "", collect, &body);
+        } catch (const TransferError& e) {
+            if (e.code == 503) {
+                auto reply = Json::parse(body, nullptr, false);
+                if (errorCode(reply) == "model_loading") {
+                    state.phase = Sample::Phase::Loading;
+                    return state;
+                }
+                if (reply.is_object() && reply.value("status", "") == "unavailable")
+                    state.version = reply.value("version", "");
+            }
+            throw;
+        }
+        const auto health = Json::parse(body);
         state.version     = health.at("version");
-        state.healthy     = health.value("status", "") == "ok";
-        if (!state.healthy) return state;
+        require(health.value("status", "") == "ok" && !state.version.empty(),
+                "Invalid health response");
+        state.phase = Sample::Phase::NoLoad;
+        bool router = routerMode(a);
         if (readIndex) {
             try {
-                auto index = Json::parse(request(endpoint(a) + "/v1", get(a, "api-key")));
-                if (index.value("service", "") == "ninfer-serve" &&
-                    index.at("endpoints").is_array()) {
-                    for (auto& item : index.at("endpoints"))
-                        state.advertised.push_back(item.at("method").get<string>() + " " +
-                                                   item.at("path").get<string>());
-                }
-            } catch (const std::exception&) { state.advertised.clear(); }
+                auto index = Json::parse(request(targets.api + "/v1", get(a, "api-key")));
+                require(index.value("service", "") == "ninfer-serve" &&
+                            index.value("object", "") == "api_base" &&
+                            (!router || index.value("model", "") == "router") &&
+                            index.at("endpoints").is_array() && !index.at("endpoints").empty(),
+                        "Invalid server index");
+                for (auto& item : index.at("endpoints"))
+                    state.advertised.push_back(item.at("method").get<string>() + " " +
+                                               item.at("path").get<string>());
+            } catch (const std::exception&) {
+                state.advertised.clear();
+                if (router) throw;
+            }
         }
+        body.clear();
         try {
-            metrics(state, request(addr + "/metrics", get(a, "api-key")));
-        } catch (const std::exception&) { /* The metrics endpoint is optional. */
+            io(0, addr + "/v1/load", get(a, "api-key"), collect, &body);
+        } catch (const TransferError& e) {
+            // A router with one inactive slot answers 503; one with several can
+            // have no default slot to observe. Never load a model to poll it.
+            if (router && (e.code == 404 || e.code == 503)) {
+                auto reason = errorCode(Json::parse(body, nullptr, false));
+                if ((e.code == 404 && reason == "model_not_found") ||
+                    (e.code == 503 && reason == "model_not_loaded")) {
+                    state.phase = Sample::Phase::IdleRouter;
+                    return state;
+                }
+            }
+            throw;
         }
-        auto data = Json::parse(request(addr + "/v1/load", get(a, "api-key")));
+        auto data = Json::parse(body);
         require(data.at("object") == "ninfer.load", "Invalid load response");
         state.capacity = data.at("capacity").at("max_concurrency");
         state.queue    = data.at("capacity").at("max_pending_requests");
         state.running  = data.at("requests").at("running");
         state.waiting  = data.at("requests").at("waiting");
         state.model    = data.at("model");
-        state.rate     = data.at("throughput_tokens_per_second").at("decode");
+        state.uptime       = data.at("uptime_seconds");
+        const auto& tokens = data.at("counters").at("committed_decode_tokens");
+        require(tokens.is_number_unsigned() && state.uptime >= 0 && state.capacity > 0 &&
+                    state.running >= 0 && state.waiting >= 0 && state.queue >= 0 &&
+                    !state.model.empty(),
+                "Invalid server counters");
+        state.tokens = tokens;
+        state.phase  = Sample::Phase::Ready;
+        try {
+            metrics(state, request(addr + "/metrics", get(a, "api-key")));
+        } catch (const std::exception&) { /* The metrics endpoint is optional. */
+        }
     } catch (const std::exception& e) {
         state.error   = TransferError::capture(e, TransferError::Response);
         state.running = -1;
+        state.model.clear();
     }
     return state;
 }
 } // namespace
+
+bool Sample::confirms(const string& build, const string& expectedModel, bool router) const {
+    auto label = "ninfer-serve " + version;
+    if (!healthy() || version.empty() || (build != label && !build.starts_with(label + " (")))
+        return false;
+    if (router) return !advertised.empty() && !error;
+    return running >= 0 && !model.empty() && (expectedModel.empty() || expectedModel == model);
+}
+
+void Sample::compare(const Sample& previous) {
+    // /v1/load has monotonic counters. /stats reports an average since startup,
+    // which would still show activity after the last request finished.
+    rate = -1;
+    if (running < 0 || previous.running < 0 || model != previous.model ||
+        version != previous.version || uptime <= previous.uptime || tokens < previous.tokens)
+        return;
+    auto delta = double(tokens - previous.tokens) / (uptime - previous.uptime);
+    if (std::isfinite(delta) && delta < double(UINT64_MAX)) rate = delta;
+}
+
+uint32_t Server::pid() const {
+    return child ? uint32_t(SDL_GetNumberProperty(SDL_GetProcessProperties(child),
+                                                  SDL_PROP_PROCESS_PID_NUMBER, 0))
+                 : 0;
+}
+
+string Server::status() const {
+    if (!active()) return exitStatus.value_or(0) ? "Сбой сервера" : "Сервер остановлен";
+    if (sample.healthy()) return "Сервер запущен";
+    if (sample.phase == Sample::Phase::NoLoad) return "Нет данных о нагрузке";
+    if (sample.phase == Sample::Phase::Loading) return "Загрузка модели";
+    if (sample.phase == Sample::Phase::Starting) return "Сервер запускается";
+    return "Сервер недоступен";
+}
 
 Strings requestEvents(const fs::path& file) {
     // Read only the end of a regular file. Do not copy prompts, arbitrary fields or messages.
@@ -305,7 +398,7 @@ void Server::calibrate(const fs::path& dir, const string& device, bool report, c
     if (backend != "auto") args.insert(args.end(), {"--cuda-backend", backend});
     child       = spawn(args, lease);
     calibrating = true;
-    calibrationExit.reset();
+    exitStatus.reset();
     started = SDL_GetTicks();
     log = "ninfer-calibrate --device " + device + (report ? " --report" : " --no-report") + "\n";
     pending.clear();
@@ -330,6 +423,7 @@ void Server::start(const fs::path& dir, const Catalog& catalog, const Profile& p
     args.insert(args.begin(), utf8(executable(dir)));
     child       = spawn(args, lease, profile.directory);
     calibrating = false;
+    exitStatus.reset();
     started     = SDL_GetTicks();
     network     = a;
     effective   = std::move(activeProfile);
@@ -339,6 +433,7 @@ void Server::start(const fs::path& dir, const Catalog& catalog, const Profile& p
     pending.clear();
     next   = SDL_GetTicks() + 300;
     sample = {};
+    rates.clear();
     ++generation;
 }
 
@@ -377,7 +472,8 @@ bool Server::poll() {
         read(true);
         SDL_DestroyProcess(child);
         child = nullptr;
-        if (calibrating) calibrationExit = status;
+        exitStatus = status;
+        rates.clear();
         log += "\nExit " + std::to_string(status);
         sample = {};
         launch = {};
@@ -390,7 +486,18 @@ bool Server::poll() {
     if (probe.valid() && probe.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
         auto result = probe.get();
         if (generation == probe_generation) {
-            if (result.advertised.empty()) result.advertised = std::move(sample.advertised);
+            if (result.phase == Sample::Phase::Starting &&
+                (sample.phase != Sample::Phase::Starting || SDL_GetTicks() - started >= 10000))
+                result.phase = Sample::Phase::Unavailable;
+            if (result.healthy() && result.advertised.empty() && sample.version == result.version)
+                result.advertised = std::move(sample.advertised);
+            result.compare(sample);
+            if (result.rate < 0)
+                rates.clear();
+            else {
+                if (rates.size() == historyLimit) rates.erase(rates.begin());
+                rates.push_back(result.rate);
+            }
             sample  = std::move(result);
             changed = true;
         }
@@ -398,8 +505,7 @@ bool Server::poll() {
     if (!probe.valid() && SDL_GetTicks() >= next) {
         next             = SDL_GetTicks() + 1000;
         probe_generation = generation;
-        probe            = std::async(std::launch::async, measure, network,
-                                      !sample.healthy && sample.advertised.empty());
+        probe = std::async(std::launch::async, measure, pid(), network, sample.advertised.empty());
     }
     return changed;
 }
@@ -407,8 +513,7 @@ bool Server::poll() {
 void Server::stop() {
     if (!child) return;
 #ifdef _WIN32
-    auto id = DWORD(
-        SDL_GetNumberProperty(SDL_GetProcessProperties(child), SDL_PROP_PROCESS_PID_NUMBER, 0));
+    auto id = pid();
     if (id && AttachConsole(id)) {
         GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, id);
         FreeConsole();
@@ -428,6 +533,7 @@ void Server::stop() {
     read(true);
     SDL_DestroyProcess(child);
     child  = nullptr;
+    rates.clear();
     sample = {};
     launch = {};
     effective = {};
