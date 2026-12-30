@@ -701,6 +701,12 @@ ninfer-serve --config configs/deepseek-v4.1-flash-1214-uncensored-disk.ini
 
 ## Hy4.1-flash
 
+Both Hy4.1-flash models include [image weights](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#images)
+and DFly2.1. Each takes its own Engram table. For images on one card, add
+`--vision --vision-residency overlay --vision-max-merged 1024 --max-context 4096 --max-concurrency 1`
+to a host configuration below. The speeds and RAM figures here are for text before the image
+weights were added.
+
 OrbitQuant's [conversion of the whole model](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2.4bit-NInfer-all) comes with the release's draft model, which the server
 drafts with by itself, and an Engram table that stays on disk ([Hy4-Flash](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html)):
 
@@ -719,7 +725,7 @@ On RTX 4090 cards one GPU decoded 68 to 72 tok/s and two 94 to 108
 ([measurements](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#hy41-flash-from-one-and-two-rtx-4090-cards)). The server takes 48 GiB of host
 memory; with less, add `--expert-residency disk`: 34 to 36 tok/s with the file in the page cache. `--spec none` turns the drafts off.
 
-The older [OrbitQuant STQ](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all) artifact holds
+The [2-bit OrbitQuant STQ](https://huggingface.co/WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all) artifact holds
 the text model with its routed experts at 2 bits on average (34.8 GiB of them). Its repository also has
 the Engram table, which stays on disk ([Hy4-Flash](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html)):
 
@@ -734,7 +740,7 @@ ninfer-serve --config configs/hy4.1-flash-host.ini
 ninfer-serve --config configs/hy4.1-flash-two-gpus.ini
 ```
 
-On RTX 4090 cards one GPU decoded 43 to 64 tok/s and two 52 to 108
+Before the 2-bit file included DFly2.1, one RTX 4090 decoded 43 to 64 tok/s and two 52 to 108
 ([measurements](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#hy41-flash-from-one-and-two-rtx-4090-cards)). The first command takes 41 GiB
 of host memory in all. With less, add `--expert-residency disk`: 30 to 34 tok/s with
 the file in the page cache.

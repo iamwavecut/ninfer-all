@@ -920,30 +920,30 @@
       "kind": "model",
       "repo": "WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all",
       "revision": "main",
-      "verified_commit": "7201eb0fb920897eec480a4b7226e84ec5fa623b",
+      "verified_commit": "8417961d2564e53540dd48fb4e2151e4d09f6ef6",
       "file": "Hy4.1-flash-OrbitQuant-STQ-2bit-ninferall-v4.ninfer",
-      "bytes": 45352202240,
-      "sha256": "206aa417f41cadd5b3d13ef75e6d4e75ff1c7501d93de0705943f7c404d4aeb8",
+      "bytes": 46251370752,
+      "sha256": "afdf6232b2c801bcfd48d91701b6545e878d815bae1297b74b5c3331b7796bf4",
       "needs": [
         "hy41-flash-engram"
       ],
       "config": "hy4.1-flash-host.ini",
-      "title": "Hy4.1-flash OrbitQuant STQ, 2 bits"
+      "title": "Hy4.1-flash OrbitQuant STQ, 2 bits, with Vision and DFly2.1"
     },
     {
       "id": "hy41-flash-orbitquant-stq-2.4bit",
       "kind": "model",
       "repo": "WaveCut/Hy4.1-flash-OrbitQuant-STQ-2.4bit-NInfer-all",
       "revision": "main",
-      "verified_commit": "6bf363ca2e8d437f42b15ab2bb7510ad8fd16c07",
+      "verified_commit": "e74fb8789a91857b1e05283b29c3adf20d7aabff",
       "file": "Hy4.1-flash-OrbitQuant-STQ-2.4bit-ninferall-v4.ninfer",
-      "bytes": 49671765120,
-      "sha256": "1106391991caf43cb366a5f666a1d6093d3a1cf472a7a53ef52b6470c572200e",
+      "bytes": 49974613248,
+      "sha256": "6f3f81dd5986604f8fea842886154a0aaccced6bc62023ff8ea3b90802a9a067",
       "needs": [
         "hy41-flash-engram-orbitquant"
       ],
       "config": "hy4.1-flash-2.4bit-host.ini",
-      "title": "Hy4.1-flash OrbitQuant STQ, 2.4 bits, with DFly2.1 drafts"
+      "title": "Hy4.1-flash OrbitQuant STQ, 2.4 bits, with Vision and DFly2.1"
     },
     {
       "id": "neutrino-2",
@@ -1327,7 +1327,7 @@
       "kind": "table",
       "repo": "WaveCut/Hy4.1-flash-OrbitQuant-STQ-2bit-NInfer-all",
       "revision": "main",
-      "verified_commit": "7201eb0fb920897eec480a4b7226e84ec5fa623b",
+      "verified_commit": "8417961d2564e53540dd48fb4e2151e4d09f6ef6",
       "file": "Hy4.1-flash-Engram-IQ4_NL-ninferall-v4.ninfer",
       "bytes": 35640350560,
       "sha256": "275e361f0e13eb7399af57722c355c304c4ff28e59ad28120ba9083e7d47da05",
@@ -1340,7 +1340,7 @@
       "kind": "table",
       "repo": "WaveCut/Hy4.1-flash-OrbitQuant-STQ-2.4bit-NInfer-all",
       "revision": "main",
-      "verified_commit": "6bf363ca2e8d437f42b15ab2bb7510ad8fd16c07",
+      "verified_commit": "e74fb8789a91857b1e05283b29c3adf20d7aabff",
       "file": "Hy4.1-flash-Engram-OrbitQuant-ninferall-v4.ninfer",
       "bytes": 24975967776,
       "sha256": "bb2a3911ef166ebe4e1dde31482a438af8f795c34574f41fa524e8e36395c384",

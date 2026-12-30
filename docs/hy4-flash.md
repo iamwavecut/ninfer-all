@@ -391,7 +391,8 @@ Prompt attention and the ranking of the experts have become faster since this ru
 
 [NInfer 2026-12-28.8](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-28.8), December 28, 2026, by the
 [method of the published speeds](https://iamwavecut.github.io/ninfer-all/docs/performance/methodology.html#published-speeds): greedy requests one at a time
-with the release's defaults, one run. The [2.4-bit artifact](#hy41-flash-from-orbitquant-alone) drafts with its
+with the release's defaults, one run. These measurements predate the image weights in both files
+and DFly2.1 in the 2-bit file. In this test the [2.4-bit artifact](#hy41-flash-from-orbitquant-alone) drafts with its
 [DFly2 model](#drafts-by-the-dfly2-draft-model) unless its experts are on disk, the [2-bit one](#hy41-flash-with-stq-experts) by
 [context lookup](#drafts-by-context-lookup), which gains where the answer repeats the prompt, as the code of 1K/1K does:
 
@@ -597,6 +598,27 @@ Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:
 - **Default sampling:** `temperature = 0.9`, `top_p = 1.0`, `top_k = 0` (uncapped).
 
 ## Images
+
+Both [Hy4.1-flash downloads](https://iamwavecut.github.io/ninfer-all/docs/models.html#hy41-flash)
+include the image encoder, projector and DFly2.1. Use the Engram table from the same repository.
+The image component adds 289 MiB. On a 24 GB RTX 4090, one request at a time with the experts
+in RAM, the following options run both the image encoder and the draft model:
+
+```bash
+ninfer-serve --config configs/hy4.1-flash-host.ini --vision --vision-residency overlay \
+  --max-context 4096 --max-concurrency 1 --vision-max-merged 1024 --spec dfly2
+```
+
+For the 2.4-bit experts, select `configs/hy4.1-flash-2.4bit-host.ini`. The two files share
+the same image weights. Each draft layer reads its target layer's cached latents. In the 2-bit
+file the five draft KV projections use Tencent's BF16 rows for unrotated latents. In the
+2.4-bit file they use STQ rows for the rotated latents.
+
+OrbitQuant fitted 4-bit STQ matrices on 26 calibration images.
+On 11 separate images the mean per-image relative squared error at the projector output was
+0.003075, compared with 0.023829 for the same size without calibration. The fitted matrices
+take 223.8 MB. At 3 and 5 bits the errors were 0.008927 and 0.001604 at 168.0 and 279.6 MB.
+These errors measure the image representation. Answer quality depends on the text weights too.
 
 The release's vision tower converts from the llama.cpp mmproj GGUF (projector `hy_v4_flash`) into the
 model's artifact, with `vision` among the `--components` beside `text`; `--vision` then turns it on:
