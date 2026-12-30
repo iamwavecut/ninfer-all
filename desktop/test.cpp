@@ -3228,6 +3228,26 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         auto* window = SDL_CreateWindow("Launcher fixture", 1280, 864, 0);
         require(window != nullptr, SDL_GetError());
 #ifdef __linux__
+        if (SDL_GetPointerProperty(SDL_GetWindowProperties(window),
+                                   SDL_PROP_WINDOW_WAYLAND_SURFACE_POINTER, nullptr)) {
+            Display software(window, false);
+            Scene sample;
+            sample.box(0, 0, 1280, 864, 0x224466);
+            // Do not pump releases between commits. A stalled compositor must
+            // apply backpressure even if all frames have identical dimensions.
+            for (int i = 0; i < 3; ++i)
+                require(software.present(sample, 1), "Could not queue Wayland frame");
+            sample.box(0, 0, 640, 432, 0x995522);
+            require(!software.present(sample, 1), "Overwrote a pending Wayland frame");
+            require(software.present(sample, 1, shots + "/busy-capture.png"),
+                    "Wayland backpressure prevented a local capture");
+            const auto deadline = SDL_GetTicks() + 3000;
+            do {
+                SDL_PumpEvents();
+                require(SDL_GetTicks() < deadline, "No Wayland frame after release");
+                SDL_Delay(5);
+            } while (!software.present(sample, 1));
+        }
         {
             auto root = dir / "restore on quit";
             {

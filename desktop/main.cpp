@@ -519,9 +519,15 @@ int run(int argc, char** argv) {
     while (!app.quit) {
         SDL_Event event{};
         try {
-            if (presenter.pump([&] {
-                    return SDL_WaitEventTimeout(&event, app.animating ? 7 : app.dirty ? 16 : 100);
-                })) {
+            // Hidden windows keep their dirty flag until they can draw again.
+            // Wait at the normal idle rate while still processing tray events.
+            const bool hidden =
+                SDL_GetWindowFlags(window) & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED);
+#ifdef __linux__
+            display.trimBuffers(hidden);
+#endif
+            const int timeout = hidden ? 100 : app.animating ? 7 : app.dirty ? 16 : 100;
+            if (presenter.pump([&] { return SDL_WaitEventTimeout(&event, timeout); })) {
                 do {
                     app.event(event);
                     if (event.type != SDL_EVENT_MOUSE_MOTION && event.type != SDL_EVENT_MOUSE_WHEEL)
