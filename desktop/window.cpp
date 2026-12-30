@@ -666,7 +666,20 @@ void App::dialog(const Display* display) {
     int rows          = (int(choices.size()) + columns - 1) / columns;
     if (!previewPattern.empty()) rows += 2;
     const float baseHeight = manualPath >= 0 || !previewPattern.empty() ? 210.f : 180.f;
-    const float hintHeight = editKey.empty() ? 0 : 78;
+    const float space      = width - 48;
+    string limits, detail;
+    if (!editKey.empty()) {
+        const auto& opt = catalog.options.at(editKey);
+        limits          = secret(editKey) ? "" : optionLimits(opt, editFormats, choices);
+        const auto base = optionText(opt, modelInfo().baseline(opt, draftSettings()), editFormats);
+        detail          = secret(editKey) ? "--" + editKey : t("По умолчанию") + " · " + base;
+        if (opt.numeric() == Option::Numeric::Real)
+            detail += "     " + t("Пример") + " " +
+                      editFormats.display(opt, editKey.starts_with("rope-") ? "1.5" : "0.75");
+    }
+    const float limitWidth = textWidth(limits, 13, true) + 4;
+    const bool stacked = !limits.empty() && textWidth(detail, 13, true) + 20 + limitWidth > space;
+    const float hintHeight = editKey.empty() ? 0 : stacked ? 99 : 78;
     float height = std::min(baseHeight + rows * 39 + hintHeight, h - 24), pos = (h - height) / 2;
     auto elapsed = SDL_GetTicks() - transition;
     if (elapsed < 160 && system.motion) {
@@ -707,18 +720,14 @@ void App::dialog(const Display* display) {
     const auto errorText = optionError();
     if (!editKey.empty()) {
         const auto& opt = catalog.options.at(editKey);
-        const auto limits = secret(editKey) ? "" : optionLimits(opt, editFormats);
-        const auto base = optionText(opt, modelInfo().baseline(opt, draftSettings()), editFormats);
-        auto detail       = secret(editKey) ? "--" + editKey : t("По умолчанию") + " · " + base;
-        if (opt.numeric() == Option::Numeric::Real)
-            detail += "     " + t("Пример") + " " +
-                      editFormats.display(opt, editKey.starts_with("rope-") ? "1.5" : "0.75");
-        const float space     = width - 48;
-        const auto limitWidth = std::min(space * .55f, textWidth(limits, 13, true) + 2);
-        scene.text(x + 24, lineY, space - limitWidth - 12,
-                   fit(detail, space - limitWidth - 12, 13, true), p.link, 13, true);
-        scene.endText(x + width - 24 - limitWidth, x + width - 24, lineY,
-                      fit(limits, limitWidth, 13, true), p.link, 13, true);
+        const auto detailWidth = stacked || limits.empty() ? space : space - limitWidth - 16;
+        scene.text(x + 24, lineY, detailWidth, fit(detail, detailWidth, 13, true), p.link, 13,
+                   true);
+        if (stacked)
+            scene.text(x + 24, lineY + 21, space, limits, p.link, 13, true);
+        else if (!limits.empty())
+            scene.endText(x + width - 24 - limitWidth, x + width - 24, lineY, limits, p.link, 13,
+                          true);
         auto hint =
             secret(editKey)
                 ? t("Только для этого сеанса. Введите напрямую или вставьте текст. IME отключён.")
@@ -727,7 +736,7 @@ void App::dialog(const Display* display) {
         auto lines = wrapText(hint, space, 13, false, 3);
         for (size_t i = 0; i < std::min<size_t>(2, lines.size()); ++i) {
             if (i == 1 && lines.size() > 2) lines[i] = fit(lines[i] + "…", space, 13);
-            scene.text(x + 24, lineY + 23 + i * 19, space, lines[i],
+            scene.text(x + 24, lineY + (stacked ? 44 : 23) + i * 19, space, lines[i],
                        !errorText.empty() ? p.warning : p.muted, 13);
         }
         lineY += hintHeight;

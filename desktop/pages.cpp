@@ -104,13 +104,17 @@ string App::optionText(const Option& o, const string& value, const RegionalForma
     return result;
 }
 
-string App::optionLimits(const Option& o, const RegionalFormats& region) {
+string App::optionLimits(const Option& o, const RegionalFormats& region, const Strings& buttons) {
     const auto& info = modelInfo();
     if (o.name == "lookup-draft-tokens" && info.qwen35()) return t("Недоступно");
     if (o.fixedChoices()) return {};
     auto text = draftLaunch().limits(
         o, [&](uint64_t n) { return region.number(n); }, &info,
-        [&](const string& value) { return optionText(o, value, region); });
+        [&](const string& value) {
+            // The editor already displays these modes as named buttons.
+            if (std::find(buttons.begin(), buttons.end(), value) != buttons.end()) return string{};
+            return optionText(o, value, region);
+        });
     if (o.name == "max-context" && !info.ceiling(o.name, draftSettings())) {
         if (info.native)
             return t("От 1") + " · " + t("Исходный контекст") + " " + region.number(info.native);

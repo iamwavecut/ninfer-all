@@ -845,8 +845,10 @@ string Profile::limits(const Option& o, const std::function<string(uint64_t)>& f
     if (o.name == "prefill-chunk") result += " · ×128";
     if (o.kind.find('|') != string::npos)
         for (auto& v : split(o.kind, '|'))
-            if (v != "N" && v != "F" && v != "X" && (!info || info->accepts(o.name, v)))
-                result += (result.empty() ? "" : " / ") + (choice ? choice(v) : v);
+            if (v != "N" && v != "F" && v != "X" && (!info || info->accepts(o.name, v))) {
+                const auto label = choice ? choice(v) : v;
+                if (!label.empty()) result += (result.empty() ? "" : " / ") + label;
+            }
     return result;
 }
 

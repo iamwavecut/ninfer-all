@@ -3411,6 +3411,33 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                                                   label) != app.scene.strings.end(),
                                     "Missing translated title for " + term);
                         }
+                        for (auto name :
+                             {"prefill-tail", "kv-resident", "loop-halt-threshold",
+                              "post-thinking-sampler", "max-context", "max-concurrency"}) {
+                            app.editor(name);
+                            app.render(1020, 660);
+                            const auto prefix = app.t("По умолчанию") + " · ";
+                            const auto input  = target("text-input");
+                            bool foundDefault = false, foundRange = false;
+                            for (const auto& item : app.scene.items) {
+                                if (!item.text || item.y >= input.y || item.color != app.p.link ||
+                                    !item.bold || item.size != 13)
+                                    continue;
+                                const string label = item.text;
+                                require(!label.ends_with("…") &&
+                                            textWidth(label, 13, true) <= item.w,
+                                        string("Clipped editor detail for ") + name + " " + lang +
+                                            " " + label);
+                                if (label.starts_with(prefix)) foundDefault = true;
+                                if (label == "128–" + app.editFormats.number(16777216))
+                                    foundRange = true;
+                            }
+                            require(foundDefault, string("Missing default for ") + name);
+                            if (string(name) == "prefill-tail")
+                                require(foundRange && app.choices == Strings{"exact", "full"},
+                                        "Expected numeric range apart from named modes");
+                            key(SDLK_ESCAPE);
+                        }
                         app.query = "--gpu-clock-floor";
                         app.render(1280, 864);
                         click("reference-gpu-clock-floor");
