@@ -2888,7 +2888,10 @@ private:
             if constexpr (kLegacyContextCache) {
                 if (context_cache_enabled_) {
                     if (const std::optional<std::uint32_t> anchor =
-                            resources_.branch_anchor_frontier(*instance_.program, request->prompt)) {
+                            resources_.branch_anchor_frontier(
+                                *instance_.program, request->prompt,
+                                static_cast<std::uint32_t>(request->prompt.token_ids().size()),
+                                prefill_chunk_)) {
                         anchors[anchor_count++] = *anchor;
                     }
                 }

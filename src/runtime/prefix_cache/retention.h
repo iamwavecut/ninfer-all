@@ -7,6 +7,9 @@
 
 namespace ninfer::runtime::prefix_cache {
 
+// Two taps closer than this cover too little to pay for a second snapshot and split.
+inline constexpr std::uint32_t kMinimumTapSeparation = 64;
+
 // A turnover is measured in each pool's own work units. Sleeping, inspecting
 // victims and probing the same key do not advance it. Only a restore earns heat.
 // Keep the fraction until the next hit, even when the policy sees zero whole hits.
@@ -31,7 +34,7 @@ struct ReuseHeat {
 };
 
 // A later cut only helps if it saves work beyond the deepest restorable
-// ancestor. Use a grid only for executors that require a fixed prefill shape.
+// ancestor. A grid preserves an existing prefill shape.
 [[nodiscard]] constexpr std::uint32_t branch_frontier(std::uint32_t matched,
                                                         std::uint32_t restored,
                                                         std::uint32_t minimum_gain,

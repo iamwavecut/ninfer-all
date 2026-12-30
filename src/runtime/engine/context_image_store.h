@@ -107,7 +107,8 @@ static_assert(sizeof(ContextMediaMark) == 16);
 // (0) within kSeparation of `frontiers` (the request's other image frontiers). The caller checks
 // that an image there pays.
 struct MessageCheckpoint {
-    static constexpr std::uint32_t kGrain = 256, kSlack = 512, kLong = 768, kSeparation = 64;
+    static constexpr std::uint32_t kGrain = 256, kSlack = 512, kLong = 768;
+    static constexpr std::uint32_t kSeparation = prefix_cache::kMinimumTapSeparation;
 
     [[nodiscard]] static std::uint32_t at(std::span<const prefix_cache::TapHint> hints,
                                           std::uint32_t end,

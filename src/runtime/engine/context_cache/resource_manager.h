@@ -296,9 +296,10 @@ public:
     // no compatible owner can restore close to the split. Active sequences
     // predict later reuse but never grant access to a mutable state.
     [[nodiscard]] std::optional<std::uint32_t>
-    branch_anchor_frontier(const Program& program, const PreparedPrompt& prompt) const {
+    branch_anchor_frontier(const Program& program, const PreparedPrompt& prompt,
+                           std::uint32_t end, std::uint32_t chunk) const {
         if (!max_long_anchors_) { return std::nullopt; }
-        std::uint32_t best = program.active_prefix_tokens(prompt), base = 0;
+        std::uint32_t best = 0, base = 0;
         const auto consider = [&](std::uint32_t tokens, std::uint32_t restorable) {
             best = std::max(best, tokens);
             base = std::max(base, restorable);
@@ -326,7 +327,18 @@ public:
             const std::uint32_t frontier = entry.summary.checkpoint.ref.frontier;
             consider(tokens, frontier <= tokens ? frontier : 0U);
         }
-        const auto at = prefix_cache::branch_frontier(best, base, kBranchAnchorMinimumGainTokens);
+        // An active lane predicts a future fork. It cannot supply the running
+        // request with a restore, so do not split a prefill step just for it.
+        // Also avoid a tiny final step when a retained match ends within
+        // one KV block of the prompt end. Keep the deeper useful candidate.
+        const auto on_step = [base, chunk](std::uint32_t match) {
+            return chunk && match > base ? match - (match - base) % chunk : 0U;
+        };
+        const auto predicted = on_step(program.active_prefix_tokens(prompt));
+        if (best >= end) { best = 0; }
+        if (end - best < prefix_cache::kMinimumTapSeparation) { best = on_step(best); }
+        const auto at = prefix_cache::branch_frontier(std::max(best, predicted), base,
+                                                       kBranchAnchorMinimumGainTokens);
         if (!at) { return std::nullopt; }
         return at;
     }

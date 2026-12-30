@@ -559,7 +559,16 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
         // given an identity and priced like a client marker. A capture added after the plan is
         // sealed has no identity, and the Engine refuses it.
         for (const std::uint32_t anchor : engine_anchors) {
-            if (anchor != 0 && anchor < base->summary.prompt_tokens) {
+            // Rounding a predicted cut to a full step can put it inside an
+            // image, including a gap between the spans of one video.
+            const auto inside = [anchor](const auto& item) {
+                if (item.token_spans.empty()) { return true; }
+                const auto& last = item.token_spans.back();
+                return item.token_spans.front().begin < anchor &&
+                       (last.begin >= anchor || last.count > anchor - last.begin);
+            };
+            if (anchor != 0 && anchor < base->summary.prompt_tokens &&
+                std::none_of(prompt.vision_items.begin(), prompt.vision_items.end(), inside)) {
                 add_capture(anchor, 0, std::nullopt, false, true, SharedCandidateEvidence::None);
             }
         }

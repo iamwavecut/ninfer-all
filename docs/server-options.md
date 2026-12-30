@@ -1272,6 +1272,8 @@ Engine-wide shared stable-prefix descriptor capacity.
 `--max-long-anchors-per-continuation N` · **Default** `4`
 
 The checkpoint catalog saves message boundaries and points where a request diverges from a retained conversation.
+For a match with an active request, the catalog predicts a checkpoint at a full prefill step.
+It also uses a full step when the split would leave fewer than 64 prompt tokens.
 This option sets the number of private anchors per continuation. Zero disables private long anchors.
 With `--host-cache-mib`, the catalog first reserves the endpoint, rewrite and shared states.
 It reduces the default count if the remaining state budget cannot hold four anchors per owner.

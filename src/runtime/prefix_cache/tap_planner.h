@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/prefix_cache/block_hash.h"
+#include "runtime/prefix_cache/retention.h"
 
 #include <cstdint>
 #include <span>
@@ -78,9 +79,6 @@ struct PlannedTap {
 
     [[nodiscard]] friend bool operator==(PlannedTap, PlannedTap) noexcept = default;
 };
-
-// Two taps closer than this cover too little to pay for a second snapshot and split.
-inline constexpr std::uint32_t kMinimumTapSeparation = 64;
 
 struct TapPlannerConfig {
     std::uint32_t max_new_taps   = 8;
