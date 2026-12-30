@@ -1496,6 +1496,36 @@ void check_sharing(const std::filesystem::path& root) {
               "a sequence whose pages went copies a whole image");
     }
     {
+        // A three-page parent and a five-page child fit in six pages only while
+        // they share their stable prefix. Evict the parent, then bring it back with
+        // the child pinned. A full allocation would fail.
+        Store store;
+        configure_sharing(store, 6, root / "disk-rejoin");
+        Chat source{.pages = {1, 2, 3, 4}, .lineage = {}};
+        (void)source.save(store, a, 200);
+        (void)source.save(store, b, 400);
+        auto child = store.protect(store.index(b, {}).value());
+        Chat pressure{};
+        check(pressure.save(store, prompt(50, 19), 50) == Chat::bytes(50),
+              "pressure evicts the parent alone");
+        check(store.images()[store.index(a, {}).value()].pages.empty(),
+              "the parent has only its disk record");
+        check(Chat{}.load(store, a, 200, source) && store.host_used() == 6 * kPage,
+              "disk restores only the private tail when the child still holds the prefix");
+        check(Chat{}.load(store, b, 400, source), "the pinned child keeps its own tail");
+        check(pressure.save(store, prompt(50, 20), 50) == 0,
+              "a speculative save cannot displace the restored parent");
+        check(Chat{}.load(store, prompt(50, 19), 50, pressure),
+              "a required restore can displace the parent again");
+        child.reset();
+        store.drop_if([&](const auto& image) { return image.tokens != a; });
+        check(store.host_used() == 0, "a disk record keeps no host page alive");
+        Chat recycled{.pages = {8, 9, 10, 11}, .lineage = {}};
+        (void)recycled.save(store, d, 300);
+        check(Chat{}.load(store, a, 200, source),
+              "a recycled page address cannot revive an expired prefix");
+    }
+    {
         // The disk tier's files hold whole images, at a clean stop as many as the budget would
         // hold apart: of these two, eight pages together, the later one.
         const auto dir = root / "disk-shared";

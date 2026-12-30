@@ -190,6 +190,9 @@ image where the last message ends and its snapshot where the prompt ends. Beyond
   then drops the image. A drive that the last file showed to be slower than that is not waited for,
   and no older file makes room for one that would come too late. In a full tier the files of images
   that host memory still holds give way first.
+  A file contains the whole image. If another branch still holds the same immutable prefix
+  pages in RAM, a restore reserves and reads only the remaining bytes. After the last reader
+  releases those pages or the process restarts, the restore reads the whole image.
   With `--disk-kv-restore` a prompt also resumes from a file, also one a previous run left; without
   it the tier only writes, and with `--no-disk-kv-write` it only restores and its files stay as they
   are. Inkling 2 with a 400 MiB host budget: the different question read its 320 MiB image back from

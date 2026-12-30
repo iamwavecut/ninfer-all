@@ -473,6 +473,8 @@ public:
         Header header{};
         PrefixReusePath path = PrefixReusePath::PrivateEndpoint;
         std::vector<Page> pages;    // empty while only on disk
+        // References to the exact stable bytes written to this file, never to a token match.
+        std::vector<std::weak_ptr<std::byte>> spilled_prefix;
         std::filesystem::path file; // empty unless on disk
         std::shared_ptr<FileWrite> write; // while its file is being written
         std::uint64_t bytes     = 0;
@@ -969,12 +971,9 @@ public:
         if (!at) { return std::nullopt; }
         if (images_[*at].pages.empty()) {
             const auto guard = protect(*at);
-            if (!make_room(page_rounded(images_[*at].bytes)) ||
-                !(at = index(tokens, media, identity))) {
-                return std::nullopt;
-            }
-            if (!read_file(images_[*at])) { return std::nullopt; }
-            write_ahead(page_rounded(images_[*at].bytes), ImageAdmission::Required);
+            const auto added = read_file(*at);
+            if (!added) { return std::nullopt; }
+            write_ahead(*added, ImageAdmission::Required);
             at = index(tokens, media, identity);
         }
         Image& image     = images_[*at];
@@ -1091,10 +1090,7 @@ public:
         auto at = index(tokens, media, identity);
         if (!at) { throw std::invalid_argument("the host cache cannot hold the session"); }
         const auto guard = protect(*at);
-        if (images_[*at].pages.empty() &&
-            (!make_room(page_rounded(images_[*at].bytes)) ||
-             !(at = index(tokens, media, identity)) ||
-             !read_file(images_[*at]))) {
+        if (images_[*at].pages.empty() && !read_file(*at)) {
             throw std::invalid_argument("the session's image file is unreadable");
         }
         if (sync_) { sync_(); }
@@ -1676,8 +1672,16 @@ private:
         begin_writes(order, wait.count());
         hurry(order);
         for (const std::size_t i : order) {
-            finish_write(images_[i], deadline);
-            give_back(images_[i]);
+            Image& image = images_[i];
+            finish_write(image, deadline);
+            if (!image.file.empty()) {
+                const auto stable = std::min(stable_pages(image.header.position), image.pages.size());
+                image.spilled_prefix.clear();
+                for (std::size_t n = 0; n < stable && image.pages[n].use_count() > 1; ++n) {
+                    image.spilled_prefix.emplace_back(image.pages[n]);
+                }
+            }
+            give_back(image);
         }
         drop_dead();
     }
@@ -2096,20 +2100,43 @@ private:
         image.file.clear();
     }
 
-    // Reads an image only on disk into host pages, for which the caller has made room.
-    bool read_file(Image& image) {
-        image.pages = take_pages(image.bytes);
-        if (image.pages.empty()) { return false; }
+    // The caller protects the disk image. Pin still-shared prefix pages before selecting
+    // victims so that even an evicted sibling can pass those pages to this reader.
+    // make_room may compact images_, so recover the protected entry by its stable anchor.
+    std::optional<std::uint64_t> read_file(std::size_t& at) {
+        const auto anchor = images_[at].anchor;
+        std::vector<Page> held;
+        for (const auto& weak : images_[at].spilled_prefix) {
+            auto page = weak.lock();
+            if (!page) { break; }
+            held.push_back(std::move(page));
+        }
+        const auto first = held.size();
+        const auto skip = first * kPageBytes;
+        const auto added = page_rounded(images_[at].bytes) - skip;
+        if (!make_room(added)) { return std::nullopt; }
+        const auto found = std::ranges::find(images_, anchor, &Image::anchor);
+        if (found == images_.end()) { return std::nullopt; }
+        at = static_cast<std::size_t>(found - images_.begin());
+        Image& image = *found;
         if (sync_) { sync_(); }
         std::ifstream in(image.file, std::ios::binary);
         Image head;
         ContextImageRecordHeader record;
         if (!read_record_head(in, head, record) || record.shared_pages != 0 ||
-            head.tokens != image.tokens || head.media != image.media || !read_bytes(in, image)) {
-            give_back(image);
-            return false;
+            head.tokens != image.tokens || head.media != image.media ||
+            head.header.position != image.header.position || head.bytes != image.bytes ||
+            identity_of(head.header) != identity_of(image.header)) {
+            return std::nullopt;
         }
-        return true;
+        if (skip) { in.seekg(static_cast<std::streamoff>(skip), std::ios::cur); }
+        image.pages = take_pages(image.bytes, std::move(held));
+        if (image.pages.empty() || !read_bytes(in, image, first)) {
+            give_back(image);
+            return std::nullopt;
+        }
+        image.spilled_prefix.clear();
+        return added;
     }
 
     std::uint64_t host_budget_ = 0, host_reserve_ = 0, host_used_ = 0;
