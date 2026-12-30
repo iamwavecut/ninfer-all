@@ -296,7 +296,8 @@ only the source.
 
 The launcher includes detailed explanations in all eight languages for
 network settings, context and KV allocation, concurrent requests, input
-processing, media limits, logs, response storage, token budgets, protocols,
+processing, media limits, logs, response storage, continuations, anchors,
+token budgets, protocols,
 the web interface and diagnostics. The same applies to calibration, the CUDA
 backend, graphs, GPU clocks, Windows GPU memory, LoRA, control vectors and
 prompt grafts. For **GPU profile**, compare the four modes here or in

@@ -144,7 +144,8 @@ detail_keys = {key for key, option in options.items()
                if option[0] in {"Calibration", "Graphs and device clocks", "Network and identity",
                                 "Concurrency and prefill", "Context length and KV allocation",
                                 "Media limits", "Request logs and response storage", "Token budgets",
-                                "Web interface", "Protocol options", "Diagnostics"}
+                                "Web interface", "Protocol options", "Diagnostics",
+                                "Continuations and anchors"}
                or key in {"lora", "lora-scaled", "lora-init-without-apply", "control-vector",
                           "control-vector-scaled", "control-vector-layer-range", "graft", "default-graft"}}
 if detail_keys != values["details"].keys():

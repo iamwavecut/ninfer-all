@@ -244,6 +244,11 @@ int run(int argc, char** argv) {
         app.state.draft.values["vision"]          = "on";
         app.state.draft.values["expert-direct"]   = "auto";
         shot("expert");
+        app.query = "--branch-anchors";
+        app.openReference("branch-anchors");
+        shot("branch-anchors");
+        app.openSheet(App::Sheet::None);
+        app.query.clear();
         if (gpu) {
             app.nav(6);
             shot("settings-gpu");

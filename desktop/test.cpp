@@ -1597,6 +1597,11 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     "Unexpected number conversion for --" + field);
     }
     Profile typed;
+    const auto& step = catalog.options.at("progress-anchor-tokens");
+    require(typed.validNumber(step, "0") && !typed.validNumber(step, "1") &&
+                !typed.validNumber(step, "255") && typed.validNumber(step, "256") &&
+                typed.limits(step).starts_with("0 / 256–"),
+            "Progress anchor interval must be disabled or at least 256");
     for (auto [key, val] : Args{{"seed", "18446744073709551616"},
                                 {"expert-route-bias", "-0.1"},
                                 {"temperature", "-1"},
@@ -4077,6 +4082,24 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                                 "Lost localized help");
                         if (app.state.language == "ru" || app.state.language == "ja")
                             shot("reference-" + app.state.language);
+                        key(SDLK_ESCAPE);
+                        app.query = "--branch-anchors";
+                        app.render(1020, 660);
+                        click("reference-branch-anchors");
+                        const auto& branch = app.catalog.options.at("branch-anchors");
+                        require(shown(source) && !app.referenceOriginal &&
+                                    app.referenceLines ==
+                                        wrapText(branch.details.at(app.language), 684, 14, false),
+                                "Branch anchors opened in the wrong language");
+                        if (app.state.language == "ru" || app.state.language == "ja")
+                            shot("branch-anchors-" + app.state.language);
+                        click(source);
+                        require(shown(back) &&
+                                    app.referenceLines == wrapText(branch.help, 684, 14, false),
+                                "Original branch anchor help unavailable");
+                        click(back);
+                        require(shown(source) && !app.referenceOriginal,
+                                "Cannot return to translated anchor help");
                         key(SDLK_ESCAPE);
                         for (const auto& [key, option] : app.catalog.options) {
                             app.openReference(key);
