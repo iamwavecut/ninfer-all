@@ -1929,6 +1929,20 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 e.button.x      = (button.x + 8) * scale;
                 e.button.y      = (button.y + button.h / 2) * scale;
                 app.event(e);
+                if (id == "new-profile" && app.matches.size() > 7) {
+                    const bool motion = app.system.motion;
+                    app.system.motion = true;
+                    // Keep the button pressed as the profile popup slides into place.
+                    for (int ms = 0; ms <= 130; ++ms) {
+                        app.transition = SDL_GetTicks() - ms;
+                        app.render(1280, 864);
+                        require(app.pressed >= 0 && size_t(app.pressed) < app.targets.size() &&
+                                    app.targets[app.pressed].id == id,
+                                "New profile lost the click during the opening animation at " +
+                                    std::to_string(ms) + " ms");
+                    }
+                    app.system.motion = motion;
+                }
                 app.render(1280, 864);
                 e.type = SDL_EVENT_MOUSE_BUTTON_UP;
                 if (releaseOutside) e.button.x = 0;
@@ -2115,6 +2129,8 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 click("choose-profile");
                 app.render(1020, 660);
                 require(app.matches.size() == 100 && app.max_scroll > 0, "Large profile list");
+                key(SDLK_PAGEDOWN);
+                require(app.profileCursor == 7, "Wrong page size in the profile list");
                 key(SDLK_END);
                 require(app.destination == app.max_scroll, "Cannot reach the last profile");
                 app.scroll = app.destination;
@@ -2143,19 +2159,23 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         "Copy profile");
                 app.state.draft.values["port"] = "9013";
 #ifdef __linux__
-                auto answer = [&](std::vector<SDL_Keycode> script) {
+                auto answer = [&](string action, std::vector<SDL_Keycode> script) {
                     require(SDL_AddEventWatch(dialogKeys, &script), SDL_GetError());
                     key(SDLK_RETURN);
                     SDL_RemoveEventWatch(dialogKeys, &script);
-                    require(script.empty(), "Missing draft prompt");
+                    require(script.empty(), "Missing draft prompt for " + action +
+                                                ", matches=" + std::to_string(app.matches.size()) +
+                                                ", cursor=" + std::to_string(app.profileCursor) +
+                                                ", modal=" + std::to_string(!app.modal.empty()) +
+                                                ", dirty=" + std::to_string(app.state.dirty()));
                 };
                 click("choose-profile");
                 type("Gemma");
-                answer({SDLK_ESCAPE});
+                answer("cancel switch", {SDLK_ESCAPE});
                 require(app.state.active == "Сравнение" && app.state.dirty() &&
                             app.sheet == App::Sheet::Profiles,
                         "Cancel lost edits");
-                answer({SDLK_RIGHT, SDLK_RETURN});
+                answer("save before switch", {SDLK_RIGHT, SDLK_RETURN});
                 require(State(dir).profiles.at("Сравнение").values.at("port") == "9013" &&
                             app.state.active == "Эксперименты",
                         "Save before switching");
@@ -2163,7 +2183,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 click("choose-profile");
                 click("new-profile");
                 type("Чистый");
-                answer({SDLK_LEFT, SDLK_RETURN});
+                answer("discard before creation", {SDLK_LEFT, SDLK_RETURN});
                 require(app.state.active == "Чистый" && app.state.draft == Profile{} &&
                             !State(dir).profiles.at("Эксперименты").values.contains("port"),
                         "Discard before creating empty profile");
