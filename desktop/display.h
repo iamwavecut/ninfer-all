@@ -105,7 +105,7 @@ public:
 
     bool usesCpuFont(bool japanese) const { return !gpu && cpu && japanese == cpuJapanese; }
 
-    float advance(const std::string& value, float size, bool japanese) const;
+    float advance(const std::string& value, float size, bool japanese, bool bold = false) const;
     void fallback();
     bool present(const Scene& scene, float dpi, const std::string& capture = {});
 };

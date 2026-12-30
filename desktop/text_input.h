@@ -23,7 +23,7 @@ class TextField {
     bool password = false, tracking = false;
     size_t first = 0;
     std::vector<float> positions;
-    float measuredWidth = 0, measuredSize = 0;
+    float measuredX = 0, measuredWidth = 0, measuredSize = 0;
     bool measuredJapanese = false, measuredCPU = false;
 
     size_t count() const { return stops.size() - 1; }
@@ -34,6 +34,9 @@ class TextField {
     void restore(bool backwards);
     void replaceRange(size_t start, size_t end, const std::string& value);
     size_t locate(float x) const;
+    void layout(const std::string& shown, const std::vector<size_t>& offsets, size_t caret,
+                const Display* display, bool japanese, float x, float width, float size,
+                bool label);
 public:
     const std::string& text() const { return state.value; }
 
@@ -46,7 +49,10 @@ public:
     void cancelComposition(SDL_Window* window);
     void compose(const SDL_TextEditingEvent& edit);
     void replace(const std::string& value);
-    bool key(const SDL_KeyboardEvent& event);
+    bool key(const SDL_KeyboardEvent& event, bool readOnly = false);
+    void selectAll();
+    float drawLabel(Scene& scene, const Palette& palette, const Display* display, float x, float y,
+                    float width, bool active);
     void press(float x, int clicks, bool extend);
     void drag(float x);
 

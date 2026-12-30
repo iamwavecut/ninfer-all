@@ -33,9 +33,17 @@ pub unsafe extern "C" fn desktop_text_stops(
 /// # Safety
 /// The renderer and the UTF-8 string must stay live for the call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn cpu_advance(renderer: &Renderer, text: *const c_char, size: f32) -> f32 {
+pub unsafe extern "C" fn cpu_advance(
+    renderer: &Renderer,
+    text: *const c_char,
+    size: f32,
+    bold: bool,
+) -> f32 {
     let value = unsafe { CStr::from_ptr(text) }.to_string_lossy();
-    renderer.font_system().measure(Font::ui(size), &value)
+    let font = Font::ui(size);
+    renderer
+        .font_system()
+        .measure(if bold { font.bold() } else { font }, &value)
 }
 
 const CHINESE: &[u8] = include_bytes!("../../fonts/UI-SC.ttf");

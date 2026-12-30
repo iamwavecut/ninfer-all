@@ -137,11 +137,20 @@ void TextField::restore(bool backwards) {
     positions.clear();
 }
 
-bool TextField::key(const SDL_KeyboardEvent& e) {
+void TextField::selectAll() {
+    tracking     = false;
+    state.anchor = 0;
+    state.caret  = count();
+}
+
+bool TextField::key(const SDL_KeyboardEvent& e, bool readOnly) {
     const auto key     = e.key;
     const bool shift   = e.mod & SDL_KMOD_SHIFT;
     const bool command = (e.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) && !(e.mod & SDL_KMOD_ALT);
-    bool byWord        = e.mod & SDL_KMOD_CTRL;
+    if (readOnly && key != SDLK_HOME && key != SDLK_END && key != SDLK_LEFT && key != SDLK_RIGHT &&
+        !(command && (key == SDLK_A || key == SDLK_C || key == SDLK_INSERT)))
+        return false;
+    bool byWord = e.mod & SDL_KMOD_CTRL;
 #ifdef __APPLE__
     byWord = byWord || (e.mod & SDL_KMOD_ALT);
 #endif
@@ -171,8 +180,7 @@ bool TextField::key(const SDL_KeyboardEvent& e) {
                 move(next, shift);
         }
     } else if (command && key == SDLK_A) {
-        state.anchor = 0;
-        state.caret  = count();
+        selectAll();
     } else if ((command && (key == SDLK_C || key == SDLK_X || key == SDLK_INSERT)) ||
                (shift && key == SDLK_DELETE)) {
         if (selected && !password) {
@@ -215,8 +223,7 @@ void TextField::press(float x, int clicks, bool extend) {
     tracking = clicks < 2;
     if (tracking) return;
     if (clicks > 2 || password || !count()) {
-        state.anchor = 0;
-        state.caret  = count();
+        selectAll();
         return;
     }
     auto parts = boundaries(text(), true);
@@ -234,6 +241,79 @@ void TextField::drag(float x) {
         move(first + positions.size(), true);
     else
         move(locate(x), true);
+}
+
+void TextField::layout(const string& shown, const std::vector<size_t>& offsets, size_t caret,
+                       const Display* display, bool japanese, float x, float width, float size,
+                       bool label) {
+    auto measure = [&](size_t a, size_t b) {
+        if (a == b) return 0.f;
+        auto s = shown.substr(offsets[a], offsets[b] - offsets[a]);
+        return display ? display->advance(s, size, japanese, label) : textWidth(s, size, label);
+    };
+    // Only measure a window around the caret, even for long pasted paths.
+    // The start and end are always grapheme boundaries.
+    const auto n       = offsets.size() - 1;
+    const auto room    = label ? width : width - 4;
+    const size_t limit = std::max(1.f, width);
+    const bool cpu     = display && display->usesCpuFont(japanese);
+    // A redraw or selection change can reuse the shaped prefix widths.
+    if (positions.empty() || x != measuredX || width != measuredWidth || size != measuredSize ||
+        japanese != measuredJapanese || cpu != measuredCPU || caret < first ||
+        caret - first >= positions.size()) {
+        measuredX           = x;
+        measuredWidth       = width;
+        measuredSize        = size;
+        measuredJapanese    = japanese;
+        measuredCPU         = cpu;
+        first               = std::clamp(first, caret > limit ? caret - limit : 0, caret);
+        const bool overflow = measure(first, caret) > room;
+        if (overflow || (first && n - first <= limit && measure(first, n) <= room)) {
+            const auto target = overflow ? caret : n;
+            auto low          = target > limit ? target - limit : 0;
+            auto high         = caret;
+            while (low < high) {
+                auto mid = low + (high - low) / 2;
+                if (measure(mid, target) <= room)
+                    high = mid;
+                else
+                    low = mid + 1;
+            }
+            first = low;
+        }
+        positions.assign(1, x);
+        for (auto i = first + 1; i <= n && i - first <= limit; ++i) {
+            auto advance = measure(first, i);
+            if (advance > room) break;
+            positions.push_back(std::max(positions.back(), x + advance));
+        }
+        if (label) {
+            const float shift = x + width - positions.back();
+            for (float& edge : positions) edge += shift;
+        }
+    }
+}
+
+// Keep a single shaped run so the selected digits do not change position.
+float TextField::drawLabel(Scene& scene, const Palette& p, const Display* display, float x, float y,
+                           float width, bool active) {
+    constexpr float size = 14;
+    layout(text(), stops, state.caret, display, scene.japanese, x, width, size, true);
+    const auto last = first + positions.size() - 1;
+    if (active) {
+        const float anchor = positions[std::clamp(state.anchor, first, last) - first];
+        const float caret  = positions[std::clamp(state.caret, first, last) - first];
+        if (anchor == caret)
+            scene.box(caret, y - 1, 1.5f, size + 5, p.link, 1);
+        else
+            scene.box(std::min(anchor, caret), y - 2, std::abs(caret - anchor), size + 7,
+                      p.selection, 2);
+    }
+    if (first) scene.icon(x - 11, y + 4, CUI_ICON_CHEVRON_LEFT, p.muted, 10);
+    if (last < count()) scene.icon(x + width, y + 4, CUI_ICON_CHEVRON_RIGHT, p.muted, 10);
+    scene.endText(x, x + width, y, text().substr(stops[first], stops[last] - stops[first]), p.text,
+                  size, true);
+    return positions.front();
 }
 
 void TextField::draw(Scene& scene, const Palette& p, SDL_Window* window, const Display* display,
@@ -270,47 +350,8 @@ void TextField::draw(Scene& scene, const Palette& p, SDL_Window* window, const D
     auto slice = [&](size_t a, size_t b) {
         return shown.substr(offsets[a], offsets[b] - offsets[a]);
     };
-    auto measure = [&](size_t a, size_t b) {
-        if (a == b) return 0.f;
-        auto s = slice(a, b);
-        return display ? display->advance(s, size, scene.japanese) : textWidth(s, size);
-    };
-    // Only measure a window around the caret, even for long pasted paths.
-    // The start and end are always grapheme boundaries.
-    const auto n       = offsets.size() - 1;
-    const auto room    = width - 4;
-    const size_t limit = std::max(1.f, width);
-    const bool cpu     = display && display->usesCpuFont(scene.japanese);
-    // A redraw or selection change can reuse the shaped prefix widths.
-    if (positions.empty() || x != positions.front() || width != measuredWidth ||
-        size != measuredSize || scene.japanese != measuredJapanese || cpu != measuredCPU ||
-        caret < first || caret - first >= positions.size()) {
-        measuredWidth       = width;
-        measuredSize        = size;
-        measuredJapanese    = scene.japanese;
-        measuredCPU         = cpu;
-        first               = std::clamp(first, caret > limit ? caret - limit : 0, caret);
-        const bool overflow = measure(first, caret) > room;
-        if (overflow || (first && n - first <= limit && measure(first, n) <= room)) {
-            const auto target = overflow ? caret : n;
-            auto low          = target > limit ? target - limit : 0;
-            auto high         = caret;
-            while (low < high) {
-                auto mid = low + (high - low) / 2;
-                if (measure(mid, target) <= room)
-                    high = mid;
-                else
-                    low = mid + 1;
-            }
-            first = low;
-        }
-        positions.assign(1, x);
-        for (auto i = first + 1; i <= n && i - first <= limit; ++i) {
-            auto advance = measure(first, i);
-            if (advance > room) break;
-            positions.push_back(std::max(positions.back(), x + advance));
-        }
-    }
+    layout(shown, offsets, caret, display, scene.japanese, x, width, size, false);
+    const auto n      = offsets.size() - 1;
     const size_t last = first + positions.size() - 1;
     auto edge         = [&](size_t i) { return positions[std::clamp(i, first, last) - first]; };
     auto run          = [&](size_t a, size_t b, Ink color) {

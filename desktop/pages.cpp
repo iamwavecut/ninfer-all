@@ -53,7 +53,7 @@ void App::nav(int next) {
     if (sheet != Sheet::None) openSheet(Sheet::None);
     prepareReport = false;
     reportLines.clear();
-    selectedVersion.clear();
+    clearVersion();
     baseModel.clear();
     extras.clear();
     fromLibrary = false;
@@ -821,7 +821,7 @@ void App::logo(float x, float pos, float height) {
                       i == 2 ? 0x007d72 : 0x2059d7);
 }
 
-void App::about() {
+void App::about(const Display* display) {
     const float span = right - left;
     logo(left, y + 20, 40);
     scene.text(left + 96, y + 8, span - 96, "NInfer-all", p.text, 30, true);
@@ -829,27 +829,39 @@ void App::about() {
     y += 92;
     const string tag = release.is_object() ? release.value("tag_name", "") : "";
     const bool newer = newerRelease(version, tag);
-    auto versionRow  = [&](const char* glyph, string title, string hint, string value, Ink color) {
-        // Size the selection from the estimated advance, but let each
-        // renderer align the shaped version within the full value column.
+    auto versionRow  = [&](const char* glyph, string title, string hint, const string& value,
+                           Ink color, TextField& row, const char* id) {
         const float column = span * .46f;
-        const float width  = std::min(column, textWidth(value, 14, true));
-        const float x = right - 20 - width;
+        const float end    = right - 20;
+        if (row.text() != value) {
+            if (selectedVersion == &row) clearVersion();
+            row.reset(value);
+        }
+        float x = end - 14;
+        if (value.empty()) {
+            scene.endText(end - column, end, y + 17, "—", p.muted, 14, true);
+        } else {
+            x = row.drawLabel(scene, p, display, end - column, y + 17, column,
+                              selectedVersion == &row);
+            if (selectedVersion != &row && hover(x - 6, y + 5, end - x + 14, 42))
+                scene.box(x, y + 36, end - x, 1, p.link);
+            hit(
+                x - 6, y + 5, end - x + 14, 42,
+                [this, &row] {
+                    clearVersion();
+                    selectedVersion = &row;
+                    row.selectAll();
+                },
+                id, &row);
+        }
         scene.icon(left + 20, y + 18, glyph, p.link);
         scene.text(left + 50, y + 17, 176, t(title), p.text, 14, true);
         scene.endText(left + 234, std::min(right - 205, x - 28), y + 18, hint, color, 13, true);
-        if (!value.empty()) {
-            if (value == selectedVersion || hover(x - 6, y + 5, width + 14, 42))
-                scene.box(x - 6, y + 10, width + 12, 31, p.tint, 5);
-            scene.endText(right - 20 - column, right - 20, y + 17, value, p.text, 14, true);
-            hit(
-                x - 6, y + 5, width + 14, 42, [this, value] { selectedVersion = value; },
-                "version");
-        }
         y += 52;
     };
     scene.box(left, y, span, 156, p.panel, 9);
-    versionRow(CUI_ICON_MONITOR, "Лаунчер", "", launcher.build.version, p.muted);
+    versionRow(CUI_ICON_MONITOR, "Лаунчер", "", launcher.build.version, p.muted, launcherVersion,
+               "version");
     scene.box(left + 18, y, span - 36, 1, p.back);
     string build = server.sample.version.empty() ? version : server.sample.version;
     if (build.starts_with("ninfer-serve ")) build.erase(0, 13);
@@ -859,7 +871,7 @@ void App::about() {
                  : server.active() || server.exitStatus.value_or(0) ? server.status()
                  : version.empty()                                  ? "Сервер не настроен"
                                                                     : "Остановлен"),
-               build.empty() ? "—" : build, live ? p.green : p.muted);
+               build, live ? p.green : p.muted, serverVersion, "server-version");
     const bool over = hover(left, y, span, 52);
     scene.box(left, y, span, 52, over ? p.raised : p.tint, 8);
     scene.box(left, y, span, 8, over ? p.raised : p.tint);
@@ -1249,7 +1261,7 @@ void App::render(float width, float height, const Display* display) {
         diagnostic();
         break;
     case 7:
-        about();
+        about(display);
         break;
     case 9:
         layers();

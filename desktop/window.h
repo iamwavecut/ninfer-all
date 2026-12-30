@@ -19,12 +19,13 @@ struct Target {
     float x, y, w, h;
     Action click;
     string id;
+    TextField* selectable = nullptr;
 };
 
 struct Palette {
     Ink back, side, panel, well, raised, text, muted, edge, accent, onAccent, tint, link, green,
         warning;
-    Ink edited;
+    Ink edited, selection;
     void apply(bool dark, Appearance system);
 };
 
@@ -95,7 +96,12 @@ struct App {
     Sheet sheet      = Sheet::None;
     float pageScroll = 0, thumbX = 0;
     int pressed = -1;
-    string selectedVersion;
+    TextField launcherVersion, serverVersion;
+    TextField* selectedVersion = nullptr;
+    float versionPressX        = 0;
+    bool selectOnRelease       = false;
+    void clearVersion();
+    void dragVersion(float x);
     void openSheet(Sheet next);
     void panel();
     void scrollbar(float edge);
@@ -159,7 +165,8 @@ struct App {
     void chosen(int kind, const string& value);
     void button(float x, float y, float width, string label, Action action, bool primary = false,
                 bool flat = false, float height = 34);
-    void hit(float x, float y, float width, float height, Action action, string id = {});
+    void hit(float x, float y, float width, float height, Action action, string id = {},
+             TextField* selectable = nullptr);
     void toggle(float x, float y, bool on, Action action);
     void prompt(string title, string text, string label, Action apply, Strings items = {},
                 bool password = false);
@@ -217,7 +224,7 @@ struct App {
     void selectProfile(const string& name, bool create = false);
     enum class DraftChoice { Cancel, Save, Discard };
     DraftChoice draftChoice();
-    void about();
+    void about(const Display* display);
     void options();
     void row(const Option& option, bool first = false, bool last = false);
     void heading(const string& label);
