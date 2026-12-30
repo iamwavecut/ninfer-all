@@ -36,7 +36,15 @@ struct TransferError : std::runtime_error {
         MissingServer,
         ServerVersion,
         Signature,
-        Launcher
+        Launcher,
+        Archive = 30,
+        ServerFiles,
+        StartServer,
+        StartCalibrator,
+        Stopping,
+        NoPackage,
+        SourceChanged,
+        PackageContents
     };
 
     uint32_t code;

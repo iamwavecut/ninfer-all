@@ -24,6 +24,9 @@ void io(unsigned op, const string& a, const string& b, Sink callback, void* cont
                                                   : ListenError::Bind;
         throw ListenError(kind, b, a.substr(a.rfind(':') + 1));
     }
+    if (op == 2) throw TransferError(TransferError::Archive, error);
+    if (op == 1 && code != TransferError::Checksum)
+        throw TransferError(TransferError::LocalFile, error);
     if (op == 0 || op == 4 || op == 5 || code == TransferError::Checksum)
         throw TransferError(code, error);
     throw std::runtime_error(error);
@@ -450,13 +453,18 @@ void Server::calibrate(const fs::path& dir, const string& device, bool preview,
                 device.find_first_not_of("0123456789") == string::npos,
             "Invalid device number");
     auto exe = calibrationTool(dir);
-    require(dir.is_absolute() && fs::is_regular_file(exe), "ninfer-calibrate not found");
+    if (!dir.is_absolute() || !fs::is_regular_file(exe))
+        throw TransferError(TransferError::StartCalibrator, "ninfer-calibrate not found");
     require(!report.busy() && !report.available(), "Finish reviewing the current report");
     Strings args = {utf8(exe), "--device", device, "--no-report"};
     if (preview) args.push_back("--print-report");
     if (!output.empty()) args.insert(args.end(), {"--out", output});
     if (backend != "auto") args.insert(args.end(), {"--cuda-backend", backend});
-    child = spawn(args, lease, {}, preview);
+    try {
+        child = spawn(args, lease, {}, preview);
+    } catch (const std::runtime_error& error) {
+        throw TransferError(TransferError::StartCalibrator, error.what());
+    }
     report.discard();
     reviewing = preview;
     contribution.clear();
@@ -493,8 +501,8 @@ void Server::checkListeners(const Args& target) const {
 void Server::start(const fs::path& dir, const Catalog& catalog, const Profile& profile,
                    string profile_name) {
     require(!child, "Server already running");
-    require(!dir.empty() && fs::is_regular_file(executable(dir)),
-            "Select the folder containing ninfer-serve");
+    if (dir.empty() || !fs::is_regular_file(executable(dir)))
+        throw TransferError(TransferError::MissingServer, "ninfer-serve not found");
     auto activeProfile = profile.resolve(catalog).effective.absolute(catalog);
     models.check(activeProfile);
     auto& a   = activeProfile.values;
@@ -502,7 +510,11 @@ void Server::start(const fs::path& dir, const Catalog& catalog, const Profile& p
     require(!profile.model.starts_with('-'), "Use an absolute model path");
     checkListeners(a);
     args.insert(args.begin(), utf8(executable(dir)));
-    child       = spawn(args, lease, profile.directory);
+    try {
+        child = spawn(args, lease, profile.directory);
+    } catch (const std::runtime_error& error) {
+        throw TransferError(TransferError::StartServer, error.what());
+    }
     calibrating = false;
     reviewing   = false;
     exitStatus.reset();
@@ -629,7 +641,7 @@ void Server::stop() {
         SDL_Delay(10);
     }
     if (!SDL_WaitProcess(child, false, &status)) {
-        throw std::runtime_error("Server is still shutting down. No files have been replaced.");
+        throw TransferError(TransferError::Stopping, "Process is still shutting down");
     }
     read(true);
     SDL_DestroyProcess(child);

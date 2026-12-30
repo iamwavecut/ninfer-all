@@ -114,6 +114,18 @@ unreadable directories and directories larger than 64 MiB to the server.
 A file name or catalog label does not determine the limits. The installed
 server checks the complete model, device and configuration at startup.
 
+### If an installation fails
+
+- If the launcher cannot unpack the server, check the free disk space and
+  write access to the destination. If the server was running, the launcher
+  tries to start the previous version with its original settings.
+- If the downloaded package has missing or unexpected files, check for
+  updates and download it again. If the **installed** files do not match
+  `SHA256SUMS.txt`, keep your files and choose a different empty folder.
+  The launcher checks the contents before it replaces or removes a package.
+- If the launcher cannot start `ninfer-serve` or `ninfer-calibrate`, check
+  that the program is present and that your account can run it.
+
 ### Check the server address and ports
 
 Set **Server address** to an IP address or host name without a protocol or port.

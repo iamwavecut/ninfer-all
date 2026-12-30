@@ -1,4 +1,148 @@
 {
+  "В загруженном пакете сервера отсутствуют или не совпадают файлы. Проверьте обновления и скачайте пакет заново.": [
+    "The downloaded server package has missing or mismatched files. Check for updates and download it again.",
+    "Im heruntergeladenen Serverpaket fehlen Dateien oder sie stimmen nicht überein. Suchen Sie nach Updates und laden Sie das Paket erneut herunter.",
+    "Faltan archivos en el paquete del servidor o no coinciden. Busca actualizaciones y vuelve a descargarlo.",
+    "Des fichiers du paquet serveur sont absents ou ne correspondent pas. Recherchez les mises à jour et téléchargez de nouveau le paquet.",
+    "Há arquivos ausentes ou incorretos no pacote do servidor. Verifique se há atualizações e baixe o pacote novamente.",
+    "下载的服务器安装包中文件缺失或不匹配。请检查更新并重新下载安装包。",
+    "ダウンロードしたサーバーパッケージに不足または不一致のファイルがあります。更新を確認し、もう一度ダウンロードしてください。"
+  ],
+  "Не удалось распаковать сервер. Проверьте архив, место на диске и права на запись.": [
+    "Could not unpack the server. Check the archive, free disk space and write permissions.",
+    "Der Server konnte nicht entpackt werden. Prüfen Sie Archiv, freien Speicher und Schreibrechte.",
+    "No se pudo descomprimir el servidor. Comprueba el archivo, el espacio libre y los permisos de escritura.",
+    "Impossible de décompresser le serveur. Vérifiez l’archive, l’espace libre et les droits d’écriture.",
+    "Não foi possível extrair o servidor. Verifique o arquivo, o espaço livre e as permissões de gravação.",
+    "无法解压服务器。请检查压缩包、可用磁盘空间和写入权限。",
+    "サーバーを展開できません。アーカイブ、ディスクの空き容量、書き込み権限を確認してください。"
+  ],
+  "Файлы сервера не совпадают со списком в SHA256SUMS.txt. Установите сервер в отдельную пустую папку.": [
+    "Server files do not match SHA256SUMS.txt. Install the server in a separate empty folder.",
+    "Die Serverdateien stimmen nicht mit SHA256SUMS.txt überein. Installieren Sie den Server in einem separaten leeren Ordner.",
+    "Los archivos del servidor no coinciden con SHA256SUMS.txt. Instala el servidor en otra carpeta vacía.",
+    "Les fichiers du serveur ne correspondent pas à SHA256SUMS.txt. Installez le serveur dans un autre dossier vide.",
+    "Os arquivos do servidor não correspondem a SHA256SUMS.txt. Instale o servidor em outra pasta vazia.",
+    "服务器文件与 SHA256SUMS.txt 不一致。请将服务器安装到单独的空文件夹中。",
+    "サーバーファイルが SHA256SUMS.txt と一致しません。別の空のフォルダーにサーバーをインストールしてください。"
+  ],
+  "Не удалось запустить ninfer-serve. Проверьте рабочую папку и права на запуск.": [
+    "Could not start ninfer-serve. Check the working folder and execute permissions.",
+    "ninfer-serve konnte nicht gestartet werden. Prüfen Sie das Arbeitsverzeichnis und die Ausführungsrechte.",
+    "No se pudo iniciar ninfer-serve. Comprueba la carpeta de trabajo y los permisos de ejecución.",
+    "Impossible de lancer ninfer-serve. Vérifiez le dossier de travail et les droits d’exécution.",
+    "Não foi possível iniciar ninfer-serve. Verifique a pasta de trabalho e as permissões de execução.",
+    "无法启动 ninfer-serve。请检查工作文件夹和执行权限。",
+    "ninfer-serve を起動できません。作業フォルダーと実行権限を確認してください。"
+  ],
+  "Не удалось запустить ninfer-calibrate. Проверьте наличие файла и права на запуск.": [
+    "Could not start ninfer-calibrate. Check that the file exists and you can run it.",
+    "ninfer-calibrate konnte nicht gestartet werden. Prüfen Sie, ob die Datei vorhanden ist und Sie sie ausführen dürfen.",
+    "No se pudo iniciar ninfer-calibrate. Comprueba que el archivo existe y que puedes ejecutarlo.",
+    "Impossible de lancer ninfer-calibrate. Vérifiez que le fichier existe et que vous pouvez l’exécuter.",
+    "Não foi possível iniciar ninfer-calibrate. Verifique se o arquivo existe e se você pode executá-lo.",
+    "无法启动 ninfer-calibrate。请检查文件是否存在以及是否有执行权限。",
+    "ninfer-calibrate を起動できません。ファイルの有無と実行権限を確認してください。"
+  ],
+  "Процесс ещё завершается. Дождитесь остановки и повторите действие.": [
+    "The process is still shutting down. Wait for it to stop and try again.",
+    "Der Prozess wird noch beendet. Warten Sie auf das Ende und versuchen Sie es erneut.",
+    "El proceso aún se está cerrando. Espera a que termine y vuelve a intentarlo.",
+    "Le processus s’arrête. Attendez la fin de l’arrêt et réessayez.",
+    "O processo ainda está sendo encerrado. Aguarde o término e tente novamente.",
+    "进程正在退出。请等待进程结束后重试。",
+    "プロセスを終了しています。終了後にもう一度お試しください。"
+  ],
+  "В этом выпуске нет пакета сервера для вашей системы.": [
+    "This release has no server package for your system.",
+    "Diese Version enthält kein Serverpaket für Ihr System.",
+    "Esta versión no incluye un paquete de servidor para tu sistema.",
+    "Cette version ne propose aucun paquet serveur pour votre système.",
+    "Esta versão não tem pacote de servidor para seu sistema.",
+    "此版本没有适用于您系统的服务器安装包。",
+    "このリリースにはお使いのシステム用のサーバーパッケージがありません。"
+  ],
+  "Дождитесь готовности сервера.": [
+    "Wait until the server is ready.",
+    "Warten Sie, bis der Server bereit ist.",
+    "Espera a que el servidor esté listo.",
+    "Attendez que le serveur soit prêt.",
+    "Aguarde até o servidor estar pronto.",
+    "请等待服务器就绪。",
+    "サーバーの準備が整うまでお待ちください。"
+  ],
+  "Дождитесь завершения передачи файлов.": [
+    "Wait for the file transfer to finish.",
+    "Warten Sie, bis die Dateiübertragung abgeschlossen ist.",
+    "Espera a que termine la transferencia de archivos.",
+    "Attendez la fin du transfert de fichiers.",
+    "Aguarde o fim da transferência de arquivos.",
+    "请等待文件传输完成。",
+    "ファイルの転送が完了するまでお待ちください。"
+  ],
+  "Укажите полный путь к папке. Корень диска использовать нельзя.": [
+    "Enter a full folder path. You cannot use the root of a drive.",
+    "Geben Sie einen vollständigen Ordnerpfad an. Das Stammverzeichnis ist nicht zulässig.",
+    "Indica la ruta completa de la carpeta. La raíz de la unidad no es válida.",
+    "Indiquez le chemin complet du dossier. La racine du disque est interdite.",
+    "Informe o caminho completo da pasta. A raiz da unidade não é válida.",
+    "请输入完整的文件夹路径，不能使用磁盘根目录。",
+    "フォルダーのフルパスを入力してください。ドライブのルートは指定できません。"
+  ],
+  "Выберите пустую папку.": [
+    "Choose an empty folder.",
+    "Wählen Sie einen leeren Ordner.",
+    "Elige una carpeta vacía.",
+    "Sélectionnez un dossier vide.",
+    "Escolha uma pasta vazia.",
+    "请选择空文件夹。",
+    "空のフォルダーを選んでください。"
+  ],
+  "Выберите отдельную папку вне папки сервера.": [
+    "Choose a separate folder outside the server folder.",
+    "Wählen Sie einen separaten Ordner außerhalb des Serverordners.",
+    "Elige una carpeta fuera de la carpeta del servidor.",
+    "Choisissez un autre dossier en dehors du dossier du serveur.",
+    "Escolha uma pasta fora da pasta do servidor.",
+    "请选择服务器文件夹以外的独立文件夹。",
+    "サーバーフォルダーの外にある別のフォルダーを選んでください。"
+  ],
+  "Для переноса нужна отдельная папка сервера без символических ссылок.": [
+    "To move the server, use a dedicated server folder without symbolic links.",
+    "Zum Verschieben benötigen Sie einen eigenen Serverordner ohne symbolische Links.",
+    "Para mover el servidor, usa una carpeta exclusiva sin enlaces simbólicos.",
+    "Pour déplacer le serveur, utilisez un dossier dédié sans liens symboliques.",
+    "Para mover o servidor, use uma pasta exclusiva sem links simbólicos.",
+    "移动服务器需要使用不含符号链接的独立服务器文件夹。",
+    "移動にはシンボリックリンクを含まない専用のサーバーフォルダーが必要です。"
+  ],
+  "Сначала проверьте наличие обновлений сервера.": [
+    "Check for server updates first.",
+    "Suchen Sie zuerst nach Serverupdates.",
+    "Primero busca actualizaciones del servidor.",
+    "Recherchez d’abord les mises à jour du serveur.",
+    "Primeiro, verifique se há atualizações do servidor.",
+    "请先检查服务器更新。",
+    "先にサーバーの更新を確認してください。"
+  ],
+  "Исходная папка изменилась во время переноса. Лаунчер её не удалял.": [
+    "The source folder changed during the move. The launcher did not remove it.",
+    "Der Quellordner wurde beim Verschieben geändert. Der Launcher hat ihn nicht gelöscht.",
+    "La carpeta de origen cambió durante el traslado. El lanzador no la eliminó.",
+    "Le dossier source a changé pendant le déplacement. Le lanceur ne l’a pas supprimé.",
+    "A pasta de origem mudou durante a transferência. O inicializador não a excluiu.",
+    "移动过程中源文件夹发生了变化。启动器未删除该文件夹。",
+    "移動中に移動元のフォルダーが変更されました。ランチャーは削除していません。"
+  ],
+  "Пакеты сервера доступны для Windows x64 и Linux x64.": [
+    "Server packages are available for Windows x64 and Linux x64.",
+    "Serverpakete sind für Windows x64 und Linux x64 verfügbar.",
+    "Los paquetes de servidor están disponibles para Windows x64 y Linux x64.",
+    "Les paquets serveur sont disponibles pour Windows x64 et Linux x64.",
+    "Há pacotes de servidor para Windows x64 e Linux x64.",
+    "服务器安装包适用于 Windows x64 和 Linux x64。",
+    "サーバーパッケージは Windows x64 と Linux x64 で利用できます。"
+  ],
   "Порт уже занят. Выберите другой номер или освободите порт и повторите запуск.": [
     "This port is in use. Choose another number or free the port and try again.",
     "Der Port ist belegt. Wählen Sie eine andere Nummer oder geben Sie den Port frei und starten Sie erneut.",
@@ -3931,15 +4075,6 @@
     "Fechar",
     "关闭",
     "閉じる"
-  ],
-  "Не удалось применить изменения сервера.": [
-    "Could not apply the server changes.",
-    "Die Änderungen am Server konnten nicht übernommen werden.",
-    "No se pudieron aplicar los cambios del servidor.",
-    "Impossible d’appliquer les modifications au serveur.",
-    "Não foi possível aplicar as alterações no servidor.",
-    "无法应用服务器更改。",
-    "サーバーの変更を適用できませんでした。"
   ],
   "Показать окно": [
     "Show window",

@@ -19,7 +19,8 @@ constexpr auto suffix   = ".tar.zst";
 fs::path scratch(const fs::path& dir) {
     fs::create_directories(dir);
     auto dest = dir / (".ninfer-stage-" + std::to_string(SDL_GetTicksNS()));
-    require(fs::create_directory(dest), "Cannot create staging directory");
+    if (!fs::create_directory(dest))
+        throw TransferError(TransferError::Write, "Cannot create staging directory");
     return dest;
 }
 
@@ -35,15 +36,16 @@ fs::path fetchServerArchive(const Json& release, const fs::path& stage, Job& job
         string name = asset.at("name");
         if (!name.starts_with(prefix)) continue;
         string base = name.substr(0, prefix.size() + 12);
-        require(std::regex_match(base.substr(prefix.size()), std::regex("[a-f0-9]{12}")) &&
-                    (filename.empty() || filename == base + suffix),
-                "Invalid release name");
+        if (!std::regex_match(base.substr(prefix.size()), std::regex("[a-f0-9]{12}")) ||
+            (!filename.empty() && filename != base + suffix))
+            throw TransferError(TransferError::Metadata, "Invalid release name");
         filename     = base + suffix;
         urls[name]   = asset.at("browser_download_url");
         sizes[name]  = asset.at("size");
         hashes[name] = asset.at("digest").get<string>().substr(7);
     }
-    require(!filename.empty(), "No compatible server package");
+    if (filename.empty())
+        throw TransferError(TransferError::NoPackage, "No compatible server package");
     auto parts = archiveParts(filename, hashes);
     uint64_t remaining = fs::space(stage).available;
     const auto folder  = stage.parent_path();
@@ -57,7 +59,8 @@ fs::path fetchServerArchive(const Json& release, const fs::path& stage, Job& job
         auto& [name, digest] = parts.front();
         if (job.cancel) throw std::runtime_error("Cancelled");
         download(urls.at(name), archive, digest, sizes.at(name), job);
-        require(fs::file_size(archive) == sizes.at(name), "Wrong archive size");
+        if (fs::file_size(archive) != sizes.at(name))
+            throw TransferError(TransferError::Size, "Wrong archive size");
         return archive;
     }
     // A failed later volume must not invalidate an earlier one. Keep the
@@ -91,13 +94,14 @@ namespace {
 fs::path unpack(const fs::path& archive) {
     auto stage = archive.parent_path();
     auto name  = utf8(archive.filename());
-    require(name.ends_with(suffix), "Unexpected archive type");
+    if (!name.ends_with(suffix))
+        throw TransferError(TransferError::Archive, "Unexpected archive type");
     file_io(2, archive, utf8(stage));
     fs::remove(archive);
     auto root = stage / path(name.substr(0, name.size() - string(suffix).size()));
-    require(fs::exists(executable(root)) && fs::is_directory(root / "help") &&
-                fs::is_directory(root / "backends"),
-            "Incomplete runtime");
+    if (!fs::is_regular_file(executable(root)) || !fs::is_directory(root / "help") ||
+        !fs::is_directory(root / "backends"))
+        throw TransferError(TransferError::PackageContents, "Incomplete runtime");
     return root;
 }
 } // namespace
@@ -137,6 +141,10 @@ string App::failureText(const std::exception& error) const {
                listenMessage(issue->code);
     if (auto* conflict = dynamic_cast<const ModelConflict*>(&error))
         return "--" + conflict->issue.key + "\n" + issueText(conflict->issue);
+    if (auto* problem = dynamic_cast<const fs::filesystem_error*>(&error))
+        return problem->code() == std::errc::no_space_on_device
+                   ? t("Недостаточно места на диске")
+                   : t("Проверьте доступ к файлу и папке");
     const auto* cause = dynamic_cast<const TransferError*>(&error);
     if (!cause) return error.what();
     const auto code = cause->code;
@@ -154,6 +162,26 @@ string App::failureText(const std::exception& error) const {
         return t("Подпись обновления недействительна. Файл отклонён.");
     case TransferError::Launcher:
         return t("Не удалось подготовить обновление лаунчера. Проверьте папку и место на диске.");
+    case TransferError::Archive:
+        return t(
+            "Не удалось распаковать сервер. Проверьте архив, место на диске и права на запись.");
+    case TransferError::PackageContents:
+        return t("В загруженном пакете сервера отсутствуют или не совпадают файлы. Проверьте "
+                 "обновления и скачайте пакет заново.");
+    case TransferError::ServerFiles:
+        return t("Файлы сервера не совпадают со списком в SHA256SUMS.txt. Установите сервер в "
+                 "отдельную пустую папку.");
+    case TransferError::StartServer:
+        return t("Не удалось запустить ninfer-serve. Проверьте рабочую папку и права на запуск.");
+    case TransferError::StartCalibrator:
+        return t(
+            "Не удалось запустить ninfer-calibrate. Проверьте наличие файла и права на запуск.");
+    case TransferError::Stopping:
+        return t("Процесс ещё завершается. Дождитесь остановки и повторите действие.");
+    case TransferError::NoPackage:
+        return t("В этом выпуске нет пакета сервера для вашей системы.");
+    case TransferError::SourceChanged:
+        return t("Исходная папка изменилась во время переноса. Лаунчер её не удалял.");
     case TransferError::MissingServer:
         return t("Выберите папку с файлом ninfer-serve.");
     case TransferError::ServerVersion:
@@ -274,10 +302,10 @@ void App::useMetadata(Metadata data, bool startup) {
 
 void App::run(string title, std::function<fs::path()> work, Action done) {
     require(!calibrator.active(), t("Идёт калибровка GPU"));
-    require(!pending, "Waiting for server readiness");
+    require(!pending, t("Дождитесь готовности сервера."));
     require(!prepared, t("Сначала примените или удалите готовое обновление."));
     require(!retry, t("Выберите источник в разделе «Обновления»"));
-    require(!task.valid(), "Another transfer is in progress");
+    require(!task.valid(), t("Дождитесь завершения передачи файлов."));
     job.staging.clear();
     job.archives.clear();
     job.cancel = false;
@@ -391,8 +419,9 @@ void App::tick() {
             }
             if (!error.empty()) {
                 if (changingServer)
-                    error = t("Не удалось применить изменения сервера.") + "\n" + error;
-                showError(error);
+                    prompt("NInfer-all · " + t("Сервер"), error, {t("Закрыть")});
+                else
+                    showError(error);
             }
         } else if ((page == 0 || page == 2 || page == 3 || page == 8) && now >= nextProgress) {
             dirty        = true;
@@ -403,9 +432,9 @@ void App::tick() {
 
 void App::connect(const fs::path& dir) {
     require(!calibrator.active(), t("Идёт калибровка GPU"));
-    require(!pending, "Waiting for server readiness");
+    require(!pending, t("Дождитесь готовности сервера."));
     require(!prepared, t("Сначала примените или удалите готовое обновление."));
-    require(!task.valid(), "Transfer in progress");
+    require(!task.valid(), t("Дождитесь завершения передачи файлов."));
     auto next       = check_server(dir);
     auto restore    = server.launch;
     string original = server.name;
@@ -448,29 +477,30 @@ void App::connect(const fs::path& dir) {
 }
 
 void App::install(const fs::path& dir, bool moving) {
-    require(dir.is_absolute() && dir != dir.root_path(), "Choose an absolute folder path");
+    require(dir.is_absolute() && dir != dir.root_path(),
+            t("Укажите полный путь к папке. Корень диска использовать нельзя."));
     auto target = fs::weakly_canonical(dir);
     auto old    = state.server;
     bool update = !old.empty() && target == fs::weakly_canonical(old);
 #if !(defined(_WIN64) || (defined(__linux__) && defined(__x86_64__)))
-    require(moving, "Server packages are for Windows x64 and Linux x64");
+    require(moving, t("Пакеты сервера доступны для Windows x64 и Linux x64."));
 #endif
     if (!moving)
         require(release.contains("tag_name") && release.at("tag_name").is_string(),
-                "Check for a release first");
+                t("Сначала проверьте наличие обновлений сервера."));
     if (moving) {
         require(!fs::is_symlink(old) && old.has_filename() && old != old.root_path(),
-                "Choose a standalone package folder");
+                t("Для переноса нужна отдельная папка сервера без символических ссылок."));
         auto src = fs::canonical(old);
         require(!update && (target.lexically_relative(src).generic_string().starts_with("../") ||
                             target.root_name() != src.root_name()),
-                "Choose a separate folder");
+                t("Выберите отдельную папку вне папки сервера."));
     }
     require(update || !fs::exists(target) || (fs::is_directory(target) && fs::is_empty(target)),
-            "Choose an empty folder");
+            t("Выберите пустую папку."));
     if (moving) {
         require(!prepared && !pending && !task.valid() && !calibrator.active(),
-                "Update in progress");
+                t("Дождитесь завершения обновления"));
         // The source is copied only after the user approves the move.
         auto stage = scratch(target.parent_path());
         prepareRuntime(stage / "server", target, true, version);
@@ -510,16 +540,18 @@ void App::checkInstance(uint64_t expected) {
 }
 
 void App::offer(PreparedUpdate update) {
-    require(!prepared && !pending && !task.valid() && !calibrator.active(), "Update in progress");
+    require(!prepared && !pending && !task.valid() && !calibrator.active(),
+            t("Дождитесь завершения обновления"));
     require(utf8(update.stage.filename()).starts_with(".ninfer-stage-") &&
                 !fs::is_symlink(update.stage) && fs::is_directory(update.stage),
-            "Invalid staging directory");
+            t("Проверьте доступ к файлу и папке"));
     prepared = std::move(update);
     applyPrepared();
 }
 
 void App::applyPrepared() {
-    require(prepared && !pending && !task.valid() && !calibrator.active(), "Update in progress");
+    require(prepared && !pending && !task.valid() && !calibrator.active(),
+            t("Дождитесь завершения обновления"));
     auto apply = prepared->apply;
     dirty      = true;
     apply();
@@ -540,7 +572,7 @@ void App::prepareRuntime(const fs::path& archive, const fs::path& target, bool m
                                  : "Обновить сервер");
     offer({archive.parent_path(), title, tag + "   " + utf8(target),
            [this, archive, target, moving, tag, old, title] {
-               require(old == state.server, "Server folder changed");
+               require(old == state.server, t("Состояние сервера изменилось. Повторите действие."));
                const auto instance = server.instance();
                string message      = version + " → " + tag + "\n" + utf8(target);
                if (moving) message = utf8(old) + "\n→ " + utf8(target) + "\n" + version;
@@ -581,7 +613,8 @@ void App::prepareRuntime(const fs::path& archive, const fs::path& target, bool m
                                } else {
                                    root = unpack(archive);
                                }
-                               verify_package(root);
+                               verify_package(root, moving ? PackageSource::Installed
+                                                           : PackageSource::Download);
                                return root;
                            } catch (...) {
                                fs::remove_all(stage);
@@ -589,7 +622,8 @@ void App::prepareRuntime(const fs::path& archive, const fs::path& target, bool m
                            }
                        },
                        [this, target, old, moving, resume, name] {
-                           require(!server.active() && old == state.server, "Server state changed");
+                           require(!server.active() && old == state.server,
+                                   t("Состояние сервера изменилось. Повторите действие."));
                            activate(result, target, resume, name);
                            if (moving) {
                                moveSource = old;
@@ -622,13 +656,14 @@ void App::finishMove() {
         [this, old, dest] {
             auto manifest = [](const fs::path& dir) {
                 std::ifstream input(dir / "SHA256SUMS.txt");
-                require(input.good(), "Missing package manifest");
+                if (!input.good())
+                    throw TransferError(TransferError::SourceChanged, "Missing package manifest");
                 return string(std::istreambuf_iterator<char>(input), {});
             };
             // A changed package stays in place. Do not remove unrelated source files.
-            require(!fs::is_symlink(old) && !fs::equivalent(old, dest) &&
-                        manifest(old) == manifest(dest),
-                    "Source changed. Kept original package.");
+            if (fs::is_symlink(old) || fs::equivalent(old, dest) || manifest(old) != manifest(dest))
+                throw TransferError(TransferError::SourceChanged,
+                                    "Source changed. Kept original package.");
             verify_package(old);
             if (!job.cancel) {
                 auto stage = scratch(old.parent_path());
@@ -677,7 +712,8 @@ void App::activate(const fs::path& from, const fs::path& to, const Profile& resu
     const bool running = !name.empty();
     auto next          = check_server(from);
     if (fs::exists(to) && !fs::is_empty(to))
-        require(!state.server.empty() && fs::equivalent(state.server, to), "Destination changed");
+        require(!state.server.empty() && fs::equivalent(state.server, to),
+                t("Состояние сервера изменилось. Повторите действие."));
     files->prepare(from.parent_path(), {{from, to}});
     try {
         files->apply();
