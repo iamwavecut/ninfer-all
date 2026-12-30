@@ -35,7 +35,7 @@ Coexistence rules:
   `--use-original-prefix-caching` is given or an option only the catalog serves selects the
   catalog: its capacities (`--device-state-slots`, `--host-state-slots`, `--host-kv-mib`,
   `--max-private-continuations`, `--max-shared-prefixes`, `--max-long-anchors-per-continuation`),
-  anchors and policies, the disk tier, slot files, several `--devices`, `--no-prefix-reuse` or a
+  anchors and policies, the disk tier, slot files, several `--devices` or a
   `--graft`. With `--use-alt-prefix-caching` named, several `--devices` keep Hybrid and the other
   options are rejected instead; Hybrid-only
   options are rejected with the catalog. `--host-cache-mib` applies to both modes (in Hybrid mode

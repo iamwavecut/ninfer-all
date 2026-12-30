@@ -1875,8 +1875,7 @@ public:
         StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
         if (options.purpose == EnginePurpose::CausalScoring) {
             core = std::make_unique<ScoringCore>(*active, device);
-        } else if (options.context_cache.enabled &&
-                   options.context_cache.mode == ContextCacheMode::Hybrid) {
+        } else if (options.context_cache.mode == ContextCacheMode::Hybrid) {
             core = std::make_unique<HybridGenerationCore>(*active, device, options,
                                                           std::move(constructed.context_cost));
         } else {

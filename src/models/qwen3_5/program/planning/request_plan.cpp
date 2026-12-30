@@ -426,7 +426,7 @@ RequestBasePlan ProgramImpl::plan_request(const PreparedPromptData& prompt,
     // A branch block writes its K/V past the prompt frontier: the entitlement covers the longest.
     const std::uint32_t branch_output =
         base->branches ? branch_extent(base->branches.get()) + 1U : 0U;
-    base->allow_prefix_reuse             = options.allow_prefix_reuse;
+    base->allow_prefix_reuse             = context_cache.enabled && options.allow_prefix_reuse;
     // A branched read drafts nothing (the Engine turns its drafting off) and publishes no
     // continuation: its one token follows a branch, not its prompt.
     base->drafting = options.speculative_drafting || speculative_backend == SpeculativeBackend::None;
