@@ -490,6 +490,7 @@ void App::calibration() {
             button(
                 right - 208, y + 1, 208, t("Начать калибровку"),
                 [this, id = gpu->number(), label = gpu->label()] {
+                    checkRecovery();
                     require(!server.active() && !pending && !task.valid() && !prepared,
                             t("Сначала остановите сервер"));
                     auto& settings = draftSettings();

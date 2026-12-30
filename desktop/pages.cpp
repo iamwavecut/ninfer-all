@@ -938,6 +938,7 @@ void App::about(const Display* display) {
 }
 
 void App::start() {
+    checkRecovery();
     require(!installing, t("Установка сервера"));
     require(!calibrator.active(), t("Идёт калибровка GPU"));
     if (server.active()) {
@@ -994,6 +995,19 @@ void App::dock() {
     float base  = bottom + 8;
 
     scene.box(side, base, w - side, h - base, p.panel);
+    if (!active && !pending && Replacement::unfinished(state)) {
+        auto action = t("Повторить проверку");
+        auto width  = textWidth(action, 13, true) + 60;
+        auto room   = right - left - 65 - width;
+        scene.icon(left + 8, base + 23, CUI_ICON_TRIANGLE_ALERT, p.warning, 21);
+        scene.text(left + 49, base + 13, room, t("Обновление прервано"), p.text, 15, true);
+        scene.text(left + 49, base + 36, room, t("Сервер остановлен"), p.muted, 13);
+        glyphButton(
+            right - width, base + 16, width, CUI_ICON_REFRESH_CW, action,
+            [this] { rollback(false); }, true);
+        targets.back().id = "recover-update";
+        return;
+    }
     auto color = active ? (s.healthy() ? p.green : p.warning) : p.muted;
     scene.box(left, base + 15, 38, 38, active ? p.tint : p.well, 12);
     if (active)
@@ -1148,7 +1162,9 @@ void App::render(float width, float height, const Display* display) {
         if (active) scene.box(10, pos + 8, 3, 22, p.accent, 2);
         scene.icon(23, pos + 11, icons[i], active ? p.link : p.muted, 16);
         scene.text(49, pos + 10, side - 63, t(title), active ? p.link : p.text, 13, active);
-        if (i == 3 && (prepared || !launcher.queued().empty()))
+        if (i == 3 && cleanupError && !state.replacement.is_null() && !pending)
+            scene.box(side - 30, pos + 15, 8, 8, p.warning, 4);
+        else if (i == 3 && (prepared || !launcher.queued().empty()))
             scene.box(side - 30, pos + 15, 8, 8, p.accent, 4);
         if (i == 1 && !state.draft.values.empty()) {
             scene.box(side - 43, pos + 9, 22, 20, p.tint, 6);

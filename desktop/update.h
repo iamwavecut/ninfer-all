@@ -16,6 +16,30 @@ public:
     ~DataLock();
 };
 
+struct UpdateError : std::runtime_error {
+    enum Code { Changed, Extra, Record, Prepare, Path, Pending };
+
+    Code code;
+    fs::path file;
+
+    UpdateError(Code code, const fs::path& file)
+        : std::runtime_error("Update interrupted: " + utf8(file)), code(code), file(file) {}
+};
+
+// Track files while a confirmation or a source prompt is open, before the
+// installation record exists. Only the offered files belong to this update.
+class StagedFiles {
+    Args contents;
+public:
+    void remember(const fs::path& stage, const Strings& names, bool partial = false);
+
+    bool contains(const string& name) const { return contents.contains(name); }
+
+    void rememberPackage(const fs::path& stage, const fs::path& package);
+    void check(const fs::path& stage) const;
+    void discard(const fs::path& stage) const;
+};
+
 // The settings file is the commit point for both installed files and their metadata.
 class Replacement {
     State& state;
@@ -30,7 +54,7 @@ public:
     void apply();
     void undo();
     void commit();
-    void retire();
+    static bool unfinished(const State& state);
     static bool recover(State& state);
     static void cleanup(State& state);
 };

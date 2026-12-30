@@ -424,7 +424,10 @@ the remaining data. If the source rejects the range, the launcher requests
 the full file. It checks the size and SHA-256 before installation. If the
 checksum fails, it removes the damaged download. A prepared update has
 separate temporary files. If you discard that update, you may need to download
-the files again.
+the files again. If you add or change a file while a confirmation or source
+prompt is open, the launcher can leave the temporary folder in place.
+Move unrelated files out of the folder before you try again. A failed
+archive extraction can also leave unverified files in that folder.
 
 ## Model components
 
@@ -741,9 +744,28 @@ was stopped, the launcher commits the change after file verification.
 After a launcher crash, open the launcher with the same data directory.
 It restores an uncommitted set of files and the previous server path.
 For a committed update, it keeps the new files and finishes cleanup.
-If you changed a file in the set or the backup, recovery can stop.
-Keep the staging folder and the settings file. Move any unrelated files
-out of the staging folder and correct the reported conflict before you retry.
+If cleanup stops after installation or rollback, open **Updates** to see
+the file path. After you fix the problem, select **Retry cleanup** to finish
+cleanup. This does not reinstall the update or restart the server.
+If a file changed during the health check, the launcher can stop the
+rollback. You can still save your profile. The launcher blocks server
+starts, GPU calibration and further installation until recovery succeeds.
+
+If recovery stops, keep the staging folder and `settings.json`. Check the
+path in the dialog.
+
+- If you moved an original file, put the same file back at that path.
+  A copy with the same name can have a different file identity.
+- If the dialog identifies an extra file, move that file outside the update
+  folders. Leave the other files in place.
+- If access failed, close programs that use the file and check write access.
+- If the update record is damaged, check the `replacement` entry in
+  `settings.json`. Keep the backups until the record matches the files on disk.
+
+After you correct a file conflict, select **Check again** in the dialog or
+the status bar. If you corrected the update record, close the launcher and
+open it again with the same data directory. After a successful rollback,
+start the server when you are ready.
 
 Recovery does not start the server or restore unsaved edits after a crash.
 An interruption before replacement can leave a staged download. An interruption

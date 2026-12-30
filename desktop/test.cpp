@@ -622,6 +622,16 @@ void interruptUpdate(const fs::path& root, const string& point) {
     std::_Exit(42);
 }
 
+UpdateError updateFailure(UpdateError::Code expected, const fs::path& file, auto run) {
+    try {
+        run();
+    } catch (const UpdateError& issue) {
+        require(issue.code == expected && issue.file == file, "Incorrect update error or path");
+        return issue;
+    }
+    throw std::runtime_error("Expected an update failure");
+}
+
 void exerciseRecovery(const fs::path& dir, const fs::path& self) {
     auto read = [](const fs::path& file) {
         std::ifstream input(file, std::ios::binary);
@@ -708,7 +718,14 @@ void exerciseRecovery(const fs::path& dir, const fs::path& self) {
     fs::rename(dest, root / "elsewhere");
     atomic_write(dest, "own");
     State reopened(root);
-    rejects([&] { Replacement::recover(reopened); });
+    updateFailure(UpdateError::Changed, dest, [&] { Replacement::recover(reopened); });
+    for (string field : {"phase", "files", "server", "stage"}) {
+        State damaged              = reopened;
+        damaged.replacement[field] = Json::array({"sensitive"});
+        auto error = updateFailure(UpdateError::Record, {}, [&] { Replacement::recover(damaged); });
+        require(string(error.what()).find("sensitive") == string::npos,
+                "Private update diagnostic");
+    }
     require(read(dest) == "own" && read(stage / "previous-0") == "old",
             "Overwrote external changes");
     fs::remove(dest);
@@ -720,11 +737,17 @@ void exerciseRecovery(const fs::path& dir, const fs::path& self) {
     Replacement commit(reopened);
     commit.prepare(stage, {{stage / "new", root / "runtime"}});
     commit.apply();
-    commit.commit();
     auto extra = stage / "previous-0" / "private";
+    atomic_write(extra, "extra");
+    updateFailure(UpdateError::Extra, extra, [&] { commit.commit(); });
+    updateFailure(UpdateError::Extra, extra, [&] { commit.undo(); });
+    require(read(extra) == "extra" && read(root / "runtime" / "server") == "new",
+            "A conflict moved the installed tree");
+    fs::remove(extra);
+    commit.commit();
     atomic_write(extra, "keep");
     State cleanup(root);
-    rejects([&] { Replacement::recover(cleanup); });
+    updateFailure(UpdateError::Extra, extra, [&] { Replacement::recover(cleanup); });
     require(read(extra) == "keep" && read(stage / "previous-0" / "old") == "old" &&
                 read(root / "runtime" / "server") == "new",
             "Removed an unrecorded file");
@@ -732,6 +755,24 @@ void exerciseRecovery(const fs::path& dir, const fs::path& self) {
     require(!Replacement::recover(cleanup) && read(root / "rescued") == "keep" &&
                 !fs::exists(stage),
             "Failed to resume cleanup");
+
+    auto missing = stage / "download";
+    fs::create_directory(stage);
+    Replacement retry(cleanup);
+    updateFailure(UpdateError::Prepare, missing, [&] { retry.prepare(stage, {{missing, dest}}); });
+    atomic_write(missing, "prepared");
+    retry.prepare(stage, {{missing, dest}});
+    fs::rename(missing, root / "moved");
+    updateFailure(UpdateError::Changed, missing, [&] { retry.apply(); });
+    require(read(dest) == "old", "Prepared file vanished after moving the original");
+    fs::rename(root / "moved", missing);
+    retry.undo();
+    atomic_write(stage / "notes", "mine");
+    updateFailure(UpdateError::Extra, stage / "notes", [&] { Replacement::recover(cleanup); });
+    require(read(stage / "notes") == "mine" && !cleanup.replacement.is_null(),
+            "Removed foreign file from the staging folder");
+    fs::rename(stage / "notes", root / "notes");
+    require(!Replacement::recover(cleanup) && !fs::exists(stage), "Failed to retry cleanup");
 }
 
 void metadataTests(const fs::path& root, const string& catalog) {
@@ -2197,7 +2238,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     string old;
     std::ifstream(dir / "original") >> old;
     require(old == "v1" && fs::exists(stage / "new"), "Failed rollback");
-    update.retire();
+    Replacement::cleanup(replacementOwner);
     auto package = dir / "package";
     atomic_write(executable(package), "abc");
     atomic_write(package / "SHA256SUMS.txt",
@@ -2532,13 +2573,116 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     key.key.key = SDLK_RETURN;
                     app.event(key);
                 };
+                auto empty = dir / "empty-install";
+                fs::create_directories(empty);
+                // Simulate an external replacement during the health check.
+                // A failed rollback must not loop, launch the changed set, or lose the draft.
+                auto stage   = dir / ".ninfer-stage-check";
+                auto changed = dir / path("Модели") / (string(156, 'a') + ".ninfer");
+                atomic_write(stage / "candidate", "candidate");
+                atomic_write(changed, "original");
+                auto trial = std::make_shared<Replacement>(app.state);
+                trial->prepare(stage, {{stage / "candidate", changed}});
+                trial->apply();
+                fs::rename(changed, dir / "moved-candidate");
+                atomic_write(changed, "foreign");
+                app.monitor(trial, app.state.draft, "trial");
+                auto conflict =
+                    updateFailure(UpdateError::Changed, changed, [&] { app.rollback(); });
+                require(!app.pending && !app.server.active() && app.state.draft == initial.draft,
+                        "Blocked rollback discarded the draft or kept polling");
+                app.tick();
+                updateFailure(UpdateError::Pending, {}, [&] { app.start(); });
+                updateFailure(UpdateError::Pending, {}, [&] { app.connect(package); });
+                updateFailure(UpdateError::Pending, {}, [&] { app.install(package, true); });
+                require(readFile(changed) == "foreign" &&
+                            readFile(stage / "previous-0") == "original",
+                        "Rollback conflict lost a file");
+                Display preview(window, false);
+                std::set<string> archiveErrors, conflicts, invalid;
+                for (auto lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
+                    app.state.language = lang;
+                    app.theme();
+                    app.render(1020, 660);
+                    require(std::none_of(app.targets.begin(), app.targets.end(),
+                                         [](const auto& t) {
+                                             return t.id == "start-server" ||
+                                                    t.id == "install-server";
+                                         }),
+                            "Offered a launch from a conflicted folder");
+                    if (app.state.language == "ru" || app.state.language == "ja") {
+                        app.render(1280, 864);
+                        require(preview.present(app.scene, 1, shots + "/recover-" + lang + ".png"),
+                                "Recovery status");
+                    }
+                    string reason = app.failureText(conflict);
+                    require(conflicts.insert(reason).second && reason.ends_with(utf8(changed)) &&
+                                reason.find("Update interrupted") == string::npos &&
+                                reason.find("settings.json") != string::npos,
+                            "Missing localized recovery advice or truncated path");
+                    auto record = app.failureText(UpdateError(UpdateError::Record, {}));
+                    require(invalid.insert(record).second &&
+                                record.ends_with(utf8(dir / "settings.json")) &&
+                                record.find("replacement") != string::npos,
+                            "Missing localized record error");
+                }
+                fs::remove(changed);
+                fs::rename(dir / "moved-candidate", changed);
+                auto extra = stage / "notes.txt";
+                atomic_write(extra, "keep");
+                auto recovery =
+                    std::find_if(app.targets.begin(), app.targets.end(),
+                                 [](const auto& target) { return target.id == "recover-update"; });
+                require(recovery != app.targets.end(), "Missing recovery action");
+                recovery->click();
+                require(app.cleanupError && readFile(changed) == "original" &&
+                            readFile(extra) == "keep" && app.state.draft == initial.draft &&
+                            !app.server.active(),
+                        "Cleanup failure reversed the rollback or lost a file");
+                app.notice.clear();
+                app.state.language = "ru";
+                app.theme();
+                app.nav(3);
+                app.render(1280, 864);
+                require(preview.present(app.scene, 1, shots + "/recover-cleanup.png"),
+                        "Cleanup warning");
+                auto again =
+                    std::find_if(app.targets.begin(), app.targets.end(), [&](const auto& target) {
+                        return target.id == app.t("Повторить очистку");
+                    });
+                require(again != app.targets.end(), "Missing cleanup retry");
+                fs::rename(extra, dir / "notes.txt");
+                again->click();
+                require(!app.cleanupError && app.state.replacement.is_null() &&
+                            !fs::exists(stage) && readFile(dir / "notes.txt") == "keep" &&
+                            readFile(changed) == "original",
+                        "Could not retry cleanup");
+
+                auto candidate = stage / "download";
+                atomic_write(candidate, "prepared");
+                bool applied = false;
+                app.offer({stage, "test", "", [&] { applied = true; }}, {"download"});
+                applied = false;
+                atomic_write(extra, "mine");
+                updateFailure(UpdateError::Extra, extra, [&] { app.discardPrepared(); });
+                updateFailure(UpdateError::Extra, extra, [&] { app.applyPrepared(); });
+                require(!applied && app.prepared && readFile(extra) == "mine" &&
+                            readFile(candidate) == "prepared",
+                        "Deferred update removed a foreign file");
+                fs::rename(extra, dir / "personal.txt");
+                fs::rename(candidate, dir / "verified");
+                atomic_write(candidate, "replaced");
+                updateFailure(UpdateError::Changed, candidate, [&] { app.discardPrepared(); });
+                require(readFile(candidate) == "replaced", "Removed a changed staged file");
+                fs::remove(candidate);
+                fs::rename(dir / "verified", candidate);
+                app.discardPrepared();
+                require(!fs::exists(stage) && !app.prepared, "Could not discard verified files");
+                app.nav(0);
                 failedPicker(1);
                 rejects([&] { enter(path("relative")); });
                 require(app.state.server == initial.server && !app.modal.empty(),
                         "Invalid folder changed the server");
-                auto empty = dir / "empty-install";
-                fs::create_directories(empty);
-                std::set<string> archiveErrors;
                 for (auto lang : {"ru", "en", "de", "es", "fr", "pt", "zh", "ja"}) {
                     app.state.language = lang;
                     app.theme();
@@ -2617,7 +2761,6 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 failedPicker(10);
                 app.field.reset(utf8(part));
                 app.render(1280, 864);
-                Display preview(window, false);
                 require(preview.present(app.scene, 1, shots + "/manual-path.png"), "Path dialog");
                 enter(part);
                 require(app.inputDetail == utf8(part.filename()) && app.field.text() == "1" &&
@@ -4583,6 +4726,11 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 require(app.retry && app.retry->index == 0 && !installed &&
                             !fs::exists(mainCache) && !fs::exists(draftFile),
                         "Reused damaged checkpoint");
+                auto unrelated = app.retry->stage / "unrelated";
+                atomic_write(unrelated, "private");
+                updateFailure(UpdateError::Extra, unrelated, [&] { app.cancelRetry(); });
+                require(readFile(unrelated) == "private", "Source dialog removed a foreign file");
+                fs::rename(unrelated, dir / "unrelated");
                 app.cancelRetry();
                 atomic_write(mainCache, "abc");
                 begin();
@@ -4640,6 +4788,29 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     "Did not resume after reopening");
             file_io(1, root / reopened.catalog.file(checkpoint), digestText("abc"));
             file_io(1, root / reopened.catalog.file(drafter), digestText("def"));
+            auto folder = dir / ".ninfer-stage-exit";
+            atomic_write(folder / "package", "approved");
+            reopened.offer({folder, "test", "", [] {}}, {"package"});
+            atomic_write(folder / "kept", "private");
+        }
+        if (archive.empty()) {
+            require(readFile(dir / ".ninfer-stage-exit" / "kept") == "private",
+                    "Closing the launcher removed an unrelated file");
+            fs::path extra;
+            {
+                App closing(window, dir);
+                auto item = closing.catalog.item("qwen38-27b");
+                item[5]   = 3;
+                item[6]   = digestText("abc");
+                atomic_write(dir / "models" / (".ninfer-" + digestText("abc") + ".part"), "abc");
+                closing.retrieve({Json::array({item}), [] {}, {}});
+                closing.task.wait();
+                require(!closing.job.staging.empty(), "Missing active staging folder");
+                extra = closing.job.staging / "personal";
+                atomic_write(extra, "private");
+                // Close after the worker finishes, before the next UI tick.
+            }
+            require(readFile(extra) == "private", "Closing during a download erased an extra file");
         }
         SDL_DestroyWindow(window);
     }

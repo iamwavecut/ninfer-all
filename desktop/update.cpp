@@ -68,23 +68,31 @@ namespace {
 string identity(const fs::path& file) {
     auto kind = fs::symlink_status(file);
     if (!fs::exists(kind)) return {};
-    require(fs::is_regular_file(kind) || fs::is_directory(kind),
-            "Unexpected update path: " + utf8(file));
+    if (!fs::is_regular_file(kind) && !fs::is_directory(kind))
+        throw UpdateError(UpdateError::Path, file);
     std::ostringstream key;
 #ifdef _WIN32
     auto handle = CreateFileW(
         file.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
-    require(handle != INVALID_HANDLE_VALUE, "Cannot identify " + utf8(file));
+    if (handle == INVALID_HANDLE_VALUE)
+        throw fs::filesystem_error("Cannot identify", file,
+                                   std::error_code(GetLastError(), std::system_category()));
     BY_HANDLE_FILE_INFORMATION info{};
     auto ok = GetFileInformationByHandle(handle, &info);
+    auto error = GetLastError();
     CloseHandle(handle);
-    require(ok && !(info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT),
-            "Unexpected update path: " + utf8(file));
+    if (!ok)
+        throw fs::filesystem_error("Cannot identify", file,
+                                   std::error_code(error, std::system_category()));
+    if (info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)
+        throw UpdateError(UpdateError::Path, file);
     key << info.dwVolumeSerialNumber << "/" << info.nFileIndexHigh << "/" << info.nFileIndexLow;
 #else
     struct stat info{};
-    require(lstat(file.c_str(), &info) == 0, "Cannot identify " + utf8(file));
+    if (lstat(file.c_str(), &info) != 0)
+        throw fs::filesystem_error("Cannot identify", file,
+                                   std::error_code(errno, std::generic_category()));
     key << info.st_dev << "/" << info.st_ino;
 #endif
     if (fs::is_regular_file(kind))
@@ -105,30 +113,49 @@ Args inventory(const fs::path& file) {
     return tree;
 }
 
+// A previous cleanup attempt may have removed some children already.
+// Name the affected file even for an update of a complete server folder.
+void checkFiles(const fs::path& file, const Args& tree, const Args& expected,
+                bool cleanup = false) {
+    if (tree == expected) return;
+    for (auto& [key, id] : tree) {
+        auto it = expected.find(key);
+        if (it != expected.end() && it->second == id) continue;
+        throw UpdateError(it == expected.end() ? UpdateError::Extra : UpdateError::Changed,
+                          key == "." ? file : file / path(key));
+    }
+    if (!cleanup) {
+        for (const auto& entry : expected)
+            if (!tree.contains(entry.first))
+                throw UpdateError(UpdateError::Changed,
+                                  entry.first == "." ? file : file / path(entry.first));
+    }
+}
+
 void discardKnown(const fs::path& file, const Args& expected) {
     auto tree = inventory(file);
-    // A previous cleanup attempt may have removed some children already.
-    for (auto& [key, id] : tree)
-        require(expected.contains(key) && expected.at(key) == id,
-                "Staged file changed: " + utf8(file) + " / " + key);
+    checkFiles(file, tree, expected, true);
     for (auto it = tree.rbegin(); it != tree.rend(); ++it) {
         if (it->first == ".") continue;
         auto child = file / path(it->first);
-        require(identity(child) == it->second, "Staged file changed: " + utf8(child));
+        if (identity(child) != it->second) throw UpdateError(UpdateError::Changed, child);
         fs::remove(child);
     }
-    if (!tree.empty()) fs::remove(file);
+    if (!tree.empty()) {
+        if (identity(file) != tree.at(".")) throw UpdateError(UpdateError::Changed, file);
+        fs::remove(file);
+    }
 }
 
 fs::path stagePath(const Json& record) {
     auto stage = path(record.at("stage"));
-    if (stage.empty()) {
-        require(record.at("files").empty(), "Missing staging directory");
-    } else {
-        require(stage.is_absolute() && utf8(stage.filename()).starts_with(".ninfer-stage-") &&
-                    !record.at("id").get<string>().empty(),
-                "Invalid staging directory");
-    }
+    const auto& files = record.at("files");
+    const auto id     = record.at("id").get<string>();
+    if (!files.is_array() || !record.at("server").is_string() || stage.empty() != files.empty() ||
+        stage.empty() != id.empty() ||
+        (!stage.empty() &&
+         (!stage.is_absolute() || !utf8(stage.filename()).starts_with(".ninfer-stage-"))))
+        throw UpdateError(UpdateError::Record, {});
     return stage;
 }
 
@@ -142,10 +169,12 @@ std::vector<Entry> entries(const Json& record) {
     std::vector<Entry> result;
     for (auto& row : record.at("files")) {
         auto src = path(row.at("src")), dest = path(row.at("dest"));
-        require(!stage.empty() && src.parent_path() == stage && src.has_filename() &&
-                    src.filename() != "." && src.filename() != ".." && dest.is_absolute() &&
-                    row.at("after").contains("."),
-                "Invalid replacement entry");
+        if (stage.empty() || src.parent_path() != stage || !src.has_filename() ||
+            src.filename() == "." || src.filename() == ".." || !dest.is_absolute() ||
+            !dest.has_filename() || !row.at("after").contains(".") ||
+            !row.at("before").is_object() ||
+            (!row.at("before").empty() && !row.at("before").contains(".")))
+            throw UpdateError(UpdateError::Record, {});
         result.push_back({src, dest, stage / ("previous-" + std::to_string(result.size())),
                           row.at("before"), row.at("after")});
     }
@@ -154,24 +183,50 @@ std::vector<Entry> entries(const Json& record) {
 
 void checkStage(const Json& record) {
     auto stage = stagePath(record);
-    require(stage.empty() || identity(stage) == record.at("id").get<string>(),
-            "Staging directory changed: " + utf8(stage));
+    if (!stage.empty() && identity(stage) != record.at("id").get<string>())
+        throw UpdateError(UpdateError::Changed, stage);
 }
 
 } // namespace
 
-void Replacement::retire() {
-    // Deletion can fail (e.g. a Windows scanner still holds the old file).
-    // The durable cleanup record makes that failure retryable, never a rollback.
-    try {
-        Replacement::cleanup(state);
-    } catch (const std::exception& e) { SDL_Log("%s", e.what()); }
+void StagedFiles::remember(const fs::path& stage, const Strings& names, bool partial) {
+    auto root = identity(stage);
+    if (root.empty() || !fs::is_directory(stage) ||
+        !utf8(stage.filename()).starts_with(".ninfer-stage-"))
+        throw UpdateError(UpdateError::Prepare, stage);
+    contents = {{".", root}};
+    for (const auto& name : names) {
+        auto file = stage / path(name);
+        if (file.parent_path() != stage || !file.has_filename())
+            throw UpdateError(UpdateError::Prepare, stage);
+        auto id = identity(file);
+        if (id.empty() && partial) continue;
+        if (id.empty()) throw UpdateError(UpdateError::Prepare, file);
+        if (!fs::is_regular_file(file)) throw UpdateError(UpdateError::Path, file);
+        contents.emplace(name, id);
+    }
 }
+
+void StagedFiles::rememberPackage(const fs::path& stage, const fs::path& package) {
+    if (package.parent_path() != stage) throw UpdateError(UpdateError::Prepare, package);
+    remember(stage, {});
+    for (const auto& [key, id] : inventory(package)) {
+        auto name = package.filename();
+        if (key != ".") name /= path(key);
+        contents.emplace(utf8(name), id);
+    }
+}
+
+void StagedFiles::check(const fs::path& stage) const {
+    checkFiles(stage, inventory(stage), contents);
+}
+
+void StagedFiles::discard(const fs::path& stage) const { discardKnown(stage, contents); }
 
 void Replacement::cleanup(State& state) {
     auto& record = state.replacement;
     if (record.is_null()) return;
-    require(record.at("phase") == "cleanup", "An unfinished update needs recovery");
+    if (record.at("phase") != "cleanup") throw UpdateError(UpdateError::Pending, {});
     auto stage = stagePath(record);
     if (!stage.empty() && !identity(stage).empty()) {
         checkStage(record);
@@ -179,6 +234,8 @@ void Replacement::cleanup(State& state) {
             discardKnown(file.src, file.after);
             discardKnown(file.backup, file.before);
         }
+        for (auto& child : fs::directory_iterator(stage))
+            throw UpdateError(UpdateError::Extra, child.path());
         fs::remove(stage);
     }
     State next       = state;
@@ -189,27 +246,28 @@ void Replacement::cleanup(State& state) {
 
 void Replacement::prepare(const fs::path& stage, const std::vector<Move>& moves) {
     cleanup(state);
-    require(stage.empty() == moves.empty(), "Missing update files");
+    if (stage.empty() != moves.empty() || (!stage.empty() && !fs::is_directory(stage)))
+        throw UpdateError(UpdateError::Prepare, stage);
     Json plan = {{"phase", "applying"},
                  {"stage", utf8(stage)},
                  {"id", stage.empty() ? "" : identity(stage)},
                  {"server", utf8(state.server)},
                  {"files", Json::array()}};
-    checkStage(plan);
     std::set<fs::path> paths;
     for (auto& [src, dest] : moves) {
         auto backup = stage / ("previous-" + std::to_string(plan["files"].size()));
-        require(src.parent_path() == stage && dest.is_absolute() && dest.has_filename() &&
-                    paths.insert(src).second && paths.insert(dest).second &&
-                    paths.insert(backup).second && identity(backup).empty(),
-                "Invalid replacement paths");
+        if (src.parent_path() != stage || !dest.is_absolute() || !dest.has_filename() ||
+            !paths.insert(src).second || !paths.insert(dest).second ||
+            !paths.insert(backup).second || !identity(backup).empty())
+            throw UpdateError(UpdateError::Prepare, src);
         auto after = inventory(src);
-        require(!after.empty(), "Missing update file: " + utf8(src));
+        if (after.empty()) throw UpdateError(UpdateError::Prepare, src);
         plan["files"].push_back({{"src", utf8(src)},
                                  {"dest", utf8(dest)},
                                  {"before", inventory(dest)},
                                  {"after", after}});
     }
+    checkStage(plan);
     State next       = state;
     next.replacement = std::move(plan);
     next.save();
@@ -219,9 +277,9 @@ void Replacement::prepare(const fs::path& stage, const std::vector<Move>& moves)
 void Replacement::apply() {
     checkStage(state.replacement);
     for (auto& file : entries(state.replacement)) {
-        require(inventory(file.src) == file.after && inventory(file.dest) == file.before &&
-                    identity(file.backup).empty(),
-                "Update files changed: " + utf8(file.dest));
+        checkFiles(file.src, inventory(file.src), file.after);
+        checkFiles(file.dest, inventory(file.dest), file.before);
+        if (!identity(file.backup).empty()) throw UpdateError(UpdateError::Extra, file.backup);
         if (!file.before.empty()) fs::rename(file.dest, file.backup);
         fs::rename(file.src, file.dest);
     }
@@ -241,15 +299,16 @@ void Replacement::finalize(bool accept) {
 
 void Replacement::commit() {
     checkStage(state.replacement);
-    for (auto& file : entries(state.replacement))
-        require(inventory(file.dest) == file.after && inventory(file.backup) == file.before,
-                "Update files changed: " + utf8(file.dest));
+    for (auto& file : entries(state.replacement)) {
+        checkFiles(file.dest, inventory(file.dest), file.after);
+        checkFiles(file.backup, inventory(file.backup), file.before);
+    }
     finalize(true);
 }
 
 void Replacement::undo() {
     auto& record = state.replacement;
-    require(record.at("phase") == "applying", "Unexpected installation state");
+    if (record.at("phase") != "applying") throw UpdateError(UpdateError::Record, {});
     checkStage(record);
     auto files = entries(record);
     // Inspect the entire set before changing it. The same three states cover
@@ -257,10 +316,18 @@ void Replacement::undo() {
     for (auto& file : files) {
         auto src = inventory(file.src), dest = inventory(file.dest),
              backup = inventory(file.backup);
-        require((src == file.after && dest == file.before && backup.empty()) ||
-                    (src == file.after && dest.empty() && backup == file.before) ||
-                    (src.empty() && dest == file.after && backup == file.before),
-                "Update files changed: " + utf8(file.dest));
+        if (src.empty()) {
+            checkFiles(file.dest, dest, file.after);
+            checkFiles(file.backup, backup, file.before);
+        } else {
+            checkFiles(file.src, src, file.after);
+            if (backup.empty()) {
+                checkFiles(file.dest, dest, file.before);
+            } else {
+                checkFiles(file.backup, backup, file.before);
+                checkFiles(file.dest, dest, {});
+            }
+        }
     }
     for (auto it = files.rbegin(); it != files.rend(); ++it) {
         if (identity(it->src).empty()) fs::rename(it->dest, it->src);
@@ -269,12 +336,22 @@ void Replacement::undo() {
     finalize(false);
 }
 
-bool Replacement::recover(State& state) {
+bool Replacement::unfinished(const State& state) {
+    return !state.replacement.is_null() && state.replacement.contains("phase") &&
+           state.replacement.at("phase") == "applying";
+}
+
+bool Replacement::recover(State& state) try {
     if (state.replacement.is_null()) return false;
-    bool rollback = state.replacement.at("phase") == "applying";
+    bool rollback = unfinished(state);
+    if (!rollback && state.replacement.at("phase") != "cleanup")
+        throw UpdateError(UpdateError::Record, {});
     if (rollback) Replacement(state).undo();
     cleanup(state);
     return rollback;
+} catch (const Json::exception&) {
+    // Parser diagnostics may contain private settings.
+    throw UpdateError(UpdateError::Record, {});
 }
 
 void verify_package(const fs::path& dir, PackageSource source) {

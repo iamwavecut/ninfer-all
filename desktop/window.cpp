@@ -78,13 +78,18 @@ App::App(SDL_Window* win, fs::path folder, const string& languageOverride, Deskt
     fileEvent   = SDL_RegisterEvents(1);
     if (!languageOverride.empty()) state.language = languageOverride;
     theme();
-    try {
-        if (Replacement::recover(state)) toast(t("Восстановлена предыдущая версия"));
-    } catch (const std::exception& e) {
-        showError(t("Не удалось завершить восстановление. Проверьте файлы и закройте запущенный "
-                    "сервер.") +
-                  "\n" + e.what() + "\n" + utf8(state.root));
-        throw;
+    while (!state.replacement.is_null()) {
+        try {
+            if (Replacement::recover(state)) toast(t("Восстановлена предыдущая версия"));
+        } catch (const std::exception& e) {
+            // A damaged record needs a fresh read of settings on the next launch.
+            auto issue = dynamic_cast<const UpdateError*>(&e);
+            Strings actions{t("Закрыть")};
+            if ((issue && issue->code != UpdateError::Record) ||
+                dynamic_cast<const fs::filesystem_error*>(&e))
+                actions.push_back(t("Повторить проверку"));
+            if (prompt("NInfer-all", failureText(e), actions) != 1) throw;
+        }
     }
     newTray();
     useMetadata(readMetadata(state.root), true);
@@ -98,21 +103,15 @@ App::App(SDL_Window* win, fs::path folder, const string& languageOverride, Deskt
 
 App::~App() {
     job.cancel = true;
-    if (task.valid()) {
-        task.wait();
-        if (!job.staging.empty()) {
-            std::error_code ec;
-            fs::remove_all(job.staging, ec);
+    // If someone changed a staged file, leave the folder intact.
+    try {
+        if (task.valid()) {
+            task.wait();
+            if (!job.staging.empty()) workFiles.discard(job.staging);
         }
-    }
-    if (prepared) {
-        std::error_code ec;
-        fs::remove_all(prepared->stage, ec);
-    }
-    if (retry) {
-        std::error_code ec;
-        fs::remove_all(retry->stage, ec);
-    }
+        discardPrepared();
+        cancelRetry();
+    } catch (const std::exception& e) { SDL_Log("%s", e.what()); }
     if (tray) SDL_DestroyTray(tray);
 }
 

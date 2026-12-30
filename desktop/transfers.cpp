@@ -68,24 +68,31 @@ fs::path fetchServerArchive(const Json& release, const fs::path& stage, Job& job
     std::vector<fs::path> inputs;
     for (auto& [name, digest] : parts)
         inputs.push_back(downloadCached(urls.at(name), folder, digest, sizes.at(name), job));
-    std::ofstream output(archive, std::ios::binary);
-    std::vector<char> buffer(1024 * 1024);
-    for (size_t i = 0; i < inputs.size(); ++i) {
-        std::ifstream input(inputs[i], std::ios::binary);
-        auto left = sizes.at(parts[i].first);
-        while (left) {
-            if (job.cancel) throw std::runtime_error("Cancelled");
-            auto count = std::min<uint64_t>(left, buffer.size());
-            if (!input.read(buffer.data(), count))
-                throw TransferError(TransferError::LocalFile, "Cannot read server volume");
-            if (!output.write(buffer.data(), count))
-                throw TransferError(TransferError::Write, "Cannot assemble server volumes");
-            left -= count;
+    if (fs::exists(fs::symlink_status(archive))) throw UpdateError(UpdateError::Extra, archive);
+    try {
+        std::ofstream output(archive, std::ios::binary);
+        std::vector<char> buffer(1024 * 1024);
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            std::ifstream input(inputs[i], std::ios::binary);
+            auto left = sizes.at(parts[i].first);
+            while (left) {
+                if (job.cancel) throw std::runtime_error("Cancelled");
+                auto count = std::min<uint64_t>(left, buffer.size());
+                if (!input.read(buffer.data(), count))
+                    throw TransferError(TransferError::LocalFile, "Cannot read server volume");
+                if (!output.write(buffer.data(), count))
+                    throw TransferError(TransferError::Write, "Cannot assemble server volumes");
+                left -= count;
+            }
         }
+        output.close();
+        if (!output) throw TransferError(TransferError::Write, "Cannot close server archive");
+        if (job.cancel) throw std::runtime_error("Cancelled");
+    } catch (...) {
+        std::error_code ec;
+        fs::remove(archive, ec);
+        throw;
     }
-    output.close();
-    if (!output) throw TransferError(TransferError::Write, "Cannot close server archive");
-    if (job.cancel) throw std::runtime_error("Cancelled");
     job.archives = std::move(inputs);
     return archive;
 }
@@ -135,16 +142,52 @@ string App::listenMessage(ListenError::Code code) const {
     return {};
 }
 
+void App::checkRecovery() const {
+    // A failed rollback leaves the journal for the next launch. Keep profile
+    // editing available, but never start a process from an unverified set.
+    if (!pending && Replacement::unfinished(state)) throw UpdateError(UpdateError::Pending, {});
+}
+
 string App::failureText(const std::exception& error) const {
     if (auto* issue = dynamic_cast<const ListenError*>(&error))
         return "--" + issue->key + (issue->port.empty() ? "" : " " + issue->port) + "\n" +
                listenMessage(issue->code);
     if (auto* conflict = dynamic_cast<const ModelConflict*>(&error))
         return "--" + conflict->issue.key + "\n" + issueText(conflict->issue);
+    auto describe = [&](string message, const fs::path& file) {
+        if (!pending && Replacement::unfinished(state))
+            message += "\n" + t("Не удаляйте папку обновления и settings.json.");
+        if (!file.empty()) message += "\n\n" + utf8(file);
+        return message;
+    };
+    if (auto* issue = dynamic_cast<const UpdateError*>(&error)) {
+        switch (issue->code) {
+        case UpdateError::Changed:
+            return describe(t("Файл изменился или перемещён. Верните исходный файл на место."),
+                            issue->file);
+        case UpdateError::Extra:
+            return describe(t("Найден посторонний файл. Перенесите его в другую папку."),
+                            issue->file);
+        case UpdateError::Record:
+            return t("Запись об обновлении повреждена. Сохраните резервные файлы и проверьте "
+                     "раздел replacement.") +
+                   "\n\n" + utf8(state.root / "settings.json");
+        case UpdateError::Prepare:
+            return describe(
+                t("Не удалось подготовить файлы обновления. Проверьте папку и повторите загрузку."),
+                issue->file);
+        case UpdateError::Path:
+            return describe(t("Используйте обычный файл и папку без символических ссылок."),
+                            issue->file);
+        case UpdateError::Pending:
+            return describe(t("Обновление прервано"), {});
+        }
+    }
     if (auto* problem = dynamic_cast<const fs::filesystem_error*>(&error))
-        return problem->code() == std::errc::no_space_on_device
-                   ? t("Недостаточно места на диске")
-                   : t("Проверьте доступ к файлу и папке");
+        return describe(problem->code() == std::errc::no_space_on_device
+                            ? t("Недостаточно места на диске")
+                            : t("Проверьте доступ к файлу и папке"),
+                        problem->path1());
     const auto* cause = dynamic_cast<const TransferError*>(&error);
     if (!cause) return error.what();
     const auto code = cause->code;
@@ -301,11 +344,13 @@ void App::useMetadata(Metadata data, bool startup) {
 }
 
 void App::run(string title, std::function<fs::path()> work, Action done) {
+    checkRecovery();
     require(!calibrator.active(), t("Идёт калибровка GPU"));
     require(!pending, t("Дождитесь готовности сервера."));
     require(!prepared, t("Сначала примените или удалите готовое обновление."));
     require(!retry, t("Выберите источник в разделе «Обновления»"));
     require(!task.valid(), t("Дождитесь завершения передачи файлов."));
+    workFiles = {};
     job.staging.clear();
     job.archives.clear();
     job.cancel = false;
@@ -404,7 +449,7 @@ void App::tick() {
                     done();
                     recover = {};
                 } else if (!job.staging.empty()) {
-                    fs::remove_all(job.staging);
+                    workFiles.discard(job.staging);
                 }
             } catch (const std::exception& e) {
                 if (!job.cancel) error = failureText(e);
@@ -431,6 +476,7 @@ void App::tick() {
 }
 
 void App::connect(const fs::path& dir) {
+    checkRecovery();
     require(!calibrator.active(), t("Идёт калибровка GPU"));
     require(!pending, t("Дождитесь готовности сервера."));
     require(!prepared, t("Сначала примените или удалите готовое обновление."));
@@ -469,7 +515,7 @@ void App::connect(const fs::path& dir) {
         server.stop();
         if (planned) {
             files->undo();
-            files->retire();
+            retire();
         }
         server.start(originalDir, catalog, restore, original);
         throw;
@@ -477,6 +523,7 @@ void App::connect(const fs::path& dir) {
 }
 
 void App::install(const fs::path& dir, bool moving) {
+    checkRecovery();
     require(dir.is_absolute() && dir != dir.root_path(),
             t("Укажите полный путь к папке. Корень диска использовать нельзя."));
     auto target = fs::weakly_canonical(dir);
@@ -513,13 +560,17 @@ void App::install(const fs::path& dir, bool moving) {
             auto stage  = scratch(target.parent_path());
             job.staging = stage;
             try {
-                return fetchServerArchive(tag, stage, job);
+                auto archive = fetchServerArchive(tag, stage, job);
+                workFiles.remember(stage, {utf8(archive.filename())});
+                return archive;
             } catch (...) {
-                fs::remove_all(stage);
+                std::error_code ec;
+                fs::remove(stage, ec);
                 throw;
             }
         },
         [this, target, tag] {
+            workFiles.check(job.staging);
             job.acceptArchives();
             prepareRuntime(result, target, false, tag.at("tag_name"));
         });
@@ -539,12 +590,10 @@ void App::checkInstance(uint64_t expected) {
     require(expected == server.instance(), t("Состояние сервера изменилось. Повторите действие."));
 }
 
-void App::offer(PreparedUpdate update) {
+void App::offer(PreparedUpdate update, const Strings& files) {
     require(!prepared && !pending && !task.valid() && !calibrator.active(),
             t("Дождитесь завершения обновления"));
-    require(utf8(update.stage.filename()).starts_with(".ninfer-stage-") &&
-                !fs::is_symlink(update.stage) && fs::is_directory(update.stage),
-            t("Проверьте доступ к файлу и папке"));
+    update.snapshot.remember(update.stage, files);
     prepared = std::move(update);
     applyPrepared();
 }
@@ -552,6 +601,7 @@ void App::offer(PreparedUpdate update) {
 void App::applyPrepared() {
     require(prepared && !pending && !task.valid() && !calibrator.active(),
             t("Дождитесь завершения обновления"));
+    prepared->snapshot.check(prepared->stage);
     auto apply = prepared->apply;
     dirty      = true;
     apply();
@@ -560,7 +610,7 @@ void App::applyPrepared() {
 
 void App::discardPrepared() {
     if (!prepared) return;
-    fs::remove_all(prepared->stage);
+    prepared->snapshot.discard(prepared->stage);
     prepared.reset();
     dirty = true;
 }
@@ -584,6 +634,7 @@ void App::prepareRuntime(const fs::path& archive, const fs::path& target, bool m
                                      : title, instance != 0))
                    return;
                checkInstance(instance);
+               prepared->snapshot.check(prepared->stage);
                const auto resume = server.launch;
                const auto name   = instance ? server.name : string{};
                const bool update = !old.empty() && fs::weakly_canonical(old) == target;
@@ -593,16 +644,19 @@ void App::prepareRuntime(const fs::path& archive, const fs::path& target, bool m
                    checkRestart();
                    expectedModel = server.sample.model;
                    restore       = [this, old, resume, name] {
-                       if (!server.active()) server.start(old, catalog, resume, name);
+                       if (!server.active() && !Replacement::unfinished(state))
+                           server.start(old, catalog, resume, name);
                    };
                    server.stop();
                }
+               auto snapshot = std::move(prepared->snapshot);
                prepared.reset();
                try {
                    run(
                        t(moving ? "Перенести сервер" : "Установка сервера"),
-                       [this, old, archive, stage, moving, update] {
+                       [this, old, archive, stage, moving, update, snapshot] {
                            job.staging = stage;
+                           workFiles   = snapshot;
                            try {
                                if (update || moving) verify_package(old);
                                if (job.cancel) throw std::runtime_error("Cancelled");
@@ -615,15 +669,20 @@ void App::prepareRuntime(const fs::path& archive, const fs::path& target, bool m
                                }
                                verify_package(root, moving ? PackageSource::Installed
                                                            : PackageSource::Download);
+                               workFiles.rememberPackage(stage, root);
                                return root;
                            } catch (...) {
-                               fs::remove_all(stage);
+                               // Keep unverified extraction output, including unrelated files.
+                               try {
+                                   workFiles.discard(stage);
+                               } catch (const std::exception& e) { SDL_Log("%s", e.what()); }
                                throw;
                            }
                        },
                        [this, target, old, moving, resume, name] {
                            require(!server.active() && old == state.server,
                                    t("Состояние сервера изменилось. Повторите действие."));
+                           workFiles.check(job.staging);
                            activate(result, target, resume, name);
                            if (moving) {
                                moveSource = old;
@@ -636,7 +695,8 @@ void App::prepareRuntime(const fs::path& archive, const fs::path& target, bool m
                    if (restore) restore();
                    throw;
                }
-           }});
+           }},
+          moving ? Strings{} : Strings{utf8(archive.filename())});
 }
 
 void App::monitor(std::shared_ptr<Replacement> files, Profile snapshot, string name) {
@@ -667,12 +727,25 @@ void App::finishMove() {
             verify_package(old);
             if (!job.cancel) {
                 auto stage = scratch(old.parent_path());
-                fs::rename(old, stage / "previous");
-                fs::remove_all(stage);
+                auto moved = stage / "previous";
+                fs::rename(old, moved);
+                StagedFiles previous;
+                previous.rememberPackage(stage, moved);
+                previous.discard(stage);
             }
             return dest;
         },
         [this] { toast(t("Папка сервера") + " · " + utf8(state.server)); });
+}
+
+// The settings change has committed. A locked or unexpected file can delay
+// cleanup but cannot undo that decision or prevent a server restart.
+void App::retire() {
+    cleanupError = {};
+    try {
+        Replacement::cleanup(state);
+    } catch (const std::exception&) { cleanupError = std::current_exception(); }
+    dirty = true;
 }
 
 void App::accept() {
@@ -683,7 +756,7 @@ void App::accept() {
         rollback();
         throw;
     }
-    pending->retire();
+    retire();
     pending.reset();
     restartProfile = {};
     finishMove();
@@ -697,10 +770,16 @@ void App::accept() {
 void App::rollback(bool restart) {
     afterReady = {};
     moveSource.clear();
-    pending->undo();
-    pending->retire();
-    pending.reset();
-    useVersion(check_server(state.server));
+    auto files = std::exchange(pending, {});
+    if (!files) {
+        // Manual retry after the user resolved a file conflict.
+        if (restart || server.active() || !Replacement::unfinished(state)) return;
+        files = std::make_shared<Replacement>(state);
+    }
+    files->undo();
+    retire();
+    useVersion({});
+    if (!state.server.empty()) useVersion(check_server(state.server));
     if (restart) server.start(state.server, catalog, restartProfile, restartName);
     restartProfile = {};
     toast(t("Восстановлена предыдущая версия"));
@@ -724,12 +803,12 @@ void App::activate(const fs::path& from, const fs::path& to, const Profile& resu
             monitor(files, resume, name);
         } else {
             files->commit();
-            files->retire();
+            retire();
         }
     } catch (...) {
         if (running) server.stop();
         files->undo();
-        files->retire();
+        retire();
         throw;
     }
     useVersion(std::move(next));
@@ -821,6 +900,15 @@ void App::launcherPanel() {
 }
 
 void App::manage() {
+    if (cleanupError && !state.replacement.is_null() && !pending && !task.valid() &&
+        !Replacement::unfinished(state)) {
+        try {
+            std::rethrow_exception(cleanupError);
+        } catch (const std::exception& error) {
+            transferNotice(t("Не удалось удалить временные файлы"), failureText(error),
+                           t("Повторить очистку"), [this] { retire(); });
+        }
+    }
     if (retry) {
         alternatives();
         return;
@@ -961,10 +1049,9 @@ void App::ensureFiles(const Json& bundle, std::optional<Profile> selection, bool
                 auto& entry      = bundle[i];
                 const auto& dest = paths[i];
                 if (job.cancel) break;
-                require(!fs::is_symlink(dest) && !fs::is_symlink(dest.parent_path()) &&
-                            !fs::is_symlink(dest.parent_path().parent_path()) &&
-                            !fs::is_symlink(folder),
-                        "Unexpected model path");
+                if (fs::is_symlink(dest) || fs::is_symlink(dest.parent_path()) ||
+                    fs::is_symlink(dest.parent_path().parent_path()) || fs::is_symlink(folder))
+                    throw UpdateError(UpdateError::Path, dest);
                 if (fs::is_regular_file(dest) && fs::file_size(dest) == entry[5].get<uint64_t>()) {
                     try {
                         file_io(1, dest, entry[6]);
@@ -1003,7 +1090,7 @@ void App::transfer(Json bundle, Action apply) {
 
 void App::cancelRetry() {
     if (!retry) return;
-    fs::remove_all(retry->stage);
+    retry->snapshot.discard(retry->stage);
     retry.reset();
     dirty = true;
 }
@@ -1052,7 +1139,8 @@ void App::alternatives() {
 
 void App::restartTransfer(const string& source) {
     require(retry && !task.valid() && !pending && !prepared && !calibrator.active(),
-            "Transfer unavailable");
+            t("Дождитесь завершения передачи файлов."));
+    retry->snapshot.check(retry->stage);
     auto batch = *retry;
     retry.reset();
     try {
@@ -1061,6 +1149,12 @@ void App::restartTransfer(const string& source) {
         retry = std::move(batch);
         throw;
     }
+}
+
+static Strings bundleFiles(const Json& bundle) {
+    Strings names;
+    for (const auto& entry : bundle) names.push_back(entry.at(4));
+    return names;
 }
 
 void App::retrieve(Retry batch, string source) {
@@ -1073,9 +1167,14 @@ void App::retrieve(Retry batch, string source) {
             if (work->stage.empty()) work->stage = scratch(folder);
             auto stage  = work->stage;
             job.staging = stage;
+            Strings copied;
             try {
                 for (const auto& entry : work->bundle) job.total += entry.at(5).get<uint64_t>();
                 const auto first = work->index;
+                // Keep copies from the previous attempt even if a cached member
+                // fails verification before we reach them on this pass.
+                for (const auto& entry : work->bundle)
+                    if (work->snapshot.contains(entry.at(4))) copied.push_back(entry.at(4));
                 // Check both the cache and any staged copies again after a source prompt.
                 work->cached.clear();
                 for (work->index = 0; work->index < work->bundle.size(); ++work->index) {
@@ -1093,6 +1192,7 @@ void App::retrieve(Retry batch, string source) {
                             fs::remove(dest);
                             throw;
                         }
+                        copied.push_back(entry.at(4));
                         job.bytes += size;
                         continue;
                     }
@@ -1122,6 +1222,7 @@ void App::retrieve(Retry batch, string source) {
                                 job.bytes += count;
                             }
                             output.close();
+                            copied.push_back(entry.at(4));
                             if (job.cancel) break;
                             file_io(1, dest, entry[6]);
                         } catch (...) {
@@ -1144,6 +1245,7 @@ void App::retrieve(Retry batch, string source) {
                                 fs::remove(dest);
                                 throw TransferError(TransferError::Write, "Cannot copy component");
                             }
+                            copied.push_back(entry.at(4));
                         } else
                             work->cached.emplace_back(saved, dest);
                     }
@@ -1151,14 +1253,17 @@ void App::retrieve(Retry batch, string source) {
             } catch (const std::exception& e) {
                 work->error = TransferError::capture(e, TransferError::LocalFile);
             }
+            workFiles.remember(stage, copied, true);
             return stage;
         },
         [this, work] {
             if (work->error) {
+                work->snapshot = workFiles;
                 retry = std::move(*work);
                 nav(3);
                 return;
             }
+            workFiles.check(result);
             // The UI thread reaches this only after every member passed
             // verification and no cancellation is pending.
             try {
@@ -1168,8 +1273,7 @@ void App::retrieve(Retry batch, string source) {
                     std::error_code ec;
                     if (!fs::exists(saved, ec) && !ec) fs::rename(dest, saved, ec);
                 }
-                std::error_code ec;
-                fs::remove_all(result, ec);
+                workFiles.discard(result);
                 throw;
             }
             prepareModels(result, work->bundle, work->apply);
@@ -1190,8 +1294,8 @@ void App::prepareModels(const fs::path& stage, const Json& bundle, Action apply)
              for (auto& entry : bundle) {
                  auto dest = folder / catalog.file(entry);
                  if (!fs::exists(dest)) continue;
-                 require(fs::is_regular_file(dest) && !fs::is_symlink(dest),
-                         "Unexpected model path");
+                 if (!fs::is_regular_file(dest) || fs::is_symlink(dest))
+                     throw UpdateError(UpdateError::Path, dest);
                  auto previous = get(state.digests, utf8(catalog.file(entry)));
                  changes += utf8(dest) + "\n" + (previous.empty() ? "?" : previous.substr(0, 12)) +
                             " → " + entry[6].get<string>().substr(0, 12) + "\n";
@@ -1203,13 +1307,14 @@ void App::prepareModels(const fs::path& stage, const Json& bundle, Action apply)
                                                         : "Обновить модель"), restart))
                  return;
              checkInstance(instance);
+             prepared->snapshot.check(stage);
              std::vector<Replacement::Move> moves;
              for (auto& entry : bundle) {
                  auto relative = catalog.file(entry);
                  auto dest     = folder / relative;
-                 require(!fs::is_symlink(folder) && !fs::is_symlink(dest.parent_path()) &&
-                             !fs::is_symlink(dest.parent_path().parent_path()),
-                         "Unexpected model folder");
+                 if (fs::is_symlink(folder) || fs::is_symlink(dest.parent_path()) ||
+                     fs::is_symlink(dest.parent_path().parent_path()))
+                     throw UpdateError(UpdateError::Path, dest);
                  fs::create_directories(dest.parent_path());
                  moves.emplace_back(stage / path(entry[4]), dest);
                  files->verified.emplace(utf8(relative), entry[6]);
@@ -1230,13 +1335,13 @@ void App::prepareModels(const fs::path& stage, const Json& bundle, Action apply)
                      monitor(files, resume, name);
                  } else {
                      files->commit();
-                     files->retire();
+                     retire();
                  }
              } catch (...) {
                  if (restart) server.stop();
                  if (planned) {
                      files->undo();
-                     files->retire();
+                     retire();
                  }
                  if (restart) server.start(state.server, catalog, resume, name);
                  throw;
@@ -1245,7 +1350,8 @@ void App::prepareModels(const fs::path& stage, const Json& bundle, Action apply)
                  afterReady = apply;
              else
                  apply();
-         }});
+         }},
+        bundleFiles(bundle));
 }
 
 void App::changeModel(string model) {
