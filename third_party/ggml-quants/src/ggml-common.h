@@ -391,6 +391,16 @@ typedef struct {
 } block_ptq1_0;
 static_assert(sizeof(block_ptq1_0) == sizeof(ggml_half) + QK_PTQ1_0 / 64 + (QK_PTQ1_0 - 4 * QK_PTQ1_0 / 64) / 5, "wrong ptq1_0 block size/padding");
 
+// NInfer: Loyal Puli's TQ1_G: 256 ternary values in 58 bytes; gains per 16 and log2 scales per 128.
+#define QK_TQ1_G 256
+typedef struct {
+    uint8_t qs[48];
+    uint8_t qh[4];
+    uint8_t g[4];
+    uint8_t s[2];
+} block_tq1_g;
+static_assert(sizeof(block_tq1_g) == 58, "wrong tq1_g block size/padding");
+
 //
 // Super-block quantization structures
 //
