@@ -1,4 +1,49 @@
 {
+  "Б": [
+    "B",
+    "B",
+    "B",
+    "o",
+    "B",
+    "B",
+    "B"
+  ],
+  "КиБ": [
+    "KiB",
+    "KiB",
+    "KiB",
+    "Kio",
+    "KiB",
+    "KiB",
+    "KiB"
+  ],
+  "МиБ": [
+    "MiB",
+    "MiB",
+    "MiB",
+    "Mio",
+    "MiB",
+    "MiB",
+    "MiB"
+  ],
+  "ГиБ": [
+    "GiB",
+    "GiB",
+    "GiB",
+    "Gio",
+    "GiB",
+    "GiB",
+    "GiB"
+  ],
+  "ток/с": [
+    "tok/s",
+    "Tok./s",
+    "tok/s",
+    "jetons/s",
+    "tok/s",
+    "词元/秒",
+    "トークン/秒"
+  ],
   "Повторить очистку": [
     "Retry cleanup",
     "Erneut bereinigen",

@@ -211,12 +211,7 @@ void App::catalogView() {
     scene.text(left + 37, y + 9, sortX - left - 80,
                query.empty() ? t("Название, файл или репозиторий") : query,
                query.empty() ? p.muted : p.text, 14);
-    hit(left, y, sortX - left - 52, 36, [this] {
-        prompt(t("Каталог моделей"), query, "OK", [this] {
-            query  = field.text();
-            scroll = destination = 0;
-        });
-    });
+    hit(left, y, sortX - left - 52, 36, [this] { search(t("Найти модель")); }, "model-search");
     if (!query.empty()) {
         scene.icon(sortX - 39, y + 11, CUI_ICON_X, p.muted, 14);
         hit(sortX - 52, y, 40, 36, [this] {

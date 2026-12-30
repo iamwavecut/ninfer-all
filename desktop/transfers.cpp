@@ -123,13 +123,13 @@ fs::path unpack(const fs::path& archive) {
 } // namespace
 
 string App::amount(uint64_t bytes) const {
-    if (bytes < 1024) return number(bytes) + " B";
+    if (bytes < 1024) return number(bytes) + " " + t("Б");
     const auto scale = bytes >= 1073741824 ? 1073741824 : bytes >= 1048576 ? 1048576 : 1024;
     auto tenths      = uint64_t(std::round(bytes * 10. / scale));
-    return number(tenths / 10) + formats.decimal + std::to_string(tenths % 10) +
-           (scale == 1024      ? " KiB"
-            : scale == 1048576 ? " MiB"
-                               : " GiB");
+    return number(tenths / 10) + formats.decimal + std::to_string(tenths % 10) + " " +
+           t(scale == 1024      ? "КиБ"
+             : scale == 1048576 ? "МиБ"
+                                : "ГиБ");
 }
 
 string App::listenMessage(ListenError::Code code) const {

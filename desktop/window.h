@@ -161,6 +161,8 @@ struct App {
     bool expert = false, quit = false, dirty = true;
     int filterDiff = 0;
     string amount(uint64_t bytes) const;
+    string tokenRate(double value) const;
+    void search(const string& title);
 
     string number(uint64_t value) const { return formats.number(value); }
     Action submit;
