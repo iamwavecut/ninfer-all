@@ -88,7 +88,9 @@ struct App {
 
 
     enum class Sheet { None, Settings, License, Profiles, Reference };
-    Strings referenceLines;
+    string referenceKey;
+    Strings referenceHint, referenceLines;
+    void openReference(const string& key);
     Sheet sheet      = Sheet::None;
     float pageScroll = 0, thumbX = 0;
     int pressed = -1;

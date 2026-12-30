@@ -9,9 +9,18 @@ Strings wrapText(const string& body, float width, float size, bool bold, size_t 
     auto* start = body.c_str();
     while (*start && lines.size() < limit) {
         const char *end = start, *split = nullptr;
+        Uint32 previous = 0;
         while (*end && *end != '\n') {
             auto* next = end;
-            SDL_StepUTF8(&next, nullptr);
+            const auto cp = SDL_StepUTF8(&next, nullptr);
+            // Han and kana do not need spaces to wrap. A Latin model name
+            // before a long Japanese phrase must not consume a line by itself.
+            const bool hanOrKana = (cp >= 0x4e00 && cp <= 0x9fff) ||
+                                   (cp >= 0x3041 && cp <= 0x3096) || (cp >= 0x30a1 && cp <= 0x30fa);
+            if (end != start && hanOrKana && previous != U'「' && previous != U'（' &&
+                previous != U'『' && previous != U'(')
+                split = end;
+            previous = cp;
             if (end != start && textWidth(string(start, next), size, bold) > width) {
                 if (split) end = split;
                 break;

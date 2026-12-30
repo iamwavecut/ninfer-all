@@ -255,7 +255,6 @@ void App::row(const Option& o, bool first, bool last) {
         pinned   = false;
     }
     if (full) {
-        scene.text(left + 17, y + 32, x - left - 25, "--" + k, p.muted, 12);
         float shift = pinned ? 116 : 0;
         if (pinned) {
             scene.icon(left + 17, y + 52, CUI_ICON_CHECK, p.link, 13);
@@ -268,16 +267,19 @@ void App::row(const Option& o, bool first, bool last) {
         scene.text(left + 17 + shift, y + 51, x - left - 24 - shift,
                    fit(original, x - left - 26 - shift, 12), problem ? p.warning : p.muted, 12);
         if (o.kind != "flag" && !disabled) hit(left, y, x - left, height, [this, k] { editor(k); });
+        // Keep the flag available even when the value has no editor.
+        const string flag     = "--" + k;
+        const float flagWidth = textWidth(flag, 12);
+        const float span      = std::min(room, flagWidth + 24);
+        const bool point      = over && hover(left + 10, y + 28, span + 8, 21);
+        const bool showInfo   = over || int(targets.size()) == focus;
+        const auto ink        = point || int(targets.size()) == focus ? p.link : p.muted;
+        scene.text(left + 17, y + 32, room, flag, ink, 12);
+        if (showInfo && flagWidth + 24 <= room)
+            scene.icon(left + 17 + span - 18, y + 32, CUI_ICON_INFO, ink, 13);
+        hit(left + 10, y + 28, span + 8, 21, [this, k] { openReference(k); }, "reference-" + k);
     } else {
-        static const std::map<string, string> help = {
-            {"device", "На какой видеокарте запустить модель."},
-            {"max-context", "Общий лимит токенов для запроса и ответа."},
-            {"max-concurrency", "Сколько запросов модель обрабатывает параллельно."},
-            {"thinking", "Разрешить модели рассуждать перед ответом."},
-            {"vision", "Принимать изображения вместе с текстом."},
-            {"host", "127.0.0.1 доступен только на этом компьютере."},
-            {"port", "Порт для подключения клиентов к API."}};
-        string desc = t(help.at(k));
+        string desc = o.hint.at(language);
         if (k == "max-context") desc = optionLimits(o, formats);
         bool unavailable = k == "device" && devices().devices.empty();
         if (unavailable) desc = t(devices().issue);
@@ -336,7 +338,7 @@ void App::row(const Option& o, bool first, bool last) {
         if (checked) scene.icon(x + 3, mid - 7, CUI_ICON_CHECK, p.onAccent, 15);
         scene.text(x + 29, mid - 8, 173,
                    k == "no-ngram-table" ? t("Отключить при запуске") : "--" + k, p.text, 13);
-        hit(left, y, x + 202 - left, height, toggleFlag, k);
+        hit(x, mid - 20, 202, 40, toggleFlag, k);
     } else if (o.kind == "auto|on|off" || o.binary()) {
         float bx = x + 3;
         scene.box(x, mid - 18, 202, 36, p.well, 7);

@@ -138,7 +138,9 @@ suffix = {
     "decode-rounds-per-prefill": "prompt",
     "rope-yarn-factor": "rope",
 }
-for keys in (descriptions, literals, suffix, values["hints"]):
+if options.keys() != values["hints"].keys():
+    raise ValueError(f"Check desktop option hints for {sorted(options.keys() ^ values['hints'].keys())}")
+for keys in (descriptions, literals, suffix):
     unknown = keys.keys() - options.keys()
     if unknown:
         raise ValueError(f"Unknown option names in value metadata: {sorted(unknown)}")
@@ -177,7 +179,7 @@ for key, option in options.items():
 
     option[2] = base
     title = translations(key, values["defaults"][label]) if label else []
-    hint = translations(key, values["hints"][key]) if key in values["hints"] else []
+    hint = translations(key, values["hints"][key])
     option.extend([translations(key, names[key]), choices, title, hint])
 payload = json.dumps(resources, ensure_ascii=False, separators=(",", ":"))
 print(f"{len(options)} server options, {len(resources['catalog']['published'])} models")
