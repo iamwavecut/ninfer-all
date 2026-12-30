@@ -370,7 +370,7 @@ void App::calibration() {
         y += 29;
     }
     if (calibrator.calibrating && !running) {
-        auto code    = calibrator.calibrationExit;
+        auto code    = calibrator.exitStatus;
         auto message = t(!code        ? "Калибровка остановлена"
                          : *code == 0 ? "Профиль сохранён"
                          : *code == 3 ? "Профиль сохранён, но отправить отчёт не удалось"

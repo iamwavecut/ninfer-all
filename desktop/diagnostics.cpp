@@ -1,6 +1,7 @@
 #include "window.h"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 
 namespace desktop {
 namespace {
@@ -467,45 +468,176 @@ void App::sessionLog(const Args& a) {
 }
 
 void App::monitorView() {
-    auto& s     = server.sample;
-    auto span   = right - left;
-    auto status = t(!server.active() ? "Сервер остановлен"
-                    : s.healthy      ? "Сервер запущен"
-                                     : "Сервер запускается");
-    line(status, server.active() ? profileTitle(server.name) + "   ·   " + s.version : version,
-         t("Журнал"), [this] { diagnosticsTab(Tab::Log); });
-    if (!server.active()) return;
-    if (s.error) {
-        if (visible(33))
-            scene.text(left + 4, y + 6, span - 8, failureText(*s.error), p.warning, 13);
-        y += 33;
+    const auto& s      = server.sample;
+    const auto span    = right - left;
+    const bool running = server.active();
+    const bool waiting = s.phase == Sample::Phase::Starting || s.phase == Sample::Phase::Loading;
+    const bool failed  = running ? !waiting && !s.healthy() : server.exitStatus.value_or(0) != 0;
+    auto detail        = running ? profileTitle(server.name) : version;
+    if (running) {
+        auto model = s.model.empty() ? utf8(path(server.effective.model).filename()) : s.model;
+        if (!model.empty()) detail += "   ·   " + model;
+        if (!s.version.empty()) detail += "   ·   " + s.version;
+    } else if (failed)
+        detail += "   ·   " + t("Код выхода") + " " + std::to_string(*server.exitStatus);
+    if (visible(66)) {
+        const auto color = failed ? p.warning : s.healthy() ? p.green : p.link;
+        const auto glyph = failed        ? CUI_ICON_TRIANGLE_ALERT
+                           : s.healthy() ? CUI_ICON_ACTIVITY
+                           : running     ? CUI_ICON_CLOCK
+                                         : CUI_ICON_SERVER;
+        scene.box(left, y, span, 66, p.panel, 9);
+        scene.box(left + 14, y + 14, 38, 38, p.well, 10);
+        scene.icon(left + 23, y + 23, glyph, color, 20);
+        scene.text(left + 66, y + 11, span - 240, t(server.status()), color, 15, true);
+        scene.text(left + 66, y + 35, span - 240, fit(detail, span - 240, 13), p.muted, 13);
+        glyphButton(right - 156, y + 15, 140, CUI_ICON_TERMINAL, t("Журнал"),
+                    [this] { diagnosticsTab(Tab::Log); });
     }
-    auto bar = [&](string label, double count, double max, string reading, Ink color) {
-        if (visible(56)) {
-            scene.text(left, y + 4, span * .52f, label, p.text, 14, true);
-            scene.endText(left + span * .52f, right, y + 4, reading, p.text, 14, true);
-            scene.box(left, y + 31, span, 7, p.well, 3);
-            if (count > 0 && max > 0)
-                scene.box(left, y + 31, span * std::min(1., count / max), 7, color, 3);
+    y += 78;
+    if (running && !s.healthy()) {
+        auto step = [&](const string& label, const string& value, bool done, bool error) {
+            if (visible(48)) {
+                scene.box(left, y, span, 47, p.panel, 5);
+                scene.icon(left + 18, y + 15,
+                           done    ? CUI_ICON_CIRCLE_CHECK
+                           : error ? CUI_ICON_CIRCLE_ALERT
+                                   : CUI_ICON_CIRCLE,
+                           done    ? p.green
+                           : error ? p.warning
+                                   : p.muted,
+                           17);
+                scene.text(left + 48, y + 15, span * .38f, t(label), p.text, 14, true);
+                scene.endText(left + span * .48f, right - 18, y + 15,
+                              fit(value, span * .52f - 20, 13), error ? p.warning : p.muted, 13);
+            }
+            y += 48;
+        };
+        bool bound   = s.phase != Sample::Phase::Starting &&
+                       !(s.error && s.error->code == TransferError::Listener);
+        auto address = listener(server.network);
+        auto stats   = listener(server.network, true);
+        if (address != stats) address += "   ·   " + stats;
+        step("Процесс сервера", "PID " + std::to_string(server.pid()), true, false);
+        step("Адрес сервера", address, bound, failed && !bound);
+        bool noLoad = s.phase == Sample::Phase::NoLoad;
+        step("Готовность",
+             noLoad  ? t("Готово")
+             : bound ? t(server.status())
+                     : "—",
+             noLoad, failed && bound && !noLoad);
+        y += 8;
+    }
+    if (running &&
+        (s.phase == Sample::Phase::Loading || (s.error && s.phase != Sample::Phase::Starting))) {
+        bool loading = s.phase == Sample::Phase::Loading;
+        auto message =
+            loading ? t("Модель загружается. Показатели появятся после запуска.")
+            : s.error->code == 503 && s.phase == Sample::Phase::Unavailable && !s.version.empty()
+                ? "HTTP 503 · " + t("Модель недоступна. Проверьте журнал.")
+                : failureText(*s.error);
+        for (auto& text : wrapText(message, span - 12, 13, false)) {
+            if (visible(22))
+                scene.text(left + 4, y + 3, span - 8, text, loading ? p.muted : p.warning, 13);
+            y += 22;
         }
-        y += 56;
+        y += 6;
+    }
+    if (!running || !s.healthy()) {
+        auto lines = split(server.log, '\n');
+        while (!lines.empty() && lines.back().empty()) lines.pop_back();
+        if (lines.empty()) return;
+        heading("Журнал сервера");
+        auto count = std::min<size_t>(lines.size(), 6);
+        if (visible(22 * count + 22)) scene.box(left, y, span, 22 * count + 22, p.well, 7);
+        y += 11;
+        for (auto i = lines.size() - count; i < lines.size(); ++i) {
+            if (visible(22)) scene.text(left + 15, y, span - 30, lines[i], p.text, 13);
+            y += 22;
+        }
+        y += 11;
+        return;
+    }
+    if (s.phase == Sample::Phase::IdleRouter) {
+        if (visible(32))
+            scene.text(left + 4, y + 6, span - 8,
+                       t("Роутер готов. Сейчас нет загруженных моделей."), p.muted, 14);
+        y += 32;
+        return;
+    }
+    auto pair = [&](const char* glyph, const string& title, string name, const string& reading,
+                    double used, double limit, string other, const string& value, double count,
+                    double max) {
+        if (visible(111)) {
+            scene.box(left, y, span, 111, p.panel, 9);
+            scene.icon(left + 18, y + 15, glyph, p.link, 18);
+            scene.text(left + 46, y + 14, span - 66, title, p.text, 15, true);
+            float width = (span - 70) / 2;
+            auto gauge  = [&](float x, const string& label, const string& text, double n,
+                              double total, Ink color) {
+                auto room = width - textWidth(text, 14, true) - 12;
+                scene.text(x, y + 51, room, fit(label, room, 13), p.muted, 13);
+                scene.endText(x, x + width, y + 49, text, p.text, 14, true);
+                scene.box(x, y + 80, width, 8, p.well, 4);
+                if (n > 0 && total > 0)
+                    scene.box(x, y + 80, width * std::min(1., n / total), 8, color, 4);
+            };
+            gauge(left + 18, name, reading, used, limit, p.accent);
+            gauge(right - width - 18, other, value, count, max, p.green);
+        }
+        y += 123;
     };
     if (s.running >= 0) {
-        heading(t("Генерация") + "   ·   " + number(uint64_t(std::max(0., s.rate) + .5)) +
-                " tok/s");
-        bar(t("Занято мест"), s.running, s.capacity, number(s.running) + " / " + number(s.capacity),
-            p.accent);
-        bar(t("Очередь"), s.waiting, s.queue, number(s.waiting) + " / " + number(s.queue), p.link);
+        if (visible(129)) {
+            const auto& history = server.rates;
+            double peak = history.empty() ? -1 : *std::max_element(history.begin(), history.end());
+            auto rate   = [&](double value) -> string {
+                if (value < 0) return "—";
+                return number(uint64_t(std::round(value))) + " tok/s";
+            };
+            scene.box(left, y, span, 129, p.panel, 9);
+            scene.icon(left + 18, y + 16, CUI_ICON_CHART_LINE, p.link, 18);
+            scene.text(left + 46, y + 14, 192, t("Генерация"), p.text, 15, true);
+            scene.text(left + 18, y + 47, 212, rate(s.rate), p.text, 24, true);
+            scene.text(left + 18, y + 92, 212, t("Пик") + "   " + rate(peak), p.muted, 13);
+            const auto x = left + 239, width = right - x - 18;
+            scene.text(x, y + 16, width, t("Последние 30 замеров"), p.muted, 13);
+            const float stride = width / Server::historyLimit;
+            for (size_t i = 0; i < Server::historyLimit; i++) {
+                auto at = x + stride * i;
+                scene.box(at, y + 106, stride - 3, 3, p.well, 1);
+                size_t index = i + history.size();
+                if (index < Server::historyLimit) continue;
+                auto reading = history[index - Server::historyLimit];
+                float height = peak > 0 ? std::max(3., 64 * reading / peak) : 3;
+                bool over    = hover(at, y + 40, stride, 70);
+                scene.box(at, y + 109 - height, stride - 3, height, over ? p.green : p.accent, 3);
+                if (over)
+                    scene.endText(x + width * .6f, right - 18, y + 16, rate(reading), p.text, 13,
+                                  true);
+            }
+        }
+        y += 141;
+        pair(CUI_ICON_LAYERS, t("Запросы"), t("Занято мест"),
+             number(s.running) + " / " + number(s.capacity), s.running, s.capacity, t("Очередь"),
+             number(s.waiting) + " / " + number(s.queue), s.waiting, s.queue);
     }
     for (auto& [id, gpu] : s.gpus) {
-        heading("GPU " + id);
-        bar(t("Нагрузка"), gpu.utilization, 100,
-            gpu.utilization < 0 ? "—" : number(uint64_t(gpu.utilization)) + " %", p.accent);
-        bar("VRAM", gpu.used, gpu.total,
-            gpu.used < 0 || gpu.total <= 0
-                ? "—"
-                : amount(uint64_t(gpu.used)) + " / " + amount(uint64_t(gpu.total)),
-            p.green);
+        auto title = "GPU " + id;
+        for (auto& device : hardware.devices)
+            if (device.number() == id) title = device.label();
+        pair(CUI_ICON_CPU, title, t("Нагрузка"),
+             gpu.utilization < 0 ? "—" : number(uint64_t(gpu.utilization)) + " %", gpu.utilization,
+             100, "VRAM",
+             gpu.used < 0 || gpu.total <= 0
+                 ? "—"
+                 : amount(uint64_t(gpu.used)) + " / " + amount(uint64_t(gpu.total)),
+             gpu.used, gpu.total);
+    }
+    if (s.gpus.empty() && s.running >= 0) {
+        if (visible(28))
+            scene.text(left + 4, y + 4, span - 8, t("Данные GPU недоступны"), p.muted, 13);
+        y += 28;
     }
 }
 } // namespace desktop

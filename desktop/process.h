@@ -30,7 +30,8 @@ struct TransferError : std::runtime_error {
         Space,
         LocalFile,
         Metadata,
-        Cache
+        Cache,
+        Listener
     };
 
     uint32_t code;
@@ -43,14 +44,31 @@ struct TransferError : std::runtime_error {
     }
 };
 
+inline bool routerMode(const Args& a) {
+    return a.contains("models-dir") || a.contains("models-preset");
+}
+
+struct MonitorTargets {
+    string api, stats;
+};
+
+MonitorTargets monitorTargets(uint32_t pid, const Args& args);
+
 struct Sample {
+    enum class Phase { Starting, Loading, Ready, IdleRouter, NoLoad, Unavailable };
+    Phase phase = Phase::Starting;
+
+    bool healthy() const { return phase == Phase::Ready || phase == Phase::IdleRouter; }
+
+    void compare(const Sample& previous);
+    bool confirms(const string& build, const string& expectedModel, bool router) const;
     Strings advertised;
     std::map<string, Gpu> gpus;
     int running = -1, capacity = 0, waiting = 0, queue = 0;
-    double rate = 0;
+    double rate = -1, uptime = 0;
+    uint64_t tokens = 0;
     string model, version;
     std::optional<TransferError> error;
-    bool healthy = false;
 };
 
 string request(const string& url, const string& token = {});
@@ -85,6 +103,9 @@ public:
     Args network;
     string name, log;
     Sample sample;
+    static constexpr size_t historyLimit = 30;
+    std::vector<double> rates;
+    uint32_t pid() const;
     explicit Server(SDL_IOStream* lease = nullptr) : lease(lease) {}
     Server(const Server&) = delete;
     ~Server();
@@ -95,7 +116,8 @@ public:
     void calibrate(const fs::path& dir, const string& device, bool report,const string& output={},const string& backend="auto");
     uint64_t started = 0;
     bool calibrating = false;
-    std::optional<int> calibrationExit;
+    std::optional<int> exitStatus;
+    string status() const;
     void start(const fs::path& dir, const Catalog& catalog, const Profile& profile,
                string profile_name);
     void stop();

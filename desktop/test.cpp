@@ -37,10 +37,12 @@ int fixture(const Strings& args) {
         return 0;
     }
     if (args.at(0) == "--version") {
-        std::cout << "ninfer-serve local fixture\n";
+        std::cout << "ninfer-serve fixture (test)\n";
         return 0;
     }
-    require(args.at(0).ends_with(".ninfer") && path(args.at(0)).is_absolute(),
+    auto models = std::find(args.begin(), args.end(), "--models-dir");
+    bool router = models != args.end();
+    require(router || (args.at(0).ends_with(".ninfer") && path(args.at(0)).is_absolute()),
             "Model argument split");
     auto port = std::find(args.begin(), args.end(), "--port");
     require(port != args.end() &&
@@ -72,7 +74,11 @@ int fixture(const Strings& args) {
                     value("--spec") == "dspine" && value("--draft-tokens") == "7",
                 "Wrong component arguments");
     }
-    httplib::Server server;
+    auto extra       = std::find(args.begin(), args.end(), "--stats-port");
+    const auto root  = router ? path(*std::next(models)) : path(args[0]).parent_path();
+    const auto model = path(args[0]).filename();
+    httplib::Server server, stats;
+    auto& telemetry = extra == args.end() ? server : stats;
 #ifdef __linux__
     // Match configure_http_server_socket for a restart after a response
     // closed by the server. httplib enables only SO_REUSEPORT by default.
@@ -81,17 +87,31 @@ int fixture(const Strings& args) {
         httplib::set_socket_opt(socket, SOL_SOCKET, SO_REUSEADDR, 1);
     });
 #endif
-    server.Get("/health", [](auto&, httplib::Response& out) {
+    telemetry.Get("/health", [root](auto&, httplib::Response& out) {
+        if (fs::exists(root / "loading")) {
+            out.status = 503;
+            out.set_content(R"({"error":{"type":"service_unavailable","code":"model_loading"}})",
+                            "application/json");
+            return;
+        }
+        if (fs::exists(root / "unavailable")) {
+            out.status = 503;
+            out.set_content(R"({"status":"unavailable","version":"fixture"})", "application/json");
+            return;
+        }
         out.set_content(R"({"status":"ok","version":"fixture"})", "application/json");
     });
-    server.Get("/v1", [](const httplib::Request& req, httplib::Response& out) {
+    server.Get("/v1", [router](const httplib::Request& req, httplib::Response& out) {
         if (req.get_header_value("Authorization") != "Bearer test-only") {
             out.status = 401;
             return;
         }
-        out.set_content(
-            R"({"object":"api_base","service":"ninfer-serve","endpoints":[{"method":"POST","path":"/v1/responses"}]})",
-            "application/json");
+        Json index = {
+            {"object", "api_base"},
+            {"service", "ninfer-serve"},
+            {"model", router ? "router" : "fixture"},
+            {"endpoints", Json::array({{{"method", "POST"}, {"path", "/v1/responses"}}})}};
+        out.set_content(index.dump(), "application/json");
     });
     server.Get("/file", [](const httplib::Request&, httplib::Response& out) {
         out.set_content("abc", "application/octet-stream");
@@ -110,23 +130,62 @@ int fixture(const Strings& args) {
         SDL_Delay(1300);
         out.set_content("late", "text/plain");
     });
-    server.Get("/metrics", [](const httplib::Request&, httplib::Response& out) {
+    telemetry.Get("/metrics", [root](const httplib::Request&, httplib::Response& out) {
+        if (fs::exists(root / "no-gpu")) {
+            out.set_content("# no NVML readings\n", "text/plain");
+            return;
+        }
         out.set_content("ninfer:gpu_memory_used_bytes{device=\"0\"} "
                         "1073741824\nninfer:gpu_memory_total_bytes{device=\"0\"} "
                         "8589934592\nninfer:gpu_utilization_percent{device=\"0\"} 37\n",
                         "text/plain");
     });
-    server.Get("/v1/load", [](const httplib::Request& req, httplib::Response& out) {
+    std::atomic<uint64_t> samples = 0, tokens = 0;
+    telemetry.Get("/v1/load", [&](const httplib::Request& req, httplib::Response& out) {
         if (req.get_header_value("Authorization") != "Bearer test-only") {
             out.status = 401;
             return;
         }
-        out.set_content(
-            R"({"object":"ninfer.load","model":"fixture","capacity":{"max_concurrency":8,"max_pending_requests":16},"requests":{"running":3,"waiting":2},"throughput_tokens_per_second":{"decode":42.25}})",
-            "application/json");
+        if (fs::exists(root / "deny-load")) {
+            out.status = 401;
+            return;
+        }
+        auto count = ++samples;
+        if (router && count <= 2) {
+            out.status = count == 1 ? 404 : 503;
+            out.set_content(count == 1 ? R"({"error":{"code":"model_not_found"}})"
+                                       : R"({"error":{"code":"model_not_loaded"}})",
+                            "application/json");
+            return;
+        }
+        constexpr unsigned pattern[] = {39, 42, 38, 47, 51, 43, 35, 34, 32, 14, 0,  0,  0,  22, 26,
+                                        38, 41, 46, 43, 53, 49, 41, 45, 46, 44, 32, 36, 37, 43, 42};
+        tokens += count <= 2 ? 169 : 4 * pattern[(count - 3) % std::size(pattern)];
+        Json report = {{"object", "ninfer.load"},
+                       {"model", "fixture"},
+                       {"capacity", {{"max_concurrency", 8}, {"max_pending_requests", 16}}},
+                       {"requests", {{"running", 3}, {"waiting", 2}}},
+                       {"uptime_seconds", 4.0 * count},
+                       {"counters", {{"committed_decode_tokens", tokens.load()}}}};
+        out.set_content(report.dump(), "application/json");
     });
     std::cout << "Serving test-only" << std::endl;
-    return server.listen("127.0.0.1", std::stoi(*++port)) ? 0 : 1;
+    auto host = std::find(args.begin(), args.end(), "--host");
+    auto address =
+        host == args.end() || *std::next(host) == "localhost" ? "127.0.0.1" : *std::next(host);
+    std::thread separate;
+    if (extra != args.end() && model != "missing-stats.ninfer") {
+        int value = std::stoi(*std::next(extra));
+        if (model == "missing-api.ninfer") return stats.listen(address, value) ? 0 : 1;
+        if (!stats.bind_to_port(address, value)) return 1;
+        separate = std::thread([&] { stats.listen_after_bind(); });
+    }
+    bool ok = server.listen(address, std::stoi(*++port));
+    if (separate.joinable()) {
+        stats.stop();
+        separate.join();
+    }
+    return ok ? 0 : 1;
 }
 
 #ifdef __linux__
@@ -1221,7 +1280,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     atomic_write(package / "user-file", "keep");
     rejects([&] { verify_package(package); });
     fs::copy_file(self, executable(dir));
-    require(check_server(dir) == "ninfer-serve local fixture", "Version query");
+    require(check_server(dir) == "ninfer-serve fixture (test)", "Version query");
     fs::copy_file(self, dir / ("ninfer-calibrate" + executable(dir).extension().string()));
     Server calibration;
     calibration.calibrate(dir, "2", false);
@@ -1238,7 +1297,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         calibration.poll();
         SDL_Delay(10);
     }
-    require(calibration.calibrationExit == 0 && !calibration.active() &&
+    require(calibration.exitStatus == 0 && !calibration.active() &&
                 calibration.log.find("profile 12 --no-report") != string::npos,
             "Custom profile cache");
     httplib::Server reserved;
@@ -1274,11 +1333,108 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             probe.poll();
             SDL_Delay(5);
         }
-        require(!probe.active() && probe.log.find("Starting <redacted>") != string::npos &&
+        require(!probe.active() && probe.exitStatus == 2 && probe.status() == "Сбой сервера" &&
+                    probe.log.find("Starting <redacted>") != string::npos &&
                     probe.log.find("<redacted>\nExit 2") != string::npos &&
                     probe.log.find("test-only") == string::npos &&
                     probe.log.find("-admin") == string::npos,
                 "Partial line or overlapping keys in log");
+    }
+    auto awaitSample = [](Server& child, auto accept) {
+        auto until = SDL_GetTicks() + 6000;
+        while (child.active() && SDL_GetTicks() < until) {
+            if (child.poll() && accept(child.sample)) return;
+            SDL_Delay(10);
+        }
+        throw std::runtime_error("Missing sample: " + child.status() + " " + child.log +
+                                 (child.sample.error ? child.sample.error->what() : ""));
+    };
+    {
+        httplib::Server reserve;
+        int statsPort = reserve.bind_to_any_port("127.0.0.1");
+        require(statsPort > 0 && statsPort != port, "Cannot reserve stats port");
+        auto separate                 = p;
+        separate.values["stats-port"] = std::to_string(statsPort);
+        rejects([&] { Server{}.start(dir, catalog, separate, "Busy statistics port"); });
+        reserve.stop();
+        // Another process binds one of the two ports after preflight. It must not
+        // receive a request, even if the child serves valid health on the other one.
+        for (bool main : {false, true}) {
+            Server child;
+            auto paused  = separate;
+            paused.model = utf8(dir / (main ? "missing-api.ninfer" : "missing-stats.ninfer"));
+            child.start(dir, catalog, paused, "Late bind");
+            httplib::Server foreign;
+            std::atomic<int> hits = 0;
+            foreign.set_pre_routing_handler([&](auto&, httplib::Response& out) {
+                ++hits;
+                out.set_content(R"({"status":"ok","version":"fixture"})", "application/json");
+                return httplib::Server::HandlerResponse::Handled;
+            });
+            require(foreign.bind_to_port("127.0.0.1", main ? port : statsPort),
+                    "Late port reservation");
+            std::thread run([&] { foreign.listen_after_bind(); });
+            try {
+                awaitSample(child, [](const Sample&) { return true; });
+            } catch (...) {
+                foreign.stop();
+                run.join();
+                throw;
+            }
+            foreign.stop();
+            run.join();
+            require(!hits && !child.sample.healthy() && child.sample.error &&
+                        child.sample.error->code == TransferError::Listener,
+                    "Foreign listener was probed");
+            child.stop();
+        }
+        Server child;
+        separate.values["host"] = "localhost";
+        atomic_write(dir / "loading", "1");
+        child.start(dir, catalog, separate, "Two ports");
+        awaitSample(child, [](const Sample& s) { return s.phase == Sample::Phase::Loading; });
+        require(!child.sample.error && child.sample.running < 0 && !child.sample.healthy(),
+                "Loading is not ready");
+        fs::remove(dir / "loading");
+        awaitSample(child, [](const Sample& s) { return s.running >= 0; });
+        require(child.sample.rate < 0 && !child.sample.advertised.empty(),
+                "First sample or main index");
+        atomic_write(dir / "deny-load", "1");
+        awaitSample(child, [](const Sample& s) { return s.phase == Sample::Phase::NoLoad; });
+        require(!child.sample.healthy() && child.sample.error && child.sample.error->code == 401 &&
+                    !child.sample.confirms("ninfer-serve fixture (test)", "fixture", false) &&
+                    child.sample.gpus.empty() && child.sample.running < 0,
+                "Accepted health without a load report");
+        fs::remove(dir / "deny-load");
+        atomic_write(dir / "unavailable", "1");
+        awaitSample(child, [](const Sample& s) { return s.phase == Sample::Phase::Unavailable; });
+        require(child.sample.error && child.sample.error->code == 503 && child.sample.running < 0 &&
+                    child.sample.gpus.empty() && child.sample.advertised.empty() &&
+                    child.sample.rate < 0,
+                "Unavailable model kept stale readings");
+        atomic_write(dir / "no-gpu", "1");
+        fs::remove(dir / "unavailable");
+        awaitSample(child, [](const Sample& s) { return s.running >= 0; });
+        require(child.sample.healthy() && child.sample.rate < 0 && child.sample.gpus.empty() &&
+                    !child.sample.advertised.empty(),
+                "Recovery or missing NVML");
+        child.stop();
+        fs::remove(dir / "no-gpu");
+        auto router = p;
+        router.model.clear();
+        router.values["models-dir"] = utf8(dir);
+        child.start(dir, catalog, router, "On demand");
+        for (int i = 0; i < 2; ++i) {
+            awaitSample(child, [](const Sample& s) { return s.phase != Sample::Phase::Starting; });
+            require(child.sample.phase == Sample::Phase::IdleRouter && child.sample.running < 0 &&
+                        child.sample.confirms("ninfer-serve fixture (test)", "", true) &&
+                        !child.sample.confirms("ninfer-serve fixture.1 (test)", "", true) &&
+                        !child.sample.confirms("ninfer-serve fixture (test)", "", false),
+                    "Idle router health: " + child.log);
+        }
+        awaitSample(child, [](const Sample& s) { return s.running >= 0; });
+        require(child.sample.model == "fixture" && child.sample.rate < 0, "Router observation");
+        child.stop();
     }
     for (int round = 0; round < 2; round++) {
         auto lease = std::make_unique<DataLock>(dir);
@@ -1286,16 +1442,26 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         child.start(dir, catalog, p, "Local 1");
         lease.reset(); // Simulate the launcher disappearing before the first probe.
         rejects([&] { DataLock duplicate(dir); });
-        auto end = SDL_GetTicks() + 6000;
-        while (child.active() && child.sample.running < 0 && SDL_GetTicks() < end) {
-            child.poll();
-            SDL_Delay(10);
-        }
+        awaitSample(child, [](const Sample& s) { return s.rate >= 0; });
         auto s = child.sample;
-        require(s.healthy && s.running == 3 && s.capacity == 8 && s.waiting == 2 && s.queue == 16 &&
-                    s.rate == 42.25,
+        for (int reset = 0; reset < 4; ++reset) {
+            auto now = s;
+            ++now.uptime;
+            if (reset == 0) now.tokens--;
+            if (reset == 1) now.model = "replacement";
+            if (reset == 2) now.uptime = 0;
+            now.compare(s);
+            require(now.rate == (reset == 3 ? 0 : -1), "Counter reset or idle interval");
+        }
+        require(s.healthy() && s.running == 3 && s.capacity == 8 && s.waiting == 2 &&
+                    s.queue == 16 && s.rate == 42.25,
                 string("Load probe ") + (s.error ? s.error->what() : "") + " " + child.log);
         require(s.advertised == Strings{"POST /v1/responses"}, "Authenticated index");
+        require(child.rates == std::vector<double>{42.25} &&
+                    s.confirms("ninfer-serve fixture (test)", "fixture", false) &&
+                    !s.confirms("ninfer-serve fixture.1 (test)", "fixture", false) &&
+                    !s.confirms("ninfer-serve fixture (test)", "other", false),
+                "Unexpected restart acceptance");
         require(s.gpus.at("0").used == 1073741824 && s.gpus.at("0").total == 8589934592. &&
                     s.gpus.at("0").utilization == 37,
                 "GPU telemetry");
@@ -1383,7 +1549,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             require(app.state.draft == p && !app.state.dirty(), "Session edit changed the profile");
             app.start();
             auto until = SDL_GetTicks() + 5000;
-            while (SDL_GetTicks() < until && app.server.sample.running < 0) {
+            while (SDL_GetTicks() < until && app.server.sample.rate < 0) {
                 app.tick();
                 SDL_Delay(10);
             }
@@ -1395,6 +1561,37 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                         "Cannot draw scenario");
             };
             shot("running");
+            // Compare an address with a free-standing reference. Measuring the
+            // CPUI clip with CUI advances used to cut off its final port digit.
+            {
+                Scene probe;
+                probe.box(0, 0, 1280, 864, 0xffffff);
+                string address = "127.0.0.1:64343";
+                probe.text(20, 20, 400, address, 0, 13);
+                probe.endText(20, 420, 60, address, 0, 13);
+                auto file = shots + "/monitor-address.png";
+                require(display.present(probe, 1, file), "Address sample capture");
+                std::unique_ptr<SDL_Surface, decltype(&SDL_DestroySurface)> image(
+                    SDL_LoadPNG(file.c_str()), SDL_DestroySurface);
+                require(image != nullptr, SDL_GetError());
+                auto bounds = [&](int top) {
+                    int first = 500, last = -1;
+                    for (int x = 0; x < 460; ++x)
+                        for (int y = top; y < top + 25; ++y) {
+                            Uint8 r, g, b, a;
+                            require(SDL_ReadSurfacePixel(image.get(), x, y, &r, &g, &b, &a),
+                                    "Address pixels");
+                            if (r < 160) {
+                                first = std::min(first, x);
+                                last  = std::max(last, x);
+                            }
+                        }
+                    return std::pair{last - first, last};
+                };
+                auto [width, end] = bounds(60);
+                require(end >= 417 && end < 420 && std::abs(width - bounds(20).first) <= 1,
+                        "Clipped port digit");
+            }
             // Full-width glyphs occupy one em, with optical tracking from CUI.
             for (bool bold : {false, true})
                 for (auto glyph : {"中", "文", "日", "本", "語"})
@@ -1686,7 +1883,32 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             click("open-updates");
             require(app.page == 3, "About link missed");
             app.diagnosticsTab(App::Tab::Monitor);
+            app.notice.clear();
+            app.state.neutral = false;
+            app.theme();
+            auto stateShot = [&](const string& flag, Sample::Phase phase) {
+                atomic_write(dir / flag, "1");
+                awaitSample(app.server, [&](const Sample& s) { return s.phase == phase; });
+                shot("monitor-" + flag);
+                fs::remove(dir / flag);
+            };
+            stateShot("loading", Sample::Phase::Loading);
+            stateShot("unavailable", Sample::Phase::Unavailable);
+            stateShot("deny-load", Sample::Phase::NoLoad);
+            awaitSample(app.server, [](const Sample& s) { return s.rate >= 0; });
+            require(app.server.rates.size() == 1, "Stale throughput history");
+            if (archive.empty()) {
+                for (size_t i = 0; i < Server::historyLimit; ++i)
+                    awaitSample(app.server, [](const Sample& s) { return s.rate >= 0; });
+                require(app.server.rates.size() == Server::historyLimit,
+                        "Unbounded throughput history");
+            }
             shot("monitor");
+            app.state.theme = "dark";
+            app.theme();
+            shot("monitor-dark");
+            app.state.theme = "light";
+            app.theme();
             auto part = catalog.item("qwen4-35b-a3b-openuncensored");
             auto file = utf8(catalog.file(part));
             atomic_write(dir / "models" / path(file), "local fixture");

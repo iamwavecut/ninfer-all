@@ -32,6 +32,7 @@ pub struct Item {
     size: f32,
     bold: bool,
     icon: bool,
+    align_end: bool,
     top: f32,
     bottom: f32,
     blur: f32,
@@ -103,9 +104,16 @@ pub unsafe extern "C" fn cpu_draw(
                 };
                 let top = item.top.max(item.y);
                 let height = (item.bottom.min(item.y + item.h) - top).max(0.0);
+                let baseline = item.y + frame.metrics(font).ascent;
+                let face = if item.bold { font.bold() } else { font };
+                let x = if item.align_end {
+                    item.x + (item.w - frame.measure(face, &text)).max(0.0)
+                } else {
+                    item.x
+                };
                 frame.text(
-                    if item.bold { font.bold() } else { font },
-                    (item.x, item.y + frame.metrics(font).ascent),
+                    face,
+                    (x, baseline),
                     &text,
                     ink,
                     Rect::new(item.x, top, item.w, height),

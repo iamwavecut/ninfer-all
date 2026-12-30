@@ -76,11 +76,15 @@ void draw(cui_ctx* ui, cui_rect area, void* data) {
             cui_draw_rect(ui, rect, {r, r, r, r}, ink);
         else {
             cui_push_clip(ui, rect);
-            cui_draw_text(ui,
-                          item.icon   ? CUI_FONT_ICONS
-                          : item.bold ? canvas.bold
-                                      : canvas.body,
-                          item.size, {rect.x, rect.y}, ink, item.text, -1);
+            auto font = item.icon ? CUI_FONT_ICONS : item.bold ? canvas.bold : canvas.body;
+            float x   = rect.x;
+            if (item.alignEnd) {
+                auto width =
+                    cui_measure_text(ui, font, item.size, item.text, int(SDL_strlen(item.text)))
+                        .width;
+                x += std::max(0.f, rect.w - width);
+            }
+            cui_draw_text(ui, font, item.size, {x, rect.y}, ink, item.text, -1);
             cui_pop_clip(ui);
         }
         if (crop) cui_pop_clip(ui);

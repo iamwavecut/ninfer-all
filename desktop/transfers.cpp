@@ -101,6 +101,8 @@ string App::failureText(const TransferError& error) const {
         return "HTTP " + std::to_string(code) + " · " + t(reason);
     }
     switch (code) {
+    case TransferError::Listener:
+        return t("Не удалось подтвердить, что сервер слушает выбранные порты. Проверьте журнал.");
     case TransferError::Dns:
         return t("Не удалось найти адрес через DNS. Проверьте сеть.");
     case TransferError::Timeout:
@@ -251,18 +253,11 @@ void App::tick() {
     if (server.poll()) {
         if (pending && !server.active())
             rollback();
-        else if (pending && server.sample.healthy) {
-            const auto& sample = server.sample;
-            bool router =
-                server.network.contains("models-dir") || server.network.contains("models-preset");
-            bool ready = router ? sample.healthy
-                                : sample.running >= 0 && !sample.model.empty() &&
-                                      (expectedModel.empty() || expectedModel == sample.model);
-            if (ready && !sample.version.empty() &&
-                version.find(" " + sample.version) != string::npos)
+        else if (pending) {
+            if (server.sample.confirms(version, expectedModel, routerMode(server.network)))
                 accept();
         } else if (!server.active()) {
-            toast(t("Сервер остановлен"));
+            toast(t(server.status()));
             diagnosticsTab(Tab::Log);
         }
         dirty = true;
