@@ -94,22 +94,23 @@ void App::line(string label, string detail, string action, Action click, bool pr
 }
 
 string App::optionText(const Option& o, const string& value, const RegionalFormats& region) const {
-    if (value == "unset") return t("Не задано");
-    if (value == "on" || value == "off" || value == "auto")
-        return t(value == "on" ? "Вкл." : value == "off" ? "Выкл." : "Авто");
-    if (o.numeric() != Option::Numeric::Text) {
-        if (value == "unset" || value == "none") return t("Не задано");
-        if (value == "model setting" || value == "the native window") return t("По модели");
-        if (value.starts_with("auto:") || value.starts_with("auto (")) return t("Авто");
-        if (value.starts_with("0 (off)")) return "0 · " + t("Выкл.");
-    }
-    return region.display(o, value);
+    if (value.empty()) return o.baseTitle.empty() ? t("Не задано") : o.baseTitle.at(language);
+    if (o.name == "device-profile") return modeTitle(value);
+    if (auto title = o.choiceTitles.find(value); title != o.choiceTitles.end())
+        return title->second.at(language);
+    auto result = region.display(o, value);
+    if (!o.base.empty() && !o.baseTitle.empty() && o.equivalent(value, o.base))
+        result += " · " + o.baseTitle.at(language);
+    return result;
 }
 
 string App::optionLimits(const Option& o, const RegionalFormats& region) {
     const auto& info = modelInfo();
     if (o.name == "lookup-draft-tokens" && info.qwen35()) return t("Недоступно");
-    auto text = draftLaunch().limits(o, [&](uint64_t n) { return region.number(n); }, &info);
+    if (o.fixedChoices()) return {};
+    auto text = draftLaunch().limits(
+        o, [&](uint64_t n) { return region.number(n); }, &info,
+        [&](const string& value) { return optionText(o, value, region); });
     if (o.name == "max-context" && !info.ceiling(o.name, draftSettings())) {
         if (info.native)
             return t("От 1") + " · " + t("Исходный контекст") + " " + region.number(info.native);
@@ -125,8 +126,6 @@ string App::optionLimits(const Option& o, const RegionalFormats& region) {
                                    {"TEXT", "Текст"}, {"MHZ", "МГц"}};
         return types.contains(text) ? t(types.at(text)) : text;
     }
-    if (text.ends_with("auto")) text.replace(text.size() - 4, 4, t("Авто"));
-    if (text.ends_with("off")) text.replace(text.size() - 3, 3, t("Выкл."));
     return text;
 }
 
@@ -169,8 +168,8 @@ void App::editor(const string& key) {
     auto v = get(state.draft.values, key);
     if (v.empty() && !secret(key)) v = get(draftSettings(), key);
     const auto base = info.baseline(o, draftSettings());
-    if (v.empty() && base.find_first_of(" \n") == string::npos && base != "unset" &&
-        base != "off" && base != "none" && key != "spec" && info.accepts(key, base))
+    if (v.empty() && !base.empty() && info.accepts(key, base) &&
+        (o.numeric() == Option::Numeric::Text || draftLaunch().validNumber(o, base, &info)))
         v = base;
     editFormats = formats;
     prompt(
@@ -235,10 +234,8 @@ void App::row(const Option& o, bool first, bool last) {
                true);
     auto pretty = [&](string v) {
         if (secret(k)) return v == o.base ? t("Не задано") : string("••••••");
-        if (k == "device-profile") return modeTitle(v);
         if (k == "device") return "GPU " + v;
         if (k == "devices" || k == "copies") return t("Не задано");
-        if (k == "device-profile-path" && v == o.base) return t("Кэш пользователя");
         return optionText(o, v, formats);
     };
     string original = t("По умолчанию");
@@ -344,10 +341,16 @@ void App::row(const Option& o, bool first, bool last) {
         float bx = x + 3;
         scene.box(x, mid - 18, 202, 36, p.well, 7);
         for (string v : {"auto", "on", "off"}) {
-            if (v == "auto" && o.binary()) continue;
+            bool automatic = o.binary() && v == "auto";
             segment(
-                bx, mid - 15, 64, pretty(v), [this, k, v] { state.draft.values[k] = v; },
-                value == v);
+                bx, mid - 15, 64, automatic ? t("Авто") : pretty(v),
+                [this, k, v, automatic] {
+                    if (automatic)
+                        state.draft.values.erase(k);
+                    else
+                        state.draft.values[k] = v;
+                },
+                automatic ? value.empty() : value == v);
             bx += 66;
         }
     } else {
@@ -377,31 +380,43 @@ void App::row(const Option& o, bool first, bool last) {
             scene.endText(x + 85, x + 166, fy + 10, limits, p.muted, 11);
         hit(
             x + (automatic ? 61 : 0), fy, automatic ? 141 : 202, 34,
-            [this, k, x, fy] {
+            [this, k, x, fy, value] {
                 editor(k);
                 if (k == "config" || choices.empty()) return;
                 auto& option = catalog.options.at(k);
-                Strings items;
-                for (auto& choice : choices) items.push_back(optionText(option, choice, formats));
-                items.push_back(t("Своё значение…"));
+                Strings items, tokens;
+                int selected = -1;
+                for (auto& choice : choices) {
+                    if (option.equivalent(choice, value)) selected = int(items.size());
+                    items.push_back(optionText(option, choice, formats));
+                    tokens.push_back(option.choiceTitles.contains(choice) ? choice : "");
+                }
+                const bool custom = !option.fixedChoices();
+                if (custom) {
+                    if (selected < 0 && !value.empty()) selected = int(items.size());
+                    items.push_back(t("Своё значение…"));
+                }
                 if (state.draft.values.contains(k)) items.push_back(t("Сбросить"));
                 modal.clear();
+                editKey.clear();
                 field.reset();
                 SDL_StopTextInput(window);
-                menu(x - 12, fy + 39, 218, items, [this, k, raw = choices](int i) {
-                    if (size_t(i) == raw.size()) {
-                        editor(k);
-                        return;
-                    }
-                    auto next = state.draft;
-                    if (size_t(i) > raw.size())
-                        next.values.erase(k);
-                    else
-                        next.values[k] = raw.at(i);
-                    next.argv(catalog, true);
-                    state.draft = std::move(next);
-                    editKey.clear();
-                });
+                menu(
+                    x - 12, fy + 39, 218, items,
+                    [this, k, raw = choices, custom](int i) {
+                        if (custom && size_t(i) == raw.size()) {
+                            editor(k);
+                            return;
+                        }
+                        auto next = state.draft;
+                        if (size_t(i) >= raw.size())
+                            next.values.erase(k);
+                        else
+                            next.values[k] = raw.at(i);
+                        next.argv(catalog, true);
+                        state.draft = std::move(next);
+                    },
+                    std::move(tokens), selected);
             },
             k);
     }
@@ -448,8 +463,10 @@ void App::options() {
             }
             const auto& opt = it->second;
             if (!filterDiff ||
-                (filterDiff == 1 && (secret(key) || previewFailed || !preview.baselineKnown ||
-                                     !opt.equivalent(v, get(preview.inherited, key, opt.base)))) ||
+                (filterDiff == 1 &&
+                 (secret(key) || previewFailed || !preview.baselineKnown ||
+                  !opt.equivalent(v, get(preview.inherited, key,
+                                         modelInfo().baseline(opt, draftSettings()))))) ||
                 (filterDiff == 2 &&
                  (!saved.values.contains(key) || (!secret(key) && saved.values.at(key) != v))))
                 row(opt);
@@ -1243,7 +1260,7 @@ void App::render(float width, float height, const Display* display) {
         raised(left, bottom - 41, right - left, 40, p.raised);
         scene.text(left + 12, bottom - 31, right - left - 24, notice, p.text, 13, true);
     }
-    if (!modal.empty()) dialog(display);
+    if (!modal.empty() && sheet != Sheet::Reference) dialog(display);
     if (!menuItems.empty()) popup();
     dirty = false;
 }

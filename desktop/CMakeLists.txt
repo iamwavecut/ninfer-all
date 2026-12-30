@@ -207,7 +207,7 @@ endif()
 file(GLOB option_headers CONFIGURE_DEPENDS ../src/product/*_options.h)
 add_custom_command(OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/resources.inc"
   COMMAND Python3::Interpreter "${CMAKE_CURRENT_SOURCE_DIR}/resources.py" "${CMAKE_CURRENT_BINARY_DIR}/resources.inc"
-  DEPENDS resources.py ../LICENSE routes.json labels.json option_names.json ../docs/server-options.md ../catalog/models.json
+  DEPENDS resources.py ../LICENSE routes.json labels.json option_names.json option_values.json ../docs/server-options.md ../catalog/models.json
     ../src/serve/serve_options.cpp ${option_headers} VERBATIM)
 target_sources(desktop_core PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/resources.inc")
 target_sources(desktop_core PRIVATE system.cpp regional.cpp)

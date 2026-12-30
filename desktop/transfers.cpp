@@ -1233,15 +1233,25 @@ void App::components() {
         "control-vector-scaled", "draft-model", "ngram-table", "graft"};
     for (int i = 0; i < int(types.size()); i++) {
         auto key = types[i], v = get(pfile.values, key);
-        line("--" + key, v.empty() ? catalog.options.at(key).kind : v, t("Выбрать файл"),
-             [this, i] { choose(i + 10); });
+        const auto& option = catalog.options.at(key);
+        line(option.titles.at(language),
+             "--" + key + " · " +
+                 optionText(option, v.empty() ? modelInfo().baseline(option, pfile.values) : v,
+                            formats),
+             t("Выбрать файл"), [this, i] { choose(i + 10); });
         if (y - 65 < bottom && y > scene.top)
             hit(left, y - 65, right - left - 257, 63, [this, key] { editor(key); });
     }
     for (string key :
-         {"control-vector-layer-range", "spec", "draft-tokens", "loop-passes", "default-graft"})
-        line("--" + key, get(pfile.values, key, catalog.options.at(key).base), t("Своё значение…"),
-             [this, key] { editor(key); });
+         {"control-vector-layer-range", "spec", "draft-tokens", "loop-passes", "default-graft"}) {
+        const auto& option = catalog.options.at(key);
+        line(option.titles.at(language),
+             "--" + key + " · " +
+                 optionText(option,
+                            get(pfile.values, key, modelInfo().baseline(option, pfile.values)),
+                            formats),
+             t("Своё значение…"), [this, key] { editor(key); });
+    }
 }
 
 } // namespace desktop

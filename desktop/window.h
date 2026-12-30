@@ -13,7 +13,7 @@ namespace desktop {
 using Action = std::function<void()>;
 string modelTitle(const Json& item);
 string fit(string text, float width, float size, bool bold = false);
-Strings wrapText(const string& body, float width, float size, bool bold);
+Strings wrapText(const string& body, float width, float size, bool bold, size_t limit = SIZE_MAX);
 
 struct Target {
     float x, y, w, h;
@@ -74,9 +74,11 @@ struct App {
     uint64_t toggleTime = 0;
     bool inBody = false, prepareReport = false;
     void scrollTo(float value);
-    void menu(float x, float y, float width, Strings labels, std::function<void(int)> callback);
+    void menu(float x, float y, float width, Strings labels, std::function<void(int)> callback,
+              Strings tokens = {}, int selected = -1);
     std::function<void(int)> selectItem;
-    Strings menuItems;
+    Strings menuItems, menuTokens;
+    int menuSelected = -1;
     float menuX = 0, menuY = 0, menuWidth = 0;
     void popup();
     void segment(float x, float y, float width, string label, Action callback, bool selected);
@@ -85,7 +87,8 @@ struct App {
                      Action callback, bool primary = false, bool flat = false);
 
 
-    enum class Sheet { None, Settings, License, Profiles };
+    enum class Sheet { None, Settings, License, Profiles, Reference };
+    Strings referenceLines;
     Sheet sheet      = Sheet::None;
     float pageScroll = 0, thumbX = 0;
     int pressed = -1;

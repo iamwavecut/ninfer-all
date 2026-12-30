@@ -8,6 +8,15 @@
     "请关闭正在使用此文件夹的其他启动器或服务器，并检查访问权限。",
     "このフォルダーを使用中の別のランチャーまたはサーバーを終了し、アクセス権を確認してください。"
   ],
+  "Выберите одно из доступных значений.": [
+    "Select one of the available values.",
+    "Wählen Sie einen der verfügbaren Werte.",
+    "Elige uno de los valores disponibles.",
+    "Sélectionnez une des valeurs proposées.",
+    "Selecione um dos valores disponíveis.",
+    "请选择一个可用值。",
+    "指定可能な値を選択してください。"
+  ],
   "Загрузить обновление": [
     "Download update",
     "Update laden",

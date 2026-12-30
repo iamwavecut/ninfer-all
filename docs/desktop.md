@@ -236,6 +236,21 @@ The launcher keeps the number format that was active when you opened the
 field. Correct a number outside the displayed limits before you apply it.
 The limits can depend on other options, such as the active draft method.
 
+In **Expert**, open the value menu to see the choices. A check mark
+identifies the current choice. The menu shows the server token beside its
+translated name. For example, select **System RAM** to set
+`--expert-residency host`. Select **Reset** to remove a profile override.
+For a parameter that also accepts a number, select **Custom value** to
+enter one. You can also select the parameter name to open the editor.
+Select **Documentation** in the editor for the English reference excerpt.
+It works offline. Press Escape to return to the field without losing your edit.
+
+The default can depend on the model, adapter, or request count. For
+example, with 32 concurrent requests the default queue holds 32 requests.
+If the server determines the value at startup, the editor shows the
+source of the default and leaves the input empty. An explicit value that
+matches a known default stays in the profile until you reset it.
+
 Profiles, INI exports and server arguments use ungrouped digits and a
 decimal point. Use server syntax for ports, device IDs, lists, paths
 and compound options such as `--post-thinking-sampler`.
@@ -260,7 +275,11 @@ When you add a server option, add its name to `desktop/option_names.json`.
 Use the order Russian, English, German, Spanish, French, Portuguese,
 Simplified Chinese and Japanese. To reuse an existing interface label,
 enter its Russian key from `desktop/labels.json` in place of the array.
-The resource generator checks the option list at build time.
+Use the same order in `desktop/option_values.json` for named choices,
+default descriptions and short editor hints. In `desktop/resources.py`,
+keep literal values separate from descriptions. The resource generator
+checks names, named choices and default values at build time. An option
+without a translated hint uses the English server reference.
 
 If you change a translation, use Python 3.11 with `fonttools==4.69.1` to run
 `python3.11 desktop/fonts/subset.py`. If it reports missing characters, follow

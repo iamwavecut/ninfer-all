@@ -33,7 +33,15 @@ Catalog::Catalog() {
     for (auto chunk : resources) data += chunk;
     auto all = Json::parse(data);
     for (auto& [key, v] : all.at("options").items()) {
-        Option o{key, v[0], v[1], v[2], v[3], v[4].get<Strings>()};
+        Option o{key,
+                 v[0],
+                 v[1],
+                 v[2],
+                 v[3],
+                 v[4].get<Strings>(),
+                 v[5].get<std::map<string, Strings>>(),
+                 v[6].get<Strings>(),
+                 v[7].get<Strings>()};
         if (std::find(groups.begin(), groups.end(), o.group) == groups.end())
             groups.push_back(o.group);
         options.emplace(key, std::move(o));
@@ -784,8 +792,7 @@ void validate(const Profile& p, const Option& o, const string& val) {
     }
     if (o.numeric() != Option::Numeric::Text) {
         require(p.validNumber(o, val), error);
-    } else if (o.kind.find('|') != string::npos &&
-               o.kind.find_first_of("ABCDEFGHIJKLMNOPQRSTUVWXYZ") == string::npos) {
+    } else if (o.fixedChoices()) {
         const auto choices = split(o.kind, '|');
         require(std::find(choices.begin(), choices.end(), val) != choices.end(), error);
     }
@@ -818,7 +825,8 @@ bool Profile::validNumber(const Option& o, const string& val, const ModelInfo* i
 }
 
 string Profile::limits(const Option& o, const std::function<string(uint64_t)>& format,
-                       const ModelInfo* info) const {
+                       const ModelInfo* info,
+                       const std::function<string(const string&)>& choice) const {
     if (o.numeric() == Option::Numeric::Text) {
         if (o.kind == "switch" || o.kind == "flag" || o.kind.size() == 1) return {};
         if (!info || o.kind.find('|') == string::npos) return o.kind;
@@ -838,7 +846,7 @@ string Profile::limits(const Option& o, const std::function<string(uint64_t)>& f
     if (o.kind.find('|') != string::npos)
         for (auto& v : split(o.kind, '|'))
             if (v != "N" && v != "F" && v != "X" && (!info || info->accepts(o.name, v)))
-                result += (result.empty() ? "" : " / ") + v;
+                result += (result.empty() ? "" : " / ") + (choice ? choice(v) : v);
     return result;
 }
 

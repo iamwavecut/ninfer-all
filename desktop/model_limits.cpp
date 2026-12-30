@@ -229,7 +229,39 @@ void ModelProbe::check(const Profile& profile) {
 }
 
 string ModelInfo::baseline(const Option& option, const Args& args) const {
-    if (option.name == "spec") return "auto";
+    // Only show a concrete default when the inputs that determine it are known.
+    // In particular, --max-concurrency auto is resolved by the server.
+    const auto& key = option.name;
+    if (key == "max-pending-requests" || key == "prefill-stall-budget-ms" ||
+        key == "device-state-slots" || key == "max-private-continuations" ||
+        key == "max-shared-prefixes" || key == "kv-lease-growth") {
+        auto count = number(get(args, "max-concurrency", "1"));
+        if (!count || count > 64) return {};
+        if (key == "max-pending-requests") return std::to_string(std::max<uint64_t>(16, count));
+        if (key == "prefill-stall-budget-ms") return count > 8 ? "round" : "0";
+        if (key == "kv-lease-growth")
+            return count > 8 && get(args, "prefix-reuse") != "off" ? "on" : "off";
+        if (get(args, "prefix-reuse") == "off" || args.contains("graft")) return {};
+        if (key == "device-state-slots") return std::to_string(std::min<uint64_t>(8, count));
+        if (key == "max-private-continuations") return std::to_string(2 * count);
+        return std::to_string(std::max<uint64_t>(7, count));
+    }
+    if (key == "max-long-anchors-per-continuation" && get(args, "prefix-reuse") != "off")
+        return get(args, "auto-long-anchors") == "on" ? "4" : "2";
+    if (key == "cache-taps-per-request") {
+        auto host = get(args, "host-cache-mib", "auto");
+        return host == "auto" || number(host) ? "8" : "2";
+    }
+    if (key == "cache-tap-ladder" || key == "cache-tap-min-gap") {
+        auto chunk = number(get(args, "prefill-chunk", "1024"));
+        if (key == "cache-tap-ladder") return std::to_string(std::max<uint64_t>(4096, 2 * chunk));
+        return std::to_string(std::max<uint64_t>(1024, chunk));
+    }
+    if (key == "ngram-ram-mib") {
+        auto mode = get(args, "ngram-residency", "disk");
+        if (mode == "disk") return "0";
+        if (mode == "ram-hot") return "4096";
+    }
     if (option.name == "draft-tokens") {
         const auto spec = get(args, "spec");
         if (spec == "dmtp" || spec == "dspine") return "7";
@@ -237,7 +269,7 @@ string ModelInfo::baseline(const Option& option, const Args& args) const {
             ((spec == "dspark" && family != Gemma) || spec == "dfly2" || spec == "eagle3" ||
              (spec == "dflash2" && (family == Inkling || family == Muse))))
             return std::to_string(ceiling(option.name, args));
-        return "unset";
+        return {};
     }
     if (option.name == "kv-dtype") {
         if (family == Mistral) return "fp8";
