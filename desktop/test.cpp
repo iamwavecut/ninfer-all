@@ -1051,6 +1051,10 @@ string earlierHelp() {
         text.erase(start, text.find('\n', start + 1) - start);
     }
     text.erase(text.find("startup|off|calibrate"), string("startup|").size());
+    text.erase(text.find("|round", text.find("--prefill-stall-budget-ms N")),
+               string("|round").size());
+    text.erase(text.find("|auto", text.find("--kv-capacity N")), string("|auto").size());
+    text.erase(text.find(" | --lm-head-q6"), string(" | --lm-head-q6").size());
     text += "                                See --kv-center in later versions.\n";
     return text;
 }
@@ -1067,6 +1071,7 @@ string newerHelp() {
                 "|measure");
     text.insert(text.find("--kv-center off|k|v|kv") + string("--kv-center off|k|v|kv").size(),
                 "|new-mode");
+    text.insert(text.find("N|round") + string("N|round").size(), "|adaptive");
     return text;
 }
 
@@ -1091,6 +1096,11 @@ void exerciseHelp(const fs::path& dir, const Catalog& catalog) {
             "Missed a flag or enum difference in packaged help");
     require(help.unlisted({{"device-profile", "off"}, {"thinking", "off"}}).empty(),
             "Valid switch or mode flagged");
+    require(help.listed("prefill-stall-budget-ms", "120") && !help.listed("kv-capacity", "auto") &&
+                !help.listed("prefill-stall-budget-ms", "round") && help.listed("lm-head-q4") &&
+                !help.listed("lm-head-q6") && help.listed("embedding-q6") &&
+                help.listed("host-cache-mib", "auto"),
+            "Confused the numeric operand, its optional mode or a second switch");
     Profile layered;
     layered.directory = root;
     atomic_write(root / "model.ini", "model = example.ninfer\ndevice-profile = startup\n");
@@ -1103,9 +1113,21 @@ void exerciseHelp(const fs::path& dir, const Catalog& catalog) {
     atomic_write(file, ninfer::serve::serve_usage_text("other-path"));
     auto updated = ServerHelp::read(root, catalog);
     require(updated.recognized && updated.unlisted(args).empty(), "Stale packaged help");
+    require(updated.listed("prefill-stall-budget-ms", "round") && updated.listed("lm-head-q6"),
+            "The original package did not restore its mode and switches");
     require(!updated.hasExtras() && !help.listed("kv-center") &&
                 !help.listed("device-profile", "startup") && help.listed("device-profile", "off"),
             "Confused removed options and retired modes");
+    for (const string syntax : {"F|auto", "PATH"}) {
+        const string key = "prefill-stall-budget-ms";
+        auto changed     = ninfer::serve::serve_usage_text("ninfer-serve");
+        changed.replace(changed.find("N|round", changed.find("--" + key)), 7, syntax);
+        atomic_write(file, changed);
+        auto different = ServerHelp::read(root, catalog);
+        require(!different.listed(key) && different.changedSyntax(key) == syntax &&
+                    different.unlisted({{key, "42"}}) == Strings{key},
+                "The old integer editor survived a change of operand type");
+    }
     atomic_write(file, newerHelp());
     auto next      = ServerHelp::read(root, catalog);
     Catalog active = catalog;
@@ -1114,6 +1136,43 @@ void exerciseHelp(const fs::path& dir, const Catalog& catalog) {
                 active.options.at("future-auth").kind == "unsupported" &&
                 active.options.at("future-range").kind == "unsupported",
             "Guessed an unknown or multi-operand syntax");
+    {
+        const string key = "prefill-stall-budget-ms";
+        const auto ini   = root / "delay.ini";
+        const auto json  = root / "delay.json";
+        Profile mixed;
+        mixed.directory        = root;
+        mixed.model            = "example.ninfer";
+        mixed.values["config"] = "delay.ini";
+        atomic_write(ini, "prefill-stall-budget-ms = round\n");
+        require(help.unlisted(mixed.resolve(active).effective.values) == Strings{key},
+                "The old package did not warn about an inherited mode");
+        mixed.values["config"] += "\ndelay.json";
+        atomic_write(json, R"({"prefill-stall-budget-ms":"adaptive"})");
+        const auto combined = mixed.resolve(active, true);
+        require(combined.effective.values.at(key) == "adaptive" &&
+                    combined.sources.at(key) == utf8(json),
+                "A new mode did not override the earlier file");
+        mixed.values[key] = "60000";
+        require(mixed.resolve(active).effective.values.at(key) == "60000",
+                "Numeric override did not replace an inherited mode");
+        mixed.values[key] = "60001";
+        rejects([&] { mixed.resolve(active); });
+        mixed.values.erase("config");
+        mixed.values[key]   = "adaptive";
+        const auto exported = root / "delay-export.ini";
+        mixed.export_to(active, exported);
+        Profile imported;
+        imported.import(active, exported);
+        require(imported.argv(active) ==
+                    Strings{utf8(root / "example.ninfer"), "--" + key, "adaptive"},
+                "A named alternative changed during export");
+        updated.apply(active);
+        rejects([&] { imported.resolve(active); });
+        next.apply(active);
+        require(imported.resolve(active).effective.values.at(key) == "adaptive",
+                "Restoring the package failed to restore the saved mode");
+    }
     Profile profile;
     profile.directory  = root;
     profile.model      = "demo.ninfer";
@@ -4094,7 +4153,29 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             send(SDLK_RETURN);
             require(app.state.draft == p && !app.state.dirty(app.catalog),
                     "Session edit changed the profile");
+#ifdef __linux__
+            {
+                auto previousHelp = app.serverHelp;
+                const auto folder = dir / "review-help";
+                atomic_write(folder / "help" / "ninfer-serve.txt", earlierHelp());
+                app.serverHelp = ServerHelp::read(folder, app.catalog);
+                auto review    = [&](std::vector<SDL_Keycode> script) {
+                    require(SDL_AddEventWatch(dialogKeys, &script), SDL_GetError());
+                    app.requestStart();
+                    SDL_RemoveEventWatch(dialogKeys, &script);
+                    require(script.empty(), "Started without reviewing an unlisted option");
+                };
+                review({SDLK_RETURN});
+                require(!app.server.active() && app.state.draft == p &&
+                            !app.state.dirty(app.catalog),
+                        "Default action started the server or discarded the draft");
+                review({SDLK_TAB, SDLK_RETURN});
+                require(app.server.active(), "Explicit approval did not start the server");
+                app.serverHelp = std::move(previousHelp);
+            }
+#else
             app.start();
+#endif
             auto until = SDL_GetTicks() + 5000;
             while (SDL_GetTicks() < until && app.server.sample.rate < 0) {
                 app.tick();
@@ -4853,8 +4934,40 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 app.render(1280, 864);
                 require(!hasTarget("mode-startup") && hasTarget("mode-off"),
                         "Retired device mode was offered");
+                const auto withModel   = app.state.draft;
+                const string delay     = "prefill-stall-budget-ms";
+                app.state.draft        = {};
+                app.state.draft.values = {{"max-concurrency", "12"}, {delay, "round"}};
+                app.nav(0);
+                app.expert = true;
+                app.query  = "--kv-capacity";
+                app.render(1280, 864);
+                require(!hasTarget("automatic-kv-capacity") && hasTarget("kv-capacity"),
+                        "A number-only option still had the Auto shortcut");
+                app.query = "--" + delay;
+                app.render(1280, 864);
+                click("model-issue");
+                key(SDLK_RETURN);
+                require(app.editKey == delay && app.choices.empty() &&
+                            app.field.text() == "round" && visible("нет этого режима") &&
+                            !visible("По умолчанию · Один шаг генерации") &&
+                            app.helpNote(app.serverHelp, app.state.draft.values)
+                                .ends_with("--" + delay),
+                        "The retired delay was offered, accepted or presented as the default");
+                shot("package-number");
+                app.field.reset("12");
                 atomic_write(app.state.server / "help" / "ninfer-serve.txt", newerHelp());
                 app.useVersion("ninfer-serve 2099-01-01.1");
+                require(app.field.text() == "12" && app.choices == Strings{"round", "adaptive"},
+                        "Changing package erased text or retained the old editor choices");
+                app.field.reset("adaptive");
+                key(SDLK_RETURN);
+                require(app.editKey.empty() && app.state.draft.values.at(delay) == "adaptive" &&
+                            app.server.instance() == instance,
+                        "The editor did not apply the package's new mode to the draft");
+                app.state.draft = withModel;
+                app.query.clear();
+                app.diagnosticsTab(App::Tab::GPU);
                 app.server.launch.values["future-limit"] = "16";
                 try {
                     app.connect(dir);

@@ -235,11 +235,20 @@ It does not start a second server or send your profile over the network.
   the `--no-` prefix. For other forms, such as a path or two values,
   update the launcher to edit the argument.
 - The launcher also compares explicit lists of modes for known options.
+  This includes options that accept a number or a mode such as `N|auto`.
   The menu shows the modes in the selected package, subject to model limits.
+  When those lists differ, the option help shows the installed syntax
+  above the built-in description. New modes keep their command-line names.
+  If the server no longer lists a saved mode, enter a different value
+  or reset the option. Reset lets the server choose its default.
+  If the server requires a different type of value, the old editor is
+  unavailable. Reset the option or select a compatible package.
   Search by name to find an option that the package no longer lists.
 - If the package omits a configured option or mode, select the message below
-  the model to review it. This includes values from launch files. The restart
-  confirmation lists the affected options. A warning does not remove a value.
+  the model to review it. This includes values from launch files. Before
+  launch or restart, check the affected options in the confirmation window.
+  Cancel to edit them. If you continue, the server can reject the command.
+  A warning does not remove a value.
   If you switch back to a package without a launcher extension, reset the
   unknown argument in **Changes** or select the package that supports it.
   The launcher keeps the saved profile.

@@ -292,6 +292,9 @@ struct App {
     void prompt(string title, string text, string label, Action apply, Strings items = {},
                 bool password = false);
     void editor(const string& key, bool customNumber = false);
+    Strings editorChoices(const Option&);
+    string optionBase(const Option&, const Args&);
+    string optionHint(const Option&) const;
     string optionText(const Option&, const string&, const RegionalFormats&) const;
     string optionMode(const Option&, const string& value) const;
     string optionLimits(const Option&, const RegionalFormats&, const Strings& buttons = {},
@@ -356,7 +359,7 @@ struct App {
     void heading(const string& label);
     void line(string label, string detail, string action, Action click, bool primary = false);
     void dock();
-    void start(LaunchMode mode = LaunchMode::Serve);
+    void start(LaunchMode mode = LaunchMode::Serve, bool reviewed = false);
     void requestStart(LaunchMode mode = LaunchMode::Serve);
     void commandButton(float x, float y);
     void memoryDock(float base);

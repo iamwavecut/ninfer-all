@@ -132,6 +132,35 @@ namespace {
 struct Declaration {
     string syntax, description;
     Strings choices;
+    char scalar = 0;
+
+    void readModes() {
+        // A single numeric placeholder can occur on either side of named
+        // alternatives. Literal numbers in a closed list are modes, but
+        // never let them bypass the bounds of an open numeric domain.
+        if (syntax.empty() || syntax.ends_with('|')) return;
+        Strings names;
+        char number = 0;
+        for (const auto& token : split(syntax, '|')) {
+            if (token == "N" || token == "F" || token == "X") {
+                if (number) return;
+                number = token.front();
+            } else {
+                if (token.empty() || token.starts_with('-') ||
+                    token.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_") !=
+                        string::npos)
+                    return;
+                names.push_back(token);
+            }
+        }
+        if (!number && names.size() < 2) return;
+        if (number && std::any_of(names.begin(), names.end(), [](const string& name) {
+                return name.front() < 'a' || name.front() > 'z';
+            }))
+            return;
+        scalar  = number;
+        choices = std::move(names);
+    }
 };
 
 using Declarations = std::map<string, Declaration>;
@@ -158,12 +187,32 @@ Declarations declarations(const string& text) {
         if (line[end] != ' ') continue;
         auto& token = entry.syntax;
         token       = line.substr(end + 1, line.find_first_of(" \t\r", end + 1) - end - 1);
-        if (token.empty() && line.find_first_not_of(' ', end) != string::npos) token = "flag";
-        // Only compare explicit, closed alternatives. N|auto is an open numeric domain.
-        if (token.find('|') != string::npos && !token.starts_with('|') && !token.ends_with('|') &&
-            token.find("||") == string::npos &&
-            token.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-_|") == string::npos)
-            entry.choices = split(token, '|');
+        if (token.empty()) {
+            if (line.find_first_not_of(' ', end) != string::npos) token = "flag";
+            continue;
+        }
+        // Some switches share a declaration, e.g. --embedding-q4 | --embedding-q6.
+        if (token == "|" && line.compare(end, 5, " | --") == 0) {
+            const auto start = end + 5;
+            const auto last =
+                line.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-", start);
+            auto second = line.substr(start, last - start);
+            if (!second.empty() && second.front() != '-' && second.size() <= 96 &&
+                (last == string::npos || line.compare(last, 2, "  ") == 0)) {
+                entry.syntax    = "flag";
+                entries[second] = entry;
+            }
+            continue;
+        }
+        // With two operands the first word is not a scalar declaration.
+        const auto pos = end + 1 + token.size();
+        if (pos + 1 < line.size() && line[pos] == ' ' &&
+            std::string_view("ABCDEFGHIJKLMNOPQRSTUVWXYZ[<").find(line[pos + 1]) !=
+                std::string_view::npos) {
+            entry.syntax = "unsupported";
+            continue;
+        }
+        entry.readModes();
     }
     return entries;
 }
@@ -209,12 +258,24 @@ ServerHelp ServerHelp::read(const fs::path& folder, const Catalog& catalog) {
         auto actual = find(installed);
         if (actual == installed.end()) {
             result.absent.emplace(key, Strings{});
-        } else if (!actual->second.choices.empty() && !expected->second.choices.empty()) {
+        } else if (expected->second.scalar != actual->second.scalar &&
+                   (actual->second.scalar || !actual->second.choices.empty() ||
+                    actual->second.syntax == "flag" || actual->second.syntax == "PATH" ||
+                    actual->second.syntax == "FILE" || actual->second.syntax == "DIR")) {
+            // A new operand type invalidates the editor itself, even when
+            // one of the old modes is still present. Keep the saved spelling.
+            result.absent.emplace(key, Strings{});
+            result.syntax[key] = actual->second.syntax;
+        } else if (expected->second.scalar == actual->second.scalar &&
+                   (expected->second.scalar ||
+                    (!actual->second.choices.empty() && !expected->second.choices.empty()))) {
             const auto& available = actual->second.choices;
             for (const auto& choice : expected->second.choices)
                 if (std::find(available.begin(), available.end(), choice) == available.end())
                     result.absent[key].push_back(choice);
-            if (option.fixedChoices()) {
+            if (option.fixedChoices() ||
+                (expected->second.scalar && option.numeric() != Option::Numeric::Text &&
+                 !option.identifier())) {
                 auto known = split(option.kind, '|');
                 for (const auto& choice : available) {
                     const auto& original = expected->second.choices;
@@ -223,6 +284,8 @@ ServerHelp ServerHelp::read(const fs::path& folder, const Catalog& catalog) {
                         result.added[key].push_back(choice);
                 }
             }
+            if (result.absent.contains(key) || result.added.contains(key))
+                result.syntax[key] = actual->second.syntax;
         }
     }
     auto label = [&](const string& key) {
@@ -256,17 +319,9 @@ ServerHelp ServerHelp::read(const fs::path& folder, const Catalog& catalog) {
         // Never infer that arbitrary text, paths or multiple operands are safe
         // to expose in profiles from a fragment of command help.
         if (entry.choices.empty() && option.kind != "flag" && option.kind != "N" &&
-            option.kind != "F" && option.kind != "N|auto" && option.kind != "auto|N")
+            option.kind != "F")
             option.kind = "unsupported";
-        if (option.kind != "unsupported" && entry.syntax != "flag") {
-            const auto pos = key.size() + 3 + entry.syntax.size();
-            // The help uses one space between operands. A second placeholder
-            // or an optional operand is not a single scalar.
-            if (pos + 1 < entry.description.size() && entry.description[pos] == ' ' &&
-                std::string_view("ABCDEFGHIJKLMNOPQRSTUVWXYZ[<").find(entry.description[pos + 1]) !=
-                    std::string_view::npos)
-                option.kind = "unsupported";
-        }
+        if (entry.scalar && option.numeric() == Option::Numeric::Text) option.kind = "unsupported";
         if (toggle) option.kind = "switch";
         option.help   = entry.description;
         option.titles = label(option.kind == "unsupported"      ? "Параметр"
@@ -297,6 +352,18 @@ ServerHelp ServerHelp::read(const fs::path& folder, const Catalog& catalog) {
 bool Option::fromPackage(const string& value) const {
     return packageOnly() ||
            std::find(addedChoices.begin(), addedChoices.end(), value) != addedChoices.end();
+}
+
+Strings Option::modes() const {
+    if (kind == "switch") return {"on", "off"};
+    Strings result;
+    if (kind.find('|') != string::npos)
+        for (auto& mode : split(kind, '|'))
+            if (!mode.empty() && ((mode.front() >= 'a' && mode.front() <= 'z') ||
+                                  (mode.front() >= '0' && mode.front() <= '9')))
+                result.push_back(std::move(mode));
+    result.insert(result.end(), addedChoices.begin(), addedChoices.end());
+    return result;
 }
 
 void ServerHelp::apply(Catalog& schema) const {

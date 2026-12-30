@@ -359,8 +359,7 @@ void App::components() {
     auto setting = [&](string key) {
         const auto& option = catalog.options.at(key);
         bool locked        = inherited(preview, key);
-        string value =
-            optionText(option, get(args, key, modelInfo().baseline(option, args)), formats);
+        string value       = optionText(option, get(args, key, optionBase(option, args)), formats);
         if (key == "control-vector-layer-range") {
             if (const auto range = vectorLayers(get(args, key)); !range.empty())
                 value = range.front() + "–" + range.back();

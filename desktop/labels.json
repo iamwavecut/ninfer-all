@@ -773,14 +773,23 @@
     "请检查此版本的服务器是否支持该设置。",
     "このサーバーのバージョンが設定に対応しているか確認してください。"
   ],
-  "В справке сервера нет этих настроек": [
-    "Settings missing from the server help",
-    "In der Serverhilfe nicht aufgeführte Einstellungen",
-    "Ajustes ausentes de la ayuda del servidor",
-    "Réglages absents de l’aide du serveur",
-    "Configurações ausentes da ajuda do servidor",
-    "服务器帮助中未列出的设置",
-    "サーバーのヘルプにない設定"
+  "Эти настройки отличаются от справки сервера. Запуск может завершиться ошибкой.": [
+    "These settings differ from the server help. The server might fail to start.",
+    "Diese Einstellungen weichen von der Serverhilfe ab. Der Start kann fehlschlagen.",
+    "Estos ajustes difieren de la ayuda del servidor. El inicio podría fallar.",
+    "Ces réglages diffèrent de l’aide du serveur. Le démarrage risque d’échouer.",
+    "Estas configurações diferem da ajuda do servidor. A inicialização pode falhar.",
+    "这些设置与服务器帮助中的说明不符，可能导致启动失败。",
+    "これらの設定はサーバーのヘルプと異なります。起動に失敗する可能性があります。"
+  ],
+  "Изменился формат параметра": [
+    "Option format changed",
+    "Optionsformat geändert",
+    "Cambió el formato de la opción",
+    "Format de l’option modifié",
+    "Formato da opção alterado",
+    "参数格式已更改",
+    "設定の形式が変わりました"
   ],
   "Черновые токены": [
     "Draft tokens",
@@ -6388,6 +6397,42 @@
     "Nesta versão",
     "此版本",
     "このバージョン"
+  ],
+  "Режима нет в справке сервера": [
+    "Mode missing from server help",
+    "Modus fehlt in der Serverhilfe",
+    "El modo no figura en la ayuda del servidor",
+    "Mode absent de l’aide du serveur",
+    "Modo ausente na ajuda do servidor",
+    "服务器帮助中没有此模式",
+    "サーバーのヘルプにないモードです"
+  ],
+  "Синтаксис установленного сервера": [
+    "Installed server syntax",
+    "Syntax des installierten Servers",
+    "Sintaxis del servidor instalado",
+    "Syntaxe du serveur installé",
+    "Sintaxe do servidor instalado",
+    "已安装服务器的语法",
+    "インストール済みサーバーの構文"
+  ],
+  "Встроенная справка описывает другую версию сервера.": [
+    "The built-in help describes a different server version.",
+    "Die integrierte Hilfe beschreibt eine andere Serverversion.",
+    "La ayuda integrada describe otra versión del servidor.",
+    "L’aide intégrée décrit une autre version du serveur.",
+    "A ajuda integrada descreve outra versão do servidor.",
+    "内置帮助介绍的是其他版本的服务器。",
+    "組み込みヘルプは別のバージョンのサーバーについて説明しています。"
+  ],
+  "В справке сервера нет этого режима. Измените значение или сбросьте параметр.": [
+    "The server help does not list this mode. Change the value or reset the option.",
+    "In der Serverhilfe fehlt dieser Modus. Ändern Sie den Wert oder setzen Sie die Option zurück.",
+    "La ayuda del servidor no incluye este modo. Cambia el valor o restablece la opción.",
+    "Ce mode ne figure pas dans l’aide du serveur. Modifiez la valeur ou réinitialisez l’option.",
+    "A ajuda do servidor não inclui este modo. Altere o valor ou redefina a opção.",
+    "服务器帮助中没有此模式。请更改值或重置此选项。",
+    "サーバーのヘルプにこのモードはありません。値を変更するか、設定をリセットしてください。"
   ],
   "Задаёт сервер": [
     "Set by the server",

@@ -23,6 +23,14 @@ float countBadge(Scene& scene, const Palette& p, const Display* display, float r
     return left;
 }
 
+// A newer package can add these modes to a setting with no built-in mode titles.
+const char* commonMode(const string& value) {
+    if (value == "auto") return "Авто";
+    if (value == "on") return "Вкл.";
+    if (value == "off") return "Выкл.";
+    return nullptr;
+}
+
 // The compound sampler, individual fields and the switch can overwrite one
 // another. Only an explicit edit changes which spelling takes precedence.
 bool samplerPeers(const Profile& profile, const string& key) {
@@ -136,12 +144,47 @@ void App::line(string label, string detail, string action, Action click, bool pr
     y += 65;
 }
 
+string App::optionBase(const Option& option, const Args& settings) {
+    auto base = modelInfo().baseline(option, settings);
+    return serverHelp.listed(option.name, base) ? base : string{};
+}
+
+string App::optionHint(const Option& option) const {
+    auto syntax = serverHelp.changedSyntax(option.name);
+    if (!syntax.empty()) {
+        string labels;
+        for (const auto& mode : split(syntax, '|')) {
+            if (!labels.empty()) labels += " / ";
+            if (mode == "N")
+                labels += t("Целое число");
+            else if (mode == "F" || mode == "X")
+                labels += t("Число");
+            else if (mode == "PATH")
+                labels += t("Путь");
+            else if (mode == "FILE")
+                labels += t("Файл");
+            else if (mode == "DIR")
+                labels += t("Папка");
+            else if (mode == "flag")
+                labels += t("Включить при запуске");
+            else
+                labels += optionMode(option, mode);
+        }
+        return t("Синтаксис установленного сервера") + "   " + labels;
+    }
+    return option.hint.at(language);
+}
+
 string App::optionText(const Option& o, const string& value, const RegionalFormats& region) const {
-    if (value.empty()) return o.baseTitle.empty() ? t("Не задано") : o.baseTitle.at(language);
+    if (value.empty()) {
+        if (!serverHelp.changedSyntax(o.name).empty()) return t("Задаёт сервер");
+        return o.baseTitle.empty() ? t("Не задано") : o.baseTitle.at(language);
+    }
     if (o.name == "device-profile") return modeTitle(value);
     if (o.name == "no-ngram-table" && value == "on") return t("Отключить при запуске");
     if (auto title = o.choiceTitles.find(value); title != o.choiceTitles.end())
         return title->second.at(language);
+    if (auto title = commonMode(value); title && o.fromPackage(value)) return t(title);
     auto result = region.display(o, value);
     if (!o.base.empty() && !o.baseTitle.empty() && o.equivalent(value, o.base))
         result += " · " + o.baseTitle.at(language);
@@ -150,7 +193,10 @@ string App::optionText(const Option& o, const string& value, const RegionalForma
 
 string App::optionMode(const Option& option, const string& value) const {
     const auto entry = option.choiceTitles.find(value);
-    if (entry == option.choiceTitles.end()) return value;
+    if (entry == option.choiceTitles.end()) {
+        if (auto title = commonMode(value)) return t(title) + " (" + value + ")";
+        return value;
+    }
     const auto title = optionText(option, value, formats);
     // Format names such as BF16 have the same spelling in every language.
     if (title == value || std::all_of(entry->second.begin(), entry->second.end(),
@@ -161,6 +207,7 @@ string App::optionMode(const Option& option, const string& value) const {
 
 string App::optionLimits(const Option& o, const RegionalFormats& region, const Strings& buttons,
                          bool syntax) {
+    if (!serverHelp.listed(o.name)) return {};
     const auto& info = modelInfo();
     if (o.name == "lookup-draft-tokens" && info.qwen35()) return t("Недоступно");
     if (o.packageOnly()) return o.kind == "unsupported" || o.fixedChoices() ? "" : o.kind;
@@ -173,7 +220,9 @@ string App::optionLimits(const Option& o, const RegionalFormats& region, const S
         o, [&](uint64_t n) { return region.number(n); }, &info,
         [&](const string& value) {
             // The editor already displays these modes as named buttons.
-            if (std::find(buttons.begin(), buttons.end(), value) != buttons.end()) return string{};
+            if (!serverHelp.listed(o.name, value) ||
+                std::find(buttons.begin(), buttons.end(), value) != buttons.end())
+                return string{};
             return syntax ? optionMode(o, value) : optionText(o, value, region);
         });
     if (o.name == "max-context" && !info.ceiling(o.name, draftSettings())) {
@@ -205,30 +254,11 @@ string App::optionLimits(const Option& o, const RegionalFormats& region, const S
     return text;
 }
 
-void App::editor(const string& key, bool customNumber) {
-    if (key == "config") return nav(9);
-    if (key == "device-profile") {
-        diagnosticsTab(Tab::GPU);
-        return;
-    }
-    if (key == "devices" || key == "copies") {
-        deviceGroup(key, my + 12);
-        return;
-    }
-    if (key == "device") {
-        deviceMenu(false, my + 12);
-        return;
-    }
-    auto& o = catalog.options.at(key);
-    Strings choices;
-    if (o.kind.find('|') != string::npos)
-        for (auto& v : split(o.kind, '|')) {
-            if ((v[0] >= 'a' && v[0] <= 'z') || std::isdigit(static_cast<unsigned char>(v[0])))
-                choices.push_back(v);
-        }
-    if (o.binary()) choices = {"on", "off"};
-    choices.insert(choices.end(), o.addedChoices.begin(), o.addedChoices.end());
-    if (key == "max-context") choices = {"8192", "16384", "32768", "65536", "131072"};
+Strings App::editorChoices(const Option& o) {
+    const auto& key = o.name;
+    auto choices    = o.modes();
+    if (key == "max-context")
+        choices.insert(choices.end(), {"8192", "16384", "32768", "65536", "131072"});
     if (key == "max-concurrency")
         for (int n : {1, 2, 4, 8, 16, 32, 64})
             if (n <= draftLaunch().lanes()) choices.push_back(std::to_string(n));
@@ -243,16 +273,39 @@ void App::editor(const string& key, bool customNumber) {
     });
     if (key == "host") choices = {"127.0.0.1", "0.0.0.0", "::1"};
     if (key == "port") choices = {"8080", "9000", "11434"};
+    return choices;
+}
+
+void App::editor(const string& key, bool customNumber) {
+    if (!serverHelp.listed(key) && !serverHelp.changedSyntax(key).empty())
+        return openReference(key);
+    if (key == "config") return nav(9);
+    if (key == "device-profile") {
+        diagnosticsTab(Tab::GPU);
+        return;
+    }
+    if (key == "devices" || key == "copies") {
+        deviceGroup(key, my + 12);
+        return;
+    }
+    if (key == "device") {
+        deviceMenu(false, my + 12);
+        return;
+    }
+    auto& o = catalog.options.at(key);
+    const auto& info = modelInfo();
     auto v = get(state.draft.values, key);
     if (v.empty() && !secret(key)) v = get(draftSettings(), key);
-    const auto base = info.baseline(o, draftSettings());
+    const auto base = optionBase(o, draftSettings());
     if (v.empty() && !base.empty() && info.accepts(key, base) &&
         (o.numeric() == Option::Numeric::Text || draftLaunch().validNumber(o, base, &info)))
         v = base;
     // A named mode is not a starting number. Do not copy its CLI token
     // into the field when the user explicitly requests a custom value.
-    if (customNumber && o.numeric() != Option::Numeric::Text && o.choiceTitles.contains(v))
-        v.clear();
+    if (customNumber && o.numeric() != Option::Numeric::Text) {
+        const auto modes = o.modes();
+        if (std::find(modes.begin(), modes.end(), v) != modes.end()) v.clear();
+    }
     editFormats = formats;
     prompt(
         key, editFormats.display(o, v, true),
@@ -267,7 +320,7 @@ void App::editor(const string& key, bool customNumber) {
             next.argv(catalog, true);
             state.draft = std::move(next);
         },
-        choices, secret(key));
+        editorChoices(o), secret(key));
     editKey = key;
     if (key == "control-vector-layer-range")
         inputHint = [this] {
@@ -290,7 +343,7 @@ void App::row(const Option& o, bool first, bool last) {
     auto& effective = draftSettings();
     auto inherited  = preview.sources.contains(k);
     const auto& info    = modelInfo();
-    auto base           = get(preview.inherited, k, info.baseline(o, effective));
+    auto base              = get(preview.inherited, k, optionBase(o, effective));
     const auto issue    = std::find_if(modelIssues.begin(), modelIssues.end(),
                                        [&](const ModelIssue& item) { return item.key == k; });
     const bool problem  = issue != modelIssues.end();
@@ -305,8 +358,11 @@ void App::row(const Option& o, bool first, bool last) {
                                        : t(k == "api-key" ? "Ввести ключ" : "Ввести токен");
     bool pinned            = changed && !previewFailed && preview.pinned(o, value, base);
     bool special   = k == "device" || k == "device-profile" || k == "devices" || k == "copies";
-    const bool mixed     = full && o.numeric() != Option::Numeric::Text && !o.choiceTitles.empty();
-    const bool automatic = mixed && o.choiceTitles.contains("auto") && info.accepts(k, "auto");
+    auto modes             = o.numeric() != Option::Numeric::Text ? o.modes() : Strings{};
+    std::erase_if(modes, [&](const string& mode) { return !serverHelp.listed(k, mode); });
+    const bool mixed     = full && !modes.empty();
+    const bool automatic = mixed && std::find(modes.begin(), modes.end(), "auto") != modes.end() &&
+                           info.accepts(k, "auto");
     const bool placeholder = automatic && (value == "auto" || value.empty());
     const auto autoLabel   = automatic ? optionText(o, "auto", formats) : string{};
     const float autoWidth =
@@ -373,7 +429,9 @@ void App::row(const Option& o, bool first, bool last) {
             scene.text(left + 36, y + 51, 99, t("Закреплено"), p.link, 12, true);
         }
         if (missing)
-            original = t("Проверьте поддержку параметра в этой версии сервера.");
+            original = t(serverHelp.changedSyntax(k).empty()
+                             ? "Проверьте поддержку параметра в этой версии сервера."
+                             : "Изменился формат параметра");
         else if (o.kind == "unsupported")
             original = t("Обновите приложение");
         else if (noVision)
@@ -383,7 +441,7 @@ void App::row(const Option& o, bool first, bool last) {
         scene.text(left + 17 + shift, y + 51, x - left - 24 - shift,
                    fit(original, x - left - 26 - shift, 12), problem ? p.warning : p.muted, 12);
     } else {
-        string desc = o.hint.at(language);
+        string desc = optionHint(o);
         if (k == "max-context") desc = optionLimits(o, formats);
         bool unavailable = k == "device" && devices().devices.empty();
         if (unavailable) desc = t(devices().issue);
@@ -504,8 +562,8 @@ void App::row(const Option& o, bool first, bool last) {
         const float space = (mixed ? arrow - 6 : end - 29) - textX;
         scene.text(textX, fy + 9, space + 2, fit(mixed ? middle : pretty(value), space, 13, true),
                    placeholder ? p.muted : p.text, 13, true);
-        if (o.kind.find('|') != string::npos || k == "max-context" || k == "draft-tokens" ||
-            k == "port" || k == "host")
+        if (o.fixedChoices() || !modes.empty() || k == "max-context" || k == "max-concurrency" ||
+            k == "draft-tokens" || k == "port" || k == "host")
             scene.icon(arrow + 12, fy + 10, CUI_ICON_CHEVRON_DOWN, p.muted, 13);
         if (hint && full)
             scene.endText(x, end, fy + 38, limits, p.muted, 11);
@@ -589,9 +647,8 @@ void App::changesPage(const ProfileChanges& edits) {
     for (const auto& [key, value] : args) {
         auto it = catalog.options.find(key);
         if (unknown || it == catalog.options.end() ||
-            !preview.pinned(
-                it->second, value,
-                get(preview.inherited, key, modelInfo().baseline(it->second, draftSettings()))))
+            !preview.pinned(it->second, value,
+                            get(preview.inherited, key, optionBase(it->second, draftSettings()))))
             different.push_back(key);
     }
     const Strings names  = {t("Задано вручную") + " · " + number(args.size()),
@@ -1158,7 +1215,7 @@ void App::about(const Display* display) {
     y += 18;
 }
 
-void App::start(LaunchMode mode) {
+void App::start(LaunchMode mode, bool reviewed) {
     checkRecovery();
     const bool planning = mode != LaunchMode::Serve;
     if (planning) {
@@ -1176,6 +1233,17 @@ void App::start(LaunchMode mode) {
         require(!task.valid(), t("Проверка файлов"));
         if (auto key = state.draft.missingKey(); !key.empty()) return editor(key);
         state.draft.validateBundle(catalog, state.root / "models");
+        if (!reviewed && serverHelp.hasOmissions()) {
+            auto values = state.draft.resolve(catalog).effective.values;
+            if (mode == LaunchMode::Estimate) {
+                values["memory-plan"] = "on";
+                values["log-level"]   = "info";
+            }
+            auto note = helpNote(serverHelp, values);
+            if (!note.empty() && !confirm("NInfer-all", profileTitle(state.active) + note,
+                                          t(planning ? "Рассчитать память" : "Запустить сервер")))
+                return;
+        }
         if (!planning) {
             server.start(state.server, catalog, state.draft, state.active);
             estimate.reset();
@@ -1232,7 +1300,7 @@ void App::requestStart(LaunchMode mode) {
         auto name   = server.name;
         server.stop();
         try {
-            start();
+            start(LaunchMode::Serve, true);
         } catch (...) {
             server.start(state.server, catalog, before, name);
             throw;
