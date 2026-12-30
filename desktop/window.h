@@ -266,16 +266,19 @@ struct App {
 
     std::future<fs::path> task;
     Job job;
+    // The worker records its outputs. The UI only reads them after wait/get.
+    StagedFiles workFiles;
     Action complete, interrupted;
 
     struct PreparedUpdate {
         fs::path stage;
         string title, detail;
         Action apply;
+        StagedFiles snapshot;
     };
 
     std::optional<PreparedUpdate> prepared;
-    void offer(PreparedUpdate update);
+    void offer(PreparedUpdate update, const Strings& files);
     void applyPrepared();
     void discardPrepared();
     string interruption() const;
@@ -301,6 +304,7 @@ struct App {
         enum Source { Original, Mirror, Local } source = Original;
 
         std::vector<Replacement::Move> cached;
+        StagedFiles snapshot;
     };
     std::optional<Retry> retry;
     void retrieve(Retry batch, string source = {});
@@ -311,6 +315,8 @@ struct App {
     Profile restartProfile;
     string restartName;
     void monitor(std::shared_ptr<Replacement> files, Profile snapshot, string name);
+    std::exception_ptr cleanupError;
+    void retire();
     void rollback(bool restart = true);
     fs::path moveSource;
     void finishMove();
@@ -323,6 +329,7 @@ struct App {
     void useMetadata(Metadata data, bool startup = false);
     Json release, desktopRelease;
     std::vector<MetadataIssue> metadataIssues;
+    void checkRecovery() const;
     string failureText(const std::exception& error) const;
     string checkDetails() const;
     void transferNotice(string title, string detail, string action, Action click,

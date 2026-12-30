@@ -1,4 +1,85 @@
 {
+  "Повторить очистку": [
+    "Retry cleanup",
+    "Erneut bereinigen",
+    "Reintentar limpieza",
+    "Réessayer le nettoyage",
+    "Tentar limpar novamente",
+    "重新清理",
+    "再度クリーンアップ"
+  ],
+  "Не удалось удалить временные файлы": [
+    "Could not remove temporary files",
+    "Temporäre Dateien konnten nicht entfernt werden",
+    "No se pudieron eliminar los archivos temporales",
+    "Impossible de supprimer les fichiers temporaires",
+    "Não foi possível remover os arquivos temporários",
+    "无法删除临时文件",
+    "一時ファイルを削除できませんでした"
+  ],
+  "Обновление прервано": [
+    "Update interrupted",
+    "Update unterbrochen",
+    "Actualización interrumpida",
+    "Mise à jour interrompue",
+    "Atualização interrompida",
+    "更新中断",
+    "更新が中断されました"
+  ],
+  "Не удаляйте папку обновления и settings.json.": [
+    "Keep the update folder and settings.json.",
+    "Behalten Sie den Update-Ordner und settings.json.",
+    "Conserva la carpeta de actualización y settings.json.",
+    "Conservez le dossier de mise à jour et settings.json.",
+    "Mantenha a pasta de atualização e o arquivo settings.json.",
+    "请保留更新文件夹和 settings.json。",
+    "更新フォルダーと settings.json は削除しないでください。"
+  ],
+  "Запись об обновлении повреждена. Сохраните резервные файлы и проверьте раздел replacement.": [
+    "The update record is damaged. Keep the backup files and check the replacement section.",
+    "Der Update-Eintrag ist beschädigt. Behalten Sie die Sicherungsdateien und prüfen Sie den Abschnitt replacement.",
+    "El registro de actualización está dañado. Conserva los archivos de respaldo y revisa la sección replacement.",
+    "Les données de mise à jour sont endommagées. Conservez les sauvegardes et vérifiez la section replacement.",
+    "O registro da atualização está danificado. Mantenha os arquivos de backup e verifique a seção replacement.",
+    "更新记录已损坏。请保留备份文件并检查 replacement 部分。",
+    "更新記録が破損しています。バックアップファイルを残し、replacement セクションを確認してください。"
+  ],
+  "Найден посторонний файл. Перенесите его в другую папку.": [
+    "Move the extra file shown below to another folder.",
+    "Verschieben Sie die unten angegebene zusätzliche Datei in einen anderen Ordner.",
+    "Mueve el archivo adicional que se indica abajo a otra carpeta.",
+    "Déplacez le fichier supplémentaire indiqué ci-dessous dans un autre dossier.",
+    "Mova o arquivo extra indicado abaixo para outra pasta.",
+    "请将下面列出的多余文件移到其他文件夹。",
+    "以下の余分なファイルを他のフォルダーに移動してください。"
+  ],
+  "Файл изменился или перемещён. Верните исходный файл на место.": [
+    "A file changed or moved. Put the original file back in its place.",
+    "Eine Datei wurde geändert oder verschoben. Stellen Sie die ursprüngliche Datei am alten Ort wieder her.",
+    "Un archivo cambió o se movió. Vuelve a colocar el archivo original en su lugar.",
+    "Un fichier a été modifié ou déplacé. Remettez le fichier d’origine à sa place.",
+    "Um arquivo foi alterado ou movido. Coloque o arquivo original de volta no lugar.",
+    "文件已更改或移动。请将原文件放回原位。",
+    "ファイルが変更または移動されました。元のファイルを元の場所に戻してください。"
+  ],
+  "Не удалось подготовить файлы обновления. Проверьте папку и повторите загрузку.": [
+    "Could not prepare the update files. Check the folder and download the files again.",
+    "Die Update-Dateien konnten nicht vorbereitet werden. Prüfen Sie den Ordner und laden Sie die Dateien erneut herunter.",
+    "No se pudieron preparar los archivos de actualización. Revisa la carpeta y vuelve a descargarlos.",
+    "Impossible de préparer les fichiers de mise à jour. Vérifiez le dossier et téléchargez à nouveau les fichiers.",
+    "Não foi possível preparar os arquivos de atualização. Verifique a pasta e baixe os arquivos novamente.",
+    "无法准备更新文件。请检查文件夹并重新下载。",
+    "更新ファイルを準備できませんでした。フォルダーを確認してから再度ダウンロードしてください。"
+  ],
+  "Используйте обычный файл и папку без символических ссылок.": [
+    "Use a regular file and a folder without symbolic links.",
+    "Verwenden Sie eine reguläre Datei und einen Ordner ohne symbolische Links.",
+    "Usa un archivo normal y una carpeta sin enlaces simbólicos.",
+    "Utilisez un fichier ordinaire et un dossier sans liens symboliques.",
+    "Use um arquivo comum e uma pasta sem links simbólicos.",
+    "请使用普通文件和不含符号链接的文件夹。",
+    "通常のファイルとシンボリックリンクを含まないフォルダーを使用してください。"
+  ],
   "В этой модели Loop несовместим с LoRA, векторами и Graft.": [
     "This model cannot combine Loop with LoRAs, control vectors or grafts.",
     "Dieses Modell kann Loop nicht mit LoRA, Steuervektoren oder Grafts kombinieren.",
@@ -4255,15 +4336,6 @@
     "Espaço em disco insuficiente",
     "磁盘空间不足",
     "ディスクの空き容量が不足しています"
-  ],
-  "Не удалось завершить восстановление. Проверьте файлы и закройте запущенный сервер.": [
-    "Recovery could not finish. Check the files and close any running server.",
-    "Wiederherstellung fehlgeschlagen. Prüfen Sie die Dateien und beenden Sie den laufenden Server.",
-    "No se pudo completar la recuperación. Revisa los archivos y cierra el servidor si está en ejecución.",
-    "Restauration impossible. Vérifiez les fichiers et arrêtez le serveur en cours.",
-    "A recuperação não foi concluída. Verifique os arquivos e feche o servidor em execução.",
-    "无法完成恢复。请检查文件并关闭正在运行的服务器。",
-    "復元を完了できません。ファイルを確認し、実行中のサーバーを終了してください。"
   ],
   "Закрыть": [
     "Close",

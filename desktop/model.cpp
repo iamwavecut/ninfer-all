@@ -594,9 +594,10 @@ void atomic_write(const fs::path& file, const string& text, bool durable) {
         CloseHandle(handle);
         require(flushed, "Cannot flush update record");
     }
-    require(
-        MoveFileExW(temp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH),
-        "Cannot save preferences");
+    if (!MoveFileExW(temp.c_str(), file.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        throw fs::filesystem_error("Cannot save preferences", file,
+                                   std::error_code(GetLastError(), std::system_category()));
 #else
     auto flush = [](const fs::path& path) {
         int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -683,7 +684,12 @@ void State::save() const {
                 row["args"][key] = val;
         }
     }
-    atomic_write(root / "settings.json", data.dump(2));
+    auto file = root / "settings.json";
+    try {
+        atomic_write(file, data.dump(2));
+    } catch (const std::ios_base::failure& e) {
+        throw fs::filesystem_error("Cannot save preferences", file, e.code());
+    }
 }
 
 Args State::unorganized(const Catalog& catalog) const {
