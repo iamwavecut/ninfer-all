@@ -252,7 +252,18 @@ void compare_calls(const ink::Model& model, DeviceContext& device, KvCacheStorag
     const ink::SequenceImage saved = shared_store.save_image(0, nullptr, pages, bytes);
     CUDA_CHECK(cudaDeviceSynchronize());
     shared_store.reset(1);
-    shared_store.load_image(1, saved, pages, bytes);
+    const auto copied = shared_store.load_image(1, saved, pages, bytes);
+    if (paged) {
+        const auto whole = at / ninfer::kPagedKVPageSize * ninfer::kPagedKVPageSize;
+        const auto shared = shared_store.image_bytes(whole) - shared_store.image_bytes(0);
+        const auto grants = shared_store.held_pages(0) + shared_store.held_pages(1);
+        expect(shared_store.occupied_pages() == grants - whole / ninfer::kPagedKVPageSize,
+               "the physical pool counts shared pages just once");
+        expect(shared > 0 && copied == bytes - shared,
+               "the restored lane transfers only the tail, rings and histories");
+    } else {
+        expect(copied == bytes, "independent allocations restore all image bytes");
+    }
     const std::vector<std::uint32_t> both{0, 1};
     const std::vector<std::int32_t> step{more[6], more[6]};
     shared_store.decode(both, step);
@@ -261,6 +272,20 @@ void compare_calls(const ink::Model& model, DeviceContext& device, KvCacheStorag
     expect(std::memcmp(rows.data(), rows.data() + vocab, vocab * 2) == 0,
            std::string(format) + ", " + mode_name(mode) +
                ": a sequence loaded from the image decodes as the sequence it came from");
+    if (paged) {
+        // Reuse the original lane for a different prompt. Its old image now belongs to
+        // the reader only. Refill the original lane and verify the reader survived.
+        shared_store.reset(0, true);
+        shared_store.forward(0, second, 1);
+        shared_store.load_image(0, saved, pages, bytes);
+        shared_store.load_image(1, saved, pages, bytes);
+        shared_store.decode(both, step);
+        expect(logits(shared_store, 2) == rows, "replacing a parent preserves the other reader");
+        shared_store.reset(0);
+        shared_store.reset(1);
+        expect(shared_store.load_image(1, saved, pages, bytes) == bytes,
+               "expired references cannot reuse a recycled physical address");
+    }
 }
 
 } // namespace

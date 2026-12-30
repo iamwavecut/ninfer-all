@@ -8,7 +8,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace ninfer::models::qwen4_exp {
+namespace ninfer::models {
 
 // One page number addresses the target KV and scales in every layer and rank.
 // A saved image names immutable pages weakly. Reusing the same physical address
@@ -112,6 +112,18 @@ public:
         return true;
     }
 
+    // Release a suffix without touching a partial page still in use.
+    void trim(std::uint32_t slot, std::size_t count) {
+        if (capacity_ == 0) { return; }
+        auto& table = rows_[slot];
+        for (auto i = table.size(); i > count; --i) {
+            auto& page = table[i - 1];
+            if (page == spare_) { continue; }
+            drop(page);
+            page = spare_;
+        }
+    }
+
     // Returns what the slot holds; a page other slots still read stays theirs.
     bool release(std::uint32_t slot) {
         if (capacity_ == 0) { return false; }
@@ -204,7 +216,7 @@ public:
         if (capacity_ != 0 && partial && keep < table.size() && table[keep] != spare_ &&
             physical_[table[keep]].refs > 1 && free_.empty()) {
             throw std::runtime_error(
-                "qwen4_exp: the shared context store has no free page for a rewind");
+                "the shared context store has no free page for a rewind");
         }
         for (std::size_t i = keep; i < table.size(); ++i) {
             auto& page = table[i];
@@ -258,4 +270,4 @@ private:
     std::vector<std::vector<std::int32_t>> rows_;
 };
 
-} // namespace ninfer::models::qwen4_exp
+} // namespace ninfer::models

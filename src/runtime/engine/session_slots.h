@@ -159,6 +159,9 @@ template <class Impl>
 [[nodiscard]] std::uint32_t device_kv_pages(const Impl& impl) {
     const auto& executor = *impl.instance.executor;
     if (!executor.paged_kv()) { return 0; }
+    if constexpr (requires { executor.occupied_pages(); }) {
+        return executor.occupied_pages();
+    }
     std::uint32_t pages = 0;
     for (std::size_t s = 0; s < impl.slots.size(); ++s) {
         pages += executor.held_pages(static_cast<std::uint32_t>(s));
