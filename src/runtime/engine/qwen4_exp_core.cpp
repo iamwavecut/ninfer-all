@@ -1243,6 +1243,7 @@ struct Qwen4ExpCore::Request {
     // CacheRetentionHint::Disposable: no request continues where this one ends (a decision read),
     // so the store keeps no image of its end.
     bool disposable = false;
+    std::string session_key;
     // A chat prompt with thinking off runs without the loop adapter's LoopCD-Hidden
     // (PreparedPromptData::loop_cd_off); it resumes only from states computed so.
     bool loop_cd_off = false;
@@ -1352,6 +1353,7 @@ struct Qwen4ExpCore::Impl {
         models::qwen4_exp::SequenceSnapshot hold;
         std::uint32_t hold_tokens = 0;
         std::uint64_t last_used = 0;
+        prefix_cache::SessionTarget session;
         bool disposable         = false; // its last request's
         // When rest_idle first saw it without a request.
         std::optional<Clock::time_point> idle_since;
@@ -1975,6 +1977,7 @@ struct Qwen4ExpCore::Impl {
     // The slot's sequence holds nothing the context cache can resume from.
     static void forget(Slot& slot) {
         slot.hold_tokens = 0;
+        slot.session.reset();
         slot.fed.clear();
         slot.anchor.clear();
         slot.media.clear();
@@ -2213,7 +2216,9 @@ struct Qwen4ExpCore::Impl {
             [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
                 return executor.save_image(s, at, pages, page_bytes, first);
             },
-            ImageAdmission::BestEffort, executor.lora_key(s));
+            ImageAdmission::BestEffort, executor.lora_key(s),
+            tokens.size() == (stable_chunk ? slots[s].anchor : slots[s].fed).size()
+                ? slots[s].session : nullptr);
         if (!bytes) { return; }
         std::lock_guard lock(stats_mutex);
         stats.state_d2h_count += 1;
@@ -2333,7 +2338,7 @@ struct Qwen4ExpCore::Impl {
         std::optional<std::uint32_t> victim;
         for (std::uint32_t t = 0; t < slots.size(); ++t) {
             if (t == s || slots[t].request || instance.executor->held_pages(t) == 0) { continue; }
-            if (!victim || slots[t].last_used < slots[*victim].last_used) { victim = t; }
+            if (!victim || store.colder_slot(slots[t], slots[*victim], slots.size())) { victim = t; }
         }
         if (!victim) { return false; }
         if (reuse_prefixes) { retire(*victim); }
@@ -2375,7 +2380,7 @@ struct Qwen4ExpCore::Impl {
             if (!decoding || executor.position(s) == 0 || now - *slot.idle_since < kRestAfter) {
                 continue;
             }
-            if (!oldest || slot.last_used < slots[*oldest].last_used) { oldest = s; }
+            if (!oldest || store.colder_slot(slot, slots[*oldest], slots.size())) { oldest = s; }
         }
         if (!oldest) { return; }
         retire(*oldest);
@@ -2410,7 +2415,7 @@ struct Qwen4ExpCore::Impl {
                     const Request& prompt = *pending.front();
                     const auto candidate = reuse(slots[s], prompt), current = reuse(slots[*best], prompt);
                     if (candidate > current ||
-                        (candidate == current && slots[s].last_used < slots[*best].last_used)) {
+                        (candidate == current && store.colder_slot(slots[s], slots[*best], slots.size()))) {
                         best = s;
                     }
                 }
@@ -2519,6 +2524,7 @@ struct Qwen4ExpCore::Impl {
                 } // the prompt computes from its start
                 if (restored) {
                     if (store.enabled()) { store.trim(lineages[s], executor.position(s)); }
+                    if (!stable_chunk) { slot.session.reset(); }
                     slot.fed     = slot.anchor;
                     slot.media   = slot.anchor_media;
                     reused       = anchored;
@@ -2547,7 +2553,9 @@ struct Qwen4ExpCore::Impl {
         executor.set_lora(s, r.lora_scales, r.lora_key);
         slot.request     = request;
         slot.hold_tokens = 0;
-        slot.last_used   = ++use_clock;
+        slot.session.reset();
+        if (reuse_prefixes && r.reusable) { store.admitted(); }
+        slot.last_used = ++use_clock;
         slot.disposable  = stable_chunk || r.disposable;
         r.reused = r.prefilled = reused;
         r.seen_publication = store.publication();
@@ -3059,6 +3067,11 @@ struct Qwen4ExpCore::Impl {
         Slot& held = slots.at(r.slot);
         if (reuse_prefixes && !r.reusable) { forget(held); }
         held.request = nullptr;
+        if (reuse_prefixes && reason != FinishReason::Cancelled && !r.session_key.empty()) {
+            // With fixed chunks only the last complete chunk can be restored.
+            const bool retained = stable_chunk ? !held.anchor.empty() : !held.fed.empty();
+            store.publish_session(r.session_key, r.id, held.session, retained);
+        }
         // The session the sequence keeps, which /slots lists under this slot.
         if (!held.fed.empty()) {
             result.slot           = static_cast<std::int32_t>(r.slot);
@@ -5234,6 +5247,9 @@ Qwen4ExpCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
             }
         }
         request->disposable = data.tap_hints.disposable;
+        if (request->reusable && !request->disposable && !options.execution.branches) {
+            request->session_key = data.context_cache.live_session();
+        }
         // Shared prefixes worth an image of their own: a structural or declared boundary, not one
         // the engine merely observed (the prompt's end, a grid point). A branched read's prompt
         // ends at its declared boundary, the state its branches and the next reads of that state

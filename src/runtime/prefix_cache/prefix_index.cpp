@@ -332,13 +332,35 @@ bool PrefixCacheIndex::shared_below(const Snapshot& snapshot) const noexcept {
     return false;
 }
 
-ReuseHeat PrefixCacheIndex::supersede(SnapshotRef snapshot, Supersession cause) {
+void PrefixCacheIndex::publish_session(std::string_view key, std::uint64_t order,
+                                       SnapshotRef endpoint, std::span<const SnapshotRef> taps) {
+    if (key.empty()) { return; }
+    // A short final span can leave a tap as the last available checkpoint.
+    // Recheck the generation because a later capture may have recycled its slot.
+    auto best = valid(endpoint) && !snapshots_[endpoint.index].superseded
+                    ? endpoint : SnapshotRef{};
+    for (const auto ref : taps) {
+        if (valid(ref) && !snapshots_[ref.index].superseded &&
+            (!valid(best) || snapshots_[ref.index].frontier > snapshots_[best.index].frontier)) {
+            best = ref;
+        }
+    }
+    if (valid(best)) {
+        sessions_.publish(key, order, snapshots_[best.index].session);
+    } else {
+        sessions_.publish(key, order, nullptr);
+    }
+}
+
+ReuseHeat PrefixCacheIndex::supersede(SnapshotRef snapshot, Supersession cause,
+                                      std::string_view advancing, std::uint64_t order) {
     Snapshot& entry = require(snapshot);
     // A boundary or endpoint serves all its branches. Supersede it only while the tree
     // shows no other conversation below it: until then it is just this lineage's snapshot. A
     // re-rendering client's next turn diverges from an endpoint before its end, so an endpoint
     // moves past the endpoint an echoing client resumed from, never past a tap.
     if (entry.superseded || entry.branch_point ||
+        sessions_.live(entry.session, config_.device_snapshot_slots, advancing, order) ||
         ((entry.kind == SnapshotKind::Boundary || entry.kind == SnapshotKind::Endpoint) &&
          shared_below(entry)) ||
         (cause == Supersession::Endpoint && entry.kind != SnapshotKind::Endpoint)) {
@@ -1224,7 +1246,8 @@ std::uint32_t PrefixCacheIndex::counted_hits(const Snapshot& snapshot) const noe
 
 double PrefixCacheIndex::priority(const Snapshot& snapshot) const noexcept {
     return snapshot.priority_base +
-           (1.0 + static_cast<double>(counted_hits(snapshot))) * snapshot.value;
+           (1.0 + static_cast<double>(counted_hits(snapshot)) +
+            sessions_.live(snapshot.session, config_.device_snapshot_slots)) * snapshot.value;
 }
 
 // ---- snapshot ancestry -------------------------------------------------------------------------
@@ -1416,6 +1439,7 @@ void PrefixCacheIndex::remove_snapshot(std::uint32_t index) {
     const bool release_tail         = snapshot.tail_device_copy == CopyState::Resident;
     snapshot.tail_device            = kNoId;
     snapshot.tail_device_copy       = CopyState::Absent;
+    snapshot.session.reset();
     snapshot.occupied               = false;
     lru_remove(config_.max_nodes + index);
     const std::uint32_t anchor = snapshot.anchor;

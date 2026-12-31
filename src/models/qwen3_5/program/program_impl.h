@@ -344,6 +344,7 @@ struct CapturePressureCandidateImpl : ResourceCandidateState {};
 // Hybrid prefix cache admission decision (docs/maintainer/hybrid-prefix-cache-spec.md §6). The
 // base-plan facts the start path needs are copied so the quote outlives the Engine's base plan.
 struct HybridQuoteImpl {
+    std::uint64_t publication_order = 0;
     // A direct graft is the immutable starting state when there is no deeper cached match.
     std::optional<std::uint32_t> graft_slot;
     runtime::RequestPlanSummary summary;
@@ -385,6 +386,9 @@ struct HybridPendingTap {
 
 // Per-lane hybrid bookkeeping for the active sequence.
 struct HybridLaneState {
+    std::string session_key;
+    runtime::prefix_cache::SnapshotRef matched_tap;
+    std::uint64_t publication_order = 0;
     bool save_retry = false;
     std::uint32_t graft_blocks = 0;
     bool active  = false;
@@ -1628,7 +1632,7 @@ private:
     // the lane resumed from is superseded once a deeper one exists. Then the lane's sequence is
     // released. Returns false when the lane could not be released strictly.
     [[nodiscard]] bool hybrid_finish_lane(SequenceState& sequence, RequestControl& request,
-                                          std::uint32_t lane, bool endpoint) noexcept;
+                                          std::uint32_t lane, bool endpoint, bool completed) noexcept;
     // Drops the lane's index pins. Safe on any lane state.
     void hybrid_release_lane(std::uint32_t lane) noexcept;
     // Supersedes the snapshot the sequence resumed from once it snapshots past it at

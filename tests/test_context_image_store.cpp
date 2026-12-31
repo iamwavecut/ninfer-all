@@ -288,6 +288,36 @@ void check_branch_history() {
     check(!recall(tokens, media, 0, 1), "reset the history with the image cache");
 }
 
+void check_session_pressure() {
+    struct Slot {
+        std::uint64_t last_used;
+        ninfer::runtime::prefix_cache::SessionTarget session;
+    };
+    for (bool expired : {false, true}) {
+        Store store;
+        configure(store, 8, {}, false);
+        Slot first{1}, second{2};
+        const auto a = prompt(100), b = prompt(100, 2), c = prompt(100, 3);
+        store.publish_session("one", 3, first.session);
+        store.publish_session("one", 2, second.session);
+        check(store.colder_slot(second, first, 2), "a late request must stay anonymous");
+        const auto put = [&](const auto& tokens, const auto& tag) {
+            return store.put(tokens, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1),
+                             ImageAdmission::BestEffort, {}, tag).has_value();
+        };
+        check(put(a, first.session) && put(b, second.session), "two exact images fit");
+        Slot same{3};
+        store.publish_session("two", 4, same.session);
+        check(!put(a, same.session), "another owner shares the same stored bytes");
+        store.publish_session("one", 5, second.session);
+        for (int i = 0; i < (expired ? 8 : 7); ++i) { store.admitted(); }
+        check(put(c, nullptr), "a name alone cannot refuse admission");
+        check(store.index(a, {}).has_value() != expired &&
+                  store.index(b, {}).has_value() == expired && store.host_used() == 8 * kPage,
+              "only the remaining live owner protects the shared image under pressure");
+    }
+}
+
 void check_host_budget() {
     // Two images fit in eight pages; a third drops the least recently used without a disk tier.
     Store store;
@@ -1903,6 +1933,7 @@ int main() {
         check_image_cost();
         check_departures();
         check_branch_history();
+        check_session_pressure();
         check_host_budget();
         check_retention(root);
         check_pin_ahead();

@@ -10,6 +10,7 @@ Inspect the Engine interface and the eviction algorithm.
 
 ```cpp
 struct HybridAdmissionQuote {               // hybrid_quote(): the selected source, exact at admission
+    std::uint64_t publication_order = 0;    // assigned by the resource manager
     runtime::Readiness readiness;           // Ready | TemporarilyBlocked | PermanentlyInfeasible
     runtime::LaneId destination;
     runtime::RequestPlanSummary summary;    // carries the reuse frontier, reported as cached_tokens
@@ -62,14 +63,25 @@ while retention policy lives in the Program's index.
 
 ### 8.3 Frontend and protocol mapping
 
-- `PreparedPrompt` gains `block_hashes` and `tap_hints` (sorted `{position, priority}`), filled in
-  both modes (cheap). Hybrid mode ignores `PreparedContextCache` session key, retention and
-  opportunities, and `PromptIdentity` rewrite fields; Legacy ignores the new fields.
-- `ContextCacheHints` is unchanged. In Hybrid mode:
-  - explicit-evidence markers map to priority-1 tap hints, automatic protocol markers to
-    `Automatic` hints (planned as structural, published as ordinary taps);
-  - `session_key`, `retention`, `allow_engine_automatic_shared_prefixes` and
-    `update_session_index` are ignored. Content addressing finds session chains without them.
+- The frontend supplies `block_hashes` and `tap_hints`. Explicit protocol markers give
+  priority-1 taps. Automatic markers give structural hints for ordinary taps.
+- A session key affects retention only. The cache always checks the token path, media and
+  execution identity. A key cannot prove a match or limit reuse by another session.
+  `allow_engine_automatic_shared_prefixes` controls catalog candidates.
+- The worker records the last eligible completion for each of up to 256 named sessions.
+  It uses submission order even when requests finish out of order. When the table fills,
+  it replaces the entry with the lowest order and keeps that order as a lower bound for
+  untracked keys. A late result can still supply anonymous content. A cancelled request,
+  a disposable read or a request with `update_session_index=false` cannot move a binding.
+- A session gives one vote to its endpoint or the deepest retained tap from that turn.
+  The vote expires after as many cache admissions as there are device snapshot slots,
+  with a minimum of eight and a maximum of 256. A new completion moves only its own vote.
+  Multiple owners on one snapshot count once. Metadata holds no state or KV pages.
+  It stays in memory and does not enter slot files or the disk cache.
+- The other generation cores use the same session table. They prefer an idle slot without
+  a live owner when reuse lengths match. In the image store a live owner breaks ties after
+  branch counts and actual hits. The window uses the lane count for slots and the number
+  of images that fit in host memory for stored images, with the same limits.
 - External protocol behaviour is identical in both modes:
   - OpenAI `prompt_cache_*` and breakpoints, and Anthropic `cache_control` validation, limits
     (four distinct breakpoints) and error cases are unchanged.
@@ -166,6 +178,10 @@ resumed from. The first of several reads that share a boundary would otherwise s
 endpoint, so far the only branch below the boundary, and the boundary would then give up its Device
 slot and Host slabs first while the other reads still wait to resume from it.
 
+A live session prevents another request from superseding its snapshot. A newer endpoint
+of the same session can supersede it if no other live owner remains. Capacity pressure
+can still evict it.
+
 Allocation of `k` slabs:
 
 1. **Dead KV sweep**: pop host-resident nodes with `live_snapshots_below == 0`,
@@ -207,7 +223,7 @@ C(s)  = prefill_seconds(base=F_a, tokens=F_s−F_a) − restore_seconds(image)  
 Z(s)  = image_bytes + tail_bytes + exclusive_path_bytes(s)
         exclusive_path_bytes: host bytes of the nodes on path(s) below which s is the only
         retained snapshot
-F(s)  = 1 + hits(s)                             // hits counted now, see Hits below
+F(s)  = 1 + hits(s) + live(s)                   // live is zero or one, see §8.3
 ```
 
 - Each snapshot records its nearest snapshot above it on its path (`ancestor`) and the snapshots

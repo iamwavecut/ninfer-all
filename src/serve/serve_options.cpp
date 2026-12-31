@@ -1869,7 +1869,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::switch_option(arg, "derive-session-keys", [&](bool on) {
                 options.derive_session_keys = on;
-                if (on) { legacy_cache_flag = "--derive-session-keys"; }
             })) {
             continue;
         }

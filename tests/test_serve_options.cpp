@@ -1507,7 +1507,6 @@ int main() {
                                                {"--no-endpoint-anchors"},
                                                {"--progress-anchor-tokens", "4096"},
                                                {"--auto-prefix-grid"},
-                                               {"--derive-session-keys"},
                                                {"--context-cache-policy", "rolling"},
                                                {"--release-diverged-checkpoints"},
                                                {"--thorough-admission-search"},
@@ -2465,10 +2464,18 @@ int main() {
             }
         }
         {
-            failures += check(parse({"ninfer-serve", "model.ninfer", "--derive-session-keys"})
-                                      .derive_session_keys &&
+            const auto derived = parse({"ninfer-serve", "model.ninfer", "--derive-session-keys"});
+            const auto named = parse({"ninfer-serve", "model.ninfer", "--derive-session-keys",
+                                      "--use-alt-prefix-caching"});
+            const auto original = parse({"ninfer-serve", "model.ninfer", "--derive-session-keys",
+                                         "--use-original-prefix-caching"});
+            failures += check(derived.derive_session_keys && named.derive_session_keys &&
+                                  original.derive_session_keys &&
+                                  derived.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
+                                  named.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
+                                  original.context_cache.mode == ninfer::ContextCacheMode::Legacy &&
                                   !parse({"ninfer-serve", "model.ninfer"}).derive_session_keys,
-                              "--derive-session-keys was not an off-by-default switch");
+                              "session key derivation changed cache selection or defaults");
             bool rejected = false;
             try {
                 (void)parse(

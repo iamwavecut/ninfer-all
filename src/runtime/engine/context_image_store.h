@@ -41,6 +41,7 @@
 #include "runtime/prefix_cache/cost.h"
 #include "runtime/prefix_cache/prefix_tree.h"
 #include "runtime/prefix_cache/retention.h"
+#include "runtime/prefix_cache/session_history.h"
 #include "runtime/prefix_cache/tap_planner.h"
 
 #include <algorithm>
@@ -466,6 +467,7 @@ public:
         std::uint64_t bytes     = 0;
         std::uint64_t last_used = 0;
         prefix_cache::ReuseHeat reuse;
+        prefix_cache::SessionTarget session;
         std::shared_ptr<Anchor> anchor;
         Votes ancestors;
     };
@@ -600,7 +602,27 @@ public:
         return at;
     }
 
-    void clear_history() noexcept { branches_.clear(); }
+    void clear_history() noexcept {
+        branches_.clear();
+        sessions_ = {};
+    }
+
+    void admitted() noexcept { sessions_.admitted(); }
+
+    void publish_session(std::string_view key, std::uint64_t order,
+                         prefix_cache::SessionTarget& target, bool retained = true) noexcept {
+        try {
+            sessions_.publish(key, order, retained ? &target : nullptr);
+        } catch (const std::bad_alloc&) {
+            // A completed request does not depend on retaining its key.
+        }
+    }
+
+    template<class Slot>
+    [[nodiscard]] bool colder_slot(const Slot& a, const Slot& b, std::size_t slots) const {
+        const bool left = sessions_.live(a.session, slots), right = sessions_.live(b.session, slots);
+        return left == right ? a.last_used < b.last_used : !left;
+    }
 
     // Visit positions in order. Extend the hash by whole blocks and bind
     // media and execution identity before considering the partial block.
@@ -923,9 +945,11 @@ public:
                                      std::vector<ContextMediaMark> media, PrefixReusePath path,
                                      std::uint32_t position, Lineage& lineage, Save&& save,
                                      ImageAdmission admission = ImageAdmission::BestEffort,
-                                     const ContextImageIdentity& identity = {}) {
+                                     const ContextImageIdentity& identity = {},
+                                     const prefix_cache::SessionTarget& session = {}) {
         if (!enabled()) { return std::nullopt; }
         if (const auto known = index(tokens, media, identity)) {
+            sessions_.coalesce(images_[*known].session, session);
             return std::nullopt;
         }
         const std::uint64_t bytes = image_bytes_(position);
@@ -945,6 +969,7 @@ public:
         ++demand_;
         if (!make_room(own_bytes, admission)) { return std::nullopt; }
         Image image;
+        image.session = session;
         image.tokens = std::move(tokens);
         image.media  = std::move(media);
         image.path   = path;
@@ -1627,6 +1652,10 @@ private:
         if (left != right) { return left < right; }
         const auto x = heat(a), y = heat(b);
         if (x != y) { return x < y; }
+        // Break ties after real demand. A name alone never bars an admission.
+        const bool live_a = sessions_.live(a.session, turnover(a));
+        const bool live_b = sessions_.live(b.session, turnover(b));
+        if (live_a != live_b) { return live_b; }
         if (x || left) {
             const auto first = density(a, host), second = density(b, host);
             if (first != second) { return first < second; }
@@ -2174,6 +2203,7 @@ private:
     prefix_cache::BranchHistory branches_;
     prefix_cache::ImageCost cost_;
     std::uint64_t clock_       = 0;
+    prefix_cache::SessionHistory sessions_;
     std::uint64_t demand_      = 0;
     std::string profile_;
     std::filesystem::path disk_dir_;

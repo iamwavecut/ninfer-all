@@ -755,6 +755,7 @@ ProgramImpl::hybrid_reserve_materialization(HybridAdmissionQuote&& quote,
     // Staging runs before the prompt is taken: a quote that went stale since it was computed
     // leaves the waiting request intact, and the Engine plans it again.
     HybridMaterializationTransaction transaction;
+    quote.impl->publication_order = quote.publication_order;
     transaction.quote = std::move(quote.impl);
     bool staged       = false;
     try {
@@ -1284,6 +1285,10 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
             drafter_frontier = taps.empty() ? reuse : std::max(reuse, taps.back().position);
         }
         const bool disposable = prompt.tap_hints.disposable;
+        std::string session_key;
+        if (publish && request.publish_continuation && !disposable && !quote.prompt_logprobs) {
+            session_key = prompt.context_cache.live_session();
+        }
         // Save a retry only when its new columns stay in the private tail.
         const bool save_retry =
             publish && cached && pc::private_retry_tail(reuse, n) && !disposable &&
@@ -1376,6 +1381,8 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
         }
         hybrid_sessions_[lane]      = {};
         lane_state                  = HybridLaneState{};
+        lane_state.session_key = std::move(session_key);
+        lane_state.publication_order = quote.publication_order;
         lane_state.save_retry = save_retry;
         lane_state.taps.swap(taps);
         lane_state.exclusions.swap(exclusions);
@@ -1400,6 +1407,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
 
         HybridCacheCounters& counters = hybrid_->counters();
         ++counters.admissions;
+        if (publish) { index.admitted(); }
         if (graft) { counters.reused_tokens += reuse; }
         if (cached) {
             index.note_hit(quote.snapshot);
@@ -1557,6 +1565,9 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
             lane.lineage_heat, tap.final_hidden);
         if (published.created) { lane.lineage_heat = {}; }
         if (!published.created) {
+            // A peer owns the exact same tap. It may serve both sessions,
+            // but this lane did not create it or acquire its storage.
+            if (published.snapshot.valid()) { lane.matched_tap = published.snapshot; }
             (void)state_store->release(tap.image);
             ++counters.taps_skipped;
             continue;
@@ -1895,7 +1906,10 @@ void ProgramImpl::hybrid_supersede_resume(HybridLaneState& lane, std::uint32_t f
         !index.valid(lane.resume_snapshot)) {
         return;
     }
-    lane.lineage_heat    = index.supersede(lane.resume_snapshot, cause);
+    const auto carried = index.supersede(lane.resume_snapshot, cause, lane.session_key,
+                                         lane.publication_order);
+    if (!index.snapshot(lane.resume_snapshot).superseded) { return; }
+    if (carried.weight) { lane.lineage_heat = carried; }
     lane.resume_snapshot = {};
 }
 
@@ -1950,10 +1964,11 @@ void ProgramImpl::hybrid_release_lane(std::uint32_t lane) noexcept {
 }
 
 bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& request,
-                                     std::uint32_t lane, bool endpoint) noexcept {
+                                     std::uint32_t lane, bool endpoint, bool completed) noexcept {
     HybridLaneState& lane_state = hybrid_lanes_[lane];
     bool image_moved            = false;
     pc::SnapshotRef retained;
+    if (!completed) { lane_state.session_key.clear(); }
     try {
         if (lane_state.active && lane_state.publish && sequence.kv) {
             hybrid_publish_blocks(sequence);
@@ -2063,6 +2078,16 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
     } catch (...) {
         // Terminal publication is optional; a failure keeps whatever was published and releases
         // the lane normally.
+    }
+    if (!lane_state.session_key.empty()) {
+        try {
+            auto& index = hybrid_->index();
+            const auto target = index.valid(retained) ? retained : lane_state.matched_tap;
+            index.publish_session(lane_state.session_key, lane_state.publication_order,
+                                  target, lane_state.published);
+        } catch (const std::bad_alloc&) {
+            // Session metadata is optional. The content remains reusable.
+        }
     }
     if (retained.valid()) {
         try {
