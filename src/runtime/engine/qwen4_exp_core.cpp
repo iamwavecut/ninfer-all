@@ -2209,13 +2209,14 @@ struct Qwen4ExpCore::Impl {
     // The stored prefix that serves the most of `prompt`: its index and length. A drafting
     // request takes only a state its MTP block followed.
     [[nodiscard]] std::pair<std::size_t, std::uint32_t>
-    find_stored(const Request& prompt, bool drafting, bool whole) const {
+    find_stored(const Request& prompt, bool drafting, bool whole,
+                std::uint64_t publisher = 0) const {
         return store.best(prompt.prompt_tokens, prompt.media, whole, [&](const Store::Image& image) {
             return image.header.lora == prompt.lora_key &&
                    image.header.loop_cd_off == prompt.loop_cd_off &&
                    (!drafting || image.header.drafter_follows) &&
                    (!stable_chunk || image.path != PrefixReusePath::PrivateEndpoint);
-        });
+        }, publisher);
     }
 
     // Keeps the state of sequence `s` up to `tokens`, with the media units `media` among them
@@ -2236,7 +2237,8 @@ struct Qwen4ExpCore::Impl {
             },
             ImageAdmission::BestEffort, executor.lora_key(s),
             tokens.size() == (stable_chunk ? slots[s].anchor : slots[s].fed).size()
-                ? slots[s].session : nullptr);
+                ? slots[s].session : nullptr,
+            slots[s].request ? slots[s].request->id : 0);
         if (!bytes) { return; }
         std::lock_guard lock(stats_mutex);
         stats.state_d2h_count += 1;
@@ -3094,7 +3096,7 @@ struct Qwen4ExpCore::Impl {
                 const bool whole    = r.branches != nullptr;
                 const auto [live, anchor] = slot_sources(r.slot, r, drafting, whole);
                 retained = std::max(live, anchor) > r.reused ||
-                           find_stored(r, drafting, whole).second > r.reused;
+                           find_stored(r, drafting, whole, r.id).second > r.reused;
             }
             std::lock_guard lock(stats_mutex);
             record_cancelled_prefill(stats, r.prefill_counted, retained);

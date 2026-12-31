@@ -1077,9 +1077,10 @@ struct SequenceCore<Instance>::Impl {
     }
 
     // The stored image that serves the most of the prompt, and how much.
-    [[nodiscard]] std::pair<std::size_t, std::uint32_t> find_stored(const Request& prompt) const {
+    [[nodiscard]] std::pair<std::size_t, std::uint32_t>
+    find_stored(const Request& prompt, std::uint64_t publisher = 0) const {
         return store.best(prompt.prompt_tokens, prompt.media, prompt.branches != nullptr,
-                          [&](const auto& image) { return same_identity(image, prompt); });
+                          [&](const auto& image) { return same_identity(image, prompt); }, publisher);
     }
 
     // The message checkpoint at a prompt step's end when the steps copy or read the experts
@@ -1237,7 +1238,8 @@ struct SequenceCore<Instance>::Impl {
                 return executor.save_image(s, at, pages, page_bytes, first);
             },
             ImageAdmission::BestEffort, state_identity(s, at),
-            tokens.size() == slots[s].fed.size() ? slots[s].session : nullptr);
+            tokens.size() == slots[s].fed.size() ? slots[s].session : nullptr,
+            slots[s].request ? slots[s].request->id : 0);
         if (!bytes) { return; }
         std::lock_guard lock(stats_mutex);
         stats.state_d2h_count += 1;
@@ -2109,7 +2111,7 @@ struct SequenceCore<Instance>::Impl {
             // request had already reused does not salvage any new work.
             bool retained = false;
             if (reuse_prefixes && r.reusable && r.prefilled > r.reused) {
-                retained = reuse(held, r) > r.reused || find_stored(r).second > r.reused;
+                retained = reuse(held, r) > r.reused || find_stored(r, r.id).second > r.reused;
             }
             std::lock_guard lock(stats_mutex);
             record_cancelled_prefill(stats, r.prefill_counted, retained);
