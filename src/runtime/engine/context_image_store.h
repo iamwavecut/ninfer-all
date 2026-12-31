@@ -220,7 +220,9 @@ struct ContextImageStoreOptions {
     std::optional<std::uint32_t> history_limit;
     // Host pages the images may hold, rounded down to whole pages; zero disables the store.
     std::uint64_t host_budget = 0;
-    // Initial free pages. The background thread can raise this target at admission.
+    // Of those, the pages pin_reserve() pins at startup, and that pin_behind()'s thread pins back
+    // as images take them; the store pins the rest as images need them, and pin_ahead() while the
+    // worker idles, up to peak occupancy plus the reserve within the budget.
     std::uint64_t host_reserve = 0;
     // What shared GPU memory can still lock for the engine's devices (pinnable_host_memory_bytes),
     // read before each pin: the store pins only what leaves kPinnedRoomBytes of it for what the
@@ -917,8 +919,6 @@ public:
         return asked - host_budget_;
     }
 
-    // Prepare the turn and endpoint images for the actual reusable prompts.
-    // Keep at most a quarter of the budget free, even at peak concurrency.
     // The part of a budget that a start pins: the pages of two images of a whole context (`image`
     // bytes each: where a prompt's turn closed and where its sequence ended, what a new request
     // stores first), within a quarter of the budget.
@@ -926,8 +926,25 @@ public:
         return std::min<std::uint64_t>(budget / 4, 2 * page_rounded(image));
     }
 
-    void grow_for(std::uint64_t prompt_images) {
-        grow_reserve(std::min(host_budget_ / 4, 2 * prompt_images));
+    // Raises the reserve to two such images for each of `sequences` running requests, each of
+    // which can displace a turn's end and a sequence's, within the same quarter.
+    void grow_for(std::size_t sequences, std::uint64_t image) {
+        if (sequences > 1) {
+            grow_reserve(
+                std::min<std::uint64_t>(host_budget_ / 4, 2 * sequences * page_rounded(image)));
+        }
+    }
+
+    // How long the worker is without work before it pins ahead.
+    static constexpr auto kPinAheadGrace = std::chrono::milliseconds(50);
+
+    // Idle chunks prepare for the largest set of live pages seen so far plus the reserve.
+    // pin_ahead drains the refill thread before it recalculates how many pages to pin.
+    [[nodiscard]] bool pins_ahead() const noexcept { return pages_ahead() != 0; }
+
+    void pin_ahead() {
+        drain_behind();
+        (void)pin_within_room(pages_ahead());
     }
 
     // Pins pages back to the reserve as images take them, on a thread of the store's own, one
@@ -938,7 +955,7 @@ public:
     // where back-to-back registrations held them for up to 47 ms (RTX 3090). A refused page ends
     // pinning as pin_within_room does.
     void pin_behind(std::function<void()> bind) {
-        if (behind_ || pinning_stopped_ || host_budget_ == 0) { return; }
+        if (behind_ || pinning_stopped_ || host_reserve_ == 0) { return; }
         behind_        = std::make_unique<Behind>();
         Behind& behind = *behind_;
         behind.thread  = std::thread([&behind, bind = std::move(bind)] { run_behind(behind, bind); });
@@ -1437,11 +1454,21 @@ public:
 private:
     using Clock = std::chrono::steady_clock;
 
+    static constexpr std::size_t kPinAheadPages = 8;
     // 1 GiB.
     static constexpr std::size_t kReservePartPages = 128;
     // Of what shared GPU memory can still lock, what the store's pins leave for the process's
     // later ones; also what a refused pin gives back at least.
     static constexpr std::uint64_t kPinnedRoomBytes = std::uint64_t(kReservePartPages) * kPageBytes;
+
+    [[nodiscard]] std::size_t pages_ahead() const noexcept {
+        if (pinning_stopped_) { return 0; }
+        const auto pinned = host_pinned();
+        const auto target = host_reserve_ + std::min(peak_used_, host_budget_ - host_reserve_);
+        if (pinned >= target) { return 0; }
+        return static_cast<std::size_t>(
+            std::min<std::uint64_t>(kPinAheadPages, (target - pinned) / kPageBytes));
+    }
 
     // Of `count` more pages, those the store may pin now: all of them, or those that leave
     // kPinnedRoomBytes of what shared GPU memory can still lock where the platform reports it.
@@ -1649,6 +1676,8 @@ private:
                 free_pages_.push_back(returned);
             });
         }
+        // Shared pages already count in host_used_. A refill never raises this peak.
+        peak_used_ = std::max(peak_used_, host_used_);
         refill_behind();
         return pages;
     }
@@ -2353,6 +2382,7 @@ private:
 
     std::optional<std::uint32_t> image_limit_;
     std::uint64_t host_budget_ = 0, host_reserve_ = 0, host_used_ = 0;
+    std::uint64_t peak_used_ = 0;
     std::uint64_t disk_budget_ = 0, disk_used_ = 0;
     bool disk_restore_      = false;
     bool disk_write_           = false; // set with a disk tier

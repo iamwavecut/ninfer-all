@@ -511,6 +511,9 @@ struct SequenceCore<Instance>::Impl {
             const std::uint64_t budget =
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
             auto* executor = i.executor.get();
+            // Where every device copy queues behind the others, the whole budget is pinned before
+            // the first request; elsewhere the pages the first images take, and the rest while
+            // requests run or the worker idles.
             const std::uint64_t reserve =
                 pin_images_ahead
                     ? Store::start_reserve(budget,
@@ -880,6 +883,12 @@ struct SequenceCore<Instance>::Impl {
                 const auto ready = [&] {
                     return stopping || !pending.empty() || any_active() || session.tasks.pending();
                 };
+                if (!ready() && pin_images_ahead && store.pins_ahead() &&
+                    !queue_cv.wait_for(lock, Store::kPinAheadGrace, ready)) {
+                    lock.unlock();
+                    store.pin_ahead();
+                    continue;
+                }
                 if (IdleProfile::bound && !ready()) { IdleProfile::bound->park(true); }
                 queue_cv.wait(lock, ready);
                 if (IdleProfile::bound) { IdleProfile::bound->park(false); }
@@ -905,16 +914,14 @@ struct SequenceCore<Instance>::Impl {
                 // An admitted prompt shows as running while its first step computes, which
                 // can take as long as the whole prompt.
                 if (admit()) {
-                    if (pin_images_ahead && reuse_prefixes) {
-                        std::uint64_t images = 0;
-                        for (const Slot& slot : slots) {
-                            if (slot.request && slot.request->reusable) {
-                                const auto tokens = static_cast<std::uint32_t>(
-                                    slot.request->prompt_tokens.size());
-                                images += Store::page_rounded(instance.executor->image_bytes(tokens));
-                            }
-                        }
-                        store.grow_for(images);
+                    if (pin_images_ahead && reuse_prefixes && slots.size() > 1) {
+                        store.grow_for(std::ranges::count_if(slots,
+                                                             [](const Slot& slot) {
+                                                                 return slot.request &&
+                                                                        slot.request->reusable;
+                                                             }),
+                                       instance.executor->image_bytes(
+                                           instance.executor->options().max_context));
                     }
                     publish_stats();
                 }
