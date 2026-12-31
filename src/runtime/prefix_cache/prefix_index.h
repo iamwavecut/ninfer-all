@@ -94,6 +94,7 @@ struct PrefixIndexConfig {
     CacheCostModel cost;
     // Replace demand ranking with the last hit or publication in each tier.
     bool recency_eviction = false;
+    bool value_aware_demote = false;
     bool release_diverged_checkpoints = false;
 };
 
@@ -345,7 +346,7 @@ public:
     // tap/endpoint destination (staging): a free one, else a superseded owner's, else the least
     // valuable Device-only owner's when the new snapshot's `claim` priority is at least its GDSF
     // priority (that snapshot is lost), else the least recently hit Host-backed owner's (which
-    // keeps its Host copy).
+    // keeps its Host copy). Recency and rebuild-cost policies take redundant copies first.
     [[nodiscard]] std::optional<std::uint32_t>
     acquire_device_slot(double claim = std::numeric_limits<double>::infinity());
     // GDSF priority of a new snapshot at `frontier` whose nearest retained snapshot on its path
@@ -572,6 +573,7 @@ private:
     [[nodiscard]] std::uint32_t counted_hits(const Snapshot& snapshot) const noexcept;
     // GDSF H = L at the last publication or hit + (1 + counted hits) * C / Z.
     [[nodiscard]] double priority(const Snapshot& snapshot) const noexcept;
+    [[nodiscard]] double retention_value(double saved, double bytes) const noexcept;
 
     SessionHistory sessions_;
     PrefixIndexConfig config_;

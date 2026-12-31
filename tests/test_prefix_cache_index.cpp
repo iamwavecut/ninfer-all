@@ -929,6 +929,31 @@ void test_supersession() {
 // Without a Host tier a slot's owner is lost when the slot is taken, so value decides (§9.2): a
 // short request's snapshot must not push out the one a long conversation resumes from, and a
 // snapshot worth less than every owner takes no slot.
+void test_rebuild_cost() {
+    for (bool rebuild : {false, true}) {
+        RecordingBackend backend;
+        auto config = small_config(0, 2);
+        config.value_aware_demote = rebuild;
+        PrefixCacheIndex index(config, backend);
+        const auto a = make_tokens(65, 1), b = make_tokens(64, 2);
+        const auto path_a = insert_sequence(index, backend, a);
+        const auto path_b = insert_sequence(index, backend, b);
+        const auto longer = publish_at(index, backend, path_a, a, 65, SnapshotKind::Endpoint);
+        const auto shorter = publish_at(index, backend, path_b, b, 64, SnapshotKind::Endpoint);
+        // An extra token costs another page. It increases replay time but
+        // lowers the saved time per byte.
+        require((index.estimate_priority(0, 65, true) > index.estimate_priority(0, 64, false)) == rebuild,
+                "claim and victim must use the same units");
+        const auto slot = index.acquire_device_slot();
+        require(slot && index.valid(longer) == rebuild && index.valid(shorter) != rebuild,
+                "the rebuild policy protects the more expensive tail");
+        index.release_device_slot(*slot);
+        index.release_path(path_a);
+        index.release_path(path_b);
+        index.check_invariants();
+    }
+}
+
 void test_unbacked_slot_values() {
     RecordingBackend backend;
     PrefixCacheIndex index(small_config(0, 2), backend);
@@ -2616,6 +2641,7 @@ int main() {
         test_lineage_under_pressure();
         test_questions_about_one_document();
         test_write_through_keeps_superseded_tap();
+        test_rebuild_cost();
         test_unbacked_slot_values();
         test_refusals_age_owners();
         test_host_write_admission();

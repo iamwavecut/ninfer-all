@@ -480,10 +480,6 @@ EngineOptions normalize_engine_options(EngineOptions options) {
                 "the hybrid prefix cache does not accept Legacy capacity options (Device state "
                 "slots, private/shared catalogs, long anchors)");
         }
-        if (cache.value_aware_demote) {
-            throw std::invalid_argument(
-                "the hybrid prefix cache does not accept catalog value-aware demotion");
-        }
         // One pinned Host slab pool serves blocks and snapshots alike; its size is the only
         // capacity a deployment has to choose (docs/maintainer/hybrid-prefix-cache-spec.md §5.4).
         // An automatic budget is sized once the weights are loaded, and holds a Host tier.

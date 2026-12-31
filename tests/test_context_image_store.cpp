@@ -307,6 +307,34 @@ void check_branch_history() {
           "proposals respect the fixed executor grid and do not retain state");
 }
 
+void check_rebuild_cost() {
+    for (bool rebuild : {false, true}) {
+        Store store;
+        ContextImageStoreOptions options;
+        options.host_budget = 8 * kPage;
+        options.value_aware_demote = rebuild;
+        store.configure(options, "rebuild", image_bytes, {});
+        const auto long_turn = prompt(220, 1), short_turn = prompt(100, 2), next = prompt(230, 3);
+        const auto put = [&](const auto& text) {
+            const auto n = static_cast<std::uint32_t>(text.size());
+            return store.put(text, {}, PrefixReusePath::PrivateEndpoint, n, own(), save(n, 1));
+        };
+        check(put(long_turn) && put(short_turn) && put(next) &&
+                  store.index(long_turn, {}).has_value() == rebuild &&
+                  store.index(short_turn, {}).has_value() != rebuild,
+              "only the requested rebuild policy protects a longer cold image");
+        struct Candidate {
+            std::uint64_t last_used;
+            ninfer::runtime::prefix_cache::SessionTarget session;
+            std::vector<TokenId> fed, anchor;
+            bool disposable;
+        };
+        Candidate a{1, {}, long_turn, {}, false}, b{2, {}, next, short_turn, true};
+        check(store.colder_slot(b, a, 2) == rebuild,
+              "a disposable reply can keep only its shorter anchor");
+    }
+}
+
 void check_recency_eviction() {
     Store store;
     ContextImageStoreOptions options;
@@ -401,6 +429,7 @@ void check_edited_session_pressure() {
             std::uint64_t last_used;
             ninfer::runtime::prefix_cache::SessionTarget session;
             std::vector<TokenId> fed, anchor;
+            bool disposable = false;
         };
         Candidate old{1, first, a, {}}, unused{0, {}, {}, {}};
         check(store.colder_slot(unused, old, 2) && !store.colder_slot(old, unused, 2),
@@ -418,6 +447,7 @@ void check_session_pressure() {
         std::uint64_t last_used;
         ninfer::runtime::prefix_cache::SessionTarget session;
         std::vector<TokenId> fed, anchor;
+        bool disposable = false;
     };
     for (bool expired : {false, true}) {
         Store store;
@@ -2086,6 +2116,7 @@ int main() {
         check_image_cost();
         check_departures();
         check_branch_history();
+        check_rebuild_cost();
         check_recency_eviction();
         check_rolling_demand();
         check_edited_session_pressure();

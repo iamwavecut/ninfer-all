@@ -210,6 +210,7 @@ enum class ImageAdmission { BestEffort, Required };
 struct ContextImageStoreOptions {
     bool rolling_retention = false;
     bool recency_eviction = false;
+    bool value_aware_demote = false;
     bool release_diverged_checkpoints = false;
     std::uint32_t progress_tokens = 0;
     // Host pages the images may hold, rounded down to whole pages; zero disables the store.
@@ -276,6 +277,7 @@ context_image_store_options(const ContextCacheOptions& cache, std::uint64_t host
     ContextImageStoreOptions out;
     out.rolling_retention = cache.rolling_retention;
     out.recency_eviction = cache.recency_eviction;
+    out.value_aware_demote = cache.value_aware_demote;
     out.release_diverged_checkpoints = cache.release_diverged_checkpoints;
     out.progress_tokens = cache.progress_anchor_tokens.value_or(0U);
     out.host_budget  = host_budget;
@@ -492,6 +494,7 @@ public:
                    std::function<void()> sync) {
         rolling_ = options.rolling_retention;
         recency_ = options.recency_eviction;
+        rebuild_ = options.value_aware_demote;
         release_diverged_ = options.release_diverged_checkpoints;
         progress_ = options.progress_tokens;
         host_budget_  = options.host_budget / kPageBytes * kPageBytes;
@@ -666,7 +669,14 @@ public:
         }
         if (recency_) { return a.last_used < b.last_used; }
         const bool left = sessions_.live(a.session, slots), right = sessions_.live(b.session, slots);
-        return left == right ? a.last_used < b.last_used : !left;
+        if (left != right) { return !left; }
+        if (rebuild_) {
+            const auto frontier = [](const Slot& s) {
+                return s.disposable ? s.anchor.size() : std::max(s.fed.size(), s.anchor.size());
+            };
+            if (frontier(a) != frontier(b)) { return frontier(a) < frontier(b); }
+        }
+        return a.last_used < b.last_used;
     }
 
     // Visit media in order. Reuse the frontend index for full blocks and
@@ -1742,10 +1752,16 @@ private:
     // Resolve equal demand by the work that would be lost per reclaimable
     // byte. The nearest surviving checkpoint bounds the replay. A shared
     // page cannot fund a new allocation until its last owner releases it.
-    [[nodiscard]] static double density(const Image& image, bool host) {
+    [[nodiscard]] double value(const Image& image, bool host) const {
         std::uint32_t base = 0;
         for (const auto& vote : image.ancestors) {
             if (auto ancestor = vote->anchor.lock()) { base = std::max(base, ancestor->position); }
+        }
+        if (rebuild_) {
+            // The image already exists. Only the read and replay from the
+            // nearest surviving ancestor affect the cost of losing it.
+            return cost_.savings(image.header.position, base, image.bytes, image.bytes,
+                                 base ? image_bytes_(base) : 0U);
         }
         const auto bytes = host ? kPageBytes * std::count_if(image.pages.begin(), image.pages.end(),
                                   [](const Page& page) { return page.use_count() == 1; })
@@ -1769,8 +1785,8 @@ private:
         const bool live_a = sessions_.live(a.session, turnover(a));
         const bool live_b = sessions_.live(b.session, turnover(b));
         if (live_a != live_b) { return live_b; }
-        if (x || left) {
-            const auto first = density(a, host), second = density(b, host);
+        if (rebuild_ || x || left) {
+            const auto first = value(a, host), second = value(b, host);
             if (first != second) { return first < second; }
         }
         const auto recent = [host](const Image& image) {
@@ -2177,6 +2193,7 @@ private:
         if (first == nullptr || spare) { return first; }
         if (diverged(image) != diverged(*first)) { return diverged(image) ? nullptr : first; }
         if (recency_) { return image.last_used < first->last_used ? nullptr : first; }
+        if (rebuild_) { return colder(image, *first) ? nullptr : first; }
         const bool worth_more = forks(*first) > forks(image) ||
                                 (forks(*first) == forks(image) && heat(*first) > heat(image));
         return worth_more ? nullptr : first;
@@ -2322,6 +2339,7 @@ private:
     std::uint64_t clock_       = 0;
     bool rolling_ = false;
     bool recency_ = false;
+    bool rebuild_ = false;
     bool release_diverged_ = false;
     std::uint32_t progress_ = 0;
     prefix_cache::SessionHistory sessions_;
