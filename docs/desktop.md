@@ -27,7 +27,8 @@ notarization. The publisher signature on the download is separate from
 the operating system's trust checks.
 
 The published CUDA server packages require Windows x64 or Linux x64 and a
-compatible NVIDIA GPU. You can use the launcher on the other targets to
+compatible NVIDIA GPU. Desktop shows the CUDA versions from the universal server archive.
+The server and Desktop have independent release schedules. You can use the launcher on the other targets to
 edit profiles, browse the catalog and inspect settings.
 
 ## Build the application

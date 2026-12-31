@@ -160,7 +160,7 @@ struct ServerPackage {
         uint64_t download = 0, required = 0, available = 0;
     };
 
-    string tag, filename, platform;
+    string tag, filename, platform, cuda;
     uint64_t bytes = 0;
     std::vector<Part> parts;
     static ServerPackage select(const Json& release, const string& target);

@@ -29,7 +29,9 @@ ServerPackage ServerPackage::select(const Json& release, const string& target) {
     if (platformName(target).empty())
         throw TransferError(TransferError::NoPackage, "Unsupported platform");
     const auto suffix = target == "windows-x64" ? ".7z" : ".tar.zst";
-    const auto prefix = "ninfer-" + target + "-cuda12.9-13.5-";
+    // Desktop and the server publish independently. Read the minor versions from the offer.
+    const auto prefix = "ninfer-" + target + "-cuda";
+    static const std::regex dual(R"((12\.[0-9]+)-(13\.[0-9]+)-[a-f0-9]{12})");
     ServerPackage result;
     result.tag      = release.at("tag_name");
     result.platform = platformName(target);
@@ -38,12 +40,15 @@ ServerPackage ServerPackage::select(const Json& release, const string& target) {
     for (const auto& asset : release.at("assets")) {
         string name = asset.at("name");
         if (!name.starts_with(prefix)) continue;
-        string base = name.substr(0, prefix.size() + 12);
-        static const std::regex commit("[a-f0-9]{12}");
-        if (!std::regex_match(base.substr(prefix.size()), commit) ||
-            (!result.filename.empty() && result.filename != base + suffix))
+        std::smatch match;
+        if (!std::regex_search(name.cbegin() + prefix.size(), name.cend(), match, dual,
+                               std::regex_constants::match_continuous))
+            continue;
+        const auto filename = prefix + match.str() + suffix;
+        if (!result.filename.empty() && result.filename != filename)
             throw TransferError(TransferError::Metadata, "Invalid release name");
-        result.filename = base + suffix;
+        result.filename = filename;
+        result.cuda     = "CUDA " + match.str(1) + " / " + match.str(2);
         auto digest     = asset.at("digest").get<string>().substr(7);
         auto size       = asset.at("size").get<uint64_t>();
         if (size > UINT64_MAX - result.bytes)
@@ -1353,8 +1358,9 @@ void App::manage() {
                     width - checkActionWidth - 78};
     const auto systemName = platformName(launcher.build.target);
     auto detail = systemName.empty() ? t("Пакеты сервера доступны для Windows x64 и Linux x64.")
-                                     : systemName + "   ·   CUDA 12.9 / 13.5";
-    if (release) detail += "   ·   " + tag + "   ·   " + amount(release->bytes);
+                                     : systemName;
+    if (release)
+        detail += "   ·   " + release->cuda + "   ·   " + tag + "   ·   " + amount(release->bytes);
     auto lines = textWidth(detail, 13) <= name.width ? Strings{detail}
                                                      : wrapText(detail, name.width, 13, false);
     const auto extra = name.extra + 20.f * (lines.size() - 1);

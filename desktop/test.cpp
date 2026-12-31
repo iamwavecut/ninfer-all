@@ -1891,8 +1891,20 @@ void exerciseDownloads(const fs::path& dir, const string& base) {
     const auto win    = ServerPackage::select(both, "windows-x64");
     const auto debian = ServerPackage::select(both, "linux-x64");
     require(win.bytes == 3 && win.filename.ends_with(".7z") && debian.bytes == 5 &&
-                debian.filename.ends_with(".tar.zst"),
+                debian.filename.ends_with(".tar.zst") && win.cuda == "CUDA 12.9 / 13.5" &&
+                debian.cuda == win.cuda,
             "Wrong package size or platform");
+    auto other = linuxPart;
+    other["name"] = "ninfer-linux-x64-cuda12.9-13.4-0123456789ab.tar.zst";
+    auto singleCuda = linuxPart;
+    singleCuda["name"] = "ninfer-linux-x64-cuda13.5-sm75-80-86-89-120a-0123456789ab.tar.zst";
+    auto offer = both;
+    offer["assets"] = Json::array({singleCuda, other});
+    const auto package = ServerPackage::select(offer, "linux-x64");
+    require(package.cuda == "CUDA 12.9 / 13.4" && package.filename == other["name"].get<string>(),
+            "The server release determines CUDA versions independently of Desktop");
+    offer["assets"].push_back(linuxPart);
+    expectFailure(TransferError::Metadata, [&] { ServerPackage::select(offer, "linux-x64"); });
     for (auto os : {"windows-x64", "linux-x64"}) {
         auto split = both;
         for (auto& asset : split["assets"]) asset["name"] = asset["name"].get<string>() + ".001";
