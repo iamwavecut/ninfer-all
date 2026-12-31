@@ -1159,7 +1159,7 @@ Disable compatible-prefix caching.
 
 **Default** default
 
-The hybrid prefix cache ([spec](https://iamwavecut.github.io/ninfer-all/docs/maintainer/hybrid-prefix-cache-spec.html)), the default: content-addressed 64-token KV blocks shared across requests plus sparse state snapshots. It configures itself: `--kv-capacity` defaults to `auto` (free VRAM becomes Device block cache) and `--host-cache-mib` sizes the one pinned Host pool that blocks and snapshots share. Without this flag or `--use-original-prefix-caching`, an option only the checkpoint catalog serves selects the catalog instead: its capacities (`--device-state-slots`, `--host-state-slots`, `--host-kv-mib`, `--max-private-continuations`, `--max-shared-prefixes`, `--max-long-anchors-per-continuation`), its anchors and policies (`--long-anchor-spacing`, `--no-endpoint-anchors`, `--progress-anchor-tokens`, `--auto-prefix-grid`, `--derive-session-keys`, `--context-cache-policy`, `--release-diverged-checkpoints`, `--thorough-admission-search`, `--recency-eviction`, `--value-aware-demote`), the disk tier or slot files when the host tier is disabled. Pipeline stages and `--tensor-parallel` use the same default as a single device. An explicit `--use-alt-prefix-caching` rejects catalog options. Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 Nano, Muse Glimmer and Qwen3.8-Flash-Next keep their own context caches, which the catalog options configure; they refuse this flag, the hybrid options below other than `--prefix-cache-file`, and `--graft` at startup. Requests that share a new prefix with one still prefilling wait for its snapshot instead of prefilling the prefix again, which uses concurrent prefill (on by default) to admit them meanwhile. On an RTX 3090 with Qwen3.8-27B (`rk4v4`, 131K context) the agentic replay of `bench/agentic_ab` (seed 42, half scale) ran with an average time to first token of 55.6 s instead of 97.9 s on the catalog, served 84 % of prompt tokens from the cache instead of 46 %, and finished in 43.6 instead of 60.2 minutes; its one history-edit turn took 389 s instead of 183 s, and decode ran 1.4 % slower.
+The hybrid prefix cache ([spec](https://iamwavecut.github.io/ninfer-all/docs/maintainer/hybrid-prefix-cache-spec.html)), the default: content-addressed 64-token KV blocks shared across requests plus sparse state snapshots. It configures itself: `--kv-capacity` defaults to `auto` (free VRAM becomes Device block cache) and `--host-cache-mib` sizes the one pinned Host pool that blocks and snapshots share. Without this flag or `--use-original-prefix-caching`, an option only the checkpoint catalog serves selects the catalog instead: its capacities (`--device-state-slots`, `--host-state-slots`, `--host-kv-mib`, `--max-private-continuations`, `--max-shared-prefixes`, `--max-long-anchors-per-continuation`), its anchors and policies (`--long-anchor-spacing`, `--no-endpoint-anchors`, `--progress-anchor-tokens`, `--auto-prefix-grid`, `--derive-session-keys`, `--context-cache-policy`, `--release-diverged-checkpoints`, `--thorough-admission-search`, `--recency-eviction`, `--value-aware-demote`). Pipeline stages and `--tensor-parallel` use the same default as a single device. An explicit `--use-alt-prefix-caching` rejects catalog options. Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 Nano, Muse Glimmer and Qwen3.8-Flash-Next keep their own context caches, which the catalog options configure; they refuse this flag, the hybrid options below other than `--prefix-cache-file`, and `--graft` at startup. Requests that share a new prefix with one still prefilling wait for its snapshot instead of prefilling the prefix again, which uses concurrent prefill (on by default) to admit them meanwhile. On an RTX 3090 with Qwen3.8-27B (`rk4v4`, 131K context) the agentic replay of `bench/agentic_ab` (seed 42, half scale) ran with an average time to first token of 55.6 s instead of 97.9 s on the catalog, served 84 % of prompt tokens from the cache instead of 46 %, and finished in 43.6 instead of 60.2 minutes; its one history-edit turn took 389 s instead of 183 s, and decode ran 1.4 % slower.
 
 #### `--use-original-prefix-caching`
 
@@ -1323,7 +1323,7 @@ Caller marker input-complexity bound.
 `--slot-save-path DIR` · **Default** disabled
 
 Enable `POST /slots/{id}` save/restore/erase with files in `DIR` (created at startup).
-Use the hybrid cache with a host tier or select the catalog to read catalog files. See [Slots](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#slots).
+Select the catalog to read catalog files. The hybrid cache can restore a branch with any host budget if the selected tier has space. See [Slots](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#slots).
 
 #### `--auto-save-evicted`
 
@@ -1335,7 +1335,7 @@ Write an evicted session back to its bound slot file; requires `--slot-save-path
 
 `--disk-kv-path DIR` · **Default** off
 
-Disk tier under the Host tier; see [Disk tier](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#disk-tier).
+See [Disk tier](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#disk-tier).
 
 #### `--disk-kv-gib`
 

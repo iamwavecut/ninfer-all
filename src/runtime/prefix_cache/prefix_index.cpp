@@ -809,6 +809,14 @@ bool PrefixCacheIndex::make_host_room(std::uint32_t count, std::uint32_t protect
     return true;
 }
 
+void PrefixCacheIndex::restore_metadata(SnapshotRef ref, std::uint32_t hits, bool branch_point,
+                                        bool periodic) {
+    auto& snapshot = require(ref);
+    snapshot.heat = {double(hits), clock_};
+    snapshot.branch_point = branch_point;
+    snapshot.periodic = periodic;
+}
+
 bool PrefixCacheIndex::reserve_import(std::uint32_t blocks, std::uint32_t snapshots,
                                       std::uint32_t tails) {
     const auto slabs = std::uint64_t{snapshots} * config_.image_slabs + blocks + tails;

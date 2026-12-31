@@ -343,13 +343,14 @@ pins cache pages nor counts as a cache hit.
 With `--slot-save-path`, the hybrid cache keeps endpoints even for short replies. A file
 contains the session tokens, full blocks once, and the surviving checkpoints with their
 partial pages. Save needs temporary RAM for one file image. Restore shares matching blocks
-and checkpoints, and loads only the missing pages into the host cache. Restore requires room in the host cache.
+and checkpoints. With a host tier, the missing pages must fit there.
+With `--host-cache-mib 0`, the device must have enough pages and snapshot slots.
+The transfer uses temporary RAM for one page or one state image.
 Save reads any device-only pages directly into the file image. Keep the same build, artifact path and
 modification time, adapters and execution settings. Erase removes the slot association and
 its exclusive checkpoints. Other branches can still reuse shared pages.
 
 Use `--use-original-prefix-caching` to read catalog files. The formats are separate.
-`--slot-save-path` with `--host-cache-mib 0` selects the catalog.
 Slot files require prefix reuse. The disk tier (`--disk-kv-path`) uses the prompt digest
 to identify evicted conversations.
 

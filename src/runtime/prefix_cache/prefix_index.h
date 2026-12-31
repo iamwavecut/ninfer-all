@@ -353,6 +353,9 @@ public:
                                                  std::uint32_t device_slot, SnapshotKind kind,
                                                  ReuseHeat heat = {});
 
+    // A freshly imported image starts aging on this cache's clock.
+    void restore_metadata(SnapshotRef ref, std::uint32_t hits, bool branch_point, bool periodic);
+
     // ---- persistence ---------------------------------------------------------------------------
     // What a saved Host tier keeps: every Host-resident snapshot whose anchor path is Host-resident
     // throughout, and exactly those paths, parents before children. Other Host content is dead
