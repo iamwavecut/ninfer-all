@@ -13,11 +13,14 @@ A value of zero keeps that cache on the GPU.
 The budget is a ceiling. On native Linux every cache pins a reserve at startup and more memory in
 the background as its entries fill what it holds, so a light load leaves the rest of the budget to
 other processes. The cache evicts only at the budget. If the host has no memory for more, the
-cache works within what it holds until the next start. On Windows and WSL2 the Qwen3.5 family pins
-the whole budget at startup ([Windows](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html#build)).
-`ninfer:context_occupancy{pool="host_pinned_bytes"}` shows the memory a cache holds. On native Linux
-the driver allocates it where it can, and the kernel then does not count it in a container's memory
-use.
+cache works within what it holds until the next start.
+`ninfer:context_occupancy{pool="host_pinned_bytes"}` shows the memory a cache holds.
+
+The growing part is host memory that the NVIDIA driver allocates, because the driver can add it
+without holding up the GPU's work. The kernel does not count it in a container's memory use.
+Drivers 550 and 610 have it, driver 535 does not. Without it the caches pin the whole budget at
+startup. On Windows and WSL2 the Qwen3.5 family does so too
+([Windows](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html#build)).
 
 The host limits (`--host-state-slots`, `--host-kv-mib`) and history limits
 (`--max-private-continuations`, `--max-shared-prefixes`) keep the selected cache.

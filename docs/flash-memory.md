@@ -359,14 +359,15 @@ An image is the paged KV and pooled keys
 of its positions, its recurrent state, and the MTP block's, about 114 MB plus 26 KiB a position in
 BF16 KV; a conversation's images keep the pages of its earlier tokens once
 ([Shared pages](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#shared-pages)).
-[Concurrent prefix reuse](#concurrent-prefix-reuse) shows the cost of growing the reserve.
-The store reuses pinned 8 MiB pages. On native Linux, it pins a reserve for two images of a
-whole context at startup. When several requests can reuse prefixes, the reserve grows in the
-background to two images per active reusable request. The target follows the largest such group
-seen so far and stays within a quarter of the host cache budget. A thread replenishes the reserve
-up to 64 MiB at a time as images take it, so the store holds the largest total its images have
-reached and the reserve, within the budget. A request pins its own pages only if the free pages
-run out. `ninfer:context_occupancy{pool="host_pinned_bytes"}` shows what the store holds. Under WDDM, including WSL2, only images pin
+The store reuses pinned 8 MiB pages. On native Linux it pins a reserve at startup: two images of a
+whole context, within a quarter of the budget. A thread pins the reserve back as images take it, up
+to 64 MiB at a time, and when a request starts, the pages of the images it can store. So the store
+holds the largest total its images have reached and what the next ones need, within the budget. A
+request waits for pages only if the free ones run out. [Concurrent prefix
+reuse](#concurrent-prefix-reuse) measured pages prepared for each running request.
+`ninfer:context_occupancy{pool="host_pinned_bytes"}` shows what the store holds. A driver without
+memory that it can add beside the GPU's work ([context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html))
+has the whole budget pinned at startup. Under WDDM, including WSL2, only images pin
 pages, leaving 1 GiB of shared GPU memory for later pins
 ([Windows](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html#build)). Pinning while a request waits is slow where the
 experts and the page cache fill the host's memory: on an RTX 4090 host with IQ3_S host experts,
