@@ -325,6 +325,10 @@ int main() {
         failures += check(normalize_engine_options(options).context_cache.progress_anchor_tokens == 16384U,
                           "the catalog lost its default progress interval");
         options.context_cache.mode = ninfer::ContextCacheMode::Hybrid;
+        options.context_cache.thorough_admission_search = true;
+        const auto thorough = normalize_engine_options(options).context_cache;
+        failures += check(thorough.mode == ninfer::ContextCacheMode::Hybrid && thorough.thorough_admission_search,
+                          "a thorough search must keep the selected cache");
         options.context_cache.progress_anchor_tokens = 4096;
         failures += check(normalize_engine_options(options).context_cache.progress_anchor_tokens == 4096U,
                           "an explicit progress interval was lost");

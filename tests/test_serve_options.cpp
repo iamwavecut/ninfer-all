@@ -1521,7 +1521,6 @@ int main() {
                                                {"--long-anchor-spacing", "0"},
                                                {"--no-endpoint-anchors"},
                                                {"--release-diverged-checkpoints"},
-                                               {"--thorough-admission-search"},
                                                {"--value-aware-demote"}}) {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer",
                                            "--use-alt-prefix-caching"};
@@ -2402,8 +2401,12 @@ int main() {
                                   .recover_invariant_failures &&
                               !parse({"ninfer-serve", "model.ninfer"}).recover_invariant_failures,
                           "--recover-invariant-failures was not an off-by-default switch");
-        failures += check(parse({"ninfer-serve", "model.ninfer", "--thorough-admission-search"})
-                                  .context_cache.thorough_admission_search &&
+        const auto thorough = parse({"ninfer-serve", "model.ninfer", "--thorough-admission-search"});
+        failures += check(thorough.context_cache.thorough_admission_search &&
+                              thorough.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
+                              parse({"ninfer-serve", "model.ninfer", "--use-original-prefix-caching",
+                                     "--thorough-admission-search"}).context_cache.mode ==
+                                  ninfer::ContextCacheMode::Legacy &&
                               !parse({"ninfer-serve", "model.ninfer"})
                                    .context_cache.thorough_admission_search,
                           "--thorough-admission-search was not an off-by-default switch");

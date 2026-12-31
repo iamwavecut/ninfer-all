@@ -343,25 +343,14 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
     // Every unpinned Device-resident cache entry owns its page bundle exclusively, so evicting
     // one returns exactly one page to each pool. Pages this admission must newly take: the fork
     // entitlement beyond the shared full blocks, plus one per block or tail restored from Host.
-    const auto fits = [&](const pc::MatchCandidate* candidate, std::span<const pc::NodeRef> path) {
+    const auto fits = [&](const pc::MatchCandidate* candidate, std::uint32_t reclaimable) {
         const std::uint32_t frontier = candidate != nullptr ? candidate->frontier : prompt.graft_frontier;
         const std::uint32_t restored =
             candidate != nullptr ? candidate->host_only_blocks +
-                                       (candidate->tail && !candidate->tail_on_device ? 1U : 0U)
+                                       (candidate->tail && !candidate->tail_on_device &&
+                                                !candidate->tail_filling ? 1U : 0U)
                                  : 0U;
-        // Entries this admission pins stop being evictable: its unpinned Device-resident path
-        // blocks and the snapshot's Device-resident tail.
-        std::uint32_t evictable_on_path = 0;
-        for (const pc::NodeRef node : path) {
-            const pc::NodeView view = index.node(node);
-            if (view.pins == 0 && view.device == pc::CopyState::Resident) { ++evictable_on_path; }
-        }
-        if (candidate != nullptr && candidate->tail && candidate->tail_on_device &&
-            index.snapshot(candidate->snapshot).pins == 0) {
-            ++evictable_on_path;
-        }
-        // Count after any prefetch has landed, against the same residency the path just saw.
-        const std::uint32_t reclaimable = index.admission_reclaimable_blocks();
+        const std::uint32_t evictable_on_path = candidate ? candidate->evictable_on_path : 0U;
         if (evictable_on_path > reclaimable) {
             throw std::logic_error("hybrid admission counted more path pages than cache pages");
         }
@@ -390,6 +379,7 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
         return std::move(out);
     };
     std::optional<pc::MatchCandidate> selected;
+    bool base_fits = false;
     if (plan.allow_prefix_reuse && prompt.identity.reusable) {
         // Preparation computed the lookup keys once; every quote of this prompt reads them.
         if (prompt.block_hashes.size() != prompt.token_ids.size() / kBlock) {
@@ -423,7 +413,17 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
             load_disk_branch(prompt, match.candidates.empty() ? 0U : match.candidates.front().frontier)) {
             match = usable_match();
         }
-        pc::AdmissionChoice choice = index.choose(match, lookup.tokens());
+        // Match and count pages again after a restore settles. A host-only path
+        // can then be resident, and the restore may have released its pins.
+        const auto choose = [&] {
+            const auto reclaimable = index.admission_reclaimable_blocks();
+            base_fits = fits(nullptr, reclaimable);
+            std::erase_if(match.candidates, [&](const pc::MatchCandidate& candidate) {
+                return !fits(&candidate, reclaimable);
+            });
+            return index.choose(match, lookup.tokens(), prompt.graft_frontier, base_fits);
+        };
+        pc::AdmissionChoice choice = choose();
         if (choice.candidate && match.candidates[*choice.candidate].filling()) {
             // Another admission or a prefetch (§6.6) is copying what this prompt resumes from.
             const pc::MatchCandidate source = match.candidates[*choice.candidate];
@@ -432,14 +432,15 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
             // A lane that computes more of this prompt serves it better, and its next pass need
             // not wait for the copies. A request behind the blocked head cannot start in any
             // case.
-            if (((fits(&source, path) || fits(nullptr, {})) &&
-                 hybrid_await_sibling(prompt, source.frontier, destination.value)) ||
-                !may_wait) {
+            if (!may_wait || hybrid_await_sibling(prompt, source.frontier, destination.value)) {
                 return blocked();
             }
             // The choice counted the copies this waits for: a shallower source takes longer.
             hybrid_->settle_restores(path, source.snapshot);
             match = usable_match();
+            std::erase_if(match.candidates,
+                          [](const pc::MatchCandidate& candidate) { return candidate.filling(); });
+            choice = choose();
         }
         quote->divergence = match.divergence;
         for (const auto& range : exclusions) {
@@ -448,26 +449,13 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
             }
         }
         quote->cached_prefix_tokens = static_cast<std::uint32_t>(match.path.size()) * kBlock;
-        std::erase_if(match.candidates,
-                      [](const pc::MatchCandidate& candidate) { return candidate.filling(); });
-        choice = index.choose(match, lookup.tokens());
-        std::vector<std::size_t> order;
-        if (choice.candidate) { order.push_back(*choice.candidate); }
-        for (std::size_t i = 0; i < match.candidates.size(); ++i) {
-            if (!choice.candidate || i != *choice.candidate) { order.push_back(i); }
-        }
-        for (const std::size_t i : order) {
-            const pc::MatchCandidate& candidate = match.candidates[i];
-            const std::span<const pc::NodeRef> path(match.path.data(), candidate.path_blocks);
-            if (fits(&candidate, path)) {
-                selected = candidate;
-                break;
-            }
-        }
+        if (choice.candidate) { selected = match.candidates[*choice.candidate]; }
+    } else {
+        base_fits = fits(nullptr, index.admission_reclaimable_blocks());
     }
 
     // Coalescing only defers a quote that could otherwise be admitted now.
-    if (plan.allow_prefix_reuse && prompt.identity.reusable && (selected || fits(nullptr, {})) &&
+    if (plan.allow_prefix_reuse && prompt.identity.reusable && (selected || base_fits) &&
         hybrid_await_sibling(prompt, selected ? selected->frontier : prompt.graft_frontier, destination.value)) {
         return blocked();
     }
@@ -476,7 +464,7 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
         quote->reuse_frontier                 = selected->frontier;
         quote->summary.reusable_prompt_tokens = selected->frontier;
         quote->summary.prefix_reuse_path = reuse_path_for(index.snapshot(selected->snapshot).kind);
-    } else if (fits(nullptr, {})) {
+    } else if (base_fits) {
         quote->graft_slot = graft;
         quote->reuse_frontier = prompt.graft_frontier;
         quote->summary.reusable_prompt_tokens = quote->reuse_frontier;
@@ -536,7 +524,7 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_prefetch(const PreparedPromptDa
         return pc::inside_exclusion(candidate.frontier, exclusions) ||
                !root_snapshot_allowed(prompt.lora_key, candidate.path_blocks);
     });
-    const pc::AdmissionChoice choice = index.choose(match, lookup.tokens());
+    const pc::AdmissionChoice choice = index.choose(match, lookup.tokens(), prompt.graft_frontier);
     if (!choice.candidate) { return 0U; }
     // Another admission's restore holds part of it: once that has landed, the rest may follow.
     if (match.candidates[*choice.candidate].filling()) { return std::nullopt; }
