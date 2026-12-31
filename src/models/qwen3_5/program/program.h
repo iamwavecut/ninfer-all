@@ -295,6 +295,8 @@ struct HybridPrefixCacheStats {
     std::uint32_t device_evictable_blocks    = 0;
     std::uint32_t host_slabs                 = 0;
     std::uint32_t host_free_slabs            = 0;
+    std::uint32_t host_state_slots           = 0;
+    std::uint32_t host_kv_slabs              = 0;
     std::uint64_t host_slab_bytes            = 0;
     std::uint32_t free_device_snapshot_slots = 0;
     std::uint64_t admissions                 = 0;

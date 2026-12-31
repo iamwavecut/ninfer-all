@@ -2357,6 +2357,8 @@ HybridPrefixCacheStats ProgramImpl::hybrid_stats() const noexcept {
     out.device_evictable_blocks         = index.device_evictable_blocks;
     out.host_slabs                      = config.host_slabs;
     out.host_free_slabs                 = index.host_free_slabs;
+    out.host_state_slots                = index.host_images;
+    out.host_kv_slabs                   = index.host_kv_slabs;
     out.host_slab_bytes                 = hybrid_->host_layout().slab_bytes;
     out.free_device_snapshot_slots = std::min({index.free_device_slots,
         *context_cache.hybrid.device_snapshot_slots,

@@ -289,7 +289,11 @@ void test_separate_host_capacities() {
     require(!index.begin_host_fill(path[2]), "a block borrowed an empty image slot");
     index.pin_snapshot(first);
     require(index.begin_snapshot_host_fill(first), "image cannot use its reserved space");
+    require(index.stats().host_images == 1 && index.stats().host_kv_slabs == 2,
+            "a pending image was charged against the block budget");
     index.abort_snapshot_host_fill(first);
+    require(index.stats().host_images == 0 && index.stats().host_kv_slabs == 2,
+            "an aborted image changed the block budget or leaked a slot");
     backup_snapshot(index, first);
     index.note_hit(second);
     index.pin_snapshot(second);

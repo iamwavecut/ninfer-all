@@ -218,7 +218,9 @@ With the hybrid prefix cache, `context_cache.hybrid` is present once the cache h
 block or holds a snapshot. `device_blocks` (Device-resident 64-token KV blocks), `evictable_blocks`
 (those Device eviction may drop now), `tree_blocks` (blocks on the Device or Host), `snapshots`,
 `host_capacity_bytes` and `host_used_bytes` are end-of-interval gauges; the rest are interval
-deltas. `snapshot_hits` counts admissions that resumed from a snapshot and `reused_tokens` the
+deltas. The host byte gauges include both state images and KV. In the occupancy
+fields, `host_kv_bytes` counts only blocks and tails. `host_state_slots` counts images.
+`snapshot_hits` counts admissions that resumed from a snapshot and `reused_tokens` the
 prompt tokens they reused. `blocks_inserted` counts new tree blocks, `blocks_reattached` blocks whose
 existing tree entry took a request's Device pages, and `blocks_duplicate` committed blocks the tree
 already held on the Device, whose pages were released. `taps_created` and `taps_skipped` count
