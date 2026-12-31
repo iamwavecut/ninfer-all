@@ -167,6 +167,14 @@ public:
     void attach_image(runtime::prefix_cache::SnapshotRef snapshot, StateImageHandle image);
     [[nodiscard]] StateImageHandle image(runtime::prefix_cache::SnapshotRef snapshot) const;
 
+    // A worker with no spare state images can lend an idle lane's endpoint to the
+    // index and take it back at activation. A transient tap only borrows a read.
+    void take_idle_image(runtime::prefix_cache::SnapshotRef snapshot);
+    bool write_live_image(runtime::prefix_cache::SnapshotRef snapshot, StateImageHandle source,
+                          runtime::prefix_cache::SnapshotRef keep, RankStreams producers,
+                          cudaStream_t transfer);
+    bool reclaim_idle_image(RankStreams producers, cudaStream_t transfer);
+
     // ---- Host write-through (§9.3) --------------------------------------------------------------
     [[nodiscard]] std::optional<std::uint32_t>
     acquire_slot(RankStreams producers, cudaStream_t transfer, double claim);
@@ -367,6 +375,8 @@ private:
     std::vector<std::optional<HybridBlockPages>> blocks_;
     std::vector<std::uint32_t> free_blocks_;
     std::vector<StateImageHandle> images_;
+    runtime::prefix_cache::SnapshotRef returning_image_;
+    runtime::prefix_cache::SnapshotRef transient_image_;
     std::deque<PendingWrite> pending_;
     // Restore order within one forward pass, and the text KV planes each attention layer owns.
     std::vector<HybridRestoreLayer> layers_;

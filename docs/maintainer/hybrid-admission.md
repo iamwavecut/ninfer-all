@@ -115,7 +115,7 @@ struct Snapshot {
   Hybrid mode. Active admission still requires `M ≥ max(L, C)`.
 - **Device state pool**: `C` active slots plus `D = device_snapshot_slots` snapshot slots in the
   existing slot-indexed layout (`ssm_states [128,128,Hv,C+D]` per layer, and so on). Snapshot slots
-  are also the staging destination for taps (§7.4). Default `D = C + 2`, with or without a Host
+  are also the staging destination for taps (§7.4). Default `D = min(C, 8) + 2`, with or without a Host
   tier: one resident snapshot per live conversation, one staging slot, and one more for a shared
   prefix or another conversation. A Host tier smaller than the conversations it serves cannot
   stand in for the last one, since their images take the slabs their blocks need: in the replay of
@@ -130,6 +130,12 @@ struct Snapshot {
   (`runtime/engine/kv_capacity.cpp`, from the per-slot bytes on the target's capacity curve) keeps
   the largest `D ≥ 1` that fits, the plan is built again with it, and startup logs the change. A
   given `D` is kept; a capacity that does not fit beside it fails naming `--device-snapshot-slots`.
+- With `--device-state-slots 0`, only the active lanes have physical state images.
+  An idle lane can lend its image to the cache. Admission pins the matching image until
+  activation commits. A cancellation before commit releases the pin. At commit the lane
+  can take ownership of the frozen image and resume in place. An unrelated request can
+  reclaim an unpinned idle image. A tap can copy the current state directly to host memory
+  only at a committed frontier. The lane waits for the transfer before it writes again.
 - **HostSlabPool**: one pinned allocation of `host_cache_bytes`, divided into slabs. A slab holds
   one block bundle: the Main page packed with its Host page layout, then the backend page at the
   next 4 KiB boundary; `slab_bytes` is that record rounded up to 4 KiB. A snapshot image uses

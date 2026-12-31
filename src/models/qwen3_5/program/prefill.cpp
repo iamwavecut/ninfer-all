@@ -1376,6 +1376,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         // of splitting it, on one device and without a masked drafter, whose context in the
         // image would have to end at the tap too.
         const bool in_pass_taps =
+            context_cache.hybrid.device_snapshot_slots != 0U &&
             !staged.vision && !is_masked_draft_backend(speculative_backend) &&
             !(stage_runtime && stage_runtime->tensor_parallel);
         Tensor rewrite_capture_hidden;
@@ -1490,6 +1491,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     // The layers have issued their state writes before the next head.
                     // Media, smaller pieces and draft tails have additional consumers.
                     const bool stream_copy =
+                        context_cache.hybrid.device_snapshot_slots != 0U &&
                         !staged.vision && !staged.prepare_mtp && !sequence.state.fork_pending &&
                         !is_masked_draft_backend(speculative_backend) &&
                         shared_pass_columns >= prefill_chunk && !request.branches &&

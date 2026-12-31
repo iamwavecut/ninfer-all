@@ -571,7 +571,12 @@ pc::Session ProgramImpl::import_branch(
         };
         const auto blocks = static_cast<std::uint32_t>(record.extras.size() - path.size());
         const auto needed = blocks + tails;
-        if (record.points.size() > context_cache.hybrid.device_snapshot_slots.value_or(0) ||
+        // The matched path already holds its own resources. In a split pool,
+        // keep the newest missing images on the device and older ones on the
+        // host. The accompanying KV pages all stay on the device.
+        auto device_count = std::min(missing, index.config().device_snapshot_slots);
+        const auto host_limit = index.config().host_image_limit.value_or(0);
+        if (missing - device_count > host_limit ||
             needed > text_kv_pages->physical_pool().capacity_pages() ||
             (backend_kv_pages && needed > backend_kv_pages->physical_pool().capacity_pages())) {
             throw refuse();
@@ -588,14 +593,26 @@ pc::Session ProgramImpl::import_branch(
             }
         } reserved{index, path, {}};
         index.acquire_path(path);
-        reserved.slots.reserve(missing);
-        while (reserved.slots.size() < missing) {
+        if (context_cache.hybrid.device_snapshot_slots == 0U) {
+            cache.drain();
+            const auto free_images = [&] {
+                return state_store->device_capacity() - state_store->device_occupied();
+            };
+            while (free_images() < device_count &&
+                   cache.reclaim_idle_image(compute_streams, device.transfer_stream)) {}
+            // Active lanes and pinned matches can leave fewer than C images.
+            device_count = std::min(device_count, free_images());
+        }
+        reserved.slots.reserve(device_count);
+        while (reserved.slots.size() < device_count) {
             const auto slot = hybrid_->acquire_slot(compute_streams, device.transfer_stream,
                                                     std::numeric_limits<double>::infinity());
-            if (!slot) { throw refuse(); }
+            if (!slot) { break; }
             reserved.slots.push_back(*slot);
         }
-        if (!hybrid_make_room(needed, needed, true)) { throw refuse(); }
+        auto host_count = missing - static_cast<std::uint32_t>(reserved.slots.size());
+        if (host_count > host_limit || !hybrid_make_room(needed, needed, true) ||
+            (host_count && !index.reserve_import(0, host_count, 0))) { throw refuse(); }
         const RankStreams streams = compute_streams;
         std::vector<std::byte> stage;
         const auto read_page = [&](std::size_t offset, std::uint32_t columns) {
@@ -645,6 +662,30 @@ pc::Session ProgramImpl::import_branch(
             const auto tail = point.frontier % pc::kBlockTokens;
             if (refs[i].valid()) {
                 cursor += layout.image_slabs + (tail != 0);
+                continue;
+            }
+            if (host_count) {
+                std::optional<std::uint32_t> page;
+                if (tail) { page = read_page(cursor + layout.image_slabs, tail); }
+                const auto ref = index.restore_host_snapshot(
+                    full ? path[full - 1] : pc::NodeRef{}, point.frontier,
+                    ids.subspan(full * pc::kBlockTokens, tail), point.kind, point.hits,
+                    point.branch_point, point.periodic, page);
+                if (!ref) {
+                    if (page) { cache.release_device_block(*page); }
+                    throw refuse();
+                }
+                try {
+                    for (auto slab : index.snapshot(*ref).host_slabs) {
+                        load(cache.slab(slab), cursor++);
+                    }
+                } catch (...) {
+                    index.erase_snapshot(*ref);
+                    throw;
+                }
+                cursor += tail != 0;
+                refs[i] = *ref;
+                --host_count;
                 continue;
             }
             stage.resize(layout.slab_bytes * layout.image_slabs);

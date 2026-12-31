@@ -133,6 +133,11 @@ In recency mode the prefix cache file stores snapshots in order of last use,
 oldest first. A smaller host tier loads the most recent records that fit.
 For a file saved without this order, the reader uses the existing record order.
 
+If the tree has no extra device images, the next request can reclaim an idle lane.
+The index selects an unpinned superseded image first, then an image with a host copy,
+then the least valuable unbacked image. A retained host state with no host KV keeps
+its partial page on the device. If no state survives, the index releases that page.
+
 ### 9.1 Device KV (LRU, tail-first)
 
 - One intrusive list of `Cached` device pages whose owner has no refs and no pins: nodes with

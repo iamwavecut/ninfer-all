@@ -78,7 +78,7 @@ ALT_CACHE_FLAG = "--use-alt-prefix-caching"
 ALT_EXTRA_FLAGS = os.environ.get("AB_ALT_EXTRA_FLAGS", ALT_CACHE_FLAG).split()
 # Flags of the checkpoint catalog, which the hybrid cache rejects; the alt arm drops them.
 CATALOG_ONLY_FLAGS = {
-    ORIGINAL_CACHE_FLAG, "--device-state-slots",
+    ORIGINAL_CACHE_FLAG,
     "--max-private-continuations", "--max-shared-prefixes",
 }
 HOST = os.environ.get("AB_HOST", "127.0.0.1")

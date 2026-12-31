@@ -354,6 +354,10 @@ public:
         return !config_.host_image_limit || host_images_ < *config_.host_image_limit;
     }
     [[nodiscard]] SnapshotRef spill_candidate(double claim) const;
+    // At zero extra capacity idle lanes lend their images to completed turns.
+    // Return a physical slot for admission, keeping a complete host copy if present.
+    [[nodiscard]] SnapshotRef idle_victim() const;
+    void release_idle_image(SnapshotRef snapshot);
 
     // ---- snapshots (§5.3, §7.4, §7.7, §9.2)
     // ------------------------------------------------------- Returns a device snapshot slot for a
@@ -410,7 +414,7 @@ public:
     [[nodiscard]] std::optional<SnapshotRef>
     restore_host_snapshot(NodeRef anchor, std::uint32_t frontier, std::span<const TokenId> tail,
                           SnapshotKind kind, std::uint32_t hits, bool branch_point,
-                          bool periodic);
+                          bool periodic, std::optional<std::uint32_t> device_tail = std::nullopt);
 
     // A live import pins its shared path and any snapshots it already holds while making
     // room for the rest. No unrelated active branch or transfer can be reclaimed.

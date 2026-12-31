@@ -374,6 +374,8 @@ struct ContextCacheOptions {
     ContextCacheMode mode = ContextCacheMode::Legacy;
     HybridPrefixCacheOptions hybrid;
     // Extra Device checkpoint StateImage slots H. Total Device StateImage capacity is C + H.
+    // In Hybrid mode set this or hybrid.device_snapshot_slots, never both.
+    // Zero lets completed turns occupy idle lanes without a staging image.
     std::optional<std::uint32_t> device_state_slots;
     // Legacy mode, Qwen3.5-core models: min(C,8) more Device StateImages, outside the catalog,
     // keep the state at the token where a stop string's match began, so a turn that the stop

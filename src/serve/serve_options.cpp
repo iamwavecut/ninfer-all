@@ -458,12 +458,12 @@ std::string serve_usage_text(const char* argv0) {
            "\n"
            "CONTEXT CACHE\n"
            "  The hybrid prefix cache is the default on one or more devices.\n"
-           "  Device state slots and private or shared catalog sizes select the\n"
-           "  checkpoint catalog. Separate host limits keep the selected cache.\n"
+           "  Private and shared owner limits select the checkpoint catalog.\n"
+           "  Device and host limits keep the selected cache.\n"
            "  --no-prefix-reuse             disable compatible-prefix caching (on by\n"
            "                                default); excludes the options below\n"
            "  --device-state-slots N        checkpoint states on the device beyond the\n"
-           "                                active lanes (default min(max-concurrency,8))\n"
+           "                                active lanes (zero lends idle lanes only)\n"
            "  --host-state-slots N          host checkpoint limit (tree split default 8)\n"
            "  --host-kv-mib N               pinned host KV in MiB (default 8192)\n"
            "  --host-cache-mib N            one pinned host RAM ceiling instead of the two\n"
@@ -1282,7 +1282,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--device-state-slots") {
-            legacy_cache_flag                        = "--device-state-slots";
             options.context_cache.device_state_slots = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--device-state-slots"), "device-state-slots"));
             context_capacity_explicit = true;
@@ -2268,6 +2267,12 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                   : KvCapacityPolicy::explicit_capacity(options.max_context);
     }
     if (options.context_cache.mode == ContextCacheMode::Hybrid) {
+        if (options.context_cache.device_state_slots &&
+            options.context_cache.hybrid.device_snapshot_slots) {
+            throw product::OptionConflict(
+                {"device-state-slots", "device-snapshot-slots"},
+                "set the device checkpoint capacity only once");
+        }
         if (legacy_cache_flag != nullptr) {
             throw std::invalid_argument(std::string(legacy_cache_flag) +
                                         " configures the checkpoint catalog and cannot be "

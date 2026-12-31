@@ -376,6 +376,7 @@ struct HybridQuoteImpl {
 // frontier by one token, so even a page-aligned frontier waits for its last block's backend page.
 struct HybridPendingTap {
     std::uint32_t frontier = 0;
+    // Empty only for immediate publication from a lane with no staging image.
     StateImageHandle image;
     std::uint32_t slot = 0; // staging device snapshot slot
     bool boundary      = false;
@@ -1522,6 +1523,9 @@ private:
         // slabs filled it. A Host restore in flight keeps the transaction in progress.
         bool staged          = false;
         bool snapshot_pinned = false;
+        // A pinned idle endpoint stays in the index through cancellation. Only
+        // successful activation takes its physical state into the active lane.
+        bool take_idle = false;
         bool state_restored  = false;
         bool terminal        = false;
         std::vector<runtime::prefix_cache::NodeRef> path;

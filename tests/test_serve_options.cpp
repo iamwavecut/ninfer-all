@@ -1514,12 +1514,23 @@ int main() {
                           "separate host limits must keep the tree and honor zero");
     }
     const auto device_only = parse({"ninfer-serve", "model.ninfer", "--device-state-slots", "2"});
-    failures += check(device_only.context_cache.mode == ninfer::ContextCacheMode::Legacy &&
-                          device_only.kv_capacity.mode == ninfer::KvCapacityMode::Explicit,
-                      "catalog device capacity did not select the catalog");
+    failures += check(device_only.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
+                          device_only.context_cache.device_state_slots == 2 &&
+                          device_only.kv_capacity.mode == ninfer::KvCapacityMode::Automatic,
+                      "the device limit must keep the selected cache");
+    const auto idle = parse({"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching",
+                             "--device-state-slots", "0", "--host-state-slots", "2"});
+    failures += check(idle.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
+                          idle.context_cache.device_state_slots == 0,
+                      "zero extra device states must keep the tree");
+    bool duplicate_capacity = false;
+    try {
+        (void)parse({"ninfer-serve", "model.ninfer", "--device-state-slots", "0",
+                     "--device-snapshot-slots", "1"});
+    } catch (const std::invalid_argument&) { duplicate_capacity = true; }
+    failures += check(duplicate_capacity, "two device capacity controls must conflict");
     for (const std::vector<std::string>& legacy_flag :
-         std::vector<std::vector<std::string>>{{"--device-state-slots", "2"},
-                                               {"--max-private-continuations", "4"},
+         std::vector<std::vector<std::string>>{{"--max-private-continuations", "4"},
                                                {"--max-shared-prefixes", "4"}}) {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer",
                                            "--use-alt-prefix-caching"};
@@ -1584,7 +1595,7 @@ int main() {
         const bool file_alone = hybrid_flag.size() == 2 && hybrid_flag[0] == "--prefix-cache-file";
         for (const std::vector<std::string>& catalog_selector :
              std::vector<std::vector<std::string>>{{"--use-original-prefix-caching"},
-                                                   {"--device-state-slots", "2"}}) {
+                                                   {"--max-shared-prefixes", "2"}}) {
             std::vector<std::string> mixed = arguments;
             mixed.insert(mixed.end(), catalog_selector.begin(), catalog_selector.end());
             if (file_alone) {

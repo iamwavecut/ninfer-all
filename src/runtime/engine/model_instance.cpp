@@ -514,11 +514,19 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         }
     }
     if (cache.enabled && cache.mode == ContextCacheMode::Hybrid) {
-        if (cache.device_state_slots || cache.max_private_continuations ||
-            cache.max_shared_prefixes) {
+        if (cache.max_private_continuations || cache.max_shared_prefixes) {
             throw std::invalid_argument(
-                "the hybrid prefix cache does not accept Legacy capacity options (Device state "
-                "slots, private/shared catalogs)");
+                "the hybrid prefix cache does not accept private/shared catalog limits");
+        }
+        if (cache.device_state_slots) {
+            if (cache.hybrid.device_snapshot_slots) {
+                throw std::invalid_argument("set the device checkpoint capacity only once");
+            }
+            if (std::uint64_t{*cache.device_state_slots} + concurrency + direct_grafts >
+                std::numeric_limits<std::int32_t>::max()) {
+                throw std::invalid_argument("context cache device state count exceeds int32");
+            }
+            cache.hybrid.device_snapshot_slots = cache.device_state_slots;
         }
         // One pinned Host slab pool serves blocks and snapshots alike; its size is the only
         // capacity a deployment has to choose (docs/maintainer/hybrid-prefix-cache-spec.md §5.4).
@@ -551,7 +559,8 @@ EngineOptions normalize_engine_options(EngineOptions options) {
             hybrid.tap_ladder_tokens.value_or(std::max<std::uint32_t>(4096U, 2U * chunk));
         hybrid.tap_min_gap_tokens =
             hybrid.tap_min_gap_tokens.value_or(std::max<std::uint32_t>(1024U, chunk));
-        if (*hybrid.device_snapshot_slots == 0 || *hybrid.device_snapshot_slots > 64) {
+        if (!cache.device_state_slots &&
+            (*hybrid.device_snapshot_slots == 0 || *hybrid.device_snapshot_slots > 64)) {
             throw std::invalid_argument("hybrid device snapshot slots must be in [1,64]");
         }
         if (*hybrid.max_new_taps > 64) {

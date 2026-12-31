@@ -373,11 +373,25 @@ int main() {
         failures += check(rejected, "the hybrid tree accepted a progress interval below 256");
     }
 
-    // Hybrid mode rejects Legacy capacities and out-of-range tuning.
+    for (const auto extra : {0U, 2U, 65U}) {
+        EngineOptions options;
+        options.max_concurrency = 2;
+        options.context_cache.mode = ninfer::ContextCacheMode::Hybrid;
+        options.context_cache.device_state_slots = extra;
+        const auto out = normalize_engine_options(options).context_cache;
+        failures += check(out.device_state_slots == extra &&
+                              out.hybrid.device_snapshot_slots == extra &&
+                              !out.hybrid.fit_device_snapshot_slots,
+                          "the active lane guarantee must not add a staging image");
+    }
+    // Reject conflicting capacities and out-of-range tuning.
     for (int variant = 0; variant < 4; ++variant) {
         EngineOptions options;
         options.context_cache.mode = ninfer::ContextCacheMode::Hybrid;
-        if (variant == 0) { options.context_cache.device_state_slots = 2; }
+        if (variant == 0) {
+            options.context_cache.device_state_slots = 2;
+            options.context_cache.hybrid.device_snapshot_slots = 2;
+        }
         if (variant == 1) { options.context_cache.max_private_continuations = 4; }
         if (variant == 2) { options.context_cache.hybrid.device_snapshot_slots = 65; }
         if (variant == 3) { options.context_cache.hybrid.tap_min_gap_tokens = 16; }

@@ -110,6 +110,37 @@ struct Observed {
     ninfer::RuntimeStats stats;
 };
 
+// An idle lane is the only possible home for this endpoint. Resume it
+// without a second image, then reclaim it for an unrelated request.
+int exercise_idle_lane(const char* artifact) {
+    const auto run = [&](unsigned spare) {
+        auto options = hybrid_options(artifact, ninfer::SpeculativeBackend::None, 8192, 0, 1);
+        options.context_cache.hybrid.device_snapshot_slots.reset();
+        options.context_cache.device_state_slots = spare;
+        ninfer::Engine engine(std::move(options));
+        auto ids = synthetic_tokens(191, 6);
+        const auto first = engine.generate(engine.prepare_tokens(ids), greedy(8));
+        ids.insert(ids.end(), first.generated_token_ids.begin(), first.generated_token_ids.end());
+        ids.push_back(1024);
+        const auto next = engine.generate(engine.prepare_tokens(ids), greedy(24));
+        const auto miss = engine.generate(engine.prepare_tokens(synthetic_tokens(191, 17)), greedy(4));
+        if (first.generated_token_ids.size() != 8 || miss.reused_prompt_tokens ||
+            miss.generated_token_ids.size() != 4) {
+            throw std::runtime_error("idle lane did not admit an unrelated request");
+        }
+        return Observed{next.generated_token_ids, next.reused_prompt_tokens, engine.runtime_stats()};
+    };
+    const auto reference = run(1);
+    const auto idle = run(0);
+    if (idle.reused < 191 + 7 || idle.reused != reference.reused || idle.tokens.size() != 24 ||
+        idle.tokens != reference.tokens || idle.stats.hybrid_host_image_restores) {
+        std::cerr << "idle-lane: resumed " << idle.reused << " tokens, expected " << reference.reused
+                  << " and identical generation without a host restore\n";
+        return 1;
+    }
+    return 0;
+}
+
 // A later request restores a flexible prompt-tail snapshot the first request captured at its last
 // prefill chunk boundary. The Device-resident engine restores it with Device copies; the
 // constrained engine is first forced to evict the snapshot image and most of its blocks, so the
@@ -155,6 +186,18 @@ int exercise_restore_exact(const char* artifact, ninfer::SpeculativeBackend back
                   << " (images=" << host.stats.hybrid_host_image_restores
                   << " blocks=" << host.stats.hybrid_host_block_restores << ")\n";
         ++failures;
+    }
+    if (backend == ninfer::SpeculativeBackend::None) {
+        auto options = hybrid_options(artifact, backend, 4096, 1ULL << 30, 1);
+        options.context_cache.hybrid.device_snapshot_slots.reset();
+        options.context_cache.device_state_slots = 0;
+        const auto idle = run(std::move(options), true);
+        if (idle.reused != kExpectedReuse || !idle.stats.hybrid_host_image_restores ||
+            !idle.stats.hybrid_host_block_restores || idle.tokens != device.tokens) {
+            std::cerr << "restore-exact: no spare images, reused " << idle.reused
+                      << " tokens, expected an exact host restore at " << kExpectedReuse << '\n';
+            ++failures;
+        }
     }
     if (device.tokens.size() != 24 || device.tokens != host.tokens) {
         std::cerr << "restore-exact: Host and Device restores generated different tokens\n";
@@ -1246,7 +1289,8 @@ int main() {
     }
     const char* selected            = std::getenv("NINFER_HYBRID_REAL_SCENARIO");
     const std::string_view scenario = selected != nullptr && *selected != '\0' ? selected : "all";
-    constexpr std::array<std::string_view, 19> kScenarios{"all",
+    constexpr std::array<std::string_view, 20> kScenarios{"all",
+                                                          "idle-lane",
                                                           "stop-string",
                                                           "stop-string-mtp",
                                                           "restore-exact",
@@ -1272,6 +1316,7 @@ int main() {
     int failures = 0;
     try {
         const bool all = scenario == "all";
+        if (all || scenario == "idle-lane") { failures += exercise_idle_lane(artifact); }
         if (all || scenario == "restore-exact") {
             failures += exercise_restore_exact(artifact, ninfer::SpeculativeBackend::None);
         }
