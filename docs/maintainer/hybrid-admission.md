@@ -147,7 +147,9 @@ struct Snapshot {
   free list is an index stack, O(1). There is no fragmentation and no geometry check: capacity is
   `free_slabs`. A nonzero budget smaller than one snapshot plus one block is rejected at startup.
   The pool is pinned in chunks of whole slabs; a slab never crosses chunks. On native Linux a chunk
-  is 64 MiB. Startup pins 512 MiB, and a thread (`HostPageFeeder`) pins the chunks after it. The
+  is 64 MiB. Startup pins 512 MiB, and a thread (`HostPageFeeder`) pins the chunks after it, from
+  `cuMemCreate` where the driver gives the CPU such memory: it holds no launch up, where
+  `cudaHostRegister` held them for 8 to 28 ms a chunk (`HostPages::allocate_pinned`). The
   pool asks for them ahead of the copies: at admission for the blocks, taps and endpoint that the
   active lanes can write, and at each `poll()` for 512 MiB beyond the slabs in use. Allocation takes
   the lowest free slab, so the slabs in use and the next ones lie in the pinned part. A copy that

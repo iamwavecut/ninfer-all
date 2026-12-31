@@ -15,7 +15,9 @@ the background as its entries fill what it holds, so a light load leaves the res
 other processes. The cache evicts only at the budget. If the host has no memory for more, the
 cache works within what it holds until the next start. On Windows and WSL2 the Qwen3.5 family pins
 the whole budget at startup ([Windows](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html#build)).
-`ninfer:context_occupancy{pool="host_pinned_bytes"}` shows the memory a cache holds.
+`ninfer:context_occupancy{pool="host_pinned_bytes"}` shows the memory a cache holds. On native Linux
+the driver allocates it where it can, and the kernel then does not count it in a container's memory
+use.
 
 The host limits (`--host-state-slots`, `--host-kv-mib`) and history limits
 (`--max-private-continuations`, `--max-shared-prefixes`) keep the selected cache.
