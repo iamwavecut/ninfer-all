@@ -646,6 +646,33 @@ ninfer::PromptInput conversation(std::vector<ninfer::ChatMessage> messages) {
     return input;
 }
 
+// A short answer can end close to a shared generation opener. Evicting
+// that opener must not discard a private turn when both turns fit.
+int exercise_short_owners(const char* artifact) {
+    auto options = hybrid_options(artifact, ninfer::SpeculativeBackend::None, 8192, 0, 4);
+    options.max_concurrency = options.max_pending_requests = 2;
+    options.context_cache.max_private_continuations = 2;
+    options.context_cache.max_shared_prefixes = 1;
+    ninfer::Engine engine(std::move(options));
+    const auto turn = [&](std::string text) {
+        for (int i = 0; i < 80; ++i) { text += " Read this line carefully."; }
+        auto prompt = engine.prepare(conversation({text_message(ninfer::ChatRole::User, text)}));
+        std::vector<ninfer::TokenId> ids(prompt.token_ids().begin(), prompt.token_ids().end());
+        const auto result = engine.generate(std::move(prompt), greedy(8));
+        ids.insert(ids.end(), result.generated_token_ids.begin(), result.generated_token_ids.end());
+        return ids;
+    };
+    const auto left = turn("First document.");
+    const auto right = turn("Second document.");
+    for (const auto* ids : {&left, &right}) {
+        const auto resumed = engine.generate(engine.prepare_tokens(*ids), greedy(2));
+        if (resumed.reused_prompt_tokens + 1U != ids->size()) {
+            throw std::runtime_error("shared boundary eviction lost a short private turn");
+        }
+    }
+    return 0;
+}
+
 // Exact semantic taps: the next turn of a conversation resumes at the previous turn's generation
 // opener (not 64-token-floored), and a new conversation with the same leading system block resumes
 // at that block's end.
@@ -1455,6 +1482,7 @@ int main() {
         if (all || scenario == "owner-limits") {
             failures += exercise_owner_limits(artifact);
             failures += exercise_owner_forks(artifact);
+            failures += exercise_short_owners(artifact);
         }
         if (all || scenario == "idle-lane") { failures += exercise_idle_lane(artifact); }
         if (all || scenario == "restore-exact") {
