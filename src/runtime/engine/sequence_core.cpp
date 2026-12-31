@@ -224,7 +224,6 @@ struct SequenceCore<Instance>::Request {
     // so the store keeps no image of its end.
     bool disposable = false;
     std::string session_key;
-    prefix_cache::PrefixGrid prefix_grid;
     bool saw_tool_call = false;
     // Engine::submit_branches: the prompt is the branches' shared prefix, and once it is in, each
     // branch runs from the snapshot at its end and its first token is read. branch_fed counts the
@@ -1589,10 +1588,11 @@ struct SequenceCore<Instance>::Impl {
         store.filter_candidates(r.shared_at, reused, store.enabled() ? &lineages[s] : nullptr);
         if (reuse_prefixes && r.reusable && store.enabled() && !r.branches &&
             !r.disposable && !r.scores_prompt) {
+            const auto& prepared = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
             r.departs = store.remember_departure(
-                r.prompt_tokens, r.media, r.identity,
+                r.prompt_tokens, prepared.block_hashes, r.media, r.identity,
                 r.departs, reused, r.anchor_at, kMinStoredTokens, 0, kept_states(r),
-                lineages[s], r.prefix_grid);
+                lineages[s], prepared.context_cache.grid);
         }
         place_departure(r, reused);
         place_checkpoint(r, reused);
@@ -4107,7 +4107,6 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
         request->disposable = data.tap_hints.disposable;
         if (request->reusable && !request->disposable && !options.execution.branches) {
             request->session_key = data.context_cache.live_session();
-            request->prefix_grid = data.context_cache.grid;
         }
         request->lora_scales = data.lora_scales;
         request->lora_key    = data.lora_key;

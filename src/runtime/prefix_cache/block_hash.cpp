@@ -57,4 +57,15 @@ std::vector<std::uint64_t> block_lookup_hashes(std::span<const TokenId> tokens,
     return hashes;
 }
 
+std::uint64_t prefix_lookup_hash(std::span<const TokenId> tokens,
+                                 std::span<const std::uint64_t> hashes,
+                                 std::uint32_t at, std::uint64_t extra) {
+    const auto full = at / kBlockTokens;
+    if (at > tokens.size() || full > hashes.size()) {
+        throw std::invalid_argument("prefix exceeds the prepared token index");
+    }
+    const auto parent = full ? hashes[full - 1] : kRootLookupHash;
+    return block_lookup_hash(parent, tokens.subspan(full * kBlockTokens, at % kBlockTokens), extra);
+}
+
 } // namespace ninfer::runtime::prefix_cache

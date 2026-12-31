@@ -26,4 +26,10 @@ inline constexpr std::uint64_t kRootLookupHash = 0x6e696e6665722d68ULL;
 [[nodiscard]] std::vector<std::uint64_t> block_lookup_hashes(std::span<const TokenId> tokens,
                                                              std::span<const std::uint64_t> extras);
 
+// Prediction only. A complete block already covers every preceding token.
+// The caller supplies any execution identity and partial-block media.
+[[nodiscard]] std::uint64_t prefix_lookup_hash(std::span<const TokenId> tokens,
+                                               std::span<const std::uint64_t> hashes,
+                                               std::uint32_t at, std::uint64_t extra);
+
 } // namespace ninfer::runtime::prefix_cache

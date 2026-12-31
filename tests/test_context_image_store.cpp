@@ -274,9 +274,11 @@ void check_branch_history() {
     auto changed = tokens;
     ++changed[2000];
     const std::vector<ContextMediaMark> media{{128, 128, 10}}, other{{128, 128, 11}};
+    using ninfer::runtime::prefix_cache::block_lookup_hashes;
     const auto recall = [&](const auto& text, const auto& marks, unsigned at, unsigned id,
                             unsigned grid = 0) {
-        return store.remember_departure(text, marks, {id, 0}, at, 0, 4096, 256, grid, {}, {});
+        return store.remember_departure(text, block_lookup_hashes(text, {}), marks, {id, 0},
+                                        at, 0, 4096, 256, grid, {}, {});
     };
     check(recall(tokens, media, 2317, 1) == 2317 &&
               recall(tokens, media, 0, 1) == 2317 && store.images().empty(),
@@ -287,7 +289,8 @@ void check_branch_history() {
     store.clear_history();
     check(!recall(tokens, media, 0, 1), "reset the history with the image cache");
     const auto ask = [&](const auto& text, const auto& marks, unsigned id, unsigned grid) {
-        return store.remember_departure(text, marks, {id, 0}, 0, 0, 4096, 256, grid, {}, {},
+        return store.remember_departure(text, block_lookup_hashes(text, {}), marks, {id, 0},
+                                        0, 0, 4096, 256, grid, {}, {},
                                         {{1024, 2048, 3072}});
     };
     check(!ask(tokens, media, 1, 0) && !ask(tokens, other, 1, 0) &&
