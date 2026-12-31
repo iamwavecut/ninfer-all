@@ -624,29 +624,24 @@ void check_retention(const std::filesystem::path& root) {
     }
 }
 
-void check_demand_pinning() {
+void check_pin_ahead() {
+    // Startup pins the reserve (4 pages); the idle worker pins the rest of a 21-page budget, eight
+    // pages and then what is left, and stored images take those pages without pinning more.
     Store store;
-    ContextImageStoreOptions options;
-    options.host_budget = 40 * kPage;
-    store.configure(options, "test-image3-profile", image_bytes, {});
-    store.pin_reserve();
-    store.pin_behind([] {
-        if (cudaSetDevice(0) != cudaSuccess) { throw std::runtime_error("cudaSetDevice"); }
-    });
-    store.settle_pins();
-    check(store.host_pinned() == 0, "an idle store must not consume the host budget");
-    store.grow_for(2 * kPage);
-    store.settle_pins();
-    check(store.host_pinned() == 4 * kPage, "the reserve follows the admitted prompt");
-    const auto a = prompt(100);
+    configure(store, 21, {}, false);
+    check(store.host_pinned() == 4 * kPage, "startup pins the reserve");
+    int chunks = 0;
+    while (store.pins_ahead() && chunks < 10) {
+        store.pin_ahead();
+        ++chunks;
+    }
+    check(chunks == 3 && store.host_pinned() == 21 * kPage, "idle pinning fills the budget");
+    const auto a = prompt(100), b = prompt(200);
     (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
-    store.settle_pins();
-    check(store.host_pinned() == 8 * kPage && loads(store, a, 100, 1),
-          "background pinning replenishes only the spent reserve");
-    store.grow_for(8 * kPage);
-    store.settle_pins();
-    check(store.host_pinned() == 14 * kPage && loads(store, a, 100, 1),
-          "a larger prompt caps the reserve at a quarter of the budget");
+    (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
+    check(store.host_used() == 8 * kPage && store.host_pinned() == 21 * kPage &&
+              !store.pins_ahead(),
+          "stored images take the pinned pages");
 }
 
 void check_pin_behind() {
@@ -713,7 +708,7 @@ void check_pin_behind() {
         (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
         store.settle_pins();
         check(store.host_pinned() == 4 * kPage && store.host_budget() == 4 * kPage &&
-                  loads(store, a, 100, 1),
+                  !store.pins_ahead() && loads(store, a, 100, 1),
               "without room the store's thread pins nothing and the budget shrinks");
     }
 }
@@ -785,7 +780,7 @@ void check_refused_copies(const std::filesystem::path& root) {
               "a refused save stores nothing");
         check(!store.index(b, {}) && store.host_used() == 4 * kPage &&
                   store.host_pinned() == 4 * kPage && store.host_budget() == 4 * kPage &&
-                  notices == std::vector<std::uint64_t>{4 * kPage},
+                  !store.pins_ahead() && notices == std::vector<std::uint64_t>{4 * kPage},
               "its pages are unpinned, and the budget keeps what the other images hold");
         check(store.index(a, {}).has_value(), "the other images stay");
         check(store.put(c, {}, PrefixReusePath::PrivateEndpoint, 300, own(), save(300, 3)) &&
@@ -838,27 +833,42 @@ void check_pinnable_room() {
         return store.pin_reserve();
     };
     {
-        // Room for six pages, including two past the initial reserve.
+        // Room for six pages: the reserve pins, the budget keeps two pages past it, idle pinning
+        // stops there, and two images share six pages.
         Store store;
         segment                 = kKept + 6 * kPage;
         const std::uint64_t cut = configure_with_room(store, 21);
+        int chunks              = 0;
+        while (store.pins_ahead() && chunks < 10) {
+            store.pin_ahead();
+            ++chunks;
+        }
         check(cut == 15 * kPage && store.host_budget() == 6 * kPage,
               "the budget keeps what shared GPU memory has room for");
-        check(store.host_pinned() == 4 * kPage, "startup pins only the requested reserve");
-        check(store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1)) &&
-                  store.index(a, {}).has_value() && store.host_pinned() == 4 * kPage,
-              "the first image fits in the initial four pages");
-        // Neither image can share a page with the other. Together they would need
-        // eight, so the second reuses all four pages of the evicted first image.
+        check(chunks == 1 && store.host_pinned() == 6 * kPage, "idle pinning stops at the room");
+        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
         check(store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(),
                         save(200, 2)).has_value() &&
                   !store.index(a, {}).has_value() && loads(store, b, 200, 2) &&
-                  store.host_pinned() == 4 * kPage && store.host_budget() == 6 * kPage,
-              "replacing an image consumed extra pinned memory");
-        // Loading b gave it a hit. A speculative save must leave its pages intact.
-        check(!store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1)) &&
-                  loads(store, b, 200, 2) && store.host_pinned() == 4 * kPage,
-              "a speculative save displaced the state that a reader used");
+                  store.host_pinned() == 6 * kPage,
+              "images share the pages that pinned");
+    }
+    {
+        // The room goes after startup: idle pinning pins nothing more, and the budget shrinks to
+        // the reserve, which an image then takes.
+        Store store;
+        segment = kKept + 64 * kPage;
+        check(configure_with_room(store, 21) == 0 && store.host_budget() == 21 * kPage,
+              "a budget with room keeps all of it");
+        segment = kKept + 4 * kPage;
+        store.pin_ahead();
+        check(store.host_pinned() == 4 * kPage && store.host_budget() == 4 * kPage &&
+                  !store.pins_ahead(),
+              "idle pinning without room shrinks the budget to the pinned pages");
+        check(store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(),
+                        save(100, 1)).has_value() &&
+                  loads(store, a, 100, 1),
+              "an image takes the pinned pages");
     }
     {
         // Room for three pages: the reserve pins three, and a four-page image does not fit.
@@ -2197,7 +2207,7 @@ int main() {
         check_session_pressure();
         check_host_budget();
         check_retention(root);
-        check_demand_pinning();
+        check_pin_ahead();
         check_pin_behind();
         check_pinnable_room();
         check_refused_queue();

@@ -125,8 +125,8 @@ WSL2 is given, and without it they pin until the host refuses a part, then give 
 reserve back. The host images of the families with a context cache of their own (Gemma 4,
 Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next's) pin their budget
 (`--host-cache-mib`, 8 GiB by default) only while shared GPU memory keeps 1 GiB for later pins.
-On Windows and WSL2, these families pin pages when they store or restore images.
-A pin the host refuses gives back at least 1 GiB of
+On Windows and WSL2, Qwen3.8-Flash-Next's family pins pages when it stores or restores images.
+The other families pin at startup in parts of 1 GiB. A pin the host refuses gives back at least 1 GiB of
 the pages no image holds; the budget shrinks to the pages that stayed pinned, and the startup log
 warns how much of it could not be pinned. The driver can also refuse a copy between the GPU and
 pinned memory when the memory of both is short. A copy of a stored prefix then runs again once the
