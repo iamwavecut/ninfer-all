@@ -1172,6 +1172,7 @@ void ProgramImpl::synchronize_transfer_streams() const {
 }
 
 ProgramImpl::~ProgramImpl() noexcept {
+    finish_disk_reads();
     for (std::size_t rank = 0; rank < transfer_streams.size(); ++rank) {
         (void)ninfer::wait_for_stream(transfer_streams[rank]);
         (void)ninfer::wait_for_stream(compute_streams[rank]);

@@ -141,6 +141,56 @@ void backup_snapshot(PrefixCacheIndex& index, SnapshotRef snapshot) {
     index.check_invariants();
 }
 
+void test_staged_read() {
+    RecordingBackend backend;
+    auto config = small_config(7);
+    config.host_image_limit = 1;
+    PrefixCacheIndex index(config, backend);
+    require(index.stage_read(4).empty(), "a read must respect the split state reserve");
+    const auto pages = index.stage_read(3);
+    require(pages.size() == 3 && index.stats().host_free_slabs == 4,
+            "a disk read must occupy real free host pages");
+    index.check_invariants();
+    const auto tokens = make_tokens(kBlockTokens, 82);
+    const auto hash = block_lookup_hashes(tokens, {}).front();
+    require(!index.restore_host_block({}, hash, tokens, 0), "unverified pages cannot be reused");
+    const auto id = pages[1];
+    const auto block = index.restore_host_block({}, hash, tokens, 0, 1);
+    require(block && block->slab == id, "the verified page must transfer without a second copy");
+    index.release_read();
+    require(index.stats().host_free_slabs == 6 && index.node(block->node).host_slab == id,
+            "short fallback must return only the unused pages");
+    require(index.stage_read(2).size() == 2, "cancelled pages must be reusable");
+    index.release_read();
+    index.release_read();
+    require(index.stats().host_free_slabs == 6, "cancellation must return each page once");
+    index.check_invariants();
+}
+
+void test_disk_replay_cost() {
+    CacheCostModel cost;
+    cost.chunk_tokens          = 128;
+    cost.token_seconds         = 0.001;
+    cost.h2d_bytes_per_second  = 1.0e6;
+    cost.transfer_batch_seconds = 0;
+    require(cost.disk_read_budget(0, 100, 120, 20000) > 0.079 &&
+                cost.disk_read_budget(0, 100, 120, 20000) < 0.081,
+            "disk time must exclude the time to transfer restored data");
+    require(cost.disk_read_budget(95, 100, 120, 20000) == 0 &&
+                cost.disk_read_budget(100, 100, 120, 0) == 0 &&
+                cost.disk_read_budget(120, 100, 120, 0) == 0 &&
+                cost.disk_read_budget(0, 120, 120, 0) == 0,
+            "a disk restore cannot pay for work already covered by a resident prefix");
+    require(cost.disk_read_budget(0, 100, 120, 20000, 0.081) == 0 &&
+                cost.disk_read_budget(0, 100, 120, 20000, 0.03) < 0.051,
+            "host import and device transfer must both fit the gain");
+    const auto long_read = cost.disk_read_budget(0, 30000, 31000, 20000);
+    cost.chunk_tokens = 4096;
+    require(long_read > 29.97 && long_read < 29.99 &&
+                long_read == cost.disk_read_budget(0, 30000, 31000, 20000),
+            "the replay gain must span all saved chunks on long prompts");
+}
+
 void test_history_limits() {
     RecordingBackend backend;
     auto config = small_config(32, 12);
@@ -2961,6 +3011,8 @@ void test_restore_plan() {
 
 int main() {
     try {
+        test_disk_replay_cost();
+        test_staged_read();
         test_history_limits();
         test_idle_image_handoff();
         test_idle_restore_under_pressure();

@@ -416,10 +416,15 @@ public:
     // Rebuild a saved Host tier into a fresh index, parents before children and anchors before
     // their snapshots, in the selection plan_host_restore made. Nothing is evicted to make room;
     // absent means no slab, node or snapshot entry was free, or the entry already exists.
+    // A single outstanding disk read can borrow free pages. They count
+    // against capacity and stay invisible to lookup until verified.
+    [[nodiscard]] std::span<const std::uint32_t> stage_read(std::uint32_t blocks);
+    void release_read() noexcept;
     [[nodiscard]] std::optional<RestoredBlock> restore_host_block(NodeRef parent,
                                                                   std::uint64_t lookup_hash,
                                                                   std::span<const TokenId> tokens,
-                                                                  std::uint64_t extra);
+                                                                  std::uint64_t extra,
+                                                                  std::size_t staged = kNoId);
     [[nodiscard]] std::optional<SnapshotRef>
     restore_host_snapshot(NodeRef anchor, std::uint32_t frontier, std::span<const TokenId> tail,
                           SnapshotKind kind, std::uint32_t hits, bool branch_point,
@@ -629,6 +634,7 @@ private:
     std::uint32_t dead_tail_ = kNoId;
 
     std::vector<std::uint32_t> free_slabs_;
+    std::vector<std::uint32_t> staged_;
     std::uint32_t host_images_ = 0;
     std::vector<SlotState> slot_state_;
     std::vector<std::uint32_t> slot_owner_;

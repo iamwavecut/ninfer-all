@@ -114,7 +114,7 @@ struct BranchRecord {
     // with an image from the file.
     template <class Back, class Load>
     [[nodiscard]] Session adopt(PrefixCacheIndex& index, std::uint32_t image_slabs, Back back,
-                                Load load) const {
+                                Load load, std::size_t staged_from = kNoId) const {
         return adopt_path(index, image_slabs, [&](auto& path, const auto& hashes, auto& refs,
                                               const auto& retained, auto missing, auto tails) {
             const auto ids = std::span<const TokenId>(tokens);
@@ -130,16 +130,21 @@ struct BranchRecord {
                     throw RequestError(RequestErrorKind::Overloaded, "session image exceeds host cache");
                 }
             }
-            if (!index.reserve_import(static_cast<std::uint32_t>(extras.size() - path.size()),
+            const bool staged = staged_from != kNoId;
+            if (staged && path.size() < staged_from) {
+                throw RequestError(RequestErrorKind::Overloaded, "resident disk prefix changed");
+            }
+            if (!index.reserve_import(staged ? 0U : static_cast<std::uint32_t>(extras.size() - path.size()),
                                       missing, tails)) {
                 throw RequestError(RequestErrorKind::Overloaded, "session does not fit the free host cache");
             }
             for (std::size_t n = path.size(); n < extras.size(); ++n) {
                 const auto block = index.restore_host_block(
-                    parent, hashes[n], ids.subspan(n * kBlockTokens, kBlockTokens), extras[n]);
+                    parent, hashes[n], ids.subspan(n * kBlockTokens, kBlockTokens), extras[n],
+                    staged ? n - staged_from : kNoId);
                 if (!block) { throw std::logic_error("reserved session block was unavailable"); }
                 try {
-                    load(block->slab, n);
+                    if (!staged) { load(block->slab, n); }
                 } catch (...) {
                     // A failed read must never leave a searchable, partially filled page.
                     index.abort_import_block(block->node);

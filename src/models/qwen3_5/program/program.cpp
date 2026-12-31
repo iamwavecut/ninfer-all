@@ -696,6 +696,7 @@ std::optional<PhysicalUsageSnapshot> Program::fail_all_cleanup() noexcept {
 }
 
 void Program::clear_disk_tier() {
+    impl_->finish_disk_reads();
     if (impl_->disk_kv) { impl_->disk_kv->clear(); }
 }
 

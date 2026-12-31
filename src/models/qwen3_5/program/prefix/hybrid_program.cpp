@@ -344,6 +344,7 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
     if (destination.value >= max_concurrency) {
         throw std::out_of_range("hybrid admission lane is out of range");
     }
+    reap_disk_read();
     hybrid_->poll();
     // A transfer can temporarily pin the only victim. Retry after completion.
     while (!hybrid_trim_owners() && hybrid_->await_snapshot_write()) {}
@@ -460,9 +461,14 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
             return result;
         };
         pc::MatchResult match = usable_match();
-        if (disk_kv_restore && may_wait && !plan.branches &&
-            load_disk_branch(prompt, match.candidates.empty() ? 0U : match.candidates.front().frontier)) {
-            match = usable_match();
+        if (disk_kv_restore && may_wait && !plan.branches) {
+            const auto resident = match.candidates.empty() ? 0U : match.candidates.front().frontier;
+            const auto result = load_disk_branch(prompt, plan, resident, match.path.size());
+            if (result == DiskLookup::Pending) {
+                out.readiness = runtime::Readiness::WaitingForIO;
+                return out;
+            }
+            if (result == DiskLookup::Imported) { match = usable_match(); }
         }
         // Match and count pages again after a restore settles. A host-only path
         // can then be resident, and the restore may have released its pins.
@@ -559,6 +565,7 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_prefetch(const PreparedPromptDa
     }
     if (has_context_transaction() || hybrid_->restore_open()) { return std::nullopt; }
     if (hybrid_restores_paused()) { return 0U; }
+    reap_disk_read();
     hybrid_->poll();
     if (hybrid_->prefetch_landing()) { return std::nullopt; }
     const auto n = static_cast<std::uint32_t>(prompt.token_ids.size());
@@ -897,6 +904,7 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
     if (n != quote.summary.prompt_tokens) {
         throw std::logic_error("hybrid admission prompt changed after its quote");
     }
+    reap_disk_read();
     hybrid_->poll();
     pc::PrefixCacheIndex& index = hybrid_->index();
     const std::uint32_t reuse   = quote.reuse_frontier;
@@ -1549,6 +1557,7 @@ void ProgramImpl::hybrid_publish_blocks(SequenceState& sequence) {
     if (!hybrid_ || sequence.lane >= max_concurrency) { return; }
     HybridLaneState& lane = hybrid_lanes_[sequence.lane];
     if (!lane.active || !lane.publish || !sequence.kv) { return; }
+    reap_disk_read();
     hybrid_->poll();
     std::uint32_t frontier = sequence.text_kv_valid;
     // Every enabled pool must hold the whole block. The DFlash2 draft ring is StateImage content,
@@ -2329,6 +2338,7 @@ SlotState ProgramImpl::hybrid_slot_state(std::uint32_t lane) const {
 std::uint32_t ProgramImpl::hybrid_reclaim_device_kv(std::uint32_t main_pages,
                                                     std::uint32_t backend_pages) {
     if (!hybrid_) { return 0; }
+    reap_disk_read();
     hybrid_->poll();
     const DeviceKVPagePool& text_pool = text_kv_pages->physical_pool();
     const DeviceKVPagePool* backend_pool =

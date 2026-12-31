@@ -43,16 +43,38 @@ that page across restarts. Identical prefixes share pages. Each artifact and its
 a separate directory. KV format, stride and YaRN settings select the files in it.
 
 `--disk-kv-gib` (default 64) is the total budget
-of the running model and profile, split 65/25/10 across Main KV, Backend KV and StateImages (85/15
-without a backend); the least recently used page goes first. The files of other models and profiles
+for this model and profile. The tree allocates space for one state per 1,024 tokens
+(the minimum gain for an extra endpoint). It uses the padded sizes of the state and
+the main and optional backend pages. Each main page has a matching backend slot
+when required. The remaining bytes buy more complete page pairs. Each file evicts
+its least recently used entry first. This layout uses a separate directory.
+The files of other models and profiles
 under `DIR` neither count toward it nor are deleted: remove those you no longer need. The files are sparse until written, and a torn page fails its CRC and reads as
 a miss. Gemma 4, Flint, Mistral 5 Nano, Muse Glimmer, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and
 Qwen3.8-Flash-Next keep a disk tier of their own ([below](#context-cache-of-the-other-families)).
 
 Enable `--disk-kv-restore` to search the disk tier on a miss. An incomplete chain or a
 failed read requires prefill. With `--no-disk-kv-write`, the server leaves disk entries
-unchanged. A restore can hold the engine thread for up to eight seconds.
+unchanged. The state partition can fill before the KV partition. In that case a
+checkpoint can lose its state even if all its KV pages remain. Shutdown also
+writes resident checkpoints and can replace earlier disk entries.
 
+The tree tries the longest matching checkpoint first. It subtracts the CPU import
+and GPU transfer times from the prefill time saved over the best resident prefix.
+It measures the host copy and checksum rates on the staging buffers at startup.
+The device profile supplies the transfer rate. A worker reads up to eight pages
+at a time and uses the observed rate to check the remaining cost. It tries a shorter
+checkpoint if the longer one is incomplete, exceeds the available capacity or costs
+too much. The time already spent counts against the remaining benefit.
+
+The request keeps its place at the head of the queue. Active requests can continue
+while the worker reads. The worker borrows free pages from the host pool and reads
+the missing KV directly into them. Other requests cannot use these pages until
+the engine accepts the result. The disk arena holds one state and one partial page.
+When the cache cannot import to host memory, the disk arena can stage up to one
+state's worth of KV for the device. That path needs a separate temporary state.
+If the time runs out, prefill can start while the last read finishes. The engine skips spills
+while the worker owns the staging area. Clear and shutdown join the worker.
 
 On Windows, a build configured with `-DNINFER_DIRECTSTORAGE=ON` fetches the DirectStorage 1.3
 runtime and offers `--disk-kv-directstorage`: a restore then reads its pages into host memory

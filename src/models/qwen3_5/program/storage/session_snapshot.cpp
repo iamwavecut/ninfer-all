@@ -350,14 +350,14 @@ SessionSnapshot ProgramImpl::resident_branch(std::uint32_t lane, std::string_vie
 // one page or state at a time, never a second copy of the full path.
 pc::Session ProgramImpl::import_branch(
     const pc::BranchRecord& record,
-    const std::function<void(std::byte*, std::size_t)>& load) {
+    const std::function<void(std::byte*, std::size_t)>& load, std::size_t staged_from) {
     auto& index = hybrid_->index();
     if (!index.config().private_limit && !index.config().shared_limit) {
-        return load_branch(record, load);
+        return load_branch(record, load, staged_from);
     }
     pc::Session session;
     try {
-        session = load_branch(record, load);
+        session = load_branch(record, load, staged_from);
     } catch (...) {
         hybrid_trim_owners();
         throw;
@@ -383,14 +383,14 @@ pc::Session ProgramImpl::import_branch(
 
 pc::Session ProgramImpl::load_branch(
     const pc::BranchRecord& record,
-    const std::function<void(std::byte*, std::size_t)>& load) {
+    const std::function<void(std::byte*, std::size_t)>& load, std::size_t staged_from) {
     auto& cache = *hybrid_;
     auto& index = cache.index();
     const auto& layout = cache.host_layout();
     if (cache.host_import()) {
         return record.adopt(index, layout.image_slabs,
             [&](const auto& path, const auto& refs) { back_session(path, refs); },
-            [&](std::uint32_t slab, std::size_t offset) { load(cache.slab(slab), offset); });
+            [&](std::uint32_t slab, std::size_t offset) { load(cache.slab(slab), offset); }, staged_from);
     }
 
     return record.adopt_path(index, layout.image_slabs,
