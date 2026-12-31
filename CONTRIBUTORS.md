@@ -92,6 +92,7 @@ their source commit, so `git log` is the complete record; this page keeps the cr
 | [kakakolaka](https://github.com/kakakolaka) | the Desktop installation that failed on the combined Windows archive ([#1774](https://github.com/iamwavecut/ninfer-all/issues/1774)) |
 | [rodolphebertrand](https://github.com/rodolphebertrand) | the case for one Qwen4 context store over two GPUs ([#1801](https://github.com/iamwavecut/ninfer-all/issues/1801)) |
 | [skemp117](https://github.com/skemp117) | the count of broken tool calls from agents that never send `strict`, behind `--strict-tools` ([#1284](https://github.com/iamwavecut/ninfer-all/issues/1284)) |
+| [plox9948](https://github.com/plox9948) | the [Basalt report](https://github.com/jesdga95/basalt/issues/5685) on draft prices that grow without end, which led to the same fault in the adaptive MTP planner here |
 | [lupodevelop](https://github.com/lupodevelop) | the [capy-flash worker startup failure](https://github.com/ValerioDolci/capy-flash/pull/189) that prompted the check for partially started thread pools here |
 | [ppgsew](https://github.com/ppgsew) | the Mistral 5 Nano STQ 3-bit field report on an RTX 4090 with DDR4 ([#1574](https://github.com/iamwavecut/ninfer-all/issues/1574)) |
 | [KGoldenboy](https://github.com/KGoldenboy) | Neutrino-2 with Vision and DSpark on a GTX 1080 under Linux and the [stock 180 W calibration](https://github.com/iamwavecut/ninfer-all/issues/1552#issuecomment-8178817476) ([#1552](https://github.com/iamwavecut/ninfer-all/issues/1552)) |

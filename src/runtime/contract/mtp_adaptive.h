@@ -9,8 +9,9 @@
 // Each request keeps an estimate of how far its drafts survive; a batch
 // controller picks the verification width that maximizes expected committed tokens per unit of
 // round cost, moving between widths only after a candidate has won several rounds and a width has
-// held for a few. Round costs are measured per batch size and width as the rounds run; a width not
-// yet run is priced from a relative cost shape scaled by the widths that have.
+// held for a few. Round costs are measured per batch size and width as the rounds of the running
+// requests go; a width they have not run is priced by how the widths compared before
+// (MtpRoundCostModel).
 
 #include "runtime/contract/draft_round.h"
 
@@ -20,6 +21,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <utility>
 
 namespace ninfer::runtime {
 
@@ -82,6 +84,9 @@ public:
         return observations_[0] < kProbeObservations || stale_rounds_[0] >= kProbeInterval;
     }
 
+    // Whether no round of this request has verified a draft yet.
+    [[nodiscard]] bool fresh() const noexcept { return observations_[0] == 0; }
+
     [[nodiscard]] bool confident_tail(std::uint32_t window) const noexcept {
         return window != 0 && window <= kAdaptiveMtpMaximumDrafts &&
                success_streak_[window - 1U] >= kWideningSuccessStreak;
@@ -116,99 +121,199 @@ private:
     std::array<std::uint8_t, kAdaptiveMtpMaximumDrafts> success_streak_{};
 };
 
-// Round cost by batch size and verification width, in seconds once measured. A width without
-// enough rounds is priced from the times startup measured (seed), or else from the relative shape
-// below, scaled by the most-run width of its batch size; with nothing measured every width is
-// priced in the units of its startup time or of the shape. A width's first kWarmRounds rounds are
-// left out of its cost: they run without a CUDA Graph or capture one.
+// Round cost by batch size and verification width. The requests that run now give a width its
+// seconds. A width they have not run is priced by the shape of the costs, how the widths compare,
+// from their most-run width. The shape starts from the times startup measured (seed), or else from
+// kComparedRounds pairs of rounds that compare one draft with several within the same requests. It
+// then follows every group of requests that ran two widths or more; a width in none lies on the
+// line through those that are, or, while fewer than two are, on a relative cost shape. A group
+// moves ratios alone, so contexts of other lengths and a filling expert cache do not move the
+// shape, however many requests come. Left out are a width's first kWarmRounds rounds, which run
+// without a CUDA Graph or capture one, and the first round of a new request, which takes longer.
 class MtpRoundCostModel final {
 public:
     // A round of `window` drafts a request, timed at startup.
     void seed(std::size_t batch_size, std::uint32_t window, double seconds) noexcept {
-        if (valid(batch_size, window) && seconds > 0.0) {
-            seeds_[batch_size - 1U][window - 1U] = static_cast<float>(seconds);
-        }
+        if (!valid(batch_size, window) || !(seconds > 0.0)) { return; }
+        learned_[batch_size - 1U][window - 1U] = 1;
+        shape_[batch_size - 1U][window - 1U]   = static_cast<float>(seconds);
     }
 
     void observe(std::size_t batch_size, std::uint32_t window, double seconds) noexcept {
         if (!valid(batch_size, window) || !(seconds > 0.0)) { return; }
         const std::size_t batch = batch_size - 1U;
         const std::size_t width = window - 1U;
-        float& cost             = seconds_[batch][width];
-        std::uint16_t& counts   = samples_[batch][width];
-        const auto sample       = static_cast<float>(seconds);
-        if (drift_rounds_[batch] != 0 && counts >= kMeasuredRounds && !current_[batch][width]) {
-            auto& drift                   = drift_[batch];
-            drift[--drift_rounds_[batch]] = sample / cost;
-            if (drift_rounds_[batch] == 0) {
-                std::sort(drift.begin(), drift.end());
-                for (std::size_t other = 0; other < kAdaptiveMtpMaximumDrafts; ++other) {
-                    if (!current_[batch][other]) { seconds_[batch][other] *= drift[kDriftRounds / 2]; }
-                    current_[batch][other] = true;
-                }
-            }
+        const bool first        = std::exchange(first_round_, false);
+        const Round last        = std::exchange(last_, Round{});
+        if (warm_[batch][width] < kWarmRounds) {
+            ++warm_[batch][width];
             return;
         }
-        if (counts >= kWarmRounds) {
-            cost = counts == kWarmRounds ? sample : cost + kAlpha * (sample - cost);
+        if (first) { return; }
+        const auto sample = static_cast<float>(seconds);
+        last_             = {batch_size, window, sample};
+        if (last.batch_size == batch_size) { compare(batch, last, last_); }
+        float& cost            = seconds_[batch][width];
+        std::uint16_t& samples = samples_[batch][width];
+        // The median of the first rounds, then a moving average: an interruption, or the end of a
+        // reply that cuts a round short, would weigh on the average for many rounds.
+        auto& start = start_[batch][width];
+        if (samples < kMeasuredRounds) {
+            start[samples] = sample;
+            const auto end = start.begin() + samples + 1;
+            std::nth_element(start.begin(), start.begin() + samples / 2, end);
+            cost = start[samples / 2U];
+        } else {
+            cost += kAlpha * (sample - cost);
         }
-        if (counts != UINT16_MAX) { ++counts; }
-        if (counts == kWarmRounds + 1U) { current_[batch][width] = true; }
+        if (samples != UINT16_MAX) { ++samples; }
     }
 
-    // Other requests run from here on, with contexts of other lengths: the median of the first
-    // kDriftRounds rounds of measured widths against their costs rescales every cost measured
-    // before (a request's first round and single interruptions are slow at any length).
-    void requests_changed() noexcept {
-        drift_ = {};
-        drift_rounds_.fill(kDriftRounds);
-        current_ = {};
+    // Other requests run from here on, with contexts of other lengths; `joined`: a new one is among
+    // them.
+    void requests_changed(bool joined) noexcept {
+        for (std::size_t batch = 0; batch < kAdaptiveMtpMaximumBatch; ++batch) { learn(batch); }
+        samples_     = {};
+        first_round_ = joined;
+        last_        = {};
     }
 
     [[nodiscard]] float cost(std::size_t batch_size, std::uint32_t window) const noexcept {
         if (!valid(batch_size, window)) { return 1.0F; }
-        const auto& seconds = seconds_[batch_size - 1U];
-        const auto& samples = samples_[batch_size - 1U];
-        if (samples[window - 1U] >= kMeasuredRounds) { return seconds[window - 1U]; }
-        std::size_t reference = kAdaptiveMtpMaximumDrafts;
-        for (std::size_t index = 0; index < kAdaptiveMtpMaximumDrafts; ++index) {
-            if (samples[index] >= kMeasuredRounds &&
-                (reference == kAdaptiveMtpMaximumDrafts || samples[index] > samples[reference])) {
-                reference = index;
-            }
-        }
-        const auto& seeds = seeds_[batch_size - 1U];
-        if (reference == kAdaptiveMtpMaximumDrafts) {
-            return seeds[window - 1U] > 0.0F ? seeds[window - 1U] : kRelativeCost[window - 1U];
-        }
-        const bool seeded = seeds[window - 1U] > 0.0F && seeds[reference] > 0.0F;
-        const auto& shape = seeded ? seeds : kRelativeCost;
-        return shape[window - 1U] * seconds[reference] / shape[reference];
+        const std::size_t batch = batch_size - 1U;
+        const std::size_t width = window - 1U;
+        if (measured(batch, width)) { return seconds_[batch][width]; }
+        const auto& samples  = samples_[batch];
+        const auto reference = static_cast<std::size_t>(
+            std::max_element(samples.begin(), samples.end()) - samples.begin());
+        return measured(batch, reference)
+                   ? shape(batch, width) * seconds_[batch][reference] / shape(batch, reference)
+                   : shape(batch, width);
     }
 
+    // Whether rounds should take one draft and `window` in turn, which compares the two: while
+    // either has no place in the shape, for kComparingRounds rounds at most (replies of two rounds
+    // never give a pair).
+    [[nodiscard]] bool comparing(std::size_t batch_size, std::uint32_t window) const noexcept {
+        if (!valid(batch_size, window) || window == 1) { return false; }
+        const auto& learned = learned_[batch_size - 1U];
+        return (learned[0] == 0 || learned[window - 1U] == 0) &&
+               comparing_rounds_[batch_size - 1U] < kComparingRounds;
+    }
+
+    // A round of comparing().
+    void compared(std::size_t batch_size) noexcept { ++comparing_rounds_[batch_size - 1U]; }
+
 private:
+    template <typename T>
+    using Widths = std::array<T, kAdaptiveMtpMaximumDrafts>;
+    template <typename T>
+    using Costs = std::array<Widths<T>, kAdaptiveMtpMaximumBatch>;
+
     [[nodiscard]] static bool valid(std::size_t batch_size, std::uint32_t window) noexcept {
         return batch_size != 0 && batch_size <= kAdaptiveMtpMaximumBatch && window != 0 &&
                window <= kAdaptiveMtpMaximumDrafts;
     }
 
-    static constexpr float kAlpha                  = 0.125F;
-    static constexpr std::uint16_t kMeasuredRounds = 4;
-    static constexpr std::uint16_t kWarmRounds     = 2;
-    static constexpr std::uint8_t kDriftRounds     = 3;
-    // Verification cost of 1..15 drafts relative to one, from the upstream adaptive-MTP baseline.
-    static constexpr std::array<float, kAdaptiveMtpMaximumDrafts> kRelativeCost{
-        1.000F, 1.075F, 1.064F, 1.125F, 1.177F, 1.227F, 1.281F, 1.334F,
-        1.388F, 1.442F, 1.496F, 1.550F, 1.604F, 1.658F, 1.712F};
+    [[nodiscard]] bool measured(std::size_t batch, std::size_t width) const noexcept {
+        return samples_[batch][width] >= kMeasuredRounds;
+    }
 
-    std::array<std::array<float, kAdaptiveMtpMaximumDrafts>, kAdaptiveMtpMaximumBatch> seconds_{};
-    std::array<std::array<float, kAdaptiveMtpMaximumDrafts>, kAdaptiveMtpMaximumBatch> seeds_{};
-    std::array<std::array<std::uint16_t, kAdaptiveMtpMaximumDrafts>, kAdaptiveMtpMaximumBatch>
-        samples_{};
-    std::array<std::array<float, kDriftRounds>, kAdaptiveMtpMaximumBatch> drift_{};
-    std::array<std::uint8_t, kAdaptiveMtpMaximumBatch> drift_rounds_{};
-    // Costs in the time scale of the requests that run now.
-    std::array<std::array<bool, kAdaptiveMtpMaximumDrafts>, kAdaptiveMtpMaximumBatch> current_{};
+    // A width's place in the shape: its own, else on the line through the narrowest and the widest
+    // width that have one, since a round costs a fixed part and a part for each draft.
+    [[nodiscard]] float shape(std::size_t batch, std::size_t width) const noexcept {
+        const auto& learned = learned_[batch];
+        const auto& shape   = shape_[batch];
+        if (learned[width] != 0) { return shape[width]; }
+        const auto placed = [](std::uint8_t groups) { return groups != 0; };
+        const auto first  = static_cast<std::size_t>(
+            std::find_if(learned.begin(), learned.end(), placed) - learned.begin());
+        if (first == learned.size()) { return kRelativeCost[width]; }
+        const auto last = static_cast<std::size_t>(
+            learned.rend() - std::find_if(learned.rbegin(), learned.rend(), placed) - 1);
+        if (first == last) { return shape[first] * kRelativeCost[width] / kRelativeCost[first]; }
+        const float draft =
+            std::clamp((shape[last] - shape[first]) / static_cast<float>(last - first), 0.0F,
+                       shape[first] / static_cast<float>(first + 1U));
+        return shape[first] + draft * (static_cast<float>(width) - static_cast<float>(first));
+    }
+
+    struct Round {
+        std::size_t batch_size = 0;
+        std::uint32_t window   = 0;
+        float seconds          = 0.0F;
+    };
+
+    // Two rounds in a row of the same requests, one of them with one draft: the median ratio of
+    // kComparedRounds such pairs places both widths.
+    void compare(std::size_t batch, const Round& a, const Round& b) noexcept {
+        const Round& one  = a.window == 1 ? a : b;
+        const Round& more = a.window == 1 ? b : a;
+        auto& learned     = learned_[batch];
+        if (one.window != 1 || more.window == 1 ||
+            (learned[0] != 0 && learned[more.window - 1U] != 0) ||
+            pairs_[batch] == kComparedRounds) {
+            return;
+        }
+        auto& ratios            = ratios_[batch];
+        ratios[pairs_[batch]++] = more.seconds / one.seconds;
+        if (pairs_[batch] != kComparedRounds) { return; }
+        std::sort(ratios.begin(), ratios.end());
+        learned                         = {};
+        learned[0]                      = 1;
+        learned[more.window - 1U]       = 1;
+        shape_[batch][0]                = one.seconds;
+        shape_[batch][more.window - 1U] = one.seconds * ratios[kComparedRounds / 2];
+    }
+
+    // Moves the shape toward the ratios of the widths that these requests ran. Their mean distance
+    // from it is these requests' own time scale, which the shape leaves out.
+    void learn(std::size_t batch) noexcept {
+        auto& learned = learned_[batch];
+        const bool first =
+            std::all_of(learned.begin(), learned.end(), [](std::uint8_t g) { return g == 0; });
+        Widths<float> before{}, apart{};
+        float scale          = 0.0F;
+        std::uint32_t widths = 0;
+        for (std::size_t width = 0; width < kAdaptiveMtpMaximumDrafts; ++width) {
+            if (!measured(batch, width)) { continue; }
+            before[width] = shape(batch, width);
+            apart[width]  = std::log(seconds_[batch][width] / before[width]);
+            scale += apart[width];
+            ++widths;
+        }
+        if (widths < 2) { return; }
+        scale = first ? 0.0F : scale / static_cast<float>(widths);
+        for (std::size_t width = 0; width < kAdaptiveMtpMaximumDrafts; ++width) {
+            if (!measured(batch, width)) { continue; }
+            if (learned[width] < kLearnedGroups) { ++learned[width]; }
+            shape_[batch][width] = before[width] * std::exp((apart[width] - scale) /
+                                                            static_cast<float>(learned[width]));
+        }
+    }
+
+    static constexpr float kAlpha                  = 0.125F;
+    static constexpr std::uint16_t kMeasuredRounds = 3;
+    static constexpr std::uint8_t kWarmRounds      = 2;
+    static constexpr std::uint8_t kLearnedGroups   = 4; // the shape is a mean of about so many
+    static constexpr std::uint8_t kComparedRounds  = 5;
+    static constexpr std::uint8_t kComparingRounds = 64;
+    // Verification cost of 1..15 drafts relative to one, from the upstream adaptive-MTP baseline.
+    static constexpr Widths<float> kRelativeCost{1.000F, 1.075F, 1.064F, 1.125F, 1.177F,
+                                                 1.227F, 1.281F, 1.334F, 1.388F, 1.442F,
+                                                 1.496F, 1.550F, 1.604F, 1.658F, 1.712F};
+
+    Costs<float> seconds_{};                            // of the requests that run now
+    Costs<std::uint16_t> samples_{};                    // the rounds in them
+    Costs<std::array<float, kMeasuredRounds>> start_{}; // the first of these rounds
+    Costs<float> shape_{};
+    Costs<std::uint8_t> learned_{}; // groups of requests in a width's place in the shape, 0: none
+    Costs<std::uint8_t> warm_{};
+    bool first_round_ = true;
+    Round last_{}; // the round before, of the same requests
+    std::array<std::array<float, kComparedRounds>, kAdaptiveMtpMaximumBatch> ratios_{};
+    std::array<std::uint8_t, kAdaptiveMtpMaximumBatch> pairs_{};
+    std::array<std::uint8_t, kAdaptiveMtpMaximumBatch> comparing_rounds_{};
 };
 
 class MtpAdaptiveBatchController final {
@@ -223,6 +328,7 @@ public:
         last_width_execution_round_ = {};
         execution_round_            = 0;
         selection_cohort_key_       = 0;
+        comparing_                  = false;
         last_transition_from_       = selected_window_;
         last_transition_to_         = selected_window_;
     }
@@ -274,9 +380,25 @@ public:
             last_width_execution_round_ = {};
             execution_round_            = 0;
             selection_cohort_key_       = cohort_key;
-            costs_.requests_changed();
+            costs_.requests_changed(
+                std::any_of(signals.begin(), signals.end(),
+                            [](const MtpAdaptiveSignal* signal) { return signal->fresh(); }));
         }
         const std::uint32_t round_window = selected_window_;
+        if (!avoided(1) && !avoided(default_startup_window()) &&
+            costs_.comparing(signals.size(), default_startup_window())) {
+            costs_.compared(signals.size());
+            comparing_          = true;
+            selected_window_    = selected_window_ == 1 ? default_startup_window() : 1U;
+            last_transition_to_ = selected_window_;
+            return selected_window_;
+        }
+        if (std::exchange(comparing_, false)) {
+            selected_window_  = startup_window(signals, available, room);
+            candidate_window_ = selected_window_;
+            rounds_at_window_ = 0;
+            candidate_rounds_ = 0;
+        }
 
         std::uint32_t best_window = selected_window_;
         float best_score          = score(selected_window_, signals, available, room);
@@ -528,6 +650,7 @@ private:
     std::uint64_t selection_cohort_key_ = 0;
     std::uint32_t last_transition_from_ = 1;
     std::uint32_t last_transition_to_   = 1;
+    bool comparing_                     = false;
 };
 
 // A request's acceptance under a masked drafter's two widths, a narrow n and a wide W. With A the
