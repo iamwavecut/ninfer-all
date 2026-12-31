@@ -640,7 +640,8 @@ public:
         std::span<const TokenId> tokens, std::span<const ContextMediaMark> media,
         ContextImageIdentity identity, std::uint32_t observed, std::uint32_t from,
         std::uint32_t end, std::uint32_t minimum, std::uint32_t grid,
-        std::span<const std::uint32_t> kept, const Lineage& lineage) {
+        std::span<const std::uint32_t> kept, const Lineage& lineage,
+        const prefix_cache::PrefixGrid& proposals = {}) {
         namespace pc = prefix_cache;
         if (!enabled() || from >= end || end > tokens.size()) { return observed; }
         std::uint64_t hash = pc::kRootLookupHash ^ identity[0];
@@ -663,7 +664,7 @@ public:
             if (!cut) { return {}; }
             return {at, savings_after_resume(cut, from, &lineage) * votes};
         };
-        const auto predicted = branches_.predict(observed, from, end, key, value);
+        const auto predicted = branches_.predict(observed, from, end, key, value, proposals);
         return predicted ? predicted : observed;
     }
 

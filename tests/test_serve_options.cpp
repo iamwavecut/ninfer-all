@@ -1405,6 +1405,16 @@ int main() {
                           std::string::npos,
                       "serve help omits --slot-save-path");
 
+    for (const auto& mode : {"", "--use-alt-prefix-caching", "--use-original-prefix-caching"}) {
+        std::vector<std::string> args{"ninfer-serve", "model.ninfer", "--auto-prefix-grid"};
+        if (*mode) { args.emplace_back(mode); }
+        const auto grid = parse(std::move(args));
+        const auto expected = std::string_view(mode) == "--use-original-prefix-caching"
+                                  ? ninfer::ContextCacheMode::Legacy
+                                  : ninfer::ContextCacheMode::Hybrid;
+        failures += check(grid.auto_prefix_grid && grid.context_cache.mode == expected,
+                          "the grid must keep the selected cache");
+    }
     failures += check(!parse({"ninfer-serve", "model.ninfer"}).auto_prefix_grid,
                       "automatic prefix grid was on without --auto-prefix-grid");
     failures +=
@@ -1492,8 +1502,7 @@ int main() {
          std::vector<std::vector<std::string>>{{"--device-state-slots", "2"},
                                                {"--host-kv-mib", "64"},
                                                {"--progress-anchor-tokens", "4096"},
-                                               {"--no-endpoint-anchors"},
-                                               {"--auto-prefix-grid"}}) {
+                                               {"--no-endpoint-anchors"}}) {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer"};
         arguments.insert(arguments.end(), catalog_selector.begin(), catalog_selector.end());
         const ServeOptions selected = parse(std::move(arguments));
@@ -1513,7 +1522,6 @@ int main() {
                                                {"--long-anchor-spacing", "0"},
                                                {"--no-endpoint-anchors"},
                                                {"--progress-anchor-tokens", "4096"},
-                                               {"--auto-prefix-grid"},
                                                {"--release-diverged-checkpoints"},
                                                {"--thorough-admission-search"},
                                                {"--value-aware-demote"}}) {

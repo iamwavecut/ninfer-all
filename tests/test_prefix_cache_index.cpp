@@ -1083,6 +1083,42 @@ void test_exact_retry() {
     }
 }
 
+void test_shared_grid() {
+    BranchHistory history;
+    const auto request = [&](std::string_view owner, PrefixGrid grid, unsigned edit = 0,
+                             unsigned from = 0, unsigned observed = 0) {
+        grid.identify(owner);
+        unsigned cursor = 0;
+        return history.predict(observed, from, 4096,
+            [&](unsigned at) {
+                require(at >= cursor, "compute the prefix keys in a single forward pass");
+                cursor = at;
+                return at + (edit && at > edit ? 1U : 0U);
+            },
+            [&](unsigned at, double votes) -> BranchHistory::Candidate {
+                return {at, (at - from) * votes};
+            }, grid);
+    };
+    const PrefixGrid fine{{512, 1024, 1536, 2048, 2560, 3072, 3584, 4096}};
+    const PrefixGrid coarse{{1024, 2048, 3072}};
+    require(!request("a", fine) && !request("a", coarse),
+            "one session cannot earn a shared checkpoint by retrying");
+    require(request("b", coarse, 2300) == 2048,
+            "pick the deepest common grid point preceding the edit");
+    require(!request("a", coarse, 0, 2048), "a covered grid point earns no split");
+    require(!request("c", {}), "a request without the grid cannot spend a grid slot");
+    history.clear();
+    require(!request("", fine) && request("", coarse) == 3072,
+            "independent anonymous requests can agree across two strides");
+    require(request("b", fine, 0, 0, 1457) == 1457,
+            "a precise observed divergence takes priority over grid demand");
+    require(request("a", fine) == 1457, "the grid must not erase a learned divergence");
+    history.clear();
+    require(!request("a", coarse), "clear grid demand with the branch history");
+    for (unsigned i = 0; i < 40; ++i) { (void)request("", {}); }
+    require(!request("b", coarse), "old grid proposals expire even without grid traffic");
+}
+
 void test_branch_history() {
     BranchHistory history;
     const auto tokens = make_tokens(15674, 145);
@@ -2465,6 +2501,7 @@ int main() {
         test_shared_endpoint();
         test_unshared_boundary();
         test_exact_retry();
+        test_shared_grid();
         test_branch_history();
         test_divergence();
         test_hits_expire();

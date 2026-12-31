@@ -2714,6 +2714,28 @@ int test_engine_automatic_long_anchor_opportunities() {
     };
 
     int failures        = 0;
+    {
+        std::string text;
+        for (int i = 0; i < 3100; ++i) { text += " token"; }
+        auto request = input({text});
+        const auto plain = frontend.prepare(request);
+        request.context_cache.allow_engine_prefix_grid = true;
+        request.context_cache.session_key = "reader";
+        const auto offered = frontend.prepare(std::move(request));
+        const auto& with_grid = FrontendFactory::inspect(offered);
+        const auto& grid = with_grid.context_cache.grid;
+        failures += check(!FrontendFactory::inspect(plain).context_cache.grid.points.front() &&
+                              grid.domain && grid.points.front() > ninfer::kPrefixGridPageTokens,
+                          "a long shared grid must be opt-in, bounded and session-aware");
+        for (const auto point : grid.points) {
+            if (!point) { continue; }
+            const auto& candidates = with_grid.context_cache.opportunities;
+            failures += check(std::any_of(candidates.begin(), candidates.end(), [&](const auto& c) {
+                return c.frontier == point && ninfer::has_shared_candidate_evidence(
+                    c.evidence, ninfer::SharedCandidateEvidence::EngineObserved);
+            }), "the grid must agree with the catalog on eligible boundaries");
+        }
+    }
     const auto prepared = frontend.prepare(
         input({"first message body", "second message body", "third message body"}));
     const auto& data   = FrontendFactory::inspect(prepared);

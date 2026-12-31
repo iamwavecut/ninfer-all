@@ -955,7 +955,7 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
         // A direct graft's positions are restored whole from its pinned slot, so nothing at or
         // below its end is worth capturing: the slot already is that prefix.
         if (frontier <= direct_graft_slots || !exact_vision_frontier(frontier, vision_items)) {
-            return;
+            return false;
         }
         const auto duplicate = std::find_if(
             out.opportunities.begin(), out.opportunities.end(), [&](const auto& existing) {
@@ -969,6 +969,7 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
         } else if (kind == PromptCacheMarkerKind::SharedStablePrefix) {
             duplicate->evidence |= evidence;
         }
+        return true;
     };
 
     for (std::size_t index = 0; index < hints.markers.size(); ++index) {
@@ -1030,9 +1031,14 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
         // share that prefix.
         std::uint32_t stride = kPrefixGridPageTokens;
         while (full_prompt_frontier / stride > kPrefixGridCandidates) { stride *= 2U; }
-        for (std::uint32_t frontier = stride; frontier <= full_prompt_frontier; frontier += stride) {
-            add_opportunity(PromptCacheMarkerKind::SharedStablePrefix,
-                            SharedCandidateEvidence::EngineObserved, frontier, engine_order++);
+        if (out.session_key) { out.grid.identify(out.session_key->view()); }
+        std::size_t count = 0;
+        for (std::uint32_t i = 1; i <= full_prompt_frontier / stride; ++i) {
+            const auto frontier = i * stride;
+            if (add_opportunity(PromptCacheMarkerKind::SharedStablePrefix,
+                                SharedCandidateEvidence::EngineObserved, frontier, engine_order++)) {
+                out.grid.points[count++] = frontier;
+            }
         }
     }
     // Automatic private long anchors: message boundaries are where history rewrites diverge, so a
