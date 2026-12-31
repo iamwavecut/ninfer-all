@@ -280,6 +280,16 @@ int exercise_restore_exact(const char* artifact, ninfer::SpeculativeBackend back
         std::cerr << "restore-exact: the Device-resident engine restored from Host\n";
         ++failures;
     }
+    const auto& stats = host.stats;
+    if (!stats.state_h2d_bytes || !stats.main_kv_h2d_bytes ||
+        (backend == ninfer::SpeculativeBackend::Mtp && !stats.backend_kv_h2d_bytes) ||
+        stats.state_h2d_bytes + stats.main_kv_h2d_bytes + stats.backend_kv_h2d_bytes !=
+            stats.hybrid_host_restore_bytes ||
+        stats.state_d2h_bytes + stats.main_kv_d2h_bytes + stats.backend_kv_d2h_bytes !=
+            stats.hybrid_host_write_bytes) {
+        std::cerr << "restore-exact: host transfers disagree with cache totals\n";
+        ++failures;
+    }
     if (host.stats.hybrid_host_image_restores == 0 || host.stats.hybrid_host_block_restores == 0) {
         std::cerr << "restore-exact: the constrained engine did not restore through Host slabs"
                   << " (images=" << host.stats.hybrid_host_image_restores

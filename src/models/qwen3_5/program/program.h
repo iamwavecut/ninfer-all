@@ -314,8 +314,10 @@ struct HybridPrefixCacheStats {
     std::uint64_t host_image_restores        = 0;
     std::uint64_t host_block_restores        = 0;
     std::uint64_t host_tail_restores         = 0;
-    std::uint64_t host_write_bytes           = 0;
-    std::uint64_t host_restore_bytes         = 0;
+    std::uint64_t host_tail_writes           = 0;
+    std::uint64_t host_image_bytes           = 0;
+    std::uint64_t host_main_page_bytes       = 0;
+    std::uint64_t host_backend_page_bytes    = 0;
     std::uint64_t evicted_blocks             = 0;
     std::uint64_t host_snapshot_evictions    = 0;
     std::uint64_t host_dead_reclaims         = 0;

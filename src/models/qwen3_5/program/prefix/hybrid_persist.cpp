@@ -52,7 +52,7 @@ Geometry geometry_of(const HybridHostLayout& layout) {
     return Geometry{
         .slab_bytes          = layout.slab_bytes,
         .image_bytes         = layout.image_bytes,
-        .block_payload_bytes = layout.block_payload_bytes,
+        .block_payload_bytes = layout.block_record_bytes,
         .text_page_stride    = layout.text.page_stride,
         .backend_page_stride = layout.backend ? layout.backend->page_stride : 0U,
         .backend_offset      = layout.backend_offset,

@@ -20,17 +20,21 @@ std::size_t align_slab(std::size_t bytes) {
 } // namespace
 
 HybridHostLayout plan_hybrid_host_layout(const KVPageGeometry& text, const KVPageGeometry* backend,
-                                         std::size_t image_bytes) {
+                                         const StateImageHostLayout& image) {
+    const auto image_bytes = image.image_bytes;
     if (image_bytes == 0) { throw std::invalid_argument("hybrid Host layout has no StateImage"); }
     HybridHostLayout out;
     out.text                = plan_host_kv_page_layout(text);
     std::size_t bytes       = out.text.page_stride;
-    out.block_payload_bytes = out.text.page_stride;
+    out.block_record_bytes = out.text.page_stride;
+    out.text_payload       = plan_host_kv_transfer_work(out.text, 1, 1).payload_bytes;
+    out.image_payload      = state_image_transfer_work(image).payload_bytes;
     if (backend != nullptr) {
         out.backend        = plan_host_kv_page_layout(*backend);
         out.backend_offset = align_slab(bytes);
         bytes              = out.backend_offset + out.backend->page_stride;
-        out.block_payload_bytes += out.backend->page_stride;
+        out.block_record_bytes += out.backend->page_stride;
+        out.backend_payload = plan_host_kv_transfer_work(*out.backend, 1, 1).payload_bytes;
     }
     out.slab_bytes          = align_slab(bytes);
     out.image_bytes         = image_bytes;

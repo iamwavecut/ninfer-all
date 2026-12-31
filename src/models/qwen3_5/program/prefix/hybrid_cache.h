@@ -70,8 +70,7 @@ struct HybridCacheCounters {
     std::uint64_t host_block_restores = 0; // prefetched blocks included
     std::uint64_t prefetched_blocks   = 0;
     std::uint64_t host_tail_restores  = 0;
-    std::uint64_t host_write_bytes    = 0;
-    std::uint64_t host_restore_bytes  = 0;
+    std::uint64_t host_tail_writes    = 0;
     std::uint64_t evicted_blocks      = 0;
 };
 
@@ -292,6 +291,7 @@ private:
     struct PendingWrite {
         std::vector<runtime::prefix_cache::NodeRef> nodes;
         std::optional<runtime::prefix_cache::SnapshotRef> snapshot;
+        bool tail        = false;
         cudaEvent_t done = nullptr;
     };
 
