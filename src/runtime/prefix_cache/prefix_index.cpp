@@ -883,13 +883,16 @@ bool PrefixCacheIndex::make_host_room(std::uint32_t count, std::uint32_t images,
             // first, and GDSF time does not advance.
             ++counters_.superseded_evictions;
         } else {
-            // A retained snapshot only yields its slabs to something worth at least as much: GDSF
-            // never inserts what it would evict next. Time still advances as if it had inserted
-            // and evicted the claimant; otherwise a tier full of once-hit snapshots refuses every
-            // new one for good, since nothing is ever evicted to raise L.
+            // Several failed write-throughs can come from the same
+            // request. Let a new or restored owner age for one heat
+            // half-life in pool work before a refusal advances GDSF.
+            // Successful replacements still advance it immediately.
             const double chosen_priority = priority(chosen);
             if (chosen_priority > claim) {
-                if (std::isfinite(claim)) { inflation_ = std::max(inflation_, claim); }
+                if (std::isfinite(claim) &&
+                    (protect_snapshot == kNoId || 2U * (clock_ - chosen.heat.last) >= hit_window_)) {
+                    inflation_ = std::max(inflation_, claim);
+                }
                 return false;
             }
             inflation_ = std::max(inflation_, chosen_priority);
@@ -1234,6 +1237,17 @@ void PrefixCacheIndex::release_idle_image(SnapshotRef ref) {
     if (state.host == CopyState::Resident) {
         drop_device_image(state.device_slot);
     } else {
+        // A restored idle image may become the live lane's only copy. Its
+        // nearest checkpoint now serves those requests. Preserve the larger
+        // aged vote once, without recording a second hit or refreshing it.
+        if (!config_.recency_eviction && !state.superseded && !state.session && state.heat.weight) {
+            const auto prior = retained_ancestor(ref.index);
+            if (prior != kNoId && !snapshots_[prior].session) {
+                inherit_heat(ref_of_snapshot(prior), state.heat);
+                snapshots_[prior].priority_base =
+                    std::max(snapshots_[prior].priority_base, state.priority_base);
+            }
+        }
         remove_snapshot(ref.index);
     }
 }
@@ -1408,7 +1422,9 @@ PublishResult PrefixCacheIndex::publish_snapshot(NodeRef anchor, std::uint32_t f
     }
     const std::uint32_t index = free_snapshots_.back();
     free_snapshots_.pop_back();
-    clock_ += config_.image_slabs;
+    // With a separate state budget a checkpoint consumes one slot.
+    // Charge its size in KV slabs only when it competes with KV.
+    clock_ += (config_.host_image_limit || !config_.host_slabs) ? 1U : config_.image_slabs;
     Snapshot& snapshot = snapshots_[index];
     snapshot.occupied  = true;
     snapshot.anchor    = anchor_index;
