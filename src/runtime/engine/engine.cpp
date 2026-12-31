@@ -88,6 +88,9 @@ EngineOptions with_family_context_cache(EngineOptions options) {
         }
         options.context_cache.host_cache_sharing = false;
         auto& cache = options.context_cache;
+        if (cache.mode == ContextCacheMode::Images) {
+            throw std::invalid_argument("the Qwen3.5 core does not use whole-image caches");
+        }
         if (cache.enabled && cache.mode == ContextCacheMode::Legacy) {
             cache.long_anchor_min_spacing_tokens = cache.long_anchor_min_spacing_tokens.value_or(1024U);
         }
@@ -107,15 +110,7 @@ EngineOptions with_family_context_cache(EngineOptions options) {
                                     "artifacts");
     }
     options.suspend.enabled    = false;
-    options.context_cache.mode = ContextCacheMode::Legacy;
-    options.context_cache.progress_anchor_tokens =
-        options.context_cache.progress_anchor_tokens.value_or(0U);
-    // Image stores budget their actual pages. They have no catalog inventory
-    // to resolve once the layout is known.
-    if (options.context_cache.enabled && !options.context_cache.max_long_anchors_per_continuation) {
-        options.context_cache.max_long_anchors_per_continuation =
-            ContextCacheOptions::kDefaultLongAnchors;
-    }
+    options.context_cache.mode = ContextCacheMode::Images;
     if (!options.context_cache.host_cache_sharing) {
         options.context_cache.host_cache_sharing = true;
     }

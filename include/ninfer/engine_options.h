@@ -271,6 +271,8 @@ struct DiagnosticObserver {
 enum class ContextCacheMode : std::uint8_t {
     Legacy,
     Hybrid,
+    // Resolved by the Engine for families that keep whole state images.
+    Images,
 };
 
 // Hybrid-mode tuning. Every field is optional: Engine construction derives the unset ones from
@@ -409,7 +411,8 @@ struct ContextCacheOptions {
     bool stable_prefill = false;
     // Bounded private/shared logical catalogs and per-continuation long-anchor count. An engaged
     // host-cache budget fits the default count to the available state images.
-    // An explicit positive count is a minimum. Zero disables private anchors.
+    // A positive count is a minimum for the catalog. In the tree and image
+    // stores it caps extra private history points per prefill. Zero disables them.
     std::optional<std::uint32_t> max_private_continuations;
     std::optional<std::uint32_t> max_shared_prefixes;
     std::optional<std::uint32_t> max_long_anchors_per_continuation;

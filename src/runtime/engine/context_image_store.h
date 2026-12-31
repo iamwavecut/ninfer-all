@@ -215,7 +215,7 @@ struct ContextImageStoreOptions {
     bool endpoint_anchors = true;
     std::uint32_t progress_tokens = 0;
     std::optional<std::uint32_t> message_spacing;
-    std::uint32_t message_limit = ContextCacheOptions::kDefaultLongAnchors;
+    std::optional<std::uint32_t> history_limit;
     // Host pages the images may hold, rounded down to whole pages; zero disables the store.
     std::uint64_t host_budget = 0;
     // Of those, the pages pin_reserve() pins at startup, and that pin_behind()'s thread pins back
@@ -285,8 +285,7 @@ context_image_store_options(const ContextCacheOptions& cache, std::uint64_t host
     out.endpoint_anchors = cache.endpoint_anchors;
     out.progress_tokens = cache.progress_anchor_tokens.value_or(0U);
     out.message_spacing = cache.long_anchor_min_spacing_tokens;
-    out.message_limit = cache.max_long_anchors_per_continuation.value_or(
-        ContextCacheOptions::kDefaultLongAnchors);
+    out.history_limit = cache.max_long_anchors_per_continuation;
     out.host_budget  = host_budget;
     out.host_reserve = host_reserve;
     out.stable_bytes = std::move(stable_bytes);
@@ -506,7 +505,7 @@ public:
         endpoint_anchors_ = options.endpoint_anchors;
         progress_ = options.progress_tokens;
         message_spacing_ = options.message_spacing;
-        message_limit_ = options.message_limit;
+        history_limit_ = options.history_limit;
         host_budget_  = options.host_budget / kPageBytes * kPageBytes;
         host_reserve_ = std::min(options.host_reserve / kPageBytes * kPageBytes, host_budget_);
         pinnable_     = options.pinnable;
@@ -781,6 +780,12 @@ public:
         }
     }
 
+    // Explicit spacing replaces the single automatic last-message point.
+    // Only the shared grid can then spend the message budget.
+    [[nodiscard]] bool automatic_message_checkpoint() const {
+        return history_limit_ != 0U && !message_spacing_;
+    }
+
     // A prompt call can span many chunks, and a tail executor may omit rows unless
     // it knows its next checkpoint in advance. Choose existing chunk ends before the
     // first call. For offloaded experts stay on whole steps to avoid extra transfers.
@@ -790,9 +795,14 @@ public:
                            std::span<const ContextMediaMark> media,
                            std::uint32_t fixed_chunk = 0,
                            std::span<const prefix_cache::TapHint> hints = {},
-                           std::uint32_t prompt_tokens = 0) const {
+                           std::uint32_t prompt_tokens = 0, bool message_reserved = false) const {
         if (!enabled() || !step || from >= end) { return; }
-        if (progress_ || (message_spacing_ && message_limit_ && !hints.empty())) {
+        // The last message checkpoint can move when another request publishes
+        // a better resume point. Reserve its place across that replan.
+        auto remaining = history_limit_.value_or(UINT32_MAX);
+        if (remaining <= message_reserved) { return; }
+        remaining -= message_reserved;
+        if (progress_ || (message_spacing_ && !hints.empty())) {
             const auto prior_count = planned.size();
             // Reserve the endpoint first. Account for the private bytes of
             // each additional image. Some executors cannot share any pages.
@@ -800,7 +810,7 @@ public:
             auto left = host_budget_ - std::min(host_budget_, whole);
             const auto offer = [&](std::uint32_t at) {
                 if (at <= from || at >= end) { return true; }
-                if (!left) { return false; }
+                if (!remaining || !left) { return false; }
                 if ((fixed_chunk && at % fixed_chunk) || end - at < MessageCheckpoint::kSeparation ||
                     media_prefix(at, media, media) != at) { return true; }
                 const auto next = std::lower_bound(planned.begin(), planned.end(), at);
@@ -813,12 +823,13 @@ public:
                 if (extra <= left && pays(at, prior)) {
                     left -= extra;
                     planned.insert(next, at);
+                    --remaining;
                 }
                 return true;
             };
             if (message_spacing_) {
-                prefix_cache::message_points(hints, prompt_tokens, *message_spacing_, message_limit_,
-                                             offer);
+                const auto count = history_limit_.value_or(ContextCacheOptions::kDefaultLongAnchors);
+                prefix_cache::message_points(hints, prompt_tokens, *message_spacing_, count, offer);
             }
             prefix_cache::progress_points(from, end, progress_, offer);
             // A single large message can have no usable earlier boundary.
@@ -833,7 +844,7 @@ public:
         if (whole >= host_budget_) { return; }
         auto left = host_budget_ - whole;
         const auto gap = std::min(step, 2048U);
-        for (auto target = from + stride; target < end; target += stride) {
+        for (auto target = from + stride; remaining && target < end; target += stride) {
             const auto at = MessageCheckpoint::on_steps(static_cast<std::uint32_t>(target),
                                                         planned, media, step, from);
             if (!at || end - at < gap) { continue; }
@@ -849,6 +860,7 @@ public:
             if (extra > left || !pays(at, prior)) { continue; }
             left -= extra;
             planned.insert(next, at);
+            --remaining;
         }
     }
 
@@ -2365,7 +2377,7 @@ private:
     bool endpoint_anchors_ = true;
     std::uint32_t progress_ = 0;
     std::optional<std::uint32_t> message_spacing_;
-    std::uint32_t message_limit_ = 0;
+    std::optional<std::uint32_t> history_limit_;
     prefix_cache::SessionHistory sessions_;
     std::uint64_t demand_      = 0;
     std::string profile_;

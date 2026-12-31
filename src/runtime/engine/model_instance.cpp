@@ -473,12 +473,21 @@ EngineOptions normalize_engine_options(EngineOptions options) {
                                     std::to_string(kMinimumProgressAnchorTokens) + " tokens");
     }
 
+    // Resolve shared history controls without allocating a catalog. In the
+    // image stores an omitted limit lets each image pay for its own pages.
+    if (cache.enabled && cache.mode != ContextCacheMode::Legacy) {
+        cache.progress_anchor_tokens = cache.progress_anchor_tokens.value_or(0U);
+        if (cache.max_long_anchors_per_continuation == 0U) {
+            cache.endpoint_anchors = false;
+            cache.progress_anchor_tokens = 0;
+        }
+    }
     if (cache.enabled && cache.mode == ContextCacheMode::Hybrid) {
         if (cache.device_state_slots || cache.max_private_continuations ||
-            cache.max_shared_prefixes || cache.max_long_anchors_per_continuation) {
+            cache.max_shared_prefixes) {
             throw std::invalid_argument(
                 "the hybrid prefix cache does not accept Legacy capacity options (Device state "
-                "slots, private/shared catalogs, long anchors)");
+                "slots, private/shared catalogs)");
         }
         // One pinned Host slab pool serves blocks and snapshots alike; its size is the only
         // capacity a deployment has to choose (docs/maintainer/hybrid-prefix-cache-spec.md §5.4).
@@ -527,10 +536,8 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         cache.max_cache_markers_per_request     = cache.max_cache_markers_per_request.value_or(4U);
         cache.max_private_continuations         = concurrency;
         cache.max_shared_prefixes               = direct_grafts;
-        cache.max_long_anchors_per_continuation = 0;
         cache.host_state_slots                  = 0;
         cache.host_kv_capacity_bytes            = 0;
-        cache.progress_anchor_tokens = cache.progress_anchor_tokens.value_or(0U);
         return options;
     }
     if (!cache.enabled) {
@@ -585,8 +592,8 @@ EngineOptions normalize_engine_options(EngineOptions options) {
                                 direct_grafts;
     // Keep an omitted count distinct from a required inventory until the
     // planner knows how many complete state images the host budget can hold.
-    if (!cache.host_cache_budget_bytes && !cache.host_cache_auto &&
-        !cache.max_long_anchors_per_continuation) {
+    if (cache.mode == ContextCacheMode::Legacy && !cache.host_cache_budget_bytes &&
+        !cache.host_cache_auto && !cache.max_long_anchors_per_continuation) {
         cache.max_long_anchors_per_continuation = ContextCacheOptions::kDefaultLongAnchors;
     }
     cache.max_cache_markers_per_request     = cache.max_cache_markers_per_request.value_or(4U);
@@ -638,8 +645,10 @@ ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
            .thinking_budget_message  = options.thinking_budget_message,
            .ngram_sources_enabled    = options.speculative.ngram_draft_tokens != 0,
            .ngram_archive_enabled    = options.speculative.ngram_archive_bytes != 0,
-           .message_anchor_limit = options.context_cache.max_long_anchors_per_continuation.value_or(
-               ContextCacheOptions::kDefaultLongAnchors),
+           .message_anchor_limit = options.context_cache.mode == ContextCacheMode::Legacy
+                                       ? options.context_cache.max_long_anchors_per_continuation
+                                             .value_or(ContextCacheOptions::kDefaultLongAnchors)
+                                       : 0U,
            .long_anchor_min_spacing_tokens = options.context_cache.long_anchor_min_spacing_tokens.value_or(0U),
            .progress_anchor_tokens = options.context_cache.mode == ContextCacheMode::Legacy
                                          ? options.context_cache.progress_anchor_tokens.value_or(0U)

@@ -2605,7 +2605,8 @@ struct Qwen4ExpCore::Impl {
             const auto& prepared = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
             store.plan_branch_steps(reused, r.anchor_at, step, r.shared_at, r.media, stable_chunk,
                                     prepared.tap_hints.hints,
-                                    static_cast<std::uint32_t>(r.prompt_tokens.size()));
+                                    static_cast<std::uint32_t>(r.prompt_tokens.size()),
+                                    r.checkpoint_at != 0);
         }
         if (drafts_for(r)) {
             r.speculative.backend      = backend;
@@ -5322,7 +5323,9 @@ Qwen4ExpCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
                         request->anchor_at);
         }
         if (const std::uint32_t at =
-                MessageCheckpoint::at(data.tap_hints.hints, closed_at, kept, request->media);
+                impl_->store.automatic_message_checkpoint()
+                    ? MessageCheckpoint::at(data.tap_hints.hints, closed_at, kept, request->media)
+                    : 0U;
             request->reusable && !options.execution.branches && at >= Impl::kMinStoredTokens &&
             at < request->anchor_at) {
             request->checkpoint_at = at;

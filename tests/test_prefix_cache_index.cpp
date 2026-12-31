@@ -1243,6 +1243,18 @@ void test_progress_points() {
     require(near_cut.size() == 2 && near_cut[0].position == 3050 &&
                 near_cut[1].placement == TapPlacement::Flexible,
             "progress must not duplicate a nearby named checkpoint or resume");
+    config.max_new_taps = 8;
+    config.message_spacing = 512;
+    config.message_limit = 4;
+    config.history_limit = 1;
+    const TapHint mix[] = {{512, TapHintKind::Explicit}, {4096}, {6144}};
+    const auto bounded = plan_taps(8192, 0, mix, {}, {}, config);
+    require(bounded.size() == 3 && bounded[0].position == 512 && bounded[1].position == 6144 &&
+                bounded[2].position == 8191, "messages and intervals share one private budget");
+    config.history_limit = 0;
+    const auto none = plan_taps(8192, 0, mix, {}, {}, config);
+    require(none.size() == 2 && none[0].position == 512 && none[1].position == 8191,
+            "zero keeps an explicit marker and the prompt tail without automatic history");
     unsigned hits = 0;
     progress_points(UINT32_MAX - 260, UINT32_MAX, 256, [&](auto at) {
         require(at == UINT32_MAX - 255, "absolute progress overflow");

@@ -903,7 +903,8 @@ std::string format_server_start_json(
              {"stable_prefill", cache.stable_prefill},
              {"max_private_continuations", cache.max_private_continuations.value()},
              {"max_shared_prefixes", cache.max_shared_prefixes.value()},
-             {"max_long_anchors_per_continuation", cache.max_long_anchors_per_continuation.value()},
+             {"max_long_anchors_per_continuation", cache.max_long_anchors_per_continuation
+                  ? Json(*cache.max_long_anchors_per_continuation) : Json(nullptr)},
              {"max_cache_markers_per_request", cache.max_cache_markers_per_request.value()},
              {"rolling_retention", cache.rolling_retention},
              {"release_diverged_checkpoints", cache.release_diverged_checkpoints},
@@ -915,7 +916,8 @@ std::string format_server_start_json(
              {"long_anchor_min_spacing_tokens", cache.long_anchor_min_spacing_tokens
                   ? Json(*cache.long_anchor_min_spacing_tokens) : Json(nullptr)},
              {"progress_anchor_tokens", cache.progress_anchor_tokens.value_or(0U)},
-             {"mode", cache.mode == ContextCacheMode::Hybrid ? "hybrid" : "legacy"},
+             {"mode", cache.mode == ContextCacheMode::Hybrid ? "hybrid"
+                      : cache.mode == ContextCacheMode::Images ? "images" : "legacy"},
              {"host_cache_budget_bytes",
               cache.host_cache_budget_bytes ? Json(*cache.host_cache_budget_bytes) : Json(nullptr)},
              {"host_cache_auto", options.context_cache.host_cache_auto},

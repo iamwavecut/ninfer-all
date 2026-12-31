@@ -215,6 +215,7 @@ struct TapPlannerConfig {
     std::uint32_t progress_tokens = 0;
     std::optional<std::uint32_t> message_spacing;
     std::uint32_t message_limit = 0;
+    std::optional<std::uint32_t> history_limit;
 };
 
 // A newly completed page may already be in the tree from a different

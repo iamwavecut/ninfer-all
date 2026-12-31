@@ -798,14 +798,14 @@
       "複数のリクエストで再利用できる共通の冒頭を記録します。同時処理数が 1～7 の場合は既定で最大 7 件、12 の場合は 12 件です。"
     ],
     "max-long-anchors-per-continuation": [
-      "Эти места делят точки ветвления, границы сообщений и снимки длинного ввода. Обычно на диалог отводится 4 места.",
-      "Branches, message boundaries and long input snapshots share these slots. The default is 4 slots per conversation.",
-      "Verzweigungen, Nachrichtengrenzen und lange Eingaben teilen sich die Plätze. Standardmäßig gibt es 4 Plätze pro Gespräch.",
-      "Ramas, límites de mensajes y copias de entradas largas comparten las plazas. Hay 4 plazas por conversación de forma predeterminada.",
-      "Branches, limites de messages et copies des entrées longues partagent ces places. Chaque conversation dispose de 4 places par défaut.",
-      "Ramificações, limites de mensagens e cópias de entradas longas dividem as vagas. Cada conversa tem 4 vagas por padrão.",
-      "分支点、消息边界和长输入的快照共用这些名额。每个对话默认有 4 个名额。",
-      "分岐点、メッセージ境界、長い入力の保存に共通の枠を使います。既定では会話ごとに 4 枠です。"
+      "Ограничьте число дополнительных снимков истории на запрос. Ноль отключает их. Без явного лимита кеш выбирает количество сам.",
+      "Limit extra history checkpoints per prompt. Zero disables them. The cache chooses the count if you omit the limit.",
+      "Begrenzt zusätzliche Prüfpunkte pro Eingabe. Null deaktiviert sie. Ohne Limit wählt der Cache die Anzahl.",
+      "Limita los puntos de control adicionales por entrada. Cero los desactiva. Sin límite explícito, la caché elige la cantidad.",
+      "Limitez les points de reprise supplémentaires par requête. Zéro les désactive. Sans limite explicite, le cache choisit leur nombre.",
+      "Limite os pontos de verificação adicionais por entrada. Zero os desativa. Sem limite explícito, o cache escolhe a quantidade.",
+      "限制每次请求的额外历史检查点数。设为 0 可禁用。未指定时由缓存决定数量。",
+      "入力ごとに履歴の追加チェックポイント数を制限します。0 で無効になります。省略するとキャッシュが数を決めます。"
     ],
     "derive-session-keys": [
       "Полезно для Chat Completions и Messages, когда клиент не передаёт сеанс. Если при сокращении истории изменится первое сообщение пользователя, сервер получит другой ключ и начнёт новую цепочку.",

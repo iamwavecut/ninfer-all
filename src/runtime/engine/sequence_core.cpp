@@ -1606,7 +1606,8 @@ struct SequenceCore<Instance>::Impl {
             const auto& prepared = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
             store.plan_branch_steps(reused, r.anchor_at, step, r.shared_at, r.media, 0,
                                     prepared.tap_hints.hints,
-                                    static_cast<std::uint32_t>(r.prompt_tokens.size()));
+                                    static_cast<std::uint32_t>(r.prompt_tokens.size()),
+                                    r.message_checkpoint != 0);
         }
         if (drafts > 0) {
             r.speculative.enabled      = true;
@@ -4193,8 +4194,10 @@ SequenceCore<Instance>::make_request(GroupMember& member, std::optional<std::uin
         // long system message, a checkpoint and a prompt step more). The moved anchor is a kept
         // state like the shared ones.
         request->closed_at          = closed_at;
-        request->message_checkpoint = MessageCheckpoint::at(
-            data.tap_hints.hints, closed_at, Impl::kept_states(*request), request->media);
+        if (impl_->store.automatic_message_checkpoint()) {
+            request->message_checkpoint = MessageCheckpoint::at(
+                data.tap_hints.hints, closed_at, Impl::kept_states(*request), request->media);
+        }
     }
     request->prompt_summary  = prompt_summary;
     request->prepare_seconds = prepare_seconds;

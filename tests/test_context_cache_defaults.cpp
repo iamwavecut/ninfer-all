@@ -283,7 +283,7 @@ int main() {
                       out.hybrid.max_new_taps == 8U && out.hybrid.tap_ladder_tokens == 4096U &&
                       out.hybrid.tap_min_gap_tokens == 2048U && out.host_state_slots == 0 &&
                       out.host_kv_capacity_bytes == 0 && out.max_private_continuations == 2U &&
-                      out.max_shared_prefixes == 0U && out.max_long_anchors_per_continuation == 0U,
+                      out.max_shared_prefixes == 0U && !out.max_long_anchors_per_continuation,
                   "hybrid defaults did not derive from concurrency, chunk and Host tier");
     }
 
@@ -342,6 +342,26 @@ int main() {
         failures += check(normalize_engine_options(options).context_cache
                               .long_anchor_min_spacing_tokens == 0U,
                           "the tree lost an explicit zero message spacing");
+        for (const auto mode : {ninfer::ContextCacheMode::Images, ninfer::ContextCacheMode::Hybrid}) {
+            auto capped = options;
+            capped.context_cache.mode = mode;
+            capped.context_cache.progress_anchor_tokens = 4096;
+            const auto automatic = normalize_engine_options(capped).context_cache;
+            failures += check(!automatic.max_long_anchors_per_continuation &&
+                                  automatic.progress_anchor_tokens == 4096,
+                              "a cache inherited the catalog's history limit");
+            capped.context_cache.max_long_anchors_per_continuation = 0;
+            const auto none = normalize_engine_options(capped).context_cache;
+            failures += check(none.mode == mode && none.max_long_anchors_per_continuation == 0 &&
+                                  !none.endpoint_anchors && none.progress_anchor_tokens == 0,
+                              "zero must disable optional private anchors in either cache");
+        }
+        auto no_taps = options;
+        no_taps.context_cache.hybrid.max_new_taps = 0;
+        no_taps.context_cache.max_long_anchors_per_continuation = 3;
+        const auto limit = normalize_engine_options(no_taps).context_cache;
+        failures += check(limit.max_long_anchors_per_continuation == 3 && limit.endpoint_anchors,
+                          "the tap budget cannot disable independent endpoint retention");
         options.context_cache.progress_anchor_tokens = 4096;
         failures += check(normalize_engine_options(options).context_cache.progress_anchor_tokens == 4096U,
                           "an explicit progress interval was lost");
