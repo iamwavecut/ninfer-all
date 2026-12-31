@@ -123,6 +123,12 @@ struct PreparedContextCache {
     std::vector<PreparedCacheOpportunity> opportunities;
     // Controls replacement of a named SessionIndex entry, not anonymous source ownership.
     bool update_session_index = true;
+
+    [[nodiscard]] std::string_view live_session() const noexcept {
+        if (!update_session_index || retention != runtime::RetentionClass::LiveSession ||
+            !session_key) { return {}; }
+        return session_key->view();
+    }
 };
 
 struct PrepareStats {

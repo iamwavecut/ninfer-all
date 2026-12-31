@@ -3,6 +3,7 @@
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/cost.h"
 #include "runtime/prefix_cache/retention.h"
+#include "runtime/prefix_cache/session_history.h"
 
 #include <array>
 #include <cstddef>
@@ -251,7 +252,11 @@ public:
     // in the first block after its saved tokens. Returns the hits the superseded snapshot counted,
     // which the lineage carries on to the snapshots it publishes next (0 when nothing was
     // superseded).
-    ReuseHeat supersede(SnapshotRef snapshot, Supersession cause);
+    ReuseHeat supersede(SnapshotRef snapshot, Supersession cause,
+                        std::string_view advancing = {}, std::uint64_t order = 0);
+    void admitted() noexcept { sessions_.admitted(); }
+    void publish_session(std::string_view key, std::uint64_t order, SnapshotRef endpoint,
+                         std::span<const SnapshotRef> taps);
     // When two captures are pending, the earlier one can still be unpublished
     // at the time of the second capture. Transfer its credit on publication.
     void inherit_heat(SnapshotRef successor, ReuseHeat carried);
@@ -434,6 +439,7 @@ private:
         SnapshotKind kind             = SnapshotKind::Tap;
         bool final_hidden             = false;
         ReuseHeat heat;
+        SessionTarget session;
         double value                  = 0.0; // GDSF C / Z
         double priority_base          = 0.0; // GDSF inflation at the last publication or hit
         std::uint64_t last_hit_tick   = 0;
@@ -550,6 +556,7 @@ private:
     // GDSF H = L at the last publication or hit + (1 + counted hits) * C / Z.
     [[nodiscard]] double priority(const Snapshot& snapshot) const noexcept;
 
+    SessionHistory sessions_;
     PrefixIndexConfig config_;
     PrefixIndexBackend* backend_ = nullptr;
 

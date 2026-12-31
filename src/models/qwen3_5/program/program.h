@@ -264,6 +264,7 @@ public:
 // Hybrid prefix cache admission quote (docs/maintainer/hybrid-prefix-cache-spec.md §6). The
 // summary already carries the selected reuse frontier; it is exact at admission.
 struct HybridAdmissionQuote {
+    std::uint64_t publication_order = 0;
     runtime::Readiness readiness = runtime::Readiness::TemporarilyBlocked;
     runtime::LaneId destination{};
     runtime::RequestPlanSummary summary;

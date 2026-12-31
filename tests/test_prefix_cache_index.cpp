@@ -1297,6 +1297,76 @@ void test_hits_expire() {
     }
 }
 
+void test_named_sessions() {
+    // Equal value and no hits. A named endpoint outlives a newer anonymous
+    // one, until it moves to another branch or its last completion expires.
+    for (const bool expired : {false, true}) {
+        RecordingBackend backend;
+        PrefixCacheIndex index(small_config(0, 2), backend);
+        const auto first = insert_sequence(index, backend, make_tokens(128, 1));
+        const auto second = insert_sequence(index, backend, make_tokens(128, 2));
+        const auto a = publish_tap(index, first.back());
+        const auto b = publish_tap(index, second.back());
+        index.publish_session("agent", 9, {}, std::span(&a, 1));
+        index.publish_session("agent", 8, b, {}); // a late result
+        require(!index.snapshot(a).hits, "a name must not count as a restore");
+        for (int i = 0; i < (expired ? 8 : 7); ++i) { index.admitted(); }
+        const auto slot = index.acquire_device_slot();
+        require(slot && index.valid(a) != expired && index.valid(b) == expired,
+                "live session protection must expire even when no new image fits");
+        index.release_device_slot(*slot);
+        index.release_path(first);
+        index.release_path(second);
+        index.check_invariants();
+    }
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(0, 3), backend);
+    const auto tokens = make_tokens(128, 7);
+    const auto path = insert_sequence(index, backend, tokens);
+    const auto a = publish_at(index, backend, path, tokens, 64, SnapshotKind::Endpoint);
+    const auto b = publish_at(index, backend, path, tokens, 128, SnapshotKind::Endpoint);
+    const std::string other("A\0B", 3);
+    index.publish_session("A", 10, a, {});
+    index.publish_session(other, 11, a, {});
+    index.supersede(a, Supersession::Endpoint, "A", 12);
+    require(!index.snapshot(a).superseded, "a different owner still needs the branch");
+    index.publish_session(other, 13, b, {});
+    index.supersede(a, Supersession::Endpoint, "A", 9);
+    require(!index.snapshot(a).superseded, "a late completion cannot displace its successor");
+    index.supersede(a, Supersession::Endpoint, "A", 12);
+    require(index.snapshot(a).superseded, "the last owner can move past its own endpoint");
+    index.publish_session(other, 15, {}, {});
+    index.publish_session(other, 14, b, {});
+    index.supersede(b, Supersession::Endpoint);
+    require(index.snapshot(b).superseded, "a turn without a snapshot fences a late completion");
+    index.release_path(path);
+    index.check_invariants();
+
+    // With only one slot the same owner must be able to advance during
+    // prefill. Otherwise a cheaper successor cannot displace its own base.
+    PrefixCacheIndex single(small_config(0, 1), backend);
+    const auto only = insert_sequence(single, backend, tokens);
+    const auto base = publish_at(single, backend, only, tokens, 64, SnapshotKind::Endpoint);
+    single.publish_session("agent", 1, base, {});
+    single.supersede(base, Supersession::Resumed, "agent", 2);
+    const auto available = single.acquire_device_slot(0.0);
+    require(available && !single.valid(base), "one device slot must be able to move forward");
+    single.release_device_slot(*available);
+    single.release_path(only);
+    single.check_invariants();
+
+    SessionHistory history;
+    SessionTarget oldest, newest, late;
+    history.publish("first", 2, oldest);
+    for (std::size_t i = 0; i < SessionHistory::kCapacity; ++i) {
+        newest.reset();
+        history.publish(std::to_string(i), i + 3, newest);
+    }
+    history.publish("first", 1, late);
+    require(!late && !history.live(oldest, 8) && history.live(newest, 8),
+            "metadata replacement must fence delayed completions without holding the image");
+}
+
 // A conversation is resumed once per turn, and each turn publishes new snapshots: they carry the
 // hits the snapshot they superseded still counted, so the lineage keeps its rank turn after turn
 // (§9.3). Only an endpoint gives way to an endpoint: a client that re-renders the reply resumes
@@ -2316,6 +2386,7 @@ int main() {
         test_branch_history();
         test_divergence();
         test_hits_expire();
+        test_named_sessions();
         test_lineage_hits();
         test_host_only_reattach();
         test_tail_device_fill();

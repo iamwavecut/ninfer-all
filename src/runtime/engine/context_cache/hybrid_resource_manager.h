@@ -143,6 +143,7 @@ public:
         }
         if (!destination) { return {.readiness = Readiness::TemporarilyBlocked}; }
         Quote quote = program.hybrid_quote(prompt, base, *destination, !allowance.behind_head);
+        quote.publication_order = publication_order;
         if (quote.readiness != Readiness::Ready) { return {.readiness = quote.readiness}; }
         return {.readiness = Readiness::Ready, .choice = Choice(std::move(quote))};
     }

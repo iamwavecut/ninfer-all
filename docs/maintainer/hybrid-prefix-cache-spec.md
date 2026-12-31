@@ -245,8 +245,8 @@ Ownership against AGENTS.md boundaries:
 - **Runtime** keeps the scheduler and the common request contracts. `HybridResourceManager`
   presents the ResourceManager surface to the Engine core (§8.2), and `runtime/prefix_cache/`
   holds the model-agnostic index, tap planner and cost model.
-- **Frontend** supplies tokens, media digests, boundary hints and block hashes. It no longer
-  produces cache "candidates", evidence flags or session keys for the cache.
+- **Frontend** supplies tokens, media digests, boundary hints, block hashes and optional
+  session retention hints. Session keys affect retention only (§8.3).
 
 ---
 
