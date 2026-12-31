@@ -158,3 +158,8 @@ ninfer_add_test(ninfer_calibration_report_test
           ${PROJECT_SOURCE_DIR}/apps/calibrate/report.cpp
   LIBRARIES ninfer_runtime_support ninfer_calibration ninfer::httplib ninfer::json Threads::Threads)
 target_include_directories(ninfer_calibration_report_test PRIVATE ${PROJECT_SOURCE_DIR}/apps/calibrate)
+
+# Desktop has a name, a hint and help in every language for each documented server option.
+add_test(NAME ninfer_desktop_resources_test
+  COMMAND ${Python3_EXECUTABLE} -B "${PROJECT_SOURCE_DIR}/desktop/resources.py"
+    "${CMAKE_CURRENT_BINARY_DIR}/desktop_resources.inc")
