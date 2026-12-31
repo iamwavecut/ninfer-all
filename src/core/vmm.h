@@ -53,8 +53,8 @@ void ensure_driver_initialized();
 // driver 610). The kernel does not charge it to the process's control group.
 class HostBlock {
 public:
-    // Whether the driver makes such memory: tried once, with a device's context active. False
-    // under WDDM, WSL2 included, which charges pinned memory to the shared GPU memory.
+    // Whether the driver makes such memory: tried once a device's context is active, false before
+    // that. False under WDDM, WSL2 included, which charges pinned memory to the shared GPU memory.
     [[nodiscard]] static bool available();
     // `bytes` of zeroed memory for every device with an active context. Null where it is not
     // available or the driver has none left: registered pages serve there.
@@ -68,7 +68,7 @@ public:
 private:
     HostBlock() = default;
     static std::unique_ptr<HostBlock> create_at(const CUmemLocation& location, std::size_t bytes);
-    static const std::optional<CUmemLocation>& location();
+    static std::optional<CUmemLocation> location();
     friend std::size_t host_granularity(int device);
     friend CUmemGenericAllocationHandle create_host(std::size_t bytes);
 

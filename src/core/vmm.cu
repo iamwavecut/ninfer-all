@@ -200,40 +200,47 @@ std::vector<CUmemAccessDesc> active_devices() {
 
 } // namespace
 
-const std::optional<CUmemLocation>& HostBlock::location() {
-    static const std::optional<CUmemLocation> found = []() -> std::optional<CUmemLocation> {
-        if (serialized_copy_queue()) { return std::nullopt; }
-        ensure_driver_initialized();
-        const std::vector<CUmemAccessDesc> devices = active_devices();
-        if (devices.empty() || !std::ranges::all_of(devices, [](const CUmemAccessDesc& device) {
-                return supported(device.location.id);
-            })) {
-            return std::nullopt;
+std::optional<CUmemLocation> HostBlock::location() {
+    static std::mutex mutex;
+    static bool tried = false;
+    static std::optional<CUmemLocation> found;
+    const std::lock_guard lock(mutex);
+    if (tried || serialized_copy_queue()) { return found; }
+    ensure_driver_initialized();
+    // Access is for the devices in use: before the first one is, nothing can be tried.
+    const std::vector<CUmemAccessDesc> devices = active_devices();
+    if (devices.empty()) { return found; }
+    tried = true;
+    if (!std::ranges::all_of(devices, [](const CUmemAccessDesc& device) {
+            return supported(device.location.id);
+        })) {
+        return found;
+    }
+    // The host as a whole, and for the drivers that refuse it (CUDA 12) its NUMA node nearest
+    // the first device.
+    CUmemLocation host{}, node{};
+    host.type       = CU_MEM_LOCATION_TYPE_HOST;
+    node.type       = CU_MEM_LOCATION_TYPE_HOST_NUMA;
+    CUdevice device = 0;
+    if (cuDeviceGet(&device, devices.front().location.id) != CUDA_SUCCESS ||
+        cuDeviceGetAttribute(&node.id, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, device) != CUDA_SUCCESS ||
+        node.id < 0) {
+        node.id = 0;
+    }
+    for (const CUmemLocation& location : {host, node}) {
+        if (create_at(location, 1)) {
+            found = location;
+            break;
         }
-        // The host as a whole, and for the drivers that refuse it (CUDA 12) its NUMA node nearest
-        // the first device.
-        CUmemLocation host{}, node{};
-        host.type       = CU_MEM_LOCATION_TYPE_HOST;
-        node.type       = CU_MEM_LOCATION_TYPE_HOST_NUMA;
-        CUdevice device = 0;
-        if (cuDeviceGet(&device, devices.front().location.id) != CUDA_SUCCESS ||
-            cuDeviceGetAttribute(&node.id, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, device) !=
-                CUDA_SUCCESS ||
-            node.id < 0) {
-            node.id = 0;
-        }
-        for (const CUmemLocation& location : {host, node}) {
-            if (create_at(location, 1)) { return location; }
-        }
-        return std::nullopt;
-    }();
+    }
     return found;
 }
 
 bool HostBlock::available() { return location().has_value(); }
 
 std::unique_ptr<HostBlock> HostBlock::create(std::size_t bytes) {
-    return bytes != 0 && available() ? create_at(*location(), bytes) : nullptr;
+    const auto where = location();
+    return bytes != 0 && where ? create_at(*where, bytes) : nullptr;
 }
 
 std::unique_ptr<HostBlock> HostBlock::create_at(const CUmemLocation& location, std::size_t bytes) {
@@ -279,8 +286,9 @@ HostBlock::~HostBlock() {
 }
 
 std::size_t host_granularity(int device) {
-    if (!supported(device) || !HostBlock::available()) { return 0; }
-    const CUmemAllocationProp prop = host_properties(*HostBlock::location());
+    const auto where = HostBlock::location();
+    if (!supported(device) || !where) { return 0; }
+    const CUmemAllocationProp prop = host_properties(*where);
     std::size_t value              = 0;
     if (cuMemGetAllocationGranularity(&value, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=
         CUDA_SUCCESS) {
@@ -290,8 +298,9 @@ std::size_t host_granularity(int device) {
 }
 
 CUmemGenericAllocationHandle create_host(std::size_t bytes) {
-    if (!HostBlock::available()) { throw std::runtime_error("the driver maps no host memory"); }
-    const CUmemAllocationProp prop = host_properties(*HostBlock::location());
+    const auto where = HostBlock::location();
+    if (!where) { throw std::runtime_error("the driver maps no host memory"); }
+    const CUmemAllocationProp prop = host_properties(*where);
     CUmemGenericAllocationHandle handle{};
     NINFER_CU_CHECK(cuMemCreate(&handle, bytes, &prop, 0));
     return handle;
