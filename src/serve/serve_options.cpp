@@ -787,6 +787,9 @@ std::string serve_usage_text(const char* argv0) {
            "                                regex, choice, GBNF) and strict tool arguments;\n"
            "                                reserves the grammar masks and adds a grammar\n"
            "                                stage to every DFlash round\n"
+           "  --strict-tools                a tool without strict in its definition is strict,\n"
+           "                                for clients that never send it; needs\n"
+           "                                --structured-output\n"
            "  --banned-script NAME          a Unicode script (Han, Hiragana, Katakana,\n"
            "                                Hangul, CJK, ...) whose letters the reply to a\n"
            "                                request without banned_scripts never contains;\n"
@@ -2095,6 +2098,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (product::switch_option(arg, "unconstrained-response-format", [&](bool on) { options.unconstrained_response_format = on; })) {
             continue;
         }
+        if (product::switch_option(arg, "strict-tools", [&](bool on) { options.strict_tools = on; })) {
+            continue;
+        }
         if (product::switch_option(arg, "structured-output-instruction", [&](bool on) { options.structured_output_instruction = on; })) {
             continue;
         }
@@ -2415,6 +2421,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (!options.structured_output) {
             throw std::invalid_argument("--banned-script requires --structured-output");
         }
+    }
+    if (options.strict_tools && !options.structured_output) {
+        throw product::OptionConflict({"strict-tools", "structured-output"},
+                                      "--strict-tools requires --structured-output");
     }
     if (options.unconstrained_response_format && options.structured_output) {
         throw product::OptionConflict(

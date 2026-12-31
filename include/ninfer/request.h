@@ -464,6 +464,10 @@ struct PromptOptions {
     // OpenAI-shaped function definitions in declaration order. `function.strict` configures the
     // output contract and is not rendered into the prompt.
     std::vector<std::string> tool_jsons;
+    // A definition without `function.strict` is strict too, where its schema has a grammar and the
+    // model's call markup can hold one. An open value of its schema (an object without properties,
+    // an array without items) stays open.
+    bool strict_tools = false;
     // Function the caller selected. Its call opener is appended to the generation prompt, so the
     // answer can only continue inside that call. Requires a new assistant turn with thinking off.
     std::string forced_tool_name;

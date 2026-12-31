@@ -217,6 +217,7 @@
   "stable-prefill": ["Независимая обработка блоков", "Independent prefill chunks", "Unabhängige Eingabeblöcke", "Bloques de entrada independientes", "Blocs d’entrée indépendants", "Blocos de entrada independentes", "独立处理预填充块", "入力ブロックを個別に処理"],
   "stage-layers": ["Слоёв на этап конвейера", "Layers per pipeline stage", "Schichten pro Stufe", "Capas por etapa", "Couches par étape", "Camadas por etapa", "每个流水线阶段的层数", "パイプライン段ごとの層数"],
   "stats-port": ["Порт метрик", "Metrics port", "Port für Metriken", "Puerto de métricas", "Port des métriques", "Porta de métricas", "指标端口", "メトリクスのポート"],
+  "strict-tools": ["Строгие инструменты по умолчанию", "Strict tools by default", "Werkzeuge standardmäßig strikt", "Herramientas estrictas por defecto", "Outils stricts par défaut", "Ferramentas estritas por padrão", "默认严格校验工具参数", "ツールを既定で厳密に扱う"],
   "structured-output": ["Структурированный ответ", "Structured output", "Strukturierte Ausgabe", "Salida estructurada", "Sortie structurée", "Saída estruturada", "结构化输出", "構造化出力"],
   "structured-output-instruction": ["Инструкция о формате ответа", "Output format instruction", "Anweisung zum Ausgabeformat", "Instrucción de formato de salida", "Consigne de format de sortie", "Instrução de formato de saída", "输出格式指令", "出力形式の指示"],
   "suspend-snapshot": ["Хранение состояния во сне", "Suspended state storage", "Speicherort im Ruhezustand", "Estado en suspensión", "Stockage de l’état en veille", "Estado durante a suspensão", "休眠状态存储位置", "休止時の状態の保存先"],
