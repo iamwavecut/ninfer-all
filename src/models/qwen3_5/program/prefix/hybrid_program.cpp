@@ -1487,12 +1487,11 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
         lane_state.session_prompt_tokens = n;
         lane_state.publication_order = quote.publication_order;
         lane_state.save_retry = save_retry;
-        // Its blocks, and a state with its tail for each tap and the endpoint.
-        lane_state.host_slabs =
-            publish ? (n - full * kBlock) / kBlock +
-                          (static_cast<std::uint32_t>(taps.size()) + (save_retry ? 2U : 1U)) *
-                              (index.config().image_slabs + 1U)
-                    : 0U;
+        // A state with its tail for each tap and the endpoint.
+        lane_state.snapshot_slabs =
+            (static_cast<std::uint32_t>(taps.size()) + (save_retry ? 2U : 1U)) *
+            (index.config().image_slabs + 1U);
+        lane_state.prompt_blocks = n / kBlock;
         lane_state.taps.swap(taps);
         lane_state.exclusions.swap(exclusions);
         lane_state.prompt_extras.swap(transaction.extras);
@@ -1535,12 +1534,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
             }
         }
         hybrid_trim_owners();
-        // The Host tier grows while the prompt computes, before its copies need the memory.
-        std::uint64_t slabs = 0;
-        for (const HybridLaneState& state : hybrid_lanes_) {
-            if (state.active) { slabs += state.host_slabs; }
-        }
-        hybrid_->prepare_host_slabs(slabs);
+        hybrid_prepare_host();
         invalidate_lane(lane);
         advance_resource_revision();
         return StartResult{
@@ -1558,6 +1552,16 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
 }
 
 // ---- publication -------------------------------------------------------------------------------
+
+void ProgramImpl::hybrid_prepare_host() {
+    std::uint64_t slabs = 0;
+    for (const HybridLaneState& lane : hybrid_lanes_) {
+        if (!lane.active || !lane.publish) { continue; }
+        const auto blocks = std::max<std::uint64_t>(lane.prompt_blocks, lane.path.size());
+        slabs += blocks - lane.resume_frontier / kBlock + lane.snapshot_slabs;
+    }
+    hybrid_->prepare_host_slabs(slabs);
+}
 
 void ProgramImpl::hybrid_publish_blocks(SequenceState& sequence) {
     if (!hybrid_ || sequence.lane >= max_concurrency) { return; }
@@ -1593,6 +1597,7 @@ void ProgramImpl::hybrid_publish_blocks(SequenceState& sequence) {
         }
         lane.path_hash = hash;
     }
+    if (full > lane.prompt_blocks) { hybrid_prepare_host(); }
     if (!lane.pending.empty()) { hybrid_publish_pending(sequence, false); }
 }
 
