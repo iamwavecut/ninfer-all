@@ -1330,6 +1330,13 @@ int main() {
                           !defaults.context_cache.disk_kv_restore &&
                           !defaults.context_cache.disk_kv_directstorage,
                       "the disk tier must be off by default");
+    const auto growing = parse({"ninfer-serve", "model.ninfer", "--context-cache-policy", "rolling"});
+    const auto original_growing = parse({"ninfer-serve", "model.ninfer", "--use-original-prefix-caching",
+                                         "--context-cache-policy", "rolling"});
+    failures += check(growing.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
+                          original_growing.context_cache.mode == ninfer::ContextCacheMode::Legacy &&
+                          original_growing.context_cache.rolling_retention,
+                      "rolling retention must keep the selected cache");
     failures += check(!defaults.context_cache.rolling_retention &&
                           parse({"ninfer-serve", "model.ninfer", "--context-cache-policy",
                                  "rolling"})
@@ -1507,7 +1514,6 @@ int main() {
                                                {"--no-endpoint-anchors"},
                                                {"--progress-anchor-tokens", "4096"},
                                                {"--auto-prefix-grid"},
-                                               {"--context-cache-policy", "rolling"},
                                                {"--release-diverged-checkpoints"},
                                                {"--thorough-admission-search"},
                                                {"--recency-eviction"},

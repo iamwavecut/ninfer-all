@@ -1411,6 +1411,10 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
         if (graft) { counters.reused_tokens += reuse; }
         if (cached) {
             index.note_hit(quote.snapshot);
+            if (context_cache.rolling_retention && publish && !disposable &&
+                !quote.branches) {
+                lane_state.lineage_heat = index.rolling_heat(quote.snapshot, lane_state.session_key);
+            }
             ++counters.snapshot_hits;
             counters.reused_tokens += reuse;
             index.unpin_snapshot(quote.snapshot);
@@ -1563,7 +1567,7 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
             : tap.boundary ? pc::SnapshotKind::Boundary
                            : pc::SnapshotKind::Tap,
             lane.lineage_heat, tap.final_hidden);
-        if (published.created) { lane.lineage_heat = {}; }
+        if (published.created && !context_cache.rolling_retention) { lane.lineage_heat = {}; }
         if (!published.created) {
             // A peer owns the exact same tap. It may serve both sessions,
             // but this lane did not create it or acquire its storage.
@@ -1589,7 +1593,7 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
         }
         if (lane.lineage_heat.weight) {
             index.inherit_heat(published.snapshot, lane.lineage_heat);
-            lane.lineage_heat = {};
+            if (!context_cache.rolling_retention) { lane.lineage_heat = {}; }
         }
         (void)hybrid_->start_snapshot_host_write(published.snapshot, lane.superseded_tap,
                                                  compute_streams, device.transfer_stream);
@@ -1909,7 +1913,9 @@ void ProgramImpl::hybrid_supersede_resume(HybridLaneState& lane, std::uint32_t f
     const auto carried = index.supersede(lane.resume_snapshot, cause, lane.session_key,
                                          lane.publication_order);
     if (!index.snapshot(lane.resume_snapshot).superseded) { return; }
-    if (carried.weight) { lane.lineage_heat = carried; }
+    if (carried.weight && (!context_cache.rolling_retention || !lane.lineage_heat.weight)) {
+        lane.lineage_heat = carried;
+    }
     lane.resume_snapshot = {};
 }
 
@@ -1920,7 +1926,9 @@ void ProgramImpl::hybrid_supersede_tap(HybridLaneState& lane, std::uint32_t fron
         return;
     }
     const auto carried = index.supersede(lane.tap_snapshot, pc::Supersession::NextTap);
-    if (carried.weight) { lane.lineage_heat = carried; }
+    if (carried.weight && (!context_cache.rolling_retention || !lane.lineage_heat.weight)) {
+        lane.lineage_heat = carried;
+    }
     if (index.snapshot(lane.tap_snapshot).superseded) { lane.superseded_tap = lane.tap_snapshot; }
     lane.tap_snapshot = {};
 }

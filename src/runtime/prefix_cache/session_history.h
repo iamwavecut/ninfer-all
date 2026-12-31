@@ -87,6 +87,18 @@ public:
         }
     }
 
+    // A named checkpoint gives demand to its own conversation only.
+    // Once its last owner leaves, only anonymous content reuse remains.
+    [[nodiscard]] bool may_inherit(const SessionTarget& target, std::string_view key,
+                                   std::size_t slots) const noexcept {
+        if (!target) { return true; }
+        if (!live(target, slots)) { return false; }
+        const auto window = std::clamp<std::size_t>(slots, 8, kCapacity);
+        return std::any_of(entries_.begin(), entries_.end(), [&](const Entry& entry) {
+            return entry.target == target && turn_ - entry.turn < window && entry.key == key;
+        });
+    }
+
     // At most one extra vote, even when many sessions reached the same bytes.
     // Time advances on admissions, including when a full cache refuses every
     // new snapshot. Looking up content, copying it or probing victims earns none.

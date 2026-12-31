@@ -381,6 +381,19 @@ ReuseHeat PrefixCacheIndex::supersede(SnapshotRef snapshot, Supersession cause,
     return carried;
 }
 
+ReuseHeat PrefixCacheIndex::rolling_heat(SnapshotRef snapshot, std::string_view key) const {
+    (void)require(snapshot);
+    ReuseHeat best;
+    for (auto i = snapshot.index; i != kNoId; i = snapshots_[i].ancestor) {
+        const auto& candidate = snapshots_[i];
+        if (candidate.heat.at(clock_, hit_window_) > best.at(clock_, hit_window_) &&
+            sessions_.may_inherit(candidate.session, key, config_.device_snapshot_slots)) {
+            best = candidate.heat;
+        }
+    }
+    return best;
+}
+
 void PrefixCacheIndex::inherit_heat(SnapshotRef successor, ReuseHeat carried) {
     auto& entry = require(successor);
     // Two predecessor paths can describe the same restore. Keep the larger

@@ -2251,7 +2251,7 @@ struct Qwen4ExpCore::Impl {
     // that already resumed a shorter prefix must still be able to continue from it.
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                         const std::vector<MediaMark>& media, const ContextImageIdentity& identity,
-                        std::uint32_t grant) {
+                        std::uint32_t grant, std::string_view session_key = {}) {
         auto& executor = *instance.executor;
         if (executor.shared_context()) {
             auto at = store.index(tokens, media, identity);
@@ -2272,7 +2272,7 @@ struct Qwen4ExpCore::Impl {
                 std::size_t page_bytes, std::size_t first) {
                 copied = executor.load_image(s, header, pages, page_bytes, first);
             },
-            identity);
+            identity, session_key);
         if (!bytes) { return false; }
         std::lock_guard lock(stats_mutex);
         stats.state_h2d_count += 1;
@@ -2473,6 +2473,7 @@ struct Qwen4ExpCore::Impl {
         // snapshot at the end of its last prompt when the prompt continues that, else from the
         // longest prefix the store keeps; what the sequence held goes to the store first.
         std::uint32_t reused = 0;
+        bool from_image = false;
         r.departs = reuse_prefixes && r.reusable && !r.branches ? furthest_departure(r) : 0;
         if (reuse_prefixes && r.reusable) {
             // A drafting request resumes only from a state its MTP block followed: a read's
@@ -2499,7 +2500,7 @@ struct Qwen4ExpCore::Impl {
                 retire(s);
                 bool restored = false;
                 try {
-                    restored = restore_stored(s, tokens, media, r.lora_key, context_grant(r));
+                    restored = restore_stored(s, tokens, media, r.lora_key, context_grant(r), r.session_key);
                 } catch (const RequestError&) {
                     forget(slot);
                 } // the prompt computes from its start
@@ -2507,6 +2508,7 @@ struct Qwen4ExpCore::Impl {
                     forget(slot);
                     slot.fed     = tokens;
                     slot.media   = media;
+                    from_image   = true;
                     reused       = from_store;
                     r.reuse_path = path;
                 }
@@ -2553,8 +2555,13 @@ struct Qwen4ExpCore::Impl {
         executor.set_lora(s, r.lora_scales, r.lora_key);
         slot.request     = request;
         slot.hold_tokens = 0;
+        if (reuse_prefixes && r.reusable) {
+            store.admitted();
+            if (store.enabled() && reused && !from_image && !r.disposable && !r.branches) {
+                store.continued(lineages[s], reused, slot.session, r.session_key, slots.size());
+            }
+        }
         slot.session.reset();
-        if (reuse_prefixes && r.reusable) { store.admitted(); }
         slot.last_used = ++use_clock;
         slot.disposable  = stable_chunk || r.disposable;
         r.reused = r.prefilled = reused;
@@ -3121,7 +3128,7 @@ struct Qwen4ExpCore::Impl {
                 const std::vector<TokenId> tokens  = store.images()[image].tokens;
                 const std::vector<MediaMark> media = store.images()[image].media;
                 const PrefixReusePath path         = store.images()[image].path;
-                if (restore_stored(r.slot, tokens, media, r.lora_key, context_grant(r))) {
+                if (restore_stored(r.slot, tokens, media, r.lora_key, context_grant(r), r.session_key)) {
                     refill(r);
                     forget(slot);
                     slot.fed     = tokens;

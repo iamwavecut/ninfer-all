@@ -474,10 +474,10 @@ EngineOptions normalize_engine_options(EngineOptions options) {
                 "the hybrid prefix cache does not accept Legacy capacity options (Device state "
                 "slots, private/shared catalogs, long anchors)");
         }
-        if (cache.rolling_retention || cache.release_diverged_checkpoints ||
+        if (cache.release_diverged_checkpoints ||
             cache.thorough_admission_search || cache.recency_eviction || cache.value_aware_demote) {
             throw std::invalid_argument(
-                "the hybrid prefix cache does not accept Legacy cache policies (rolling retention, "
+                "the hybrid prefix cache does not accept Legacy cache policies ("
                 "diverged-checkpoint release, thorough admission search, recency eviction, "
                 "value-aware demotion)");
         }

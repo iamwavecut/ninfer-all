@@ -240,6 +240,12 @@ F(s)  = 1 + hits(s) + live(s)                   // live is zero or one, see §8.
   stuck resume point, 24 subagent turns prefilled from the root beside a cached 19.8K-token
   shared prefix).
 - `C` uses the same calibrated model as §6.2, so eviction and admission agree about value.
+- **Rolling retention.** With `--context-cache-policy rolling`, a restore gives
+  subsequent checkpoints the highest decayed hit count on the exact path to the
+  restored snapshot. The index checks ownership for named snapshots. It counts
+  overlapping demand once, with its original timestamp. A later tap can inherit
+  demand even when the branch point stays in the index. The default transfers
+  demand only when a snapshot gives way to its successor.
 - **Hits.** The logical clock advances by one per inserted KV block and by `image_slabs` per
   published snapshot. The window is a third of the usable node capacity, at least one unit.
   A restore adds one to the previous weight after exponential decay. Each half window halves

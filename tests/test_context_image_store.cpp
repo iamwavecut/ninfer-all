@@ -288,6 +288,39 @@ void check_branch_history() {
     check(!recall(tokens, media, 0, 1), "reset the history with the image cache");
 }
 
+void check_rolling_demand() {
+    for (const bool rolling : {false, true}) {
+        for (const bool rewind : {false, true}) {
+            Store store;
+            ContextImageStoreOptions options;
+            options.host_budget = 4 * kPage;
+            options.rolling_retention = rolling;
+            store.configure(options, "rolling", image_bytes, {});
+            Store::Lineage lineage;
+            const auto base = prompt(100);
+            check(store.put(base, {}, PrefixReusePath::PrivateEndpoint, 100, lineage, save(100, 1))
+                      .has_value(), "a single checkpoint fits");
+            check(store.load(base, {}, lineage, [](auto&, auto, auto, std::size_t) {}).has_value(),
+                  "the first turn resumes the stored state");
+            auto longer = prompt(200);
+            if (rewind) {
+                store.trim(lineage, 99);
+                longer[99] += 1;
+            }
+            const auto kept = store.put(longer, {}, PrefixReusePath::PrivateEndpoint, 200,
+                                        lineage, save(200, 2));
+            const bool advance = rolling && !rewind;
+            check(kept.has_value() == advance && store.index(base, {}).has_value() != advance,
+                  "only an exact rolling extension can replace the last hot checkpoint");
+            if (advance) {
+                check(!store.put(prompt(300, 3), {}, PrefixReusePath::PrivateEndpoint, 300,
+                                 own(), save(300, 3)), "the successor keeps the inherited hit");
+                check(loads(store, longer, 200, 2), "the longer state is intact under pressure");
+            }
+        }
+    }
+}
+
 void check_session_pressure() {
     struct Slot {
         std::uint64_t last_used;
@@ -1933,6 +1966,7 @@ int main() {
         check_image_cost();
         check_departures();
         check_branch_history();
+        check_rolling_demand();
         check_session_pressure();
         check_host_budget();
         check_retention(root);

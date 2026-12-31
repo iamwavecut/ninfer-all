@@ -208,6 +208,7 @@ struct PositionOnlyImageHeader {
 enum class ImageAdmission { BestEffort, Required };
 
 struct ContextImageStoreOptions {
+    bool rolling_retention = false;
     // Host pages the images may hold, rounded down to whole pages; zero disables the store.
     std::uint64_t host_budget = 0;
     // Of those, the pages pin_reserve() pins at startup, and that pin_behind()'s thread pins back
@@ -270,6 +271,7 @@ context_image_store_options(const ContextCacheOptions& cache, std::uint64_t host
                             const DeviceContext& device, const DiagnosticObserver& diagnostics,
                             std::function<std::uint64_t(std::uint32_t)> stable_bytes) {
     ContextImageStoreOptions out;
+    out.rolling_retention = cache.rolling_retention;
     out.host_budget  = host_budget;
     out.host_reserve = host_reserve;
     out.stable_bytes = std::move(stable_bytes);
@@ -402,6 +404,9 @@ public:
     struct Lineage {
         std::vector<std::weak_ptr<std::byte>> pages;
         Votes votes;
+        prefix_cache::ReuseHeat rolling;
+        std::uint32_t rolling_from = 0;
+        std::uint64_t rolling_window = 1;
     };
 
     // The codec's identity of an image's state (ContextImageIdentity), or none.
@@ -478,6 +483,7 @@ public:
     void configure(const ContextImageStoreOptions& options, std::string profile,
                    std::function<std::uint64_t(std::uint32_t)> image_bytes,
                    std::function<void()> sync) {
+        rolling_ = options.rolling_retention;
         host_budget_  = options.host_budget / kPageBytes * kPageBytes;
         host_reserve_ = std::min(options.host_reserve / kPageBytes * kPageBytes, host_budget_);
         pinnable_     = options.pinnable;
@@ -928,11 +934,30 @@ public:
     // Leaves a sequence the pages its state still holds after it moved back to `position` and
     // wrote on from there.
     void trim(Lineage& lineage, std::uint32_t position) const {
+        if (position < lineage.rolling_from) { lineage.rolling = {}; }
         lineage.pages.resize(std::min(lineage.pages.size(), stable_pages(position)));
         std::erase_if(lineage.votes, [position](const auto& vote) {
             const auto at = vote->anchor.lock();
             return !at || at->position > position;
         });
+    }
+
+    // A hit in a live sequence does not pass through load(). Only the
+    // matched prefix can give demand to a strict extension. A rewind past
+    // the previous hit discards it, even when the new branch grows longer.
+    void continued(Lineage& lineage, std::uint32_t position,
+                   const prefix_cache::SessionTarget& source, std::string_view key, std::size_t slots) {
+        if (!rolling_ || !position) { return; }
+        if (!sessions_.may_inherit(source, key, slots)) {
+            lineage.rolling = {};
+            return;
+        }
+        ++demand_;
+        const auto weight = position < lineage.rolling_from ? 0.0 :
+                            lineage.rolling.at(demand_, lineage.rolling_window);
+        lineage.rolling = {weight + 1.0, demand_};
+        lineage.rolling_from = position;
+        lineage.rolling_window = turnover_bytes(image_bytes_(position));
     }
 
     // Keeps an image of the state at `position` of the sequence of `lineage`, unless the store
@@ -967,8 +992,14 @@ public:
         const std::uint64_t shared_bytes = std::uint64_t(first) * kPageBytes;
         const std::uint64_t own_bytes    = page_rounded(bytes) - shared_bytes;
         ++demand_;
-        if (!make_room(own_bytes, admission)) { return std::nullopt; }
+        // Rebase the fraction on the successor's image size without
+        // renewing it. The parent can be the very image make_room evicts.
+        const auto inherited = rolling_ && position > lineage.rolling_from
+            ? lineage.rolling.at(demand_, lineage.rolling_window) : 0.0;
+        const auto credit = prefix_cache::ReuseHeat{inherited, demand_};
+        if (!make_room(own_bytes, admission, credit.hits(demand_, turnover_bytes(bytes)))) { return std::nullopt; }
         Image image;
+        image.reuse = credit;
         image.session = session;
         image.tokens = std::move(tokens);
         image.media  = std::move(media);
@@ -1017,7 +1048,8 @@ public:
     template <class Load>
     std::optional<std::uint64_t> load(std::span<const TokenId> tokens,
                                       std::span<const ContextMediaMark> media, Lineage& lineage,
-                                      Load&& load, const ContextImageIdentity& identity = {}) {
+                                      Load&& load, const ContextImageIdentity& identity = {},
+                                      std::string_view session_key = {}) {
         auto at = index(tokens, media, identity);
         if (!at) { return std::nullopt; }
         if (images_[*at].pages.empty()) {
@@ -1062,6 +1094,11 @@ public:
         }
         lineage.votes.push_back(branch(image.anchor));
         image.reuse.restored(demand_, turnover(image));
+        if (rolling_ && sessions_.may_inherit(image.session, session_key, turnover(image))) {
+            lineage.rolling = image.reuse;
+            lineage.rolling_from = image.header.position;
+            lineage.rolling_window = turnover(image);
+        }
         image.last_used = ++clock_;
         return image.bytes - first * kPageBytes;
     }
@@ -1615,7 +1652,11 @@ private:
     // Age by cache demand, not by idle time. An unrelated miss puts pressure on
     // every old branch once, not once per candidate examined during the lookup.
     [[nodiscard]] std::uint64_t turnover(const Image& image) const {
-        return std::max<std::uint64_t>(8, host_budget_ / page_rounded(image.bytes));
+        return turnover_bytes(image.bytes);
+    }
+
+    [[nodiscard]] std::uint64_t turnover_bytes(std::uint64_t bytes) const {
+        return std::max<std::uint64_t>(8, host_budget_ / std::max<std::uint64_t>(kPageBytes, page_rounded(bytes)));
     }
 
     [[nodiscard]] std::uint32_t heat(const Image& image) const {
@@ -1669,28 +1710,29 @@ private:
 
     // Makes room for `bytes` more in host memory; false when the images that may go do not free
     // enough.
-    bool make_room(std::uint64_t bytes, ImageAdmission admission = ImageAdmission::Required) {
+    bool make_room(std::uint64_t bytes, ImageAdmission admission = ImageAdmission::Required,
+                   std::uint32_t credit = 0) {
         collect_lent();
-        const auto order = victims(bytes, admission);
+        const auto order = victims(bytes, admission, credit);
         if (!order) { return false; }
         evict(*order);
         return true;
     }
 
     // The images that leave host memory for `bytes` more, the coldest first: none while they fit,
-    // and nothing when no images make enough room. Before a speculative save is admitted, cold
-    // victims alone have to suffice. A page counts only when the last owner would release it,
+    // and nothing when no images make enough room. A speculative save can replace cold images
+    // or match their hits under rolling retention. A page counts only at its last owner,
     // including pages held by the incoming branch. A restore already has a reader and may displace
     // a hot image when necessary.
-    [[nodiscard]] std::optional<std::vector<std::size_t>> victims(std::uint64_t bytes,
-                                                                  ImageAdmission admission) const {
+    [[nodiscard]] std::optional<std::vector<std::size_t>>
+    victims(std::uint64_t bytes, ImageAdmission admission, std::uint32_t credit = 0) const {
         if (bytes > host_budget_) { return std::nullopt; }
         std::vector<std::size_t> order;
         if (host_used_ + bytes <= host_budget_) { return order; }
         for (std::size_t i = 0; i < images_.size(); ++i) {
             const auto& image = images_[i];
             if (image.pages.empty() || image.anchor.use_count() > 1) { continue; }
-            if (admission == ImageAdmission::BestEffort && (forks(image) || heat(image))) {
+            if (admission == ImageAdmission::BestEffort && (forks(image) || heat(image) > credit)) {
                 continue;
             }
             order.push_back(i);
@@ -2203,6 +2245,7 @@ private:
     prefix_cache::BranchHistory branches_;
     prefix_cache::ImageCost cost_;
     std::uint64_t clock_       = 0;
+    bool rolling_ = false;
     prefix_cache::SessionHistory sessions_;
     std::uint64_t demand_      = 0;
     std::string profile_;
