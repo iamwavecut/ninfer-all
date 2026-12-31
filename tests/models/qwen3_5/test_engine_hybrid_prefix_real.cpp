@@ -690,6 +690,7 @@ int exercise_turns(const char* artifact, std::size_t host_bytes) {
         hybrid_options(artifact, ninfer::SpeculativeBackend::None, 8192, host_bytes, 0);
     options.context_cache.hybrid.device_snapshot_slots.reset();
     ninfer::Engine engine(std::move(options));
+    const std::uint64_t pinned_at_start = engine.runtime_stats().host_cache_pinned_bytes;
 
     std::string system = "You are a careful assistant for a small engineering team.";
     for (int sentence = 0; sentence < 60; ++sentence) {
@@ -738,6 +739,15 @@ int exercise_turns(const char* artifact, std::size_t host_bytes) {
     if (stats.hybrid_taps_created == 0 || stats.hybrid_snapshot_hits < 2) {
         std::cerr << "turns: taps=" << stats.hybrid_taps_created
                   << " hits=" << stats.hybrid_snapshot_hits << '\n';
+        ++failures;
+    }
+    // The Host tier has memory for all it holds, and grows from its start's part of the budget.
+    if (stats.host_cache_pinned_bytes <
+            std::max<std::uint64_t>(pinned_at_start, stats.host_kv_occupied_bytes) ||
+        stats.host_cache_pinned_bytes > host_bytes) {
+        std::cerr << "turns: pinned " << pinned_at_start << " bytes at the start and "
+                  << stats.host_cache_pinned_bytes << " for " << stats.host_kv_occupied_bytes
+                  << " of " << host_bytes << '\n';
         ++failures;
     }
     return failures;

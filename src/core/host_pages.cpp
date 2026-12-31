@@ -307,6 +307,8 @@ std::unique_ptr<HostPages> HostPages::allocate_pinned(std::size_t bytes) {
     return pages;
 }
 
+bool HostPages::pins_beside_work() { return vmm::HostBlock::available(); }
+
 void HostPages::pin(bool device_mapped) {
     if (!ranges_.empty()) { return; }
     touch_pages(data_, 0, bytes_, Contents::Preserve);

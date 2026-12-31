@@ -840,15 +840,26 @@ bool PrefixCacheIndex::allocate_slabs(std::uint32_t count, std::vector<std::uint
     return false;
 }
 
+bool PrefixCacheIndex::back_slabs(std::uint32_t count) {
+    // The lowest free slabs go first, so those in use and the next `count` lie below this bound.
+    const std::uint32_t end    = used_host_slabs() + count;
+    const std::uint32_t backed = backend_->back_host_slabs(end);
+    if (backed >= end) { return true; }
+    limit_host_slabs(backed);
+    return false;
+}
+
 void PrefixCacheIndex::limit_host_slabs(std::uint32_t backed) {
-    const std::uint32_t kv = used_host_slabs() - host_images_ * config_.image_slabs;
     std::erase_if(free_slabs_, [backed](std::uint32_t slab) { return slab >= backed; });
     std::make_heap(free_slabs_.begin(), free_slabs_.end(), std::greater<>{});
-    config_.host_slabs = backed;
     if (config_.host_image_limit) {
-        config_.host_image_limit =
-            std::min(*config_.host_image_limit, (backed - kv) / config_.image_slabs);
+        // Blocks past their smaller share go when the next copy needs the room.
+        const std::uint64_t share =
+            std::uint64_t{*config_.host_image_limit} * backed / config_.host_slabs;
+        config_.host_image_limit = std::max(host_images_, static_cast<std::uint32_t>(share));
+        host_shrunk_             = true;
     }
+    config_.host_slabs = backed;
 }
 
 void PrefixCacheIndex::release_host_image(Snapshot& snapshot) {
@@ -939,10 +950,15 @@ void PrefixCacheIndex::restore_metadata(SnapshotRef ref, std::uint32_t hits, boo
 bool PrefixCacheIndex::reserve_import(std::uint32_t blocks, std::uint32_t snapshots,
                                       std::uint32_t tails) {
     const auto slabs = std::uint64_t{snapshots} * config_.image_slabs + blocks + tails;
-    return slabs <= config_.host_slabs &&
-           make_host_room(static_cast<std::uint32_t>(slabs), snapshots, kNoId, kNoId,
-                          std::numeric_limits<double>::infinity()) &&
-           free_nodes_.size() >= blocks && free_snapshots_.size() >= snapshots;
+    // The import takes these slabs one entry after another, so all of them have memory first.
+    do {
+        if (slabs > config_.host_slabs ||
+            !make_host_room(static_cast<std::uint32_t>(slabs), snapshots, kNoId, kNoId,
+                            std::numeric_limits<double>::infinity())) {
+            return false;
+        }
+    } while (!back_slabs(static_cast<std::uint32_t>(slabs)));
+    return free_nodes_.size() >= blocks && free_snapshots_.size() >= snapshots;
 }
 
 std::vector<SnapshotRef> PrefixCacheIndex::live_snapshots() const {
@@ -1868,13 +1884,7 @@ void PrefixCacheIndex::collect_persistable(std::vector<NodeRef>& nodes,
 bool PrefixCacheIndex::take_free_slabs(std::uint32_t count, std::vector<std::uint32_t>& out,
                                         std::uint32_t images) {
     out.clear();
-    if (!host_fits(count, images)) { return false; }
-    // The lowest free slabs go first, so those in use and these all lie below this bound.
-    const std::uint32_t end = used_host_slabs() + count;
-    if (const std::uint32_t backed = backend_->back_host_slabs(end); backed < end) {
-        limit_host_slabs(backed);
-        return false;
-    }
+    if (!host_fits(count, images) || !back_slabs(count)) { return false; }
     out.reserve(count);
     host_images_ += images;
     for (std::uint32_t taken = 0; taken < count; ++taken) {
@@ -2274,7 +2284,9 @@ void PrefixCacheIndex::check_invariants() const {
             invariant("pinned snapshot has an unpinned anchor path");
         }
     }
-    if (images != host_images_ || !host_fits(0, 0)) { invariant("Host capacity mismatch"); }
+    if (images != host_images_ || (!host_fits(0, 0) && !host_shrunk_)) {
+        invariant("Host capacity mismatch");
+    }
     for (const auto id : staged_) {
         if (id != kNoId) { ++slab_uses[id]; }
     }

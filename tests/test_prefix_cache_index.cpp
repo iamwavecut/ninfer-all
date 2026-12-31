@@ -2972,6 +2972,56 @@ void test_host_growth() {
         for (std::uint32_t seed = 4; seed < 12; ++seed) { (void)fill(seed); }
         require(index.used_host_slabs() <= 12, "the smaller tier keeps its size");
     }
+    // Blocks fill what the host has memory for: states still get their share of it.
+    {
+        auto config             = small_config(64, 4);
+        config.host_image_limit = 8;
+        RecordingBackend backend;
+        backend.backed = 16;
+        PrefixCacheIndex index(config, backend);
+        const auto path = insert_sequence(index, backend, make_tokens(64 * 20, 1));
+        for (const NodeRef node : path) {
+            index.pin_node(node);
+            if (index.begin_host_fill(node)) { index.complete_host_fill(node); }
+            index.unpin_node(node);
+        }
+        require(index.config().host_slabs == 16 && index.config().host_image_limit == 2U,
+                "separate capacities keep their shares of a smaller tier");
+        index.check_invariants();
+        index.release_path(path);
+        const auto next = insert_sequence(index, backend, make_tokens(64 * 2, 2));
+        const auto tap  = publish_tap(index, next.back());
+        index.pin_snapshot(tap);
+        require(index.begin_snapshot_host_fill(tap), "a state takes its share from the blocks");
+        index.complete_snapshot_host_fill(tap);
+        index.unpin_snapshot(tap);
+        require(index.stats().host_kv_slabs <= index.config().kv_limit(),
+                "the blocks keep to theirs");
+        index.check_invariants();
+    }
+    // An import has memory for all of its entries before it takes the first one.
+    {
+        RecordingBackend backend;
+        backend.backed = 12;
+        PrefixCacheIndex index(small_config(64, 4), backend);
+        require(!index.reserve_import(20, 1, 0) && index.config().host_slabs == 12,
+                "an import larger than the host's memory is refused whole");
+        require(index.reserve_import(8, 1, 0), "a smaller import fits");
+        const auto tokens = make_tokens(64 * 8, 2);
+        const auto hashes = block_lookup_hashes(tokens, {});
+        NodeRef parent;
+        for (std::size_t n = 0; n < hashes.size(); ++n) {
+            const auto block = index.restore_host_block(
+                parent, hashes[n],
+                std::span<const TokenId>(tokens).subspan(n * kBlockTokens, kBlockTokens), 0);
+            require(block.has_value(), "a reserved block has memory");
+            parent = block->node;
+        }
+        require(index.restore_host_snapshot(parent, 64 * 8, {}, SnapshotKind::Endpoint, 0, false,
+                                            false).has_value(),
+                "a reserved state has memory");
+        index.check_invariants();
+    }
 }
 
 // A Host tier smaller than a saved one restores whole snapshots with their paths, most valuable

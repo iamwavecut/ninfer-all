@@ -19,7 +19,7 @@
 #include "core/device_wait.h"
 #include "core/file_read_error.h"
 #include "core/host_copy.h"
-#include "core/mapped_host_copy.h"
+#include "core/host_pages.h"
 #include "core/pinned_memory.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
@@ -354,8 +354,6 @@ struct SequenceCore<Instance>::Impl {
     // The cache of encoded images, where the core encodes them (kCarriesImages).
     const models::qwen3_5::VisionEmbeddings encoded_media;
     const bool reuse_prefixes;
-    // Whether the image pages past the start's reserve are pinned while requests run or none does.
-    const bool pin_images_ahead = !serialized_copy_queue();
     // The most drafts a round verifies per row, the drafter's or a context lookup's; 0 without
     // speculation.
     const std::uint32_t drafts;
@@ -511,11 +509,12 @@ struct SequenceCore<Instance>::Impl {
             const std::uint64_t budget =
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
             auto* executor = i.executor.get();
-            // Where every device copy queues behind the others, the whole budget is pinned before
-            // the first request; elsewhere the pages the first images take, and more as images
-            // take those.
+            // Pinned before the first request: the pages the first images take, and more as images
+            // take those. Where pinning holds up other work (Windows, WSL2, old drivers), the
+            // whole budget.
+            const bool grows = HostPages::pins_beside_work();
             const std::uint64_t reserve =
-                pin_images_ahead
+                grows
                     ? Store::start_reserve(budget,
                                            executor->image_bytes(executor->options().max_context))
                     : budget;
@@ -536,7 +535,7 @@ struct SequenceCore<Instance>::Impl {
             store.set_transfer_rates(i.cache_rates);
             lineages.resize(slots.size());
             host_refused = store.pin_reserve();
-            if (pin_images_ahead) {
+            if (grows) {
                 store.pin_behind([this] { device.bind_to_current_thread(); });
             }
             cache_file     = cache.hybrid.persistent_file;
@@ -909,15 +908,7 @@ struct SequenceCore<Instance>::Impl {
                 // An admitted prompt shows as running while its first step computes, which
                 // can take as long as the whole prompt.
                 if (admit()) {
-                    if (pin_images_ahead && reuse_prefixes && slots.size() > 1) {
-                        store.grow_for(std::ranges::count_if(slots,
-                                                             [](const Slot& slot) {
-                                                                 return slot.request &&
-                                                                        slot.request->reusable;
-                                                             }),
-                                       instance.executor->image_bytes(
-                                           instance.executor->options().max_context));
-                    }
+                    if (reuse_prefixes) { store.prepare_images(slots); }
                     publish_stats();
                 }
                 worked = step();

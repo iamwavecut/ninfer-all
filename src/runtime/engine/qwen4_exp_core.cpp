@@ -1624,9 +1624,6 @@ struct Qwen4ExpCore::Impl {
         }
         sample_workspace                 = std::make_unique<WorkspaceArena>(workspace);
         const ContextCacheOptions& cache = options.context_cache;
-        // WDDM charges pinned host memory to each adapter. Leave unused image pages unpinned
-        // there so startup, warm-up and the first request can use that memory.
-        const bool pin_images_ahead = !serialized_copy_queue();
         if (reuse_prefixes) {
             // An automatic budget is sized here, once the experts are pinned.
             const ContextCacheOptions sized = resolve_auto_host_cache_now(
@@ -1636,12 +1633,15 @@ struct Qwen4ExpCore::Impl {
                 device);
             const std::uint64_t budget =
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
-            // Pinned now rather than while the request that displaces them waits. Without the
-            // memory, the store pins its pages as it needs them.
+            // Pinned now rather than while the request that displaces them waits, and more as
+            // images take those; the whole budget where pinning holds up other work (old
+            // drivers). WDDM charges pinned host memory to each adapter: unused image pages stay
+            // unpinned there, so startup, warm-up and the first request can use that memory.
+            const bool grows = HostPages::pins_beside_work();
             const std::uint64_t reserve =
-                pin_images_ahead
-                    ? Store::start_reserve(budget, i.executor->image_bytes(max_context))
-                    : 0;
+                grows ? Store::start_reserve(budget, i.executor->image_bytes(max_context))
+                : serialized_copy_queue() ? 0
+                                          : budget;
             const std::string profile = profile_name(options);
             auto* executor            = i.executor.get();
             store.configure(
@@ -1654,7 +1654,7 @@ struct Qwen4ExpCore::Impl {
             store.set_transfer_rates(i.cache_rates);
             lineages.resize(slots.size());
             host_refused = store.pin_reserve();
-            if (pin_images_ahead) {
+            if (grows) {
                 store.pin_behind([this] { device.bind_to_current_thread(); });
             }
             cache_file     = cache.hybrid.persistent_file;
@@ -1666,12 +1666,12 @@ struct Qwen4ExpCore::Impl {
         }
         i.executor->set_span_progress(
             [this](std::uint32_t done, std::uint32_t layers) { count_span(done, layers); });
-        worker = std::thread([this, pin_images_ahead, idle = IdleProfile::bound, profiles = ops::DeviceRouteScope::capture()] {
+        worker = std::thread([this, idle = IdleProfile::bound, profiles = ops::DeviceRouteScope::capture()] {
             IdleBinding binding(idle);
             ops::DeviceRouteScope routes(profiles);
             const DeviceWaitWatch watched(device, "Qwen4-family worker");
             device.bind_to_current_thread();
-            loop(pin_images_ahead);
+            loop();
         });
     }
 
@@ -1842,7 +1842,7 @@ struct Qwen4ExpCore::Impl {
         queue_cv.notify_all();
     }
 
-    void loop(bool pin_images_ahead) {
+    void loop() {
         for (;;) {
             {
                 std::unique_lock lock(queue_mutex);
@@ -1874,14 +1874,7 @@ struct Qwen4ExpCore::Impl {
                 // An admitted prompt shows as running while its first step computes, which
                 // can take as long as the whole prompt.
                 if (admit()) {
-                    if (pin_images_ahead && reuse_prefixes && slots.size() > 1) {
-                        store.grow_for(std::ranges::count_if(slots,
-                                                             [](const Slot& slot) {
-                                                                 return slot.request &&
-                                                                        slot.request->reusable;
-                                                             }),
-                                       instance.executor->image_bytes(max_context));
-                    }
+                    if (reuse_prefixes) { store.prepare_images(slots); }
                     publish_stats();
                 }
                 rest_idle();

@@ -919,13 +919,17 @@ public:
         return std::min<std::uint64_t>(budget / 4, 2 * page_rounded(image));
     }
 
-    // Raises the reserve to two such images for each of `sequences` running requests, each of
-    // which can displace a turn's end and a sequence's, within the same quarter.
-    void grow_for(std::size_t sequences, std::uint64_t image) {
-        if (sequences > 1) {
-            grow_reserve(
-                std::min<std::uint64_t>(host_budget_ / 4, 2 * sequences * page_rounded(image)));
+    // Has pages pinned, while they compute, for the images that the requests running in `slots` can
+    // store: one that ends where the turn closed and one where the sequence ends, which hold the
+    // same stable pages with --host-cache-sharing.
+    template <class Slots> void prepare_images(const Slots& slots) {
+        std::uint64_t bytes = 0;
+        for (const auto& slot : slots) {
+            if (!slot.request || !slot.request->reusable) { continue; }
+            const auto at = static_cast<std::uint32_t>(slot.request->prompt_tokens.size());
+            bytes += 2 * page_rounded(image_bytes_(at)) - stable_pages(at) * kPageBytes;
         }
+        prepare_pages(bytes);
     }
 
     // Pins pages back to the reserve as images take them, on a thread of the store's own (`bind`
@@ -940,12 +944,11 @@ public:
         refill_behind();
     }
 
-    // Raise the free-page target without making the engine wait for the extra pages.
-    void grow_reserve(std::uint64_t bytes) {
+    // Has the thread keep `bytes` of free pages where that is more than the reserve, without making
+    // the engine wait for them.
+    void prepare_pages(std::uint64_t bytes) {
         if (!behind_ || pinning_stopped_) { return; }
-        const auto target = std::min(bytes / kPageBytes * kPageBytes, host_budget_);
-        if (target <= host_reserve_) { return; }
-        host_reserve_ = target;
+        host_ahead_ = std::min(page_rounded(bytes), host_budget_);
         refill_behind();
     }
 
@@ -1529,7 +1532,8 @@ private:
         const std::size_t asked   = behind_->outstanding() / kPageBytes;
         const std::size_t free    = free_pages_.size() + asked;
         const std::size_t pinned  = static_cast<std::size_t>(host_pinned() / kPageBytes) + asked;
-        const auto reserve        = static_cast<std::size_t>(host_reserve_ / kPageBytes);
+        const auto reserve        = static_cast<std::size_t>(std::max(host_reserve_, host_ahead_) /
+                                                      kPageBytes);
         const auto budget         = static_cast<std::size_t>(host_budget_ / kPageBytes);
         if (free >= reserve || pinned >= budget) { return; }
         const std::size_t count   = std::min(reserve - free, budget - pinned);
@@ -1570,6 +1574,11 @@ private:
         const std::size_t more = count - pages.size();
         collect_lent();
         adopt_behind();
+        if (behind_ && free_pages_.size() < more) {
+            // The thread pins faster than the engine beside it: wait for what was asked of it.
+            adopt_behind(std::min<std::uint64_t>((more - free_pages_.size()) * kPageBytes,
+                                                 behind_->outstanding()));
+        }
         if (free_pages_.size() < more) { drain_behind(); }
         if (free_pages_.size() < more && !pin_within_room(more - free_pages_.size())) {
             return {};
@@ -2288,6 +2297,7 @@ private:
 
     std::optional<std::uint32_t> image_limit_;
     std::uint64_t host_budget_ = 0, host_reserve_ = 0, host_used_ = 0;
+    std::uint64_t host_ahead_ = 0; // prepare_pages(): free pages the running requests need
     std::uint64_t disk_budget_ = 0, disk_used_ = 0;
     bool disk_restore_      = false;
     bool disk_write_           = false; // set with a disk tier

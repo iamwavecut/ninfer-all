@@ -4,6 +4,9 @@
 // lies. Images here are byte patterns of a fake executor; the families' probes check real state.
 
 #include "core/host_copy.h"
+#include "core/host_page_feeder.h"
+#include "core/mapped_host_copy.h"
+#include "core/vmm.h"
 #include "cuda_availability.h"
 #include "ninfer/request.h"
 #include "runtime/engine/context_image_store.h"
@@ -635,6 +638,15 @@ void check_pinned_block() {
                   cudaMalloc(&memory[static_cast<std::size_t>(device)], kBytes) == cudaSuccess,
               "device memory for the pinned block's copies");
     }
+    // Drivers of CUDA 13 make the memory that holds no launch up; the caches grow in it.
+    int driver = 0;
+    check(cudaDriverGetVersion(&driver) == cudaSuccess, "the driver has a version");
+    const bool beside = ninfer::HostPages::pins_beside_work();
+    std::cout << "pinned blocks: " << (beside ? "the driver's" : "registered") << '\n';
+    check(beside == (ninfer::vmm::HostBlock::create(kBytes) != nullptr) &&
+              (beside || driver < 13000 || ninfer::serialized_copy_queue() ||
+               !ninfer::vmm::supported(0)),
+          "a current driver makes the pinned blocks");
     const auto block = ninfer::HostPages::allocate_pinned(2 * kBytes);
     const std::span<std::byte> bytes(block->data(), block->size());
     check(bytes.size() == 2 * kBytes &&
@@ -717,15 +729,15 @@ void check_pin_behind() {
     {
         Store store;
         configure(store, 10, {}, false);
-        store.grow_reserve(8 * kPage);
-        check(store.host_pinned() == 4 * kPage, "the reserve does not grow without a pin thread");
+        store.prepare_pages(8 * kPage);
+        check(store.host_pinned() == 4 * kPage, "no page is pinned ahead without a pin thread");
         store.pin_behind(bind);
-        store.grow_reserve(7 * kPage);
+        store.prepare_pages(7 * kPage);
         store.settle_pins();
-        check(store.host_pinned() == 7 * kPage, "a busier engine can request more free pages");
-        store.grow_reserve(12 * kPage);
+        check(store.host_pinned() == 7 * kPage, "a busier engine has more free pages");
+        store.prepare_pages(12 * kPage);
         store.settle_pins();
-        check(store.host_pinned() == 10 * kPage, "reserve growth stays within the host budget");
+        check(store.host_pinned() == 10 * kPage, "the pages asked for stay within the host budget");
     }
     {
         // The pinned pages follow the images' largest total: the budget's other pages stay the

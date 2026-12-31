@@ -68,12 +68,15 @@ public:
     // nobody has filled the pages yet.
     [[nodiscard]] static std::unique_ptr<HostPages> allocate_mapped(std::size_t bytes);
 
-    // A new pinned block for work that runs beside requests: the driver's own host memory
-    // (vmm::HostBlock), which holds no launch up. Where that is missing, pages whose first touch
-    // writes directly, registered after it: 64 MiB took 12 ms to touch on eight threads of an EPYC
-    // 7742 (39 ms where pin() reads each page before it writes it), and the registration held the
-    // launches for 8 ms more.
+    // A new pinned block: the driver's own host memory (vmm::HostBlock), or where that is missing
+    // pages whose first touch writes directly, registered after it. 64 MiB took 12 ms to touch on
+    // eight threads of an EPYC 7742 (39 ms where pin() reads each page before it writes it), and
+    // the registration held the launches of other threads for 8 ms more.
     [[nodiscard]] static std::unique_ptr<HostPages> allocate_pinned(std::size_t bytes);
+
+    // Whether allocate_pinned() holds no launch up, so that a cache can grow while requests run.
+    // Elsewhere a cache pins at startup. Asked with a device's context active.
+    [[nodiscard]] static bool pins_beside_work();
 
     // Faults in the pages nobody wrote yet, on several threads, keeping what writers put there,
     // then locks and registers them; transfers may treat the block as pinned from then on.

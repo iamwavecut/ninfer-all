@@ -3,7 +3,6 @@
 #include "core/device.h"
 #include "core/device_wait.h"
 #include "core/host_copy.h"
-#include "core/mapped_host_copy.h"
 #include "core/paged_kv_view.h"
 
 #include <algorithm>
@@ -92,7 +91,7 @@ HybridPrefixCache::HybridPrefixCache(const DeviceContext& device, const PrefixIn
         if (host.slab_bytes == 0 || config.image_slabs != host.image_slabs) {
             throw std::invalid_argument("hybrid Host tier configuration is inconsistent");
         }
-        const bool grows = !serialized_copy_queue();
+        const bool grows = HostPages::pins_beside_work();
         const auto slabs_of = [&](std::size_t bytes) {
             return static_cast<std::uint32_t>(std::max<std::size_t>(1U, bytes / host.slab_bytes));
         };
@@ -386,6 +385,12 @@ void HybridPrefixCache::prepare_host_slabs(std::uint64_t slabs) {
     adopt_host_chunks();
     ask_host_slabs(static_cast<std::uint32_t>(
         std::min<std::uint64_t>(index_->used_host_slabs() + slabs, config_.host_slabs)));
+}
+
+bool HybridPrefixCache::host_slabs_ready(std::uint32_t count) {
+    if (!feeder_) { return true; }
+    prepare_host_slabs(count);
+    return !feeder_ || index_->used_host_slabs() + count <= pinned_slabs_;
 }
 
 std::uint32_t HybridPrefixCache::back_host_slabs(std::uint32_t end) {

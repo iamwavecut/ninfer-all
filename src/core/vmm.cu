@@ -156,35 +156,12 @@ void release_granule(CUmemGenericAllocationHandle handle, int device) noexcept {
 
 namespace {
 
-CUmemAllocationProp host_allocation_properties() {
+CUmemAllocationProp host_properties(const CUmemLocation& location) {
     CUmemAllocationProp prop{};
-    prop.type          = CU_MEM_ALLOCATION_TYPE_PINNED;
-    prop.location.type = CU_MEM_LOCATION_TYPE_HOST;
-    prop.location.id   = 0;
+    prop.type     = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location = location;
     return prop;
 }
-
-} // namespace
-
-std::size_t host_granularity(int device) {
-    if (!supported(device)) { return 0; }
-    const CUmemAllocationProp prop = host_allocation_properties();
-    std::size_t value              = 0;
-    if (cuMemGetAllocationGranularity(&value, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=
-        CUDA_SUCCESS) {
-        return 0;
-    }
-    return value;
-}
-
-CUmemGenericAllocationHandle create_host(std::size_t bytes) {
-    const CUmemAllocationProp prop = host_allocation_properties();
-    CUmemGenericAllocationHandle handle{};
-    NINFER_CU_CHECK(cuMemCreate(&handle, bytes, &prop, 0));
-    return handle;
-}
-
-namespace {
 
 // Whether the CPU can write at `address`: a system call reports a page that it cannot, where a
 // store would end the process.
@@ -199,15 +176,11 @@ bool cpu_writes(std::byte* address) noexcept {
 #endif
 }
 
-} // namespace
-
-std::unique_ptr<HostBlock> HostBlock::create(std::size_t bytes) {
-    if (bytes == 0 || serialized_copy_queue()) { return nullptr; }
-    ensure_driver_initialized();
-    const CUmemAllocationProp prop = host_allocation_properties();
+// Read and write access for the devices with an active context, which serve this process.
+std::vector<CUmemAccessDesc> active_devices() {
     std::vector<CUmemAccessDesc> access;
     int count = 0;
-    if (cuDeviceGetCount(&count) != CUDA_SUCCESS) { return nullptr; }
+    if (cuDeviceGetCount(&count) != CUDA_SUCCESS) { return access; }
     for (int device = 0; device < count; ++device) {
         CUdevice handle = 0;
         unsigned flags  = 0;
@@ -216,17 +189,64 @@ std::unique_ptr<HostBlock> HostBlock::create(std::size_t bytes) {
             cuDevicePrimaryCtxGetState(handle, &flags, &active) != CUDA_SUCCESS || active == 0) {
             continue;
         }
-        if (host_granularity(device) == 0) { return nullptr; }
         CUmemAccessDesc desc{};
         desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
         desc.location.id   = device;
         desc.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
         access.push_back(desc);
     }
-    if (access.empty()) { return nullptr; }
-    const std::size_t granule = host_granularity(access.front().location.id);
+    return access;
+}
+
+} // namespace
+
+const std::optional<CUmemLocation>& HostBlock::location() {
+    static const std::optional<CUmemLocation> found = []() -> std::optional<CUmemLocation> {
+        if (serialized_copy_queue()) { return std::nullopt; }
+        ensure_driver_initialized();
+        const std::vector<CUmemAccessDesc> devices = active_devices();
+        if (devices.empty() || !std::ranges::all_of(devices, [](const CUmemAccessDesc& device) {
+                return supported(device.location.id);
+            })) {
+            return std::nullopt;
+        }
+        // The host as a whole, and for the drivers that refuse it (CUDA 12) its NUMA node nearest
+        // the first device.
+        CUmemLocation host{}, node{};
+        host.type       = CU_MEM_LOCATION_TYPE_HOST;
+        node.type       = CU_MEM_LOCATION_TYPE_HOST_NUMA;
+        CUdevice device = 0;
+        if (cuDeviceGet(&device, devices.front().location.id) != CUDA_SUCCESS ||
+            cuDeviceGetAttribute(&node.id, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, device) !=
+                CUDA_SUCCESS ||
+            node.id < 0) {
+            node.id = 0;
+        }
+        for (const CUmemLocation& location : {host, node}) {
+            if (create_at(location, 1)) { return location; }
+        }
+        return std::nullopt;
+    }();
+    return found;
+}
+
+bool HostBlock::available() { return location().has_value(); }
+
+std::unique_ptr<HostBlock> HostBlock::create(std::size_t bytes) {
+    return bytes != 0 && available() ? create_at(*location(), bytes) : nullptr;
+}
+
+std::unique_ptr<HostBlock> HostBlock::create_at(const CUmemLocation& location, std::size_t bytes) {
+    const CUmemAllocationProp prop      = host_properties(location);
+    std::vector<CUmemAccessDesc> access = active_devices();
+    std::size_t granule                 = 0;
+    if (cuMemGetAllocationGranularity(&granule, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=
+            CUDA_SUCCESS ||
+        granule == 0) {
+        return nullptr;
+    }
     CUmemAccessDesc cpu{};
-    cpu.location = prop.location;
+    cpu.location = location;
     cpu.flags    = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
     access.push_back(cpu);
 
@@ -242,8 +262,10 @@ std::unique_ptr<HostBlock> HostBlock::create(std::size_t bytes) {
     }
     block->mapped_ =
         cuMemMap(block->base_, block->bytes_, 0, block->handle_, 0) == CUDA_SUCCESS;
-    if (!block->mapped_ || cuMemSetAccess(block->base_, block->bytes_, access.data(),
-                                          access.size()) != CUDA_SUCCESS ||
+    if (!block->mapped_) { return nullptr; }
+    const DeviceWaitScope waiting("a change of memory access");
+    if (cuMemSetAccess(block->base_, block->bytes_, access.data(), access.size()) !=
+            CUDA_SUCCESS ||
         !cpu_writes(block->data())) {
         return nullptr;
     }
@@ -254,6 +276,25 @@ HostBlock::~HostBlock() {
     if (mapped_) { (void)vmm::unmap(base_, bytes_); }
     if (handle_ != 0) { (void)cuMemRelease(handle_); }
     if (base_ != 0) { (void)cuMemAddressFree(base_, bytes_); }
+}
+
+std::size_t host_granularity(int device) {
+    if (!supported(device) || !HostBlock::available()) { return 0; }
+    const CUmemAllocationProp prop = host_properties(*HostBlock::location());
+    std::size_t value              = 0;
+    if (cuMemGetAllocationGranularity(&value, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=
+        CUDA_SUCCESS) {
+        return 0;
+    }
+    return value;
+}
+
+CUmemGenericAllocationHandle create_host(std::size_t bytes) {
+    if (!HostBlock::available()) { throw std::runtime_error("the driver maps no host memory"); }
+    const CUmemAllocationProp prop = host_properties(*HostBlock::location());
+    CUmemGenericAllocationHandle handle{};
+    NINFER_CU_CHECK(cuMemCreate(&handle, bytes, &prop, 0));
+    return handle;
 }
 
 void set_access(CUdeviceptr va, std::size_t bytes, std::span<const int> devices) {

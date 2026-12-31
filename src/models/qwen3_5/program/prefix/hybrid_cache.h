@@ -145,6 +145,8 @@ public:
 
     // Asks for the Host memory of `slabs` more slabs than are in use, without waiting for it.
     void prepare_host_slabs(std::uint64_t slabs);
+    // Whether the next `count` slabs have memory, or the host has none for more; asks for it.
+    [[nodiscard]] bool host_slabs_ready(std::uint32_t count);
 
     [[nodiscard]] const HybridHostLayout& host_layout() const noexcept { return host_layout_; }
     [[nodiscard]] std::byte* slab(std::uint32_t id) const noexcept;
