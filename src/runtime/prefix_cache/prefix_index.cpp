@@ -1139,6 +1139,21 @@ double PrefixCacheIndex::estimate_priority(std::uint32_t base_frontier, std::uin
            (1.0 + static_cast<double>(heat.hits(clock_, hit_window_))) * std::max(0.0, saved) / std::max(size, 1.0);
 }
 
+bool PrefixCacheIndex::kept_progress(std::span<const SnapshotRef> published,
+                                      std::uint32_t resumed, std::uint32_t prompt_tokens) const noexcept {
+    for (const auto ref : published) {
+        if (!valid(ref)) { continue; }
+        const auto& snapshot = snapshots_[ref.index];
+        if (snapshot.frontier <= resumed || !snapshot_valid(snapshot)) { continue; }
+        // Like lookup, a retry at exactly this boundary needs the final hidden state.
+        if (!prompt_tokens || snapshot.frontier < prompt_tokens ||
+            (snapshot.frontier == prompt_tokens && snapshot.final_hidden)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 double PrefixCacheIndex::retained_priority(std::span<const SnapshotRef> snapshots) const noexcept {
     double best = -std::numeric_limits<double>::infinity();
     for (const SnapshotRef ref : snapshots) {
