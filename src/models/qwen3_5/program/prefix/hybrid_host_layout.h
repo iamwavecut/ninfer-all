@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/host_kv_arena.h"
+#include "models/qwen3_5/state/state_image.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -19,15 +20,20 @@ struct HybridHostLayout {
     std::optional<HostKVPageLayout> backend;
     std::size_t backend_offset = 0;
     std::size_t slab_bytes     = 0;
-    // Bytes one block bundle actually transfers (the packed page records, without padding).
-    std::size_t block_payload_bytes = 0;
+    // Packed records include plane alignment. The disk format stores this size.
+    std::size_t block_record_bytes = 0;
+    // Transfers skip padding between planes, state components and slabs.
+    std::uint64_t text_payload    = 0;
+    std::uint64_t backend_payload = 0;
+    std::uint64_t image_payload   = 0;
+    [[nodiscard]] std::uint64_t block_payload() const { return text_payload + backend_payload; }
     std::size_t image_bytes         = 0;
     std::uint32_t image_slabs       = 0;
 };
 
 [[nodiscard]] HybridHostLayout plan_hybrid_host_layout(const KVPageGeometry& text,
                                                        const KVPageGeometry* backend,
-                                                       std::size_t image_bytes);
+                                                       const StateImageHostLayout& image);
 
 // Slabs a Host budget buys. A zero budget disables the Host tier. A nonzero budget must hold at
 // least one complete snapshot (image and tail) and one block, or it is rejected: a smaller tier

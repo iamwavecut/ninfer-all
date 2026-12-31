@@ -453,21 +453,21 @@ bool HybridPrefixCache::start_snapshot_host_write(SnapshotRef snapshot, Snapshot
         state_pool_->copy_to_host_segments(states_->physical_slot(images_[snapshot.index]),
                                            segments, host_layout_.slab_bytes,
                                            on_every_rank(transfer));
-        std::uint64_t bytes = host_layout_.image_bytes;
-        if (config_.host_blocks && view.tail_len != 0) {
+        const bool write_tail = config_.host_blocks && view.tail_len != 0;
+        if (write_tail) {
             write_scratch_.clear();
             add_copies(write_scratch_, block(view.tail_device),
                        view.host_slabs[host_layout_.image_slabs]);
             enqueue_to_host(write_scratch_, transfer);
-            bytes += host_layout_.block_payload_bytes;
         }
         PendingWrite write;
         write.snapshot = snapshot;
+        write.tail     = write_tail;
         write.done     = take_event();
         pending_.push_back(std::move(write));
         CUDA_CHECK(cudaEventRecord(pending_.back().done, transfer));
         ++counters_.host_image_writes;
-        counters_.host_write_bytes += bytes;
+        counters_.host_tail_writes += write_tail ? 1U : 0U;
     } catch (const HostCopyRefused&) {
         // The snapshot stays on the Device alone.
         abandon();
@@ -531,7 +531,6 @@ void HybridPrefixCache::start_block_host_writes(std::span<const NodeRef> nodes, 
         throw;
     }
     counters_.host_block_writes += write.nodes.size();
-    counters_.host_write_bytes += write.nodes.size() * host_layout_.block_payload_bytes;
     pending_.push_back(std::move(write));
 }
 
@@ -583,8 +582,8 @@ bool HybridPrefixCache::await_snapshot_write() {
 std::uint64_t HybridPrefixCache::transfer_bytes() const noexcept {
     std::uint64_t bytes = landing_bytes();
     for (const PendingWrite& write : pending_) {
-        bytes += write.nodes.size() * std::uint64_t(host_layout_.block_payload_bytes) +
-                 (write.snapshot ? std::uint64_t(host_layout_.image_bytes) : 0);
+        bytes += (write.nodes.size() + (write.tail ? 1U : 0U)) * host_layout_.block_payload() +
+                 (write.snapshot ? host_layout_.image_payload : 0);
     }
     return bytes;
 }
@@ -733,9 +732,8 @@ void HybridPrefixCache::submit_restore() {
     counters_.host_tail_restores += restore_.tail ? 1U : 0U;
     counters_.host_image_restores += restore_.image ? 1U : 0U;
     restore_.bytes =
-        (restore_.nodes.size() + (restore_.tail ? 1U : 0U)) * host_layout_.block_payload_bytes +
-        (restore_.image ? host_layout_.image_bytes : 0U);
-    counters_.host_restore_bytes += restore_.bytes;
+        (restore_.nodes.size() + (restore_.tail ? 1U : 0U)) * host_layout_.block_payload() +
+        (restore_.image ? host_layout_.image_payload : 0U);
 }
 
 std::uint64_t HybridPrefixCache::land_restore(RankStreams consumers) {

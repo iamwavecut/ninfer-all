@@ -1898,7 +1898,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
         }
         const HybridHostLayout host =
             plan_hybrid_host_layout(impl->persistent.decoder.text_kv.pages.spec.geometry, backend,
-                                    impl->persistent.state_images.host.image_bytes);
+                                    impl->persistent.state_images.host);
         auto& cache = impl->context_cache;
         if (const auto& limits = cache.host_limits) {
             const auto count = hybrid_host_slabs(host, limits->kv_bytes, limits->images);

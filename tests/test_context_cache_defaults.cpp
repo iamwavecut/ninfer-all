@@ -1,6 +1,7 @@
 #include "models/load_options.h"
 #include "models/qwen3_5/program/planning/startup.h"
 #include "models/qwen3_5/program/prefix/hybrid_host_layout.h"
+#include "runtime/engine/context_cache/hybrid_resource_manager.h"
 #include "runtime/engine/model_instance.h"
 
 #include <iostream>
@@ -68,6 +69,59 @@ int main() {
     using ninfer::runtime::normalize_engine_options;
 
     int failures = 0;
+    {
+        // A page moves only one residue sibling. The two main planes move
+        // 192 + 96 bytes, the backend moves 72. All three have aligned records.
+        namespace q35 = ninfer::models::qwen3_5;
+        const ninfer::KVPageGeometry main{
+            .page_tokens = 3,
+            .planes = {{ninfer::DType::BF16, 8, 4, 256, 2, 0},
+                       {ninfer::DType::BF16, 8, 4, 256, 2, 1},
+                       {ninfer::DType::I8, 16, 2}}};
+        const ninfer::KVPageGeometry backend{
+            .page_tokens = 3,
+            .device_plane_order = ninfer::PagedKVPlaneOrder::HeadMajor,
+            .planes = {{ninfer::DType::I8, 8, 3}}};
+        q35::StateImageHostLayout image{};
+        image.linear_conv.bytes         = 1920;
+        image.linear_recurrent.bytes    = 3072;
+        image.continuation_hidden.bytes = 8;
+        image.image_bytes               = 5376;
+        const auto layout = q35::detail::plan_hybrid_host_layout(main, &backend, image);
+        failures += check(layout.block_record_bytes > 360 && layout.block_payload() == 360 &&
+                              layout.image_bytes > 5000 && layout.image_payload == 5000,
+                          "host storage padding entered the transfer size");
+        // Three full pages and a tail went to the host. One page and a tail came back.
+        q35::HybridPrefixCacheStats cache;
+        cache.host_slab_bytes         = layout.slab_bytes;
+        cache.host_main_page_bytes    = layout.text_payload;
+        cache.host_backend_page_bytes = layout.backend_payload;
+        cache.host_image_bytes        = layout.image_payload;
+        cache.host_image_writes       = 2;
+        cache.host_block_writes       = 3;
+        cache.host_tail_writes        = 1;
+        cache.host_image_restores     = 1;
+        cache.host_block_restores     = 1;
+        cache.host_tail_restores      = 1;
+        ninfer::RuntimeStats stats;
+        ninfer::runtime::publish_hybrid_transfers(cache, stats);
+        failures += check(stats.state_d2h_bytes == 10000 && stats.state_h2d_bytes == 5000 &&
+                              stats.main_kv_d2h_bytes == 1152 && stats.main_kv_h2d_bytes == 576 &&
+                              stats.backend_kv_d2h_bytes == 288 && stats.backend_kv_h2d_bytes == 144 &&
+                              stats.hybrid_host_write_bytes == 11440 &&
+                              stats.hybrid_host_restore_bytes == 5720,
+                          "host transfers lost a tail, included slab padding or counted a page twice");
+        cache.host_backend_page_bytes =
+            q35::detail::plan_hybrid_host_layout(main, nullptr, image).backend_payload;
+        cache.host_tail_writes = cache.host_tail_restores = 0;
+        ninfer::runtime::publish_hybrid_transfers(cache, stats);
+        failures += check(!stats.backend_kv_d2h_pages && !stats.backend_kv_h2d_pages &&
+                              !stats.backend_kv_d2h_bytes && !stats.backend_kv_h2d_bytes &&
+                              stats.hybrid_host_write_bytes == 10864 &&
+                              stats.hybrid_host_restore_bytes == 5288,
+                          "a device-only tail or absent backend contributed host bytes");
+    }
+
 
     // A single request can materialize up to kMaximumPreparedPromptCacheCandidatesPerRequest
     // distinct shared-prefix candidates on its own: four explicit markers plus the engine's

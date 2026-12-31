@@ -109,7 +109,7 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
     const KVPageGeometry* backend_geometry =
         backend_kv_pages ? &backend_kv_pages->physical_pool().geometry() : nullptr;
     const HybridHostLayout host = plan_hybrid_host_layout(text_pool.geometry(), backend_geometry,
-                                                          state_images->host_layout().image_bytes);
+                                                          state_images->host_layout());
     const auto& limits = context_cache.host_limits;
     const auto slabs = limits ? hybrid_host_slabs(host, limits->kv_bytes, limits->images)
                               : hybrid_host_slabs(host, context_cache.host_cache_budget_bytes.value_or(0U));
@@ -132,8 +132,8 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
         !options.fit_device_snapshot_slots) {
         config.device_snapshot_slots += max_concurrency;
     }
-    config.block_bytes           = host.block_payload_bytes;
-    config.image_bytes           = host.image_bytes;
+    config.block_bytes           = host.block_payload();
+    config.image_bytes           = host.image_payload;
     if (limits) { config.host_image_limit = limits->images; }
     config.host_blocks   = config.kv_limit() != 0;
     config.max_nodes     = context_cache.enabled ? text_pool.capacity_pages() + config.kv_limit() + 1U : 1U;
@@ -979,10 +979,10 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
 
     // Host restores run on the restore stream while other lanes keep executing; the transaction
     // stays in progress until they complete.
-    const std::uint64_t block_bytes = hybrid_->host_layout().block_payload_bytes;
+    const std::uint64_t block_bytes = hybrid_->host_layout().block_payload();
     transaction.restore_bytes =
         static_cast<std::uint64_t>(restored) * block_bytes +
-        (image_restore ? static_cast<std::uint64_t>(hybrid_->host_layout().image_bytes) : 0U);
+        (image_restore ? hybrid_->host_layout().image_payload : 0U);
     hybrid_->open_restore(compute_streams);
     const auto destination = [&](std::uint32_t columns) {
         HybridBlockPages pages{.text = text_kv_pages->materialize_transfer_destination(
@@ -1288,7 +1288,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                                                    std::max(1.0, votes)));
                     const auto cut = pc::predicted_tap(at, n, reuse, gap);
                     if (!cut || pc::inside_exclusion(cut, exclusions)) { return {}; }
-                    const auto io = hybrid_cost_.restore_seconds(hybrid_->host_layout().image_bytes);
+                    const auto io = hybrid_cost_.restore_seconds(hybrid_->host_layout().image_payload);
                     const auto saved = hybrid_cost_.prefill_seconds(reuse, cut - reuse);
                     return {cut, votes * (saved - io) - hybrid_cost_.chunk_seconds - io};
                 };
@@ -2378,8 +2378,11 @@ HybridPrefixCacheStats ProgramImpl::hybrid_stats() const noexcept {
     out.host_image_restores             = counters.host_image_restores;
     out.host_block_restores             = counters.host_block_restores;
     out.host_tail_restores              = counters.host_tail_restores;
-    out.host_write_bytes                = counters.host_write_bytes;
-    out.host_restore_bytes              = counters.host_restore_bytes;
+    out.host_tail_writes                = counters.host_tail_writes;
+    const auto& layout                  = hybrid_->host_layout();
+    out.host_image_bytes                = layout.image_payload;
+    out.host_main_page_bytes            = layout.text_payload;
+    out.host_backend_page_bytes         = layout.backend_payload;
     out.evicted_blocks                  = counters.evicted_blocks;
     out.host_snapshot_evictions         = index.host_snapshot_evictions;
     out.host_dead_reclaims              = index.host_dead_reclaims;
