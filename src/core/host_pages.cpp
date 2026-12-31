@@ -283,6 +283,13 @@ std::unique_ptr<HostPages> HostPages::allocate_mapped(std::size_t bytes) {
     return pages;
 }
 
+std::unique_ptr<HostPages> HostPages::allocate_pinned(std::size_t bytes) {
+    auto pages = std::make_unique<HostPages>(bytes);
+    touch_pages(pages->data_, 0, bytes, Contents::Fresh);
+    pages->register_block(false);
+    return pages;
+}
+
 void HostPages::pin(bool device_mapped) {
     if (!registrations_.empty()) { return; }
     touch_pages(data_, 0, bytes_, Contents::Preserve);

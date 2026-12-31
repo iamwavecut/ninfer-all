@@ -932,9 +932,9 @@ public:
     // makes the engine's device current there), so that an image stored while requests run takes
     // pinned pages instead of pinning its own while its request waits, and the store holds no more
     // than its images' largest total so far and the reserve. The thread pins up to 64 MiB at a
-    // time: on an RTX 4090 with an EPYC 7742 the first touch takes 16 ms, on several threads, and
+    // time: on an RTX 4090 with an EPYC 7742 the first touch takes 12 ms, on eight threads, and
     // the registration holds the driver's lock for 8 ms after it, where 8 MiB on one thread took
-    // 7.5 and 2 ms. The touch between two registrations lets the engine's launches through. A
+    // 8 and 2 ms. The touch between two registrations lets the engine's launches through. A
     // refused part ends pinning as pin_within_room does.
     void pin_behind(std::function<void()> bind) {
         if (behind_ || pinning_stopped_ || host_reserve_ == 0) { return; }
@@ -1490,9 +1490,7 @@ private:
     // Pins `count` more free pages in one allocation.
     void pin_pages(std::size_t count) {
         if (count == 0) { return; }
-        auto chunk = std::make_unique<HostPages>(count * kPageBytes);
-        chunk->pin();
-        add_chunk(std::move(chunk));
+        add_chunk(HostPages::allocate_pinned(count * kPageBytes));
     }
 
     // Makes a pinned chunk's pages free pages.

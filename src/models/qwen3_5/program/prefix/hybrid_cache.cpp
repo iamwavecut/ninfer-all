@@ -33,7 +33,7 @@ constexpr auto kFullPage = static_cast<std::uint32_t>(kPagedKVPageSize);
 // One pinned allocation of the Host slab pool where startup pins all of it: one very large
 // allocation can fail or stall on Windows (WDDM) where several smaller ones succeed.
 constexpr std::size_t kHostChunkBytes = std::size_t{4} << 30U;
-// And where the pool grows while requests run. Pinning one took 16 ms for its first touch and
+// And where the pool grows while requests run. Pinning one took 12 ms for its first touch and
 // held the driver's lock for 8 ms after it (RTX 4090, EPYC 7742).
 constexpr std::size_t kHostGrowthBytes = std::size_t{64} << 20U;
 // What a growing pool pins at startup, and keeps pinned beyond the slabs in use.
@@ -109,8 +109,7 @@ HybridPrefixCache::HybridPrefixCache(const DeviceContext& device, const PrefixIn
                                 total);
         for (std::size_t chunk = 0; chunk < chunks; ++chunk) {
             try {
-                host_chunks_[chunk] = std::make_unique<HostPages>(chunk_bytes(chunk));
-                host_chunks_[chunk]->pin();
+                host_chunks_[chunk] = HostPages::allocate_pinned(chunk_bytes(chunk));
             } catch (const std::exception& error) {
                 throw std::runtime_error("pinning the hybrid prefix cache Host tier failed after " +
                                          std::to_string(pinned_bytes() >> 20U) + " of " +

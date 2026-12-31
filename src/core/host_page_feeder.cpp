@@ -68,8 +68,7 @@ void HostPageFeeder::run(const std::function<void()>& bind) {
             busy_ = true;
             lock.unlock();
             try {
-                block = std::make_unique<HostPages>(bytes);
-                block->pin();
+                block = HostPages::allocate_pinned(bytes);
             } catch (const std::exception&) { block.reset(); }
             lock.lock();
             busy_ = false;
