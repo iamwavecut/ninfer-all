@@ -1126,6 +1126,24 @@ bool PrefixCacheIndex::evict_slot_tail() {
     return true;
 }
 
+SnapshotRef PrefixCacheIndex::idle_victim() const {
+    const auto [superseded, backed, unbacked] = slot_victims(false);
+    const auto slot = superseded != kNoId ? superseded : (backed != kNoId ? backed : unbacked);
+    return slot == kNoId ? SnapshotRef{} : ref_of_snapshot(slot_owner_[slot]);
+}
+
+void PrefixCacheIndex::release_idle_image(SnapshotRef ref) {
+    const auto& state = require(ref);
+    if (state.pins || state.device_slot == kNoId || state.host == CopyState::Filling) {
+        invariant("an idle image must be resident and unpinned");
+    }
+    if (state.host == CopyState::Resident) {
+        drop_device_image(state.device_slot);
+    } else {
+        remove_snapshot(ref.index);
+    }
+}
+
 SnapshotRef PrefixCacheIndex::spill_candidate(double claim) const {
     if (free_slots_ || !config_.host_image_limit.value_or(0)) { return {}; }
     const auto [superseded, backed, unbacked] = slot_victims(false);
@@ -1781,8 +1799,10 @@ std::optional<RestoredBlock> PrefixCacheIndex::restore_host_block(NodeRef parent
 std::optional<SnapshotRef>
 PrefixCacheIndex::restore_host_snapshot(NodeRef anchor, std::uint32_t frontier,
                                         std::span<const TokenId> tail, SnapshotKind kind,
-                                        std::uint32_t hits, bool branch_point, bool periodic) {
-    if (!config_.host_blocks || tail.size() >= kBlockTokens) {
+                                        std::uint32_t hits, bool branch_point, bool periodic,
+                                        std::optional<std::uint32_t> device_tail) {
+    if (device_tail.has_value() != (!config_.host_blocks && !tail.empty()) ||
+        device_tail == kNoId || tail.size() >= kBlockTokens) {
         throw std::invalid_argument("prefix cache restored snapshot is inconsistent");
     }
     const std::uint32_t anchor_index = anchor.valid() ? anchor.index : kNoId;
@@ -1802,7 +1822,7 @@ PrefixCacheIndex::restore_host_snapshot(NodeRef anchor, std::uint32_t frontier,
         }
     }
     std::vector<std::uint32_t> slabs;
-    const std::uint32_t count = config_.image_slabs + (tail.empty() ? 0U : 1U);
+    const std::uint32_t count = config_.image_slabs + (config_.host_blocks && !tail.empty() ? 1U : 0U);
     if (free_snapshots_.empty() || !take_free_slabs(count, slabs, 1)) {
         for (const std::uint32_t slab : slabs) { free_slab(slab); }
         return std::nullopt;
@@ -1815,8 +1835,8 @@ PrefixCacheIndex::restore_host_snapshot(NodeRef anchor, std::uint32_t frontier,
     snapshot.frontier  = frontier;
     snapshot.tail_len  = static_cast<std::uint32_t>(tail.size());
     std::copy(tail.begin(), tail.end(), snapshot.tail.begin());
-    snapshot.tail_device            = kNoId;
-    snapshot.tail_device_copy       = CopyState::Absent;
+    snapshot.tail_device            = device_tail.value_or(kNoId);
+    snapshot.tail_device_copy       = device_tail ? CopyState::Resident : CopyState::Absent;
     snapshot.device_slot            = kNoId;
     snapshot.host_slabs             = std::move(slabs);
     snapshot.host                   = CopyState::Resident;

@@ -376,6 +376,7 @@ struct HybridQuoteImpl {
 // frontier by one token, so even a page-aligned frontier waits for its last block's backend page.
 struct HybridPendingTap {
     std::uint32_t frontier = 0;
+    // Empty only for immediate publication from a lane with no staging image.
     StateImageHandle image;
     std::uint32_t slot = 0; // staging device snapshot slot
     bool boundary      = false;
@@ -1522,6 +1523,9 @@ private:
         // slabs filled it. A Host restore in flight keeps the transaction in progress.
         bool staged          = false;
         bool snapshot_pinned = false;
+        // A pinned idle endpoint stays in the index through cancellation. Only
+        // successful activation takes its physical state into the active lane.
+        bool take_idle = false;
         bool state_restored  = false;
         bool terminal        = false;
         std::vector<runtime::prefix_cache::NodeRef> path;
@@ -1625,7 +1629,8 @@ private:
                                     std::uint32_t prompt_tokens);
     // Publishes pending taps whose blocks are committed; a finishing lane hands its own last
     // pages to the remaining ones or drops them.
-    void hybrid_publish_pending(SequenceState& sequence, bool finishing);
+    runtime::prefix_cache::SnapshotRef hybrid_publish_pending(SequenceState& sequence,
+                                                               bool finishing);
     // Copies a tail bundle into cache-owned pages; absent when no Device page can be freed.
     [[nodiscard]] std::optional<std::uint32_t> hybrid_copy_tail(const HybridBlockPages& source,
                                                                 std::uint32_t columns);
@@ -1653,8 +1658,8 @@ private:
     void hybrid_hold_keep(SequenceState& sequence, const HybridPendingTap& hold);
     void hybrid_hold_drop(HybridLaneState& lane) noexcept;
 
-    // Stop-string hold of a catalog Program (models::stop_hold_slots): the state where a stop
-    // string's match began, in a hold image past the catalog's slots that the lane holds until it
+    // Separate stop-string hold (models::stop_hold_slots) for the catalog or a tree without
+    // spare snapshots. An image outside the cache holds the state at the match until the lane
     // ends. A turn that ends at that stop string returns to it before it is published, so its
     // endpoint is the state a turn that ended there leaves, and the next turn resumes from it like
     // from any endpoint.

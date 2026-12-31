@@ -141,6 +141,55 @@ void backup_snapshot(PrefixCacheIndex& index, SnapshotRef snapshot) {
     index.check_invariants();
 }
 
+void test_idle_image_handoff() {
+    RecordingBackend backend;
+    auto config = small_config(4, 1);
+    config.host_image_limit = 1;
+    config.host_blocks = false;
+    PrefixCacheIndex index(config, backend);
+    const auto tokens = make_tokens(193, 24);
+    const auto path = insert_sequence(index, backend, tokens);
+    const auto publish = [&](unsigned at) {
+        return publish_at(index, backend, path, tokens, at, SnapshotKind::Endpoint);
+    };
+    const auto first = publish(129);
+    index.pin_snapshot(first);
+    require(!index.idle_victim().valid(), "a staged admission lost its source");
+    require_throws([&] { index.release_idle_image(first); }, "hand off a pinned image");
+    index.unpin_snapshot(first);
+    require(index.idle_victim() == first, "cancellation leaked a pin");
+    const auto page = index.snapshot(first).tail_device;
+    index.release_idle_image(first);
+    require(!index.valid(first) && !backend.live.contains(page),
+            "an unbacked idle endpoint must release its partial page");
+
+    const auto next = publish(130);
+    backup_snapshot(index, next);
+    const auto tail = index.snapshot(next).tail_device;
+    index.release_idle_image(next);
+    require(index.snapshot(next).host == CopyState::Resident &&
+                index.snapshot(next).device_slot == kNoId && backend.live.contains(tail),
+            "taking a backed state lost its device tail");
+    const auto last = publish(193);
+    require(index.idle_victim() == last, "state-only backup consumed an idle lane");
+    index.erase_snapshot(next);
+    require(!backend.live.contains(tail), "a device tail outlived its host image");
+    const auto ids = std::span<const TokenId>(tokens).subspan(128, 2);
+    require_throws([&] {
+        (void)index.restore_host_snapshot(path[1], 130, ids, SnapshotKind::Tap, 1, false, false);
+    }, "a state-only import must supply its partial page");
+    const auto restored_tail = backend.allocate();
+    const auto restored = index.restore_host_snapshot(path[1], 130, ids, SnapshotKind::Tap,
+                                                      1, false, false, restored_tail);
+    require(restored && index.snapshot(*restored).tail_device == restored_tail &&
+                index.snapshot(*restored).host_slabs.size() == config.image_slabs,
+            "restoring a host checkpoint duplicated its device tail");
+    index.check_invariants();
+    index.erase_snapshot(*restored);
+    require(!backend.live.contains(restored_tail), "a restored device tail leaked");
+    index.check_invariants();
+}
+
 void test_split_pressure() {
     RecordingBackend backend;
     auto config = small_config(8, 2);
@@ -2818,6 +2867,7 @@ void test_restore_plan() {
 
 int main() {
     try {
+        test_idle_image_handoff();
         test_split_pressure();
         test_separate_host_capacities();
         test_endpoint_anchor();

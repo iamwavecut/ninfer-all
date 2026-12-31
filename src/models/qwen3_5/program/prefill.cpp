@@ -966,7 +966,7 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             }
             const std::uint32_t columns  = *stop_holds[row] + 1U;
             const std::uint32_t frontier = requests[lanes[row]].pending.base_E + columns;
-            if (hybrid_) {
+            if (hybrid_ && !stop_hold_slots_) {
                 holds[row] = hybrid_hold_reserve(sequence, frontier);
                 if (holds[row]) {
                     hold_slots[row] = state_store->physical_slot(holds[row]->image);
@@ -1363,6 +1363,13 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         const auto next_hybrid_split =
             [&](std::uint32_t after) -> std::optional<runtime::prefix_cache::PlannedTap> {
             if (!hybrid_taps_left()) { return std::nullopt; }
+            // Do not split a pass for a checkpoint without a destination.
+            const auto& config = hybrid_->index().config();
+            if (config.device_snapshot_slots > *context_cache.hybrid.device_snapshot_slots &&
+                (!hybrid_->host_tier() || config.host_image_limit == 0U) &&
+                state_store->device_occupied() == state_store->device_capacity()) {
+                return std::nullopt;
+            }
             for (std::size_t tap = hybrid_lane->next_tap; tap < hybrid_lane->taps.size(); ++tap) {
                 const runtime::prefix_cache::PlannedTap& planned = hybrid_lane->taps[tap];
                 if (planned.placement == runtime::prefix_cache::TapPlacement::Exact &&
@@ -1376,6 +1383,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         // of splitting it, on one device and without a masked drafter, whose context in the
         // image would have to end at the tap too.
         const bool in_pass_taps =
+            context_cache.hybrid.device_snapshot_slots != 0U &&
             !staged.vision && !is_masked_draft_backend(speculative_backend) &&
             !(stage_runtime && stage_runtime->tensor_parallel);
         Tensor rewrite_capture_hidden;
@@ -1490,6 +1498,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                     // The layers have issued their state writes before the next head.
                     // Media, smaller pieces and draft tails have additional consumers.
                     const bool stream_copy =
+                        context_cache.hybrid.device_snapshot_slots != 0U &&
                         !staged.vision && !staged.prepare_mtp && !sequence.state.fork_pending &&
                         !is_masked_draft_backend(speculative_backend) &&
                         shared_pass_columns >= prefill_chunk && !request.branches &&

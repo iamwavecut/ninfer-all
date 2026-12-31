@@ -169,8 +169,9 @@ CUDA Graph driver-state allowance reserved against that budget is computed from 
 graph profiles and concurrency unless `--cuda-graph-allowance-mib` supplies an explicit total; a
 too-small value risks CUDA out-of-memory at graph capture and a too-large one shrinks the KV pool.
 Capacity resolves once at startup. The reservation also holds the Device state slots beyond one per
-lane: the hybrid cache's `--device-snapshot-slots` (about 75 MiB each for Qwen3.8-27B with
-`--gdn-state-fp16`) or the catalog's `--device-state-slots`. A default snapshot slot count gives
+lane (about 75 MiB each for Qwen3.8-27B with
+`--gdn-state-fp16`). Set this count with `--device-state-slots` for either cache or
+`--device-snapshot-slots` for the hybrid cache. A default snapshot slot count gives
 way to the capacity: when an explicit `--kv-capacity`, or under `auto` one `--max-context` window
 beside the headroom, does not fit beside them, startup keeps the most slots that let it fit, down to
 one, and logs the change. A start that still does not fit fails with the bytes it needs and names

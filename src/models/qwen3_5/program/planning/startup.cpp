@@ -2433,7 +2433,8 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         const bool hybrid          = cache.mode == ContextCacheMode::Hybrid;
         const std::uint32_t slots  = *cache.device_state_slots;
         const std::uint32_t pinned = count_direct_grafts(options.grafts);
-        const std::uint32_t fewest = hybrid ? 1U : 0U;
+        const std::uint32_t fewest =
+            hybrid && cache.hybrid.fit_device_snapshot_slots ? 1U : 0U;
         if (slots < pinned + fewest) {
             throw std::logic_error("Qwen3.5 context cache options are not normalized");
         }
@@ -2441,11 +2442,16 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         curve.state_slots           = slots - pinned;
         curve.minimum_state_slots   = fewest;
         curve.state_slots_automatic = hybrid && cache.hybrid.fit_device_snapshot_slots;
-        curve.state_slot_option     = hybrid ? "--device-snapshot-slots" : "--device-state-slots";
+        curve.state_slot_option     = fewest ? "--device-snapshot-slots" : "--device-state-slots";
         if (curve.state_slots > fewest) {
             SequencePlanningInputs fewer           = inputs;
             fewer.context_cache.device_state_slots = slots - 1U;
-            if (hybrid) { fewer.context_cache.hybrid.device_snapshot_slots = slots - pinned - 1U; }
+            if (hybrid) {
+                fewer.context_cache.hybrid.device_snapshot_slots = slots - pinned - 1U;
+                // Measure one checkpoint image, without adding a separate stop hold
+                // when this synthetic plan crosses the zero-slot boundary.
+                fewer.context_cache.stop_hold_images = false;
+            }
             const auto smaller = build_sequence_candidate(fewer, minimum_pages);
             const auto& larger = *planner->minimum;
             if (smaller->device_reservation_bytes >= larger.device_reservation_bytes) {

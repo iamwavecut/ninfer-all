@@ -1159,7 +1159,7 @@ Disable compatible-prefix caching.
 
 **Default** default
 
-The hybrid prefix cache ([spec](https://iamwavecut.github.io/ninfer-all/docs/maintainer/hybrid-prefix-cache-spec.html)), the default: content-addressed 64-token KV blocks shared across requests plus sparse state snapshots. It configures itself: `--kv-capacity` defaults to `auto` (free VRAM becomes Device block cache) and `--host-cache-mib` sizes the one pinned Host pool that blocks and snapshots share. Without this flag or `--use-original-prefix-caching`, an option only the checkpoint catalog serves selects the catalog instead: its capacities (`--device-state-slots`, `--max-private-continuations`, `--max-shared-prefixes`). Pipeline stages and `--tensor-parallel` use the same default as a single device. An explicit `--use-alt-prefix-caching` rejects catalog options. Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 Nano, Muse Glimmer and Qwen3.8-Flash-Next keep their own context caches, which the catalog options configure; they refuse this flag, the hybrid options below other than `--prefix-cache-file`, and `--graft` at startup. Requests that share a new prefix with one still prefilling wait for its snapshot instead of prefilling the prefix again, which uses concurrent prefill (on by default) to admit them meanwhile. On an RTX 3090 with Qwen3.8-27B (`rk4v4`, 131K context) the agentic replay of `bench/agentic_ab` (seed 42, half scale) ran with an average time to first token of 55.6 s instead of 97.9 s on the catalog, served 84 % of prompt tokens from the cache instead of 46 %, and finished in 43.6 instead of 60.2 minutes; its one history-edit turn took 389 s instead of 183 s, and decode ran 1.4 % slower.
+The hybrid prefix cache ([spec](https://iamwavecut.github.io/ninfer-all/docs/maintainer/hybrid-prefix-cache-spec.html)), the default: content-addressed 64-token KV blocks shared across requests plus sparse state snapshots. It configures itself: `--kv-capacity` defaults to `auto` (free VRAM becomes Device block cache) and `--host-cache-mib` sizes the one pinned Host pool that blocks and snapshots share. Without this flag or `--use-original-prefix-caching`, an option only the checkpoint catalog serves selects the catalog instead: its owner limits (`--max-private-continuations` and `--max-shared-prefixes`). Pipeline stages and `--tensor-parallel` use the same default as a single device. An explicit `--use-alt-prefix-caching` rejects catalog options. Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 Nano, Muse Glimmer and Qwen3.8-Flash-Next keep their own context caches, which the catalog options configure; they refuse this flag, the hybrid options below other than `--prefix-cache-file`, and `--graft` at startup. Requests that share a new prefix with one still prefilling wait for its snapshot instead of prefilling the prefix again, which uses concurrent prefill (on by default) to admit them meanwhile. On an RTX 3090 with Qwen3.8-27B (`rk4v4`, 131K context) the agentic replay of `bench/agentic_ab` (seed 42, half scale) ran with an average time to first token of 55.6 s instead of 97.9 s on the catalog, served 84 % of prompt tokens from the cache instead of 46 %, and finished in 43.6 instead of 60.2 minutes; its one history-edit turn took 389 s instead of 183 s, and decode ran 1.4 % slower.
 
 #### `--use-original-prefix-caching`
 
@@ -1201,9 +1201,19 @@ Hybrid: at startup, restore the Host tier from `PATH` if the file exists; when t
 
 #### `--device-state-slots`
 
-`--device-state-slots N` · **Default** `min(max-concurrency, 8)`
+`--device-state-slots N` · **Default** `min(max-concurrency, 8) + 2` for the tree before memory adjustment, `min(max-concurrency, 8)` for the catalog
 
-Extra Device checkpoint StateImages beyond the active-lane guarantee.
+Set the number of extra state images on the GPU. This option keeps the selected cache.
+Do not combine it with `--device-snapshot-slots`. Each active request still has one image.
+If you set a limit below the number of lanes, idle lanes can also keep completed turns.
+A matching request can take that state without a copy. Other requests can reclaim it.
+Without a spare GPU image, an intermediate checkpoint needs a transfer to host memory
+before the lane can continue. If both limits are zero, only the endpoints in idle lanes
+remain available. With zero extra GPU images,
+the tree uses the same separate reserve for stop strings as the catalog. This can take
+up to one more state image per lane, with a maximum of eight. Startup drops the reserve
+if necessary to fit the requested KV capacity. Without a hold, a turn that ends on a
+stop string can require replay from an earlier checkpoint.
 
 #### `--host-state-slots`
 
@@ -1727,7 +1737,7 @@ without thinking (a raw completion prompt included), or one whose reasoning neve
 original sampler. The JSONL
 `request_done` record reports `post_thinking_sampling` when the switch happened.
 
-For `C=--max-concurrency` and `H=--device-state-slots`, total Device StateImage capacity is `C+H`:
+For the catalog, `C=--max-concurrency` and `H=--device-state-slots` give `C+H` state images.
 `C` slots guarantee active requests and `H` is a global checkpoint pool. A running request keeps
 its own checkpoints (its prompt's rewrite checkpoint, its long anchors) until it finishes, so a
 capture that would leave fewer free images than free request lanes goes to Host State, or without

@@ -282,6 +282,56 @@ StateImageHandle HybridPrefixCache::image(SnapshotRef snapshot) const {
     return images_[snapshot.index];
 }
 
+void HybridPrefixCache::take_idle_image(SnapshotRef snapshot) {
+    const auto handle = image(snapshot);
+    returning_image_ = snapshot;
+    try {
+        index_->release_idle_image(snapshot);
+    } catch (...) {
+        returning_image_ = {};
+        throw;
+    }
+    returning_image_ = {};
+    states_->thaw(handle);
+}
+
+bool HybridPrefixCache::reclaim_idle_image(RankStreams producers, cudaStream_t transfer) {
+    const auto victim = index_->idle_victim();
+    if (!victim.valid()) { return false; }
+    const auto view = index_->snapshot(victim);
+    if (!view.superseded && view.host == CopyState::Absent &&
+        start_snapshot_host_write(victim, {}, producers, transfer)) {
+        while (index_->snapshot(victim).host == CopyState::Filling && await_snapshot_write()) {}
+    }
+    index_->release_idle_image(victim);
+    return true;
+}
+
+bool HybridPrefixCache::write_live_image(SnapshotRef snapshot, StateImageHandle source,
+                                         SnapshotRef keep, RankStreams producers,
+                                         cudaStream_t transfer) {
+    // All producer streams precede this transfer. Wait before the lane can
+    // mutate its image again. Neither the tap nor its cleanup owns the image.
+    attach_image(snapshot, source);
+    transient_image_ = snapshot;
+    try {
+        const bool started = start_snapshot_host_write(snapshot, keep, producers, transfer);
+        if (started) {
+            while (index_->snapshot(snapshot).host == CopyState::Filling && await_snapshot_write()) {}
+        }
+        index_->release_idle_image(snapshot);
+        transient_image_ = {};
+        return started;
+    } catch (...) {
+        images_[snapshot.index] = {};
+        if (index_->valid(snapshot) && !index_->snapshot(snapshot).pins) {
+            index_->release_idle_image(snapshot);
+        }
+        transient_image_ = {};
+        throw;
+    }
+}
+
 // ---- transfers ---------------------------------------------------------------------------------
 
 std::byte* HybridPrefixCache::slab(std::uint32_t id) const noexcept {
@@ -373,9 +423,14 @@ bool HybridPrefixCache::start_snapshot_host_write(SnapshotRef snapshot, Snapshot
         }
     }
     index_->pin_snapshot(snapshot);
-    if (!index_->begin_snapshot_host_fill(snapshot, keep)) {
+    try {
+        if (!index_->begin_snapshot_host_fill(snapshot, keep)) {
+            index_->unpin_snapshot(snapshot);
+            return false;
+        }
+    } catch (...) {
         index_->unpin_snapshot(snapshot);
-        return false;
+        throw;
     }
     const auto abandon = [&]() noexcept {
         // Copies may be in flight into the slabs; they return to the index only once idle.
@@ -867,7 +922,7 @@ void HybridPrefixCache::release_device_block(std::uint32_t device_id) noexcept {
 }
 
 void HybridPrefixCache::release_snapshot(SnapshotRef snapshot) noexcept {
-    if (on_remove) { on_remove(snapshot); }
+    if (on_remove && snapshot != transient_image_) { on_remove(snapshot); }
     drop_snapshot_device_image(snapshot);
 }
 
@@ -875,7 +930,8 @@ void HybridPrefixCache::drop_snapshot_device_image(SnapshotRef snapshot) noexcep
     if (snapshot.index >= images_.size()) { std::terminate(); }
     StateImageHandle& image = images_[snapshot.index];
     if (image.valid()) {
-        if (!states_->release(image)) { std::terminate(); }
+        if (snapshot != returning_image_ && snapshot != transient_image_ &&
+            !states_->release(image)) { std::terminate(); }
         image = {};
     }
 }
