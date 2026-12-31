@@ -571,17 +571,9 @@ VisionChunk VisionPrefillSession::prepare_chunk(std::uint32_t begin, std::uint32
         std::min<std::uint64_t>(nominal_end64, prompt_.token_ids.size()));
 
     while (next_use_ < plan_.uses.size() && plan_.uses[next_use_].end <= begin) { ++next_use_; }
-    const VisionUseSpan* active = nullptr;
-    if (next_use_ < plan_.uses.size() && plan_.uses[next_use_].begin < end) {
-        active = &plan_.uses[next_use_];
-        if (next_use_ + 1U < plan_.uses.size() && plan_.uses[next_use_ + 1U].begin < end) {
-            end = plan_.uses[next_use_ + 1U].begin;
-            if (pieces.width != 0 && pieces.end_before(end) > begin) {
-                end = pieces.end_before(end);
-                if (active->begin >= end) { active = nullptr; }
-            }
-        }
-    }
+    end = chunk_end(begin, end, pieces);
+    const VisionUseSpan* active = next_use_ < plan_.uses.size() && plan_.uses[next_use_].begin < end
+                                      ? &plan_.uses[next_use_] : nullptr;
     if (end <= begin) { throw std::logic_error("Vision chunk cap made no forward progress"); }
     prepared_end_ = end;
     if (active == nullptr) {
