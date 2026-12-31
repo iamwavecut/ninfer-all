@@ -12,8 +12,8 @@ A value of zero keeps that cache on the GPU.
 
 The budget is a ceiling. On native Linux every cache pins a reserve at startup and more memory in
 the background as its entries fill what it holds, so a light load leaves the rest of the budget to
-other processes. The cache evicts only at the budget. If the host has no memory for more, the
-cache works within what it holds until the next start.
+other processes. The cache evicts only at the budget. It stops growing where more would leave the
+host less than 1 GiB of available memory, and works within what it holds until the next start.
 `ninfer:context_occupancy{pool="host_pinned_bytes"}` shows the memory a cache holds.
 
 The growing part is host memory that the NVIDIA driver allocates, because the driver can add it

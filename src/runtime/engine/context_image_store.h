@@ -936,8 +936,8 @@ public:
     // makes the engine's device current there), so that an image stored while requests run takes
     // pinned pages instead of pinning its own while its request waits, and the store holds no more
     // than its images' largest total so far and the reserve. The thread pins up to 64 MiB at a
-    // time, 10 to 16 ms on an RTX 4090 with an EPYC 7742 (HostPages::allocate_pinned). A refused
-    // part ends pinning as pin_within_room does.
+    // time, 10 to 16 ms on an RTX 4090 with an EPYC 7742 (HostPages::allocate_pinned). After a
+    // refused part the images share the pages the store has.
     void pin_behind(std::function<void()> bind) {
         if (behind_ || pinning_stopped_ || host_reserve_ == 0) { return; }
         behind_ = std::make_unique<HostPageFeeder>(std::move(bind));
@@ -1453,6 +1453,8 @@ private:
     // the most recent first, until at least kReservePartPages pages went back or none is left, so
     // what the process pins later finds memory the host still locks. Returns whether all pinned.
     bool pin_within_room(std::size_t count) {
+        // The budget shrank after the caller made room in it (adopt_behind).
+        if (host_pinned() + count * kPageBytes > host_budget_) { return false; }
         const std::size_t allowed = pinnable_pages(count);
         bool refused              = false;
         try {
@@ -1504,16 +1506,13 @@ private:
         chunks_.push_back(std::move(chunk));
     }
 
-    // Takes the pages pin_behind()'s thread pinned, waiting for `bytes` of them; after a refusal,
-    // ends pinning as pin_within_room does. Pages count against the budget from when they are asked
-    // for, and the store takes them before it pins or takes pages itself.
+    // Takes the pages pin_behind()'s thread pinned, waiting for `bytes` of them; after a refusal
+    // the budget is what the store holds. Pages count against the budget from when they are
+    // asked for, and the store takes them before it pins or takes pages itself.
     void adopt_behind(std::size_t bytes = 0) {
         if (!behind_) { return; }
         for (auto& block : behind_->take(bytes)) { add_chunk(std::move(block)); }
-        if (behind_->refused()) {
-            give_back_free_chunks();
-            stop_pinning();
-        }
+        if (behind_->refused()) { stop_pinning(); }
     }
 
     // Asks pin_behind()'s thread for no more pages and takes those it pinned, waiting for the one
@@ -1575,11 +1574,11 @@ private:
         collect_lent();
         adopt_behind();
         if (behind_ && free_pages_.size() < more) {
-            // What the thread was asked for comes sooner than a pin of the engine's own.
-            adopt_behind(std::min<std::uint64_t>((more - free_pages_.size()) * kPageBytes,
-                                                 behind_->outstanding()));
+            // The thread pins what is missing, sooner than the engine would beside it.
+            host_ahead_ = std::max<std::uint64_t>(host_ahead_, more * kPageBytes);
+            refill_behind();
+            adopt_behind((more - free_pages_.size()) * kPageBytes);
         }
-        if (free_pages_.size() < more) { drain_behind(); }
         if (free_pages_.size() < more && !pin_within_room(more - free_pages_.size())) {
             return {};
         }

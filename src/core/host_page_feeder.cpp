@@ -1,9 +1,26 @@
 #include "core/host_page_feeder.h"
 
+#include "core/host_memory.h"
+
 #include <exception>
+#include <stdexcept>
 #include <utility>
 
 namespace ninfer {
+namespace {
+
+// What a growing cache leaves of the host's available memory.
+constexpr std::size_t kHostRoomBytes = std::size_t{1} << 30;
+
+std::unique_ptr<HostPages> pin_within_host_room(std::size_t bytes) {
+    const auto available = available_host_memory_bytes();
+    if (available && (*available < kHostRoomBytes || *available - kHostRoomBytes < bytes)) {
+        throw std::runtime_error("the host has no room for more pinned memory");
+    }
+    return HostPages::allocate_pinned(bytes);
+}
+
+} // namespace
 
 HostPageFeeder::HostPageFeeder(std::function<void()> bind)
     : thread_([this, bind = std::move(bind)] { run(bind); }) {}
@@ -68,7 +85,7 @@ void HostPageFeeder::run(const std::function<void()>& bind) {
             busy_ = true;
             lock.unlock();
             try {
-                block = HostPages::allocate_pinned(bytes);
+                block = pin_within_host_room(bytes);
             } catch (const std::exception&) { block.reset(); }
             lock.lock();
             busy_ = false;

@@ -20,6 +20,7 @@
 #include <cstring>
 #include <exception>
 #include <filesystem>
+#include <future>
 #include <iostream>
 #include <optional>
 #include <random>
@@ -28,6 +29,7 @@
 #include <string>
 #include <thread>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 #ifndef _WIN32
 #    include <fcntl.h>
@@ -676,9 +678,10 @@ void check_pinned_block() {
 
 void check_feeder() {
     // Blocks arrive in the order asked, zeroed and pinned; a refusal forgets those asked after it.
-    ninfer::HostPageFeeder feeder([] {
+    const auto bind = [] {
         if (cudaSetDevice(0) != cudaSuccess) { throw std::runtime_error("cudaSetDevice"); }
-    });
+    };
+    ninfer::HostPageFeeder feeder(bind);
     for (const std::size_t pages : {1, 3, 2}) { feeder.ask(pages * kPage); }
     auto blocks = feeder.take(4 * kPage);
     check(blocks.size() >= 2 && blocks[0]->size() == kPage && blocks[1]->size() == 3 * kPage,
@@ -690,11 +693,19 @@ void check_feeder() {
     check(cudaHostGetFlags(&flags, blocks[2]->data()) == cudaSuccess &&
               blocks[2]->data()[2 * kPage - 1] == std::byte{0},
           "a block is pinned and zeroed");
-    feeder.ask(std::size_t{1} << 60);
-    feeder.ask(kPage);
-    check(feeder.take(kPage).empty() && feeder.refused() && !feeder.refused() &&
-              feeder.outstanding() == 0,
-          "a refused block ends the wait and forgets the blocks after it");
+    {
+        std::promise<void> asked;
+        ninfer::HostPageFeeder short_of_memory([&, ready = asked.get_future().share()] {
+            bind();
+            ready.wait();
+        });
+        short_of_memory.ask(std::size_t{1} << 60);
+        short_of_memory.ask(kPage);
+        asked.set_value();
+        check(short_of_memory.take(kPage).empty() && short_of_memory.refused() &&
+                  !short_of_memory.refused() && short_of_memory.outstanding() == 0,
+              "a refused block ends the wait and forgets the blocks after it");
+    }
     feeder.ask(kPage);
     feeder.cancel();
     (void)feeder.take();
@@ -738,6 +749,34 @@ void check_pin_behind() {
         store.prepare_pages(12 * kPage);
         store.settle_pins();
         check(store.host_pinned() == 10 * kPage, "the pages asked for stay within the host budget");
+    }
+    {
+        // The images take the pages asked for them, and the reserve is left.
+        Store store;
+        configure(store, 21, {}, false);
+        store.pin_behind(bind);
+        store.prepare_pages(8 * kPage);
+        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+        (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
+        store.settle_pins();
+        check(store.host_used() == 8 * kPage && store.host_pinned() == 12 * kPage,
+              "pages asked for two images are not asked for again");
+    }
+    {
+        // A host without memory for more: the store keeps its pages and evicts within them.
+        Store store;
+        configure(store, 10, {}, false);
+        store.pin_behind([] { throw std::runtime_error("no memory"); });
+        for (const auto& [tokens, value] : {std::pair{&a, 1}, {&b, 2}, {&c, 3}}) {
+            (void)store.put(*tokens, {}, PrefixReusePath::PrivateEndpoint,
+                            static_cast<std::uint32_t>(tokens->size()), own(),
+                            save(static_cast<std::uint32_t>(tokens->size()), value));
+            store.settle_pins();
+        }
+        check(store.enabled() && store.host_used() == 4 * kPage &&
+                  store.host_pinned() == 4 * kPage && store.host_budget() == 4 * kPage &&
+                  loads(store, c, 300, 3),
+              "a refused store works within the pages it holds");
     }
     {
         // The pinned pages follow the images' largest total: the budget's other pages stay the

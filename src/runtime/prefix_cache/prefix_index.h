@@ -99,11 +99,13 @@ struct PrefixIndexConfig {
     bool endpoint_anchors = true;
     // With separate capacities the remaining slabs are for KV blocks and tails only.
     std::optional<std::uint32_t> host_image_limit;
+    // Nodes are counted for this many slabs of blocks: a smaller tier gives them no more.
+    std::uint32_t host_kv_max = kNoId;
     std::optional<std::uint32_t> private_limit;
     std::optional<std::uint32_t> shared_limit;
 
     [[nodiscard]] std::uint32_t kv_limit() const {
-        return host_slabs - host_image_limit.value_or(0) * image_slabs;
+        return std::min(host_slabs - host_image_limit.value_or(0) * image_slabs, host_kv_max);
     }
 };
 

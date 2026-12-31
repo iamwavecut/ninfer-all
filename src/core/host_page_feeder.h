@@ -15,7 +15,8 @@ namespace ninfer {
 
 // Pins blocks of host memory on a thread of its own, one after another in the order asked, so that
 // a cache grows while requests run and none of them waits for its pages (HostPages::allocate_pinned).
-// The owner calls from one thread.
+// It refuses a block that would leave the host less than 1 GiB of available memory. The owner calls
+// from one thread.
 class HostPageFeeder {
 public:
     // `bind` makes the owner's device current on the thread.

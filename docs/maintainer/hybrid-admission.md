@@ -153,7 +153,8 @@ struct Snapshot {
   pool asks for them ahead of the copies: at admission for the blocks, taps and endpoint that the
   active lanes can write, and at each `poll()` for 512 MiB beyond the slabs in use. Allocation takes
   the lowest free slab, so the slabs in use and the next ones lie in the pinned part. A copy that
-  finds it short waits for the thread (`host_pin_waits`). When the host refuses a chunk, the index
+  finds it short waits for the thread (`host_pin_waits`). When the host refuses a chunk, or it would
+  leave the host less than 1 GiB of available memory, the index
   gives up the slabs without memory, separate image and KV capacities keep their shares of the
   rest, and it evicts within that. An import or a load of a saved tree has memory for all its
   entries before it takes the first; a disk read waits for its slabs while the lanes go on. Under

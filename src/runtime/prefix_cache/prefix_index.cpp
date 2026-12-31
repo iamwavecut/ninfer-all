@@ -855,9 +855,13 @@ void PrefixCacheIndex::limit_host_slabs(std::uint32_t backed) {
     if (config_.host_image_limit) {
         // Blocks past their smaller share go when the next copy needs the room.
         const std::uint64_t share =
-            std::uint64_t{*config_.host_image_limit} * backed / config_.host_slabs;
-        config_.host_image_limit = std::max(host_images_, static_cast<std::uint32_t>(share));
-        host_shrunk_             = true;
+            (std::uint64_t{*config_.host_image_limit} * backed + config_.host_slabs - 1U) /
+            config_.host_slabs;
+        config_.host_kv_max      = config_.kv_limit();
+        config_.host_image_limit = std::max(
+            host_images_, static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                              share, backed / std::max(1U, config_.image_slabs))));
+        host_shrunk_ = true;
     }
     config_.host_slabs = backed;
 }
