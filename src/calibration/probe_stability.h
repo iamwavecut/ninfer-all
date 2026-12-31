@@ -56,11 +56,18 @@ struct ProbeWindow {
     GpuReading gpu;
 };
 
+using ProbeSample = std::function<ProbeWindow(std::chrono::milliseconds)>;
+
+// One 100 ms window on an idle GPU can still run at an intermediate clock. Sample until three
+// consecutive windows agree in clocks and rates, for at most ten windows. Without agreement,
+// return the last usable window: the caller checks the rates again after its trials.
+[[nodiscard]] ProbeWindow settled_window(const ProbeSample& sample);
+
 // One monitor per device and manual calibration. No state survives the run.
 class CalibrationMonitor {
   public:
     using Log = std::function<void(const std::string&)>;
-    using Sample = std::function<ProbeWindow(std::chrono::milliseconds)>;
+    using Sample = ProbeSample;
     DeviceRates baseline{};
     double power_limit = 0;
     ProbeQuality quality{};

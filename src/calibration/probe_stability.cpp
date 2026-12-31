@@ -57,7 +57,10 @@ DeviceRates median(const std::deque<ProbeWindow>& samples, std::size_t start, in
     return result;
 }
 
-std::string instability(const std::deque<ProbeWindow>& samples, bool warm) {
+// `loaded` samples carry a full window of load each: hold their clocks and rates to the plateau
+// limits. Eleven samples compare three medians, three samples compare one another.
+std::string instability(const std::deque<ProbeWindow>& samples, bool loaded) {
+    const bool medians = samples.size() >= 11;
     std::optional<double> configured;
     for (const auto& w : samples) {
         if (!w.gpu.configured_limit_watts) { continue; }
@@ -66,7 +69,7 @@ std::string instability(const std::deque<ProbeWindow>& samples, bool warm) {
             return "the configured power limit changed";
         }
     }
-    if (warm) {
+    if (loaded) {
         for (auto field : {&GpuReading::sm_clock_mhz, &GpuReading::memory_clock_mhz}) {
             unsigned lo = 0, hi = 0;
             for (const auto& w : samples) {
@@ -80,9 +83,9 @@ std::string instability(const std::deque<ProbeWindow>& samples, bool warm) {
             }
         }
     }
-    const auto a = warm ? median(samples, 0, 3) : samples[0].rates;
-    const auto b = warm ? median(samples, 4, 3) : samples[1].rates;
-    const auto c = warm ? median(samples, 8, 3) : samples[2].rates;
+    const auto a = medians ? median(samples, 0, 3) : samples[0].rates;
+    const auto b = medians ? median(samples, 4, 3) : samples[1].rates;
+    const auto c = medians ? median(samples, 8, 3) : samples[2].rates;
     for (std::size_t i = 0; i < names.size(); ++i) {
         const auto f = probe_fields[i];
         const auto [low, high] = std::minmax({a.*f, b.*f, c.*f});
@@ -91,7 +94,7 @@ std::string instability(const std::deque<ProbeWindow>& samples, bool warm) {
         const auto outliers = std::count_if(samples.begin(), samples.end(), [&](const auto& w) {
             return delta(w.rates.*f, center) > 0.12;
         });
-        if (outliers > 1 || delta(low, high) > (warm ? 0.05 : 0.12)) {
+        if (outliers > 1 || delta(low, high) > (loaded ? 0.05 : 0.12)) {
             return std::string(names[i]) + " did not settle (" + std::to_string(low) +
                    " to " + std::to_string(high) + ")";
         }
@@ -99,6 +102,26 @@ std::string instability(const std::deque<ProbeWindow>& samples, bool warm) {
     return {};
 }
 } // namespace
+
+ProbeWindow settled_window(const ProbeSample& sample) {
+    std::deque<ProbeWindow> samples;
+    ProbeWindow last{};
+    for (int i = 0; i < 10; ++i) {
+        auto window = sample(100ms);
+        if (!usable_probe(window.rates)) {
+            samples.clear();
+            continue;
+        }
+        last = std::move(window);
+        samples.push_back(last);
+        if (samples.size() > 3) { samples.pop_front(); }
+        if (samples.size() == 3 && instability(samples, true).empty()) {
+            last.rates = median(samples, 0, 3);
+            break;
+        }
+    }
+    return last;
+}
 
 CalibrationMonitor::CalibrationMonitor(int device, Log log, bool detail)
     : CalibrationMonitor([device](std::chrono::milliseconds load) {
