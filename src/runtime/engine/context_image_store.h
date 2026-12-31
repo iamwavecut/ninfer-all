@@ -938,9 +938,10 @@ public:
 
     // Has pages pinned on a thread of the store's own (`bind` makes the engine's device current
     // there), so that an image stored while requests run takes pinned pages instead of pinning its
-    // own while its request waits (HostPages::allocate_pinned): those that running requests need
-    // beyond the free ones (prepare_pages) and, between requests, a reserve (restock). After a
-    // refused part the images share the pages the store has.
+    // own while its request waits (HostPages::allocate_pinned). Requests at work slow the thread
+    // down and it them, so it waits for a pause (restock) unless the free pages fall short of what
+    // running requests need or of half the reserve. After a refused part the images share the
+    // pages the store has.
     void pin_behind(std::function<void()> bind) {
         if (behind_ || pinning_stopped_ || host_reserve_ == 0) { return; }
         behind_ = std::make_unique<HostPageFeeder>(std::move(bind));
@@ -952,7 +953,7 @@ public:
     void prepare_pages(std::uint64_t bytes) {
         if (!behind_ || pinning_stopped_) { return; }
         host_ahead_ = std::min(page_rounded(bytes), host_budget_);
-        ask_behind(host_ahead_);
+        refill_behind();
     }
 
     // How long the worker is without work before it restocks: a request that follows at once runs
@@ -1547,6 +1548,15 @@ private:
         adopt_behind();
     }
 
+    // Asks pin_behind()'s thread for the reserve while requests run (pin_behind).
+    void refill_behind() {
+        if (!behind_) { return; }
+        const std::uint64_t free = host_held() - host_used_;
+        if (free < std::max(host_ahead_, host_reserve_ / 2)) {
+            ask_behind(std::max(host_ahead_, host_reserve_));
+        }
+    }
+
     // Asks pin_behind()'s thread for the pages that bring the free ones to `bytes`, within the
     // budget and what pinnable_pages allows; with less room than that, the budget shrinks as in
     // pin_within_room.
@@ -1616,7 +1626,7 @@ private:
         }
         host_taken_ += more * kPageBytes;
         host_ahead_ -= std::min<std::uint64_t>(host_ahead_, more * kPageBytes);
-        ask_behind(host_ahead_);
+        refill_behind();
         return pages;
     }
 
