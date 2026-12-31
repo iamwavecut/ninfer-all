@@ -3769,6 +3769,8 @@ private:
         Failure,
         // The orderly stop: the Program may persist what it caches before dropping it.
         Shutdown,
+        // A held or unrestorable suspended model cannot read device state for a save.
+        ShutdownWithoutSave,
     };
 
     // Drops every Program owner and the Engine's catalog of them. Reports when the Program had to
@@ -3805,7 +3807,9 @@ private:
         std::deque<std::shared_ptr<Request>> pending;
         {
             std::lock_guard lock(queue_mutex_);
-            failed_ = true;
+            // stop() already closed admission. Keep failure latched only for a worker error,
+            // even while the server health watch runs during shutdown.
+            if (cleanup == ProgramCleanup::Failure) { failed_ = true; }
             pending.swap(pending_);
         }
         try { scheduler_.reset(); } catch (...) {}
@@ -3993,7 +3997,7 @@ private:
                     ProgramCleanup cleanup = ProgramCleanup::Shutdown;
                     if (suspended_.load(std::memory_order_acquire) &&
                         instance_.program->shutdown_reads_device()) {
-                        cleanup = ProgramCleanup::Failure;
+                        cleanup = ProgramCleanup::ShutdownWithoutSave;
                         if (auto_resume_.load(std::memory_order_acquire)) {
                             try {
                                 resume_locked();
