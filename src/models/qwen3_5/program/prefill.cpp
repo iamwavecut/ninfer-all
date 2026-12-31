@@ -151,6 +151,7 @@ PrefillChunkResult prefill_multimodal_chunk(PrefillContext& state, const Prepare
     card.set_rewrite_checkpoint_hidden_output(state.rewrite_checkpoint_hidden);
     card.set_prefill_split_frontier(split_frontier ? static_cast<std::int64_t>(*split_frontier)
                                                    : -1);
+    card.set_gdn_taps(state.gdn_taps);
     card.set_last_layer_kv_only(state.last_layer_kv_only);
     card.set_prompt_pages(state.prompt_pages);
     if (state.piece_origin) { card.set_piece_origin(*state.piece_origin); }
@@ -1361,12 +1362,12 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             }
             return std::nullopt;
         };
-        // An exact tap inside a text chunk is taken in the pass (TextContext::set_gdn_tap) instead
-        // of splitting it, on one device and without a masked drafter, whose context in the
+        // An exact tap inside a chunk is taken in the pass (TextContext::set_gdn_taps) instead
+        // of splitting it, without tensor parallelism or a masked drafter, whose context in the
         // image would have to end at the tap too.
         const bool in_pass_taps =
             context_cache.hybrid.device_snapshot_slots != 0U &&
-            !staged.vision && !is_masked_draft_backend(speculative_backend) &&
+            !is_masked_draft_backend(speculative_backend) &&
             !(stage_runtime && stage_runtime->tensor_parallel);
         Tensor rewrite_capture_hidden;
         Tensor* rewrite_capture_hidden_ptr = nullptr;
@@ -1591,10 +1592,18 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
                 std::array<Tensor, execution::kMaximumGdnTaps> tap_hidden{};
                 std::size_t in_pass_count = 0;
                 if (hybrid_split) {
-                    const std::uint32_t chunk_end =
+                    std::uint32_t chunk_end =
                         std::min(staged.cursor + (last_chunk_taps ? remaining :
                                                    std::min(remaining, prefill_chunk)),
                                  split_frontier.value_or(std::numeric_limits<std::uint32_t>::max()));
+                    if (in_pass_taps && staged.vision) {
+                        // A second media item can shorten this pass. Reserving a
+                        // later tap would discard every earlier one in the chunk.
+                        chunk_end = staged.vision->chunk_end(
+                            staged.cursor, chunk_end,
+                            {.origin = schedule_state.piece_origin.value_or(staged.cursor),
+                             .width = pieces ? shared_pass_columns : 0U});
+                    }
                     std::optional<runtime::prefix_cache::PlannedTap> tap = hybrid_split;
                     while (in_pass_taps && tap && tap->position < chunk_end &&
                            in_pass_count < execution::kMaximumGdnTaps) {

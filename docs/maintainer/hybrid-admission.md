@@ -505,8 +505,12 @@ frontiers do not require extra passes.
 
 ### 7.2 In-pass exact taps
 
-A text prefill chunk on one device takes up to four exact taps strictly inside it without ending
-the pass at them (`TextContext::set_gdn_taps`):
+A prefill chunk can save up to four exact checkpoints inside the pass
+(`TextContext::set_gdn_taps`). Text, image and video requests use the same path.
+Before reserving a slot, the scheduler applies the media encoder's limit of one
+item per pass. If a second item would enter the chunk, the chunk ends before
+that item, at a whole piece boundary where possible. Checkpoints inside an
+excluded media span remain ineligible.
 
 - Before the chunk, each tap reserves a staging snapshot slot (as a chunk-boundary tap does, §7.4);
   a tap without a free slot, inside an exclusion or at most at the lane's last capture ends the
@@ -517,14 +521,12 @@ the pass at them (`TextContext::set_gdn_taps`):
   the pass split at the tap would, so the tapped convolution history and recurrent state equal
   that pass's. The attention layers, the MLPs and the KV writes run over the whole chunk.
 - The final norm's column `p − 1` is copied into the slot's continuation hidden.
-- After the chunk the taps are published as pending taps (§7.4); a chunk that did not take them
-  (its length or a vision span did not hold them all) releases the slots, and the tap splits the
-  next chunk.
+- After the chunk, the program publishes the pending taps (§7.4). It releases
+  unused reservations if the executor stops early.
 
-Vision chunks, tensor parallelism (whose GDN heads are divided over the ranks) and a masked
-drafter (DFlash, DFlash2: its context ring in the image would have to end at the tap too) split
-the chunk at the tap. MTP needs nothing: tap snapshots carry no MTP state, and a resume runs the
-MTP bridge from the resumed frontier.
+Tensor parallelism divides GDN heads across ranks. A masked drafter needs its
+context ring to end at the checkpoint. Both paths still split the chunk at an
+exact tap. MTP uses the bridge from the resumed frontier.
 
 ### 7.4 Tap publication
 
