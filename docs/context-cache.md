@@ -11,7 +11,8 @@ It can reuse matching prompt blocks and recurrent snapshots. Use `--host-cache-m
 A value of zero keeps that cache on the GPU.
 
 Select `--use-original-prefix-caching` for the [checkpoint catalog](https://iamwavecut.github.io/ninfer-all/docs/maintainer/resource-scheduling-and-context-cache.html).
-Options specific to the catalog, including `--host-kv-mib` and `--max-shared-prefixes`, also select it.
+The host limits (`--host-state-slots`, `--host-kv-mib`) and history limits
+(`--max-private-continuations`, `--max-shared-prefixes`) keep the selected cache.
 The hybrid cache is the default for pipeline stages and tensor parallelism too. It shares the
 immutable part of a direct graft and keeps the last partial page private. Use `--prefix-cache-file`
 to save the host tier at shutdown. Use `--slot-save-path DIR` to save a single branch.
