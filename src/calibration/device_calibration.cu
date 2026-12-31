@@ -3570,7 +3570,11 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
     if (options.startup) {
         const auto& work = *options.startup;
         if (work.rank_shares()) {
-            calibrate_shares(profile, timer, options, work, properties.l2CacheSize);
+            measure_group(profile, options, "rank shares",
+                          [&](auto& pending, const CalibrationOptions& trial_options) {
+                ops::DeviceRouteScope rank_trial;
+                calibrate_shares(pending, timer, trial_options, work, properties.l2CacheSize);
+            });
             profile.origin = "rank calibration";
             return profile;
         }
@@ -3594,120 +3598,156 @@ ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& option
         profile.origin = "startup calibration";
         return profile;
     }
-    if (ops::current_device_blackwell()) {
-        StartupWork shares;
-        shares.fp8_shares = {{4352, 5120}, {5120, 8704}};
-        shares.nvfp4_shares = shares.fp8_shares;
-        calibrate_shares(profile, timer, options, shares, properties.l2CacheSize);
-    }
-    if (options.only.empty() || options.only.starts_with("fp8_a8")) {
-        calibrate_fp8_tiles(profile, timer, options);
-    }
-    if (options.only.empty() || options.only.starts_with("bf16_")) {
-        StartupWork work;
-        work.bf16 = {{256, 5120}, {1664, 6656}, {3072, 3072}, {12288, 3072}, {3072, 12288},
-                     {3456, 1152}, {8608, 1152}, {6656, 4096}};
-        calibrate_bf16_products(profile, timer, options, work);
-    }
-    if (options.monitor) { options.monitor->check(device); }
-    if (projections && options.ternary && !gguf_only) {
-        calibrate_ternary(profile, timer, options);
-    }
-    if (options.groupwise) {
-        if (projections && !gguf_only) {
-            calibrate_groupwise(profile, timer, options);
-            calibrate_q6_head_2048(profile, timer, options);
-            calibrate_cublas_prefill(profile, timer, options);
-            calibrate_q8_ksplit(profile, timer, options);
-            calibrate_q8_fused(profile, timer, options);
-        }
-        if (!gguf_only) {
-            for (int hidden : {2048, 2560}) { calibrate_router(profile, timer, options, hidden); }
-        }
-        calibrate_gguf_projection(profile, timer, options, QType::GGUF_Q5_K, 12288, 2048);
-        for (const auto& shape : ops::gguf::kQ8Projections) {
-            calibrate_gguf_projection(profile, timer, options, QType::GGUF_Q8_0, shape.rows,
-                                      shape.k);
-        }
-        const bool pre_hopper =
-            properties.major < 9 && ops::current_device_tier() != ops::DeviceTier::Blackwell;
-        if (pre_hopper) {
-            calibrate_q8_vector(profile, timer, options, false);
-            calibrate_q8_vector(profile, timer, options, true);
-        }
-        calibrate_gguf_vector(profile, timer, options, pre_hopper);
-        // The MoE vector products' loads, scalar or cooperative, before their columns a pass, one
-        // or as many as the call has tokens: each count of columns is then timed with its own
-        // loads, as a call runs it. Lanes share the loads of whole passes over 32 slices alone,
-        // which down rows of 640 values (Qwen3.8-Flash-Next's, beside 640 rows over 2560) do not
-        // have, so the loads take Hy4-Flash's 1536 rows over 1536.
-        for (const MoeFormat& format : kMoeFormats) {
-            if (format.qtype != QType::GGUF_Q4_K && format.qtype != QType::GGUF_Q6_K) { continue; }
-            calibrate_gguf_moe_products(profile, timer, options,
-                                        std::string("gguf_moe_vector/") + format.name, format,
-                                        {2560, 640, 640, 1536, 1536}, {1, 2, 4, 8});
-        }
-        if (options.monitor && options.only.empty()) { options.monitor->check(device); }
-        calibrate_gguf_moe_up(profile, timer, options);
-        // Inkling 2's widths (2304 hidden; 1280 per expert, whole K-quant blocks) leave a remainder
-        // of 32-value slices past whole warps (`spread`), 2048 and 1024 do not (`whole`). T3_2's
-        // blocks hold 512 values, so its rows with a remainder are those of 2560 and 512.
-        for (const MoeFormat& format : kMoeFormats) {
-            const std::string base = std::string("gguf_moe_columns/") + format.name;
-            if (format.qtype == QType::GGUF_T3_2) {
-                calibrate_gguf_moe_products(profile, timer, options, base + "/spread", format,
-                                            {2560, 512, 1024, 2048, 512}, {2, 4, 8});
-            } else if (format.qtype != QType::GGUF_Q2_K && format.qtype != QType::GGUF_IQ2_XS) {
-                calibrate_gguf_moe_products(profile, timer, options, base + "/spread", format,
-                                            {2304, 1280, 2560, 2304, 1280}, {2, 4, 8});
+    // The sweep installs provisional winners for later products. Each retry
+    // must start with the validated prefix, never with the rejected choices.
+    // Keep restored keys out of both the new measurements and their report.
+    auto accepted = profile;
+    const auto group = [&](std::string_view stage, auto run) {
+        measure_group(profile, options, stage, [&](auto& pending, const CalibrationOptions& settings) {
+            if (!settings.monitor) {
+                run(pending, settings);
+                return;
             }
-            calibrate_gguf_moe_products(profile, timer, options, base + "/whole", format,
-                                        {2048, 1024, 2048, 2048, 1024}, {2, 4, 8});
+            pending = accepted;
+            ops::install_device_route_profile(std::make_shared<const ops::DeviceRouteProfile>(accepted));
+            run(pending, settings);
+            for (const auto& [key, bands] : accepted.routes) { pending.routes.erase(key); }
+        });
+        if (const auto it = options.resumed.find(stage); it != options.resumed.end()) {
+            accepted.routes.insert(it->second->routes.begin(), it->second->routes.end());
+        } else {
+            accepted.routes.insert(profile.routes.begin(), profile.routes.end());
         }
-        calibrate_grouped_q5(profile, timer, options);
-        if (!gguf_only) { calibrate_stq_rows(profile, timer, options); }
-        // Cards without INT8 tensor cores have the CUDA cores' product alone.
-        if (!gguf_only && projections) { calibrate_tcq_rows(profile, timer, options); }
-        if (projections && !ops::turing_shapes_here()) {
-            for (const AsyncMatrixFormat& format : kAsyncMatrixFormats) {
-                calibrate_gguf_matrix(profile, timer, options, format);
-                calibrate_gguf_moe_matrix(profile, timer, options, format);
+    };
+    group("projections", [&](auto& pending, const CalibrationOptions& trial_options) {
+        if (ops::current_device_blackwell()) {
+            StartupWork shares;
+            shares.fp8_shares = {{4352, 5120}, {5120, 8704}};
+            shares.nvfp4_shares = shares.fp8_shares;
+            calibrate_shares(pending, timer, trial_options, shares, properties.l2CacheSize);
+        }
+        if (trial_options.only.empty() || trial_options.only.starts_with("fp8_a8")) {
+            calibrate_fp8_tiles(pending, timer, trial_options);
+        }
+        if (trial_options.only.empty() || trial_options.only.starts_with("bf16_")) {
+            StartupWork work;
+            work.bf16 = {{256, 5120}, {1664, 6656}, {3072, 3072}, {12288, 3072}, {3072, 12288},
+                         {3456, 1152}, {8608, 1152}, {6656, 4096}};
+            calibrate_bf16_products(pending, timer, trial_options, work);
+        }
+    });
+    group("integer products", [&](auto& pending, const CalibrationOptions& trial_options) {
+        if (projections && trial_options.ternary && !gguf_only) {
+            calibrate_ternary(pending, timer, trial_options);
+        }
+        if (trial_options.groupwise) {
+            if (projections && !gguf_only) {
+                calibrate_groupwise(pending, timer, trial_options);
+                calibrate_q6_head_2048(pending, timer, trial_options);
+                calibrate_cublas_prefill(pending, timer, trial_options);
+                calibrate_q8_ksplit(pending, timer, trial_options);
+                calibrate_q8_fused(pending, timer, trial_options);
             }
             if (!gguf_only) {
-                calibrate_dense_rows(profile, timer, options, false);
-                calibrate_dense_rows(profile, timer, options, true);
-                // Cards before sm_90 have the narrow launches alone.
-                if (ninfer::pdl::arch_device()) {
-                    for (const bool q8 : {true, false}) {
-                        for (const std::int32_t hidden : {2048, 2560, 5120}) {
-                            calibrate_hyper_connection(profile, timer, options, q8, hidden);
+                for (int hidden : {2048, 2560}) { calibrate_router(pending, timer, trial_options, hidden); }
+            }
+            calibrate_gguf_projection(pending, timer, trial_options, QType::GGUF_Q5_K, 12288, 2048);
+            for (const auto& shape : ops::gguf::kQ8Projections) {
+                calibrate_gguf_projection(pending, timer, trial_options, QType::GGUF_Q8_0, shape.rows,
+                                          shape.k);
+            }
+            const bool pre_hopper =
+                properties.major < 9 && ops::current_device_tier() != ops::DeviceTier::Blackwell;
+            if (pre_hopper) {
+                calibrate_q8_vector(pending, timer, trial_options, false);
+                calibrate_q8_vector(pending, timer, trial_options, true);
+            }
+            calibrate_gguf_vector(pending, timer, trial_options, pre_hopper);
+            // The MoE vector products' loads, scalar or cooperative, before their columns a pass, one
+            // or as many as the call has tokens: each count of columns is then timed with its own
+            // loads, as a call runs it. Lanes share the loads of whole passes over 32 slices alone,
+            // which down rows of 640 values (Qwen3.8-Flash-Next's, beside 640 rows over 2560) do not
+            // have, so the loads take Hy4-Flash's 1536 rows over 1536.
+            for (const MoeFormat& format : kMoeFormats) {
+                if (format.qtype != QType::GGUF_Q4_K && format.qtype != QType::GGUF_Q6_K) { continue; }
+                calibrate_gguf_moe_products(pending, timer, trial_options,
+                                            std::string("gguf_moe_vector/") + format.name, format,
+                                            {2560, 640, 640, 1536, 1536}, {1, 2, 4, 8});
+            }
+        }
+    });
+    if (options.groupwise) {
+        group("MoE columns", [&](auto& pending, const CalibrationOptions& trial_options) {
+            calibrate_gguf_moe_up(pending, timer, trial_options);
+            // Inkling 2's widths (2304 hidden; 1280 per expert, whole K-quant blocks) leave a remainder
+            // of 32-value slices past whole warps (`spread`), 2048 and 1024 do not (`whole`). T3_2's
+            // blocks hold 512 values, so its rows with a remainder are those of 2560 and 512.
+            for (const MoeFormat& format : kMoeFormats) {
+                const std::string base = std::string("gguf_moe_columns/") + format.name;
+                if (format.qtype == QType::GGUF_T3_2) {
+                    calibrate_gguf_moe_products(pending, timer, trial_options, base + "/spread", format,
+                                                {2560, 512, 1024, 2048, 512}, {2, 4, 8});
+                } else if (format.qtype != QType::GGUF_Q2_K && format.qtype != QType::GGUF_IQ2_XS) {
+                    calibrate_gguf_moe_products(pending, timer, trial_options, base + "/spread", format,
+                                                {2304, 1280, 2560, 2304, 1280}, {2, 4, 8});
+                }
+                calibrate_gguf_moe_products(pending, timer, trial_options, base + "/whole", format,
+                                            {2048, 1024, 2048, 2048, 1024}, {2, 4, 8});
+            }
+            calibrate_grouped_q5(pending, timer, trial_options);
+            if (!gguf_only) { calibrate_stq_rows(pending, timer, trial_options); }
+            // Cards without INT8 tensor cores have the CUDA cores' product alone.
+            if (!gguf_only && projections) { calibrate_tcq_rows(pending, timer, trial_options); }
+        });
+        if (projections && !ops::turing_shapes_here()) {
+            group("matrices", [&](auto& pending, const CalibrationOptions& trial_options) {
+                for (const AsyncMatrixFormat& format : kAsyncMatrixFormats) {
+                    calibrate_gguf_matrix(pending, timer, trial_options, format);
+                    calibrate_gguf_moe_matrix(pending, timer, trial_options, format);
+                }
+            });
+            group("dense rows", [&](auto& pending, const CalibrationOptions& trial_options) {
+                if (!gguf_only) {
+                    calibrate_dense_rows(pending, timer, trial_options, false);
+                    calibrate_dense_rows(pending, timer, trial_options, true);
+                    // Cards before sm_90 have the narrow launches alone.
+                    if (ninfer::pdl::arch_device()) {
+                        for (const bool q8 : {true, false}) {
+                            for (const std::int32_t hidden : {2048, 2560, 5120}) {
+                                calibrate_hyper_connection(pending, timer, trial_options, q8, hidden);
+                            }
                         }
                     }
                 }
+            });
+        }
+    }
+    group("quantized projections", [&](auto& pending, const CalibrationOptions& trial_options) {
+        if (projections && trial_options.nvfp4 && !gguf_only) {
+            calibrate_nvfp4_fused(pending, timer, trial_options);
+            if (!ops::turing_shapes_here()) { calibrate_nvfp4_general(pending, timer, trial_options); }
+            if (ops::current_device_compute_capability() < 90) {
+                calibrate_nvfp4_cublas_int8(pending, timer, trial_options);
             }
         }
-    }
-    if (projections && options.nvfp4 && !gguf_only) {
-        calibrate_nvfp4_fused(profile, timer, options);
-        if (!ops::turing_shapes_here()) { calibrate_nvfp4_general(profile, timer, options); }
-        if (ops::current_device_compute_capability() < 90) {
-            calibrate_nvfp4_cublas_int8(profile, timer, options);
+    });
+    group("linear attention", [&](auto& pending, const CalibrationOptions& trial_options) {
+        if (projections && !gguf_only) { calibrate_fractional_q4(pending, timer, trial_options); }
+        if (trial_options.linear_attention && !gguf_only && !ops::current_device_pascal()) {
+            calibrate_linear_attention(pending, timer, trial_options);
         }
-    }
-    if (projections && !gguf_only) { calibrate_fractional_q4(profile, timer, options); }
-    if (options.linear_attention && !gguf_only && !ops::current_device_pascal()) {
-        calibrate_linear_attention(profile, timer, options);
-    }
+    });
     if (attention) {
-        calibrate_attention(profile, timer, options, KvCacheStorage::RotatedInt8KeyInt4ValueGroup64,
-                            "rk8v4");
-        calibrate_attention(profile, timer, options, KvCacheStorage::RotatedLloyd4KeyInt4Value,
-                            "rk4v4");
-        calibrate_attention(profile, timer, options, KvCacheStorage::RotatedInt4KeyInt4ValueE8,
-                            "rk4v4-e8");
-        calibrate_attention(profile, timer, options, KvCacheStorage::RotatedE8RootKeyInt4Value,
-                            "rk2v4-e8");
-        calibrate_attention(profile, timer, options, KvCacheStorage::Int8Group64, "int8");
+        const auto measure_attention = [&](KvCacheStorage storage, const char* coding) {
+            group(std::string("attention ") + coding, [&](auto& pending, const CalibrationOptions& trial_options) {
+                calibrate_attention(pending, timer, trial_options, storage, coding);
+            });
+        };
+        measure_attention(KvCacheStorage::RotatedInt8KeyInt4ValueGroup64, "rk8v4");
+        measure_attention(KvCacheStorage::RotatedLloyd4KeyInt4Value, "rk4v4");
+        measure_attention(KvCacheStorage::RotatedInt4KeyInt4ValueE8, "rk4v4-e8");
+        measure_attention(KvCacheStorage::RotatedE8RootKeyInt4Value, "rk2v4-e8");
+        measure_attention(KvCacheStorage::Int8Group64, "int8");
     }
     const double seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();

@@ -58,11 +58,14 @@ preset takes precedence. Tensor parallelism measures rank transfers on the actua
 of the same geometry share the mean memory rate when the slower one reaches 80% of the faster one.
 CPU expert work and host or disk delivery retain their runtime measurements.
 
-The engine reads clocks, enforced power limit, PCIe width and generation and slowdown events when
-NVML supplies them. A change in the availability of the power limit invalidates local
-measurements. The cache remains usable when both readings are missing. Every five seconds an Engine with telemetry
-checks for a sustained power limit change or thermal slowdown. Three consecutive samples request a
-fresh check at the next Engine initialization in the same process. Running graphs retain their plans.
+The engine reads clocks, PCIe width and generation, slowdown events and power limits if NVML supplies them.
+The configured power limit identifies the environment. The effective limit can change with the load, especially on laptops.
+The engine shows that limit in telemetry. It does not use it as a cache key.
+If only one of two profiles has a configured limit, the engine keeps their measurements separate.
+If neither has a limit, the engine can compare rates alone.
+Every five seconds the engine checks the configured limit and thermal slowdown.
+Three consecutive changes request a fresh check when the next Engine starts in this process.
+Running graphs retain their plans.
 
 An RTX 2080 Ti with 22 GiB can use the same measured kernel geometry as the 11 GiB version.
 Memory planning uses available CUDA memory and the applicable OS budget. Neither capacity nor a
@@ -79,7 +82,11 @@ samples and confirms a win in a second comparison. A new measurement needs a 5% 
 comparison. A known GPU has a three-second budget and a GPU without a built-in entry has ten
 seconds per device. The budget limits admission of trials. An in-flight kernel, CUDA initialization
 or allocation can extend elapsed time. A noisy probe, thermal slowdown or less than 1536 MiB free
-skips the automatic sweep. Missing decisions retain the previous layer.
+skips the automatic sweep. Before the engine applies new decisions, a short probe checks for thermal
+slowdown, a change in the configured power limit or a rate change over 15%. If the check fails,
+the engine discards the new decisions and skips idle trials. If a lower rate excludes an otherwise compatible key and no other record
+supplies that key, the engine retries once with 320 ms of GPU load before it starts trials.
+A complete cache hit needs no second probe.
 
 | Route | What can change at startup |
 | --- | --- |
@@ -137,7 +144,7 @@ The table applies to individual projections, including eligible GGUF fused SiLU 
 Grouped experts, row gathers, specialized kernels and wide prompts do not use these trials.
 A model can use several of the listed products, or none. The startup checks remain in effect.
 
-The worker uses a single GPU with a stable probe, a power limit and a temperature reading.
+The worker uses a single GPU with a stable probe, a configured power limit and a temperature reading.
 Suspend mode, several ranks, a shared device in this process or battery operation can prevent trials.
 Other processes can still affect the results. On Blackwell, the worker measures only direct
 launches. Even an unsuccessful graph trial slowed later model replays in tests. Blackwell
@@ -202,7 +209,7 @@ Writers lock a sibling `.lock` file while they merge the new keys and replace th
 The operating system releases the lock when the writer closes the file or exits.
 
 A key is stale when its revision changes, a relevant rate differs by more than 25% of the larger
-value or a known power limit differs by more than 12% of the larger limit. Attention includes
+value or the configured power limit differs by more than 12% of the larger limit. Attention includes
 the mixed-to-half throughput ratio. Memory capacity, instantaneous temperature, clock samples
 and PCIe measurements stay out of kernel keys. Each rank uses its own device's records.
 
@@ -247,14 +254,44 @@ The offline utility makes a separate decision at each width.
 
 The initial times in the log can differ from the confirmation times. Close decisions can still change
 between runs. The limited startup check keeps its median, single candidate and time budget.
-Idle profiling uses its own comparisons. A new measurement revision separates previous sweep results
-from current ones in the local cache and in report groups.
+Idle profiling uses its own comparisons. A new revision separates measurements that used
+the effective power limit from measurements that use the configured limit.
+The engine can reuse a local `sweep2` entry if the configured limit is available and agrees
+with the stored limit within 12%. The other revision and rate checks still apply.
+Built-in profiles still supply the initial choices.
 
-The offline utility checks three consecutive windows of compute and local copy rates.
-It allows 16 attempts and two seconds to start them per check. Each rate must agree within
-12% across the windows. The utility checks again during the run and before the save. Thermal
-slowdown, a power cap change over 12% or throughput drift over 15% stops the save and upload.
-The original file remains available. Close competing GPU applications before a retry.
+### GPU warmup and stability
+
+Both `ninfer-calibrate` and `--device-profile calibrate` apply the same checks to each GPU.
+The utility alternates scalar products, supported tensor products and local memory copies before it times any candidate.
+It measures rates after each 100 ms of load. It normally applies at least two seconds of load.
+A busy GPU with clock readings can qualify earlier. The GPU must still pass the stability checks.
+
+The monitor compares three sets of rates over eleven samples.
+The medians must agree within 5%. The SM and memory clocks must each stay within 3% when available.
+The monitor can use rates alone without NVML. It allows up to ten seconds to start warmup samples.
+It never sets clocks or power limits. A stable card can run below its advertised boost clock.
+
+Each attention format has its own measurement group. After each group, the monitor checks three samples under load. It compares all supported rates with the warm reference.
+The monitor warns if the GPU reports thermal slowdown. It accepts a stable group if each rate
+is within 15% of the reference and the configured limit is within 12%. A thermal event or
+a lower clock alone does not force a repeat. If rates or the configured limit fail the checks,
+the monitor warms the GPU again. If it recovers, the utility repeats only the affected group once.
+If the second check fails, the utility keeps the previous profile and sends no report.
+
+For a manual sweep, the engine saves each verified group in a local file next to the profile
+with the suffix `.partial-<number>`. A later run can resume after warmup if the device, build,
+CUDA versions, configured limit, route catalog and options match. The engine also checks the
+key revisions and rates. A rate change over 15% prevents reuse. The engine removes the
+progress file after it saves the profile. A separate tensor-parallel rank check does not use this file.
+
+The interactive report includes only new measurements. It omits groups from the progress file.
+Use `--report` or `--print-report` to measure all requested groups again in one run.
+
+Use `--detail` for individual samples and `--quiet` to suppress progress.
+Set `NINFER_PROFILE_DETAIL=1` for detailed samples during server calibration.
+The optional report excludes individual samples, clock readings and temperatures.
+Automatic startup and idle trials do not run the full warmup.
 
 ### Optional calibration reports
 
@@ -277,7 +314,7 @@ The separate local `--print` output includes a UUID. Do not publish it as a cont
 
 The report includes only these fields.
 
-- GPU model and compute capability, SM count, total VRAM, bus width and power limit.
+- GPU model and compute capability, SM count, total VRAM, bus width and configured power limit.
 - GPU compute rates, local memory copy rate and probe spread.
 - Stability window and check counts, maximum rate drift and the rate dependencies of each key.
 - CUDA driver and runtime versions, NInfer-all release and build ID. Custom labels outside the release and commit formats become generic labels.

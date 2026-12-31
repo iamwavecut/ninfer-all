@@ -10,36 +10,177 @@
 
 int main() {
     using namespace ninfer;
-    calibration::CalibrationMonitor monitor;
+    using calibration::CalibrationMonitor;
+    using calibration::ProbeWindow;
+    using namespace std::chrono_literals;
     DeviceRates hot{};
     hot.simt = 70;
     hot.int8 = 625;
     hot.d2d = 456;
     DeviceRates cold = hot;
     cold.int8 = 390;
-    int passes = 0;
-    const auto stable = calibration::converged_probe([&] { return ++passes == 1 ? cold : hot; },
-                                                     monitor.quality);
-    if (passes != 4 || stable.int8 != 625) { return 1; }
-    for (int i = 0; i < 3; ++i) { monitor.observe(stable, {}); }
-    auto fails = [](auto fn) {
+    auto fails = [](auto fn, std::string_view metric) {
         try {
             fn();
-        } catch (const std::runtime_error&) { return true; }
+        } catch (const std::runtime_error& e) {
+            return std::string_view(e.what()).find(metric) != std::string_view::npos;
+        }
         return false;
     };
-    GpuReading thermal{};
-    thermal.clock_events = 0x40;
-    GpuReading capped{};
-    capped.power_limit_watts = 100;
-    if (!fails([&] { monitor.observe(cold, {}); }) ||
-        !fails([&] { monitor.observe(hot, thermal); }) ||
-        !fails([&] { monitor.observe(hot, capped); }) ||
-        !fails([&] {
-            calibration::ProbeQuality q;
-            calibration::converged_probe([&] { return ++passes % 2 ? cold : hot; }, q);
-        })) {
-        return 1;
+
+    // Three identical cold readings once passed the gate. The same boost can
+    // arrive late with a constant power limit or without any NVML fields.
+    int passes = 0;
+    GpuReading board{};
+    board.configured_limit_watts = board.power_limit_watts = 280;
+    board.memory_clock_mhz = 9501;
+    CalibrationMonitor monitor([&](auto load) {
+        const bool idle = ++passes <= 15;
+        board.sm_clock_mhz = idle ? 540 : 1725;
+        if (passes <= 20 && load < 100ms) { throw std::runtime_error("short cold warmup"); }
+        return ProbeWindow{idle ? cold : hot, board};
+    });
+    monitor.begin();
+    if (passes < 26 || monitor.baseline.int8 != 625 || monitor.power_limit != 280) { return 1; }
+    if (!monitor.check("first", false) || !monitor.check("last", false)) { return 1; }
+
+    int count = 0;
+    CalibrationMonitor blind([&](auto) { return ProbeWindow{++count <= 12 ? cold : hot, {}}; });
+    blind.begin();
+    if (blind.baseline.int8 != 625 || blind.power_limit || !blind.check("blind", false)) { return 1; }
+
+    // Laptop readings from #1712. The effective cap can also be the only available cap.
+    for (bool management : {false, true}) {
+        GpuReading laptop{};
+        if (management) { laptop.configured_limit_watts = 115; }
+        laptop.power_limit_watts = 115;
+        laptop.sm_clock_mhz = 2655;
+        CalibrationMonitor portable([&](auto) { return ProbeWindow{hot, laptop}; });
+        portable.begin();
+        for (double cap : {138.30, 135.03, 133.8, 135.6, 140.0}) {
+            laptop.power_limit_watts = cap;
+            if (!portable.check("boost", false)) { return 1; }
+        }
+        laptop.configured_limit_watts.reset();
+        if (!portable.check("missing", false)) { return 1; }
+        if (management) {
+            laptop.configured_limit_watts = 80;
+            if (!fails([&] { (void)portable.check("loaded", false); }, "configured limit")) { return 1; }
+        }
+    }
+
+    // A 2080 Ti at its steady thermal limit still measures within tolerance.
+    board.utilization_percent = 99;
+    board.sm_clock_mhz = 1875;
+    board.configured_limit_watts = 250;
+    DeviceRates turing = hot;
+    turing.int8 = 237;
+    int warnings = 0;
+    CalibrationMonitor limited([&](auto) { return ProbeWindow{turing, board}; },
+        [&](const std::string& line) { warnings += line.find("warning: thermal") != std::string::npos; });
+    limited.begin();
+    board.sm_clock_mhz = 1560;
+    board.clock_events = 0x20;
+    board.temperature_celsius = 84;
+    board.configured_limit_watts = 249;
+    turing.int8 = 220;
+    if (!limited.check("quantized projections", false) || warnings != 1) { return 1; }
+    turing.int8 = 171;
+    if (!fails([&] { (void)limited.check("overheat", false); }, "INT8")) { return 1; }
+    board = {};
+    board.configured_limit_watts = 280;
+    if (!calibration::compatible_trial(hot, 281, hot, board) ||
+        calibration::compatible_trial(cold, 280, hot, board) ||
+        calibration::compatible_trial(hot, 210, hot, board)) { return 1; }
+
+    ProbeWindow sample{hot, {}};
+    int bad = 0;
+    CalibrationMonitor recovery([&](auto) {
+        if (bad > 0) { --bad; return ProbeWindow{cold, {}}; }
+        return sample;
+    });
+    recovery.begin();
+    ops::DeviceRouteProfile complete;
+    complete.routes["first"] = {{1, "kept"}};
+    calibration::CalibrationOptions trial;
+    calibration::Confirmations votes;
+    trial.confirmations = &votes;
+    trial.monitor = &recovery;
+    int attempts = 0;
+    bad = 3;
+    auto run = [&](auto& pending, const auto& settings) {
+        ++attempts;
+        pending.routes["next"] = {{1, attempts == 1 ? "discard" : "valid"}};
+        ++(*settings.confirmations)["next"].pairs;
+    };
+    calibration::measure_group(complete, trial, "next", run);
+    if (attempts != 2 || votes.at("next").pairs != 1 || complete.routes.size() != 2 ||
+        complete.routes.at("first")[0].schedule != "kept" ||
+        complete.routes.at("next")[0].schedule != "valid") { return 1; }
+    sample.rates = cold;
+    if (!fails([&] { calibration::measure_group(complete, trial, "persistent", run); }, "INT8") ||
+        votes.at("next").pairs != 1 || attempts != 3) { return 1; }
+    sample.rates = hot;
+    sample.gpu.clock_events = 0x40;
+    if (!recovery.check("limited", true)) { return 1; }
+    CalibrationMonitor unstable([&](auto) { return ProbeWindow{++passes % 2 ? cold : hot, {}}; });
+    if (!fails([&] { unstable.begin(); }, "INT8")) { return 1; }
+    // A restart can restore only validated groups from the same environment.
+    // The local checkpoint never supplies keys to the report for the new run.
+    {
+        const auto path = std::filesystem::temp_directory_path() /
+            ("ninfer-resume-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        calibration::RouteEnvironment machine;
+        machine.uuid = "local-id";
+        machine.power_limit = 280;
+        machine.rates = hot;
+        auto prepare = [&](runtime::CalibrationCheckpoint& p, calibration::CalibrationOptions& o,
+                           const auto& env, bool fresh = false) {
+            o.monitor = &monitor;
+            p.prepare(path, env, "local-catalog", "test", 82, 384, o, fresh);
+        };
+        const std::string key = "attn_pv_f16/decode";
+        {
+            runtime::CalibrationCheckpoint p;
+            calibration::CalibrationOptions o;
+            prepare(p, o, machine);
+            ops::DeviceRouteProfile group;
+            group.routes[key] = {{1, "on"}};
+            o.checkpoint("saved", group);
+        }
+        if (std::filesystem::exists(path)) { return 1; }
+        for (int which = 0; which < 4; ++which) {
+            runtime::CalibrationCheckpoint p;
+            calibration::CalibrationOptions o;
+            auto other = machine;
+            if (which == 0) { other.power_limit = 160; }
+            if (which == 1) { other.rates = cold; }
+            if (which == 2) { ++o.repeat; }
+            prepare(p, o, other, which == 3);
+            if (!o.resumed.empty()) { return 1; }
+        }
+        runtime::CalibrationCheckpoint second;
+        calibration::CalibrationOptions resume;
+        prepare(second, resume, machine);
+        if (!resume.resumed.contains("saved") || !resume.resumed.at("saved")->routes.contains(key)) {
+            return 1;
+        }
+        ops::DeviceRouteProfile measured;
+        calibration::measure_group(measured, resume, "saved", [](auto&, const auto&) {
+            throw std::runtime_error("repeated a validated group");
+        });
+        measured.routes["attn_pv_f16/prompt"] = {{2, "on"}};
+        const auto fresh = runtime::calibrated_device_profile_entry(measured, "local-catalog", machine);
+        const auto combined = second.combine(fresh);
+        if (combined.profile.routes.size() != 2 || !combined.calibration->stamps.contains(key) ||
+            fresh.profile.routes.contains(key)) { return 1; }
+        const auto report = nlohmann::json::parse(calibrate::report_body(fresh, machine, resume, 1, "local"));
+        if (report.at("full") != false || report.at("routes").contains(key)) { return 1; }
+        second.finish();
+        runtime::CalibrationCheckpoint cleared;
+        calibration::CalibrationOptions again;
+        prepare(cleared, again, machine);
+        if (!again.resumed.empty()) { return 1; }
     }
     runtime::DeviceProfileEntry entry;
     auto& p = entry.profile;
@@ -75,7 +216,7 @@ int main() {
     const auto j = nlohmann::json::parse(text);
     if (text.find("private") != std::string::npos || text.find("777777") != std::string::npos ||
         j.at("confirmations").at("attn_pv_f16/decode") != nlohmann::json::array({3, 1, 2, -4, 201}) ||
-        j.at("version") != 2 || j.at("quality") != nlohmann::json::array({4, 3, 0}) ||
+        j.at("version") != 2 || j.at("quality") != nlohmann::json::array({monitor.quality.windows, 4, 0}) ||
         j.at("dependencies").at("attn_pv_f16/decode") != 13 ||
         j.at("full") != false || j.at("memory_mib") != 22528 || j.at("rates").at("half") != 420 ||
         j.at("revisions").size() != 1 || j.at("ninfer_build") != meta.ninfer_build ||

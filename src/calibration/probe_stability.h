@@ -7,12 +7,12 @@
 #include <array>
 #include <chrono>
 #include <cmath>
-#include <stdexcept>
+#include <functional>
+#include <string>
+#include <string_view>
 
 namespace ninfer::calibration {
 
-// Probe bursts can agree with each other while a card is still leaving idle clocks.
-// Compare complete passes. Zero on both sides denotes an unsupported instruction.
 inline constexpr auto probe_fields = std::array{
     &DeviceRates::simt, &DeviceRates::half, &DeviceRates::mixed, &DeviceRates::bf16,
     &DeviceRates::int8, &DeviceRates::fp8, &DeviceRates::d2d};
@@ -32,72 +32,51 @@ inline bool usable_probe(const DeviceRates& r) {
            rate_distance(r, r) == 0;
 }
 
+inline bool compatible_reading(const DeviceRates& rates, double limit, const GpuReading& gpu) {
+    const double current = gpu.configured_limit_watts.value_or(0);
+    return usable_probe(rates) && !gpu.thermal_slowdown() &&
+           std::abs(current - limit) <= 0.12 * std::max(current, limit);
+}
+
+// A short automatic trial must not publish measurements under a cold stamp.
+inline bool compatible_trial(const DeviceRates& before, double limit,
+                             const DeviceRates& after, const GpuReading& gpu) {
+    return usable_probe(before) && compatible_reading(after, limit, gpu) &&
+           rate_distance(before, after) <= 0.15;
+}
+
 struct ProbeQuality {
     int windows = 0;
     int checks = 0;
     int drift_bp = 0;
 };
 
-template <class Sample>
-DeviceRates converged_probe(Sample sample, ProbeQuality& quality) {
-    using Clock = std::chrono::steady_clock;
-    const auto deadline = Clock::now() + std::chrono::seconds(2);
-    std::array<DeviceRates, 3> readings{};
-    int count = 0;
-    for (int i = 0; i < 16 && Clock::now() < deadline; ++i) {
-        const auto next = sample();
-        ++quality.windows;
-        if (!usable_probe(next)) {
-            count = 0;
-            continue;
-        }
-        readings[count++ % 3] = next;
-        if (count < 3) { continue; }
-        const auto& [a, b, c] = readings;
-        if (std::max({rate_distance(a, b), rate_distance(b, c), rate_distance(c, a)}) > 0.12) {
-            continue;
-        }
-        DeviceRates result = next;
-        for (auto field : probe_fields) {
-            result.*field = std::clamp(a.*field, std::min(b.*field, c.*field),
-                                       std::max(b.*field, c.*field));
-        }
-        result.spread = std::max({a.spread, b.spread, c.spread});
-        return result;
-    }
-    throw std::runtime_error("GPU throughput did not stabilize. Retry with an idle GPU");
-}
+struct ProbeWindow {
+    DeviceRates rates;
+    GpuReading gpu;
+};
 
-struct CalibrationMonitor {
+// One monitor per device and manual calibration. No state survives the run.
+class CalibrationMonitor {
+  public:
+    using Log = std::function<void(const std::string&)>;
+    using Sample = std::function<ProbeWindow(std::chrono::milliseconds)>;
     DeviceRates baseline{};
     double power_limit = 0;
     ProbeQuality quality{};
 
-    void observe(const DeviceRates& now, const GpuReading& gpu) {
-        const double cap = gpu.power_limit_watts.value_or(0);
-        if (!usable_probe(now) || gpu.thermal_slowdown()) {
-            throw std::runtime_error("Unstable GPU or thermal slowdown during calibration");
-        }
-        if (quality.checks == 0) {
-            baseline = now;
-            power_limit = cap;
-        }
-        const double delta = rate_distance(now, baseline);
-        if (delta > 0.15 || std::abs(cap - power_limit) > 0.12 * std::max(cap, power_limit)) {
-            throw std::runtime_error("GPU throughput or power limit changed. No profile saved");
-        }
-        quality.drift_bp = std::max(quality.drift_bp, int(std::lround(10000 * delta)));
-        ++quality.checks;
-    }
+    explicit CalibrationMonitor(int device, Log log = {}, bool detail = false);
+    explicit CalibrationMonitor(Sample sample, Log log = {}, bool detail = false);
+    void begin();
+    // False means that the GPU recovered but the group must be measured again.
+    [[nodiscard]] bool check(std::string_view stage, bool retry);
 
-    void check(int device) {
-        const auto r = converged_probe([] { return probe_device_rates(false); }, quality);
-        GpuReading gpu{};
-        for (const auto& reading : read_gpu_telemetry()) {
-            if (reading.device == device) { gpu = reading; }
-        }
-        observe(r, gpu);
-    }
+  private:
+    Sample sample_;
+    Log log_;
+    bool detail_;
+    ProbeWindow measure(std::string_view stage, bool warm);
+    std::string difference(const ProbeWindow& now) const;
 };
 
 } // namespace ninfer::calibration

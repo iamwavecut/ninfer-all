@@ -28,7 +28,8 @@ struct RouteEnvironment {
 
     [[nodiscard]] RouteStamp stamp(std::string_view key) const;
     // Largest fraction of any relevant tolerance consumed. Incompatible records have no score.
-    [[nodiscard]] std::optional<double> distance(std::string_view key, const RouteStamp& previous) const;
+    [[nodiscard]] std::optional<double> distance(std::string_view key, const RouteStamp& previous,
+                                                 bool* below = nullptr) const;
     [[nodiscard]] bool accepts(std::string_view key, const RouteStamp& previous) const {
         return distance(key, previous).has_value();
     }

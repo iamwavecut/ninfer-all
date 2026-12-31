@@ -17,6 +17,8 @@
 #include <string_view>
 #include <vector>
 
+namespace ninfer::calibration { struct CalibrationOptions; }
+
 namespace ninfer::runtime {
 
 // Which binary measured an entry, against which route catalog, on which driver, and when. The SM
@@ -75,7 +77,23 @@ diagnostic_device_route_profile(std::string_view hardware_class, int multiproces
 [[nodiscard]] std::optional<ops::DeviceRouteProfile>
 local_device_route_profile(std::string_view hardware_class, int multiprocessors, int memory_bus_bits,
                            const std::filesystem::path& path, const calibration::RouteEnvironment& env,
-                           const std::function<void(const std::string&)>& log = {});
+                           const std::function<void(const std::string&)>& log = {},
+                           bool* cold_miss = nullptr);
+
+// Manual runs only. A partial file cannot be installed or reported. Join
+// compatible groups only at publication and retain their original stamps.
+class CalibrationCheckpoint {
+public:
+    void prepare(const std::filesystem::path& path, const calibration::RouteEnvironment& env,
+                 const std::string& catalog, const std::string& hardware, int sms, int bus,
+                 calibration::CalibrationOptions& options, bool fresh = false);
+    [[nodiscard]] DeviceProfileEntry combine(DeviceProfileEntry entry) const;
+    void finish() const;
+
+private:
+    std::filesystem::path file_;
+    std::map<std::string, DeviceProfileEntry> groups_;
+};
 
 // Save newly measured keys atomically. Untouched keys keep their own measurement stamps.
 DeviceProfileEntry upsert_device_route_profile_atomic(const std::filesystem::path& path,

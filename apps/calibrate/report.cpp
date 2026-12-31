@@ -44,7 +44,7 @@ std::string report_body(const runtime::DeviceProfileEntry& measured,
             }
         }
     }
-    const bool full = options.only.empty() && options.ternary && options.groupwise &&
+    const bool full = options.resumed.empty() && options.only.empty() && options.ternary && options.groupwise &&
                       options.nvfp4 && options.attention && options.linear_attention;
     // Build labels can be arbitrary environment strings. Recognize only the
     // release tag, git describe and commit forms used by our builds.

@@ -1,4 +1,5 @@
 #include "core/device_probe.h"
+#include "core/gpu_telemetry.h"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -116,7 +117,8 @@ struct Sample {
 
 } // namespace
 
-DeviceRates probe_device_rates(bool host_transfers) {
+DeviceRates probe_device_rates(bool host_transfers, std::chrono::milliseconds load,
+                               GpuReading* during_load) {
     DeviceRates r;
     int device = 0;
     cudaDeviceProp p{};
@@ -139,6 +141,35 @@ DeviceRates probe_device_rates(bool host_transfers) {
         return r;
     }
     pattern<<<blocks, 128, 0, s.stream>>>(static_cast<unsigned*>(s.data), bytes / 4);
+    // Queue short batches on the measurement stream. Reuse its buffers and keep the last
+    // batch adjacent to the first timed product. Ordinary startup does not run this loop.
+    if (load.count() > 0) {
+        auto* sink = static_cast<float*>(s.data);
+        auto* second = static_cast<char*>(s.data) + bytes;
+        if (cudaEventRecord(s.start, s.stream) != cudaSuccess) { return {}; }
+        float elapsed = 0;
+        do {
+            for (int i = 0; i < 8; ++i) {
+                products<Simt><<<blocks, 128, 0, s.stream>>>(sink, 4096, 0.125f);
+                if (r.image >= 70) {
+                    products<Mixed><<<blocks, 128, 0, s.stream>>>(sink, 512, 0.125f);
+                }
+                if (cudaGetLastError() != cudaSuccess ||
+                    cudaMemcpyAsync(second, s.data, bytes, cudaMemcpyDeviceToDevice, s.stream) !=
+                        cudaSuccess) { return {}; }
+            }
+            // Query NVML with work in flight, before waiting for this batch.
+            if (during_load && (elapsed == 0 || elapsed >= 0.75 * load.count())) {
+                for (const auto& g : read_gpu_telemetry()) {
+                    if (g.device == device) { *during_load = g; break; }
+                }
+                if (elapsed > 0) { during_load = nullptr; }
+            }
+            if (cudaEventRecord(s.stop, s.stream) != cudaSuccess ||
+                cudaEventSynchronize(s.stop) != cudaSuccess ||
+                cudaEventElapsedTime(&elapsed, s.start, s.stop) != cudaSuccess) { return {}; }
+        } while (elapsed < load.count());
+    }
     const auto compute = [&]<Product P>() {
         constexpr int rounds = P == Simt ? 1024 : 128;
         constexpr double ops = P == Simt ? 16.0 : 4.0 * 8192 / 32;

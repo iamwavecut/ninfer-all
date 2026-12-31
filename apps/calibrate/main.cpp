@@ -37,7 +37,7 @@ namespace {
 constexpr char kDisclosure[] =
     "Optional report to the NInfer-all maintainer at https://ninfer-all.selit.ski/v1/ninfer/profiles\n"
     "for review and possible inclusion in built-in profiles. This run only.\n"
-    "Sends GPU model, SM count, VRAM size, bus width, power limit, GPU math and\n"
+    "Sends GPU model, SM count, VRAM size, bus width, configured limit, GPU math and\n"
     "memory rates and their spread, CUDA driver and runtime versions, NInfer-all version and\n"
     "build, full or partial scope, repeats, margin, route catalog, measured bands,\n"
     "schedules, revisions, rate dependencies, stability window and check counts,\n"
@@ -69,9 +69,10 @@ bool prompt_for_report() {
         "  at PATH (default: $NINFER_DEVICE_PROFILES, else the user cache), stamped with\n"
         "  this build's route catalog. --only limits it to the route keys starting with\n"
         "  PREFIX (the stored entry keeps the other keys it measured before); --detail logs\n"
-        "  every candidate; --print writes the stored entry to stdout. --config FILE reads\n"
-        "  options from a launch configuration (docs/cli.md#launch-configuration-files);\n"
-        "  every switch also takes its --no- form.\n"
+        "  GPU warmup, stability checks and candidates. --print writes the stored entry.\n"
+        "  --config FILE reads a launch configuration (docs/cli.md#launch-configuration-files).\n"
+        "  Each switch also takes its --no- form. A local retry can reuse completed groups.\n"
+        "  --report and --print-report always start fresh. Reports exclude restored groups.\n"
         "  --repeat sets samples per block (default 11, minimum 3). Close comparisons\n"
         "  use three times as many samples per confirmation block. --margin sets the\n"
         "  required fractional gain over the compiled route (default 0.03).\n"
@@ -176,31 +177,35 @@ int main(int argc, char** argv) {
         if (arguments.print_report || arguments.report.value_or(true)) {
             options.confirmations = &confirmations;
         }
-        ninfer::calibration::CalibrationMonitor monitor;
-        monitor.check(device);
+        ninfer::calibration::CalibrationMonitor monitor(device, options.log, options.detail);
+        monitor.begin();
         options.monitor = &monitor;
         const auto tier = ninfer::ops::device_tier(device);
         const auto env = ninfer::calibration::route_environment(
             tier, monitor.baseline, monitor.power_limit);
+        const std::filesystem::path path =
+            out.empty() ? ninfer::runtime::default_device_profile_path() : out;
+        const auto hardware = ninfer::runtime::context_cost_hardware_class(
+            properties.name, properties.major, properties.minor);
+        const auto catalog = ninfer::calibration::calibration_route_catalog_digest(
+            tier, properties.major * 10 + properties.minor);
+        ninfer::runtime::CalibrationCheckpoint progress;
+        progress.prepare(path, env, catalog, hardware, properties.multiProcessorCount,
+                         properties.memoryBusWidth, options,
+                         arguments.print_report || arguments.report.value_or(false));
         auto routes = ninfer::calibration::calibrate_device_routes(options);
-        monitor.check(device);
         if (!arguments.quiet) {
             const auto& q = monitor.quality;
             std::fprintf(stderr, "GPU stability: %d windows, %d checks, maximum drift %.2f%%\n",
                          q.windows, q.checks, q.drift_bp / 100.0);
         }
         ninfer::runtime::DeviceProfileEntry entry =
-            ninfer::runtime::calibrated_device_profile_entry(
-                std::move(routes),
-                ninfer::calibration::calibration_route_catalog_digest(
-                    tier, properties.major * 10 + properties.minor), env);
-        entry.profile.hardware_class = ninfer::runtime::context_cost_hardware_class(
-            properties.name, properties.major, properties.minor);
+            ninfer::runtime::calibrated_device_profile_entry(std::move(routes), catalog, env);
+        entry.profile.hardware_class = hardware;
         entry.profile.origin = std::string("ninfer-calibrate on ") + properties.name;
-        const std::filesystem::path path =
-            out.empty() ? ninfer::runtime::default_device_profile_path() : out;
         const ninfer::runtime::DeviceProfileEntry stored =
-            ninfer::runtime::upsert_device_route_profile_atomic(path, entry, env);
+            ninfer::runtime::upsert_device_route_profile_atomic(path, progress.combine(entry), env);
+        progress.finish();
         std::fprintf(
             stderr,
             "stored %zu measured keys for %s (%d SMs, %d-bit memory bus, route catalog %s) in "
@@ -212,7 +217,7 @@ int main(int argc, char** argv) {
             std::fputs(ninfer::runtime::serialize_device_route_profiles({stored}).c_str(), stdout);
         }
         if (arguments.print_report ||
-            (arguments.report ? *arguments.report : (!entry.profile.routes.empty() && prompt_for_report()))) {
+            (arguments.report ? *arguments.report : (!entry.profile.routes.empty() && monitor.quality.checks >= 3 && prompt_for_report()))) {
             try {
                 const auto body = ninfer::calibrate::report_body(
                     entry, env, options, properties.totalGlobalMem, NINFER_VERSION);

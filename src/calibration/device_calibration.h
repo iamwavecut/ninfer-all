@@ -23,6 +23,8 @@
 #include <functional>
 #include <span>
 #include <string>
+#include <string_view>
+#include <utility>
 
 namespace ninfer::calibration {
 
@@ -79,8 +81,47 @@ struct CalibrationOptions {
     std::string only;       // calibrate only the families whose key starts with this
     std::function<void(const std::string&)> log;
     CalibrationMonitor* monitor = nullptr;
+    // Owned by the caller's checkpoint for the duration of the sweep.
+    std::map<std::string, const ops::DeviceRouteProfile*, std::less<>> resumed;
+    std::function<void(std::string_view, const ops::DeviceRouteProfile&)> checkpoint;
     Confirmations* confirmations = nullptr; // separate utility only
 };
+
+// Only publish a group after the GPU check. Discard its confirmations as well
+// as its routes on a retry. The preceding groups remain in the caller's profile.
+template <class Run>
+void measure_group(ops::DeviceRouteProfile& completed, const CalibrationOptions& settings,
+                   std::string_view stage, Run run) {
+    if (!settings.monitor) {
+        run(completed, settings);
+        return;
+    }
+    if (settings.resumed.contains(stage)) {
+        // Check the live environment even if the remaining groups are empty.
+        if (!settings.monitor->check(stage, false)) { (void)settings.monitor->check(stage, true); }
+        return;
+    }
+    for (bool retry = false; ; retry = true) {
+        ops::DeviceRouteProfile pending;
+        CalibrationOptions trial = settings;
+        Confirmations checks;
+        if (settings.confirmations) { trial.confirmations = &checks; }
+        run(pending, trial);
+        if (!settings.monitor->check(stage, retry)) { continue; }
+        if (settings.checkpoint && !pending.routes.empty()) {
+            settings.checkpoint(stage, pending);
+        }
+        for (auto& [key, bands] : pending.routes) {
+            completed.routes.insert_or_assign(key, std::move(bands));
+        }
+        if (settings.confirmations) {
+            for (const auto& [key, result] : checks) {
+                settings.confirmations->insert_or_assign(key, result);
+            }
+        }
+        return;
+    }
+}
 
 // Whether a schedule replaces the compiled route, given the time of every product the key steers
 // under both: their sum falls by more than `margin` and no product takes over 3 % longer.

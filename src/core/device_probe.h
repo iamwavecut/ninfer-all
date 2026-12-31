@@ -1,9 +1,11 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 
 namespace ninfer {
+struct GpuReading;
 
 // Zero means unavailable. Rates are effective tera-operations/s (two per multiply-add)
 // and payload GB/s, not peak specifications. A D2D copy reads and writes its payload.
@@ -16,6 +18,7 @@ struct DeviceRates {
 };
 
 // On the bound device, before model allocation or capture. No pinned memory for device-only work.
-[[nodiscard]] DeviceRates probe_device_rates(bool host_transfers);
+[[nodiscard]] DeviceRates probe_device_rates(
+    bool host_transfers, std::chrono::milliseconds load = {}, GpuReading* during_load = nullptr);
 
 } // namespace ninfer

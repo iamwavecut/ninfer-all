@@ -97,21 +97,25 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
     const auto hardware = context_cost_hardware_class(p.name, p.major, p.minor);
     const auto tier = ops::device_tier(device);
     const bool manual = mode == "calibrate";
-    calibration::CalibrationMonitor monitor;
-    if (manual) { monitor.check(device); }
+    const bool detail = manual && std::getenv("NINFER_PROFILE_DETAIL") != nullptr;
+    calibration::CalibrationMonitor monitor(device, [&](const std::string& line) {
+        if (log) { log(false, line); }
+    }, detail);
+    if (manual) { monitor.begin(); }
     auto rates = manual && !transfers ? monitor.baseline : probe_device_rates(transfers);
     if (manual) {
         monitor.baseline.h2d = rates.h2d;
         monitor.baseline.d2h = rates.d2h;
         rates = monitor.baseline;
     } else if (rates.d2d > 0 && rates.spread > 0.30) {
-        rates = probe_device_rates(transfers);
+        rates = probe_device_rates(transfers, std::chrono::milliseconds(20));
     }
     GpuReading reading;
     for (const auto& gpu : read_gpu_telemetry()) {
         if (gpu.device == device) { reading = gpu; }
     }
-    const auto env = calibration::route_environment(tier, rates, reading.power_limit_watts.value_or(0));
+    const double limit = manual ? monitor.power_limit : reading.configured_limit_watts.value_or(0);
+    auto env = calibration::route_environment(tier, rates, limit);
     const auto compiled = compiled_device_route_profile(hardware, p.multiProcessorCount, p.memoryBusWidth);
     auto profile = compiled.value_or(ops::DeviceRouteProfile{});
     profile.hardware_class = hardware;
@@ -144,8 +148,26 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
     std::size_t reused = 0, measured = 0;
     const bool drift = consume_gpu_drift(device);
     if (!manual && !drift) {
-        const auto local = local_device_route_profile(hardware, p.multiProcessorCount,
-                                                       p.memoryBusWidth, path, env, warn);
+        bool cold_miss = false;
+        auto local = local_device_route_profile(hardware, p.multiProcessorCount, p.memoryBusWidth,
+                                                path, env, warn, &cold_miss);
+        if (cold_miss && !reading.thermal_slowdown()) {
+            // Some devices spend the first 200 ms at an intermediate clock.
+            // Pay for one extra burst only after a lower rate rejected a key.
+            GpuReading loaded{};
+            auto retry = probe_device_rates(false, std::chrono::milliseconds(320), &loaded);
+            if (calibration::compatible_reading(retry, limit, loaded)) {
+                retry.h2d = rates.h2d;
+                retry.d2h = rates.d2h;
+                rates = env.rates = retry;
+                reading = loaded;
+                if (log) { log(false, "device profile: rechecked lower probe rates under load"); }
+                local = local_device_route_profile(hardware, p.multiProcessorCount, p.memoryBusWidth,
+                                                   path, env, warn);
+            } else {
+                warn("GPU probe did not settle. Keeping only compatible local routes.");
+            }
+        }
         if (local) {
             for (const auto& [key, bands] : local->routes) { work.covered[key] = bands.back().last; }
             reused = local->routes.size();
@@ -178,13 +200,12 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
         }
     }
     const auto probe_end = Clock::now();
-    const bool stable = calibration::usable_probe(rates) &&
-                        !reading.thermal_slowdown();
+    bool stable = calibration::usable_probe(rates) && !reading.thermal_slowdown();
     // Keep the ordinary startup pass even when the background worker
     // cannot run or the scheduler never has a quiet interval.
     if (manual || (stable && rates.free_bytes >= (1536ULL << 20) && pending(work))) {
         calibration::CalibrationOptions options;
-        if (manual && !supplement) { options.monitor = &monitor; }
+        if (manual) { options.monitor = &monitor; }
         if (supplement) { options.startup = &work; }
         if (!manual) {
             options.startup = &work;
@@ -194,17 +215,34 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
             options.deadline = start + std::chrono::seconds(compiled ? 3 : 10);
         }
         try {
+            CalibrationCheckpoint progress;
+            std::string catalog;
+            if (manual) {
+                catalog = calibration::calibration_route_catalog_digest(tier, p.major * 10 + p.minor);
+                options.log = [&](const std::string& line) { if (log) { log(false, line); } };
+                progress.prepare(path, env, catalog, hardware, p.multiProcessorCount, p.memoryBusWidth, options);
+                if (!detail) { options.log = {}; }
+            }
             auto result = calibration::calibrate_device_routes(options);
-            if (manual) { monitor.check(device); }
             result.hardware_class = hardware;
             measured = result.routes.size();
-            if (measured) {
-                profile = layer_device_route_profiles(result, profile);
-                const auto& catalog = calibration::calibration_route_catalog_digest(
-                    tier, p.major * 10 + p.minor);
+            if (measured || !options.resumed.empty()) {
+                if (!manual) {
+                    GpuReading loaded{};
+                    const auto after = probe_device_rates(false, std::chrono::milliseconds(3), &loaded);
+                    stable = calibration::compatible_trial(rates, limit, after, loaded);
+                    if (!stable) {
+                        measured = 0;
+                        throw std::runtime_error("GPU conditions changed during startup trials");
+                    }
+                    catalog = calibration::calibration_route_catalog_digest(tier, p.major * 10 + p.minor);
+                }
+                auto entry = progress.combine(calibrated_device_profile_entry(std::move(result), catalog, env));
+                reused += entry.profile.routes.size() - measured;
+                profile = layer_device_route_profiles(entry.profile, profile);
                 try {
-                    upsert_device_route_profile_atomic(path, calibrated_device_profile_entry(
-                        std::move(result), catalog, env), env);
+                    upsert_device_route_profile_atomic(path, entry, env);
+                    progress.finish();
                 } catch (const std::exception& e) {
                     warn("device profile not saved to " + path.string() + ": " + e.what());
                 }
@@ -234,7 +272,7 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
     ops::install_device_route_profile(device,
         std::make_shared<const ops::DeviceRouteProfile>(std::move(profile)));
     if (mode == "auto" && IdleProfile::bound && stable &&
-        reading.power_limit_watts && reading.temperature_celsius &&
+        reading.configured_limit_watts && reading.temperature_celsius &&
         *reading.temperature_celsius < 84 && rates.free_bytes >= (1536ULL << 20)) {
         IdleProfile::bound->configure(env, path, stable);
     }

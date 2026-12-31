@@ -7,6 +7,7 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 
 | Card | OS | Model | Workload | Report |
 |---|---|---|---|---|
+| RTX 3090 and RTX 4060 Laptop GPU | see report | full calibration | clock and power readings during failed runs | [GPU calibration](#gpu-calibration-under-load) |
 | RTX 5070 Ti, 16 GB | Windows 11 | Qwen3.8-27B GSQ-RCO IQ3_S, Swift 1.5 IQ3_S | single requests to 104K tokens, against llama.cpp | [RTX 5070 Ti](#rtx-5070-ti-windows-11) |
 | RTX 5070 Ti, 16 GB | Windows | Ternary Bonsai 2.5 27B PQ2_0 | a 9,329-token prompt and a 9,962-token answer with MTP 3 in a 200,000-token window | [RTX 5070 Ti: Bonsai 2.5](#rtx-5070-ti-ternary-bonsai-25) |
 | RTX 5070 Ti and RTX 5060 Ti, 16 GB each | Windows 11 | Mistral 5 Nano MXFP4 | Server startup and generation with host experts and tensor parallelism | [Mistral 5 Nano](#mistral-5-nano-on-an-rtx-5070-ti-and-an-rtx-5060-ti) |
@@ -42,6 +43,20 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | GTX 1080, 8 GB | Linux | Neutrino-2 | code, tool calls and an image at 130 W with DSpark | [GTX 1080](#neutrino-2-on-a-gtx-1080) |
 | RTX 3090, 24 GB, two | not given | Mistral 5 Flash 422B-A24B | IQ3_XXS with host experts and MXFP4 with disk experts | [Two RTX 3090 cards](#mistral-5-flash-on-two-rtx-3090-cards) |
 | RTX 4090, 24 GB | Windows 11 | Mistral 5 Nano OrbitQuant STQ 3-bit | 1,598 messages with and without images, a 32-item suite and retrieval at 480K | [RTX 4090 with DDR4](#mistral-5-nano-on-an-rtx-4090-with-ddr4) |
+
+## GPU calibration under load
+
+The [RTX 3090 report](https://github.com/iamwavecut/ninfer-all/issues/1712#issuecomment-8222745913)
+used build `a477908ed` with a fixed 280 W limit. Three runs measured 390 keys each.
+The final check rejected all three after 302 to 311 seconds.
+The user observed 270 to 705 MHz before the runs and about 1725 MHz under load.
+The log did not identify which rate or power reading triggered the rejection.
+
+The [RTX 4060 Laptop GPU report](https://github.com/iamwavecut/ninfer-all/issues/1712#issuecomment-8249678213)
+used build `03e243946` on AC power. Three server starts with `--device-profile calibrate` failed in 17.8 to 17.9 seconds.
+The SM clock reached 2655 MHz within two seconds. The effective limit rose from 115 W to 138.3 W.
+That change alone exceeded the previous 12% tolerance.
+See [GPU warmup and stability](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#gpu-warmup-and-stability) for the current checks.
 
 ## RTX 5070 Ti, Windows 11
 

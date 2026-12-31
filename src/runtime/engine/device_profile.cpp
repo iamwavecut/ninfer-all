@@ -1,6 +1,7 @@
 #include "runtime/engine/device_profile.h"
 
 #include "runtime/engine/device_profiles_builtin.h"
+#include "calibration/device_calibration.h"
 
 #include <cuda_runtime_api.h>
 #include <nlohmann/json.hpp>
@@ -173,6 +174,26 @@ Json device_json(const DeviceProfileEntry& entry) {
     }
     device["routes"] = std::move(routes);
     return device;
+}
+
+void replace_profile_file(const std::filesystem::path& path, const std::string& serialized) {
+    std::error_code error;
+    std::filesystem::path temporary = path;
+    temporary += ".tmp." + std::to_string(process_id()) + "." +
+                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
+    {
+        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
+        if (!output) { throw std::runtime_error("failed to write device profiles: " + temporary.string()); }
+        output.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
+        output.close();
+        if (!output) { throw std::runtime_error("failed to write device profiles: " + temporary.string()); }
+    }
+    std::filesystem::rename(temporary, path, error);
+    if (error) {
+        std::error_code ignored;
+        std::filesystem::remove(temporary, ignored);
+        throw std::filesystem::filesystem_error("replace device profile", path, error);
+    }
 }
 
 std::string read_file(const std::filesystem::path& path) {
@@ -383,7 +404,8 @@ diagnostic_device_route_profile(std::string_view hardware_class, int multiproces
 std::optional<ops::DeviceRouteProfile>
 local_device_route_profile(std::string_view hardware_class, int multiprocessors, int memory_bus_bits,
                            const std::filesystem::path& path, const calibration::RouteEnvironment& env,
-                           const std::function<void(const std::string&)>& log) {
+                           const std::function<void(const std::string&)>& log, bool* cold_miss) {
+    if (cold_miss) { *cold_miss = false; }
     std::error_code error;
     if (path.empty() || env.uuid.empty() || !std::filesystem::exists(path, error)) {
         return std::nullopt;
@@ -402,6 +424,7 @@ local_device_route_profile(std::string_view hardware_class, int multiprocessors,
         // One incompatible family must not hide another family's still usable measurements.
         // Ties go to the last writer. Count a stale key only when no variant can supply it.
         std::map<std::string, std::optional<double>> best;
+        std::vector<std::string_view> low;
         for (const auto& entry : entries) {
             if (entry.profile.hardware_class != hardware_class ||
                 entry.profile.multiprocessors != part->profile.multiprocessors ||
@@ -411,7 +434,9 @@ local_device_route_profile(std::string_view hardware_class, int multiprocessors,
                 auto& score = best[key];
                 const auto it = stamps.find(key);
                 if (it == stamps.end()) { continue; }
-                const auto distance = env.distance(key, it->second);
+                bool below = false;
+                const auto distance = env.distance(key, it->second, &below);
+                if (cold_miss && below) { low.push_back(key); }
                 if (distance && (!score || *distance <= *score)) {
                     score = distance;
                     profile.routes.insert_or_assign(key, bands);
@@ -419,7 +444,12 @@ local_device_route_profile(std::string_view hardware_class, int multiprocessors,
             }
         }
         const auto removed = best.size() - profile.routes.size();
-        if (removed && log) {
+        // An older, faster variant must not trigger a retry when a different
+        // record already supplies the same key.
+        if (cold_miss && removed) {
+            *cold_miss = std::ranges::any_of(low, [&](auto key) { return !profile.routes.contains(key); });
+        }
+        if (removed && log && !(cold_miss && *cold_miss)) {
             log("Recalibrate stale device routes: " + std::to_string(removed) + " keys skipped");
         }
         if (!profile.routes.empty()) { return profile; }
@@ -427,6 +457,91 @@ local_device_route_profile(std::string_view hardware_class, int multiprocessors,
         if (log) { log(std::string("device profile file skipped: ") + failure.what()); }
     }
     return std::nullopt;
+}
+
+void CalibrationCheckpoint::prepare(const std::filesystem::path& path,
+                                    const calibration::RouteEnvironment& env,
+                                    const std::string& catalog, const std::string& hardware,
+                                    int sms, int bus, calibration::CalibrationOptions& options,
+                                    bool fresh) {
+    if (path.empty() || env.uuid.empty() || !options.monitor || options.startup) { return; }
+    const Json identity = {2, env.uuid, env.driver, env.runtime, env.rates.image, env.lt,
+                           hardware, sms, bus, catalog, ninfer_build_id(), options.only,
+                           options.repeat, options.warmup, options.margin, options.ternary,
+                           options.groupwise, options.nvfp4, options.attention, options.linear_attention};
+    // A filename collision can cost progress, but cannot make a different run compatible.
+    std::uint64_t id = 14695981039346656037ULL;
+    for (unsigned char c : identity.dump()) { id = (id ^ c) * 1099511628211ULL; }
+    file_ = path;
+    file_ += ".partial-" + std::to_string(id);
+    std::error_code error;
+    auto data = Json{{"identity", identity}, {"groups", Json::object()}};
+    if (!fresh && std::filesystem::exists(file_, error)) {
+        try {
+            const Json old = Json::parse(read_file(file_));
+            if (old.at("identity") == identity) {
+                for (const auto& [name, row] : old.at("groups").items()) {
+                    auto group = parse_device(row.at("entry"), file_.string());
+                    const auto& c = group.calibration;
+                    if (!c || c->uuid != env.uuid || c->route_catalog != catalog ||
+                        group.profile.hardware_class != hardware || group.profile.routes.empty()) { continue; }
+                    DeviceRates previous;
+                    std::size_t i = 0;
+                    for (auto field : calibration::probe_fields) {
+                        previous.*field = row.at("rates").at(i++).get<double>();
+                    }
+                    if (calibration::rate_distance(previous, env.rates) > 0.15) { continue; }
+                    if (std::ranges::all_of(group.profile.routes, [&](const auto& route) {
+                            const auto stamp = c->stamps.find(route.first);
+                            return stamp != c->stamps.end() && env.accepts(route.first, stamp->second);
+                        })) {
+                        groups_.emplace(name, std::move(group));
+                        data["groups"][name] = row;
+                    }
+                }
+            }
+        } catch (const std::exception& e) {
+            groups_.clear();
+            data["groups"].clear();
+            if (options.log) { options.log(std::string("Ignoring incomplete calibration. ") + e.what()); }
+        }
+    }
+    for (const auto& [name, group] : groups_) {
+        options.resumed.emplace(name, &group.profile);
+        if (options.log) { options.log("Resuming calibration. Keeping " + name + "."); }
+    }
+    Json rates = Json::array();
+    for (auto field : calibration::probe_fields) { rates.push_back(env.rates.*field); }
+    options.checkpoint = [this, &env, catalog, hardware, sms, bus, data = std::move(data), rates,
+                          log = options.log](std::string_view stage, ops::DeviceRouteProfile pending) mutable {
+        try {
+            pending.hardware_class = hardware;
+            pending.multiprocessors = sms;
+            pending.memory_bus_bits = bus;
+            const auto group = calibrated_device_profile_entry(std::move(pending), catalog, env);
+            data["groups"][std::string(stage)] = Json{{"rates", rates}, {"entry", device_json(group)}};
+            if (!file_.parent_path().empty()) { std::filesystem::create_directories(file_.parent_path()); }
+            replace_profile_file(file_, data.dump());
+        } catch (const std::exception& e) {
+            if (log) { log(std::string("Cannot save calibration progress. ") + e.what()); }
+        }
+    };
+}
+
+DeviceProfileEntry CalibrationCheckpoint::combine(DeviceProfileEntry entry) const {
+    for (const auto& [name, group] : groups_) {
+        for (const auto& [key, bands] : group.profile.routes) {
+            if (entry.profile.routes.try_emplace(key, bands).second) {
+                entry.calibration->stamps[key] = group.calibration->stamps.at(key);
+            }
+        }
+    }
+    return entry;
+}
+
+void CalibrationCheckpoint::finish() const {
+    std::error_code ignored;
+    if (!file_.empty()) { std::filesystem::remove(file_, ignored); }
 }
 
 DeviceProfileEntry upsert_device_route_profile_atomic(const std::filesystem::path& path,
@@ -489,21 +604,7 @@ DeviceProfileEntry upsert_device_route_profile_atomic(const std::filesystem::pat
     }
     entries.push_back(stored);
     const std::string serialized = serialize_device_route_profiles(entries);
-    std::filesystem::path temporary = path;
-    temporary += ".tmp." + std::to_string(process_id()) + "." +
-                 std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    {
-        std::ofstream output(temporary, std::ios::binary | std::ios::trunc);
-        if (!output) { throw std::runtime_error("failed to write device profiles: " + temporary.string()); }
-        output.write(serialized.data(), static_cast<std::streamsize>(serialized.size()));
-        if (!output) { throw std::runtime_error("failed to write device profiles: " + temporary.string()); }
-    }
-    std::filesystem::rename(temporary, path, error);
-    if (error) {
-        std::error_code ignored;
-        std::filesystem::remove(temporary, ignored);
-        throw std::filesystem::filesystem_error("replace device profile", path, error);
-    }
+    replace_profile_file(path, serialized);
     return stored;
 }
 

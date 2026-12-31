@@ -9,6 +9,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <mutex>
 
@@ -86,6 +87,9 @@ public:
             if (power_limit_ != nullptr && power_limit_(handle, &value) == kSuccess) {
                 r.power_limit_watts = value * 1e-3;
             }
+            if (configured_ && configured_(handle, &value) == kSuccess && value) {
+                r.configured_limit_watts = value * 1e-3;
+            }
             if (clock_ != nullptr && clock_(handle, kClockSm, &value) == kSuccess) { r.sm_clock_mhz = value; }
             if (clock_ != nullptr && clock_(handle, kClockMemory, &value) == kSuccess) {
                 r.memory_clock_mhz = value;
@@ -117,6 +121,8 @@ private:
         memory_v2_ = reinterpret_cast<MemoryV2Fn>(nvml_symbol(library, "nvmlDeviceGetMemoryInfo_v2"));
         temperature_ = reinterpret_cast<TemperatureFn>(nvml_symbol(library, "nvmlDeviceGetTemperature"));
         power_       = reinterpret_cast<UnsignedFn>(nvml_symbol(library, "nvmlDeviceGetPowerUsage"));
+        configured_ = reinterpret_cast<UnsignedFn>(
+            nvml_symbol(library, "nvmlDeviceGetPowerManagementLimit"));
         power_limit_ = reinterpret_cast<UnsignedFn>(
             nvml_symbol(library, "nvmlDeviceGetEnforcedPowerLimit"));
         clock_       = reinterpret_cast<ClockFn>(nvml_symbol(library, "nvmlDeviceGetClockInfo"));
@@ -148,7 +154,7 @@ private:
     MemoryV2Fn memory_v2_      = nullptr;
     TemperatureFn temperature_ = nullptr;
     UnsignedFn power_          = nullptr;
-    UnsignedFn power_limit_    = nullptr;
+    UnsignedFn power_limit_ = nullptr, configured_ = nullptr;
     UnsignedFn generation_{}, width_{};
     EventsFn events_{};
     ClockFn clock_             = nullptr;
@@ -183,9 +189,9 @@ std::jthread watch_gpu_conditions(std::span<const int> devices) {
             for (auto& base : baseline) {
                 const auto it = std::ranges::find(samples, base.device, &GpuReading::device);
                 if (it == samples.end()) { continue; }
-                const auto limit = base.power_limit_watts.value_or(0);
-                const auto watts = it->power_limit_watts.value_or(0);
-                const bool capped = watts && limit && (watts < limit * 0.88 || watts > limit * 1.12);
+                const auto limit = base.configured_limit_watts.value_or(0);
+                const auto watts = it->configured_limit_watts.value_or(0);
+                const bool capped = watts && limit && std::abs(watts - limit) > 0.12 * std::max(watts, limit);
                 auto& n = consecutive[base.device];
                 n = capped || it->thermal_slowdown() ? n + 1 : 0;
                 if (n == 3) {
