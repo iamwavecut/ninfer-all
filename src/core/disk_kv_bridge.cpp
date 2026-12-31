@@ -36,27 +36,43 @@ DiskKVBridge::DiskKVBridge(Options options) : options_(std::move(options)) {
         throw std::runtime_error(options_.base_path +
                                  ": cannot create the disk KV directory: " + error.message());
     }
-    const bool backend              = options_.backend_page_stride != 0;
-    const std::size_t main_share    = backend ? 65 : 85;
-    const std::size_t backend_share = backend ? 25 : 0;
-    const std::size_t state_share   = 100 - main_share - backend_share;
-    const auto open                 = [&](DiskKVKind kind, std::size_t stride, std::size_t share) {
-        Family& target           = family(kind);
-        target.stride            = stride;
-        const std::size_t budget = options_.capacity_bytes / 100 * share;
-        if (stride == 0 || budget < stride) { return; }
+    // One backend page accompanies each main page. Balance the number of
+    // complete bundles against images by their physical footprints. Give
+    // unused image space to bundles, including on very small budgets.
+    const auto pitch = [](std::size_t stride) {
+        return stride ? DiskKVStore::slot_pitch(stride) : std::size_t{0};
+    };
+    const auto main = pitch(options_.main_page_stride);
+    const auto backend = pitch(options_.backend_page_stride);
+    const auto state = pitch(options_.state_page_stride);
+    const auto trailers = DiskKVStore::kTrailerSize * (1U + (backend != 0) + (state != 0));
+    const auto budget = options_.capacity_bytes - std::min(options_.capacity_bytes, trailers);
+    if (main > budget || backend > budget - main || state > budget - main - backend) {
+        throw std::invalid_argument("disk KV budget cannot hold a complete checkpoint");
+    }
+    const auto bundle = main + backend;
+    // Price one normal checkpoint span, with at least one usable
+    // checkpoint even if a full span exceeds the budget.
+    const auto span = std::clamp(options_.bundles_per_image, std::size_t{1},
+                                 (budget - state) / bundle);
+    const auto states = state ? budget / (bundle * span + state) : 0U;
+    const auto pages = (budget - states * state) / bundle;
+    const auto open = [&](DiskKVKind kind, std::size_t stride, std::size_t count) {
+        Family& target = family(kind);
+        target.stride = stride;
+        if (!stride) { return; }
         DiskKVStore::Options store;
         store.path                = options_.base_path + "/diskkv_" + family_name(kind);
         store.slot_size           = stride;
-        store.capacity_bytes      = budget;
+        store.capacity_bytes      = count * pitch(stride);
         store.verify_crc          = options_.verify_crc;
         store.defer_index_updates = true;
         store.read_only           = options_.read_only;
         target.store              = std::make_unique<DiskKVStore>(std::move(store));
     };
-    open(DiskKVKind::MainKV, options_.main_page_stride, main_share);
-    open(DiskKVKind::BackendKV, options_.backend_page_stride, backend_share);
-    open(DiskKVKind::StateImage, options_.state_page_stride, state_share);
+    open(DiskKVKind::MainKV, options_.main_page_stride, pages);
+    open(DiskKVKind::BackendKV, options_.backend_page_stride, pages);
+    open(DiskKVKind::StateImage, options_.state_page_stride, states);
     if (family(DiskKVKind::MainKV).store == nullptr) {
         throw std::invalid_argument("disk KV budget does not hold one main KV page");
     }

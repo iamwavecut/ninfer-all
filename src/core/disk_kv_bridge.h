@@ -61,8 +61,9 @@ public:
         std::size_t main_page_stride    = 0;
         std::size_t backend_page_stride = 0; // zero disables the family
         std::size_t state_page_stride   = 0; // zero disables the family
-        // Total budget, split 65/25/10 across main/backend/state (85/15 without a backend).
+        // Total budget for complete main/backend bundles and state images, including padding.
         std::size_t capacity_bytes = 0;
+        std::size_t bundles_per_image = 1;
         bool verify_crc            = true;
         // The stores only read their files (DiskKVStore::Options::read_only).
         bool read_only = false;

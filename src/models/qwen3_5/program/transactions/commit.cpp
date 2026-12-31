@@ -1125,7 +1125,7 @@ ProgramImpl::fail_all_cleanup(ProgramCleanup cleanup) noexcept {
         }
         if (cleanup == ProgramCleanup::Shutdown && disk_kv_write) {
             try {
-                if (disk_read.valid()) { disk_read.wait(); }
+                finish_disk_reads();
                 hybrid_->drain();
                 for (auto ref : hybrid_->index().live_snapshots()) { spill_branch(ref); }
             } catch (...) {}

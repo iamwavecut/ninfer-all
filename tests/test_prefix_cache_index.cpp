@@ -155,11 +155,11 @@ void test_disk_replay_cost() {
                 cost.disk_read_budget(120, 100, 120, 0) == 0 &&
                 cost.disk_read_budget(0, 120, 120, 0) == 0,
             "a disk restore cannot pay for work already covered by a resident prefix");
-    require(cost.disk_read_budget(0, 3000, 3100, 20000) <= 0.128,
-            "disk wait must fit a prompt chunk");
+    const auto long_read = cost.disk_read_budget(0, 30000, 31000, 20000);
     cost.chunk_tokens = 4096;
-    require(cost.disk_read_budget(0, 3000, 3100, 20000) == 0.5,
-            "a long prompt must not stall admission for seconds");
+    require(long_read > 29.97 && long_read < 29.99 &&
+                long_read == cost.disk_read_budget(0, 30000, 31000, 20000),
+            "the replay gain must span all saved chunks on long prompts");
 }
 
 void test_history_limits() {

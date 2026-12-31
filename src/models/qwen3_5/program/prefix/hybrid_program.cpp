@@ -460,10 +460,14 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
             return result;
         };
         pc::MatchResult match = usable_match();
-        if (disk_kv_restore && may_wait && !plan.branches &&
-            load_disk_branch(prompt, match.candidates.empty() ? 0U : match.candidates.front().frontier,
-                             match.path.size())) {
-            match = usable_match();
+        if (disk_kv_restore && may_wait && !plan.branches) {
+            const auto resident = match.candidates.empty() ? 0U : match.candidates.front().frontier;
+            const auto result = load_disk_branch(prompt, plan, resident, match.path.size());
+            if (result == DiskLookup::Pending) {
+                out.readiness = runtime::Readiness::WaitingForIO;
+                return out;
+            }
+            if (result == DiskLookup::Imported) { match = usable_match(); }
         }
         // Match and count pages again after a restore settles. A host-only path
         // can then be resident, and the restore may have released its pins.

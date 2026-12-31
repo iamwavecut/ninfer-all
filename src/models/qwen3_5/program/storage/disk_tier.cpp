@@ -1,9 +1,11 @@
 #include "models/qwen3_5/program/context_work.h"
+#include "models/qwen3_5/program/storage/disk_branch_read.h"
 #include "models/qwen3_5/program/program_impl.h"
 
 #include "core/device.h"
 #include "core/device_wait.h"
 #include "runtime/prefix_cache/branch_record.h"
+#include "runtime/prefix_cache/retention.h"
 
 #include <algorithm>
 #include <chrono>
@@ -86,10 +88,12 @@ void ProgramImpl::open_disk_tier(const SequencePlanImpl& plan) {
         .backend_page_stride = backend_stride,
         .state_page_stride   = state_bytes,
         .capacity_bytes      = static_cast<std::size_t>(capacity),
+        .bundles_per_image   = runtime::prefix_cache::kEndpointAnchorMinimumGainTokens /
+                               runtime::prefix_cache::kBlockTokens,
         .read_only           = !plan.context_cache.disk_kv_write,
         .direct_storage      = plan.context_cache.disk_kv_directstorage,
     };
-    options.base_path += "_branches";
+    options.base_path += "_branches_balanced";
     try {
         disk_kv = std::make_unique<DiskKVBridge>(std::move(options));
     } catch (const std::exception& error) {
@@ -125,7 +129,7 @@ DiskKVIdentity branch_root(std::uint32_t tag, std::uint64_t key) {
 // Called before the last image reference disappears. Never reserve a cache entry here.
 // The existing disk arena stages at most one bundle and one recurrent image at a time.
 void ProgramImpl::spill_branch(pc::SnapshotRef ref) noexcept {
-    if (!disk_kv_write || !hybrid_ || !disk_kv || hybrid_disk_paused_ || disk_read_busy()) {
+    if (!disk_kv_write || !hybrid_ || !disk_kv || hybrid_disk_paused_) {
         return;
     }
     try {
@@ -201,153 +205,151 @@ void ProgramImpl::spill_branch(pc::SnapshotRef ref) noexcept {
     }
 }
 
-bool ProgramImpl::load_disk_branch(const PreparedPromptData& prompt,
-                                   std::uint32_t resident, std::size_t matched_blocks) noexcept {
-    if (!disk_kv_restore || !disk_kv || !hybrid_ || disk_read_busy() ||
-        has_context_transaction() || hybrid_->restore_open() || prompt.has_media() ||
-        prompt.graft_frontier || prompt.token_ids.size() <= resident + 1U) {
-        return false;
+void ProgramImpl::finish_disk_reads() noexcept {
+    if (auto job = pending_disk_branch.lock()) { job->cancelled.store(true); }
+    if (disk_read.valid()) { disk_read.wait(); }
+    pending_disk_branch.reset();
+}
+
+ProgramImpl::DiskLookup ProgramImpl::load_disk_branch(const PreparedPromptData& prompt,
+                                                       const RequestBasePlanImpl& plan,
+                                                       std::uint32_t resident,
+                                                       std::size_t matched_blocks) noexcept {
+    using Clock = DiskBranchRead::Clock;
+    if (!disk_kv_restore || !disk_kv || !hybrid_ || has_context_transaction() ||
+        hybrid_->restore_open() || prompt.has_media() || prompt.graft_frontier) {
+        return DiskLookup::Miss;
     }
+    const auto ids = std::span<const TokenId>(prompt.token_ids);
+    const auto& layout = hybrid_->host_layout();
+    const auto extra = [&](std::size_t i) {
+        return prompt.block_extras.empty() ? std::uint64_t{0} : prompt.block_extras.at(i);
+    };
     try {
-        using Clock = std::chrono::steady_clock;
-        const auto start = Clock::now();
-        auto frontiers = disk_kv->live_state_frontiers();
-        std::erase_if(frontiers, [&](auto at) {
-            return at <= resident || at >= prompt.token_ids.size() ||
-                   !root_snapshot_allowed(prompt.lora_key, at / pc::kBlockTokens);
-        });
-        if (frontiers.empty()) { return false; }
-        std::sort(frontiers.begin(), frontiers.end(), std::greater<>());
-        const auto ids = std::span<const TokenId>(prompt.token_ids);
-        const auto& layout = hybrid_->host_layout();
-        const auto extra = [&](std::size_t i) {
-            return prompt.block_extras.empty() ? std::uint64_t{0} : prompt.block_extras.at(i);
-        };
-        std::vector<DiskKVIdentity> keys{branch_root(capture_identity_tag(), hybrid_disk_seed_)};
-        for (std::size_t i = 0; i < frontiers.front() / pc::kBlockTokens; ++i) {
-            keys.push_back(extend_key(keys.back(), ids.subspan(i * pc::kBlockTokens,
-                                                               pc::kBlockTokens), extra(i)));
-        }
-        const std::size_t main = layout.text.page_stride;
-        const std::size_t extra_bytes = layout.backend ? layout.backend->page_stride : 0U;
-        const auto stride = main + extra_bytes;
-        auto image = disk_state_staging_pool->writable_view(*disk_state_staging);
-        // Full blocks arrive before the state. Until then its staging area is free
-        // for parallel KV reads. The tail has its own single-page buffers.
-        const auto window = std::min<std::size_t>(DiskKVBridge::kReaders, layout.image_bytes / stride);
-        for (const auto frontier : frontiers) {
-            const auto blocks = frontier / pc::kBlockTokens;
-            const auto tail = frontier % pc::kBlockTokens;
-            const auto missing = blocks - std::min<std::size_t>(blocks, matched_blocks);
-            const auto bytes = layout.image_bytes + (missing + (tail != 0)) * stride;
-            const auto budget = hybrid_cost_.disk_read_budget(resident, frontier,
-                static_cast<std::uint32_t>(ids.size()), bytes);
-            if (budget <= 0.0) { continue; }
-            const auto deadline = start + std::chrono::duration_cast<Clock::duration>(
-                                              std::chrono::duration<double>(budget));
-            if (Clock::now() >= deadline) { continue; }
-            const auto id = tail ? extend_key(keys[blocks], ids.subspan(frontier - tail, tail), 0)
-                                 : keys[blocks];
-            if (!disk_kv->contains(id, DiskKVKind::StateImage)) { continue; }
-            const auto present = [&](const DiskKVIdentity& key) {
-                return disk_kv->contains(key, DiskKVKind::MainKV) &&
-                       (!layout.backend || disk_kv->contains(key, DiskKVKind::BackendKV));
-            };
-            if ((tail && !present(id)) ||
-                !std::all_of(keys.begin() + 1, keys.begin() + 1 + blocks, present)) { continue; }
-            const auto& pool = hybrid_->index().config();
-            if (hybrid_->host_import() &&
-                (blocks + (tail != 0) > pool.kv_limit() ||
-                 blocks + layout.image_slabs + (tail != 0) > pool.host_slabs)) {
-                continue;
+        if (!plan.disk_branch) {
+            if (plan.disk_checked || ids.size() <= resident + 1U) { return DiskLookup::Miss; }
+            plan.disk_checked = true;
+            if (disk_read.valid()) {
+                if (disk_read.wait_for(Clock::duration::zero()) != std::future_status::ready) {
+                    return DiskLookup::Miss;
+                }
+                disk_read.get();
             }
+            const auto start = Clock::now();
+            auto frontiers = disk_kv->live_state_frontiers();
+            std::sort(frontiers.begin(), frontiers.end(), std::greater<>());
+            frontiers.erase(std::unique(frontiers.begin(), frontiers.end()), frontiers.end());
+            auto job = std::make_shared<DiskBranchRead>();
+            job->main = layout.text.page_stride;
+            job->backend = layout.backend ? layout.backend->page_stride : 0U;
+            job->image_bytes = layout.image_bytes;
+            job->first = matched_blocks;
+            job->keys.push_back(branch_root(capture_identity_tag(), hybrid_disk_seed_));
+            const auto& pool = hybrid_->index().config();
+            for (const auto at : frontiers) {
+                const auto blocks = at / pc::kBlockTokens;
+                const auto tail = at % pc::kBlockTokens;
+                if (at <= resident || at >= ids.size() ||
+                    !root_snapshot_allowed(prompt.lora_key, blocks)) { continue; }
+                const auto pages = blocks + (tail != 0);
+                if (hybrid_->host_import() &&
+                    (pages > pool.kv_limit() || pages + layout.image_slabs > pool.host_slabs)) {
+                    continue;
+                }
+                const auto missing = blocks - std::min<std::size_t>(blocks, matched_blocks);
+                const auto bytes = layout.image_bytes + (missing + (tail != 0)) *
+                                                          (job->main + job->backend);
+                const auto budget = hybrid_cost_.disk_read_budget(
+                    resident, at, static_cast<std::uint32_t>(ids.size()), bytes);
+                if (budget <= 0.0) { continue; }
+                while (job->keys.size() <= blocks) {
+                    const auto n = job->keys.size() - 1U;
+                    job->keys.push_back(extend_key(job->keys.back(),
+                        ids.subspan(n * pc::kBlockTokens, pc::kBlockTokens), extra(n)));
+                }
+                const auto key = tail ? extend_key(job->keys[blocks], ids.subspan(at - tail, tail), 0)
+                                      : job->keys[blocks];
+                if (!disk_kv->contains(key, DiskKVKind::StateImage)) { continue; }
+                const auto deadline = start + std::chrono::duration_cast<Clock::duration>(
+                                                  std::chrono::duration<double>(budget));
+                job->candidates.push_back({key, deadline});
+                job->expires = std::max(job->expires, deadline);
+            }
+            if (job->candidates.empty()) { return DiskLookup::Miss; }
+            plan.disk_branch = job;
+            plan.disk_cancel.emplace();
+        } else {
+            auto job = plan.disk_branch;
+            if (job != pending_disk_branch.lock() || !disk_read.valid()) {
+                plan.disk_branch.reset();
+                return DiskLookup::Miss;
+            }
+            if (disk_read.wait_for(Clock::duration::zero()) != std::future_status::ready) {
+                if (Clock::now() < job->expires) { return DiskLookup::Pending; }
+                job->cancelled.store(true);
+                plan.disk_branch.reset();
+                return DiskLookup::Miss;
+            }
+            disk_read.get();
+            plan.disk_branch.reset();
+            const auto at = job->frontier;
+            if (at <= resident) { return DiskLookup::Miss; }
+            const auto blocks = at / pc::kBlockTokens;
+            if (matched_blocks < std::min<std::size_t>(job->first, blocks)) { return DiskLookup::Miss; }
             pc::BranchRecord record;
-            record.tokens.assign(ids.begin(), ids.begin() + frontier);
+            record.tokens.assign(ids.begin(), ids.begin() + at);
             for (std::size_t i = 0; i < blocks; ++i) { record.extras.push_back(extra(i)); }
-            record.points.push_back({frontier, pc::SnapshotKind::Endpoint});
+            record.points.push_back({at, pc::SnapshotKind::Endpoint});
+            // Only completed bytes cross into the engine-owned index. A concurrent
+            // lane can have filled more of this path while the worker was reading.
             hybrid_->drain();
             struct Pause {
                 bool& flag;
                 ~Pause() { flag = false; }
             } pause{hybrid_disk_paused_};
-            const auto read = [&](std::span<const DiskKVIdentity> keys_to_read, DiskKVKind kind,
-                                  std::byte* target, std::size_t size) {
-                if (Clock::now() >= deadline) { throw std::runtime_error("disk replay is cheaper"); }
-                // Never pass the worker a tree slab, an import record or a request pointer.
-                disk_read = std::async(std::launch::async,
-                    [bridge = disk_kv.get(), batch = std::vector<DiskKVIdentity>(
-                         keys_to_read.begin(), keys_to_read.end()), kind, target, size] {
-                        return bridge->restore_pages(batch, kind, {target, size});
-                    });
-                if (disk_read.wait_until(deadline) != std::future_status::ready || !disk_read.get()) {
-                    throw std::runtime_error("incomplete disk branch");
-                }
-            };
-            std::size_t first = 0, count = 0;
-            Clock::duration io{};
             const auto load = [&](std::byte* dest, std::size_t offset) {
                 hybrid_disk_paused_ = true;
                 if (offset >= blocks && offset < blocks + layout.image_slabs) {
-                    if (offset == blocks) {
-                        read(std::span(&id, 1), DiskKVKind::StateImage, image.data, layout.image_bytes);
-                    }
-                    const auto at = (offset - blocks) * layout.slab_bytes;
-                    const auto part = std::min(layout.image_bytes - at, layout.slab_bytes);
-                    std::memcpy(dest, image.data + at, part);
-                    std::memset(dest + part, 0, layout.slab_bytes - part);
+                    const auto start = (offset - blocks) * layout.slab_bytes;
+                    const auto count = std::min(layout.image_bytes - start, layout.slab_bytes);
+                    std::memcpy(dest, job->image.get() + start, count);
+                    std::memset(dest + count, 0, layout.slab_bytes - count);
                     return;
                 }
-                if (offset < blocks && window) {
-                    if (offset < first || offset >= first + count) {
-                        first = offset;
-                        count = std::min(window, blocks - first);
-                        const auto batch = std::span(keys).subspan(first + 1, count);
-                        const auto began = Clock::now();
-                        read(batch, DiskKVKind::MainKV, image.data, count * main);
-                        if (extra_bytes) {
-                            read(batch, DiskKVKind::BackendKV, image.data + count * main,
-                                 count * extra_bytes);
-                        }
-                        // Price the remaining bytes at the observed rate, including checksum work.
-                        const auto now = Clock::now();
-                        io += now - began;
-                        const auto remaining = (blocks - first - count + (tail != 0)) * stride +
-                                               layout.image_bytes;
-                        const auto loaded = (first + count) * stride;
-                        const auto skipped = (blocks - missing) * stride;
-                        if (loaded > skipped &&
-                            std::chrono::duration<double>(io).count() * remaining >
-                                std::chrono::duration<double>(deadline - now).count() *
-                                    (loaded - skipped)) {
-                            throw std::runtime_error("disk read exceeds replay budget");
-                        }
-                    }
-                    const auto index = offset - first;
-                    std::memcpy(dest, image.data + index * main, main);
-                    if (extra_bytes) {
-                        std::memcpy(dest + layout.backend_offset,
-                                    image.data + count * main + index * extra_bytes, extra_bytes);
-                    }
-                    return;
+                const std::byte* main = job->tail.get();
+                const std::byte* backend = main ? main + job->main : nullptr;
+                if (offset < blocks) {
+                    if (offset < job->first) { throw std::runtime_error("disk prefix changed"); }
+                    const auto index = offset - job->first;
+                    const auto& batch = job->pages.at(index / DiskKVBridge::kReaders);
+                    const auto page = index % DiskKVBridge::kReaders;
+                    if (page >= batch.count) { throw std::runtime_error("disk page missing"); }
+                    main = batch.data.get() + page * job->main;
+                    backend = batch.data.get() + batch.count * job->main + page * job->backend;
                 }
-                const auto& key = offset < blocks ? keys[offset + 1] : id;
-                const auto one = [&](DiskKVKind kind, HostKVAllocation& allocation,
-                                     std::byte* to, std::size_t size) {
-                    auto page = disk_staging_arena->writable_view(allocation).subview(0, 1);
-                    read(std::span(&key, 1), kind, page.data(), size);
-                    std::memcpy(to, page.data(), size);
-                };
-                one(DiskKVKind::MainKV, *disk_main_staging, dest, main);
-                if (extra_bytes) {
-                    one(DiskKVKind::BackendKV, *disk_backend_staging,
-                        dest + layout.backend_offset, extra_bytes);
-                }
+                std::memcpy(dest, main, job->main);
+                if (job->backend) { std::memcpy(dest + layout.backend_offset, backend, job->backend); }
             };
-            (void)import_branch(record, load);
-            return true;
+            try {
+                (void)import_branch(record, load);
+                return DiskLookup::Imported;
+            } catch (const RequestError&) {
+                if (job->next == job->candidates.size()) { return DiskLookup::Miss; }
+                plan.disk_branch = std::move(job);
+            }
         }
-    } catch (...) {}
-    return false;
+        pending_disk_branch = plan.disk_branch;
+        disk_read = std::async(std::launch::async,
+            [owner = plan.disk_branch, bridge = disk_kv.get(),
+             stop = plan.disk_cancel->source.get_token()]() mutable {
+                auto job = std::move(owner);
+                job->run(*bridge, stop);
+            });
+        return DiskLookup::Pending;
+    } catch (...) {
+        plan.disk_branch.reset();
+        return DiskLookup::Miss;
+    }
 }
 
 } // namespace ninfer::models::qwen3_5::detail

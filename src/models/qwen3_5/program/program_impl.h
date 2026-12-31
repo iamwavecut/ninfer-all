@@ -51,6 +51,7 @@
 #include <cstdint>
 #include <functional>
 #include <future>
+#include <stop_token>
 #include <array>
 #include <chrono>
 #include <limits>
@@ -234,7 +235,18 @@ branch_extent(const std::vector<runtime::ReadBranch>* branches) noexcept {
         std::min<std::size_t>(extent, std::numeric_limits<std::uint32_t>::max()));
 }
 
+struct DiskBranchRead;
+
 struct RequestBasePlanImpl {
+    // The head may be inspected many times before admission. Only one
+    // request owns its read, and a cancelled head drops that ownership.
+    struct CancelRead {
+        std::stop_source source;
+        ~CancelRead() { source.request_stop(); }
+    };
+    mutable std::optional<CancelRead> disk_cancel;
+    mutable std::shared_ptr<DiskBranchRead> disk_branch;
+    mutable bool disk_checked = false;
     runtime::RequestPlanSummary summary;
     detail::PhysicalDemand root_demand;
     runtime::PrefillWork root_rebuild_work;
@@ -1094,18 +1106,20 @@ public:
     std::unique_ptr<qwen3_5::HostStatePool> disk_state_staging_pool;
     std::optional<qwen3_5::HostStateSlotHandle> disk_state_staging;
     std::unique_ptr<DiskKVBridge> disk_kv;
-    // A timed-out read owns only the staging buffers. Join before destroying the bridge or arenas.
-    std::future<bool> disk_read;
-    [[nodiscard]] bool disk_read_busy() const noexcept {
-        return disk_read.valid() &&
-               disk_read.wait_for(std::chrono::seconds::zero()) != std::future_status::ready;
-    }
+    // Destruction joins the worker before releasing its bridge. The worker
+    // never refers to the Program, the lookup index or a PreparedPrompt.
+    std::future<void> disk_read;
+    std::weak_ptr<DiskBranchRead> pending_disk_branch;
+    void finish_disk_reads() noexcept;
     bool disk_kv_restore = false;
     bool disk_kv_write   = false;
     bool hybrid_disk_paused_ = false;
     void spill_branch(runtime::prefix_cache::SnapshotRef ref) noexcept;
-    [[nodiscard]] bool load_disk_branch(const PreparedPromptData& prompt,
-                                        std::uint32_t resident, std::size_t matched_blocks) noexcept;
+    enum class DiskLookup { Miss, Pending, Imported };
+    [[nodiscard]] DiskLookup load_disk_branch(const PreparedPromptData& prompt,
+                                               const RequestBasePlanImpl& plan,
+                                               std::uint32_t resident,
+                                               std::size_t matched_blocks) noexcept;
     // ReplaySSM records and their fold, for the first state shard; the rest, on other devices, are
     // in the `extra_` vectors.
     std::optional<GdnReplayRecords> replay_records;

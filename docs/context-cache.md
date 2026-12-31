@@ -43,8 +43,12 @@ that page across restarts. Identical prefixes share pages. Each artifact and its
 a separate directory. KV format, stride and YaRN settings select the files in it.
 
 `--disk-kv-gib` (default 64) is the total budget
-of the running model and profile, split 65/25/10 across Main KV, Backend KV and StateImages (85/15
-without a backend); the least recently used page goes first. The files of other models and profiles
+for this model and profile. The tree allocates space for one state per 1,024 tokens
+(the minimum gain for an extra endpoint). It uses the padded sizes of the state and
+the main and optional backend pages. Each main page has a matching backend slot
+when required. The remaining bytes buy more complete page pairs. Each file evicts
+its least recently used entry first. This layout uses a separate directory.
+The files of other models and profiles
 under `DIR` neither count toward it nor are deleted: remove those you no longer need. The files are sparse until written, and a torn page fails its CRC and reads as
 a miss. Gemma 4, Flint, Mistral 5 Nano, Muse Glimmer, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and
 Qwen3.8-Flash-Next keep a disk tier of their own ([below](#context-cache-of-the-other-families)).
@@ -55,15 +59,18 @@ unchanged. The state partition can fill before the KV partition. In that case a
 checkpoint can lose its state even if all its KV pages remain. Shutdown also
 writes resident checkpoints and can replace earlier disk entries.
 
-The tree compares the prefill time saved beyond the resident prefix with transfer time.
-It reads up to eight consecutive pages at once into the existing state buffer. It uses
-the observed read rate to price the remaining pages and state. If prefill costs less,
-the request resumes from memory or starts cold. The engine allows disk reads the
-remaining time saved, up to one prefill chunk or 500 ms, whichever is shorter.
-An outstanding read can finish after this deadline. Until it finishes, the server
-skips disk spills and restores that need the same buffers. A clear or shutdown
-waits for the read.
+The tree tries the longest matching checkpoint first. It subtracts the cost of the
+transfer to the GPU from the prefill time saved over the best resident prefix.
+A worker reads missing pages in batches of up to eight and estimates the remaining
+time from the read rate. If the branch is incomplete or too expensive, it tries
+a shorter checkpoint with the pages it has already verified. Each checkpoint
+must still save time after the elapsed reads.
 
+The request keeps its place at the head of the queue. Active requests can continue
+while the worker reads. The worker temporarily holds the missing suffix, one state
+and a partial page in host memory. The engine imports the result when it is ready.
+If the time runs out, prefill can start while the last read finishes. A clear or
+shutdown waits for the worker.
 
 On Windows, a build configured with `-DNINFER_DIRECTSTORAGE=ON` fetches the DirectStorage 1.3
 runtime and offers `--disk-kv-directstorage`: a restore then reads its pages into host memory
