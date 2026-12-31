@@ -139,6 +139,8 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
         .min_gap_tokens = *options.tap_min_gap_tokens,
         .chunk_tokens   = slabs ? prefill_chunk : 0U,
         .progress_tokens = context_cache.progress_anchor_tokens.value_or(0U),
+        .message_spacing = context_cache.long_anchor_min_spacing_tokens,
+        .message_limit = ContextCacheOptions::kDefaultLongAnchors,
     };
     const std::uint64_t host_bytes = static_cast<std::uint64_t>(slabs) * host.slab_bytes;
     std::optional<StartupPhaseScope> phase;
@@ -1238,6 +1240,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
             if (quote.branches || quote.prompt_logprobs || prompt.tap_hints.disposable ||
                 !quote.allow_prefix_reuse) {
                 planner.progress_tokens = 0;
+                planner.message_spacing.reset();
             }
             if (planner.chunk_tokens && !index.stats().free_device_slots) {
                 planner.chunk_tokens = 0;

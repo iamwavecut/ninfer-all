@@ -912,7 +912,8 @@ std::string format_server_start_json(
              {"value_aware_demote", cache.value_aware_demote},
              {"kv_lease_growth", cache.kv_lease_growth.value_or(false)},
              {"endpoint_anchors", cache.endpoint_anchors},
-             {"long_anchor_min_spacing_tokens", cache.long_anchor_min_spacing_tokens},
+             {"long_anchor_min_spacing_tokens", cache.long_anchor_min_spacing_tokens
+                  ? Json(*cache.long_anchor_min_spacing_tokens) : Json(nullptr)},
              {"progress_anchor_tokens", cache.progress_anchor_tokens.value_or(0U)},
              {"mode", cache.mode == ContextCacheMode::Hybrid ? "hybrid" : "legacy"},
              {"host_cache_budget_bytes",

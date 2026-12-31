@@ -118,7 +118,7 @@ conditional = {
              "spec loop-adapter no-ngram-table vision-min-merged host-cache-sharing",
     "adapter": "loop-passes loop-cd-ref",
     "draft": "draft-tokens draft-experts draft-confidence ngram-draft-tokens",
-    "cache": "kv-capacity host-cache-mib expert-prefill-buffers progress-anchor-tokens",
+    "cache": "kv-capacity host-cache-mib expert-prefill-buffers progress-anchor-tokens long-anchor-spacing",
     "concurrency": "max-pending-requests prefill-stall-budget-ms device-state-slots "
                    "max-private-continuations max-shared-prefixes kv-lease-growth",
     "memory": "expert-host-mib expert-locked-mib cuda-graph-allowance-mib device-snapshot-slots",

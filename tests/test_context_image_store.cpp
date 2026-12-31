@@ -1618,6 +1618,20 @@ void check_edit_steps() {
     store.plan_branch_steps(0, 16384, 2048, cuts, media);
     check(cuts == std::vector<std::uint32_t>{4096, 8192},
           "avoid nearby checkpoints and incomplete media");
+    for (const auto limit : {0U, 4U}) {
+        Store automatic;
+        auto policy = options;
+        policy.message_spacing = limit ? 32000U : 0U;
+        policy.message_limit = limit;
+        automatic.configure(policy, "automatic", [](std::uint32_t n) {
+            return (1 + n / 1024) * kPage;
+        }, {});
+        const TapHint turns[] = {{6000}, {14000}};
+        cuts = {8192};
+        automatic.plan_branch_steps(0, 16384, 2048, cuts, media, 0, turns, 16400);
+        check(cuts == std::vector<std::uint32_t>{4096, 8192},
+              "an empty or disabled message grid keeps automatic chunk checkpoints");
+    }
     cuts = {11264};
     store.plan_branch_steps(0, 11834, 4096, cuts, {});
     check(cuts == std::vector<std::uint32_t>{4096, 8192, 11264},
@@ -1649,6 +1663,19 @@ void check_edit_steps() {
         cuts.clear();
         progress.plan_branch_steps(0, 32768, 2048, cuts, {});
         check(cuts.empty(), "do not displace a planned endpoint for progress");
+
+        Store messages;
+        cfg.progress_tokens = 0;
+        cfg.message_spacing = 1024;
+        messages.configure(cfg, "messages", [](std::uint32_t n) { return (1 + n / 1024) * kPage; }, {});
+        const TapHint hints[] = {{1024}, {2048}, {4096}, {5900}, {6144}, {7168}, {7800}};
+        messages.plan_branch_steps(0, 8100, 2048, cuts, {}, 0, hints, 8192);
+        check(cuts == std::vector<std::uint32_t>{4096, 7168},
+              "use the full prompt for message spacing even with an earlier anchor");
+        cuts.clear();
+        messages.plan_branch_steps(1024, 8100, 2048, cuts, {}, 2048, hints, 8192);
+        check(cuts == std::vector<std::uint32_t>{4096},
+              "message checkpoints keep fixed executor chunks intact");
     }
 }
 

@@ -10,6 +10,7 @@ enum class Priority : std::uint8_t {
     Explicit,
     GenerationOpener,
     Structural,
+    Message,
     PromptTail,
     Ladder,
 };
@@ -88,6 +89,16 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
             boundaries.push_back(hint.position);
             break;
         }
+    }
+    if (config.message_spacing) {
+        message_points(hints, prompt_tokens, *config.message_spacing, config.message_limit,
+                       [&](std::uint32_t at) {
+                           if (at <= base) { return false; }
+                           if (!inside_exclusion(at, exclusions)) {
+                               candidates.push_back({at, Priority::Message});
+                           }
+                           return true;
+                       });
     }
     candidates.push_back({last, Priority::PromptTail});
     std::sort(boundaries.begin(), boundaries.end());

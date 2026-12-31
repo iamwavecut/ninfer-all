@@ -335,6 +335,12 @@ int main() {
         const auto thorough = normalize_engine_options(options).context_cache;
         failures += check(thorough.mode == ninfer::ContextCacheMode::Hybrid && thorough.thorough_admission_search,
                           "a thorough search must keep the selected cache");
+        failures += check(!thorough.long_anchor_min_spacing_tokens,
+                          "the tree acquired an implicit message interval");
+        options.context_cache.long_anchor_min_spacing_tokens = 0;
+        failures += check(normalize_engine_options(options).context_cache
+                              .long_anchor_min_spacing_tokens == 0U,
+                          "the tree lost an explicit zero message spacing");
         options.context_cache.progress_anchor_tokens = 4096;
         failures += check(normalize_engine_options(options).context_cache.progress_anchor_tokens == 4096U,
                           "an explicit progress interval was lost");

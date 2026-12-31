@@ -504,8 +504,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                message) then re-prefills the conversation (kept)\n"
            "  --long-anchor-spacing N       minimum tokens between\n"
            "                                anchors, doubling per anchor back from the\n"
-           "                                prompt end (default 1024; 0 anchors every\n"
-           "                                boundary)\n"
+           "                                prompt end (0 for every boundary). Default\n"
+           "                                1024 in the catalog, automatic elsewhere.\n"
            "  --progress-anchor-tokens N    offer a checkpoint every N prompt tokens for\n"
            "                                retries after cancellation (0 or at least 256).\n"
            "                                Default 16384 in the catalog, 0 elsewhere.\n"
@@ -1461,7 +1461,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--long-anchor-spacing") {
-            legacy_cache_flag                                    = "--long-anchor-spacing";
             options.context_cache.long_anchor_min_spacing_tokens = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--long-anchor-spacing"),
                                       "long-anchor-spacing"));

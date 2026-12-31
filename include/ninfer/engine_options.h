@@ -477,7 +477,9 @@ struct ContextCacheOptions {
     // Minimum token gap between automatic long anchors, doubling per anchor walking back from the
     // prompt end (gap k >= spacing * 2^k), so the grid is sparse near the end and still reaches
     // deep history. Zero anchors every one of the last L message boundaries.
-    std::uint32_t long_anchor_min_spacing_tokens = 1024;
+    // When omitted the catalog uses 1024. The tree and image caches use
+    // their automatic history placement without extra message checkpoints.
+    std::optional<std::uint32_t> long_anchor_min_spacing_tokens;
     // Endpoint anchors: a request that resumes a retained conversation at its endpoint and
     // extends it keeps that endpoint as a private long anchor, taken from the resumed state
     // before the new suffix is prefilled. Resuming moves the endpoint with the conversation, so a

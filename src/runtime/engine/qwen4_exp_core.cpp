@@ -2602,7 +2602,10 @@ struct Qwen4ExpCore::Impl {
                               : instance.model->options().experts == ExpertResidency::Device
                                   ? executor.options().prefill_chunk
                                   : executor.prompt_step();
-            store.plan_branch_steps(reused, r.anchor_at, step, r.shared_at, r.media, stable_chunk);
+            const auto& prepared = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
+            store.plan_branch_steps(reused, r.anchor_at, step, r.shared_at, r.media, stable_chunk,
+                                    prepared.tap_hints.hints,
+                                    static_cast<std::uint32_t>(r.prompt_tokens.size()));
         }
         if (drafts_for(r)) {
             r.speculative.backend      = backend;
