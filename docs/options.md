@@ -294,6 +294,12 @@ Host or disk experts: fill the expert cache from counts recorded for the same ar
 
 Host or disk experts: record expert counts for this artifact after requests.
 
+#### `--expert-map`
+
+`--expert-map FILE` · **Default** none
+
+Host or disk experts: count every expert's routes in `FILE` while serving, for a viewer in another process ([expert map](https://iamwavecut.github.io/ninfer-all/docs/expert-map.html)).
+
 #### `--expert-mirror`
 
 `--expert-mirror DIR` · **Default** none

@@ -42,6 +42,7 @@
 #include "core/pinned_memory.h"
 #include "core/weight.h"
 #include "models/qwen4_exp/expert_files.h"
+#include "models/qwen4_exp/expert_maps.h"
 
 #include <array>
 #include <atomic>
@@ -49,6 +50,7 @@
 #include <future>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -119,6 +121,8 @@ public:
     // `learn`: a decode or verification pass, whose routes the tier counts (a prompt chunk's only
     // feed the statistics and the recorded totals).
     void observe(std::size_t layer, std::span<const std::int32_t> ids, bool learn);
+    // Every later observe() also counts in `maps`, which outlives the cache.
+    void map_routes(ExpertMaps* maps) { maps_ = maps; }
     // Ends a decode pass: tables of candidates whose copies have landed move to their slots, every
     // few passes the tier's round queues its swaps, and each pass starts its share of the queue:
     // their victims leave the tables, their candidates' copies start. Between passes only, once the
@@ -226,8 +230,13 @@ public:
 private:
     struct Layer;
     void upload(Layer& layer, cudaStream_t stream);
-    // Moves the candidates of landed round copies into their slots' table entries.
-    void land();
+    // Moves the candidates of landed round copies into their slots' table entries: every rank's, or
+    // only those of `rank`, whose side stream the caller has waited for.
+    void land(std::optional<std::size_t> rank = std::nullopt);
+    // After land(rank) between passes, with `rank` bound: the tables it changed go up on the rank's
+    // compute stream, so that the next pass finds on the device every expert that observe() counts
+    // as a hit.
+    void upload_landed(std::size_t rank);
     // admit's and admit_free's bookkeeping once `slot` of `layer` takes `expert`.
     void place(Layer& layer, std::size_t index, std::int32_t expert, std::int32_t slot,
                Admitted& out);
@@ -306,6 +315,8 @@ private:
 
     std::vector<Elastic> elastic_;
     ExpertCacheStats stats_;
+    ExpertMaps* maps_ = nullptr;
+    std::vector<std::uint32_t> missed_, held_; // by expert, a call's pairs for the map
     ExpertFiles* files_ = nullptr;
     // Reads located experts in the order their copies were asked for; the last one asked for.
     std::unique_ptr<HostWorkerPool> loader_;

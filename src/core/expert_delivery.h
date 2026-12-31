@@ -152,6 +152,9 @@ struct ExpertDeliveryOptions {
     // window's two. A captured call enqueues as many lists as every expert it can route needs, so
     // smaller parts lengthen its graph.
     std::uint64_t replay_staging_bytes = 128ULL << 20;
+    // --expert-map: the file that counts every expert's routes for a viewer (core/expert_map.h), one
+    // per device. Empty: none.
+    std::filesystem::path map;
     // Whether a replayed CUDA Graph may wait on the device for the calls (the owner captures
     // graphs); without, only the host waits for them.
     bool device_waits = true;
@@ -325,7 +328,7 @@ public:
     [[nodiscard]] ExpertDeliveryStats stats() const;
     [[nodiscard]] ExpertDeliveryMemory memory() const noexcept;
     // Once warm-up is done, before the first request: empties the cache, forgets the routes the
-    // tier and the totals learned, and fills the slots with the most routed (layer, expert) pairs
+    // tier, the totals and the map (ExpertDeliveryOptions::map) learned, and fills the slots with the most routed (layer, expert) pairs
     // of `profile` ([layer][expert], a routing profile of these layers) over every layer; with
     // top_k, the profile also seeds the tier's counts (ExpertTier::seed). An explicit full
     // preload keeps its tables and slots across prime so captured resident calls stay valid.

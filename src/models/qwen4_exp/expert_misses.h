@@ -40,6 +40,7 @@
 #include "core/weight.h"
 #include "models/qwen4_exp/expert_cache.h"
 #include "models/qwen4_exp/expert_location.h"
+#include "models/qwen4_exp/expert_maps.h"
 #include "ninfer/ops/moe_experts.h"
 
 #include <array>
@@ -153,6 +154,9 @@ struct MissOptions {
     // beside their wait for the service (the executor's weight read-ahead). Where nothing else
     // asks for the copy kernel, it then serves those calls only.
     bool read_ahead = false;
+    // For the expert map: every CPU-computed pair is counted in `map` (Served::Cpu) where it runs,
+    // separately from the cache/stream lookup counts. Must outlive ExpertMisses.
+    ExpertMaps* map = nullptr;
 };
 
 struct MissStats {

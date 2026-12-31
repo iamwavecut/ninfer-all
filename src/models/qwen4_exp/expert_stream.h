@@ -29,6 +29,7 @@
 #include "core/device.h"
 #include "core/expert_disk.h"
 #include "models/qwen4_exp/expert_location.h"
+#include "models/qwen4_exp/expert_maps.h"
 
 #include <array>
 #include <cstdint>
@@ -135,6 +136,8 @@ public:
     // before the call's admissions: they join the layer's shares, and its distinct experts the
     // counts (stats()), as prepare() counts a call's; `missing` of them the device did not hold.
     void observe(std::size_t layer, std::span<const std::int32_t> ids, std::uint32_t missing);
+    // Every later call also counts in `maps`, which outlives the stream.
+    void map_routes(ExpertMaps* maps);
     // Outside any CUDA Graph capture, before a pass the misses serve: the device tables of every
     // layer whose experts left their slots without them (a failed read) follow on the layer's
     // stream, once the queued passes on it are done.

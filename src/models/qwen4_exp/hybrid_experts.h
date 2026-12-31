@@ -54,6 +54,8 @@ public:
              const Tensor* shared, ops::NativeMoeWeights banks, bool cpu_allowed,
              WorkspaceArena& workspace, Tensor& output);
     void finish();
+    // Every later observed call also counts in `maps`, which outlives the experts.
+    void map_routes(ExpertMaps* maps);
     [[nodiscard]] ExpertRouteCounts route_counts() const;
     [[nodiscard]] ExpertCacheStats stats() const noexcept;
     [[nodiscard]] std::uint64_t cache_bytes(std::size_t rank) const;

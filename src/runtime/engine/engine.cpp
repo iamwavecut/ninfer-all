@@ -216,6 +216,12 @@ EngineOptions with_expert_options(EngineOptions options) {
     if (hybrid.locked_bytes && options.expert_residency != ExpertResidency::Host) {
         throw std::invalid_argument("--expert-locked-mib requires --expert-residency host");
     }
+    if (!hybrid.map.empty()) {
+        if (options.expert_residency == ExpertResidency::Device) {
+            throw std::invalid_argument("--expert-map requires host or disk experts "
+                                        "(--expert-residency host|disk)");
+        }
+    }
     return options;
 }
 
@@ -947,6 +953,7 @@ EngineOptions prepared_engine_options(EngineOptions options) {
         cache.disk_kv_restore        = false;
         cache.disk_kv_directstorage  = false;
         options.hybrid_experts.record_profile.clear();
+        options.hybrid_experts.map.clear();
         options.slot_auto_save.enabled = false;
     }
     return runtime::normalize_engine_options(with_family_speculation(with_family_context_cache(

@@ -1495,6 +1495,7 @@ struct ExpertMisses::Impl {
             if (rank.product_count) { *static_cast<std::int32_t*>(rank.product_count->data()) = 0; }
             choose();
             read_files(layer_index, rank);
+            // The copy kernel's call goes on once its copies are published.
             publish();
         }
         if (!kernel && copies) { CUDA_CHECK(ninfer::wait_for_event(rank.copied)); }
@@ -1507,6 +1508,7 @@ struct ExpertMisses::Impl {
                 split.copied(double(staged_bytes) / 1e6, 1e3 * double(milliseconds));
             }
         }
+        if (cpu_count > 0) { note_served(layer_index, cpu_count, cpu_pairs); }
         Atomic(box.prepared).store(sequence, cuda::memory_order_release);
         const double seconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
@@ -1516,9 +1518,23 @@ struct ExpertMisses::Impl {
         counters.mapped += mapped;
         counters.admitted += admitted_count;
         counters.computed += cpu_count;
-        counters.cpu_pairs += cpu_pairs;
         counters.staged_bytes += staged_bytes;
         counters.service_seconds += seconds;
+    }
+
+    // The CPU computed `pairs` pairs, of the first `count` of cpu_experts, in the call of `layer`.
+    // Before the device goes on, so that counters and the map reflect the call before await() ends,
+    // and so that the service and a wide call's thread never use cpu_experts at once.
+    void note_served(std::size_t layer, std::size_t count, std::uint64_t pairs) {
+        if (count == 0) { return; }
+        std::lock_guard lock(stats_mutex);
+        counters.cpu_pairs += pairs;
+        if (options.map != nullptr) {
+            for (std::size_t i = 0; i < count; ++i) {
+                options.map->add(layer, std::size_t(cpu_experts[i].expert), ExpertMap::Served::Cpu,
+                                 std::uint32_t(cpu_experts[i].pairs.size()));
+            }
+        }
     }
 
     static std::int64_t now_ns() {
@@ -1865,6 +1881,7 @@ struct ExpertMisses::Impl {
             issue();
         }
         if (timed) { rank.wide_megabytes = timed_megabytes; }
+        note_served(index, cpu_count, std::uint64_t(cpu_pairs));
         const double seconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         std::lock_guard lock(stats_mutex);
@@ -1872,7 +1889,6 @@ struct ExpertMisses::Impl {
         counters.staged += staged;
         counters.admitted += admitted;
         counters.computed += cpu_count;
-        counters.cpu_pairs += std::uint64_t(cpu_pairs);
         counters.staged_bytes += bytes;
         counters.service_seconds += seconds;
         return cpu_pairs;

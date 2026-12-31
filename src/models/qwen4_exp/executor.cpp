@@ -1830,6 +1830,10 @@ struct Executor::Impl {
     std::vector<std::uint8_t> row_bytes_host;
     // Reads of the host experts that pinned memory does not hold (partly_pinned_experts()).
     std::unique_ptr<ExpertFiles> expert_files;
+    // --expert-map, which the cache, the stream, the misses or the native experts below count in,
+    // and the routes that /stats leaves out: the warm-up's.
+    std::unique_ptr<ExpertMaps> maps;
+    ExpertCacheStats warmed;
     // Expert cache (host-resident experts): every layer's routes of the last pass, on its device
     // and in pinned host memory, and how many tokens they cover.
     std::unique_ptr<ExpertCache> cache;
@@ -6109,6 +6113,8 @@ struct Executor::Impl {
                 }
                 host_layers.push_back(std::move(layer));
             }
+            std::vector<ExpertMaps::Layer> mapped;
+            for (const auto& layer : host_layers) { mapped.push_back({layer.rank, layer.experts.size()}); }
             if (!options.hybrid_experts.routing_profile.empty() ||
                 !model.info().expert_counts.empty()) {
                 std::vector<std::size_t> widths;
@@ -6122,6 +6128,7 @@ struct Executor::Impl {
             }
             hybrid = std::make_unique<HybridExperts>(device, std::move(host_layers),
                 options.prefill_chunk, options.expert_cache_bytes, options.hybrid_experts);
+            if (make_maps(mapped)) { hybrid->map_routes(maps.get()); }
             for (std::size_t r = 0; r < ranks.size(); ++r) {
                 memory.ranks[r].expert_cache_bytes += hybrid->cache_bytes(r);
                 memory.ranks[r].workspace_bytes += hybrid->working_bytes(r);
@@ -6135,7 +6142,15 @@ struct Executor::Impl {
         if (residency == ExpertResidency::Host) { allocate_slot_pools(); }
         if (residency == ExpertResidency::Device ||
             (residency == ExpertResidency::Host && options.expert_cache_bytes == 0)) {
+            if (residency == ExpertResidency::Host && !options.hybrid_experts.map.empty()) {
+                throw std::invalid_argument("--expert-map counts in the device expert cache: "
+                                            "--expert-cache-mib 0 leaves none");
+            }
             return;
+        }
+        std::vector<ExpertMaps::Layer> mapped;
+        for (const auto& [plan, moe] : expert) {
+            mapped.push_back({plan->rank, plan->moe.gate.pointers.size()});
         }
         // Reserve startup allocations and staging outside the slot ceiling. The
         // final size is decided after graph capture, snapshots and warm-up.
@@ -6185,6 +6200,7 @@ struct Executor::Impl {
             stream = std::make_unique<ExpertStream>(
                 device, model.files(), std::move(stream_layers), bytes, true,
                 ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct});
+            if (make_maps(mapped)) { stream->map_routes(maps.get()); }
             for (std::size_t r = 0; r < bytes.size(); ++r) {
                 memory.ranks[r].expert_cache_bytes += stream->pool_bytes(r);
             }
@@ -6220,11 +6236,19 @@ struct Executor::Impl {
                                               profile ? &*profile : nullptr,
                                               expert.size() > text_experts(), ExpertTierOptions{},
                                               expert_files.get());
+        if (make_maps(mapped)) { cache->map_routes(maps.get()); }
         for (std::size_t r = 0; r < bytes.size(); ++r) {
             memory.ranks[r].expert_cache_bytes += cache->base_bytes(r);
         }
         if (profile) { cache->seed(*profile); }
         if (staged) { allocate_misses(); }
+    }
+
+    // --expert-map: the files of the expert layers `mapped`, if it is given.
+    bool make_maps(std::span<const ExpertMaps::Layer> mapped) {
+        if (options.hybrid_experts.map.empty()) { return false; }
+        maps = std::make_unique<ExpertMaps>(options.hybrid_experts.map, mapped);
+        return true;
     }
 
     // Whether the disk stream's decode and verification calls take the staged misses, which admit
@@ -6354,6 +6378,7 @@ struct Executor::Impl {
         miss.cpu_threads    = options.hybrid_experts.cpu_threads;
         miss.staging_bytes  = staging_bytes();
         miss.tail_skip_rank = options.hybrid_experts.tail_skip_rank;
+        miss.map            = maps.get();
         miss.disk = ExpertDiskReads{options.hybrid_experts.mirror, options.hybrid_experts.direct};
         // A decode call of up to kReadAheadMissTokens tokens reads ahead beside its wait for the
         // misses (run_segment), and then its copies run as its own kernel; a wider call copies
@@ -6677,6 +6702,9 @@ struct Executor::Impl {
             for (auto& buffer : prefetch.buffers) { buffer.layer = ~std::size_t{0}; }
         }
     }
+
+    // Every expert count since the start, the warm-up's included.
+    [[nodiscard]] ExpertCacheStats expert_stats() const noexcept;
 
     // Feeds the last pass's routes to the expert cache and lets it swap experts, before the next
     // pass reads the tables.
@@ -12258,6 +12286,10 @@ struct Executor::Impl {
             for (std::uint32_t s = 0; s < options.sequences; ++s) { release_context(s); }
         }
         warming = false;
+        // The counts start here: the disk stream's and the CPU's hold the warm-up's.
+        if (misses) { misses->count_routes(); }
+        if (maps) { maps->reset(); }
+        warmed = expert_stats();
     }
 
     // The widths at which rounds of one to kBatchGraphRows block-drafted sequences verify
@@ -15276,19 +15308,27 @@ Tensor Executor::logits(std::uint32_t rows) const {
 std::size_t Executor::head_rank() const noexcept { return impl_->model.head_rank(); }
 
 ExpertCacheStats Executor::expert_cache_stats() const noexcept {
-    if (impl_->hybrid) { return impl_->hybrid->stats(); }
-    if (impl_->stream) {
-        const auto stream = impl_->stream->stats();
-        ExpertCacheStats out{.routes               = stream.routes,
-                             .hits                 = stream.hits,
-                             .admitted             = stream.routes - stream.hits - stream.served,
-                             .copied_bytes         = stream.read_bytes,
-                             .slots                = stream.slots,
-                             .cache_grown_bytes    = impl_->cache_grown,
-                             .cache_released_bytes = impl_->cache_released};
+    ExpertCacheStats out = impl_->expert_stats();
+    out.routes -= impl_->warmed.routes;
+    out.hits -= impl_->warmed.hits;
+    out.cpu_routes -= impl_->warmed.cpu_routes;
+    return out;
+}
+
+ExpertCacheStats Executor::Impl::expert_stats() const noexcept {
+    if (hybrid) { return hybrid->stats(); }
+    if (stream) {
+        const auto disk = stream->stats();
+        ExpertCacheStats out{.routes               = disk.routes,
+                             .hits                 = disk.hits,
+                             .admitted             = disk.routes - disk.hits - disk.served,
+                             .copied_bytes         = disk.read_bytes,
+                             .slots                = disk.slots,
+                             .cache_grown_bytes    = cache_grown,
+                             .cache_released_bytes = cache_released};
         // The calls the misses served: their admissions into the stream's slots and staged copies.
-        if (impl_->misses) {
-            const auto staged = impl_->misses->stats();
+        if (misses) {
+            const auto staged = misses->stats();
             out.admitted += staged.admitted;
             out.cpu_routes += staged.cpu_pairs;
             out.copied_bytes += staged.staged_bytes;
@@ -15299,9 +15339,9 @@ ExpertCacheStats Executor::expert_cache_stats() const noexcept {
         }
         return out;
     }
-    ExpertCacheStats out = impl_->cache ? impl_->cache->stats() : ExpertCacheStats{};
-    if (impl_->misses) {
-        const auto staged = impl_->misses->stats();
+    ExpertCacheStats out = cache ? cache->stats() : ExpertCacheStats{};
+    if (misses) {
+        const auto staged = misses->stats();
         out.cpu_routes += staged.cpu_pairs;
         out.copied_bytes += staged.staged_bytes;
         out.miss_requests   = staged.requests;
@@ -15309,9 +15349,9 @@ ExpertCacheStats Executor::expert_cache_stats() const noexcept {
         out.miss_read_bytes = staged.buffered_bytes;
         out.miss_read_ns    = staged.buffered_read_ns;
     }
-    out.cache_grown_bytes    = impl_->cache_grown;
-    out.cache_released_bytes = impl_->cache_released;
-    if (impl_->expert_files) { out.cache_read_bytes = impl_->expert_files->read_bytes(); }
+    out.cache_grown_bytes    = cache_grown;
+    out.cache_released_bytes = cache_released;
+    if (expert_files) { out.cache_read_bytes = expert_files->read_bytes(); }
     return out;
 }
 

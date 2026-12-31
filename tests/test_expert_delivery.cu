@@ -1,6 +1,7 @@
 #include "core/device.h"
 #include "core/device_buffer.h"
 #include "core/expert_delivery.h"
+#include "core/expert_map.h"
 #include "core/file_read_error.h"
 #include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
@@ -462,6 +463,41 @@ int recovered_reads(DeviceContext& device, std::uint64_t cache, const std::files
 #endif
 }
 
+// The map against the calls since prime(): every layer's experts have the `routes` the calls gave
+// them, and the sums are the delivery's own.
+bool map_matches(const std::filesystem::path& file, const ExpertDeliveryStats& stats,
+                 const std::vector<std::uint64_t>& routes) {
+    std::ifstream in(file, std::ios::binary);
+    const std::vector<char> bytes((std::istreambuf_iterator<char>(in)), {});
+    constexpr std::size_t kCells = std::size_t(kLayers) * kExperts * ExpertMap::kServed;
+    ExpertMap::Header header{};
+    std::vector<std::uint64_t> cells(kCells);
+    if (bytes.size() != sizeof(header) + kCells * 8) {
+        std::printf("expert map: %zu bytes FAIL\n", bytes.size());
+        return false;
+    }
+    std::memcpy(&header, bytes.data(), sizeof(header));
+    std::memcpy(cells.data(), bytes.data() + sizeof(header), kCells * 8);
+    bool ok = header.layers == kLayers && header.experts == kExperts && header.calls == stats.requests;
+    std::uint64_t sums[ExpertMap::kServed]{};
+    for (std::size_t at = 0; at < kCells; at += ExpertMap::kServed) {
+        const std::uint64_t cached = cells[at + 0];
+        const std::uint64_t missed = cells[at + 1];
+        const std::uint64_t cpu    = cells[at + 2];
+        sums[0] += cached;
+        sums[1] += missed;
+        sums[2] += cpu;
+        ok = ok && cached + missed == routes[at / ExpertMap::kServed % kExperts] && cpu <= missed;
+    }
+    ok = ok && sums[0] == stats.pair_hits && sums[0] + sums[1] == stats.pairs &&
+         sums[2] == stats.cpu_pairs;
+    std::printf("expert map calls=%llu cached=%llu missed=%llu cpu=%llu of %llu %s\n",
+                (unsigned long long)header.calls, (unsigned long long)sums[0],
+                (unsigned long long)sums[1], (unsigned long long)sums[2],
+                (unsigned long long)stats.pairs, ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int run(DeviceContext& device, bool disk, std::uint64_t cache, const std::filesystem::path& path,
         bool shifting = false, std::uint64_t mix = 0) {
     Fixture fixture(disk, path, 256, mix);
@@ -472,6 +508,7 @@ int run(DeviceContext& device, bool disk, std::uint64_t cache, const std::filesy
     options.cache_bytes = cache;
     small_staging(options);
     options.suspendable = true;
+    options.map         = path / "expert-map";
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     DeviceBuffer ids(kPairs * 4), failures(8), visited(8);
     failures.fill();
@@ -495,7 +532,12 @@ int run(DeviceContext& device, bool disk, std::uint64_t cache, const std::filesy
     for (int i = 0; i < kPairs; ++i) { routes[i] = i % 5; }
     ids.copy_from_host(routes.data(), ids.bytes);
     pass(); // load all kernels before a captured GPU wait can run
+    // As a family's start does: the warm-up's calls leave the map, which then agrees with the
+    // requests' counts.
     delivery.drain();
+    delivery.prime(nullptr);
+    const auto warm_up = delivery.stats();
+    std::vector<std::uint64_t> expected(kExperts, 0);
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t executable = nullptr;
     CUDA_CHECK(cudaStreamBeginCapture(device.stream, cudaStreamCaptureModeThreadLocal));
@@ -515,6 +557,7 @@ int run(DeviceContext& device, bool disk, std::uint64_t cache, const std::filesy
                 routes[p] = iteration % 3 == 0 ? p % 5 : (p + iteration) % kExperts;
             }
         }
+        for (const auto e : routes) { expected[std::size_t(e)] += iteration == 7 ? 2 : 1; }
         ids.copy_from_host(routes.data(), ids.bytes);
         delivery.settle();
         CUDA_CHECK(cudaGraphLaunch(executable, device.stream));
@@ -552,7 +595,8 @@ int run(DeviceContext& device, bool disk, std::uint64_t cache, const std::filesy
                     (cache ? stats.hits != 0 : stats.hits == 0) &&
                     (disk ? stats.read_bytes == stats.copied_bytes : stats.read_bytes == 0) &&
                     (cache ? memory.cache_bytes != 0 : memory.cache_bytes == 0) &&
-                    memory.banks == 2 && followed && (!shifting || stats.evictions != 0);
+                    memory.banks == 2 && followed && (!shifting || stats.evictions != 0) &&
+                    map_matches(options.map, stats - warm_up, expected);
     std::printf("%s%s%s cache=%llu bad=%llu pairs=%llu hits=%llu misses=%llu evictions=%llu "
                 "admissions=%llu bank_reuses=%llu prefetched=%llu read=%llu copied=%llu "
                 "promoted=%llu banks=%u %s\n",
@@ -1047,6 +1091,7 @@ int cpu_share(DeviceContext& device, bool disk, double share, const std::filesys
     options.cpu.product_bytes = kPairs * 4;
     options.cpu.share = share;
     options.cpu.threads = 2;
+    options.map         = path / "expert-map";
     ExpertDelivery delivery(device.rank(0), fixture.paths, std::move(fixture.layers), options);
     // A profile of layer 0's experts 0..2 seeds the cache.
     std::vector<std::vector<std::uint64_t>> profile(kLayers, std::vector<std::uint64_t>(kExperts, 0));
@@ -1091,10 +1136,14 @@ int cpu_share(DeviceContext& device, bool disk, double share, const std::filesys
                                         nullptr, nullptr, 0));
     }
     std::vector<std::int32_t> routes(kPairs);
+    std::vector<std::uint64_t> expected(kExperts, 0);
     std::uint64_t seeded_hits = 0;
     for (int iteration = 0; iteration < 8; ++iteration) {
         // Narrow calls of six experts or wide calls of ten, one shifted each time.
-        for (int p = 0; p < kPairs; ++p) { routes[p] = (iteration + p % routed) % kExperts; }
+        for (int p = 0; p < kPairs; ++p) {
+            routes[p] = (iteration + p % routed) % kExperts;
+            ++expected[std::size_t(routes[p])];
+        }
         ids.copy_from_host(routes.data(), ids.bytes);
         for (int l = 0; l < kLayers; ++l) {
             const auto before = delivery.stats();
@@ -1123,7 +1172,8 @@ int cpu_share(DeviceContext& device, bool disk, double share, const std::filesys
     const bool ok = !bad && !echo.bad && echo.calls != 0 && computed == stats.cpu_pairs &&
                     stats.cpu_experts != 0 && seeded_hits == 3 &&
                     (wide ? stats.prefetched_layers == 0 : share < 1 || stats.hits > 6) &&
-                    delivery.cpu_description().find("2 ") == 0;
+                    delivery.cpu_description().find("2 ") == 0 &&
+                    map_matches(options.map, stats, expected);
     std::printf(
         "%s cpu share %.1f %s%s bad=%llu echo_bad=%llu cpu_experts=%llu cpu_pairs=%llu hits=%llu "
         "seeded_hits=%llu prefetched=%llu %s\n",

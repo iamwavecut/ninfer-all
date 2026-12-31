@@ -7,6 +7,7 @@
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
 #include "core/expert_direct.h"
+#include "core/expert_map.h"
 #include "core/expert_mirror.h"
 #include "core/expert_order.h"
 #include "core/expert_split.h"
@@ -519,6 +520,7 @@ struct ExpertDelivery::Impl {
     mutable std::mutex mutex;
     std::exception_ptr failure;
     ExpertDeliveryStats counters;
+    std::unique_ptr<ExpertMap> map; // ExpertDeliveryOptions::map; null: off
     ExpertDeliveryMemory allocation;
     bool released = false;
     bool all_resident = false;
@@ -542,7 +544,9 @@ struct ExpertDelivery::Impl {
     bool call_wide              = false;
     bool call_cpu_operands      = false;
     bool call_replayed          = false;
-    std::vector<unsigned char> call_routed, call_cpu;
+    // call_hit: those its split found in the cache. A copy, as the device may write the next call's
+    // counts over needed_host once a replayed call's last list is published.
+    std::vector<unsigned char> call_routed, call_hit, call_cpu;
     std::vector<std::uint32_t> call_count;
     std::vector<Piece> pieces;
     std::vector<std::pair<std::byte*, std::uint64_t>> zeroes;
@@ -881,6 +885,7 @@ struct ExpertDelivery::Impl {
         allocation.cache_bytes = cache.backing_bytes();
         allocation.cache_slots = cache_slots();
         call_routed.assign(max_experts, 0);
+        call_hit.assign(max_experts, 0);
         call_cpu.assign(max_experts, 0);
         call_count.assign(max_experts, 0);
         std::vector<std::uint32_t> widths;
@@ -988,6 +993,9 @@ struct ExpertDelivery::Impl {
             CUDA_CHECK(cudaEventCreateWithFlags(&round_staged, cudaEventDisableTiming));
             CUDA_CHECK(cudaEventCreate(&copies_begun));
             CUDA_CHECK(cudaEventCreate(&copies_done));
+            if (!options.map.empty()) {
+                map = ExpertMap::create(options.map, rank.index, layers.size(), max_experts);
+            }
             service = std::thread([this] { run(); });
         } catch (...) {
             for (auto& part : parts) { if (part.copied) { cudaEventDestroy(part.copied); } }
@@ -2366,6 +2374,7 @@ struct ExpertDelivery::Impl {
         delta.requests = 1;
         std::uint32_t routes = 0;
         std::fill(call_routed.begin(), call_routed.end(), 0);
+        std::fill(call_hit.begin(), call_hit.end(), 0);
         std::fill(call_cpu.begin(), call_cpu.end(), 0);
         for (int e = 0; e < experts; ++e) {
             const std::uint32_t count = needed[e] & kCountMask;
@@ -2375,6 +2384,7 @@ struct ExpertDelivery::Impl {
             call_routed[std::size_t(e)] = 1;
             delta.pairs += count;
             if (needed[e] & kHit) {
+                call_hit[std::size_t(e)] = 1;
                 ++delta.hits;
                 delta.pair_hits += count;
             }
@@ -2512,9 +2522,7 @@ struct ExpertDelivery::Impl {
             if (new_pass) { round(delta); }
             serve_lists(request, cpu, needed, wide, delta);
             learn();
-            delta.service_seconds =
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-            add(delta);
+            end_call(delta, started);
             return;
         }
         const bool timed = options.cpu.balance && !cpu.empty() && !pieces.empty();
@@ -2547,8 +2555,26 @@ struct ExpertDelivery::Impl {
             split.copied(double(delta.copied_bytes - copied_before) / 1e6,
                          std::max(copy_us - std::max(share_read_us, 0.0), 0.5 * copy_us));
         }
-        delta.service_seconds = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - started).count();
+        end_call(delta, started);
+    }
+
+    // Every served call, eager or replayed, ends here: its routes enter the map and its counts the
+    // totals, so the two agree.
+    void end_call(ExpertDeliveryStats& delta, std::chrono::steady_clock::time_point started) {
+        if (map) {
+            for (std::size_t e = 0; e < layers[call_layer].source.experts.size(); ++e) {
+                if (!call_routed[e]) { continue; }
+                map->add(call_layer, e,
+                         call_hit[e] ? ExpertMap::Served::Cached : ExpertMap::Served::Missed,
+                         call_count[e]);
+                if (call_cpu[e]) {
+                    map->add(call_layer, e, ExpertMap::Served::Cpu, call_count[e]);
+                }
+            }
+            map->end_call();
+        }
+        delta.service_seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         add(delta);
     }
 
@@ -3245,6 +3271,7 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
             }
         }
     }
+    if (p.map) { p.map->reset(); }
     p.set_free();
     if (profile == nullptr) { return; }
     const auto& counts = *profile;
