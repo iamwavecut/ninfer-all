@@ -8,7 +8,9 @@ MTP block of one more QSA layer drafts for speculative decoding. Qwen4-35B-A3B i
 architecture at hidden 2048: 40 blocks, 16 query heads, 32 Gated DeltaNet value heads and a
 256-expert top-8 MoE of width 512. transformers names this family's release Qwen4 MoE
 (`Qwen4Moe*` architectures, model types `qwen4_moe` and `qwen4_moe_text`, the Flash-Next
-mathematics); the converter takes those beside Flash-Next's names. Its PLE is optional (an empty
+mathematics); the converter takes those beside Flash-Next's names, and `AgnesMoe*` (Agnes-3.1-Flash,
+the same architecture in 48 blocks, its mixers named `agnes_delta_attention` and
+`agnes_global_attention`). Its PLE is optional (an empty
 or absent `ple_layer_ids` leaves out the PLE and n-gram fields and the `ngram` component). The
 converter normalises the checkpoint's config into the text and MTP components' configs, which
 src/models/qwen4_exp/config.cpp parses strictly.
@@ -40,9 +42,15 @@ from __future__ import annotations
 from .config_fields import _f32, _fixed, _positive, _rope_source
 
 _EXP_ARCHITECTURES = ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
-                      "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM")
-# The MoE text config's model types: Flash-Next's and the qwen4_moe alias.
-_EXP_MODEL_TYPES = ("qwen4_exp_text", "qwen4_moe_text", "qwen4_moe")
+                      "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM",
+                      "AgnesMoeForConditionalGeneration", "AgnesMoeForCausalLM")
+# The MoE text config's model types: Flash-Next's, the qwen4_moe alias and Agnes's.
+_EXP_MODEL_TYPES = ("qwen4_exp_text", "qwen4_moe_text", "qwen4_moe", "agnes_moe_text")
+# Other names of the two mixers: transformers saves the sparse-attention blocks as
+# "indexed_attention", and Agnes-3.1-Flash renames both.
+_MIXER_NAMES = {"indexed_attention": "full_attention",
+                "agnes_global_attention": "full_attention",
+                "agnes_delta_attention": "linear_attention"}
 _DENSE_ARCHITECTURES = ("Qwen4ForConditionalGeneration", "Qwen4ForCausalLM")
 # Every architecture this adapter converts; the converter routes them all here.
 _ARCHITECTURES = _EXP_ARCHITECTURES + _DENSE_ARCHITECTURES
@@ -88,6 +96,13 @@ def latent_moe_config(raw: dict) -> dict | None:
         raise ValueError("text.latent_moe.width must be a whole number of 32-value blocks")
     return {"width": width, "groups": groups, "expert_scales": latent["expert_scales"],
             "column_scale": latent["column_scale"]}
+
+
+def _mixers(names):
+    """A config's `layer_types` with this family's names of the mixers."""
+    if not isinstance(names, list):
+        return names
+    return [_MIXER_NAMES.get(name, name) if isinstance(name, str) else name for name in names]
 
 
 def is_dense(source: dict) -> bool:
@@ -193,15 +208,12 @@ def text_config(source: dict) -> dict:
     if ple:
         result["ngram_seed"] = _nonnegative(raw.get("seed", _NGRAM_SEED), "text.seed")
 
-    layers = raw.get("layer_types")
+    layers = _mixers(raw.get("layer_types"))
     if layers is None:
         # transformers' Qwen4ExpConfig derives the blocks from the interval when the list is absent.
         interval = _positive(raw.get("full_attention_interval", 4), "text.full_attention_interval")
         layers = ["linear_attention" if (i + 1) % interval else "full_attention"
                   for i in range(result["num_hidden_layers"])]
-    elif isinstance(layers, list):
-        # transformers names the sparse-attention blocks "indexed_attention" and saves that name.
-        layers = ["full_attention" if k == "indexed_attention" else k for k in layers]
     if (
         not isinstance(layers, list)
         or len(layers) != result["num_hidden_layers"]
@@ -284,7 +296,9 @@ def mtp_config(source: dict) -> dict:
         raise ValueError("text.mtp must describe the MTP block")
     _fixed(mtp, "num_hidden_layers", 1, "text.mtp")
     _fixed(mtp, "hybrid", True, "text.mtp")
-    _fixed(mtp, "layer_types", ["full_attention"], "text.mtp")
+    if _mixers(mtp.get("layer_types")) != ["full_attention"]:
+        raise ValueError("text.mtp.layer_types: expected ['full_attention'], got "
+                         f"{mtp.get('layer_types')!r}")
     if is_dense(source):
         if mtp.get("num_experts") is not None:
             raise ValueError("text.mtp.num_experts: dense Qwen4's MTP block has no MoE")
