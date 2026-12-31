@@ -1939,9 +1939,13 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                 // An echoing client's lineage moves past the endpoint it resumed from here, so a
                 // slot it needs comes from its own lineage before another conversation's snapshot.
                 hybrid_supersede_resume(lane_state, frontier, pc::Supersession::Endpoint);
-                const std::optional<std::uint32_t> slot = index.acquire_device_slot(
-                    index.estimate_priority(lane_state.deepest_snapshot, frontier,
-                                            frontier % kBlock != 0, lane_state.lineage_heat));
+                // A file-backed session needs a saveable endpoint even for a
+                // short reply. Keep the victim order and all reader pins.
+                const auto slot = context_cache.hybrid.session_files
+                    ? index.acquire_device_slot()
+                    : index.acquire_device_slot(index.estimate_priority(
+                          lane_state.deepest_snapshot, frontier, frontier % kBlock != 0,
+                          lane_state.lineage_heat));
                 if (slot) {
                     const std::uint32_t tail = frontier % kBlock;
                     std::optional<std::uint32_t> tail_id;
