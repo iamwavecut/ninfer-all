@@ -420,9 +420,10 @@ planning alone cannot renew it. The next traversal can capture a state that was
 too expensive or impossible to retain on the first pass. The restore path still
 compares tokens and execution identity.
 
-When an ordinary prompt resumes with less than one block left to process, a spare
-tap can save the final state after sampling. This costs one state image and, for
-an unaligned end, a private tail. It adds no chunk boundary. A repeat can then
+When all new prompt tokens stay in the private tail of a resumed block, a spare
+tap can save the final state after sampling. A completed block could refer to a
+copy from a different prefill schedule. Keep the newly computed tail and its
+state together. This costs one state image and a private tail. It adds no chunk boundary. A repeat can then
 use the entire prompt and sample again with the current request's settings.
 Disposable prompts, branch reads and prompt scoring cannot create this tap.
 

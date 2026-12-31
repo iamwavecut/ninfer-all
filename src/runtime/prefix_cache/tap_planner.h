@@ -167,6 +167,13 @@ struct TapPlannerConfig {
     std::uint32_t chunk_tokens   = 0;
 };
 
+// A newly completed page may already be in the tree from a different
+// prefill schedule. An exact retry must pair its hidden state with the KV
+// computed on that pass. Only the private tail stays with its own image.
+[[nodiscard]] constexpr bool private_retry_tail(std::uint32_t from, std::uint32_t end) {
+    return from != 0 && from < end && from / kBlockTokens == end / kBlockTokens;
+}
+
 // A partial tail needs its complete block before the producer finishes.
 // A waiting sibling can use a block boundary as soon as prefill reaches it.
 [[nodiscard]] constexpr bool publishes_in_prefill(std::uint32_t at, std::uint32_t end) {

@@ -1041,6 +1041,11 @@ void test_unshared_boundary() {
 // A short pause retains evidence. Sustained turnover must eventually displace
 // both a one-time burst (#222) and a periodically reused document (#248).
 void test_exact_retry() {
+    require(private_retry_tail(64, 65) && private_retry_tail(65, 127) &&
+                !private_retry_tail(0, 7) && !private_retry_tail(64, 64) &&
+                !private_retry_tail(127, 128) && !private_retry_tail(127, 129),
+            "an exact retry must not complete or cross a shared block");
+
     for (const auto count : {64U, 65U, 127U, 128U}) {
         RecordingBackend backend;
         PrefixCacheIndex index(small_config(0, 1), backend);

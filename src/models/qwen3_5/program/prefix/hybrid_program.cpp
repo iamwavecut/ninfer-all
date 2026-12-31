@@ -1282,10 +1282,9 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
             drafter_frontier = taps.empty() ? reuse : std::max(reuse, taps.back().position);
         }
         const bool disposable = prompt.tap_hints.disposable;
-        // A prompt that ends within one block of a reused tap can repeat
-        // without replaying this suffix. This adds no prefill boundary.
+        // Save a retry only when its new columns stay in the private tail.
         const bool save_retry =
-            publish && cached && reuse < n && n - reuse < kBlock && !disposable &&
+            publish && cached && pc::private_retry_tail(reuse, n) && !disposable &&
             !quote.branches && !quote.prompt_logprobs && quote.drafting &&
             taps.size() < hybrid_->taps().max_new_taps;
         if (reuse == n && transaction.restore_ticket) {
