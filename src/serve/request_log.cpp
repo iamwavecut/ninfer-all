@@ -897,8 +897,11 @@ std::string format_server_start_json(
              {"enabled", cache.enabled},
              {"device_state_slots", cache.device_state_slots.value()},
              {"total_device_state_slots", total_device_state_slots},
-             {"host_state_slots", cache.host_state_slots},
-             {"host_kv_capacity_bytes", cache.host_kv_capacity_bytes},
+             {"host_state_slots", cache.host_limits
+                  ? (cache.host_limits->images ? Json(*cache.host_limits->images) : Json(nullptr))
+                  : Json(cache.host_state_slots)},
+             {"host_kv_capacity_bytes", cache.host_limits ? cache.host_limits->kv_bytes
+                                                          : cache.host_kv_capacity_bytes},
              {"host_cache_sharing", cache.host_cache_sharing.value_or(false)},
              {"stable_prefill", cache.stable_prefill},
              {"max_private_continuations", cache.max_private_continuations.value()},
@@ -919,7 +922,7 @@ std::string format_server_start_json(
              {"mode", cache.mode == ContextCacheMode::Hybrid ? "hybrid"
                       : cache.mode == ContextCacheMode::Images ? "images" : "legacy"},
              {"host_cache_budget_bytes",
-              cache.host_cache_budget_bytes ? Json(*cache.host_cache_budget_bytes) : Json(nullptr)},
+              cache.host_budget() ? Json(*cache.host_budget()) : Json(nullptr)},
              {"host_cache_auto", options.context_cache.host_cache_auto},
              {"hybrid",
               cache.mode == ContextCacheMode::Hybrid

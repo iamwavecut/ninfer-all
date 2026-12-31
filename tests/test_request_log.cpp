@@ -271,11 +271,15 @@ int main() {
         auto image_options = engine_options;
         image_options.context_cache.mode = ninfer::ContextCacheMode::Images;
         image_options.context_cache.max_long_anchors_per_continuation.reset();
+        image_options.context_cache.host_limits =
+            ninfer::ContextCacheOptions::HostLimits{std::nullopt, 71U << 20};
         const auto record = Json::parse(format_server_start_json(
             "serve-test", 1000, options, image_options, sampling_defaults, "deployment-alias", load,
             memory, environment, std::uint64_t{123456}));
         const auto& cache = record.at("engine").at("context_cache");
         failures += check(cache.at("mode") == "images" &&
+                              cache.at("host_state_slots").is_null() &&
+                              cache.at("host_kv_capacity_bytes") == (71U << 20) &&
                               cache.at("max_long_anchors_per_continuation").is_null(),
                           "image caches must report an automatic history budget without a catalog");
     }

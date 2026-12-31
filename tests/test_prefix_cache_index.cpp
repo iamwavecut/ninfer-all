@@ -141,6 +141,95 @@ void backup_snapshot(PrefixCacheIndex& index, SnapshotRef snapshot) {
     index.check_invariants();
 }
 
+void test_split_pressure() {
+    RecordingBackend backend;
+    auto config = small_config(8, 2);
+    config.host_image_limit = 2;
+    config.host_blocks = false;
+    PrefixCacheIndex index(config, backend);
+    const auto publish = [&](unsigned seed) {
+        const auto tokens = make_tokens(129, seed);
+        const auto path = insert_sequence(index, backend, tokens);
+        return publish_at(index, backend, path, tokens, 129, SnapshotKind::Endpoint);
+    };
+    const auto first = publish(1);
+    backup_snapshot(index, first);
+    const auto second = publish(2);
+    require(index.eager_backup(), "the second host slot should be usable");
+    backup_snapshot(index, second);
+    require(!index.eager_backup() && !index.spill_candidate(1.0).valid(),
+            "a redundant device copy does not require another host write");
+    const auto third = publish(3);
+    const auto fourth = publish(4);
+    require(index.valid(first) && index.valid(second) && index.valid(third) && index.valid(fourth),
+            "an eager backup displaced a unique state before both tiers filled");
+    require(!index.spill_candidate(0.0).valid() && !index.acquire_device_slot(0.0),
+            "a zero-value tap evicted an image or forced an unnecessary spill");
+    index.pin_snapshot(third);
+    require(!index.spill_candidate(1.0).valid(),
+            "equal replay value cannot pay for a blocking host write");
+    index.note_hit(fourth);
+    const auto candidate = index.spill_candidate(1.0);
+    require(candidate == fourth, "spill selected a pinned image");
+    auto slow = config.cost;
+    slow.d2h_bytes_per_second = 1000;
+    index.set_cost(slow);
+    require(!index.spill_candidate(1.0).valid(), "a slow host write costs more than replay");
+    index.set_cost(config.cost);
+    backup_snapshot(index, candidate);
+    const auto fifth = publish(5);
+    require(index.valid(third) && index.valid(fourth) && index.valid(fifth) &&
+                (index.valid(first) != index.valid(second)),
+            "spill must release exactly one state across the two tiers");
+    index.unpin_snapshot(third);
+    index.check_invariants();
+}
+
+void test_separate_host_capacities() {
+    RecordingBackend backend;
+    auto config = small_config(6, 3);
+    config.host_image_limit = 1;
+    PrefixCacheIndex index(config, backend);
+    const auto tokens = make_tokens(193, 91);
+    const auto path = insert_sequence(index, backend, tokens);
+    const auto first = publish_tap(index, path[0]);
+    const auto second = publish_tap(index, path[1]);
+    backup_node(index, path[0]);
+    backup_node(index, path[1]);
+    require(!index.begin_host_fill(path[2]), "a block borrowed an empty image slot");
+    index.pin_snapshot(first);
+    require(index.begin_snapshot_host_fill(first), "image cannot use its reserved space");
+    index.abort_snapshot_host_fill(first);
+    backup_snapshot(index, first);
+    index.note_hit(second);
+    index.pin_snapshot(second);
+    require(!index.begin_snapshot_host_fill(second), "a pinned image yielded its slot");
+    index.unpin_snapshot(first);
+    require(index.begin_snapshot_host_fill(second), "a reused image could not replace the first");
+    index.complete_snapshot_host_fill(second);
+    index.unpin_snapshot(second);
+    require(index.snapshot(first).host == CopyState::Absent &&
+                index.snapshot(second).host == CopyState::Resident,
+            "a replaced image stayed on the host");
+    require(!index.begin_host_fill(path[2]) &&
+                index.snapshot(second).host == CopyState::Resident,
+            "a block evicted an image without freeing KV");
+    require(!index.reserve_import(0, 2, 0) && !index.reserve_import(1, 1, 2) &&
+                index.snapshot(second).host == CopyState::Resident,
+            "an impossible import displaced live state");
+    index.check_invariants();
+
+    PrefixCacheIndex restored(config, backend);
+    const auto tail = std::span<const TokenId>(tokens).first(1);
+    require(restored.restore_host_snapshot({}, 1, tail, SnapshotKind::Tap, 0, false, false).has_value(),
+            "a short state did not fit");
+    require(!restored.restore_host_snapshot({}, 2, std::span<const TokenId>(tokens).first(2),
+                                             SnapshotKind::Tap, 0, false, false),
+            "a restore borrowed a second state slot");
+    require(!restored.reserve_import(3, 0, 0), "import borrowed KV beyond its cap");
+    restored.check_invariants();
+}
+
 void test_endpoint_anchor() {
     const auto tokens = make_tokens(2048, 29);
     const auto run = [&](bool enabled, std::uint32_t gain, bool spare, bool backup) {
@@ -626,6 +715,32 @@ void test_live_import() {
     require(active.evict_device_blocks(1) == 1 && live.state(active).retained,
             "device pressure dropped a restored branch");
     active.check_invariants();
+    index.check_invariants();
+}
+
+void test_host_state_device_tail() {
+    RecordingBackend backend;
+    auto config = small_config(4, 1);
+    config.host_image_limit = 1;
+    config.host_blocks = false;
+    PrefixCacheIndex index(config, backend);
+    const auto tokens = make_tokens(130, 113);
+    const auto path = insert_sequence(index, backend, tokens);
+    const auto end = publish_at(index, backend, path, tokens, 129, SnapshotKind::Endpoint);
+    backup_snapshot(index, end);
+    const auto slot = index.acquire_device_slot();
+    require(slot.has_value() && index.snapshot(end).device_slot == kNoId,
+            "a host state should release its device slot");
+    Session session;
+    session.capture(index, end, std::array{end}, tokens);
+    std::vector<std::uint32_t> slabs;
+    std::vector<BranchRecord::DevicePart> parts;
+    const auto record = BranchRecord::collect(index, session, slabs, 4, parts);
+    require(record.tokens == tokens && parts.size() == 3 && slabs.size() == 7 &&
+                parts.back().offset == 6 && parts.back().block == index.snapshot(end).tail_device &&
+                slabs[2] != kNoId && slabs.back() == kNoId,
+            "a state-only host backup must export the device tail after its state");
+    index.release_device_slot(*slot);
     index.check_invariants();
 }
 
@@ -2635,6 +2750,17 @@ void test_restore_plan() {
         return out;
     };
 
+    auto split = config;
+    split.host_slabs = 23;
+    split.host_image_limit = 1;
+    const auto one_state = plan_host_restore(parents, snapshots, 23, split);
+    require(std::count(one_state.snapshots.begin(), one_state.snapshots.end(), true) == 1 &&
+                one_state.snapshots[1], "the restore plan exceeded its state limit");
+    split.host_image_limit = 5;
+    const auto few_blocks = plan_host_restore(parents, snapshots, 23, split);
+    require(few_blocks.slabs == 6 && few_blocks.snapshots[2],
+            "the restore plan exceeded its separate KV limit");
+
     const HostRestorePlan all = plan_host_restore(parents, snapshots, 23, config);
     require(all.slabs == 23 && chosen_blocks(all).size() == parents.size() &&
                 std::all_of(all.snapshots.begin(), all.snapshots.end(), [](bool b) { return b; }),
@@ -2692,6 +2818,8 @@ void test_restore_plan() {
 
 int main() {
     try {
+        test_split_pressure();
+        test_separate_host_capacities();
         test_endpoint_anchor();
         test_hashes();
         test_match_and_choice();
@@ -2728,6 +2856,7 @@ int main() {
         test_tail_device_fill();
         test_snapshot_pin_holds_anchor_path();
         test_session_view();
+        test_host_state_device_tail();
         test_live_import();
         test_persistence_roundtrip();
         test_restore_plan();

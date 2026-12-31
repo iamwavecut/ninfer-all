@@ -70,8 +70,7 @@ With `C=2` and two extra Device checkpoint slots, the process owns two active St
 plus a global pool of two Device-resident checkpoints. Eight pinned Host State slots and 8 GiB of
 pinned Host KV retain inactive continuations under Device pressure. Active request capacity is two.
 
-`--host-state-slots` and `--host-kv-mib` are independent allocations, so their sum — not
-`--host-kv-mib` alone — is the Host RAM the process pins: a Host StateImage costs one
+In this catalog example, add the two allocations to get the total pinned RAM. A Host StateImage costs one
 `memory.host_state_image_bytes` regardless of the prefix depth it resumes. `--host-cache-mib N`
 replaces both with a single ceiling: the engine sizes the Host state pool from the checkpoint
 inventory the capture path creates, `(2 + max-long-anchors-per-continuation) * private

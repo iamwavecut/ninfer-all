@@ -110,8 +110,9 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
         backend_kv_pages ? &backend_kv_pages->physical_pool().geometry() : nullptr;
     const HybridHostLayout host = plan_hybrid_host_layout(text_pool.geometry(), backend_geometry,
                                                           state_images->host_layout().image_bytes);
-    const std::uint32_t slabs =
-        hybrid_host_slabs(host, context_cache.host_cache_budget_bytes.value_or(0U));
+    const auto& limits = context_cache.host_limits;
+    const auto slabs = limits ? hybrid_host_slabs(host, limits->kv_bytes, limits->images)
+                              : hybrid_host_slabs(host, context_cache.host_cache_budget_bytes.value_or(0U));
     const std::uint32_t device_slots        = context_cache.hybrid.device_snapshot_slots.value_or(0U);
     const HybridPrefixCacheOptions& options = context_cache.hybrid;
     if ((context_cache.enabled && !device_slots) || !options.max_new_taps || !options.tap_ladder_tokens ||
@@ -120,14 +121,16 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
     }
     pc::PrefixIndexConfig config;
     // Every node holds a Device page bundle or a Host slab.
-    config.max_nodes             = context_cache.enabled ? text_pool.capacity_pages() + slabs + 1U : 1U;
-    config.max_snapshots         = device_slots + slabs / host.image_slabs + 1U;
+
     config.host_slabs            = slabs;
     config.image_slabs           = host.image_slabs;
     config.device_snapshot_slots = device_slots;
     config.block_bytes           = host.block_payload_bytes;
     config.image_bytes           = host.image_bytes;
-    config.host_blocks           = slabs != 0;
+    if (limits) { config.host_image_limit = limits->images; }
+    config.host_blocks   = config.kv_limit() != 0;
+    config.max_nodes     = context_cache.enabled ? text_pool.capacity_pages() + config.kv_limit() + 1U : 1U;
+    config.max_snapshots = device_slots + config.host_image_limit.value_or(slabs / host.image_slabs) + 1U;
     config.cost                  = hybrid_cost_;
     config.recency_eviction      = context_cache.recency_eviction;
     config.value_aware_demote    = context_cache.value_aware_demote;
@@ -138,7 +141,7 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
         .max_new_taps   = *options.max_new_taps,
         .ladder_tokens  = *options.tap_ladder_tokens,
         .min_gap_tokens = *options.tap_min_gap_tokens,
-        .chunk_tokens   = slabs ? prefill_chunk : 0U,
+        .chunk_tokens   = slabs && config.host_image_limit != 0U ? prefill_chunk : 0U,
         .progress_tokens = context_cache.progress_anchor_tokens.value_or(0U),
         .message_spacing = context_cache.long_anchor_min_spacing_tokens,
         .message_limit = context_cache.max_long_anchors_per_continuation.value_or(
@@ -1587,8 +1590,10 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
             index.inherit_heat(published.snapshot, lane.lineage_heat);
             if (!context_cache.rolling_retention) { lane.lineage_heat = {}; }
         }
-        (void)hybrid_->start_snapshot_host_write(published.snapshot, lane.superseded_tap,
-                                                 compute_streams, device.transfer_stream);
+        if (index.eager_backup()) {
+            (void)hybrid_->start_snapshot_host_write(published.snapshot, lane.superseded_tap,
+                                                     compute_streams, device.transfer_stream);
+        }
     }
 }
 
@@ -1645,8 +1650,10 @@ std::optional<HybridPendingTap> ProgramImpl::hybrid_hold_reserve(SequenceState& 
         return std::nullopt;
     }
     pc::PrefixCacheIndex& index             = hybrid_->index();
-    const std::optional<std::uint32_t> slot = index.acquire_device_slot(index.estimate_priority(
-        lane.deepest_snapshot, frontier, frontier % kBlock != 0, lane.lineage_heat));
+    const auto slot = hybrid_->acquire_slot(
+        compute_streams, device.transfer_stream,
+        index.estimate_priority(lane.deepest_snapshot, frontier, frontier % kBlock != 0,
+                                lane.lineage_heat));
     if (!slot) { return std::nullopt; }
     const std::optional<StateImageHandle> image = state_store->reserve_destination();
     if (!image) {
@@ -1848,9 +1855,11 @@ void ProgramImpl::hybrid_after_prefill_chunk(SequenceState& sequence, std::uint3
 std::optional<std::uint32_t> ProgramImpl::hybrid_tap_slot(double claim) {
     // The snapshots of the step before may hold every slot while they go to Host memory: a few
     // milliseconds, where a tap that finds none is lost or splits its chunk into two passes.
-    pc::PrefixCacheIndex& index       = hybrid_->index();
-    std::optional<std::uint32_t> slot = index.acquire_device_slot(claim);
-    while (!slot && hybrid_->await_snapshot_write()) { slot = index.acquire_device_slot(claim); }
+    const auto reserve = [&] {
+        return hybrid_->acquire_slot(compute_streams, device.transfer_stream, claim);
+    };
+    auto slot = reserve();
+    while (!slot && hybrid_->await_snapshot_write()) { slot = reserve(); }
     return slot;
 }
 
@@ -1902,6 +1911,11 @@ void ProgramImpl::hybrid_supersede_resume(HybridLaneState& lane, std::uint32_t f
         !index.valid(lane.resume_snapshot)) {
         return;
     }
+    // A short extension can require a new saveable endpoint even though it would
+    // not justify a separate tap. Its predecessor still serves a retry or a turn
+    // that renders the reply differently. Leave it eligible for ordinary eviction.
+    if (context_cache.endpoint_anchors && cause == pc::Supersession::Endpoint &&
+        frontier - lane.resume_frontier < pc::kMinimumTapSeparation) { return; }
     const auto carried = index.supersede(lane.resume_snapshot, cause, lane.session_key,
                                          lane.publication_order);
     if (!carried.weight && !index.snapshot(lane.resume_snapshot).superseded) { return; }
@@ -2020,11 +2034,12 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                 hybrid_supersede_resume(lane_state, frontier, pc::Supersession::Endpoint);
                 // A file-backed session needs a saveable endpoint even for a
                 // short reply. Keep the victim order and all reader pins.
-                const auto slot = context_cache.hybrid.session_files
-                    ? index.acquire_device_slot()
-                    : index.acquire_device_slot(index.estimate_priority(
-                          lane_state.deepest_snapshot, frontier, frontier % kBlock != 0,
-                          lane_state.lineage_heat));
+                const double claim = context_cache.hybrid.session_files
+                    ? std::numeric_limits<double>::infinity()
+                    : index.estimate_priority(lane_state.deepest_snapshot, frontier,
+                                              frontier % kBlock != 0, lane_state.lineage_heat);
+                const auto slot = hybrid_->acquire_slot(compute_streams, device.transfer_stream,
+                                                        claim);
                 if (slot) {
                     const std::uint32_t tail = frontier % kBlock;
                     std::optional<std::uint32_t> tail_id;
@@ -2071,9 +2086,11 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                         // Superseded first, so the Host write below can take its slabs.
                         hybrid_supersede_resume(lane_state, lane_state.deepest_snapshot,
                                                 pc::Supersession::Endpoint);
-                        (void)hybrid_->start_snapshot_host_write(
-                            published.snapshot, lane_state.superseded_tap, compute_streams,
-                            device.transfer_stream);
+                        if (index.eager_backup()) {
+                            (void)hybrid_->start_snapshot_host_write(
+                                published.snapshot, lane_state.superseded_tap, compute_streams,
+                                device.transfer_stream);
+                        }
                     } else {
                         state_store->thaw(image);
                     }

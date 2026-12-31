@@ -558,7 +558,7 @@ pc::Session ProgramImpl::import_branch(
     auto& cache = *hybrid_;
     auto& index = cache.index();
     const auto& layout = cache.host_layout();
-    if (cache.host_tier()) {
+    if (cache.host_import()) {
         return record.adopt(index, layout.image_slabs,
             [&](const auto& path, const auto& refs) { back_session(path, refs); },
             [&](std::uint32_t slab, std::size_t offset) { load(cache.slab(slab), offset); });
@@ -590,7 +590,8 @@ pc::Session ProgramImpl::import_branch(
         index.acquire_path(path);
         reserved.slots.reserve(missing);
         while (reserved.slots.size() < missing) {
-            const auto slot = index.acquire_device_slot();
+            const auto slot = hybrid_->acquire_slot(compute_streams, device.transfer_stream,
+                                                    std::numeric_limits<double>::infinity());
             if (!slot) { throw refuse(); }
             reserved.slots.push_back(*slot);
         }

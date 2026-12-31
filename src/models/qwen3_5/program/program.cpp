@@ -85,6 +85,7 @@ SequencePlanner::HostTierShape SequencePlanner::host_tier_shape() const {
         return {};
     }
     HostTierShape out;
+    out.cache_bytes = plan.context_cache.host_budget().value_or(0);
     const auto add = [&](const qwen3_5::PagedKVCacheLayout& cache) {
         if (cache.pages.spec.geometry.device_plane_order != PagedKVPlaneOrder::PageMajor) { return; }
         for (const DeviceKVPlaneLayout& plane : cache.pages.planes) {

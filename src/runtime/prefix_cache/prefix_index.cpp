@@ -29,6 +29,10 @@ PrefixCacheIndex::PrefixCacheIndex(const PrefixIndexConfig& config, PrefixIndexB
     if (config.host_slabs != 0 && config.image_slabs == 0) {
         throw std::invalid_argument("prefix cache host tier requires a positive image slab count");
     }
+    if (std::uint64_t{config.host_image_limit.value_or(0)} * config.image_slabs >
+        config.host_slabs) {
+        throw std::invalid_argument("prefix cache Host images exceed the slab pool");
+    }
     nodes_.resize(config.max_nodes);
     free_nodes_.resize(config.max_nodes);
     for (std::uint32_t i = 0; i < config.max_nodes; ++i) {
@@ -824,15 +828,39 @@ bool PrefixCacheIndex::allocate_slabs(std::uint32_t count, std::vector<std::uint
                                       std::uint32_t protect_snapshot, std::uint32_t keep_snapshot,
                                       double claim) {
     out.clear();
-    return make_host_room(count, protect_snapshot, keep_snapshot, claim) &&
-           take_free_slabs(count, out);
+    const auto images = protect_snapshot != kNoId ? 1U : 0U;
+    return make_host_room(count, images, protect_snapshot, keep_snapshot, claim) &&
+           take_free_slabs(count, out, images);
 }
 
-bool PrefixCacheIndex::make_host_room(std::uint32_t count, std::uint32_t protect_snapshot,
-                                      std::uint32_t keep_snapshot, double claim) {
+void PrefixCacheIndex::release_host_image(Snapshot& snapshot) {
+    if (snapshot.host_slabs.empty()) { return; }
+    --host_images_;
+    for (const auto slab : snapshot.host_slabs) { free_slab(slab); }
+    snapshot.host_slabs.clear();
+    snapshot.host = CopyState::Absent;
+}
+
+bool PrefixCacheIndex::host_fits(std::uint32_t count, std::uint32_t images) const {
+    if (count > free_slabs_.size()) { return false; }
+    if (!config_.host_image_limit) { return true; }
+    const auto used = config_.host_slabs - free_slabs_.size() + count;
+    const auto total = std::uint64_t{host_images_} + images;
+    return total <= *config_.host_image_limit &&
+           used - total * config_.image_slabs <= config_.kv_limit();
+}
+
+bool PrefixCacheIndex::make_host_room(std::uint32_t count, std::uint32_t images,
+                                      std::uint32_t protect_snapshot, std::uint32_t keep_snapshot,
+                                      double claim) {
     if (count > config_.host_slabs) { return false; }
-    while (free_slabs_.size() < count) {
-        if (dead_head_ != kNoId) {
+    if (config_.host_image_limit && (images > *config_.host_image_limit ||
+        count - images * config_.image_slabs > config_.kv_limit())) { return false; }
+    while (!host_fits(count, images)) {
+        const bool need_kv = config_.host_image_limit &&
+            config_.host_slabs - free_slabs_.size() + count >
+            config_.kv_limit() + std::uint64_t{host_images_ + images} * config_.image_slabs;
+        if (dead_head_ != kNoId && (!config_.host_image_limit || need_kv)) {
             const std::uint32_t victim = dead_head_;
             ++counters_.host_dead_reclaims;
             if (nodes_[victim].device == CopyState::Absent) {
@@ -843,7 +871,7 @@ bool PrefixCacheIndex::make_host_room(std::uint32_t count, std::uint32_t protect
             }
             continue;
         }
-        const std::uint32_t victim = pick_victim(true, protect_snapshot, keep_snapshot);
+        const std::uint32_t victim = pick_victim(true, protect_snapshot, keep_snapshot, need_kv);
         if (victim == kNoId) { return false; }
         Snapshot& chosen = snapshots_[victim];
         if (chosen.superseded) {
@@ -869,9 +897,7 @@ bool PrefixCacheIndex::make_host_room(std::uint32_t count, std::uint32_t protect
             // its blocks through to a small Host tier keeps the superseded taps of its prompt that
             // a request diverging after them (the next question about the same document) resumes
             // from.
-            for (const std::uint32_t slab : chosen.host_slabs) { free_slab(slab); }
-            chosen.host_slabs.clear();
-            chosen.host = CopyState::Absent;
+            release_host_image(chosen);
             refresh_tail(victim);
         } else {
             remove_snapshot(victim);
@@ -893,7 +919,7 @@ bool PrefixCacheIndex::reserve_import(std::uint32_t blocks, std::uint32_t snapsh
                                       std::uint32_t tails) {
     const auto slabs = std::uint64_t{snapshots} * config_.image_slabs + blocks + tails;
     return slabs <= config_.host_slabs &&
-           make_host_room(static_cast<std::uint32_t>(slabs), kNoId, kNoId,
+           make_host_room(static_cast<std::uint32_t>(slabs), snapshots, kNoId, kNoId,
                           std::numeric_limits<double>::infinity()) &&
            free_nodes_.size() >= blocks && free_snapshots_.size() >= snapshots;
 }
@@ -989,9 +1015,7 @@ void PrefixCacheIndex::complete_snapshot_host_fill(SnapshotRef ref) {
 void PrefixCacheIndex::abort_snapshot_host_fill(SnapshotRef ref) {
     Snapshot& snapshot = require(ref);
     if (snapshot.host != CopyState::Filling) { invariant("prefix cache snapshot fill not open"); }
-    for (const std::uint32_t slab : snapshot.host_slabs) { free_slab(slab); }
-    snapshot.host_slabs.clear();
-    snapshot.host = CopyState::Absent;
+    release_host_image(snapshot);
     refresh_tail(ref.index);
 }
 
@@ -1102,6 +1126,29 @@ bool PrefixCacheIndex::evict_slot_tail() {
     return true;
 }
 
+SnapshotRef PrefixCacheIndex::spill_candidate(double claim) const {
+    if (free_slots_ || !config_.host_image_limit.value_or(0)) { return {}; }
+    const auto [superseded, backed, unbacked] = slot_victims(false);
+    if (superseded != kNoId || backed != kNoId || unbacked == kNoId) { return {}; }
+    const auto owner = slot_owner_[unbacked];
+    const auto& state = snapshots_[owner];
+    const double value = priority(state);
+    if (value > claim) { return {}; }
+    if (!config_.recency_eviction && host_images_ == *config_.host_image_limit) {
+        const auto victim = pick_victim(true, owner);
+        if (victim == kNoId) { return {}; }
+        if (!snapshots_[victim].superseded) {
+            const auto bytes = config_.image_bytes +
+                               (config_.host_blocks && state.tail_len ? config_.block_bytes : 0U);
+            // The request waits for the transfer. Charge it in the same units as
+            // retention so a small replay saving cannot displace a useful state.
+            const double cost = retention_value(config_.cost.write_seconds(bytes), footprint(state));
+            if (value <= priority(snapshots_[victim]) + cost) { return {}; }
+        }
+    }
+    return ref_of_snapshot(owner);
+}
+
 std::optional<std::uint32_t> PrefixCacheIndex::acquire_device_slot(double claim) {
     for (std::uint32_t slot = 0; slot < slot_state_.size(); ++slot) {
         if (slot_state_[slot] == SlotState::Free) {
@@ -1127,7 +1174,8 @@ std::optional<std::uint32_t> PrefixCacheIndex::acquire_device_slot(double claim)
         return take(superseded);
     }
     // A Host copy can resume the same frontier without any replay.
-    if ((config_.recency_eviction || config_.value_aware_demote) && backed != kNoId) {
+    if (backed != kNoId &&
+        (config_.host_image_limit || config_.recency_eviction || config_.value_aware_demote)) {
         return drop_device_copy(backed);
     }
     // A Device-only owner is lost when its slot is taken, so value decides: the least valuable
@@ -1287,6 +1335,19 @@ PublishResult PrefixCacheIndex::publish_snapshot(NodeRef anchor, std::uint32_t f
     return PublishResult{ref_of_snapshot(index), true};
 }
 
+double PrefixCacheIndex::footprint(const Snapshot& snapshot) const noexcept {
+    const std::uint32_t own               = snapshot.superseded ? 0U : 1U;
+    std::uint64_t exclusive_blocks        = 0;
+    for (std::uint32_t current = snapshot.anchor;
+         current != kNoId && nodes_[current].retained_below <= own;
+         current = nodes_[current].parent) {
+        ++exclusive_blocks;
+    }
+    return static_cast<double>(config_.image_bytes) +
+           static_cast<double>(snapshot.tail_len != 0 ? config_.block_bytes : 0ULL) +
+           static_cast<double>(exclusive_blocks) * static_cast<double>(config_.block_bytes);
+}
+
 void PrefixCacheIndex::update_priority(std::uint32_t index) {
     // GDSF value of keeping this snapshot, given that superseded snapshots go first: without it,
     // a request continuing its lineage resumes from the nearest retained snapshot above it and
@@ -1295,21 +1356,10 @@ void PrefixCacheIndex::update_priority(std::uint32_t index) {
     Snapshot& snapshot                    = snapshots_[index];
     const std::uint32_t ancestor          = retained_ancestor(index);
     const std::uint32_t ancestor_frontier = ancestor == kNoId ? 0U : snapshots_[ancestor].frontier;
-    const std::uint32_t own               = snapshot.superseded ? 0U : 1U;
-    std::uint64_t exclusive_blocks        = 0;
-    for (std::uint32_t current = snapshot.anchor;
-         current != kNoId && nodes_[current].retained_below <= own;
-         current = nodes_[current].parent) {
-        ++exclusive_blocks;
-    }
     const double saved =
         config_.cost.prefill_seconds(ancestor_frontier, snapshot.frontier - ancestor_frontier) -
         config_.cost.restore_seconds(config_.image_bytes);
-    const double size =
-        static_cast<double>(config_.image_bytes) +
-        static_cast<double>(snapshot.tail_len != 0 ? config_.block_bytes : 0ULL) +
-        static_cast<double>(exclusive_blocks) * static_cast<double>(config_.block_bytes);
-    snapshot.value = retention_value(saved, size);
+    snapshot.value = retention_value(saved, footprint(snapshot));
 }
 
 std::uint32_t PrefixCacheIndex::counted_hits(const Snapshot& snapshot) const noexcept {
@@ -1453,7 +1503,7 @@ void PrefixCacheIndex::revalue_around(std::uint32_t index,
 }
 
 std::uint32_t PrefixCacheIndex::pick_victim(bool host_resident, std::uint32_t protect,
-                                            std::uint32_t keep) const {
+                                            std::uint32_t keep, bool need_kv) const {
     std::uint32_t superseded = kNoId;
     std::uint32_t retained   = kNoId;
     double retained_priority = 0.0;
@@ -1464,6 +1514,8 @@ std::uint32_t PrefixCacheIndex::pick_victim(bool host_resident, std::uint32_t pr
                            : snapshot.host == CopyState::Filling)) {
             continue;
         }
+        // An aligned backup with a live device image releases no KV on eviction.
+        if (need_kv && snapshot.tail_len == 0 && snapshot.device_slot != kNoId) { continue; }
         if (snapshot.superseded) {
             if (superseded == kNoId ||
                 snapshot.superseded_tick < snapshots_[superseded].superseded_tick) {
@@ -1509,9 +1561,7 @@ void PrefixCacheIndex::remove_snapshot(std::uint32_t index) {
         slot_owner_[snapshot.device_slot] = kNoId;
         snapshot.device_slot              = kNoId;
     }
-    for (const std::uint32_t slab : snapshot.host_slabs) { free_slab(slab); }
-    snapshot.host_slabs.clear();
-    snapshot.host                   = CopyState::Absent;
+    release_host_image(snapshot);
     const std::uint32_t tail_device = snapshot.tail_device;
     const bool release_tail         = snapshot.tail_device_copy == CopyState::Resident;
     snapshot.tail_device            = kNoId;
@@ -1671,9 +1721,12 @@ void PrefixCacheIndex::collect_persistable(std::vector<NodeRef>& nodes,
     });
 }
 
-bool PrefixCacheIndex::take_free_slabs(std::uint32_t count, std::vector<std::uint32_t>& out) {
+bool PrefixCacheIndex::take_free_slabs(std::uint32_t count, std::vector<std::uint32_t>& out,
+                                        std::uint32_t images) {
     out.clear();
-    if (free_slabs_.size() < count) { return false; }
+    if (!host_fits(count, images)) { return false; }
+    out.reserve(count);
+    host_images_ += images;
     for (std::uint32_t taken = 0; taken < count; ++taken) {
         std::pop_heap(free_slabs_.begin(), free_slabs_.end(), std::greater<>{});
         out.push_back(free_slabs_.back());
@@ -1750,7 +1803,7 @@ PrefixCacheIndex::restore_host_snapshot(NodeRef anchor, std::uint32_t frontier,
     }
     std::vector<std::uint32_t> slabs;
     const std::uint32_t count = config_.image_slabs + (tail.empty() ? 0U : 1U);
-    if (free_snapshots_.empty() || !take_free_slabs(count, slabs)) {
+    if (free_snapshots_.empty() || !take_free_slabs(count, slabs, 1)) {
         for (const std::uint32_t slab : slabs) { free_slab(slab); }
         return std::nullopt;
     }
@@ -1815,7 +1868,10 @@ HostRestorePlan plan_host_restore(std::span<const std::int32_t> block_parents,
         }
         total += snapshot.slabs;
     }
-    if (total <= host_slabs) {
+    std::uint64_t images_left = config.host_image_limit.value_or(kNoId);
+    std::uint64_t kv_left = config.host_image_limit ? config.kv_limit() : host_slabs;
+    if (total <= host_slabs && snapshots.size() <= images_left &&
+        total - snapshots.size() * config.image_slabs <= kv_left) {
         plan.blocks.assign(block_count, true);
         plan.snapshots.assign(snapshots.size(), true);
         plan.slabs = total;
@@ -1850,7 +1906,7 @@ HostRestorePlan plan_host_restore(std::span<const std::int32_t> block_parents,
 
     std::uint64_t left = host_slabs;
     auto paid = std::move(uses); // each fork is overwritten in parent-first order
-    while (left >= config.image_slabs) {
+    while (images_left && left >= config.image_slabs) {
         const auto covered = [&](std::int32_t block) -> std::uint32_t {
             if (block < 0) { return 0; }
             if (plan.blocks[block]) { return path_blocks[block]; }
@@ -1868,7 +1924,7 @@ HostRestorePlan plan_host_restore(std::span<const std::int32_t> block_parents,
             const auto anchor = candidate.anchor;
             const auto blocks = anchor < 0 ? 0U : path_blocks[anchor] - covered(anchor);
             const auto slabs = std::uint64_t(candidate.slabs) + blocks;
-            if (slabs > left) { continue; }
+            if (slabs > left || slabs - config.image_slabs > kv_left) { continue; }
             if (config.recency_eviction) {
                 // The last fitting record is the most recently used one.
                 index = i;
@@ -1894,6 +1950,8 @@ HostRestorePlan plan_host_restore(std::span<const std::int32_t> block_parents,
         }
         plan.snapshots[index] = true;
         left -= need;
+        kv_left -= need - config.image_slabs;
+        --images_left;
     }
     plan.slabs = host_slabs - left;
     return plan;
@@ -1921,6 +1979,7 @@ PrefixIndexStats PrefixCacheIndex::stats() const noexcept {
 void PrefixCacheIndex::check_invariants() const {
     std::vector<std::uint32_t> live(nodes_.size(), 0);
     std::vector<std::uint32_t> slab_uses(config_.host_slabs, 0);
+    std::uint32_t images = 0;
     std::uint32_t occupied_nodes = 0;
     for (std::uint32_t i = 0; i < nodes_.size(); ++i) {
         const Node& node = nodes_[i];
@@ -1998,6 +2057,7 @@ void PrefixCacheIndex::check_invariants() const {
                 invariant("snapshot dependent does not name it as its ancestor");
             }
         }
+        if (!snapshot.host_slabs.empty()) { ++images; }
         for (const std::uint32_t slab : snapshot.host_slabs) {
             if (slab >= config_.host_slabs) { invariant("snapshot slab out of range"); }
             ++slab_uses[slab];
@@ -2023,6 +2083,7 @@ void PrefixCacheIndex::check_invariants() const {
             invariant("pinned snapshot has an unpinned anchor path");
         }
     }
+    if (images != host_images_ || !host_fits(0, 0)) { invariant("Host capacity mismatch"); }
     for (const std::uint32_t slab : free_slabs_) { ++slab_uses[slab]; }
     for (const std::uint32_t uses : slab_uses) {
         if (uses != 1) { invariant("host slab is leaked or shared"); }

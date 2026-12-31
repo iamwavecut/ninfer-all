@@ -82,7 +82,7 @@ HybridPrefixCache::HybridPrefixCache(const DeviceContext& device, const PrefixIn
         }
     }
     if (config.host_slabs != 0) {
-        if (!config.host_blocks || host.slab_bytes == 0 || config.image_slabs != host.image_slabs) {
+        if (host.slab_bytes == 0 || config.image_slabs != host.image_slabs) {
             throw std::invalid_argument("hybrid Host tier configuration is inconsistent");
         }
         slabs_per_chunk_ = static_cast<std::uint32_t>(
@@ -349,6 +349,17 @@ void HybridPrefixCache::order_after(RankStreams producers, cudaStream_t consumer
 
 // ---- Host write-through ------------------------------------------------------------------------
 
+std::optional<std::uint32_t> HybridPrefixCache::acquire_slot(
+    RankStreams producers, cudaStream_t transfer, double claim) {
+    // At a separate state limit, do not erase a unique Host copy just to mirror a
+    // new Device copy. Compare the actual victim with Host residents on eviction.
+    const auto victim = index_->spill_candidate(claim);
+    if (victim.valid() && start_snapshot_host_write(victim, {}, producers, transfer)) {
+        while (index_->snapshot(victim).host == CopyState::Filling && await_snapshot_write()) {}
+    }
+    return index_->acquire_device_slot(claim);
+}
+
 bool HybridPrefixCache::start_snapshot_host_write(SnapshotRef snapshot, SnapshotRef keep,
                                                   RankStreams producers, cudaStream_t transfer) {
     if (!host_tier() || !index_->valid(snapshot) || !images_[snapshot.index].valid()) {
@@ -388,7 +399,7 @@ bool HybridPrefixCache::start_snapshot_host_write(SnapshotRef snapshot, Snapshot
                                            segments, host_layout_.slab_bytes,
                                            on_every_rank(transfer));
         std::uint64_t bytes = host_layout_.image_bytes;
-        if (view.tail_len != 0) {
+        if (config_.host_blocks && view.tail_len != 0) {
             write_scratch_.clear();
             add_copies(write_scratch_, block(view.tail_device),
                        view.host_slabs[host_layout_.image_slabs]);

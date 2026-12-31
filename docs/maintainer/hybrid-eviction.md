@@ -78,6 +78,9 @@ while retention policy lives in the Program's index.
   free snapshot slot for the next turn or a complete host copy of the endpoint.
   The new turn takes its accumulated demand once. The endpoint stays
   available for other branches without an extra copy or pin.
+  A slot save can require an endpoint less than one block past the previous one.
+  That endpoint can be beyond the next prompt's common prefix. In this case the
+  previous checkpoint keeps its place and demand in the normal eviction order.
   With `--no-endpoint-anchors` the usual supersession rules apply.
 - A session gives one vote to its endpoint or the deepest retained tap from that turn.
   The vote expires after as many cache admissions as there are device snapshot slots,
@@ -183,6 +186,17 @@ snapshot two or three times, and once those snapshots filled the Host tier and t
 later state's snapshot was refused (about 50 states into a run on an RTX 3090 with an 8 GiB Host
 tier) and every read prefilled its state again. A snapshot that keeps its Host copy when its
 slot goes puts its tail on the Device LRU (§9.1).
+
+With separate state and KV limits the tree uses free host state slots for
+asynchronous backups. When they fill, it keeps new states on the device.
+It reclaims a redundant device copy before a unique one. If all eligible
+device copies are unique, a request that can afford the victim can move it
+to host memory. Under the default value policy the gain over
+a retained host victim must also cover the cost of the write. Use the
+device-to-host rate and batch cost. Divide by the same footprint as the
+replay value when ranking by value per byte. A superseded host victim
+can yield its storage immediately. The device slot waits for the transfer. Pinned images stay in place.
+A zero host state count skips these transfers.
 
 ### 9.3 Host (superseded snapshots first, then GDSF; dead-KV first)
 

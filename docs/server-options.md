@@ -1159,7 +1159,7 @@ Disable compatible-prefix caching.
 
 **Default** default
 
-The hybrid prefix cache ([spec](https://iamwavecut.github.io/ninfer-all/docs/maintainer/hybrid-prefix-cache-spec.html)), the default: content-addressed 64-token KV blocks shared across requests plus sparse state snapshots. It configures itself: `--kv-capacity` defaults to `auto` (free VRAM becomes Device block cache) and `--host-cache-mib` sizes the one pinned Host pool that blocks and snapshots share. Without this flag or `--use-original-prefix-caching`, an option only the checkpoint catalog serves selects the catalog instead: its capacities (`--device-state-slots`, `--host-state-slots`, `--host-kv-mib`, `--max-private-continuations`, `--max-shared-prefixes`). Pipeline stages and `--tensor-parallel` use the same default as a single device. An explicit `--use-alt-prefix-caching` rejects catalog options. Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 Nano, Muse Glimmer and Qwen3.8-Flash-Next keep their own context caches, which the catalog options configure; they refuse this flag, the hybrid options below other than `--prefix-cache-file`, and `--graft` at startup. Requests that share a new prefix with one still prefilling wait for its snapshot instead of prefilling the prefix again, which uses concurrent prefill (on by default) to admit them meanwhile. On an RTX 3090 with Qwen3.8-27B (`rk4v4`, 131K context) the agentic replay of `bench/agentic_ab` (seed 42, half scale) ran with an average time to first token of 55.6 s instead of 97.9 s on the catalog, served 84 % of prompt tokens from the cache instead of 46 %, and finished in 43.6 instead of 60.2 minutes; its one history-edit turn took 389 s instead of 183 s, and decode ran 1.4 % slower.
+The hybrid prefix cache ([spec](https://iamwavecut.github.io/ninfer-all/docs/maintainer/hybrid-prefix-cache-spec.html)), the default: content-addressed 64-token KV blocks shared across requests plus sparse state snapshots. It configures itself: `--kv-capacity` defaults to `auto` (free VRAM becomes Device block cache) and `--host-cache-mib` sizes the one pinned Host pool that blocks and snapshots share. Without this flag or `--use-original-prefix-caching`, an option only the checkpoint catalog serves selects the catalog instead: its capacities (`--device-state-slots`, `--max-private-continuations`, `--max-shared-prefixes`). Pipeline stages and `--tensor-parallel` use the same default as a single device. An explicit `--use-alt-prefix-caching` rejects catalog options. Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 Nano, Muse Glimmer and Qwen3.8-Flash-Next keep their own context caches, which the catalog options configure; they refuse this flag, the hybrid options below other than `--prefix-cache-file`, and `--graft` at startup. Requests that share a new prefix with one still prefilling wait for its snapshot instead of prefilling the prefix again, which uses concurrent prefill (on by default) to admit them meanwhile. On an RTX 3090 with Qwen3.8-27B (`rk4v4`, 131K context) the agentic replay of `bench/agentic_ab` (seed 42, half scale) ran with an average time to first token of 55.6 s instead of 97.9 s on the catalog, served 84 % of prompt tokens from the cache instead of 46 %, and finished in 43.6 instead of 60.2 minutes; its one history-edit turn took 389 s instead of 183 s, and decode ran 1.4 % slower.
 
 #### `--use-original-prefix-caching`
 
@@ -1195,7 +1195,7 @@ Hybrid: minimum tokens between ladder snapshots.
 
 `--prefix-cache-file PATH` · **Default** off: nothing is saved or restored
 
-Hybrid: at startup, restore the Host tier from `PATH` if the file exists; when the server stops ([Stop the server](https://iamwavecut.github.io/ninfer-all/docs/serving.html#stop-the-server)), save it there once running and queued requests are cancelled (every Host-backed snapshot and the block path it resumes through). A save cut short is abandoned and the previous file kept: one more Ctrl+C during the stop also deletes the unfinished `PATH.tmp`, while Windows ending a closed console's process about 5 s after the close leaves it until the next save, so stop large caches with Ctrl+C. `PATH` may be relative (resolved against the launch directory) or absolute, e.g. `--prefix-cache-file "e:\NInfer-Deploy-V3\file.cache"`. Its directory must exist, and the flag needs a Host tier (not `--host-cache-mib 0`). A file written for another artifact, KV format, speculative backend, RoPE scaling or `ninfer-serve` binary is ignored and replaced at shutdown. The startup log reports what was restored. Saving writes up to `--host-cache-mib` of data. Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next save and restore the images of their [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families) instead, also beside the checkpoint catalog's options (`--host-kv-mib`, `--disk-kv-path`, `--slot-save-path`); the other families refuse it beside them at startup.
+Hybrid: at startup, restore the Host tier from `PATH` if the file exists; when the server stops ([Stop the server](https://iamwavecut.github.io/ninfer-all/docs/serving.html#stop-the-server)), save it there once running and queued requests are cancelled (every Host-backed snapshot and the block path it resumes through). A save cut short is abandoned and the previous file kept: one more Ctrl+C during the stop also deletes the unfinished `PATH.tmp`, while Windows ending a closed console's process about 5 s after the close leaves it until the next save, so stop large caches with Ctrl+C. `PATH` may be relative (resolved against the launch directory) or absolute, e.g. `--prefix-cache-file "e:\NInfer-Deploy-V3\file.cache"`. Its directory must exist, and the flag needs a Host tier (not `--host-cache-mib 0`). A file written for another artifact, KV format, speculative backend, RoPE scaling or `ninfer-serve` binary is ignored and replaced at shutdown. The startup log reports what was restored. Saving writes up to `--host-cache-mib` of data. Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next save and restore the images of their [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families) instead, also with separate host limits, `--disk-kv-path` and `--slot-save-path`; the other families refuse it beside them at startup.
 
 ### Host cache and state slots
 
@@ -1209,13 +1209,23 @@ Extra Device checkpoint StateImages beyond the active-lane guarantee.
 
 `--host-state-slots N` · **Default** `8`
 
-Pinned Host StateImage capacity.
+Limit the number of checkpoints in pinned host memory. This option keeps the selected cache.
+In the tree, each state uses a whole number of slabs. The separate KV limit covers blocks and
+partial pages. When host state slots fill, the tree can defer a state transfer
+until the device needs the slot. The request then waits for that transfer.
+With the whole-image executors, the byte limit covers each complete image.
+An explicit count also limits the number of resident images, including images that share pages.
+Omit the count to let those executors use the byte limit alone. Zero keeps states on the device.
 
 #### `--host-kv-mib`
 
 `--host-kv-mib N` · **Default** `8192`
 
-Shared pinned Host Main/Backend KV byte capacity in MiB.
+Limit pinned host KV in MiB. In the tree each slab holds a full block across the main and
+draft pools. The tree rounds the KV limit down to whole slabs. With a zero limit it can still
+store states in host memory while their blocks and tails stay on the device. A tree prefix
+cache file needs room for both kinds of data. If either capacity is zero, slot and disk imports
+use the device directly. With whole images, zero disables the host image store.
 
 #### `--host-cache-mib`
 
@@ -1333,7 +1343,9 @@ By default the tree keeps the existing endpoint in the normal eviction order
 if it saves at least 1024 tokens over the previous retained checkpoint and a
 device slot is free or a host copy is ready. This needs no extra image or
 prefill split. An edit that returns to the endpoint can reuse it while it
-remains in the cache.
+remains in the cache. If a slot save requires a new endpoint less than
+64 tokens past the resumed checkpoint, the previous checkpoint also
+stays eligible for reuse and eviction.
 
 Image caches can save an extended live endpoint in host memory. The checkpoint
 catalog takes a private long anchor before the new turn starts when it saves

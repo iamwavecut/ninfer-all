@@ -97,6 +97,12 @@ struct PrefixIndexConfig {
     bool value_aware_demote = false;
     bool release_diverged_checkpoints = false;
     bool endpoint_anchors = true;
+    // With separate capacities the remaining slabs are for KV blocks and tails only.
+    std::optional<std::uint32_t> host_image_limit;
+
+    [[nodiscard]] std::uint32_t kv_limit() const {
+        return host_slabs - host_image_limit.value_or(0) * image_slabs;
+    }
 };
 
 // Physical resources the index references but does not own.
@@ -342,12 +348,19 @@ public:
     // Returns the device id to the backend.
     void abort_tail_device_fill(SnapshotRef snapshot);
 
+    // A separate state count bounds copies, including pending writes. Once full, keep
+    // new states on the device until a real eviction needs their slots.
+    [[nodiscard]] bool eager_backup() const noexcept {
+        return !config_.host_image_limit || host_images_ < *config_.host_image_limit;
+    }
+    [[nodiscard]] SnapshotRef spill_candidate(double claim) const;
+
     // ---- snapshots (§5.3, §7.4, §7.7, §9.2)
     // ------------------------------------------------------- Returns a device snapshot slot for a
     // tap/endpoint destination (staging): a free one, else a superseded owner's, else the least
     // valuable Device-only owner's when the new snapshot's `claim` priority is at least its GDSF
     // priority (that snapshot is lost), else the least recently hit Host-backed owner's (which
-    // keeps its Host copy). Recency and rebuild-cost policies take redundant copies first.
+    // keeps its Host copy). Separate state limits, recency and rebuild cost prefer redundant copies.
     [[nodiscard]] std::optional<std::uint32_t>
     acquire_device_slot(double claim = std::numeric_limits<double>::infinity());
     // GDSF priority of a new snapshot at `frontier` whose nearest retained snapshot on its path
@@ -527,9 +540,13 @@ private:
     void dead_remove(std::uint32_t node);
     void dead_append(std::uint32_t node);
 
-    [[nodiscard]] bool make_host_room(std::uint32_t count, std::uint32_t protect_snapshot,
+    [[nodiscard]] bool host_fits(std::uint32_t count, std::uint32_t images) const;
+    void release_host_image(Snapshot& snapshot);
+    [[nodiscard]] bool make_host_room(std::uint32_t count, std::uint32_t images,
+                                       std::uint32_t protect_snapshot,
                                       std::uint32_t keep_snapshot, double claim);
-    [[nodiscard]] bool take_free_slabs(std::uint32_t count, std::vector<std::uint32_t>& out);
+    [[nodiscard]] bool take_free_slabs(std::uint32_t count, std::vector<std::uint32_t>& out,
+                                       std::uint32_t images = 0);
     // Evicts dead KV, superseded snapshots, then retained snapshots in GDSF order until `count`
     // slabs are free, but neither protected snapshot and no retained snapshot with a priority
     // above `claim`. A snapshot still complete on the Device gives up only its Host copy.
@@ -558,7 +575,7 @@ private:
     // superseded one, otherwise the GDSF minimum, never `protect` or `keep`. kNoId when every
     // candidate is protected.
     [[nodiscard]] std::uint32_t pick_victim(bool host_resident, std::uint32_t protect,
-                                            std::uint32_t keep = kNoId) const;
+                                            std::uint32_t keep = kNoId, bool need_kv = false) const;
     void remove_subtree(std::uint32_t node);
     void release_node_storage(std::uint32_t node);
     void drop_node_device_copy(std::uint32_t node);
@@ -569,6 +586,7 @@ private:
     void set_device(Node& node, CopyState state) noexcept;
     void set_slot(std::uint32_t slot, SlotState state) noexcept;
     // Recomputes the snapshot's GDSF value C / Z.
+    [[nodiscard]] double footprint(const Snapshot& snapshot) const noexcept;
     void update_priority(std::uint32_t snapshot);
     // Whole restore equivalents after exponential decay.
     [[nodiscard]] std::uint32_t counted_hits(const Snapshot& snapshot) const noexcept;
@@ -598,6 +616,7 @@ private:
     std::uint32_t dead_tail_ = kNoId;
 
     std::vector<std::uint32_t> free_slabs_;
+    std::uint32_t host_images_ = 0;
     std::vector<SlotState> slot_state_;
     std::vector<std::uint32_t> slot_owner_;
 

@@ -1899,7 +1899,17 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
         const HybridHostLayout host =
             plan_hybrid_host_layout(impl->persistent.decoder.text_kv.pages.spec.geometry, backend,
                                     impl->persistent.state_images.host.image_bytes);
-        (void)hybrid_host_slabs(host, impl->context_cache.host_cache_budget_bytes.value_or(0U));
+        auto& cache = impl->context_cache;
+        if (const auto& limits = cache.host_limits) {
+            const auto count = hybrid_host_slabs(host, limits->kv_bytes, limits->images);
+            if (!cache.hybrid.persistent_file.empty() &&
+                (!limits->images.value() || limits->kv_bytes < host.slab_bytes)) {
+                throw std::invalid_argument("a prefix cache file needs both Host state and KV");
+            }
+            cache.host_limits->pinned_bytes = count * host.slab_bytes;
+        } else {
+            (void)hybrid_host_slabs(host, cache.host_cache_budget_bytes.value_or(0U));
+        }
         impl->context_cache.host_state_slots       = 0;
         impl->context_cache.host_kv_capacity_bytes = 0;
     } else if (impl->context_cache.host_cache_budget_bytes) {

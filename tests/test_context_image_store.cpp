@@ -307,6 +307,29 @@ void check_branch_history() {
           "proposals respect the fixed executor grid and do not retain state");
 }
 
+void check_host_image_count() {
+    Store no_pages;
+    ContextImageStoreOptions limits;
+    limits.image_limit = 3;
+    limits.host_budget = 0;
+    no_pages.configure(limits, "empty", image_bytes, {});
+    check(!no_pages.enabled(), "an image needs room for KV as well as a state");
+    for (const auto count : {0U, 1U, 2U}) {
+        Store store;
+        ContextImageStoreOptions options;
+        options.host_budget = 32 * kPage;
+        options.image_limit = count;
+        store.configure(options, "limited", image_bytes, {});
+        for (auto seed : {1U, 2U, 3U}) {
+            const auto text = prompt(100, seed);
+            const auto added = store.put(text, {}, PrefixReusePath::PrivateEndpoint, 100,
+                                         own(), save(100, 1));
+            check(bool(added) == (count > 0) && store.images().size() == std::min(count, seed),
+                  "an image cap must hold even with free pages");
+        }
+    }
+}
+
 void check_rebuild_cost() {
     for (bool rebuild : {false, true}) {
         Store store;
@@ -2167,6 +2190,7 @@ int main() {
         check_image_cost();
         check_departures();
         check_branch_history();
+        check_host_image_count();
         check_rebuild_cost();
         check_recency_eviction();
         check_rolling_demand();
