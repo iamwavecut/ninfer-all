@@ -196,6 +196,27 @@ void test_match_and_choice() {
     const AdmissionChoice choice = index.choose(match, static_cast<std::uint32_t>(tokens.size()));
     require(choice.candidate == 0U, "the deepest device-resident snapshot should be chosen");
 
+    require(match.candidates[0].evictable_on_path == 5 && match.candidates[1].evictable_on_path == 2,
+            "each candidate must count its own evictable path");
+    index.acquire_path(std::span(path).first(3));
+    const auto busy = index.match(tokens, hashes, {}, tokens.size());
+    require(busy.candidates[0].evictable_on_path == 2 && !busy.candidates[1].evictable_on_path,
+            "an active sibling already pins its shared pages");
+    index.release_path(std::span(path).first(3));
+
+    MatchResult costly = match;
+    costly.candidates[0].restore_bytes = std::uint64_t{1} << 40U;
+    require(index.choose(costly, tokens.size()).candidate == 1U,
+            "a shorter on-device path can beat a deeper restore");
+    require(!index.choose(costly, tokens.size(), 128).candidate,
+            "a pinned graft must not pay to restore the same frontier");
+    require(index.choose(costly, tokens.size(), 192, false).candidate == 0U,
+            "when the graft alone cannot fit, use the feasible restore beyond it");
+    costly.candidates[1].restore_bytes = std::uint64_t{1} << 41U;
+    require(!index.choose(costly, tokens.size()).candidate &&
+                index.choose(costly, tokens.size(), 0, false).candidate == 0U,
+            "replay competes only when it fits");
+
     // A prompt that ends exactly at the tap frontier cannot use it (at least one token prefills).
     const MatchResult exact = index.match(tokens, hashes, {}, 320);
     require(exact.candidates.size() == 1 && exact.candidates[0].snapshot == tap2,

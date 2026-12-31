@@ -222,8 +222,9 @@ compares: tens of microseconds.
 
 ### 6.2 Choice
 
-Candidates: root, the deepest valid snapshot `s*`, and the deepest valid snapshot whose image and
-path are fully device resident, `s_dev`. At most three. For each:
+Compare every feasible snapshot on the matching path with replay. Replay starts
+at the root or at a pinned graft. A graft excludes snapshots before its frontier.
+For each candidate, estimate the time to finish the prompt.
 
 ```text
 cost(s) = restore_seconds(s) + prefill_seconds(base=F_s, tokens=n-F_s)
@@ -236,8 +237,10 @@ them where `s` needs copies of its own, else up to the last one that copies a pa
 
 `prefill_seconds` is the existing calibrated machine model (`context_cost.cpp`: linear tokens
 plus `B·S + S(S+1)/2` attention pairs, keyed by `prefill_signature`). Pick the minimum. Ties
-favour fewer transferred bytes. This is O(1) and deterministic, and the cost model only ranks
-feasible choices.
+favour replay, then fewer transferred bytes. The index counts unpinned resident
+blocks as it visits the path. Each snapshot adds its own evictable tail.
+Ranking takes one pass over the matches and uses the same page counts for each
+pool. After a restore finishes, match and rank again with the current residency.
 
 ### 6.3 Capacity
 
@@ -250,8 +253,9 @@ need_state_slot = 1 active slot (a lane implies a free active slot)
 ```
 
 The request is admissible with `s` iff `need_pages(s) ≤ available_pages`, where evictable pages
-exclude pages pinned by this admission's own path. If not, try the next cheaper-to-materialise
-candidate: `s_dev`, then root.
+exclude pages pinned by this admission's own path. If replay does not fit, a
+snapshot can still fit by sharing pages with another lane. If no candidate fits,
+wait for resources.
 
 - Root infeasible because active entitlements hold the pages: `TemporarilyBlocked`.
 - Root infeasible even on an empty cache: `PermanentlyInfeasible`.

@@ -528,7 +528,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                a conversation's private checkpoint that its\n"
            "                                next prompt diverges from keeps no value and\n"
            "                                goes first\n"
-           "  --thorough-admission-search   search up to 250 ms for a new request's reuse\n"
+           "  --thorough-admission-search   check all reuse plans (catalog up to 250 ms)\n"
            "                                plan even while others decode (otherwise 10 ms),\n"
            "                                longer for a costly request, exploring every\n"
            "                                eligible option\n"
@@ -1411,10 +1411,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::switch_option(arg, "thorough-admission-search", [&](bool on) {
                 options.context_cache.thorough_admission_search = on;
-                if (on) {
-                    legacy_cache_flag         = "--thorough-admission-search";
-                    context_capacity_explicit = true;
-                }
+                if (on) { context_capacity_explicit = true; }
             })) {
             continue;
         }

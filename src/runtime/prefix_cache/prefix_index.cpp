@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <functional>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -192,6 +193,7 @@ MatchResult PrefixCacheIndex::match(std::span<const TokenId> tokens,
         }
     }
 
+    std::uint32_t reclaimable = 0;
     auto consider = [&](std::uint32_t snapshot_index, std::uint32_t path_blocks) {
         const Snapshot& snapshot = snapshots_[snapshot_index];
         if (snapshot.frontier > max_frontier ||
@@ -210,6 +212,8 @@ MatchResult PrefixCacheIndex::match(std::span<const TokenId> tokens,
         candidate.tail_on_device   = snapshot.tail_device_copy == CopyState::Resident;
         candidate.tail_filling     = snapshot.tail_device_copy == CopyState::Filling;
         candidate.image_on_device  = snapshot.device_slot != kNoId;
+        candidate.evictable_on_path = reclaimable +
+            (candidate.tail_on_device && snapshot.pins == 0 ? 1U : 0U);
         candidate.restore_bytes =
             static_cast<std::uint64_t>(candidate.host_only_blocks) * config_.block_bytes +
             (candidate.image_on_device ? 0ULL : config_.image_bytes) +
@@ -223,7 +227,9 @@ MatchResult PrefixCacheIndex::match(std::span<const TokenId> tokens,
     };
     for (const std::uint32_t snapshot : root_snapshots_) { consider(snapshot, 0); }
     for (std::size_t depth = 0; depth < result.path.size(); ++depth) {
-        for (const std::uint32_t snapshot : nodes_[result.path[depth].index].snapshots) {
+        const Node& node = nodes_[result.path[depth].index];
+        if (!node.pins && node.device == CopyState::Resident) { ++reclaimable; }
+        for (const std::uint32_t snapshot : node.snapshots) {
             consider(snapshot, static_cast<std::uint32_t>(depth + 1));
         }
     }
@@ -235,12 +241,16 @@ MatchResult PrefixCacheIndex::match(std::span<const TokenId> tokens,
 }
 
 AdmissionChoice PrefixCacheIndex::choose(const MatchResult& match,
-                                         std::uint32_t prompt_tokens) const {
+                                         std::uint32_t prompt_tokens, std::uint32_t base,
+                                         bool base_fits) const {
+    if (base > prompt_tokens) { throw std::invalid_argument("prefix cache base exceeds prompt"); }
     AdmissionChoice best;
-    best.predicted_seconds     = config_.cost.prefill_seconds(0, prompt_tokens);
+    best.predicted_seconds = base_fits ? config_.cost.prefill_seconds(base, prompt_tokens - base)
+                                      : std::numeric_limits<double>::infinity();
     std::uint64_t best_restore = 0;
     for (std::size_t i = 0; i < match.candidates.size(); ++i) {
         const MatchCandidate& candidate = match.candidates[i];
+        if (candidate.frontier < base) { continue; }
         // The restores share one stream, so the ones it waits for come before its own copies.
         const double seconds =
             config_.cost.restore_seconds(candidate.landing_bytes + candidate.restore_bytes) +

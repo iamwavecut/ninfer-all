@@ -23,8 +23,8 @@ The mode also runs over pipeline stages and tensor parallelism (`--devices` with
 entry), where `ninfer-serve` also selects it by default. Its state
 images are sharded over the ranks like the live state, and its copies run on every rank's stream.
 The shared prefix grid and rolling retention work with either cache. The hybrid cache
-rejects the catalog policies `--release-diverged-checkpoints`,
-`--thorough-admission-search` and `--value-aware-demote`. Host
+always ranks every matching snapshot that fits. It rejects the catalog policies
+`--release-diverged-checkpoints` and `--value-aware-demote`. Host
 restores and snapshot copies take the rank-stream form of the KV and StateImage copy routines, and a
 Vision prefill uses the concurrent overlay window when one is configured. The measurements below are the original
 author's on an RTX 5090.

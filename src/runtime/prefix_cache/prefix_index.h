@@ -117,6 +117,8 @@ struct MatchCandidate {
     std::uint32_t path_blocks      = 0; // full blocks up to and including the anchor
     std::uint32_t host_only_blocks = 0; // path blocks without a device copy (needing H2D)
     std::uint32_t filling_blocks   = 0; // path blocks another restore is still copying
+    // Pages removed from the admission's evictable pool when this path and tail are pinned.
+    std::uint32_t evictable_on_path = 0;
     bool tail                      = false;
     bool tail_on_device            = false;
     bool tail_filling              = false; // another restore is still copying the tail
@@ -235,8 +237,10 @@ public:
                                     std::span<const std::uint64_t> block_hashes,
                                     std::span<const std::uint64_t> block_extras,
                                     std::uint32_t prompt_tokens, bool allow_exact = false) const;
-    [[nodiscard]] AdmissionChoice choose(const MatchResult& match,
-                                         std::uint32_t prompt_tokens) const;
+    // Rank feasible snapshots against replay from the root or a resident graft.
+    // If replay cannot fit, an empty choice means admission must wait.
+    [[nodiscard]] AdmissionChoice choose(const MatchResult& match, std::uint32_t prompt_tokens,
+                                         std::uint32_t base = 0, bool base_fits = true) const;
     // Records a hit on the snapshot selected for an admission. The hit counts on top of the hits
     // still counted (§9.3). A hit on a superseded snapshot shows it still serves requests. A tap
     // that a later tap of its own prompt superseded, hit by a request that diverged from that
