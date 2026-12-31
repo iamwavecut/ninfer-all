@@ -115,6 +115,9 @@ public:
     [[nodiscard]] bool restore_pages(std::span<const DiskKVIdentity> ids, DiskKVKind kind,
                                      std::span<std::byte> destination) const;
 
+    [[nodiscard]] bool restore_scattered(std::span<const DiskKVIdentity> ids, DiskKVKind kind,
+                                         std::span<std::byte* const> destinations) const;
+
     // Drops a page that is indexed but unreadable, so later probes stop selecting it.
     bool drop_page(const DiskKVIdentity& id, DiskKVKind kind);
 
@@ -163,7 +166,7 @@ private:
     // Reads a batch through DirectStorage; false leaves the caller to the mapped path.
     [[nodiscard]] bool restore_pages_direct(const Family& target,
                                             std::span<const DiskKVIdentity> ids,
-                                            std::span<std::byte> destination) const;
+                                            std::span<std::byte* const> destinations) const;
 
     Options options_;
     Family families_[3];

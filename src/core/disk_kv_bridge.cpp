@@ -262,7 +262,7 @@ bool DiskKVBridge::restore_page(const DiskKVIdentity& id, DiskKVKind kind,
 }
 
 bool DiskKVBridge::restore_pages_direct(const Family& target, std::span<const DiskKVIdentity> ids,
-                                        std::span<std::byte> destination) const {
+                                        std::span<std::byte* const> destinations) const {
     std::vector<DiskKVStore::ReadClaim> claims;
     claims.reserve(ids.size());
     std::vector<FileRangeRead> reads;
@@ -273,7 +273,7 @@ bool DiskKVBridge::restore_pages_direct(const Family& target, std::span<const Di
         claims.push_back(*claim);
         reads.push_back(FileRangeRead{
             .offset      = claim->offset,
-            .destination = destination.subspan(index * target.stride, target.stride)});
+            .destination = std::span<std::byte>(destinations[index], target.stride)});
     }
     bool intact = claims.size() == ids.size() && direct_reader_->read(target.store->path(), reads);
     for (std::size_t index = 0; index < claims.size(); ++index) {
@@ -291,11 +291,23 @@ bool DiskKVBridge::restore_pages(std::span<const DiskKVIdentity> ids, DiskKVKind
     if (target.store == nullptr || destination.size() != ids.size() * target.stride) {
         return false;
     }
+    std::vector<std::byte*> pages;
+    pages.reserve(ids.size());
+    for (std::size_t n = 0; n < ids.size(); ++n) {
+        pages.push_back(destination.data() + n * target.stride);
+    }
+    return restore_scattered(ids, kind, pages);
+}
+
+bool DiskKVBridge::restore_scattered(std::span<const DiskKVIdentity> ids, DiskKVKind kind,
+                                     std::span<std::byte* const> destinations) const {
+    const Family& target = family(kind);
+    if (!target.store || destinations.size() != ids.size()) { return false; }
     if (direct_reader_ != nullptr && !ids.empty() &&
-        restore_pages_direct(target, ids, destination)) {
+        restore_pages_direct(target, ids, destinations)) {
         std::lock_guard lock(stats_mutex_);
         stats_.restores += ids.size();
-        stats_.restore_bytes += destination.size();
+        stats_.restore_bytes += ids.size() * target.stride;
         return true;
     }
     std::atomic<std::size_t> next{0};
@@ -304,7 +316,7 @@ bool DiskKVBridge::restore_pages(std::span<const DiskKVIdentity> ids, DiskKVKind
         for (std::size_t index = next.fetch_add(1); index < ids.size() && intact.load();
              index = next.fetch_add(1)) {
             if (!target.store->read_page(ids[index],
-                                         destination.subspan(index * target.stride, target.stride))) {
+                                         std::span<std::byte>(destinations[index], target.stride))) {
                 intact.store(false);
             }
         }
@@ -318,7 +330,7 @@ bool DiskKVBridge::restore_pages(std::span<const DiskKVIdentity> ids, DiskKVKind
     std::lock_guard lock(stats_mutex_);
     if (intact.load()) {
         stats_.restores += ids.size();
-        stats_.restore_bytes += destination.size();
+        stats_.restore_bytes += ids.size() * target.stride;
     } else {
         ++stats_.restore_misses;
     }

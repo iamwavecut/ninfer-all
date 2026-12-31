@@ -117,14 +117,18 @@ int main() {
             read.main = kMain;
             read.backend = kBackend;
             read.image_bytes = kState;
+            std::vector<std::byte> first(kMain + kBackend), second(first.size()), image(kState);
+            read.pages = {first.data(), second.data()};
+            read.backend_offset = kMain;
+            read.image = image.data();
             read.expires = deadline;
             read.keys = {{}, short_key, long_key};
             read.candidates = {{long_key, deadline}, {short_key, deadline}};
             read.run(bridge);
-            check(read.frontier == 64 && read.pages.size() == 1 && read.pages[0].count == 1 &&
-                      std::memcmp(read.pages[0].data.get(), main.data(), kMain) == 0 &&
-                      std::memcmp(read.pages[0].data.get() + kMain, backend.data(), kBackend) == 0 &&
-                      std::memcmp(read.image.get(), state.data(), kState) == 0,
+            check(read.frontier == 64 && read.complete == 1 &&
+                      std::memcmp(read.pages[0], main.data(), kMain) == 0 &&
+                      std::memcmp(read.pages[0] + kMain, backend.data(), kBackend) == 0 &&
+                      std::memcmp(read.image, state.data(), kState) == 0,
                   "missing backend page must fall back to a complete shorter checkpoint");
             std::stop_source stop;
             stop.request_stop();

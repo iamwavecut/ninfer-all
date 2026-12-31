@@ -104,6 +104,23 @@ void ProgramImpl::open_disk_tier(const SequencePlanImpl& plan) {
     }
     disk_kv_restore = plan.context_cache.disk_kv_restore;
     disk_kv_write   = plan.context_cache.disk_kv_write;
+    if (disk_kv_restore) {
+        // Price the CPU landing and checksum on the actual staging buffers.
+        // The machine profile independently measures the H2D leg.
+        const auto n = std::min(state_bytes, main_layout.page_stride);
+        auto* src = disk_staging_arena->writable_view(*disk_main_staging).data();
+        auto* dst = disk_state_staging_pool->writable_view(*disk_state_staging).data;
+        std::memset(src, 0, n);
+        std::memset(dst, 0, n);
+        using Clock = DiskBranchRead::Clock;
+        const auto start = Clock::now();
+        std::memcpy(dst, src, n);
+        const auto copied = Clock::now();
+        const volatile auto checksum = DiskKVStore::crc32({dst, n});
+        (void)checksum;
+        disk_copy_seconds_per_byte = std::chrono::duration<double>(copied - start).count() / n;
+        disk_check_seconds_per_byte = std::chrono::duration<double>(Clock::now() - copied).count() / n;
+    }
 }
 
 namespace pc = runtime::prefix_cache;
@@ -129,7 +146,8 @@ DiskKVIdentity branch_root(std::uint32_t tag, std::uint64_t key) {
 // Called before the last image reference disappears. Never reserve a cache entry here.
 // The existing disk arena stages at most one bundle and one recurrent image at a time.
 void ProgramImpl::spill_branch(pc::SnapshotRef ref) noexcept {
-    if (!disk_kv_write || !hybrid_ || !disk_kv || hybrid_disk_paused_) {
+    reap_disk_read();
+    if (!disk_kv_write || !hybrid_ || !disk_kv || hybrid_disk_paused_ || disk_read.valid()) {
         return;
     }
     try {
@@ -205,9 +223,22 @@ void ProgramImpl::spill_branch(pc::SnapshotRef ref) noexcept {
     }
 }
 
+void ProgramImpl::reap_disk_read() noexcept {
+    // The head can time out or disconnect without another disk lookup.
+    // The worker drops its reference before publishing completion.
+    if (disk_read.valid() && pending_disk_branch.expired() &&
+        disk_read.wait_for(DiskBranchRead::Clock::duration::zero()) == std::future_status::ready) {
+        finish_disk_reads();
+    }
+}
+
 void ProgramImpl::finish_disk_reads() noexcept {
     if (auto job = pending_disk_branch.lock()) { job->cancelled.store(true); }
-    if (disk_read.valid()) { disk_read.wait(); }
+    if (disk_read.valid()) {
+        disk_read.wait();
+        disk_read = {};
+    }
+    if (hybrid_) { hybrid_->index().release_read(); }
     pending_disk_branch.reset();
 }
 
@@ -233,7 +264,7 @@ ProgramImpl::DiskLookup ProgramImpl::load_disk_branch(const PreparedPromptData& 
                 if (disk_read.wait_for(Clock::duration::zero()) != std::future_status::ready) {
                     return DiskLookup::Miss;
                 }
-                disk_read.get();
+                finish_disk_reads();
             }
             const auto start = Clock::now();
             auto frontiers = disk_kv->live_state_frontiers();
@@ -244,8 +275,17 @@ ProgramImpl::DiskLookup ProgramImpl::load_disk_branch(const PreparedPromptData& 
             job->backend = layout.backend ? layout.backend->page_stride : 0U;
             job->image_bytes = layout.image_bytes;
             job->first = matched_blocks;
+            job->backend_offset = layout.backend_offset;
+            job->state_check_seconds = disk_check_seconds_per_byte * layout.image_bytes;
+            job->tail = disk_staging_arena->writable_view(*disk_main_staging).data();
+            if (job->backend) {
+                job->backend_tail = disk_staging_arena->writable_view(*disk_backend_staging).data();
+            }
+            job->image = disk_state_staging_pool->writable_view(*disk_state_staging).data;
             job->keys.push_back(branch_root(capture_identity_tag(), hybrid_disk_seed_));
             const auto& pool = hybrid_->index().config();
+            const auto stats = hybrid_->index().stats();
+            const bool direct = hybrid_->host_import();
             for (const auto at : frontiers) {
                 const auto blocks = at / pc::kBlockTokens;
                 const auto tail = at % pc::kBlockTokens;
@@ -259,9 +299,17 @@ ProgramImpl::DiskLookup ProgramImpl::load_disk_branch(const PreparedPromptData& 
                 const auto missing = blocks - std::min<std::size_t>(blocks, matched_blocks);
                 const auto bytes = layout.image_bytes + (missing + (tail != 0)) *
                                                           (job->main + job->backend);
+                // Do not evict a live entry to stage a speculative disk read.
+                if (direct && (missing + (tail != 0) + layout.image_slabs > stats.host_free_slabs ||
+                               missing + (tail != 0) + stats.host_kv_slabs > pool.kv_limit())) {
+                    continue;
+                }
+                if (!direct && missing > layout.image_bytes / layout.slab_bytes) { continue; }
+                const auto copied = direct ? bytes - missing * (job->main + job->backend) : bytes;
                 const auto budget = hybrid_cost_.disk_read_budget(
-                    resident, at, static_cast<std::uint32_t>(ids.size()), bytes);
-                if (budget <= 0.0) { continue; }
+                    resident, at, static_cast<std::uint32_t>(ids.size()), bytes,
+                    disk_copy_seconds_per_byte * copied);
+                if (budget <= job->state_check_seconds) { continue; }
                 while (job->keys.size() <= blocks) {
                     const auto n = job->keys.size() - 1U;
                     job->keys.push_back(extend_key(job->keys.back(),
@@ -276,6 +324,20 @@ ProgramImpl::DiskLookup ProgramImpl::load_disk_branch(const PreparedPromptData& 
                 job->expires = std::max(job->expires, deadline);
             }
             if (job->candidates.empty()) { return DiskLookup::Miss; }
+            const std::size_t n = job->candidates.front().key.frontier / pc::kBlockTokens;
+            const auto count = static_cast<std::uint32_t>(n - std::min(n, matched_blocks));
+            job->pages.reserve(count);
+            if (direct) {
+                const auto staged = hybrid_->index().stage_read(count);
+                if (staged.size() != count) { return DiskLookup::Miss; }
+                for (auto id : staged) { job->pages.push_back(hybrid_->slab(id)); }
+            } else if (count) {
+                for (std::size_t j = 0; j < count; ++j) {
+                    job->pages.push_back(job->image + j * layout.slab_bytes);
+                }
+                job->device_image = std::make_unique_for_overwrite<std::byte[]>(layout.image_bytes);
+                job->image = job->device_image.get();
+            }
             plan.disk_branch = job;
             plan.disk_cancel.emplace();
         } else {
@@ -291,6 +353,10 @@ ProgramImpl::DiskLookup ProgramImpl::load_disk_branch(const PreparedPromptData& 
                 return DiskLookup::Miss;
             }
             disk_read.get();
+            struct Release {
+                pc::PrefixCacheIndex& index;
+                ~Release() { index.release_read(); }
+            } release{hybrid_->index()};
             plan.disk_branch.reset();
             const auto at = job->frontier;
             if (at <= resident) { return DiskLookup::Miss; }
@@ -302,41 +368,31 @@ ProgramImpl::DiskLookup ProgramImpl::load_disk_branch(const PreparedPromptData& 
             record.points.push_back({at, pc::SnapshotKind::Endpoint});
             // Only completed bytes cross into the engine-owned index. A concurrent
             // lane can have filled more of this path while the worker was reading.
-            hybrid_->drain();
             struct Pause {
                 bool& flag;
                 ~Pause() { flag = false; }
             } pause{hybrid_disk_paused_};
+            hybrid_disk_paused_ = true;
+            hybrid_->drain();
             const auto load = [&](std::byte* dest, std::size_t offset) {
-                hybrid_disk_paused_ = true;
                 if (offset >= blocks && offset < blocks + layout.image_slabs) {
                     const auto start = (offset - blocks) * layout.slab_bytes;
                     const auto count = std::min(layout.image_bytes - start, layout.slab_bytes);
-                    std::memcpy(dest, job->image.get() + start, count);
+                    std::memcpy(dest, job->image + start, count);
                     std::memset(dest + count, 0, layout.slab_bytes - count);
                     return;
                 }
-                const std::byte* main = job->tail.get();
-                const std::byte* backend = main ? main + job->main : nullptr;
+                const std::byte* main = job->tail;
+                const std::byte* backend = job->backend_tail;
                 if (offset < blocks) {
-                    if (offset < job->first) { throw std::runtime_error("disk prefix changed"); }
-                    const auto index = offset - job->first;
-                    const auto& batch = job->pages.at(index / DiskKVBridge::kReaders);
-                    const auto page = index % DiskKVBridge::kReaders;
-                    if (page >= batch.count) { throw std::runtime_error("disk page missing"); }
-                    main = batch.data.get() + page * job->main;
-                    backend = batch.data.get() + batch.count * job->main + page * job->backend;
+                    main = job->pages.at(offset - job->first);
+                    if (job->backend) { backend = main + job->backend_offset; }
                 }
                 std::memcpy(dest, main, job->main);
                 if (job->backend) { std::memcpy(dest + layout.backend_offset, backend, job->backend); }
             };
-            try {
-                (void)import_branch(record, load);
-                return DiskLookup::Imported;
-            } catch (const RequestError&) {
-                if (job->next == job->candidates.size()) { return DiskLookup::Miss; }
-                plan.disk_branch = std::move(job);
-            }
+            (void)import_branch(record, load, hybrid_->host_import() ? job->first : pc::kNoId);
+            return DiskLookup::Imported;
         }
         pending_disk_branch = plan.disk_branch;
         disk_read = std::async(std::launch::async,
@@ -347,6 +403,7 @@ ProgramImpl::DiskLookup ProgramImpl::load_disk_branch(const PreparedPromptData& 
             });
         return DiskLookup::Pending;
     } catch (...) {
+        if (!disk_read.valid()) { hybrid_->index().release_read(); }
         plan.disk_branch.reset();
         return DiskLookup::Miss;
     }

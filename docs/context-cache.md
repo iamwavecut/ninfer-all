@@ -59,18 +59,22 @@ unchanged. The state partition can fill before the KV partition. In that case a
 checkpoint can lose its state even if all its KV pages remain. Shutdown also
 writes resident checkpoints and can replace earlier disk entries.
 
-The tree tries the longest matching checkpoint first. It subtracts the cost of the
-transfer to the GPU from the prefill time saved over the best resident prefix.
-A worker reads missing pages in batches of up to eight and estimates the remaining
-time from the read rate. If the branch is incomplete or too expensive, it tries
-a shorter checkpoint with the pages it has already verified. Each checkpoint
-must still save time after the elapsed reads.
+The tree tries the longest matching checkpoint first. It subtracts the CPU import
+and GPU transfer times from the prefill time saved over the best resident prefix.
+It measures the host copy and checksum rates on the staging buffers at startup.
+The device profile supplies the transfer rate. A worker reads up to eight pages
+at a time and uses the observed rate to check the remaining cost. It tries a shorter
+checkpoint if the longer one is incomplete, exceeds the available capacity or costs
+too much. The time already spent counts against the remaining benefit.
 
 The request keeps its place at the head of the queue. Active requests can continue
-while the worker reads. The worker temporarily holds the missing suffix, one state
-and a partial page in host memory. The engine imports the result when it is ready.
-If the time runs out, prefill can start while the last read finishes. A clear or
-shutdown waits for the worker.
+while the worker reads. The worker borrows free pages from the host pool and reads
+the missing KV directly into them. Other requests cannot use these pages until
+the engine accepts the result. The disk arena holds one state and one partial page.
+When the cache cannot import to host memory, the disk arena can stage up to one
+state's worth of KV for the device. That path needs a separate temporary state.
+If the time runs out, prefill can start while the last read finishes. The engine skips spills
+while the worker owns the staging area. Clear and shutdown join the worker.
 
 On Windows, a build configured with `-DNINFER_DIRECTSTORAGE=ON` fetches the DirectStorage 1.3
 runtime and offers `--disk-kv-directstorage`: a restore then reads its pages into host memory

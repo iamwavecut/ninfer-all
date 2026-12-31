@@ -4,6 +4,7 @@
 #include "runtime/prefix_cache/block_hash.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstddef>
@@ -23,15 +24,20 @@ struct DiskBranchRead {
         DiskKVIdentity key;
         Clock::time_point deadline;
     };
-    struct Batch {
-        std::size_t count;
-        std::unique_ptr<std::byte[]> data;
-    };
     std::vector<DiskKVIdentity> keys;
     std::vector<Candidate> candidates;
-    std::vector<Batch> pages;
-    std::unique_ptr<std::byte[]> image;
-    std::unique_ptr<std::byte[]> tail;
+    // Storage belongs to the engine. The read holds the free KV slabs until
+    // publication or cancellation. Staging for one state and tail is fixed.
+    std::vector<std::byte*> pages;
+    // A device-only restore has no cache slabs. It can stage at most
+    // one image worth of KV in the disk arena while this holds its state.
+    std::unique_ptr<std::byte[]> device_image;
+    std::byte* image = nullptr;
+    std::byte* tail = nullptr;
+    std::byte* backend_tail = nullptr;
+    std::size_t backend_offset = 0;
+    std::size_t complete = 0;
+    double state_check_seconds = 0;
     std::size_t first = 0;
     std::size_t next = 0;
     std::size_t main = 0;
@@ -48,50 +54,51 @@ struct DiskBranchRead {
             return stop.stop_requested() || cancelled.load(std::memory_order_relaxed) ||
                    Clock::now() >= end;
         };
-        const auto read = [&](std::span<const DiskKVIdentity> ids, std::byte* dst,
-                              Clock::time_point deadline) {
-            const auto size = ids.size() * main;
-            return !expired(deadline) &&
-                   bridge.restore_pages(ids, DiskKVKind::MainKV, {dst, size}) &&
-                   (!backend || (!expired(deadline) && bridge.restore_pages(
-                       ids, DiskKVKind::BackendKV, {dst + size, ids.size() * backend})));
+        const auto read = [&](std::span<const DiskKVIdentity> ids,
+                              std::span<std::byte* const> dst, Clock::time_point deadline) {
+            if (expired(deadline) || !bridge.restore_scattered(ids, DiskKVKind::MainKV, dst)) {
+                return false;
+            }
+            if (!backend) { return true; }
+            std::array<std::byte*, DiskKVBridge::kReaders> other{};
+            for (std::size_t n = 0; n < dst.size(); ++n) { other[n] = dst[n] + backend_offset; }
+            return !expired(deadline) && bridge.restore_scattered(
+                ids, DiskKVKind::BackendKV, std::span(other).first(dst.size()));
         };
         Clock::duration io{};
         std::size_t transferred = 0;
-        std::size_t complete = first;
-        for (const auto& batch : pages) { complete += batch.count; }
+        complete = std::max(complete, first);
         frontier = 0;
         while (next < candidates.size() && !expired(expires)) {
             const auto [key, deadline] = candidates[next++];
             const std::size_t blocks = key.frontier / runtime::prefix_cache::kBlockTokens;
             const bool partial = key.frontier % runtime::prefix_cache::kBlockTokens != 0;
-            if (expired(deadline) || !bridge.contains(key, DiskKVKind::StateImage)) { continue; }
+            if (blocks > first + pages.size() || expired(deadline) || !bridge.contains(key, DiskKVKind::StateImage)) { continue; }
             const auto affordable = [&] {
-                const auto remaining = (blocks - std::min(blocks, complete) + partial) * stride +
-                                       image_bytes;
-                const auto left = std::chrono::duration<double>(deadline - Clock::now()).count();
+                const auto remaining = (blocks - std::min(blocks, complete) + partial) * stride;
+                const auto left = std::chrono::duration<double>(deadline - Clock::now()).count() -
+                                  state_check_seconds;
                 return left > 0 && (!transferred ||
                        std::chrono::duration<double>(io).count() * remaining <= left * transferred);
             };
             while (complete < blocks && affordable() && !expired(deadline)) {
                 const auto count = std::min(DiskKVBridge::kReaders, blocks - complete);
                 const auto ids = std::span(keys).subspan(complete + 1U, count);
-                auto data = std::make_unique_for_overwrite<std::byte[]>(count * stride);
+                const auto data = std::span(pages).subspan(complete - first, count);
                 const auto start = Clock::now();
-                if (!read(ids, data.get(), deadline)) { break; }
+                if (!read(ids, data, deadline)) { break; }
                 io += Clock::now() - start;
                 transferred += count * stride;
-                pages.push_back({count, std::move(data)});
                 complete += count;
             }
             if (complete < blocks || !affordable() || expired(deadline)) { continue; }
             if (partial) {
-                if (!tail) { tail = std::make_unique_for_overwrite<std::byte[]>(stride); }
-                if (!read({&key, 1}, tail.get(), deadline)) { continue; }
+                if (!bridge.restore_page(key, DiskKVKind::MainKV, {tail, main}) ||
+                    (backend && !bridge.restore_page(key, DiskKVKind::BackendKV,
+                                                     {backend_tail, backend}))) { continue; }
             }
-            if (!image) { image = std::make_unique_for_overwrite<std::byte[]>(image_bytes); }
             if (expired(deadline) || !bridge.restore_pages({&key, 1}, DiskKVKind::StateImage,
-                {image.get(), image_bytes}) || expired(deadline)) { continue; }
+                {image, image_bytes}) || expired(deadline)) { continue; }
             frontier = key.frontier;
             return;
         }

@@ -939,10 +939,12 @@ public:
     [[nodiscard]] SlotState hybrid_slot_state(std::uint32_t lane) const;
     [[nodiscard]] runtime::prefix_cache::Session import_branch(
         const runtime::prefix_cache::BranchRecord& record,
-        const std::function<void(std::byte*, std::size_t)>& load);
+        const std::function<void(std::byte*, std::size_t)>& load,
+        std::size_t staged_from = runtime::prefix_cache::kNoId);
     [[nodiscard]] runtime::prefix_cache::Session load_branch(
         const runtime::prefix_cache::BranchRecord& record,
-        const std::function<void(std::byte*, std::size_t)>& load);
+        const std::function<void(std::byte*, std::size_t)>& load,
+        std::size_t staged_from = runtime::prefix_cache::kNoId);
     void back_session(std::span<const runtime::prefix_cache::NodeRef> path,
                       std::span<const runtime::prefix_cache::SnapshotRef> refs);
     void require_branch_files(std::uint32_t lane) const;
@@ -1108,9 +1110,12 @@ public:
     std::unique_ptr<DiskKVBridge> disk_kv;
     // Destruction joins the worker before releasing its bridge. The worker
     // never refers to the Program, the lookup index or a PreparedPrompt.
+    double disk_copy_seconds_per_byte = 0;
+    double disk_check_seconds_per_byte = 0;
     std::future<void> disk_read;
     std::weak_ptr<DiskBranchRead> pending_disk_branch;
     void finish_disk_reads() noexcept;
+    void reap_disk_read() noexcept;
     bool disk_kv_restore = false;
     bool disk_kv_write   = false;
     bool hybrid_disk_paused_ = false;

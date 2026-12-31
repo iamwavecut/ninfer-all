@@ -1865,10 +1865,24 @@ bool PrefixCacheIndex::take_free_slabs(std::uint32_t count, std::vector<std::uin
     return true;
 }
 
+std::span<const std::uint32_t> PrefixCacheIndex::stage_read(std::uint32_t blocks) {
+    if (!staged_.empty()) { invariant("concurrent staging reservation"); }
+    if (!config_.host_blocks || !take_free_slabs(blocks, staged_)) { return {}; }
+    return staged_;
+}
+
+void PrefixCacheIndex::release_read() noexcept {
+    for (const auto id : staged_) {
+        if (id != kNoId) { free_slab(id); }
+    }
+    staged_.clear();
+}
+
 std::optional<RestoredBlock> PrefixCacheIndex::restore_host_block(NodeRef parent,
                                                                   std::uint64_t lookup_hash,
                                                                   std::span<const TokenId> tokens,
-                                                                  std::uint64_t extra) {
+                                                                  std::uint64_t extra,
+                                                                  std::size_t staged) {
     if (!config_.host_blocks || tokens.size() != kBlockTokens) {
         throw std::invalid_argument("prefix cache restore requires a Host tier and a full block");
     }
@@ -1878,8 +1892,17 @@ std::optional<RestoredBlock> PrefixCacheIndex::restore_host_block(NodeRef parent
         invariant("prefix cache restored block has no resident parent");
     }
     if (find_child(parent, lookup_hash, tokens, extra)) { return std::nullopt; }
-    std::vector<std::uint32_t> slab;
-    if (free_nodes_.empty() || !take_free_slabs(1, slab)) { return std::nullopt; }
+    if (free_nodes_.empty()) { return std::nullopt; }
+    std::uint32_t host;
+    if (staged != kNoId) {
+        if (staged >= staged_.size() || staged_[staged] == kNoId) { return std::nullopt; }
+        host = staged_[staged];
+        staged_[staged] = kNoId;
+    } else {
+        std::vector<std::uint32_t> slab;
+        if (!take_free_slabs(1, slab)) { return std::nullopt; }
+        host = slab.front();
+    }
     const std::uint32_t index = free_nodes_.back();
     free_nodes_.pop_back();
     Node& node    = nodes_[index];
@@ -1892,7 +1915,7 @@ std::optional<RestoredBlock> PrefixCacheIndex::restore_host_block(NodeRef parent
     node.children.clear();
     node.snapshots.clear();
     node.device_id      = kNoId;
-    node.host_slab      = slab.front();
+    node.host_slab      = host;
     node.host           = CopyState::Resident;
     node.pins           = 0;
     node.live_below     = 0;
@@ -1905,7 +1928,7 @@ std::optional<RestoredBlock> PrefixCacheIndex::restore_host_block(NodeRef parent
     children_.emplace(child_key(parent_index, lookup_hash), index);
     ++node_count_;
     refresh_node(index);
-    return RestoredBlock{ref_of_node(index), slab.front()};
+    return RestoredBlock{ref_of_node(index), host};
 }
 
 std::optional<SnapshotRef>
@@ -2232,6 +2255,9 @@ void PrefixCacheIndex::check_invariants() const {
         }
     }
     if (images != host_images_ || !host_fits(0, 0)) { invariant("Host capacity mismatch"); }
+    for (const auto id : staged_) {
+        if (id != kNoId) { ++slab_uses[id]; }
+    }
     for (const std::uint32_t slab : free_slabs_) { ++slab_uses[slab]; }
     for (const std::uint32_t uses : slab_uses) {
         if (uses != 1) { invariant("host slab is leaked or shared"); }

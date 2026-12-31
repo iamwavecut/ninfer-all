@@ -39,11 +39,12 @@ struct CacheCostModel {
     // Only the work beyond a resident checkpoint can pay for a disk read.
     // Subtract the landing transfer. Disk reads run independently of prefill chunks.
     [[nodiscard]] double disk_read_budget(std::uint32_t resident, std::uint32_t frontier,
-                                          std::uint32_t end, std::uint64_t bytes) const noexcept {
+                                          std::uint32_t end, std::uint64_t bytes,
+                                          double import_seconds = 0) const noexcept {
         if (frontier <= resident || frontier >= end) { return 0.0; }
         const double saved = prefill_seconds(resident, end - resident) -
                              prefill_seconds(frontier, end - frontier);
-        return std::max(0.0, saved - restore_seconds(bytes));
+        return std::max(0.0, saved - restore_seconds(bytes) - import_seconds);
     }
 
     [[nodiscard]] double restore_seconds(std::uint64_t bytes) const noexcept {

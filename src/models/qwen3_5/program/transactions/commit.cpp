@@ -1119,13 +1119,13 @@ ProgramImpl::fail_all_cleanup(ProgramCleanup cleanup) noexcept {
         invalidate_lane(lane);
     }
     if (hybrid_) {
+        finish_disk_reads();
         if (cleanup == ProgramCleanup::Shutdown) { save_hybrid_cache_for_shutdown(); }
         if (device.transfer_stream != nullptr) {
             (void)ninfer::wait_for_stream(device.transfer_stream);
         }
         if (cleanup == ProgramCleanup::Shutdown && disk_kv_write) {
             try {
-                finish_disk_reads();
                 hybrid_->drain();
                 for (auto ref : hybrid_->index().live_snapshots()) { spill_branch(ref); }
             } catch (...) {}
