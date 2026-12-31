@@ -2178,7 +2178,11 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                 text_kv_addresses->can_release_after_deactivate(sequence.kv->text) &&
                 (!sequence.kv->backend || backend_kv_addresses->can_release_after_deactivate(
                                               *sequence.kv->backend));
+            // A nearby shared boundary can leave the cache independently
+            // of a private session. Let a short answer compete for its own
+            // state under explicit owner limits, at its normal priority.
             const bool keep_endpoint = context_cache.hybrid.session_files ||
+                context_cache.hybrid.private_limit || context_cache.hybrid.shared_limit ||
                 hybrid_->index().config().device_snapshot_slots >
                     *context_cache.hybrid.device_snapshot_slots;
             if (endpoint && request.publish_continuation && kv_releasable && backend_caught_up &&
