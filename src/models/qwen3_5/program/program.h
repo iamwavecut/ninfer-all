@@ -97,7 +97,7 @@ struct GraphExecutionProfile {
     std::uint32_t topology_class = 0;
 };
 
-// Program-minted shortlist metadata. It only narrows catalog inspection; Program still performs
+// Program-minted shortlist metadata. It only narrows checkpoint inspection; Program still performs
 // exact token, position, media and runtime-mode verification before a checkpoint can be selected.
 struct PrefixShortlistKey {
     std::array<std::uint64_t, 2> digests{};
@@ -1046,8 +1046,8 @@ struct AbortResult {
     runtime::ConsumeStatus status = runtime::ConsumeStatus::InvariantMismatch;
     GenerationTimings timings;
     SpeculativeStats speculative;
-    // The abort kept a continuation or a resumable checkpoint. Only the catalog
-    // transfers a continuation handle to the resource manager.
+    // The abort kept a continuation or a resumable checkpoint. A retained tree
+    // checkpoint needs no continuation handle.
     bool salvaged = false;
     ContinuationSummary summary;
     std::optional<ContinuationHandle> continuation;

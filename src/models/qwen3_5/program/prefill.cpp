@@ -928,8 +928,8 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
     // The other rows fold nothing. A masked-draft backend's image also carries the drafter's
     // context, which this fold does not write: the image takes a copy of the row's context, and
     // the round's features of the tokens before the hold are appended to it below, while the
-    // round still has them. The image is the hybrid cache's checkpoint or, with the catalog, the
-    // lane's own (stop_hold_slot).
+    // round still has them. The tree supplies a checkpoint when it has spare snapshots.
+    // Otherwise the lane uses its own image (stop_hold_slot).
     std::array<ops::GdnReplayFoldRow, kMaximumConcurrency> hold_rows{};
     std::array<std::optional<HybridPendingTap>, kMaximumConcurrency> holds{};
     std::array<std::optional<std::int32_t>, kMaximumConcurrency> hold_slots{};

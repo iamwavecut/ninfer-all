@@ -327,8 +327,7 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_admission(
     }
 
     // Graft bypass: when no external source is provided but the prompt names a graft, resolve the
-    // graft's pinned shared prefix internally. This avoids threading graft handles through the
-    // resource manager's catalog/prefix-index system which requires token-based identity matching.
+    // graft's pinned shared prefix by name before token-based prefix matching.
     bool is_graft = false;
     std::optional<SharedPrefixHandle> graft_handle_storage;
     if (source == nullptr && shared_source == nullptr && !prompt.graft_name.empty()) {

@@ -1618,7 +1618,7 @@ private:
     void hybrid_hold_keep(SequenceState& sequence, const HybridPendingTap& hold);
     void hybrid_hold_drop(HybridLaneState& lane) noexcept;
 
-    // Separate stop-string hold (models::stop_hold_slots) for the catalog or a tree without
+    // Separate stop-string hold (models::stop_hold_slots) for lanes without
     // spare snapshots. An image outside the cache holds the state at the match until the lane
     // ends. A turn that ends at that stop string returns to it before it is published, so its
     // endpoint is the state a turn that ended there leaves, and the next turn resumes from it like
@@ -1645,10 +1645,10 @@ private:
                                                              std::uint32_t frontier);
     void stop_hold_keep(SequenceState& sequence, std::uint32_t frontier, bool tail_hidden_valid,
                         std::uint32_t draft_context_frontier = 0);
-    // The sequence's committed state as it is, to the hybrid cache's checkpoint or the catalog
+    // The sequence's committed state as it is, to a tree checkpoint or the
     // lane's image.
     void stop_hold_copy(SequenceState& sequence);
-    // A finishable catalog sequence returns to its hold: state, ledger, identity and KV extents.
+    // A finishable sequence returns to its hold: state, ledger, identity and KV extents.
     void stop_hold_rewind(std::uint32_t lane);
 
     [[nodiscard]] std::optional<AdmissionCandidate>

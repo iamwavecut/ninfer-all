@@ -9,9 +9,8 @@
 namespace ninfer {
 
 // Keeps an auto-save spill from rolling a slot file back to an older, shallower state of the same
-// session. The catalog has no per-session identity, so a conversation's live continuation and a
-// stale earlier copy left in another cell by a retaining restore look identical to the Engine;
-// whichever is evicted spills to the file it is bound to.
+// session. After a restore, several slots can refer to the same file. An older copy can leave
+// the cache after a newer one.
 //
 // The guard is a per-path high-water mark in process memory. Every explicit save and restore is
 // authoritative and sets the mark, since a client may legitimately save a rewound, shallower

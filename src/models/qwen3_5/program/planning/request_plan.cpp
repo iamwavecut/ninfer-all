@@ -252,9 +252,8 @@ KVPageEntitlement ProgramImpl::prefix_cache_copy_headroom() const noexcept {
     // request resuming from it pins that page while it copies the tail into its entitlement.
     // Neither page is part of an entitlement, so a lane whose entitlement fills its share captures
     // no such snapshot and resumes from none: a repeated prompt prefills again. Leave one page per
-    // pool for the resume and one for each snapshot a request may capture: hybrid taps, or the
-    // catalog's shared captures, which the per-request candidate ceiling bounds (private anchors
-    // share the active's pages).
+    // pool for the resume and one for each snapshot a request may capture: tree taps or shared captures.
+    // Private anchors share the active request's pages.
     const std::uint32_t captures =
         hybrid_ ? hybrid_->taps().max_new_taps
                 : static_cast<std::uint32_t>(kMaximumPreparedPromptCacheCandidatesPerRequest);
@@ -697,7 +696,7 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
                 selected.frontier != shared_source->frontier || !shared_source->identity ||
                 !shared_source->kv || !state_store->valid(shared_source->state)) {
                 throw std::logic_error(
-                    "catalog shared-prefix summary disagrees with Program state");
+                    "checkpoint shared-prefix summary disagrees with Program state");
             }
             if (!base.allow_prefix_reuse || !prompt.identity.reusable) { return std::nullopt; }
             const auto* shared_identity = shared_source->identity->prefix_identity();
@@ -722,7 +721,7 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
                 throw std::logic_error("private endpoint checkpoint ordinal is invalid");
             }
             if (selected.frontier == 0 || selected.frontier != source->execution_frontier) {
-                throw std::logic_error("catalog endpoint summary disagrees with Program state");
+                throw std::logic_error("checkpoint endpoint summary disagrees with Program state");
             }
             if (!qwen3_5::detail::prefix_matches(prompt, source->ledger, source->prefix_identity,
                                                  selected.frontier)) {
@@ -738,7 +737,7 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
                                         candidate.ordinal == selected.ordinal;
                              });
             if (anchor == source->long_anchors.end() || selected.frontier == 0) {
-                throw std::logic_error("catalog long-anchor summary disagrees with Program state");
+                throw std::logic_error("checkpoint long-anchor summary disagrees with Program state");
             }
             if (!qwen3_5::detail::prefix_matches(prompt, source->ledger, source->prefix_identity,
                                                  selected.frontier)) {
@@ -757,7 +756,7 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
                 selected.kind != checkpoint_kind(source->rewrite_checkpoint.kind) ||
                 selected.frontier == 0 ||
                 selected.frontier != source->rewrite_checkpoint.frontier) {
-                throw std::logic_error("catalog rewrite summary disagrees with Program state");
+                throw std::logic_error("checkpoint rewrite summary disagrees with Program state");
             }
             if (!qwen3_5::detail::prefix_matches(prompt, source->ledger, source->prefix_identity,
                                                  selected.frontier)) {
@@ -815,7 +814,7 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_lane(
 
     // A consumed endpoint keeps the sparse anchors which already belong to the lineage and any
     // typed rewrite that remains compatible with the requested fallback boundary. These are part
-    // of the active lineage entitlement, not additional catalog ownership. If an optional
+    // of the active lineage entitlement, not additional checkpoint ownership. If an optional
     // checkpoint aliases the endpoint image, that image must remain immutable and the whole source
     // is preserved through the normal Fork path.
     if (source != nullptr && plan->reuse == ReusePath::PrivateEndpoint &&

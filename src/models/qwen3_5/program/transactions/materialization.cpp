@@ -2234,8 +2234,7 @@ ProgramImpl::progress_materialization_transaction(runtime::CancellationFlagView 
         return out;
     }
 
-    // This is the unique physical publication point. ResourceManager still owns the logical
-    // catalog capabilities and adopts them only after validating this terminal result.
+    // Publish physical ownership here. The caller adopts the result after validation.
     try {
         out.published.emplace(start_request(transaction));
         materialization_ledger_.clear();

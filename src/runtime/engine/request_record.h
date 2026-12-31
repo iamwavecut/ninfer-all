@@ -250,7 +250,7 @@ struct RequestRecord {
     // Presence/frequency penalties are currently zeroed on this lane while a tool call is open.
     bool tool_penalty_exempt   = false;
     MaterializationDiagnostics materialization_diagnostics;
-    // The catalog cell and session digest the finished session was retained under, if any.
+    // The slot and session digest the finished session was retained under, if any.
     std::int32_t retained_slot = -1;
     std::string retained_session_digest;
 

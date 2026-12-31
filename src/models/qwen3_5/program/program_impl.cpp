@@ -485,7 +485,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
     // One unpublished descriptor is reserved for the single in-flight active-capture snapshot.
     // Published private/shared address spaces remain bounded by P + S; the transaction slot lets a
-    // full shared catalog replace one entry without releasing the old checkpoint before the new
+    // full shared pool replace one entry without releasing the old checkpoint before the new
     // snapshot has been prepared.
     if (address_capacity64 == std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("Qwen3.5 KV transaction address capacity exceeds uint32");
@@ -601,23 +601,23 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             state_images->host_layout(), context_cache.host_state_slots);
         host_state_phase.complete(host_state_bytes, host_state_bytes);
     }
-    // The pool's last slots are the lanes' stop-string hold images, outside the catalog.
+    // The pool's last slots are the lanes' stop-string hold images, outside the state store.
     stop_hold_slots_ = stop_hold_slots(context_cache, max_concurrency);
     if (state_images->slot_count() <= 0 ||
         stop_hold_slots_ >= static_cast<std::uint32_t>(state_images->slot_count())) {
         throw std::logic_error("Qwen3.5 StateImage pool does not cover its stop-string holds");
     }
     stop_hold_free_ = stop_hold_slots_ >= 64U ? ~0ULL : (1ULL << stop_hold_slots_) - 1ULL;
-    const std::uint32_t catalog_state_slots =
+    const std::uint32_t managed_state_slots =
         static_cast<std::uint32_t>(state_images->slot_count()) - stop_hold_slots_;
     const std::uint64_t logical_state_capacity =
-        static_cast<std::uint64_t>(catalog_state_slots) + context_cache.host_state_slots;
+        static_cast<std::uint64_t>(managed_state_slots) + context_cache.host_state_slots;
     if (logical_state_capacity > std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("Qwen3.5 logical StateImage capacity exceeds uint32");
     }
     state_store = std::make_unique<StateImageStore>(
         *state_images, host_state_images.get(), static_cast<std::uint32_t>(logical_state_capacity),
-        catalog_state_slots);
+        managed_state_slots);
     pressure_private_owner_scratch_.resize(continuation_capacity);
     pressure_shared_owner_scratch_.resize(shared_prefix_capacity);
     pressure_private_drop_scratch_.resize(continuation_capacity);
