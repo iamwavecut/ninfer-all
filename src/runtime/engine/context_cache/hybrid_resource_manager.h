@@ -337,12 +337,10 @@ public:
     void populate_runtime_stats(Program& program, RuntimeStats& out) const noexcept {
         const auto usage                     = program.physical_usage();
         out.device_state_occupied_slots      = usage.device_state_slots;
-        out.host_state_occupied_slots        = usage.host_state_slots;
         out.device_main_kv_occupied_pages    = usage.device_main_kv_pages;
         out.device_backend_kv_occupied_pages = usage.device_backend_kv_pages;
         out.device_main_kv_lease_pages       = usage.device_main_kv_lease_pages;
         out.device_backend_kv_lease_pages    = usage.device_backend_kv_lease_pages;
-        out.host_kv_occupied_bytes           = usage.host_kv_bytes;
         const auto hybrid                    = program.hybrid_stats();
         out.hybrid_cached_blocks             = hybrid.device_resident_blocks;
         out.hybrid_evictable_blocks          = hybrid.device_evictable_blocks;
@@ -351,7 +349,8 @@ public:
         out.hybrid_host_capacity_bytes       = hybrid.host_slab_bytes * hybrid.host_slabs;
         out.hybrid_host_used_bytes =
             hybrid.host_slab_bytes * (hybrid.host_slabs - hybrid.host_free_slabs);
-        out.host_kv_occupied_bytes         = out.hybrid_host_used_bytes;
+        out.host_state_occupied_slots      = hybrid.host_state_slots;
+        out.host_kv_occupied_bytes         = hybrid.host_slab_bytes * hybrid.host_kv_slabs;
         out.hybrid_snapshot_hits           = hybrid.snapshot_hits;
         out.hybrid_reused_tokens           = hybrid.reused_tokens;
         out.hybrid_blocks_inserted         = hybrid.blocks_inserted;

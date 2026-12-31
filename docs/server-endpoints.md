@@ -198,6 +198,10 @@ curl http://127.0.0.1:8080/v1/load -H 'Authorization: Bearer local-secret'
   Qwen3.5-core models; `kv_capacity_pages` 0) gives each sequence a cache of `max_context` positions,
   so its `kv_capacity_tokens` is `max_context` times `max_concurrency`. With `--kv-page-budget` such
   a family reports the pool's pages here, but no occupied pages or tokens under `occupancy`.
+- For the Qwen3.5 prefix tree, `occupancy.host_state_slots` counts host state images,
+  including pending writes. `occupancy.host_kv_bytes` counts KV blocks and partial pages.
+  With separate limits, each capacity covers only its own pool. With one shared budget,
+  each capacity is the maximum if the other pool is empty. Do not add these maxima.
 - `requests.admitted` counts requests holding ingress capacity, from preparation until the response
   is released; a new generation request is rejected with `server_overloaded` (HTTP 429, or 529 on
   Anthropic endpoints, with [`Retry-After`](https://iamwavecut.github.io/ninfer-all/docs/scheduling.html#execution-behavior)) when it would exceed

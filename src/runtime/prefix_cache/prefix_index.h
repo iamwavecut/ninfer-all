@@ -217,6 +217,8 @@ struct PrefixIndexStats {
     std::uint32_t device_resident_blocks  = 0;
     std::uint32_t device_evictable_blocks = 0;
     std::uint32_t host_free_slabs         = 0;
+    std::uint32_t host_images             = 0;
+    std::uint32_t host_kv_slabs           = 0;
     std::uint32_t free_device_slots       = 0;
     std::uint64_t device_block_evictions  = 0;
     std::uint64_t unbacked_node_losses    = 0;

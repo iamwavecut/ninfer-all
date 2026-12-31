@@ -2086,6 +2086,9 @@ PrefixIndexStats PrefixCacheIndex::stats() const noexcept {
     stats.nodes                   = node_count_;
     stats.snapshots               = snapshot_count_;
     stats.host_free_slabs         = static_cast<std::uint32_t>(free_slabs_.size());
+    stats.host_images             = host_images_;
+    stats.host_kv_slabs           = config_.host_slabs - stats.host_free_slabs -
+                                    host_images_ * config_.image_slabs;
     stats.gdsf_inflation          = inflation_;
     stats.device_evictable_blocks = device_evictable_blocks();
     stats.device_resident_blocks  = device_resident_;

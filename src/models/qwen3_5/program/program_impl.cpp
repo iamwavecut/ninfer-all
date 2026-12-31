@@ -1458,7 +1458,17 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
         out.host_state_capacity_slots = host_state_images->capacity();
         out.host_state_occupied_slots = host_state_images->occupied();
     }
-    if (host_kv_arena) {
+    if (hybrid_) {
+        const auto& config = hybrid_->index().config();
+        const auto stats = hybrid_stats();
+        // With a shared pool each capacity is the maximum when the
+        // other class is empty. The two maxima are not additive.
+        out.host_state_capacity_slots =
+            config.host_image_limit.value_or(config.host_slabs / config.image_slabs);
+        out.host_state_occupied_slots = stats.host_state_slots;
+        out.host_kv_capacity_bytes = config.kv_limit() * stats.host_slab_bytes;
+        out.host_kv_occupied_bytes = stats.host_kv_slabs * stats.host_slab_bytes;
+    } else if (host_kv_arena) {
         out.host_kv_capacity_bytes = host_kv_arena->capacity_bytes();
         out.host_kv_occupied_bytes = host_kv_arena->occupied_bytes();
     }
