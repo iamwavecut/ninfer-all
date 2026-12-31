@@ -258,7 +258,9 @@ ninfer-serve Muse-Glimmer-1.5-30B-NVFP4-ninferall-v4.ninfer --max-context 65536 
 Flash-Next and Qwen4 keep their sparse-attention KV in pages of 64 positions already. With a
 budget, their sequences share one context store of the pages N MiB hold (on the device, or for
 streamed layers in pinned host memory) instead of a context each; a budget that holds every
-sequence's whole context keeps the contexts apart. This needs two or more sequences on one GPU.
+sequence's whole context keeps the contexts apart. This needs two or more sequences. Over several
+GPUs, N counts the pages of all of them together: each GPU keeps its KV heads' share of every page
+with `--tensor-parallel`, or its own layers' pages in pipeline stages.
 
 ### Memory plan
 

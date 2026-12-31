@@ -148,11 +148,10 @@ std::uint64_t context_bytes(const models::qwen4_exp::TextConfig& text, const Eng
 
 // The pinned host memory a KV cache that streams from the start (--kv-resident, host and disk
 // experts) cannot do without: every position of all the requests, the pages --kv-page-budget keeps,
-// or one request's positions where the requests may share a context on one device (pool_fewer in
+// or one request's positions where the requests may share a context (pool_fewer in
 // construct_qwen4_exp). `drafts` is the most a round verifies.
 std::uint64_t streamed_kv_bytes(const models::qwen4_exp::TextConfig& text,
-                                const EngineOptions& options, bool mtp, std::uint32_t drafts,
-                                std::size_t devices) {
+                                const EngineOptions& options, bool mtp, std::uint32_t drafts) {
     const std::uint32_t resident = models::qwen4_exp::resident_positions(
         options.kv_resident_positions, options.tensor_parallel, options.expert_residency,
         options.kv_cache);
@@ -160,7 +159,7 @@ std::uint64_t streamed_kv_bytes(const models::qwen4_exp::TextConfig& text,
         models::qwen4_exp::streamed_width(drafts == 0 ? 0 : drafts + 1, /*wide_exact=*/false);
     if (models::qwen4_exp::streamed_slots(resident, options.max_context, width) == 0) { return 0; }
     const std::uint64_t budget   = std::uint64_t(options.kv_page_budget_mib) << 20;
-    const bool shares            = devices == 1 && budget == 0 && !options.max_concurrency_auto;
+    const bool shares            = budget == 0 && !options.max_concurrency_auto;
     const std::uint64_t requests = shares ? 1 : options.max_concurrency;
     const auto layout = paged_kv_storage_layout(options.kv_cache, static_cast<int>(text.head_dim));
     const std::uint64_t positions = (std::uint64_t(options.max_context) + kPagedKVPageSize - 1) /
@@ -513,8 +512,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     load.expert_locked_bytes = options.hybrid_experts.locked_bytes;
     load.expert_pinning    = models::expert_pinning(options);
     load.expert_pinning.required_pins_bytes = streamed_kv_bytes(
-        text, options, mtp, std::max(drafts ? speculative.draft_tokens : 0U, lookup_drafts),
-        device.size());
+        text, options, mtp, std::max(drafts ? speculative.draft_tokens : 0U, lookup_drafts));
     load.host_embedding    = options.embedding_residency == EmbeddingResidency::Host;
     load.vision            = options.enable_vision;
     load.vision_overlay    = options.enable_vision &&
@@ -693,14 +691,15 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     // Where the sequences' state does not fit the device or the pinned host memory beside the
     // rest, the Engine gives up what costs a request least first:
     // - Their snapshots go to pinned host memory (below).
-    // - One streamed-KV pool a layer that the sequences share replaces one each (ExecutorOptions::
-    //   kv_resident_shared): a pool of the same slots serves several busy sequences with fewer
-    //   blocks each.
+    // - On one device, one streamed-KV pool a layer that the sequences share replaces one each
+    //   (ExecutorOptions::kv_resident_shared): a pool of the same slots serves several busy
+    //   sequences with fewer blocks each.
     // - The sequences share one store of the context of fewer of them (ExecutorOptions::
     //   context_capacity), one sequence's max_context fewer at a time, down to one: a request
     //   then holds the pages of its prompt, output and drafts while it runs, and waits in the
     //   queue while they are not free.
-    // The last two build the executor again, on one device. Where it all fits, nothing changes.
+    // The last two build the executor again. Over several devices each one keeps its KV heads' or
+    // its layers' share of every page. Where it all fits, nothing changes.
     // The context is not shared with an automatic concurrency, which already picks the sequences
     // that fit, nor with drafts the Engine chose itself (no --spec), which it first drops where
     // they do not fit (Engine::Impl::construct).
@@ -720,7 +719,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     const bool chosen_drafts =
         options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
     const bool may_pool = executor.sequences > 1 && !options.max_concurrency_auto &&
-                          device.size() == 1 && !chosen_drafts && !options.kv_page_budget_mib;
+                          !chosen_drafts && !options.kv_page_budget_mib;
     const std::uint32_t context_positions =
         (executor.max_context + kPagedKVPageSize - 1) / kPagedKVPageSize * kPagedKVPageSize;
     std::uint32_t pooled = executor.sequences;
@@ -747,15 +746,15 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
             }
         }
     };
-    // --kv-page-budget: the shared context store holds the pages that many bytes keep (on the device,
-    // or a streamed layer's pinned host copies). A store of one sequence's max_context measures a
-    // page; where the budget keeps every sequence's own context, there is no store.
+    // --kv-page-budget: the shared context store holds the pages that many bytes keep (on the
+    // devices together, or a streamed layer's pinned host copies). A store of one sequence's
+    // max_context measures a page; where the budget keeps every sequence's own context, there is no
+    // store.
     const std::uint64_t page_budget = std::uint64_t(options.kv_page_budget_mib) << 20;
     if (page_budget != 0) {
-        if (executor.sequences < 2 || device.size() != 1) {
+        if (executor.sequences < 2) {
             throw std::invalid_argument("--kv-page-budget: " + family +
-                                        " shares its context store among two or more sequences "
-                                        "on one device");
+                                        " shares its context store among two or more sequences");
         }
         executor.context_capacity = context_positions;
     }
