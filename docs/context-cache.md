@@ -18,7 +18,7 @@ cache works within what it holds until the next start.
 
 The growing part is host memory that the NVIDIA driver allocates, because the driver can add it
 without holding up the GPU's work. The kernel does not count it in a container's memory use.
-Drivers 550 and 610 have it, driver 535 does not. Without it the caches pin the whole budget at
+Drivers 550, 580 and 610 have it, driver 535 does not. Without it the caches pin the whole budget at
 startup. On Windows and WSL2 the Qwen3.5 family does so too
 ([Windows](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html#build)).
 
