@@ -2,6 +2,7 @@
 
 #include "ternary.cuh"
 #include "tq.cuh"
+#include "tq1_g.cuh" // NInfer: Loyal Puli TQ1_G decode
 
 #include "vecdotq.cuh"
 
@@ -445,6 +446,80 @@ template <ggml_type type, int J, bool fallback> static __device__ __forceinline_
             ggml_cuda_mmq_unpack_ptq1_0_block<use_mma_layout>(
                 bxi, row, x_df, i, kbx, lane, sram_stride);
         }
+    }
+}
+
+// NInfer: Loyal Puli TQ1_G: 256 ternary values in a 58-byte block (tq1_g.cuh). A thread decodes
+// one 16-value chunk (chunk c of block b) into four int8x4 words and its gain*scale factor, the
+// same decode as the vector kernel's tq1g::slice. The MMA layout stores words 0..63 in value
+// order and 16 float factors at x_df[i*sram_stride + c] (the q8_0_16 form: one scale per 16
+// values); the dp4a layout follows MMQ_DP4A_TXS_Q8_0_16.
+template <ggml_type type, int J, bool fallback> static __device__ __forceinline__ void ggml_cuda_mmq_load_tiles_tq1_g(
+        const char * __restrict__ x, int * __restrict__ x_tile, const int kbx0, const int i_max, const int stride) {
+    constexpr int warp_size   = ggml_cuda_get_physical_warp_size();
+    constexpr int nwarps      = ggml_cuda_mmq_get_nthreads(type, J, fallback) / warp_size;
+    constexpr int I           = ggml_cuda_mmq_get_I(type, J, fallback);
+    constexpr int sram_stride = ggml_cuda_mmq_get_sram_stride(type, J, fallback);
+    static_assert(QK_TQ1_G == MMQ_ITER_K, "TQ1_G blocks are one 256-value step");
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+    constexpr int row_stride = sram_stride;
+    int   * x_qs = x_tile;
+    float * x_df = (float *) (x_qs + MMQ_TILE_NE_K*2);
+#else
+    constexpr tile_x_sizes txs = mmq_get_dp4a_tile_x_sizes(GGML_TYPE_TQ1_G, I);
+    constexpr int row_stride = 2*MMQ_TILE_NE_K + 1;
+    int   * x_qs = x_tile;
+    float * x_df = (float *) (x_qs + txs.qs);
+#endif
+
+    constexpr int threads_per_row = 16; // one thread a 16-value chunk
+    constexpr int nrows = warp_size / threads_per_row;
+    const int chunk = threadIdx.x % threads_per_row;
+
+#pragma unroll
+    for (int i0 = 0; i0 < I; i0 += nwarps * nrows) {
+        int i = i0 + threadIdx.y*nrows + threadIdx.x/threads_per_row;
+        if (fallback) {
+            i = min(i, i_max);
+        }
+
+        const block_tq1_g * bxi = (const block_tq1_g *) x + kbx0 + i*stride;
+        const uint8_t * b = (const uint8_t *) bxi;
+        uint32_t w[4];
+        // Branchless across the 16 chunk lanes of a row: chunk < 10 reads bytes 0..15 (even) or
+        // 16..31 (odd) with digit chunk/2; 10..14 reads bytes 32..47 with digit chunk-10; chunk 15
+        // uses qh bytes 48..51 with digits 0..3.
+        const bool low      = chunk < 10;
+        const bool qh       = chunk == 15;
+        const int  off      = low ? 16 * (chunk & 1) : 32;
+        uint32_t q[4];
+        tq1_g::load16(b + off, q);
+        const uint32_t qh_word = tq1_g::u32_a2(b + 48);
+        const uint32_t p0      = tq1_g::pow3(low ? (chunk >> 1) : chunk - 10);
+        const uint32_t qp[4]   = {1u, 3u, 9u, 27u};
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t p = qh ? qp[j] : p0;
+            w[j] = tq1_g::digit_signed_p(qh ? qh_word : q[j], p);
+        }
+        const uint32_t gb = b[52 + (chunk >> 2)];
+        const float sc    = tq1_g::kScale[b[56 + (chunk >> 3)]];
+        const float factor = __fmul_rn(tq1_g::gain(int((gb >> (2 * (chunk & 3))) & 3u)), sc);
+
+#if defined(AMD_MFMA_AVAILABLE) || defined(TURING_MMA_AVAILABLE) || defined(AMD_WMMA_AVAILABLE)
+        x_qs[i*row_stride + 4*chunk + 0] = w[0];
+        x_qs[i*row_stride + 4*chunk + 1] = w[1];
+        x_qs[i*row_stride + 4*chunk + 2] = w[2];
+        x_qs[i*row_stride + 4*chunk + 3] = w[3];
+        x_df[i*row_stride + chunk] = factor;
+#else
+        x_qs[i*row_stride + 4*chunk + 0] = w[0];
+        x_qs[i*row_stride + 4*chunk + 1] = w[1];
+        x_qs[i*row_stride + 4*chunk + 2] = w[2];
+        x_qs[i*row_stride + 4*chunk + 3] = w[3];
+        x_df[i*(2*MMQ_TILE_NE_K*2/QI8_0) + i/(QI8_0/4) + chunk] = factor;
+#endif
     }
 }
 

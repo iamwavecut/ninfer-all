@@ -11,6 +11,7 @@
 // llama.cpp's vector kernels round integer scales (the 2- and 3-bit i-quants).
 
 #include "ggml_bridge_vec_launch.cuh"
+#include "ggml_bridge_tq1_g.cuh"
 #include "projection_shapes.h"
 #include "../../../core/pdl_arch.cuh"
 #include "../../common/fixed_point.cuh"
@@ -454,6 +455,28 @@ struct Decoder<GGML_TYPE_Q5_1> {
 
     __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float sum) {
         return cpu_product_min(s.f[0], d, dot4(s.w + 4, a + 4, dot4(s.w, a, 0)), s.f[1], sum);
+    }
+};
+
+// Loyal Puli TQ1_G: 256 values in 58 bytes; eight 32-value slices, slice u covering chunks 2u and
+// 2u+1 with factors f0 and f1 (gain * log scale). Blocks are only 2-byte aligned.
+template <>
+struct Decoder<GGML_TYPE_TQ1_G> {
+    static constexpr int kBlockElems = 256, kBlockBytes = 58, kTableWords = 0;
+
+    __device__ static const std::uint32_t* table() { return nullptr; }
+
+    __device__ __forceinline__ static void decode(const std::uint8_t* b, int u,
+                                                  const std::uint32_t*, Slice& s) {
+        std::uint32_t w[8];
+        tq1g::slice(b, u, w, s.f[0], s.f[1]);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) { s.w[i] = int(w[i]); }
+    }
+
+    __device__ __forceinline__ static float dot(const Slice& s, const int* a, float d, float) {
+        return __fmul_rn(d, __fadd_rn(__fmul_rn(s.f[0], float(dot4(s.w, a, 0))),
+                                      __fmul_rn(s.f[1], float(dot4(s.w + 4, a + 4, 0)))));
     }
 };
 
@@ -4008,8 +4031,9 @@ __device__ __forceinline__ float slice_value(const Slice& s, int e, int j) {
                   type == GGML_TYPE_Q5_1) {
         return s.f[0] * c - s.f[1];
     } else if constexpr (type == GGML_TYPE_Q6_K || type == GGML_TYPE_IQ2_XS ||
-                         type == GGML_TYPE_IQ2_S || type == GGML_TYPE_NVFP4) {
-        return (e < 4 ? s.f[0] : s.f[1]) * c;
+                         type == GGML_TYPE_IQ2_S || type == GGML_TYPE_NVFP4 ||
+                         type == GGML_TYPE_TQ1_G) {
+        return __fmul_rn(e < 4 ? s.f[0] : s.f[1], c);
     } else if constexpr (type == GGML_TYPE_Q2_K) {
         return e < 4 ? s.f[0] * c - s.f[2] : s.f[1] * c - s.f[3];
     } else if constexpr (type == GGML_TYPE_Q3_K) {

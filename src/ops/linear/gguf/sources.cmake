@@ -31,6 +31,7 @@ add_library(ninfer_ggml_quants ${_ninfer_ggml_library_type}
   "${CMAKE_CURRENT_LIST_DIR}/ggml_mmq_q2_0.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_mmq_nvfp4.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_mmq_ptq1_0.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/ggml_mmq_tq1_g.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_mmq_tq2_t.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_vec_tq2_t.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_mmq_tqk6.cu"
@@ -69,6 +70,7 @@ add_library(ninfer_ggml_quants ${_ninfer_ggml_library_type}
   "${CMAKE_CURRENT_LIST_DIR}/ggml_vec_mxfp4.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_vec_nvfp4.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_vec_ptq1_0.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/ggml_vec_tq1_g.cu"
   "${CMAKE_CURRENT_LIST_DIR}/ggml_host_support.cu")
 if(WIN32)
   # STATIC defaults to this name, but OBJECT defaults to a bare /Fd directory. Keep cache keys equal.

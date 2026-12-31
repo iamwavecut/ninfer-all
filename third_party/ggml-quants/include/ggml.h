@@ -442,7 +442,9 @@ extern "C" {
         GGML_TYPE_TQP5    = 147,
         GGML_TYPE_TQP6    = 148,
         GGML_TYPE_TQP7    = 149,
-        GGML_TYPE_COUNT   = 150,
+        // NInfer: Loyal Puli's TQ1_G (internal bridge id 150; GGUF file id 144 on muse-glimmer).
+        GGML_TYPE_TQ1_G   = 150,
+        GGML_TYPE_COUNT   = 151,
     };
 
     // [TAG_GGML_PREC]

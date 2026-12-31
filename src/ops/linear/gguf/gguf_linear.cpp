@@ -389,6 +389,7 @@ gguf::GgmlType gguf_type(QType format) {
     case QType::GGUF_TQP7: return gguf::GgmlType::TQP7;
     case QType::GGUF_T3_2:
         return gguf::GgmlType::T3_2;
+    case QType::GGUF_TQ1_G: return gguf::GgmlType::TQ1_G;
     default: break;
     }
     throw std::invalid_argument("gguf: not a GGUF block format");

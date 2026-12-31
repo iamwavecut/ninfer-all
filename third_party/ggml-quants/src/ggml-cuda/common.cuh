@@ -1003,6 +1003,15 @@ struct ggml_cuda_type_traits<GGML_TYPE_PTQ1_0> {
     static constexpr int bs = sizeof(block_ptq1_0);
 };
 
+// NInfer: Loyal Puli's TQ1_G.
+template<>
+struct ggml_cuda_type_traits<GGML_TYPE_TQ1_G> {
+    static constexpr int qk = QK_TQ1_G;
+    static constexpr int qr = 1;
+    static constexpr int qi = 8;
+    static constexpr int bs = sizeof(block_tq1_g);
+};
+
 template<>
 struct ggml_cuda_type_traits<GGML_TYPE_Q4_0> {
     static constexpr int qk = QK4_0;

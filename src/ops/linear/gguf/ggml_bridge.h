@@ -50,6 +50,7 @@ enum class GgmlType : int {
     TQP5    = 147,
     TQP6    = 148,
     TQP7    = 149,
+    TQ1_G   = 150, // Loyal Puli's ternary blocks (256 values / 58 bytes)
 };
 
 struct BlockShape {
