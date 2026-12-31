@@ -82,7 +82,8 @@ int main() {
         options.max_concurrency               = 1;
         options.context_cache.max_shared_prefixes = 1;
         const EngineOptions normalized = normalize_engine_options(options);
-        failures += check(*normalized.context_cache.max_shared_prefixes == 1,
+        failures += check(normalized.context_cache.hybrid.shared_limit == 1 &&
+                              normalized.context_cache.max_shared_prefixes == 0,
                           "explicit max_shared_prefixes override was not preserved");
     }
 

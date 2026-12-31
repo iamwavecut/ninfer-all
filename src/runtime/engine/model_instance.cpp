@@ -629,13 +629,6 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         concurrency, static_cast<std::uint32_t>(kMaximumPreparedPromptCacheCandidatesPerRequest))) +
                                 direct_grafts;
     cache.max_cache_markers_per_request     = cache.max_cache_markers_per_request.value_or(4U);
-    cache.progress_anchor_tokens = cache.progress_anchor_tokens.value_or(16384U);
-    // Endpoint and progress anchors are long anchors: without long-anchor capacity they have
-    // nowhere to stay.
-    if (cache.max_long_anchors_per_continuation == 0U) {
-        cache.endpoint_anchors       = false;
-        cache.progress_anchor_tokens = 0;
-    }
     if (*cache.max_private_continuations < concurrency) {
         throw std::invalid_argument(
             "context cache max_private_continuations must cover every active request");
