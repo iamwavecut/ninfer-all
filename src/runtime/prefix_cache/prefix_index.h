@@ -5,6 +5,7 @@
 #include "runtime/prefix_cache/retention.h"
 #include "runtime/prefix_cache/session_history.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
