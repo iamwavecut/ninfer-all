@@ -153,6 +153,21 @@ void test_hashes() {
             "a token change must change its block hash and every later chained hash");
     const std::vector<std::uint64_t> extras{0, 7, 0, 0};
     const auto d = block_lookup_hashes(tokens, extras);
+    for (unsigned end = 0; end <= tokens.size(); ++end) {
+        auto parent = kRootLookupHash;
+        auto remaining = std::span(tokens).first(end);
+        unsigned next = 0;
+        while (remaining.size() >= kBlockTokens) {
+            parent = block_lookup_hash(parent, remaining.first(kBlockTokens), extras[next++]);
+            remaining = remaining.subspan(kBlockTokens);
+        }
+        require(prefix_lookup_hash(tokens, d, end, 99) == block_lookup_hash(parent, remaining, 99),
+                "a prepared prefix key must match a scan through its partial block");
+    }
+    require_throws([&] { (void)prefix_lookup_hash(tokens, d, tokens.size() + 1, 0); },
+                   "a prefix cannot run past the prepared tokens");
+    require_throws([&] { (void)prefix_lookup_hash(tokens, {}, kBlockTokens, 0); },
+                   "a complete block must have a prepared key");
     require(d[0] == a[0] && d[1] != a[1], "the extra key must change the block hash");
     require_throws([&] { (void)block_lookup_hashes(tokens, std::vector<std::uint64_t>{1}); },
                    "short extras");

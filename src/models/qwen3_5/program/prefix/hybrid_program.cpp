@@ -1221,10 +1221,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
             if (quote.allow_prefix_reuse && !quote.prompt_logprobs && !quote.branches &&
                 !prompt.tap_hints.disposable && hybrid_->taps().max_new_taps) {
                 const auto key = [&](std::uint32_t at) {
-                    const auto full = at / kBlock;
-                    const auto hash = prompt.block_hashes[full - 1];
-                    return pc::block_lookup_hash(
-                        hash, std::span(prompt.token_ids).subspan(full * kBlock, at % kBlock), 0);
+                    return pc::prefix_lookup_hash(prompt.token_ids, prompt.block_hashes, at, 0);
                 };
                 const auto value = [&](std::uint32_t at, double votes)
                     -> pc::BranchHistory::Candidate {
