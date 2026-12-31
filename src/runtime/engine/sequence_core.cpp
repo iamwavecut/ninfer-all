@@ -1262,7 +1262,7 @@ struct SequenceCore<Instance>::Impl {
     // Loads the stored image of `tokens` and `media` computed as `identity` (state_identity) into
     // sequence `s`; false when the store no longer holds it.
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
-                        const std::vector<MediaMark>& media, const ContextImageIdentity& identity) {
+                        const std::vector<MediaMark>& media, const ContextImageIdentity& identity, std::string_view session_key = {}) {
         auto& executor   = *instance.executor;
         store.trim(lineages[s], instance.executor->take_image_floor(s));
         std::optional<std::uint64_t> copied;
@@ -1277,7 +1277,7 @@ struct SequenceCore<Instance>::Impl {
                     copied = executor.load_image(s, header, pages, page_bytes, first);
                 }
             },
-            identity);
+            identity, session_key);
         if (!bytes) { return false; }
         std::lock_guard lock(stats_mutex);
         stats.state_h2d_count += 1;
@@ -1479,6 +1479,7 @@ struct SequenceCore<Instance>::Impl {
         // checkpoint at the end of its last prompt when the prompt continues that, else from the
         // longest prefix the store keeps; what the sequence held goes to the store first.
         std::uint32_t reused = 0;
+        bool from_image = false;
         r.departs            = reuse_prefixes && r.reusable ? furthest_departure(r) : 0;
         if (reuse_prefixes && r.reusable) {
             // The sequence's state serves only a request that runs as it ran.
@@ -1510,7 +1511,7 @@ struct SequenceCore<Instance>::Impl {
                 retire(s);
                 bool restored = false;
                 try {
-                    restored = restore_stored(s, tokens, media, r.identity);
+                    restored = restore_stored(s, tokens, media, r.identity, r.session_key);
                 } catch (const RequestError&) {
                     forget(slot);
                 } // the prompt computes from its start
@@ -1518,6 +1519,7 @@ struct SequenceCore<Instance>::Impl {
                     forget(slot);
                     slot.fed   = std::move(tokens);
                     slot.media = std::move(media);
+                    from_image   = true;
                     reused       = from_store;
                     r.reuse_path = path;
                 }
@@ -1566,8 +1568,13 @@ struct SequenceCore<Instance>::Impl {
             instance.set_images(s, models::qwen3_5::PreparedPromptAccess::view(r.prompt));
         }
         slot.request    = request;
+        if (reuse_prefixes && r.reusable) {
+            store.admitted();
+            if (store.enabled() && reused && !from_image && !r.disposable && !r.branches) {
+                store.continued(lineages[s], reused, slot.session, r.session_key, slots.size());
+            }
+        }
         slot.session.reset();
-        if (reuse_prefixes && r.reusable) { store.admitted(); }
         slot.last_used = ++use_clock;
         slot.disposable = r.disposable;
         r.reused = r.prefilled = reused;
@@ -2142,7 +2149,7 @@ struct SequenceCore<Instance>::Impl {
                 auto tokens     = store.images()[image].tokens;
                 auto media      = store.images()[image].media;
                 const auto path = store.images()[image].path;
-                if (restore_stored(r.slot, tokens, media, r.identity)) {
+                if (restore_stored(r.slot, tokens, media, r.identity, r.session_key)) {
                     forget(slot);
                     slot.fed     = std::move(tokens);
                     slot.media   = std::move(media);

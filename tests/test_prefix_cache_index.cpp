@@ -1297,6 +1297,36 @@ void test_hits_expire() {
     }
 }
 
+void test_rolling_demand() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(0, 5), backend);
+    const auto tokens = make_tokens(256, 91);
+    const auto path = insert_sequence(index, backend, tokens);
+    const auto root = publish_tap(index, path[0]);
+    const auto exact = publish_tap(index, path[1]);
+    const auto deeper = publish_tap(index, path[2]);
+    for (int i = 0; i < 4; ++i) { index.note_hit(root); }
+    index.note_hit(exact);
+    for (int i = 0; i < 9; ++i) { index.note_hit(deeper); }
+    index.publish_session("one", 1, root, {});
+    require(index.rolling_heat(exact, "two").weight == 1,
+            "a different owner cannot inherit a named ancestor's demand");
+    const auto credit = index.rolling_heat(exact, "one");
+    require(credit.weight == 4, "only exact ancestors count and one request counts once");
+    const auto slot = index.acquire_device_slot();
+    const auto next = index.publish_snapshot(path[3], 256, {}, std::nullopt, *slot,
+                                             SnapshotKind::Endpoint, credit);
+    require(next.created && index.snapshot(next.snapshot).hits == 4 &&
+                index.snapshot(root).hits == 4 && index.snapshot(exact).hits == 1,
+            "a rolling extension keeps the strongest demand without touching the old path");
+    const auto other = insert_sequence(index, backend, make_tokens(128, 99));
+    const auto unrelated = publish_tap(index, other[1]);
+    require(!index.rolling_heat(unrelated, "one").weight, "a different token path inherits no demand");
+    index.release_path(other);
+    index.release_path(path);
+    index.check_invariants();
+}
+
 void test_named_sessions() {
     // Equal value and no hits. A named endpoint outlives a newer anonymous
     // one, until it moves to another branch or its last completion expires.
@@ -2386,6 +2416,7 @@ int main() {
         test_branch_history();
         test_divergence();
         test_hits_expire();
+        test_rolling_demand();
         test_named_sessions();
         test_lineage_hits();
         test_host_only_reattach();

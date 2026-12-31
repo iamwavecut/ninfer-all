@@ -1389,7 +1389,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--context-cache-policy") {
-            legacy_cache_flag        = "--context-cache-policy";
             const std::string policy = require_value("--context-cache-policy");
             if (policy != "default" && policy != "rolling") {
                 throw std::invalid_argument("--context-cache-policy must be default or rolling");

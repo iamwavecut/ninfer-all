@@ -242,6 +242,9 @@ public:
     // is never superseded again. Any other superseded snapshot is retained again until its new
     // lineage moves on.
     void note_hit(SnapshotRef snapshot);
+    // The strongest demand on the exact restored path. A single request
+    // can hit several ancestor frontiers, so their weights never add up.
+    [[nodiscard]] ReuseHeat rolling_heat(SnapshotRef snapshot, std::string_view key) const;
     // A lineage that resumed from `snapshot`, or captured it as a tap, has published a deeper
     // snapshot on the same path, so its next request resumes from that one: `snapshot` now serves
     // only requests that diverge before it. Superseded snapshots are evicted before every retained

@@ -134,6 +134,12 @@ count once. A restore of a descendant refreshes its branch in each ancestor. Onl
 state gains a new child. A lookup or a duplicate save gives no hit. A new tail can be skipped if it would
 displace a reused prefix. A requested restore or explicit session save can still make room.
 
+With `--context-cache-policy rolling`, a longer image can inherit demand from
+the state that the request resumed. The store can replace an image with equal or
+lower demand if it has no other active branches. A rewind past the restored
+position discards the inherited demand. A session key cannot transfer demand
+from a checkpoint held only by another named session.
+
 The store ages this history as it handles new images and restores. One window is the number of
 images of that size the host budget holds, with a minimum of eight. Each half window halves the weight of
 earlier restores. A branch has weight only in its first window after use. Skipped
