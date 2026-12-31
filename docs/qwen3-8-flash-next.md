@@ -20,6 +20,9 @@ without requantization:
   (47.0 GB) and UD-IQ3_XXS (54.8 GB) were converted and run. Of its other sizes, UD-IQ1_M was not
   converted; UD-Q4_K_XL and the larger ones, some with Q5_1 tensors, were not run.
 
+[Agnes-3.1-Pro](https://iamwavecut.github.io/ninfer-all/docs/qwen4-conversion.html#agnes-31-pro) is the same architecture in 56 blocks.
+It converts from its checkpoint and runs with the options on this page.
+
 Each GSQ-RCO release is two GGUF shards: the model, and the 28.8 GB n-gram table of the model's
 per-layer embedding (PLE), byte for byte the same in every release, the Coder build's included. The
 table shard of Unsloth's UD-IQ2_XS release holds the same rows (the same SHA-256 of the rows). A NInfer

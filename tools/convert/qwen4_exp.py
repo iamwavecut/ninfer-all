@@ -10,7 +10,8 @@ architecture at hidden 2048: 40 blocks, 16 query heads, 32 Gated DeltaNet value 
 (`Qwen4Moe*` architectures, model types `qwen4_moe` and `qwen4_moe_text`, the Flash-Next
 mathematics); the converter takes those beside Flash-Next's names, and `AgnesMoe*` (Agnes-3.1-Flash,
 the same architecture in 48 blocks, its mixers named `agnes_delta_attention` and
-`agnes_global_attention`). Its PLE is optional (an empty
+`agnes_global_attention`) and `AgnesPro*` (Agnes-3.1-Pro, Flash-Next in 56 blocks with the same two
+names, whose own rotation is YaRN at factor 4 over 262,144 positions). Its PLE is optional (an empty
 or absent `ple_layer_ids` leaves out the PLE and n-gram fields and the `ngram` component). The
 converter normalises the checkpoint's config into the text and MTP components' configs, which
 src/models/qwen4_exp/config.cpp parses strictly.
@@ -39,15 +40,17 @@ mixers' projections, the MoE router's logits and the shared expert's projections
 
 from __future__ import annotations
 
-from .config_fields import _f32, _fixed, _positive, _rope_source
+from .config_fields import _f32, _fixed, _positive, _rope_source, _yarn_window
 
 _EXP_ARCHITECTURES = ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM",
                       "Qwen4MoeForConditionalGeneration", "Qwen4MoeForCausalLM",
-                      "AgnesMoeForConditionalGeneration", "AgnesMoeForCausalLM")
-# The MoE text config's model types: Flash-Next's, the qwen4_moe alias and Agnes's.
-_EXP_MODEL_TYPES = ("qwen4_exp_text", "qwen4_moe_text", "qwen4_moe", "agnes_moe_text")
+                      "AgnesMoeForConditionalGeneration", "AgnesMoeForCausalLM",
+                      "AgnesProForConditionalGeneration", "AgnesProForCausalLM")
+# The MoE text config's model types: Flash-Next's, the qwen4_moe alias and Agnes's two.
+_EXP_MODEL_TYPES = ("qwen4_exp_text", "qwen4_moe_text", "qwen4_moe", "agnes_moe_text",
+                    "agnes_pro_text")
 # Other names of the two mixers: transformers saves the sparse-attention blocks as
-# "indexed_attention", and Agnes-3.1-Flash renames both.
+# "indexed_attention", and the Agnes-3.1 models rename both.
 _MIXER_NAMES = {"indexed_attention": "full_attention",
                 "agnes_global_attention": "full_attention",
                 "agnes_delta_attention": "linear_attention"}
@@ -222,7 +225,7 @@ def text_config(source: dict) -> dict:
         raise ValueError("text.layer_types must describe every block")
     result["layer_types"] = list(layers)
 
-    rope = _rope_source(raw, "text")
+    rope = _rope_source(raw, "text", yarn=True)
     _fixed(rope, "mrope_interleaved", True, "text.rope_parameters")
     factor = _f32(rope.get("partial_rotary_factor", raw.get("partial_rotary_factor")),
                   "partial_rotary_factor")
@@ -245,6 +248,10 @@ def text_config(source: dict) -> dict:
         "partial_rotary_factor": factor,
         "mrope_section": list(sections),
     }
+    result["max_position_embeddings"], yarn = _yarn_window(
+        rope, result["max_position_embeddings"], "text.rope_parameters")
+    if yarn is not None:
+        result["rope_parameters"]["yarn_factor"] = yarn
 
     # ple_layer_ids is one-indexed in the checkpoint ([2] is the second block); the artifact
     # stores zero-based block indices. An MoE without PLE names none (transformers still saves
@@ -705,7 +712,7 @@ def build_model(base, *, components=("text", "ngram"), companions=None, resource
         records["ngram"] = {"config": ngram_config(base.config)}
     if "vision" in selected:
         if is_dense(base.config) and "mrope_section" not in _rope_source(
-                base.config.get("text_config", base.config), "text"):
+                base.config.get("text_config", base.config), "text", yarn=True):
             raise ValueError("a Vision tower needs the checkpoint's mrope_section: the text "
                              "config rotates image positions on three axes")
         records["vision"] = {"config": vision_config(base.config, config), "target": "text"}
