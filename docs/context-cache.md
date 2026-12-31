@@ -10,18 +10,6 @@ Qwen3.5 and its variants use the [hybrid cache](https://iamwavecut.github.io/nin
 It can reuse matching prompt blocks and recurrent snapshots. Use `--host-cache-mib` to set the host budget.
 A value of zero keeps that cache on the GPU.
 
-The budget is a ceiling. On native Linux every cache pins a reserve at startup and more memory in
-the background as its entries fill what it holds, so a light load leaves the rest of the budget to
-other processes. The cache evicts only at the budget. It stops growing where more would leave the
-host less than 1 GiB of available memory, and works within what it holds until the next start.
-`ninfer:context_occupancy{pool="host_pinned_bytes"}` shows the memory a cache holds.
-
-The growing part is host memory that the NVIDIA driver allocates, because the driver can add it
-without holding up the GPU's work. The kernel does not count it in a container's memory use.
-Drivers 550, 580 and 610 have it, driver 535 does not. Without it the caches pin the whole budget at
-startup. On Windows and WSL2 the Qwen3.5 family does so too
-([Windows](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html#build)).
-
 The host limits (`--host-state-slots`, `--host-kv-mib`) and history limits
 (`--max-private-continuations`, `--max-shared-prefixes`) keep the selected cache.
 The hybrid cache is the default for pipeline stages and tensor parallelism too. It shares the
@@ -35,6 +23,26 @@ With several devices, `--kv-capacity auto` can use more VRAM than a single conte
 Set `--kv-capacity` to a token count to limit the pool.
 For other model families, see [whole-sequence reuse](#context-cache-of-the-other-families).
 Check [cache flags](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#prefix-caching) before combining policies.
+
+### Host memory
+
+The budget is a ceiling. On native Linux every cache pins a reserve at startup and more memory in
+the background as its entries fill what it holds, so a light load leaves the rest of the budget to
+other processes. The cache evicts only at the budget. It stops growing where more would leave the
+host less than 1 GiB of available memory, and works within what it holds until the next start.
+`ninfer:context_occupancy{pool="host_pinned_bytes"}` shows the memory a cache holds.
+
+The growing part is host memory that the NVIDIA driver allocates, because the driver can add it
+without holding up the GPU's work. The kernel does not count it in a container's memory use.
+Drivers 550, 580 and 610 have it, driver 535 does not. Without it the caches pin the whole budget at
+startup. On Windows and WSL2 the Qwen3.5 family does so too
+([Windows](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html#build)).
+
+On an RTX 4090 with an EPYC 7742 and the default 8 GiB budget, Qwen3.8-27B was ready in 4.8 s
+instead of 8.6 to 8.9 s and used 6.5 GiB of host memory instead of 9.1 GiB after six conversations.
+Qwen4-35B-A3B with experts in host memory used 35.8 GiB instead of 43.3 GiB while idle, and 38.0 GiB
+after a chat with images. Times over the five loads measured, with the cache growing beside
+requests, stayed within 1% of the build before (2026-12-31).
 
 ## Disk tier
 

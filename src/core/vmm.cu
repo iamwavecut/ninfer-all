@@ -2,6 +2,7 @@
 
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/gpu_socket.h"
 #include "core/mapped_host_copy.h"
 
 #include <algorithm>
@@ -300,10 +301,12 @@ std::unique_ptr<HostBlock> HostBlock::create_at(const CUmemLocation& location, s
         block->base_ = 0;
         return nullptr;
     }
+    NodeTurns nodes;
     while (block->mapped_ != block->bytes_) {
         const std::size_t size = std::min(piece_bytes, block->bytes_ - block->mapped_);
         const CUdeviceptr at   = block->base_ + block->mapped_;
         let_device_changes_pass();
+        nodes.next();
         CUmemGenericAllocationHandle piece{};
         if (cuMemCreate(&piece, size, &prop, 0) != CUDA_SUCCESS) { return nullptr; }
         block->pieces_.push_back(piece);

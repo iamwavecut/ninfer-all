@@ -50,8 +50,9 @@ void ensure_driver_initialized();
 // at one address, as they do registered pages. The driver makes it without the lock that launches
 // and copies take: 2 GiB kept the launches beside them waiting for 0.02 ms at most, where a first
 // touch and cudaHostRegister kept them for up to 28 ms (RTX 4090, EPYC 7742, driver 610). Changes
-// of the devices' maps do wait for it, so a block comes in 8 MiB pieces that let them pass. The
-// kernel does not charge it to the process's control group.
+// of the devices' maps do wait for it, so a block comes in 8 MiB pieces that let them pass, from
+// each NUMA node of the thread's CPUs in turn (NodeTurns). The kernel does not charge it to the
+// process's control group.
 class HostBlock {
 public:
     // Whether the driver makes such memory: tried once a device's context is active, false before
