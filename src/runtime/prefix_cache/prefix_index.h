@@ -99,6 +99,8 @@ struct PrefixIndexConfig {
     bool endpoint_anchors = true;
     // With separate capacities the remaining slabs are for KV blocks and tails only.
     std::optional<std::uint32_t> host_image_limit;
+    std::optional<std::uint32_t> private_limit;
+    std::optional<std::uint32_t> shared_limit;
 
     [[nodiscard]] std::uint32_t kv_limit() const {
         return host_slabs - host_image_limit.value_or(0) * image_slabs;
@@ -273,6 +275,11 @@ public:
     ReuseHeat supersede(SnapshotRef snapshot, Supersession cause,
                         std::string_view advancing = {}, std::uint64_t order = 0);
     void admitted() noexcept { sessions_.admitted(); }
+    // A private history owns its entire chain. Count the tip of each live
+    // request (an empty ref for a cold admission) in place of its last saved
+    // point. Shared boundaries have their own budget. False means that a
+    // reader or pending write still holds a necessary victim.
+    [[nodiscard]] bool trim_owners(std::span<const SnapshotRef> active);
     void publish_session(std::string_view key, std::uint64_t order, SnapshotRef endpoint,
                          std::span<const SnapshotRef> taps,
                          std::span<const NodeRef> path = {}, std::span<const TokenId> ledger = {},
@@ -626,6 +633,17 @@ private:
 
     std::uint32_t node_count_      = 0;
     std::uint32_t snapshot_count_  = 0;
+    // Only explicit owner limits need the compact set of occupied entries.
+    // The host tier may have space for many more images than the limit.
+    struct Owner {
+        std::uint32_t position = 0;
+        std::uint32_t children = 0;
+    };
+    void add_owner(std::uint32_t index);
+    void drop_owner(std::uint32_t index);
+    std::vector<Owner> owners_;
+    std::vector<std::uint32_t> occupied_;
+    std::uint32_t boundaries_ = 0;
     std::uint32_t device_resident_ = 0;
     std::uint32_t free_slots_      = 0;
     std::uint64_t tick_            = 0;

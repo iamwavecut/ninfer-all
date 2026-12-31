@@ -391,6 +391,17 @@ int main() {
         failures += check(!ninfer::models::stop_hold_slots(tight, 2),
                           "a stop hold did not yield to the requested KV capacity");
     }
+    {
+        EngineOptions options;
+        options.max_concurrency = 2;
+        options.context_cache.mode = ninfer::ContextCacheMode::Hybrid;
+        options.context_cache.max_private_continuations = 7;
+        options.context_cache.max_shared_prefixes = 0;
+        const auto cache = normalize_engine_options(options).context_cache;
+        failures += check(cache.hybrid.private_limit == 7 && cache.hybrid.shared_limit == 0 &&
+                              cache.max_private_continuations == 2 && cache.max_shared_prefixes == 0,
+                          "tree history limits must not allocate extra address spaces");
+    }
     // Reject conflicting capacities and out-of-range tuning.
     for (int variant = 0; variant < 4; ++variant) {
         EngineOptions options;
@@ -399,7 +410,7 @@ int main() {
             options.context_cache.device_state_slots = 2;
             options.context_cache.hybrid.device_snapshot_slots = 2;
         }
-        if (variant == 1) { options.context_cache.max_private_continuations = 4; }
+        if (variant == 1) { options.context_cache.max_private_continuations = 0; }
         if (variant == 2) { options.context_cache.hybrid.device_snapshot_slots = 65; }
         if (variant == 3) { options.context_cache.hybrid.tap_min_gap_tokens = 16; }
         bool rejected = false;

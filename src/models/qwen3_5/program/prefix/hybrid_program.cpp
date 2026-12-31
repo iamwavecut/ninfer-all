@@ -144,6 +144,8 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
     config.value_aware_demote    = context_cache.value_aware_demote;
     config.release_diverged_checkpoints = context_cache.release_diverged_checkpoints;
     config.endpoint_anchors = context_cache.endpoint_anchors;
+    config.private_limit = options.private_limit;
+    config.shared_limit = options.shared_limit;
     config.cost.chunk_tokens     = prefill_chunk;
     const pc::TapPlannerConfig taps{
         .max_new_taps   = !device_slots && (!slabs || config.host_image_limit == 0U)
@@ -174,6 +176,11 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
     hybrid_ = std::make_unique<HybridPrefixCache>(
         device, config, taps, *text_kv_pages, backend_kv_pages.get(), *state_store, *state_images,
         host, std::move(layers), phase ? &*phase : nullptr);
+    hybrid_sessions_.resize(config.private_limit.value_or(max_concurrency));
+    hybrid_sources_.resize(hybrid_sessions_.size());
+    for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+        hybrid_lane_slots_[lane] = lane;
+    }
     if (disk_kv_write || branch_handoff_) { set_branch_handoff(std::move(branch_handoff_)); }
     if (phase) { phase->complete(host_bytes, host_bytes); }
 }
@@ -188,7 +195,7 @@ void ProgramImpl::set_branch_handoff(BranchHandoff observer) {
     hybrid_->on_remove = [this](pc::SnapshotRef ref) noexcept {
         if (disk_kv_write) { spill_branch(ref); }
         if (!branch_handoff_) { return; }
-        for (std::uint32_t slot = 0; slot < max_concurrency; ++slot) {
+        for (std::uint32_t slot = 0; slot < hybrid_sessions_.size(); ++slot) {
             if (hybrid_sessions_[slot].endpoint() == ref) {
                 try { branch_handoff_(slot, {}); } catch (...) {}
             }
@@ -296,6 +303,38 @@ std::uint32_t ProgramImpl::hybrid_backend_frontier(std::uint32_t frontier) const
 
 // ---- admission ---------------------------------------------------------------------------------
 
+// Count live lanes even when a cold request has no checkpoint yet. A
+// continued lane extends its deepest surviving point instead of paying
+// for the same history twice. No allocations on the release path.
+bool ProgramImpl::hybrid_trim_owners() {
+    auto& index = hybrid_->index();
+    if (!index.config().private_limit && !index.config().shared_limit) { return true; }
+    std::array<pc::SnapshotRef, kMaximumConcurrency> tips;
+    std::size_t count = 0;
+    for (const auto& lane : hybrid_lanes_) {
+        if (!lane.active) { continue; }
+        auto& tip = tips[count++];
+        std::uint32_t deepest = 0;
+        const auto consider = [&](pc::SnapshotRef ref) {
+            if (!index.valid(ref)) { return; }
+            const auto view = index.snapshot(ref);
+            if (view.frontier > deepest) {
+                tip = ref;
+                deepest = view.frontier;
+            }
+        };
+        consider(lane.resume_snapshot);
+        consider(lane.matched_tap);
+        for (auto it = lane.published.rbegin(); it != lane.published.rend(); ++it) {
+            if (index.valid(*it)) {
+                consider(*it);
+                break;
+            }
+        }
+    }
+    return index.trim_owners(std::span(tips).first(count));
+}
+
 HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
                                                const RequestBasePlan& base,
                                                runtime::LaneId destination, bool may_wait) {
@@ -306,6 +345,8 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
         throw std::out_of_range("hybrid admission lane is out of range");
     }
     hybrid_->poll();
+    // A transfer can temporarily pin the only victim. Retry after completion.
+    while (!hybrid_trim_owners() && hybrid_->await_snapshot_write()) {}
     const RequestBasePlanImpl& plan = *base.impl_;
     const auto n                    = static_cast<std::uint32_t>(prompt.token_ids.size());
     if (n == 0 || n != plan.summary.prompt_tokens) {
@@ -619,7 +660,9 @@ std::uint32_t ProgramImpl::hybrid_prefetch_room() const noexcept {
 bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::uint32_t reuse,
                                        std::uint32_t destination) {
     if (hybrid_coalesce_wait_seconds_ <= 0.0 || prompt.token_ids.size() < 2 ||
-        !hybrid_->taps().max_new_taps) { return false; }
+        !hybrid_->taps().max_new_taps || hybrid_->index().config().shared_limit == 0U) {
+        return false;
+    }
     const auto n = static_cast<std::uint32_t>(prompt.token_ids.size());
 
     struct Wait {
@@ -1280,6 +1323,9 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                                  reuse != 0 ? std::span<const std::uint32_t>(existing)
                                             : std::span<const std::uint32_t>(),
                                  exclusions, planner);
+            if (index.config().shared_limit == 0U) {
+                std::erase_if(taps, [](const pc::PlannedTap& tap) { return tap.boundary; });
+            }
             if (prompt.tap_hints.disposable) {
                 // No request continues a disposable one: past the last boundary its client named,
                 // the prompt is its own (a decision read's question), so no snapshot there serves
@@ -1382,23 +1428,52 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
 
         // The lane takes over the staged path pins; nothing below throws.
         HybridLaneState& lane_state = hybrid_lanes_[lane];
-        if (branch_handoff_) {
-            // The chosen snapshot already accounts for media, adapters and request
-            // identity. Check the sampled token too: it lies beyond the executed path.
-            std::array<std::uint32_t, kMaximumConcurrency> sources;
+        // A public slot identifies a session, not a physical state. With
+        // an explicit history limit, follow the resumed conversation or
+        // pick an unused slot before replacing a cold session.
+        auto& destination = hybrid_lane_slots_[lane];
+        const bool independent = index.config().private_limit.has_value();
+        if (independent || branch_handoff_) {
             std::size_t count = 0;
-            if (cached) {
-                for (std::uint32_t slot = 0; slot < max_concurrency; ++slot) {
-                    const auto& session = hybrid_sessions_[slot];
-                    if (session.endpoint() != quote.snapshot) { continue; }
-                    if (session.sampled() && (reuse >= sequence.ledger.size() ||
-                        sequence.ledger[reuse] != *session.sampled())) { continue; }
-                    sources[count++] = slot;
+            auto free = pc::kNoId;
+            auto cold = pc::kNoId;
+            double lowest = 0;
+            for (std::uint32_t slot = 0; slot < hybrid_sessions_.size(); ++slot) {
+                const auto& session = hybrid_sessions_[slot];
+                const auto ref = session.endpoint();
+                if (cached && ref == quote.snapshot &&
+                    (!session.sampled() || (reuse < sequence.ledger.size() &&
+                                            sequence.ledger[reuse] == *session.sampled()))) {
+                    hybrid_sources_[count++] = slot;
+                }
+                if (!independent || free != pc::kNoId || count) { continue; }
+                bool busy = false;
+                for (std::uint32_t peer = 0; peer < max_concurrency; ++peer) {
+                    if (hybrid_lanes_[peer].active && hybrid_lane_slots_[peer] == slot) {
+                        busy = true;
+                        break;
+                    }
+                }
+                if (busy) { continue; }
+                if (!index.valid(ref)) {
+                    free = slot;
+                } else {
+                    const double score = index.retained_priority(std::span(&ref, 1));
+                    if (cold == pc::kNoId || score < lowest) {
+                        cold = slot;
+                        lowest = score;
+                    }
                 }
             }
-            try { branch_handoff_(lane, std::span(sources).first(count)); } catch (...) {}
+            if (independent) {
+                destination = count ? hybrid_sources_[0] : free != pc::kNoId ? free : cold;
+            }
+            if (branch_handoff_) {
+                try { branch_handoff_(destination, std::span(hybrid_sources_).first(count)); }
+                catch (...) {}
+            }
         }
-        hybrid_sessions_[lane]      = {};
+        hybrid_sessions_[destination] = {};
         lane_state                  = HybridLaneState{};
         lane_state.session_key = std::move(session_key);
         lane_state.session_prompt_tokens = n;
@@ -1445,6 +1520,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                 if (!index.valid(quote.snapshot)) { lane_state.resume_snapshot = {}; }
             }
         }
+        hybrid_trim_owners();
         invalidate_lane(lane);
         advance_resource_revision();
         return StartResult{
@@ -1637,6 +1713,7 @@ pc::SnapshotRef ProgramImpl::hybrid_publish_pending(SequenceState& sequence, boo
                                                      compute_streams, device.transfer_stream);
         }
     }
+    if (!finishing) { hybrid_trim_owners(); }
     return endpoint;
 }
 
@@ -2046,6 +2123,8 @@ void ProgramImpl::hybrid_release_lane(std::uint32_t lane, AbortResult* aborted) 
                                                  compute_streams, device.transfer_stream);
             } catch (...) {}
             index.release_path(state.path);
+            state.active = false;
+            hybrid_trim_owners();
             // Host write-through can evict a tap. Check after it settles the
             // victims and before the lane forgets which snapshots it created.
             if (aborted) {
@@ -2213,11 +2292,11 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
     }
     if (retained.valid()) {
         try {
-            hybrid_sessions_[lane].capture(hybrid_->index(), retained, lane_state.published,
+            hybrid_sessions_[hybrid_lane_slots_[lane]].capture(hybrid_->index(), retained, lane_state.published,
                                            visible);
         } catch (...) {
             // A missing observation must not fail the release of a completed request.
-            hybrid_sessions_[lane] = {};
+            hybrid_sessions_[hybrid_lane_slots_[lane]] = {};
         }
     }
     hybrid_release_lane(lane, aborted);
@@ -2231,7 +2310,7 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
 }
 
 SlotState ProgramImpl::hybrid_slot_state(std::uint32_t lane) const {
-    if (!hybrid_ || lane >= max_concurrency) { return {}; }
+    if (!hybrid_ || lane >= hybrid_sessions_.size()) { return {}; }
     return hybrid_sessions_[lane].state(hybrid_->index());
 }
 

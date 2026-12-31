@@ -514,10 +514,12 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         }
     }
     if (cache.enabled && cache.mode == ContextCacheMode::Hybrid) {
-        if (cache.max_private_continuations || cache.max_shared_prefixes) {
+        if (cache.max_private_continuations && *cache.max_private_continuations < concurrency) {
             throw std::invalid_argument(
-                "the hybrid prefix cache does not accept private/shared catalog limits");
+                "context cache max_private_continuations must cover every active request");
         }
+        cache.hybrid.private_limit = cache.max_private_continuations;
+        cache.hybrid.shared_limit  = cache.max_shared_prefixes;
         if (cache.device_state_slots) {
             if (cache.hybrid.device_snapshot_slots) {
                 throw std::invalid_argument("set the device checkpoint capacity only once");

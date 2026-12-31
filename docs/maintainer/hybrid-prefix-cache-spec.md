@@ -32,15 +32,20 @@ author's on an RTX 5090.
 Coexistence rules:
 
 - The mode is fixed at Engine construction. `ninfer-serve` selects Hybrid unless
-  `--use-original-prefix-caching` is given or an option only the catalog serves selects the
-  catalog (`--max-private-continuations` or `--max-shared-prefixes`).
+  `--use-original-prefix-caching` is given. Explicit device, host and owner limits keep the tree.
+  With a private limit the index counts each live request and each private leaf outside the
+  active paths. A leaf owns its chain up to the nearest shared ancestor. Releasing it removes
+  only the private checkpoints that no other branch or reader needs. A retained intermediate
+  endpoint can still serve a retry. Shared boundaries have their own limit. The index first
+  removes superseded checkpoints, then ranks candidates by the selected eviction policy.
+  A pending write can delay removal until its pin is released. File import protects the requested
+  endpoint during eviction. Without explicit owner limits the index allocates no owner table.
   Explicit saves serialize the retained path and its surviving taps.
   Import pins the existing path. With room for both blocks and states it backs Device-only ancestors and
   attaches missing Host slabs. With either capacity zero it restores missing KV pages to the device.
   With only host states, it can keep older images in host memory and their tails on the device.
   With no host states, all restored images must fit on the device.
-  It restores hit counts and branch and periodic markers for new checkpoints. An explicit `--use-alt-prefix-caching`
-  rejects catalog options. The catalog rejects Hybrid-only options. `--host-cache-mib` applies to both modes (in Hybrid mode
+  It restores hit counts and branch and periodic markers for new checkpoints. The catalog rejects Hybrid-only options. `--host-cache-mib` applies to both modes (in Hybrid mode
   it sizes the Host slab pool). Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2,
   Mistral 5 Nano, Muse Glimmer and Qwen3.8-Flash-Next run context caches of their own, and their Engine reports Images mode.
 - A direct graft reserves a state image and a prefix slot outside the snapshot budget.

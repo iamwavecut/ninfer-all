@@ -904,8 +904,12 @@ std::string format_server_start_json(
                                                           : cache.host_kv_capacity_bytes},
              {"host_cache_sharing", cache.host_cache_sharing.value_or(false)},
              {"stable_prefill", cache.stable_prefill},
-             {"max_private_continuations", cache.max_private_continuations.value()},
-             {"max_shared_prefixes", cache.max_shared_prefixes.value()},
+             {"max_private_continuations", cache.mode == ContextCacheMode::Hybrid
+                  ? Json(cache.hybrid.private_limit.value_or(options.max_concurrency))
+                  : Json(cache.max_private_continuations.value())},
+             {"max_shared_prefixes", cache.mode == ContextCacheMode::Hybrid
+                  ? (cache.hybrid.shared_limit ? Json(*cache.hybrid.shared_limit) : Json(nullptr))
+                  : Json(cache.max_shared_prefixes.value())},
              {"max_long_anchors_per_continuation", cache.max_long_anchors_per_continuation
                   ? Json(*cache.max_long_anchors_per_continuation) : Json(nullptr)},
              {"max_cache_markers_per_request", cache.max_cache_markers_per_request.value()},

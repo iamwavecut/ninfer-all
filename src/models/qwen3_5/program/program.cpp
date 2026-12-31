@@ -777,6 +777,10 @@ SessionSnapshot Program::resident_branch(std::uint32_t lane, std::string_view bi
     return impl_->resident_branch(lane, binding);
 }
 
+std::uint32_t Program::hybrid_lane_slot(std::uint32_t lane) const noexcept {
+    return impl_->hybrid_lane_slots_[lane];
+}
+
 SlotState Program::hybrid_slot_state(std::uint32_t lane) const {
     return impl_->hybrid_slot_state(lane);
 }

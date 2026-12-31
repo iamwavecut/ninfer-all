@@ -268,6 +268,19 @@ int main() {
             server.at("engine").at("context_cache").at("hybrid").is_null(),
         "resolved context-cache configuration missing");
     {
+        auto tree = engine_options;
+        tree.context_cache.mode = ninfer::ContextCacheMode::Hybrid;
+        tree.context_cache.hybrid.private_limit = 7;
+        tree.context_cache.hybrid.shared_limit = 0;
+        const auto record = Json::parse(format_server_start_json(
+            "serve-test", 1000, options, tree, sampling_defaults, "deployment-alias", load,
+            memory, environment, std::uint64_t{123456}));
+        const auto& cache = record.at("engine").at("context_cache");
+        failures += check(cache.at("max_private_continuations") == 7 &&
+                              cache.at("max_shared_prefixes") == 0,
+                          "tree owner limits must be independent of lane and graft counts");
+    }
+    {
         auto image_options = engine_options;
         image_options.context_cache.mode = ninfer::ContextCacheMode::Images;
         image_options.context_cache.max_long_anchors_per_continuation.reset();

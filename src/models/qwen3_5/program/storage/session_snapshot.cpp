@@ -427,7 +427,7 @@ namespace pc = runtime::prefix_cache;
 constexpr char kBranchMagic[] = "NINFBRS1";
 
 void ProgramImpl::require_branch_files(std::uint32_t lane) const {
-    if (!hybrid_ || lane >= max_concurrency) {
+    if (!hybrid_ || lane >= hybrid_sessions_.size()) {
         throw std::invalid_argument("branch files require a valid slot");
     }
     if (is_masked_draft_backend(speculative_backend)) {
@@ -553,6 +553,39 @@ SessionSnapshot ProgramImpl::resident_branch(std::uint32_t lane, std::string_vie
 // Slot files and disk branches have the same layout. A device-only cache stages
 // one page or state at a time, never a second copy of the full path.
 pc::Session ProgramImpl::import_branch(
+    const pc::BranchRecord& record,
+    const std::function<void(std::byte*, std::size_t)>& load) {
+    auto& index = hybrid_->index();
+    if (!index.config().private_limit && !index.config().shared_limit) {
+        return load_branch(record, load);
+    }
+    pc::Session session;
+    try {
+        session = load_branch(record, load);
+    } catch (...) {
+        hybrid_trim_owners();
+        throw;
+    }
+    // Both slot and disk imports use this path. Protect the requested
+    // endpoint while trimming optional history to the receiving limits.
+    const auto endpoint = session.endpoint();
+    index.pin_snapshot(endpoint);
+    bool fits;
+    try {
+        fits = hybrid_trim_owners();
+    } catch (...) {
+        index.unpin_snapshot(endpoint);
+        throw;
+    }
+    index.unpin_snapshot(endpoint);
+    if (!fits) {
+        hybrid_trim_owners();
+        throw RequestError(RequestErrorKind::Overloaded, "session exceeds cache owner limits");
+    }
+    return session;
+}
+
+pc::Session ProgramImpl::load_branch(
     const pc::BranchRecord& record,
     const std::function<void(std::byte*, std::size_t)>& load) {
     auto& cache = *hybrid_;

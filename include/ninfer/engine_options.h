@@ -311,6 +311,10 @@ private:
 };
 
 struct HybridPrefixCacheOptions {
+    // Normalized limits from ContextCacheOptions. Physical address spaces
+    // cover live lanes and direct grafts only, independent of tree history.
+    std::optional<std::uint32_t> private_limit;
+    std::optional<std::uint32_t> shared_limit;
     // Per-session files require an endpoint even for a short reply.
     bool session_files = false;
     // Device StateImage slots holding inactive snapshots (and tap/endpoint staging). Total Device

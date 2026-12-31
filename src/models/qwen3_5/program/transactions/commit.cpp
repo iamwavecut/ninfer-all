@@ -1129,7 +1129,7 @@ ProgramImpl::fail_all_cleanup(ProgramCleanup cleanup) noexcept {
                 for (auto ref : hybrid_->index().live_snapshots()) { spill_branch(ref); }
             } catch (...) {}
         }
-        hybrid_sessions_.fill({});
+        for (auto& session : hybrid_sessions_) { session = {}; }
         hybrid_disk_paused_ = true;
         hybrid_->clear();
         hybrid_disk_paused_ = false;

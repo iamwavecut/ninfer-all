@@ -1313,6 +1313,7 @@ public:
     [[nodiscard]] std::uint32_t hybrid_prefetch_room() const noexcept;
     void set_branch_handoff(BranchHandoff observer);
     [[nodiscard]] SessionSnapshot resident_branch(std::uint32_t lane, std::string_view binding);
+    [[nodiscard]] std::uint32_t hybrid_lane_slot(std::uint32_t lane) const noexcept;
     [[nodiscard]] SlotState hybrid_slot_state(std::uint32_t lane) const;
     [[nodiscard]] SessionSnapshot save_branch(std::uint32_t lane, std::string_view binding);
     [[nodiscard]] SlotState restore_branch(std::uint32_t lane, std::span<const std::uint8_t> bytes,
