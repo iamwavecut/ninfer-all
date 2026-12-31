@@ -12,6 +12,7 @@
 // step where the FP32 arithmetic lands on the other side of a rounding boundary. Values that only
 // move (merge, the newline rows, place_rows) must match bit for bit.
 
+#include "largest_error.h"
 #include "models/hy4_flash/kernels.h"
 #include "models/hy4_flash/vision_kernels.h"
 
@@ -165,8 +166,9 @@ void embed(int grid_w, int grid_h, const std::vector<float>& table, const Device
             const double low =
                 at(r.second, c.first, i) * (1 - c.weight) + at(r.second, c.second, i) * c.weight;
             const std::size_t k = std::size_t(p) * kHidden + i;
-            worst = std::max(worst, std::fabs(got[k] - (top * (1 - r.weight) + low * r.weight +
-                                                        double(x[k]) + bias[std::size_t(i)])));
+            ninfer::test::keep_largest(worst,
+                                       std::fabs(got[k] - (top * (1 - r.weight) + low * r.weight +
+                                                           double(x[k]) + bias[std::size_t(i)])));
         }
     }
     // A sampling point is below 128, an FP32 unit there 2^-17, each weight a few of them off; the
@@ -240,7 +242,7 @@ void biases(int rows, int width, std::mt19937& rng) {
         e.add(got_exact[k], 0.5 * v * std::erfc(-v / std::sqrt(2.0)), slack * 2);
         const double bound =
             std::ldexp(std::fabs(double(x[k])) + std::fabs(b) + std::fabs(h0[k]), -23);
-        worst = std::max(worst, std::fabs(got_h[k] - (v + h0[k])) / bound);
+        ninfer::test::keep_largest(worst, std::fabs(got_h[k] - (v + h0[k])) / bound);
     }
     const std::string size = std::to_string(rows) + " x " + std::to_string(width) + ": ";
     report(s.good(), "add_bias " + size + s.str());

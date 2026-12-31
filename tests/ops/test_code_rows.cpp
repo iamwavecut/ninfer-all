@@ -7,6 +7,7 @@
 #include "ops/common/device_route.h"
 #include "core/arena.h"
 #include "core/weight_view.h"
+#include "largest_error.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_policy.h"
 #include "ops/linear/gguf/ggml_bridge.h"
@@ -286,8 +287,8 @@ int rotation_case(std::mt19937& rng, int k, int blocks, bool by_lanes) {
                 std::size_t(t) * std::size_t(k) * 2 + split_byte(i, k, by_lanes);
             const int q = 128 * planes[low + 4] + planes[low];
             largest     = std::max(largest, std::abs(q));
-            worst = std::max(worst,
-                             std::fabs(q - want[std::size_t(i)] / double(scales[std::size_t(t)])));
+            ninfer::test::keep_largest(
+                worst, std::fabs(q - want[std::size_t(i)] / double(scales[std::size_t(t)])));
         }
     }
     failures += expect(name, rotated, 4e-7);

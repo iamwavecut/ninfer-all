@@ -6,6 +6,7 @@
 #include "core/qtype.h"
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "largest_error.h"
 #include "ninfer/ops/linear.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
@@ -247,7 +248,7 @@ int run_matrix_vs_vector(int k, std::mt19937& rng, int n = 256) {
                 const double d = a - b;
                 num += d * d;
                 den += b * b;
-                worst = std::max(worst, std::abs(d));
+                ninfer::test::keep_largest(worst, std::abs(d));
             }
         }
         const double rms = std::sqrt(num / std::max(den, 1e-30));
@@ -311,7 +312,7 @@ int run_fp32_reference(int k, std::mt19937& rng, int n = 256) {
                 const double d       = got_val - ref;
                 num += d * d;
                 den += ref * ref;
-                worst = std::max(worst, std::abs(d));
+                ninfer::test::keep_largest(worst, std::abs(d));
             }
         }
         const double rms = std::sqrt(num / std::max(den, 1e-30));

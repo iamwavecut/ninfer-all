@@ -1,6 +1,7 @@
 // Real-artifact scenarios for the hybrid prefix cache (docs/maintainer/hybrid-prefix-cache-spec.md
 // §13.3). Requires NINFER_TEST_ARTIFACT; NINFER_HYBRID_REAL_SCENARIO selects one scenario.
 
+#include "largest_error.h"
 #include "ninfer/engine.h"
 
 #include <algorithm>
@@ -1272,7 +1273,8 @@ int exercise_shared_prefill(const char* artifact, ninfer::SpeculativeBackend bac
         bool shaped   = a.logprob.readout.size() == read.execution.readout_tokens.size() &&
                       b.logprob.readout.size() == a.logprob.readout.size();
         for (std::size_t k = 0; shaped && k < a.logprob.readout.size(); ++k) {
-            worst = std::max(worst, std::fabs(a.logprob.readout[k] - b.logprob.readout[k]));
+            ninfer::test::keep_largest(worst,
+                                       std::fabs(a.logprob.readout[k] - b.logprob.readout[k]));
         }
         std::cerr << name << ": read " << index << " token " << b.logprob.id << " reused "
                   << b.reused << ", largest log probability change " << worst << '\n';
@@ -1388,7 +1390,7 @@ int exercise_vision(const char* artifact, ninfer::SpeculativeBackend backend) {
         const ninfer::TokenLogprob& b       = warm.content_logprobs.at(0);
         float worst = a.readout.size() == 5 && b.readout.size() == 5 ? 0.0F : INFINITY;
         for (std::size_t k = 0; worst != INFINITY && k < a.readout.size(); ++k) {
-            worst = std::max(worst, std::fabs(a.readout[k] - b.readout[k]));
+            ninfer::test::keep_largest(worst, std::fabs(a.readout[k] - b.readout[k]));
         }
         std::cout << "vision: the next turn reused " << warm.reused_prompt_tokens << " of "
                   << warm.prompt.prompt_tokens << " tokens, largest log probability change " << worst
