@@ -1,6 +1,7 @@
 #include "report.h"
 
 #include "calibration/device_calibration.h"
+#include "calibration/route_bands.h"
 #include "submission.h"
 #include "runtime/engine/device_profile.h"
 
@@ -28,7 +29,9 @@ std::string report_body(const runtime::DeviceProfileEntry& measured,
     Json revisions = Json::object();
     Json dependencies = Json::object();
     for (const auto& [key, bands] : p.routes) {
-        for (const auto& band : bands) {
+        const auto& actual = calibration::defaults_for(options.report_references, key);
+        const auto& defaults = actual.empty() ? calibration::defaults_for(options.defaults, key) : actual;
+        for (const auto& band : calibration::resolve_bands(bands, defaults, nullptr)) {
             routes[key].push_back(Json::array({band.last, band.schedule}));
         }
         const auto& stamp = c.stamps.at(key);

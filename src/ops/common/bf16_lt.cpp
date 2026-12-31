@@ -260,10 +260,6 @@ bool submit(cublasLtHandle_t handle, const Plan& p, const void* x, const void* w
     throw std::runtime_error("bf16 projection: cuBLASLt launch failed");
 }
 
-bool overrides_builtin(std::string_view key, int m) {
-    return device_route_measured(key, m) && device_route_schedule(key, m) != "builtin";
-}
-
 SelectedPlan split_plan(int m, int n, int k, std::string_view choices, cudaStream_t stream) {
     const auto schedule = for_library(choices);
     if (schedule.find("/s") == std::string_view::npos) { return {}; }
@@ -274,7 +270,7 @@ SelectedPlan split_plan(int m, int n, int k, std::string_view choices, cudaStrea
         if (device_route_schedule(key, m) == "gemv") { return {}; }
     }
     std::snprintf(key, sizeof(key), "bf16_projection/bf16/%dx%d/%d/m%d", n, k, n, m);
-    if (overrides_builtin(key, m)) { return {}; }
+    if (device_route_measured(key, m)) { return {}; }
     return lookup(m, n, k, n, CUDA_R_16BF, false, true, schedule, stream);
 }
 
@@ -326,6 +322,24 @@ bool try_split(const void* x, const void* w, void* y, int m, int n, int k,
     return submit(handle, *plan, x, w, y, scalars, scratch.data, stream);
 }
 
+std::string_view projection_schedule(int m, int n, int k, int ld, cudaDataType_t out,
+                                     bool scaled, bool allow_split) {
+    if (allow_split && !scaled && out == CUDA_R_16BF && split_workspace_bytes(n, k, m, m)) {
+        char key[64];
+        std::snprintf(key, sizeof(key), "bf16_split/%dx%d", n, k);
+        return for_library(device_route_schedule(key, m));
+    }
+    char key_name[96];
+    std::snprintf(key_name, sizeof(key_name), "bf16_projection/%s%s/%dx%d/%d",
+                  scaled ? "scaled_" : "", out == CUDA_R_16BF ? "bf16" : "fp32", n, k, ld);
+    // A local comparison qualified one M only. A negative result at that M also
+    // overrides the built-in layer, with no implications for a different width.
+    char exact[112];
+    std::snprintf(exact, sizeof(exact), "%s/m%d", key_name, m);
+    return for_library(device_route_schedule(
+        device_route_measured(exact, m) ? exact : key_name, m));
+}
+
 std::vector<std::string> projection_candidates(int m, int n, int k, cudaDataType_t out) {
     Device device;
     std::vector<std::string> candidates;
@@ -351,16 +365,8 @@ bool try_projection(const void* x, const void* w, void* y, int m, int n, int k, 
             0) {
         return false;
     }
-    char key_name[96];
     const bool scaled = device_scalars != nullptr;
-    std::snprintf(key_name, sizeof(key_name), "bf16_projection/%s%s/%dx%d/%d",
-                  scaled ? "scaled_" : "", out == CUDA_R_16BF ? "bf16" : "fp32", n, k, ld);
-    // A local comparison qualified one M only. A negative result at that M also
-    // overrides the built-in layer, with no implications for a different width.
-    char exact[112];
-    std::snprintf(exact, sizeof(exact), "%s/m%d", key_name, m);
-    const auto schedule = for_library(device_route_schedule(
-        overrides_builtin(exact, m) ? exact : key_name, m));
+    const auto schedule = projection_schedule(m, n, k, ld, out, scaled, false);
     if (schedule.empty()) { return false; }
     const auto [handle, plan] = lookup(m, n, k, ld, out, scaled, false, schedule, stream);
     if (!plan) { return false; }

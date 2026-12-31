@@ -212,16 +212,24 @@ int main() {
     auto body = [&](std::string_view version) {
         return calibrate::report_body(entry, env, options, 22ULL << 30, version);
     };
+    ops::DeviceRouteProfile defaults;
+    defaults.routes["attn_pv_f16/decode"] = {{8, "on"}};
+    ops::DeviceRouteProfile references;
+    references.routes["attn_pv_f16/decode"] = {{1, "on"}, {2, ""}, {8, "on"}};
+    options.report_references = &references;
+    options.defaults = &defaults;
+    p.routes["attn_pv_f16/decode"] = {{2, "builtin"}, {4, "on"}};
     const auto text = body("2026-12-29.2");
     const auto j = nlohmann::json::parse(text);
-    if (text.find("private") != std::string::npos || text.find("777777") != std::string::npos ||
+    if (j.at("routes").at("attn_pv_f16/decode") != nlohmann::json::parse(R"([[1,"on"],[2,""],[4,"on"]])") ||
+        text.find("private") != std::string::npos || text.find("777777") != std::string::npos ||
         j.at("confirmations").at("attn_pv_f16/decode") != nlohmann::json::array({3, 1, 2, -4, 201}) ||
         j.at("version") != 2 || j.at("quality") != nlohmann::json::array({monitor.quality.windows, 4, 0}) ||
         j.at("dependencies").at("attn_pv_f16/decode") != 13 ||
         j.at("full") != false || j.at("memory_mib") != 22528 || j.at("rates").at("half") != 420 ||
         j.at("revisions").size() != 1 || j.at("ninfer_build") != meta.ninfer_build ||
         j.at("ninfer_version") != "2026-12-29.2" ||
-        j.at("routes").at("attn_pv_f16/decode").at(1).at(1) != "on") {
+        j.at("routes").at("attn_pv_f16/decode").at(2).at(1) != "on") {
         std::cerr << "unexpected contribution or disclosure\n";
         return 1;
     }

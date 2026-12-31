@@ -2347,7 +2347,7 @@
         "w4_cublas/q4_q5_gdn_input/a8": [[384, "on"], [2048, ""]]
     }
 }, "devices": [
-    {"hardware_class": "nvidia-geforce-rtx-3090-sm86", "multiprocessors": 82, "origin": "built in: RTX 3090 at 390 W, 2026-09-25; unified routes and two-stage GDN at 420 W, 2026-09-27; cuBLAS prefill gate at 350 W, 2026-10-18; GGUF Q4_K/Q6_K vector loads at 350 W, 2026-10-24; Q6 head and Q4 residual projections at 350 W, 2026-10-30; Q4_K matrix and MoE async tiles at 350 W, 2026-11-04 and 2026-11-05; GGUF and NVFP4 W4A8-int routes at 350 W, 2026-11-19; NVFP4 matrix and MoE async tiles at 370 W, 2026-11-23; PTQ1_0 matrix async tiles at 420 W, 2026-11-24; ternary small-T 33-64 columns at 390 W, 2026-11-28; moe_dense_rows keys at 350 W, 2026-12-07; 2048 Q6 head, BF16 router and narrow GGUF projections, 2026-12-08; selected INT8 KV pages at 350 and 370 W, 2026-12-13; gguf_grouped_columns keys at 350 W, 2026-12-15; gguf_vector/q8_0 at 350 W, 2026-12-16; PTQ1_0 MMQ at 280 W, 2026-12-20; paired Muse INT8 rows, 2026-12-20; packed INT4 products at 350 W, 2026-12-22; gguf_vector/q5_k at 420 W, 2026-12-23; gguf_matrix, gguf_moe_matrix keys at 420 W, 2026-12-23; gguf_vector keys at 420 W, 2026-12-23; nvfp4_cublas keys at 350 W, 2026-12-24; gguf_matrix/q5_k and t2_i8_small bands by 39 full calibrations since 2026-12-11; gguf_vector/q4_k at one column by Qwen3.8-27B IQ3_S decode; two full calibrations with CUDA 13.4 at 350 W, 2026-12-24; nvfp4_cublas_int8 keys at 350 W, 2026-12-24; gguf_moe_columns keys at 350 W, 2026-12-25; gguf_moe_columns keys at 350 W, 2026-12-26; moe_stq_rows keys at 350 W, 2026-12-26; gguf_vector, moe_tcq_rows, unified keys at 390 W, 2026-12-28; BF16 projections at 370 W, 2026-12-28; BF16 products and exact-width plans at 420 W, 2026-12-29", "template": "sm86-full",
+    {"hardware_class": "nvidia-geforce-rtx-3090-sm86", "multiprocessors": 82, "origin": "built in: RTX 3090 at 390 W, 2026-09-25; unified routes and two-stage GDN at 420 W, 2026-09-27; cuBLAS prefill gate at 350 W, 2026-10-18; GGUF Q4_K/Q6_K vector loads at 350 W, 2026-10-24; Q6 head and Q4 residual projections at 350 W, 2026-10-30; Q4_K matrix and MoE async tiles at 350 W, 2026-11-04 and 2026-11-05; GGUF and NVFP4 W4A8-int routes at 350 W, 2026-11-19; NVFP4 matrix and MoE async tiles at 370 W, 2026-11-23; PTQ1_0 matrix async tiles at 420 W, 2026-11-24; ternary small-T 33-64 columns at 390 W, 2026-11-28; moe_dense_rows keys at 350 W, 2026-12-07; 2048 Q6 head, BF16 router and narrow GGUF projections, 2026-12-08; selected INT8 KV pages at 350 and 370 W, 2026-12-13; gguf_grouped_columns keys at 350 W, 2026-12-15; gguf_vector/q8_0 at 350 W, 2026-12-16; PTQ1_0 MMQ at 280 W, 2026-12-20; paired Muse INT8 rows, 2026-12-20; packed INT4 products at 350 W, 2026-12-22; gguf_vector/q5_k at 420 W, 2026-12-23; gguf_matrix, gguf_moe_matrix keys at 420 W, 2026-12-23; gguf_vector keys at 420 W, 2026-12-23; nvfp4_cublas keys at 350 W, 2026-12-24; gguf_matrix/q5_k and t2_i8_small bands by 39 full calibrations since 2026-12-11; gguf_vector/q4_k at one column by Qwen3.8-27B IQ3_S decode; two full calibrations with CUDA 13.4 at 350 W, 2026-12-24; nvfp4_cublas_int8 keys at 350 W, 2026-12-24; gguf_moe_columns keys at 350 W, 2026-12-25; gguf_moe_columns keys at 350 W, 2026-12-26; moe_stq_rows keys at 350 W, 2026-12-26; gguf_vector, moe_tcq_rows, unified keys at 390 W, 2026-12-28; BF16 projections at 370 W, 2026-12-28; BF16 products and exact-width plans at 420 W, 2026-12-29; GGUF MoE and STQ at 390 W with CUDA 12.9, 2026-12-31", "template": "sm86-full",
      "routes": {
         "attn_i8_small/h24/int8/w6": [[8192, "12x1x32qe"], [1048576, "6x2x32q"]],
         "attn_i8_small/h24/int8/w7": [[8192, "12x1x32qe"], [1048576, "6x2x32q"]],
@@ -2417,11 +2417,14 @@
         "gguf_moe_columns/q4_1/whole/up": [[2, "one"], [8, ""]],
         "gguf_moe_columns/q4_k/spread/fused": [[4, "one"], [8, ""]],
         "gguf_moe_columns/q4_k/whole/up": [[4, "one"], [8, ""]],
+        "gguf_moe_columns/q5_0/whole/fused": [[3, ""], [8, "one"]],
         "gguf_moe_columns/q5_0/whole/up": [[4, "one"], [8, ""]],
         "gguf_moe_columns/q5_1/whole/up": [[4, "one"], [8, ""]],
         "gguf_moe_columns/q5_k/spread/fused": [[4, "one"], [8, ""]],
         "gguf_moe_columns/q6_k/spread/down": [[2, "one"], [8, ""]],
         "gguf_moe_columns/q6_k/spread/up": [[2, ""], [4, "one"], [8, ""]],
+        "gguf_moe_columns/q6_k/whole/fused": [[3, ""], [8, "one"]],
+        "gguf_moe_vector/q6_k/up": [[1, "cooperative"], [8, ""]],
         "gguf_projection/q8_0/1024x2048": [[5, "aligned_r2"], [8, "static_k"]],
         "gguf_projection/q8_0/2048x10240": [[3, "aligned_r2"], [5, "aligned_r4"], [6, "aligned_r2"], [8, "aligned_r4"]],
         "gguf_projection/q8_0/2048x2048": [[5, "aligned_r2"], [8, "static_k"]],
@@ -2436,7 +2439,7 @@
         "kv_stream/selected/int8/h2": [[196607, ""], [262144, "on128"]],
         "moe_route/bf16/2048": [[8, "two_columns"]],
         "moe_route/bf16/2560": [[4, ""], [8, "two_columns"]],
-        "moe_stq_rows": [[32768, ""]],
+        "moe_stq_rows": [[63, ""], [64, "mma"], [127, ""], [128, "mma"], [255, ""], [256, "mma"], [511, ""], [512, "mma"], [32768, ""]],
         "moe_tcq_rows": [[8, ""], [16, "octets"], [1024, ""], [2048, "octets"], [16384, ""]],
         "nvfp4_cublas/39936x6656": [[1024, ""], [4096, "bf16"]],
         "nvfp4_cublas/6656x4096": [[256, ""], [512, "bf16"], [2048, ""], [4096, "bf16"]],
@@ -2468,7 +2471,7 @@
         "unified/q8_gdn_input": [[1, ""], [4, "unified"], [128, ""]],
         "unified/q8_linear_pair": [[4, "unified"]]
     }},
-    {"hardware_class": "nvidia-geforce-rtx-4090-sm89", "multiprocessors": 128, "origin": "built in: RTX 4090 at 450 W, 2026-09-25; unified routes and two-stage GDN at 300 to 450 W, 2026-09-27; Q4_K matrix and MoE async tiles at 450 W, 2026-11-06; GGUF, NVFP4 W4A8-int and cuBLAS prefill routes at 450 W, 2026-11-19; NVFP4 matrix and MoE async tiles at 450 W, 2026-11-23; PTQ1_0 matrix async tiles at 450 W, 2026-11-24; ternary small-T 33-64 columns at 450 W, 2026-11-28; moe_dense_rows, t2_i8_small keys at 450 W, 2026-12-07; 2048 Q6 head, BF16 router and narrow GGUF projections, 2026-12-08; Q8_0 HC injection and plain decode graphs at 450 W, 2026-12-13; grouped INT8 attention at 450 W, 2026-12-14; gguf_grouped_columns keys at 450 W, 2026-12-15; gguf_vector keys at 450 W, 2026-12-17; PTQ1_0 MMQ at 500 W, 2026-12-20; paired Muse INT8 rows at 450 W, 2026-12-22; packed INT4 products at 450 W, 2026-12-22; gguf_vector/q5_k at 450 W, 2026-12-23; gguf_matrix, gguf_moe_matrix keys at 450 W, 2026-12-23; gguf_vector keys at 450 W, 2026-12-23; nvfp4_cublas keys at 450 W, 2026-12-24; seven bands by 33 full calibrations since 2026-12-11; expert products and rk2v4-e8 attention by two full calibrations with CUDA 13.4 at 450 W, 2026-12-24; 2048 Q6 head at 500 W, 2026-12-24; nvfp4_cublas_int8 keys at 450 W, 2026-12-24; gguf_moe_columns keys at 450 W, December 26, 2026; moe_stq_rows keys at 450 W, 2026-12-26; gguf_vector keys at 450 W, 2026-12-26; moe_tcq_rows, unified keys at 450 W, 2026-12-28; confirmed BF16 and FP8 routes at 450 W with CUDA 13.4, 2026-12-29; 4 confirmed choices with CUDA 13.4 at 500 W, 2026-12-29", "template": "sm89-full",
+    {"hardware_class": "nvidia-geforce-rtx-4090-sm89", "multiprocessors": 128, "origin": "built in: RTX 4090 at 450 W, 2026-09-25; unified routes and two-stage GDN at 300 to 450 W, 2026-09-27; Q4_K matrix and MoE async tiles at 450 W, 2026-11-06; GGUF, NVFP4 W4A8-int and cuBLAS prefill routes at 450 W, 2026-11-19; NVFP4 matrix and MoE async tiles at 450 W, 2026-11-23; PTQ1_0 matrix async tiles at 450 W, 2026-11-24; ternary small-T 33-64 columns at 450 W, 2026-11-28; moe_dense_rows, t2_i8_small keys at 450 W, 2026-12-07; 2048 Q6 head, BF16 router and narrow GGUF projections, 2026-12-08; Q8_0 HC injection and plain decode graphs at 450 W, 2026-12-13; grouped INT8 attention at 450 W, 2026-12-14; gguf_grouped_columns keys at 450 W, 2026-12-15; gguf_vector keys at 450 W, 2026-12-17; PTQ1_0 MMQ at 500 W, 2026-12-20; paired Muse INT8 rows at 450 W, 2026-12-22; packed INT4 products at 450 W, 2026-12-22; gguf_vector/q5_k at 450 W, 2026-12-23; gguf_matrix, gguf_moe_matrix keys at 450 W, 2026-12-23; gguf_vector keys at 450 W, 2026-12-23; nvfp4_cublas keys at 450 W, 2026-12-24; seven bands by 33 full calibrations since 2026-12-11; expert products and rk2v4-e8 attention by two full calibrations with CUDA 13.4 at 450 W, 2026-12-24; 2048 Q6 head at 500 W, 2026-12-24; nvfp4_cublas_int8 keys at 450 W, 2026-12-24; gguf_moe_columns keys at 450 W, December 26, 2026; moe_stq_rows keys at 450 W, 2026-12-26; gguf_vector keys at 450 W, 2026-12-26; moe_tcq_rows, unified keys at 450 W, 2026-12-28; confirmed BF16 and FP8 routes at 450 W with CUDA 13.4, 2026-12-29; 4 confirmed choices with CUDA 13.4 at 500 W, 2026-12-29; GGUF Q8, NVFP4 and Q8 projections at 450 W with CUDA 12.9, 2026-12-31", "template": "sm89-full",
      "routes": {
         "attn_i8_small/h24/int8/w1": [[8192, "16x1x32"], [1048576, ""]],
         "attn_i8_small/h24/int8/w2": [[65536, "16x1x32"], [1048576, ""]],
@@ -2578,7 +2581,7 @@
         "gguf_moe_vector/q4_k/up": [[2, "cooperative"], [8, ""]],
         "gguf_moe_vector/q6_k/fused": [[1, ""], [2, "cooperative"], [8, ""]],
         "gguf_moe_vector/q6_k/up": [[1, ""], [2, "cooperative"], [8, ""]],
-        "gguf_projection/q8_0/1024x2048": [[3, ""], [5, "aligned_r2"], [7, "static_k"], [8, "aligned_r2"]],
+        "gguf_projection/q8_0/1024x2048": [[2, ""], [5, "aligned_r2"], [7, "static_k"], [8, "aligned_r2"]],
         "gguf_projection/q8_0/2048x10240": [[3, "aligned_r2"], [4, "static_k"], [5, "aligned_r4"], [8, "aligned_r2"]],
         "gguf_projection/q8_0/256x2048": [[3, "aligned_r2"], [7, "static_k"], [8, "aligned_r2"]],
         "gguf_projection/q8_0/512x2048": [[3, "aligned_r2"], [8, "static_k"]],
@@ -2627,13 +2630,13 @@
         "unified/bf16_linear_add": [[55, ""], [96, "unified"]],
         "unified/fp8_linear_add": [[4, ""], [1024, "unified"]],
         "unified/fp8_linear_swiglu": [[4, ""], [1024, "unified"]],
-        "unified/nvfp4_attn_input": [[2, ""], [4, "unified"], [5, ""], [32, "unified"], [1024, ""]],
+        "unified/nvfp4_attn_input": [[2, ""], [32, "unified"], [1024, ""]],
         "unified/nvfp4_gdn_input": [[3, ""], [4, "unified"], [5, ""], [32, "unified"], [1024, ""]],
         "unified/nvfp4_linear_add": [[4, ""], [32, "unified"], [1024, ""]],
         "unified/q4_linear_swiglu": [[8, ""], [16, "unified"], [24, ""], [32, "unified"]],
         "unified/q4_linear_topk": [[10, ""], [14, "unified"]],
         "unified/q8_attn_input": [[2, ""], [4, "unified"], [128, ""]],
-        "unified/q8_linear_add": [[55, ""], [128, "unified"]],
+        "unified/q8_linear_add": [[31, ""], [32, "unified"], [55, ""], [128, "unified"]],
         "unified/q8_linear_pair": [[24, "unified"]]
     }},
     {"hardware_class": "nvidia-geforce-rtx-5090-sm120", "multiprocessors": 170, "origin": "built in: RTX 5090 at 575 W, 2026-09-25; unified routes and two-stage GDN at 450 W, 2026-09-27; Q4/Q5 MoE prefill tile at 450 W, 2026-10-15; GGUF, NVFP4 W4A8-int and cuBLAS prefill routes at 600 W, 2026-11-19; PTQ1_0 matrix async tiles at 575 W, 2026-11-24; 64-column ternary small-T at 33-64 columns at 600 W, 2026-11-27; ternary small-T 33-64 columns at 575 W, 2026-11-28; hyper-connection reads, routed BF16 and MXFP8 rows at 600 W, 2026-12-07; 2048 Q6 head, BF16 router and narrow GGUF projections, 2026-12-08; gguf_grouped_columns keys at 575 W, 2026-12-15; paired Muse INT8 rows, 2026-12-20; fractional_q4 keys at 575 W, 2026-12-22; gguf_matrix, gguf_moe_matrix, gguf_vector keys at 575 W, 2026-12-23; 2048 Q6 head rows of 1 to 32 columns at 575 W, 2026-12-23; nvfp4_cublas keys at 600 W, 2026-12-24; four full calibrations with CUDA 13.4 at 600 W, 2026-12-24; gguf_moe_columns keys at 600 W, December 26, 2026; moe_stq_rows keys at 575 W, 2026-12-26; moe_tcq_rows keys at 600 W, 2026-12-28; BF16 projections at 600 W, 2026-12-28; confirmed routes at 575 W with CUDA 13.4, 2026-12-29; confirmed FP8 tiles at 575 W with CUDA 13.4, 2026-12-29; 1 confirmed choices with CUDA 13.4 at 575 W, 2026-12-29", "template": "sm120-full",

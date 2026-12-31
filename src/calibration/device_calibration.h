@@ -2,8 +2,8 @@
 
 // Device calibration: measures every route family a device profile can steer on the current GPU
 // (the route catalog, calibration/route_catalog.h) and returns, for each key it measured, the
-// bands of the schedule that won: a candidate where one beat the compiled route, the compiled
-// route (an empty schedule) elsewhere.
+// bands of confirmed overrides. "builtin" retains the incumbent. An empty schedule
+// explicitly selects the kernel fallback over a named incumbent.
 //
 // Each family is timed through the same dispatch an inference call uses, with the family's route
 // forced to one candidate at a time (ops::DeviceRouteForce), on synthetic weights of the registered
@@ -35,7 +35,8 @@ struct StartupWork {
     [[nodiscard]] bool rank_shares() const {
         return !fp8_shares.empty() || !nvfp4_shares.empty();
     }
-    ops::DeviceRouteProfile bf16_defaults;
+    // A previous narrow product decision can bypass the exact Lt trial.
+    ops::DeviceRouteProfile bf16_crossovers;
     std::set<std::string, std::less<>> bf16_plans;
     std::set<std::string> gguf;
     KvCacheStorage storage = KvCacheStorage::BFloat16;
@@ -64,6 +65,7 @@ struct Confirmation {
 using Confirmations = std::map<std::string, Confirmation>;
 
 struct CalibrationOptions {
+    const ops::DeviceRouteProfile* defaults = nullptr; // built-in for this device, if available
     const StartupWork* startup = nullptr;
     std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
     [[nodiscard]] bool expired() const {
@@ -84,6 +86,8 @@ struct CalibrationOptions {
     // Owned by the caller's checkpoint for the duration of the sweep.
     std::map<std::string, const ops::DeviceRouteProfile*, std::less<>> resumed;
     std::function<void(std::string_view, const ops::DeviceRouteProfile&)> checkpoint;
+    // A width-specific Lt key can inherit the generic plan for this library.
+    ops::DeviceRouteProfile* report_references = nullptr;
     Confirmations* confirmations = nullptr; // separate utility only
 };
 
@@ -123,15 +127,15 @@ void measure_group(ops::DeviceRouteProfile& completed, const CalibrationOptions&
     }
 }
 
-// Whether a schedule replaces the compiled route, given the time of every product the key steers
+// Whether a schedule replaces the reference route, given the time of every product the key steers
 // under both: their sum falls by more than `margin` and no product takes over 3 % longer.
-[[nodiscard]] inline bool replaces_compiled(std::span<const double> compiled,
-                                            std::span<const double> candidate, double margin) {
+[[nodiscard]] inline bool beats_reference(std::span<const double> reference,
+                                          std::span<const double> candidate, double margin) {
     double before = 0.0;
     double after  = 0.0;
-    for (std::size_t i = 0; i < compiled.size(); ++i) {
-        if (!(candidate[i] <= compiled[i] * 1.03)) { return false; }
-        before += compiled[i];
+    for (std::size_t i = 0; i < reference.size(); ++i) {
+        if (!(candidate[i] <= reference[i] * 1.03)) { return false; }
+        before += reference[i];
         after += candidate[i];
     }
     return std::isfinite(before) && std::isfinite(after) && after < before * (1.0 - margin);
