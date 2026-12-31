@@ -658,7 +658,7 @@ FinishResult ProgramImpl::finish(SequenceHandle sequence) noexcept {
         // Hybrid mode retains context in the prefix index, never as a catalogued continuation.
         out.timings     = request.timings;
         out.speculative = std::move(request.speculative_stats);
-        if (!hybrid_finish_lane(state, request, lane, true, true)) { return out; }
+        if (!hybrid_finish_lane(state, request, lane, true)) { return out; }
         out.disposition = runtime::FinishDisposition::Released;
         invalidate_lane(lane);
         advance_resource_revision();
@@ -991,7 +991,7 @@ AbortResult ProgramImpl::abort(SequenceHandle sequence) noexcept {
              (request.lifecycle == Lifecycle::Prefilling && request.prefill &&
               state.text_kv_valid == request.prefill->cursor)) &&
             !state.state.fork_pending;
-        if (!hybrid_finish_lane(state, request, lane, consistent, false)) { return out; }
+        if (!hybrid_finish_lane(state, request, lane, consistent, &out)) { return out; }
         invalidate_lane(lane);
         advance_resource_revision();
         out.status = runtime::ConsumeStatus::Consumed;

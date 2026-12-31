@@ -1932,7 +1932,7 @@ std::span<const cudaEvent_t> ProgramImpl::hybrid_take_restore_layers(std::uint32
     return hybrid_->restore_layer_events(state.restore_ticket);
 }
 
-void ProgramImpl::hybrid_release_lane(std::uint32_t lane) noexcept {
+void ProgramImpl::hybrid_release_lane(std::uint32_t lane, AbortResult* aborted) noexcept {
     if (!hybrid_ || lane >= max_concurrency) { return; }
     HybridLaneState& state = hybrid_lanes_[lane];
     try {
@@ -1958,17 +1958,24 @@ void ProgramImpl::hybrid_release_lane(std::uint32_t lane) noexcept {
                                                  compute_streams, device.transfer_stream);
             } catch (...) {}
             index.release_path(state.path);
+            // Host write-through can evict a tap. Check after it settles the
+            // victims and before the lane forgets which snapshots it created.
+            if (aborted) {
+                const auto& prefill = requests[lane].prefill;
+                aborted->salvaged = index.kept_progress(state.published, state.resume_frontier,
+                                                          prefill ? prefill->prompt_tokens : 0U);
+            }
         }
     } catch (...) { std::terminate(); }
     state = HybridLaneState{};
 }
 
 bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& request,
-                                     std::uint32_t lane, bool endpoint, bool completed) noexcept {
+                                     std::uint32_t lane, bool endpoint, AbortResult* aborted) noexcept {
     HybridLaneState& lane_state = hybrid_lanes_[lane];
     bool image_moved            = false;
     pc::SnapshotRef retained;
-    if (!completed) { lane_state.session_key.clear(); }
+    if (aborted) { lane_state.session_key.clear(); }
     try {
         if (lane_state.active && lane_state.publish && sequence.kv) {
             hybrid_publish_blocks(sequence);
@@ -2098,7 +2105,7 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
             hybrid_sessions_[lane] = {};
         }
     }
-    hybrid_release_lane(lane);
+    hybrid_release_lane(lane, aborted);
     if (!image_moved) { return clear_lane_strict(sequence, request); }
     // The endpoint StateImage now belongs to the index; release the rest of the lane. The release
     // was checked before the image moved, so its strict invariants hold here.
