@@ -1159,7 +1159,7 @@ Disable compatible-prefix caching.
 
 **Default** default
 
-The hybrid prefix cache ([spec](https://iamwavecut.github.io/ninfer-all/docs/maintainer/hybrid-prefix-cache-spec.html)), the default: content-addressed 64-token KV blocks shared across requests plus sparse state snapshots. It configures itself: `--kv-capacity` defaults to `auto` (free VRAM becomes Device block cache) and `--host-cache-mib` sizes the one pinned Host pool that blocks and snapshots share. Without this flag or `--use-original-prefix-caching`, an option only the checkpoint catalog serves selects the catalog instead: its capacities (`--device-state-slots`, `--host-state-slots`, `--host-kv-mib`, `--max-private-continuations`, `--max-shared-prefixes`, `--max-long-anchors-per-continuation`), its anchors and policies (`--long-anchor-spacing`, `--no-endpoint-anchors`, `--progress-anchor-tokens`, `--release-diverged-checkpoints`, `--thorough-admission-search`, `--value-aware-demote`). Pipeline stages and `--tensor-parallel` use the same default as a single device. An explicit `--use-alt-prefix-caching` rejects catalog options. Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 Nano, Muse Glimmer and Qwen3.8-Flash-Next keep their own context caches, which the catalog options configure; they refuse this flag, the hybrid options below other than `--prefix-cache-file`, and `--graft` at startup. Requests that share a new prefix with one still prefilling wait for its snapshot instead of prefilling the prefix again, which uses concurrent prefill (on by default) to admit them meanwhile. On an RTX 3090 with Qwen3.8-27B (`rk4v4`, 131K context) the agentic replay of `bench/agentic_ab` (seed 42, half scale) ran with an average time to first token of 55.6 s instead of 97.9 s on the catalog, served 84 % of prompt tokens from the cache instead of 46 %, and finished in 43.6 instead of 60.2 minutes; its one history-edit turn took 389 s instead of 183 s, and decode ran 1.4 % slower.
+The hybrid prefix cache ([spec](https://iamwavecut.github.io/ninfer-all/docs/maintainer/hybrid-prefix-cache-spec.html)), the default: content-addressed 64-token KV blocks shared across requests plus sparse state snapshots. It configures itself: `--kv-capacity` defaults to `auto` (free VRAM becomes Device block cache) and `--host-cache-mib` sizes the one pinned Host pool that blocks and snapshots share. Without this flag or `--use-original-prefix-caching`, an option only the checkpoint catalog serves selects the catalog instead: its capacities (`--device-state-slots`, `--host-state-slots`, `--host-kv-mib`, `--max-private-continuations`, `--max-shared-prefixes`, `--max-long-anchors-per-continuation`), its anchors and policies (`--long-anchor-spacing`, `--no-endpoint-anchors`, `--release-diverged-checkpoints`, `--thorough-admission-search`, `--value-aware-demote`). Pipeline stages and `--tensor-parallel` use the same default as a single device. An explicit `--use-alt-prefix-caching` rejects catalog options. Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2, Mistral 5 Nano, Muse Glimmer and Qwen3.8-Flash-Next keep their own context caches, which the catalog options configure; they refuse this flag, the hybrid options below other than `--prefix-cache-file`, and `--graft` at startup. Requests that share a new prefix with one still prefilling wait for its snapshot instead of prefilling the prefix again, which uses concurrent prefill (on by default) to admit them meanwhile. On an RTX 3090 with Qwen3.8-27B (`rk4v4`, 131K context) the agentic replay of `bench/agentic_ab` (seed 42, half scale) ran with an average time to first token of 55.6 s instead of 97.9 s on the catalog, served 84 % of prompt tokens from the cache instead of 46 %, and finished in 43.6 instead of 60.2 minutes; its one history-edit turn took 389 s instead of 183 s, and decode ran 1.4 % slower.
 
 #### `--use-original-prefix-caching`
 
@@ -1317,9 +1317,19 @@ Do not keep endpoint anchors. By default a request that resumes a retained conve
 
 #### `--progress-anchor-tokens`
 
-`--progress-anchor-tokens N` · **Default** `16384`
+`--progress-anchor-tokens N` · **Default** `0` for the tree and image caches, `16384` for the checkpoint catalog
 
-Every prompt offers a private long anchor at each multiple of `N` tokens strictly inside it, so a prompt with no message boundary (one very long user message) holds checkpoints while it prefills. A client that times out or disconnects part way through such a prefill and retries resumes where the cancelled prefill stopped when its live state can be kept, and otherwise (under MTP until the last chunk) from the deepest anchor, instead of token zero. The anchors share `--max-long-anchors-per-continuation` with every other long anchor; each costs a StateImage and may split a prefill chunk. `0` disables; a nonzero value must be at least `256`. Setting it selects the checkpoint catalog; the hybrid prefix cache's ladder snapshots cover the same case.
+Offer a checkpoint at each multiple of `N` tokens inside the prompt. After a
+disconnect, a retry can resume from a checkpoint that the cache still holds.
+This option keeps the selected cache. Set `N` to at least 256. Set it to zero
+to disable the fixed interval. Automatic checkpoints remain available.
+
+A checkpoint can split a prefill chunk and needs storage for its state.
+The tree uses the remaining tap budget after client and structural boundaries.
+It considers earlier positions first so an interrupted request can leave a
+usable checkpoint. Image caches reserve space for the endpoint and check the
+cost of each extra image. A fixed prefill schedule accepts only complete chunks.
+The checkpoint catalog shares its limit with the other long anchors.
 
 #### `--long-anchor-spacing`
 

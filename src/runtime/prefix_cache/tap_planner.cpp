@@ -154,6 +154,25 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
 
     for (const Candidate& candidate : candidates) {
         if (accepted.size() >= config.max_new_taps) { break; }
+        // The single prompt tail follows all named and structural candidates.
+        // Generate progress points in order until the spare slots run out.
+        if (candidate.priority == Priority::PromptTail && config.progress_tokens) {
+            progress_points(base, prompt_tokens, config.progress_tokens, [&](std::uint32_t at) {
+                if (prompt_tokens - at < kMinimumTapSeparation) { return false; }
+                const auto close = [&](std::uint32_t other) {
+                    return distance(at, other) < kMinimumTapSeparation;
+                };
+                if (close(base) || inside_exclusion(at, exclusions) ||
+                    std::any_of(existing_frontiers.begin(), existing_frontiers.end(), close) ||
+                    std::any_of(accepted.begin(), accepted.end(),
+                                [&](const auto& tap) { return close(tap.position); })) {
+                    return true;
+                }
+                accepted.push_back(PlannedTap{.position = at, .placement = TapPlacement::Exact});
+                return accepted.size() < config.max_new_taps;
+            });
+            if (accepted.size() >= config.max_new_taps) { break; }
+        }
         const std::uint32_t position = candidate.position;
         if (position <= base || position == 0 || position > last) { continue; }
         const auto same     = [&](std::uint32_t other) { return other == position; };

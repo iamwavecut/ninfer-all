@@ -467,6 +467,12 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         throw std::invalid_argument(
             "direct grafts are held in the context cache, which is disabled");
     }
+    if (cache.enabled && cache.progress_anchor_tokens.value_or(0U) != 0 &&
+        *cache.progress_anchor_tokens < kMinimumProgressAnchorTokens) {
+        throw std::invalid_argument("context cache progress anchors need a stride of at least " +
+                                    std::to_string(kMinimumProgressAnchorTokens) + " tokens");
+    }
+
     if (cache.enabled && cache.mode == ContextCacheMode::Hybrid) {
         if (cache.device_state_slots || cache.max_private_continuations ||
             cache.max_shared_prefixes || cache.max_long_anchors_per_continuation) {
@@ -531,10 +537,8 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         cache.max_long_anchors_per_continuation = 0;
         cache.host_state_slots                  = 0;
         cache.host_kv_capacity_bytes            = 0;
-        // Endpoint and progress anchors are defaults of the catalog; the hybrid tree resumes a
-        // branch or a cancelled prefill from its content-addressed blocks and ladder snapshots.
         cache.endpoint_anchors       = false;
-        cache.progress_anchor_tokens = 0;
+        cache.progress_anchor_tokens = cache.progress_anchor_tokens.value_or(0U);
         return options;
     }
     if (!cache.enabled) {
@@ -594,18 +598,13 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         cache.max_long_anchors_per_continuation = ContextCacheOptions::kDefaultLongAnchors;
     }
     cache.max_cache_markers_per_request     = cache.max_cache_markers_per_request.value_or(4U);
+    cache.progress_anchor_tokens = cache.progress_anchor_tokens.value_or(16384U);
     // Endpoint and progress anchors are long anchors: without long-anchor capacity they have
     // nowhere to stay.
     if (cache.max_long_anchors_per_continuation == 0U) {
         cache.endpoint_anchors       = false;
         cache.progress_anchor_tokens = 0;
     }
-    if (cache.progress_anchor_tokens != 0 &&
-        cache.progress_anchor_tokens < kMinimumProgressAnchorTokens) {
-        throw std::invalid_argument("context cache progress anchors need a stride of at least " +
-                                    std::to_string(kMinimumProgressAnchorTokens) + " tokens");
-    }
-
     if (*cache.max_private_continuations < concurrency) {
         throw std::invalid_argument(
             "context cache max_private_continuations must cover every active request");
@@ -650,7 +649,9 @@ ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
            .message_anchor_limit = options.context_cache.max_long_anchors_per_continuation.value_or(
                ContextCacheOptions::kDefaultLongAnchors),
            .long_anchor_min_spacing_tokens = options.context_cache.long_anchor_min_spacing_tokens,
-           .progress_anchor_tokens         = options.context_cache.progress_anchor_tokens,
+           .progress_anchor_tokens = options.context_cache.mode == ContextCacheMode::Legacy
+                                         ? options.context_cache.progress_anchor_tokens.value_or(0U)
+                                         : 0U,
            .grafts = models::qwen3_5::load_prompt_grafts(options.grafts, model->config().text),
            .steering = steering,
            .loop_cd  = model->config().text.loop && model->config().text.loop->passes > 1 &&

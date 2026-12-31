@@ -2503,6 +2503,14 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     }
     Profile typed;
     const auto& step = catalog.options.at("progress-anchor-tokens");
+    require(step.base.empty() && typed.argv(catalog).empty(),
+            "Leave the progress interval to the selected cache");
+    for (auto value : {"0", "2048"}) {
+        Profile explicitInterval;
+        explicitInterval.values["progress-anchor-tokens"] = value;
+        require(explicitInterval.argv(catalog) == Strings{"--progress-anchor-tokens", value},
+                "Preserve the explicit interval without selecting another cache");
+    }
     require(typed.validNumber(step, "0") && !typed.validNumber(step, "1") &&
                 !typed.validNumber(step, "255") && typed.validNumber(step, "256") &&
                 typed.limits(step).starts_with("0 / 256–"),

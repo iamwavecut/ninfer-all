@@ -278,7 +278,7 @@ int main() {
         failures +=
             check(out.host_cache_budget_bytes == ninfer::kDefaultHybridHostCacheBytes &&
                       out.hybrid.device_snapshot_slots == 4U && out.device_state_slots == 4U &&
-                      out.hybrid.fit_device_snapshot_slots &&
+                      out.hybrid.fit_device_snapshot_slots && out.progress_anchor_tokens == 0U &&
                       out.hybrid.max_new_taps == 8U && out.hybrid.tap_ladder_tokens == 4096U &&
                       out.hybrid.tap_min_gap_tokens == 2048U && out.host_state_slots == 0 &&
                       out.host_kv_capacity_bytes == 0 && out.max_private_continuations == 2U &&
@@ -318,6 +318,22 @@ int main() {
                       !out.hybrid.fit_device_snapshot_slots && out.hybrid.max_new_taps == 3U && out.hybrid.tap_ladder_tokens == 8192U &&
                       out.hybrid.tap_min_gap_tokens == 512U,
                   "explicit hybrid overrides were not preserved");
+    }
+
+    {
+        EngineOptions options;
+        failures += check(normalize_engine_options(options).context_cache.progress_anchor_tokens == 16384U,
+                          "the catalog lost its default progress interval");
+        options.context_cache.mode = ninfer::ContextCacheMode::Hybrid;
+        options.context_cache.progress_anchor_tokens = 4096;
+        failures += check(normalize_engine_options(options).context_cache.progress_anchor_tokens == 4096U,
+                          "an explicit progress interval was lost");
+        options.context_cache.progress_anchor_tokens = 255;
+        bool rejected = false;
+        try {
+            (void)normalize_engine_options(options);
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "the hybrid tree accepted a progress interval below 256");
     }
 
     // Hybrid mode rejects Legacy capacities and out-of-range tuning.

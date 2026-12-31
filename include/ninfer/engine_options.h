@@ -493,7 +493,9 @@ struct ContextCacheOptions {
     // of token zero. They share the long-anchor capacity with every other long anchor; each costs
     // a StateImage and may split a prefill chunk. 0 disables; a nonzero value below
     // kMinimumProgressAnchorTokens is rejected.
-    std::uint32_t progress_anchor_tokens = 16384;
+    // When omitted, the catalog uses 16384. The other caches use only their
+    // automatic checkpoints unless a fixed interval is requested.
+    std::optional<std::uint32_t> progress_anchor_tokens;
 };
 
 struct ContextCostOptions {

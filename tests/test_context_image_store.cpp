@@ -1540,6 +1540,27 @@ void check_edit_steps() {
     cuts.clear();
     store.plan_branch_steps(0, 20480, 2048, cuts, {});
     check(cuts.empty(), "skip when the complete image cannot fit");
+
+    for (const bool sharing : {true, false}) {
+        Store progress;
+        ContextImageStoreOptions cfg;
+        cfg.host_budget = 32 * kPage;
+        cfg.progress_tokens = 1024;
+        if (sharing) { cfg.stable_bytes = options.stable_bytes; }
+        progress.configure(cfg, "progress", [](std::uint32_t n) { return (1 + n / 1024) * kPage; }, {});
+        const ContextMediaMark item[] = {{2000, 122, 1}};
+        cuts = {3060};
+        progress.plan_branch_steps(900, 5120, 2048, cuts, item);
+        check(cuts == std::vector<std::uint32_t>{1024, 3060, 4096},
+              "absolute intervals skip partial media and nearby planned checkpoints");
+        cuts.clear();
+        progress.plan_branch_steps(0, 5120, 2048, cuts, {}, 2048);
+        check(cuts == std::vector<std::uint32_t>{2048, 4096},
+              "progress cannot split a fixed executor chunk");
+        cuts.clear();
+        progress.plan_branch_steps(0, 32768, 2048, cuts, {});
+        check(cuts.empty(), "do not displace a planned endpoint for progress");
+    }
 }
 
 void check_sharing(const std::filesystem::path& root) {

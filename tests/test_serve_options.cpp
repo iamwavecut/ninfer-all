@@ -1501,7 +1501,6 @@ int main() {
     for (const std::vector<std::string>& catalog_selector :
          std::vector<std::vector<std::string>>{{"--device-state-slots", "2"},
                                                {"--host-kv-mib", "64"},
-                                               {"--progress-anchor-tokens", "4096"},
                                                {"--no-endpoint-anchors"}}) {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer"};
         arguments.insert(arguments.end(), catalog_selector.begin(), catalog_selector.end());
@@ -1521,7 +1520,6 @@ int main() {
                                                {"--max-long-anchors-per-continuation", "2"},
                                                {"--long-anchor-spacing", "0"},
                                                {"--no-endpoint-anchors"},
-                                               {"--progress-anchor-tokens", "4096"},
                                                {"--release-diverged-checkpoints"},
                                                {"--thorough-admission-search"},
                                                {"--value-aware-demote"}}) {
@@ -2599,7 +2597,13 @@ int main() {
                                    .context_cache.endpoint_anchors,
                           "--no-endpoint-anchors did not turn the default endpoint anchors off");
         failures += check(
-            parse({"ninfer-serve", "model.ninfer"}).context_cache.progress_anchor_tokens == 16384 &&
+            !parse({"ninfer-serve", "model.ninfer"}).context_cache.progress_anchor_tokens &&
+                parse({"ninfer-serve", "model.ninfer", "--progress-anchor-tokens", "4096"})
+                        .context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
+                parse({"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching",
+                       "--progress-anchor-tokens", "4096"}).context_cache.progress_anchor_tokens == 4096 &&
+                parse({"ninfer-serve", "model.ninfer", "--use-original-prefix-caching",
+                       "--progress-anchor-tokens", "4096"}).context_cache.mode == ninfer::ContextCacheMode::Legacy &&
                 parse({"ninfer-serve", "model.ninfer", "--progress-anchor-tokens", "0"})
                         .context_cache.progress_anchor_tokens == 0 &&
                 parse({"ninfer-serve", "model.ninfer", "--progress-anchor-tokens", "256"})

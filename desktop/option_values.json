@@ -608,14 +608,14 @@
       "同じ画像を再利用する場合は符号化結果を保持します。毎回の符号化時間を測るにはキャッシュを無効にします。"
     ],
     "prefix-reuse use-alt-prefix-caching use-original-prefix-caching": [
-      "Выберите один режим. Гибридный кэш делит общие блоки по 64 токена между запросами. Для опор в местах разветвления нужен каталог контрольных точек. Параметры гибридного режима с ним несовместимы.",
-      "Choose one mode. The hybrid cache shares 64-token blocks across requests. Branch anchors need the checkpoint catalog, which excludes hybrid settings.",
-      "Wählen Sie einen Modus. Der Hybridcache teilt Blöcke mit 64 Tokens zwischen Anfragen. Verzweigungsanker erfordern den Prüfpunktkatalog ohne Hybridoptionen.",
-      "Elige un modo. La caché híbrida comparte bloques de 64 tokens entre solicitudes. Las anclas de bifurcación requieren el catálogo de puntos de control sin opciones híbridas.",
-      "Choisissez un mode. Le cache hybride partage des blocs de 64 jetons entre requêtes. Les ancrages de branche exigent le catalogue de points de contrôle sans options hybrides.",
-      "Escolha um modo. O cache híbrido compartilha blocos de 64 tokens entre pedidos. As âncoras de ramificação exigem o catálogo de pontos de controle sem opções híbridas.",
-      "请选择一种模式。混合缓存跨请求共享每块 64 个词元的数据。分支锚点需要检查点目录，不能与混合设置同时使用。",
-      "モードを 1 つ選びます。ハイブリッドは 64 トークンのブロックを共有します。分岐アンカーはチェックポイント一覧が必要で、ハイブリッド設定とは併用できません。"
+      "Гибридный кэш хранит общие блоки по 64 токена. Он поддерживает ветвление. Параметры каталога контрольных точек с ним несовместимы.",
+      "The hybrid cache supports branching and shares blocks of 64 tokens across requests. Its settings and the checkpoint catalog settings are mutually exclusive.",
+      "Der Hybridcache unterstützt Verzweigungen und teilt Blöcke mit 64 Tokens zwischen Anfragen. Seine Optionen lassen sich nicht mit denen des Prüfpunktkatalogs kombinieren.",
+      "La caché híbrida admite ramas y comparte bloques de 64 tokens entre solicitudes. Sus opciones son incompatibles con las del catálogo de puntos de control.",
+      "Le cache hybride gère les branches et partage des blocs de 64 jetons entre requêtes. Ses options sont incompatibles avec celles du catalogue de points de contrôle.",
+      "O cache híbrido permite ramificações e compartilha blocos de 64 tokens entre solicitações. Suas opções são incompatíveis com as do catálogo de pontos de controle.",
+      "混合缓存支持分支，可在请求之间共享每块 64 个词元的数据。其设置与检查点目录的设置不能同时使用。",
+      "ハイブリッドキャッシュでは分岐が可能で、リクエスト間で 64 トークン単位のブロックを共有します。チェックポイントカタログ用の設定とは併用できません。"
     ],
     "device-snapshot-slots cache-taps-per-request cache-tap-ladder cache-tap-min-gap": [
       "При шаге 4096 сервер ищет места для снимков за 4096, 8192 и 16384 токена до конца запроса и далее. Число новых снимков за запрос и общая вместимость GPU задаются отдельно.",
@@ -768,14 +768,14 @@
       "最後のメッセージを編集するときに便利です。次の入力の前に、それまでの長いアンカーから 1024 トークン以上離れていれば会話の末尾を保存します。会話のアンカー枠を 1 つ使います。"
     ],
     "auto-prefix-grid": [
-      "Если разные запросы начинаются одинаково, сервер ищет точки для повторного использования общего начала без подсказки клиента. Точка становится доступна после двух обращений. Нужен каталог контрольных точек с включённым повторным использованием префиксов.",
-      "The server looks for reusable positions in matching prompts without a client hint. A position becomes shared after two callers request it. This selects the checkpoint catalog and requires prefix reuse.",
-      "Der Server erkennt wiederverwendbare Stellen in gleichen Eingabeanfängen ohne Hinweis des Clients. Nach zwei Anfragen für dieselbe Stelle wird sie geteilt. Das aktiviert den Prüfpunktkatalog und erfordert die Präfixwiederverwendung.",
-      "El servidor busca inicios reutilizables sin pistas del cliente. Un punto se comparte cuando lo solicitan dos clientes. Activa el catálogo de puntos de control y requiere reutilizar prefijos.",
-      "Le serveur cherche les débuts communs sans indication du client. Un point devient partagé après deux demandes. Cette option active le catalogue de points de contrôle et exige la réutilisation des préfixes.",
-      "O servidor procura inícios reutilizáveis sem indicação do cliente. Um ponto passa a ser compartilhado após dois pedidos. A opção ativa o catálogo de checkpoints e exige a reutilização de prefixos.",
-      "无需客户端提示即可查找相同输入开头中可复用的位置。两个调用方请求同一位置后才会共享。此选项会选用检查点目录，需要启用前缀复用。",
-      "クライアントの指定がなくても共通の冒頭で再利用できる位置を探します。同じ位置を 2 つの呼び出し元が求めると共有します。チェックポイントカタログを使い、プレフィックスの再利用が必要です。"
+      "Сервер ищет общее начало запросов даже внутри сообщения. Включите повторное использование префиксов. Выбранный режим кэша сохраняется.",
+      "The server looks for a shared prefix even within a message. Enable prefix reuse. The cache mode stays the same.",
+      "Der Server sucht auch innerhalb einer Nachricht nach einem gemeinsamen Präfix. Aktivieren Sie die Präfixwiederverwendung. Der Cache-Modus bleibt gleich.",
+      "El servidor busca un prefijo común incluso dentro de un mensaje. Activa la reutilización de prefijos. Se mantiene el modo de caché.",
+      "Le serveur cherche un préfixe commun même dans un message. Activez la réutilisation des préfixes. Le mode de cache reste le même.",
+      "O servidor procura um prefixo comum mesmo dentro de uma mensagem. Ative a reutilização de prefixos. O modo de cache permanece o mesmo.",
+      "服务器也会在消息内部查找公共前缀。请启用前缀复用。缓存模式保持不变。",
+      "メッセージの途中でも共通の接頭辞を探します。接頭辞の再利用を有効にしてください。キャッシュモードは変わりません。"
     ],
     "max-private-continuations": [
       "Сервер хранит сведения о том, с какого места можно продолжить каждый диалог. При 8 одновременных запросах исходный лимит равен 16 записям. Для восстановления ещё нужно место под само состояние.",
@@ -818,14 +818,14 @@
       "セッション指定のない Chat Completions や Messages に便利です。履歴の圧縮で最初のユーザーメッセージが変わると、別のキーで新しい系列が始まります。"
     ],
     "progress-anchor-tokens": [
-      "Для длинного сообщения без внутренних границ сервер предлагает сохранить состояние через каждые N токенов. После обрыва можно продолжить с последней доступной точки. Снимки расходуют лимит --max-long-anchors-per-continuation. Укажите 0 для отключения или число от 256.",
-      "For a long single message the server offers a snapshot every N tokens. A retry after disconnection can resume at the latest available point. Snapshots count toward --max-long-anchors-per-continuation. Set 0 to disable or enter at least 256.",
-      "Bei langen Einzelnachrichten ist alle N Token eine Sicherung möglich. Nach einem Abbruch kann die letzte verfügbare Stelle dienen. Die Kopien zählen zu --max-long-anchors-per-continuation. Geben Sie 0 zum Abschalten oder mindestens 256 ein.",
-      "En un mensaje largo se propone una copia cada N tokens. Tras una desconexión se puede retomar desde el último punto disponible. Las copias cuentan para --max-long-anchors-per-continuation. Usa 0 para desactivar o al menos 256.",
-      "Pour un long message, le serveur propose une copie tous les N jetons. Après une coupure, la reprise peut partir du dernier point disponible. Les copies comptent dans --max-long-anchors-per-continuation. Entrez 0 pour désactiver ou au moins 256.",
-      "Em uma mensagem longa o servidor propõe uma cópia a cada N tokens. Após uma desconexão é possível retomar do último ponto disponível. As cópias contam para --max-long-anchors-per-continuation. Use 0 para desativar ou pelo menos 256.",
-      "单条长消息每隔 N 个词元可保存一次状态。断线重试时可从最近的可用位置继续。快照占用 --max-long-anchors-per-continuation 的名额。设为 0 可关闭，否则至少为 256。",
-      "長いメッセージでは N トークンごとに保存を試みます。切断後は最後に使える位置から再開できます。保存には --max-long-anchors-per-continuation の枠を使います。0 で無効、それ以外は 256 以上です。"
+      "Через каждые N токенов сервер пытается сохранить состояние для повтора после обрыва. Укажите 0 для отключения или число от 256. По умолчанию в каталоге контрольных точек действует интервал 16384, в других режимах 0.",
+      "Every N tokens the server tries to save a checkpoint for a retry after a disconnect. Set 0 to disable or enter at least 256. The checkpoint catalog defaults to 16384 and other modes to 0.",
+      "Alle N Tokens versucht der Server, einen Prüfpunkt für einen Neustart nach Verbindungsabbruch zu speichern. Geben Sie 0 zum Abschalten oder mindestens 256 ein. Im Prüfpunktkatalog gilt standardmäßig 16384, sonst 0.",
+      "Cada N tokens se intenta guardar un punto para reanudar tras una desconexión. Usa 0 para desactivar o al menos 256. El valor predeterminado es 16384 en el catálogo de puntos de control y 0 en los demás modos.",
+      "Tous les N jetons, le serveur tente de sauvegarder un point de reprise après déconnexion. Saisissez 0 pour désactiver ou au moins 256. La valeur par défaut est 16384 pour le catalogue de points de contrôle et 0 ailleurs.",
+      "A cada N tokens o servidor tenta salvar um ponto para retomar após uma desconexão. Use 0 para desativar ou pelo menos 256. O padrão é 16384 no catálogo de pontos de controle e 0 nos demais modos.",
+      "服务器每隔 N 个词元尝试保存一次检查点，供断线后重试。设为 0 可关闭，否则至少为 256。检查点目录默认为 16384，其他模式默认为 0。",
+      "N トークンごとに切断後の再開に使うチェックポイントの保存を試みます。無効にする場合は 0、それ以外は 256 以上を指定します。既定値はチェックポイントカタログでは 16384、その他のモードでは 0 です。"
     ],
     "long-anchor-spacing": [
       "От конца ввода к началу минимальный интервал каждый раз удваивается. Например, за 1024 токенами идут 2048 и 4096. При 0 подходят все последние границы сообщений в пределах лимита.",

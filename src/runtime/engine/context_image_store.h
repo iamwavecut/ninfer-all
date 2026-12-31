@@ -210,6 +210,7 @@ enum class ImageAdmission { BestEffort, Required };
 struct ContextImageStoreOptions {
     bool rolling_retention = false;
     bool recency_eviction = false;
+    std::uint32_t progress_tokens = 0;
     // Host pages the images may hold, rounded down to whole pages; zero disables the store.
     std::uint64_t host_budget = 0;
     // Of those, the pages pin_reserve() pins at startup, and that pin_behind()'s thread pins back
@@ -274,6 +275,7 @@ context_image_store_options(const ContextCacheOptions& cache, std::uint64_t host
     ContextImageStoreOptions out;
     out.rolling_retention = cache.rolling_retention;
     out.recency_eviction = cache.recency_eviction;
+    out.progress_tokens = cache.progress_anchor_tokens.value_or(0U);
     out.host_budget  = host_budget;
     out.host_reserve = host_reserve;
     out.stable_bytes = std::move(stable_bytes);
@@ -487,6 +489,7 @@ public:
                    std::function<void()> sync) {
         rolling_ = options.rolling_retention;
         recency_ = options.recency_eviction;
+        progress_ = options.progress_tokens;
         host_budget_  = options.host_budget / kPageBytes * kPageBytes;
         host_reserve_ = std::min(options.host_reserve / kPageBytes * kPageBytes, host_budget_);
         pinnable_     = options.pinnable;
@@ -737,8 +740,34 @@ public:
     // Charge each additional private state against the space left by the full image.
     void plan_branch_steps(std::uint32_t from, std::uint32_t end, std::uint32_t step,
                            std::vector<std::uint32_t>& planned,
-                           std::span<const ContextMediaMark> media) const {
-        if (!enabled() || !stable_bytes_ || !step || from >= end) { return; }
+                           std::span<const ContextMediaMark> media,
+                           std::uint32_t fixed_chunk = 0) const {
+        if (!enabled() || !step || from >= end) { return; }
+        if (progress_) {
+            // Reserve the endpoint first. Account for the private bytes of
+            // each additional image. Some executors cannot share any pages.
+            const auto whole = page_rounded(image_bytes_(end));
+            auto left = host_budget_ - std::min(host_budget_, whole);
+            prefix_cache::progress_points(from, end, progress_, [&](std::uint32_t at) {
+                if (!left) { return false; }
+                if ((fixed_chunk && at % fixed_chunk) || end - at < MessageCheckpoint::kSeparation ||
+                    media_prefix(at, media, media) != at) { return true; }
+                const auto next = std::lower_bound(planned.begin(), planned.end(), at);
+                const auto prior = next == planned.begin() ? from : std::max(from, *(next - 1));
+                if (at - prior < MessageCheckpoint::kSeparation ||
+                    (next != planned.end() && *next - at < MessageCheckpoint::kSeparation)) {
+                    return true;
+                }
+                const auto extra = page_rounded(image_bytes_(at)) - stable_pages(at) * kPageBytes;
+                if (extra <= left && pays(at, prior)) {
+                    left -= extra;
+                    planned.insert(next, at);
+                }
+                return true;
+            });
+            return;
+        }
+        if (!stable_bytes_) { return; }
         const auto length = std::uint64_t{end - from};
         const auto stride = std::max<std::uint64_t>({4096, step, (length + 7) / 8});
         if (stride >= length) { return; }
@@ -2255,6 +2284,7 @@ private:
     std::uint64_t clock_       = 0;
     bool rolling_ = false;
     bool recency_ = false;
+    std::uint32_t progress_ = 0;
     prefix_cache::SessionHistory sessions_;
     std::uint64_t demand_      = 0;
     std::string profile_;

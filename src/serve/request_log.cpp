@@ -913,7 +913,7 @@ std::string format_server_start_json(
              {"kv_lease_growth", cache.kv_lease_growth.value_or(false)},
              {"endpoint_anchors", cache.endpoint_anchors},
              {"long_anchor_min_spacing_tokens", cache.long_anchor_min_spacing_tokens},
-             {"progress_anchor_tokens", cache.progress_anchor_tokens},
+             {"progress_anchor_tokens", cache.progress_anchor_tokens.value_or(0U)},
              {"mode", cache.mode == ContextCacheMode::Hybrid ? "hybrid" : "legacy"},
              {"host_cache_budget_bytes",
               cache.host_cache_budget_bytes ? Json(*cache.host_cache_budget_bytes) : Json(nullptr)},
