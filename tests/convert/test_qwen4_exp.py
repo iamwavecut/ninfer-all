@@ -37,6 +37,18 @@ def test_layer_types_as_transformers_saves_or_derives_them():
     text["layer_types"] = ["indexed_attention" if k == "full_attention" else k
                            for k in text["layer_types"]]
     assert text_config(source) == expected
+    # Agnes-3.1-Flash renames both mixers, the MTP block's too.
+    source["architectures"] = ["AgnesMoeForConditionalGeneration"]
+    names = {"indexed_attention": "agnes_global_attention",
+             "linear_attention": "agnes_delta_attention"}
+    text["model_type"] = "agnes_moe_text"
+    text["layer_types"] = [names[k] for k in text["layer_types"]]
+    assert text_config(source) == expected
+    text["mtp"]["layer_types"] = ["agnes_global_attention"]
+    assert mtp_config(source) == mtp_config(_checkpoint())
+    text["mtp"]["layer_types"] = ["agnes_delta_attention"]
+    with pytest.raises(ValueError, match="text.mtp.layer_types"):
+        mtp_config(source)
     # Without the list, it derives the blocks from full_attention_interval.
     del text["layer_types"]
     text["full_attention_interval"] = 4
