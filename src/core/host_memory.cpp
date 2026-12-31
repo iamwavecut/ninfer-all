@@ -5,6 +5,7 @@
 #include "core/pinned_memory.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <fstream>
 #include <mutex>
 #include <sstream>
@@ -26,6 +27,8 @@
 #include <fcntl.h>
 #include <linux/magic.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/vfs.h>
 #include <unistd.h>
 
@@ -303,6 +306,67 @@ bool on_procfs([[maybe_unused]] const char* path) noexcept {
     return ::statfs(path, &file) == 0 && file.f_type == PROC_SUPER_MAGIC;
 #else
     return false;
+#endif
+}
+
+#if defined(_WIN32)
+namespace {
+
+// VirtualLock holds at most the working set's minimum, less a few pages.
+constexpr SIZE_T kWorkingSetSlack = SIZE_T{64} << 20;
+
+// Reading the limits and setting them are two calls.
+std::mutex& working_set_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+// 0, or the error of the refusal. `working_set_mutex()` is held.
+DWORD move_working_set(SIZE_T bytes, bool up) noexcept {
+    const HANDLE process = GetCurrentProcess();
+    SIZE_T minimum = 0, maximum = 0;
+    if (!GetProcessWorkingSetSize(process, &minimum, &maximum)) { return GetLastError(); }
+    if (!up && (minimum <= bytes || maximum <= bytes)) { return ERROR_INVALID_PARAMETER; }
+    minimum = up ? minimum + bytes : minimum - bytes;
+    maximum = up ? maximum + bytes : maximum - bytes;
+    return SetProcessWorkingSetSize(process, minimum, maximum) ? 0 : GetLastError();
+}
+
+} // namespace
+#endif
+
+HostMemoryLock::HostMemoryLock(void* data, std::size_t bytes) noexcept {
+    if (data == nullptr || bytes == 0) { return; }
+#if defined(_WIN32)
+    const std::lock_guard lock(working_set_mutex());
+    error_ = move_working_set(bytes + kWorkingSetSlack, true);
+    if (error_ != 0) { return; }
+    if (!VirtualLock(data, bytes)) {
+        error_ = GetLastError();
+        (void)move_working_set(bytes + kWorkingSetSlack, false);
+        return;
+    }
+    bytes_ = bytes;
+#elif defined(__linux__)
+    rlimit limit{};
+    if (getrlimit(RLIMIT_MEMLOCK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY &&
+        limit.rlim_cur < limit.rlim_max) {
+        limit.rlim_cur = limit.rlim_max;
+        (void)setrlimit(RLIMIT_MEMLOCK, &limit);
+    }
+    if (::mlock(data, bytes) == 0) {
+        bytes_ = bytes;
+    } else {
+        error_ = static_cast<unsigned long>(errno);
+    }
+#endif
+}
+
+HostMemoryLock::~HostMemoryLock() {
+#if defined(_WIN32)
+    if (bytes_ == 0) { return; }
+    const std::lock_guard lock(working_set_mutex());
+    (void)move_working_set(bytes_ + kWorkingSetSlack, false);
 #endif
 }
 
