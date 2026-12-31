@@ -1991,7 +1991,7 @@ int test_tools_strict_by_default() {
                R"("parameters":)" + std::string(parameters) + "}}";
     };
     const std::string_view plan =
-        R"({"type":"object","properties":{"plan":{"type":"array","items":{"type":"string"}},"read":{"type":"boolean"},"extra":{"type":"object"},"rest":{"type":"array"}},"additionalProperties":false})";
+        R"({"type":"object","properties":{"plan":{"type":"array","items":{"type":"string"}},"read":{"type":"boolean"},"extra":{"type":"object"},"meta":{"type":"object","properties":{}},"rest":{"type":"array"}},"additionalProperties":false})";
     const std::vector<std::string> tools{
         tool("notes", plan, ""), tool("free", plan, R"("strict":false,)"),
         tool("bare", R"({"type":"object"})", ""), tool("empty", "{}", ""),
@@ -2042,6 +2042,7 @@ int test_tools_strict_by_default() {
                           !accepts("notes", "read", R"(false")") && accepts("notes", "read", "false"),
                       "a tool without strict escaped its schema");
     failures += check(accepts("notes", "extra", R"({"k": [1, {"n": null}]})") &&
+                          accepts("notes", "meta", R"({"k": 1})") &&
                           accepts("notes", "rest", R"([1, "a"])"),
                       "the option closed a value that the schema leaves open");
     failures += check(accepts("free", "read", R"(false")") && accepts("ahead", "a", "xyz") &&

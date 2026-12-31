@@ -12088,23 +12088,32 @@ struct Executor::Impl {
             count = std::min(count, room);
             forward(0, std::span(tokens).first(count), 1, {});
         };
-        // With a shared context store every sequence holds pages for the chunk and the rounds
-        // after it, and all of them give their pages back at the end.
-        if (store_pages != 0) {
-            const std::uint32_t round = verify_width + options.draft_tokens + 2;
-            const std::uint32_t first = std::max(chunk, 2U) + 8 * round + kPagedKVPageSize;
-            for (std::uint32_t s = 0; s < options.sequences; ++s) {
-                if (!reserve_context(s, std::min(first, options.max_context))) {
-                    throw std::invalid_argument("qwen4_exp: the context capacity cannot hold the "
-                                                "warm-up's passes");
-                }
-            }
+        // A shared context store may hold as little as one sequence's max_context: the first
+        // sequence holds pages for the chunk, then gives them back for every sequence to hold a
+        // step a sequence and its rounds. Those left without pages stay out of the batches. All
+        // pages go back at the end.
+        const auto hold = [&](std::uint32_t s, std::uint32_t positions) {
+            return reserve_context(s, std::min(positions, options.max_context));
+        };
+        if (!hold(0, std::max({chunk, verify_width, 2U}))) {
+            throw std::logic_error("qwen4_exp: the context store holds less than one sequence");
         }
         warming = true;
         prefill(1);
         if (verify_width > 1) { prefill(verify_width); }
         prefill(chunk);
         reset(0);
+        std::uint32_t warmed_sequences = options.sequences;
+        if (store_pages != 0) {
+            release_context(0);
+            const std::uint32_t rounds =
+                8 * (verify_width + options.draft_tokens + 2) + kPagedKVPageSize;
+            warmed_sequences = 0;
+            while (warmed_sequences < options.sequences &&
+                   hold(warmed_sequences, options.sequences - warmed_sequences + rounds)) {
+                ++warmed_sequences;
+            }
+        }
         prefill(2);
         // Every graph a single sequence's passes may run is captured now, so that requests take
         // no device memory for them: the decode step's, a verification's at each width up to
@@ -12212,7 +12221,7 @@ struct Executor::Impl {
         // Run a plain step of every batch size, then draft and verify the widest round
         // (at most kMaximumSpeculativeRows sequences).
         std::vector<std::uint32_t> batch{sequence};
-        for (std::uint32_t s = 1; s < options.sequences; ++s) {
+        for (std::uint32_t s = 1; s < warmed_sequences; ++s) {
             reset(s);
             forward(s, std::span(tokens).first(1), 1, {});
             batch.push_back(s);
@@ -12252,7 +12261,8 @@ struct Executor::Impl {
         if (options.cuda_graphs && device.size() == 1 && device_experts && !mtp && !drafter &&
             !stream && !hybrid && !misses && !cache && !config.loop && gguf_experts() &&
             config.hidden_size == 2048 && options.kv_cache == KvCacheStorage::Int8Group64 &&
-            batch.size() > 1 && batch.size() <= 2 * kVectorTokens &&
+            batch.size() > 1 && batch.size() == options.sequences &&
+            batch.size() <= 2 * kVectorTokens &&
             ops::device_route_schedule("qwen4_plain_graphs/int8/h2048", options.sequences) == "on") {
             if (stream_width == 0 && config.num_key_value_heads == 2 &&
                 config.num_attention_heads == 16 && config.indexer_block_budget() == 512) {

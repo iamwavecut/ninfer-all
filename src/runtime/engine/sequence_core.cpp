@@ -1455,10 +1455,9 @@ struct SequenceCore<Instance>::Impl {
                 begin(request, *best);
             } catch (...) {
                 const std::exception_ptr error = std::current_exception();
-                // The requests that hold a slot end with the round; this one may not hold one yet.
-                if (!request_error(error) && slots[*best].request != request) {
-                    complete(request, error);
-                }
+                // An error of the round ends every request that holds a slot and clears its
+                // sequence: this one's too, however far it came.
+                if (!request_error(error)) { slots[*best].request = request; }
                 fail(request, error);
             }
         }

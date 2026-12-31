@@ -445,8 +445,9 @@ private:
 
 // Strict mode closes an object whose schema has no additionalProperties and an array whose schema
 // has no items. In a schema that was not written for it, a value whose schema declares nothing of
-// its contents stays open, as JSON Schema has it.
-void keep_open_values_open(Json& schema) {
+// its contents stays open, as JSON Schema has it. Empty `properties` declare nothing, except the
+// parameters' own (`parameters`): such a tool takes none.
+void keep_open_values_open(Json& schema, bool parameters = false) {
     if (!schema.is_object()) { return; }
     for (const char* key : {"properties", "$defs", "definitions"}) {
         const auto parts = schema.find(key);
@@ -470,7 +471,10 @@ void keep_open_values_open(Json& schema) {
                 (type->is_array() && std::ranges::find(*type, Json(name)) != type->end()));
     };
     const bool object = takes("object"), array = takes("array");
-    if (object && !schema.contains("properties") && !schema.contains("additionalProperties")) {
+    const auto declared = schema.find("properties");
+    if (object && !schema.contains("additionalProperties") &&
+        (declared == schema.end() ||
+         (!parameters && declared->is_object() && declared->empty()))) {
         schema["additionalProperties"] = true;
     }
     if (array && !schema.contains("items") && !schema.contains("prefixItems")) {
@@ -487,7 +491,7 @@ void make_strict(Contract::Tool& tool, const Json& parameters) {
         return;
     }
     Json schema = parameters;
-    keep_open_values_open(schema);
+    keep_open_values_open(schema, /*parameters=*/true);
     tool.schema_json = schema.dump();
     try {
         tool.strict = text::has_strict_grammar(strict_tool_parameters_schema(tool));
