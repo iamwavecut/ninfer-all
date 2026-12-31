@@ -159,11 +159,6 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
             ContextCacheOptions::kDefaultLongAnchors),
         .history_limit = context_cache.max_long_anchors_per_continuation,
     };
-    const std::uint64_t host_bytes = static_cast<std::uint64_t>(slabs) * host.slab_bytes;
-    std::optional<StartupPhaseScope> phase;
-    if (host_bytes != 0) {
-        phase.emplace(observer, StartupPhase::HostKvPin, StartupProgressUnit::Bytes, host_bytes);
-    }
     // Restores land in forward order: each layer's KV planes or recurrent state.
     const TextConfig& text = parameters.model.config().text;
     std::vector<HybridRestoreLayer> layers;
@@ -175,14 +170,13 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
     }
     hybrid_ = std::make_unique<HybridPrefixCache>(
         device, config, taps, *text_kv_pages, backend_kv_pages.get(), *state_store, *state_images,
-        host, std::move(layers), phase ? &*phase : nullptr);
+        host, std::move(layers), observer);
     hybrid_sessions_.resize(config.private_limit.value_or(max_concurrency));
     hybrid_sources_.resize(hybrid_sessions_.size());
     for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
         hybrid_lane_slots_[lane] = lane;
     }
     if (disk_kv_write || branch_handoff_) { set_branch_handoff(std::move(branch_handoff_)); }
-    if (phase) { phase->complete(host_bytes, host_bytes); }
 }
 
 void ProgramImpl::set_branch_handoff(BranchHandoff observer) {
@@ -1493,6 +1487,12 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
         lane_state.session_prompt_tokens = n;
         lane_state.publication_order = quote.publication_order;
         lane_state.save_retry = save_retry;
+        // Its blocks, and a state with its tail for each tap and the endpoint.
+        lane_state.host_slabs =
+            publish ? (n - full * kBlock) / kBlock +
+                          (static_cast<std::uint32_t>(taps.size()) + (save_retry ? 2U : 1U)) *
+                              (index.config().image_slabs + 1U)
+                    : 0U;
         lane_state.taps.swap(taps);
         lane_state.exclusions.swap(exclusions);
         lane_state.prompt_extras.swap(transaction.extras);
@@ -1535,6 +1535,12 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
             }
         }
         hybrid_trim_owners();
+        // The Host tier grows while the prompt computes, before its copies need the memory.
+        std::uint64_t slabs = 0;
+        for (const HybridLaneState& state : hybrid_lanes_) {
+            if (state.active) { slabs += state.host_slabs; }
+        }
+        hybrid_->prepare_host_slabs(slabs);
         invalidate_lane(lane);
         advance_resource_revision();
         return StartResult{
@@ -2391,6 +2397,8 @@ HybridPrefixCacheStats ProgramImpl::hybrid_stats() const noexcept {
     out.host_image_writes               = counters.host_image_writes;
     out.host_block_writes               = counters.host_block_writes;
     out.host_copies_refused             = counters.host_copies_refused;
+    out.host_pin_waits                  = counters.host_pin_waits;
+    out.host_pinned_bytes               = hybrid_->pinned_bytes();
     out.host_image_restores             = counters.host_image_restores;
     out.host_block_restores             = counters.host_block_restores;
     out.host_tail_restores              = counters.host_tail_restores;

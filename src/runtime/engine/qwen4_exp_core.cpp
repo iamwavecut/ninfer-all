@@ -1480,9 +1480,7 @@ struct Qwen4ExpCore::Impl {
     // the page cache fill the host's memory (1.1 s for the image of a 32K-token prompt on an RTX
     // 4090 host, while the next prompt waited; pageable memory faulted in as slowly, and huge
     // pages took minutes), so later images reuse the pages of those the store let go. On native
-    // Linux, startup pins a reserve, a thread of the store pins it back a page at a time as images
-    // take it, and the idle worker pins more a chunk at a time, up to the budget. The worker waits
-    // a grace period before pinning so an immediate request can run.
+    // Linux, startup pins a reserve, and a thread of the store pins it back as images take it.
     // On Windows and WSL2, only images pin pages and the store keeps room in shared GPU memory
     // for the process's later pins.
     using Store = ContextImageStore<models::qwen4_exp::SequenceImage, FlashNextImageHeader>;
@@ -1664,6 +1662,7 @@ struct Qwen4ExpCore::Impl {
             cache_save     = cache.hybrid.persistent_save;
             restore_prefix_cache(store, cache_file, cache_identity, diagnostics);
             stats.host_kv_occupied_bytes = store.host_used();
+            stats.host_cache_pinned_bytes = store.host_pinned();
         }
         i.executor->set_span_progress(
             [this](std::uint32_t done, std::uint32_t layers) { count_span(done, layers); });
@@ -1850,12 +1849,6 @@ struct Qwen4ExpCore::Impl {
                 const auto ready = [&] {
                     return stopping || !pending.empty() || any_active() || session.tasks.pending();
                 };
-                if (!ready() && pin_images_ahead && store.pins_ahead() &&
-                    !queue_cv.wait_for(lock, Store::kPinAheadGrace, ready)) {
-                    lock.unlock();
-                    store.pin_ahead();
-                    continue;
-                }
                 if (IdleProfile::bound && !ready()) { IdleProfile::bound->park(true); }
                 queue_cv.wait(lock, ready);
                 if (IdleProfile::bound) { IdleProfile::bound->park(false); }
@@ -1994,6 +1987,7 @@ struct Qwen4ExpCore::Impl {
         });
         std::lock_guard lock(stats_mutex);
         stats.host_kv_occupied_bytes = store.host_used();
+        stats.host_cache_pinned_bytes = store.host_pinned();
     }
 
     void persist() noexcept {
@@ -2246,6 +2240,7 @@ struct Qwen4ExpCore::Impl {
         stats.state_d2h_count += 1;
         stats.state_d2h_bytes += *bytes;
         stats.host_kv_occupied_bytes = store.host_used();
+        stats.host_cache_pinned_bytes = store.host_pinned();
     }
 
     // Keeps what sequence `s` holds before its state goes: the prefix its last prompt's turn
@@ -2300,6 +2295,7 @@ struct Qwen4ExpCore::Impl {
         stats.state_h2d_count += 1;
         stats.state_h2d_bytes += copied;
         stats.host_kv_occupied_bytes = store.host_used();
+        stats.host_cache_pinned_bytes = store.host_pinned();
         return true;
     }
 

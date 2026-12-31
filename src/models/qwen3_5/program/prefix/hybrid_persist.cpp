@@ -364,6 +364,7 @@ HybridPersistResult HybridPrefixCache::load(const std::filesystem::path& path,
 
         const pc::HostRestorePlan plan =
             pc::plan_host_restore(parents, shapes, config_.host_slabs, config_);
+        prepare_host_slabs(plan.slabs);
         const std::uint64_t planned = reader.read() + plan.slabs * slab_bytes + kFooterBytes;
         phase.emplace(observer, StartupPhase::PrefixCacheLoad, StartupProgressUnit::Bytes, planned);
         phase->progress(reader.read(), planned);

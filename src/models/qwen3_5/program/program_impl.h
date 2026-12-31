@@ -402,6 +402,8 @@ struct HybridLaneState {
     std::uint32_t session_prompt_tokens = 0;
     std::uint64_t publication_order = 0;
     bool save_retry = false;
+    // Host slabs its snapshots and blocks can take before it ends.
+    std::uint32_t host_slabs   = 0;
     std::uint32_t graft_blocks = 0;
     bool active  = false;
     bool publish = false;

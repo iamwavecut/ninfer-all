@@ -364,10 +364,9 @@ The store reuses pinned 8 MiB pages. On native Linux, it pins a reserve for two 
 whole context at startup. When several requests can reuse prefixes, the reserve grows in the
 background to two images per active reusable request. The target follows the largest such group
 seen so far and stays within a quarter of the host cache budget. A thread replenishes the reserve
-one page at a time while requests run. A request pins its own pages only if the free pages run out.
-After 50 ms without work, the engine pins more pages in 64 MiB chunks up to the full budget.
-A request that arrives during a chunk waits for it (about 32 ms,
-[measured](https://iamwavecut.github.io/ninfer-all/docs/flash-performance.html#media-conversations-on-one-rtx-4090)). Under WDDM, including WSL2, only images pin
+up to 64 MiB at a time as images take it, so the store holds the largest total its images have
+reached and the reserve, within the budget. A request pins its own pages only if the free pages
+run out. `ninfer:context_occupancy{pool="host_pinned_bytes"}` shows what the store holds. Under WDDM, including WSL2, only images pin
 pages, leaving 1 GiB of shared GPU memory for later pins
 ([Windows](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html#build)). Pinning while a request waits is slow where the
 experts and the page cache fill the host's memory: on an RTX 4090 host with IQ3_S host experts,
@@ -375,7 +374,7 @@ pinning the two images of a 32K-token prompt held a short prompt after it for 2.
 in pageable memory for them 1.8 s; into the pages pinned at startup they copy in 15 ms, and the
 short prompt's first token came 0.45 s after it arrived (2.9 s before). Pinning the startup
 pages (2 GiB with the default 8 GiB budget) adds about 2 s to startup. The other families pin
-their whole store at startup and never pin while a request waits. A prompt that continues a kept prefix further than any free
+the same way on native Linux, and their whole store at startup under WDDM. A prompt that continues a kept prefix further than any free
 sequence resumes from its image, copied back into a sequence. `--host-kv-mib` (or `--host-cache-mib`) is the budget, 8 GiB by
 default; past it the least recently used images go to the disk tier with `--disk-kv-path DIR`
 (`--disk-kv-gib`, 64 by default), one file each under a directory per artifact, KV format, MTP

@@ -220,6 +220,8 @@ block or holds a snapshot. `device_blocks` (Device-resident 64-token KV blocks),
 `host_capacity_bytes` and `host_used_bytes` are end-of-interval gauges; the rest are interval
 deltas. The host byte gauges include both state images and KV. In the occupancy
 fields, `host_kv_bytes` counts only blocks and tails. `host_state_slots` counts images.
+`host_pinned_bytes`, in every family, is the memory the cache holds pinned: what its entries occupy
+and what is free for more.
 `snapshot_hits` counts admissions that resumed from a snapshot and `reused_tokens` the
 prompt tokens they reused. `blocks_inserted` counts new tree blocks, `blocks_reattached` blocks whose
 existing tree entry took a request's Device pages, and `blocks_duplicate` committed blocks the tree
@@ -228,7 +230,8 @@ planned prefill snapshots published and dropped, and `endpoints_created` end-of-
 `host_image_writes`, `host_block_writes`, `host_image_restores`, `host_block_restores`,
 `host_write_bytes` and `host_restore_bytes` count Host-tier write-through and restores, and
 `host_copies_refused` the writes and restores left undone because the driver had no memory for the
-copy (Windows and WSL2 with a full GPU).
+copy (Windows and WSL2 with a full GPU). `host_pin_waits` counts the times a copy waited for the
+Host tier to grow.
 `evicted_blocks` counts Device block evictions, `host_snapshot_evictions` snapshots evicted from the
 Host tier, `host_dead_reclaims` Host slabs reclaimed from KV that no snapshot can reach, and
 `unbacked_node_losses` Device evictions of blocks with no Host copy, which remove them and the

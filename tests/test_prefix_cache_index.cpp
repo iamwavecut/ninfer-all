@@ -46,7 +46,14 @@ public:
         return id;
     }
 
+    std::uint32_t back_host_slabs(std::uint32_t end) override {
+        asked = std::max(asked, end);
+        return std::min(end, backed);
+    }
+
     std::vector<std::uint32_t> released;
+    std::uint32_t asked  = 0;          // the largest bound the index needed host memory for
+    std::uint32_t backed = 0xffffffff; // what the host has memory for
     std::set<std::uint32_t> live;
     std::uint32_t next = 1;
 };
@@ -2924,6 +2931,49 @@ void test_settled_taps() {
     require(same && any, "steps of several pieces must leave the snapshots of single ones");
 }
 
+// The tier grows as entries need it, and works within the memory the host has.
+void test_host_growth() {
+    for (const bool separate : {false, true}) {
+        auto config = small_config(64, 4);
+        if (separate) { config.host_image_limit = 8; }
+        RecordingBackend backend;
+        backend.backed = 12;
+        PrefixCacheIndex index(config, backend);
+        const auto fill = [&](std::uint32_t seed) {
+            const auto tokens = make_tokens(64 * 2, seed);
+            const auto path   = insert_sequence(index, backend, tokens);
+            const auto tap    = publish_tap(index, path.back());
+            index.pin_snapshot(tap);
+            const bool backed = index.begin_snapshot_host_fill(tap);
+            if (backed) { index.complete_snapshot_host_fill(tap); }
+            index.unpin_snapshot(tap);
+            for (const NodeRef node : path) {
+                index.pin_node(node);
+                if (index.begin_host_fill(node)) { index.complete_host_fill(node); }
+                index.unpin_node(node);
+            }
+            index.check_invariants();
+            return tap;
+        };
+        // An image of four slabs and two blocks each.
+        const auto first = fill(1);
+        require(backend.asked == 6 && index.used_host_slabs() == 6,
+                "the index asks for the memory its entries need");
+        const auto second = fill(2);
+        require(backend.asked == 12 && index.config().host_slabs == 64 &&
+                    index.snapshot(first).host == CopyState::Resident &&
+                    index.snapshot(second).host == CopyState::Resident,
+                "a tier grows before it evicts");
+        const auto third = fill(3);
+        require(index.config().host_slabs == 12 && index.used_host_slabs() <= 12 &&
+                    index.snapshot(third).host == CopyState::Resident &&
+                    index.stats().host_snapshot_evictions != 0,
+                "without memory for more the tier evicts");
+        for (std::uint32_t seed = 4; seed < 12; ++seed) { (void)fill(seed); }
+        require(index.used_host_slabs() <= 12, "the smaller tier keeps its size");
+    }
+}
+
 // A Host tier smaller than a saved one restores whole snapshots with their paths, most valuable
 // first, and never a block no chosen snapshot resumes through.
 void test_restore_plan() {
@@ -3018,6 +3068,7 @@ int main() {
         test_idle_restore_under_pressure();
         test_split_pressure();
         test_separate_host_capacities();
+        test_host_growth();
         test_endpoint_anchor();
         test_hashes();
         test_match_and_choice();

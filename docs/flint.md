@@ -305,9 +305,9 @@ keeps instead of prefilling those tokens again:
   pinned host memory: the rings (53 MiB) and the full-attention keys and values up to its length
   (28 KiB per token in F16, less in a [quantized format](#kv-cache)). A prompt on any sequence resumes from the longest image it starts with.
   `--host-kv-mib` (or `--host-cache-mib`) sets the store, 8 GiB by default, in 8 MiB pages that
-  are pinned as images need them and while no request runs, the first images' before the first
-  request; the least recently used images go first, and a conversation's prefixes shorter than
-  1,024 tokens are not kept.
+  are pinned ahead of the images that need them, the first images' before the first request;
+  the least recently used images go first, and a conversation's prefixes shorter than 1,024 tokens
+  are not kept.
 - **Shared prefixes.** A prompt chunk also ends where the frontend marks a prefix other requests
   share (the end of the leading system messages, of the tool declarations, a declared cache
   boundary), and the state there goes to an image too when saving it and copying it back take less

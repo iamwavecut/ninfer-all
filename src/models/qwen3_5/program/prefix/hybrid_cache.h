@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/device.h"
+#include "core/host_page_feeder.h"
 #include "core/host_pages.h"
 #include "core/startup.h"
 #include "models/qwen3_5/program/prefix/hybrid_host_layout.h"
@@ -66,6 +67,7 @@ struct HybridCacheCounters {
     std::uint64_t host_image_writes   = 0;
     std::uint64_t host_block_writes   = 0;
     std::uint64_t host_copies_refused = 0; // to or from the Host tier, for want of memory
+    std::uint64_t host_pin_waits      = 0; // a copy waited for the Host tier to grow
     std::uint64_t host_image_restores = 0;
     std::uint64_t host_block_restores = 0; // prefetched blocks included
     std::uint64_t prefetched_blocks   = 0;
@@ -107,7 +109,7 @@ public:
                       LogicalKVPageStore* backend_pages, StateImageStore& states,
                       qwen3_5::StateImageDevicePool& state_pool, const HybridHostLayout& host,
                       std::vector<HybridRestoreLayer> layers,
-                      StartupPhaseScope* pin_progress = nullptr);
+                      const StartupObserver& observer = {});
     ~HybridPrefixCache() override;
 
     std::function<void(runtime::prefix_cache::SnapshotRef)> on_remove;
@@ -135,6 +137,14 @@ public:
     [[nodiscard]] bool host_import() const noexcept {
         return host_tier() && config_.host_blocks && config_.host_image_limit != 0U;
     }
+
+    // Host memory the tier holds so far.
+    [[nodiscard]] std::uint64_t pinned_bytes() const noexcept {
+        return std::uint64_t{pinned_slabs_} * host_layout_.slab_bytes;
+    }
+
+    // Asks for the Host memory of `slabs` more slabs than are in use, without waiting for it.
+    void prepare_host_slabs(std::uint64_t slabs);
 
     [[nodiscard]] const HybridHostLayout& host_layout() const noexcept { return host_layout_; }
     [[nodiscard]] std::byte* slab(std::uint32_t id) const noexcept;
@@ -286,6 +296,7 @@ public:
     void release_device_block(std::uint32_t device_id) noexcept override;
     void release_snapshot(runtime::prefix_cache::SnapshotRef snapshot) noexcept override;
     void drop_snapshot_device_image(runtime::prefix_cache::SnapshotRef snapshot) noexcept override;
+    std::uint32_t back_host_slabs(std::uint32_t end) override;
 
 private:
     struct PendingWrite {
@@ -365,12 +376,25 @@ private:
     StateImageStore* states_                   = nullptr;
     qwen3_5::StateImageDevicePool* state_pool_ = nullptr;
     HybridHostLayout host_layout_;
-    // The Host slab pool is pinned in chunks of whole slabs: one very large pinned allocation
-    // can fail or stall on Windows (WDDM) where several smaller ones succeed. A slab never
-    // crosses chunks, and every copy record carries its chunk as its group, so a strided copy
-    // run never spans two chunks (two records of different chunks would otherwise form a run).
+    [[nodiscard]] std::size_t chunk_bytes(std::size_t chunk) const noexcept;
+    // Asks the feeder for the chunks that hold the slabs below `end` and are not under way.
+    void ask_host_slabs(std::uint32_t end);
+    // Takes the chunks the feeder pinned, waiting for `bytes` of them.
+    void adopt_host_chunks(std::size_t bytes = 0);
+
+    // The Host slab pool, in chunks of whole slabs. A slab never crosses chunks, and every copy
+    // record carries its chunk as its group, so a strided copy run never spans two chunks (two
+    // records of different chunks would otherwise form a run). On native Linux the pool pins a
+    // reserve at startup and `feeder_` pins the next chunks before copies need them. Where the
+    // driver queues every device copy behind the others (serialized_copy_queue), startup pins the
+    // whole budget: pinned memory there counts against shared GPU memory, which the engine
+    // divides at startup.
     std::vector<std::unique_ptr<HostPages>> host_chunks_;
     std::uint32_t slabs_per_chunk_ = 0;
+    std::uint32_t pinned_slabs_    = 0; // the slabs below it have memory
+    std::uint32_t asked_slabs_     = 0; // those the feeder has pinned or will
+    std::uint32_t reserve_slabs_   = 0; // kept pinned beyond those in use
+    std::unique_ptr<HostPageFeeder> feeder_;
     cudaStream_t restore_stream_   = nullptr;
     std::vector<std::optional<HybridBlockPages>> blocks_;
     std::vector<std::uint32_t> free_blocks_;

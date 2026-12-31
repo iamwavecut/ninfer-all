@@ -512,8 +512,8 @@ struct SequenceCore<Instance>::Impl {
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
             auto* executor = i.executor.get();
             // Where every device copy queues behind the others, the whole budget is pinned before
-            // the first request; elsewhere the pages the first images take, and the rest while
-            // requests run or the worker idles.
+            // the first request; elsewhere the pages the first images take, and more as images
+            // take those.
             const std::uint64_t reserve =
                 pin_images_ahead
                     ? Store::start_reserve(budget,
@@ -544,6 +544,7 @@ struct SequenceCore<Instance>::Impl {
             cache_save     = cache.hybrid.persistent_save;
             restore_prefix_cache(store, cache_file, cache_identity, diagnostics);
             stats.host_kv_occupied_bytes = store.host_used();
+            stats.host_cache_pinned_bytes = store.host_pinned();
         }
         const std::size_t rows = slots.size();
         // A sampling call's columns per row: one, or a verification's drafts and bonus.
@@ -883,12 +884,6 @@ struct SequenceCore<Instance>::Impl {
                 const auto ready = [&] {
                     return stopping || !pending.empty() || any_active() || session.tasks.pending();
                 };
-                if (!ready() && pin_images_ahead && store.pins_ahead() &&
-                    !queue_cv.wait_for(lock, Store::kPinAheadGrace, ready)) {
-                    lock.unlock();
-                    store.pin_ahead();
-                    continue;
-                }
                 if (IdleProfile::bound && !ready()) { IdleProfile::bound->park(true); }
                 queue_cv.wait(lock, ready);
                 if (IdleProfile::bound) { IdleProfile::bound->park(false); }
@@ -985,6 +980,7 @@ struct SequenceCore<Instance>::Impl {
         });
         std::lock_guard lock(stats_mutex);
         stats.host_kv_occupied_bytes = store.host_used();
+        stats.host_cache_pinned_bytes = store.host_pinned();
     }
 
     void persist() noexcept {
@@ -1245,6 +1241,7 @@ struct SequenceCore<Instance>::Impl {
         stats.state_d2h_count += 1;
         stats.state_d2h_bytes += *bytes;
         stats.host_kv_occupied_bytes = store.host_used();
+        stats.host_cache_pinned_bytes = store.host_pinned();
     }
 
     // Keeps what sequence `s` holds before its state goes: the prefix its last prompt's turn
@@ -1285,6 +1282,7 @@ struct SequenceCore<Instance>::Impl {
         stats.state_h2d_count += 1;
         stats.state_h2d_bytes += copied.value_or(*bytes);
         stats.host_kv_occupied_bytes = store.host_used();
+        stats.host_cache_pinned_bytes = store.host_pinned();
         return true;
     }
 

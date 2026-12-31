@@ -27,6 +27,7 @@
 #include "core/device_probe.h"
 #include "core/host_copy.h"
 #include "core/host_memory.h"
+#include "core/host_page_feeder.h"
 #include "core/host_pages.h"
 #include "core/snapshot_file.h"
 #include "ninfer/base.h"
@@ -221,8 +222,7 @@ struct ContextImageStoreOptions {
     // Host pages the images may hold, rounded down to whole pages; zero disables the store.
     std::uint64_t host_budget = 0;
     // Of those, the pages pin_reserve() pins at startup, and that pin_behind()'s thread pins back
-    // as images take them; the store pins the rest as images need them, and pin_ahead() while the
-    // worker idles, up to the budget.
+    // as images take them.
     std::uint64_t host_reserve = 0;
     // What shared GPU memory can still lock for the engine's devices (pinnable_host_memory_bytes),
     // read before each pin: the store pins only what leaves kPinnedRoomBytes of it for what the
@@ -448,13 +448,6 @@ public:
             writer_->changed.notify_all();
             writer_->thread.join();
         }
-        if (!behind_) { return; }
-        {
-            std::lock_guard lock(behind_->mutex);
-            behind_->stop = true;
-        }
-        behind_->changed.notify_all();
-        behind_->thread.join();
     }
 
     // An image's file on its way to the disk tier. The writer's thread reads the image's pages, so
@@ -935,31 +928,17 @@ public:
         }
     }
 
-    // How long the worker is without work before it pins ahead.
-    static constexpr auto kPinAheadGrace = std::chrono::milliseconds(50);
-
-    // Whether the idle worker pins another chunk: the pinned pages hold less than the budget, so
-    // an image stored later takes pinned pages instead of pinning its own while its request
-    // waits. A pin that fails or finds no room ends idle pinning (pin_within_room).
-    [[nodiscard]] bool pins_ahead() const noexcept { return pages_ahead() != 0; }
-
-    void pin_ahead() {
-        drain_behind();
-        (void)pin_within_room(pages_ahead());
-    }
-
-    // Pins pages back to the reserve as images take them, on a thread of the store's own, one
-    // 8 MiB page at a time (`bind` makes the engine's device current there), so that an image
-    // stored while requests run takes pinned pages instead of pinning its own while its request
-    // waits. Registering a page holds the driver's lock for about 1 ms; faulting in the next page
-    // between two registrations (about 5 ms on one thread) lets the engine's launches through,
-    // where back-to-back registrations held them for up to 47 ms (RTX 3090). A refused page ends
-    // pinning as pin_within_room does.
+    // Pins pages back to the reserve as images take them, on a thread of the store's own (`bind`
+    // makes the engine's device current there), so that an image stored while requests run takes
+    // pinned pages instead of pinning its own while its request waits, and the store holds no more
+    // than its images' largest total so far and the reserve. The thread pins up to 64 MiB at a
+    // time: on an RTX 4090 with an EPYC 7742 the first touch takes 16 ms, on several threads, and
+    // the registration holds the driver's lock for 8 ms after it, where 8 MiB on one thread took
+    // 7.5 and 2 ms. The touch between two registrations lets the engine's launches through. A
+    // refused part ends pinning as pin_within_room does.
     void pin_behind(std::function<void()> bind) {
         if (behind_ || pinning_stopped_ || host_reserve_ == 0) { return; }
-        behind_        = std::make_unique<Behind>();
-        Behind& behind = *behind_;
-        behind.thread  = std::thread([&behind, bind = std::move(bind)] { run_behind(behind, bind); });
+        behind_ = std::make_unique<HostPageFeeder>(std::move(bind));
         refill_behind();
     }
 
@@ -974,12 +953,7 @@ public:
 
     // Waits for the pages asked of pin_behind()'s thread and takes them.
     void settle_pins() {
-        if (!behind_) { return; }
-        {
-            std::unique_lock lock(behind_->mutex);
-            behind_->changed.wait(lock, [&] { return behind_->wanted == 0 && !behind_->busy; });
-        }
-        adopt_behind();
+        if (behind_) { adopt_behind(behind_->outstanding()); }
     }
 
     // The image of exactly these tokens and media.
@@ -1455,20 +1429,13 @@ public:
 private:
     using Clock = std::chrono::steady_clock;
 
-    static constexpr std::size_t kPinAheadPages = 8;
+    // What the pin thread pins at a time.
+    static constexpr std::size_t kPinPartPages = 8;
     // 1 GiB.
     static constexpr std::size_t kReservePartPages = 128;
     // Of what shared GPU memory can still lock, what the store's pins leave for the process's
     // later ones; also what a refused pin gives back at least.
     static constexpr std::uint64_t kPinnedRoomBytes = std::uint64_t(kReservePartPages) * kPageBytes;
-
-    // The pages pin_ahead() pins: a chunk, or what is left of the budget.
-    [[nodiscard]] std::size_t pages_ahead() const noexcept {
-        const std::uint64_t pinned = host_pinned();
-        if (pinning_stopped_ || pinned >= host_budget_) { return 0; }
-        return static_cast<std::size_t>(
-            std::min<std::uint64_t>(kPinAheadPages, (host_budget_ - pinned) / kPageBytes));
-    }
 
     // Of `count` more pages, those the store may pin now: all of them, or those that leave
     // kPinnedRoomBytes of what shared GPU memory can still lock where the platform reports it.
@@ -1538,64 +1505,13 @@ private:
         chunks_.push_back(std::move(chunk));
     }
 
-    // pin_behind()'s thread and what it shares with the worker. Its pages count against the
-    // budget from when they are asked for; the worker takes them (adopt_behind) before it pins
-    // or takes pages itself.
-    struct Behind {
-        std::mutex mutex;
-        std::condition_variable changed;
-        std::size_t wanted = 0; // pages asked for and not begun
-        bool busy          = false;
-        bool refused       = false;
-        bool stop          = false;
-        std::vector<std::unique_ptr<HostPages>> ready; // pinned, not yet the store's
-        std::thread thread;
-    };
-
-    static void run_behind(Behind& behind, const std::function<void()>& bind) {
-        bool bound = true;
-        try {
-            if (bind) { bind(); }
-        } catch (const std::exception&) { bound = false; }
-        std::unique_lock lock(behind.mutex);
-        for (;;) {
-            behind.changed.wait(lock, [&] { return behind.stop || behind.wanted != 0; });
-            if (behind.stop) { return; }
-            std::unique_ptr<HostPages> page;
-            if (bound) {
-                --behind.wanted;
-                behind.busy = true;
-                lock.unlock();
-                try {
-                    page = std::make_unique<HostPages>(kPageBytes);
-                    page->pin();
-                } catch (const std::exception&) { page.reset(); }
-                lock.lock();
-                behind.busy = false;
-            }
-            if (page) {
-                behind.ready.push_back(std::move(page));
-            } else {
-                behind.refused = true;
-                behind.wanted  = 0;
-            }
-            behind.changed.notify_all();
-        }
-    }
-
-    // Takes the pages pin_behind()'s thread pinned; after a refusal, ends pinning as
-    // pin_within_room does.
-    void adopt_behind() {
+    // Takes the pages pin_behind()'s thread pinned, waiting for `bytes` of them; after a refusal,
+    // ends pinning as pin_within_room does. Pages count against the budget from when they are asked
+    // for, and the store takes them before it pins or takes pages itself.
+    void adopt_behind(std::size_t bytes = 0) {
         if (!behind_) { return; }
-        std::vector<std::unique_ptr<HostPages>> ready;
-        bool refused = false;
-        {
-            std::lock_guard lock(behind_->mutex);
-            ready.swap(behind_->ready);
-            refused = std::exchange(behind_->refused, false);
-        }
-        for (auto& page : ready) { add_chunk(std::move(page)); }
-        if (refused) {
+        for (auto& block : behind_->take(bytes)) { add_chunk(std::move(block)); }
+        if (behind_->refused()) {
             give_back_free_chunks();
             stop_pinning();
         }
@@ -1605,11 +1521,7 @@ private:
     // in progress.
     void drain_behind() {
         if (!behind_) { return; }
-        {
-            std::unique_lock lock(behind_->mutex);
-            behind_->wanted = 0;
-            behind_->changed.wait(lock, [&] { return !behind_->busy; });
-        }
+        behind_->cancel();
         adopt_behind();
     }
 
@@ -1618,9 +1530,7 @@ private:
     // shrinks as in pin_within_room.
     void refill_behind() {
         if (!behind_ || pinning_stopped_) { return; }
-        std::lock_guard lock(behind_->mutex);
-        const std::size_t asked =
-            behind_->wanted + (behind_->busy ? 1U : 0U) + behind_->ready.size();
+        const std::size_t asked   = behind_->outstanding() / kPageBytes;
         const std::size_t free    = free_pages_.size() + asked;
         const std::size_t pinned  = static_cast<std::size_t>(host_pinned() / kPageBytes) + asked;
         const auto reserve        = static_cast<std::size_t>(host_reserve_ / kPageBytes);
@@ -1633,9 +1543,11 @@ private:
             host_reserve_    = std::min(host_reserve_, host_budget_);
             pinning_stopped_ = true;
         }
-        if (allowed == 0) { return; }
-        behind_->wanted += allowed;
-        behind_->changed.notify_all();
+        for (std::size_t rest = allowed; rest != 0;) {
+            const std::size_t part = std::min(rest, kPinPartPages);
+            behind_->ask(part * kPageBytes);
+            rest -= part;
+        }
     }
 
     // After a copy the driver refused: Windows and WSL2 charge pinned memory to the card, so the
@@ -2405,7 +2317,7 @@ private:
     std::function<void(std::uint64_t)> copy_refused_;
     std::uint64_t copies_refused_ = 0;
     std::function<std::optional<std::uint64_t>()> pinnable_;
-    std::unique_ptr<Behind> behind_; // joined in the destructor, before any page goes
+    std::unique_ptr<HostPageFeeder> behind_; // pin_behind(): pins the reserve back
     std::vector<std::unique_ptr<HostPages>> chunks_;
     std::vector<std::byte*> free_pages_;
     // Last, since their pages go back to the free ones: the pages of records not yet written

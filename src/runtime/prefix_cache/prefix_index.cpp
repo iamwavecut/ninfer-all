@@ -833,8 +833,22 @@ bool PrefixCacheIndex::allocate_slabs(std::uint32_t count, std::vector<std::uint
                                       double claim) {
     out.clear();
     const auto images = protect_snapshot != kNoId ? 1U : 0U;
-    return make_host_room(count, images, protect_snapshot, keep_snapshot, claim) &&
-           take_free_slabs(count, out, images);
+    // Slabs can lack host memory (limit_host_slabs): the smaller tier makes room then.
+    while (make_host_room(count, images, protect_snapshot, keep_snapshot, claim)) {
+        if (take_free_slabs(count, out, images)) { return true; }
+    }
+    return false;
+}
+
+void PrefixCacheIndex::limit_host_slabs(std::uint32_t backed) {
+    const std::uint32_t kv = used_host_slabs() - host_images_ * config_.image_slabs;
+    std::erase_if(free_slabs_, [backed](std::uint32_t slab) { return slab >= backed; });
+    std::make_heap(free_slabs_.begin(), free_slabs_.end(), std::greater<>{});
+    config_.host_slabs = backed;
+    if (config_.host_image_limit) {
+        config_.host_image_limit =
+            std::min(*config_.host_image_limit, (backed - kv) / config_.image_slabs);
+    }
 }
 
 void PrefixCacheIndex::release_host_image(Snapshot& snapshot) {
@@ -1855,6 +1869,12 @@ bool PrefixCacheIndex::take_free_slabs(std::uint32_t count, std::vector<std::uin
                                         std::uint32_t images) {
     out.clear();
     if (!host_fits(count, images)) { return false; }
+    // The lowest free slabs go first, so those in use and these all lie below this bound.
+    const std::uint32_t end = used_host_slabs() + count;
+    if (const std::uint32_t backed = backend_->back_host_slabs(end); backed < end) {
+        limit_host_slabs(backed);
+        return false;
+    }
     out.reserve(count);
     host_images_ += images;
     for (std::uint32_t taken = 0; taken < count; ++taken) {

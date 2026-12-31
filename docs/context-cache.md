@@ -10,6 +10,13 @@ Qwen3.5 and its variants use the [hybrid cache](https://iamwavecut.github.io/nin
 It can reuse matching prompt blocks and recurrent snapshots. Use `--host-cache-mib` to set the host budget.
 A value of zero keeps that cache on the GPU.
 
+The budget is a ceiling. On native Linux every cache pins a reserve at startup and more memory in
+the background as its entries fill what it holds, so a light load leaves the rest of the budget to
+other processes. The cache evicts only at the budget. If the host has no memory for more, the
+cache works within what it holds until the next start. On Windows and WSL2 the Qwen3.5 family pins
+the whole budget at startup ([Windows](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html#build)).
+`ninfer:context_occupancy{pool="host_pinned_bytes"}` shows the memory a cache holds.
+
 The host limits (`--host-state-slots`, `--host-kv-mib`) and history limits
 (`--max-private-continuations`, `--max-shared-prefixes`) keep the selected cache.
 The hybrid cache is the default for pipeline stages and tensor parallelism too. It shares the
