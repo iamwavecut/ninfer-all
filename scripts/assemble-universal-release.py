@@ -123,7 +123,9 @@ def archive(root, platform):
     prefix = root.parent / f'{root.name}.{suffix}'
     if suffix == '7z':
         clear_archive(prefix)
-        subprocess.run(['7z', 'a', '-t7z', '-mx=3', '-bsp1', '-v1900m', str(prefix), str(root)], check=True)
+        # 7-Zip stores a relative path whole: the package folder must be the archive's root.
+        subprocess.run(['7z', 'a', '-t7z', '-mx=3', '-bsp1', '-v1900m', prefix.name, root.name],
+                       cwd=root.parent, check=True)
         volumes = finish_volumes(prefix, sorted(root.parent.glob(f'{prefix.name}.[0-9][0-9][0-9]')))
         if volumes:
             subprocess.run(['7z', 't', '-bsp1', str(volumes[0])], check=True)
