@@ -833,8 +833,37 @@ bool PrefixCacheIndex::allocate_slabs(std::uint32_t count, std::vector<std::uint
                                       double claim) {
     out.clear();
     const auto images = protect_snapshot != kNoId ? 1U : 0U;
-    return make_host_room(count, images, protect_snapshot, keep_snapshot, claim) &&
-           take_free_slabs(count, out, images);
+    // Slabs can lack host memory (limit_host_slabs): the smaller tier makes room then.
+    while (make_host_room(count, images, protect_snapshot, keep_snapshot, claim)) {
+        if (take_free_slabs(count, out, images)) { return true; }
+    }
+    return false;
+}
+
+bool PrefixCacheIndex::back_slabs(std::uint32_t count) {
+    // The lowest free slabs go first, so those in use and the next `count` lie below this bound.
+    const std::uint32_t end    = used_host_slabs() + count;
+    const std::uint32_t backed = backend_->back_host_slabs(end);
+    if (backed >= end) { return true; }
+    limit_host_slabs(backed);
+    return false;
+}
+
+void PrefixCacheIndex::limit_host_slabs(std::uint32_t backed) {
+    std::erase_if(free_slabs_, [backed](std::uint32_t slab) { return slab >= backed; });
+    std::make_heap(free_slabs_.begin(), free_slabs_.end(), std::greater<>{});
+    if (config_.host_image_limit) {
+        // Blocks past their smaller share go when the next copy needs the room.
+        const std::uint64_t share =
+            (std::uint64_t{*config_.host_image_limit} * backed + config_.host_slabs - 1U) /
+            config_.host_slabs;
+        config_.host_kv_max      = config_.kv_limit();
+        config_.host_image_limit = std::max(
+            host_images_, static_cast<std::uint32_t>(std::min<std::uint64_t>(
+                              share, backed / std::max(1U, config_.image_slabs))));
+        host_shrunk_ = true;
+    }
+    config_.host_slabs = backed;
 }
 
 void PrefixCacheIndex::release_host_image(Snapshot& snapshot) {
@@ -925,10 +954,15 @@ void PrefixCacheIndex::restore_metadata(SnapshotRef ref, std::uint32_t hits, boo
 bool PrefixCacheIndex::reserve_import(std::uint32_t blocks, std::uint32_t snapshots,
                                       std::uint32_t tails) {
     const auto slabs = std::uint64_t{snapshots} * config_.image_slabs + blocks + tails;
-    return slabs <= config_.host_slabs &&
-           make_host_room(static_cast<std::uint32_t>(slabs), snapshots, kNoId, kNoId,
-                          std::numeric_limits<double>::infinity()) &&
-           free_nodes_.size() >= blocks && free_snapshots_.size() >= snapshots;
+    // The import takes these slabs one entry after another, so all of them have memory first.
+    do {
+        if (slabs > config_.host_slabs ||
+            !make_host_room(static_cast<std::uint32_t>(slabs), snapshots, kNoId, kNoId,
+                            std::numeric_limits<double>::infinity())) {
+            return false;
+        }
+    } while (!back_slabs(static_cast<std::uint32_t>(slabs)));
+    return free_nodes_.size() >= blocks && free_snapshots_.size() >= snapshots;
 }
 
 std::vector<SnapshotRef> PrefixCacheIndex::live_snapshots() const {
@@ -1854,7 +1888,7 @@ void PrefixCacheIndex::collect_persistable(std::vector<NodeRef>& nodes,
 bool PrefixCacheIndex::take_free_slabs(std::uint32_t count, std::vector<std::uint32_t>& out,
                                         std::uint32_t images) {
     out.clear();
-    if (!host_fits(count, images)) { return false; }
+    if (!host_fits(count, images) || !back_slabs(count)) { return false; }
     out.reserve(count);
     host_images_ += images;
     for (std::uint32_t taken = 0; taken < count; ++taken) {
@@ -2254,7 +2288,9 @@ void PrefixCacheIndex::check_invariants() const {
             invariant("pinned snapshot has an unpinned anchor path");
         }
     }
-    if (images != host_images_ || !host_fits(0, 0)) { invariant("Host capacity mismatch"); }
+    if (images != host_images_ || (!host_fits(0, 0) && !host_shrunk_)) {
+        invariant("Host capacity mismatch");
+    }
     for (const auto id : staged_) {
         if (id != kNoId) { ++slab_uses[id]; }
     }

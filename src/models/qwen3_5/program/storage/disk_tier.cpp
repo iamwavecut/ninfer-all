@@ -328,6 +328,11 @@ ProgramImpl::DiskLookup ProgramImpl::load_disk_branch(const PreparedPromptData& 
             const auto count = static_cast<std::uint32_t>(n - std::min(n, matched_blocks));
             job->pages.reserve(count);
             if (direct) {
+                if (!hybrid_->host_slabs_ready(count)) {
+                    // The Host tier grows for them meanwhile; the next pass looks again.
+                    plan.disk_checked = false;
+                    return DiskLookup::Pending;
+                }
                 const auto staged = hybrid_->index().stage_read(count);
                 if (staged.size() != count) { return DiskLookup::Miss; }
                 for (auto id : staged) { job->pages.push_back(hybrid_->slab(id)); }

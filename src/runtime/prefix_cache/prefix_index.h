@@ -5,6 +5,7 @@
 #include "runtime/prefix_cache/retention.h"
 #include "runtime/prefix_cache/session_history.h"
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -99,11 +100,13 @@ struct PrefixIndexConfig {
     bool endpoint_anchors = true;
     // With separate capacities the remaining slabs are for KV blocks and tails only.
     std::optional<std::uint32_t> host_image_limit;
+    // Nodes are counted for this many slabs of blocks: a smaller tier gives them no more.
+    std::uint32_t host_kv_max = kNoId;
     std::optional<std::uint32_t> private_limit;
     std::optional<std::uint32_t> shared_limit;
 
     [[nodiscard]] std::uint32_t kv_limit() const {
-        return host_slabs - host_image_limit.value_or(0) * image_slabs;
+        return std::min(host_slabs - host_image_limit.value_or(0) * image_slabs, host_kv_max);
     }
 };
 
@@ -120,6 +123,11 @@ public:
 
     // The snapshot keeps its host image but loses its device image copy.
     virtual void drop_snapshot_device_image(SnapshotRef /*snapshot*/) noexcept {}
+
+    // Host memory must back the slabs below `end` before the index hands one of them out. Returns
+    // how many the backend holds: fewer than `end` when the host has no memory for more, and the
+    // index then works within those.
+    virtual std::uint32_t back_host_slabs(std::uint32_t end) { return end; }
 };
 
 struct MatchCandidate {
@@ -359,6 +367,12 @@ public:
 
     // A separate state count bounds copies, including pending writes. Once full, keep
     // new states on the device until a real eviction needs their slots.
+    // Has host memory back `count` slabs beyond those in use. False when the host has none for all
+    // of them: the tier is then smaller (config().host_slabs).
+    [[nodiscard]] bool back_slabs(std::uint32_t count);
+    [[nodiscard]] std::uint32_t used_host_slabs() const noexcept {
+        return config_.host_slabs - static_cast<std::uint32_t>(free_slabs_.size());
+    }
     [[nodiscard]] bool eager_backup() const noexcept {
         return !config_.host_image_limit || host_images_ < *config_.host_image_limit;
     }
@@ -572,6 +586,9 @@ private:
                                       std::uint32_t protect_snapshot, std::uint32_t keep_snapshot,
                                       double claim);
     void free_slab(std::uint32_t slab);
+    // Gives up the slabs from `backed` on, all of them free: the host has no memory for them.
+    // Separate capacities keep their shares of the rest.
+    void limit_host_slabs(std::uint32_t backed);
 
     void remove_snapshot(std::uint32_t snapshot);
     // Snapshot ancestry: `above` lies on `below`'s path at a smaller frontier.
@@ -634,6 +651,7 @@ private:
     std::uint32_t dead_tail_ = kNoId;
 
     std::vector<std::uint32_t> free_slabs_;
+    bool host_shrunk_ = false; // blocks may hold more than their share (limit_host_slabs)
     std::vector<std::uint32_t> staged_;
     std::uint32_t host_images_ = 0;
     std::vector<SlotState> slot_state_;

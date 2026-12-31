@@ -6,6 +6,8 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -39,9 +41,44 @@ void ensure_driver_initialized();
 
 // Pinned host memory that cuMemMap places in a device's address range, where kernels read and
 // write it across the bus in place. Its granularity, or zero when the driver maps no host memory
-// (no virtual memory management, or a driver before CUDA 12.2).
+// (no virtual memory management, or an old driver: a Tesla P100 had none with driver 535 and
+// memory of the device's NUMA node with 550).
 [[nodiscard]] std::size_t host_granularity(int device);
 [[nodiscard]] CUmemGenericAllocationHandle create_host(std::size_t bytes);
+
+// Pinned host memory from cuMemCreate, which the CPU and the devices of this process read and write
+// at one address, as they do registered pages. The driver makes it without the lock that launches
+// and copies take: 2 GiB kept the launches beside them waiting for 0.02 ms at most, where a first
+// touch and cudaHostRegister kept them for up to 28 ms (RTX 4090, EPYC 7742, driver 610). Changes
+// of the devices' maps do wait for it, so a block comes in 8 MiB pieces that let them pass, from
+// each NUMA node of the thread's CPUs in turn (NodeTurns). The kernel does not charge it to the
+// process's control group.
+class HostBlock {
+public:
+    // Whether the driver makes such memory: tried once a device's context is active, false before
+    // that. False under WDDM, WSL2 included, which charges pinned memory to the shared GPU memory.
+    [[nodiscard]] static bool available();
+    // `bytes` of zeroed memory for every device with an active context. Null where it is not
+    // available or the driver has none left: registered pages serve there.
+    [[nodiscard]] static std::unique_ptr<HostBlock> create(std::size_t bytes);
+    ~HostBlock();
+    HostBlock(const HostBlock&)            = delete;
+    HostBlock& operator=(const HostBlock&) = delete;
+
+    [[nodiscard]] std::byte* data() const noexcept { return reinterpret_cast<std::byte*>(base_); }
+
+private:
+    HostBlock() = default;
+    static std::unique_ptr<HostBlock> create_at(const CUmemLocation& location, std::size_t bytes);
+    static std::optional<CUmemLocation> location();
+    friend std::size_t host_granularity(int device);
+    friend CUmemGenericAllocationHandle create_host(std::size_t bytes);
+
+    CUdeviceptr base_   = 0;
+    std::size_t bytes_  = 0; // whole granules
+    std::size_t mapped_ = 0; // of those, from the start
+    std::vector<CUmemGenericAllocationHandle> pieces_;
+};
 
 // Grants read/write access to `[va, va + bytes)` for each device in `devices`. The first device is
 // the one that owns the physical memory; the rest are peers that address it directly.

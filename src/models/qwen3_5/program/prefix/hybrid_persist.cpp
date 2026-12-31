@@ -362,8 +362,14 @@ HybridPersistResult HybridPrefixCache::load(const std::filesystem::path& path,
         out.required_host_bytes = slabs * slab_bytes;
         out.host_bytes          = static_cast<std::uint64_t>(config_.host_slabs) * slab_bytes;
 
-        const pc::HostRestorePlan plan =
+        pc::HostRestorePlan plan =
             pc::plan_host_restore(parents, shapes, config_.host_slabs, config_);
+        if (!index_->back_slabs(static_cast<std::uint32_t>(plan.slabs))) {
+            // The host has no memory for all of it: the choice again, for what it holds.
+            const pc::PrefixIndexConfig& held = index_->config();
+            plan           = pc::plan_host_restore(parents, shapes, held.host_slabs, held);
+            out.host_bytes = static_cast<std::uint64_t>(held.host_slabs) * slab_bytes;
+        }
         const std::uint64_t planned = reader.read() + plan.slabs * slab_bytes + kFooterBytes;
         phase.emplace(observer, StartupPhase::PrefixCacheLoad, StartupProgressUnit::Bytes, planned);
         phase->progress(reader.read(), planned);

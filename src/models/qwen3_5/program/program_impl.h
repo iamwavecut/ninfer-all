@@ -402,6 +402,10 @@ struct HybridLaneState {
     std::uint32_t session_prompt_tokens = 0;
     std::uint64_t publication_order = 0;
     bool save_retry = false;
+    // What its Host copies can take before it ends: slabs of its snapshots, and the full blocks
+    // of its prompt, which the blocks of its answer extend (hybrid_prepare_host).
+    std::uint32_t snapshot_slabs = 0;
+    std::uint32_t prompt_blocks  = 0;
     std::uint32_t graft_blocks = 0;
     bool active  = false;
     bool publish = false;
@@ -1590,6 +1594,8 @@ private:
     [[nodiscard]] std::uint32_t hybrid_backend_frontier(std::uint32_t frontier) const noexcept;
     // Inserts every newly committed full block of the lane's sequence into the tree, then
     // publishes the pending taps those blocks complete.
+    // Has the Host tier grow for what the active lanes can still write to it, while they compute.
+    void hybrid_prepare_host();
     void hybrid_publish_blocks(SequenceState& sequence);
     // Snapshots the lane's committed state at the prefill frontier `frontier`; a boundary tap is
     // published as SnapshotKind::Boundary.

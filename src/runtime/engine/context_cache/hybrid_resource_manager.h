@@ -374,6 +374,7 @@ public:
             hybrid.host_slab_bytes * (hybrid.host_slabs - hybrid.host_free_slabs);
         out.host_state_occupied_slots      = hybrid.host_state_slots;
         out.host_kv_occupied_bytes         = hybrid.host_slab_bytes * hybrid.host_kv_slabs;
+        out.host_cache_pinned_bytes        = hybrid.host_pinned_bytes;
         out.hybrid_snapshot_hits           = hybrid.snapshot_hits;
         out.hybrid_reused_tokens           = hybrid.reused_tokens;
         out.hybrid_blocks_inserted         = hybrid.blocks_inserted;
@@ -385,6 +386,7 @@ public:
         out.hybrid_host_image_writes       = hybrid.host_image_writes;
         out.hybrid_host_block_writes       = hybrid.host_block_writes;
         out.hybrid_host_copies_refused     = hybrid.host_copies_refused;
+        out.hybrid_host_pin_waits          = hybrid.host_pin_waits;
         out.hybrid_host_image_restores     = hybrid.host_image_restores;
         out.hybrid_host_block_restores     = hybrid.host_block_restores;
         publish_hybrid_transfers(hybrid, out);

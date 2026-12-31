@@ -56,6 +56,7 @@ int main() {
     sample.stats.pressure_checkpoints_dropped  = 4;
     sample.stats.main_kv_h2d_bytes             = 1 << 20;
     sample.stats.host_state_occupied_slots     = 6;
+    sample.stats.host_cache_pinned_bytes       = 4194304;
     sample.stats.waiting_expired_requests      = 2;
     sample.stats.cancelled_prefills                = 2;
     sample.stats.cancelled_prefill_computed_tokens = 6144;
@@ -125,6 +126,7 @@ int main() {
                           at("ninfer:context_transfer_bytes_total"
                              "{object=\"main_kv\",direction=\"h2d\"}") == 1048576.0 &&
                           at("ninfer:context_occupancy{pool=\"host_state_slots\"}") == 6.0 &&
+                          at("ninfer:context_occupancy{pool=\"host_pinned_bytes\"}") == 4194304.0 &&
                           body.find("# TYPE ninfer:context_selections_total counter") !=
                               std::string::npos &&
                           body.find("# TYPE ninfer:context_occupancy gauge") != std::string::npos,

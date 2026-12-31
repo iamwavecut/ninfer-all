@@ -139,15 +139,29 @@ struct Snapshot {
   reclaim an unpinned idle image. For a tap, the cache can release a device image that has
   a complete host copy. Without a staging image, a tap can copy the state to host memory
   only at a committed frontier. The lane waits for the transfer before it writes again.
-- **HostSlabPool**: one pinned allocation of `host_cache_bytes`, divided into slabs. A slab holds
+- **HostSlabPool**: pinned memory of at most `host_cache_bytes`, divided into slabs. A slab holds
   one block bundle: the Main page packed with its Host page layout, then the backend page at the
   next 4 KiB boundary; `slab_bytes` is that record rounded up to 4 KiB. A snapshot image uses
   `image_slabs = ceil(image_bytes / slab_bytes)` slabs, not necessarily contiguous (the image's
   packed byte `o` lives in slab `o / slab_bytes`), and a snapshot with a tail one slab more. The
   free list is an index stack, O(1). There is no fragmentation and no geometry check: capacity is
   `free_slabs`. A nonzero budget smaller than one snapshot plus one block is rejected at startup.
-  The pool is pinned in chunks of at most 4 GiB of whole slabs (one very large pinned allocation can
-  fail or stall under WDDM); a slab never crosses chunks. A strided copy run joins consecutive
+  The pool is pinned in chunks of whole slabs; a slab never crosses chunks. On native Linux a chunk
+  is 64 MiB. Startup pins 512 MiB, and a thread (`HostPageFeeder`) pins the chunks after it, from
+  `cuMemCreate` where the driver gives the CPU such memory: it holds no launch up, where
+  `cudaHostRegister` held them for 8 to 28 ms a chunk (`HostPages::allocate_pinned`). Changes of the
+  devices' memory maps do wait for it (71 ms beside 64 MiB allocations), so each chunk comes in 8 MiB
+  pieces that let them pass first (2 ms at most). The
+  pool asks for them ahead of the copies: at admission for the blocks, taps and endpoint that the
+  active lanes can write, and at each `poll()` for 512 MiB beyond the slabs in use. Allocation takes
+  the lowest free slab, so the slabs in use and the next ones lie in the pinned part. A copy that
+  finds it short waits for the thread (`host_pin_waits`). When the host refuses a chunk, or it would
+  leave the host less than 1 GiB of available memory, the index
+  gives up the slabs without memory, separate image and KV capacities keep their shares of the
+  rest, and it evicts within that. An import or a load of a saved tree has memory for all its
+  entries before it takes the first; a disk read waits for its slabs while the lanes go on. Under
+  WDDM, and with drivers that make no such memory (535), startup pins the whole
+  budget, in chunks of at most 4 GiB (one very large pinned allocation can fail or stall there). A strided copy run joins consecutive
   pages only while their slab records share a chunk and advance by one pitch no larger than the
   device's maximum copy pitch. Any two records form a candidate run, so records in different
   chunks, or gigabytes apart in one, must be split explicitly. A 52 GB Host tier otherwise produced

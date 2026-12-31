@@ -29,8 +29,14 @@ using runtime::prefix_cache::TapPlannerConfig;
 namespace {
 
 constexpr auto kFullPage = static_cast<std::uint32_t>(kPagedKVPageSize);
-// Largest single pinned allocation of the Host slab pool.
+// One pinned allocation of the Host slab pool where startup pins all of it: one very large
+// allocation can fail or stall on Windows (WDDM) where several smaller ones succeed.
 constexpr std::size_t kHostChunkBytes = std::size_t{4} << 30U;
+// And where the pool grows while requests run, on a thread of its own: 18 ms each on an
+// RTX 4090 host with an EPYC 7742 (HostPages::allocate_pinned).
+constexpr std::size_t kHostGrowthBytes = std::size_t{64} << 20U;
+// What a growing pool pins at startup, and keeps pinned beyond the slabs in use.
+constexpr std::size_t kHostReserveBytes = std::size_t{512} << 20U;
 
 std::span<const std::byte* const> const_records(const std::vector<std::byte*>& records) noexcept {
     return {reinterpret_cast<const std::byte* const*>(records.data()), records.size()};
@@ -53,7 +59,7 @@ HybridPrefixCache::HybridPrefixCache(const DeviceContext& device, const PrefixIn
                                      qwen3_5::StateImageDevicePool& state_pool,
                                      const HybridHostLayout& host,
                                      std::vector<HybridRestoreLayer> layers,
-                                     StartupPhaseScope* pin_progress)
+                                     const StartupObserver& observer)
     : config_(config), taps_(taps), text_pages_(&text_pages), backend_pages_(backend_pages),
       states_(&states), state_pool_(&state_pool), host_layout_(host), images_(config.max_snapshots),
       layers_(std::move(layers)), produced_(device) {
@@ -85,25 +91,39 @@ HybridPrefixCache::HybridPrefixCache(const DeviceContext& device, const PrefixIn
         if (host.slab_bytes == 0 || config.image_slabs != host.image_slabs) {
             throw std::invalid_argument("hybrid Host tier configuration is inconsistent");
         }
-        slabs_per_chunk_ = static_cast<std::uint32_t>(
-            std::max<std::size_t>(1U, kHostChunkBytes / host.slab_bytes));
-        const std::uint64_t total = static_cast<std::uint64_t>(config.host_slabs) * host.slab_bytes;
-        std::uint64_t pinned      = 0;
-        host_chunks_.reserve((config.host_slabs + slabs_per_chunk_ - 1U) / slabs_per_chunk_);
-        for (std::uint32_t first = 0; first < config.host_slabs; first += slabs_per_chunk_) {
-            const std::uint32_t slabs = std::min(slabs_per_chunk_, config.host_slabs - first);
-            const std::size_t bytes   = static_cast<std::size_t>(slabs) * host.slab_bytes;
+        const bool grows = HostPages::pins_beside_work();
+        const auto slabs_of = [&](std::size_t bytes) {
+            return static_cast<std::uint32_t>(std::max<std::size_t>(1U, bytes / host.slab_bytes));
+        };
+        slabs_per_chunk_ = slabs_of(grows ? kHostGrowthBytes : kHostChunkBytes);
+        reserve_slabs_   = grows ? std::max(slabs_of(kHostReserveBytes), host.image_slabs + 2U)
+                                 : config.host_slabs;
+        host_chunks_.resize((config.host_slabs + slabs_per_chunk_ - 1U) / slabs_per_chunk_);
+        const std::size_t chunks = std::min<std::size_t>(
+            host_chunks_.size(), (reserve_slabs_ + slabs_per_chunk_ - 1U) / slabs_per_chunk_);
+        const std::uint64_t total =
+            std::uint64_t{std::min<std::uint64_t>(chunks * slabs_per_chunk_, config.host_slabs)} *
+            host.slab_bytes;
+        StartupPhaseScope phase(observer, StartupPhase::HostKvPin, StartupProgressUnit::Bytes,
+                                total);
+        for (std::size_t chunk = 0; chunk < chunks; ++chunk) {
             try {
-                host_chunks_.push_back(std::make_unique<HostPages>(bytes));
-                host_chunks_.back()->pin();
+                host_chunks_[chunk] = HostPages::allocate_pinned(chunk_bytes(chunk));
             } catch (const std::exception& error) {
                 throw std::runtime_error("pinning the hybrid prefix cache Host tier failed after " +
-                                         std::to_string(pinned >> 20U) + " of " +
+                                         std::to_string(pinned_bytes() >> 20U) + " of " +
                                          std::to_string(total >> 20U) + " MiB (" + error.what() +
                                          "); lower --host-cache-mib");
             }
-            pinned += bytes;
-            if (pin_progress != nullptr) { pin_progress->progress(pinned, total); }
+            pinned_slabs_ +=
+                static_cast<std::uint32_t>(host_chunks_[chunk]->size() / host.slab_bytes);
+            phase.progress(pinned_bytes(), total);
+        }
+        phase.complete(total, total);
+        asked_slabs_ = pinned_slabs_;
+        if (grows && pinned_slabs_ < config.host_slabs) {
+            feeder_ = std::make_unique<HostPageFeeder>(
+                [&device] { device.bind_to_current_thread(); });
         }
         CUDA_CHECK(cudaStreamCreateWithFlags(&restore_stream_, cudaStreamNonBlocking));
     }
@@ -332,6 +352,58 @@ bool HybridPrefixCache::write_live_image(SnapshotRef snapshot, StateImageHandle 
     }
 }
 
+// ---- Host memory -------------------------------------------------------------------------------
+
+std::size_t HybridPrefixCache::chunk_bytes(std::size_t chunk) const noexcept {
+    const std::size_t first = chunk * slabs_per_chunk_;
+    return std::min<std::size_t>(slabs_per_chunk_, config_.host_slabs - first) *
+           host_layout_.slab_bytes;
+}
+
+void HybridPrefixCache::ask_host_slabs(std::uint32_t end) {
+    end = std::min(end, config_.host_slabs);
+    while (feeder_ && asked_slabs_ < end) {
+        const std::size_t bytes = chunk_bytes(asked_slabs_ / slabs_per_chunk_);
+        feeder_->ask(bytes);
+        asked_slabs_ += static_cast<std::uint32_t>(bytes / host_layout_.slab_bytes);
+    }
+}
+
+void HybridPrefixCache::adopt_host_chunks(std::size_t bytes) {
+    if (!feeder_) { return; }
+    for (auto& chunk : feeder_->take(bytes)) {
+        const auto slabs = static_cast<std::uint32_t>(chunk->size() / host_layout_.slab_bytes);
+        host_chunks_[pinned_slabs_ / slabs_per_chunk_] = std::move(chunk);
+        pinned_slabs_ += slabs;
+    }
+    // The host has no memory for more: the pool keeps what it holds.
+    if (feeder_->refused() || pinned_slabs_ == config_.host_slabs) { feeder_.reset(); }
+}
+
+void HybridPrefixCache::prepare_host_slabs(std::uint64_t slabs) {
+    if (!feeder_) { return; }
+    adopt_host_chunks();
+    ask_host_slabs(static_cast<std::uint32_t>(
+        std::min<std::uint64_t>(index_->used_host_slabs() + slabs, config_.host_slabs)));
+}
+
+bool HybridPrefixCache::host_slabs_ready(std::uint32_t count) {
+    if (!feeder_) { return true; }
+    prepare_host_slabs(count);
+    return !feeder_ || index_->used_host_slabs() + count <= pinned_slabs_;
+}
+
+std::uint32_t HybridPrefixCache::back_host_slabs(std::uint32_t end) {
+    if (end <= pinned_slabs_) { return end; }
+    adopt_host_chunks();
+    if (end > pinned_slabs_ && feeder_) {
+        ++counters_.host_pin_waits;
+        ask_host_slabs(end);
+        adopt_host_chunks(std::size_t{end - pinned_slabs_} * host_layout_.slab_bytes);
+    }
+    return pinned_slabs_;
+}
+
 // ---- transfers ---------------------------------------------------------------------------------
 
 std::byte* HybridPrefixCache::slab(std::uint32_t id) const noexcept {
@@ -548,6 +620,7 @@ void HybridPrefixCache::publish_write(PendingWrite& write) {
 }
 
 void HybridPrefixCache::poll() {
+    prepare_host_slabs(reserve_slabs_);
     // Every write shares the transfer stream and every restore the restore stream, so each list
     // completes in submission order.
     while (!pending_.empty()) {
