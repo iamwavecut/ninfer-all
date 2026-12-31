@@ -593,7 +593,7 @@ pc::Session ProgramImpl::import_branch(
             }
         } reserved{index, path, {}};
         index.acquire_path(path);
-        if (context_cache.hybrid.device_snapshot_slots == 0U) {
+        if (index.config().device_snapshot_slots > *context_cache.hybrid.device_snapshot_slots) {
             cache.drain();
             const auto free_images = [&] {
                 return state_store->device_capacity() - state_store->device_occupied();

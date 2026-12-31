@@ -375,7 +375,7 @@ struct ContextCacheOptions {
     HybridPrefixCacheOptions hybrid;
     // Extra Device checkpoint StateImage slots H. Total Device StateImage capacity is C + H.
     // In Hybrid mode set this or hybrid.device_snapshot_slots, never both.
-    // Zero lets completed turns occupy idle lanes without a staging image.
+    // With an explicit H below C, idle lanes can also retain completed turns.
     std::optional<std::uint32_t> device_state_slots;
     // Catalog or tree without spare snapshots on a Qwen3.5-core model. Up to min(C,8)
     // extra device images outside the cache

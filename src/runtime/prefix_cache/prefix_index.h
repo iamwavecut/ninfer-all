@@ -354,7 +354,7 @@ public:
         return !config_.host_image_limit || host_images_ < *config_.host_image_limit;
     }
     [[nodiscard]] SnapshotRef spill_candidate(double claim) const;
-    // At zero extra capacity idle lanes lend their images to completed turns.
+    // Idle lanes can lend their images to completed turns at a low explicit limit.
     // Return a physical slot for admission, keeping a complete host copy if present.
     [[nodiscard]] SnapshotRef idle_victim() const;
     void release_idle_image(SnapshotRef snapshot);

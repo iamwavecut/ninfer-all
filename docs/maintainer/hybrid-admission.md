@@ -130,11 +130,14 @@ struct Snapshot {
   (`runtime/engine/kv_capacity.cpp`, from the per-slot bytes on the target's capacity curve) keeps
   the largest `D ≥ 1` that fits, the plan is built again with it, and startup logs the change. A
   given `D` is kept; a capacity that does not fit beside it fails naming `--device-snapshot-slots`.
-- With `--device-state-slots 0`, the tree can use only the active lanes' images for checkpoints.
-  An idle lane can lend its image to the cache. Admission pins the matching image until
+- When you set `--device-state-slots` or `--device-snapshot-slots` below the lane count,
+  idle lanes can lend their images to the cache. The index reserves entries for these images
+  without allocating more states. With zero spare images, only idle lanes can retain a
+  checkpoint on the GPU. Admission pins the matching image until
   activation commits. A cancellation before commit releases the pin. At commit the lane
   can take ownership of the frozen image and resume in place. An unrelated request can
-  reclaim an unpinned idle image. A tap can copy the current state directly to host memory
+  reclaim an unpinned idle image. For a tap, the cache can release a device image that has
+  a complete host copy. Without a staging image, a tap can copy the state to host memory
   only at a committed frontier. The lane waits for the transfer before it writes again.
 - **HostSlabPool**: one pinned allocation of `host_cache_bytes`, divided into slabs. A slab holds
   one block bundle: the Main page packed with its Host page layout, then the backend page at the

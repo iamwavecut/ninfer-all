@@ -1205,10 +1205,11 @@ Hybrid: at startup, restore the Host tier from `PATH` if the file exists; when t
 
 Set the number of extra state images on the GPU. This option keeps the selected cache.
 Do not combine it with `--device-snapshot-slots`. Each active request still has one image.
-With zero extra images the tree keeps completed turns in idle lanes. A matching request
-can take that state without a copy. Other requests can reclaim it. To save an intermediate
-checkpoint, the lane must wait for the transfer to host memory. Without room for a host
-state, only the endpoints of idle lanes remain available. With zero extra images,
+If you set a limit below the number of lanes, idle lanes can also keep completed turns.
+A matching request can take that state without a copy. Other requests can reclaim it.
+Without a spare GPU image, an intermediate checkpoint needs a transfer to host memory
+before the lane can continue. If both limits are zero, only the endpoints in idle lanes
+remain available. With zero extra GPU images,
 the tree uses the same separate reserve for stop strings as the catalog. This can take
 up to one more state image per lane, with a maximum of eight. Startup drops the reserve
 if necessary to fit the requested KV capacity. Without a hold, a turn that ends on a

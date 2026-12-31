@@ -113,8 +113,10 @@ struct Observed {
 // An idle lane is the only possible home for this endpoint. Resume it
 // without a second image, then reclaim it for an unrelated request.
 int exercise_idle_lane(const char* artifact) {
-    const auto run = [&](unsigned spare) {
+    const auto run = [&](unsigned spare, unsigned lanes = 1) {
         auto options = hybrid_options(artifact, ninfer::SpeculativeBackend::None, 8192, 0, 1);
+        options.max_concurrency = options.max_pending_requests = lanes;
+        options.context_cache.hybrid.max_new_taps = 0;
         options.context_cache.hybrid.device_snapshot_slots.reset();
         options.context_cache.device_state_slots = spare;
         options.context_cache.stop_hold_images = false;
@@ -123,6 +125,13 @@ int exercise_idle_lane(const char* artifact) {
         const auto first = engine.generate(engine.prepare_tokens(ids), greedy(8));
         ids.insert(ids.end(), first.generated_token_ids.begin(), first.generated_token_ids.end());
         ids.push_back(1024);
+        if (lanes > 1) {
+            const auto other = engine.generate(engine.prepare_tokens(synthetic_tokens(191, 7)),
+                                               greedy(8));
+            if (other.reused_prompt_tokens || other.generated_token_ids.size() != 8) {
+                throw std::runtime_error("unrelated continuation did not start cold");
+            }
+        }
         const auto next = engine.generate(engine.prepare_tokens(ids), greedy(24));
         const auto miss = engine.generate(engine.prepare_tokens(synthetic_tokens(191, 17)), greedy(4));
         if (first.generated_token_ids.size() != 8 || miss.reused_prompt_tokens ||
@@ -137,6 +146,12 @@ int exercise_idle_lane(const char* artifact) {
         idle.tokens != reference.tokens || idle.stats.hybrid_host_image_restores) {
         std::cerr << "idle-lane: resumed " << idle.reused << " tokens, expected " << reference.reused
                   << " and identical generation without a host restore\n";
+        return 1;
+    }
+    const auto partial = run(1, 2);
+    if (partial.reused != reference.reused || partial.tokens != reference.tokens ||
+        partial.stats.hybrid_host_image_restores) {
+        std::cerr << "idle-lane: lost the first of two endpoints with one spare image\n";
         return 1;
     }
     return 0;

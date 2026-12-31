@@ -1363,6 +1363,13 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
         const auto next_hybrid_split =
             [&](std::uint32_t after) -> std::optional<runtime::prefix_cache::PlannedTap> {
             if (!hybrid_taps_left()) { return std::nullopt; }
+            // Do not split a pass for a checkpoint without a destination.
+            const auto& config = hybrid_->index().config();
+            if (config.device_snapshot_slots > *context_cache.hybrid.device_snapshot_slots &&
+                (!hybrid_->host_tier() || config.host_image_limit == 0U) &&
+                state_store->device_occupied() == state_store->device_capacity()) {
+                return std::nullopt;
+            }
             for (std::size_t tap = hybrid_lane->next_tap; tap < hybrid_lane->taps.size(); ++tap) {
                 const runtime::prefix_cache::PlannedTap& planned = hybrid_lane->taps[tap];
                 if (planned.placement == runtime::prefix_cache::TapPlacement::Exact &&

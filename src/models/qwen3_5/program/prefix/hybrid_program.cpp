@@ -124,10 +124,14 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
 
     config.host_slabs            = slabs;
     config.image_slabs           = host.image_slabs;
-    // Without extra images, only completed turns can occupy inactive lanes.
-    // These are index entries, not additional physical states.
-    config.device_snapshot_slots = !device_slots && context_cache.enabled
-                                       ? max_concurrency : device_slots;
+    // When the checkpoint pool cannot keep even one endpoint per lane,
+    // completed turns can also occupy inactive lanes. These index entries
+    // reserve no extra physical states.
+    config.device_snapshot_slots = device_slots;
+    if (context_cache.enabled && device_slots < max_concurrency &&
+        !options.fit_device_snapshot_slots) {
+        config.device_snapshot_slots += max_concurrency;
+    }
     config.block_bytes           = host.block_payload_bytes;
     config.image_bytes           = host.image_bytes;
     if (limits) { config.host_image_limit = limits->images; }
@@ -916,7 +920,8 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
         if (!transaction.backend_pages) { return false; }
     }
     transaction.state = state_store->reserve_destination();
-    if (!transaction.state && context_cache.hybrid.device_snapshot_slots == 0U) {
+    if (!transaction.state &&
+        index.config().device_snapshot_slots > *context_cache.hybrid.device_snapshot_slots) {
         // A write may still pin the last idle image. Do not start a restore
         // until its source has settled and one lane is guaranteed a state.
         hybrid_->drain();
@@ -1652,10 +1657,13 @@ void ProgramImpl::hybrid_capture_tap(SequenceState& sequence, std::uint32_t fron
         ++counters.taps_skipped;
         return;
     }
-    if (context_cache.hybrid.device_snapshot_slots == 0U) {
+    const auto image = context_cache.hybrid.device_snapshot_slots == 0U
+                           ? std::nullopt : state_store->reserve_destination();
+    if (!image) {
         // With no staging image a tap must complete now. Never queue a
         // mutable state for publication after the next prefill step.
-        if (frontier != sequence.text_kv_valid || sequence.state.read != sequence.state.write ||
+        if (!hybrid_->host_tier() || index.config().host_image_limit == 0U ||
+            frontier != sequence.text_kv_valid || sequence.state.read != sequence.state.write ||
             !lane.pending.empty()) {
             index.release_device_slot(*slot);
             ++counters.taps_skipped;
@@ -1671,12 +1679,6 @@ void ProgramImpl::hybrid_capture_tap(SequenceState& sequence, std::uint32_t fron
         }
         lane.last_capture = frontier;
         hybrid_publish_pending(sequence, true);
-        return;
-    }
-    const std::optional<StateImageHandle> image = state_store->reserve_destination();
-    if (!image) {
-        index.release_device_slot(*slot);
-        ++counters.taps_skipped;
         return;
     }
     try {
@@ -1920,6 +1922,17 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_tap_slot(double claim) {
     };
     auto slot = reserve();
     while (!slot && hybrid_->await_snapshot_write()) { slot = reserve(); }
+    // A free descriptor can represent an active lane. Recycle an idle
+    // image with a complete backup before splitting the prompt for a tap.
+    auto& index = hybrid_->index();
+    if (slot && *context_cache.hybrid.device_snapshot_slots &&
+        index.config().device_snapshot_slots > *context_cache.hybrid.device_snapshot_slots &&
+        state_store->device_occupied() == state_store->device_capacity()) {
+        const auto victim = index.idle_victim();
+        if (victim.valid() && index.snapshot(victim).host == pc::CopyState::Resident) {
+            index.release_idle_image(victim);
+        }
+    }
     return slot;
 }
 
@@ -2086,12 +2099,13 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                 text_kv_addresses->can_release_after_deactivate(sequence.kv->text) &&
                 (!sequence.kv->backend || backend_kv_addresses->can_release_after_deactivate(
                                               *sequence.kv->backend));
+            const bool keep_endpoint = context_cache.hybrid.session_files ||
+                hybrid_->index().config().device_snapshot_slots >
+                    *context_cache.hybrid.device_snapshot_slots;
             if (endpoint && request.publish_continuation && kv_releasable && backend_caught_up &&
                 frontier != 0 && !pc::inside_exclusion(frontier, lane_state.exclusions) &&
                 root_snapshot_allowed(sequence.prefix_identity.lora_key(), anchor_blocks) &&
-                (context_cache.hybrid.session_files ||
-                 context_cache.hybrid.device_snapshot_slots == 0U ||
-                 frontier >= lane_state.deepest_snapshot + pc::kMinimumTapSeparation) &&
+                (keep_endpoint || frontier >= lane_state.deepest_snapshot + pc::kMinimumTapSeparation) &&
                 frontier <= sequence.ledger.size() && lane_state.path.size() >= anchor_blocks &&
                 !sequence.state.fork_pending && sequence.state.read == sequence.state.write &&
                 state_store->role(sequence.state.write) == StateImageRole::ActiveMutable) {
@@ -2099,8 +2113,8 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                 // An echoing client's lineage moves past the endpoint it resumed from here, so a
                 // slot it needs comes from its own lineage before another conversation's snapshot.
                 hybrid_supersede_resume(lane_state, frontier, pc::Supersession::Endpoint);
-                // A file-backed session needs a saveable endpoint even for a
-                // short reply. Keep the victim order and all reader pins.
+                // Save even a short reply for file-backed sessions. A lane can
+                // also lend its own image without taking a spare from a peer.
                 const double claim = context_cache.hybrid.session_files
                     ? std::numeric_limits<double>::infinity()
                     : index.estimate_priority(lane_state.deepest_snapshot, frontier,
@@ -2261,8 +2275,9 @@ HybridPrefixCacheStats ProgramImpl::hybrid_stats() const noexcept {
     out.host_slabs                      = config.host_slabs;
     out.host_free_slabs                 = index.host_free_slabs;
     out.host_slab_bytes                 = hybrid_->host_layout().slab_bytes;
-    out.free_device_snapshot_slots = context_cache.hybrid.device_snapshot_slots == 0U
-        ? 0U : index.free_device_slots;
+    out.free_device_snapshot_slots = std::min({index.free_device_slots,
+        *context_cache.hybrid.device_snapshot_slots,
+        state_store->device_capacity() - state_store->device_occupied()});
     out.admissions                      = counters.admissions;
     out.snapshot_hits                   = counters.snapshot_hits;
     out.reused_tokens                   = counters.reused_tokens;
