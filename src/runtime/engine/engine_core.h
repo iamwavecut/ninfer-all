@@ -17,6 +17,7 @@
 #include "runtime/contract/resources.h"
 #include "runtime/engine/idle_profile.h"
 #include "runtime/engine/prefill_pacing.h"
+#include "runtime/engine/prefill_policy.h"
 #include "runtime/engine/request_record.h"
 #include "runtime/engine/context_cache/resource_manager.h"
 #include "runtime/engine/diagnostics.h"
@@ -2013,10 +2014,8 @@ private:
             request->speculative_stats  = std::move(aborted.speculative);
             if (aborted.salvaged) { ++cumulative_stats_.salvaged_continuations; }
             if (scheduler_.owns_prefill_lane(lane)) {
-                ++cumulative_stats_.cancelled_prefills;
-                cumulative_stats_.cancelled_prefill_computed_tokens +=
-                    request->computed_prompt_tokens;
-                if (aborted.salvaged) { ++cumulative_stats_.cancelled_prefills_salvaged; }
+                record_cancelled_prefill(cumulative_stats_, request->computed_prompt_tokens,
+                                         aborted.salvaged);
                 scheduler_.clear_prefill_lane(lane);
             }
             append_output(request, commit_output(*request));

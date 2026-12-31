@@ -2130,6 +2130,24 @@ struct Qwen4ExpCore::Impl {
                                                    : PrefixReusePath::PrivateResponseReplay;
     }
 
+    [[nodiscard]] std::pair<std::uint32_t, std::uint32_t>
+    slot_sources(std::uint32_t s, const Request& r, bool drafting, bool whole) const {
+        const auto& slot = slots[s];
+        auto& executor   = *instance.executor;
+        // The sequence's states ran with LoopCD-Hidden on or off, as the prompt runs.
+        const bool same_cd =
+            executor.lora_key(s) == r.lora_key && executor.loop_cd_off(s) == r.loop_cd_off;
+        const std::uint32_t live =
+            stable_chunk || (drafting && !executor.can_draft(s)) || !same_cd
+                ? 0
+                : prefix_reuse(slot.fed, slot.media, r, whole);
+        const std::uint32_t anchored =
+            (drafting && !slot.snapshot.drafter_follows) || !same_cd
+                ? 0
+                : prefix_reuse(slot.anchor, slot.anchor_media, r, whole);
+        return {live, anchored};
+    }
+
     [[nodiscard]] std::uint32_t reuse(const Slot& slot, const Request& prompt) const {
         const auto s = static_cast<std::uint32_t>(&slot - slots.data());
         if (!reuse_prefixes || !prompt.reusable ||
@@ -2480,17 +2498,7 @@ struct Qwen4ExpCore::Impl {
             // prompt passes skip the block (stop_drafting).
             const bool drafting          = drafts_for(r);
             const bool whole             = r.branches != nullptr;
-            // The sequence's states ran with LoopCD-Hidden on or off, as the prompt runs.
-            const bool same_cd =
-                executor.lora_key(s) == r.lora_key && executor.loop_cd_off(s) == r.loop_cd_off;
-            const std::uint32_t live =
-                stable_chunk || (drafting && !executor.can_draft(s)) || !same_cd
-                    ? 0
-                    : prefix_reuse(slot.fed, slot.media, r, whole);
-            const std::uint32_t anchored =
-                (drafting && !slot.snapshot.drafter_follows) || !same_cd
-                    ? 0
-                    : prefix_reuse(slot.anchor, slot.anchor_media, r, whole);
+            const auto [live, anchored] = slot_sources(s, r, drafting, whole);
             const auto [image, from_store] = find_stored(r, drafting, whole);
             if (from_store > std::max(live, anchored)) {
                 const std::vector<TokenId> tokens  = store.images()[image].tokens;
@@ -3044,6 +3052,8 @@ struct Qwen4ExpCore::Impl {
         result.prompt_logprobs = std::move(r.prompt_logprobs);
         const auto now = Clock::now();
         if (r.first_token == Clock::time_point{}) { r.first_token = r.last_token = now; }
+        const bool cancelled_prefill =
+            reason == FinishReason::Cancelled && r.prefill_end == Clock::time_point{};
         if (r.prefill_end == Clock::time_point{}) { r.prefill_end = now; }
         result.tool_calls                      = r.output.take_tool_calls();
         result.tool_call_parse                 = r.output.tool_call_parse_diagnostics();
@@ -3075,6 +3085,20 @@ struct Qwen4ExpCore::Impl {
         result.timings.total_seconds = r.prepare_seconds + seconds(r.submitted, now);
         Slot& held = slots.at(r.slot);
         if (reuse_prefixes && !r.reusable) { forget(held); }
+        if (cancelled_prefill) {
+            // Use the same state and media checks as admission. A prefix the
+            // request had already reused does not salvage any new work.
+            bool retained = false;
+            if (reuse_prefixes && r.reusable && r.prefilled > r.reused) {
+                const bool drafting = drafts_for(r);
+                const bool whole    = r.branches != nullptr;
+                const auto [live, anchor] = slot_sources(r.slot, r, drafting, whole);
+                retained = std::max(live, anchor) > r.reused ||
+                           find_stored(r, drafting, whole).second > r.reused;
+            }
+            std::lock_guard lock(stats_mutex);
+            record_cancelled_prefill(stats, r.prefill_counted, retained);
+        }
         held.request = nullptr;
         if (reuse_prefixes && reason != FinishReason::Cancelled && !r.session_key.empty()) {
             // With fixed chunks only the last complete chunk can be restored.

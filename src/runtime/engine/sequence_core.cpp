@@ -2073,6 +2073,8 @@ struct SequenceCore<Instance>::Impl {
         result.prompt_logprobs = std::move(r.prompt_logprobs);
         const auto now = Clock::now();
         if (r.first_token == Clock::time_point{}) { r.first_token = r.last_token = now; }
+        const bool cancelled_prefill =
+            reason == FinishReason::Cancelled && r.prefill_end == Clock::time_point{};
         if (r.prefill_end == Clock::time_point{}) { r.prefill_end = now; }
         result.tool_calls                      = r.output.take_tool_calls();
         result.tool_call_parse                 = r.output.tool_call_parse_diagnostics();
@@ -2101,6 +2103,16 @@ struct SequenceCore<Instance>::Impl {
         if (instance.executor->paged_kv()) {
             instance.executor->trim_pages(
                 r.slot, static_cast<std::uint32_t>(std::max(held.fed.size(), held.anchor.size())));
+        }
+        if (cancelled_prefill) {
+            // Use the same state and media checks as admission. A prefix the
+            // request had already reused does not salvage any new work.
+            bool retained = false;
+            if (reuse_prefixes && r.reusable && r.prefilled > r.reused) {
+                retained = reuse(held, r) > r.reused || find_stored(r).second > r.reused;
+            }
+            std::lock_guard lock(stats_mutex);
+            record_cancelled_prefill(stats, r.prefill_counted, retained);
         }
         held.request = nullptr;
         if (reuse_prefixes && reason != FinishReason::Cancelled && !r.session_key.empty()) {

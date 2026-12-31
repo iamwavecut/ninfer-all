@@ -80,6 +80,13 @@ int main() {
     };
 
     int failures = 0;
+    ninfer::RuntimeStats stats;
+    ninfer::runtime::record_cancelled_prefill(stats, 4096, true);
+    ninfer::runtime::record_cancelled_prefill(stats, 2048, false);
+    ninfer::runtime::record_cancelled_prefill(stats, 0, false);
+    failures += check(stats.cancelled_prefills == 3 && stats.cancelled_prefill_computed_tokens == 6144 &&
+                          stats.cancelled_prefills_salvaged == 1,
+                      "cancelled prefills must count all work, including unsaved work");
     using ninfer::runtime::PrefillPriority;
     using ninfer::runtime::kPrefillMaxSkip;
     using ninfer::runtime::prefill_delay;

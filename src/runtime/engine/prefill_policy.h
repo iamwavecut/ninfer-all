@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/observability/snapshot.h"
 #include "runtime/contract/execution.h"
 
 #include <algorithm>
@@ -7,6 +8,14 @@
 #include <cstdint>
 
 namespace ninfer::runtime {
+
+// Count only work done by this request. A retained anchor can save part
+// of that work without preserving the live endpoint.
+inline void record_cancelled_prefill(RuntimeStats& stats, std::uint64_t computed, bool salvaged) {
+    ++stats.cancelled_prefills;
+    stats.cancelled_prefill_computed_tokens += computed;
+    if (salvaged) { ++stats.cancelled_prefills_salvaged; }
+}
 
 struct PrefillPriority {
     std::size_t remaining;
