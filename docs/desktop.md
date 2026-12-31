@@ -638,6 +638,7 @@ checks the names, named choices, default values and hints at build time.
 Supply a short explanation for each option in all eight languages. Include
 the most important condition or effect on the answer. The launcher test
 checks that the explanation fits on two lines in the editor.
+The test `ninfer_desktop_resources_test` runs the generator with the other host tests.
 
 If you change a translation, use Python 3.11 with `fonttools==4.69.1` to run
 `python3.11 desktop/fonts/subset.py`. If it reports missing characters, follow
