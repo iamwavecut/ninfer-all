@@ -896,8 +896,8 @@ void check_pinnable_room() {
         return store.pin_reserve();
     };
     {
-        // Room for six pages: the reserve pins, the budget keeps two pages past it, and two
-        // images share the six.
+        // Room for six pages: the reserve pins four, the budget keeps two past it, and an image of
+        // four pages goes when the next one needs its place.
         Store store;
         segment                 = kKept + 6 * kPage;
         const std::uint64_t cut = configure_with_room(store, 21);
@@ -907,8 +907,8 @@ void check_pinnable_room() {
         check(store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(),
                         save(200, 2)).has_value() &&
                   !store.index(a, {}).has_value() && loads(store, b, 200, 2) &&
-                  store.host_pinned() == 6 * kPage,
-              "images share the pages that pinned");
+                  store.host_pinned() == 4 * kPage,
+              "the second image takes the pages of the first");
     }
     {
         // Room for three pages: the reserve pins three, and a four-page image does not fit.
