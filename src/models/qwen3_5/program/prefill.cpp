@@ -966,7 +966,7 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             }
             const std::uint32_t columns  = *stop_holds[row] + 1U;
             const std::uint32_t frontier = requests[lanes[row]].pending.base_E + columns;
-            if (hybrid_) {
+            if (hybrid_ && !stop_hold_slots_) {
                 holds[row] = hybrid_hold_reserve(sequence, frontier);
                 if (holds[row]) {
                     hold_slots[row] = state_store->physical_slot(holds[row]->image);

@@ -1523,7 +1523,8 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_copy_tail(const HybridBlockPage
     return hybrid_->register_tail_copy(copy, columns);
 }
 
-void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing) {
+pc::SnapshotRef ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing) {
+    pc::SnapshotRef endpoint;
     HybridLaneState& lane         = hybrid_lanes_[sequence.lane];
     pc::PrefixCacheIndex& index   = hybrid_->index();
     HybridCacheCounters& counters = hybrid_->counters();
@@ -1556,7 +1557,7 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
             }
         }
         if (!anchored || (tail != 0 && !tail_source)) {
-            if (!finishing) { return; }
+            if (!finishing) { return endpoint; }
             lane.pending.erase(lane.pending.begin());
             drop(tap);
             continue;
@@ -1590,6 +1591,7 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
             : tap.boundary ? pc::SnapshotKind::Boundary
                            : pc::SnapshotKind::Tap,
             lane.lineage_heat, tap.final_hidden);
+        if (tap.endpoint) { endpoint = published.snapshot; }
         if (published.created && !context_cache.rolling_retention) { lane.lineage_heat = {}; }
         if (!published.created) {
             // A peer owns the exact same tap. It may serve both sessions,
@@ -1630,6 +1632,7 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
                                                      compute_streams, device.transfer_stream);
         }
     }
+    return endpoint;
 }
 
 void ProgramImpl::hybrid_capture_tap(SequenceState& sequence, std::uint32_t frontier,
@@ -1733,10 +1736,10 @@ void ProgramImpl::stop_hold_copy(SequenceState& sequence) {
         sequence.state.fork_pending ||
         sequence.state.read != sequence.state.write || !state_store->valid(sequence.state.write) ||
         state_store->role(sequence.state.write) != StateImageRole::ActiveMutable) {
-        if (!hybrid_ && sequence.lane < max_concurrency) { stop_hold_release(sequence.lane); }
+        if (stop_hold_slots_) { stop_hold_release(sequence.lane); }
         return;
     }
-    if (!hybrid_) {
+    if (!hybrid_ || stop_hold_slots_) {
         const std::optional<std::int32_t> slot =
             stop_hold_slot(sequence, sequence.execution_frontier);
         if (!slot) { return; }
@@ -1762,7 +1765,7 @@ void ProgramImpl::stop_hold_copy(SequenceState& sequence) {
 
 std::optional<std::int32_t> ProgramImpl::stop_hold_slot(SequenceState& sequence,
                                                          std::uint32_t frontier) {
-    if (hybrid_ || sequence.lane >= max_concurrency) { return std::nullopt; }
+    if (sequence.lane >= max_concurrency) { return std::nullopt; }
     stop_holds_[sequence.lane].reset();
     if (stop_hold_slots_ == 0 || !requests[sequence.lane].publish_continuation || !sequence.kv ||
         frontier == 0 || frontier < sequence.execution_frontier) {
@@ -2054,7 +2057,10 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
             // A turn that ends at a stop string resumes where its visible text ends: the state
             // kept when the stop string's match began. The live state has read the tokens the
             // cut removed, so no prompt continues it and it is not published.
-            if (lane_state.stop_cut) {
+            const auto& hold = stop_holds_[lane];
+            const bool held = lane_state.stop_cut && hold && stop_hold_images_[lane] &&
+                              hold->frontier <= sequence.text_kv_valid;
+            if (lane_state.stop_cut && !held) {
                 endpoint = false;
                 if (lane_state.hold && lane_state.hold->frontier <= sequence.text_kv_valid &&
                     lane_state.hold->frontier >=
@@ -2063,13 +2069,15 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                     lane_state.hold.reset();
                 }
             }
-            hybrid_publish_pending(sequence, true);
-            const std::uint32_t frontier         = sequence.text_kv_valid;
+            retained = hybrid_publish_pending(sequence, true);
+            const auto frontier = held ? hold->frontier : sequence.text_kv_valid;
+            const auto draft_frontier = held ? hold->draft_context_frontier
+                                             : sequence.dflash_context_frontier;
             const std::uint32_t backend_frontier = hybrid_backend_frontier(frontier);
             const bool backend_caught_up =
                 (!sequence.kv->backend || backend_kv_valid(sequence) >= backend_frontier) &&
                 (!is_masked_draft_backend(speculative_backend) ||
-                 sequence.dflash_context_frontier == frontier);
+                 draft_frontier == frontier);
             const std::uint32_t anchor_blocks = frontier / kBlock;
             // Moving the endpoint image into the index commits this lane to the strict KV release
             // below, which cannot report failure; a release that would fail keeps the image here
@@ -2103,8 +2111,17 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                     const std::uint32_t tail = frontier % kBlock;
                     std::optional<std::uint32_t> tail_id;
                     try {
+                        if (held) {
+                            // Reuse the retiring lane's state slot. Keep every KV page
+                            // intact, including a full block shared past the visible cut.
+                            const auto source = state_images->slot_count() -
+                                static_cast<std::int32_t>(stop_hold_slots_) +
+                                static_cast<std::int32_t>(*stop_hold_images_[lane]);
+                            state_images->copy_slot(source, state_store->physical_slot(
+                                sequence.state.write), compute_streams);
+                        }
                         if (tail != 0) {
-                            // The finishing lane hands its last partial page to the snapshot.
+                            // The finishing lane lends the page up to the endpoint.
                             HybridBlockPages pages{.text = text_kv_addresses->logical_page(
                                                        sequence.kv->text, anchor_blocks)};
                             std::uint32_t backend_columns = 0;
@@ -2162,13 +2179,20 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
         // Terminal publication is optional; a failure keeps whatever was published and releases
         // the lane normally.
     }
+    // A multi-round stop has executed tokens beyond the retained state.
+    // The slot and the named session end before the first removed token.
+    auto visible = std::span<const TokenId>(sequence.ledger);
+    if (lane_state.stop_cut && hybrid_->index().valid(retained)) {
+        const auto cut = hybrid_->index().snapshot(retained).frontier;
+        if (cut <= visible.size()) { visible = visible.first(cut); }
+    }
     if (!lane_state.session_key.empty()) {
         try {
             auto& index = hybrid_->index();
             const auto target = index.valid(retained) ? retained : lane_state.matched_tap;
             index.publish_session(lane_state.session_key, lane_state.publication_order,
                                   target, lane_state.published, lane_state.path,
-                                  sequence.ledger, lane_state.session_prompt_tokens);
+                                  visible, lane_state.session_prompt_tokens);
         } catch (const std::bad_alloc&) {
             // Session metadata is optional. The content remains reusable.
         }
@@ -2176,7 +2200,7 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
     if (retained.valid()) {
         try {
             hybrid_sessions_[lane].capture(hybrid_->index(), retained, lane_state.published,
-                                           sequence.ledger);
+                                           visible);
         } catch (...) {
             // A missing observation must not fail the release of a completed request.
             hybrid_sessions_[lane] = {};

@@ -1,3 +1,4 @@
+#include "models/load_options.h"
 #include "models/qwen3_5/program/planning/startup.h"
 #include "models/qwen3_5/program/prefix/hybrid_host_layout.h"
 #include "runtime/engine/model_instance.h"
@@ -383,6 +384,12 @@ int main() {
                               out.hybrid.device_snapshot_slots == extra &&
                               !out.hybrid.fit_device_snapshot_slots,
                           "the active lane guarantee must not add a staging image");
+        failures += check(ninfer::models::stop_hold_slots(out, 2) == (extra == 0 ? 2U : 0U),
+                          "a separate stop hold is only needed without snapshot slots");
+        auto tight = out;
+        tight.stop_hold_images = false;
+        failures += check(!ninfer::models::stop_hold_slots(tight, 2),
+                          "a stop hold did not yield to the requested KV capacity");
     }
     // Reject conflicting capacities and out-of-range tuning.
     for (int variant = 0; variant < 4; ++variant) {

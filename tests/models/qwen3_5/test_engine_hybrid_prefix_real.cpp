@@ -117,6 +117,7 @@ int exercise_idle_lane(const char* artifact) {
         auto options = hybrid_options(artifact, ninfer::SpeculativeBackend::None, 8192, 0, 1);
         options.context_cache.hybrid.device_snapshot_slots.reset();
         options.context_cache.device_state_slots = spare;
+        options.context_cache.stop_hold_images = false;
         ninfer::Engine engine(std::move(options));
         auto ids = synthetic_tokens(191, 6);
         const auto first = engine.generate(engine.prepare_tokens(ids), greedy(8));
@@ -191,6 +192,7 @@ int exercise_restore_exact(const char* artifact, ninfer::SpeculativeBackend back
         auto options = hybrid_options(artifact, backend, 4096, 1ULL << 30, 1);
         options.context_cache.hybrid.device_snapshot_slots.reset();
         options.context_cache.device_state_slots = 0;
+        options.context_cache.stop_hold_images = false;
         const auto idle = run(std::move(options), true);
         if (idle.reused != kExpectedReuse || !idle.stats.hybrid_host_image_restores ||
             !idle.stats.hybrid_host_block_restores || idle.tokens != device.tokens) {
@@ -610,7 +612,8 @@ int exercise_turns(const char* artifact, std::size_t host_bytes) {
 // tokens the cut removed. The lane keeps the state from where the stop string's match began, so
 // the next turn, whose prompt repeats the visible text, resumes inside the reply instead of at the
 // previous prompt's end, and answers as an Engine that computes the whole prompt.
-int exercise_stop_string(const char* artifact, ninfer::SpeculativeBackend backend) {
+int exercise_stop_string(const char* artifact, ninfer::SpeculativeBackend backend,
+                         bool idle = false) {
     const char* name = backend == ninfer::SpeculativeBackend::Mtp ? "stop-string-mtp" : "stop-string";
     const ninfer::ChatMessage system = text_message(
         ninfer::ChatRole::System, "You are a storyteller. Write plain prose without lists.");
@@ -622,6 +625,11 @@ int exercise_stop_string(const char* artifact, ninfer::SpeculativeBackend backen
     const auto options = [&] {
         ninfer::EngineOptions out = hybrid_options(artifact, backend, 8192, 1ULL << 30, 0);
         out.context_cache.hybrid.device_snapshot_slots.reset();
+        out.context_cache.hybrid.session_files = true;
+        if (idle) {
+            out.context_cache.device_state_slots = 0;
+            out.context_cache.host_cache_budget_bytes = 0;
+        }
         return out;
     };
     const auto request = [](std::uint32_t outputs) {
@@ -655,20 +663,46 @@ int exercise_stop_string(const char* artifact, ninfer::SpeculativeBackend backen
     }
     const std::string stop = whole.substr(*cut, kStopBytes);
 
-    ninfer::Engine engine(options());
-    ninfer::RequestOptions stopped = request(240);
-    stopped.stop.strings.push_back(ninfer::StopString{.text = stop});
-    const ninfer::GenerationResult first =
-        engine.generate(engine.prepare(conversation({system, first_user})), stopped);
-    const std::vector<ninfer::ChatMessage> turns{
-        system, first_user, text_message(ninfer::ChatRole::Assistant, first.content), next_user};
-    const ninfer::GenerationResult second =
-        engine.generate(engine.prepare(conversation(turns)), request(12));
-    const ninfer::RuntimeStats stats = engine.runtime_stats();
-
+    ninfer::GenerationResult first, second;
+    ninfer::RuntimeStats stats;
+    const auto history = [&] {
+        return conversation({system, first_user,
+                            text_message(ninfer::ChatRole::Assistant, first.content), next_user});
+    };
+    {
+        ninfer::Engine engine(options());
+        ninfer::RequestOptions stopped = request(240);
+        stopped.stop.strings.push_back(ninfer::StopString{.text = stop});
+        first = engine.generate(engine.prepare(conversation({system, first_user})), stopped);
+        if (first.session_digest.empty()) {
+            std::cerr << name << ": the visible cut has no saved session\n";
+            return 1;
+        }
+        const auto file = std::filesystem::temp_directory_path() /
+            ("ninfer-stop-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+             ".bin");
+        const auto saved = engine.save_slot(0, file.string(), first.session_digest);
+        stats = engine.runtime_stats();
+        second = engine.generate(engine.prepare(history()), request(12));
+        engine.clear_context_cache();
+        const auto restored = engine.restore_slot(0, file.string());
+        std::filesystem::remove(file);
+        if (restored.session_digest != first.session_digest || restored.tokens != saved.tokens) {
+            std::cerr << name << ": the restored cut changed session identity\n";
+            return 1;
+        }
+        const auto imported = engine.generate(engine.prepare(history()), request(12));
+        if (imported.reused_prompt_tokens != second.reused_prompt_tokens ||
+            imported.generated_token_ids != second.generated_token_ids ||
+            imported.reused_prompt_tokens != restored.tokens) {
+            std::cerr << name << ": live and imported cuts reused " << second.reused_prompt_tokens
+                      << " and " << imported.reused_prompt_tokens << " of " << restored.tokens
+                      << " saved tokens, expected identical continuations\n";
+            return 1;
+        }
+    }
     ninfer::Engine fresh(options());
-    const ninfer::GenerationResult reference =
-        fresh.generate(fresh.prepare(conversation(turns)), request(12));
+    const auto reference = fresh.generate(fresh.prepare(history()), request(12));
 
     int failures = 0;
     if (first.finish_reason != ninfer::FinishReason::StopString ||
@@ -1289,7 +1323,9 @@ int main() {
     }
     const char* selected            = std::getenv("NINFER_HYBRID_REAL_SCENARIO");
     const std::string_view scenario = selected != nullptr && *selected != '\0' ? selected : "all";
-    constexpr std::array<std::string_view, 20> kScenarios{"all",
+    constexpr std::array<std::string_view, 22> kScenarios{"all",
+                                                          "idle-stop",
+                                                          "idle-stop-mtp",
                                                           "idle-lane",
                                                           "stop-string",
                                                           "stop-string-mtp",
@@ -1341,6 +1377,12 @@ int main() {
         if (all || scenario == "turns") { failures += exercise_turns(artifact, 1ULL << 30); }
         if (all || scenario == "turns-device-only") { failures += exercise_turns(artifact, 0); }
         if (all || scenario == "vision") { failures += exercise_vision(artifact); }
+        if (all || scenario == "idle-stop") {
+            failures += exercise_stop_string(artifact, ninfer::SpeculativeBackend::None, true);
+        }
+        if (all || scenario == "idle-stop-mtp") {
+            failures += exercise_stop_string(artifact, ninfer::SpeculativeBackend::Mtp, true);
+        }
         if (all || scenario == "stop-string") {
             failures += exercise_stop_string(artifact, ninfer::SpeculativeBackend::None);
         }

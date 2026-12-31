@@ -1629,7 +1629,8 @@ private:
                                     std::uint32_t prompt_tokens);
     // Publishes pending taps whose blocks are committed; a finishing lane hands its own last
     // pages to the remaining ones or drops them.
-    void hybrid_publish_pending(SequenceState& sequence, bool finishing);
+    runtime::prefix_cache::SnapshotRef hybrid_publish_pending(SequenceState& sequence,
+                                                               bool finishing);
     // Copies a tail bundle into cache-owned pages; absent when no Device page can be freed.
     [[nodiscard]] std::optional<std::uint32_t> hybrid_copy_tail(const HybridBlockPages& source,
                                                                 std::uint32_t columns);
@@ -1657,8 +1658,8 @@ private:
     void hybrid_hold_keep(SequenceState& sequence, const HybridPendingTap& hold);
     void hybrid_hold_drop(HybridLaneState& lane) noexcept;
 
-    // Stop-string hold of a catalog Program (models::stop_hold_slots): the state where a stop
-    // string's match began, in a hold image past the catalog's slots that the lane holds until it
+    // Separate stop-string hold (models::stop_hold_slots) for the catalog or a tree without
+    // spare snapshots. An image outside the cache holds the state at the match until the lane
     // ends. A turn that ends at that stop string returns to it before it is published, so its
     // endpoint is the state a turn that ended there leaves, and the next turn resumes from it like
     // from any endpoint.

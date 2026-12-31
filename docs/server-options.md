@@ -1208,8 +1208,11 @@ Do not combine it with `--device-snapshot-slots`. Each active request still has 
 With zero extra images the tree keeps completed turns in idle lanes. A matching request
 can take that state without a copy. Other requests can reclaim it. To save an intermediate
 checkpoint, the lane must wait for the transfer to host memory. Without room for a host
-state, only the endpoints of idle lanes remain available. A stop string can end a turn
-without a reusable endpoint when no image is available to hold the start of the match.
+state, only the endpoints of idle lanes remain available. With zero extra images,
+the tree uses the same separate reserve for stop strings as the catalog. This can take
+up to one more state image per lane, with a maximum of eight. Startup drops the reserve
+if necessary to fit the requested KV capacity. Without a hold, a turn that ends on a
+stop string can require replay from an earlier checkpoint.
 
 #### `--host-state-slots`
 

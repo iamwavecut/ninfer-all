@@ -1307,7 +1307,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     const auto resolve_capacity = [&] {
         const auto extra_free = std::span<const std::size_t>(free_by_rank).subspan(1);
         ContextCacheOptions& cache = options.context_cache;
-        // The catalog's stop-string hold images give way to the capacity asked for.
+        // Separate stop-string hold images give way to the capacity asked for.
         if (models::stop_hold_slots(cache, options.max_concurrency) != 0 &&
             !kv_capacity_fits(options.kv_capacity, planner->capacity_curve(), free_by_rank.front(),
                               extra_free)) {

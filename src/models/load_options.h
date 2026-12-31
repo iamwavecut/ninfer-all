@@ -182,14 +182,16 @@ struct LoadOptions {
     return backend == SpeculativeBackend::DFlash2 || backend == SpeculativeBackend::DSpine;
 }
 
-// Device state images a Qwen3.5-core Program with the context catalog keeps beside the catalog's:
+// Device images a Qwen3.5-core Program can keep outside the checkpoint pool for stop strings:
 // the state at the token where a stop string's match began, which a turn that ends at that stop
 // string returns to. One for each concurrent request up to kDefaultCheckpointImages; past that the
 // requests share them, and a request that finds none free resumes such a turn from its prompt.
-// The hybrid prefix cache keeps that state in a snapshot slot.
+// The tree uses its snapshot slots instead when it has any.
 [[nodiscard]] inline std::uint32_t stop_hold_slots(const ContextCacheOptions& cache,
                                                    std::uint32_t concurrency) noexcept {
-    return cache.enabled && cache.mode == ContextCacheMode::Legacy && cache.stop_hold_images
+    const bool separate = cache.mode == ContextCacheMode::Legacy ||
+        (cache.mode == ContextCacheMode::Hybrid && cache.hybrid.device_snapshot_slots == 0U);
+    return cache.enabled && separate && cache.stop_hold_images
                ? std::min(concurrency, kDefaultCheckpointImages)
                : 0U;
 }

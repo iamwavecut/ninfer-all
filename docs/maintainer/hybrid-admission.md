@@ -130,7 +130,7 @@ struct Snapshot {
   (`runtime/engine/kv_capacity.cpp`, from the per-slot bytes on the target's capacity curve) keeps
   the largest `D ≥ 1` that fits, the plan is built again with it, and startup logs the change. A
   given `D` is kept; a capacity that does not fit beside it fails naming `--device-snapshot-slots`.
-- With `--device-state-slots 0`, only the active lanes have physical state images.
+- With `--device-state-slots 0`, the tree can use only the active lanes' images for checkpoints.
   An idle lane can lend its image to the cache. Admission pins the matching image until
   activation commits. A cancellation before commit releases the pin. At commit the lane
   can take ownership of the frozen image and resume in place. An unrelated request can
@@ -615,6 +615,10 @@ nothing the state has read).
   destination), through the pinned ingress that a terminal row's append uses, so the host waits
   for it. A row whose image is a pending fork keeps nothing. A round without drafts keeps its
   image only when the context already ends at the frontier (after a prompt).
+- With zero snapshot slots the tree can use the separate stop reserve below.
+  At Finish it copies the held state to the retiring lane and keeps the existing KV page
+  up to the matching position. It does not shorten a shared page or publish the hidden
+  text after that position. The reserve is limited to eight images, even with more lanes.
 - The checkpoint catalog keeps the same state in a Device StateImage of the lane's own, outside
   the catalog's slots (`models::stop_hold_slots`, one for each concurrent request;
   `ContextCacheOptions::stop_hold_images`, dropped at startup when the KV capacity does not fit
