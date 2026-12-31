@@ -48,9 +48,10 @@ void ensure_driver_initialized();
 
 // Pinned host memory from cuMemCreate, which the CPU and the devices of this process read and write
 // at one address, as they do registered pages. The driver makes it without the lock that launches
-// and copies take: 2 GiB in 64 MiB blocks kept the launches beside them waiting for 0.02 ms at
-// most, where a first touch and cudaHostRegister kept them for up to 28 ms (RTX 4090, EPYC 7742,
-// driver 610). The kernel does not charge it to the process's control group.
+// and copies take: 2 GiB kept the launches beside them waiting for 0.02 ms at most, where a first
+// touch and cudaHostRegister kept them for up to 28 ms (RTX 4090, EPYC 7742, driver 610). Changes
+// of the devices' maps do wait for it, so a block comes in 8 MiB pieces that let them pass. The
+// kernel does not charge it to the process's control group.
 class HostBlock {
 public:
     // Whether the driver makes such memory: tried once a device's context is active, false before
@@ -72,10 +73,10 @@ private:
     friend std::size_t host_granularity(int device);
     friend CUmemGenericAllocationHandle create_host(std::size_t bytes);
 
-    CUdeviceptr base_    = 0;
-    std::size_t bytes_   = 0; // whole granules
-    bool mapped_         = false;
-    CUmemGenericAllocationHandle handle_{};
+    CUdeviceptr base_   = 0;
+    std::size_t bytes_  = 0; // whole granules
+    std::size_t mapped_ = 0; // of those, from the start
+    std::vector<CUmemGenericAllocationHandle> pieces_;
 };
 
 // Grants read/write access to `[va, va + bytes)` for each device in `devices`. The first device is
