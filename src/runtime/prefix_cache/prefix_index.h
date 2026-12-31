@@ -227,11 +227,11 @@ public:
 
     // ---- lookup and choice (§6.1, §6.2) -------------------------------------------------------
     // `block_hashes[b]` is block_lookup_hashes(tokens)[b]; `block_extras` is empty or one extra key
-    // per full block. Only snapshots with frontier <= prompt_tokens - 1 are returned.
+    // per full block. An exact hit needs the final hidden state for sampling.
     [[nodiscard]] MatchResult match(std::span<const TokenId> tokens,
                                     std::span<const std::uint64_t> block_hashes,
                                     std::span<const std::uint64_t> block_extras,
-                                    std::uint32_t prompt_tokens) const;
+                                    std::uint32_t prompt_tokens, bool allow_exact = false) const;
     [[nodiscard]] AdmissionChoice choose(const MatchResult& match,
                                          std::uint32_t prompt_tokens) const;
     // Records a hit on the snapshot selected for an admission. The hit counts on top of the hits
@@ -351,7 +351,7 @@ public:
                                                  std::span<const TokenId> tail,
                                                  std::optional<std::uint32_t> tail_device_id,
                                                  std::uint32_t device_slot, SnapshotKind kind,
-                                                 ReuseHeat heat = {});
+                                                 ReuseHeat heat = {}, bool final_hidden = false);
 
     // A freshly imported image starts aging on this cache's clock.
     void restore_metadata(SnapshotRef ref, std::uint32_t hits, bool branch_point, bool periodic);
@@ -432,6 +432,7 @@ private:
         CopyState host                = CopyState::Absent;
         std::uint32_t pins            = 0;
         SnapshotKind kind             = SnapshotKind::Tap;
+        bool final_hidden             = false;
         ReuseHeat heat;
         double value                  = 0.0; // GDSF C / Z
         double priority_base          = 0.0; // GDSF inflation at the last publication or hit

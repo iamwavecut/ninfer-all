@@ -80,7 +80,8 @@ public:
     }
 
     [[nodiscard]] pc::MatchResult match(const pc::PrefixCacheIndex& index) const {
-        return index.match(tokens_, prompt_.block_hashes, prompt_.block_extras, tokens());
+        return index.match(tokens_, prompt_.block_hashes, prompt_.block_extras, tokens(),
+                           branched_.empty());
     }
 
 private:
@@ -142,6 +143,7 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
         .max_new_taps   = *options.max_new_taps,
         .ladder_tokens  = *options.tap_ladder_tokens,
         .min_gap_tokens = *options.tap_min_gap_tokens,
+        .chunk_tokens   = slabs ? prefill_chunk : 0U,
     };
     const std::uint64_t host_bytes = static_cast<std::uint64_t>(slabs) * host.slab_bytes;
     std::optional<StartupPhaseScope> phase;
@@ -300,6 +302,7 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
 
     auto quote                         = std::make_shared<HybridQuoteImpl>();
     quote->summary                     = plan.summary;
+    quote->allow_prefix_reuse          = plan.allow_prefix_reuse;
     quote->sampling                    = plan.sampling;
     quote->grammar                     = plan.grammar;
     quote->logprobs                    = plan.logprobs;
@@ -658,7 +661,10 @@ bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::ui
         // prefilling the tokens between it and the new tap costs more than the split.
         for (std::size_t tap = state.next_tap; tap < state.taps.size(); ++tap) {
             const pc::PlannedTap& planned = state.taps[tap];
-            if (planned.position > shared) { break; }
+            if (planned.position > shared ||
+                !pc::publishes_in_prefill(planned.position, prefill.prompt_tokens)) {
+                break;
+            }
             if (planned.placement != pc::TapPlacement::Exact ||
                 planned.position <= prefill.cursor || planned.position <= reuse) {
                 continue;
@@ -688,7 +694,8 @@ bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::ui
         // A snapshot the sibling captured inside the shared prefix but has not published yet (its
         // block or its MTP backend page is incomplete) publishes within the sibling's next chunk.
         for (const HybridPendingTap& tap : state.pending) {
-            if (tap.frontier > reuse && tap.frontier <= shared) {
+            if (tap.frontier > reuse && tap.frontier <= shared &&
+                pc::publishes_in_prefill(tap.frontier, prefill.prompt_tokens)) {
                 consider(Wait{.lane = lane, .target = tap.frontier, .plan_tap = false});
             }
         }
@@ -697,6 +704,8 @@ bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::ui
     // The snapshot the waiting request resumes from is where two conversations diverge: it is
     // published as a boundary, so neither lineage supersedes it.
     HybridLaneState& state = hybrid_lanes_[best->lane];
+    pc::prioritize_peer(state.taps, state.next_tap, requests[best->lane].prefill->cursor,
+                        best->target);
     const auto first       = state.taps.begin() + static_cast<std::ptrdiff_t>(state.next_tap);
     const auto at = std::upper_bound(first, state.taps.end(), best->target,
                                      [](std::uint32_t position, const pc::PlannedTap& planned) {
@@ -705,6 +714,13 @@ bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::ui
     if (at != first && std::prev(at)->position == best->target &&
         std::prev(at)->placement == pc::TapPlacement::Exact) {
         std::prev(at)->boundary = true;
+    } else if (best->plan_tap && at != state.taps.end() && !at->boundary &&
+               at->placement == pc::TapPlacement::Exact &&
+               at->position - best->target < pc::kMinimumTapSeparation) {
+        // The live peer needs this state before decode. Move a nearby automatic
+        // point instead of making a second split. Never move a client boundary.
+        at->position = best->target;
+        at->boundary = true;
     } else if (best->plan_tap) {
         state.taps.insert(at, pc::PlannedTap{.position  = best->target,
                                              .placement = pc::TapPlacement::Exact,
@@ -1083,7 +1099,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                 is_masked_draft_backend(speculative_backend) ? reuse : 0U;
         }
         sequence.endpoint_valid    = false;
-        sequence.tail_hidden_valid = false;
+        sequence.tail_hidden_valid = cached && reuse == n && !quote.branches;
         sequence.ledger.assign(prompt.token_ids.begin(), prompt.token_ids.end());
         sequence.prefix_identity.assign(prompt);
         sequence.prefix_digests.assign(prompt);
@@ -1197,25 +1213,53 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                     return hint.kind == pc::TapHintKind::GenerationOpener;
                 });
             }
-            // Capture an observed divergence only when re-reading to it costs
-            // more than a split. The tap planner also enforces exclusions,
-            // the request budget and separation from existing boundaries.
-            const auto split = pc::predicted_tap(quote.divergence, n, reuse,
-                                                  hybrid_->taps().min_gap_tokens);
-            if (split && split < n && !prompt.tap_hints.disposable && !pc::inside_exclusion(split, exclusions) &&
-                hybrid_cost_.prefill_seconds(reuse, split - reuse) >
-                    hybrid_cost_.chunk_seconds +
-                        hybrid_cost_.restore_seconds(hybrid_->host_layout().image_bytes)) {
-                hints.push_back({split, pc::TapHintKind::Structural});
+            // Only an admitted prompt can vote. Remember the precise cut even
+            // when no state slot exists or this pass cannot justify a split.
+            if (quote.allow_prefix_reuse && !quote.prompt_logprobs && !quote.branches &&
+                !prompt.tap_hints.disposable && hybrid_->taps().max_new_taps) {
+                const auto key = [&](std::uint32_t at) {
+                    const auto full = at / kBlock;
+                    const auto hash = prompt.block_hashes[full - 1];
+                    return pc::block_lookup_hash(
+                        hash, std::span(prompt.token_ids).subspan(full * kBlock, at % kBlock), 0);
+                };
+                const auto value = [&](std::uint32_t at, double votes)
+                    -> pc::BranchHistory::Candidate {
+                    if (pc::inside_exclusion(at, exclusions)) { return {}; }
+                    const auto gap = std::max(pc::kMinimumTapSeparation,
+                        static_cast<std::uint32_t>(hybrid_->taps().min_gap_tokens /
+                                                   std::max(1.0, votes)));
+                    const auto cut = pc::predicted_tap(at, n, reuse, gap);
+                    if (!cut || pc::inside_exclusion(cut, exclusions)) { return {}; }
+                    const auto io = hybrid_cost_.restore_seconds(hybrid_->host_layout().image_bytes);
+                    const auto saved = hybrid_cost_.prefill_seconds(reuse, cut - reuse);
+                    return {cut, votes * (saved - io) - hybrid_cost_.chunk_seconds - io};
+                };
+                const auto cut = hybrid_->branches.predict(quote.divergence, reuse, n, key, value);
+                if (cut) {
+                    hints.push_back({cut, pc::TapHintKind::Structural});
+                } else if (quote.divergence > reuse &&
+                           quote.divergence - reuse >= pc::kMinimumTapSeparation) {
+                    const auto before = pc::preceding_message(hints, quote.divergence, n);
+                    if (before && !pc::inside_exclusion(before, exclusions)) {
+                        hints.push_back({before, pc::TapHintKind::Automatic});
+                    }
+                }
             }
             const std::array<std::uint32_t, 1> existing{reuse};
             // A branched read's prompt frontier is a tap position: its branches follow it, and its
             // explicit boundary is what the next read of the same state resumes from.
             const std::uint32_t tap_tokens = quote.branches != nullptr ? n + 1U : n;
+            // The extra history image is speculative. When every slot is
+            // occupied, leave eviction and transfer waits to the regular plan.
+            auto planner = hybrid_->taps();
+            if (planner.chunk_tokens && !index.stats().free_device_slots) {
+                planner.chunk_tokens = 0;
+            }
             taps = pc::plan_taps(tap_tokens, reuse, hints,
                                  reuse != 0 ? std::span<const std::uint32_t>(existing)
                                             : std::span<const std::uint32_t>(),
-                                 exclusions, hybrid_->taps());
+                                 exclusions, planner);
             if (prompt.tap_hints.disposable) {
                 // No request continues a disposable one: past the last boundary its client named,
                 // the prompt is its own (a decision read's question), so no snapshot there serves
@@ -1240,6 +1284,15 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
             drafter_frontier = taps.empty() ? reuse : std::max(reuse, taps.back().position);
         }
         const bool disposable = prompt.tap_hints.disposable;
+        // Save a retry only when its new columns stay in the private tail.
+        const bool save_retry =
+            publish && cached && pc::private_retry_tail(reuse, n) && !disposable &&
+            !quote.branches && !quote.prompt_logprobs && quote.drafting &&
+            taps.size() < hybrid_->taps().max_new_taps;
+        if (reuse == n && transaction.restore_ticket) {
+            // Sampling skips the layer loop that normally waits on these copies.
+            hybrid_->order_after_restore(transaction.restore_ticket, compute_streams);
+        }
         const std::uint64_t path_hash =
             transaction.path.empty() ? pc::kRootLookupHash : transaction.hashes[full - 1U];
         const std::uint64_t trailing = all_vision_key(ranges, prompt_extra_seed(prompt));
@@ -1258,7 +1311,9 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
             .prepare_mtp        = prepare_mtp,
             .reuse              = quote.summary.prefix_reuse_path,
             .mtp_bridge =
-                prepare_mtp && reuse != 0 ? MtpBridgeMode::BeforeSuffix : MtpBridgeMode::None,
+                !prepare_mtp || reuse == 0 ? MtpBridgeMode::None
+                : reuse == n && !quote.branches ? MtpBridgeMode::AfterExactHit
+                                                : MtpBridgeMode::BeforeSuffix,
         };
         request.prefill.emplace(std::move(prefill));
         if (request.prefill->vision_plan) {
@@ -1321,6 +1376,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
         }
         hybrid_sessions_[lane]      = {};
         lane_state                  = HybridLaneState{};
+        lane_state.save_retry = save_retry;
         lane_state.taps.swap(taps);
         lane_state.exclusions.swap(exclusions);
         lane_state.prompt_extras.swap(transaction.extras);
@@ -1498,7 +1554,7 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
             tap.endpoint   ? pc::SnapshotKind::Endpoint
             : tap.boundary ? pc::SnapshotKind::Boundary
                            : pc::SnapshotKind::Tap,
-            lane.lineage_heat);
+            lane.lineage_heat, tap.final_hidden);
         if (published.created) { lane.lineage_heat = {}; }
         if (!published.created) {
             (void)state_store->release(tap.image);
@@ -1530,7 +1586,7 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
 }
 
 void ProgramImpl::hybrid_capture_tap(SequenceState& sequence, std::uint32_t frontier,
-                                     bool boundary) {
+                                     bool boundary, bool final_hidden) {
     HybridLaneState& lane         = hybrid_lanes_[sequence.lane];
     pc::PrefixCacheIndex& index   = hybrid_->index();
     HybridCacheCounters& counters = hybrid_->counters();
@@ -1557,7 +1613,8 @@ void ProgramImpl::hybrid_capture_tap(SequenceState& sequence, std::uint32_t fron
                                 state_store->physical_slot(*image), compute_streams);
         state_store->publish_copied_checkpoint(*image);
         lane.pending.push_back(HybridPendingTap{
-            .frontier = frontier, .image = *image, .slot = *slot, .boundary = boundary});
+            .frontier = frontier, .image = *image, .slot = *slot, .boundary = boundary,
+            .final_hidden = final_hidden});
     } catch (...) {
         (void)state_store->release(*image);
         index.release_device_slot(*slot);

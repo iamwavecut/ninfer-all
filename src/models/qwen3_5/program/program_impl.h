@@ -364,6 +364,7 @@ struct HybridQuoteImpl {
     std::uint32_t reuse_frontier = 0;
     // Longest prompt prefix held as cached full blocks, reusable or not.
     std::uint32_t cached_prefix_tokens = 0;
+    bool allow_prefix_reuse = false;
     std::uint32_t divergence = 0;
     std::uint32_t destination          = 0;
     std::uint64_t destination_epoch    = 0;
@@ -379,10 +380,12 @@ struct HybridPendingTap {
     bool boundary      = false;
     // A stop string's hold checkpoint published as the turn's endpoint.
     bool endpoint = false;
+    bool final_hidden = false;
 };
 
 // Per-lane hybrid bookkeeping for the active sequence.
 struct HybridLaneState {
+    bool save_retry = false;
     std::uint32_t graft_blocks = 0;
     bool active  = false;
     bool publish = false;
@@ -1596,7 +1599,8 @@ private:
     void hybrid_publish_blocks(SequenceState& sequence);
     // Snapshots the lane's committed state at the prefill frontier `frontier`; a boundary tap is
     // published as SnapshotKind::Boundary.
-    void hybrid_capture_tap(SequenceState& sequence, std::uint32_t frontier, bool boundary);
+    void hybrid_capture_tap(SequenceState& sequence, std::uint32_t frontier, bool boundary,
+                            bool final_hidden = false);
     // A Device slot for a tap of this priority. Waits for snapshots on their way to Host memory
     // where they hold every slot.
     [[nodiscard]] std::optional<std::uint32_t> hybrid_tap_slot(double claim);

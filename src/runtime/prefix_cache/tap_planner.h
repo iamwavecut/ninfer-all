@@ -76,9 +76,20 @@ struct PlannedTap {
     // An Exact tap that settle_flexible_taps made of flexible ones: no request asks for the hidden
     // state there.
     bool settled = false;
+    // The optional gap filler is the first point. Do not spend a waiter's
+    // time on a speculative state when its actual branch is known.
+    bool spare = false;
 
     [[nodiscard]] friend bool operator==(PlannedTap, PlannedTap) noexcept = default;
 };
+
+inline void prioritize_peer(std::vector<PlannedTap>& taps, std::size_t next,
+                            std::uint32_t cursor, std::uint32_t target) {
+    if (!next && !taps.empty() && taps.front().spare &&
+        taps.front().position > cursor && taps.front().position <= target) {
+        taps.erase(taps.begin());
+    }
+}
 
 // Chunks in flight update one recurrent state. Drain at a checkpoint before
 // any later chunk can overwrite it. An interior exact tap stays in its own
@@ -164,7 +175,26 @@ struct TapPlannerConfig {
     std::uint32_t max_new_taps   = 8;
     std::uint32_t ladder_tokens  = 4096;
     std::uint32_t min_gap_tokens = 1024;
+    std::uint32_t chunk_tokens   = 0;
 };
+
+// A newly completed page may already be in the tree from a different
+// prefill schedule. An exact retry must pair its hidden state with the KV
+// computed on that pass. Only the private tail stays with its own image.
+[[nodiscard]] constexpr bool private_retry_tail(std::uint32_t from, std::uint32_t end) {
+    return from != 0 && from < end && from / kBlockTokens == end / kBlockTokens;
+}
+
+// A partial tail needs its complete block before the producer finishes.
+// A waiting sibling can use a block boundary as soon as prefill reaches it.
+[[nodiscard]] constexpr bool publishes_in_prefill(std::uint32_t at, std::uint32_t end) {
+    return at <= end - end % kBlockTokens;
+}
+
+// A short final question after an edited message can share the previous
+// message. Reuse the existing opener tap for it, without adding a split.
+[[nodiscard]] std::uint32_t preceding_message(std::span<const TapHint> hints,
+                                                std::uint32_t matched, std::uint32_t end);
 
 // Returns taps sorted by position with base < position <= prompt_tokens - 1, outside every
 // exclusion and not near an existing snapshot frontier on the matched path. Priority: Explicit,

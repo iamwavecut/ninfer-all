@@ -1,3 +1,4 @@
+#include "runtime/prefix_cache/branch_history.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/prefix_index.h"
 #include "runtime/prefix_cache/branch_record.h"
@@ -106,7 +107,7 @@ SnapshotRef publish_tap(PrefixCacheIndex& index, NodeRef anchor) {
 // a block takes its tail from that block's tokens.
 SnapshotRef publish_at(PrefixCacheIndex& index, RecordingBackend& backend,
                        const std::vector<NodeRef>& path, const std::vector<TokenId>& tokens,
-                       std::uint32_t frontier, SnapshotKind kind) {
+                       std::uint32_t frontier, SnapshotKind kind, bool final_hidden = false) {
     const std::uint32_t full = frontier / kBlockTokens;
     const std::uint32_t tail = frontier % kBlockTokens;
     const auto slot          = index.acquire_device_slot();
@@ -117,7 +118,7 @@ SnapshotRef publish_at(PrefixCacheIndex& index, RecordingBackend& backend,
         full == 0 ? NodeRef{} : path[full - 1], frontier,
         std::span<const TokenId>(tokens.data() + static_cast<std::size_t>(full) * kBlockTokens,
                                  tail),
-        tail_id, *slot, kind);
+        tail_id, *slot, kind, {}, final_hidden);
     require(result.created, "snapshot not created");
     index.check_invariants();
     return result.snapshot;
@@ -1051,6 +1052,94 @@ void test_unshared_boundary() {
 
 // A short pause retains evidence. Sustained turnover must eventually displace
 // both a one-time burst (#222) and a periodically reused document (#248).
+void test_exact_retry() {
+    require(private_retry_tail(64, 65) && private_retry_tail(65, 127) &&
+                !private_retry_tail(0, 7) && !private_retry_tail(64, 64) &&
+                !private_retry_tail(127, 128) && !private_retry_tail(127, 129),
+            "an exact retry must not complete or cross a shared block");
+
+    for (const auto count : {64U, 65U, 127U, 128U}) {
+        RecordingBackend backend;
+        PrefixCacheIndex index(small_config(0, 1), backend);
+        auto tokens = make_tokens(count, 67);
+        const auto hashes = block_lookup_hashes(tokens, {});
+        const auto path = insert_sequence(index, backend, tokens);
+        const auto hit = [&](bool exact) {
+            return !index.match(tokens, hashes, {}, count, exact).candidates.empty();
+        };
+        (void)publish_at(index, backend, path, tokens, count, SnapshotKind::Tap, true);
+        require(hit(true) && !hit(false), "sampling needs an exact-capable lookup");
+        ++tokens.back();
+        require(!hit(true), "an edited last token cannot reuse the hidden state");
+        --tokens.back();
+        (void)publish_at(index, backend, path, tokens, count, SnapshotKind::Tap);
+        require(!hit(true), "a recycled snapshot cannot inherit sampling eligibility");
+        index.release_path(path);
+    }
+}
+
+void test_branch_history() {
+    BranchHistory history;
+    const auto tokens = make_tokens(15674, 145);
+    const auto lookup = [&](std::uint32_t cut, std::uint32_t from, bool allow = true) {
+        return history.predict(cut, from, tokens.size(),
+            [&](auto at) { return block_lookup_hash(0, std::span(tokens).first(at), 0); },
+            [&](auto at, double votes) -> BranchHistory::Candidate {
+                if (!allow) { return {}; }
+                return {at, (at - from) * votes};
+            });
+    };
+    require(!lookup(7794, 0, false), "a refused capture is not a cache hit");
+    require(lookup(0, 0) == 7794, "the next traversal can rebuild an evicted cut");
+    require(lookup(7794, 0) == 7794 && lookup(14059, 0) == 7794,
+            "recent repeated demand can outweigh one deeper match");
+    require(lookup(0, 8192) == 14059 && !lookup(0, 15000),
+            "ignore evidence covered by a better resident state");
+    for (int i = 0; i < 300; ++i) { (void)lookup(0, 0); }
+    require(!lookup(0, 0), "probing a prediction must not renew demand");
+    require(lookup(4097, 0) == 4097, "remember a partial block");
+    history.clear();
+    require(!lookup(0, 0), "clearing the cache forgets observations");
+
+    const TapPlannerConfig config{.ladder_tokens = 4096, .min_gap_tokens = 2048,
+                                  .chunk_tokens = 2048};
+    const std::array<TapHint, 3> hints{{{15667, TapHintKind::GenerationOpener},
+                                         {15648, TapHintKind::MessageBoundary},
+                                         {15667, TapHintKind::MessageBoundary}}};
+    const auto planned = plan_taps(tokens.size(), 0, hints, {}, {}, config);
+    require(planned.size() == 4 && planned.front().position == 6144 &&
+                planned[1].position == 7482 &&
+                planned.front().placement == TapPlacement::Flexible,
+            "bound the first uncovered interval without losing the next checkpoint");
+    auto shared = planned;
+    prioritize_peer(shared, 0, 2048, 15616);
+    require(shared.size() + 1 == planned.size() &&
+                std::equal(shared.begin(), shared.end(), planned.begin() + 1),
+            "a known peer takes priority over a speculative gap point");
+    auto issued = planned;
+    prioritize_peer(issued, 1, 6144, 15616);
+    require(issued == planned, "a peer cannot remove an issued capture");
+    prioritize_peer(issued, 0, 0, 4096);
+    require(issued == planned, "a later tap cannot delay the requested branch");
+    const std::array<std::uint32_t, 1> existing{5400};
+    const auto covered = plan_taps(tokens.size(), 0, hints, existing, {}, config);
+    require(covered.size() == 3 && covered.front().position >= existing.front() + 2048,
+            "a balanced checkpoint must keep its distance from a retained frontier");
+    require(publishes_in_prefill(15616, 15635) && !publishes_in_prefill(15617, 15635) &&
+                publishes_in_prefill(15617, 15680),
+            "a live peer can only wait for a tail if prefill completes its block");
+    require(preceding_message(hints, 14059, tokens.size()) == 15648 &&
+                preceding_message(hints, 15660, tokens.size()) == 0,
+            "move the opener only before a short question after an edit");
+    auto capped = config;
+    capped.max_new_taps = 3;
+    require(plan_taps(tokens.size(), 0, hints, {}, {}, capped).front().position == 7482,
+            "a full tap budget must preserve the geometric ladder");
+    const std::array<TapExclusion, 1> media{{{6100, 6200}}};
+    require(plan_taps(tokens.size(), 0, hints, {}, media, config).front().position != 6144,
+            "a balanced checkpoint cannot split an image");
+}
+
 void test_divergence() {
     RecordingBackend backend;
     PrefixCacheIndex index(small_config(64, 6), backend);
@@ -2223,6 +2312,8 @@ int main() {
         test_endpoint_tails();
         test_shared_endpoint();
         test_unshared_boundary();
+        test_exact_retry();
+        test_branch_history();
         test_divergence();
         test_hits_expire();
         test_lineage_hits();

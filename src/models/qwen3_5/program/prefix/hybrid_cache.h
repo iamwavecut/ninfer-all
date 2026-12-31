@@ -8,6 +8,7 @@
 #include "models/qwen3_5/program/storage/state_store.h"
 #include "models/qwen3_5/state/state_image.h"
 #include "ninfer/types_fwd.h"
+#include "runtime/prefix_cache/branch_history.h"
 #include "runtime/prefix_cache/prefix_index.h"
 #include "runtime/prefix_cache/tap_planner.h"
 
@@ -124,6 +125,8 @@ public:
     [[nodiscard]] const runtime::prefix_cache::TapPlannerConfig& taps() const noexcept {
         return taps_;
     }
+
+    runtime::prefix_cache::BranchHistory branches;
 
     [[nodiscard]] HybridCacheCounters& counters() noexcept { return counters_; }
 

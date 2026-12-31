@@ -1968,6 +1968,10 @@ runtime::PrefillStepResult ProgramImpl::complete_prefill_step(
         throw std::logic_error("staged DFlash prefill did not reach the prompt frontier");
     }
     sequence.tail_hidden_valid      = true;
+    if (hybrid_ && sequence.lane < max_concurrency &&
+        hybrid_lanes_[sequence.lane].save_retry) {
+        hybrid_capture_tap(sequence, prompt_tokens, false, true);
+    }
     request.timings.vision_seconds  = vision_seconds;
     request.timings.prefill_seconds = std::max(0.0, staged.elapsed_seconds - vision_seconds);
     if (staged.vision) {

@@ -109,7 +109,7 @@ The test design follows. §13.1 and §13.3 are implemented (`ninfer_prefix_cache
   - a forced constant `lookup_hash` must not produce a false hit;
   - different media digest with the same tokens must miss;
   - tail snapshot matches on exact tail tokens only;
-  - `F ≤ n − 1` is enforced;
+  - a generation hit at `F = n` requires a saved final hidden state;
   - duplicate snapshot publication is a no-op.
 - **Liveness**
   - `live_snapshots_below` stays correct under interleaved publish, evict and subtree deletion;

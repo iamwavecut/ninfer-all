@@ -201,13 +201,14 @@ directory, or `--host-cache-mib 0`, so an unusable location fails before any cac
 
 `PrefixCache::match(prompt)` runs on the worker:
 
-1. Walk from the root. For block `b < floor((n-1)/64)`, find the child by `block_hashes[b]`,
+1. Walk from the root. For block `b < floor(n/64)`, find the child by `block_hashes[b]`,
    then compare tokens and extra exactly. Stop at the first miss. This gives the matched path
    `N_0..N_{k-1}`, `k` full blocks.
 2. Collect candidate snapshots: every snapshot anchored on the matched path (walk each node's
-   list) whose tail tokens equal `prompt[64·(anchor.depth+1) .. F)`, with **`F ≤ n − 1`**. At
-   least one prompt token is always prefilled, so logits, continuation hidden and MTP/DFlash
-   bridges come from the normal path. No full-hit path exists.
+   list) whose tail tokens equal `prompt[64·(anchor.depth+1) .. F)`, with `F < n`. For
+   ordinary generation, also accept `F = n` if a completed prefill saved the final hidden
+   state. Wait for all restore streams before sampling from that state. MTP bridges from
+   the final prompt position. Imported images and interior taps cannot certify this hit.
 3. Frontiers inside a media item's token span are not valid resume points, and neither are
    frontiers past the item inside the block it begins in (`media_exclusion`). A block's key
    carries every item that begins before the block's end, while a snapshot's tail is compared as
@@ -411,6 +412,32 @@ Candidates, in priority order:
 | 3 | end of tools, end of the leading System/Developer block | exact | compaction and new sessions sharing the preamble |
 | 4 | `n − 1` ("prompt tail") | flexible | regenerate / retry of the same prompt |
 | 5 | geometric ladder: for k = 0,1,…, `n − G·2^k` (G = `tap_ladder_tokens`), snapped back to a message boundary within the minimum gap | flexible | edits deep in history. Spacing grows with distance, so there are about log2(n/G) taps |
+
+Each admitted reusable prompt can record one observed split. The bounded history
+keeps only a position, a prefix fingerprint and a decaying vote. It has no reference
+to any snapshot or page. The vote halves after 128 eligible admissions. A match for
+planning alone cannot renew it. The next traversal can capture a state that was
+too expensive or impossible to retain on the first pass. The restore path still
+compares tokens and execution identity.
+
+When all new prompt tokens stay in the private tail of a resumed block, a spare
+tap can save the final state after sampling. A completed block could refer to a
+copy from a different prefill schedule. Keep the newly computed tail and its
+state together. This costs one state image and a private tail. It adds no chunk boundary. A repeat can then
+use the entire prompt and sample again with the current request's settings.
+Disposable prompts, branch reads and prompt scoring cannot create this tap.
+
+With a host pool, a free device slot at admission and a spare tap, the planner
+can add a checkpoint at a chunk end inside a long first gap. It keeps the other checkpoints in place. This costs
+one more state image and shares the existing full blocks. If a peer waits for
+a later point during prefill, the planner drops the optional point before it
+issues the copy. If an edit precedes a short
+last message and the split does not pay, the start of that message can take the
+place of the nearby opener. The number of available taps does not change.
+If another request needs that prefix during prefill, a tap in the final partial
+block cannot serve it yet. The waiting request can move a nearby automatic
+tap to the last complete block. Explicit boundaries stay in place.
+
 
 - **Exact** taps snapshot the state at `p` itself. The prefill pass takes up to four of them
   inside a chunk (§7.2); elsewhere a tap splits the chunk at `p` (one more forward pass). Semantic

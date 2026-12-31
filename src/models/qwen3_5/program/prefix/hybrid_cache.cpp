@@ -811,6 +811,7 @@ void HybridPrefixCache::reset_restore() noexcept {
 // ---- recovery ----------------------------------------------------------------------------------
 
 void HybridPrefixCache::clear() noexcept {
+    branches.clear();
     // Engine-wide recovery: wait for every copy touching cache memory, then release every
     // reference so the stores end empty of cache ownership.
     if (restore_stream_ != nullptr) { (void)ninfer::wait_for_stream(restore_stream_); }
