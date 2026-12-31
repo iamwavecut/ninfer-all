@@ -459,7 +459,9 @@ struct ContextCacheOptions {
     // room, and incremental search may fully evict only inside that sacrificed tail and only an
     // owner Host cannot take. Off by default: the economic search alone chooses what goes.
     bool recency_eviction = false;
-    // Pressure search charges evicting a private conversation its rank by rebuild cost among the
+    // The tree values saved time instead of saved time per byte. The image stores break
+    // ties by replay cost. Recency takes precedence. In the catalog, pressure search charges
+    // evicting a private conversation its rank by rebuild cost among the
     // request's victims (0 for the cheapest), so among otherwise equal plans the search keeps the
     // conversations most expensive to rebuild, demoted to Host, and evicts the cheapest. Off by
     // default: it reorders the bounded search, which can then settle on a different plan.

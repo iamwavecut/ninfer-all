@@ -1420,10 +1420,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::switch_option(arg, "value-aware-demote", [&](bool on) {
                 options.context_cache.value_aware_demote = on;
-                if (on) {
-                    legacy_cache_flag         = "--value-aware-demote";
-                    context_capacity_explicit = true;
-                }
+                if (on) { context_capacity_explicit = true; }
             })) {
             continue;
         }

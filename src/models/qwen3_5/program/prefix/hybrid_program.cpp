@@ -130,6 +130,7 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
     config.host_blocks           = slabs != 0;
     config.cost                  = hybrid_cost_;
     config.recency_eviction      = context_cache.recency_eviction;
+    config.value_aware_demote    = context_cache.value_aware_demote;
     config.release_diverged_checkpoints = context_cache.release_diverged_checkpoints;
     config.cost.chunk_tokens     = prefill_chunk;
     const pc::TapPlannerConfig taps{

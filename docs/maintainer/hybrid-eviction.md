@@ -103,8 +103,20 @@ while retention policy lives in the Program's index.
 ## 9. Eviction
 
 By default, the index uses the cost and demand rules below. With
+`--value-aware-demote`, both an incoming claim and an existing checkpoint use the
+time saved since the nearest retained checkpoint, after restore cost, without
+dividing by the number of bytes. Demand and age still apply. The device gives up
+redundant copies before the last copy of a retained checkpoint. This can leave
+a short device-only checkpoint in place of a copy that would save a host read.
+
+The image stores use the time saved since the nearest surviving ancestor to break
+ties in demand. The read cost counts only bytes above that ancestor. For idle
+sequences with the same reuse and session priority, keep the longer usable
+frontier. A disposable sequence contributes only its anchor.
+
+With
 `--recency-eviction`, the last hit or publication sets the priority of a
-retained snapshot. A new snapshot is the newest entry. A delayed host copy
+retained snapshot. This overrides rebuild cost. A new snapshot is the newest entry. A delayed host copy
 keeps the timestamp of its source. Dead blocks and superseded snapshots still
 leave first. When a device slot is needed, the oldest redundant copy goes
 before any retained snapshot loses its last copy. Pins apply in both modes.

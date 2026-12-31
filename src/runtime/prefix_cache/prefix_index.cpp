@@ -1114,9 +1114,10 @@ std::optional<std::uint32_t> PrefixCacheIndex::acquire_device_slot(double claim)
         remove_snapshot(slot_owner_[superseded]);
         return take(superseded);
     }
-    // With recency eviction, reclaim a redundant copy before the last copy
-    // of any live state, even when the latter has an older timestamp.
-    if (config_.recency_eviction && backed != kNoId) { return drop_device_copy(backed); }
+    // A Host copy can resume the same frontier without any replay.
+    if ((config_.recency_eviction || config_.value_aware_demote) && backed != kNoId) {
+        return drop_device_copy(backed);
+    }
     // A Device-only owner is lost when its slot is taken, so value decides: the least valuable
     // goes, before any backed owner gives up its Device copy, but only for a new snapshot worth
     // at least as much. Host eviction leaves such owners behind, and without this they hold their
@@ -1135,6 +1136,11 @@ std::optional<std::uint32_t> PrefixCacheIndex::acquire_device_slot(double claim)
     return std::nullopt;
 }
 
+double PrefixCacheIndex::retention_value(double saved, double bytes) const noexcept {
+    // Price an incoming claim and an existing checkpoint in the same units.
+    return std::max(0.0, saved) / (config_.value_aware_demote ? 1.0 : std::max(bytes, 1.0));
+}
+
 double PrefixCacheIndex::estimate_priority(std::uint32_t base_frontier, std::uint32_t frontier,
                                            bool tail, ReuseHeat heat) const noexcept {
     if (config_.recency_eviction) { return static_cast<double>(tick_) + 1.0; }
@@ -1149,7 +1155,7 @@ double PrefixCacheIndex::estimate_priority(std::uint32_t base_frontier, std::uin
         static_cast<double>(tail ? config_.block_bytes : 0ULL) +
         static_cast<double>(exclusive_blocks) * static_cast<double>(config_.block_bytes);
     return inflation_ +
-           (1.0 + static_cast<double>(heat.hits(clock_, hit_window_))) * std::max(0.0, saved) / std::max(size, 1.0);
+           (1.0 + static_cast<double>(heat.hits(clock_, hit_window_))) * retention_value(saved, size);
 }
 
 double PrefixCacheIndex::retained_priority(std::span<const SnapshotRef> snapshots) const noexcept {
@@ -1272,12 +1278,11 @@ void PrefixCacheIndex::update_priority(std::uint32_t index) {
     const double saved =
         config_.cost.prefill_seconds(ancestor_frontier, snapshot.frontier - ancestor_frontier) -
         config_.cost.restore_seconds(config_.image_bytes);
-    const double cost = std::max(0.0, saved);
     const double size =
         static_cast<double>(config_.image_bytes) +
         static_cast<double>(snapshot.tail_len != 0 ? config_.block_bytes : 0ULL) +
         static_cast<double>(exclusive_blocks) * static_cast<double>(config_.block_bytes);
-    snapshot.value = cost / std::max(size, 1.0);
+    snapshot.value = retention_value(saved, size);
 }
 
 std::uint32_t PrefixCacheIndex::counted_hits(const Snapshot& snapshot) const noexcept {

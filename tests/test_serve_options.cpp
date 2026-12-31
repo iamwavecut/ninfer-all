@@ -1521,8 +1521,7 @@ int main() {
                                                {"--max-shared-prefixes", "4"},
                                                {"--max-long-anchors-per-continuation", "2"},
                                                {"--long-anchor-spacing", "0"},
-                                               {"--no-endpoint-anchors"},
-                                               {"--value-aware-demote"}}) {
+                                               {"--no-endpoint-anchors"}}) {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer",
                                            "--use-alt-prefix-caching"};
         arguments.insert(arguments.end(), legacy_flag.begin(), legacy_flag.end());
@@ -2575,7 +2574,9 @@ int main() {
         }
         failures +=
             check(parse({"ninfer-serve", "model.ninfer", "--value-aware-demote"})
-                          .context_cache.value_aware_demote &&
+                          .context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
+                      parse({"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching",
+                             "--value-aware-demote"}).context_cache.value_aware_demote &&
                       !parse({"ninfer-serve", "model.ninfer"}).context_cache.value_aware_demote,
                   "--value-aware-demote was not an off-by-default switch");
         failures +=
