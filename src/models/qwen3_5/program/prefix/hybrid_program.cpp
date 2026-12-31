@@ -142,6 +142,7 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
         .max_new_taps   = *options.max_new_taps,
         .ladder_tokens  = *options.tap_ladder_tokens,
         .min_gap_tokens = *options.tap_min_gap_tokens,
+        .chunk_tokens   = prefill_chunk,
     };
     const std::uint64_t host_bytes = static_cast<std::uint64_t>(slabs) * host.slab_bytes;
     std::optional<StartupPhaseScope> phase;
@@ -300,6 +301,7 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
 
     auto quote                         = std::make_shared<HybridQuoteImpl>();
     quote->summary                     = plan.summary;
+    quote->allow_prefix_reuse          = plan.allow_prefix_reuse;
     quote->sampling                    = plan.sampling;
     quote->grammar                     = plan.grammar;
     quote->logprobs                    = plan.logprobs;
@@ -1197,16 +1199,38 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                     return hint.kind == pc::TapHintKind::GenerationOpener;
                 });
             }
-            // Capture an observed divergence only when re-reading to it costs
-            // more than a split. The tap planner also enforces exclusions,
-            // the request budget and separation from existing boundaries.
-            const auto split = pc::predicted_tap(quote.divergence, n, reuse,
-                                                  hybrid_->taps().min_gap_tokens);
-            if (split && split < n && !prompt.tap_hints.disposable && !pc::inside_exclusion(split, exclusions) &&
-                hybrid_cost_.prefill_seconds(reuse, split - reuse) >
-                    hybrid_cost_.chunk_seconds +
-                        hybrid_cost_.restore_seconds(hybrid_->host_layout().image_bytes)) {
-                hints.push_back({split, pc::TapHintKind::Structural});
+            // Only an admitted prompt can vote. Remember the precise cut even
+            // when no state slot exists or this pass cannot justify a split.
+            if (quote.allow_prefix_reuse && !quote.prompt_logprobs && !quote.branches &&
+                !prompt.tap_hints.disposable && hybrid_->taps().max_new_taps) {
+                const auto key = [&](std::uint32_t at) {
+                    const auto full = at / kBlock;
+                    const auto hash = prompt.block_hashes[full - 1];
+                    return pc::block_lookup_hash(
+                        hash, std::span(prompt.token_ids).subspan(full * kBlock, at % kBlock), 0);
+                };
+                const auto value = [&](std::uint32_t at, double votes)
+                    -> pc::BranchHistory::Candidate {
+                    if (pc::inside_exclusion(at, exclusions)) { return {}; }
+                    const auto gap = std::max(pc::kMinimumTapSeparation,
+                        static_cast<std::uint32_t>(hybrid_->taps().min_gap_tokens /
+                                                   std::max(1.0, votes)));
+                    const auto cut = pc::predicted_tap(at, n, reuse, gap);
+                    if (!cut || pc::inside_exclusion(cut, exclusions)) { return {}; }
+                    const auto io = hybrid_cost_.restore_seconds(hybrid_->host_layout().image_bytes);
+                    const auto saved = hybrid_cost_.prefill_seconds(reuse, cut - reuse);
+                    return {cut, votes * (saved - io) - hybrid_cost_.chunk_seconds - io};
+                };
+                const auto cut = hybrid_->branches.predict(quote.divergence, reuse, n, key, value);
+                if (cut) {
+                    hints.push_back({cut, pc::TapHintKind::Structural});
+                } else if (quote.divergence > reuse &&
+                           quote.divergence - reuse >= pc::kMinimumTapSeparation) {
+                    const auto before = pc::preceding_message(hints, quote.divergence, n);
+                    if (before && !pc::inside_exclusion(before, exclusions)) {
+                        hints.push_back({before, pc::TapHintKind::Automatic});
+                    }
+                }
             }
             const std::array<std::uint32_t, 1> existing{reuse};
             // A branched read's prompt frontier is a tap position: its branches follow it, and its

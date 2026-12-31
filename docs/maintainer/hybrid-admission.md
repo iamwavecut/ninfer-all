@@ -412,6 +412,19 @@ Candidates, in priority order:
 | 4 | `n − 1` ("prompt tail") | flexible | regenerate / retry of the same prompt |
 | 5 | geometric ladder: for k = 0,1,…, `n − G·2^k` (G = `tap_ladder_tokens`), snapped back to a message boundary within the minimum gap | flexible | edits deep in history. Spacing grows with distance, so there are about log2(n/G) taps |
 
+Each admitted reusable prompt can record one observed split. The bounded history
+keeps only a position, a prefix fingerprint and a decaying vote. It has no reference
+to any snapshot or page. The vote halves after 128 eligible admissions. A match for
+planning alone cannot renew it. The next traversal can capture a state that was
+too expensive or impossible to retain on the first pass. The restore path still
+compares tokens and execution identity.
+
+The planner can move the first flexible ladder point back to a chunk end to balance
+the first two gaps. It leaves named boundaries in place. If an edit precedes a short
+last message and the split does not pay, the start of that message can take the
+place of the nearby opener. The number of available taps does not change.
+
+
 - **Exact** taps snapshot the state at `p` itself. The prefill pass takes up to four of them
   inside a chunk (§7.2); elsewhere a tap splits the chunk at `p` (one more forward pass). Semantic
   boundaries are where later prompts diverge, so the exact position is worth it.

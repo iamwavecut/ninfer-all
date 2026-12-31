@@ -1,3 +1,4 @@
+#include "runtime/prefix_cache/branch_history.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/prefix_index.h"
 #include "runtime/prefix_cache/branch_record.h"
@@ -1039,6 +1040,46 @@ void test_unshared_boundary() {
 
 // A short pause retains evidence. Sustained turnover must eventually displace
 // both a one-time burst (#222) and a periodically reused document (#248).
+void test_branch_history() {
+    BranchHistory history;
+    const auto tokens = make_tokens(15674, 145);
+    const auto lookup = [&](std::uint32_t cut, std::uint32_t from, bool allow = true) {
+        return history.predict(cut, from, tokens.size(),
+            [&](auto at) { return block_lookup_hash(0, std::span(tokens).first(at), 0); },
+            [&](auto at, double votes) -> BranchHistory::Candidate {
+                if (!allow) { return {}; }
+                return {at, (at - from) * votes};
+            });
+    };
+    require(!lookup(7794, 0, false), "a refused capture is not a cache hit");
+    require(lookup(0, 0) == 7794, "the next traversal can rebuild an evicted cut");
+    require(lookup(7794, 0) == 7794 && lookup(14059, 0) == 7794,
+            "recent repeated demand can outweigh one deeper match");
+    require(lookup(0, 8192) == 14059 && !lookup(0, 15000),
+            "ignore evidence covered by a better resident state");
+    for (int i = 0; i < 300; ++i) { (void)lookup(0, 0); }
+    require(!lookup(0, 0), "probing a prediction must not renew demand");
+    require(lookup(4097, 0) == 4097, "remember a partial block");
+    history.clear();
+    require(!lookup(0, 0), "clearing the cache forgets observations");
+
+    const TapPlannerConfig config{.ladder_tokens = 4096, .min_gap_tokens = 2048,
+                                  .chunk_tokens = 2048};
+    const std::array<TapHint, 3> hints{{{15667, TapHintKind::GenerationOpener},
+                                         {15648, TapHintKind::MessageBoundary},
+                                         {15667, TapHintKind::MessageBoundary}}};
+    const auto planned = plan_taps(tokens.size(), 0, hints, {}, {}, config);
+    require(planned.size() == 3 && planned.front().position == 6144 &&
+                planned.front().placement == TapPlacement::Flexible,
+            "bound the first uncovered interval without an extra image");
+    require(preceding_message(hints, 14059, tokens.size()) == 15648 &&
+                preceding_message(hints, 15660, tokens.size()) == 0,
+            "move the opener only before a short question after an edit");
+    const std::array<TapExclusion, 1> media{{{6100, 6200}}};
+    require(plan_taps(tokens.size(), 0, hints, {}, media, config).front().position != 6144,
+            "a balanced checkpoint cannot split an image");
+}
+
 void test_divergence() {
     RecordingBackend backend;
     PrefixCacheIndex index(small_config(64, 6), backend);
@@ -2211,6 +2252,7 @@ int main() {
         test_endpoint_tails();
         test_shared_endpoint();
         test_unshared_boundary();
+        test_branch_history();
         test_divergence();
         test_hits_expire();
         test_lineage_hits();

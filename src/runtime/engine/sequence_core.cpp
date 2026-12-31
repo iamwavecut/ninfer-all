@@ -1570,6 +1570,12 @@ struct SequenceCore<Instance>::Impl {
             r.solo_since = use_clock;
         }
         store.filter_candidates(r.shared_at, reused, store.enabled() ? &lineages[s] : nullptr);
+        if (reuse_prefixes && r.reusable && store.enabled() && !r.branches &&
+            !r.disposable && !r.scores_prompt) {
+            r.departs = store.remember_departure(
+                r.prompt_tokens, r.media, r.identity,
+                r.departs, reused, r.anchor_at, kMinStoredTokens, 0, kept_states(r), lineages[s]);
+        }
         place_departure(r, reused);
         place_checkpoint(r, reused);
         share_fork(r);

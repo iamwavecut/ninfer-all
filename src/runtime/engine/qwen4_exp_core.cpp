@@ -2561,6 +2561,12 @@ struct Qwen4ExpCore::Impl {
         if (!std::binary_search(r.shared_at.begin(), r.shared_at.end(), r.checkpoint_at)) {
             r.checkpoint_at = 0;
         }
+        if (reuse_prefixes && r.reusable && store.enabled() && !r.branches &&
+            !r.disposable && !r.scores_prompt) {
+            r.departs = store.remember_departure(
+                r.prompt_tokens, r.media, r.loop_cd_off ? without_loop_cd(r.lora_key) : r.lora_key,
+                r.departs, reused, r.anchor_at, kMinStoredTokens, stable_chunk, r.shared_at, lineages[s]);
+        }
         place_departure(r, reused);
         skip_drafter(r);
         share_prompt(r);

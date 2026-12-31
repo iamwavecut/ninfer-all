@@ -37,6 +37,7 @@
 #include "ninfer/request.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/contract/session_digest.h"
+#include "runtime/prefix_cache/branch_history.h"
 #include "runtime/prefix_cache/cost.h"
 #include "runtime/prefix_cache/prefix_tree.h"
 #include "runtime/prefix_cache/retention.h"
@@ -592,6 +593,41 @@ public:
             }
         }
         return at;
+    }
+
+    void clear_history() noexcept { branches_.clear(); }
+
+    // Visit positions in order. Extend the hash by whole blocks and bind
+    // media and execution identity before considering the partial block.
+    [[nodiscard]] std::uint32_t remember_departure(
+        std::span<const TokenId> tokens, std::span<const ContextMediaMark> media,
+        ContextImageIdentity identity, std::uint32_t observed, std::uint32_t from,
+        std::uint32_t end, std::uint32_t minimum, std::uint32_t grid,
+        std::span<const std::uint32_t> kept, const Lineage& lineage) {
+        namespace pc = prefix_cache;
+        if (!enabled() || from >= end || end > tokens.size()) { return observed; }
+        std::uint64_t hash = pc::kRootLookupHash ^ identity[0];
+        std::uint64_t extra = identity[1];
+        std::size_t done = 0, item = 0;
+        const auto key = [&](std::uint32_t at) {
+            while (done + pc::kBlockTokens <= at) {
+                hash = pc::block_lookup_hash(hash, tokens.subspan(done, pc::kBlockTokens), 0);
+                done += pc::kBlockTokens;
+            }
+            while (item < media.size() && media[item].begin < at) {
+                const auto& m = media[item++];
+                extra = pc::block_lookup_hash(extra, {}, m.key);
+                extra = pc::block_lookup_hash(extra, {}, (std::uint64_t{m.begin} << 32) | m.count);
+            }
+            return pc::block_lookup_hash(hash, tokens.subspan(done, at - done), extra);
+        };
+        const auto value = [&](std::uint32_t at, double votes) -> pc::BranchHistory::Candidate {
+            const auto cut = predicted_departure(at, from, end, minimum, grid, media, kept);
+            if (!cut || !pays_after_resume(cut, from, &lineage)) { return {}; }
+            return {at, (cut - from) * votes};
+        };
+        const auto predicted = branches_.predict(observed, from, end, key, value);
+        return predicted ? predicted : observed;
     }
 
     // Two known peers can share right up to their first difference. A fixed
@@ -2130,6 +2166,7 @@ private:
     bool disk_write_           = false; // set with a disk tier
     bool pinning_stopped_   = false;
     std::uint64_t publication_ = 0;
+    prefix_cache::BranchHistory branches_;
     prefix_cache::ImageCost cost_;
     std::uint64_t clock_       = 0;
     std::uint64_t demand_      = 0;

@@ -364,6 +364,7 @@ struct HybridQuoteImpl {
     std::uint32_t reuse_frontier = 0;
     // Longest prompt prefix held as cached full blocks, reusable or not.
     std::uint32_t cached_prefix_tokens = 0;
+    bool allow_prefix_reuse = false;
     std::uint32_t divergence = 0;
     std::uint32_t destination          = 0;
     std::uint64_t destination_epoch    = 0;

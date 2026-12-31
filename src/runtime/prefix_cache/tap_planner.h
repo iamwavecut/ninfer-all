@@ -164,7 +164,13 @@ struct TapPlannerConfig {
     std::uint32_t max_new_taps   = 8;
     std::uint32_t ladder_tokens  = 4096;
     std::uint32_t min_gap_tokens = 1024;
+    std::uint32_t chunk_tokens   = 0;
 };
+
+// A short final question after an edited message can share the previous
+// message. Reuse the existing opener tap for it, without adding a split.
+[[nodiscard]] std::uint32_t preceding_message(std::span<const TapHint> hints,
+                                                std::uint32_t matched, std::uint32_t end);
 
 // Returns taps sorted by position with base < position <= prompt_tokens - 1, outside every
 // exclusion and not near an existing snapshot frontier on the matched path. Priority: Explicit,

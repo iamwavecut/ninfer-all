@@ -267,6 +267,27 @@ void check_departures() {
           "only useful, media-safe checkpoints can split a prompt");
 }
 
+void check_branch_history() {
+    Store store;
+    configure(store, 8, {}, false);
+    const auto tokens = prompt(4096);
+    auto changed = tokens;
+    ++changed[2000];
+    const std::vector<ContextMediaMark> media{{128, 128, 10}}, other{{128, 128, 11}};
+    const auto recall = [&](const auto& text, const auto& marks, unsigned at, unsigned id,
+                            unsigned grid = 0) {
+        return store.remember_departure(text, marks, {id, 0}, at, 0, 4096, 256, grid, {}, {});
+    };
+    check(recall(tokens, media, 2317, 1) == 2317 &&
+              recall(tokens, media, 0, 1) == 2317 && store.images().empty(),
+          "a branch hint can survive without retaining an image");
+    check(!recall(changed, media, 0, 1) && !recall(tokens, other, 0, 1) &&
+              !recall(tokens, media, 0, 2), "isolate token, media and adapter histories");
+    check(!recall(tokens, media, 0, 1, 4096), "a remembered branch must fit the executor grid");
+    store.clear_history();
+    check(!recall(tokens, media, 0, 1), "reset the history with the image cache");
+}
+
 void check_host_budget() {
     // Two images fit in eight pages; a third drops the least recently used without a disk tier.
     Store store;
@@ -1881,6 +1902,7 @@ int main() {
         check_prefix_paths();
         check_image_cost();
         check_departures();
+        check_branch_history();
         check_host_budget();
         check_retention(root);
         check_pin_ahead();

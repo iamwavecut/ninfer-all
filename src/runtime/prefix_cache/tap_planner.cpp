@@ -42,6 +42,23 @@ constexpr std::uint32_t distance(std::uint32_t a, std::uint32_t b) noexcept {
 
 } // namespace
 
+std::uint32_t preceding_message(std::span<const TapHint> hints, std::uint32_t matched,
+                                  std::uint32_t end) {
+    std::uint32_t opener = 0;
+    for (const auto& hint : hints) {
+        if (hint.kind == TapHintKind::GenerationOpener) { opener = hint.position; }
+    }
+    if (opener <= matched || opener >= end) { return 0; }
+    std::uint32_t at = 0;
+    for (const auto& hint : hints) {
+        if (hint.kind == TapHintKind::MessageBoundary && hint.position > matched &&
+            hint.position < opener && end - hint.position < kMinimumTapSeparation) {
+            at = at ? std::min(at, hint.position) : hint.position;
+        }
+    }
+    return at;
+}
+
 std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t base,
                                   std::span<const TapHint> hints,
                                   std::span<const std::uint32_t> existing_frontiers,
@@ -187,6 +204,23 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
               [](const PlannedTap& left, const PlannedTap& right) {
                   return left.position < right.position;
               });
+    // A geometric ladder can leave its largest gap at the root after
+    // rounding up to chunk ends. Balance the first two intervals without
+    // spending another image or moving a named boundary.
+    const auto step = config.chunk_tokens;
+    if (step && accepted.size() >= 2 && accepted[0].placement == TapPlacement::Flexible &&
+        accepted[1].placement == TapPlacement::Flexible &&
+        !std::binary_search(boundaries.begin(), boundaries.end(), accepted[0].position)) {
+        const auto first = (accepted[0].position - base - 1) / step + 1;
+        const auto second = (accepted[1].position - base - 1) / step + 1;
+        const auto mid = (second + 1) / 2;
+        if (first < second && first > mid) {
+            const auto at = base + mid * step;
+            if (at - base >= config.min_gap_tokens && !inside_exclusion(at, exclusions)) {
+                accepted[0].position = at;
+            }
+        }
+    }
     return accepted;
 }
 

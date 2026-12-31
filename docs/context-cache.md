@@ -253,6 +253,14 @@ rendered tokens, media and execution settings must match through the point of re
 - **Concurrent requests.** When both prompts are known in time, the server can save a checkpoint
   for both during the first read. See [shared pages](#shared-pages).
 
+The branching cache and the sequence image stores remember where requests diverge.
+Each cache keeps up to 256 prefix fingerprints and positions in memory. An observation
+can survive the loss of all pages and snapshots at that position. A later request that
+reads the prefix again can save a checkpoint there. The planner considers the frequency
+and age of each split, the work it saves and the cost of the image. An observation
+cannot supply KV or recurrent state. Only a verified checkpoint can do that.
+Clearing the cache also clears these observations.
+
 The [Qwen3.5 hybrid cache](https://iamwavecut.github.io/ninfer-all/docs/maintainer/hybrid-prefix-cache-spec.html)
 indexes blocks of 64 tokens and sparse snapshots. When two continuations differ in the next
 block, even if they end inside it, the shared endpoint stays eligible for reuse. The index records how many tokens match inside the next block.
