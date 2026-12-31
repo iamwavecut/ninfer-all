@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/host_memory.h"
 #include "core/pinned_memory.h"
 
 #include <cstddef>
@@ -81,10 +82,8 @@ public:
                            bool device_mapped = false, std::size_t refusal_headroom = 0,
                            std::size_t floor = 0);
 
-    // Keeps the pages of an unpinned block in physical memory where the host allows, so they are
-    // never paged out: on Linux under RLIMIT_MEMLOCK, raised to its hard limit, and on Windows
-    // within a process working set raised by the block's size. True when every page is locked;
-    // the pages stay usable either way.
+    // Keeps the pages of an unpinned block in physical memory where the host allows
+    // (HostMemoryLock). True when every page is locked; the pages stay usable either way.
     [[nodiscard]] bool lock() noexcept;
 
     [[nodiscard]] std::byte* data() const noexcept { return data_; }
@@ -105,6 +104,7 @@ private:
     std::size_t bytes_ = 0;
     std::size_t mapping_bytes_ = 0; // the reservation, which size() may end before
     std::vector<std::unique_ptr<HostMemoryRegistration>> registrations_;
+    HostMemoryLock lock_; // after the destructor has freed the pages
 };
 
 } // namespace ninfer
