@@ -132,6 +132,7 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
     config.recency_eviction      = context_cache.recency_eviction;
     config.value_aware_demote    = context_cache.value_aware_demote;
     config.release_diverged_checkpoints = context_cache.release_diverged_checkpoints;
+    config.endpoint_anchors = context_cache.endpoint_anchors;
     config.cost.chunk_tokens     = prefill_chunk;
     const pc::TapPlannerConfig taps{
         .max_new_taps   = *options.max_new_taps,
@@ -1901,7 +1902,7 @@ void ProgramImpl::hybrid_supersede_resume(HybridLaneState& lane, std::uint32_t f
     }
     const auto carried = index.supersede(lane.resume_snapshot, cause, lane.session_key,
                                          lane.publication_order);
-    if (!index.snapshot(lane.resume_snapshot).superseded) { return; }
+    if (!carried.weight && !index.snapshot(lane.resume_snapshot).superseded) { return; }
     if (carried.weight && (!context_cache.rolling_retention || !lane.lineage_heat.weight)) {
         lane.lineage_heat = carried;
     }

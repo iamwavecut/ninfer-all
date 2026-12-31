@@ -45,7 +45,7 @@ inline constexpr std::uint32_t kBranchAnchorMinimumGainTokens = 1024;
 // An endpoint anchor is kept only where the endpoint lies at least this far above the
 // conversation's deeper long anchors: a branch diverging nearer one of them re-prefills less than
 // that from it, and a turn after turn of short exchanges would otherwise pay a StateImage each.
-inline constexpr std::uint32_t kEndpointAnchorMinimumGainTokens = 1024;
+using prefix_cache::kEndpointAnchorMinimumGainTokens;
 
 enum class LogicalLaneState : std::uint8_t {
     Free,

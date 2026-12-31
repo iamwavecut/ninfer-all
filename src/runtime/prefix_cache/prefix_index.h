@@ -96,6 +96,7 @@ struct PrefixIndexConfig {
     bool recency_eviction = false;
     bool value_aware_demote = false;
     bool release_diverged_checkpoints = false;
+    bool endpoint_anchors = true;
 };
 
 // Physical resources the index references but does not own.
@@ -253,6 +254,7 @@ public:
     // The strongest demand on the exact restored path. A single request
     // can hit several ancestor frontiers, so their weights never add up.
     [[nodiscard]] ReuseHeat rolling_heat(SnapshotRef snapshot, std::string_view key) const;
+
     // A lineage that resumed from `snapshot`, or captured it as a tap, has published a deeper
     // snapshot on the same path, so its next request resumes from that one: `snapshot` now serves
     // only requests that diverge before it. Superseded snapshots are evicted before every retained
@@ -260,9 +262,8 @@ public:
     // retained ancestor. A branch point is never superseded, a Boundary snapshot only while no
     // other conversation has continued from it (the tree below it is a single chain), and only an
     // endpoint by Supersession::Endpoint. Keep an endpoint with distinct continuations
-    // in the first block after its saved tokens. Returns the hits the superseded snapshot counted,
-    // which the lineage carries on to the snapshots it publishes next (0 when nothing was
-    // superseded).
+    // in the first block after its saved tokens. Return the hits transferred to
+    // the advancing lineage once, even when its old endpoint stays as an anchor.
     ReuseHeat supersede(SnapshotRef snapshot, Supersession cause,
                         std::string_view advancing = {}, std::uint64_t order = 0);
     void admitted() noexcept { sessions_.admitted(); }

@@ -34,8 +34,8 @@ Coexistence rules:
 - The mode is fixed at Engine construction. `ninfer-serve` selects Hybrid unless
   `--use-original-prefix-caching` is given or an option only the catalog serves selects the
   catalog: its capacities (`--device-state-slots`, `--host-state-slots`, `--host-kv-mib`,
-  `--max-private-continuations`, `--max-shared-prefixes`, `--max-long-anchors-per-continuation`),
-  and `--no-endpoint-anchors`. Explicit saves serialize the retained path and its surviving taps.
+  `--max-private-continuations`, `--max-shared-prefixes`, `--max-long-anchors-per-continuation`).
+  Explicit saves serialize the retained path and its surviving taps.
   Import pins the existing path. With a Host tier it backs Device-only ancestors and
   attaches missing Host slabs. Without that tier it reserves Device slots and transfers
   missing blocks and state images to the GPU, one at a time.

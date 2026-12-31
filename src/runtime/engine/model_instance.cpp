@@ -530,7 +530,6 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         cache.max_long_anchors_per_continuation = 0;
         cache.host_state_slots                  = 0;
         cache.host_kv_capacity_bytes            = 0;
-        cache.endpoint_anchors       = false;
         cache.progress_anchor_tokens = cache.progress_anchor_tokens.value_or(0U);
         return options;
     }

@@ -389,6 +389,18 @@ ReuseHeat PrefixCacheIndex::supersede(SnapshotRef snapshot, Supersession cause,
         (cause == Supersession::Endpoint && entry.kind != SnapshotKind::Endpoint)) {
         return {};
     }
+    // Keep an eligible endpoint in place without pinning it or spending a
+    // second slot. Transfer its demand to the continuing turn exactly once.
+    if (config_.endpoint_anchors && entry.kind == SnapshotKind::Endpoint &&
+        cause != Supersession::NextTap && (free_slots_ || entry.host == CopyState::Resident)) {
+        const auto ancestor = retained_ancestor(snapshot.index);
+        const auto from = ancestor == kNoId ? 0U : snapshots_[ancestor].frontier;
+        if (entry.frontier - from >= kEndpointAnchorMinimumGainTokens) {
+            const auto carried = entry.heat;
+            entry.heat.weight = 0;
+            return carried;
+        }
+    }
     std::vector<std::uint32_t> dependents;
     collect_retained_dependents(snapshot.index, dependents);
     entry.superseded             = true;

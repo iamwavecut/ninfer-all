@@ -498,10 +498,9 @@ std::string serve_usage_text(const char* argv0) {
            "                                fewer if the host budget requires it).\n"
            "                                The catalog saves message boundaries and points\n"
            "                                where requests diverge automatically.\n"
-           "  --no-endpoint-anchors         do not keep the endpoint a request resumes and\n"
-           "                                extends as a long anchor; a later request that\n"
-           "                                diverges there (another reply, an edited last\n"
-           "                                message) then re-prefills the conversation (kept)\n"
+           "  --no-endpoint-anchors         skip optional retention of the endpoint a\n"
+           "                                request extends (kept by default). Existing\n"
+           "                                shared branches stay reusable.\n"
            "  --long-anchor-spacing N       minimum tokens between\n"
            "                                anchors, doubling per anchor back from the\n"
            "                                prompt end (0 for every boundary). Default\n"
@@ -1456,7 +1455,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::switch_option(arg, "endpoint-anchors", [&](bool on) {
                 options.context_cache.endpoint_anchors = on;
-                if (!on) { legacy_cache_flag = "--no-endpoint-anchors"; }
             })) {
             continue;
         }
