@@ -704,6 +704,8 @@ bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::ui
     // The snapshot the waiting request resumes from is where two conversations diverge: it is
     // published as a boundary, so neither lineage supersedes it.
     HybridLaneState& state = hybrid_lanes_[best->lane];
+    pc::prioritize_peer(state.taps, state.next_tap, requests[best->lane].prefill->cursor,
+                        best->target);
     const auto first       = state.taps.begin() + static_cast<std::ptrdiff_t>(state.next_tap);
     const auto at = std::upper_bound(first, state.taps.end(), best->target,
                                      [](std::uint32_t position, const pc::PlannedTap& planned) {

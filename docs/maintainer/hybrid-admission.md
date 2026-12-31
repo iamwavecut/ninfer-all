@@ -429,7 +429,9 @@ Disposable prompts, branch reads and prompt scoring cannot create this tap.
 
 With a host pool, a free device slot at admission and a spare tap, the planner
 can add a checkpoint at a chunk end inside a long first gap. It keeps the other checkpoints in place. This costs
-one more state image and shares the existing full blocks. If an edit precedes a short
+one more state image and shares the existing full blocks. If a peer waits for
+a later point during prefill, the planner drops the optional point before it
+issues the copy. If an edit precedes a short
 last message and the split does not pay, the start of that message can take the
 place of the nearby opener. The number of available taps does not change.
 If another request needs that prefix during prefill, a tap in the final partial

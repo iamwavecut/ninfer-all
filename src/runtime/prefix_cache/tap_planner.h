@@ -76,9 +76,20 @@ struct PlannedTap {
     // An Exact tap that settle_flexible_taps made of flexible ones: no request asks for the hidden
     // state there.
     bool settled = false;
+    // The optional gap filler is the first point. Do not spend a waiter's
+    // time on a speculative state when its actual branch is known.
+    bool spare = false;
 
     [[nodiscard]] friend bool operator==(PlannedTap, PlannedTap) noexcept = default;
 };
+
+inline void prioritize_peer(std::vector<PlannedTap>& taps, std::size_t next,
+                            std::uint32_t cursor, std::uint32_t target) {
+    if (!next && !taps.empty() && taps.front().spare &&
+        taps.front().position > cursor && taps.front().position <= target) {
+        taps.erase(taps.begin());
+    }
+}
 
 // Chunks in flight update one recurrent state. Drain at a checkpoint before
 // any later chunk can overwrite it. An interior exact tap stays in its own

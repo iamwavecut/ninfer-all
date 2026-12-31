@@ -222,7 +222,9 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
             if (at - base >= gap && (first - middle) * step >= gap &&
                 !inside_exclusion(at, exclusions) &&
                 std::none_of(existing_frontiers.begin(), existing_frontiers.end(), nearby)) {
-                accepted.insert(accepted.begin(), PlannedTap{at, TapPlacement::Flexible});
+                accepted.insert(accepted.begin(), PlannedTap{.position = at,
+                                                            .placement = TapPlacement::Flexible,
+                                                            .spare = true});
             }
         }
     }

@@ -1099,6 +1099,16 @@ void test_branch_history() {
                 planned[1].position == 7482 &&
                 planned.front().placement == TapPlacement::Flexible,
             "bound the first uncovered interval without losing the next checkpoint");
+    auto shared = planned;
+    prioritize_peer(shared, 0, 2048, 15616);
+    require(shared.size() + 1 == planned.size() &&
+                std::equal(shared.begin(), shared.end(), planned.begin() + 1),
+            "a known peer takes priority over a speculative gap point");
+    auto issued = planned;
+    prioritize_peer(issued, 1, 6144, 15616);
+    require(issued == planned, "a peer cannot remove an issued capture");
+    prioritize_peer(issued, 0, 0, 4096);
+    require(issued == planned, "a later tap cannot delay the requested branch");
     const std::array<std::uint32_t, 1> existing{5400};
     const auto covered = plan_taps(tokens.size(), 0, hints, existing, {}, config);
     require(covered.size() == 3 && covered.front().position >= existing.front() + 2048,
