@@ -658,7 +658,12 @@ public:
     [[nodiscard]] bool colder_slot(const Slot& a, const Slot& b, std::size_t slots) const {
         const bool old_a = sessions_.diverged(a.session, slots);
         const bool old_b = sessions_.diverged(b.session, slots);
-        if (old_a != old_b) { return old_a; }
+        if (old_a != old_b) {
+            // An edit reduces priority under pressure only. An unused slot
+            // can still accept this request without destroying any state.
+            const auto empty = [](const Slot& s) { return s.fed.empty() && s.anchor.empty(); };
+            return old_a ? !empty(b) : empty(a);
+        }
         if (recency_) { return a.last_used < b.last_used; }
         const bool left = sessions_.live(a.session, slots), right = sessions_.live(b.session, slots);
         return left == right ? a.last_used < b.last_used : !left;

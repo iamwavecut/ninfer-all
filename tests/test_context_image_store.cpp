@@ -397,6 +397,14 @@ void check_edited_session_pressure() {
             for (int i = 0; i < 8; ++i) { store.admitted(); }
         }
         store.publish_session("one", 2, next, true, b, hashes, 100, extra);
+        struct Candidate {
+            std::uint64_t last_used;
+            ninfer::runtime::prefix_cache::SessionTarget session;
+            std::vector<TokenId> fed, anchor;
+        };
+        Candidate old{1, first, a, {}}, unused{0, {}, {}, {}};
+        check(store.colder_slot(unused, old, 2) && !store.colder_slot(old, unused, 2),
+              "use an empty slot before reclaiming an edited checkpoint");
         const auto replacement = prompt(100, 4);
         const bool stale = turn == Turn::Edit;
         check(put(replacement, nullptr) && store.index(a, {}).has_value() != stale &&
@@ -409,6 +417,7 @@ void check_session_pressure() {
     struct Slot {
         std::uint64_t last_used;
         ninfer::runtime::prefix_cache::SessionTarget session;
+        std::vector<TokenId> fed, anchor;
     };
     for (bool expired : {false, true}) {
         Store store;
