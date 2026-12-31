@@ -138,6 +138,7 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
     config.image_bytes           = host.image_bytes;
     config.host_blocks           = slabs != 0;
     config.cost                  = hybrid_cost_;
+    config.recency_eviction      = context_cache.recency_eviction;
     config.cost.chunk_tokens     = prefill_chunk;
     const pc::TapPlannerConfig taps{
         .max_new_taps   = *options.max_new_taps,

@@ -448,7 +448,9 @@ struct ContextCacheOptions {
     // while other requests run. Off by default: a new request can then pause running decode for
     // up to that long, where a missed large prefix costs its whole re-prefill.
     bool thorough_admission_search = false;
-    // Pressure ranks private conversations and shared prefixes in one least-recently-used order
+    // Rank eligible checkpoints by last hit or publication instead of demand. A device
+    // snapshot backed by the Host tier can give up its slot without losing the state.
+    // The catalog ranks private conversations and shared prefixes in one least-recently-used order
     // (latest hit or publication). A request that does not fit gives up the fewest oldest owners
     // that make it fit and spares any of them it does not need, instead of clearing every owner
     // it cannot reuse; kept owners, shared prefixes included, are demoted to Host where it has

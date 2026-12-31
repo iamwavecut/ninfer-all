@@ -619,7 +619,9 @@ void test_session_view() {
 // fresh index rebuilt from it matches the same prompts through host-only blocks.
 void test_persistence_roundtrip() {
     RecordingBackend backend;
-    PrefixCacheIndex source(small_config(64, 2), backend);
+    auto config = small_config(64, 2);
+    config.recency_eviction = true;
+    PrefixCacheIndex source(config, backend);
     const auto tokens = make_tokens(64 * 3, 40);
     const auto path   = insert_sequence(source, backend, tokens);
     for (const NodeRef node : path) { backup_node(source, node); }
@@ -646,11 +648,14 @@ void test_persistence_roundtrip() {
 
     std::vector<NodeRef> nodes;
     std::vector<SnapshotRef> snapshots;
+    source.note_hit(backed);
     source.collect_persistable(nodes, snapshots);
+    require(snapshots.size() == 2 && snapshots.back() == backed,
+            "a late restore must survive restart as the newest saved state");
     require(nodes.size() == 3 && snapshots.size() == 2,
             "only Host-backed snapshots and their paths are persistable");
 
-    PrefixCacheIndex restored(small_config(64, 2), backend);
+    PrefixCacheIndex restored(config, backend);
     std::vector<std::pair<NodeRef, NodeRef>> mapping;
     const auto mapped = [&](NodeRef ref) {
         for (const auto& [from, to] : mapping) {
@@ -1294,6 +1299,47 @@ void test_hits_expire() {
             index.release_path(next_path);
             index.check_invariants();
         }
+    }
+}
+
+void test_recency_eviction() {
+    for (const bool host : {false, true}) {
+        RecordingBackend backend;
+        auto config = small_config(host ? 8 : 0, host ? 3 : 2);
+        config.recency_eviction = true;
+        PrefixCacheIndex index(config, backend);
+        const auto first  = insert_sequence(index, backend, make_tokens(128, 1));
+        const auto second = insert_sequence(index, backend, make_tokens(128, 2));
+        const auto a = publish_tap(index, first.back());
+        const auto b = publish_tap(index, second.back());
+        if (host) {
+            backup_snapshot(index, a);
+            backup_snapshot(index, b);
+        }
+        for (int i = 0; i < 10; ++i) { index.note_hit(b); }
+        index.note_hit(a);
+        index.publish_session("agent", 1, b, {});
+        if (host) {
+            const auto third = insert_sequence(index, backend, make_tokens(64, 3));
+            const auto c = publish_tap(index, third.back());
+            backup_snapshot(index, c);
+            require(index.snapshot(a).host == CopyState::Resident &&
+                        index.snapshot(b).host == CopyState::Absent,
+                    "the last restore determines which host copy stays");
+            const auto slot = index.acquire_device_slot();
+            require(slot && index.valid(b) && index.snapshot(a).device_slot == kNoId,
+                    "device pressure drops a redundant copy before the last copy");
+            index.release_device_slot(*slot);
+            index.release_path(third);
+        } else {
+            const auto slot = index.acquire_device_slot(index.estimate_priority(0, 64, false, {}));
+            require(slot && index.valid(a) && !index.valid(b),
+                    "the latest restore outranks prior demand, a name and publication order");
+            index.release_device_slot(*slot);
+        }
+        index.release_path(first);
+        index.release_path(second);
+        index.check_invariants();
     }
 }
 
@@ -2387,6 +2433,12 @@ void test_restore_plan() {
     require(!used.snapshots[0] && used.snapshots[1] && !used.blocks[0] && used.blocks[1],
             "the more used of two equal snapshots must be kept");
 
+    auto recent = config;
+    recent.recency_eviction = true;
+    const auto latest = plan_host_restore(parents, snapshots, 12, recent);
+    require(latest.snapshots == std::vector<bool>({false, false, true}) && latest.slabs == 6,
+            "a smaller cache restores the latest state before an older popular one");
+
     require_throws([&] { (void)plan_host_restore(std::vector<std::int32_t>{0}, {}, 8, config); },
                    "a block that is its own parent must be rejected");
 }
@@ -2416,6 +2468,7 @@ int main() {
         test_branch_history();
         test_divergence();
         test_hits_expire();
+        test_recency_eviction();
         test_rolling_demand();
         test_named_sessions();
         test_lineage_hits();

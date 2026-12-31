@@ -288,6 +288,31 @@ void check_branch_history() {
     check(!recall(tokens, media, 0, 1), "reset the history with the image cache");
 }
 
+void check_recency_eviction() {
+    Store store;
+    ContextImageStoreOptions options;
+    options.host_budget = 8 * kPage;
+    options.recency_eviction = true;
+    store.configure(options, "recency", image_bytes, {});
+    const auto a = prompt(100), b = prompt(100, 2), c = prompt(100, 3);
+    const auto put = [&](const auto& tokens) {
+        Store::Lineage writer;
+        return store.put(tokens, {}, PrefixReusePath::PrivateEndpoint, 100, writer, save(100, 1));
+    };
+    check(put(a) && put(b), "two images fit");
+    {
+        Store::Lineage reader;
+        for (int i = 0; i < 4; ++i) {
+            check(store.load(b, {}, reader, [](auto&, auto, auto, std::size_t) {}).has_value(),
+                  "repeatedly restore the second image");
+        }
+        check(store.load(a, {}, reader, [](auto&, auto, auto, std::size_t) {}).has_value(),
+              "the first image has the latest hit");
+    }
+    check(put(c) && store.index(a, {}) && !store.index(b, {}) && store.index(c, {}),
+          "only the least recently used state gives way despite its prior hits");
+}
+
 void check_rolling_demand() {
     for (const bool rolling : {false, true}) {
         for (const bool rewind : {false, true}) {
@@ -979,13 +1004,14 @@ void check_write_ahead(const std::filesystem::path& root) {
               "the evicted image takes the place of a file whose image host memory keeps");
         check_disk_files_match(store, one);
     }
-    {
-        // Two images leave at once and one file fits the tier: the warmer image keeps it.
-        const auto two = root / "two";
+    for (const bool recent : {false, true}) {
+        // Two images leave at once. Only one file fits.
+        const auto two = root / (recent ? "two-recent" : "two");
         ContextImageStoreOptions options;
         options.host_budget  = 8 * kPage;
         options.host_reserve = 4 * kPage;
         options.disk_dir     = two;
+        options.recency_eviction = recent;
         options.disk_budget  = 4 * kPage;
         options.disk_restore = true;
         const auto bytes     = [](std::uint32_t n) {
@@ -996,6 +1022,11 @@ void check_write_ahead(const std::filesystem::path& root) {
         store.pin_reserve();
         put(store, 100);
         put(store, 200);
+        if (recent) {
+            check(loads(store, prompt(100), 100, 100) && loads(store, prompt(100), 100, 100) &&
+                      loads(store, prompt(200), 200, 200),
+                  "the most recent state has fewer hits");
+        }
         (void)store.put(prompt(1000), {}, PrefixReusePath::PrivateEndpoint, 1000, own(),
                         [](auto, auto, auto) { return Header{.position = 1000}; });
         store.settle_writes();
@@ -1966,6 +1997,7 @@ int main() {
         check_image_cost();
         check_departures();
         check_branch_history();
+        check_recency_eviction();
         check_rolling_demand();
         check_session_pressure();
         check_host_budget();

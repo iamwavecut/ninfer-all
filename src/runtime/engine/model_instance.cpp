@@ -475,10 +475,10 @@ EngineOptions normalize_engine_options(EngineOptions options) {
                 "slots, private/shared catalogs, long anchors)");
         }
         if (cache.release_diverged_checkpoints ||
-            cache.thorough_admission_search || cache.recency_eviction || cache.value_aware_demote) {
+            cache.thorough_admission_search || cache.value_aware_demote) {
             throw std::invalid_argument(
                 "the hybrid prefix cache does not accept Legacy cache policies ("
-                "diverged-checkpoint release, thorough admission search, recency eviction, "
+                "diverged-checkpoint release, thorough admission search, "
                 "value-aware demotion)");
         }
         // One pinned Host slab pool serves blocks and snapshots alike; its size is the only

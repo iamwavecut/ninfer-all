@@ -1091,6 +1091,9 @@ std::optional<std::uint32_t> PrefixCacheIndex::acquire_device_slot(double claim)
         remove_snapshot(slot_owner_[superseded]);
         return take(superseded);
     }
+    // With recency eviction, reclaim a redundant copy before the last copy
+    // of any live state, even when the latter has an older timestamp.
+    if (config_.recency_eviction && backed != kNoId) { return drop_device_copy(backed); }
     // A Device-only owner is lost when its slot is taken, so value decides: the least valuable
     // goes, before any backed owner gives up its Device copy, but only for a new snapshot worth
     // at least as much. Host eviction leaves such owners behind, and without this they hold their
@@ -1111,6 +1114,7 @@ std::optional<std::uint32_t> PrefixCacheIndex::acquire_device_slot(double claim)
 
 double PrefixCacheIndex::estimate_priority(std::uint32_t base_frontier, std::uint32_t frontier,
                                            bool tail, ReuseHeat heat) const noexcept {
+    if (config_.recency_eviction) { return static_cast<double>(tick_) + 1.0; }
     // priority() of a snapshot that has not been published yet: its lineage's hits, and the
     // blocks between its nearest retained snapshot and itself are its own.
     if (frontier <= base_frontier) { return inflation_; }
@@ -1258,6 +1262,7 @@ std::uint32_t PrefixCacheIndex::counted_hits(const Snapshot& snapshot) const noe
 }
 
 double PrefixCacheIndex::priority(const Snapshot& snapshot) const noexcept {
+    if (config_.recency_eviction) { return static_cast<double>(snapshot.last_hit_tick); }
     return snapshot.priority_base +
            (1.0 + static_cast<double>(counted_hits(snapshot)) +
             sessions_.live(snapshot.session, config_.device_snapshot_slots)) * snapshot.value;
@@ -1595,6 +1600,13 @@ void PrefixCacheIndex::collect_persistable(std::vector<NodeRef>& nodes,
     for (std::uint32_t index = 0; index < nodes_.size(); ++index) {
         if (keep[index]) { nodes.push_back(ref_of_node(index)); }
     }
+    // Import assigns increasing ticks in file order. Save oldest first so
+    // restart keeps the order of use without persisting the process clock.
+    if (config_.recency_eviction) {
+        std::sort(snapshots.begin(), snapshots.end(), [&](SnapshotRef a, SnapshotRef b) {
+            return snapshots_[a.index].last_hit_tick < snapshots_[b.index].last_hit_tick;
+        });
+    }
     std::stable_sort(nodes.begin(), nodes.end(), [&](NodeRef left, NodeRef right) {
         return nodes_[left.index].depth < nodes_[right.index].depth;
     });
@@ -1798,6 +1810,12 @@ HostRestorePlan plan_host_restore(std::span<const std::int32_t> block_parents,
             const auto blocks = anchor < 0 ? 0U : path_blocks[anchor] - covered(anchor);
             const auto slabs = std::uint64_t(candidate.slabs) + blocks;
             if (slabs > left) { continue; }
+            if (config.recency_eviction) {
+                // The last fitting record is the most recently used one.
+                index = i;
+                need  = slabs;
+                continue;
+            }
             const auto tail = candidate.slabs > config.image_slabs ? 1U : 0U;
             const double bytes = double(config.image_bytes) + (blocks + tail) * double(config.block_bytes);
             const double density = value[i] / std::max(1.0, bytes);

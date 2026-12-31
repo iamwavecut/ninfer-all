@@ -92,6 +92,8 @@ struct PrefixIndexConfig {
     // holds state images only: tails and blocks are unbacked and their loss removes dependants.
     bool host_blocks = true;
     CacheCostModel cost;
+    // Replace demand ranking with the last hit or publication in each tier.
+    bool recency_eviction = false;
 };
 
 // Physical resources the index references but does not own.
@@ -619,6 +621,7 @@ struct HostRestorePlan {
 // fits. Otherwise snapshots are taken greedily by the GDSF density of §9.3 without its
 // time-dependent base — (1 + hits) times the prefill a restore saves from the root, per byte of
 // image, tail and the unselected part of its path. Skip candidates that do not fit.
+// In recency mode the last fitting record wins. Save in increasing order of last use.
 // Each selected block is on a retained snapshot's path. `block_parents` lists every saved
 // block's parent index (-1 for the root), parents first.
 [[nodiscard]] HostRestorePlan plan_host_restore(std::span<const std::int32_t> block_parents,

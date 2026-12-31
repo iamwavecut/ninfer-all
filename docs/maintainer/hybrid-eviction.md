@@ -95,6 +95,16 @@ while retention policy lives in the Program's index.
 
 ## 9. Eviction
 
+By default, the index uses the cost and demand rules below. With
+`--recency-eviction`, the last hit or publication sets the priority of a
+retained snapshot. A new snapshot is the newest entry. A delayed host copy
+keeps the timestamp of its source. Dead blocks and superseded snapshots still
+leave first. When a device slot is needed, the oldest redundant copy goes
+before any retained snapshot loses its last copy. Pins apply in both modes.
+In recency mode the prefix cache file stores snapshots in order of last use,
+oldest first. A smaller host tier loads the most recent records that fit.
+For a file saved without this order, the reader uses the existing record order.
+
 ### 9.1 Device KV (LRU, tail-first)
 
 - One intrusive list of `Cached` device pages whose owner has no refs and no pins: nodes with

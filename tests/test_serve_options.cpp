@@ -1516,7 +1516,6 @@ int main() {
                                                {"--auto-prefix-grid"},
                                                {"--release-diverged-checkpoints"},
                                                {"--thorough-admission-search"},
-                                               {"--recency-eviction"},
                                                {"--value-aware-demote"}}) {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer",
                                            "--use-alt-prefix-caching"};
@@ -2407,6 +2406,17 @@ int main() {
                           .context_cache.recency_eviction &&
                       !parse({"ninfer-serve", "model.ninfer"}).context_cache.recency_eviction,
                   "--recency-eviction was not an off-by-default switch");
+        for (const auto* selector : {"--use-alt-prefix-caching", "--use-original-prefix-caching"}) {
+            const auto selected = parse({"ninfer-serve", "model.ninfer", selector, "--recency-eviction"});
+            const auto mode = std::string_view(selector) == "--use-alt-prefix-caching"
+                                  ? ninfer::ContextCacheMode::Hybrid
+                                  : ninfer::ContextCacheMode::Legacy;
+            failures += check(selected.context_cache.mode == mode && selected.context_cache.recency_eviction,
+                              "recency eviction changed the selected cache");
+        }
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--recency-eviction"})
+                              .context_cache.mode == ninfer::ContextCacheMode::Hybrid,
+                          "recency eviction changed the default cache");
         failures += check(
             parse({"ninfer-serve", "model.ninfer", "--stats-port", "8081"}).stats_port == 8081 &&
                 parse({"ninfer-serve", "model.ninfer"}).stats_port == 0,
