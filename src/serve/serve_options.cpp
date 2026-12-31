@@ -494,10 +494,9 @@ std::string serve_usage_text(const char* argv0) {
            "  --max-shared-prefixes N       shared stable-prefix catalog (default\n"
            "                                max(max-concurrency,7))\n"
            "  --max-long-anchors-per-continuation N\n"
-           "                                long anchors per continuation (default 4,\n"
-           "                                fewer if the host budget requires it).\n"
-           "                                The catalog saves message boundaries and points\n"
-           "                                where requests diverge automatically.\n"
+           "                                extra private history checkpoints per prompt\n"
+           "                                (automatic, 0 to disable). The catalog fits\n"
+           "                                its default of 4 to the host budget.\n"
            "  --no-endpoint-anchors         skip optional retention of the endpoint a\n"
            "                                request extends (kept by default). Existing\n"
            "                                shared branches stay reusable.\n"
@@ -1446,7 +1445,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--max-long-anchors-per-continuation") {
-            legacy_cache_flag = "--max-long-anchors-per-continuation";
             options.context_cache.max_long_anchors_per_continuation = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--max-long-anchors-per-continuation"),
                                       "max-long-anchors-per-continuation"));

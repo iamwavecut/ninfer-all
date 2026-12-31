@@ -163,11 +163,15 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
                          return left.position > right.position;
                      });
 
+    auto history = config.history_limit.value_or(config.max_new_taps);
     for (const Candidate& candidate : candidates) {
+        const bool extra = candidate.priority == Priority::Message ||
+                           candidate.priority == Priority::Ladder;
+        if (extra && !history) { continue; }
         if (accepted.size() >= config.max_new_taps) { break; }
         // The single prompt tail follows all named and structural candidates.
         // Generate progress points in order until the spare slots run out.
-        if (candidate.priority == Priority::PromptTail && config.progress_tokens) {
+        if (candidate.priority == Priority::PromptTail && history && config.progress_tokens) {
             progress_points(base, prompt_tokens, config.progress_tokens, [&](std::uint32_t at) {
                 if (prompt_tokens - at < kMinimumTapSeparation) { return false; }
                 const auto close = [&](std::uint32_t other) {
@@ -180,7 +184,8 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
                     return true;
                 }
                 accepted.push_back(PlannedTap{.position = at, .placement = TapPlacement::Exact});
-                return accepted.size() < config.max_new_taps;
+                --history;
+                return history && accepted.size() < config.max_new_taps;
             });
             if (accepted.size() >= config.max_new_taps) { break; }
         }
@@ -222,6 +227,7 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
                 continue;
             }
         }
+        if (extra) { --history; }
         const bool flexible =
             candidate.priority == Priority::PromptTail || candidate.priority == Priority::Ladder;
         accepted.push_back(PlannedTap{
@@ -237,7 +243,7 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
     // When chunk rounding leaves a larger gap at the root than the
     // next interval, spend a spare tap there. Keep all existing frontiers.
     const auto step = config.chunk_tokens;
-    if (step && accepted.size() >= 2 && accepted.size() < config.max_new_taps &&
+    if (step && history && accepted.size() >= 2 && accepted.size() < config.max_new_taps &&
         accepted[0].placement == TapPlacement::Flexible &&
         accepted[1].placement == TapPlacement::Flexible) {
         const auto first = (accepted[0].position - base - 1) / step + 1;

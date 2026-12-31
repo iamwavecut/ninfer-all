@@ -621,8 +621,12 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     pressure_private_owner_scratch_.resize(continuation_capacity);
     pressure_shared_owner_scratch_.resize(shared_prefix_capacity);
     pressure_private_drop_scratch_.resize(continuation_capacity);
-    const std::size_t pressure_checkpoint_capacity =
-        2U + context_cache.max_long_anchors_per_continuation.value_or(0U);
+    // The tree plans history within its tap budget. It needs no catalog
+    // scratch or per-lane descriptor array for an explicit history limit.
+    const std::size_t catalog_anchors = context_cache.mode == ContextCacheMode::Legacy
+                                            ? context_cache.max_long_anchors_per_continuation.value_or(0U)
+                                            : 0U;
+    const std::size_t pressure_checkpoint_capacity = 2U + catalog_anchors;
     for (auto& dropped : pressure_private_drop_scratch_) {
         dropped.reserve(pressure_checkpoint_capacity);
     }
@@ -912,7 +916,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         sequence.ledger.reserve(static_cast<std::size_t>(capacity) + 1ULL);
         sequence.prefix_identity.reserve(static_cast<std::size_t>(capacity) + 1ULL);
         sequence.prefix_digests.reserve(static_cast<std::size_t>(capacity) + 1ULL);
-        sequence.long_anchors.reserve(context_cache.max_long_anchors_per_continuation.value_or(0));
+        sequence.long_anchors.reserve(catalog_anchors);
         // One retained shared resume source can coexist with every fixed per-request candidate
         // and, when a request asks for it, every prefix-grid candidate.
         sequence.shared_prefix_references.reserve(8U + kPrefixGridCandidates);

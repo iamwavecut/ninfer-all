@@ -142,9 +142,12 @@ request-local, and `--ngram-session-mib`), and `ngram_native_sessions`. Its `con
 records the resolved capacities and the `rolling_retention`, `release_diverged_checkpoints`,
 `thorough_admission_search`, `recency_eviction`, `value_aware_demote`, `kv_lease_growth`,
 `endpoint_anchors` and `long_anchor_min_spacing_tokens` settings, the
-cache `mode` (`legacy` or `hybrid`), the
+cache `mode` (`legacy` for the checkpoint catalog, `hybrid` for the prefix tree
+or `images` for the whole-image executors), the
 `host_cache_budget_bytes`, and with the hybrid prefix cache a `hybrid` object with the resolved
 snapshot slots, taps per request, tap ladder and minimum gap and whether the Host tier persists.
+A null `max_long_anchors_per_continuation` lets the cache choose its history budget.
+A null `long_anchor_min_spacing_tokens` leaves message placement automatic.
 
 `request_done.engine_timing` separates FIFO `queue_wait_seconds`, blocking
 `device_wait_exposed_seconds`, and five mutually exclusive Host-active exposure phases under

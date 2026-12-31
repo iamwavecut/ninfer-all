@@ -141,7 +141,9 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
         .chunk_tokens   = slabs ? prefill_chunk : 0U,
         .progress_tokens = context_cache.progress_anchor_tokens.value_or(0U),
         .message_spacing = context_cache.long_anchor_min_spacing_tokens,
-        .message_limit = ContextCacheOptions::kDefaultLongAnchors,
+        .message_limit = context_cache.max_long_anchors_per_continuation.value_or(
+            ContextCacheOptions::kDefaultLongAnchors),
+        .history_limit = context_cache.max_long_anchors_per_continuation,
     };
     const std::uint64_t host_bytes = static_cast<std::uint64_t>(slabs) * host.slab_bytes;
     std::optional<StartupPhaseScope> phase;

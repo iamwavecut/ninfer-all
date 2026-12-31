@@ -1499,6 +1499,10 @@ int main() {
     failures += check(wide_explicit.kv_capacity.mode == ninfer::KvCapacityMode::Explicit &&
                           wide_explicit.kv_capacity.explicit_tokens == 131072,
                       "a given --kv-capacity must stand past eight requests");
+    const auto limited = parse({"ninfer-serve", "model.ninfer", "--max-long-anchors-per-continuation", "2"});
+    failures += check(limited.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
+                          limited.context_cache.max_long_anchors_per_continuation == 2,
+                      "private history limits must keep the selected cache");
     // Options that require the checkpoint catalog select it even without a named mode.
     for (const std::vector<std::string>& catalog_selector :
          std::vector<std::vector<std::string>>{{"--device-state-slots", "2"},
@@ -1517,8 +1521,7 @@ int main() {
                                                {"--host-state-slots", "2"},
                                                {"--host-kv-mib", "64"},
                                                {"--max-private-continuations", "4"},
-                                               {"--max-shared-prefixes", "4"},
-                                               {"--max-long-anchors-per-continuation", "2"}}) {
+                                               {"--max-shared-prefixes", "4"}}) {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer",
                                            "--use-alt-prefix-caching"};
         arguments.insert(arguments.end(), legacy_flag.begin(), legacy_flag.end());

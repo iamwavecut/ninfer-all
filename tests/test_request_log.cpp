@@ -267,6 +267,18 @@ int main() {
             server.at("engine").at("context_cache").at("mode") == "legacy" &&
             server.at("engine").at("context_cache").at("hybrid").is_null(),
         "resolved context-cache configuration missing");
+    {
+        auto image_options = engine_options;
+        image_options.context_cache.mode = ninfer::ContextCacheMode::Images;
+        image_options.context_cache.max_long_anchors_per_continuation.reset();
+        const auto record = Json::parse(format_server_start_json(
+            "serve-test", 1000, options, image_options, sampling_defaults, "deployment-alias", load,
+            memory, environment, std::uint64_t{123456}));
+        const auto& cache = record.at("engine").at("context_cache");
+        failures += check(cache.at("mode") == "images" &&
+                              cache.at("max_long_anchors_per_continuation").is_null(),
+                          "image caches must report an automatic history budget without a catalog");
+    }
     failures += check(server.at("server").at("default_preserve_thinking") == true,
                       "server preserve-thinking default missing");
     failures +=

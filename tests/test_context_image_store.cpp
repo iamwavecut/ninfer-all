@@ -1632,15 +1632,16 @@ void check_edit_steps() {
         Store automatic;
         auto policy = options;
         policy.message_spacing = limit ? 32000U : 0U;
-        policy.message_limit = limit;
+        policy.history_limit = limit;
         automatic.configure(policy, "automatic", [](std::uint32_t n) {
             return (1 + n / 1024) * kPage;
         }, {});
         const TapHint turns[] = {{6000}, {14000}};
         cuts = {8192};
         automatic.plan_branch_steps(0, 16384, 2048, cuts, media, 0, turns, 16400);
-        check(cuts == std::vector<std::uint32_t>{4096, 8192},
-              "an empty or disabled message grid keeps automatic chunk checkpoints");
+        check(limit ? cuts == std::vector<std::uint32_t>{4096, 8192}
+                    : cuts == std::vector<std::uint32_t>{8192},
+              "only an explicit zero history budget disables the automatic chunk grid");
     }
     cuts = {11264};
     store.plan_branch_steps(0, 11834, 4096, cuts, {});
@@ -1674,6 +1675,19 @@ void check_edit_steps() {
         progress.plan_branch_steps(0, 32768, 2048, cuts, {});
         check(cuts.empty(), "do not displace a planned endpoint for progress");
 
+        Store bounded;
+        cfg.history_limit = 2;
+        cfg.message_spacing = 512;
+        bounded.configure(cfg, "bounded", [](std::uint32_t n) { return (1 + n / 1024) * kPage; }, {});
+        check(!bounded.automatic_message_checkpoint() && progress.automatic_message_checkpoint(),
+              "only the grid can place message boundaries under explicit spacing");
+        const TapHint turns[] = {{3072}, {4096}};
+        cuts = {512};
+        bounded.plan_branch_steps(0, 5120, 2048, cuts, {}, 0, turns, 5200, true);
+        check(cuts == std::vector<std::uint32_t>{512, 4096},
+              "charge the last message against the private limit and preserve a shared position");
+        cfg.history_limit.reset();
+        cuts.clear();
         Store messages;
         cfg.progress_tokens = 0;
         cfg.message_spacing = 1024;
