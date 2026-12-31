@@ -1674,6 +1674,21 @@ void shared_context_devices_test(const char* artifact) {
                           std::to_string(i));
             }
         }
+        if (own.empty()) { continue; }
+        // A store far smaller than the sequences' warm-up would take together.
+        auto many               = base;
+        many.max_concurrency    = 16;
+        many.kv_capacity        = ninfer::KvCapacityPolicy::explicit_capacity(16 * 4096);
+        many.kv_page_budget_mib = 64;
+        try {
+            ninfer::Engine engine(many);
+            const auto result = engine.generate(engine.prepare_tokens(tokens(1500, 31)), r);
+            check(same_logprobs(result, own.front()),
+                  "sixteen sequences start over a store of one context");
+        } catch (const std::invalid_argument& error) {
+            check(false, std::string("sixteen sequences over a store of one context: ") +
+                             error.what());
+        }
     }
 }
 

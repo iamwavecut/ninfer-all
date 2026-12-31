@@ -701,8 +701,8 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     // The last two build the executor again. Over several devices each one keeps its KV heads' or
     // its layers' share of every page. Where it all fits, nothing changes.
     // The context is not shared with an automatic concurrency, which already picks the sequences
-    // that fit, nor with drafts the Engine chose itself (no --spec), which it first drops where
-    // they do not fit (Engine::Impl::construct).
+    // that fit. Where a device is short, drafts the Engine chose itself (no --spec) give way first:
+    // Engine::Impl::construct loads again without them. It does not where pinned memory is short.
     const bool may_share = executor.sequences > 1 && device.size() == 1 &&
                            (executor.kv_resident != 0 || executor.kv_resident_when_short);
     const auto share_pool = [&](const char* why) {
@@ -719,7 +719,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     const bool chosen_drafts =
         options.speculative.automatic && options.speculative.backend != SpeculativeBackend::None;
     const bool may_pool = executor.sequences > 1 && !options.max_concurrency_auto &&
-                          !chosen_drafts && !options.kv_page_budget_mib;
+                          !options.kv_page_budget_mib;
     const std::uint32_t context_positions =
         (executor.max_context + kPagedKVPageSize - 1) / kPagedKVPageSize * kPagedKVPageSize;
     std::uint32_t pooled = executor.sequences;
@@ -740,7 +740,9 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                     std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
                 return;
             } catch (const DeviceMemoryExhausted& error) {
-                if (!share_pool(error.what()) && !pool_fewer(error.what())) { throw; }
+                if (!share_pool(error.what()) && (chosen_drafts || !pool_fewer(error.what()))) {
+                    throw;
+                }
             } catch (const HostMemoryExhausted& error) {
                 if (!pool_fewer(error.what())) { throw; }
             }
@@ -891,7 +893,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                 break;
             }
             if ((instance->executor->memory().streamed_kv && share_pool(what)) ||
-                pool_fewer(what)) {
+                (!chosen_drafts && pool_fewer(what))) {
                 build_executor();
                 instance->executor->warm_up();
                 continue;
@@ -2460,10 +2462,9 @@ struct Qwen4ExpCore::Impl {
                 begin(request, *best);
             } catch (...) {
                 const std::exception_ptr error = std::current_exception();
-                // The requests that hold a slot end with the round; this one may not hold one yet.
-                if (!request_error(error) && slots[*best].request != request) {
-                    complete(request, error);
-                }
+                // An error of the round ends every request that holds a slot and clears its
+                // sequence: this one's too, however far it came.
+                if (!request_error(error)) { slots[*best].request = request; }
                 fail(request, error);
             }
         }
