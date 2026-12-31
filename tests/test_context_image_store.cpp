@@ -365,10 +365,59 @@ void check_rolling_demand() {
     }
 }
 
+void check_edited_session_pressure() {
+    enum class Turn { Edit, Off, Expired, Same };
+    for (const auto turn : {Turn::Edit, Turn::Off, Turn::Expired, Turn::Same}) {
+        const bool release = turn != Turn::Off;
+        Store store;
+        ContextImageStoreOptions options;
+        options.host_budget = 8 * kPage;
+        options.release_diverged_checkpoints = release;
+        store.configure(options, "edited", image_bytes, {});
+        auto a = prompt(100), b = a, c = prompt(100, 3);
+        if (turn != Turn::Same) { b[80] += 1; }
+        using ninfer::runtime::prefix_cache::block_lookup_hashes;
+        const std::uint64_t extra = 33;
+        const auto hashes = block_lookup_hashes(b, std::span(&extra, 1));
+        ninfer::runtime::prefix_cache::SessionTarget first, next;
+        const auto put = [&](const auto& tokens, const auto& tag) {
+            return store.put(tokens, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1),
+                             ImageAdmission::BestEffort, {}, tag).has_value();
+        };
+        // An image completed its first block during generation. The next
+        // request has the same media and adapter key in a prepared block.
+        store.publish_session("one", 1, first, true, a, {}, 48, extra);
+        check(put(c, nullptr) && put(a, first), "store two sessions");
+        {
+            Store::Lineage reader;
+            check(store.load(a, {}, reader, [](auto&, auto, auto, std::size_t) {}).has_value(),
+                  "keep demand on the first branch");
+        }
+        if (turn == Turn::Expired) {
+            for (int i = 0; i < 8; ++i) { store.admitted(); }
+        }
+        store.publish_session("one", 2, next, true, b, hashes, 100, extra);
+        struct Candidate {
+            std::uint64_t last_used;
+            ninfer::runtime::prefix_cache::SessionTarget session;
+            std::vector<TokenId> fed, anchor;
+        };
+        Candidate old{1, first, a, {}}, unused{0, {}, {}, {}};
+        check(store.colder_slot(unused, old, 2) && !store.colder_slot(old, unused, 2),
+              "use an empty slot before reclaiming an edited checkpoint");
+        const auto replacement = prompt(100, 4);
+        const bool stale = turn == Turn::Edit;
+        check(put(replacement, nullptr) && store.index(a, {}).has_value() != stale &&
+                  store.index(c, {}).has_value() == stale,
+              "an exclusive edit can replace the old hot image only when requested");
+    }
+}
+
 void check_session_pressure() {
     struct Slot {
         std::uint64_t last_used;
         ninfer::runtime::prefix_cache::SessionTarget session;
+        std::vector<TokenId> fed, anchor;
     };
     for (bool expired : {false, true}) {
         Store store;
@@ -2039,6 +2088,7 @@ int main() {
         check_branch_history();
         check_recency_eviction();
         check_rolling_demand();
+        check_edited_session_pressure();
         check_session_pressure();
         check_host_budget();
         check_retention(root);

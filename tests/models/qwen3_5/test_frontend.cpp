@@ -4,6 +4,7 @@
 #include "models/qwen3_5/frontend/chat_template.h"
 #include "models/qwen3_5/frontend/digest.h"
 #include "models/qwen3_5/frontend/media_cache.h"
+#include "models/qwen3_5/program/prefix/block_keys.h"
 #include "models/qwen3_5/program/vision_embedding_key.h"
 #include "models/qwen3_5/frontend/processor.h"
 #include "models/qwen3_5/frontend/test_access.h"
@@ -5256,6 +5257,24 @@ int test_optional_vision_output_live_account() {
     return failures;
 }
 
+int test_generated_block_identity() {
+    namespace q = ninfer::models::qwen3_5;
+    q::PreparedPromptData data;
+    data.lora_key = {5, 6};
+    data.token_ids.resize(88, 123);
+    q::detail::prompt_block_keys(data);
+    const auto adapter = data.trailing_extra;
+    data.vision_items.emplace_back().token_spans.push_back({75, 4});
+    q::detail::prompt_block_keys(data);
+    const auto after_image = data.trailing_extra;
+    data.token_ids.resize(192, 456);
+    q::detail::prompt_block_keys(data);
+    return check(adapter && after_image != adapter && data.block_extras.size() == 3 &&
+                     data.block_extras[0] == adapter && data.block_extras[1] == after_image &&
+                     data.block_extras[2] == after_image && data.trailing_extra == after_image,
+                 "generated blocks must carry the adapter and the last partial block's media");
+}
+
 int test_vision_embedding_input_identity() {
     namespace q  = ninfer::models::qwen3_5;
     namespace rt = ninfer::runtime;
@@ -6654,6 +6673,7 @@ int main() {
     failures += test_media_payload_outlives_frontend_cache();
     failures += test_media_live_bytes_follow_last_payload_reference();
     failures += test_optional_vision_output_live_account();
+    failures += test_generated_block_identity();
     failures += test_vision_embedding_input_identity();
     failures += test_universal_vision_embedding_contract();
     failures += test_vision_embedding_store();

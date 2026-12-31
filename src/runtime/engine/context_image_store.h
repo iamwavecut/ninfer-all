@@ -210,6 +210,7 @@ enum class ImageAdmission { BestEffort, Required };
 struct ContextImageStoreOptions {
     bool rolling_retention = false;
     bool recency_eviction = false;
+    bool release_diverged_checkpoints = false;
     std::uint32_t progress_tokens = 0;
     // Host pages the images may hold, rounded down to whole pages; zero disables the store.
     std::uint64_t host_budget = 0;
@@ -275,6 +276,7 @@ context_image_store_options(const ContextCacheOptions& cache, std::uint64_t host
     ContextImageStoreOptions out;
     out.rolling_retention = cache.rolling_retention;
     out.recency_eviction = cache.recency_eviction;
+    out.release_diverged_checkpoints = cache.release_diverged_checkpoints;
     out.progress_tokens = cache.progress_anchor_tokens.value_or(0U);
     out.host_budget  = host_budget;
     out.host_reserve = host_reserve;
@@ -490,6 +492,7 @@ public:
                    std::function<void()> sync) {
         rolling_ = options.rolling_retention;
         recency_ = options.recency_eviction;
+        release_diverged_ = options.release_diverged_checkpoints;
         progress_ = options.progress_tokens;
         host_budget_  = options.host_budget / kPageBytes * kPageBytes;
         host_reserve_ = std::min(options.host_reserve / kPageBytes * kPageBytes, host_budget_);
@@ -623,9 +626,29 @@ public:
     void admitted() noexcept { sessions_.admitted(); }
 
     void publish_session(std::string_view key, std::uint64_t order,
-                         prefix_cache::SessionTarget& target, bool retained = true) noexcept {
+                         prefix_cache::SessionTarget& target, bool retained = true,
+                         std::span<const TokenId> tokens = {},
+                         std::span<const std::uint64_t> hashes = {},
+                         std::uint32_t prompt = 0, std::uint64_t trailing_extra = 0) noexcept {
         try {
-            sessions_.publish(key, order, retained ? &target : nullptr);
+            if (!release_diverged_ || !retained || tokens.empty()) {
+                sessions_.publish(key, order, retained ? &target : nullptr);
+                return;
+            }
+            // Only the generated suffix can extend past the prepared block index.
+            const auto fingerprint = [&](std::uint32_t at) {
+                namespace pc = prefix_cache;
+                const auto n = std::min<std::size_t>(at / pc::kBlockTokens, hashes.size());
+                auto hash = n ? hashes[n - 1] : pc::kRootLookupHash;
+                auto tail = tokens.subspan(n * pc::kBlockTokens, at - n * pc::kBlockTokens);
+                while (tail.size() >= pc::kBlockTokens) {
+                    hash = pc::block_lookup_hash(hash, tail.first(pc::kBlockTokens), trailing_extra);
+                    tail = tail.subspan(pc::kBlockTokens);
+                }
+                return pc::block_lookup_hash(hash, tail, 0);
+            };
+            const auto at = static_cast<std::uint32_t>(tokens.size());
+            sessions_.publish_edit(key, order, &target, std::min(prompt, at), at, fingerprint);
         } catch (const std::bad_alloc&) {
             // A completed request does not depend on retaining its key.
         }
@@ -633,6 +656,14 @@ public:
 
     template<class Slot>
     [[nodiscard]] bool colder_slot(const Slot& a, const Slot& b, std::size_t slots) const {
+        const bool old_a = sessions_.diverged(a.session, slots);
+        const bool old_b = sessions_.diverged(b.session, slots);
+        if (old_a != old_b) {
+            // An edit reduces priority under pressure only. An unused slot
+            // can still accept this request without destroying any state.
+            const auto empty = [](const Slot& s) { return s.fed.empty() && s.anchor.empty(); };
+            return old_a ? !empty(b) : empty(a);
+        }
         if (recency_) { return a.last_used < b.last_used; }
         const bool left = sessions_.live(a.session, slots), right = sessions_.live(b.session, slots);
         return left == right ? a.last_used < b.last_used : !left;
@@ -978,6 +1009,7 @@ public:
     // the previous hit discards it, even when the new branch grows longer.
     void continued(Lineage& lineage, std::uint32_t position,
                    const prefix_cache::SessionTarget& source, std::string_view key, std::size_t slots) {
+        if (source && position) { source->edit_age = 0; }
         if (!rolling_ || !position) { return; }
         if (!sessions_.may_inherit(source, key, slots)) {
             lineage.rolling = {};
@@ -1126,6 +1158,7 @@ public:
             }
         }
         lineage.votes.push_back(branch(image.anchor));
+        if (image.session) { image.session->edit_age = 0; }
         image.reuse.restored(demand_, turnover(image));
         if (rolling_ && sessions_.may_inherit(image.session, session_key, turnover(image))) {
             lineage.rolling = image.reuse;
@@ -1721,7 +1754,12 @@ private:
         return double(replay) / double(std::max<std::uint64_t>(1, bytes));
     }
 
+    [[nodiscard]] bool diverged(const Image& image) const {
+        return image.session && sessions_.diverged(image.session, turnover(image)) && !forks(image);
+    }
+
     [[nodiscard]] bool colder(const Image& a, const Image& b, bool host = false) const {
+        if (diverged(a) != diverged(b)) { return diverged(a); }
         if (recency_) { return a.last_used < b.last_used; }
         const auto left = forks(a), right = forks(b);
         if (left != right) { return left < right; }
@@ -1766,7 +1804,7 @@ private:
         for (std::size_t i = 0; i < images_.size(); ++i) {
             const auto& image = images_[i];
             if (image.pages.empty() || image.anchor.use_count() > 1) { continue; }
-            if (!recency_ && admission == ImageAdmission::BestEffort &&
+            if (!recency_ && admission == ImageAdmission::BestEffort && !diverged(image) &&
                 (forks(image) || heat(image) > credit)) {
                 continue;
             }
@@ -2137,6 +2175,7 @@ private:
             }
         }
         if (first == nullptr || spare) { return first; }
+        if (diverged(image) != diverged(*first)) { return diverged(image) ? nullptr : first; }
         if (recency_) { return image.last_used < first->last_used ? nullptr : first; }
         const bool worth_more = forks(*first) > forks(image) ||
                                 (forks(*first) == forks(image) && heat(*first) > heat(image));
@@ -2283,6 +2322,7 @@ private:
     std::uint64_t clock_       = 0;
     bool rolling_ = false;
     bool recency_ = false;
+    bool release_diverged_ = false;
     std::uint32_t progress_ = 0;
     prefix_cache::SessionHistory sessions_;
     std::uint64_t demand_      = 0;

@@ -1396,10 +1396,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::switch_option(arg, "release-diverged-checkpoints", [&](bool on) {
                 options.context_cache.release_diverged_checkpoints = on;
-                if (on) {
-                    legacy_cache_flag         = "--release-diverged-checkpoints";
-                    context_capacity_explicit = true;
-                }
+                if (on) { context_capacity_explicit = true; }
             })) {
             continue;
         }

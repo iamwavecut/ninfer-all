@@ -1492,6 +1492,45 @@ void test_cancelled_progress() {
     index.check_invariants();
 }
 
+void test_edited_session_pressure() {
+    enum class Turn { Edit, Short, Same, Shared, Late, Expired, Return, Disabled };
+    for (const auto turn : {Turn::Edit, Turn::Short, Turn::Same, Turn::Shared, Turn::Late,
+                            Turn::Expired, Turn::Return, Turn::Disabled}) {
+        RecordingBackend backend;
+        auto config = small_config(0, 3);
+        config.release_diverged_checkpoints = turn != Turn::Disabled;
+        PrefixCacheIndex index(config, backend);
+        auto before = make_tokens(128, 1);
+        auto after = before;
+        after[turn == Turn::Same ? 108 : 88] += 1;
+        const auto spare = insert_sequence(index, backend, make_tokens(128, 3));
+        const auto a = insert_sequence(index, backend, before);
+        const auto b = insert_sequence(index, backend, after);
+        const auto cold = publish_at(index, backend, spare, make_tokens(128, 3), 100, SnapshotKind::Endpoint);
+        const auto old = publish_at(index, backend, a, before, 100, SnapshotKind::Endpoint);
+        const auto next = publish_at(index, backend, b, after, 120, SnapshotKind::Endpoint);
+        index.note_hit(old);
+        index.publish_session("one", 3, old, {}, a, before, 96);
+        if (turn == Turn::Shared) { index.publish_session("two", 4, old, {}, a, before, 96); }
+        if (turn == Turn::Expired) {
+            for (int i = 0; i < 8; ++i) { index.admitted(); }
+        }
+        index.publish_session("one", turn == Turn::Late ? 2 : 5, next, {}, b, after,
+                              turn == Turn::Short ? 90 : 118);
+        require(index.valid(old), "an edit alone cannot free the old endpoint");
+        if (turn == Turn::Return) { index.note_hit(old); }
+        const auto slot = index.acquire_device_slot();
+        require(slot && index.valid(old) != (turn == Turn::Edit) &&
+                    (turn != Turn::Edit || (index.valid(cold) && index.valid(next))),
+                "only a newer exclusive edit can release a hot endpoint");
+        index.release_device_slot(*slot);
+        index.release_path(spare);
+        index.release_path(a);
+        index.release_path(b);
+        index.check_invariants();
+    }
+}
+
 void test_named_sessions() {
     // Equal value and no hits. A named endpoint outlives a newer anonymous
     // one, until it moves to another branch or its last completion expires.
@@ -2592,6 +2631,7 @@ int main() {
         test_recency_eviction();
         test_rolling_demand();
         test_cancelled_progress();
+        test_edited_session_pressure();
         test_named_sessions();
         test_lineage_hits();
         test_host_only_reattach();

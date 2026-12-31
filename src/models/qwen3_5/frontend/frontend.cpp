@@ -1919,7 +1919,7 @@ BranchedPrompt split_branches(std::vector<PreparedPrompt> prompts) {
     data.ngram_snapshot.reset();
     data.ngram_sources.clear();
     data.ngram_index.reset();
-    detail::prompt_block_keys(data, data.block_hashes, data.block_extras);
+    detail::prompt_block_keys(data);
     out.prefix = PreparedPrompt(std::make_unique<PreparedPromptData>(std::move(data)));
     return out;
 }
@@ -2173,7 +2173,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         fi::check_preparation_control(control, "ngram index");
         build_ngram_index(result);
     }
-    detail::prompt_block_keys(result, result.block_hashes, result.block_extras);
+    detail::prompt_block_keys(result);
     result.prepare.seconds = std::chrono::duration<double>(Clock::now() - start).count();
     return PreparedPrompt(std::move(prepared));
 }
@@ -2279,7 +2279,7 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids, bool all
         result.ngram_archive_sources.push_back({result.token_ids, NgramSourceKind::Text});
     }
     assign_text_positions(result);
-    detail::prompt_block_keys(result, result.block_hashes, result.block_extras);
+    detail::prompt_block_keys(result);
     result.identity.reusable                  = allow_prefix_identity;
     result.context_cache.retention            = runtime::RetentionClass::RecentPrivate;
     result.context_cache.update_session_index = false;
@@ -2338,7 +2338,7 @@ PreparedPrompt Frontend::append_read_tokens(PreparedPrompt prompt,
     data.token_ids.insert(data.token_ids.end(), tokens.begin(), tokens.end());
     data.token_types.resize(count, 0);
     data.positions = std::move(positions);
-    detail::prompt_block_keys(data, data.block_hashes, data.block_extras);
+    detail::prompt_block_keys(data);
     return prompt;
 }
 
@@ -2412,7 +2412,7 @@ PreparedPrompt Frontend::continue_prompt(const PreparedPrompt& prompt,
     } else if (source.ngram_index) {
         build_ngram_index(data);
     }
-    detail::prompt_block_keys(data, data.block_hashes, data.block_extras);
+    detail::prompt_block_keys(data);
     return PreparedPrompt(std::move(prepared));
 }
 

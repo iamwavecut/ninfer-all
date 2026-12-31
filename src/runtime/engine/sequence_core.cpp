@@ -2118,8 +2118,11 @@ struct SequenceCore<Instance>::Impl {
         }
         held.request = nullptr;
         if (reuse_prefixes && reason != FinishReason::Cancelled && !r.session_key.empty()) {
+            const auto& prepared = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
             store.publish_session(r.session_key, r.id, held.session,
-                                  !held.fed.empty() && !held.disposable);
+                                  !held.fed.empty() && !held.disposable, held.fed,
+                                  prepared.block_hashes, static_cast<std::uint32_t>(r.prompt_tokens.size()),
+                                  prepared.trailing_extra);
         }
         // The session the sequence keeps, which /slots lists under this slot.
         if (!held.fed.empty()) {

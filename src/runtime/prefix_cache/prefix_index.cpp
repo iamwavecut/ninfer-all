@@ -269,6 +269,7 @@ AdmissionChoice PrefixCacheIndex::choose(const MatchResult& match,
 
 void PrefixCacheIndex::note_hit(SnapshotRef snapshot) {
     Snapshot& entry = require(snapshot);
+    if (entry.session) { entry.session->edit_age = 0; }
     // Requests came back to it after a pause instead of in one burst (§9.3); the hits it counted
     // before this one are those of what it was until now.
     const bool returned = 2U * (clock_ - entry.heat.last) >= hit_window_;
@@ -343,7 +344,9 @@ bool PrefixCacheIndex::shared_below(const Snapshot& snapshot) const noexcept {
 }
 
 void PrefixCacheIndex::publish_session(std::string_view key, std::uint64_t order,
-                                       SnapshotRef endpoint, std::span<const SnapshotRef> taps) {
+                                       SnapshotRef endpoint, std::span<const SnapshotRef> taps,
+                                       std::span<const NodeRef> path, std::span<const TokenId> ledger,
+                                       std::uint32_t prompt_tokens) {
     if (key.empty()) { return; }
     // A short final span can leave a tap as the last available checkpoint.
     // Recheck the generation because a later capture may have recycled its slot.
@@ -355,11 +358,21 @@ void PrefixCacheIndex::publish_session(std::string_view key, std::uint64_t order
             best = ref;
         }
     }
-    if (valid(best)) {
-        sessions_.publish(key, order, snapshots_[best.index].session);
-    } else {
-        sessions_.publish(key, order, nullptr);
+    auto* entry = valid(best) ? &snapshots_[best.index] : nullptr;
+    auto* target = entry ? &entry->session : nullptr;
+    if (!config_.release_diverged_checkpoints) {
+        sessions_.publish(key, order, target);
+        return;
     }
+    const auto covered = std::min<std::size_t>(ledger.size(), (path.size() + 1) * kBlockTokens - 1);
+    const auto fingerprint = [&](std::uint32_t at) {
+        const auto blocks = at / kBlockTokens;
+        const auto hash = blocks ? nodes_[path[blocks - 1].index].hash : kRootLookupHash;
+        return block_lookup_hash(hash, ledger.subspan(blocks * kBlockTokens, at % kBlockTokens), 0);
+    };
+    sessions_.publish_edit(key, order, target,
+                           std::min<std::size_t>(prompt_tokens, covered),
+                           entry && entry->frontier <= covered ? entry->frontier : 0U, fingerprint);
 }
 
 ReuseHeat PrefixCacheIndex::supersede(SnapshotRef snapshot, Supersession cause,
@@ -1287,6 +1300,10 @@ std::uint32_t PrefixCacheIndex::counted_hits(const Snapshot& snapshot) const noe
 }
 
 double PrefixCacheIndex::priority(const Snapshot& snapshot) const noexcept {
+    if (sessions_.diverged(snapshot.session, config_.device_snapshot_slots) && !snapshot.branch_point &&
+        !shared_below(snapshot)) {
+        return -1.0;
+    }
     if (config_.recency_eviction) { return static_cast<double>(snapshot.last_hit_tick); }
     return snapshot.priority_base +
            (1.0 + static_cast<double>(counted_hits(snapshot)) +
