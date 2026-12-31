@@ -1373,7 +1373,7 @@ void App::dialog(const Display* display) {
     if (folder) {
         auto detail = installPrompt
                           ? installPrompt->tag + "   ·   " + installPrompt->platform +
-                                "   ·   CUDA 12.9 / 13.4   ·   " + amount(installPrompt->bytes)
+                                "   ·   CUDA 12.9 / 13.5   ·   " + amount(installPrompt->bytes)
                           : version + "   ·   " + utf8(state.server);
         scene.text(x + 24, lineY - 5, space, fit(detail, space, 13, true), p.link, 13, true);
         scene.text(x + 24, lineY + 27, space,

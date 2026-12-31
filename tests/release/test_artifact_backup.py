@@ -43,7 +43,7 @@ class ArtifactBackupTest(unittest.TestCase):
         self.root = Path(self.work.name)
         self.revision = "a" * 40
         self.ref = "refs/heads/master"
-        self.name = "ninfer-linux-x64-cuda13.4-sm75-80-86-89-120a-" + "a" * 12
+        self.name = "ninfer-linux-x64-cuda13.5-sm75-80-86-89-120a-" + "a" * 12
         (self.root / self.name).mkdir()
         (self.root / self.name / "BUILD-INFO.json").write_text(json.dumps(
             dict(source_revision=self.revision, platform="linux-x64")))
@@ -68,7 +68,7 @@ class ArtifactBackupTest(unittest.TestCase):
             self.assertEqual(len(api.files[receipt["prefix"] + "/" + item["name"]]), item["bytes"])
 
     def test_universal_linux_archive_is_preserved(self):
-        name = 'ninfer-linux-x64-cuda12.9-13.4-' + 'a' * 12
+        name = 'ninfer-linux-x64-cuda12.9-13.5-' + 'a' * 12
         (self.root / self.name).rename(self.root / name)
         self.volume.rename(self.root / (name + '.tar.zst'))
         volume = self.root / (name + '.tar.zst')

@@ -11,7 +11,7 @@ from release_archive import archive_name, extract_archive
 
 
 VARIANTS = {"12.9": ["60", "61", "70", "75", "80", "86", "89"],
-            "13.4": ["75", "80", "86", "89", "120a"]}
+            "13.5": ["75", "80", "86", "89", "120a"]}
 
 
 def extract(source, destination, revision, cuda):

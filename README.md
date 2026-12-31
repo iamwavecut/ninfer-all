@@ -53,6 +53,7 @@ See the [first-token times and seven GPUs from Pascal to Blackwell](https://iamw
 
 ## What's New
 
+- **2026-12-31** · [CUDA 13.5.1 packages](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#architectures) for Turing through consumer Blackwell. Pascal and Volta still use CUDA 12.9.2.
 - **2026-12-30** · [Images and DFly2.1 in both Hy4.1-flash models](https://iamwavecut.github.io/ninfer-all/docs/hy4-flash.html#images).
 - **2026-12-29** · [Adaptive GPU profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#startup-measurements), [idle calibration](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#idle-measurements), [calibration reports](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#optional-calibration-reports), [branching conversations](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#branching-conversations), faster [Inkling 2 drafts and long prompts](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#what-runs), and experimental [INT8 rotation](https://iamwavecut.github.io/ninfer-all/docs/options.html#--kv-hadamard) and [INT8 and FP8 centering](https://iamwavecut.github.io/ninfer-all/docs/options.html#--kv-center).
 - **2026-12-28** · [Neutrino-2](https://iamwavecut.github.io/ninfer-all/docs/neutrino2.html#drafting) with Fermion's own drafts; faster OrbitQuant STQ files: [Qwen4-35B-A3B](https://iamwavecut.github.io/ninfer-all/docs/qwen4-validation.html#orbitquant-stq), [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#orbitquant-stq), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#orbitquant-stq); [Mistral 5 over two GPUs](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#pipeline-stages).
@@ -62,7 +63,6 @@ See the [first-token times and seven GPUs from Pascal to Blackwell](https://iamw
 - **2026-12-24** · [DeepSeek-V4.1-Flash-1214 GSQ-RCO IQ1_M](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#gsq-rco-iq1_m); [drafts by default](https://iamwavecut.github.io/ninfer-all/docs/options.html#--spec) in more families; [whole-row drafts for tables](https://iamwavecut.github.io/ninfer-all/docs/ngram.html#rows-of-a-table); faster [Muse Glimmer](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#nvfp4-prompts-through-cublas) and [multi-GPU prompts](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#tensor-parallelism-of-muse-glimmer), [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#expert-columns) and [GGUF experts](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html#what-is-calibrated).
 - **2026-12-23** · [Every llama.cpp weight format](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#formats); [Gyro Coder](https://iamwavecut.github.io/ninfer-all/docs/qwen3-8-flash-next.html#gyro-ggufs); [Muse Glimmer 1.5 30B for 12 GB cards](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gsq-rco-iq2_xs-and-iq2_s); faster [Muse Glimmer INT4](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#packed-int4).
 - **2026-12-22** · [Muse Glimmer 1.5 30B in 3 bits](https://iamwavecut.github.io/ninfer-all/docs/muse-glimmer.html#gsq-rco-iq3_xxs); [DeepSeek-V4.1-Flash-1214 loops](https://iamwavecut.github.io/ninfer-all/docs/looped-deepseek.html#looped-deepseek-v41); faster [Volta and Turing](https://iamwavecut.github.io/ninfer-all/docs/maintainer/build-system.html#turing-tier-75) and [2- and 3-bit GGUF](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products).
-- **2026-12-21** · [OpenUncensored adapters](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#openuncensored-direction-adapters); [Muse Glimmer LoRA](https://iamwavecut.github.io/ninfer-all/docs/adapters.html#lora-adapters-on-muse-glimmer); faster [weight uploads on Linux](https://iamwavecut.github.io/ninfer-all/docs/maintainer/artifact-container.html#device-uploads-from-the-file-cache).
 - [Full changelog](./CHANGELOG)
 
 > [!IMPORTANT]
@@ -92,7 +92,7 @@ For a smaller card, [choose a model by GPU memory](#supported-gpus).
 Use `cuda12.9` for Pascal or Volta.
 
 ```bash
-image=ghcr.io/iamwavecut/ninfer-all:cuda13.4
+image=ghcr.io/iamwavecut/ninfer-all:cuda13.5
 docker run --rm -v "$PWD/models:/models" "$image" download bonsai2.5-27b-pq2_0
 docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 \
   -v "$PWD/models:/models" -v ninfer-cache:/cache "$image" run bonsai2.5-27b-pq2_0
@@ -121,12 +121,12 @@ There, [Inkling 2 Mini](https://iamwavecut.github.io/ninfer-all/docs/recipes.htm
 <details>
 <summary><b>Which CUDA build fits my GPU?</b> — Pascal to Blackwell</summary>
 
-![CUDA 12.9 covers Pascal through Ada. CUDA 13.4 covers Turing through consumer Blackwell.](docs/assets/cuda-architectures.svg)
+![CUDA 12.9 covers Pascal through Ada. CUDA 13.5 covers Turing through consumer Blackwell.](docs/assets/cuda-architectures.svg)
 
 [Build targets and tested cards](https://iamwavecut.github.io/ninfer-all/docs/gpus.html#architectures) · [Docker images](https://iamwavecut.github.io/ninfer-all/docs/docker.html)
 
 The native release pipeline also assembles a portable Windows or Linux package with **both** CUDA
-backends: `ninfer-<os>-x64-cuda12.9-13.4-<commit12>`. Its small command executables share one
+backends: `ninfer-<os>-x64-cuda12.9-13.5-<commit12>`. Its small command executables share one
 runtime per CUDA family. The launcher selects CUDA 12 for Pascal and Volta, CUDA 13 for consumer Blackwell,
 and prefers CUDA 13 on overlapping targets when the driver supports it. All selected `--devices`
 must fit one backend. Use `--cuda-backend auto|12|13` to select it explicitly. No CUDA Toolkit

@@ -183,8 +183,8 @@ class ObjectWeightsTest(unittest.TestCase):
             root = Path(directory)
             logs = {"linux-logs-12.9.2-objects-0": "0\t300000\t1\tsrc/a.cu.o\th\n"
                                                    "0\t5000\t1\tsrc/b.cu.o\th\n",
-                    "linux-logs-13.4.3-objects-3": "0\t420000\t1\tsrc/a.cu.o\th\n",
-                    "windows-logs-13.4.3-objects-1": "# ninja log v7\n"
+                    "linux-logs-13.5.1-objects-3": "0\t420000\t1\tsrc/a.cu.o\th\n",
+                    "windows-logs-13.5.1-objects-1": "# ninja log v7\n"
                                                      "0\t3600000\t1\tsrc\\a.cu.obj\th\n"
                                                      "0\t9000\t1\tsrc\\lib.lib\th\n"}
             for name, text in logs.items():

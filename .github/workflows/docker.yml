@@ -25,8 +25,8 @@ jobs:
         include:
           - cuda: '12.9'
             toolkit: '12.9.2'
-          - cuda: '13.4'
-            toolkit: '13.4.3'
+          - cuda: '13.5'
+            toolkit: '13.5.1'
     env:
       SHA: ${{ github.sha }}
       CUDA_VARIANT: ${{ matrix.cuda }}

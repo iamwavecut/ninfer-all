@@ -12,7 +12,7 @@ import subprocess
 from release_archive import archive_name, clear_archive, extract_archive, finish_volumes, write_archive
 
 VARIANTS = {'12.9': ['60', '61', '70', '75', '80', '86', '89'],
-            '13.4': ['75', '80', '86', '89', '120a']}
+            '13.5': ['75', '80', '86', '89', '120a']}
 COMMANDS = ['ninfer', 'ninfer-serve', 'ninfer_bench', 'ninfer-calibrate',
             'ninfer-perplexity', 'ninfer-ngram-profile']
 
@@ -88,12 +88,12 @@ def assemble(roots, destination, platform, revision):
         raise ValueError('Invalid source revision')
     info = {cuda: validate(roots[cuda], platform, cuda, revision) for cuda in VARIANTS}
     # Only the CUDA 13 package's sources/ is kept, so both backends must link the same releases.
-    if info['12.9'].get('media_libraries') != info['13.4'].get('media_libraries'):
+    if info['12.9'].get('media_libraries') != info['13.5'].get('media_libraries'):
         raise ValueError('The CUDA 12 and CUDA 13 packages link different media library releases')
     destination.mkdir(parents=True, exist_ok=False)
     # Launchers have no Toolkit dependency. Both variants implement the same private ABI.
     # Prefer the CUDA 13 copy, retaining each backend's own dependency closure.
-    for path in roots['13.4'].iterdir():
+    for path in roots['13.5'].iterdir():
         if path.name in ('SHA256SUMS.txt', 'BUILD-INFO.json', 'Dockerfile', 'packages'):
             continue
         shutil.move(str(path), destination / path.name)
@@ -150,7 +150,7 @@ def main():
         roots = dict(zip(VARIANTS, pool.map(
             lambda cuda: extract(args.input, args.output / f'input-{cuda}', args.platform, cuda,
                                  args.revision), VARIANTS)))
-    name = f'ninfer-{args.platform}-cuda12.9-13.4-{args.revision[:12]}'
+    name = f'ninfer-{args.platform}-cuda12.9-13.5-{args.revision[:12]}'
     root = args.output / name
     assemble(roots, root, args.platform, args.revision)
     for source in roots.values():

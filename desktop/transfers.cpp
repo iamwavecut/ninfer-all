@@ -29,7 +29,7 @@ ServerPackage ServerPackage::select(const Json& release, const string& target) {
     if (platformName(target).empty())
         throw TransferError(TransferError::NoPackage, "Unsupported platform");
     const auto suffix = target == "windows-x64" ? ".7z" : ".tar.zst";
-    const auto prefix = "ninfer-" + target + "-cuda12.9-13.4-";
+    const auto prefix = "ninfer-" + target + "-cuda12.9-13.5-";
     ServerPackage result;
     result.tag      = release.at("tag_name");
     result.platform = platformName(target);
@@ -1353,7 +1353,7 @@ void App::manage() {
                     width - checkActionWidth - 78};
     const auto systemName = platformName(launcher.build.target);
     auto detail = systemName.empty() ? t("Пакеты сервера доступны для Windows x64 и Linux x64.")
-                                     : systemName + "   ·   CUDA 12.9 / 13.4";
+                                     : systemName + "   ·   CUDA 12.9 / 13.5";
     if (release) detail += "   ·   " + tag + "   ·   " + amount(release->bytes);
     auto lines = textWidth(detail, 13) <= name.width ? Strings{detail}
                                                      : wrapText(detail, name.width, 13, false);

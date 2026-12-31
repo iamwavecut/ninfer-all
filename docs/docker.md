@@ -2,7 +2,7 @@
 
 ## Choose an image
 
-Choose `cuda12.9` for Pascal and Volta, or `cuda13.4` for consumer Blackwell.
+Choose `cuda12.9` for Pascal and Volta, or `cuda13.5` for consumer Blackwell.
 Both images cover Turing, Ampere and Ada. See the [GPU compatibility chart](https://iamwavecut.github.io/ninfer-all/docs/gpus.html).
 A layer pipeline (`--devices`) can use any combination of GPUs in the same image.
 
@@ -15,7 +15,7 @@ This example runs Ternary Bonsai 2.5 PQ2_0 on a 24 GB card.
 For Pascal or Volta, change the tag to `cuda12.9`.
 
 ```bash
-image=ghcr.io/iamwavecut/ninfer-all:cuda13.4
+image=ghcr.io/iamwavecut/ninfer-all:cuda13.5
 docker run --rm -v "$PWD/models:/models" "$image" download bonsai2.5-27b-pq2_0
 docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 \
   -v "$PWD/models:/models" -v ninfer-cache:/cache "$image" run bonsai2.5-27b-pq2_0
@@ -39,11 +39,11 @@ native Linux x64 archives. Windows and Linux packages cover the same GPU archite
 | Image tag | Toolkit | Embedded GPU architectures |
 |---|---|---|
 | `ghcr.io/iamwavecut/ninfer-all:cuda12.9` | CUDA 12.9.2 | `sm_60`, `sm_61`, `sm_70`, `sm_75`, `sm_80`, `sm_86`, `sm_89` |
-| `ghcr.io/iamwavecut/ninfer-all:cuda13.4` | CUDA 13.4.3 | `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_120a` |
+| `ghcr.io/iamwavecut/ninfer-all:cuda13.5` | CUDA 13.5.1 | `sm_75`, `sm_80`, `sm_86`, `sm_89`, `sm_120a` |
 
-- **Tags.** `cuda12.9` and `cuda13.4` update after both Linux CUDA builds and both Docker jobs succeed for the
+- **Tags.** `cuda12.9` and `cuda13.5` update after both Linux CUDA builds and both Docker jobs succeed for the
   current `master`. Windows builds do not block them.
-  Pin a build with `cuda12.9-<commit12>` or `cuda13.4-<commit12>`, where `commit12` is the first
+  Pin a build with `cuda12.9-<commit12>` or `cuda13.5-<commit12>`, where `commit12` is the first
   12 hexadecimal characters of its commit SHA. Both images must build before either floating tag
   moves. The pipeline no longer updates `latest` or `multi` tags.
 - **Volumes.** `/models` holds artifacts, `/cache` the device profile measured on first start, and
@@ -62,10 +62,10 @@ native Linux x64 archives. Windows and Linux packages cover the same GPU archite
 Run the official Qwen3.8-27B with the measured `tuned` profile at `http://localhost:8080/v1`.
 
 ```bash
-docker run --rm -v "$PWD/models:/models" ghcr.io/iamwavecut/ninfer-all:cuda13.4 download qwen38-27b
+docker run --rm -v "$PWD/models:/models" ghcr.io/iamwavecut/ninfer-all:cuda13.5 download qwen38-27b
 docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 \
   -v "$PWD/models:/models" -v ninfer-cache:/cache \
-  ghcr.io/iamwavecut/ninfer-all:cuda13.4 run qwen38-27b
+  ghcr.io/iamwavecut/ninfer-all:cuda13.5 run qwen38-27b
 ```
 
 [Compose](../compose.yaml) configures the GPU, port and volumes. Download the model once and start the service.
@@ -77,7 +77,7 @@ docker compose up -d --wait
 
 Compose waits for `GET /health` to succeed after model warmup.
 For Pascal and Volta, run `NINFER_CUDA_TAG=cuda12.9 docker compose up -d --wait`.
-Compose defaults to `cuda13.4`. The published images select the multiarch binary automatically.
+Compose defaults to `cuda13.5`. The published images select the multiarch binary automatically.
 Both published images include the Ada FP8 kernels. Enable FP8 activations on Ada with `--ada-fp8`.
 `docker build -t ninfer .` builds one executable for `75`, `80`, `86`, `89` and `120a` from source.
 Use `--build-arg ARCHS=89` for Ada alone or `--build-arg 'ARCHS=86 89'` for separate Ampere and Ada executables.

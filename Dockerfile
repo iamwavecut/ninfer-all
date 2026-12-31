@@ -14,7 +14,7 @@
 # A prebuilt dist directory has the layout docker/stage-dist.sh writes: bin/<build>/ and
 # packages/<build>.txt for each build (sm<arch> or multi).
 
-ARG CUDA_VERSION=13.4.3
+ARG CUDA_VERSION=13.5.1
 ARG UBUNTU_VERSION=26.04
 
 # --- toolchain: local source builds and build-cache regression tests ------------------------------------------------------

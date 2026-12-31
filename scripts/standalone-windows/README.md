@@ -29,9 +29,9 @@ If script execution is blocked, run it with
 
 | Flavor | Package | Use |
 |---|---|---|
-| `dual` | Dual CUDA 12.9 + 13.4 (largest) | default; picks the CUDA backend for the GPU and driver |
+| `dual` | Dual CUDA 12.9 + 13.5 (largest) | default; picks the CUDA backend for the GPU and driver |
 | `cuda12` | CUDA 12.9 | Pascal/Volta (GTX 10, P40/P100, V100), or a driver without CUDA 13 support |
-| `cuda13` | CUDA 13.4 | Blackwell/RTX 50, or a CUDA 13 driver on Turing to Ada |
+| `cuda13` | CUDA 13.5 | Blackwell/RTX 50, or a CUDA 13 driver on Turing to Ada |
 
 Parameters: `-InstallDir` (default: this script's folder), `-Flavor dual|cuda12|cuda13`,
 `-Version <tag>`, `-Yes`, `-CheckOnly`, `-Force`, `-Model <key>`, `-NoModel`, `-Repo <owner/name>`. Set `GITHUB_TOKEN` to avoid

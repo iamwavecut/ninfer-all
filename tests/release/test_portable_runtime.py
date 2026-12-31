@@ -43,7 +43,7 @@ int main() {
   assert(select(0, 13040, {61}, true, true) == 12);
   assert(select(0, 13040, {61, 86}, true, true) == 12);
   assert(select(0, 13040, {70}, true, true) == 12);
-  assert(select(0, 13000, {75, 86, 89}, true, true) == 13);
+  assert(select(0, 13000, {75, 80, 86, 89, 120}, true, true) == 13);
   assert(select(0, 12090, {86}, true, true) == 12);
   assert(select(0, 13040, {120}, true, true) == 13);
   assert(select(12, 13040, {89}, true, true) == 12);
@@ -79,7 +79,7 @@ project(portable_fixture LANGUAGES CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
 set(PROJECT_SOURCE_DIR "{ROOT.as_posix()}")
-set(CMAKE_CUDA_COMPILER_VERSION 13.4)
+set(CMAKE_CUDA_COMPILER_VERSION 13.5)
 set(CMAKE_CUDA_ARCHITECTURES "75-real;80-real;86-real;89;120a-real")
 set(NINFER_ARCHITECTURES "75;80;86;89;120a")
 function(ninfer_stamp_build_id target)
@@ -177,7 +177,8 @@ set_target_properties(driver PROPERTIES PREFIX "" SUFFIX "" OUTPUT_NAME "libcuda
     def test_real_driver_probe_dispatch_and_exit_code(self):
         for driver, sm, selected in [('13040', '86', 13), ('12090', '86', 12),
                                      ('13040', '60', 12), ('13040', '61', 12),
-                                     ('13040', '70', 12), ('13040', '120', 13)]:
+                                     ('13040', '70', 12), ('13040', '120', 13),
+                                     *(('13050', sm, 13) for sm in ('75', '80', '86', '89', '120'))]:
             result = self.launch('model.ninfer', '--device', '0', FIXTURE_DRIVER=driver, FIXTURE_SM0=sm)
             self.assertEqual(result.returncode, 37, result.stderr)
             self.assertIn(f'CUDA {selected} backend', result.stderr)

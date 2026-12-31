@@ -12,7 +12,7 @@ CI builds every target and runs CTest for the same two multiarch CUDA configurat
 | Toolkit | Floating tag | Commit tag | NInfer architectures |
 |---|---|---|---|
 | CUDA 12.9.2 | `cuda12.9` | `cuda12.9-<commit12>` | `60;61;70;75;80;86;89` |
-| CUDA 13.4.3 | `cuda13.4` | `cuda13.4-<commit12>` | `75;80;86;89;120a` |
+| CUDA 13.5.1 | `cuda13.5` | `cuda13.5-<commit12>` | `75;80;86;89;120a` |
 
 Both images use Debian 13 and the binaries and CUDA runtime libraries from the calling native run.
 The reusable workflow downloads artifacts from that run and checks out its exact commit. It needs
@@ -42,10 +42,10 @@ Each platform builds two variants from the same source commit:
 | Toolkit | Device images |
 | --- | --- |
 | CUDA 12.9.2 | `60;61;70;75;80;86;89` |
-| CUDA 13.4.3 | `75;80;86;89;120a` |
+| CUDA 13.5.1 | `75;80;86;89;120a` |
 
 These are the latest CUDA 12 and 13 releases in the
-[NVIDIA archive](https://developer.nvidia.com/cuda-toolkit-archive), checked on 20 October 2026.
+[NVIDIA archive](https://developer.nvidia.com/cuda-toolkit-archive), checked on 31 December 2026.
 Pascal and Volta require CUDA 12. This project's Blackwell kernels require CUDA 13.1 or newer except 13.2.0 and 13.2.1.
 Windows uses the official NVIDIA network installer, VS 2022, Ninja and pinned vcpkg libraries.
 It imports `vcvars64.bat`; setup-msbuild alone does not provide the compiler environment.
@@ -88,7 +88,7 @@ reports another tag. A run that will not publish builds `untagged` binaries.
    `BUILD-INFO.json` records the version, which is not part of the name.
 5. Assemble one universal package per OS from the two verified single-CUDA archives. Require matching
    source revisions, command sets, metadata and checksums. No compilation occurs in these jobs.
-   Universal names are `ninfer-<os>-x64-cuda12.9-13.4-<commit12>`. Docker continues to use single-CUDA archives.
+   Universal names are `ninfer-<os>-x64-cuda12.9-13.5-<commit12>`. Docker continues to use single-CUDA archives.
 6. After all four builds and both assembly jobs pass, validate all six manifests, check that the
    tag the binaries report is still this revision's (its draft, or a number no release or Git tag
    has taken since), create a draft under that tag, upload assets, and compare their remote SHA-256 digests and sizes.

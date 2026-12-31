@@ -3,10 +3,10 @@
 set -euo pipefail
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 image="ghcr.io/$(printf '%s' "$GITHUB_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
-for cuda in 12.9 13.4; do
+for cuda in 12.9 13.5; do
   docker buildx imagetools inspect "$image:cuda$cuda-${SHA:0:12}" >/dev/null
 done
-for cuda in 12.9 13.4; do
+for cuda in 12.9 13.5; do
   current="$(python3.11 "$script_dir/master_push.py" current "$SHA")"
   if [[ "$current" != true ]]; then
     echo 'Master has newer release inputs; keeping commit tags only.'

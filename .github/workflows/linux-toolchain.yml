@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cuda: ['12.9.2', '13.4.3']
+        cuda: ['12.9.2', '13.5.1']
     concurrency: linux-build-environment-${{ matrix.cuda }}
     steps:
       - uses: actions/checkout@v7

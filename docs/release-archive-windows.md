@@ -11,7 +11,7 @@ Check `BUILD-INFO.json` for the version (the release tag), exact source commit, 
 device images.
 
 Extract the `.7z` archive with 7-Zip. For a split archive, download all numbered volumes
-to one folder and open `.7z.001`. The `cuda12.9-13.4` package contains both backends. Do not flatten or merge their subdirectories. The outer `SHA256SUMS-*.txt`
+to one folder and open `.7z.001`. The `cuda12.9-13.5` package contains both backends. Do not flatten or merge their subdirectories. The outer `SHA256SUMS-*.txt`
 checks the downloaded volumes. The inner `SHA256SUMS.txt` checks the extracted files.
 
 ## Requirements
@@ -20,7 +20,7 @@ checks the downloaded volumes. The inner `SHA256SUMS.txt` checks the extracted f
 - an NVIDIA GPU covered by the device images in `BUILD-INFO.json`, with a driver compatible with
   the package's CUDA version
   - CUDA 12.9 CI package: Pascal, Volta, Turing, Ampere (including A100), Ada
-  - CUDA 13.4 CI package: Turing, Ampere (including A100), Ada, consumer Blackwell
+  - CUDA 13.5 CI package: Turing, Ampere (including A100), Ada, consumer Blackwell
   - local packages carry the architectures selected by their builder
 
 Everything else is in the archive: the FFmpeg DLLs, the Microsoft Visual C++ runtime, and NVIDIA's cuBLAS runtime

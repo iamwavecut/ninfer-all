@@ -39,11 +39,11 @@ class CudaLicenseTest(unittest.TestCase):
             with patch.object(module.urllib.request, 'urlopen', side_effect=[
                     io.BytesIO(json.dumps(metadata).encode()), io.BytesIO(data)]):
                 if success:
-                    module.fetch('13.4.3', output)
+                    module.fetch('13.5.1', output)
                     self.assertEqual(output.read_bytes(), licence)
                 else:
                     with self.assertRaises(ValueError):
-                        module.fetch('13.4.3', output)
+                        module.fetch('13.5.1', output)
                     self.assertEqual(output.read_bytes(), b'existing licence')
 
 

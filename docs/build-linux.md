@@ -66,7 +66,7 @@ on an RTX 3090 (driver 595.84) the `86` builds of 13.2.0 and 13.4.3 both score 7
 `2`. The artifact has no IQ1_S tensors, so only the test shows that unit's failure.
 
 The binaries print their toolkit beside the build id: `ninfer --version`, `ninfer-serve --version`
-and the startup log line `build ...`, for example `(nvcc 13.4.92, 120a)`. Before using a CUDA
+and the startup log line `build ...`, for example `(nvcc 13.5.79, 120a)`. Before using a CUDA
 release that this section does not list, run CTest on the cards you build for;
 `ninfer_linear_gguf_test` is the test that fails on 13.2.0.
 
@@ -75,7 +75,7 @@ release that this section does not list, run CTest on the cards you build for;
 The release pipeline packages Debian 13 images from prebuilt Linux binaries:
 
 - `ghcr.io/iamwavecut/ninfer-all:cuda12.9`: CUDA 12.9.2 with `60;61;70;75;80;86;89`, including Pascal and Volta.
-- `ghcr.io/iamwavecut/ninfer-all:cuda13.4`: CUDA 13.4.3 with `75;80;86;89;120a`, including Blackwell.
+- `ghcr.io/iamwavecut/ninfer-all:cuda13.5`: CUDA 13.5.1 with `75;80;86;89;120a`, including Blackwell.
 
 Each image carries all listed architectures in one shared CUDA backend. Both support mixed-GPU pipelines
 within their architecture set. Choose the variant for your GPUs and installed NVIDIA driver. The
@@ -85,15 +85,15 @@ clock ([GeForce memory clocks](https://iamwavecut.github.io/ninfer-all/docs/gpus
 The host also needs NVIDIA Container Toolkit. For a CUDA 13 host, first check GPU access:
 
 ```bash
-docker run --rm --gpus all nvidia/cuda:13.4.3-base-ubuntu26.04 nvidia-smi
+docker run --rm --gpus all nvidia/cuda:13.5.1-base-ubuntu26.04 nvidia-smi
 ```
 
 Download and serve the Qwen3.8 model with the measured `tuned` profile:
 
 ```bash
-docker run --rm -v "$PWD/models:/models" ghcr.io/iamwavecut/ninfer-all:cuda13.4 download qwen38-27b
+docker run --rm -v "$PWD/models:/models" ghcr.io/iamwavecut/ninfer-all:cuda13.5 download qwen38-27b
 docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 \
-  -v "$PWD/models:/models" ghcr.io/iamwavecut/ninfer-all:cuda13.4 run qwen38-27b
+  -v "$PWD/models:/models" ghcr.io/iamwavecut/ninfer-all:cuda13.5 run qwen38-27b
 ```
 
 The API is available at `http://127.0.0.1:8080/v1`. `docker build --build-arg ARCHS=86 -t ninfer .`
@@ -426,7 +426,7 @@ Install `zstd` to package a Linux build.
 creates Windows 7-Zip archives. Only split archives have numbered suffixes. Names contain the platform, CUDA minor version, architecture list
 and source commit; `BUILD-INFO.json` records the version. `build.sh --package` and `build.ps1 -Package`
 run the packagers after a build. The Native release workflow builds Debian 13 and Windows packages
-with CUDA 12.9.2 and 13.4.3. See [cutting a release](https://iamwavecut.github.io/ninfer-all/docs/maintainer/release-process.html).
+with CUDA 12.9.2 and 13.5.1. See [cutting a release](https://iamwavecut.github.io/ninfer-all/docs/maintainer/release-process.html).
 
 ## Validation
 

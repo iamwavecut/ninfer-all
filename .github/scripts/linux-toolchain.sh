@@ -25,7 +25,7 @@ case "$1" in
     images='{}'
     if [[ "${FORK:-false}" == true ]] ||
        docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN" >&2; then
-      for cuda in 12.9.2 13.4.3; do
+      for cuda in 12.9.2 13.5.1; do
         image="$repo:cuda$cuda-$key"
         if docker buildx imagetools inspect "$image" >/dev/null 2>&1; then
           images=$(jq -c --arg cuda "$cuda" --arg image "$image" '.[$cuda]=$image' <<< "$images")

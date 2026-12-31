@@ -13,7 +13,7 @@ from publication_history import publication_history
 SCRIPT = Path(__file__).resolve().parents[2] / '.github/scripts/publish-native-release.sh'
 NOTES = SCRIPT.with_name('render-native-release-notes.py')
 VARIANTS = tuple(f'{os}-x64-{cuda}' for os in ('windows', 'linux')
-                 for cuda in ('cuda12.9-sm60-61-70-75-80-86-89', 'cuda13.4-sm75-80-86-89-120a', 'cuda12.9-13.4'))
+                 for cuda in ('cuda12.9-sm60-61-70-75-80-86-89', 'cuda13.5-sm75-80-86-89-120a', 'cuda12.9-13.5'))
 
 GH = r'''#!/usr/bin/env python3.11
 import hashlib, json, os, pathlib, sys
@@ -197,7 +197,7 @@ class NativePublicationTest(unittest.TestCase):
         self.run_publish(success=False)
 
     def test_notes_list_every_package_and_its_actual_volumes(self):
-        stem = f'ninfer-linux-x64-cuda12.9-13.4-{self.sha[:12]}'
+        stem = f'ninfer-linux-x64-cuda12.9-13.5-{self.sha[:12]}'
         part = self.dist / f'{stem}.tar.zst.002'
         part.write_bytes(b'second volume')
         manifest = self.dist / f'SHA256SUMS-{stem}.txt'
@@ -217,7 +217,7 @@ class NativePublicationTest(unittest.TestCase):
             self.assertIn(f'[{name}.{extension}.001](https://github.com/test/ninfer/releases/download/{tag}/{name}.{extension}.001)', notes)
             self.assertIn(f'[SHA256SUMS-{name}.txt]', notes)
         self.assertIn(f'[{part.name}]', notes)
-        total = len(b'archive fixture linux-x64-cuda12.9-13.4') + len(b'second volume')
+        total = len(b'archive fixture linux-x64-cuda12.9-13.5') + len(b'second volume')
         self.assertIn(f'2 parts | 0.00 GiB ({total:,} bytes)', notes)
         self.assertIn(f'cat {stem}.tar.zst.001 {stem}.tar.zst.002 | tar --zstd -x', notes)
         self.assertIn('7z x ninfer-windows-', notes)

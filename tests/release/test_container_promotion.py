@@ -53,11 +53,11 @@ elif 'inspect' in sys.argv and os.environ.get('MISSING') in sys.argv[-1]:
         self.assertTrue(all(call[3] == "inspect" for call in calls[:2]))
         creates = [call for call in calls if "create" in call]
         self.assertEqual([call[-2] for call in creates],
-                         ["ghcr.io/owner/repo:cuda12.9", "ghcr.io/owner/repo:cuda13.4"])
+                         ["ghcr.io/owner/repo:cuda12.9", "ghcr.io/owner/repo:cuda13.5"])
         self.assertTrue(all(call[-1].endswith(self.sha[:12]) for call in creates))
 
     def test_missing_second_image_prevents_all_promotion(self):
-        result, calls = self.run_promotion([], missing="cuda13.4")
+        result, calls = self.run_promotion([], missing="cuda13.5")
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse(any("create" in call for call in calls))
 

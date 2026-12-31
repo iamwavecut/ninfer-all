@@ -189,7 +189,7 @@ else:
         first = key()
         self.commit('docs/guide.md')
         self.assertEqual(key(), first)
-        keys = {first, key('13.4.3')}
+        keys = {first, key('13.5.1')}
         for path in ('src/kernel.cu', 'src/common.h', '.github/linux-toolchain/Dockerfile'):
             self.commit(path)
             keys.add(key())

@@ -19,7 +19,7 @@ class CleanupTest(unittest.TestCase):
         self.jobs = []
         self.deleted = []
         names = [f"native-{os}-{variant}" for os in ("linux", "windows")
-                 for variant in ("cuda-12.9.2", "cuda-13.4.3", "universal")]
+                 for variant in ("cuda-12.9.2", "cuda-13.5.1", "universal")]
         names.extend(["github-pages", "linux-logs-12.9.2-package", "native-other", "native-linux-universal.old"])
         self.artifacts = [dict(id=i, name=name, size_in_bytes=100, expired=False) for i, name in enumerate(names)]
         self.enterContext(patch.object(CLEANUP, "api", self.api))

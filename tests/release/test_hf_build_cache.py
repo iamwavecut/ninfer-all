@@ -67,7 +67,7 @@ class CheckpointTests(unittest.TestCase):
         self.source.mkdir()
         self.bucket = Bucket()
         self.ref = 'refs/heads/build/windows-release'
-        self.family = 'linux-cuda-13.4.3'
+        self.family = 'linux-cuda-13.5.1'
 
     def save(self, content):
         (self.source / 'object').write_text(content)
@@ -308,7 +308,7 @@ class CheckpointTests(unittest.TestCase):
     def test_ci_reads_the_shards_of_a_cancelled_run_beside_the_snapshots(self):
         # A push cancelled the branch's first run after its shards had saved. A CI shard starts from
         # master's snapshot, so of its manifest and the snapshot's the larger one stays.
-        family, branch = 'ci-linux-cuda-13.4.3-v1', 'refs/heads/dev/x'
+        family, branch = 'ci-linux-cuda-13.5.1-v1', 'refs/heads/dev/x'
         manifest = self.source / 'manifest'
         manifest.write_text('master and another branch')
         CACHE.save(self.bucket, self.source, family, CACHE.MASTER, source_run='10')
@@ -384,7 +384,7 @@ class CheckpointTests(unittest.TestCase):
             CACHE.promote_ci(self.bucket, 'native-linux-cuda-12.9.2-shared-v1', self.ref, head)
 
     def test_promotion_rejects_corruption_and_stale_branch(self):
-        family = 'ci-linux-cuda-13.4.3-v1'
+        family = 'ci-linux-cuda-13.5.1-v1'
         head = 'c' * 40
         (self.source / 'test-object').write_text('built')
         with patch.dict(os.environ, GITHUB_RUN_ID='22'):
@@ -501,7 +501,7 @@ class RetentionTests(unittest.TestCase):
 
     def test_earlier_layouts_and_branch_backups_are_removed(self):
         self.bucket.write('github-actions/v1/iamwavecut/ninfer-all/0123/linux/0.tar', b'old layout')
-        backup = f"{CACHE.AREAS['native-artifacts']}/{CACHE.ref_key('refs/heads/merged')}/ninfer-linux-x64-cuda13.4/7/COMPLETE.json"
+        backup = f"{CACHE.AREAS['native-artifacts']}/{CACHE.ref_key('refs/heads/merged')}/ninfer-linux-x64-cuda13.5/7/COMPLETE.json"
         self.bucket.write(backup, b'{}')
         self.save('linux', 'refs/heads/master')
         self.prune()
@@ -545,13 +545,13 @@ class CacheOwnershipTests(unittest.TestCase):
 
     def test_only_native_builds_can_write_their_own_families(self):
         with patch.dict(os.environ, self.env, clear=True):
-            CACHE.require_cache_writer('native-linux-cuda-13.4.3', 'refs/heads/master')
+            CACHE.require_cache_writer('native-linux-cuda-13.5.1', 'refs/heads/master')
             for override in (dict(GITHUB_JOB='cuda'), dict(GITHUB_EVENT_NAME='pull_request'),
                              dict(GITHUB_WORKFLOW_REF='iamwavecut/ninfer-all/.github/workflows/ci.yml@refs/heads/master')):
                 with patch.dict(os.environ, override), self.assertRaises(ValueError):
-                    CACHE.require_cache_writer('native-linux-cuda-13.4.3', 'refs/heads/master')
+                    CACHE.require_cache_writer('native-linux-cuda-13.5.1', 'refs/heads/master')
             with self.assertRaises(ValueError):
-                CACHE.require_cache_writer('native-windows-cuda-13.4.3', 'refs/heads/master')
+                CACHE.require_cache_writer('native-windows-cuda-13.5.1', 'refs/heads/master')
             with patch.dict(os.environ, GITHUB_JOB='windows'):
                 CACHE.require_cache_writer('vcpkg-baseline', 'refs/heads/master')
 
@@ -561,26 +561,26 @@ class CacheOwnershipTests(unittest.TestCase):
         pull = dict(GITHUB_EVENT_NAME='pull_request', GITHUB_REF='refs/pull/7/merge', GITHUB_HEAD_REF='dev/x',
                     GITHUB_WORKFLOW_REF='iamwavecut/ninfer-all/.github/workflows/ci.yml@refs/pull/7/merge')
         with patch.dict(os.environ, env, clear=True):
-            CACHE.require_cache_writer('ci-linux-cuda-13.4.3-v1', 'refs/heads/master')
+            CACHE.require_cache_writer('ci-linux-cuda-13.5.1-v1', 'refs/heads/master')
             with patch.dict(os.environ, GITHUB_REF='refs/heads/ci/probe'):
-                CACHE.require_cache_writer('ci-linux-cuda-13.4.3-v1', 'refs/heads/ci/probe')
+                CACHE.require_cache_writer('ci-linux-cuda-13.5.1-v1', 'refs/heads/ci/probe')
             # A pull request saves its CI objects for its own branch.
             with patch.dict(os.environ, pull):
-                CACHE.require_cache_writer('ci-linux-cuda-13.4.3-v1', 'refs/heads/dev/x')
+                CACHE.require_cache_writer('ci-linux-cuda-13.5.1-v1', 'refs/heads/dev/x')
             for family, ref, override in (
-                    ('native-linux-cuda-13.4.3-shared-v1', 'refs/heads/master', {}),
-                    ('ci-linux-cuda-13.4.3-v1', 'refs/heads/dev/x', {}),
-                    ('ci-linux-cuda-13.4.3-v1', 'refs/heads/master', pull),
-                    ('ci-linux-cuda-13.4.3-v1', 'refs/pull/7/merge', pull),
-                    ('ci-linux-cuda-13.4.3-v1', 'refs/heads/dev/x', dict(pull, GITHUB_JOB='windows-msvc')),
-                    ('ci-linux-cuda-13.4.3-v1', 'refs/heads/dev/x',
+                    ('native-linux-cuda-13.5.1-shared-v1', 'refs/heads/master', {}),
+                    ('ci-linux-cuda-13.5.1-v1', 'refs/heads/dev/x', {}),
+                    ('ci-linux-cuda-13.5.1-v1', 'refs/heads/master', pull),
+                    ('ci-linux-cuda-13.5.1-v1', 'refs/pull/7/merge', pull),
+                    ('ci-linux-cuda-13.5.1-v1', 'refs/heads/dev/x', dict(pull, GITHUB_JOB='windows-msvc')),
+                    ('ci-linux-cuda-13.5.1-v1', 'refs/heads/dev/x',
                      dict(GITHUB_EVENT_NAME='push', GITHUB_REF='refs/heads/dev/x')),
-                    ('ci-linux-cuda-13.4.3-v1', 'refs/heads/master', dict(GITHUB_JOB='windows-msvc'))):
+                    ('ci-linux-cuda-13.5.1-v1', 'refs/heads/master', dict(GITHUB_JOB='windows-msvc'))):
                 with self.subTest(family=family, ref=ref, override=override), \
                         patch.dict(os.environ, override), self.assertRaises(ValueError):
                     CACHE.require_cache_writer(family, ref)
         with patch.dict(os.environ, self.env, clear=True), self.assertRaises(ValueError):
-            CACHE.require_cache_writer('ci-linux-cuda-13.4.3-v1', 'refs/heads/master')
+            CACHE.require_cache_writer('ci-linux-cuda-13.5.1-v1', 'refs/heads/master')
 
     def test_master_router_keeps_native_and_ci_families_separate(self):
         ref = 'refs/heads/master'
@@ -598,9 +598,9 @@ class CacheOwnershipTests(unittest.TestCase):
         env = dict(self.env, GITHUB_JOB='linux',
                    GITHUB_WORKFLOW_REF='iamwavecut/ninfer-all/.github/workflows/native-release.yml@refs/heads/master')
         with patch.dict(os.environ, env, clear=True):
-            CACHE.require_cache_writer('native-linux-cuda-13.4.3-shared-v1', env['GITHUB_REF'])
+            CACHE.require_cache_writer('native-linux-cuda-13.5.1-shared-v1', env['GITHUB_REF'])
             with self.assertRaises(ValueError):
-                CACHE.require_cache_writer('native-linux-cuda-13.4.3-shared-v1', 'refs/heads/dev/x')
+                CACHE.require_cache_writer('native-linux-cuda-13.5.1-shared-v1', 'refs/heads/dev/x')
 
     def test_restore_records_a_baseline_even_when_the_optional_reader_starts_cold(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -620,12 +620,12 @@ class CacheOwnershipTests(unittest.TestCase):
         env = dict(self.env, GITHUB_EVENT_NAME='workflow_dispatch',
                    GITHUB_WORKFLOW_REF='iamwavecut/ninfer-all/.github/workflows/linux-cache-bootstrap.yml@refs/heads/build/windows-release')
         with patch.dict(os.environ, env, clear=True):
-            CACHE.require_cache_writer('native-linux-cuda-13.4.3-shared-v1', env['GITHUB_REF'])
-            for family in ('native-linux-cuda-13.4.3-host-v2', 'native-windows-cuda-13.4.3', 'vcpkg-test'):
+            CACHE.require_cache_writer('native-linux-cuda-13.5.1-shared-v1', env['GITHUB_REF'])
+            for family in ('native-linux-cuda-13.5.1-host-v2', 'native-windows-cuda-13.5.1', 'vcpkg-test'):
                 with self.assertRaises(ValueError):
                     CACHE.require_cache_writer(family, env['GITHUB_REF'])
             with patch.dict(os.environ, GITHUB_EVENT_NAME='pull_request'), self.assertRaises(ValueError):
-                CACHE.require_cache_writer('native-linux-cuda-13.4.3-shared-v1', env['GITHUB_REF'])
+                CACHE.require_cache_writer('native-linux-cuda-13.5.1-shared-v1', env['GITHUB_REF'])
 
     def test_older_rerun_cannot_replace_newer_native_cache(self):
         with tempfile.TemporaryDirectory() as directory:

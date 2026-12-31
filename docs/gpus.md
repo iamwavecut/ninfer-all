@@ -3,7 +3,7 @@
 Check the GPU architecture before you select a package. Then [choose weights](https://iamwavecut.github.io/ninfer-all/docs/choose.html) for your memory budget.
 Use the [GPU comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-comparison.html) for fixed workloads. See [card tests](#cards) for other configurations.
 
-![CUDA 12.9 covers Pascal through Ada. CUDA 13.4 covers Turing through consumer Blackwell.](assets/cuda-architectures.svg)
+![CUDA 12.9 covers Pascal through Ada. CUDA 13.5 covers Turing through consumer Blackwell.](assets/cuda-architectures.svg)
 
 ## Architectures
 
@@ -11,13 +11,13 @@ A build targets one architecture (`CMAKE_CUDA_ARCHITECTURES`), or several for a 
 cards of different architectures ([several architectures](https://iamwavecut.github.io/ninfer-all/docs/build-linux.html#cards-of-several-architectures-in-one-pipeline));
 configure refuses any other target.
 The Docker pipeline packages two multiarch images: `cuda12.9` contains `60;61;70;75;80;86;89`, and
-`cuda13.4` contains `75;80;86;89;120a`. Each uses one shared backend for all included architectures,
+`cuda13.5` contains `75;80;86;89;120a`. Each uses one shared backend for all included architectures,
 including a pipeline across different GPU families. See [Docker](https://iamwavecut.github.io/ninfer-all/docs/docker.html) for tags
 and verification status.
 
 | Architecture | Compute capability | Build | CUDA | Docker tags | Status |
 |---|---|---|---|---|---|
-| Blackwell: GeForce RTX 50, RTX PRO Blackwell | 12.0 | `120a` | 13.1 or newer, not 13.2.0 or 13.2.1 | `cuda13.4` | measured; built-in device profiles |
+| Blackwell: GeForce RTX 50, RTX PRO Blackwell | 12.0 | `120a` | 13.1 or newer, not 13.2.0 or 13.2.1 | `cuda13.5` | measured; built-in device profiles |
 | Ada Lovelace | 8.9 | `89`, or the `86` build | 12.8 or newer | both, native `89` | measured; built-in device profiles |
 | Ampere | 8.6 | `86` (the default) | 12.8 or newer | both | measured (the reference card); built-in device profiles |
 | Ampere, A100 class | 8.0 | `80` | 12.8 or newer | both | measured; built-in device profiles |
