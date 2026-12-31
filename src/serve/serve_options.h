@@ -266,6 +266,9 @@ struct ServeOptions {
     // --unconstrained-response-format: without structured_output, generate a JSON or JSON Schema
     // request unconstrained instead of refusing it, for clients that always send a format.
     bool unconstrained_response_format = false;
+    // --strict-tools: a tool whose definition has no `strict` gets its arguments under its schema,
+    // for clients that never send the flag; needs structured_output.
+    bool strict_tools = false;
     // --no-structured-output-instruction: a request with a response format keeps its messages as
     // sent, without the leading format instruction; the token grammar alone enforces the format.
     bool structured_output_instruction = true;

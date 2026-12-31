@@ -2016,6 +2016,7 @@ int main() {
                                         "--spec",
                                         "--stage-layers",
                                         "--stats-port",
+                                        "--strict-tools",
                                         "--structured-output",
                                         "--temperature",
                                         "--thinking-answer-reserve",
@@ -2576,6 +2577,18 @@ int main() {
                                       "--no-structured-output-instruction"})
                                    .structured_output_instruction,
                           "--no-structured-output-instruction was not an on-by-default switch");
+        bool strict_without_grammar_rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--strict-tools"});
+        } catch (const std::invalid_argument&) { strict_without_grammar_rejected = true; }
+        failures += check(strict_without_grammar_rejected &&
+                              parse({"ninfer-serve", "model.ninfer", "--structured-output",
+                                     "--strict-tools"})
+                                  .strict_tools &&
+                              !parse({"ninfer-serve", "model.ninfer", "--structured-output"})
+                                   .strict_tools,
+                          "--strict-tools is an off-by-default switch that needs "
+                          "--structured-output");
         const ServeOptions headroom = parse({"ninfer-serve", "model.ninfer", "--kv-capacity",
                                              "auto", "--vram-headroom-mib", "512"});
         failures += check(headroom.kv_capacity.mode == ninfer::KvCapacityMode::Automatic &&

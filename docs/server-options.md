@@ -1001,6 +1001,12 @@ A JSON object of WebUI settings, reported as `/props` `ui_settings` ([WebUI](htt
 
 Enforce response formats (JSON, JSON Schema, regex, choice, GBNF) and strict tool arguments (see [Structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output)).
 
+#### `--strict-tools`
+
+**Default** off
+
+Treat a tool whose definition has no `strict` as strict, for clients that never send the flag; needs `--structured-output` (see [Structured output](https://iamwavecut.github.io/ninfer-all/docs/structured-output.html#structured-output)).
+
 #### `--banned-script`
 
 `--banned-script NAME` · **Default** none
