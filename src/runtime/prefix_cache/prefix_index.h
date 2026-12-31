@@ -357,6 +357,11 @@ public:
     // -infinity when there is none: the claim a lane's block write-through makes for the
     // snapshots it published (begin_host_fill).
     [[nodiscard]] double retained_priority(std::span<const SnapshotRef> snapshots) const noexcept;
+    // Only checkpoints created by this lane can salvage new work. A superseded
+    // checkpoint still serves retries until pressure removes its last copy.
+    // For a decode cancellation, pass zero to allow progress beyond the prompt.
+    [[nodiscard]] bool kept_progress(std::span<const SnapshotRef> published,
+                                     std::uint32_t resumed, std::uint32_t prompt_tokens) const noexcept;
     void release_device_slot(std::uint32_t slot);
     // Publishes a snapshot whose image is in staging slot `device_slot`. frontier must equal
     // 64 * (anchor depth + 1) + tail.size() (tail.size() for the root anchor). A tail requires

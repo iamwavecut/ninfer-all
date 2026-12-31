@@ -1633,9 +1633,10 @@ private:
     // the lane resumed from is superseded once a deeper one exists. Then the lane's sequence is
     // released. Returns false when the lane could not be released strictly.
     [[nodiscard]] bool hybrid_finish_lane(SequenceState& sequence, RequestControl& request,
-                                          std::uint32_t lane, bool endpoint, bool completed) noexcept;
+                                          std::uint32_t lane, bool endpoint,
+                                          AbortResult* aborted = nullptr) noexcept;
     // Drops the lane's index pins. Safe on any lane state.
-    void hybrid_release_lane(std::uint32_t lane) noexcept;
+    void hybrid_release_lane(std::uint32_t lane, AbortResult* aborted = nullptr) noexcept;
     // Supersedes the snapshot the sequence resumed from once it snapshots past it at
     // `frontier`, before the new snapshot takes a slot or slabs (spec §9.2, §9.3), and keeps the
     // hits it still counted for the snapshots the lane publishes next. `cause` is Resumed for a

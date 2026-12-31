@@ -1466,6 +1466,32 @@ void test_rolling_demand() {
     index.check_invariants();
 }
 
+void test_cancelled_progress() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(0, 1), backend);
+    const auto tokens = make_tokens(192, 7);
+    const auto path = insert_sequence(index, backend, tokens);
+    const auto tap = publish_tap(index, path[1]);
+    const std::span taps(&tap, 1);
+    require(!index.kept_progress({}, 64, 192) && !index.kept_progress(taps, 128, 192),
+            "an existing match or the resumed frontier cannot salvage new work");
+    require(index.kept_progress(taps, 64, 192), "a surviving prefill tap salvages a cancelled request");
+    index.supersede(tap, Supersession::NextTap);
+    require(index.kept_progress(taps, 64, 192), "a superseded but readable tap still serves a retry");
+    const auto endpoint = publish_at(index, backend, path, tokens, 171, SnapshotKind::Endpoint);
+    require(!index.kept_progress(taps, 64, 192), "a recycled slot must not credit another request");
+    require(index.kept_progress(std::span(&endpoint, 1), 128, 192),
+            "a newly published endpoint keeps progress inside a block");
+    require(!index.kept_progress(std::span(&endpoint, 1), 128, 171) &&
+                index.kept_progress(std::span(&endpoint, 1), 128, 0),
+            "an exact prompt retry needs final hidden state, an extension does not");
+    const auto full = publish_at(index, backend, path, tokens, 192, SnapshotKind::Tap, true);
+    require(index.kept_progress(std::span(&full, 1), 128, 192),
+            "a complete prompt with final hidden state can be retried");
+    index.release_path(path);
+    index.check_invariants();
+}
+
 void test_edited_session_pressure() {
     enum class Turn { Edit, Short, Same, Shared, Late, Expired, Return, Disabled };
     for (const auto turn : {Turn::Edit, Turn::Short, Turn::Same, Turn::Shared, Turn::Late,
@@ -2604,6 +2630,7 @@ int main() {
         test_hits_expire();
         test_recency_eviction();
         test_rolling_demand();
+        test_cancelled_progress();
         test_edited_session_pressure();
         test_named_sessions();
         test_lineage_hits();
