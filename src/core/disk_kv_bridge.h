@@ -108,6 +108,7 @@ public:
     [[nodiscard]] bool restore_page(const DiskKVIdentity& id, DiskKVKind kind,
                                     std::span<std::byte> destination) const;
 
+    static constexpr std::size_t kReaders = 8;
     // Reads consecutive pages into `destination` (ids.size() strides) with several readers: cold
     // reads scale with the number in flight. False as soon as any page is missing or corrupt.
     [[nodiscard]] bool restore_pages(std::span<const DiskKVIdentity> ids, DiskKVKind kind,

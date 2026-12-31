@@ -461,7 +461,8 @@ HybridAdmissionQuote ProgramImpl::hybrid_quote(const PreparedPromptData& prompt,
         };
         pc::MatchResult match = usable_match();
         if (disk_kv_restore && may_wait && !plan.branches &&
-            load_disk_branch(prompt, match.candidates.empty() ? 0U : match.candidates.front().frontier)) {
+            load_disk_branch(prompt, match.candidates.empty() ? 0U : match.candidates.front().frontier,
+                             match.path.size())) {
             match = usable_match();
         }
         // Match and count pages again after a restore settles. A host-only path

@@ -50,6 +50,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <future>
 #include <array>
 #include <chrono>
 #include <limits>
@@ -1093,12 +1094,18 @@ public:
     std::unique_ptr<qwen3_5::HostStatePool> disk_state_staging_pool;
     std::optional<qwen3_5::HostStateSlotHandle> disk_state_staging;
     std::unique_ptr<DiskKVBridge> disk_kv;
+    // A timed-out read owns only the staging buffers. Join before destroying the bridge or arenas.
+    std::future<bool> disk_read;
+    [[nodiscard]] bool disk_read_busy() const noexcept {
+        return disk_read.valid() &&
+               disk_read.wait_for(std::chrono::seconds::zero()) != std::future_status::ready;
+    }
     bool disk_kv_restore = false;
     bool disk_kv_write   = false;
     bool hybrid_disk_paused_ = false;
     void spill_branch(runtime::prefix_cache::SnapshotRef ref) noexcept;
     [[nodiscard]] bool load_disk_branch(const PreparedPromptData& prompt,
-                                        std::uint32_t resident) noexcept;
+                                        std::uint32_t resident, std::size_t matched_blocks) noexcept;
     // ReplaySSM records and their fold, for the first state shard; the rest, on other devices, are
     // in the `extra_` vectors.
     std::optional<GdnReplayRecords> replay_records;

@@ -282,7 +282,6 @@ bool DiskKVBridge::restore_pages(std::span<const DiskKVIdentity> ids, DiskKVKind
         stats_.restore_bytes += destination.size();
         return true;
     }
-    constexpr std::size_t kReaders = 8;
     std::atomic<std::size_t> next{0};
     std::atomic<bool> intact{true};
     const auto read = [&] {

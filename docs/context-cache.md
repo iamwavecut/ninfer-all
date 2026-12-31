@@ -51,7 +51,18 @@ Qwen3.8-Flash-Next keep a disk tier of their own ([below](#context-cache-of-the-
 
 Enable `--disk-kv-restore` to search the disk tier on a miss. An incomplete chain or a
 failed read requires prefill. With `--no-disk-kv-write`, the server leaves disk entries
-unchanged. A restore can hold the engine thread for up to eight seconds.
+unchanged. The state partition can fill before the KV partition. In that case a
+checkpoint can lose its state even if all its KV pages remain. Shutdown also
+writes resident checkpoints and can replace earlier disk entries.
+
+The tree compares the prefill time saved beyond the resident prefix with transfer time.
+It reads up to eight consecutive pages at once into the existing state buffer. It uses
+the observed read rate to price the remaining pages and state. If prefill costs less,
+the request resumes from memory or starts cold. The engine allows disk reads the
+remaining time saved, up to one prefill chunk or 500 ms, whichever is shorter.
+An outstanding read can finish after this deadline. Until it finishes, the server
+skips disk spills and restores that need the same buffers. A clear or shutdown
+waits for the read.
 
 
 On Windows, a build configured with `-DNINFER_DIRECTSTORAGE=ON` fetches the DirectStorage 1.3

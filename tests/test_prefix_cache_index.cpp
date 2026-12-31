@@ -141,6 +141,27 @@ void backup_snapshot(PrefixCacheIndex& index, SnapshotRef snapshot) {
     index.check_invariants();
 }
 
+void test_disk_replay_cost() {
+    CacheCostModel cost;
+    cost.chunk_tokens          = 128;
+    cost.token_seconds         = 0.001;
+    cost.h2d_bytes_per_second  = 1.0e6;
+    cost.transfer_batch_seconds = 0;
+    require(cost.disk_read_budget(0, 100, 120, 20000) > 0.079 &&
+                cost.disk_read_budget(0, 100, 120, 20000) < 0.081,
+            "disk time must exclude the time to transfer restored data");
+    require(cost.disk_read_budget(95, 100, 120, 20000) == 0 &&
+                cost.disk_read_budget(100, 100, 120, 0) == 0 &&
+                cost.disk_read_budget(120, 100, 120, 0) == 0 &&
+                cost.disk_read_budget(0, 120, 120, 0) == 0,
+            "a disk restore cannot pay for work already covered by a resident prefix");
+    require(cost.disk_read_budget(0, 3000, 3100, 20000) <= 0.128,
+            "disk wait must fit a prompt chunk");
+    cost.chunk_tokens = 4096;
+    require(cost.disk_read_budget(0, 3000, 3100, 20000) == 0.5,
+            "a long prompt must not stall admission for seconds");
+}
+
 void test_history_limits() {
     RecordingBackend backend;
     auto config = small_config(32, 12);
@@ -2961,6 +2982,7 @@ void test_restore_plan() {
 
 int main() {
     try {
+        test_disk_replay_cost();
         test_history_limits();
         test_idle_image_handoff();
         test_idle_restore_under_pressure();
