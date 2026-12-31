@@ -477,6 +477,7 @@ public:
         std::uint64_t last_used = 0;
         prefix_cache::ReuseHeat reuse;
         prefix_cache::SessionTarget session;
+        std::uint64_t publisher = 0; // request that saved this image, never persisted
         std::shared_ptr<Anchor> anchor;
         Votes ancestors;
     };
@@ -922,12 +923,13 @@ public:
     template <class Accept>
     [[nodiscard]] std::pair<std::size_t, std::uint32_t> best(
         std::span<const TokenId> prompt, std::span<const ContextMediaMark> media, bool whole,
-        Accept accept) const {
+        Accept accept, std::uint64_t publisher = 0) const {
         std::pair<std::size_t, std::uint32_t> out{0, 0};
         if (prompt.empty()) { return out; }
         const auto limit = prompt.size() - (whole ? 0U : 1U);
         tree_.match(images_, prompt.first(limit), false, [&](std::size_t i, std::uint32_t at) {
             const auto& image = images_[i];
+            if (publisher && image.publisher != publisher) { return; }
             if (at <= out.second || !accept(image)) { return; }
             if (image.pages.empty() && (!disk_restore_ || page_rounded(image.bytes) > host_budget_)) {
                 return;
@@ -1000,7 +1002,8 @@ public:
                                      std::uint32_t position, Lineage& lineage, Save&& save,
                                      ImageAdmission admission = ImageAdmission::BestEffort,
                                      const ContextImageIdentity& identity = {},
-                                     const prefix_cache::SessionTarget& session = {}) {
+                                     const prefix_cache::SessionTarget& session = {},
+                                     std::uint64_t publisher = 0) {
         if (!enabled()) { return std::nullopt; }
         if (const auto known = index(tokens, media, identity)) {
             sessions_.coalesce(images_[*known].session, session);
@@ -1030,6 +1033,7 @@ public:
         Image image;
         image.reuse = credit;
         image.session = session;
+        image.publisher = publisher;
         image.tokens = std::move(tokens);
         image.media  = std::move(media);
         image.path   = path;

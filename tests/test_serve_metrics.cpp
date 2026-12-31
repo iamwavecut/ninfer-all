@@ -57,7 +57,9 @@ int main() {
     sample.stats.main_kv_h2d_bytes             = 1 << 20;
     sample.stats.host_state_occupied_slots     = 6;
     sample.stats.waiting_expired_requests      = 2;
-    sample.stats.cancelled_prefills_salvaged   = 1;
+    sample.stats.cancelled_prefills                = 2;
+    sample.stats.cancelled_prefill_computed_tokens = 6144;
+    sample.stats.cancelled_prefills_salvaged       = 1;
     sample.stats.paced_prefill_steps           = 3;
     sample.stats.paced_prefill_deferred_tokens = 4608;
 
@@ -129,6 +131,8 @@ int main() {
                       "context-cache selections, pressure, transfers and occupancy are exported");
     failures += check(at("ninfer:waiting_expired_requests_total") == 2.0 &&
                           at("ninfer:waiting_cancelled_requests_total") == 0.0 &&
+                          at("ninfer:cancelled_prefills_total") == 2.0 &&
+                          at("ninfer:cancelled_prefill_computed_tokens_total") == 6144.0 &&
                           at("ninfer:cancelled_prefills_salvaged_total") == 1.0,
                       "abandoned and cancelled requests are counted");
     failures += check(at("ninfer:paced_prefill_steps_total") == 3.0 &&

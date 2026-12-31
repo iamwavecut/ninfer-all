@@ -172,7 +172,14 @@ void check_prefix_paths() {
     const std::vector<ContextMediaMark> left{{90, 8, 41}}, right{{90, 8, 42}};
     add(a, left);
     add(b, left);
-    add(base, {});
+    check(store.put(base, {}, PrefixReusePath::PrivateLongAnchor, 72, own(), save(72, 72),
+                    ImageAdmission::BestEffort, {}, {}, 11).has_value(),
+          "save an anchor for a request that later disconnects");
+    check(!store.put(base, {}, PrefixReusePath::PrivateLongAnchor, 72, own(), save(72, 72),
+                     ImageAdmission::BestEffort, {}, {}, 12) &&
+              store.best(a, left, true, any, 11).second == 72 &&
+              store.best(a, left, true, any, 12).second == 0,
+          "an existing or deeper sibling image must not count as a new save on cancellation");
     add(b, right);
     check(store.best(b, left, false, any).second == 72 &&
               store.matched(b, left, false, 0, any) == 206,
