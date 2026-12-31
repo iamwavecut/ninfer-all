@@ -93,6 +93,41 @@ int main() {
         calibration::compatible_trial(cold, 280, hot, board) ||
         calibration::compatible_trial(hot, 210, hot, board)) { return 1; }
 
+    // The first loaded windows of an idle GTX 1070. The second and third FP32 rates agree while
+    // the clock still rises, so a sweep stamped there fails its closing check.
+    struct Loaded { double simt; unsigned clock; };
+    constexpr std::array<Loaded, 8> ramp{{{5.29, 1594}, {5.72, 1594}, {5.76, 1759}, {6.30, 1936},
+                                          {6.32, 1936}, {6.34, 1974}, {6.38, 1974}, {6.47, 1961}}};
+    for (bool telemetry : {true, false}) {
+        std::size_t windows = 0;
+        const auto trace = [&](auto) {
+            const auto& now = ramp.at(std::min(windows++, ramp.size() - 1));
+            ProbeWindow w{hot, {}};
+            w.rates.simt = now.simt;
+            if (telemetry) { w.gpu.sm_clock_mhz = now.clock; }
+            return w;
+        };
+        const auto window = calibration::settled_window(trace);
+        if (windows != 6 || window.rates.simt != 6.32) { return 1; }
+        DeviceRates after = hot;
+        after.simt = 6.47;
+        DeviceRates first = hot;
+        first.simt = 5.12;
+        if (!calibration::compatible_trial(window.rates, 0, after, {}) ||
+            calibration::compatible_trial(first, 0, after, {})) { return 1; }
+        // A GPU already at its operating point pays for three windows only.
+        windows = ramp.size() - 1;
+        if (calibration::settled_window(trace).rates.simt != 6.47 || windows != ramp.size() + 2) { return 1; }
+    }
+    // Without a plateau the last usable window stands, and the closing check decides.
+    count = 0;
+    const auto unsettled = calibration::settled_window([&](auto) {
+        ProbeWindow w{++count % 2 ? cold : hot, {}};
+        if (count == 10) { w.rates.spread = 1; }
+        return w;
+    });
+    if (count != 10 || unsettled.rates.int8 != cold.int8) { return 1; }
+
     ProbeWindow sample{hot, {}};
     int bad = 0;
     CalibrationMonitor recovery([&](auto) {

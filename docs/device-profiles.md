@@ -89,9 +89,14 @@ seconds per device. The budget limits admission of trials. An in-flight kernel, 
 or allocation can extend elapsed time. A noisy probe, thermal slowdown or less than 1536 MiB free
 skips the automatic sweep. Before the engine applies new decisions, a short probe checks for thermal
 slowdown, a change in the configured power limit or a rate change over 15%. If the check fails,
-the engine discards the new decisions and skips idle trials. If a lower rate excludes an otherwise compatible key and no other record
-supplies that key, the engine retries once with 320 ms of GPU load before it starts trials.
-A complete cache hit needs no second probe.
+the engine discards the new decisions and skips idle trials.
+
+An idle GPU reaches its operating clocks only under load, while the short probe takes about 40 ms.
+Before the trials, and where a lower rate excludes an otherwise compatible key that no other record
+supplies, the engine loads the GPU in windows of 100 ms. It continues until the clocks of three consecutive windows
+agree within 3% and their rates within 5%, for at most ten windows, and stamps the trials with those rates.
+The budget starts after these windows. On a cold GTX 1070 the FP32 rate of the first window was 18% below
+the settled rate, and the sixth window ended the wait. A complete cache hit needs no second probe.
 
 | Route | What can change at startup |
 | --- | --- |

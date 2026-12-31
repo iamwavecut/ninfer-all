@@ -148,20 +148,31 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
     }
     std::size_t reused = 0, measured = 0;
     const bool drift = consume_gpu_drift(device);
+    // The quick probe can read an idle GPU at an intermediate clock. Pay for loaded windows, once,
+    // only where a decision depends on them: a lower rate rejected a stored key, or trials follow.
+    bool settled = manual;
+    const auto settle = [&] {
+        settled = true;
+        const auto window = calibration::settled_window([](std::chrono::milliseconds load) {
+            calibration::ProbeWindow w{};
+            w.rates = probe_device_rates(false, load, &w.gpu);
+            return w;
+        });
+        if (!calibration::compatible_reading(window.rates, limit, window.gpu)) { return false; }
+        const double h2d = rates.h2d, d2h = rates.d2h;
+        rates = window.rates;
+        rates.h2d = h2d;
+        rates.d2h = d2h;
+        env.rates = rates;
+        reading = window.gpu;
+        return true;
+    };
     if (!manual && !drift) {
         bool cold_miss = false;
         auto local = local_device_route_profile(hardware, p.multiProcessorCount, p.memoryBusWidth,
                                                 path, env, warn, &cold_miss);
         if (cold_miss && !reading.thermal_slowdown()) {
-            // Some devices spend the first 200 ms at an intermediate clock.
-            // Pay for one extra burst only after a lower rate rejected a key.
-            GpuReading loaded{};
-            auto retry = probe_device_rates(false, std::chrono::milliseconds(320), &loaded);
-            if (calibration::compatible_reading(retry, limit, loaded)) {
-                retry.h2d = rates.h2d;
-                retry.d2h = rates.d2h;
-                rates = env.rates = retry;
-                reading = loaded;
+            if (settle()) {
                 if (log) { log(false, "device profile: rechecked lower probe rates under load"); }
                 local = local_device_route_profile(hardware, p.multiProcessorCount, p.memoryBusWidth,
                                                    path, env, warn);
@@ -208,11 +219,13 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
             }
         }
     }
-    const auto probe_end = Clock::now();
     bool stable = calibration::usable_probe(rates) && !reading.thermal_slowdown();
     // Keep the ordinary startup pass even when the background worker
     // cannot run or the scheduler never has a quiet interval.
-    if (manual || (stable && rates.free_bytes >= (1536ULL << 20) && pending(work))) {
+    const bool sweep = manual || (stable && rates.free_bytes >= (1536ULL << 20) && pending(work));
+    if (sweep && !settled) { (void)settle(); }
+    const auto probe_end = Clock::now();
+    if (sweep) {
         calibration::CalibrationOptions options;
         options.defaults = compiled ? &*compiled : nullptr;
         if (manual) { options.monitor = &monitor; }
@@ -222,7 +235,7 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
             options.warmup = 1;
             options.repeat = 3;
             options.margin = 0.05;
-            options.deadline = start + std::chrono::seconds(compiled ? 3 : 10);
+            options.deadline = probe_end + std::chrono::seconds(compiled ? 3 : 10);
         }
         try {
             CalibrationCheckpoint progress;
