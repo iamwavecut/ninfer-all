@@ -635,7 +635,7 @@ ninfer::ChatMessage text_message(ninfer::ChatRole role, std::string text) {
 }
 
 // Protocol adapters shape the hints the way OpenAI default caching does: the Engine's automatic
-// Legacy shared-prefix candidates are disabled and an automatic marker follows the last message.
+// Shared-prefix candidates are disabled and an automatic marker follows the last message.
 // Hybrid taps must keep their semantic placement under those hints.
 bool protocol_hints = false;
 

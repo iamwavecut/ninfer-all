@@ -330,7 +330,6 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_admission(
     // graft's pinned shared prefix internally. This avoids threading graft handles through the
     // resource manager's catalog/prefix-index system which requires token-based identity matching.
     bool is_graft = false;
-    std::optional<std::uint32_t> graft_shared_slot;
     std::optional<SharedPrefixHandle> graft_handle_storage;
     if (source == nullptr && shared_source == nullptr && !prompt.graft_name.empty()) {
         auto it = graft_prefix_slots.find(prompt.graft_name);
@@ -348,10 +347,6 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_admission(
                        .ordinal  = 0,
                 };
                 is_graft = true;
-                auto rm_it = graft_rm_catalog_slots.find(prompt.graft_name);
-                if (rm_it != graft_rm_catalog_slots.end()) {
-                    graft_shared_slot = rm_it->second;
-                }
             }
         }
         // The prompt's leading positions are placeholders for the graft. Without its pinned slot
@@ -385,9 +380,6 @@ std::optional<AdmissionCandidate> ProgramImpl::inspect_admission(
         lane, prompt, base, source_state, shared_state, checkpoint, must_retain_private_source,
         is_graft);
     if (!plan) { return std::nullopt; }
-    if (graft_shared_slot) {
-        plan->impl_->graft_shared_slot_index = graft_shared_slot;
-    }
     plan->impl_->destination       = destination;
     plan->impl_->destination_epoch = lane_epochs[lane];
     plan->impl_->has_source        = source != nullptr;

@@ -16,56 +16,10 @@ int check(bool condition, const char* message) {
     return 1;
 }
 
-// Oracle for the Host RAM budget split. Every expectation below is computed by hand from the
-// resolver's contract: one StateImage per retained position (2 + A per private owner plus one per
-// shared entry), a state footprint capped at half the budget, extra anchors bought with the
-// headroom under that cap at one image per private owner each, and a usefulness ceiling of
-// pages(capacity) / pages(buyback tokens) - 2 where one image buys back
-// state_image_bytes / host_kv_group_bytes page groups of re-prefill.
-//
-// The unit costs are round numbers on purpose: one image is 1 MiB and one Main page group is
-// 256 KiB, so the image is exactly four page groups, buyback tokens are 4 * 64 = 256, and one page
-// group is 4 logical pages. Nothing here mirrors the implementation's expression; the values are
-// the arithmetic a reader can repeat.
-constexpr std::uint64_t kImageBytes = 1ULL << 20; // 1 MiB per Host StateImage.
-constexpr std::uint64_t kGroupBytes = 1ULL << 18; // 256 KiB per Main Host KV page group.
-constexpr std::uint64_t kMiB        = 1ULL << 20;
-
-ninfer::ContextCacheOptions budgeted(std::size_t budget_mib, std::uint32_t private_capacity,
-                                     std::uint32_t shared_capacity, std::uint32_t configured) {
-    ninfer::ContextCacheOptions cache;
-    cache.mode = ninfer::ContextCacheMode::Legacy;
-    cache.host_cache_budget_bytes           = static_cast<std::size_t>(budget_mib * kMiB);
-    cache.max_private_continuations         = private_capacity;
-    cache.max_shared_prefixes               = shared_capacity;
-    cache.max_long_anchors_per_continuation = configured;
-    return cache;
-}
-
-void resolve(ninfer::ContextCacheOptions& cache, std::uint32_t capacity) {
-    ninfer::models::qwen3_5::detail::resolve_host_cache_budget(
-        cache, *cache.max_private_continuations, *cache.max_shared_prefixes, capacity, kImageBytes,
-        kGroupBytes);
-}
-
-int check_split(const ninfer::ContextCacheOptions& cache, std::uint32_t anchors,
-                std::uint32_t state_slots, std::uint64_t host_kv_mib, const char* message) {
-    const std::uint64_t host_kv = cache.host_kv_capacity_bytes;
-    if (*cache.max_long_anchors_per_continuation == anchors &&
-        cache.host_state_slots == state_slots && host_kv == host_kv_mib * kMiB) {
-        return 0;
-    }
-    std::cerr << message << ": anchors " << *cache.max_long_anchors_per_continuation << " (want "
-              << anchors << "), state slots " << cache.host_state_slots << " (want " << state_slots
-              << "), host KV " << host_kv << " B (want " << host_kv_mib << " MiB)\n";
-    return 1;
-}
-
 } // namespace
 
 int main() {
     using ninfer::EngineOptions;
-    using ninfer::kMaximumPreparedPromptCacheCandidatesPerRequest;
     using ninfer::runtime::normalize_engine_options;
 
     int failures = 0;
@@ -122,31 +76,9 @@ int main() {
                           "a device-only tail or absent backend contributed host bytes");
     }
 
-
-    // A single request can materialize up to kMaximumPreparedPromptCacheCandidatesPerRequest
-    // distinct shared-prefix candidates on its own: four explicit markers plus the engine's
-    // tool/leading-instruction/full-prompt automatic candidates. The default
-    // Engine-wide shared catalog must be able to hold at least one request's own candidates even
-    // at the smallest concurrency, or ordinary DefaultAutomatic-evidence traffic starts losing
-    // cache hits to its own prior turns as soon as the catalog fills.
-    for (const std::uint32_t concurrency : {1U, 2U, 8U}) {
-        EngineOptions options;
-        options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
-        options.max_concurrency = concurrency;
-        const EngineOptions normalized = normalize_engine_options(options);
-        const std::uint32_t default_shared_prefixes = *normalized.context_cache.max_shared_prefixes;
-        failures += check(
-            default_shared_prefixes >=
-                static_cast<std::uint32_t>(kMaximumPreparedPromptCacheCandidatesPerRequest),
-            "default shared-prefix catalog capacity is smaller than one request's own candidate ceiling");
-        failures += check(default_shared_prefixes >= concurrency,
-                          "default shared-prefix catalog capacity did not cover active concurrency");
-    }
-
     // An explicit override is still respected verbatim, including a deliberately small value.
     {
         EngineOptions options;
-        options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
         options.max_concurrency               = 1;
         options.context_cache.max_shared_prefixes = 1;
         const EngineOptions normalized = normalize_engine_options(options);
@@ -185,16 +117,7 @@ int main() {
                           "disabled context cache kept endpoint anchors");
     }
 
-    // The catalog uses long-anchor capacity. The tree keeps an existing endpoint in place.
     {
-        EngineOptions options;
-        options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
-        options.max_concurrency = 1;
-        failures += check(normalize_engine_options(options).context_cache.endpoint_anchors,
-                          "the default catalog did not keep endpoint anchors");
-        options.context_cache.max_long_anchors_per_continuation = 0;
-        failures += check(!normalize_engine_options(options).context_cache.endpoint_anchors,
-                          "endpoint anchors stayed on without long-anchor capacity");
         EngineOptions hybrid;
         hybrid.max_concurrency    = 1;
         hybrid.context_cache.mode = ninfer::ContextCacheMode::Hybrid;
@@ -205,132 +128,10 @@ int main() {
                           "the tree ignored an explicit endpoint opt-out");
     }
 
-    // A zero budget turns off both Host pools without taking Device anchors away.
-    for (const auto count : {0U, 2U, ninfer::ContextCacheOptions::kDefaultLongAnchors}) {
-        EngineOptions options;
-        options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
-        options.context_cache.host_cache_budget_bytes = 0;
-        if (count != ninfer::ContextCacheOptions::kDefaultLongAnchors) {
-            options.context_cache.max_long_anchors_per_continuation = count;
-        }
-        auto cache = normalize_engine_options(options).context_cache;
-        resolve(cache, 4096);
-        failures += check_split(cache, count, 0, 0, "zero budget kept a host pool");
-        failures += check(cache.endpoint_anchors == (count > 0),
-                          "host budget changed the device anchor policy");
-    }
-
-    // With no explicit inventory, adding automatic checkpoints must not
-    // prevent the same budget from serving a request. Count complete
-    // state images per owner and leave at least half the budget for KV.
-    for (std::uint32_t n = 0; n <= 4; ++n) {
-        EngineOptions options;
-        options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
-        options.max_concurrency = 1;
-        const auto mib = 2 * (11 + n * 2) + 1;
-        options.context_cache.host_cache_budget_bytes = mib * kMiB;
-        auto cache = normalize_engine_options(options).context_cache;
-        resolve(cache, 32768);
-        failures += check_split(cache, n, 11 + 2 * n, mib - (11 + 2 * n),
-                                "optional checkpoints exceeded the funded inventory");
-        failures += check(cache.endpoint_anchors == (n > 0),
-                          "endpoint must have a funded anchor");
-    }
-
-    // A comfortable budget buys anchors. 64 MiB halves to a 32 MiB state cap; the mandatory
-    // 2 + 4 per owner plus 7 shared is 19 images = 19 MiB, leaving 13 images of headroom = 6 extra
-    // anchors per owner, so A = 4 + 6 = 10 and the pool holds (2 + 10) * 2 + 7 = 31 images. The
-    // usefulness ceiling at 32768 tokens is 512 pages / 4 pages per 256 tokens - 2 = 126, far
-    // above the budget's 10, so the budget binds.
-    {
-        ninfer::ContextCacheOptions cache = budgeted(64, 2, 7, 4);
-        resolve(cache, 32768);
-        failures += check_split(cache, 10, 31, 33, "comfortable budget did not buy anchors");
-    }
-
-    // The half-budget cap is respected exactly when no shared entry competes with the per-owner
-    // images: 64 MiB / 2 is exactly (2 + 14) * 2 images of 1 MiB.
-    {
-        ninfer::ContextCacheOptions cache = budgeted(64, 2, 0, 4);
-        resolve(cache, 32768);
-        failures += check_split(cache, 14, 32, 32,
-                                "budget-funded anchors did not fill the state cap exactly");
-    }
-
-    // A budget that exactly covers the mandatory inventory buys nothing extra and still starts.
-    {
-        ninfer::ContextCacheOptions cache = budgeted(38, 2, 7, 4);
-        resolve(cache, 32768);
-        failures += check_split(cache, 4, 19, 19,
-                                "boundary budget did not keep the configured anchor count");
-    }
-
-    // A budget below the mandatory inventory falls back to the configured count and rejects, so
-    // the caller reports the real shortfall instead of an inventory the budget never funded.
-    {
-        bool rejected                     = false;
-        ninfer::ContextCacheOptions cache = budgeted(37, 2, 7, 4);
-        try {
-            resolve(cache, 32768);
-        } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "an undersized budget did not reject the checkpoint inventory");
-    }
-
-    // An explicitly disabled anchor count stays disabled: the frontend anchors nothing, so extra
-    // anchors would only pin images nothing creates. The 11 images of endpoint, rewrite and shared
-    // inventory fit the 12 MiB half-budget and Host KV takes the rest.
-    {
-        ninfer::ContextCacheOptions cache = budgeted(64, 2, 7, 0);
-        resolve(cache, 32768);
-        failures += check_split(cache, 0, 11, 53, "an explicitly disabled anchor count was grown");
-    }
-
-    // The payoff ceiling binds before the budget: at 4096 tokens the logical space holds
-    // 64 / 4 - 2 = 14 useful anchors, so a 256 MiB budget stops there and the rest stays Host KV.
-    {
-        ninfer::ContextCacheOptions cache = budgeted(256, 2, 7, 4);
-        resolve(cache, 4096);
-        failures +=
-            check_split(cache, 14, 39, 217, "the anchor payoff ceiling did not bound the budget");
-    }
-
-    // The ceiling never lowers a count the caller configured, even one above it.
-    {
-        ninfer::ContextCacheOptions cache = budgeted(256, 2, 7, 20);
-        resolve(cache, 4096);
-        failures +=
-            check_split(cache, 20, 51, 205, "the anchor payoff ceiling lowered a configured count");
-    }
-
-    // The production nvidia deployment shape: 52,000 MiB budget with the real int8 page-group
-    // (2,162,688 B) and DFlash2 StateImage (195,897,344 B) unit costs, at --max-concurrency 2
-    // (4 private continuations, 7 shared prefixes) and 240,000-token capacity. Hand oracle: the
-    // half budget is 27,262,976,000 B; the mandatory inventory at 4 anchors is 31 images =
-    // 6,072,817,664 B, leaving 108 images of headroom = 27 extra anchors, so A = 31. The payoff
-    // ceiling is pages(240000) / pages(5760 buyback tokens) - 2 = 3750 / 90 - 2 = 39, so the
-    // budget binds. The pool holds (2 + 31) * 4 + 7 = 139 images = 27,229,730,816 B of state,
-    // and Host KV gets 52000 * 2^20 - that = 27,296,221,184 B.
-    {
-        ninfer::ContextCacheOptions cache;
-        cache.mode = ninfer::ContextCacheMode::Legacy;
-        cache.host_cache_budget_bytes           = static_cast<std::size_t>(52000ULL * kMiB);
-        cache.max_private_continuations         = 4;
-        cache.max_shared_prefixes               = 7;
-        cache.max_long_anchors_per_continuation = 4;
-        ninfer::models::qwen3_5::detail::resolve_host_cache_budget(
-            cache, *cache.max_private_continuations, *cache.max_shared_prefixes, 240000,
-            195897344ULL, 2162688ULL);
-        failures += check(
-            *cache.max_long_anchors_per_continuation == 31 && cache.host_state_slots == 139 &&
-                cache.host_kv_capacity_bytes == 27296221184ULL,
-            "production budget did not resolve to the hand-computed 31 anchors / 139 images / "
-            "27,296,221,184 B Host KV split");
-    }
-
     // Hybrid mode derives every tuning value from the rest of the configuration. With the default
     // Host tier (8 GiB) at concurrency 2 and a 2048-token chunk: one resident snapshot per lane
     // plus a staging slot and a spare one = 4, which may yield to the KV capacity, 8 taps, ladder max(4096, 2 * 2048) = 4096 and
-    // minimum gap max(1024, 2048) = 2048. The Legacy catalogs and Host pools are empty.
+    // Minimum gap max(1024, 2048) = 2048. The tree uses a shared Host pool.
     {
         EngineOptions options;
         options.max_concurrency                = 2;
@@ -385,21 +186,13 @@ int main() {
 
     {
         EngineOptions options;
-        options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
-        failures += check(normalize_engine_options(options).context_cache.progress_anchor_tokens == 16384U,
-                          "the catalog lost its default progress interval");
-        options.context_cache.mode = ninfer::ContextCacheMode::Hybrid;
         options.context_cache.value_aware_demote = true;
         failures += check(normalize_engine_options(options).context_cache.value_aware_demote,
                           "the tree lost the rebuild policy");
         options.context_cache.release_diverged_checkpoints = true;
         failures += check(normalize_engine_options(options).context_cache.release_diverged_checkpoints,
                           "the tree lost the release policy");
-        options.context_cache.thorough_admission_search = true;
-        const auto thorough = normalize_engine_options(options).context_cache;
-        failures += check(thorough.mode == ninfer::ContextCacheMode::Hybrid && thorough.thorough_admission_search,
-                          "a thorough search must keep the selected cache");
-        failures += check(!thorough.long_anchor_min_spacing_tokens,
+        failures += check(!normalize_engine_options(options).context_cache.long_anchor_min_spacing_tokens,
                           "the tree acquired an implicit message interval");
         options.context_cache.long_anchor_min_spacing_tokens = 0;
         failures += check(normalize_engine_options(options).context_cache
@@ -494,11 +287,6 @@ int main() {
                               out.hybrid.max_new_taps == 2 && !out.host_cache_budget_bytes,
                           "separate Host limits must not allocate a default pool");
         cache.host_limits = ninfer::ContextCacheOptions::HostLimits{3, 0};
-        cache.mode = ninfer::ContextCacheMode::Legacy;
-        const auto catalog = normalize_engine_options(options).context_cache;
-        failures += check(catalog.host_state_slots == 3 && !catalog.host_kv_capacity_bytes,
-                          "the catalog ignored explicit component limits");
-        cache.mode = ninfer::ContextCacheMode::Hybrid;
         cache.host_cache_budget_bytes = 0;
         bool rejected = false;
         try { (void)normalize_engine_options(options); }

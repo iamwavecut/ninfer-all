@@ -701,8 +701,7 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                            architecture == "Qwen4ExpForCausalLM" ||
                            architecture == "Qwen4ForCausalLM";
     if (cache.enabled && own_cache) {
-        // These families keep state images of their own (runtime/engine/context_image_store.h),
-        // not the checkpoint catalog's cells.
+        // These families keep their own state images.
         const std::string disk =
             cache.disk_kv_path.empty()
                 ? std::string("off")

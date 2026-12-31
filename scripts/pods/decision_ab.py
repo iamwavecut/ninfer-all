@@ -38,7 +38,6 @@ BASE = f"http://127.0.0.1:{PORT}"
 COMMON = ["--host", "127.0.0.1", "--port", str(PORT), "--device", "0", "--max-context", "16384",
           "--max-concurrency", "4", "--concurrent-prefill"]
 # Reproduce the field report even when its options also work in the default cache.
-CATALOG = ["--use-original-prefix-caching", "--auto-prefix-grid", "--derive-session-keys"]
 # The bench warms up with three triage cases before its timed cases.
 WARMUP_CASES = 3
 # Token counts of 1,000 and more are logged with thousands separators.
@@ -186,7 +185,7 @@ def main() -> int:
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--server", action="append", required=True, help="NAME=PATH")
     parser.add_argument("--config", action="append", required=True,
-                        help="NAME:SERVER[:FLAG,FLAG...]; 'catalog' expands to the catalog options")
+                        help="NAME:SERVER[:FLAG,FLAG...]" )
     parser.add_argument("--conc", default="1,4")
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--out", type=Path, default=Path("decision-ab"))
@@ -203,7 +202,7 @@ def main() -> int:
         name, server, *rest = item.split(":", 2)
         flags = []
         for flag in (rest[0].split(",") if rest and rest[0] else []):
-            flags += CATALOG if flag == "catalog" else flag.split(" ")
+            flags += flag.split(" ")
         configs.append({"name": name, "binary": Path(servers[server]), "flags": shared + flags})
     concs = [int(c) for c in args.conc.split(",")]
     args.out.mkdir(parents=True, exist_ok=True)

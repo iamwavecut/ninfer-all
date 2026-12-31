@@ -3,6 +3,7 @@
 // block publication, prefill taps and terminal snapshots; the index and physical bindings live in
 // hybrid_cache.{h,cpp}.
 
+#include "runtime/session_file.h"
 #include "core/device_wait.h"
 #include "core/host_copy.h"
 #include "models/qwen3_5/program/program_impl.h"
@@ -287,6 +288,7 @@ void ProgramImpl::save_hybrid_cache_for_shutdown() noexcept {
             bool saved = false;
             ~Ended() { control.end(saved); }
         } ended{control};
+        require_current_session_path(hybrid_file_);
         hybrid_shutdown_save_ = public_result(hybrid_->save(
             hybrid_file_, hybrid_fingerprint_,
             CancellationView([&control] { return control.abandoned(); })));
@@ -1163,8 +1165,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
         sequence.ledger.assign(prompt.token_ids.begin(), prompt.token_ids.end());
         sequence.prefix_identity.assign(prompt);
         sequence.prefix_digests.assign(prompt);
-        // The generated-output rebuild ledger continues from the root recipe exactly as Legacy
-        // materialization installs it; it does not depend on the reuse source.
+        // The root recipe determines rebuild work for every reuse source.
         sequence.rebuild_work       = quote.root_rebuild_work;
         sequence.rebuild_tail_begin = quote.root_rebuild_tail_begin;
         bind_sequence_kv(sequence);

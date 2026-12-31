@@ -500,12 +500,8 @@ tap to the last complete block. Explicit boundaries stay in place.
 Tap placement is a function of the prompt, so it is deterministic. Endpoint snapshots are exact
 (§7.7).
 
-Exact taps that the pass cannot take are the only prefill splits in Hybrid mode. The chat template's rewrite execution
-frontiers (after each assistant header, after `<think>`, after the reasoning close) split Legacy
-prefill for its rewrite checkpoints and execution provenance. Hybrid captures nothing there, so a
-Hybrid lane ignores them. Each split is a whole extra pass over the model. A short chat turn used
-to prefill as four passes (reuse point, opener, `<think>`, reasoning close). Now it takes one, with
-its exact taps inside the pass, or two with a tap the pass cannot take.
+An exact tap can split prefill if the pass cannot take it. The chat template's rewrite
+frontiers do not require extra passes.
 
 ### 7.2 In-pass exact taps
 
@@ -622,13 +618,6 @@ nothing the state has read).
   At Finish it copies the held state to the retiring lane and keeps the existing KV page
   up to the matching position. It does not shorten a shared page or publish the hidden
   text after that position. The reserve is limited to eight images, even with more lanes.
-- The checkpoint catalog keeps the same state in a Device StateImage of the lane's own, outside
-  the catalog's slots (`models::stop_hold_slots`, one for each concurrent request;
-  `ContextCacheOptions::stop_hold_images`, dropped at startup when the KV capacity does not fit
-  beside them). The terminal commit copies it back over the lane's image and cuts the ledger, the
-  prefix identity and the KV extents to its frontier, so Finish catalogs an ordinary endpoint
-  there. A checkpoint of the sequence past that frontier, or an image the sequence shares, keeps
-  the turn as it ended.
 
 `Disabled` requests (Serve warmup, `--no-prefix-reuse`) never insert nodes or snapshots.
 Their pages are freed at terminal.

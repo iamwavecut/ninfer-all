@@ -197,7 +197,7 @@ struct RuntimeStats {
     std::uint64_t historical_fork_hits                 = 0;
     double actual_context_transfer_seconds             = 0.0;
 
-    // Hybrid prefix cache (ContextCacheMode::Hybrid); zero in Legacy mode. Block and snapshot
+    // Prefix tree counters are zero on whole-image caches. Block and snapshot
     // gauges are absolute; the rest are cumulative event counters.
     std::uint32_t hybrid_cached_blocks           = 0; // Device-resident tree blocks
     std::uint32_t hybrid_evictable_blocks        = 0;

@@ -230,7 +230,7 @@ forks, Host replicas and the hybrid prefix cache carry it as they carry DFlash2'
 ([backend storage](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dflash.html#backend-storage-and-lifecycle)). Pending features and their catch-up
 are DFlash's. The head-write table is a persistent tensor beside the draft context, and the drafter's
 weights load on the head's device (rank 0 of pipeline stages or tensor parallelism). Session
-persistence (`--slot-save-path`) refuses DSpine as it refuses DFlash and DFlash2. The Legacy disk
+persistence (`--slot-save-path`) refuses DSpine as it refuses DFlash and DFlash2. The disk
 tier keys its directory by the drafter's artifact as well as the model's, so one drafter's ring
 never seeds another's.
 

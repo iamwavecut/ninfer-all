@@ -294,7 +294,7 @@ A slot identifies a conversation. In the prefix tree the slot refers to its chec
 without copying KV. There is one public slot per lane by default. With an explicit
 `--max-private-continuations` limit the tree can keep more slots than active lanes.
 A continued conversation can reuse its slot. A new one takes an empty slot or replaces
-an inactive session. In the checkpoint catalog each private cell has a slot.
+an inactive session.
 `GET /slots` reads only published state and does not wait on the GPU.
 
 ```json
@@ -332,9 +332,7 @@ prefix reuses, including from its checkpoints. A snapshot restores only on a ser
 model artifact, weight formats, KV dtype, speculative backend, draft tokens and draft head; DFlash
 servers do not support persistence.
 
-A catalog restore that finds the device's pages or state images held releases the least recently used
-retained sessions and prefixes until its own fits, as a new request would, also while other requests
-run; it is refused only when the running requests leave too little. Files are written to a temporary
+The server writes the bytes to a temporary
 name and renamed, and end with their length and a checksum, which restore verifies before it
 allocates anything. Up to eight threads copy, hash and read a deep session's bytes. A save returns
 once the operating system has the file in its page cache, before the drive does.
@@ -357,7 +355,7 @@ Save reads any device-only pages directly into the file image. Keep the same bui
 modification time, adapters and execution settings. Erase removes the slot association and
 its exclusive checkpoints. Other branches can still reuse shared pages.
 
-Use `--use-original-prefix-caching` to read catalog files. The formats are separate.
+Use release `2026-12-31.6` for old catalog files. The server refuses to restore or overwrite these files.
 Slot files require prefix reuse. The disk tier (`--disk-kv-path`) uses the prompt digest
 to identify evicted conversations.
 

@@ -149,7 +149,6 @@ ninfer::EngineOptions options_for(const char* artifact, const std::string& backe
         options.context_cache.host_cache_budget_bytes = 1ULL << 30;
         return options;
     }
-    options.context_cache.mode                                = ninfer::ContextCacheMode::Legacy;
     options.context_cache.device_state_slots                  = 2;
     options.context_cache.host_state_slots                    = 8;
     options.context_cache.host_kv_capacity_bytes              = 256ULL << 20;

@@ -915,7 +915,6 @@ std::string format_server_start_json(
              {"max_cache_markers_per_request", cache.max_cache_markers_per_request.value()},
              {"rolling_retention", cache.rolling_retention},
              {"release_diverged_checkpoints", cache.release_diverged_checkpoints},
-             {"thorough_admission_search", cache.thorough_admission_search},
              {"recency_eviction", cache.recency_eviction},
              {"value_aware_demote", cache.value_aware_demote},
              {"kv_lease_growth", cache.kv_lease_growth.value_or(false)},
@@ -923,8 +922,7 @@ std::string format_server_start_json(
              {"long_anchor_min_spacing_tokens", cache.long_anchor_min_spacing_tokens
                   ? Json(*cache.long_anchor_min_spacing_tokens) : Json(nullptr)},
              {"progress_anchor_tokens", cache.progress_anchor_tokens.value_or(0U)},
-             {"mode", cache.mode == ContextCacheMode::Hybrid ? "hybrid"
-                      : cache.mode == ContextCacheMode::Images ? "images" : "legacy"},
+             {"mode", cache.mode == ContextCacheMode::Hybrid ? "hybrid" : "images"},
              {"host_cache_budget_bytes",
               cache.host_budget() ? Json(*cache.host_budget()) : Json(nullptr)},
              {"host_cache_auto", options.context_cache.host_cache_auto},
@@ -1266,7 +1264,7 @@ std::string format_throughput_json(const std::string& server_instance_id, std::u
                            {"shared_active_references", current.shared_active_references}}},
         {"actual_transfer_seconds", monotonic_delta(previous.actual_context_transfer_seconds,
                                                     current.actual_context_transfer_seconds)}};
-    // Hybrid prefix cache (--use-alt-prefix-caching): absolute occupancy, per-interval events.
+    // Prefix tree occupancy and per-interval events.
     if (current.hybrid_snapshots != 0 || current.hybrid_tree_blocks != 0 ||
         current.hybrid_blocks_inserted != 0) {
         const auto delta = [&](std::uint64_t RuntimeStats::* field) {

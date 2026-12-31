@@ -1331,11 +1331,8 @@ int main() {
                           !defaults.context_cache.disk_kv_directstorage,
                       "the disk tier must be off by default");
     const auto growing = parse({"ninfer-serve", "model.ninfer", "--context-cache-policy", "rolling"});
-    const auto original_growing = parse({"ninfer-serve", "model.ninfer", "--use-original-prefix-caching",
-                                         "--context-cache-policy", "rolling"});
     failures += check(growing.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
-                          original_growing.context_cache.mode == ninfer::ContextCacheMode::Legacy &&
-                          original_growing.context_cache.rolling_retention,
+                          growing.context_cache.rolling_retention,
                       "rolling retention must keep the selected cache");
     failures += check(!defaults.context_cache.rolling_retention &&
                           parse({"ninfer-serve", "model.ninfer", "--context-cache-policy",
@@ -1391,7 +1388,7 @@ int main() {
     failures += check(rejected({"ninfer-serve", "model.ninfer", "--no-prefix-reuse",
                                 "--slot-save-path", "sessions"}),
                       "--slot-save-path was accepted with prefix reuse disabled");
-    const auto files = parse({"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching",
+    const auto files = parse({"ninfer-serve", "model.ninfer",
                               "--slot-save-path", "sessions", "--prefix-cache-file", "file.cache"});
     failures += check(files.context_cache.hybrid.session_files &&
                           slots.context_cache.mode == ninfer::ContextCacheMode::Hybrid,
@@ -1407,16 +1404,6 @@ int main() {
                           std::string::npos,
                       "serve help omits --slot-save-path");
 
-    for (const auto& mode : {"", "--use-alt-prefix-caching", "--use-original-prefix-caching"}) {
-        std::vector<std::string> args{"ninfer-serve", "model.ninfer", "--auto-prefix-grid"};
-        if (*mode) { args.emplace_back(mode); }
-        const auto grid = parse(std::move(args));
-        const auto expected = std::string_view(mode) == "--use-original-prefix-caching"
-                                  ? ninfer::ContextCacheMode::Legacy
-                                  : ninfer::ContextCacheMode::Hybrid;
-        failures += check(grid.auto_prefix_grid && grid.context_cache.mode == expected,
-                          "the grid must keep the selected cache");
-    }
     failures += check(!parse({"ninfer-serve", "model.ninfer"}).auto_prefix_grid,
                       "automatic prefix grid was on without --auto-prefix-grid");
     failures +=
@@ -1433,7 +1420,7 @@ int main() {
                           ninfer::ContextCacheMode::Hybrid,
                       "the default prefix cache must be the hybrid prefix cache");
     const ServeOptions hybrid =
-        parse({"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching", "--host-cache-mib",
+        parse({"ninfer-serve", "model.ninfer", "--host-cache-mib",
                "4096", "--device-snapshot-slots", "3", "--cache-taps-per-request", "5",
                "--cache-tap-ladder", "8192", "--cache-tap-min-gap", "512"});
     failures += check(hybrid.context_cache.enabled &&
@@ -1447,7 +1434,7 @@ int main() {
     // The mode alone is a complete configuration: the KV pool defaults to free VRAM (the Device
     // block cache) and every hybrid tuning value is left for the Engine to derive.
     const ServeOptions hybrid_minimal =
-        parse({"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching"});
+        parse({"ninfer-serve", "model.ninfer"});
     failures += check(hybrid_minimal.kv_capacity.mode == ninfer::KvCapacityMode::Automatic &&
                           hybrid_minimal.kv_capacity.automatic_headroom_bytes ==
                               ninfer::kDefaultKvCapacityHeadroomBytes &&
@@ -1460,39 +1447,16 @@ int main() {
     // The option that named the hybrid cache reaches the server, which refuses it for a family
     // without that cache; the default names none.
     failures += check(parse({"ninfer-serve", "model.ninfer"}).hybrid_cache_flag.empty() &&
-                          hybrid.hybrid_cache_flag == "--use-alt-prefix-caching" &&
                           parse({"ninfer-serve", "model.ninfer", "--cache-tap-ladder", "8192"})
                                   .hybrid_cache_flag == "--cache-tap-ladder",
                       "the option naming the hybrid prefix cache was not recorded");
     const ServeOptions hybrid_explicit_kv =
-        parse({"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching", "--max-context", "8192",
+        parse({"ninfer-serve", "model.ninfer", "--max-context", "8192",
                "--kv-capacity", "16384", "--host-cache-mib", "0"});
     failures += check(hybrid_explicit_kv.kv_capacity.mode == ninfer::KvCapacityMode::Explicit &&
                           hybrid_explicit_kv.kv_capacity.explicit_tokens == 16384 &&
                           hybrid_explicit_kv.context_cache.host_cache_budget_bytes == 0U,
                       "hybrid mode must keep an explicit KV capacity and a zero Host budget");
-    const ServeOptions catalog =
-        parse({"ninfer-serve", "model.ninfer", "--use-original-prefix-caching"});
-    failures += check(catalog.context_cache.mode == ninfer::ContextCacheMode::Legacy &&
-                          catalog.kv_capacity.mode == ninfer::KvCapacityMode::Explicit &&
-                          catalog.kv_capacity.explicit_tokens == catalog.max_context,
-                      "the checkpoint catalog must keep the explicit max-context KV capacity");
-    // Past eight requests one window holds too few pages for each request to have one.
-    for (const char* requests : {"8", "9", "64"}) {
-        const ServeOptions wide = parse({"ninfer-serve", "model.ninfer", "--use-original-prefix-caching",
-                                         "--max-concurrency", requests});
-        const bool automatic   = std::string_view(requests) != "8";
-        const std::string message =
-            std::string("the checkpoint catalog at ") + requests +
-            (automatic ? " requests must size its KV pool to free memory"
-                       : " requests must keep the explicit max-context KV capacity");
-        const ninfer::KvCapacityPolicy& kv = wide.kv_capacity;
-        const bool held = automatic ? kv.mode == ninfer::KvCapacityMode::Automatic
-                                    : kv.mode == ninfer::KvCapacityMode::Explicit &&
-                                          kv.explicit_tokens == wide.max_context;
-        failures += check(wide.context_cache.mode == ninfer::ContextCacheMode::Legacy && held,
-                          message.c_str());
-    }
     const ServeOptions wide_explicit =
         parse({"ninfer-serve", "model.ninfer", "--no-prefix-reuse", "--max-concurrency", "64",
                "--kv-capacity", "131072"});
@@ -1503,8 +1467,8 @@ int main() {
     failures += check(limited.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
                           limited.context_cache.max_long_anchors_per_continuation == 2,
                       "private history limits must keep the selected cache");
-    for (const auto* mode : {"--use-alt-prefix-caching", "--auto-prefix-grid"}) {
-        const auto split = parse({"ninfer-serve", "model.ninfer", mode,
+    {
+        const auto split = parse({"ninfer-serve", "model.ninfer", "--auto-prefix-grid",
                                   "--host-state-slots", "0", "--host-kv-mib", "5"});
         failures += check(split.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
                               split.context_cache.host_limits &&
@@ -1518,7 +1482,7 @@ int main() {
                           device_only.context_cache.device_state_slots == 2 &&
                           device_only.kv_capacity.mode == ninfer::KvCapacityMode::Automatic,
                       "the device limit must keep the selected cache");
-    const auto idle = parse({"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching",
+    const auto idle = parse({"ninfer-serve", "model.ninfer",
                              "--device-state-slots", "0", "--host-state-slots", "2"});
     failures += check(idle.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
                           idle.context_cache.device_state_slots == 0,
@@ -1529,10 +1493,9 @@ int main() {
                      "--device-snapshot-slots", "1"});
     } catch (const std::invalid_argument&) { duplicate_capacity = true; }
     failures += check(duplicate_capacity, "two device capacity controls must conflict");
-    for (bool select_tree : {false, true}) {
+    {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer",
             "--max-private-continuations", "4", "--max-shared-prefixes", "0"};
-        if (select_tree) { arguments.emplace_back("--use-alt-prefix-caching"); }
         const auto cache = parse(std::move(arguments)).context_cache;
         failures += check(cache.mode == ninfer::ContextCacheMode::Hybrid &&
                               cache.max_private_continuations == 4 && cache.max_shared_prefixes == 0,
@@ -1542,8 +1505,7 @@ int main() {
     // startup read. A path with backslashes and a drive, as a Windows shell passes a quoted
     // argument, names the same file.
     const auto cache_file = [&](std::vector<std::string> extra) {
-        std::vector<std::string> arguments{"ninfer-serve", "model.ninfer",
-                                           "--use-alt-prefix-caching"};
+        std::vector<std::string> arguments{"ninfer-serve", "model.ninfer"};
         arguments.insert(arguments.end(), extra.begin(), extra.end());
         return parse(std::move(arguments)).context_cache.hybrid.persistent_file;
     };
@@ -1586,54 +1548,18 @@ int main() {
         arguments.insert(arguments.end(), hybrid_flag.begin(), hybrid_flag.end());
         failures += check(parse(arguments).context_cache.mode == ninfer::ContextCacheMode::Hybrid,
                           "a hybrid prefix-cache flag did not keep the default hybrid cache");
-        // The cache file alone also serves the families with an Engine core of their own, whose
-        // caches the catalog's options configure: it parses beside them, the flags recorded for
-        // the server's refusal in the other families.
-        const bool file_alone = hybrid_flag.size() == 2 && hybrid_flag[0] == "--prefix-cache-file";
-        for (const std::vector<std::string>& catalog_selector :
-             std::vector<std::vector<std::string>>{{"--use-original-prefix-caching"}}) {
-            std::vector<std::string> mixed = arguments;
-            mixed.insert(mixed.end(), catalog_selector.begin(), catalog_selector.end());
-            if (file_alone) {
-                const ServeOptions options = parse(std::move(mixed));
-                failures += check(
-                    options.context_cache.mode == ninfer::ContextCacheMode::Legacy &&
-                        options.hybrid_cache_flag == "--prefix-cache-file" &&
-                        options.catalog_cache_flag == catalog_selector[0] &&
-                        options.context_cache.hybrid.persistent_file ==
-                            (std::filesystem::current_path() / "file.cache").lexically_normal(),
-                    "--prefix-cache-file beside a catalog option was not kept for the server");
-                continue;
-            }
-            bool rejected = false;
-            try {
-                (void)parse(std::move(mixed));
-            } catch (const std::invalid_argument&) { rejected = true; }
-            failures += check(
-                rejected, "a hybrid prefix-cache flag was accepted with the checkpoint catalog");
-        }
     }
     bool hybrid_without_reuse_rejected = false;
     try {
         (void)parse(
-            {"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching", "--no-prefix-reuse"});
+            {"ninfer-serve", "model.ninfer", "--cache-tap-ladder", "4096", "--no-prefix-reuse"});
     } catch (const std::invalid_argument&) { hybrid_without_reuse_rejected = true; }
     failures += check(hybrid_without_reuse_rejected,
                       "hybrid prefix cache was accepted together with --no-prefix-reuse");
-    failures += check(parse({"ninfer-serve", "model.ninfer", "--use-original-prefix-caching",
-                             "--host-kv-mib", "64"})
-                              .context_cache.mode == ninfer::ContextCacheMode::Legacy,
-                      "--use-original-prefix-caching did not keep the checkpoint catalog");
-    bool both_caches_rejected = false;
-    try {
-        (void)parse({"ninfer-serve", "model.ninfer", "--use-original-prefix-caching",
-                     "--use-alt-prefix-caching"});
-    } catch (const std::invalid_argument&) { both_caches_rejected = true; }
-    failures += check(both_caches_rejected, "both prefix caching systems were accepted together");
     failures += check(
-        parse({"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching", "--devices", "0,1"})
+        parse({"ninfer-serve", "model.ninfer", "--devices", "0,1"})
                 .context_cache.mode == ninfer::ContextCacheMode::Hybrid,
-        "--use-alt-prefix-caching did not keep the hybrid cache over two devices");
+        "the tree was not selected over two devices");
     for (bool tensor : {false, true}) {
         std::vector<std::string> args{"ninfer-serve", "model.ninfer", "--devices", "0,1"};
         if (tensor) { args.push_back("--tensor-parallel"); }
@@ -2091,15 +2017,12 @@ int main() {
                                         "--temperature",
                                         "--thinking-answer-reserve",
                                         "--thinking-budget-message",
-                                        "--thorough-admission-search",
                                         "--top-k",
                                         "--top-p",
                                         "--unconstrained-response-format",
                                         "--usage-chunk-choice",
                                         "--decision-max-cot-share",
                                         "--decision-cot-window",
-                                        "--use-alt-prefix-caching",
-                                        "--use-original-prefix-caching",
                                         "--value-aware-demote",
                                         "--vision",
                                         "--vision-cpu",
@@ -2191,7 +2114,7 @@ int main() {
                       "serve help omits the artifact-derived model id default");
 
     const ServeOptions inherited =
-        parse({"ninfer-serve", "model.ninfer", "--use-original-prefix-caching", "--max-context",
+        parse({"ninfer-serve", "model.ninfer", "--no-prefix-reuse", "--max-context",
                "16384"});
     failures += check(inherited.kv_capacity.mode == ninfer::KvCapacityMode::Explicit &&
                           inherited.kv_capacity.explicit_tokens == 16384,
@@ -2407,28 +2330,11 @@ int main() {
                                   .recover_invariant_failures &&
                               !parse({"ninfer-serve", "model.ninfer"}).recover_invariant_failures,
                           "--recover-invariant-failures was not an off-by-default switch");
-        const auto thorough = parse({"ninfer-serve", "model.ninfer", "--thorough-admission-search"});
-        failures += check(thorough.context_cache.thorough_admission_search &&
-                              thorough.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
-                              parse({"ninfer-serve", "model.ninfer", "--use-original-prefix-caching",
-                                     "--thorough-admission-search"}).context_cache.mode ==
-                                  ninfer::ContextCacheMode::Legacy &&
-                              !parse({"ninfer-serve", "model.ninfer"})
-                                   .context_cache.thorough_admission_search,
-                          "--thorough-admission-search was not an off-by-default switch");
         failures +=
             check(parse({"ninfer-serve", "model.ninfer", "--recency-eviction"})
                           .context_cache.recency_eviction &&
                       !parse({"ninfer-serve", "model.ninfer"}).context_cache.recency_eviction,
                   "--recency-eviction was not an off-by-default switch");
-        for (const auto* selector : {"--use-alt-prefix-caching", "--use-original-prefix-caching"}) {
-            const auto selected = parse({"ninfer-serve", "model.ninfer", selector, "--recency-eviction"});
-            const auto mode = std::string_view(selector) == "--use-alt-prefix-caching"
-                                  ? ninfer::ContextCacheMode::Hybrid
-                                  : ninfer::ContextCacheMode::Legacy;
-            failures += check(selected.context_cache.mode == mode && selected.context_cache.recency_eviction,
-                              "recency eviction changed the selected cache");
-        }
         failures += check(parse({"ninfer-serve", "model.ninfer", "--recency-eviction"})
                               .context_cache.mode == ninfer::ContextCacheMode::Hybrid,
                           "recency eviction changed the default cache");
@@ -2496,15 +2402,8 @@ int main() {
         }
         {
             const auto derived = parse({"ninfer-serve", "model.ninfer", "--derive-session-keys"});
-            const auto named = parse({"ninfer-serve", "model.ninfer", "--derive-session-keys",
-                                      "--use-alt-prefix-caching"});
-            const auto original = parse({"ninfer-serve", "model.ninfer", "--derive-session-keys",
-                                         "--use-original-prefix-caching"});
-            failures += check(derived.derive_session_keys && named.derive_session_keys &&
-                                  original.derive_session_keys &&
+        failures += check(derived.derive_session_keys &&
                                   derived.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
-                                  named.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
-                                  original.context_cache.mode == ninfer::ContextCacheMode::Legacy &&
                                   !parse({"ninfer-serve", "model.ninfer"}).derive_session_keys,
                               "session key derivation changed cache selection or defaults");
             bool rejected = false;
@@ -2581,7 +2480,7 @@ int main() {
         failures +=
             check(parse({"ninfer-serve", "model.ninfer", "--value-aware-demote"})
                           .context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
-                      parse({"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching",
+                      parse({"ninfer-serve", "model.ninfer",
                              "--value-aware-demote"}).context_cache.value_aware_demote &&
                       !parse({"ninfer-serve", "model.ninfer"}).context_cache.value_aware_demote,
                   "--value-aware-demote was not an off-by-default switch");
@@ -2609,17 +2508,15 @@ int main() {
                           "--no-endpoint-anchors did not turn the default endpoint anchors off");
         failures += check(parse({"ninfer-serve", "model.ninfer", "--no-endpoint-anchors"})
                                   .context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
-                              !parse({"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching",
+                              !parse({"ninfer-serve", "model.ninfer",
                                       "--no-endpoint-anchors"}).context_cache.endpoint_anchors,
                           "disabling endpoint anchors must preserve the cache");
         failures += check(
             !parse({"ninfer-serve", "model.ninfer"}).context_cache.progress_anchor_tokens &&
                 parse({"ninfer-serve", "model.ninfer", "--progress-anchor-tokens", "4096"})
                         .context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
-                parse({"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching",
+                parse({"ninfer-serve", "model.ninfer",
                        "--progress-anchor-tokens", "4096"}).context_cache.progress_anchor_tokens == 4096 &&
-                parse({"ninfer-serve", "model.ninfer", "--use-original-prefix-caching",
-                       "--progress-anchor-tokens", "4096"}).context_cache.mode == ninfer::ContextCacheMode::Legacy &&
                 parse({"ninfer-serve", "model.ninfer", "--progress-anchor-tokens", "0"})
                         .context_cache.progress_anchor_tokens == 0 &&
                 parse({"ninfer-serve", "model.ninfer", "--progress-anchor-tokens", "256"})

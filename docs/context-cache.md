@@ -6,18 +6,19 @@ Select a cache tier and control prefix reuse.
 
 ## Choose the cache
 
-The Qwen3.5 server normally uses the [hybrid cache](https://iamwavecut.github.io/ninfer-all/docs/maintainer/hybrid-prefix-cache-spec.html).
+Qwen3.5 and its variants use the [hybrid cache](https://iamwavecut.github.io/ninfer-all/docs/maintainer/hybrid-prefix-cache-spec.html).
 It can reuse matching prompt blocks and recurrent snapshots. Use `--host-cache-mib` to set the host budget.
 A value of zero keeps that cache on the GPU.
 
-Select `--use-original-prefix-caching` for the [checkpoint catalog](https://iamwavecut.github.io/ninfer-all/docs/maintainer/resource-scheduling-and-context-cache.html).
 The host limits (`--host-state-slots`, `--host-kv-mib`) and history limits
 (`--max-private-continuations`, `--max-shared-prefixes`) keep the selected cache.
 The hybrid cache is the default for pipeline stages and tensor parallelism too. It shares the
 immutable part of a direct graft and keeps the last partial page private. Use `--prefix-cache-file`
 to save the host tier at shutdown. Use `--slot-save-path DIR` to save a single branch.
-Each cache reads its own file format. Select the catalog to open earlier catalog files,
-including those saved with a zero host budget.
+Use [release 2026-12-31.6](https://github.com/iamwavecut/ninfer-all/releases/tag/2026-12-31.6)
+with the original model and GPU layout to open old checkpoint catalog files. Choose a new
+slot filename for the tree. The server refuses to restore or replace an old slot file.
+Send the full prompt again to populate the tree.
 With several devices, `--kv-capacity auto` can use more VRAM than a single context window.
 Set `--kv-capacity` to a token count to limit the pool.
 For other model families, see [whole-sequence reuse](#context-cache-of-the-other-families).
@@ -33,16 +34,9 @@ when the host budget is zero. The checkpoint must fit in the selected tier. Miss
 direct graft requests use in-memory reuse. Keep the same artifact path, modification
 time, adapters, resolved rotation scaling, tensor layout and build when restarting. The hybrid files have a separate namespace.
 
-Use `--use-original-prefix-caching` to read disk files from the checkpoint catalog.
-Use the same model, adapters, build and GPU layout that wrote the files. If the tensor split
-changes or you do not know the original layout, use a fresh directory. The old disk keys
-omit the per-device recurrent layout. Two splits can use the same number of bytes and
-place different channels at the same offset.
+The tree uses a separate directory within `DIR`. Old disk records omit the per-device layout.
+The server leaves them in place and repeats prefill on a miss.
 
-When disk writes are enabled, the catalog tries to save each private continuation before
-release and each resident continuation at shutdown. The write covers the KV prefix chain
-and endpoint state, plus the tail page and state of the rewrite point and the three earliest
-long anchors. A time limit can stop the write before all pages reach disk.
 The prefix digest at the last token of each page and the execution profile identify
 that page across restarts. Identical prefixes share pages. Each artifact and its
 [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.html) drafter have
@@ -55,18 +49,10 @@ under `DIR` neither count toward it nor are deleted: remove those you no longer 
 a miss. Gemma 4, Flint, Mistral 5 Nano, Muse Glimmer, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and
 Qwen3.8-Flash-Next keep a disk tier of their own ([below](#context-cache-of-the-other-families)).
 
-With `--disk-kv-restore`, a request also looks for the longest frontier `E` on disk whose StateImage
-and KV chain match its own prompt. The plan prices it as a restore of that prefix from host memory
-and compares it with the prefixes still in memory, so a short one there does not hide a much longer
-one on disk. A request admitted on `E` has `[0, E)` copied into its sequence before prefill starts
-at `E`; under MTP the StateImage's hidden state
-extends the draft KV to `E`. A restore is abandoned after 8 seconds, and any miss or failure falls
-back to recomputing the prompt, so a result never depends on the disk contents. Restores read with
-eight threads and run on the engine thread, so other lanes pause during one; media prompts are never
-restored. Without the flag the tier only writes, and with `--no-disk-kv-write` it only restores: its
-files stay as they are. Writes of an evicted owner during admission proceed a batch at a time between
-decode rounds; an owner released elsewhere is written within 20 seconds, and shutdown writes for at
-most 60.
+Enable `--disk-kv-restore` to search the disk tier on a miss. An incomplete chain or a
+failed read requires prefill. With `--no-disk-kv-write`, the server leaves disk entries
+unchanged. A restore can hold the engine thread for up to eight seconds.
+
 
 On Windows, a build configured with `-DNINFER_DIRECTSTORAGE=ON` fetches the DirectStorage 1.3
 runtime and offers `--disk-kv-directstorage`: a restore then reads its pages into host memory
@@ -288,15 +274,13 @@ block, even if they end inside it, the shared endpoint stays eligible for reuse.
 That match can guide a new checkpoint. For an edit in the last 64 tokens the planner prefers
 a complete block if it still saves enough work. A retry that matches up to the last token
 keeps its exact position. Only a complete saved state permits a restore.
-The optional checkpoint catalog saves message boundaries, observed splits and
-[endpoint anchors](https://iamwavecut.github.io/ninfer-all/docs/server-options.html#--no-endpoint-anchors).
 
 A restore increases the weight of the state that served it. The weight halves every half window
 of cache activity. The hybrid index counts one unit per new KV block. It counts a checkpoint
 by its size in slabs when KV and states share a host budget. With separate state slots or
 no host cache, each checkpoint counts as one unit. When a lane takes back its only copy of
 an anonymous checkpoint, the nearest retained anonymous prefix can inherit its demand.
-The catalog counts requests in its demand window. The image store counts image demand relative to the host budget.
+The image store counts image demand relative to the host budget.
 Idle time alone does not age an entry. When a different workload uses the cache, older hits
 lose weight. Active requests keep their pages. A checkpoint that no longer fits can be skipped.
 

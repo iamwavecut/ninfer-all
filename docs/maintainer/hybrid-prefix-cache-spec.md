@@ -1,12 +1,9 @@
 # Hybrid prefix cache
 
 The hybrid prefix cache (HPC) is the default for Qwen3.5-core generation in the Engine and `ninfer-serve`
-(`ContextCacheOptions::mode = ContextCacheMode::Hybrid`; `--use-alt-prefix-caching` names it). It
+(`ContextCacheOptions::mode = ContextCacheMode::Hybrid`). It
 reuses prompt prefixes through content-addressed 64-token KV blocks and sparse recurrent-state
-snapshots, kept on the Device and in one pinned Host tier. The checkpoint catalog
-([Resource scheduling and context cache](https://iamwavecut.github.io/ninfer-all/docs/maintainer/resource-scheduling-and-context-cache.html),
-`ContextCacheMode::Legacy`) remains available for earlier slot files and disk caches.
-`--use-original-prefix-caching` selects it in the server. Ian Ranson designed and built the
+snapshots on the Device and in one pinned Host tier. Ian Ranson designed and built the
 mode in [Wallawalla47/ninfer-custom](https://github.com/Wallawalla47/ninfer-custom).
 
 | Reference | Use this page to |
@@ -31,8 +28,7 @@ author's on an RTX 5090.
 
 Coexistence rules:
 
-- The mode is fixed at Engine construction. `ninfer-serve` selects Hybrid unless
-  `--use-original-prefix-caching` is given. Explicit device, host and owner limits keep the tree.
+- The model selects the store at Engine construction. Resource limits do not change it.
   With a private limit the index counts each live request and each private leaf outside the
   active paths. A leaf owns its chain up to the nearest shared ancestor. Releasing it removes
   only the private checkpoints that no other branch or reader needs. A retained intermediate
@@ -45,8 +41,8 @@ Coexistence rules:
   attaches missing Host slabs. With either capacity zero it restores missing KV pages to the device.
   With only host states, it can keep older images in host memory and their tails on the device.
   With no host states, all restored images must fit on the device.
-  It restores hit counts and branch and periodic markers for new checkpoints. The catalog rejects Hybrid-only options. `--host-cache-mib` applies to both modes (in Hybrid mode
-  it sizes the Host slab pool). Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2,
+  It restores hit counts and branch and periodic markers for new checkpoints. `--host-cache-mib`
+  sets the host slab budget. Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2,
   Mistral 5 Nano, Muse Glimmer and Qwen3.8-Flash-Next run context caches of their own, and their Engine reports Images mode.
 - A direct graft reserves a state image and a prefix slot outside the snapshot budget.
   Its payload digest contributes to the adapter key. On a miss, the request forks the pinned
@@ -55,25 +51,11 @@ Coexistence rules:
 - Hybrid mode reuses the active-execution machinery unchanged: `LogicalKVPageStore`,
   `KVAddressSpaceStore`, execution rows, the active `StateStore` images, prefill/decode/speculative
   paths. It replaces only admission-source selection, retention, capture and pressure. Tree nodes
-  hold non-writer references to logical pages; active address spaces map those pages exactly as a
-  Legacy shared-prefix fork does.
-- Nothing in §14.1 is deleted while Legacy remains a supported mode.
+  hold read references to logical pages. Only the private tail can change.
 
 ---
 
 ## 0. Summary
-
-| | Legacy mode | Hybrid mode |
-|---|---|---|
-| Unit of reuse | owner/checkpoint (private continuation, shared prefix, 5 checkpoint kinds) | content-addressed 64-token KV block + sparse state snapshot |
-| Identity | per-owner token ledgers, session index, shortlist keys, markers | exact token path in one radix tree (hash only for lookup) |
-| KV sharing across sessions | only through an optional shared-prefix publication that must beat a private baseline | unconditional: identical blocks are one physical page |
-| State checkpoint capture | prefill chunk split at the frontier + copy | a copy of the committed state at a chunk boundary; only exact taps (client breakpoints, generation opener, structural boundaries) split a chunk (§7.1) |
-| Admission | bounded heuristic search over complete targets; up to 250 ms planning allowance per admission boundary | O(prompt blocks) lookup + arithmetic capacity check, no search |
-| Pressure | monotone degradation graph, joint post-state projection, ordered stage peaks, one global transaction | independent eviction per tier: device LRU and host GDSF (GreedyDual-Size-Frequency) |
-| Host tier | variable-extent arena with allocator geometry and a separate StateImage slot count | one pinned slab pool shared by default, with separate limits on request |
-| Device ↔ host | demote on pressure (copy before release) | asynchronous write-through by default. With separate host limits a device eviction can wait for a state transfer |
-| Code | ≈25 k lines in `runtime/engine/context_cache`, `program/{planning,transactions,storage}`, host arena, resource contracts | ≈6.1 k lines in `runtime/prefix_cache`, `program/prefix` and the Engine's `HybridResourceManager`, plus ≈1.8 k lines of integration |
 
 What the design changes for users:
 
@@ -85,49 +67,9 @@ What the design changes for users:
   Only exact taps split a prefill chunk, and the template's rewrite frontiers no longer do.
 - **Throughput unchanged.** Kernels, page layout, block tables and CUDA Graph keys are unchanged.
   A flexible tap costs one Device copy of the state image (about 0.25 ms) at a chunk boundary.
-  Cold prefill and decode match Legacy at the same pool size (on an RTX 5090: 10.2k against 10.1k
-  tok/s prefill, 84.6 against 84.9 tok/s decode).
 - **Better memory efficiency.** Shared prefixes are stored once. KV that no snapshot can reach
   ("dead KV") is reclaimed first. The host pool has no fragmentation and no split between KV and
   state.
-
----
-
-## 1. Why a second design
-
-Evidence is taken from the Legacy sources and documents.
-
-1. **Ownership instead of content.** Reuse depends on which *owner* holds a checkpoint: private
-   continuation, shared prefix, SessionIndex binding, or one of five checkpoint kinds
-   (`SessionEndpoint`, `TurnClosure`, `ResponseReplay`, `LongAnchor`, `SharedStablePrefix`). It is
-   also bounded by catalog slots (`max_private_continuations`, `max_shared_prefixes`,
-   `max_long_anchors_per_continuation`). Two sessions with the same 30 k-token system+tools prefix
-   share KV only if a shared prefix was published. Publication must be *strictly better than the
-   private-only baseline* (resource-scheduling §7.2, §8.3).
-2. **Planning cost on the critical path.** Materialization runs a bounded heuristic search over
-   complete pressure targets. The Program projects joint post-states, stage peaks and Host
-   allocator geometry for each target (§7.3–§8.7). Every admission boundary has a 250 ms
-   planning allowance. That time sits directly in TTFT for the head request and
-   stalls the worker for everyone else.
-3. **Split chunks.** A checkpoint at an arbitrary frontier splits a prefill chunk (`text.cpp`
-   `prefill_split_frontier_`), producing a short, inefficient chunk. `rewrite_execution_frontiers`
-   adds more splits so replay matches the original decomposition.
-4. **Host fragmentation and partitioning.** Host KV is a variable-extent arena whose feasibility
-   depends on extent geometry, not free bytes (paged-kv §5.3). Host StateImages are a separate
-   slot count. `--host-cache-mib` resolves a *static* split between them at startup.
-5. **Fragility.** Correctness depends on invariants spread across the ResourceManager and Program
-   boundary: capability generations, resource revisions, owner edges, claims, seal windows,
-   borrowed-read ownership, and absolute ResourceResult adoption. Recent fix history
-   (planning races, shared catalog saturation, lease reclaim) shows the maintenance cost.
-6. **Size.** About 25 k lines: `context_cache/` 7.0 k, `planning/` pressure/recovery/request 6.6 k,
-   `transactions/` 4.5 k, `storage/` 5.2 k, Host arena + prefix identity + resource contracts
-   1.8 k.
-
-The fundamental constraint does not change. Qwen3.5 is hybrid: 48/64 (27B) or 30/40 (35B-A3B)
-layers are Gated DeltaNet with a recurrent state that cannot be rolled back. A prefix is therefore
-reusable only at a position where the complete recurrent state exists. HPC keeps that rule and
-builds everything else around making such states **cheap to create, cheap to store, and exactly
-addressable**.
 
 ---
 
@@ -248,11 +190,9 @@ Ownership against AGENTS.md boundaries:
   of the committed StateImage.
 - **Program** owns the whole cache: exact identity, physical residency, refs, eviction, taps.
   There is no cross-layer logical/physical split, because the cache's policy decisions are
-  local physical facts. In Hybrid mode `ResourceManager`, `MaterializationPlanner`,
-  `SharedCapturePlanner`, portfolio value and the target/pressure machinery are not constructed
-  or called; they remain the Legacy-mode implementation.
+  local physical facts.
 - **Runtime** keeps the scheduler and the common request contracts. `HybridResourceManager`
-  presents the ResourceManager surface to the Engine core (§8.2), and `runtime/prefix_cache/`
+  connects it to the Engine core (§8.2). The `runtime/prefix_cache/` directory
   holds the model-agnostic index, tap planner and cost model.
 - **Frontend** supplies tokens, media digests, boundary hints, block hashes and optional
   session retention hints. Session keys affect retention only (§8.3).

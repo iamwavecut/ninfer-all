@@ -161,8 +161,8 @@ network serialization run outside the GPU executor and do not delay formation of
 
 `--max-context` is each sequence's logical ceiling. `--kv-capacity` fixes the shared Main Text KV
 pool used by active requests and retained prefixes. `auto` accounts for the complete enabled runtime
-and leaves 1 GiB of sizing headroom. Without the option, the hybrid prefix cache and any server
-with more than eight requests at once take `auto`; the checkpoint catalog with up to eight follows
+and leaves 1 GiB of sizing headroom. The server uses `auto` with prefix reuse or more than
+eight requests. With reuse off and at most eight requests the default follows
 `--max-context`. An explicit capacity leaves 64 MiB of each device free: CUDA loads a kernel on its first launch, and a
 request can reach kernels that startup did not launch, such as the last chunk of a long prompt. The
 CUDA Graph driver-state allowance reserved against that budget is computed from the enabled

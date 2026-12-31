@@ -6,14 +6,14 @@ The [resource manager](https://iamwavecut.github.io/ninfer-all/docs/maintainer/r
 
 ## Capacity at startup
 
-The Qwen3.5 growing pools use P = 64 tokens per page. The following limits apply to the checkpoint catalog.
+The Qwen3.5 growing pools use P = 64 tokens per page.
 The [hybrid cache](https://iamwavecut.github.io/ninfer-all/docs/maintainer/hybrid-prefix-cache-spec.html) can use extra memory for reusable blocks beyond the active sequences. For maximum context S and concurrency C,
 each sequence needs up to L logical pages. The main pool has M physical groups.
 
 ```text
 L = ceil(S / P)
 M_min = max(L, C)
-M_max = C * L
+M_max = max(C * L, floor(INT32_MAX / P)) with reuse, C * L otherwise
 M = ceil(kv_capacity / P)       for an explicit token capacity
 ```
 

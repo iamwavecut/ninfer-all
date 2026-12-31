@@ -95,7 +95,7 @@ bool agrees(const ninfer::GenerationResult& alone, const ninfer::GenerationResul
     return shared >= 6 && margin <= 0.25F;
 }
 
-int run_with(const char* artifact, ninfer::ContextCacheMode mode) {
+int run_with(const char* artifact) {
     ninfer::EngineOptions options;
     options.artifact_path            = artifact;
     // Free KV beyond the two requests funds the window an item submitted ahead takes; the legacy
@@ -109,7 +109,6 @@ int run_with(const char* artifact, ninfer::ContextCacheMode mode) {
     options.max_concurrency          = 2;
     options.max_pending_requests     = 2;
     options.concurrent_prefill       = true;
-    options.context_cache.mode       = mode;
     ninfer::Engine engine(std::move(options));
 
     const std::vector<std::vector<std::uint8_t>> images = {test_image(true, 230, 30, 30),
@@ -126,7 +125,7 @@ int run_with(const char* artifact, ninfer::ContextCacheMode mode) {
     std::vector<ninfer::GenerationResult> together;
     for (auto& handle : handles) { together.push_back(handle.wait()); }
 
-    const char* name = mode == ninfer::ContextCacheMode::Hybrid ? "hybrid" : "legacy";
+    const char* name = "hybrid";
     int failures     = 0;
     if (alone[0].content_logprobs.empty() || alone[1].content_logprobs.empty() ||
         alone[0].content_logprobs.front().id == alone[1].content_logprobs.front().id) {
@@ -148,11 +147,7 @@ int run_with(const char* artifact, ninfer::ContextCacheMode mode) {
 int run() {
     const char* artifact = std::getenv("NINFER_TEST_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') { return 77; }
-    int failures = 0;
-    for (const auto mode : {ninfer::ContextCacheMode::Hybrid, ninfer::ContextCacheMode::Legacy}) {
-        failures += run_with(artifact, mode);
-    }
-    return failures == 0 ? 0 : 1;
+    return run_with(artifact) == 0 ? 0 : 1;
 }
 
 } // namespace

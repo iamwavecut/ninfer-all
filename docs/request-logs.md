@@ -86,8 +86,8 @@ environment variable `NINFER_MAT_DEBUG` set, admission also writes its raw input
 `[candgen]` line for each catalogued checkpoint it did or did not turn into a candidate, and
 `[mat-debug]` lines for each identity cost, fast selection, assessed target and denied search step,
 the last with the gain and economic bound behind the denial.
-`cached_prefix_tokens` and `restored_host_bytes` describe a hybrid prefix-cache admission and are `0`
-with the checkpoint catalog. `cached_prefix_tokens` is the longest prompt prefix held as cached KV
+`cached_prefix_tokens` and `restored_host_bytes` describe a hybrid prefix-cache admission.
+`cached_prefix_tokens` is the longest prompt prefix held as cached KV
 blocks, whether or not it was reusable: reuse also needs a state snapshot inside it, so a gap to
 `prefix_cache_hit_tokens` is prefix lost to snapshot placement. `restored_host_bytes` is what the
 admission copied back from the Host tier; those copies overlap the request's first prefill pass, so
@@ -140,9 +140,9 @@ with the card full); the startup log warns when the second exceeds the first.
 `ngram_archive_bytes` and `ngram_session_bytes` (`--ngram-archive-mib`, `0` keeps drafting
 request-local, and `--ngram-session-mib`), and `ngram_native_sessions`. Its `context_cache` object
 records the resolved capacities and the `rolling_retention`, `release_diverged_checkpoints`,
-`thorough_admission_search`, `recency_eviction`, `value_aware_demote`, `kv_lease_growth`,
+`recency_eviction`, `value_aware_demote`, `kv_lease_growth`,
 `endpoint_anchors` and `long_anchor_min_spacing_tokens` settings, the
-cache `mode` (`legacy` for the checkpoint catalog, `hybrid` for the prefix tree
+cache `mode` (`hybrid` for the prefix tree
 or `images` for the whole-image executors), the
 `host_cache_budget_bytes`, and with the hybrid prefix cache a `hybrid` object with the resolved
 snapshot slots, taps per request, tap ladder and minimum gap and whether the Host tier persists.

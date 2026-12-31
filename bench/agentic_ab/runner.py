@@ -10,16 +10,9 @@ every arm, which is how client requests and log records are joined.
 Sequence:
   1. calibrate: the largest --max-context (starting at the launch script's own value) at which
      the control serve starts; every arm runs at it;
-  2. treatment arm: the launch script's flags plus AB_TREATMENT_EXTRA_FLAGS, on the
-     checkpoint-catalog prefix cache (--use-original-prefix-caching);
-  3. optional alt arm: the treatment build on the hybrid prefix cache (AB_ALT_EXTRA_FLAGS,
-     default --use-alt-prefix-caching, without the catalog-only flags that mode rejects), so
-     one run compares both prefix caches to the control;
-  4. control arm: the same flags minus those the control's --help does not advertise; a
-     --host-cache-mib ceiling the control does not know is translated into its explicit
-     --host-state-slots / --host-kv-mib / catalog limits using the split the treatment's
-     checkpoint catalog resolves at startup (one model load per run), so the arms get the same
-     pinned host RAM and catalog sizes;
+  2. treatment arm with the launch flags and AB_TREATMENT_EXTRA_FLAGS
+  3. optional arm with the same build and AB_ALT_EXTRA_FLAGS
+  4. control build with the supported launch flags and the same host budget
   5. analyze.py writes report.md / summary.json into the run directory. With several --seeds,
      each seed runs every arm into <out>/seed-<n> in turn, and analyze.py adds a combined
      report over the seeds in <out>.
@@ -70,12 +63,7 @@ TREATMENT_EXE = os.environ.get("AB_TREATMENT_EXE", default_serve(os.path.join(RE
 CONTROL_EXE = os.environ.get("AB_CONTROL_EXE", default_serve(os.path.join(HERE, "control", "build")))
 # Treatment flags the launch script does not already carry.
 TREATMENT_EXTRA_FLAGS = os.environ.get("AB_TREATMENT_EXTRA_FLAGS", "").split()
-# Selects the checkpoint-catalog prefix cache in place of the hybrid prefix cache, this line's
-# default; the treatment and control arms run the catalog.
-ORIGINAL_CACHE_FLAG = "--use-original-prefix-caching"
-# The alt arm runs the treatment build on the hybrid prefix cache.
-ALT_CACHE_FLAG = "--use-alt-prefix-caching"
-ALT_EXTRA_FLAGS = os.environ.get("AB_ALT_EXTRA_FLAGS", ALT_CACHE_FLAG).split()
+ALT_EXTRA_FLAGS = os.environ.get("AB_ALT_EXTRA_FLAGS", "").split()
 HOST = os.environ.get("AB_HOST", "127.0.0.1")
 PORT = int(os.environ.get("AB_PORT", "8080"))
 OUT_ROOT = os.environ.get("AB_OUT", os.path.join(REPO, "profiles", "bench", "agentic_ab"))
@@ -177,18 +165,6 @@ def flag_str(flags):
                     for n, v in flags)
 
 
-def host_translation(server_start):
-    """The control's explicit host-cache flags equal to the checkpoint catalog's resolved split."""
-    cc = server_start["engine"]["context_cache"]
-    mem = server_start["memory"]
-    return [("--host-state-slots", str(cc["host_state_slots"])),
-            ("--host-kv-mib", str(mem["host_kv_capacity_bytes"] // (1 << 20))),
-            ("--max-private-continuations", str(cc["max_private_continuations"])),
-            ("--max-long-anchors-per-continuation", str(cc["max_long_anchors_per_continuation"])),
-            ("--max-shared-prefixes", str(cc["max_shared_prefixes"]))]
-
-
-# ---------------------------------------------------------------------------------------
 # Serve lifecycle
 # ---------------------------------------------------------------------------------------
 
@@ -672,24 +648,6 @@ def calibrate_ctx(model, ctrl_flags, bat_ctx, run_dir):
     raise SystemExit("control failed to start at every candidate context")
 
 
-def original_cache_split(model, treat_flags, ctx, run_dir):
-    """server_start of the treatment build with the original prefix cache, whose --host-cache-mib
-    budget resolves into the explicit Host state/KV split and catalog sizes the control takes."""
-    flags = set_flag(treat_flags, "--max-context", str(ctx))
-    if ORIGINAL_CACHE_FLAG not in dict(flags):
-        flags.append((ORIGINAL_CACHE_FLAG, None))
-    log("host-cache split: treatment build with %s" % ORIGINAL_CACHE_FLAG)
-    probe = Serve(TREATMENT_EXE, model, flags, os.path.join(run_dir, "original_cache_split.jsonl"),
-                  os.path.join(run_dir, "original_cache_split_serve.log")).start()
-    try:
-        start = read_server_start(probe.request_log)
-    finally:
-        probe.stop()
-    if start is None:
-        raise SystemExit("the original-cache startup wrote no server_start record")
-    return start
-
-
 def run_arm(name, exe, model, flags, plan, run_dir, ctx):
     arm_dir = os.path.join(run_dir, name)
     os.makedirs(arm_dir, exist_ok=True)
@@ -714,7 +672,7 @@ def run_arm(name, exe, model, flags, plan, run_dir, ctx):
     return start, (client.failures if client else [("arm", "did not run")])
 
 
-def run_seed(seed, plan, run_dir, arms, model, flags, control_host, config, ctx):
+def run_seed(seed, plan, run_dir, arms, model, flags, config, ctx):
     """Every selected arm on one workload seed, then that seed's report."""
     with open(os.path.join(run_dir, "plan.json"), "w", encoding="utf-8") as f:
         json.dump(plan, f)
@@ -735,8 +693,6 @@ def run_seed(seed, plan, run_dir, arms, model, flags, control_host, config, ctx)
         failures += f
     if "control" in arms:
         ctrl = set_flag(flags["control"], "--max-context", str(ctx))
-        for n, v in control_host:
-            ctrl = set_flag(ctrl, n, v)
         config["control_flags"] = ctrl
         starts["control"], f = run_arm("control", CONTROL_EXE, model, ctrl, plan, run_dir, ctx)
         failures += f
@@ -786,22 +742,15 @@ def main():
     base = without(bat_flags, {"--request-log-jsonl"})
     base = set_flag(set_flag(base, "--host", HOST), "--port", str(PORT))
     treat_flags = list(base)
-    if ORIGINAL_CACHE_FLAG not in dict(treat_flags):
-        treat_flags.append((ORIGINAL_CACHE_FLAG, None))
     for extra in TREATMENT_EXTRA_FLAGS:
         if extra not in dict(treat_flags):
             treat_flags.append((extra, None))
-    alt_flags = [f for f in treat_flags
-                 if not (ALT_CACHE_FLAG in ALT_EXTRA_FLAGS and f[0] == ORIGINAL_CACHE_FLAG)]
+    alt_flags = list(treat_flags)
     for extra in ALT_EXTRA_FLAGS:
         if extra not in dict(alt_flags):
             alt_flags.append((extra, None))
     ctrl_supported = help_flags(CONTROL_EXE)
     ctrl_flags = [f for f in base if f[0] in ctrl_supported]
-    # A control build that knows the flag may default to the hybrid cache; an older one runs the
-    # catalog without it.
-    if ORIGINAL_CACHE_FLAG in ctrl_supported and ORIGINAL_CACHE_FLAG not in dict(ctrl_flags):
-        ctrl_flags.append((ORIGINAL_CACHE_FLAG, None))
     dropped = [f[0] for f in treat_flags if f[0] not in ctrl_supported]
 
     plans = {seed: workload.build_plan(seed=seed, scale=args.scale) for seed in seeds}
@@ -823,12 +772,9 @@ def main():
     t0 = time.time()
     ctx = args.ctx or (calibrate_ctx(model, without(ctrl_flags, {"--max-context"}), bat_ctx, out_dir)
                        if "control" in arms else bat_ctx)
-    control_host = []
     if "control" in arms and "--host-cache-mib" in dict(treat_flags) and \
             "--host-cache-mib" not in ctrl_supported:
-        control_host = host_translation(original_cache_split(model, treat_flags, ctx, out_dir))
-        log("control host cache = original-cache --host-cache-mib split: %s"
-            % flag_str(control_host))
+        raise SystemExit("use explicit --host-state-slots and --host-kv-mib on both builds")
     config = {"launch_bat": LAUNCH_BAT, "model": model, "treatment_exe": TREATMENT_EXE,
               "control_exe": CONTROL_EXE, "treatment_flags": treat_flags,
               "alt_extra_flags": ALT_EXTRA_FLAGS if "alt" in arms else None,
@@ -841,7 +787,7 @@ def main():
     for seed in seeds:
         run_dir = out_dir if len(seeds) == 1 else os.path.join(out_dir, "seed-%d" % seed)
         os.makedirs(run_dir, exist_ok=True)
-        failures += run_seed(seed, plans[seed], run_dir, arms, model, flags, control_host,
+        failures += run_seed(seed, plans[seed], run_dir, arms, model, flags,
                              config, ctx)
         run_dirs.append(run_dir)
     log("all seeds finished in %.1f min" % ((time.time() - t0) / 60))

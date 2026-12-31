@@ -203,55 +203,7 @@ Fault injection covers:
 
 ---
 
-## 14. Legacy code and configuration
-
-### 14.1 Code that Hybrid mode bypasses (retained for Legacy mode)
-
-This list records what Hybrid mode does not use. It is deleted only if Legacy mode is later
-retired by an explicit decision.
-
-- `src/runtime/engine/context_cache/`: `resource_manager.h`, `materialization_planner.h`,
-  `shared_capture_planner.h`, `resource_search.h`, `context_portfolio_value.h`,
-  `materialization_budget.h`, `seal_window_claim.h`. `context_cost.*` is reduced to the machine
-  model.
-- `src/models/qwen3_5/program/planning/`: `pressure.cpp`, `pressure_planner.{h,cpp}`,
-  `checkpoint_recovery.cpp`, `resource_projection.h`, `rebuild_work.h`. `request_plan.cpp` is
-  reduced to base planning.
-- `src/models/qwen3_5/program/transactions/`: `materialization.cpp`, `capture.cpp`, `commit.cpp`.
-- `src/models/qwen3_5/program/storage/`: `kv_store.h` (logical pages, address spaces) and
-  `host_kv_store.h` are replaced. `state_store.h` is reduced to active and snapshot slots.
-  `context.cpp` is rewritten.
-- `src/core/host_kv_arena.*` and `src/models/qwen3_5/program/prefix_identity.*`.
-- `src/runtime/contract/resources.h`: the pressure, target, candidate, checkpoint-ref and
-  revision types.
-- Options: Legacy-only `device_state_slots`, `host_state_slots`, `host_kv_capacity_bytes`,
-  `max_private_continuations`, `max_shared_prefixes`, `max_long_anchors_per_continuation`,
-  `long_anchor_min_spacing_tokens` and their CLI flags are rejected in Hybrid mode.
-- Tests asserting owner, catalog or pressure-target behaviour keep running in Legacy mode.
-
-### 14.2 Configuration surface
-
-```cpp
-enum class ContextCacheMode : std::uint8_t { Legacy, Hybrid };
-
-struct HybridPrefixCacheOptions {                           // used only when mode == Hybrid
-    std::optional<std::uint32_t> device_snapshot_slots;     // --device-snapshot-slots
-    bool fit_device_snapshot_slots = false;                 // set when the count is a default
-    std::optional<std::uint32_t> max_new_taps;              // --cache-taps-per-request
-    std::optional<std::uint32_t> tap_ladder_tokens;         // --cache-tap-ladder (G)
-    std::optional<std::uint32_t> tap_min_gap_tokens;        // --cache-tap-min-gap
-    std::filesystem::path persistent_file;                  // --prefix-cache-file (§5.5)
-    std::string persistent_identity;                        // set by the product binary
-    PrefixCacheSaveControl persistent_save;                 // abandons the save (§5.5)
-};
-
-struct ContextCacheOptions {                  // existing struct, extended
-    ContextCacheMode mode = ContextCacheMode::Hybrid;
-    HybridPrefixCacheOptions hybrid;
-    // Hybrid mode: host_cache_budget_bytes (--host-cache-mib) sizes the one slab pool.
-    // ... existing Legacy fields unchanged ...
-};
-```
+## 14. Configuration
 
 Engine construction (`normalize_engine_options`) resolves every unset Hybrid value, and
 `Engine::options()` reports the effective ones. With `C = max_concurrency`, `chunk =
@@ -259,7 +211,7 @@ prefill_chunk` and a Host tier present when the budget is nonzero:
 
 | value | default | reason |
 |---|---|---|
-| `host_cache_budget_bytes` | 8 GiB (`kDefaultHybridHostCacheBytes`); 0 disables the Host tier | the Legacy Host KV default |
+| `host_cache_budget_bytes` | 8 GiB (`kDefaultHybridHostCacheBytes`). Zero disables the host tier | shared budget for blocks and states |
 | `device_snapshot_slots` | `C + 2` | one resident snapshot per live conversation, one staging slot, and one for a shared prefix or another conversation, which a small Host tier cannot hold (§5.4) |
 | `max_new_taps` | 8 with a Host tier, 2 without | without Host, taps would evict other conversations' snapshots |
 | `tap_ladder_tokens` | `max(4096, 2·chunk)` | ladder taps land on chunk boundaries; a finer ladder only duplicates them |
@@ -267,7 +219,7 @@ prefill_chunk` and a Host tier present when the budget is nonzero:
 | KV capacity (`ninfer-serve`) | `--kv-capacity auto` unless given | free VRAM becomes Device block cache |
 
 The tree accepts device, host, history and shared boundary limits. It uses its own pinned
-slabs. The catalog host pools stay empty. The `owner-limits` scenario exercises separate
+slabs. The `owner-limits` scenario exercises separate
 sessions on one lane, pressure, restore, erase and two children of the same endpoint.
 
 ---

@@ -5,8 +5,6 @@
 #include "ninfer/observability/snapshot.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/resources.h"
-#include "runtime/engine/context_cache/materialization_budget.h"
-#include "runtime/engine/context_cache/resource_manager.h"
 
 #include <array>
 #include <cstdint>
@@ -18,6 +16,13 @@
 #include <variant>
 
 namespace ninfer::runtime {
+
+enum class LogicalLaneState : std::uint8_t {
+    Free,
+    Materializing,
+    Active,
+    TerminalPending,
+};
 
 // A partial tail transfers one page per enabled pool. The Host slab
 // alignment and padding between the two pages never cross the bus.
@@ -41,10 +46,7 @@ inline void publish_hybrid_transfers(const auto& cache, RuntimeStats& out) noexc
 }
 
 // Engine-side driver of the hybrid prefix cache (docs/maintainer/hybrid-prefix-cache-spec.md §8).
-// It presents the ResourceManager surface the Engine core uses, so scheduling, prefill, decode
-// and commit orchestration are shared by both cache modes. Retention policy lives in the
-// Program's prefix index; this class only tracks lane ownership and forwards admission and
-// terminal settlement.
+// It tracks lanes, admission and terminal settlement. The Program's prefix index owns retention.
 template <class ModelContract>
 class HybridResourceManager {
 public:
@@ -145,7 +147,7 @@ public:
 
     [[nodiscard]] Inspection inspect(Program& program, const PreparedPrompt& prompt,
                                      const RequestBasePlan& base, std::uint64_t publication_order,
-                                     PlanningAllowance allowance = {}) {
+                                     bool may_wait) {
         if (open_lane_ || program.has_context_transaction()) {
             return {.readiness = Readiness::TemporarilyBlocked};
         }
@@ -163,7 +165,7 @@ public:
             }
         }
         if (!destination) { return {.readiness = Readiness::TemporarilyBlocked}; }
-        Quote quote = program.hybrid_quote(prompt, base, *destination, !allowance.behind_head);
+        Quote quote = program.hybrid_quote(prompt, base, *destination, may_wait);
         quote.publication_order = publication_order;
         if (quote.readiness != Readiness::Ready) { return {.readiness = quote.readiness}; }
         return {.readiness = Readiness::Ready, .choice = Choice(std::move(quote))};
