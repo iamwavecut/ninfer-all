@@ -1180,6 +1180,24 @@ void test_shared_grid() {
     require(!request("b", coarse), "old grid proposals expire even without grid traffic");
 }
 
+void test_message_spacing() {
+    const TapHint turns[] = {{1024}, {2048}, {4096}, {5900}, {6144}, {7168}, {7800}};
+    TapPlannerConfig config{.max_new_taps = 3, .message_spacing = 1024, .message_limit = 4};
+    const auto plan = plan_taps(8192, 0, turns, {}, {}, config);
+    require(plan.size() == 3 && plan[0].position == 4096 && plan[1].position == 7168 &&
+                plan[0].placement == TapPlacement::Exact && !plan[0].boundary &&
+                plan[1].placement == TapPlacement::Exact && !plan[1].boundary,
+            "double the gap walking back from each selected message");
+    config.message_spacing = 0;
+    const TapExclusion media[] = {{7140, 7200}};
+    const std::uint32_t resident[] = {6144};
+    const auto after = plan_taps(8192, 4000, turns, resident, media, config);
+    require(after.size() == 3 && after[0].position == 5900 && after[1].position == 7800,
+            "zero considers the latest four turns without duplicating media or a retained state");
+    MessageGrid grid{UINT32_MAX, 1ULL << 31};
+    require(grid.take(1024) && !grid.take(1), "doubling a long message gap must not wrap");
+}
+
 void test_progress_points() {
     TapPlannerConfig config{.max_new_taps = 2, .progress_tokens = 1024};
     const std::array<TapExclusion, 1> media{{{2000, 2500}}};
@@ -2624,6 +2642,7 @@ int main() {
         test_unshared_boundary();
         test_exact_retry();
         test_shared_grid();
+        test_message_spacing();
         test_progress_points();
         test_branch_history();
         test_divergence();

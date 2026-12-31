@@ -80,7 +80,7 @@ ALT_EXTRA_FLAGS = os.environ.get("AB_ALT_EXTRA_FLAGS", ALT_CACHE_FLAG).split()
 CATALOG_ONLY_FLAGS = {
     ORIGINAL_CACHE_FLAG, "--device-state-slots", "--host-state-slots", "--host-kv-mib",
     "--max-private-continuations", "--max-shared-prefixes", "--max-long-anchors-per-continuation",
-    "--long-anchor-spacing", "--no-endpoint-anchors",
+    "--no-endpoint-anchors",
 }
 HOST = os.environ.get("AB_HOST", "127.0.0.1")
 PORT = int(os.environ.get("AB_PORT", "8080"))

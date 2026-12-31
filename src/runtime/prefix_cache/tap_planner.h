@@ -4,6 +4,7 @@
 #include "runtime/prefix_cache/retention.h"
 
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -171,6 +172,31 @@ struct PipelineStep {
     return branch_frontier(matched, from, gain);
 }
 
+// Read rendered message ends from newest to oldest. Count a boundary even
+// when a stronger hint already reserves it. A retry then meets the same grid.
+struct MessageGrid {
+    std::uint32_t previous;
+    std::uint64_t gap;
+
+    bool take(std::uint32_t at) {
+        if (!at || at >= previous || previous - at < gap) { return false; }
+        previous = at;
+        gap *= 2; // The accepted gap fits in 32 bits.
+        return true;
+    }
+};
+
+template <class Offer>
+void message_points(std::span<const TapHint> hints, std::uint32_t end, std::uint32_t spacing,
+                    std::uint32_t count, Offer offer) {
+    MessageGrid grid{end, spacing};
+    for (auto it = hints.rbegin(); count && it != hints.rend(); ++it) {
+        if (it->kind != TapHintKind::MessageBoundary || !grid.take(it->position)) { continue; }
+        --count;
+        if (!offer(it->position)) { break; }
+    }
+}
+
 // Absolute positions let a retry that resumes inside a stride meet the
 // original prompt again. Advance in 64 bits even near the token limit.
 template <class Offer>
@@ -187,6 +213,8 @@ struct TapPlannerConfig {
     std::uint32_t min_gap_tokens = 1024;
     std::uint32_t chunk_tokens   = 0;
     std::uint32_t progress_tokens = 0;
+    std::optional<std::uint32_t> message_spacing;
+    std::uint32_t message_limit = 0;
 };
 
 // A newly completed page may already be in the tree from a different

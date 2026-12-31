@@ -2507,6 +2507,10 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             "Leave the progress interval to the selected cache");
     for (auto value : {"0", "2048"}) {
         Profile explicitInterval;
+        explicitInterval.values["long-anchor-spacing"] = value;
+        require(explicitInterval.argv(catalog) == Strings{"--long-anchor-spacing", value},
+                "Preserve explicit message spacing without selecting another cache");
+        explicitInterval.values.clear();
         explicitInterval.values["progress-anchor-tokens"] = value;
         require(explicitInterval.argv(catalog) == Strings{"--progress-anchor-tokens", value},
                 "Preserve the explicit interval without selecting another cache");

@@ -87,6 +87,10 @@ EngineOptions with_family_context_cache(EngineOptions options) {
                 "Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM share their KV blocks already");
         }
         options.context_cache.host_cache_sharing = false;
+        auto& cache = options.context_cache;
+        if (cache.enabled && cache.mode == ContextCacheMode::Legacy) {
+            cache.long_anchor_min_spacing_tokens = cache.long_anchor_min_spacing_tokens.value_or(1024U);
+        }
         return options;
     }
     const char* option = nullptr;

@@ -1051,16 +1051,12 @@ prepare_context_cache(ContextCacheHints hints, std::size_t message_count,
     // candidate) keeps it and still occupies its grid position; the full prompt frontier is the
     // session endpoint's.
     std::uint32_t grid_positions = 0;
-    std::uint32_t grid_point     = full_prompt_frontier;
-    std::uint64_t spacing        = long_anchor_min_spacing;
+    runtime::prefix_cache::MessageGrid grid{full_prompt_frontier, long_anchor_min_spacing};
     for (std::size_t index = message_boundaries.size();
          index > 0 && grid_positions < message_anchor_limit; --index) {
         const std::optional<std::uint32_t> boundary = message_boundaries[index - 1];
-        if (!boundary || *boundary == 0 || *boundary >= full_prompt_frontier) { continue; }
-        if (static_cast<std::uint64_t>(grid_point - *boundary) < spacing) { continue; }
+        if (!boundary || !grid.take(*boundary)) { continue; }
         ++grid_positions;
-        grid_point = *boundary;
-        spacing = std::min<std::uint64_t>(spacing * 2U, std::numeric_limits<std::uint32_t>::max());
         if (std::any_of(out.opportunities.begin(), out.opportunities.end(),
                         [&](const auto& existing) { return existing.frontier == *boundary; })) {
             continue;

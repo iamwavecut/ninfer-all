@@ -641,7 +641,7 @@ ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
            .ngram_archive_enabled    = options.speculative.ngram_archive_bytes != 0,
            .message_anchor_limit = options.context_cache.max_long_anchors_per_continuation.value_or(
                ContextCacheOptions::kDefaultLongAnchors),
-           .long_anchor_min_spacing_tokens = options.context_cache.long_anchor_min_spacing_tokens,
+           .long_anchor_min_spacing_tokens = options.context_cache.long_anchor_min_spacing_tokens.value_or(0U),
            .progress_anchor_tokens = options.context_cache.mode == ContextCacheMode::Legacy
                                          ? options.context_cache.progress_anchor_tokens.value_or(0U)
                                          : 0U,

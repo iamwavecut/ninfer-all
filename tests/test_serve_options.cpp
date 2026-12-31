@@ -1520,7 +1520,6 @@ int main() {
                                                {"--max-private-continuations", "4"},
                                                {"--max-shared-prefixes", "4"},
                                                {"--max-long-anchors-per-continuation", "2"},
-                                               {"--long-anchor-spacing", "0"},
                                                {"--no-endpoint-anchors"}}) {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer",
                                            "--use-alt-prefix-caching"};
@@ -2622,7 +2621,13 @@ int main() {
             check(fine_stride_rejected, "a progress-anchor stride below 256 tokens was accepted");
         failures += check(parse({"ninfer-serve", "model.ninfer", "--long-anchor-spacing", "512"})
                               .context_cache.long_anchor_min_spacing_tokens == 512,
-                          "the catalog ignored the message spacing");
+                          "the server ignored the message spacing");
+        const auto all_messages = parse({"ninfer-serve", "model.ninfer", "--long-anchor-spacing", "0"});
+        failures += check(all_messages.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
+                              all_messages.context_cache.long_anchor_min_spacing_tokens == 0 &&
+                              !parse({"ninfer-serve", "model.ninfer"})
+                                   .context_cache.long_anchor_min_spacing_tokens,
+                          "explicit zero spacing must preserve the cache and differ from omission");
         failures += check(parse({"ninfer-serve", "model.ninfer", "--assistant-prefill"}).assistant_prefill &&
                               !parse({"ninfer-serve", "model.ninfer"}).assistant_prefill,
                           "--assistant-prefill was not an off-by-default switch");
