@@ -51,6 +51,9 @@ used build `a477908ed` with a fixed 280 W limit. Three runs measured 390 keys ea
 The final check rejected all three after 302 to 311 seconds.
 The user observed 270 to 705 MHz before the runs and about 1725 MHz under load.
 The log did not identify which rate or power reading triggered the rejection.
+With the GPU warmup, the same author's RTX 3090 at 280 W
+[completed two runs](https://github.com/iamwavecut/ninfer-all/pull/1803), one cold and one warm. Each stored 88 keys.
+The largest drift was 2.86% and 2.33%.
 
 The [RTX 4060 Laptop GPU report](https://github.com/iamwavecut/ninfer-all/issues/1712#issuecomment-8249678213)
 used build `03e243946` on AC power. Three server starts with `--device-profile calibrate` failed in 17.8 to 17.9 seconds.

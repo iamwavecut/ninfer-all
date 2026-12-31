@@ -188,6 +188,10 @@ or user data enter the trial buffers.
    can use the result. Existing graphs keep their original schedules. To bypass the learned
    choices, restart with `startup`. Set `NINFER_PROFILE_DETAIL=1` for per-trial logs.
 
+On a GTX 1070, 40 short requests with pauses of 1.5 to 3 s took the same time with `auto` and `startup`: a median
+first token of 156 to 157 ms and a median answer of 549 to 553 ms in each of two runs a mode (Qwen3.5 4B UD-Q4_K_XL,
+no drafts, December 31, 2026). The worker compared four products in 8 ms of GPU samples and kept all four schedules.
+
 Trials stop after 12 attempts, 48 interruptions, 2,048 submitted units or 50 ms of timed GPU
 samples. A sample longer than 0.5 ms also stops trials. These limits exclude host time.
 A sustained change in active clocks or the power limit clears the worker's choices for
