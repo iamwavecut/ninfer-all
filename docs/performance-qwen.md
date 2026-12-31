@@ -583,6 +583,10 @@ their columns count all of them together:
 | IQ4_NL | 44.5 | 89.2 | 156.6 | 259.3 |
 | IQ4_XS | 48.1 | 85.9 | 148.0 | 245.5 |
 
+A GTX 1070 (8 GB, 151 W, PCIe 3.0 x16) runs the 4B UD-Q4_K_XL file without its MTP block. The server reads a
+1,600-token prompt at 861 tok/s and writes 41.5 tok/s for one request without drafts, with BF16 KV and an
+8,192-token context, December 31, 2026.
+
 ## Looped Qwen3.8-27B
 
 Jason Titus's [loop adapter](https://iamwavecut.github.io/ninfer-all/docs/looped-qwen.html) (three passes over layers 24-39 with LoopCD) on each base,

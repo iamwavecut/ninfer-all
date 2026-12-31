@@ -459,6 +459,7 @@ void test_builtin_parts() {
         {"Quadro RTX 6000", 7, 5, 72},
         {"Quadro RTX 8000", 7, 5, 72},
         {"Tesla T4", 7, 5, 40},
+        {"NVIDIA GeForce GTX 1070", 6, 1, 15, 256},
         {"NVIDIA GeForce GTX 1080", 6, 1, 20, 256},
         {"NVIDIA GeForce GTX 1080 Ti", 6, 1, 28},
         {"Tesla P40", 6, 1, 30},
