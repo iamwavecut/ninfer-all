@@ -54,6 +54,9 @@ int main() {
     sample.stats.root_selections               = 3;
     sample.stats.private_endpoint_selections   = 9;
     sample.stats.pressure_checkpoints_dropped  = 4;
+    sample.stats.hybrid_host_pinned_bytes      = 4194304;
+    sample.stats.hybrid_first_state_read_bytes = 113;
+    sample.stats.hybrid_first_kv_read_bytes    = 257;
     sample.stats.main_kv_h2d_bytes             = 1 << 20;
     sample.stats.host_state_occupied_slots     = 6;
     sample.stats.waiting_expired_requests      = 2;
@@ -117,6 +120,10 @@ int main() {
                           values.at("ninfer:bad_words_rewind_seconds_total") == 0.5,
                       "banned-word rewinds, dropped tokens and their delay accumulate");
     const auto at = [&](const char* series) { return values.at(series); };
+    failures += check(at("ninfer:prefix_tree_pinned_bytes") == 4194304.0 &&
+                          at("ninfer:prefix_tree_first_read_bytes_total{object=\"state\"}") == 113.0 &&
+                          at("ninfer:prefix_tree_first_read_bytes_total{object=\"kv\"}") == 257.0,
+                      "prefix tree growth and first reads are exported");
     failures += check(at("ninfer:context_selections_total{source=\"root\"}") == 3.0 &&
                           at("ninfer:context_selections_total"
                              "{source=\"private_endpoint\"}") == 9.0 &&

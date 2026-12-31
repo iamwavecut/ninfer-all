@@ -546,8 +546,10 @@ anchors on are committed tree nodes:
 - for `p % 64 ≠ 0`, block `p/64` as well, whose first `p % 64` columns are copied into a
   cache-owned tail page, so every cache entry keeps an exclusive page (§6.3).
 
-Publication creates a `Snapshot{Tap}` with `device_slot` = the staging slot and enqueues D2H
-write-through of the image (and tail) into host slabs; `live_snapshots_below++` along the path.
+Publication creates a `Snapshot{Tap}` with `device_slot` set to the staging slot.
+In a shared host pool, spare device slots let the cache postpone the state transfer.
+It backs up the image and tail near capacity or when the shutdown file needs a copy.
+The index increments `live_snapshots_below++` along the path.
 Once write-through completes, the slot becomes an **evictable device snapshot** (§9.2). A finishing
 lane publishes its remaining pending taps from its own last page, or drops them.
 

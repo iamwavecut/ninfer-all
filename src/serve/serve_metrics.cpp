@@ -121,6 +121,13 @@ void append_context_cache(std::string& out, const ninfer::RuntimeStats& stats, b
     append_sample(out, searches, "result=\"maximal_fallback\"",
                   stats.pressure_maximal_fallback_selections);
 
+    append(out, "ninfer:prefix_tree_pinned_bytes", "gauge",
+           "Host memory currently pinned by the prefix tree.", stats.hybrid_host_pinned_bytes);
+    const char* first = "ninfer:prefix_tree_first_read_bytes_total";
+    append_family(out, first, "counter",
+                  "Bytes read back from tree writes once per copy, including prefetches.");
+    append_sample(out, first, "object=\"state\"", stats.hybrid_first_state_read_bytes);
+    append_sample(out, first, "object=\"kv\"", stats.hybrid_first_kv_read_bytes);
     const char* transfers = "ninfer:context_transfer_bytes_total";
     append_family(out, transfers, "counter",
                   "Context-cache bytes moved between Device and Host, by object and direction.");

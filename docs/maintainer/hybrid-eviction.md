@@ -134,8 +134,10 @@ its partial page on the device. If no state survives, the index releases that pa
 - On release, nodes are appended in reverse block order.
 - Allocation pops from the LRU head:
   - **Host-backed** entries (host `Resident`): drop the device copy. Free.
-  - **Unbacked** entries, which occur only when the host is disabled, full, or write-through is
-    still filling: the node loses its last copy, so apply §9.4.
+  - **Unbacked** entries normally stay on the device. At lane release, the transfer stream
+    prepares enough live pages to cover a prefill chunk after free pages and existing host
+    copies. A larger allocation can request the remaining shortfall. Active paths stay pinned.
+    If no copy fits, losing the last copy removes its subtree (§9.4).
 
 Two lists are kept, *backed* and *unbacked*, and backed entries are always consumed first.
 

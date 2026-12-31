@@ -35,6 +35,9 @@ void require_throws(F&& f, const std::string& message) {
 
 class RecordingBackend final : public PrefixIndexBackend {
 public:
+    std::uint32_t pin_limit = kNoId;
+    bool ensure_host_slabs(std::uint32_t end) noexcept override { return end <= pin_limit; }
+
     void release_device_block(std::uint32_t id) noexcept override {
         released.push_back(id);
         live.erase(id);
@@ -189,6 +192,43 @@ void test_disk_replay_cost() {
     require(long_read > 29.97 && long_read < 29.99 &&
                 long_read == cost.disk_read_budget(0, 30000, 31000, 20000),
             "the replay gain must span all saved chunks on long prompts");
+}
+
+void test_deferred_backups() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(32, 4), backend);
+    const auto tokens = make_tokens(193, 81);
+    const auto path = insert_sequence(index, backend, tokens);
+    const auto s = publish_at(index, backend, path, tokens, 193, SnapshotKind::Endpoint);
+    require(!index.eager_backup() && index.pending_evictions(3).empty(),
+            "a pinned path or a spare state triggered an early transfer");
+    index.release_path(path);
+    require(index.pending_evictions(0).empty() &&
+                index.pending_evictions(1) == std::vector<NodeRef>{path.back()},
+            "one missing block must not duplicate a full conversation");
+    backend.pin_limit = 1;
+    backup_node(index, path.back());
+    require(index.pending_evictions(1).empty(), "a backed page already covers this demand");
+    index.pin_snapshot(s);
+    require(!index.begin_snapshot_host_fill(s), "physical pin refusal must prevent publication");
+    index.unpin_snapshot(s);
+    require(index.used_host_slabs() == 1 && index.snapshot(s).host == CopyState::Absent,
+            "refused state leaked storage or became visible");
+    index.check_invariants();
+    backend.pin_limit = 32;
+    backup_snapshot(index, s);
+    const auto state = index.snapshot(s);
+    const auto block = index.node(path.back()).host_slab;
+    require(index.first_read(block) && !index.first_read(block) &&
+                index.first_read(state.host_slabs.front()) &&
+                !index.first_read(state.host_slabs.front()) &&
+                index.first_read(state.host_slabs.back()) &&
+                !index.first_read(state.host_slabs.back()),
+            "repeated restores counted the same host copy twice");
+    require(index.evict_backed_device_blocks(1) == 1 && index.valid(s) &&
+                index.node(path.back()).device == CopyState::Absent,
+            "a staged eviction broke the checkpoint");
+    index.check_invariants();
 }
 
 void test_history_limits() {
@@ -3013,6 +3053,7 @@ int main() {
     try {
         test_disk_replay_cost();
         test_staged_read();
+        test_deferred_backups();
         test_history_limits();
         test_idle_image_handoff();
         test_idle_restore_under_pressure();

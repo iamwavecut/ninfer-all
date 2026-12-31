@@ -1251,7 +1251,7 @@ bool ProgramImpl::rebuild_context_stores() noexcept {
     if (hybrid_) {
         hybrid_.reset();
         try {
-            create_hybrid_prefix_cache(StartupObserver{});
+            create_hybrid_prefix_cache();
         } catch (...) { return false; }
     }
     advance_resource_revision();

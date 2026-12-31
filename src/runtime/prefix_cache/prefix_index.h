@@ -111,6 +111,8 @@ struct PrefixIndexConfig {
 class PrefixIndexBackend {
 public:
     virtual ~PrefixIndexBackend() = default;
+    // Slabs are taken in ascending order. Publish ownership only after physical backing exists.
+    virtual bool ensure_host_slabs(std::uint32_t /*end*/) noexcept { return true; }
     // The index dropped its last reference to this device page bundle (block or snapshot tail).
     virtual void release_device_block(std::uint32_t device_id) noexcept = 0;
 
@@ -329,6 +331,11 @@ public:
     std::uint32_t evict_backed_device_blocks(std::uint32_t blocks);
     [[nodiscard]] std::uint32_t device_evictable_blocks() const noexcept;
     [[nodiscard]] std::uint32_t device_backed_evictable_blocks() const noexcept;
+    // In eviction order, select only live blocks at risk of losing their last copy.
+    [[nodiscard]] std::vector<NodeRef> pending_evictions(std::uint32_t needed) const;
+    [[nodiscard]] std::uint32_t used_host_slabs() const noexcept {
+        return config_.host_slabs - static_cast<std::uint32_t>(free_slabs_.size());
+    }
     // Admission may also reclaim a slot image together with its tail after the LRU runs out.
     // Opportunistic cache writes and prefetch keep those pairs intact.
     [[nodiscard]] std::uint32_t admission_reclaimable_blocks() const noexcept;
@@ -343,6 +350,13 @@ public:
     begin_host_fill(NodeRef node, SnapshotRef keep = {},
                     double claim = std::numeric_limits<double>::infinity());
     void complete_host_fill(NodeRef node);
+    // Count each device-originated copy once, independently for image and KV tail.
+    // Imported slabs have no corresponding write on this server.
+    bool first_read(std::uint32_t slab) noexcept {
+        if (!unread_[slab]) { return false; }
+        unread_[slab] = false;
+        return true;
+    }
     void abort_host_fill(NodeRef node);
     // Allocates image slabs (+1 tail slab) for a pinned snapshot, evicting nothing worth more than
     // it and never `keep` (the writing lane's newest superseded tap). Absent when they cannot be
@@ -360,7 +374,8 @@ public:
     // A separate state count bounds copies, including pending writes. Once full, keep
     // new states on the device until a real eviction needs their slots.
     [[nodiscard]] bool eager_backup() const noexcept {
-        return !config_.host_image_limit || host_images_ < *config_.host_image_limit;
+        if (config_.host_image_limit) { return host_images_ < *config_.host_image_limit; }
+        return config_.host_slabs && free_slots_ <= 1U;
     }
     [[nodiscard]] SnapshotRef spill_candidate(double claim) const;
     // Idle lanes can lend their images to completed turns at a low explicit limit.
@@ -635,6 +650,7 @@ private:
 
     std::vector<std::uint32_t> free_slabs_;
     std::vector<std::uint32_t> staged_;
+    std::vector<bool> unread_;
     std::uint32_t host_images_ = 0;
     std::vector<SlotState> slot_state_;
     std::vector<std::uint32_t> slot_owner_;

@@ -10,6 +10,11 @@ Qwen3.5 and its variants use the [hybrid cache](https://iamwavecut.github.io/nin
 It can reuse matching prompt blocks and recurrent snapshots. Use `--host-cache-mib` to set the host budget.
 A value of zero keeps that cache on the GPU.
 
+The tree pins host memory in chunks as requests need it. It keeps allocated chunks for reuse
+within the budget. The tree normally copies KV pages when device space runs low. A request
+can wait for a transfer if it needs more pages than the cache prepared. With
+`--prefix-cache-file`, the tree also copies completed paths for the shutdown file.
+
 The host limits (`--host-state-slots`, `--host-kv-mib`) and history limits
 (`--max-private-continuations`, `--max-shared-prefixes`) keep the selected cache.
 The hybrid cache is the default for pipeline stages and tensor parallelism too. It shares the

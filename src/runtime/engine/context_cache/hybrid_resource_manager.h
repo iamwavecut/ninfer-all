@@ -27,6 +27,9 @@ enum class LogicalLaneState : std::uint8_t {
 // A partial tail transfers one page per enabled pool. The Host slab
 // alignment and padding between the two pages never cross the bus.
 inline void publish_hybrid_transfers(const auto& cache, RuntimeStats& out) noexcept {
+    out.hybrid_host_pinned_bytes      = cache.host_pinned_bytes;
+    out.hybrid_first_kv_read_bytes    = cache.first_kv_read_bytes;
+    out.hybrid_first_state_read_bytes = cache.first_state_read_bytes;
     out.state_d2h_count = cache.host_image_writes;
     out.state_h2d_count = cache.host_image_restores;
     out.state_d2h_bytes = out.state_d2h_count * cache.host_image_bytes;

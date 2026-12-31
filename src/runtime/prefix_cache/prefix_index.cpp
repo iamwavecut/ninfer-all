@@ -50,6 +50,7 @@ PrefixCacheIndex::PrefixCacheIndex(const PrefixIndexConfig& config, PrefixIndexB
     lru_links_.resize(static_cast<std::size_t>(config.max_nodes) + config.max_snapshots);
     // A min-heap: allocation always takes the lowest free slab, so a batch of single-slab
     // allocations comes out ascending and mostly consecutive and its copies coalesce into runs.
+    unread_.resize(config.host_slabs);
     free_slabs_.resize(config.host_slabs);
     for (std::uint32_t i = 0; i < config.host_slabs; ++i) { free_slabs_[i] = i; }
     slot_state_.assign(config.device_snapshot_slots, SlotState::Free);
@@ -768,6 +769,23 @@ std::uint32_t PrefixCacheIndex::evict_backed_device_blocks(std::uint32_t blocks)
     return evict_device_entries(blocks, false);
 }
 
+std::vector<NodeRef> PrefixCacheIndex::pending_evictions(std::uint32_t needed) const {
+    std::vector<NodeRef> writes;
+    if (!config_.host_blocks || !config_.host_slabs || needed <= lru_[kBacked].count) {
+        return writes;
+    }
+    needed -= lru_[kBacked].count;
+    // An unreferenced page can be discarded. A page on a retained path needs a
+    // second copy before its device allocation is lent to another request.
+    for (auto entry = lru_[kUnbacked].head; entry != kNoId && needed;
+         entry = lru_links_[entry].next, --needed) {
+        if (entry < config_.max_nodes && nodes_[entry].live_below) {
+            writes.push_back(ref_of_node(entry));
+        }
+    }
+    return writes;
+}
+
 std::uint32_t PrefixCacheIndex::evict_device_entries(std::uint32_t blocks, bool unbacked) {
     std::uint32_t released = 0;
     while (released < blocks) {
@@ -824,6 +842,7 @@ std::uint32_t PrefixCacheIndex::evict_device_entries(std::uint32_t blocks, bool 
 // ---- host residency ---------------------------------------------------------------------------
 
 void PrefixCacheIndex::free_slab(std::uint32_t slab) {
+    unread_[slab] = false;
     free_slabs_.push_back(slab);
     std::push_heap(free_slabs_.begin(), free_slabs_.end(), std::greater<>{});
 }
@@ -1068,6 +1087,7 @@ std::optional<std::uint32_t> PrefixCacheIndex::begin_host_fill(NodeRef ref, Snap
 void PrefixCacheIndex::complete_host_fill(NodeRef ref) {
     Node& node = require(ref);
     if (node.host != CopyState::Filling) { invariant("prefix cache host fill not open"); }
+    unread_[node.host_slab] = true;
     node.host = CopyState::Resident;
     refresh_node(ref.index);
 }
@@ -1105,6 +1125,10 @@ bool PrefixCacheIndex::begin_snapshot_host_fill(SnapshotRef ref, SnapshotRef kee
 void PrefixCacheIndex::complete_snapshot_host_fill(SnapshotRef ref) {
     Snapshot& snapshot = require(ref);
     if (snapshot.host != CopyState::Filling) { invariant("prefix cache snapshot fill not open"); }
+    unread_[snapshot.host_slabs.front()] = true;
+    if (snapshot.host_slabs.size() > config_.image_slabs) {
+        unread_[snapshot.host_slabs.back()] = true;
+    }
     snapshot.host = CopyState::Resident;
     refresh_tail(ref.index);
 }
@@ -1253,14 +1277,18 @@ void PrefixCacheIndex::release_idle_image(SnapshotRef ref) {
 }
 
 SnapshotRef PrefixCacheIndex::spill_candidate(double claim) const {
-    if (free_slots_ || !config_.host_image_limit.value_or(0)) { return {}; }
+    if (free_slots_ || !config_.host_slabs || config_.host_image_limit == 0U) { return {}; }
     const auto [superseded, backed, unbacked] = slot_victims(false);
     if (superseded != kNoId || backed != kNoId || unbacked == kNoId) { return {}; }
     const auto owner = slot_owner_[unbacked];
     const auto& state = snapshots_[owner];
     const double value = priority(state);
+    // A free place can preserve even a high-value state while its slot changes hands.
+    if (!config_.host_image_limit && host_fits(config_.image_slabs +
+        (config_.host_blocks && state.tail_len ? 1U : 0U), 1U)) { return ref_of_snapshot(owner); }
     if (value > claim) { return {}; }
-    if (!config_.recency_eviction && host_images_ == *config_.host_image_limit) {
+    if (!config_.recency_eviction && config_.host_image_limit &&
+        host_images_ == *config_.host_image_limit) {
         const auto victim = pick_victim(true, owner);
         if (victim == kNoId) { return {}; }
         if (!snapshots_[victim].superseded) {
@@ -1301,7 +1329,8 @@ std::optional<std::uint32_t> PrefixCacheIndex::acquire_device_slot(double claim)
     }
     // A Host copy can resume the same frontier without any replay.
     if (backed != kNoId &&
-        (config_.host_image_limit || config_.recency_eviction || config_.value_aware_demote)) {
+        (config_.host_image_limit || config_.recency_eviction || config_.value_aware_demote ||
+         host_fits(config_.image_slabs, 1U))) {
         return drop_device_copy(backed);
     }
     // A Device-only owner is lost when its slot is taken, so value decides: the least valuable
@@ -1856,12 +1885,17 @@ bool PrefixCacheIndex::take_free_slabs(std::uint32_t count, std::vector<std::uin
     out.clear();
     if (!host_fits(count, images)) { return false; }
     out.reserve(count);
-    host_images_ += images;
     for (std::uint32_t taken = 0; taken < count; ++taken) {
         std::pop_heap(free_slabs_.begin(), free_slabs_.end(), std::greater<>{});
         out.push_back(free_slabs_.back());
         free_slabs_.pop_back();
     }
+    if (!out.empty() && !backend_->ensure_host_slabs(out.back() + 1U)) {
+        for (auto slab : out) { free_slab(slab); }
+        out.clear();
+        return false;
+    }
+    host_images_ += images;
     return true;
 }
 

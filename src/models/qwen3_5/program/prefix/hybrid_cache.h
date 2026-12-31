@@ -64,6 +64,8 @@ struct HybridCacheCounters {
     std::uint64_t taps_skipped        = 0;
     std::uint64_t endpoints_created   = 0;
     std::uint64_t host_image_writes   = 0;
+    std::uint64_t first_kv_read_bytes = 0;
+    std::uint64_t first_state_read_bytes = 0;
     std::uint64_t host_block_writes   = 0;
     std::uint64_t host_copies_refused = 0; // to or from the Host tier, for want of memory
     std::uint64_t host_image_restores = 0;
@@ -106,8 +108,7 @@ public:
                       runtime::prefix_cache::TapPlannerConfig taps, LogicalKVPageStore& text_pages,
                       LogicalKVPageStore* backend_pages, StateImageStore& states,
                       qwen3_5::StateImageDevicePool& state_pool, const HybridHostLayout& host,
-                      std::vector<HybridRestoreLayer> layers,
-                      StartupPhaseScope* pin_progress = nullptr);
+                      std::vector<HybridRestoreLayer> layers);
     ~HybridPrefixCache() override;
 
     std::function<void(runtime::prefix_cache::SnapshotRef)> on_remove;
@@ -131,6 +132,8 @@ public:
 
     [[nodiscard]] const HybridCacheCounters& counters() const noexcept { return counters_; }
 
+    void anticipate_host_writes(std::uint32_t slabs) noexcept;
+    [[nodiscard]] std::uint64_t pinned_bytes() const noexcept;
     [[nodiscard]] bool host_tier() const noexcept { return !host_chunks_.empty(); }
     [[nodiscard]] bool host_import() const noexcept {
         return host_tier() && config_.host_blocks && config_.host_image_limit != 0U;
@@ -283,6 +286,7 @@ public:
                                            const StartupObserver& observer);
 
     // PrefixIndexBackend
+    bool ensure_host_slabs(std::uint32_t end) noexcept override;
     void release_device_block(std::uint32_t device_id) noexcept override;
     void release_snapshot(runtime::prefix_cache::SnapshotRef snapshot) noexcept override;
     void drop_snapshot_device_image(runtime::prefix_cache::SnapshotRef snapshot) noexcept override;
@@ -370,6 +374,8 @@ private:
     // crosses chunks, and every copy record carries its chunk as its group, so a strided copy
     // run never spans two chunks (two records of different chunks would otherwise form a run).
     std::vector<std::unique_ptr<HostPages>> host_chunks_;
+    struct Growth;
+    std::unique_ptr<Growth> growth_;
     std::uint32_t slabs_per_chunk_ = 0;
     cudaStream_t restore_stream_   = nullptr;
     std::vector<std::optional<HybridBlockPages>> blocks_;

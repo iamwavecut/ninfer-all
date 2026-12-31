@@ -101,7 +101,7 @@ PrefixReusePath reuse_path_for(pc::SnapshotKind kind) noexcept {
 
 // ---- construction ------------------------------------------------------------------------------
 
-void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
+void ProgramImpl::create_hybrid_prefix_cache() {
     if (context_cache.mode != ContextCacheMode::Hybrid || causal_scoring) {
         return;
     }
@@ -159,11 +159,6 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
             ContextCacheOptions::kDefaultLongAnchors),
         .history_limit = context_cache.max_long_anchors_per_continuation,
     };
-    const std::uint64_t host_bytes = static_cast<std::uint64_t>(slabs) * host.slab_bytes;
-    std::optional<StartupPhaseScope> phase;
-    if (host_bytes != 0) {
-        phase.emplace(observer, StartupPhase::HostKvPin, StartupProgressUnit::Bytes, host_bytes);
-    }
     // Restores land in forward order: each layer's KV planes or recurrent state.
     const TextConfig& text = parameters.model.config().text;
     std::vector<HybridRestoreLayer> layers;
@@ -175,14 +170,13 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
     }
     hybrid_ = std::make_unique<HybridPrefixCache>(
         device, config, taps, *text_kv_pages, backend_kv_pages.get(), *state_store, *state_images,
-        host, std::move(layers), phase ? &*phase : nullptr);
+        host, std::move(layers));
     hybrid_sessions_.resize(config.private_limit.value_or(max_concurrency));
     hybrid_sources_.resize(hybrid_sessions_.size());
     for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
         hybrid_lane_slots_[lane] = lane;
     }
     if (disk_kv_write || branch_handoff_) { set_branch_handoff(std::move(branch_handoff_)); }
-    if (phase) { phase->complete(host_bytes, host_bytes); }
 }
 
 void ProgramImpl::set_branch_handoff(BranchHandoff observer) {
@@ -881,12 +875,31 @@ bool ProgramImpl::hybrid_make_room(std::uint32_t text_pages, std::uint32_t backe
     const DeviceKVPagePool& text_pool = text_kv_pages->physical_pool();
     const DeviceKVPagePool* backend_pool =
         backend_kv_pages ? &backend_kv_pages->physical_pool() : nullptr;
-    while (text_pool.available_pages() < text_pages ||
-           (backend_pool != nullptr && backend_pool->available_pages() < backend_pages)) {
-        if (hybrid_->index().evict_device_blocks(1) != 0) { continue; }
-        if (admission && hybrid_->index().evict_slot_tail()) { continue; }
-        if (!hybrid_->transfers_pending()) { return false; }
-        hybrid_->drain();
+    auto& index = hybrid_->index();
+    const auto deficit = [&] {
+        const auto missing = [](std::uint32_t need, std::uint32_t available) {
+            return need > available ? need - available : 0U;
+        };
+        return std::max(missing(text_pages, text_pool.available_pages()),
+                        backend_pool ? missing(backend_pages, backend_pool->available_pages()) : 0U);
+    };
+    if (const auto need = deficit(); need && index.config().host_blocks) {
+        // A large admission can exceed the background reserve. Protect only the
+        // shortfall. The incoming path is already pinned and cannot be selected.
+        const auto writes = index.pending_evictions(need);
+        if (!writes.empty()) {
+            hybrid_->start_block_host_writes(writes, {}, 0.0, compute_streams, device.transfer_stream);
+        }
+    }
+    while (deficit()) {
+        if (index.evict_backed_device_blocks(deficit()) != 0) { continue; }
+        if (hybrid_->transfers_pending()) {
+            hybrid_->drain();
+            continue;
+        }
+        if (index.evict_device_blocks(deficit()) != 0) { continue; }
+        if (admission && index.evict_slot_tail()) { continue; }
+        return false;
     }
     return true;
 }
@@ -969,6 +982,13 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
     if (backend_pool) {
         transaction.backend_pages = backend_kv_pages->physical_pool().reserve(backend_need);
         if (!transaction.backend_pages) { return false; }
+    }
+    // Prepare the next state while the lane computes. The configured slab count
+    // remains an upper bound, including speculative growth.
+    if (hybrid_->host_tier() && index.config().host_image_limit != 0U) {
+        const auto used = index.used_host_slabs();
+        hybrid_->anticipate_host_writes(used + std::min(index.config().image_slabs,
+                                                       index.config().host_slabs - used));
     }
     transaction.state = state_store->reserve_destination();
     if (!transaction.state &&
@@ -1723,7 +1743,7 @@ pc::SnapshotRef ProgramImpl::hybrid_publish_pending(SequenceState& sequence, boo
             index.inherit_heat(published.snapshot, lane.lineage_heat);
             if (!context_cache.rolling_retention) { lane.lineage_heat = {}; }
         }
-        if (tap.image.valid() && index.eager_backup()) {
+        if (tap.image.valid() && (index.eager_backup() || !hybrid_file_.empty())) {
             (void)hybrid_->start_snapshot_host_write(published.snapshot, lane.superseded_tap,
                                                      compute_streams, device.transfer_stream);
         }
@@ -2130,16 +2150,30 @@ void ProgramImpl::hybrid_release_lane(std::uint32_t lane, AbortResult* aborted) 
         state.pending.clear();
         hybrid_hold_drop(state);
         if (state.active) {
-            // The lane's blocks become evictable once its pins go: back them on the Host tier
-            // first, in one batch, so eviction drops Device copies instead of losing nodes.
-            try {
-                hybrid_->start_block_host_writes(state.path, state.superseded_tap,
-                                                 index.retained_priority(state.published),
-                                                 compute_streams, device.transfer_stream);
-            } catch (...) {}
             index.release_path(state.path);
             state.active = false;
             hybrid_trim_owners();
+            try {
+                if (!hybrid_file_.empty()) {
+                    // A shutdown file exports the host tier, including still-resident paths.
+                    hybrid_->start_block_host_writes(state.path, state.superseded_tap,
+                                                     index.retained_priority(state.published),
+                                                     compute_streams, device.transfer_stream);
+                } else if (index.config().host_blocks) {
+                    // Cover one more prefill chunk in the tighter pool, not the entire
+                    // completed conversation. The transfer stream owns each page until landing.
+                    auto available = text_kv_pages->physical_pool().available_pages();
+                    if (backend_kv_pages) {
+                        available = std::min(available, backend_kv_pages->physical_pool().available_pages());
+                    }
+                    const auto chunk = 1U + (prefill_chunk - 1U) / kBlock;
+                    if (chunk > available) {
+                        const auto writes = index.pending_evictions(chunk - available);
+                        hybrid_->start_block_host_writes(writes, state.superseded_tap, 0.0,
+                                                         compute_streams, device.transfer_stream);
+                    }
+                }
+            } catch (...) {}
             // Host write-through can evict a tap. Check after it settles the
             // victims and before the lane forgets which snapshots it created.
             if (aborted) {
@@ -2274,7 +2308,7 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                         // Superseded first, so the Host write below can take its slabs.
                         hybrid_supersede_resume(lane_state, lane_state.deepest_snapshot,
                                                 pc::Supersession::Endpoint);
-                        if (index.eager_backup()) {
+                        if (index.eager_backup() || !hybrid_file_.empty()) {
                             (void)hybrid_->start_snapshot_host_write(
                                 published.snapshot, lane_state.superseded_tap, compute_streams,
                                 device.transfer_stream);
@@ -2346,17 +2380,9 @@ std::uint32_t ProgramImpl::hybrid_reclaim_device_kv(std::uint32_t main_pages,
     const std::uint32_t text_target = text_pool.available_pages() + main_pages;
     const std::uint32_t backend_target =
         backend_pool != nullptr ? backend_pool->available_pages() + backend_pages : 0U;
-    std::uint32_t released = 0;
-    while (text_pool.available_pages() < text_target ||
-           (backend_pool != nullptr && backend_pool->available_pages() < backend_target)) {
-        const std::uint32_t count = hybrid_->index().evict_device_blocks(1);
-        if (count == 0) {
-            if (!hybrid_->transfers_pending()) { break; }
-            hybrid_->drain();
-            continue;
-        }
-        released += count;
-    }
+    const auto before = text_pool.available_pages();
+    (void)hybrid_make_room(text_target, backend_target, false);
+    const auto released = text_pool.available_pages() - before;
     if (released != 0) { advance_resource_revision(); }
     return released;
 }
@@ -2371,6 +2397,9 @@ HybridPrefixCacheStats ProgramImpl::hybrid_stats() const noexcept {
     out.snapshots                       = index.snapshots;
     out.device_resident_blocks          = index.device_resident_blocks;
     out.device_evictable_blocks         = index.device_evictable_blocks;
+    out.host_pinned_bytes               = hybrid_->pinned_bytes();
+    out.first_kv_read_bytes             = counters.first_kv_read_bytes;
+    out.first_state_read_bytes          = counters.first_state_read_bytes;
     out.host_slabs                      = config.host_slabs;
     out.host_free_slabs                 = index.host_free_slabs;
     out.host_state_slots                = index.host_images;

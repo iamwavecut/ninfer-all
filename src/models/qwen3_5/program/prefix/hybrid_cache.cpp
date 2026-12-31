@@ -7,7 +7,11 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <condition_variable>
 #include <exception>
+#include <mutex>
+#include <thread>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -30,7 +34,7 @@ namespace {
 
 constexpr auto kFullPage = static_cast<std::uint32_t>(kPagedKVPageSize);
 // Largest single pinned allocation of the Host slab pool.
-constexpr std::size_t kHostChunkBytes = std::size_t{4} << 30U;
+constexpr std::size_t kHostChunkBytes = std::size_t{128} << 20U;
 
 std::span<const std::byte* const> const_records(const std::vector<std::byte*>& records) noexcept {
     return {reinterpret_cast<const std::byte* const*>(records.data()), records.size()};
@@ -47,13 +51,80 @@ RankStreams on_every_rank(cudaStream_t stream) {
 
 } // namespace
 
+// Only the worker fills chunk slots, once each, in increasing order. A release store
+// publishes the initialized address before the index can use any slab in the chunk.
+// A refused allocation leaves the entire previously pinned prefix available.
+struct HybridPrefixCache::Growth {
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::atomic<std::uint32_t> ready{0};
+    std::uint32_t wanted = 0;
+    bool stopped = false;
+    std::thread worker;
+
+    Growth(HybridPrefixCache& pool, const DeviceContext& device)
+        : worker([this, &pool, &device] {
+              try {
+                  device.bind_to_current_thread();
+                  std::unique_lock lock(mutex);
+                  while (true) {
+                      wake.wait(lock, [&] { return stopped || wanted > ready.load(); });
+                      if (stopped) { return; }
+                      const auto first = ready.load();
+                      const auto count = std::min(pool.slabs_per_chunk_, pool.config_.host_slabs - first);
+                      lock.unlock();
+                      auto chunk = std::make_unique<HostPages>(count * pool.host_layout_.slab_bytes);
+                      chunk->pin();
+                      pool.host_chunks_[first / pool.slabs_per_chunk_] = std::move(chunk);
+                      lock.lock();
+                      ready.store(first + count);
+                      wake.notify_all();
+                  }
+              } catch (...) {
+                  std::lock_guard lock(mutex);
+                  stopped = true;
+                  wake.notify_all();
+              }
+          }) {}
+
+    ~Growth() {
+        {
+            std::lock_guard lock(mutex);
+            stopped = true;
+        }
+        wake.notify_all();
+        worker.join();
+    }
+};
+
+void HybridPrefixCache::anticipate_host_writes(std::uint32_t slabs) noexcept {
+    if (!growth_ || growth_->ready.load() >= slabs) { return; }
+    std::lock_guard lock(growth_->mutex);
+    growth_->wanted = std::max(growth_->wanted, std::min(config_.host_slabs, slabs));
+    growth_->wake.notify_all();
+}
+
+bool HybridPrefixCache::ensure_host_slabs(std::uint32_t end) noexcept {
+    if (!growth_ || end > config_.host_slabs) { return false; }
+    if (growth_->ready.load() >= end) { return true; }
+    anticipate_host_writes(end);
+    std::unique_lock lock(growth_->mutex);
+    growth_->wake.wait(lock, [&] { return growth_->stopped || growth_->ready.load() >= end; });
+    if (growth_->ready.load() >= end) { return true; }
+    ++counters_.host_copies_refused;
+    return false;
+}
+
+std::uint64_t HybridPrefixCache::pinned_bytes() const noexcept {
+    return growth_ ? std::uint64_t{growth_->ready.load()} * host_layout_.slab_bytes : 0U;
+}
+
 HybridPrefixCache::HybridPrefixCache(const DeviceContext& device, const PrefixIndexConfig& config,
                                      TapPlannerConfig taps, LogicalKVPageStore& text_pages,
                                      LogicalKVPageStore* backend_pages, StateImageStore& states,
                                      qwen3_5::StateImageDevicePool& state_pool,
                                      const HybridHostLayout& host,
-                                     std::vector<HybridRestoreLayer> layers,
-                                     StartupPhaseScope* pin_progress)
+                                     std::vector<HybridRestoreLayer> layers)
     : config_(config), taps_(taps), text_pages_(&text_pages), backend_pages_(backend_pages),
       states_(&states), state_pool_(&state_pool), host_layout_(host), images_(config.max_snapshots),
       layers_(std::move(layers)), produced_(device) {
@@ -87,24 +158,8 @@ HybridPrefixCache::HybridPrefixCache(const DeviceContext& device, const PrefixIn
         }
         slabs_per_chunk_ = static_cast<std::uint32_t>(
             std::max<std::size_t>(1U, kHostChunkBytes / host.slab_bytes));
-        const std::uint64_t total = static_cast<std::uint64_t>(config.host_slabs) * host.slab_bytes;
-        std::uint64_t pinned      = 0;
-        host_chunks_.reserve((config.host_slabs + slabs_per_chunk_ - 1U) / slabs_per_chunk_);
-        for (std::uint32_t first = 0; first < config.host_slabs; first += slabs_per_chunk_) {
-            const std::uint32_t slabs = std::min(slabs_per_chunk_, config.host_slabs - first);
-            const std::size_t bytes   = static_cast<std::size_t>(slabs) * host.slab_bytes;
-            try {
-                host_chunks_.push_back(std::make_unique<HostPages>(bytes));
-                host_chunks_.back()->pin();
-            } catch (const std::exception& error) {
-                throw std::runtime_error("pinning the hybrid prefix cache Host tier failed after " +
-                                         std::to_string(pinned >> 20U) + " of " +
-                                         std::to_string(total >> 20U) + " MiB (" + error.what() +
-                                         "); lower --host-cache-mib");
-            }
-            pinned += bytes;
-            if (pin_progress != nullptr) { pin_progress->progress(pinned, total); }
-        }
+        host_chunks_.resize(1U + (config.host_slabs - 1U) / slabs_per_chunk_);
+        growth_ = std::make_unique<Growth>(*this, device);
         CUDA_CHECK(cudaStreamCreateWithFlags(&restore_stream_, cudaStreamNonBlocking));
     }
     blocks_.reserve(config.max_nodes);
@@ -112,6 +167,7 @@ HybridPrefixCache::HybridPrefixCache(const DeviceContext& device, const PrefixIn
 }
 
 HybridPrefixCache::~HybridPrefixCache() {
+    growth_.reset();
     // Stores referenced by the cache may already be gone; only CUDA objects are released here.
     if (restore_stream_ != nullptr) {
         (void)ninfer::wait_for_stream(restore_stream_);
@@ -495,6 +551,7 @@ void HybridPrefixCache::start_block_host_writes(std::span<const NodeRef> nodes, 
     };
     try {
         for (const NodeRef node : nodes) {
+            if (!index_->valid(node)) { continue; }
             const NodeView view = index_->node(node);
             if (view.device != CopyState::Resident || view.host != CopyState::Absent) { continue; }
             index_->pin_node(node);
@@ -728,6 +785,17 @@ void HybridPrefixCache::submit_restore() {
     }
     restore_.submitted = true;
     restore_.ticket    = next_ticket_++;
+    for (const auto node : restore_.nodes) {
+        if (index_->first_read(index_->node(node).host_slab)) {
+            counters_.first_kv_read_bytes += host_layout_.block_payload();
+        }
+    }
+    if (restore_.tail && index_->first_read(index_->snapshot(*restore_.tail).host_slabs.back())) {
+        counters_.first_kv_read_bytes += host_layout_.block_payload();
+    }
+    if (restore_.image && index_->first_read(index_->snapshot(*restore_.image).host_slabs.front())) {
+        counters_.first_state_read_bytes += host_layout_.image_payload;
+    }
     counters_.host_block_restores += restore_.nodes.size();
     counters_.host_tail_restores += restore_.tail ? 1U : 0U;
     counters_.host_image_restores += restore_.image ? 1U : 0U;

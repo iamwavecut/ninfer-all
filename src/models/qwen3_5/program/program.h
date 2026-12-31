@@ -297,6 +297,7 @@ struct HybridPrefixCacheStats {
     std::uint32_t host_free_slabs            = 0;
     std::uint32_t host_state_slots           = 0;
     std::uint32_t host_kv_slabs              = 0;
+    std::uint64_t host_pinned_bytes          = 0;
     std::uint64_t host_slab_bytes            = 0;
     std::uint32_t free_device_snapshot_slots = 0;
     std::uint64_t admissions                 = 0;
@@ -309,6 +310,8 @@ struct HybridPrefixCacheStats {
     std::uint64_t taps_skipped               = 0;
     std::uint64_t endpoints_created          = 0;
     std::uint64_t host_image_writes          = 0;
+    std::uint64_t first_kv_read_bytes = 0;
+    std::uint64_t first_state_read_bytes = 0;
     std::uint64_t host_block_writes          = 0;
     std::uint64_t host_copies_refused        = 0;
     std::uint64_t host_image_restores        = 0;

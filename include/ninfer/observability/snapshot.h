@@ -218,6 +218,9 @@ struct RuntimeStats {
     std::uint64_t hybrid_host_copies_refused     = 0;
     std::uint64_t hybrid_host_image_restores     = 0;
     std::uint64_t hybrid_host_block_restores     = 0;
+    std::uint64_t hybrid_host_pinned_bytes       = 0;
+    std::uint64_t hybrid_first_kv_read_bytes     = 0;
+    std::uint64_t hybrid_first_state_read_bytes  = 0;
     std::uint64_t hybrid_host_write_bytes        = 0;
     std::uint64_t hybrid_host_restore_bytes      = 0;
     std::uint64_t hybrid_evicted_blocks          = 0;
