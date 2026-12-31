@@ -80,10 +80,8 @@ ALT_EXTRA_FLAGS = os.environ.get("AB_ALT_EXTRA_FLAGS", ALT_CACHE_FLAG).split()
 CATALOG_ONLY_FLAGS = {
     ORIGINAL_CACHE_FLAG, "--device-state-slots", "--host-state-slots", "--host-kv-mib",
     "--max-private-continuations", "--max-shared-prefixes", "--max-long-anchors-per-continuation",
-    "--long-anchor-spacing", "--auto-prefix-grid", "--context-cache-policy",
-    "--release-diverged-checkpoints", "--thorough-admission-search", "--recency-eviction",
-    "--disk-kv-path", "--disk-kv-gib", "--disk-kv-restore", "--no-disk-kv-write",
-    "--disk-kv-directstorage",
+    "--long-anchor-spacing", "--auto-prefix-grid", "--no-endpoint-anchors", "--progress-anchor-tokens",
+    "--release-diverged-checkpoints", "--thorough-admission-search", "--value-aware-demote",
 }
 HOST = os.environ.get("AB_HOST", "127.0.0.1")
 PORT = int(os.environ.get("AB_PORT", "8080"))
@@ -817,7 +815,7 @@ def main():
     log("model: %s" % model)
     log("treatment flags: %s" % flag_str(treat_flags))
     if "alt" in arms:
-        log("alt flags: treatment + %s" % " ".join(ALT_EXTRA_FLAGS))
+        log("alt flags: %s" % flag_str(alt_flags))
     log("control drops (not in its --help): %s" % ", ".join(dropped))
     if args.dry_run:
         for seed in seeds:

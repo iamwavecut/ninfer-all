@@ -535,8 +535,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                longer for a costly request, exploring every\n"
            "                                eligible option\n"
            "  --recency-eviction            under pressure give up the least recently used\n"
-           "                                owners first, only as many as needed, and demote\n"
-           "                                kept ones to Host\n"
+           "                                eligible entries first in the selected cache\n"
            "  --value-aware-demote          under pressure prefer evicting the conversations\n"
            "                                cheapest to rebuild and demoting the costliest\n"
            "  --kv-lease-growth             reserve a 4096-token output window and extend it\n"
@@ -1423,10 +1422,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::switch_option(arg, "recency-eviction", [&](bool on) {
                 options.context_cache.recency_eviction = on;
-                if (on) {
-                    legacy_cache_flag         = "--recency-eviction";
-                    context_capacity_explicit = true;
-                }
+                if (on) { context_capacity_explicit = true; }
             })) {
             continue;
         }

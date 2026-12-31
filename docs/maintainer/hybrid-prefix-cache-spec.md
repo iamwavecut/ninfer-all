@@ -24,7 +24,7 @@ entry), where `ninfer-serve` also selects it by default. Its state
 images are sharded over the ranks like the live state, and its copies run on every rank's stream.
 The checkpoint catalog's own policies are rejected with it (
 `--auto-prefix-grid`, `--context-cache-policy`, `--release-diverged-checkpoints`,
-`--thorough-admission-search`, `--recency-eviction`, `--value-aware-demote`). Host
+`--thorough-admission-search`, `--value-aware-demote`). Host
 restores and snapshot copies take the rank-stream form of the KV and StateImage copy routines, and a
 Vision prefill uses the concurrent overlay window when one is configured. The measurements below are the original
 author's on an RTX 5090.

@@ -126,7 +126,13 @@ shorter prefix. The final reuse count includes only the longest match. Once the 
 computed any tokens, it keeps that state. Qwen4 and Flash-Next can also share the active
 sequence's [complete KV pages](#shared-pages).
 
-When space runs out, the store keeps prefixes with more recent branches first, then those with
+With `--recency-eviction`, the store uses the time of the last hit or publication
+to choose which idle images to release. This order takes precedence over branch
+counts, restore counts, session keys and inherited demand. A prefix cache file
+preserves the order. The separate disk tier has no usage log. At restart, it
+assigns initial ages in directory scan order.
+
+By default, when space runs out, the store keeps prefixes with more recent branches first, then those with
 more recent restore activity. For equally popular states, it compares the tokens of prefill
 that a restore saves per byte it can reclaim. It breaks ties by recency. Cold states with no
 active branches or recent restores leave in order of last use. Several checkpoints along one branch

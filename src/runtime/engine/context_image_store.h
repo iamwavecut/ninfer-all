@@ -209,6 +209,7 @@ enum class ImageAdmission { BestEffort, Required };
 
 struct ContextImageStoreOptions {
     bool rolling_retention = false;
+    bool recency_eviction = false;
     // Host pages the images may hold, rounded down to whole pages; zero disables the store.
     std::uint64_t host_budget = 0;
     // Of those, the pages pin_reserve() pins at startup, and that pin_behind()'s thread pins back
@@ -272,6 +273,7 @@ context_image_store_options(const ContextCacheOptions& cache, std::uint64_t host
                             std::function<std::uint64_t(std::uint32_t)> stable_bytes) {
     ContextImageStoreOptions out;
     out.rolling_retention = cache.rolling_retention;
+    out.recency_eviction = cache.recency_eviction;
     out.host_budget  = host_budget;
     out.host_reserve = host_reserve;
     out.stable_bytes = std::move(stable_bytes);
@@ -484,6 +486,7 @@ public:
                    std::function<std::uint64_t(std::uint32_t)> image_bytes,
                    std::function<void()> sync) {
         rolling_ = options.rolling_retention;
+        recency_ = options.recency_eviction;
         host_budget_  = options.host_budget / kPageBytes * kPageBytes;
         host_reserve_ = std::min(options.host_reserve / kPageBytes * kPageBytes, host_budget_);
         pinnable_     = options.pinnable;
@@ -626,6 +629,7 @@ public:
 
     template<class Slot>
     [[nodiscard]] bool colder_slot(const Slot& a, const Slot& b, std::size_t slots) const {
+        if (recency_) { return a.last_used < b.last_used; }
         const bool left = sessions_.live(a.session, slots), right = sessions_.live(b.session, slots);
         return left == right ? a.last_used < b.last_used : !left;
     }
@@ -1689,6 +1693,7 @@ private:
     }
 
     [[nodiscard]] bool colder(const Image& a, const Image& b, bool host = false) const {
+        if (recency_) { return a.last_used < b.last_used; }
         const auto left = forks(a), right = forks(b);
         if (left != right) { return left < right; }
         const auto x = heat(a), y = heat(b);
@@ -1732,7 +1737,8 @@ private:
         for (std::size_t i = 0; i < images_.size(); ++i) {
             const auto& image = images_[i];
             if (image.pages.empty() || image.anchor.use_count() > 1) { continue; }
-            if (admission == ImageAdmission::BestEffort && (forks(image) || heat(image) > credit)) {
+            if (!recency_ && admission == ImageAdmission::BestEffort &&
+                (forks(image) || heat(image) > credit)) {
                 continue;
             }
             order.push_back(i);
@@ -2102,6 +2108,7 @@ private:
             }
         }
         if (first == nullptr || spare) { return first; }
+        if (recency_) { return image.last_used < first->last_used ? nullptr : first; }
         const bool worth_more = forks(*first) > forks(image) ||
                                 (forks(*first) == forks(image) && heat(*first) > heat(image));
         return worth_more ? nullptr : first;
@@ -2246,6 +2253,7 @@ private:
     prefix_cache::ImageCost cost_;
     std::uint64_t clock_       = 0;
     bool rolling_ = false;
+    bool recency_ = false;
     prefix_cache::SessionHistory sessions_;
     std::uint64_t demand_      = 0;
     std::string profile_;

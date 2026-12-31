@@ -37,8 +37,8 @@ PORT = int(os.environ.get("DECISION_AB_PORT", "18092"))
 BASE = f"http://127.0.0.1:{PORT}"
 COMMON = ["--host", "127.0.0.1", "--port", str(PORT), "--device", "0", "--max-context", "16384",
           "--max-concurrency", "4", "--concurrent-prefill"]
-# Options only the checkpoint catalog serves, as the field report ran it; naming any selects it.
-CATALOG = ["--auto-prefix-grid", "--derive-session-keys"]
+# Reproduce the field report even when its options also work in the default cache.
+CATALOG = ["--use-original-prefix-caching", "--auto-prefix-grid", "--derive-session-keys"]
 # The bench warms up with three triage cases before its timed cases.
 WARMUP_CASES = 3
 # Token counts of 1,000 and more are logged with thousands separators.
