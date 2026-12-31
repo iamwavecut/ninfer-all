@@ -351,8 +351,8 @@ tensor cores or >48 KiB shared memory:
   Mixing Pascal (`sm_60`/`sm_61`, CUDA 12 only) with Blackwell (`sm_120a`, CUDA 13 only) in one
   process is refused by the launcher because no single CUDA toolkit compiles both targets.
 
-The GTX 1080 Ti (250 W) and Tesla P40 (250 W) device route profiles are built in; other Pascal cards
-run startup probes (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
+The GTX 1070 (151 W), GTX 1080 (180 W), GTX 1080 Ti (250 W) and Tesla P40 (250 W) device route profiles
+are built in; other Pascal cards run startup probes (see [device profiles](https://iamwavecut.github.io/ninfer-all/docs/device-profiles.html)).
 `sm_61` is verified end-to-end on GTX 1080 Ti and 2× Tesla P40; `sm_60` (Tesla P100) is
 compile-verified only because no `sm_60` host with a CUDA 12.8-compatible driver was available.
 
