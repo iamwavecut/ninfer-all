@@ -42,7 +42,9 @@ On an RTX 4090 with an EPYC 7742 and the default 8 GiB budget, Qwen3.8-27B was r
 instead of 8.6 to 8.9 s and used 6.5 GiB of host memory instead of 9.1 GiB after six conversations.
 Qwen4-35B-A3B with experts in host memory used 35.8 GiB instead of 43.3 GiB while idle, and 38.0 GiB
 after a chat with images. Times over the five loads measured, with the cache growing beside
-requests, stayed within 1% of the build before (2026-12-31).
+requests, stayed within 1% of the build before. With `--disk-kv-restore`, the first turn of each
+conversation after a restart took 15 to 25 ms more, about 405 ms, while the cache grew for it
+(2026-12-31).
 
 ## Disk tier
 
