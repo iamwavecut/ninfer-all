@@ -204,23 +204,22 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
               [](const PlannedTap& left, const PlannedTap& right) {
                   return left.position < right.position;
               });
-    // A geometric ladder can leave its largest gap at the root after
-    // rounding up to chunk ends. Balance the first two intervals without
-    // spending another image or moving a named boundary.
+    // When chunk rounding leaves a larger gap at the root than the
+    // next interval, spend a spare tap there. Keep all existing frontiers.
     const auto step = config.chunk_tokens;
-    if (step && accepted.size() >= 2 && accepted[0].placement == TapPlacement::Flexible &&
-        accepted[1].placement == TapPlacement::Flexible &&
-        !std::binary_search(boundaries.begin(), boundaries.end(), accepted[0].position)) {
+    if (step && accepted.size() >= 2 && accepted.size() < config.max_new_taps &&
+        accepted[0].placement == TapPlacement::Flexible &&
+        accepted[1].placement == TapPlacement::Flexible) {
         const auto first = (accepted[0].position - base - 1) / step + 1;
         const auto second = (accepted[1].position - base - 1) / step + 1;
-        const auto mid = (second + 1) / 2;
-        if (first < second && first > mid) {
-            const auto at = base + mid * step;
+        if (first < second && first > (second + 1) / 2) {
+            const auto at = base + (first / 2) * step;
             const auto gap = std::max(config.min_gap_tokens, kMinimumTapSeparation);
             const auto nearby = [&](std::uint32_t other) { return distance(at, other) < gap; };
-            if (at - base >= gap && !inside_exclusion(at, exclusions) &&
+            if (at - base >= gap && accepted[0].position - at >= gap &&
+                !inside_exclusion(at, exclusions) &&
                 std::none_of(existing_frontiers.begin(), existing_frontiers.end(), nearby)) {
-                accepted[0].position = at;
+                accepted.insert(accepted.begin(), PlannedTap{at, TapPlacement::Flexible});
             }
         }
     }

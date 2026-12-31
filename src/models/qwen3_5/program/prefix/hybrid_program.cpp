@@ -142,7 +142,7 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
         .max_new_taps   = *options.max_new_taps,
         .ladder_tokens  = *options.tap_ladder_tokens,
         .min_gap_tokens = *options.tap_min_gap_tokens,
-        .chunk_tokens   = prefill_chunk,
+        .chunk_tokens   = slabs ? prefill_chunk : 0U,
     };
     const std::uint64_t host_bytes = static_cast<std::uint64_t>(slabs) * host.slab_bytes;
     std::optional<StartupPhaseScope> phase;

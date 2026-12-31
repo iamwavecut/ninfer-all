@@ -1069,9 +1069,10 @@ void test_branch_history() {
                                          {15648, TapHintKind::MessageBoundary},
                                          {15667, TapHintKind::MessageBoundary}}};
     const auto planned = plan_taps(tokens.size(), 0, hints, {}, {}, config);
-    require(planned.size() == 3 && planned.front().position == 6144 &&
+    require(planned.size() == 4 && planned.front().position == 4096 &&
+                planned[1].position == 7482 &&
                 planned.front().placement == TapPlacement::Flexible,
-            "bound the first uncovered interval without an extra image");
+            "bound the first uncovered interval without losing the next checkpoint");
     const std::array<std::uint32_t, 1> existing{5400};
     const auto covered = plan_taps(tokens.size(), 0, hints, existing, {}, config);
     require(covered.size() == 3 && covered.front().position >= existing.front() + 2048,
@@ -1082,8 +1083,12 @@ void test_branch_history() {
     require(preceding_message(hints, 14059, tokens.size()) == 15648 &&
                 preceding_message(hints, 15660, tokens.size()) == 0,
             "move the opener only before a short question after an edit");
-    const std::array<TapExclusion, 1> media{{{6100, 6200}}};
-    require(plan_taps(tokens.size(), 0, hints, {}, media, config).front().position != 6144,
+    auto capped = config;
+    capped.max_new_taps = 3;
+    require(plan_taps(tokens.size(), 0, hints, {}, {}, capped).front().position == 7482,
+            "a full tap budget must preserve the geometric ladder");
+    const std::array<TapExclusion, 1> media{{{4000, 4200}}};
+    require(plan_taps(tokens.size(), 0, hints, {}, media, config).front().position != 4096,
             "a balanced checkpoint cannot split an image");
 }
 

@@ -419,8 +419,9 @@ planning alone cannot renew it. The next traversal can capture a state that was
 too expensive or impossible to retain on the first pass. The restore path still
 compares tokens and execution identity.
 
-The planner can move the first flexible ladder point back to a chunk end to balance
-the first two gaps. It leaves named boundaries in place. If an edit precedes a short
+With a host pool and a spare tap, the planner can add a checkpoint at a chunk
+end inside a long first gap. It keeps the other checkpoints in place. This costs
+one more state image and shares the existing full blocks. If an edit precedes a short
 last message and the split does not pay, the start of that message can take the
 place of the nearby opener. The number of available taps does not change.
 If another request needs that prefix during prefill, a tap in the final partial
