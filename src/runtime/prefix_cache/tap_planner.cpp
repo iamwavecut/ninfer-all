@@ -216,7 +216,10 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
         const auto mid = (second + 1) / 2;
         if (first < second && first > mid) {
             const auto at = base + mid * step;
-            if (at - base >= config.min_gap_tokens && !inside_exclusion(at, exclusions)) {
+            const auto gap = std::max(config.min_gap_tokens, kMinimumTapSeparation);
+            const auto nearby = [&](std::uint32_t other) { return distance(at, other) < gap; };
+            if (at - base >= gap && !inside_exclusion(at, exclusions) &&
+                std::none_of(existing_frontiers.begin(), existing_frontiers.end(), nearby)) {
                 accepted[0].position = at;
             }
         }

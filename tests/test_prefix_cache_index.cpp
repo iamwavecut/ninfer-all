@@ -1072,6 +1072,10 @@ void test_branch_history() {
     require(planned.size() == 3 && planned.front().position == 6144 &&
                 planned.front().placement == TapPlacement::Flexible,
             "bound the first uncovered interval without an extra image");
+    const std::array<std::uint32_t, 1> existing{5400};
+    const auto covered = plan_taps(tokens.size(), 0, hints, existing, {}, config);
+    require(covered.size() == 3 && covered.front().position >= existing.front() + 2048,
+            "a balanced checkpoint must keep its distance from a retained frontier");
     require(preceding_message(hints, 14059, tokens.size()) == 15648 &&
                 preceding_message(hints, 15660, tokens.size()) == 0,
             "move the opener only before a short question after an edit");

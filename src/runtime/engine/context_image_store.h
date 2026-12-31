@@ -532,19 +532,24 @@ public:
     // or the lane may have rewound and overwritten some of its stable rows.
     [[nodiscard]] bool pays_after_resume(std::uint32_t at, std::uint32_t from,
                                          const Lineage* lineage) const {
-        if (!lineage || !from || !enabled() || at <= from) { return pays(at, from); }
-        const bool retained = std::any_of(lineage->votes.begin(), lineage->votes.end(),
+        return savings_after_resume(at, from, lineage) > 0;
+    }
+
+    [[nodiscard]] double savings_after_resume(std::uint32_t at, std::uint32_t from,
+                                              const Lineage* lineage) const {
+        if (!enabled() || at <= from) { return 0; }
+        const auto bytes = image_bytes_(at);
+        if (page_rounded(bytes) > host_budget_) { return 0; }
+        const bool retained = lineage && from && std::any_of(lineage->votes.begin(), lineage->votes.end(),
             [from](const auto& vote) {
                 const auto anchor = vote->anchor.lock();
                 return anchor && anchor->position == from;
             });
-        if (!retained) { return pays(at, from); }
-        const auto bytes = image_bytes_(at);
-        if (page_rounded(bytes) > host_budget_) { return false; }
+        if (!retained) { return cost_.savings(at, from, bytes); }
         const auto limit = std::min({stable_pages(at), stable_pages(from), lineage->pages.size()});
         std::size_t shared = 0;
         while (shared < limit && !lineage->pages[shared].expired()) { ++shared; }
-        return cost_.pays(at, from, bytes, shared * kPageBytes, image_bytes_(from));
+        return cost_.savings(at, from, bytes, shared * kPageBytes, image_bytes_(from));
     }
 
     void filter_candidates(std::vector<std::uint32_t>& cuts, std::uint32_t reused,
@@ -623,8 +628,8 @@ public:
         };
         const auto value = [&](std::uint32_t at, double votes) -> pc::BranchHistory::Candidate {
             const auto cut = predicted_departure(at, from, end, minimum, grid, media, kept);
-            if (!cut || !pays_after_resume(cut, from, &lineage)) { return {}; }
-            return {at, (cut - from) * votes};
+            if (!cut) { return {}; }
+            return {at, savings_after_resume(cut, from, &lineage) * votes};
         };
         const auto predicted = branches_.predict(observed, from, end, key, value);
         return predicted ? predicted : observed;

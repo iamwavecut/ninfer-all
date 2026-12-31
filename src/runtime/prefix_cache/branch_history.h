@@ -31,6 +31,10 @@ public:
         ++clock_;
         const bool record = observed >= kMinimumTapSeparation && observed < end &&
                             end - observed > 1;
+        if (end <= kMinimumTapSeparation || (!size_ && !record)) { return 0; }
+        // Reject unrelated histories before hashing long prompts. The full
+        // prefix key still includes every token and media identity up to at.
+        const auto root = static_cast<std::uint32_t>(key(kMinimumTapSeparation));
         Candidate best;
         const auto rank = [&](std::uint32_t at, double votes) {
             if (at <= from || at >= end || votes < 0.5) { return; }
@@ -43,12 +47,13 @@ public:
         for (std::size_t i = 0; i < size_; ++i) {
             auto entry = entries_[i];
             if (!recorded && observed < entry.at) {
-                fresh = {observed, key(observed), {1, clock_}};
+                fresh = {observed, root, key(observed), {1, clock_}};
                 recorded = true;
             }
             const auto weight = entry.heat.at(clock_, kTurnover);
             if (weight < 0.5) { continue; }
-            if (entry.at < end && (entry.at > from || entry.at == observed) &&
+            if (entry.root == root && entry.at < end &&
+                (entry.at > from || entry.at == observed) &&
                 key(entry.at) == entry.key) {
                 if (record && entry.at == observed) {
                     entry.heat.restored(clock_, kTurnover);
@@ -59,7 +64,7 @@ public:
             entries_[kept++] = entry;
         }
         size_ = kept;
-        if (!recorded) { fresh = {observed, key(observed), {1, clock_}}; }
+        if (!recorded) { fresh = {observed, root, key(observed), {1, clock_}}; }
         if (fresh.at) {
             rank(fresh.at, 1);
             // Do not fill the history with ordinary endpoint hits.
@@ -72,7 +77,7 @@ private:
     // At most eight KiB per cache. Halve the weight after 128 admissions.
     static constexpr std::size_t kTurnover = 256;
     struct Entry {
-        std::uint32_t at;
+        std::uint32_t at, root;
         std::uint64_t key;
         ReuseHeat heat;
     };
