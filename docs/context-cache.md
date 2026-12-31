@@ -251,6 +251,23 @@ Prefix reuse is on by default. A chat, an agent that reviews it, and a request t
 earlier message can continue the same history. They need no branch ID or extra switch. The
 rendered tokens, media and execution settings must match through the point of reuse.
 
+### Branching support by architecture
+
+All text generation cores can remember a split after the checkpoint leaves memory.
+The table shows what a branch can share. A matching prefix still needs a complete
+restart state for every participating device.
+
+| Model core | Common prefix | Private data on each branch |
+| --- | --- | --- |
+| Qwen3.5 dense and MoE, including Qwen3.6 and Qwen3.8 variants | Complete 64-token blocks in the tree, including pinned direct graft roots | The partial tail, changed blocks and recurrent or draft state for all visits |
+| Flash-Next, Qwen4 dense and MoE, Edge0 | Immutable host pages and complete restored KV pages with their pooled keys | Incomplete index blocks, writable draft pages and recurrent state |
+| Gemma 4, Flint, DeepSeek-V4.1-Flash, Hy4-Flash, Inkling 2, Neutrino-2, Mistral 5 Nano and Flash, Muse Glimmer | Immutable host pages from the same history when the image layout permits sharing | Changed pages and each model's mutable state, including windows and loop visits where applicable |
+
+A loop requires a state for each visit. It does not by itself disable branching.
+The Dexter action engine reuses unchanged input between steps. It has no text sessions.
+
+### Checkpoint selection
+
 - **A second continuation.** Before a new suffix changes a live state, the image cache tries to
   save that state in the existing host budget. If the state is already in the store, the new
   branch takes its immutable pages by reference. Disposable requests leave no private endpoint.

@@ -1438,6 +1438,15 @@ void check_cache_file(const std::filesystem::path& root) {
         (void)loads(store, a, 100, 1); // a is now the most recently used
         PrefixCacheSaveControl control;
         check(store.save_file(file, "build-1", control) == 2U, "both images saved");
+        for (const auto& target : {std::string("older"), std::string("older.tmp")}) {
+            const auto prior = root / target;
+            std::ofstream(prior, std::ios::binary) << "NINFSES1payload";
+            PrefixCacheSaveControl denied;
+            check(!store.save_file(root / "older", "build-1", denied),
+                  "an image save accepted an old slot path");
+            check(std::filesystem::file_size(prior) == 15, "image save damaged an old slot");
+            std::filesystem::remove(prior);
+        }
     }
     {
         Store store;

@@ -3,7 +3,6 @@
 // block publication, prefill taps and terminal snapshots; the index and physical bindings live in
 // hybrid_cache.{h,cpp}.
 
-#include "runtime/session_file.h"
 #include "core/device_wait.h"
 #include "core/host_copy.h"
 #include "models/qwen3_5/program/program_impl.h"
@@ -288,7 +287,6 @@ void ProgramImpl::save_hybrid_cache_for_shutdown() noexcept {
             bool saved = false;
             ~Ended() { control.end(saved); }
         } ended{control};
-        require_current_session_path(hybrid_file_);
         hybrid_shutdown_save_ = public_result(hybrid_->save(
             hybrid_file_, hybrid_fingerprint_,
             CancellationView([&control] { return control.abandoned(); })));

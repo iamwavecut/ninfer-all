@@ -47,8 +47,11 @@ static_assert(sizeof(Trailer) == 24);
 // Written first at its own name.
 [[nodiscard]] std::filesystem::path staging_path(const std::filesystem::path& path) {
     // With the thread's number, so concurrent writers of one path never share a file.
-    return std::filesystem::path(path).concat(
+    auto candidate = std::filesystem::path(path).concat(
         ".tmp." + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())));
+    // A caller can use any sibling name for another slot. Never truncate an existing one.
+    while (std::filesystem::exists(candidate)) { candidate += ".tmp"; }
+    return candidate;
 }
 
 } // namespace

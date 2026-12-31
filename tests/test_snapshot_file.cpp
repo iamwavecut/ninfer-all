@@ -10,6 +10,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <thread>
 #include <iostream>
 #include <random>
 #include <span>
@@ -127,6 +128,14 @@ void damage_is_refused(const std::filesystem::path& root) {
 }
 
 void failed_write_keeps_the_old_file(const std::filesystem::path& root) {
+    const auto target = root / "new.bin";
+    const auto prior = std::filesystem::path(target).concat(
+        ".tmp." + std::to_string(std::hash<std::thread::id>{}(std::this_thread::get_id())));
+    std::ofstream(prior, std::ios::binary) << "NINFSES1payload";
+    (void)ninfer::write_snapshot_file(target, in_pieces(noise(100, 1), {100}));
+    check(std::filesystem::file_size(prior) == 15, "staging replaced a sibling slot");
+    std::filesystem::remove(prior);
+
     bool threw = false;
     try {
         (void)ninfer::write_snapshot_file(root / "missing" / "slot.bin",
