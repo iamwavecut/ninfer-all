@@ -182,6 +182,55 @@ void test_history_limits() {
     index.check_invariants();
 }
 
+void test_idle_restore_under_pressure() {
+    RecordingBackend backend;
+    // One large state occupies a dedicated slot. Advancing a shared
+    // KV clock by its byte size would expire the hit in two captures.
+    auto config = small_config(37, 2);
+    config.image_slabs = 37;
+    config.image_bytes = 37U << 20U;
+    config.host_image_limit = 1;
+    config.host_blocks = false;
+    PrefixCacheIndex index(config, backend);
+    const auto tokens = make_tokens(640, 45);
+    const auto path = insert_sequence(index, backend, tokens);
+    const auto base = publish_at(index, backend, path, tokens, 512, SnapshotKind::Boundary);
+    backup_snapshot(index, base);
+    index.release_idle_image(base);
+    const auto tip = publish_at(index, backend, path, tokens, 528, SnapshotKind::Endpoint);
+    index.note_hit(tip);
+    index.release_idle_image(tip);
+    require(!index.valid(tip) && index.snapshot(base).hits == 1,
+            "taking an idle state lost the demand for the remaining prefix");
+
+    // Neither a copy retry nor a second short extension is another restore.
+    const auto next = publish_at(index, backend, path, tokens, 560, SnapshotKind::Tap);
+    index.pin_snapshot(next);
+    for (unsigned i = 0; i < 8; ++i) {
+        require(!index.begin_snapshot_host_fill(next), "a retry displaced its only fallback");
+    }
+    index.unpin_snapshot(next);
+    index.release_idle_image(next);
+    const auto other = make_tokens(576, 71);
+    const auto branch = insert_sequence(index, backend, other);
+    const auto cold = publish_at(index, backend, branch, other, 576, SnapshotKind::Boundary);
+    index.pin_snapshot(cold);
+    require(!index.begin_snapshot_host_fill(cold) && index.snapshot(base).hits == 1,
+            "a cold prompt displaced a recently restored conversation");
+    index.unpin_snapshot(cold);
+
+    // Advance the clock by processing unrelated content. The cold prompt
+    // can now replace the older, shorter checkpoint.
+    const auto work = insert_sequence(index, backend, make_tokens(64 * 64, 42));
+    require(index.snapshot(base).hits == 0, "idle demand did not decay with work");
+    backup_snapshot(index, cold);
+    require(!index.valid(base), "the cold conversation could never enter the host tier");
+    index.release_path(work);
+    index.release_path(branch);
+    index.release_path(path);
+    index.check_invariants();
+}
+
 void test_idle_image_handoff() {
     RecordingBackend backend;
     auto config = small_config(4, 1);
@@ -2914,6 +2963,7 @@ int main() {
     try {
         test_history_limits();
         test_idle_image_handoff();
+        test_idle_restore_under_pressure();
         test_split_pressure();
         test_separate_host_capacities();
         test_endpoint_anchor();

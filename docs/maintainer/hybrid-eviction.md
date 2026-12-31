@@ -260,8 +260,10 @@ Allocation of `k` slabs:
 
 A snapshot image write stops at step 3 when the victim is worth more than the new snapshot
 (`H(victim) > H(new)`): GDSF never inserts what it would evict next, and the new snapshot stays
-Device-only (§9.2). `L` still rises to `H(new)`, as if the new snapshot had been inserted and
-evicted, so retained snapshots that are not hit again age out. A lane's block write-through at
+Device-only (§9.2). One request can try to write several images. A refused image write raises
+`L` to at least `H(new)` only when the victim has aged for half a hit window since publication
+or its last restore. An inherited hit keeps its original time. A successful eviction still
+raises `L` immediately. A lane's block write-through at
 release stops at step 3 the same way at a victim worth more than the lane's most valuable retained
 snapshot (`retained_priority` of the snapshots it published), and at every retained victim when
 the lane published none: the blocks are worth what the snapshots anchored on them are worth.
@@ -300,11 +302,16 @@ F(s)  = 1 + hits(s) + live(s)                   // live is zero or one, see §8.
   overlapping demand once, with its original timestamp. A later tap can inherit
   demand even when the branch point stays in the index. The default transfers
   demand only when a snapshot gives way to its successor.
-- **Hits.** The logical clock advances by one per inserted KV block and by `image_slabs` per
-  published snapshot. The window is a third of the usable node capacity, at least one unit.
+- **Hits.** The logical clock advances by one per inserted KV block. A published snapshot
+  advances it by `image_slabs` when KV and state share a host budget. With separate
+  state slots or no host cache, each snapshot advances it by one. The window is a third of the usable node capacity, at least one unit.
   A restore adds one to the previous weight after exponential decay. Each half window halves
   the weight. The index keeps the fraction and rounds only when it needs a hit count. Probes
   and publications earn no hits. Idle time does not advance this clock.
+- When the lane takes an idle image without a host copy, the nearest retained ancestor
+  can serve the next request. It keeps the larger of the two decayed weights and the
+  later priority base. This applies to anonymous, retained images under value eviction.
+  The handoff does not count as another restore.
 - When a request supersedes the snapshot it resumed from, the successor can inherit that weight
   once, with its original timestamp. If the successor already exists, it keeps the larger of
   the two decayed weights. A late capture can inherit credit after the first publication.
