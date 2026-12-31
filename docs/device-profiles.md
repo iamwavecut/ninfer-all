@@ -222,12 +222,33 @@ run to route keys with that prefix, and `--no-ternary`, `--no-groupwise`, `--no-
 `--no-linear-attention` skip whole families. A limited run replaces only the keys it measured: the
 other keys retain their stamps. `--print` shows the updated entry for this environment. Close other GPU work first: the measurement assumes an idle device.
 
-Each candidate is timed through the same dispatch an inference call uses, on synthetic weights and
-caches of the model shapes. The timer reports the median of eleven runs. It normally flushes L2
-before each sample. A candidate replaces the compiled route only when it is at least 3 % faster, the win
-survives a second interleaved measurement, and its output matches the compiled route's to within
-5 %. Where one key steers the plain and the fused form of a dense GGUF product, the summed time of
-both decides, and neither may take over 3 % longer.
+The utility uses the inference dispatch with synthetic weights and caches of the model shapes.
+It normally flushes L2 before each sample. Reuse tests run the same product immediately before the sample.
+The utility checks candidate outputs against the compiled route. Some products require identical bits.
+Others allow a maximum difference of 5% of the largest absolute reference value.
+
+The offline utility makes a separate decision at each width.
+
+1. Measure the compiled route and each valid candidate. Each block contains 11 samples by default
+   (`--repeat`). Discard the lowest and highest fifth, rounded down, and average the remaining times.
+   For fewer than five samples, use the median.
+2. Keep candidates that beat half the configured margin and take at most 2% longer than the fastest
+   eligible candidate. The default margin is 3% (`--margin 0.03`).
+3. Measure the compiled route and the remaining candidates again. Repeat in reverse order.
+   Triple the samples per block for both passes if several candidates remain.
+   Do the same for one candidate when its initial gain exceeds the margin by at most two percentage points.
+4. Add the times from both new passes. A candidate must beat the compiled route by more than
+   the full margin. Each comparison uses the sum over all products for the key.
+   A slowdown over 3% on any one product disqualifies the candidate in either the initial or combined comparison.
+5. Keep the compiled route if no candidate qualifies. Otherwise, use the fastest confirmed candidate.
+   To check for ties, divide each candidate time by the compiled time in the same pass.
+   A tie requires overlapping ranges of these ratios and combined times within 1% of the fastest.
+   Resolve ties in catalog order. A consistent lead can therefore win even below 1% between two candidates.
+
+The initial times in the log can differ from the confirmation times. Close decisions can still change
+between runs. The limited startup check keeps its median, single candidate and time budget.
+Idle profiling uses its own comparisons. A new measurement revision separates previous sweep results
+from current ones in the local cache and in report groups.
 
 The offline utility checks three consecutive windows of compute and local copy rates.
 It allows 16 attempts and two seconds to start them per check. Each rate must agree within
@@ -265,10 +286,11 @@ The report includes only these fields.
   number of comparisons, rejections and disagreements between passes, the minimum gain and the
   maximum difference between passes.
 
-Each of two confirmation passes measures the compiled route and then the candidate. The combined
-times decide the result. The detail log shows the gain and the difference between the two gains
-in basis points (100 basis points equal one percentage point). The statistics include rejected candidates. They do not cover searches with a different
-timing method. An absent key has no paired comparison. The local profile stores only the decisions.
+Each finalist contributes one pair of comparisons. The detail log shows the combined gain
+and the difference between the two gains in basis points (100 basis points equal one percentage point).
+A split means that only one pass qualified. The combined times decide eligibility.
+Several candidates can qualify at the same width. The statistics include rejected candidates.
+An absent key has no paired comparison. The local profile stores only the decisions.
 
 After confirmation, the utility or launcher sends the report digest to
 `POST /v1/ninfer/profiles/challenge` over HTTPS at `ninfer-all.selit.ski`.
@@ -315,8 +337,8 @@ keep the wave estimate for the current GPU. To test representative shapes withou
 | `gguf_shared_middle/q8_0/2048` | `prepared` quantizes a 512-wide shared expert's BF16 SwiGLU output for its Q8_0 down rows | two to eight columns on RTX 3090 and 4090, measured with [Qwen4-35B-A3B DFlash2](https://iamwavecut.github.io/ninfer-all/docs/qwen4-drafting.html#dflash2-drafting) |
 | `gguf_vector/ptq1_0` | dense PTQ1_0 products on cards with tensor cores of `sm_80` or newer. `staged` selects the single-column shared-memory kernel and the staged tensor-core schedules for 2–20 columns | each width on the 17,408x5,120 and 5,120x17,408 projections together and on the fused gate and up projection, judged by their sum; both must match the BF16 output exactly |
 | `gguf_vector/q4_0`, `gguf_vector/q4_1`, `gguf_vector/q5_0`, `gguf_vector/q5_1` | Single plain and fused `[gate; up]` `Q4_0`, `Q4_1`, `Q5_0` and `Q5_1` projections with 1–8 columns below `sm_90`. `w1` uses one warp per block; missing or empty bands keep four warps. Devices with `sm_90` or higher skip these keys even in compatibility builds. | Calibration measures the 17,408×5,120 and 5,120×17,408 plain projections together and the 34,816×5,120 fused SwiGLU projection, judged by their sum. |
-| `gguf_vector/q8_0` | Single unfused Q8_0 projections with 1–8 columns below `sm_90`. `w1` uses one warp per block. `aligned_w1` also uses aligned word loads when the weight address and row stride are multiples of two bytes. Shape-specific schedules take precedence. Missing or empty bands keep four warps. Devices with `sm_90` or higher skip this key even in compatibility builds. | Calibration times 1792×5120, 4608×5120, 5120×8192, 14336×5120, 12288×2048 and 129280×4096 together. A candidate must beat the configured margin (default 3%), match FP32 bits and win the interleaved per-shape sum by half the margin without losing more than 3% on any shape. |
-| `gguf_vector_fused/q8_0` | Single fused `[gate; up]` Q8_0 SwiGLU/GeGLU projections with 1–8 columns below `sm_90`. `w1` uses one warp per block; `aligned_w1` also uses aligned word loads when the weight address and row stride are multiples of two bytes. Missing or empty bands keep four warps. Devices with `sm_90` or higher skip this key even in compatibility builds. | Calibration times 6144×2048, 11008×4096, 14336×5120 and 17408×5120 fused SwiGLU projections together. A candidate must beat the configured margin (default 3%), match BF16 output bits and win the interleaved per-shape sum by half the margin without losing more than 3% on any shape. The RTX 3060 (170 W) uses `aligned_w1` at 1–5 columns and `w1` at 6–8. |
+| `gguf_vector/q8_0` | Single unfused Q8_0 projections with 1–8 columns below `sm_90`. `w1` uses one warp per block. `aligned_w1` also uses aligned word loads when the weight address and row stride are multiples of two bytes. Shape-specific schedules take precedence. Missing or empty bands keep four warps. Devices with `sm_90` or higher skip this key even in compatibility builds. | Calibration times 1792×5120, 4608×5120, 5120×8192, 14336×5120, 12288×2048 and 129280×4096 together. A candidate must beat the configured margin (default 3%), match FP32 bits and pass the per-shape slowdown check. |
+| `gguf_vector_fused/q8_0` | Single fused `[gate; up]` Q8_0 SwiGLU/GeGLU projections with 1–8 columns below `sm_90`. `w1` uses one warp per block; `aligned_w1` also uses aligned word loads when the weight address and row stride are multiples of two bytes. Missing or empty bands keep four warps. Devices with `sm_90` or higher skip this key even in compatibility builds. | Calibration times 6144×2048, 11008×4096, 14336×5120 and 17408×5120 fused SwiGLU projections together. A candidate must beat the configured margin (default 3%), match BF16 output bits and pass the per-shape slowdown check. The RTX 3060 (170 W) uses `aligned_w1` at 1–5 columns and `w1` at 6–8. |
 | `gguf_vector/q4_k`, `gguf_vector/q6_k` | scalar or cooperative vector loads in the public GGUF Linear Op and SwiGLU, measured on both 17,408x5,120 and 5,120x17,408 plain projections and the 34,816x5,120 gate/up projection | widths 1 to 8, the plain pair and the fused form judged by their sum. The RTX 3090 entry takes cooperative Q4_K loads at width 1, which whole-model decode prefers: both forms gain 2 to 3 % there, less than calibration asks for |
 | `gguf_vector/q5_k` | scalar or cooperative vector loads (8-lane `qh` and pair `ql` warp-shuffle sharing) in GGUF `Q5_K` Linear and fused SwiGLU projections, measured on 17,408×5,120 and 5,120×17,408 plain projections and the 34,816×5,120 gate/up projection | widths 1 to 8, the plain pair and the fused form judged by their sum. On the RTX 3090 (420 W) the two plain projections together take 172 and 162 µs at two columns, 260 and 164 at five and 348 and 186 at eight, without and with it |
 | `gguf_projection/<format>/<rows>x<k>` | `static_k` specializes the row width. For Q8_0, `aligned_r2` and `aligned_r4` read packed weight bytes in groups of two or four output rows per warp. All three use the vector projection's integer products, scales and reduction order. | Three to eight columns of the Q5_K 12,288 × 2,048 projection and of eight Q8_0 target and DFlash2 projections. |
