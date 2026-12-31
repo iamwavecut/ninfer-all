@@ -167,6 +167,12 @@ struct TapPlannerConfig {
     std::uint32_t chunk_tokens   = 0;
 };
 
+// A partial tail needs its complete block before the producer finishes.
+// A waiting sibling can use a block boundary as soon as prefill reaches it.
+[[nodiscard]] constexpr bool publishes_in_prefill(std::uint32_t at, std::uint32_t end) {
+    return at <= end - end % kBlockTokens;
+}
+
 // A short final question after an edited message can share the previous
 // message. Reuse the existing opener tap for it, without adding a split.
 [[nodiscard]] std::uint32_t preceding_message(std::span<const TapHint> hints,

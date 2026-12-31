@@ -660,7 +660,10 @@ bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::ui
         // prefilling the tokens between it and the new tap costs more than the split.
         for (std::size_t tap = state.next_tap; tap < state.taps.size(); ++tap) {
             const pc::PlannedTap& planned = state.taps[tap];
-            if (planned.position > shared) { break; }
+            if (planned.position > shared ||
+                !pc::publishes_in_prefill(planned.position, prefill.prompt_tokens)) {
+                break;
+            }
             if (planned.placement != pc::TapPlacement::Exact ||
                 planned.position <= prefill.cursor || planned.position <= reuse) {
                 continue;
@@ -690,7 +693,8 @@ bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::ui
         // A snapshot the sibling captured inside the shared prefix but has not published yet (its
         // block or its MTP backend page is incomplete) publishes within the sibling's next chunk.
         for (const HybridPendingTap& tap : state.pending) {
-            if (tap.frontier > reuse && tap.frontier <= shared) {
+            if (tap.frontier > reuse && tap.frontier <= shared &&
+                pc::publishes_in_prefill(tap.frontier, prefill.prompt_tokens)) {
                 consider(Wait{.lane = lane, .target = tap.frontier, .plan_tap = false});
             }
         }
@@ -707,6 +711,13 @@ bool ProgramImpl::hybrid_await_sibling(const PreparedPromptData& prompt, std::ui
     if (at != first && std::prev(at)->position == best->target &&
         std::prev(at)->placement == pc::TapPlacement::Exact) {
         std::prev(at)->boundary = true;
+    } else if (best->plan_tap && at != state.taps.end() && !at->boundary &&
+               at->placement == pc::TapPlacement::Exact &&
+               at->position - best->target < pc::kMinimumTapSeparation) {
+        // The live peer needs this state before decode. Move a nearby automatic
+        // point instead of making a second split. Never move a client boundary.
+        at->position = best->target;
+        at->boundary = true;
     } else if (best->plan_tap) {
         state.taps.insert(at, pc::PlannedTap{.position  = best->target,
                                              .placement = pc::TapPlacement::Exact,

@@ -423,6 +423,9 @@ The planner can move the first flexible ladder point back to a chunk end to bala
 the first two gaps. It leaves named boundaries in place. If an edit precedes a short
 last message and the split does not pay, the start of that message can take the
 place of the nearby opener. The number of available taps does not change.
+If another request needs that prefix during prefill, a tap in the final partial
+block cannot serve it yet. The waiting request can move a nearby automatic
+tap to the last complete block. Explicit boundaries stay in place.
 
 
 - **Exact** taps snapshot the state at `p` itself. The prefill pass takes up to four of them

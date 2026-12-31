@@ -1076,6 +1076,9 @@ void test_branch_history() {
     const auto covered = plan_taps(tokens.size(), 0, hints, existing, {}, config);
     require(covered.size() == 3 && covered.front().position >= existing.front() + 2048,
             "a balanced checkpoint must keep its distance from a retained frontier");
+    require(publishes_in_prefill(15616, 15635) && !publishes_in_prefill(15617, 15635) &&
+                publishes_in_prefill(15617, 15680),
+            "a live peer can only wait for a tail if prefill completes its block");
     require(preceding_message(hints, 14059, tokens.size()) == 15648 &&
                 preceding_message(hints, 15660, tokens.size()) == 0,
             "move the opener only before a short question after an edit");
