@@ -11,6 +11,9 @@
 #include <cmath>
 #include <set>
 #include <tuple>
+#ifdef _WIN32
+#    include <windows.h>
+#endif
 using namespace desktop;
 
 namespace {
@@ -2913,6 +2916,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     require(recipes > 0, "Missing launch configurations");
     std::ifstream catalog_file(CATALOG_FILE, std::ios::binary);
     string text((std::istreambuf_iterator<char>(catalog_file)), {});
+    std::cerr << "Package recovery\n";
     exerciseRecovery(dir / "recovery", self);
     metadataTests(dir / "metadata", text);
     auto parsed = Json::parse(text);
@@ -3354,6 +3358,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     require(calibration.exitStatus == 0 && !calibration.active() &&
                 calibration.log.find("profile 12 --no-report") != string::npos,
             "Custom profile cache");
+    std::cerr << "Calibration output and cancellation\n";
     exerciseReport(dir, calibration);
     atomic_write(dir / "help" / "ninfer-calibrate.txt",
                  "usage: ninfer-calibrate [--print|--print-report] [--report|--no-report]\n");
@@ -3452,6 +3457,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         draft.values.erase("config");
         draft.model                 = utf8(dir / "estimate-long.ninfer");
         draft.values["memory-plan"] = "on";
+        std::cerr << "Memory plan cancellation\n";
         child.start(dir, catalog, draft, "Cancel", LaunchMode::MemoryPlan);
         while (SDL_GetTicks() - child.started < 650) {
             child.poll();
@@ -3493,6 +3499,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
     };
     {
         Server child;
+        std::cerr << "Server and profiler startup failures\n";
         child.start(package, catalog, p, "Invalid executable");
         require(child.active() && !child.pid(), "Published an invalid process");
         expectFailure(TransferError::StartServer, [&] { awaitCreation(child); });
@@ -3505,6 +3512,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 "Failed calibration prepared a report");
         fs::remove(calibrationTool(package));
 
+        std::cerr << "Cancellation during startup\n";
         child.calibrate(dir, "6", true);
         rejects([&] { child.calibrate(dir, "2", false); });
         require(child.requestStop() && child.cancelling(), "Cannot cancel process creation");
@@ -3537,6 +3545,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         working.directory = dir / path("Профиль A");
         atomic_write(working.directory / "marker.txt", "check");
         working.values["config"] = "mixed.ini";
+        std::cerr << "Working directory and session data\n";
         probe.start(dir, catalog, working, "Paths");
         auto until = SDL_GetTicks() + 5000;
         while (probe.active() && SDL_GetTicks() < until) {
@@ -3584,6 +3593,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             Server child;
             auto paused  = separate;
             paused.model = utf8(dir / (main ? "missing-api.ninfer" : "missing-stats.ninfer"));
+            std::cerr << "Conflicting listener, main=" << main << "\n";
             child.start(dir, catalog, paused, "Late bind");
             httplib::Server foreign;
             std::atomic<int> hits = 0;
@@ -3612,6 +3622,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         Server child;
         separate.values["host"] = "localhost";
         atomic_write(dir / "loading", "1");
+        std::cerr << "Separate API and metrics ports\n";
         child.start(dir, catalog, separate, "Two ports");
         awaitSample(child, [](const Sample& s) { return s.phase == Sample::Phase::Loading; });
         require(!child.sample.error && child.sample.running < 0 && !child.sample.healthy(),
@@ -3644,6 +3655,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         auto router = p;
         router.model.clear();
         router.values["models-dir"] = utf8(dir);
+        std::cerr << "On-demand server\n";
         child.start(dir, catalog, router, "On demand");
         for (int i = 0; i < 2; ++i) {
             awaitSample(child, [](const Sample& s) { return s.phase != Sample::Phase::Starting; });
@@ -3658,6 +3670,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         child.stop();
     }
     for (int round = 0; round < 2; round++) {
+        std::cerr << "Server lifecycle, round " << round + 1 << "\n";
         auto lease = std::make_unique<DataLock>(dir);
         Server child(lease->input());
         child.start(dir, catalog, p, "Local 1");
@@ -3700,6 +3713,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
             job.acceptArchives();
             require(job.bytes == 3 && fs::file_size(stage / "out") == 3, "Resume download");
             const auto base    = endpoint(p.values);
+            std::cerr << "Resumable downloads\n";
             exerciseDownloads(dir, base);
             const auto partial = dir / (".ninfer-" + digest + ".part");
             atomic_write(partial, "x");
@@ -3730,9 +3744,18 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
         require(child.name == "Local 1" && child.launch == p, "Launch snapshot");
         child.stop();
         require(!child.active(), "Child still alive");
-        if (!round)
-            expectFailure(TransferError::Connection,
-                          [&] { request(endpoint(p.values) + "/health"); });
+        if (!round) {
+            // Windows can retry a refused TCP connection past the 900 ms probe
+            // deadline. Check that the port can be bound again independently.
+            child.checkListeners(p.values);
+            try {
+                request(endpoint(p.values) + "/health");
+                throw std::runtime_error("Stopped server answered a health request");
+            } catch (const TransferError& e) {
+                require(e.code == TransferError::Connection || e.code == TransferError::Timeout,
+                        "Unexpected response after stopping the server: " + string(e.what()));
+            }
+        }
         DataLock released(dir);
     }
     if (!shots.empty()) {
@@ -8553,6 +8576,11 @@ int main(int argc, char** argv) {
         if (argc == 4) archive = fs::absolute(path(argv[3]));
     } else if (argc > 1)
         return fixture(Strings(argv + 1, argv + argc));
+#ifdef _WIN32
+    // The failed-start tests intentionally run invalid images. Return errors
+    // to the caller without waiting for a desktop dialog on unattended hosts.
+    SetErrorMode(GetErrorMode() | SEM_FAILCRITICALERRORS);
+#endif
     if (!SDL_Init(0)) return 2;
     auto dir =
         fs::temp_directory_path() / path("NInfer проверка " + std::to_string(SDL_GetTicksNS()) +
