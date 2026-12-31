@@ -5,6 +5,9 @@ Use the [GPU comparison](https://iamwavecut.github.io/ninfer-all/docs/gpu-compar
 
 ![CUDA 12.9 covers Pascal through Ada. CUDA 13.4 covers Turing through consumer Blackwell.](assets/cuda-architectures.svg)
 
+See [calibration reports for the RTX 3090 and RTX 4060 Laptop GPU](https://iamwavecut.github.io/ninfer-all/docs/performance/field-reports.html#gpu-calibration-under-load)
+for clock and power readings under load.
+
 ## Architectures
 
 A build targets one architecture (`CMAKE_CUDA_ARCHITECTURES`), or several for a layer pipeline across

@@ -22,7 +22,8 @@ struct GpuReading {
     // NVML_CLOCKS_EVENT_REASON_SW_THERMAL_SLOWDOWN and HW_THERMAL_SLOWDOWN.
     [[nodiscard]] bool thermal_slowdown() const { return (clock_events.value_or(0) & 0x60) != 0; }
     std::optional<double> power_watts;
-    std::optional<double> power_limit_watts;
+    std::optional<double> power_limit_watts; // Effective, including transient platform limits.
+    std::optional<double> configured_limit_watts; // Management setting, if readable.
     std::optional<std::uint64_t> memory_used_bytes;
     std::optional<std::uint64_t> memory_total_bytes;
 };

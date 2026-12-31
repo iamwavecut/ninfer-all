@@ -688,6 +688,27 @@ void test_environment_variants() {
     expect(read(unlocked, other) == "second" && read(unlocked, key) == "unlocked" &&
                read(capped, other) == "missing" && read(base, key) == "stock",
            "only independent compatible keys can cross groups");
+    bool retry = true;
+    const auto cold_miss = [&](const auto& env) {
+        (void)local_device_route_profile("test-gpu-sm86", 82, 384, path, env, {}, &retry);
+        return retry;
+    };
+    auto cold = base;
+    cold.rates.mixed *= 0.70;
+    auto different = cold;
+    different.power_limit = 100;
+    expect(!cold_miss(base) && cold_miss(cold) && !cold_miss(different),
+           "request a second burst only for uncovered keys that missed on lower rates");
+    auto legacy = base.stamp(key);
+    legacy.revision.replace(legacy.revision.rfind("/sweep3"), 7, "/sweep2");
+    auto close = base;
+    ++close.power_limit;
+    expect(base.accepts(key, legacy) && close.accepts(key, legacy) && close.accepts(key, base.stamp(key)),
+           "the previous sweep survives matching power settings and ordinary rounding");
+    expect(!capped.accepts(key, legacy) && !unknown.accepts(key, legacy) && !unlocked.accepts(key, legacy),
+           "the previous sweep still needs a compatible limit and measured rates");
+    legacy.revision += "/different";
+    expect(!base.accepts(key, legacy), "an unrelated revision difference is not a power change");
     auto between = base;
     between.power_limit = 222;
     expect(read(between, key) == "capped", "closer of two admissible limits wins");

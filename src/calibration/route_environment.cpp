@@ -114,9 +114,9 @@ RouteStamp RouteEnvironment::stamp(std::string_view key) const {
     result.revision = (revisions.contains("") ? revisions.at("") : "") + "/" +
                       std::to_string(family->revision) + "/" + std::string(family->sources) +
                       "/" + candidates;
-    // A previous sweep used a single finalist and a different timing statistic.
-    // Idle comparisons use their own revision and do not participate in this sweep.
-    if (key.find("/idle/") == std::string_view::npos) { result.revision += "/sweep2"; }
+    // Older entries used the instantaneous enforced limit. Do not mix those
+    // readings with configured power settings or pool the two report cohorts.
+    result.revision += key.find("/idle/") == std::string_view::npos ? "/sweep3" : "/idle2";
     if (mask & Lt) { result.revision += "/" + std::to_string(lt); }
     result.dependencies = mask & (Memory | Scalar | Half | Mixed | Integer | Fp8);
     auto& values = result.rates;
@@ -134,8 +134,17 @@ RouteStamp RouteEnvironment::stamp(std::string_view key) const {
     return result;
 }
 
-std::optional<double> RouteEnvironment::distance(std::string_view key, const RouteStamp& old) const {
-    const auto current = stamp(key);
+std::optional<double> RouteEnvironment::distance(std::string_view key, const RouteStamp& old,
+                                                 bool* below) const {
+    if (below) { *below = false; }
+    auto current = stamp(key);
+    // Previous manual and startup measurements used the enforced limit.
+    // Reuse them only if a known configured limit and all rate checks agree.
+    // Change only the sweep marker. In particular keep the cuBLASLt version.
+    if (current.revision != old.revision && power_limit > 0) {
+        const auto pos = current.revision.rfind("/sweep3");
+        if (pos != std::string::npos) { current.revision[pos + 6] = '2'; }
+    }
     if (old.revision.empty() || current.revision != old.revision ||
         current.rates.size() != old.rates.size()) { return std::nullopt; }
     double score = 0;
@@ -146,7 +155,10 @@ std::optional<double> RouteEnvironment::distance(std::string_view key, const Rou
         // a known cap must invalidate the measurement even if short bursts still match.
         if (a == b) { continue; }
         const double tolerance = (i == 0 ? 0.12 : 0.25) * std::max(a, b);
-        if (std::abs(a - b) > tolerance) { return std::nullopt; }
+        if (std::abs(a - b) > tolerance) {
+            if (below && i > 0 && b > 0 && b < a) { *below = true; }
+            return std::nullopt;
+        }
         score = std::max(score, std::abs(a - b) / tolerance);
     }
     return score;

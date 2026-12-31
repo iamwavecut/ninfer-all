@@ -465,9 +465,9 @@ struct IdleProfile::Impl {
     bool compatible_power() const {
         if (!on_mains()) { return false; }
         const auto r = reading();
-        return r.power_limit_watts && r.temperature_celsius && !r.thermal_slowdown() &&
+        return r.configured_limit_watts && r.temperature_celsius && !r.thermal_slowdown() &&
                *r.temperature_celsius < 84 &&
-               OperatingPoint::close(r.power_limit_watts.value_or(0), point.power, 0.05);
+               OperatingPoint::close(r.configured_limit_watts.value_or(0), point.power, 0.05);
     }
 
     struct Progress {
@@ -568,11 +568,11 @@ struct IdleProfile::Impl {
                 const auto r = reading();
                 const bool loaded = !gate->parked && r.utilization_percent.value_or(0) >= 50;
                 if (r.thermal_slowdown() || !r.temperature_celsius || *r.temperature_celsius >= 84 ||
-                    !r.power_limit_watts) {
+                    !r.configured_limit_watts) {
                     since = now;
                     continue;
                 }
-                if (point.observe(r.power_limit_watts.value_or(0), r.sm_clock_mhz.value_or(0),
+                if (point.observe(r.configured_limit_watts.value_or(0), r.sm_clock_mhz.value_or(0),
                                   r.memory_clock_mhz.value_or(0), loaded)) {
                     // The initial rate vector no longer describes this point.
                     // Remeasure locally. A fresh Engine can stamp the new point.
