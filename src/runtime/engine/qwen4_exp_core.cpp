@@ -2458,7 +2458,14 @@ struct Qwen4ExpCore::Impl {
             }
             try {
                 begin(request, *best);
-            } catch (...) { fail(request, std::current_exception()); }
+            } catch (...) {
+                const std::exception_ptr error = std::current_exception();
+                // The requests that hold a slot end with the round; this one may not hold one yet.
+                if (!request_error(error) && slots[*best].request != request) {
+                    complete(request, error);
+                }
+                fail(request, error);
+            }
         }
     }
 
@@ -2563,6 +2570,7 @@ struct Qwen4ExpCore::Impl {
         executor.set_loop_cd(s, !r.loop_cd_off);
         executor.mention(r.prompt_tokens);
         executor.set_lora(s, r.lora_scales, r.lora_key);
+        consume_armed_worker_failure();
         slot.request     = request;
         slot.hold_tokens = 0;
         if (reuse_prefixes && r.reusable) {

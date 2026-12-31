@@ -2072,6 +2072,44 @@ void video_recovery_test(const char* artifact, const char* path) {
               << " failures=" << failures << '\n';
 }
 
+// A request that fails at its admission, before it holds a slot, ends like the running ones: its
+// caller gets the Engine's error, and the Engine refuses the next request.
+void admission_failure_test(const char* artifact) {
+    auto o = options(artifact);
+    ninfer::Engine engine(o);
+    CancelAfterTokens observer;
+    std::atomic<bool> running{false};
+    const auto ends_with_error = [](std::future<ninfer::GenerationResult>& result) {
+        if (result.wait_for(std::chrono::seconds(60)) != std::future_status::ready) {
+            // The handle waits for a terminal that never comes, so nothing here could unwind.
+            std::cerr << "FAIL: a request never ended after a failed admission\n";
+            std::_Exit(1);
+        }
+        try {
+            (void)result.get();
+        } catch (const std::exception&) { return true; }
+        return false;
+    };
+    auto long_request = request(2048);
+    auto peer_handle  = engine.submit(engine.prepare(prompt()), long_request,
+                                      ninfer::OutputConsumerMode::Streaming, {.live_timings = true});
+    auto peer = std::async(std::launch::async, [&] {
+        return peer_handle.wait(&observer, ninfer::CancellationView([&] {
+            running = observer.generated >= 3;
+            return false;
+        }));
+    });
+    while (!running && peer.wait_for(std::chrono::milliseconds(1)) != std::future_status::ready) {}
+    check(running, "the first request decodes before the second arrives");
+    ninfer::runtime::arm_worker_failures(1);
+    auto incoming_handle = engine.submit(engine.prepare(prompt()), request());
+    auto incoming = std::async(std::launch::async, [&] { return incoming_handle.wait(); });
+    check(ends_with_error(incoming), "the request that failed its admission ends with an error");
+    check(ends_with_error(peer), "the running request ends with the Engine's error");
+    ninfer::runtime::arm_worker_failures(0);
+    check(!engine.is_available(), "the Engine stops serving after a worker failure");
+}
+
 int run_test() {
     std::cout << std::unitbuf;
     const char* artifact = std::getenv("NINFER_FLASH_NEXT_ARTIFACT");
@@ -2220,6 +2258,11 @@ int run_test() {
         tensor_parallel_test(artifact);
         return failures ? 1 : 0;
     }
+    if (const char* admission_only = std::getenv("NINFER_FLASH_NEXT_ADMISSION_ONLY");
+        admission_only && std::string_view(admission_only) == "1") {
+        admission_failure_test(artifact);
+        return failures ? 1 : 0;
+    }
     auto requests = cases();
     std::vector<ninfer::GenerationResult> reference;
     {
@@ -2364,6 +2407,7 @@ int run_test() {
     warm_prefix_test(artifact);
     shared_prefix_test(artifact);
     tensor_parallel_test(artifact);
+    admission_failure_test(artifact);
     std::cout << "ENGINE_QUALIFICATION target_differences=" << target_differences
               << " batch_differences=" << batch_differences << " failures=" << failures << '\n';
     return failures ? 1 : 0;
