@@ -1119,6 +1119,27 @@ void test_shared_grid() {
     require(!request("b", coarse), "old grid proposals expire even without grid traffic");
 }
 
+void test_progress_points() {
+    TapPlannerConfig config{.max_new_taps = 2, .progress_tokens = 1024};
+    const std::array<TapExclusion, 1> media{{{2000, 2500}}};
+    const auto plan = plan_taps(8192, 900, {}, {}, media, config);
+    require(plan.size() == 2 && plan[0].position == 1024 && plan[1].position == 3072 &&
+                plan[0].placement == TapPlacement::Exact && plan[1].placement == TapPlacement::Exact &&
+                !plan[0].boundary && !plan[1].boundary,
+            "keep the first affordable private progress checkpoints after a resume");
+    const std::array<TapHint, 1> explicit_tap{{{3050, TapHintKind::Explicit}}};
+    const auto near_cut = plan_taps(4096, 2017, explicit_tap, {}, {}, config);
+    require(near_cut.size() == 2 && near_cut[0].position == 3050 &&
+                near_cut[1].placement == TapPlacement::Flexible,
+            "progress must not duplicate a nearby named checkpoint or resume");
+    unsigned hits = 0;
+    progress_points(UINT32_MAX - 260, UINT32_MAX, 256, [&](auto at) {
+        require(at == UINT32_MAX - 255, "absolute progress overflow");
+        return ++hits < 2;
+    });
+    require(hits == 1, "stop at the end of the token space");
+}
+
 void test_branch_history() {
     BranchHistory history;
     const auto tokens = make_tokens(15674, 145);
@@ -2502,6 +2523,7 @@ int main() {
         test_unshared_boundary();
         test_exact_retry();
         test_shared_grid();
+        test_progress_points();
         test_branch_history();
         test_divergence();
         test_hits_expire();

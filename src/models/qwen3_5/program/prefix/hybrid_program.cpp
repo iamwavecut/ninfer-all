@@ -145,6 +145,7 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
         .ladder_tokens  = *options.tap_ladder_tokens,
         .min_gap_tokens = *options.tap_min_gap_tokens,
         .chunk_tokens   = slabs ? prefill_chunk : 0U,
+        .progress_tokens = context_cache.progress_anchor_tokens.value_or(0U),
     };
     const std::uint64_t host_bytes = static_cast<std::uint64_t>(slabs) * host.slab_bytes;
     std::optional<StartupPhaseScope> phase;
@@ -1256,6 +1257,10 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
             // The extra history image is speculative. When every slot is
             // occupied, leave eviction and transfer waits to the regular plan.
             auto planner = hybrid_->taps();
+            if (quote.branches || quote.prompt_logprobs || prompt.tap_hints.disposable ||
+                !quote.allow_prefix_reuse) {
+                planner.progress_tokens = 0;
+            }
             if (planner.chunk_tokens && !index.stats().free_device_slots) {
                 planner.chunk_tokens = 0;
             }

@@ -104,6 +104,8 @@ EngineOptions with_family_context_cache(EngineOptions options) {
     }
     options.suspend.enabled    = false;
     options.context_cache.mode = ContextCacheMode::Legacy;
+    options.context_cache.progress_anchor_tokens =
+        options.context_cache.progress_anchor_tokens.value_or(0U);
     // Image stores budget their actual pages. They have no catalog inventory
     // to resolve once the layout is known.
     if (options.context_cache.enabled && !options.context_cache.max_long_anchors_per_continuation) {

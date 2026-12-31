@@ -171,11 +171,22 @@ struct PipelineStep {
     return branch_frontier(matched, from, gain);
 }
 
+// Absolute positions let a retry that resumes inside a stride meet the
+// original prompt again. Advance in 64 bits even near the token limit.
+template <class Offer>
+void progress_points(std::uint32_t from, std::uint32_t end, std::uint32_t stride, Offer offer) {
+    if (!stride || from >= end) { return; }
+    for (auto at = std::uint64_t{from - from % stride} + stride; at < end; at += stride) {
+        if (!offer(static_cast<std::uint32_t>(at))) { break; }
+    }
+}
+
 struct TapPlannerConfig {
     std::uint32_t max_new_taps   = 8;
     std::uint32_t ladder_tokens  = 4096;
     std::uint32_t min_gap_tokens = 1024;
     std::uint32_t chunk_tokens   = 0;
+    std::uint32_t progress_tokens = 0;
 };
 
 // A newly completed page may already be in the tree from a different
