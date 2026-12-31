@@ -213,10 +213,13 @@ std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t bas
         const auto first = (accepted[0].position - base - 1) / step + 1;
         const auto second = (accepted[1].position - base - 1) / step + 1;
         if (first < second && first > (second + 1) / 2) {
-            const auto at = base + (first / 2) * step;
+            // Balance the original pair at chunk ends. Flexible positions
+            // are thresholds. The next image is at least one full chunk later.
+            const auto middle = (second + 1) / 2;
+            const auto at = base + middle * step;
             const auto gap = std::max(config.min_gap_tokens, kMinimumTapSeparation);
             const auto nearby = [&](std::uint32_t other) { return distance(at, other) < gap; };
-            if (at - base >= gap && accepted[0].position - at >= gap &&
+            if (at - base >= gap && (first - middle) * step >= gap &&
                 !inside_exclusion(at, exclusions) &&
                 std::none_of(existing_frontiers.begin(), existing_frontiers.end(), nearby)) {
                 accepted.insert(accepted.begin(), PlannedTap{at, TapPlacement::Flexible});
