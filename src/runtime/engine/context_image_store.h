@@ -944,8 +944,8 @@ public:
         refill_behind();
     }
 
-    // Has the thread keep `bytes` of free pages where that is more than the reserve, without making
-    // the engine wait for them.
+    // Has the thread bring the free pages to `bytes` where that is more than the reserve, without
+    // making the engine wait for them. The next images take them, and the reserve is left.
     void prepare_pages(std::uint64_t bytes) {
         if (!behind_ || pinning_stopped_) { return; }
         host_ahead_ = std::min(page_rounded(bytes), host_budget_);
@@ -1575,7 +1575,7 @@ private:
         collect_lent();
         adopt_behind();
         if (behind_ && free_pages_.size() < more) {
-            // The thread pins faster than the engine beside it: wait for what was asked of it.
+            // What the thread was asked for comes sooner than a pin of the engine's own.
             adopt_behind(std::min<std::uint64_t>((more - free_pages_.size()) * kPageBytes,
                                                  behind_->outstanding()));
         }
@@ -1593,6 +1593,7 @@ private:
                 free_pages_.push_back(returned);
             });
         }
+        host_ahead_ -= std::min<std::uint64_t>(host_ahead_, more * kPageBytes);
         refill_behind();
         return pages;
     }
@@ -2297,7 +2298,7 @@ private:
 
     std::optional<std::uint32_t> image_limit_;
     std::uint64_t host_budget_ = 0, host_reserve_ = 0, host_used_ = 0;
-    std::uint64_t host_ahead_ = 0; // prepare_pages(): free pages the running requests need
+    std::uint64_t host_ahead_ = 0; // prepare_pages(): what the images to come still take
     std::uint64_t disk_budget_ = 0, disk_used_ = 0;
     bool disk_restore_      = false;
     bool disk_write_           = false; // set with a disk tier
