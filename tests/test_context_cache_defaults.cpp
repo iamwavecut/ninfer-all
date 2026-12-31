@@ -127,9 +127,7 @@ int main() {
                           "disabled context cache kept endpoint anchors");
     }
 
-    // Endpoint anchors are a default of the checkpoint catalog. They need long-anchor capacity,
-    // and the hybrid prefix cache, which keeps no long anchors, turns them off rather than
-    // refusing the default.
+    // The catalog uses long-anchor capacity. The tree keeps an existing endpoint in place.
     {
         EngineOptions options;
         options.max_concurrency = 1;
@@ -141,8 +139,11 @@ int main() {
         EngineOptions hybrid;
         hybrid.max_concurrency    = 1;
         hybrid.context_cache.mode = ninfer::ContextCacheMode::Hybrid;
+        failures += check(normalize_engine_options(hybrid).context_cache.endpoint_anchors,
+                          "the tree lost endpoint anchors by default");
+        hybrid.context_cache.endpoint_anchors = false;
         failures += check(!normalize_engine_options(hybrid).context_cache.endpoint_anchors,
-                          "the hybrid prefix cache kept endpoint anchors");
+                          "the tree ignored an explicit endpoint opt-out");
     }
 
     // A zero budget turns off both Host pools without taking Device anchors away.

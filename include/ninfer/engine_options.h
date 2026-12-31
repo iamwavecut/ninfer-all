@@ -480,16 +480,10 @@ struct ContextCacheOptions {
     // When omitted the catalog uses 1024. The tree and image caches use
     // their automatic history placement without extra message checkpoints.
     std::optional<std::uint32_t> long_anchor_min_spacing_tokens;
-    // Endpoint anchors: a request that resumes a retained conversation at its endpoint and
-    // extends it keeps that endpoint as a private long anchor, taken from the resumed state
-    // before the new suffix is prefilled. Resuming moves the endpoint with the conversation, so a
-    // later request that diverges there -- another reply to the same answer, an edited last
-    // message -- would otherwise find no checkpoint between root and the new turn. Fires where
-    // the endpoint lies at least 1024 tokens above the conversation's deeper long anchors. Costs
-    // a StateImage per firing, a Host copy when the Device slots are full, within the long-anchor
-    // capacity; no prefill split. A request that diverges at any private long anchor branches off
-    // the conversation where the cache holds the branch beside it as it stands, and otherwise
-    // rewrites the conversation from the anchor, as a rewrite restore does from its checkpoint.
+    // Keep an endpoint the next turn extends. The tree leaves the existing
+    // image in the normal eviction order if it saves 1024 tokens of replay
+    // and the next turn has room. Image stores can save the live state on
+    // Host. The catalog takes a long anchor from the resumed state.
     bool endpoint_anchors = true;
     // Progress anchors: every prompt offers a private long anchor at each multiple of this many
     // tokens strictly inside it, so a prompt with no message boundary (one very long user message)

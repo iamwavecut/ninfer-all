@@ -212,6 +212,7 @@ struct ContextImageStoreOptions {
     bool recency_eviction = false;
     bool value_aware_demote = false;
     bool release_diverged_checkpoints = false;
+    bool endpoint_anchors = true;
     std::uint32_t progress_tokens = 0;
     std::optional<std::uint32_t> message_spacing;
     std::uint32_t message_limit = ContextCacheOptions::kDefaultLongAnchors;
@@ -281,6 +282,7 @@ context_image_store_options(const ContextCacheOptions& cache, std::uint64_t host
     out.recency_eviction = cache.recency_eviction;
     out.value_aware_demote = cache.value_aware_demote;
     out.release_diverged_checkpoints = cache.release_diverged_checkpoints;
+    out.endpoint_anchors = cache.endpoint_anchors;
     out.progress_tokens = cache.progress_anchor_tokens.value_or(0U);
     out.message_spacing = cache.long_anchor_min_spacing_tokens;
     out.message_limit = cache.max_long_anchors_per_continuation.value_or(
@@ -501,6 +503,7 @@ public:
         recency_ = options.recency_eviction;
         rebuild_ = options.value_aware_demote;
         release_diverged_ = options.release_diverged_checkpoints;
+        endpoint_anchors_ = options.endpoint_anchors;
         progress_ = options.progress_tokens;
         message_spacing_ = options.message_spacing;
         message_limit_ = options.message_limit;
@@ -599,7 +602,7 @@ public:
     // this request alone, but its prompt checkpoint can still serve another continuation.
     [[nodiscard]] bool keep_branch_base(std::uint32_t resumed, std::uint32_t stored,
                                         bool disposable, bool at_anchor) const {
-        return enabled() && resumed > stored && (!disposable || at_anchor);
+        return enabled() && resumed > stored && (at_anchor || (endpoint_anchors_ && !disposable));
     }
 
     // An unequal media identity ends the common prefix at its first token,
@@ -2359,6 +2362,7 @@ private:
     bool recency_ = false;
     bool rebuild_ = false;
     bool release_diverged_ = false;
+    bool endpoint_anchors_ = true;
     std::uint32_t progress_ = 0;
     std::optional<std::uint32_t> message_spacing_;
     std::uint32_t message_limit_ = 0;

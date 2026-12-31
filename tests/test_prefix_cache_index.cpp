@@ -141,6 +141,38 @@ void backup_snapshot(PrefixCacheIndex& index, SnapshotRef snapshot) {
     index.check_invariants();
 }
 
+void test_endpoint_anchor() {
+    const auto tokens = make_tokens(2048, 29);
+    const auto run = [&](bool enabled, std::uint32_t gain, bool spare, bool backup) {
+        RecordingBackend backend;
+        const auto slots = spare ? 3U : 2U;
+        auto config = small_config(64, slots);
+        config.endpoint_anchors = enabled;
+        PrefixCacheIndex index(config, backend);
+        const auto path = insert_sequence(index, backend, tokens);
+        const auto base = publish_at(index, backend, path, tokens, 1024, SnapshotKind::Boundary);
+        const auto end = publish_at(index, backend, path, tokens, 1024 + gain,
+                                    SnapshotKind::Endpoint);
+        if (backup) { backup_snapshot(index, end); }
+        index.note_hit(end);
+        const auto carried = index.supersede(end, Supersession::Endpoint);
+        const bool kept = enabled && gain == 1024 && (spare || backup);
+        require(index.snapshot(end).superseded != kept && !index.snapshot(base).superseded,
+                "only keep a useful endpoint with room for its successor");
+        require(carried.weight == 1 && !index.snapshot(end).hits &&
+                    !index.supersede(end, Supersession::Endpoint).weight,
+                "carry demand once even when the previous endpoint remains available");
+        require(index.stats().free_device_slots == slots - 2,
+                "keeping a resumed endpoint must not allocate a copy");
+        index.check_invariants();
+    };
+    run(true, 1023, true, true);
+    run(true, 1024, true, false);
+    run(true, 1024, false, false);
+    run(true, 1024, false, true);
+    run(false, 1024, true, true);
+}
+
 void test_hashes() {
     const auto tokens = make_tokens(256, 1);
     const auto a      = block_lookup_hashes(tokens, {});
@@ -2648,6 +2680,7 @@ void test_restore_plan() {
 
 int main() {
     try {
+        test_endpoint_anchor();
         test_hashes();
         test_match_and_choice();
         test_collisions_and_tails();

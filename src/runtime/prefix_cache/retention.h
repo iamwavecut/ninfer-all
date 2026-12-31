@@ -10,6 +10,9 @@ namespace ninfer::runtime::prefix_cache {
 // Two taps closer than this cover too little to pay for a second snapshot and split.
 inline constexpr std::uint32_t kMinimumTapSeparation = 64;
 
+// Only keep an additional endpoint above a useful span of history.
+inline constexpr std::uint32_t kEndpointAnchorMinimumGainTokens = 1024;
+
 // A turnover is measured in each pool's own work units. Sleeping, inspecting
 // victims and probing the same key do not advance it. Only a restore earns heat.
 // Keep the fraction until the next hit, even when the policy sees zero whole hits.

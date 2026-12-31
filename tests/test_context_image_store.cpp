@@ -1565,6 +1565,16 @@ void check_conversation_tree() {
               !store.keep_branch_base(200, 0, true, false) &&
               store.keep_branch_base(200, 0, true, true),
           "keep the end being extended unless stored or disposable");
+    {
+        Store disabled;
+        auto policy = options;
+        policy.endpoint_anchors = false;
+        disabled.configure(policy, "no-endpoints", Chat::bytes, {});
+        check(!disabled.keep_branch_base(200, 100, false, false) &&
+                  disabled.keep_branch_base(200, 100, false, true) &&
+                  !disabled.keep_branch_base(200, 200, false, true),
+              "disabling endpoint copies preserves a separate prompt anchor");
+    }
     const auto common = prompt(200);
     const auto a = prompt(300);
     auto b = a;

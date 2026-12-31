@@ -1502,8 +1502,7 @@ int main() {
     // Options that require the checkpoint catalog select it even without a named mode.
     for (const std::vector<std::string>& catalog_selector :
          std::vector<std::vector<std::string>>{{"--device-state-slots", "2"},
-                                               {"--host-kv-mib", "64"},
-                                               {"--no-endpoint-anchors"}}) {
+                                               {"--host-kv-mib", "64"}}) {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer"};
         arguments.insert(arguments.end(), catalog_selector.begin(), catalog_selector.end());
         const ServeOptions selected = parse(std::move(arguments));
@@ -1519,8 +1518,7 @@ int main() {
                                                {"--host-kv-mib", "64"},
                                                {"--max-private-continuations", "4"},
                                                {"--max-shared-prefixes", "4"},
-                                               {"--max-long-anchors-per-continuation", "2"},
-                                               {"--no-endpoint-anchors"}}) {
+                                               {"--max-long-anchors-per-continuation", "2"}}) {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer",
                                            "--use-alt-prefix-caching"};
         arguments.insert(arguments.end(), legacy_flag.begin(), legacy_flag.end());
@@ -2600,6 +2598,11 @@ int main() {
                               !parse({"ninfer-serve", "model.ninfer", "--no-endpoint-anchors"})
                                    .context_cache.endpoint_anchors,
                           "--no-endpoint-anchors did not turn the default endpoint anchors off");
+        failures += check(parse({"ninfer-serve", "model.ninfer", "--no-endpoint-anchors"})
+                                  .context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
+                              !parse({"ninfer-serve", "model.ninfer", "--use-alt-prefix-caching",
+                                      "--no-endpoint-anchors"}).context_cache.endpoint_anchors,
+                          "disabling endpoint anchors must preserve the cache");
         failures += check(
             !parse({"ninfer-serve", "model.ninfer"}).context_cache.progress_anchor_tokens &&
                 parse({"ninfer-serve", "model.ninfer", "--progress-anchor-tokens", "4096"})

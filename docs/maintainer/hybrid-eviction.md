@@ -73,6 +73,12 @@ while retention policy lives in the Program's index.
   it replaces the entry with the lowest order and keeps that order as a lower bound for
   untracked keys. A late result can still supply anonymous content. A cancelled request,
   a disposable read or a request with `update_session_index=false` cannot move a binding.
+- As a turn advances, a resumed endpoint that saves at least 1024 tokens over the
+  nearest retained ancestor can stay in the normal eviction order. It needs a
+  free snapshot slot for the next turn or a complete host copy of the endpoint.
+  The new turn takes its accumulated demand once. The endpoint stays
+  available for other branches without an extra copy or pin.
+  With `--no-endpoint-anchors` the usual supersession rules apply.
 - A session gives one vote to its endpoint or the deepest retained tap from that turn.
   The vote expires after as many cache admissions as there are device snapshot slots,
   with a minimum of eight and a maximum of 256. A new completion moves only its own vote.
