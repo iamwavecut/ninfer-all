@@ -1,5 +1,4 @@
 #pragma once
-#include "models/qwen3_5/program/internal.h"
 
 #include "models/qwen3_5/program/vision_control.h"
 
