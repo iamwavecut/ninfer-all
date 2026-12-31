@@ -33,7 +33,6 @@ struct Configuration {
     bool pinned           = false;
     bool host_weights     = false;
     bool mtp              = false;
-    bool hybrid_cache     = false;
     std::vector<int> devices;
 };
 
@@ -66,8 +65,6 @@ ninfer::EngineOptions engine_options(const char* artifact, const Configuration& 
         options.speculative.backend      = ninfer::SpeculativeBackend::Mtp;
         options.speculative.draft_tokens = 3;
     }
-    options.context_cache.mode = configuration.hybrid_cache ? ninfer::ContextCacheMode::Hybrid
-                                                            : ninfer::ContextCacheMode::Legacy;
     options.devices = stage_devices(configuration.devices);
     return options;
 }
@@ -231,7 +228,7 @@ void run_configuration(const char* artifact, const Configuration& configuration,
 void stop_while_suspended(const char* artifact) {
     std::cout << "running: a stop while suspended" << std::endl;
     ninfer::EngineOptions options =
-        engine_options(artifact, {.label = "hybrid cache file", .hybrid_cache = true});
+        engine_options(artifact, {.label = "hybrid cache file"});
     const std::filesystem::path file =
         std::filesystem::temp_directory_path() / "ninfer_suspended_stop.cache";
     std::filesystem::remove(file);
@@ -280,13 +277,7 @@ int run() {
     run_configuration(artifact, {.label = "host weight copy", .host_weights = true}, reference);
     run_configuration(artifact, {.label = "two stages", .devices = {0, 0}},
                       reference_of({.label = "two stages", .devices = {0, 0}}));
-    try {
-        const Outputs hybrid = reference_of({.label = "hybrid", .hybrid_cache = true});
-        run_configuration(artifact, {.label = "hybrid prefix cache", .hybrid_cache = true}, hybrid);
-        stop_while_suspended(artifact);
-    } catch (const std::exception& error) {
-        std::cout << "hybrid rows skipped: " << error.what() << '\n';
-    }
+    stop_while_suspended(artifact);
     std::optional<Outputs> mtp;
     try {
         mtp = reference_of({.label = "mtp", .mtp = true});

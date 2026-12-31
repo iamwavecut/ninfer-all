@@ -18,7 +18,6 @@
 // NINFER_LOGPROBS_ARTIFACT names the artifact, NINFER_LOGPROBS_NGRAM_TABLE a Qwen3.8-Flash-Next
 // table artifact, NINFER_LOGPROBS_SPECULATIVE=mtp|dflash2|dspine verifies the tokens in
 // speculative rounds (NINFER_LOGPROBS_DRAFT_MODEL names the DSpine drafter), and
-// NINFER_LOGPROBS_CONTEXT_CACHE=hybrid admits every request through the hybrid prefix cache, and
 // NINFER_LOGPROBS_EXPERTS=host|disk keeps the routed experts there. NINFER_LOGPROBS_REASONING
 // adds that many tokens to every request, for a model that may reason before it answers even
 // without thinking (Mistral 5 Nano); the records cover the answer only. An Engine that scores
@@ -61,15 +60,9 @@ ninfer::EngineOptions engine_options(const char* artifact) {
     if (const char* table = std::getenv("NINFER_LOGPROBS_NGRAM_TABLE"); table && *table) {
         options.ngram_table.path = table;
     }
-    if (const char* cache = std::getenv("NINFER_LOGPROBS_CONTEXT_CACHE");
-        cache != nullptr && std::string_view(cache) == "hybrid") {
-        options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(options.max_context *
-                                                                          options.max_concurrency);
-        options.context_cache.mode                    = ninfer::ContextCacheMode::Hybrid;
-        options.context_cache.host_cache_budget_bytes = 1ULL << 30;
-    } else {
-        options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
-    }
+    options.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(options.max_context *
+                                                                      options.max_concurrency);
+    options.context_cache.host_cache_budget_bytes = 1ULL << 30;
     if (const char* spec = std::getenv("NINFER_LOGPROBS_SPECULATIVE"); spec && *spec) {
         using ninfer::SpeculativeBackend;
         const std::string_view backend(spec);
@@ -386,8 +379,7 @@ int run() {
     // Two constrained requests admitted together: on a Qwen3.5-core model under the hybrid cache
     // (the server's default) their prompts share one prefill pass, whose rows each sample under
     // their own lane's first mask. A drafter's prompt work keeps a drafting request's last chunk
-    // out of a shared pass (only requests that draft nothing share one), and the legacy cache
-    // splits a chat prompt at its turn closure, which no shared pass crosses.
+    // out of a shared pass. Only requests without drafts share one.
     {
         const ninfer::RuntimeStats before = engine.runtime_stats();
         std::vector<ninfer::GenerationSubmission> group;
@@ -417,12 +409,10 @@ int run() {
             after.shared_prefill_requests - before.shared_prefill_requests;
         std::cout << "grouped json: " << passes << " shared passes of " << requests
                   << " requests\n";
-        const char* cache         = std::getenv("NINFER_LOGPROBS_CONTEXT_CACHE");
         const char* spec          = std::getenv("NINFER_LOGPROBS_SPECULATIVE");
-        const bool hybrid         = cache != nullptr && std::string_view(cache) == "hybrid";
         const bool drafting       = spec != nullptr && *spec != '\0';
         const std::uint32_t limit = engine.branch_token_limit();
-        if (hybrid && !drafting && limit != 0 &&
+        if (!drafting && limit != 0 &&
             limit != std::numeric_limits<std::uint32_t>::max()) {
             check(passes == 1 && requests == 2, "the constrained requests shared one prefill pass");
         }

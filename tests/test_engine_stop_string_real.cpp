@@ -22,7 +22,6 @@
 //                              in speculative rounds (NINFER_STOP_DRAFTS tokens, 4 by default)
 //   NINFER_STOP_DRAFT_MODEL    the DSpine drafter artifact (with dspine)
 //   NINFER_STOP_EXPERTS        host | disk: where the routed experts stay
-//   NINFER_STOP_CONTEXT_CACHE  hybrid: the hybrid prefix cache
 //   NINFER_STOP_KV             int8 or sk4v4: an int8 or sk4v4 KV cache
 //   NINFER_STOP_DEVICES        device indices, comma separated
 //   NINFER_STOP_TENSOR_PARALLEL 1: the devices share every layer (tensor parallelism) in
@@ -89,12 +88,7 @@ ninfer::EngineOptions engine_options(const char* artifact) {
     } else if (!table.empty()) {
         options.ngram_table.path = std::string(table);
     }
-    if (variable("NINFER_STOP_CONTEXT_CACHE") == "hybrid") {
-        options.context_cache.mode                    = ninfer::ContextCacheMode::Hybrid;
-        options.context_cache.host_cache_budget_bytes = 1ULL << 30;
-    } else {
-        options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
-    }
+    options.context_cache.host_cache_budget_bytes = 1ULL << 30;
     if (const auto kv = variable("NINFER_STOP_KV"); kv == "int8") {
         options.kv_cache = ninfer::KvCacheStorage::Int8Group64;
     } else if (kv == "sk4v4") {

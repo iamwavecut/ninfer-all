@@ -43,6 +43,7 @@
 #include "runtime/prefix_cache/retention.h"
 #include "runtime/prefix_cache/session_history.h"
 #include "runtime/prefix_cache/tap_planner.h"
+#include "runtime/session_file.h"
 
 #include <algorithm>
 #include <array>
@@ -1337,6 +1338,13 @@ public:
                                            const PrefixCacheSaveControl& control) {
         if (!control.begin()) { return std::nullopt; }
         const auto temporary = std::filesystem::path(file).concat(".tmp");
+        try {
+            require_current_session_path(file);
+            require_current_session_path(temporary);
+        } catch (const std::exception&) {
+            control.end(false);
+            return std::nullopt;
+        }
         std::vector<std::size_t> order(images_.size());
         for (std::size_t i = 0; i < order.size(); ++i) { order[i] = i; }
         std::sort(order.begin(), order.end(), [&](std::size_t a, std::size_t b) {

@@ -1090,9 +1090,7 @@ PreparedTapHints prepare_tap_hints(const ContextCacheHints& hints,
                                    const std::optional<RewriteCheckpointSpec>& rewrite_checkpoint) {
     using runtime::prefix_cache::TapHint;
     using runtime::prefix_cache::TapHintKind;
-    // Protocol write-policy hints (OpenAI explicit mode, Anthropic cache_control) govern Legacy
-    // shared-prefix publication. Hybrid taps are cheap and content-deduplicated, so explicit
-    // markers only add taps; automatic placement is never suppressed.
+    // Protocol markers add taps. Automatic placement remains available.
     PreparedTapHints out;
     out.disposable = hints.retention == CacheRetentionHint::Disposable;
     out.hints.reserve(message_boundaries.size() + hints.markers.size() + 3U);

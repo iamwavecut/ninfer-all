@@ -1163,8 +1163,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
         sequence.ledger.assign(prompt.token_ids.begin(), prompt.token_ids.end());
         sequence.prefix_identity.assign(prompt);
         sequence.prefix_digests.assign(prompt);
-        // The generated-output rebuild ledger continues from the root recipe exactly as Legacy
-        // materialization installs it; it does not depend on the reuse source.
+        // The root recipe determines rebuild work for every reuse source.
         sequence.rebuild_work       = quote.root_rebuild_work;
         sequence.rebuild_tail_begin = quote.root_rebuild_tail_begin;
         bind_sequence_kv(sequence);

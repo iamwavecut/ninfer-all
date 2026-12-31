@@ -102,7 +102,7 @@ public:
                           static_cast<std::uint32_t>(std::max(device.slot_count(), 0))) {}
 
     // The store owns the pool's first `device_slots` slots; the pool's later ones stay with the
-    // Program (the stop-string hold images of a catalog Program).
+    // Program for stop-string holds.
     StateImageStore(qwen3_5::StateImageDevicePool& device, qwen3_5::HostStatePool* host,
                     std::uint32_t logical_capacity, std::uint32_t device_slots)
         : device_(&device), host_(host), objects_(logical_capacity),

@@ -19,7 +19,7 @@
 #include "runtime/engine/prefill_pacing.h"
 #include "runtime/engine/prefill_policy.h"
 #include "runtime/engine/request_record.h"
-#include "runtime/engine/context_cache/resource_manager.h"
+#include "runtime/engine/context_cache/hybrid_resource_manager.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/scheduler.h"
 #include "runtime/engine/generation_budget.h"
@@ -57,17 +57,13 @@
 
 namespace ninfer::runtime {
 
-// `Manager` selects the prefix-cache implementation: ResourceManager (Legacy) or
-// HybridResourceManager (docs/maintainer/hybrid-prefix-cache-spec.md). Both expose the same
-// admission, capture and terminal-settlement surface to this core.
-template <class Instance, class Manager = ResourceManager<typename Instance::ModelContract>>
+template <class Instance>
 class EngineCore {
 
 public:
     using ModelContract      = typename Instance::ModelContract;
     using Program            = typename ModelContract::Program;
     using BasePlan           = typename ModelContract::RequestBasePlan;
-    using Plan               = typename ModelContract::AdmissionCandidate;
     using SequenceHandle     = typename ModelContract::SequenceHandle;
     using CaptureOffer       = typename ModelContract::CaptureOffer;
     using PendingBatch       = typename ModelContract::PendingBatch;
@@ -83,34 +79,15 @@ public:
     using ActiveAdmissionSet = typename Scheduling::ActiveAdmissionSet;
     using ExecutionAction    = typename Scheduling::ExecutionAction;
     using AdmissionGrant     = typename Scheduling::AdmissionGrant;
-    using ResourceManagement = Manager;
+    using ResourceManagement = HybridResourceManager<ModelContract>;
     using ResourceInspection = typename ResourceManagement::Inspection;
-    // The catalog owns physical continuation cells. Tree slots are session references.
-    static constexpr bool kLegacyContextCache =
-        std::is_same_v<Manager, ResourceManager<ModelContract>>;
     using Clock              = std::chrono::steady_clock;
-
-    [[nodiscard]] static Manager make_resource_manager(const EngineOptions& options,
-                                                       ContextMachineCostModel context_cost) {
-        if constexpr (std::is_same_v<Manager, ResourceManager<ModelContract>>) {
-            return Manager(
-                options.max_concurrency, options.context_cache.max_private_continuations.value(),
-                options.context_cache.max_shared_prefixes.value(), options.context_cache.enabled,
-                options.context_cache.max_long_anchors_per_continuation.value_or(0),
-                std::move(context_cost));
-        } else {
-            (void)context_cost;
-            return Manager(options.max_concurrency);
-        }
-    }
 
     EngineCore(Instance& instance, DeviceContext& device, const EngineOptions& options,
                ContextMachineCostModel context_cost)
         : instance_(instance), device_(device), max_context_(options.max_context),
           structured_output_(options.structured_output), max_concurrency_(options.max_concurrency),
           branch_slots_(options.context_cache.hybrid.private_limit.value_or(options.max_concurrency)),
-          thorough_admission_search_(options.context_cache.thorough_admission_search),
-          endpoint_anchors_(options.context_cache.enabled && options.context_cache.endpoint_anchors),
           recover_invariant_failures_(options.recover_invariant_failures),
           kv_lease_growth_(options.context_cache.kv_lease_growth.value_or(false)),
           parking_(kv_lease_growth_),
@@ -125,7 +102,7 @@ public:
                   context_cost),
           step_pacing_(instance.program->prefill_batch_capacity(), prefill_chunk_,
                        instance.program->prefill_short_tail()),
-          resources_(make_resource_manager(options, std::move(context_cost))),
+          resources_(options.max_concurrency),
           suspend_options_(options.suspend) {
         if (max_concurrency_ == 0 || max_concurrency_ > kMaximumConcurrency ||
             pending_timeout_.count() <= 0) {
@@ -142,13 +119,6 @@ public:
         if (!options.context_cache.max_private_continuations ||
             !options.context_cache.max_shared_prefixes) {
             throw std::logic_error("target admission capacity does not match the Engine");
-        }
-        if constexpr (std::is_same_v<Manager, ResourceManager<ModelContract>>) {
-            if (options.context_cache.rolling_retention) { resources_.enable_rolling_retention(); }
-            if (options.context_cache.release_diverged_checkpoints) {
-                resources_.enable_diverged_checkpoint_release();
-            }
-            if (options.context_cache.recency_eviction) { resources_.enable_recency_eviction(); }
         }
         if (options.speculative.ngram_archive_bytes != 0) {
             ngram_archive_ = std::make_unique<NgramArchive>(typename NgramArchive::Limits{
@@ -172,21 +142,6 @@ public:
             auto_resume_.store(options.suspend.auto_resume, std::memory_order_release);
         }
         publish_residency();
-        if constexpr (kLegacyContextCache) {
-            catalog_pinned_grafts();
-            slot_session_paths_.resize(resources_.catalog_capacity());
-            slot_digest_cache_.resize(resources_.catalog_capacity());
-            resources_.set_eviction_observer(
-                [this](std::uint32_t slot,
-                       const typename ModelContract::ContinuationHandle& handle) {
-                    spill_catalog_slot(slot, handle);
-                });
-            // A slot file binding belongs to the session that saved or restored it; the cell is
-            // only where that session lives now. Ending the binding with the catalog entry keeps
-            // it from being inherited by the next session in the cell.
-            resources_.set_slot_release_observer(
-                [this](std::uint32_t slot) { clear_slot_session(slot); });
-        }
         std::promise<void> startup;
         std::future<void> started = startup.get_future();
         worker_ = std::thread([this, startup = std::move(startup),
@@ -215,9 +170,7 @@ public:
     ~EngineCore() noexcept {
         stop();
         if (worker_.joinable()) { worker_.join(); }
-        if constexpr (!kLegacyContextCache) {
-            if (eviction_sink_ && instance_.program) { instance_.program->set_branch_handoff({}); }
-        }
+        if (eviction_sink_ && instance_.program) { instance_.program->set_branch_handoff({}); }
     }
 
     // Refuses new submissions. At its next unit boundary the worker ends every queued and active
@@ -608,111 +561,7 @@ public:
         return depth;
     }
 
-    // Session persistence. A slot is one private catalog cell. Each entry point takes the
-    // execution mutex, so its copies run between units, and refuses (Overloaded) rather than
-    // waits when a resource transaction is open or the cell is in use. A non-empty
-    // expected_digest is a precondition on the cell's resident session, checked atomically with
-    // the operation. A successful save or restore binds the cell to session_path so an
-    // involuntary eviction can write the session back there (see spill_catalog_slot).
-    // `claim` runs under the execution mutex once the operation has succeeded, so the caller can
-    // mark every spill queued before it as superseded and every spill queued after it as newer.
-    [[nodiscard]] typename ModelContract::SessionSnapshot
-    save_slot(std::uint32_t slot, std::string_view model_binding,
-              std::string_view expected_digest, std::string_view session_path,
-              const std::function<void()>& claim) {
-        std::scoped_lock lock(execution_mutex_);
-        const DeviceWaitWatch watched(device_, "Engine caller");
-        device_.bind_to_current_thread();
-        ensure_resident_locked();
-        require_settled_slot(slot);
-        const auto view = resources_.catalog_slot(slot);
-        if (view.state != ResourceManagement::CatalogState::Catalogued || view.handle == nullptr) {
-            throw std::invalid_argument("slot holds no retained session");
-        }
-        require_session_digest(view, expected_digest);
-        auto snapshot = instance_.program->save_continuation(*view.handle, model_binding);
-        bind_slot_session(slot, session_path);
-        claim();
-        return snapshot;
-    }
-
-    [[nodiscard]] std::pair<std::uint32_t, std::string>
-    restore_slot(std::uint32_t slot, std::span<const std::uint8_t> snapshot,
-                 std::string_view model_binding, std::string_view session_path,
-                 const std::function<void()>& claim) {
-        std::scoped_lock lock(execution_mutex_);
-        const DeviceWaitWatch watched(device_, "Engine caller");
-        device_.bind_to_current_thread();
-        ensure_resident_locked();
-        if (!context_cache_enabled_) {
-            // Without the cache no finished request can reuse a retained session.
-            throw std::invalid_argument("session restore requires the context cache to be enabled");
-        }
-        require_settled_slot(slot);
-        bool idle_lane = false;
-        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            idle_lane = idle_lane || slots_[lane] == nullptr;
-        }
-        if (!idle_lane || materializing_) {
-            throw RequestError(RequestErrorKind::Overloaded,
-                               "session restore requires an idle Engine lane");
-        }
-        const auto view = resources_.catalog_slot(slot);
-        if (view.state == ResourceManagement::CatalogState::Catalogued && view.handle != nullptr) {
-            // Involuntary for the session that held the cell: the client asked for a restore,
-            // not for that session's destruction. A resident bound to the very file being
-            // restored is not written back over it: the client has declared the file's content.
-            if (slot < slot_session_paths_.size() && slot_session_paths_[slot] == session_path) {
-                clear_slot_session(slot);
-            }
-            spill_catalog_slot(slot, *view.handle);
-            auto evicted = resources_.take_catalogued(slot);
-            (void)instance_.program->release_continuation(std::move(evicted));
-        }
-        clear_slot_session(slot);
-        auto restored              = restore_continuation_with_room(snapshot, model_binding);
-        const std::uint32_t tokens = instance_.program->continuation_depth(restored);
-        std::string digest         = instance_.program->continuation_digest(restored);
-        try {
-            const auto summary = instance_.program->continuation_summary(restored);
-            resources_.adopt_restored(slot, std::move(restored), summary);
-        } catch (...) {
-            // adopt_restored throws only before taking the handle.
-            (void)instance_.program->release_continuation(std::move(restored));
-            throw;
-        }
-        bind_slot_session(slot, session_path);
-        claim();
-        publish_runtime_stats();
-        return {tokens, std::move(digest)};
-    }
-
-    // `claim` receives the file the erased session was bound to, if any, so spills of it still
-    // queued are superseded: an explicit erase never writes the slot file.
-    std::uint32_t erase_slot(std::uint32_t slot, std::string_view expected_digest,
-                             const std::function<void(const std::string&)>& claim) {
-        std::scoped_lock lock(execution_mutex_);
-        const DeviceWaitWatch watched(device_, "Engine caller");
-        ensure_resident_locked();
-        require_settled_slot(slot);
-        const auto view = resources_.catalog_slot(slot);
-        require_session_digest(view, expected_digest);
-        const std::string bound_path =
-            slot < slot_session_paths_.size() ? slot_session_paths_[slot] : std::string();
-        clear_slot_session(slot);
-        if (!bound_path.empty()) { claim(bound_path); }
-        if (view.state != ResourceManagement::CatalogState::Catalogued || view.handle == nullptr) {
-            return 0;
-        }
-        const std::uint32_t tokens = instance_.program->continuation_depth(*view.handle);
-        auto evicted               = resources_.take_catalogued(slot);
-        (void)instance_.program->release_continuation(std::move(evicted));
-        publish_runtime_stats();
-        return tokens;
-    }
-
-    // Forgets every earlier prompt: retained sessions, checkpoints, shared prefixes and cached
-    // blocks on the devices, in host memory and in the disk tier. The startup's grafts come back as
+    // Forget cached blocks on the devices, in host memory and in the disk tier. The startup's grafts come back as
     // startup installed them, and a file that a session was bound to stays as it is (`claim`, as in
     // erase_slot). Refuses (Overloaded) while a request runs; one that waits starts afterwards.
     void clear_context_cache(const std::function<void(const std::string&)>& claim) {
@@ -737,7 +586,6 @@ public:
             instance_.program->clear_disk_tier();
             instance_.inject_pinned_grafts();
             device_.synchronize();
-            if constexpr (kLegacyContextCache) { catalog_pinned_grafts(); }
         } catch (...) {
             // An Engine without its grafts does not serve what it was configured with.
             fail_all_locked(std::current_exception());
@@ -753,9 +601,7 @@ public:
     [[nodiscard]] std::vector<SlotState> slot_states() const {
         std::lock_guard lock(stats_mutex_);
         std::vector<SlotState> states = published_slots_;
-        if constexpr (kLegacyContextCache) {
-            states.resize(resources_.catalog_capacity());
-        } else if (context_cache_enabled_) {
+        if (context_cache_enabled_) {
             states.resize(branch_slots_);
         }
         return states;
@@ -769,14 +615,12 @@ public:
         std::scoped_lock lock(execution_mutex_);
         eviction_model_binding_ = std::move(model_binding);
         eviction_sink_          = std::move(sink);
-        if constexpr (!kLegacyContextCache) {
-            slot_session_paths_.resize(branch_slots_);
-            bound_depth_.resize(branch_slots_);
-            instance_.program->set_branch_handoff(
-                [this](std::uint32_t lane, std::span<const std::uint32_t> sources) noexcept {
-                    handoff_branch(lane, sources);
-                });
-        }
+        slot_session_paths_.resize(branch_slots_);
+        bound_depth_.resize(branch_slots_);
+        instance_.program->set_branch_handoff(
+            [this](std::uint32_t lane, std::span<const std::uint32_t> sources) noexcept {
+                handoff_branch(lane, sources);
+            });
     }
 
     void reset_memory_peaks() noexcept {
@@ -1075,9 +919,7 @@ private:
             if (slots_[lane]->terminal_reason) { ++snapshot.terminal_pending_requests; }
         }
         std::vector<SlotState> slot_snapshot;
-        if constexpr (kLegacyContextCache) {
-            slot_snapshot = collect_slot_states();
-        } else if (context_cache_enabled_) {
+        if (context_cache_enabled_) {
             slot_snapshot.resize(branch_slots_);
             for (std::uint32_t slot = 0; slot < branch_slots_; ++slot) {
                 slot_snapshot[slot] = instance_.program->hybrid_slot_state(slot);
@@ -1125,37 +967,6 @@ private:
         return state.prompt_tokens;
     }
 
-    void require_settled_slot(std::uint32_t slot) const {
-        if (slot >= resources_.catalog_capacity()) {
-            throw std::invalid_argument("slot id is outside the retained-session catalog");
-        }
-        if (instance_.program->has_context_transaction() ||
-            resources_.context_transaction_kind()) {
-            throw RequestError(RequestErrorKind::Overloaded,
-                               "slot catalog is busy with a resource transaction");
-        }
-        const auto view = resources_.catalog_slot(slot);
-        if (view.state == ResourceManagement::CatalogState::Claimed ||
-            view.state == ResourceManagement::CatalogState::ReservedForActive || view.active_edge) {
-            throw RequestError(RequestErrorKind::Overloaded, "slot is in use by an active request");
-        }
-    }
-
-    // A template over the view so the Hybrid instantiation, whose manager has no catalog slots,
-    // never names the Legacy view type; only the Legacy slot paths call it.
-    template <class CatalogSlotView>
-    void require_session_digest(const CatalogSlotView& view,
-                                std::string_view expected_digest) const {
-        if (expected_digest.empty()) { return; }
-        const std::string digest =
-            view.state == ResourceManagement::CatalogState::Catalogued && view.handle != nullptr
-                ? instance_.program->continuation_digest(*view.handle)
-                : std::string();
-        if (digest != expected_digest) {
-            throw SlotSessionMismatch("slot session does not match if_digest");
-        }
-    }
-
     // Called with the execution mutex held, while a displaced endpoint can still be
     // read. Never allocate cache pages from a reclamation callback. The writer owns
     // a frozen copy only for a branch that has grown since the explicit save/restore.
@@ -1185,51 +996,6 @@ private:
         }
     }
 
-    // Best-effort spill of a retained session about to be destroyed involuntarily. The snapshot
-    // runs on the calling thread; the file write runs on the Engine's writer thread through the
-    // sink. Only sessions bound to a slot file spill, and a failed spill never blocks the
-    // eviction: it costs the client one cold prefill, as without the feature.
-    void spill_catalog_slot(std::uint32_t slot,
-                            const typename ModelContract::ContinuationHandle& handle) noexcept {
-        if (!eviction_sink_ || slot >= slot_session_paths_.size() ||
-            slot_session_paths_[slot].empty()) {
-            return;
-        }
-        try {
-            auto snapshot = instance_.program->save_continuation(handle, eviction_model_binding_);
-            eviction_sink_(slot_session_paths_[slot], std::move(snapshot));
-        } catch (...) {}
-        // The binding stays: a planned eviction whose transaction aborts leaves the session in the
-        // cell, still bound. The release observer clears it when the entry really goes.
-    }
-
-    // Restores a saved session, idle retained sessions and prefixes giving up their room, least
-    // recently used first, until it fits: an admission would take it from them too.
-    [[nodiscard]] typename ModelContract::ContinuationHandle
-    restore_continuation_with_room(std::span<const std::uint8_t> snapshot,
-                                   std::string_view model_binding) {
-        std::uint32_t released = 0;
-        for (;;) {
-            try {
-                auto restored = instance_.program->restore_continuation(snapshot, model_binding);
-                if (released != 0) {
-                    publish_diagnostic(diagnostics_, DiagnosticLevel::Info,
-                                       "session restore: released %u retained cache owner(s)",
-                                       released);
-                }
-                return restored;
-            } catch (const SessionCapacityShortfall& shortfall) {
-                const std::uint32_t freed =
-                    shortfall.main_pages != 0 || shortfall.backend_pages != 0
-                        ? resources_.reclaim_device_kv_for_lease(
-                              *instance_.program, shortfall.main_pages, shortfall.backend_pages)
-                        : resources_.reclaim_oldest_owner(*instance_.program);
-                if (freed == 0) { throw; }
-                released += freed;
-            }
-        }
-    }
-
     void clear_slot_session(std::uint32_t slot) noexcept {
         if (slot < slot_session_paths_.size()) { slot_session_paths_[slot].clear(); }
     }
@@ -1247,45 +1013,6 @@ private:
             }
         }
         slot_session_paths_[slot] = std::string(session_path);
-    }
-
-    // Per-cell occupancy for slot readers. Digests come from a cache keyed by the catalog
-    // entry's (id, revision), so an unchanged session is not rehashed every unit.
-    [[nodiscard]] std::vector<SlotState> collect_slot_states() {
-        std::vector<SlotState> out(resources_.catalog_capacity());
-        for (std::uint32_t slot = 0; slot < out.size(); ++slot) {
-            const auto view = resources_.catalog_slot(slot);
-            if (view.state != ResourceManagement::CatalogState::Catalogued ||
-                view.handle == nullptr) {
-                continue;
-            }
-            SlotDigestCacheEntry& cache = slot_digest_cache_[slot];
-            if (cache.id != view.id || cache.revision != view.revision) {
-                cache.id          = view.id;
-                cache.revision    = view.revision;
-                cache.depth       = instance_.program->continuation_depth(*view.handle);
-                cache.digest      = instance_.program->continuation_digest(*view.handle);
-                cache.checkpoints = instance_.program->continuation_checkpoints(*view.handle);
-            }
-            SlotState& state     = out[slot];
-            state.retained       = true;
-            state.prompt_tokens  = cache.depth;
-            state.cached_tokens  = cache.depth;
-            state.session_digest = cache.digest;
-            state.checkpoints    = cache.checkpoints;
-        }
-        for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-            if (slots_[lane] == nullptr) { continue; }
-            const std::optional<std::uint32_t> publication =
-                resources_.lane_publication_slot(LaneId{lane});
-            if (!publication || *publication >= out.size()) { continue; }
-            SlotState& state    = out[*publication];
-            state.processing    = true;
-            state.prompt_tokens = slots_[lane]->prompt_summary.prompt_tokens;
-            state.cached_tokens =
-                slots_[lane]->begin ? slots_[lane]->begin->reused_prompt_tokens : 0U;
-        }
-        return out;
     }
 
     void record_prefix_selection(const RequestPlanSummary& summary) noexcept {
@@ -1931,36 +1658,12 @@ private:
             }
             const FinishReason reason = *request->terminal_reason;
             // Where the finishing session will be retained, read before finish() settles the lane.
-            std::optional<std::uint32_t> publication;
-            std::optional<std::uint32_t> retained_source;
-            if constexpr (kLegacyContextCache) {
-                publication     = resources_.lane_publication_slot(*request->lane);
-                retained_source = resources_.lane_retained_private_source_slot(*request->lane);
-            }
             auto finished =
                 resources_.finish(*instance_.program, *request->lane, *request->sequence);
             request->generation_timings = finished.timings;
             request->speculative_stats  = std::move(finished.speculative);
             if (finished.salvaged) { ++cumulative_stats_.salvaged_continuations; }
-            if constexpr (kLegacyContextCache) {
-                if (finished.disposition == FinishDisposition::Catalogued && publication) {
-                    const auto view = resources_.catalog_slot(*publication);
-                    if (view.state == ResourceManagement::CatalogState::Catalogued &&
-                        view.handle != nullptr) {
-                        request->retained_slot = static_cast<std::int32_t>(*publication);
-                        request->retained_session_digest =
-                            instance_.program->continuation_digest(*view.handle);
-                        // A conversation continued from a retained source lives on in the new
-                        // cell; its slot file follows it there, leaving the older copy unbound.
-                        if (retained_source && *retained_source != *publication &&
-                            *retained_source < slot_session_paths_.size() &&
-                            !slot_session_paths_[*retained_source].empty()) {
-                            const std::string path = slot_session_paths_[*retained_source];
-                            bind_slot_session(*publication, path);
-                        }
-                    }
-                }
-            } else if (context_cache_enabled_) {
+            if (context_cache_enabled_) {
                 const auto slot = instance_.program->hybrid_lane_slot(lane);
                 auto state = instance_.program->hybrid_slot_state(slot);
                 if (state.retained) {
@@ -1987,22 +1690,8 @@ private:
         return changed;
     }
 
-    // Aborts an active lane. The Program may keep what the lane reached as a continuation; one
-    // that kept only a cancelled prefill's anchors has no endpoint and cannot be saved as a
-    // session, so a slot file bound to the cell (an in-place reuse of a saved session) no longer
-    // describes what is resident there.
     [[nodiscard]] auto abort_active_lane(const Request& request) {
-        std::optional<std::uint32_t> publication;
-        if constexpr (kLegacyContextCache) {
-            publication = resources_.lane_publication_slot(*request.lane);
-        }
-        auto aborted = resources_.abort(*instance_.program, *request.lane, *request.sequence);
-        if constexpr (kLegacyContextCache) {
-            if (aborted.salvaged && !aborted.summary.endpoint && publication) {
-                clear_slot_session(*publication);
-            }
-        }
-        return aborted;
+        return resources_.abort(*instance_.program, *request.lane, *request.sequence);
     }
 
     void cancel_active_requests(const std::array<bool, kMaximumConcurrency>& cancelled_at_boundary,
@@ -3013,29 +2702,8 @@ private:
 
     void ensure_base_plan(const std::shared_ptr<Request>& request) {
         if (!request->base_plan) {
-            std::array<std::uint32_t, 2> anchors{};
-            std::size_t anchor_count = 0;
-            if constexpr (kLegacyContextCache) {
-                if (context_cache_enabled_) {
-                    if (const std::optional<std::uint32_t> anchor =
-                            resources_.branch_anchor_frontier(
-                                *instance_.program, request->prompt,
-                                static_cast<std::uint32_t>(request->prompt.token_ids().size()),
-                                prefill_chunk_)) {
-                        anchors[anchor_count++] = *anchor;
-                    }
-                }
-                if (endpoint_anchors_) {
-                    if (const std::optional<std::uint32_t> anchor =
-                            resources_.endpoint_anchor_frontier(*instance_.program,
-                                                                request->prompt)) {
-                        anchors[anchor_count++] = *anchor;
-                    }
-                }
-            }
             request->base_plan.emplace(instance_.program->plan_request(
-                request->prompt, request->options.execution,
-                std::span<const std::uint32_t>(anchors.data(), anchor_count)));
+                request->prompt, request->options.execution));
         }
         const RequestPlanSummary& summary = request->base_plan->summary();
         if (summary.service_work_quanta == 0) {
@@ -3044,25 +2712,16 @@ private:
     }
 
     [[nodiscard]] ResourceInspection inspect_admission(const std::shared_ptr<Request>& request,
-                                                       PlanningAllowance allowance) {
-        allowance.cancellation = &request->cancelled;
-        allowance.control_deadline_ns =
-            static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                           request->deadline.time_since_epoch())
-                                           .count());
+                                                       bool may_wait) {
         return resources_.inspect(*instance_.program, request->prompt, *request->base_plan,
-                                  request->publication_order, allowance);
+                                  request->publication_order, may_wait);
     }
 
     // Hybrid prefix cache: copies a blocked head's Host-only blocks into spare Device cache while
     // it waits (hybrid-prefix-cache-spec §6.6).
     void prefetch_blocked_head(const std::shared_ptr<Request>& head) {
-        if constexpr (!kLegacyContextCache) {
-            resources_.prefetch_blocked_head(*instance_.program, head->prompt, *head->base_plan,
-                                             head->publication_order);
-        } else {
-            (void)head;
-        }
+        resources_.prefetch_blocked_head(*instance_.program, head->prompt, *head->base_plan,
+                                         head->publication_order);
     }
 
     [[nodiscard]] AdmissionProgress remove_pending_error(const std::shared_ptr<Request>& request,
@@ -3315,13 +2974,6 @@ private:
     }
 
     AdmissionProgress try_admit_one() {
-        const auto other_runnable = static_cast<std::uint32_t>(
-            std::count_if(slots_.begin(), slots_.end(), [](const auto& request) {
-                return request && !request->capture_pending &&
-                       (request->is_decode_ready() || request->is_prefilling());
-            }));
-        const PlanningAllowance allowance = PlanningAllowance::boundary(
-            other_runnable, planning_now_ns(), thorough_admission_search_);
         DetailScope detail(*this, &RuntimeHostWorkStats::admission_policy_ns,
                            &RuntimeHostWorkStats::admission_policy_invocations,
                            nvtx::Name::AdmissionPolicy);
@@ -3368,7 +3020,7 @@ private:
             // assigned after a default construction.
             std::optional<ResourceInspection> head_inspection;
             try {
-                head_inspection.emplace(inspect_admission(head, allowance));
+                head_inspection.emplace(inspect_admission(head, true));
             } catch (...) {
                 (void)remove_pending_error(head, std::current_exception());
                 control_progress = true;
@@ -3432,8 +3084,6 @@ private:
                 persistent_borrowers[persistent_borrower_count++] = *active_request->sequence;
             }
 
-            PlanningAllowance behind_head = allowance;
-            behind_head.behind_head       = true;
             for (const std::shared_ptr<Request>& candidate : queued.backfill_candidates()) {
                 if (candidate->cancelled.load(std::memory_order_acquire)) {
                     if (erase_pending(candidate)) {
@@ -3464,7 +3114,7 @@ private:
                 // Move-only inspection result, so emplaced in place.
                 std::optional<ResourceInspection> candidate_inspection;
                 try {
-                    candidate_inspection.emplace(inspect_admission(candidate, behind_head));
+                    candidate_inspection.emplace(inspect_admission(candidate, false));
                 } catch (...) {
                     (void)remove_pending_error(candidate, std::current_exception());
                     control_progress = true;
@@ -3758,7 +3408,6 @@ private:
             try {
                 instance_.inject_pinned_grafts();
                 device_.synchronize();
-                if constexpr (kLegacyContextCache) { catalog_pinned_grafts(); }
             } catch (...) {
                 publish_diagnostic(diagnostics_, DiagnosticLevel::Error,
                                    "worker recovery: startup grafts could not be reinstalled - "
@@ -3782,7 +3431,7 @@ private:
         ShutdownWithoutSave,
     };
 
-    // Drops every Program owner and the Engine's catalog of them. Reports when the Program had to
+    // Drops every Program owner. Reports when the Program had to
     // rebuild its context stores because an owner could not be released cleanly.
     void cleanup_program_locked(ProgramCleanup cleanup = ProgramCleanup::Failure) noexcept {
         // The cleanup frees physical state that work issued before a failure may still
@@ -3794,9 +3443,7 @@ private:
             leaked = cleanup == ProgramCleanup::Shutdown ? instance_.program->shutdown_cleanup()
                                                          : instance_.program->fail_all_cleanup();
         } catch (...) {}
-        if constexpr (!kLegacyContextCache) {
-            for (auto& path : slot_session_paths_) { path.clear(); }
-        }
+        for (auto& path : slot_session_paths_) { path.clear(); }
         try { resources_.clear_after_program_cleanup(); } catch (...) {}
         if (leaked) {
             publish_diagnostic(diagnostics_, DiagnosticLevel::Warning,
@@ -3865,16 +3512,6 @@ private:
         try {
             publish_runtime_stats();
         } catch (...) {}
-    }
-
-    // Catalogs each graft the Program holds pinned as an external shared prefix, so requests that
-    // select it by name plan against it.
-    void catalog_pinned_grafts() {
-        for (auto& entry : instance_.program->graft_catalog_entries()) {
-            const std::uint32_t rm_slot = resources_.register_external_shared_prefix(
-                std::move(entry.handle), std::move(entry.summary));
-            instance_.program->set_graft_rm_slot(entry.name, rm_slot);
-        }
     }
 
     // Session operations copy device state, so a suspended model resumes for them when it may.
@@ -4243,8 +3880,6 @@ private:
     const bool structured_output_;
     const std::uint32_t max_concurrency_;
     const std::uint32_t branch_slots_;
-    const bool thorough_admission_search_;
-    const bool endpoint_anchors_;
     const bool recover_invariant_failures_;
     const bool kv_lease_growth_;
     // Requests whose growing Device KV lease the pool cannot extend are parked (park_for_device_kv)
@@ -4283,18 +3918,9 @@ private:
     RuntimeStats published_stats_;
     // Guarded by stats_mutex_, republished with the runtime stats.
     std::vector<SlotState> published_slots_;
-    // Session persistence, guarded by execution_mutex_: the file each cell is bound to, the
-    // auto-save sink, and the per-cell digest cache.
-    struct SlotDigestCacheEntry {
-        std::uint64_t id       = 0;
-        std::uint64_t revision = 0;
-        std::uint32_t depth    = 0;
-        std::string digest;
-        std::vector<SlotCheckpoint> checkpoints;
-    };
+    // File bindings and the write-back sink are guarded by execution_mutex_.
     std::vector<std::string> slot_session_paths_;
     std::vector<std::uint32_t> bound_depth_;
-    std::vector<SlotDigestCacheEntry> slot_digest_cache_;
     std::string eviction_model_binding_;
     std::function<void(std::string, typename ModelContract::SessionSnapshot&&)> eviction_sink_;
     bool stopping_ = false;

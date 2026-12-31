@@ -64,11 +64,7 @@ position of `--config` on the command line. A later layer overrides an earlier o
   `thinking-budget`, and `--no-vision` drops `vision-residency`. The same contradiction inside one
   layer is an error.
 - `--device` with `--devices` is an error only inside one layer.
-- In `ninfer-serve`, `--use-original-prefix-caching` conflicts with the tree options
-  `--device-snapshot-slots`, `--cache-taps-per-request`, `--cache-tap-ladder` and
-  `--cache-tap-min-gap`, even across layers. A Qwen3.5-core model also rejects
-  `--prefix-cache-file` with the catalog. Other families save their own image caches to that file.
-  Private and shared limits do not select a cache.
+- The model selects the prefix store. Qwen3.5 and its variants use the tree. Other text families save their own image caches.
 
 Every switch of every program also takes a `--no-` form, so the command line can turn off a switch
 that a file turns on. `ninfer-serve` records the merged options, with the API key and admin

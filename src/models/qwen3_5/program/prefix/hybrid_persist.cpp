@@ -10,6 +10,7 @@
 
 #include "models/qwen3_5/program/prefix/hybrid_cache.h"
 #include "ninfer/request.h"
+#include "runtime/session_file.h"
 
 #include <array>
 #include <chrono>
@@ -181,6 +182,10 @@ HybridPersistResult HybridPrefixCache::save(const std::filesystem::path& path,
 
     std::filesystem::path temporary = path;
     temporary += ".tmp";
+    // Check both paths before entering the cleanup scope. A failed save must not
+    // remove an older session that already occupies the staging path.
+    require_current_session_path(path);
+    require_current_session_path(temporary);
     try {
         Writer writer(temporary);
         writer.bytes(kMagic.data(), kMagic.size());

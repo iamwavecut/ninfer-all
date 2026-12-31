@@ -1,5 +1,8 @@
 #include "runtime/engine/slot_spill_guard.h"
 
+#include "runtime/session_file.h"
+
+#include <chrono>
 #include <iostream>
 #include <string>
 
@@ -17,6 +20,19 @@ int check(bool condition, const char* message) {
 // below it, equal is allowed, a deeper spill raises it, an unknown path is never blocked.
 int main() {
     int failures = 0;
+    const auto path = std::filesystem::temp_directory_path() /
+        ("ninfer-slot-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    ninfer::require_current_session_path(path);
+    std::ofstream(path, std::ios::binary) << "NINFSES1payload";
+    try {
+        ninfer::require_current_session_path(path);
+        failures += check(false, "an older slot file was accepted");
+    } catch (const std::invalid_argument&) {}
+    failures += check(std::filesystem::file_size(path) == 15, "the older slot was modified");
+    std::ofstream(path, std::ios::binary) << "NINFBRS1payload";
+    ninfer::require_current_session_path(path);
+    std::filesystem::remove(path);
+
     ninfer::SlotSpillGuard guard;
     const std::string f = "/slots/session.bin";
 

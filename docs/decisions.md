@@ -299,7 +299,7 @@ nothing: under `--spec` the drafter runs over the state only up to its boundary,
 keeps the drafter's state for generation requests, and over no question; Flash-Next runs no MTP
 block over a read's prompt at all, and its cache images of such prompts serve only requests that
 do not draft. The reads are disposable: a read supersedes nothing it resumed from, keeps no cache
-tap or image past the state, the checkpoint catalog evicts the reads' own continuations first, and
+tap or image past the state, and
 they start no session lineage under `--derive-session-keys`. Gemma 4, Flint, Mistral 5 Nano, Muse
 Glimmer, DeepSeek-V4.1, Inkling 2 and Flash-Next keep an image
 of the state at its boundary in their host store when copying it back costs less than computing it

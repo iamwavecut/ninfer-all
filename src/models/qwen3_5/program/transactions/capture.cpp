@@ -179,8 +179,8 @@ ProgramImpl::inspect_capture(const CaptureOffer& offer, const SharedPrefixHandle
         state_store->device_occupied() - replaced_shared.device.state_slots;
     // A running request keeps its private captures (its rewrite checkpoint, its long anchors) until
     // it finishes, out of the reach of pressure. A capture that adds such a Device image leaves one
-    // image for every free request lane: with fewer cached images than lanes (the legacy cache past
-    // eight requests) running requests holding two images each would keep the other lanes empty.
+    // image for every free request lane: otherwise requests holding two images each can prevent
+    // another lane from starting.
     // Past that reserve the checkpoint goes to the Host, or the capture is skipped.
     const bool holds_device_image = publish_private && !publish_shared &&
                                     !assessment.recycles_private_state &&

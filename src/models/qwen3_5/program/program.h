@@ -97,7 +97,7 @@ struct GraphExecutionProfile {
     std::uint32_t topology_class = 0;
 };
 
-// Program-minted shortlist metadata. It only narrows catalog inspection; Program still performs
+// Program-minted shortlist metadata. It only narrows checkpoint inspection; Program still performs
 // exact token, position, media and runtime-mode verification before a checkpoint can be selected.
 struct PrefixShortlistKey {
     std::array<std::uint64_t, 2> digests{};
@@ -359,7 +359,6 @@ public:
     [[nodiscard]] const runtime::RequestPlanSummary& summary() const noexcept;
     [[nodiscard]] const runtime::IdentityMaterializationAssessment&
     identity_assessment() const noexcept;
-    [[nodiscard]] std::optional<std::uint32_t> graft_shared_slot() const noexcept;
 
 public:
     // Family-private construction/storage seam. Exact packages expose only the completed alias;
@@ -1005,8 +1004,6 @@ struct MaterializationResult {
     runtime::ContextOperationCounts operations;
     // Nonempty on Aborted when a context-cache store rejected the placement; names the store.
     std::string failure;
-    // Hybrid admissions report their own diagnostics; Legacy ones are priced by the
-    // ResourceManager.
     MaterializationDiagnostics diagnostics;
 };
 
@@ -1049,8 +1046,8 @@ struct AbortResult {
     runtime::ConsumeStatus status = runtime::ConsumeStatus::InvariantMismatch;
     GenerationTimings timings;
     SpeculativeStats speculative;
-    // The abort kept a continuation or a resumable checkpoint. Only the catalog
-    // transfers a continuation handle to the resource manager.
+    // The abort kept a continuation or a resumable checkpoint. A retained tree
+    // checkpoint needs no continuation handle.
     bool salvaged = false;
     ContinuationSummary summary;
     std::optional<ContinuationHandle> continuation;
@@ -1275,26 +1272,9 @@ public:
     // it; hybrid_shutdown_save() reports the result.
     [[nodiscard]] std::optional<PhysicalUsageSnapshot> shutdown_cleanup() noexcept;
 
-    // Session persistence. Both run only when no context transaction is open. Save copies a
-    // catalogued continuation to host bytes without changing it. Restore builds a new catalogued
-    // continuation from bytes a server with the same model binding and execution configuration
-    // saved; the caller adopts the returned handle into its catalog or releases it.
-    [[nodiscard]] SessionSnapshot save_continuation(const ContinuationHandle& continuation,
-                                                    std::string_view model_binding);
-    [[nodiscard]] ContinuationHandle restore_continuation(std::span<const std::uint8_t> snapshot,
-                                                          std::string_view model_binding);
-    [[nodiscard]] std::uint32_t
-    continuation_depth(const ContinuationHandle& continuation) const noexcept;
-    [[nodiscard]] std::string continuation_digest(const ContinuationHandle& continuation) const;
-    [[nodiscard]] std::vector<SlotCheckpoint>
-    continuation_checkpoints(const ContinuationHandle& continuation) const;
-    [[nodiscard]] ContinuationSummary
-    continuation_summary(const ContinuationHandle& continuation) const;
-
     [[nodiscard]] bool isolated_request_feasible(const RequestBasePlan& base) const noexcept;
 
-    // Hybrid prefix cache mode (ContextCacheMode::Hybrid). Admission runs as the same context
-    // transaction the Engine drives for Legacy materialization: quote, reserve, then
+    // Tree admission runs as a context transaction. Quote, reserve, then
     // progress_context_transaction publishes the started sequence. Without `may_wait` a quote
     // reports TemporarilyBlocked where it would otherwise wait for copies in flight.
     [[nodiscard]] bool hybrid_prefix_cache() const noexcept;
@@ -1355,14 +1335,6 @@ public:
     // Inject a direct_kv or softprompt_kv graft into a synthesized shared-prefix entry.
     // Called once at startup before any request is admitted.
     void inject_graft(const PromptGraft& graft);
-
-    struct GraftCatalogEntry {
-        std::string name;
-        SharedPrefixHandle handle;
-        SharedPrefixSummary summary;
-    };
-    [[nodiscard]] std::vector<GraftCatalogEntry> graft_catalog_entries();
-    void set_graft_rm_slot(const std::string& name, std::uint32_t rm_slot);
 
 private:
     explicit Program(std::unique_ptr<detail::ProgramImpl> impl) noexcept;

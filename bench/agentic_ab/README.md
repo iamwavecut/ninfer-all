@@ -2,10 +2,7 @@
 
 A black-box A/B benchmark of two `ninfer-serve` builds serving the same model on the same GPU,
 driven by a closed-loop replay of real agentic coding traffic over the OpenAI chat-completions
-API. The treatment runs the checkpoint-catalog prefix cache (`--use-original-prefix-caching`);
-an optional third arm runs the same build on the hybrid prefix cache (`--use-alt-prefix-caching`),
-this line's default. It produces a
-README-style comparison table covering:
+API. Use the optional third arm to test additional flags on the treatment build. The report compares
 
 - **prefix-cache hits** (tokens served from cache, continuing turns that had to re-prefill);
 - **time to first token**, split into continuing-session turns (cache retention) and new long
@@ -93,9 +90,8 @@ Several workload seeds (`--seeds`) show how much a result depends on the particu
   a `.bat` or shell script whose `ninfer-serve` line gives the model and flags) plus
   `AB_TREATMENT_EXTRA_FLAGS`. The control runs the same flags minus the ones its `--help` does not
   advertise.
-- **Same host RAM.** A control without `--host-cache-mib` gets the split this build's checkpoint
-  catalog resolved at startup (host state slots, host KV bytes, private continuations, long
-  anchors, shared prefixes) as explicit flags.
+- **Same host RAM.** For a control without `--host-cache-mib`, give both builds explicit
+  `--host-state-slots` and `--host-kv-mib` limits.
 - **Same context.** A build that keeps VRAM spare under `--kv-capacity auto` may not start at the
   script's context. The runner tries the script's value first, then 200000, 180000, 170000,
   160000, and runs every arm at the first one the control starts with.
@@ -129,7 +125,7 @@ Several workload seeds (`--seeds`) show how much a result depends on the particu
 | `AB_TREATMENT_EXE` | `build/apps/ninfer-serve` (or `apps/Release/`) in this checkout |
 | `AB_CONTROL_EXE` | `bench/agentic_ab/control/build/apps/ninfer-serve` |
 | `AB_TREATMENT_EXTRA_FLAGS` | none |
-| `AB_ALT_EXTRA_FLAGS` | `--use-alt-prefix-caching` (added to the treatment's flags, whose catalog-only flags the alt arm drops) |
+| `AB_ALT_EXTRA_FLAGS` | Additional switches on the treatment build. Empty by default. |
 | `AB_HOST` / `AB_PORT` | `127.0.0.1` / `8080` |
 | `AB_OUT` | `profiles/bench/agentic_ab` in this checkout |
 | `AB_CORPUS_REPO` / `AB_CORPUS_COMMIT` | this checkout / `34c53fac` |

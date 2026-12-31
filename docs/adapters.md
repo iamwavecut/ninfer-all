@@ -67,8 +67,7 @@ context cache refuses them. Grafted requests use the context cache like any othe
 is the root, and later turns and shared prefixes are captured after it. In the prompt the graft's
 positions are held by ids derived from the container's sha256, so a cached prefix is only ever
 matched by requests using the same graft. With `--devices`, each layer's K/V and state are written on the device
-of the stage that holds that layer. The pinned slot belongs to the checkpoint catalog, so a `--graft` selects
-the catalog in place of the default hybrid prefix cache.
+of the stage that holds that layer. The tree pins the graft root and shares its complete pages.
 
 ## LoRA adapters and control vectors
 

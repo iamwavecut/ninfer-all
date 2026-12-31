@@ -266,8 +266,7 @@ array, string or integer root constrain the answer from its first token, and tha
 without them gathers none. `NINFER_LOGPROBS_ARTIFACT` names the artifact, and the test is skipped
 without it; `NINFER_LOGPROBS_NGRAM_TABLE` names a Qwen3.8-Flash-Next table artifact,
 `NINFER_LOGPROBS_SPECULATIVE=mtp`, `dflash2` or `dspine` verifies the tokens in speculative rounds
-(`NINFER_LOGPROBS_DRAFT_MODEL` names the DSpine drafter), and
-`NINFER_LOGPROBS_CONTEXT_CACHE=hybrid` admits every request through the hybrid prefix cache.
+(`NINFER_LOGPROBS_DRAFT_MODEL` names the DSpine drafter).
 `NINFER_LOGPROBS_DEVICES=0,1` selects a two-GPU layer pipeline:
 
 ```bash
@@ -288,7 +287,7 @@ the artifact, and the test is skipped without it; `NINFER_STOP_NGRAM_TABLE` name
 `NINFER_STOP_SPECULATIVE=mtp`, `dflash`, `dflash2`, `dspark`, `dspine` or `lookup` decodes the
 reply in speculative rounds (`NINFER_STOP_DRAFTS` tokens; `NINFER_STOP_DRAFT_MODEL` names the
 DSpine drafter), `NINFER_STOP_EXPERTS=host` or `disk` places the
-routed experts, `NINFER_STOP_CONTEXT_CACHE=hybrid` selects the hybrid prefix cache,
+routed experts,
 `NINFER_STOP_KV=int8` or `sk4v4` an int8 or sk4v4 KV cache, `NINFER_STOP_DEVICES=0,1` the devices (pipeline stages, or
 tensor parallelism with `NINFER_STOP_TENSOR_PARALLEL=1`),
 `NINFER_STOP_THINKING=1` leaves thinking as the template has it and `on` turns it on, `NINFER_STOP_CONTINUE=1` continues
@@ -300,7 +299,7 @@ and a few new ones, which repeats the reply under any template) and
 `NINFER_STOP_BYTES` sets the stop string's length (14 bytes; 48 spans several rounds of drafts):
 
 ```bash
-NINFER_STOP_ARTIFACT=$PWD/out/qwen3_8_27b.ninfer NINFER_STOP_CONTEXT_CACHE=hybrid \
+NINFER_STOP_ARTIFACT=$PWD/out/qwen3_8_27b.ninfer \
   NINFER_STOP_SPECULATIVE=mtp ctest --test-dir build -R ninfer_engine_stop_string_real_test \
   --output-on-failure
 ```
@@ -410,5 +409,5 @@ NINFER_BAD_WORDS_ARTIFACT=$PWD/out/gemma4_26b.ninfer NINFER_BAD_WORDS_SPECULATIV
 
 Without `NINFER_TEST_ARTIFACT`, CTest marks these real Engine tests as skipped. Run GPU integration
 tests serially. `NINFER_PREFIX_REAL_SCENARIO` selects a focused prefix scenario such as `vision`,
-`pressure-resume` or `concurrent`; the default is `all`. These integration checks
+`slot-persistence`, `cancelled-prefill-progress` or `concurrent`. The default is `all`. These integration checks
 use behavior and state accounting rather than another numerical path's generated tokens as a golden.

@@ -687,33 +687,6 @@ ReleaseResult Program::release_continuation(ContinuationHandle&& continuation) n
     return impl_->release_continuation(std::move(continuation));
 }
 
-SessionSnapshot Program::save_continuation(const ContinuationHandle& continuation,
-                                           std::string_view model_binding) {
-    return impl_->save_continuation(continuation, model_binding);
-}
-
-ContinuationHandle Program::restore_continuation(std::span<const std::uint8_t> snapshot,
-                                                 std::string_view model_binding) {
-    return impl_->restore_continuation(snapshot, model_binding);
-}
-
-std::uint32_t Program::continuation_depth(const ContinuationHandle& continuation) const noexcept {
-    return impl_->continuation_depth(continuation);
-}
-
-std::string Program::continuation_digest(const ContinuationHandle& continuation) const {
-    return impl_->continuation_digest(continuation);
-}
-
-std::vector<SlotCheckpoint>
-Program::continuation_checkpoints(const ContinuationHandle& continuation) const {
-    return impl_->continuation_checkpoints(continuation);
-}
-
-ContinuationSummary Program::continuation_summary(const ContinuationHandle& continuation) const {
-    return impl_->continuation_summary(continuation);
-}
-
 ReleaseResult Program::release_shared_prefix(SharedPrefixHandle&& shared) noexcept {
     return impl_->release_shared_prefix(std::move(shared));
 }
@@ -932,26 +905,6 @@ void Program::inject_graft(const PromptGraft& graft) {
     if (impl_->experts) { impl_->experts->check(); }
 }
 
-std::vector<Program::GraftCatalogEntry> Program::graft_catalog_entries() {
-    std::vector<GraftCatalogEntry> result;
-    for (const auto& [name, entry] : impl_->graft_prefix_slots) {
-        auto handle = detail::RuntimeContractAccess::make_shared_prefix(
-            impl_.get(), entry.slot_index, entry.generation);
-        const auto& shared = impl_->shared_prefix_states[entry.slot_index];
-        auto summary = impl_->shared_prefix_summary(shared);
-        result.push_back({name, std::move(handle), summary});
-    }
-    return result;
-}
-
-void Program::set_graft_rm_slot(const std::string& name, std::uint32_t rm_slot) {
-    impl_->graft_rm_catalog_slots[name] = rm_slot;
-}
-
-} // namespace ninfer::models::qwen3_5
-
-namespace ninfer::models::qwen3_5 {
-
 CaptureAssessment::CaptureAssessment()
     : implementation(std::make_shared<detail::CaptureAssessmentImpl>()) {}
 
@@ -985,10 +938,6 @@ const runtime::IdentityMaterializationAssessment&
 AdmissionCandidate::identity_assessment() const noexcept {
     static const runtime::IdentityMaterializationAssessment empty;
     return impl_ != nullptr ? impl_->identity_assessment : empty;
-}
-
-std::optional<std::uint32_t> AdmissionCandidate::graft_shared_slot() const noexcept {
-    return impl_ != nullptr ? impl_->graft_shared_slot_index : std::nullopt;
 }
 
 } // namespace ninfer::models::qwen3_5

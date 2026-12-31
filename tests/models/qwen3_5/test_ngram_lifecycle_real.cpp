@@ -110,7 +110,6 @@ int main(int argc, char** argv) {
                   << " full_head="
                   << (options.speculative.proposal_head == ninfer::ProposalHead::Full)
                   << " codec=" << codec << std::endl;
-        options.context_cache.mode                              = ninfer::ContextCacheMode::Legacy;
         options.context_cache.device_state_slots                = 0;
         options.context_cache.host_state_slots                  = 4;
         options.context_cache.host_kv_capacity_bytes            = 256ULL << 20;

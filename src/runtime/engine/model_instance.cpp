@@ -175,7 +175,7 @@ void validate_options(const EngineOptions& options) {
 }
 
 // The hybrid index ranks admission sources and values snapshots with the same calibrated
-// prefill and Host-to-Device coefficients the Legacy ResourceManager prices materialization with.
+// prefill and Host-to-Device coefficients for checkpoint admission and prefill pacing.
 // Uncalibrated (zero) terms keep the index's generic defaults.
 prefix_cache::CacheCostModel hybrid_cache_cost(const ContextMachineCostModel& model) {
     constexpr double kSecondsPerNs = 1.0e-9;
@@ -369,8 +369,7 @@ constexpr std::uint32_t kLeaseGrowthDefaultConcurrency = 8;
 
 // The options of `options` at `concurrency` requests: the counts its normalization derived from
 // the request count follow it (the hybrid cache's lanes and its default snapshot slots, and a
-// default KV lease). The catalog keeps the capacities it was normalized with, which cover fewer
-// requests too.
+// default KV lease).
 void adopt_concurrency(EngineOptions& options, std::uint32_t concurrency) {
     options.max_concurrency    = concurrency;
     ContextCacheOptions& cache = options.context_cache;
@@ -483,7 +482,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     }
 
     if (cache.enabled) {
-        if (cache.mode != ContextCacheMode::Legacy && !cache.host_limits &&
+        if (!cache.host_limits &&
             !cache.host_cache_budget_bytes && !cache.host_cache_auto &&
             (cache.host_state_slots != kDefaultHostStateSlots ||
              cache.host_kv_capacity_bytes != kDefaultHostKvCapacityBytes)) {
@@ -504,9 +503,9 @@ EngineOptions normalize_engine_options(EngineOptions options) {
             }
         }
     }
-    // Resolve shared history controls without allocating a catalog. In the
+    // Resolve shared history controls. In the
     // image stores an omitted limit lets each image pay for its own pages.
-    if (cache.enabled && cache.mode != ContextCacheMode::Legacy) {
+    if (cache.enabled) {
         cache.progress_anchor_tokens = cache.progress_anchor_tokens.value_or(0U);
         if (cache.max_long_anchors_per_continuation == 0U) {
             cache.endpoint_anchors = false;
@@ -572,9 +571,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
             throw std::invalid_argument(
                 "hybrid tap ladder and minimum gap must be at least 64 tokens");
         }
-        // The hybrid tree keeps no catalog of owners: every lane holds one active continuation
-        // and retained context lives in the Program's prefix index. The Legacy Host pools are
-        // replaced by the hybrid slab pool.
+        // Active lanes and direct grafts own the fixed slots. The tree owns retained states.
         cache.device_state_slots                = *hybrid.device_snapshot_slots + direct_grafts;
         cache.max_cache_markers_per_request     = cache.max_cache_markers_per_request.value_or(4U);
         cache.max_private_continuations         = concurrency;
@@ -608,13 +605,11 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         cache.max_shared_prefixes               = direct_grafts;
         cache.max_long_anchors_per_continuation = 0;
         cache.max_cache_markers_per_request     = cache.max_cache_markers_per_request.value_or(4U);
-        // Without a catalog no continuation is ever evicted or restored.
         cache.disk_kv_path.clear();
         cache.disk_kv_restore       = false;
         cache.disk_kv_directstorage = false;
         cache.rolling_retention            = false;
         cache.release_diverged_checkpoints = false;
-        cache.thorough_admission_search    = false;
         cache.recency_eviction             = false;
         cache.value_aware_demote           = false;
         cache.kv_lease_growth              = false;
@@ -633,20 +628,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
     cache.max_shared_prefixes = cache.max_shared_prefixes.value_or(std::max(
         concurrency, static_cast<std::uint32_t>(kMaximumPreparedPromptCacheCandidatesPerRequest))) +
                                 direct_grafts;
-    // Keep an omitted count distinct from a required inventory until the
-    // planner knows how many complete state images the host budget can hold.
-    if (cache.mode == ContextCacheMode::Legacy && !cache.host_cache_budget_bytes &&
-        !cache.host_cache_auto && !cache.max_long_anchors_per_continuation) {
-        cache.max_long_anchors_per_continuation = ContextCacheOptions::kDefaultLongAnchors;
-    }
     cache.max_cache_markers_per_request     = cache.max_cache_markers_per_request.value_or(4U);
-    cache.progress_anchor_tokens = cache.progress_anchor_tokens.value_or(16384U);
-    // Endpoint and progress anchors are long anchors: without long-anchor capacity they have
-    // nowhere to stay.
-    if (cache.max_long_anchors_per_continuation == 0U) {
-        cache.endpoint_anchors       = false;
-        cache.progress_anchor_tokens = 0;
-    }
     if (*cache.max_private_continuations < concurrency) {
         throw std::invalid_argument(
             "context cache max_private_continuations must cover every active request");
@@ -688,14 +670,9 @@ ModelInstance::ModelInstance(std::unique_ptr<models::qwen3_5::Model> source,
            .thinking_budget_message  = options.thinking_budget_message,
            .ngram_sources_enabled    = options.speculative.ngram_draft_tokens != 0,
            .ngram_archive_enabled    = options.speculative.ngram_archive_bytes != 0,
-           .message_anchor_limit = options.context_cache.mode == ContextCacheMode::Legacy
-                                       ? options.context_cache.max_long_anchors_per_continuation
-                                             .value_or(ContextCacheOptions::kDefaultLongAnchors)
-                                       : 0U,
+           .message_anchor_limit = 0U,
            .long_anchor_min_spacing_tokens = options.context_cache.long_anchor_min_spacing_tokens.value_or(0U),
-           .progress_anchor_tokens = options.context_cache.mode == ContextCacheMode::Legacy
-                                         ? options.context_cache.progress_anchor_tokens.value_or(0U)
-                                         : 0U,
+           .progress_anchor_tokens = 0U,
            .grafts = models::qwen3_5::load_prompt_grafts(options.grafts, model->config().text),
            .steering = steering,
            .loop_cd  = model->config().text.loop && model->config().text.loop->passes > 1 &&

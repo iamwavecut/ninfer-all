@@ -146,7 +146,7 @@ conditional = {
 }
 descriptions = {key: title for title, keys in conditional.items() for key in keys.split()}
 fixed = {
-    "on": "draft-probes prefill-a8 structured-output-instruction use-alt-prefix-caching endpoint-anchors",
+    "on": "draft-probes prefill-a8 structured-output-instruction endpoint-anchors",
     "off": "nvfp4-w4a8-int int4-w4a8 gdn-state-fp16 disk-kv-restore disk-kv-directstorage "
            "decision-max-cot-share",
 }

@@ -35,21 +35,10 @@ void set_hybrid_coalesce_wait_limit(double seconds);                            
 // Unchanged: advance_prefill, decode, append_forced_tokens, commit, abort_pending, finish, abort.
 ```
 
-Not called in Hybrid mode (retained for Legacy): `inspect_admission`, `seal_identity`,
-`begin_pressure_planning`, `shared_capture_split_prefill_work`, `start_resource_transaction`,
-`finalize_context_transaction`, `inspect_capture`, `checkpoint_recovery_work`,
-`begin_capture_pressure_planning`, `shared_capture_matches`, `skip_capture`,
-`reserve_active_capture*`, `retained_device_kv_pages`, `release_continuation`,
-`release_shared_prefix`, `resource_revision`. The Hybrid methods throw `std::logic_error` in Legacy
-mode and vice versa.
-
 ### 8.2 Engine
 
-The Engine selects one of two resource managers at construction from `ContextCacheMode`. Legacy
-keeps `ResourceManager` and the planners. Hybrid constructs `HybridResourceManager`, which presents
-the same surface to the Engine core, so scheduling, prefill, decode and commit orchestration are
-shared by both modes; it tracks lane ownership and forwards admission and terminal settlement,
-while retention policy lives in the Program's index.
+The Engine uses `HybridResourceManager` to track lanes and forward admission and settlement.
+The Program's prefix index owns retention.
 
 - Admission is the ordinary context transaction: quote, reserve, then
   `progress_context_transaction` until the started sequence is published (§6.4). Restores never
@@ -67,7 +56,6 @@ while retention policy lives in the Program's index.
   priority-1 taps. Automatic markers give structural hints for ordinary taps.
 - A session key affects retention only. The cache always checks the token path, media and
   execution identity. A key cannot prove a match or limit reuse by another session.
-  `allow_engine_automatic_shared_prefixes` controls catalog candidates.
 - The worker records the last eligible completion for each of up to 256 named sessions.
   It uses submission order even when requests finish out of order. When the table fills,
   it replaces the entry with the lowest order and keeps that order as a lower bound for

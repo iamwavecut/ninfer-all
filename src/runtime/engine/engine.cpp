@@ -38,6 +38,7 @@
 #include "runtime/engine/gemma4_core.h"
 #include "runtime/engine/qwen4_exp_core.h"
 #include "runtime/engine/slot_spill_guard.h"
+#include "runtime/session_file.h"
 #include "core/snapshot_file.h"
 #include "core/sealed_kv.h"
 
@@ -71,10 +72,8 @@ bool own_family_artifact(const std::filesystem::path& path) {
            runtime::is_inkling2_artifact(path) || runtime::is_qwen4_exp_artifact(path);
 }
 
-// Those families keep context caches of their own (context_image_store.h), which the checkpoint
-// catalog's options configure, with a disk tier (--disk-kv-path) and a prefix cache file
-// (--prefix-cache-file) of their own; the hybrid prefix cache, the server's default, belongs to the
-// Qwen3.5 Program, and so do prompt grafts, saves of evicted sessions and model suspend.
+// These families use the image store and its disk tier. The Qwen3.5 Program owns
+// the hybrid tree, prompt grafts, saves of evicted sessions and model suspend.
 EngineOptions with_family_context_cache(EngineOptions options) {
     if (options.context_cache.stable_prefill &&
         !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
@@ -90,9 +89,6 @@ EngineOptions with_family_context_cache(EngineOptions options) {
         auto& cache = options.context_cache;
         if (cache.mode == ContextCacheMode::Images) {
             throw std::invalid_argument("the Qwen3.5 core does not use whole-image caches");
-        }
-        if (cache.enabled && cache.mode == ContextCacheMode::Legacy) {
-            cache.long_anchor_min_spacing_tokens = cache.long_anchor_min_spacing_tokens.value_or(1024U);
         }
         return options;
     }
@@ -1256,9 +1252,6 @@ constexpr std::size_t kMaximumPendingSlotWrites = 2;
 class Engine::Impl {
 public:
     using GenerationCore = runtime::EngineCore<runtime::ModelInstance>;
-    using HybridGenerationCore =
-        runtime::EngineCore<runtime::ModelInstance,
-                            runtime::HybridResourceManager<runtime::ModelInstance::ModelContract>>;
     using ScoringCore = runtime::CausalScoreCore<runtime::ModelInstance>;
     // Qwen3.8-Flash-Next: its own model family and core, which serves generation and scoring.
     using Qwen4ExpCore = runtime::Qwen4ExpCore;
@@ -1272,7 +1265,7 @@ public:
     using Hy4FlashCore    = runtime::Hy4FlashCore;
     using Inkling2Core    = runtime::Inkling2Core;
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>,
-                              std::unique_ptr<HybridGenerationCore>, std::unique_ptr<ScoringCore>,
+                              std::unique_ptr<ScoringCore>,
                               std::unique_ptr<Qwen4ExpCore>, std::unique_ptr<Gemma4Core>,
                               std::unique_ptr<FlintCore>, std::unique_ptr<Mistral5Core>, std::unique_ptr<DeepSeekV41Core>,
                               std::unique_ptr<Hy4FlashCore>, std::unique_ptr<Inkling2Core>,
@@ -1877,23 +1870,16 @@ public:
         if (options.purpose == EnginePurpose::CausalScoring) {
             core = std::make_unique<ScoringCore>(*active, device);
         } else {
-            auto start_generation = [&]<class Generation>() {
-                auto generation = std::make_unique<Generation>(
-                    *active, device, options, std::move(constructed.context_cost));
-                if (options.slot_auto_save.enabled) {
-                    generation->set_eviction_sink(
-                        slot_model_binding(options, load),
-                        [this](std::string path, runtime::ModelInstance::ModelContract::SessionSnapshot&& snapshot) {
-                            enqueue_write(std::move(path), std::move(snapshot));
-                        });
-                }
-                core = std::move(generation);
-            };
-            if (options.context_cache.mode == ContextCacheMode::Hybrid) {
-                start_generation.template operator()<HybridGenerationCore>();
-            } else {
-                start_generation.template operator()<GenerationCore>();
+            auto generation = std::make_unique<GenerationCore>(
+                *active, device, options, std::move(constructed.context_cost));
+            if (options.slot_auto_save.enabled) {
+                generation->set_eviction_sink(
+                    slot_model_binding(options, load),
+                    [this](std::string path, runtime::ModelInstance::ModelContract::SessionSnapshot&& snapshot) {
+                        enqueue_write(std::move(path), std::move(snapshot));
+                    });
             }
+            core = std::move(generation);
         }
         finalize_phase.complete();
     }
@@ -1928,7 +1914,7 @@ public:
     }
 
     [[nodiscard]] bool persists_prefix_cache() const noexcept {
-        return std::holds_alternative<std::unique_ptr<HybridGenerationCore>>(core) &&
+        return std::holds_alternative<std::unique_ptr<GenerationCore>>(core) &&
                !options.context_cache.hybrid.persistent_file.empty();
     }
 
@@ -2011,12 +1997,11 @@ public:
             core);
     }
 
-    // The Qwen3.5-core session slots are private catalog cells of the Legacy context cache.
     [[nodiscard]] GenerationCore& generation_core() {
         auto* generation = std::get_if<std::unique_ptr<GenerationCore>>(&core);
         if (generation == nullptr || *generation == nullptr) {
             throw std::invalid_argument(
-                "session slots require a generation Engine with the legacy context cache");
+                "session slots require a generation Engine");
         }
         return **generation;
     }
@@ -2132,6 +2117,7 @@ private:
                            spill_guard.blocks(item.path, item.snapshot.tokens)) {
                 event.skipped_behind_tokens = deeper;
             } else {
+                require_current_session_path(item.path);
                 write_snapshot_file(item.path, item.snapshot.bytes);
                 spill_guard.note_spilled(item.path, item.snapshot.tokens);
             }
@@ -2724,6 +2710,7 @@ SlotSaveResult Engine::save_slot(std::uint32_t slot, const std::string& path,
     ops::DeviceRouteScope routes(impl_->profiles);
     const auto started = std::chrono::steady_clock::now();
     std::scoped_lock io(impl_->slot_io_mutex);
+    require_current_session_path(path);
     SlotSaveResult result;
     if (impl_->with_own_core([&](auto& core) {
             runtime::SessionSlotRecord record = core.save_slot(slot, expected_digest);
@@ -2735,28 +2722,15 @@ SlotSaveResult Engine::save_slot(std::uint32_t slot, const std::string& path,
             std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         return result;
     }
-    if (auto* hybrid = std::get_if<std::unique_ptr<Impl::HybridGenerationCore>>(&impl_->core)) {
-        auto record = (*hybrid)->save_branch(
-            slot, slot_model_binding(impl_->options, impl_->load), expected_digest, path,
-            [&] { impl_->spill_guard.claim(path); });
-        result.bytes = write_snapshot_file(path, record.bytes);
-        if (impl_->options.slot_auto_save.enabled) {
-            impl_->spill_guard.note_authoritative(path, record.tokens);
-        }
-        result.tokens = record.tokens;
-        result.session_digest = std::move(record.session_digest);
-        result.seconds =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-        return result;
-    }
-    auto snapshot = impl_->generation_core().save_slot(
+    auto record = impl_->generation_core().save_branch(
         slot, slot_model_binding(impl_->options, impl_->load), expected_digest, path,
         [&] { impl_->spill_guard.claim(path); });
-    result.bytes = write_snapshot_file(path, snapshot.bytes);
-    impl_->spill_guard.note_authoritative(path, snapshot.tokens);
-
-    result.tokens         = snapshot.tokens;
-    result.session_digest = std::move(snapshot.session_digest);
+    result.bytes = write_snapshot_file(path, record.bytes);
+    if (impl_->options.slot_auto_save.enabled) {
+        impl_->spill_guard.note_authoritative(path, record.tokens);
+    }
+    result.tokens = record.tokens;
+    result.session_digest = std::move(record.session_digest);
     result.seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     return result;
@@ -2768,6 +2742,7 @@ SlotRestoreResult Engine::restore_slot(std::uint32_t slot, const std::string& pa
     ops::DeviceRouteScope routes(impl_->profiles);
     const auto started = std::chrono::steady_clock::now();
     std::scoped_lock io(impl_->slot_io_mutex);
+    require_current_session_path(path);
     impl_->flush_pending_for_path(path);
     // Checked against its checksum before anything is allocated or uploaded.
     const HostBytes snapshot = read_snapshot_file(path);
@@ -2783,26 +2758,14 @@ SlotRestoreResult Engine::restore_slot(std::uint32_t slot, const std::string& pa
             std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         return result;
     }
-    if (auto* hybrid = std::get_if<std::unique_ptr<Impl::HybridGenerationCore>>(&impl_->core)) {
-        auto state = (*hybrid)->restore_branch(
-            slot, snapshot.span(), slot_model_binding(impl_->options, impl_->load), path,
-            [&] { impl_->spill_guard.claim(path); });
-        if (impl_->options.slot_auto_save.enabled) {
-            impl_->spill_guard.note_authoritative(path, state.prompt_tokens);
-        }
-        result.tokens = state.prompt_tokens;
-        result.session_digest = std::move(state.session_digest);
-        result.seconds =
-            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-        return result;
-    }
-    auto [tokens, digest] = impl_->generation_core().restore_slot(
+    auto state = impl_->generation_core().restore_branch(
         slot, snapshot.span(), slot_model_binding(impl_->options, impl_->load), path,
         [&] { impl_->spill_guard.claim(path); });
-    impl_->spill_guard.note_authoritative(path, tokens);
-
-    result.tokens         = tokens;
-    result.session_digest = std::move(digest);
+    if (impl_->options.slot_auto_save.enabled) {
+        impl_->spill_guard.note_authoritative(path, state.prompt_tokens);
+    }
+    result.tokens = state.prompt_tokens;
+    result.session_digest = std::move(state.session_digest);
     result.seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     return result;
@@ -2818,14 +2781,9 @@ std::uint32_t Engine::erase_slot(std::uint32_t slot, const std::string& expected
             [&](auto& core) { erased = core.erase_slot(slot, expected_digest); })) {
         return erased;
     }
-    if (auto* hybrid = std::get_if<std::unique_ptr<Impl::HybridGenerationCore>>(&impl_->core)) {
-        return (*hybrid)->erase_branch(
-            slot, expected_digest,
-            [&](const std::string& path) { impl_->spill_guard.claim(path); });
-    }
-    return impl_->generation_core().erase_slot(
+    return impl_->generation_core().erase_branch(
         slot, expected_digest,
-        [&](const std::string& bound_path) { impl_->spill_guard.claim(bound_path); });
+        [&](const std::string& path) { impl_->spill_guard.claim(path); });
 }
 
 void Engine::clear_context_cache() {
@@ -2840,8 +2798,7 @@ void Engine::clear_context_cache() {
     std::visit(
         [&](auto& core) {
             using CoreState = std::remove_cvref_t<decltype(core)>;
-            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>> ||
-                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>>) {
+            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>>) {
                 core->clear_context_cache(
                     [&](const std::string& path) { impl_->spill_guard.claim(path); });
             } else {
@@ -2856,10 +2813,7 @@ std::vector<SlotState> Engine::slot_states() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     std::vector<SlotState> states;
     if (impl_->with_own_core([&](auto& core) { states = core.slot_states(); })) { return states; }
-    if (const auto* catalog = std::get_if<std::unique_ptr<Impl::GenerationCore>>(&impl_->core)) {
-        return (*catalog)->slot_states();
-    }
-    if (const auto* hybrid = std::get_if<std::unique_ptr<Impl::HybridGenerationCore>>(&impl_->core)) {
+    if (const auto* hybrid = std::get_if<std::unique_ptr<Impl::GenerationCore>>(&impl_->core)) {
         return (*hybrid)->slot_states();
     }
     return {};
@@ -2919,8 +2873,7 @@ ResidencyStatus Engine::suspend(std::optional<bool> auto_resume) {
     return std::visit(
         [&](auto& core) -> ResidencyStatus {
             using CoreState = std::remove_cvref_t<decltype(core)>;
-            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>> ||
-                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>>) {
+            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>>) {
                 return core->suspend(auto_resume);
             } else {
                 throw std::invalid_argument("model suspend applies to Generation Engines");
@@ -2936,8 +2889,7 @@ ResidencyStatus Engine::resume() {
     return std::visit(
         [&](auto& core) -> ResidencyStatus {
             using CoreState = std::remove_cvref_t<decltype(core)>;
-            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>> ||
-                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>>) {
+            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>>) {
                 return core->resume();
             } else {
                 throw std::invalid_argument("model suspend applies to Generation Engines");
@@ -2951,8 +2903,7 @@ ResidencyStatus Engine::residency() const {
     return std::visit(
         [&](const auto& core) -> ResidencyStatus {
             using CoreState = std::remove_cvref_t<decltype(core)>;
-            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>> ||
-                          std::is_same_v<CoreState, std::unique_ptr<Impl::HybridGenerationCore>>) {
+            if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::GenerationCore>>) {
                 return core->residency();
             } else {
                 return ResidencyStatus{};

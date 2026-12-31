@@ -316,9 +316,8 @@ on disk, in host memory and on the GPU.
 Reported by @spk-c in [iamwavecut/ninfer-all#96](https://github.com/iamwavecut/ninfer-all/issues/96)
 and its [follow-up](https://github.com/iamwavecut/ninfer-all/issues/96#issuecomment-6297428000),
 17 to 20 October 2026: Qwen Code sessions with tool calls on an RTX 4090 (24 GB) under Windows.
-Both setups used automatic message checkpoints. The commands below use the current syntax.
-These sessions used the checkpoint catalog. To select it today, use
-`--use-original-prefix-caching`. The `--derive-session-keys` option keeps the selected cache.
+These sessions used the checkpoint catalog and automatic message checkpoints. The commands
+below use current options. The tree now handles the same traffic.
 
 ### DFlash2 5, Qwen3.8-27B IQ3_S
 
@@ -331,7 +330,7 @@ The first session served Qwen3.8-27B GSQ-RCO IQ3_S with:
   --max-context 131072 --kv-capacity 131072 --kv-dtype rk8v4 `
   --gdn-state-fp16 --max-concurrency 1 `
   --spec dflash2 --draft-tokens 5 `
-  --kv-lease-growth --use-original-prefix-caching --derive-session-keys `
+  --kv-lease-growth --derive-session-keys `
   --vision --vision-residency overlay
 ```
 
@@ -408,7 +407,7 @@ ninfer-serve.exe swift-qwen38-rco-iq3s.ninfer `
   --host 127.0.0.1 --port 18006 --model-id qwen3.8-27b `
   --kv-dtype rk4v4 --spec mtp --draft-tokens 3 --mtp-attention-window 4096 --lm-head-draft `
   --max-context 262144 --default-max-tokens 32768 --kv-capacity auto --max-concurrency 4 `
-  --use-alt-prefix-caching --host-cache-mib 6144 --concurrent-prefill --structured-output `
+  --host-cache-mib 6144 --concurrent-prefill --structured-output `
   --gdn-state-fp16 --vision --vision-residency overlay `
   --model-suspend --sleep-idle-seconds 900 --recover-invariant-failures --stats-port 18007 `
   --request-log-jsonl req.jsonl --request-log-max-mib 200 --request-log-keep 3

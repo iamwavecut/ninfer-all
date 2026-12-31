@@ -189,8 +189,8 @@ struct LoadOptions {
 // The tree uses its snapshot slots instead when it has any.
 [[nodiscard]] inline std::uint32_t stop_hold_slots(const ContextCacheOptions& cache,
                                                    std::uint32_t concurrency) noexcept {
-    const bool separate = cache.mode == ContextCacheMode::Legacy ||
-        (cache.mode == ContextCacheMode::Hybrid && cache.hybrid.device_snapshot_slots == 0U);
+    const bool separate =
+        cache.mode == ContextCacheMode::Hybrid && cache.hybrid.device_snapshot_slots == 0U;
     return cache.enabled && separate && cache.stop_hold_images
                ? std::min(concurrency, kDefaultCheckpointImages)
                : 0U;

@@ -99,7 +99,7 @@ int main() {
     options.effective_arguments = {"--api-key", "<redacted>", "--max-context", "8192"};
 
     ninfer::EngineOptions engine_options;
-    engine_options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
+    engine_options.context_cache.mode = ninfer::ContextCacheMode::Images;
     engine_options.artifact_path                                   = options.artifact_path;
     engine_options.device                                          = options.device;
     engine_options.max_context                                     = options.max_context;
@@ -265,7 +265,7 @@ int main() {
             server.at("engine").at("context_cache").at("host_kv_capacity_bytes") == (64ULL << 20) &&
             server.at("engine").at("context_cache").at("max_private_continuations") == 4 &&
             server.at("engine").at("context_cache").at("max_shared_prefixes") == 2 &&
-            server.at("engine").at("context_cache").at("mode") == "legacy" &&
+            server.at("engine").at("context_cache").at("mode") == "images" &&
             server.at("engine").at("context_cache").at("hybrid").is_null(),
         "resolved context-cache configuration missing");
     {

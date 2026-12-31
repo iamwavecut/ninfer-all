@@ -1,20 +1,7 @@
 """Run the real-model prefix-caching scenarios against a .ninfer artifact.
 
-The scenarios live in ninfer_qwen3_5_prefix_real_test (NINFER_PREFIX_REAL_SCENARIO selects one);
-this runner executes them one process each, plus the host-only resource-manager suite, and
-prints one summary. The GPU should be free: with --wait-port the runner first waits for a server
-on that port to stop and for Device memory to drop.
-
-Covered changes:
-  1. recency-ordered retention (--recency-eviction)   -> "recency-retention",
-     "review-publication-recency", "review-shared-survives-ladder"
-  2. cost-scaled admission search budget               -> ninfer_resource_manager_test (host)
-  3. shared-catalog saturation reclaim (issue #251)     -> "shared-saturation-reclaim",
-     "shared-replacement", "review-shared-reclaim-lru"
-  4. spaced automatic long anchors                     -> "review-anchor-spacing"
-  5. agent traffic under contention: a shared system + tools prefix, a growing multi-turn
-     conversation with tool calls, thinking on and preserved -> the "agent-*" scenarios, which
-     assert shared-prefix reuse, pressure evictions and no leaked shared references.
+Run each tree scenario in its own process, then run the host index checks.
+Use --wait-port to wait for another server to release the GPU.
 
 Usage:
   python3 tools/smoke/prefix_reuse_issues.py --artifact model.ninfer [--build-dir build]
@@ -35,16 +22,16 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 EXE_SUFFIX = ".exe" if os.name == "nt" else ""
-E2E_BINARY_NAME = "ninfer_qwen3_5_prefix_real_test" + EXE_SUFFIX
-UNIT_BINARY_NAME = "ninfer_resource_manager_test" + EXE_SUFFIX
+E2E_BINARY_NAME = "ninfer_qwen3_5_hybrid_prefix_real_test" + EXE_SUFFIX
+UNIT_BINARY_NAME = "ninfer_prefix_cache_index_test" + EXE_SUFFIX
 
 # A binary built before the newest commit touching these sources may predate a cache fix.
 STALENESS_WATCHED_SOURCES = [
-    "src/runtime/engine/context_cache/resource_manager.h",
-    "src/runtime/engine/context_cache/materialization_planner.h",
-    "src/models/qwen3_5/program/planning/pressure_planner.cpp",
-    "src/models/qwen3_5/program/transactions/commit.cpp",
-    "src/models/qwen3_5/program/transactions/capture.cpp",
+    "src/runtime/engine/context_cache/hybrid_resource_manager.h",
+    "src/models/qwen3_5/program/prefix/hybrid_program.cpp",
+    "src/models/qwen3_5/program/storage/session_snapshot.cpp",
+    "tests/models/qwen3_5/test_engine_hybrid_prefix_real.cpp",
+    "tests/test_prefix_cache_index.cpp",
 ]
 
 
@@ -52,26 +39,18 @@ STALENESS_WATCHED_SOURCES = [
 class Scenario:
     label: str
     kind: str  # "e2e" or "unit"
-    name: str  # NINFER_PREFIX_REAL_SCENARIO value, or "all" for the host suite
+    name: str  # NINFER_HYBRID_REAL_SCENARIO value, or "all" for the host suite
 
 
 SCENARIOS = [
-    Scenario("recency-ordered prefix retention", "e2e", "recency-retention"),
-    Scenario("publication counts as recency", "e2e", "review-publication-recency"),
-    Scenario("a recent shared prefix survives the ladder", "e2e", "review-shared-survives-ladder"),
-    Scenario("issue #251 shared-catalog saturation reclaim", "e2e", "shared-saturation-reclaim"),
-    Scenario("issue #251 shared reuse at full capacity", "e2e", "shared-replacement"),
-    Scenario("issue #251 LRU reclaim order", "e2e", "review-shared-reclaim-lru"),
-    Scenario("spaced automatic long anchors reach deep history", "e2e", "review-anchor-spacing"),
-    Scenario("agent: shared system+tools prefix across tool-call turns", "e2e", "agent-multi-turn"),
-    Scenario("agent: private-continuation saturation keeps the most recent", "e2e",
-             "agent-private-continuations"),
-    Scenario("agent: concurrent requests settle without leaked references", "e2e",
-             "agent-concurrent"),
-    Scenario("agent: long conversations overflow the KV capacity", "e2e", "agent-kv-pressure"),
-    Scenario("agent: automatic prefixes reclaim a saturated shared catalog", "e2e",
-             "agent-shared-catalog"),
-    Scenario("resource manager suite (cost-scaled search budget, reclaim)", "unit", "all"),
+    Scenario("slot pressure and sibling branches", "e2e", "owner-limits"),
+    Scenario("exact restore after eviction", "e2e", "restore-exact"),
+    Scenario("turns with host storage", "e2e", "turns"),
+    Scenario("turns without host storage", "e2e", "turns-device-only"),
+    Scenario("shared concurrent prefill", "e2e", "shared-prefill"),
+    Scenario("lease under pressure", "e2e", "lease-park"),
+    Scenario("restart", "e2e", "persist"),
+    Scenario("index admission and eviction", "unit", "all"),
 ]
 
 
@@ -238,7 +217,7 @@ def main() -> int:
     for scenario in selected:
         if scenario.kind == "e2e":
             code = run_command([str(e2e_binary)],
-                               dict(env, NINFER_PREFIX_REAL_SCENARIO=scenario.name),
+                               dict(env, NINFER_HYBRID_REAL_SCENARIO=scenario.name),
                                args.e2e_timeout)
         else:
             code = run_command([str(unit_binary)], dict(os.environ), args.unit_timeout)

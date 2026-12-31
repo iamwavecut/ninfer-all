@@ -87,14 +87,11 @@ std::uint32_t page_count(std::uint32_t capacity) {
     return 1U + (capacity - 1U) / static_cast<std::uint32_t>(kPagedKVPageSize);
 }
 
-// The Main KV pages a plan may hold. The Legacy cache retains context in continuations whose pages
-// fit the C active lanes' windows, so C * L pages bound it. The hybrid cache keeps every Device
-// page no active lease holds as cached blocks, so only the token capacity representation (pages *
-// page size in int32) bounds it and automatic sizing spends the free VRAM on cache.
+// Without reuse only the active windows need pages. Otherwise all spare pages can hold blocks.
 std::uint64_t maximum_main_page_groups(std::uint32_t concurrency, std::uint32_t logical_pages,
                                        const ContextCacheOptions& cache) {
     std::uint64_t maximum = static_cast<std::uint64_t>(concurrency) * logical_pages;
-    if (cache.enabled && cache.mode == ContextCacheMode::Hybrid) {
+    if (cache.enabled) {
         maximum = std::max<std::uint64_t>(
             maximum, static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max()) /
                          static_cast<std::uint64_t>(kPagedKVPageSize));
@@ -1884,9 +1881,9 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
     impl->steering_adapters   = inputs.steering_adapters;
     impl->steering_vectors    = inputs.steering_vectors;
     impl->persistent          = persistent_layout(*impl);
-    if (impl->context_cache.enabled && impl->context_cache.mode == ContextCacheMode::Hybrid) {
+    if (impl->context_cache.enabled) {
         // The whole Host budget is the hybrid slab pool that KV blocks and state snapshots share
-        // (docs/maintainer/hybrid-prefix-cache-spec.md §5.4); the Legacy Host pools stay empty.
+        // (docs/maintainer/hybrid-prefix-cache-spec.md §5.4).
         // A budget too small for one snapshot is rejected here, before anything is allocated.
         // The backend pool is the MTP KV pool, or the DFlash draft's paged full-attention pool.
         const KVPageGeometry* backend = nullptr;
@@ -1912,21 +1909,6 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
         }
         impl->context_cache.host_state_slots       = 0;
         impl->context_cache.host_kv_capacity_bytes = 0;
-    } else if (impl->context_cache.host_cache_budget_bytes) {
-        // The budget is resolved on the finished layout, before anything consumes the plan's
-        // context-cache shape: the Program sizes its Host pools from it and the Engine publishes
-        // the same resolved counts to its own ResourceManager and frontend, so the anchors the
-        // capture path creates always fit the inventory that was paid for.
-        if (!impl->context_cache.max_private_continuations ||
-            *impl->context_cache.max_private_continuations == 0 ||
-            !impl->context_cache.max_shared_prefixes) {
-            throw std::logic_error("Qwen3.5 context cache options are not normalized");
-        }
-        resolve_host_cache_budget(impl->context_cache,
-                                  *impl->context_cache.max_private_continuations,
-                                  *impl->context_cache.max_shared_prefixes, impl->capacity,
-                                  impl->persistent.state_images.host.image_bytes,
-                                  impl->persistent.host_kv_text_page_stride);
     }
     impl->workspace = build_workspace_plan(*impl, impl->prefill_chunk, inputs.rank_devices);
     if (impl->prompt_piece != 0) {
@@ -2171,85 +2153,6 @@ std::size_t tensor_parallel_slot_bytes(const SequencePlanImpl& plan) {
                        values, "tensor-parallel exchange");
 }
 
-void resolve_host_cache_budget(ContextCacheOptions& cache, std::uint32_t private_capacity,
-                               std::uint32_t shared_capacity, std::uint32_t capacity,
-                               std::uint64_t state_image_bytes, std::uint64_t host_kv_group_bytes) {
-    const std::uint64_t budget     = *cache.host_cache_budget_bytes;
-    const auto configured = cache.max_long_anchors_per_continuation.value_or(
-        ContextCacheOptions::kDefaultLongAnchors);
-    if (budget == 0) {
-        // Device-only retention has no inventory to back on the host. A disk
-        // or slot transfer can still stage data independently of this pool.
-        cache.max_long_anchors_per_continuation = configured;
-        cache.host_state_slots                  = 0;
-        cache.host_kv_capacity_bytes            = 0;
-        return;
-    }
-    // The budget is the ceiling for the whole retention tier, so it decides the anchor count only
-    // within the inventory it must already hold: every private owner keeps its endpoint, its
-    // rewrite checkpoint and up to A long anchors.
-    const auto mandatory_images = [&](std::uint64_t anchors) {
-        return (2ULL + anchors) * private_capacity + shared_capacity;
-    };
-    // Zero capacity disables private anchors even when the budget has room.
-    std::uint64_t base_anchors = configured;
-    if (!cache.max_long_anchors_per_continuation && state_image_bytes && private_capacity) {
-        const auto slots = budget / 2 / state_image_bytes;
-        const auto required = mandatory_images(0);
-        const auto available = slots > required ? (slots - required) / private_capacity : 0U;
-        base_anchors = std::min<std::uint64_t>(configured, available);
-    }
-    std::uint64_t anchors = base_anchors;
-    const std::uint64_t base_images  = mandatory_images(base_anchors);
-    if (configured != 0 && state_image_bytes != 0 &&
-        host_kv_group_bytes != 0 && base_images * state_image_bytes <= budget / 2) {
-        // One further anchor costs one StateImage per private owner. It pays for itself only while
-        // the gap it covers is worth more Main KV than the image costs, so the number of anchors
-        // that can ever be useful is bounded by the Main pages the logical capacity admits: a
-        // StateImage buys back `buyback_tokens` tokens of re-prefill (page-aligned, so priced in
-        // whole page groups).
-        const std::uint64_t buyback_tokens =
-            std::max<std::uint64_t>(1, state_image_bytes / host_kv_group_bytes) *
-            static_cast<std::uint64_t>(kPagedKVPageSize);
-        const std::uint64_t capacity_pages =
-            1ULL + (capacity - 1ULL) / static_cast<std::uint64_t>(kPagedKVPageSize);
-        const std::uint64_t buyback_pages =
-            1ULL + (buyback_tokens - 1ULL) / static_cast<std::uint64_t>(kPagedKVPageSize);
-        const std::uint64_t ceiling =
-            capacity_pages / buyback_pages > 2ULL ? capacity_pages / buyback_pages - 2ULL : 0ULL;
-        const std::uint64_t headroom_images =
-            (budget / 2 - base_images * state_image_bytes) / state_image_bytes;
-        const std::uint64_t grown = base_anchors + headroom_images / private_capacity;
-        anchors = std::min(std::max(grown, base_anchors), std::max(ceiling, base_anchors));
-    }
-    if (anchors > std::numeric_limits<std::uint32_t>::max()) {
-        throw std::overflow_error("Qwen3.5 Host cache budget anchor count exceeds uint32");
-    }
-    const std::uint64_t state_slots = mandatory_images(anchors);
-    if (state_slots > std::numeric_limits<std::uint32_t>::max()) {
-        throw std::overflow_error("Qwen3.5 derived Host state capacity exceeds uint32");
-    }
-    const std::uint64_t state_bytes = state_slots * state_image_bytes;
-    if (state_bytes > budget / 2) {
-        throw std::invalid_argument(
-            "host cache budget is too small for the configured checkpoint inventory: " +
-            std::to_string(state_slots) + " Host state images x " +
-            std::to_string(state_image_bytes) + " B = " + std::to_string(state_bytes) +
-            " B exceeds half the " + std::to_string(budget) + " B budget (private continuations " +
-            std::to_string(private_capacity) + ", shared prefixes " +
-            std::to_string(shared_capacity) + ", anchors " + std::to_string(anchors) +
-            "); reduce --max-private-continuations / --max-long-anchors-per-continuation or "
-            "raise --host-cache-mib");
-    }
-    if (!anchors) {
-        cache.endpoint_anchors = false;
-        cache.progress_anchor_tokens = 0;
-    }
-    cache.max_long_anchors_per_continuation = static_cast<std::uint32_t>(anchors);
-    cache.host_state_slots                  = static_cast<std::uint32_t>(state_slots);
-    cache.host_kv_capacity_bytes            = static_cast<std::size_t>(budget - state_bytes);
-}
-
 std::uint32_t vision_item_token_bound(std::uint32_t capacity, const models::LoadOptions& features) {
     // Zero means "no caller-imposed bound", the same meaning FrontendOptions gives it (its
     // bound_merged_tokens helper returns without clamping). Treating it as one token instead sized
@@ -2424,34 +2327,28 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
     for (const std::size_t bytes : planner->minimum->extra_rank_reservation_bytes) {
         planner->curve.extra_ranks.push_back({.minimum_device_reservation_bytes = bytes});
     }
-    // The Device state slots beyond one per lane: the hybrid cache's snapshot slots (at least one;
-    // a default count yields to the capacity asked for) or the catalog's checkpoint slots that
-    // --device-state-slots sets, beside the ones direct grafts hold for good. A plan with one slot
-    // fewer prices each.
+    // Price one snapshot slot. Direct grafts pin their slots for the lifetime of the model.
     const ContextCacheOptions& cache = inputs.context_cache;
     if (cache.enabled && cache.device_state_slots) {
-        const bool hybrid          = cache.mode == ContextCacheMode::Hybrid;
         const std::uint32_t slots  = *cache.device_state_slots;
         const std::uint32_t pinned = count_direct_grafts(options.grafts);
         const std::uint32_t fewest =
-            hybrid && cache.hybrid.fit_device_snapshot_slots ? 1U : 0U;
+            cache.hybrid.fit_device_snapshot_slots ? 1U : 0U;
         if (slots < pinned + fewest) {
             throw std::logic_error("Qwen3.5 context cache options are not normalized");
         }
         runtime::SequenceCapacityCurve& curve = planner->curve;
         curve.state_slots           = slots - pinned;
         curve.minimum_state_slots   = fewest;
-        curve.state_slots_automatic = hybrid && cache.hybrid.fit_device_snapshot_slots;
+        curve.state_slots_automatic = cache.hybrid.fit_device_snapshot_slots;
         curve.state_slot_option     = fewest ? "--device-snapshot-slots" : "--device-state-slots";
         if (curve.state_slots > fewest) {
             SequencePlanningInputs fewer           = inputs;
             fewer.context_cache.device_state_slots = slots - 1U;
-            if (hybrid) {
-                fewer.context_cache.hybrid.device_snapshot_slots = slots - pinned - 1U;
-                // Measure one checkpoint image, without adding a separate stop hold
-                // when this synthetic plan crosses the zero-slot boundary.
-                fewer.context_cache.stop_hold_images = false;
-            }
+            fewer.context_cache.hybrid.device_snapshot_slots = slots - pinned - 1U;
+            // Measure one checkpoint image, without adding a separate stop hold
+            // when this synthetic plan crosses the zero-slot boundary.
+            fewer.context_cache.stop_hold_images = false;
             const auto smaller = build_sequence_candidate(fewer, minimum_pages);
             const auto& larger = *planner->minimum;
             if (smaller->device_reservation_bytes >= larger.device_reservation_bytes) {
