@@ -33,8 +33,8 @@ constexpr auto kFullPage = static_cast<std::uint32_t>(kPagedKVPageSize);
 // One pinned allocation of the Host slab pool where startup pins all of it: one very large
 // allocation can fail or stall on Windows (WDDM) where several smaller ones succeed.
 constexpr std::size_t kHostChunkBytes = std::size_t{4} << 30U;
-// And where the pool grows while requests run. Pinning one took 12 ms for its first touch and
-// held the driver's lock for 8 ms after it (RTX 4090, EPYC 7742).
+// And where the pool grows while requests run, on a thread of its own: 10 to 16 ms each on an
+// RTX 4090 with an EPYC 7742 (HostPages::allocate_pinned).
 constexpr std::size_t kHostGrowthBytes = std::size_t{64} << 20U;
 // What a growing pool pins at startup, and keeps pinned beyond the slabs in use.
 constexpr std::size_t kHostReserveBytes = std::size_t{512} << 20U;

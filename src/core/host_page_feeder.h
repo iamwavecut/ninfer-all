@@ -14,9 +14,8 @@
 namespace ninfer {
 
 // Pins blocks of host memory on a thread of its own, one after another in the order asked, so that
-// a cache grows while requests run and none of them waits for its pages. The first touch takes most
-// of a block's time and leaves the driver alone; the registration after it holds the driver's lock
-// (about 0.9 ms per 8 MiB on an RTX 4090 with an EPYC 7742). The owner calls from one thread.
+// a cache grows while requests run and none of them waits for its pages (HostPages::allocate_pinned).
+// The owner calls from one thread.
 class HostPageFeeder {
 public:
     // `bind` makes the owner's device current on the thread.

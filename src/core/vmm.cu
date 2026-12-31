@@ -2,6 +2,7 @@
 
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
+#include "core/mapped_host_copy.h"
 
 #include <algorithm>
 #include <mutex>
@@ -9,6 +10,11 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
+
+#ifdef __linux__
+#    include <sys/random.h>
+#endif
 
 namespace ninfer {
 namespace vmm {
@@ -176,6 +182,78 @@ CUmemGenericAllocationHandle create_host(std::size_t bytes) {
     CUmemGenericAllocationHandle handle{};
     NINFER_CU_CHECK(cuMemCreate(&handle, bytes, &prop, 0));
     return handle;
+}
+
+namespace {
+
+// Whether the CPU can write at `address`: a system call reports a page that it cannot, where a
+// store would end the process.
+bool cpu_writes(std::byte* address) noexcept {
+#ifdef __linux__
+    if (getrandom(address, 1, GRND_NONBLOCK) != 1) { return false; }
+    *address = std::byte{0};
+    return true;
+#else
+    (void)address;
+    return false;
+#endif
+}
+
+} // namespace
+
+std::unique_ptr<HostBlock> HostBlock::create(std::size_t bytes) {
+    if (bytes == 0 || serialized_copy_queue()) { return nullptr; }
+    ensure_driver_initialized();
+    const CUmemAllocationProp prop = host_allocation_properties();
+    std::vector<CUmemAccessDesc> access;
+    int count = 0;
+    if (cuDeviceGetCount(&count) != CUDA_SUCCESS) { return nullptr; }
+    for (int device = 0; device < count; ++device) {
+        CUdevice handle = 0;
+        unsigned flags  = 0;
+        int active      = 0;
+        if (cuDeviceGet(&handle, device) != CUDA_SUCCESS ||
+            cuDevicePrimaryCtxGetState(handle, &flags, &active) != CUDA_SUCCESS || active == 0) {
+            continue;
+        }
+        if (host_granularity(device) == 0) { return nullptr; }
+        CUmemAccessDesc desc{};
+        desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        desc.location.id   = device;
+        desc.flags         = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+        access.push_back(desc);
+    }
+    if (access.empty()) { return nullptr; }
+    const std::size_t granule = host_granularity(access.front().location.id);
+    CUmemAccessDesc cpu{};
+    cpu.location = prop.location;
+    cpu.flags    = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    access.push_back(cpu);
+
+    std::unique_ptr<HostBlock> block(new HostBlock);
+    block->bytes_ = (bytes + granule - 1) / granule * granule;
+    if (cuMemAddressReserve(&block->base_, block->bytes_, 0, 0, 0) != CUDA_SUCCESS) {
+        block->base_ = 0;
+        return nullptr;
+    }
+    if (cuMemCreate(&block->handle_, block->bytes_, &prop, 0) != CUDA_SUCCESS) {
+        block->handle_ = {};
+        return nullptr;
+    }
+    block->mapped_ =
+        cuMemMap(block->base_, block->bytes_, 0, block->handle_, 0) == CUDA_SUCCESS;
+    if (!block->mapped_ || cuMemSetAccess(block->base_, block->bytes_, access.data(),
+                                          access.size()) != CUDA_SUCCESS ||
+        !cpu_writes(block->data())) {
+        return nullptr;
+    }
+    return block;
+}
+
+HostBlock::~HostBlock() {
+    if (mapped_) { (void)vmm::unmap(base_, bytes_); }
+    if (handle_ != 0) { (void)cuMemRelease(handle_); }
+    if (base_ != 0) { (void)cuMemAddressFree(base_, bytes_); }
 }
 
 void set_access(CUdeviceptr va, std::size_t bytes, std::span<const int> devices) {

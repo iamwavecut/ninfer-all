@@ -15,6 +15,10 @@
 
 namespace ninfer {
 
+namespace vmm {
+class HostBlock;
+}
+
 // Whether the IOMMU translates the DMA of the PCI device at `device`, a /sys/bus/pci/devices entry:
 // its group's type is DMA or DMA-FQ. False without an IOMMU group and in identity (passthrough)
 // mode.
@@ -64,8 +68,11 @@ public:
     // nobody has filled the pages yet.
     [[nodiscard]] static std::unique_ptr<HostPages> allocate_mapped(std::size_t bytes);
 
-    // A new pinned block, whose first touch writes directly too: 64 MiB took 12 ms on eight threads
-    // of an EPYC 7742, and 39 ms where pin() reads each page before it writes it.
+    // A new pinned block for work that runs beside requests: the driver's own host memory
+    // (vmm::HostBlock), which holds no launch up. Where that is missing, pages whose first touch
+    // writes directly, registered after it: 64 MiB took 12 ms to touch on eight threads of an EPYC
+    // 7742 (39 ms where pin() reads each page before it writes it), and the registration held the
+    // launches for 8 ms more.
     [[nodiscard]] static std::unique_ptr<HostPages> allocate_pinned(std::size_t bytes);
 
     // Faults in the pages nobody wrote yet, on several threads, keeping what writers put there,
@@ -100,6 +107,7 @@ public:
     [[nodiscard]] std::size_t registration_begin(std::size_t offset) const;
 
 private:
+    HostPages(std::unique_ptr<vmm::HostBlock> block, std::size_t bytes);
     void register_block(bool device_mapped);
     struct RegistrationRange { std::size_t begin, end; };
     [[nodiscard]] const RegistrationRange& range_at(std::size_t offset) const;
@@ -108,6 +116,7 @@ private:
     std::size_t bytes_ = 0;
     std::size_t mapping_bytes_ = 0; // the reservation, which size() may end before
     std::vector<std::unique_ptr<HostMemoryRegistration>> registrations_;
+    std::unique_ptr<vmm::HostBlock> block_; // owns data_ where the driver made it
     HostMemoryLock lock_; // after the destructor has freed the pages
 };
 

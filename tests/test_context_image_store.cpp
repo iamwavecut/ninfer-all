@@ -624,6 +624,44 @@ void check_retention(const std::filesystem::path& root) {
     }
 }
 
+void check_pinned_block() {
+    // The CPU and every device read and write one pinned block, across the parts of its memory.
+    int devices = 0;
+    check(cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0, "a device answers");
+    constexpr std::size_t kBytes = 3 * kPage / 2;
+    std::vector<void*> memory(static_cast<std::size_t>(devices));
+    for (int device = 0; device < devices; ++device) {
+        check(cudaSetDevice(device) == cudaSuccess &&
+                  cudaMalloc(&memory[static_cast<std::size_t>(device)], kBytes) == cudaSuccess,
+              "device memory for the pinned block's copies");
+    }
+    const auto block = ninfer::HostPages::allocate_pinned(2 * kBytes);
+    const std::span<std::byte> bytes(block->data(), block->size());
+    check(bytes.size() == 2 * kBytes &&
+              std::ranges::all_of(bytes, [](std::byte value) { return value == std::byte{0}; }),
+          "a new pinned block is zeroed");
+    for (int device = 0; device < devices; ++device) {
+        for (std::size_t i = 0; i < kBytes; ++i) {
+            bytes[i] = static_cast<std::byte>(i * 31 + i / 4096 + static_cast<std::size_t>(device));
+        }
+        std::ranges::fill(bytes.subspan(kBytes), std::byte{0});
+        void* const there = memory[static_cast<std::size_t>(device)];
+        cudaStream_t stream{};
+        check(cudaSetDevice(device) == cudaSuccess && cudaStreamCreate(&stream) == cudaSuccess &&
+                  cudaMemcpyAsync(there, bytes.data(), kBytes, cudaMemcpyHostToDevice, stream) ==
+                      cudaSuccess &&
+                  cudaMemcpyAsync(bytes.data() + kBytes, there, kBytes, cudaMemcpyDeviceToHost,
+                                  stream) == cudaSuccess &&
+                  cudaStreamSynchronize(stream) == cudaSuccess,
+              "a device copies the pinned block both ways");
+        check(std::ranges::equal(bytes.first(kBytes), bytes.subspan(kBytes)),
+              "the copies return the bytes");
+        (void)cudaStreamDestroy(stream);
+        (void)cudaFree(there);
+    }
+    check(cudaSetDevice(0) == cudaSuccess, "cudaSetDevice");
+}
+
 void check_feeder() {
     // Blocks arrive in the order asked, zeroed and pinned; a refusal forgets those asked after it.
     ninfer::HostPageFeeder feeder([] {
@@ -2209,6 +2247,7 @@ int main() {
         check_session_pressure();
         check_host_budget();
         check_retention(root);
+        check_pinned_block();
         check_feeder();
         check_pin_behind();
         check_pinnable_room();

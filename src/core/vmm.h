@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <vector>
 
@@ -42,6 +43,31 @@ void ensure_driver_initialized();
 // (no virtual memory management, or a driver before CUDA 12.2).
 [[nodiscard]] std::size_t host_granularity(int device);
 [[nodiscard]] CUmemGenericAllocationHandle create_host(std::size_t bytes);
+
+// Pinned host memory from cuMemCreate, which the CPU and the devices of this process read and write
+// at one address, as they do registered pages. The driver makes it without the lock that launches
+// and copies take: 2 GiB in 64 MiB blocks kept the launches beside them waiting for 0.02 ms at
+// most, where a first touch and cudaHostRegister kept them for up to 28 ms (RTX 4090, EPYC 7742,
+// driver 610). The kernel does not charge it to the process's control group.
+class HostBlock {
+public:
+    // `bytes` of zeroed memory for every device with an active context. Null where the driver has
+    // no such memory for the CPU or none left, and under WDDM, WSL2 included, which charges pinned
+    // memory to the shared GPU memory: registered pages serve there.
+    [[nodiscard]] static std::unique_ptr<HostBlock> create(std::size_t bytes);
+    ~HostBlock();
+    HostBlock(const HostBlock&)            = delete;
+    HostBlock& operator=(const HostBlock&) = delete;
+
+    [[nodiscard]] std::byte* data() const noexcept { return reinterpret_cast<std::byte*>(base_); }
+
+private:
+    HostBlock() = default;
+    CUdeviceptr base_    = 0;
+    std::size_t bytes_   = 0; // whole granules
+    bool mapped_         = false;
+    CUmemGenericAllocationHandle handle_{};
+};
 
 // Grants read/write access to `[va, va + bytes)` for each device in `devices`. The first device is
 // the one that owns the physical memory; the rest are peers that address it directly.
