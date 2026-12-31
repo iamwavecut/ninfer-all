@@ -1244,6 +1244,7 @@ struct Qwen4ExpCore::Request {
     // so the store keeps no image of its end.
     bool disposable = false;
     std::string session_key;
+    prefix_cache::PrefixGrid prefix_grid;
     // A chat prompt with thinking off runs without the loop adapter's LoopCD-Hidden
     // (PreparedPromptData::loop_cd_off); it resumes only from states computed so.
     bool loop_cd_off = false;
@@ -2580,7 +2581,8 @@ struct Qwen4ExpCore::Impl {
             !r.disposable && !r.scores_prompt) {
             r.departs = store.remember_departure(
                 r.prompt_tokens, r.media, r.loop_cd_off ? without_loop_cd(r.lora_key) : r.lora_key,
-                r.departs, reused, r.anchor_at, kMinStoredTokens, stable_chunk, r.shared_at, lineages[s]);
+                r.departs, reused, r.anchor_at, kMinStoredTokens, stable_chunk, r.shared_at,
+                lineages[s], r.prefix_grid);
         }
         place_departure(r, reused);
         skip_drafter(r);
@@ -5256,6 +5258,7 @@ Qwen4ExpCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         request->disposable = data.tap_hints.disposable;
         if (request->reusable && !request->disposable && !options.execution.branches) {
             request->session_key = data.context_cache.live_session();
+            request->prefix_grid = data.context_cache.grid;
         }
         // Shared prefixes worth an image of their own: a structural or declared boundary, not one
         // the engine merely observed (the prompt's end, a grid point). A branched read's prompt

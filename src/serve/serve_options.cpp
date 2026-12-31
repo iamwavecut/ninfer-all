@@ -516,8 +516,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                (default 4)\n"
            "  --auto-prefix-grid            offer shared candidates on a token grid, so\n"
            "                                callers whose prompts start alike share a prefix\n"
-           "                                without a client hint; a grid frontier is\n"
-           "                                published once two callers ask for it\n"
+           "                                without a client hint. Two independent requests\n"
+           "                                must agree. Keeps the selected cache.\n"
            "  --derive-session-keys         give a request without a session key one derived\n"
            "                                from its instructions and first user message,\n"
            "                                so the conversation keeps a session lineage\n"
@@ -1881,7 +1881,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (product::switch_option(arg, "auto-prefix-grid", [&](bool on) {
                 options.auto_prefix_grid = on;
-                if (on) { legacy_cache_flag = "--auto-prefix-grid"; }
             })) {
             continue;
         }

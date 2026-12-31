@@ -1,6 +1,7 @@
 #pragma once
 
 #include "runtime/contract/resources.h"
+#include "runtime/prefix_cache/branch_history.h"
 #include "runtime/prefix_cache/tap_planner.h"
 
 #include "models/qwen3_5/frontend/frontend.h"
@@ -123,6 +124,7 @@ struct PreparedContextCache {
     std::vector<PreparedCacheOpportunity> opportunities;
     // Controls replacement of a named SessionIndex entry, not anonymous source ownership.
     bool update_session_index = true;
+    runtime::prefix_cache::PrefixGrid grid;
 
     [[nodiscard]] std::string_view live_session() const noexcept {
         if (!update_session_index || retention != runtime::RetentionClass::LiveSession ||

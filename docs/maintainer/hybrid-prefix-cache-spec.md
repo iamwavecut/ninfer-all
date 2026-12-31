@@ -22,9 +22,9 @@ BF16, INT8-G64, FP8-E4M3FN-row256, NVFP4-G16 and K8V4 caches, with no draft, MTP
 The mode also runs over pipeline stages and tensor parallelism (`--devices` with more than one
 entry), where `ninfer-serve` also selects it by default. Its state
 images are sharded over the ranks like the live state, and its copies run on every rank's stream.
-The checkpoint catalog's own policies are rejected with it (
-`--auto-prefix-grid`, `--context-cache-policy`, `--release-diverged-checkpoints`,
-`--thorough-admission-search`, `--value-aware-demote`). Host
+The shared prefix grid and rolling retention work with either cache. The hybrid cache
+rejects the catalog policies `--release-diverged-checkpoints`,
+`--thorough-admission-search` and `--value-aware-demote`. Host
 restores and snapshot copies take the rank-stream form of the KV and StateImage copy routines, and a
 Vision prefill uses the concurrent overlay window when one is configured. The measurements below are the original
 author's on an RTX 5090.

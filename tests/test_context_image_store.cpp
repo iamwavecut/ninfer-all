@@ -286,6 +286,15 @@ void check_branch_history() {
     check(!recall(tokens, media, 0, 1, 4096), "a remembered branch must fit the executor grid");
     store.clear_history();
     check(!recall(tokens, media, 0, 1), "reset the history with the image cache");
+    const auto ask = [&](const auto& text, const auto& marks, unsigned id, unsigned grid) {
+        return store.remember_departure(text, marks, {id, 0}, 0, 0, 4096, 256, grid, {}, {},
+                                        {{1024, 2048, 3072}});
+    };
+    check(!ask(tokens, media, 1, 0) && !ask(tokens, other, 1, 0) &&
+              !ask(tokens, media, 2, 0), "grid demand must include media and execution identity");
+    check(!ask(tokens, media, 1, 4096) && ask(changed, media, 1, 0) == 1024 &&
+              ask(tokens, media, 1, 2048) == 2048 && store.images().empty(),
+          "proposals respect the fixed executor grid and do not retain state");
 }
 
 void check_recency_eviction() {

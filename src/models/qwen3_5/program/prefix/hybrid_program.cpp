@@ -1237,7 +1237,8 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                     const auto saved = hybrid_cost_.prefill_seconds(reuse, cut - reuse);
                     return {cut, votes * (saved - io) - hybrid_cost_.chunk_seconds - io};
                 };
-                const auto cut = hybrid_->branches.predict(quote.divergence, reuse, n, key, value);
+                const auto cut = hybrid_->branches.predict(
+                    quote.divergence, reuse, n, key, value, prompt.context_cache.grid);
                 if (cut) {
                     hints.push_back({cut, pc::TapHintKind::Structural});
                 } else if (quote.divergence > reuse &&
