@@ -883,8 +883,8 @@ bool PrefixCacheIndex::make_host_room(std::uint32_t count, std::uint32_t images,
     if (config_.host_image_limit && (images > *config_.host_image_limit ||
         count - images * config_.image_slabs > config_.kv_limit())) { return false; }
     // Recycle cold backups before pinning another chunk. A useful read
-    // increases the target. An irreplaceable image can exceed the target,
-    // but an opportunistic page write must not displace a live owner.
+    // increases the target. Rank images within that target as at the
+    // physical limit. A speculative page must not displace a live owner.
     while (used_host_slabs() + count > backup_target_ || !host_fits(count, images)) {
         const bool room = host_fits(count, images);
         const bool need_kv = config_.host_image_limit &&
@@ -902,8 +902,9 @@ bool PrefixCacheIndex::make_host_room(std::uint32_t count, std::uint32_t images,
             continue;
         }
         const std::uint32_t victim = pick_victim(true, protect_snapshot, keep_snapshot, need_kv);
-        if (room && (victim == kNoId || !snapshots_[victim].superseded)) {
-            return images != 0 || claim > 0;
+        if (room && images == 0 && claim == 0 && victim != kNoId &&
+            !snapshots_[victim].superseded) {
+            return false;
         }
         if (victim == kNoId) { return false; }
         Snapshot& chosen = snapshots_[victim];

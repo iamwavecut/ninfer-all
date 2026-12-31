@@ -231,6 +231,29 @@ void test_deferred_backups() {
     index.check_invariants();
 }
 
+void test_unread_state_budget() {
+    RecordingBackend backend;
+    auto config = small_config(64, 1);
+    config.backup_slabs = 2 * config.image_slabs;
+    PrefixCacheIndex index(config, backend);
+    for (unsigned i = 0; i < 10; ++i) {
+        const auto tokens = make_tokens(128, i);
+        const auto path = insert_sequence(index, backend, tokens);
+        if (const auto victim = index.spill_candidate(1.0); victim.valid()) {
+            index.pin_snapshot(victim);
+            if (index.begin_snapshot_host_fill(victim)) {
+                index.complete_snapshot_host_fill(victim);
+            }
+            index.unpin_snapshot(victim);
+        }
+        (void)publish_tap(index, path.back());
+        index.release_path(path);
+        require(index.used_host_slabs() == std::min(i, 2U) * config.image_slabs,
+                "unread checkpoints grew past the device working set");
+        index.check_invariants();
+    }
+}
+
 void test_deferred_interior_state() {
     RecordingBackend backend;
     auto config = small_config(32, 2);
@@ -3100,6 +3123,7 @@ int main() {
         test_disk_replay_cost();
         test_staged_read();
         test_deferred_backups();
+        test_unread_state_budget();
         test_deferred_interior_state();
         test_history_limits();
         test_idle_image_handoff();
