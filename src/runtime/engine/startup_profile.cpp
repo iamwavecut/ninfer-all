@@ -1,5 +1,6 @@
 #include "runtime/engine/startup_profile.h"
 
+#include "calibration/route_bands.h"
 #include "calibration/route_catalog.h"
 #include "core/device_launch.h"
 #include "core/gpu_telemetry.h"
@@ -169,7 +170,12 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
             }
         }
         if (local) {
-            for (const auto& [key, bands] : local->routes) { work.covered[key] = bands.back().last; }
+            for (const auto& [key, bands] : local->routes) {
+                work.covered[key] = bands.back().last;
+                if (work.chunk <= 64 && key.starts_with("bf16_product/") && !work.needs(key, work.chunk)) {
+                    work.bf16_crossovers.routes.emplace(key, bands);
+                }
+            }
             reused = local->routes.size();
             profile = layer_device_route_profiles(*local, profile);
         }
@@ -183,7 +189,6 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
             if (key.starts_with("gguf_vector/") && !drift) { work.covered[key] = INT32_MAX; }
             constexpr std::string_view split = "bf16_split/";
             if (!key.starts_with("bf16_projection/") && !key.starts_with(split)) { continue; }
-            work.bf16_defaults.routes.emplace(key, bands);
             for (const auto& band : bands) {
                 if (width > band.last) { continue; }
                 if (band.schedule.find(library) != std::string::npos) {
@@ -193,7 +198,11 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
                         projection = "bf16_projection/bf16/" + shape + "/" +
                                      shape.substr(0, shape.find('x'));
                     }
-                    work.bf16_plans.insert(projection + "/m" + std::to_string(width));
+                    const auto suffix = "/m" + std::to_string(width);
+                    if (projection.ends_with(suffix)) { work.bf16_plans.insert(projection); }
+                    else if (projection.find("/m") == std::string::npos) {
+                        work.bf16_plans.insert(projection + suffix);
+                    }
                 }
                 break;
             }
@@ -205,6 +214,7 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
     // cannot run or the scheduler never has a quiet interval.
     if (manual || (stable && rates.free_bytes >= (1536ULL << 20) && pending(work))) {
         calibration::CalibrationOptions options;
+        options.defaults = compiled ? &*compiled : nullptr;
         if (manual) { options.monitor = &monitor; }
         if (supplement) { options.startup = &work; }
         if (!manual) {
@@ -239,7 +249,9 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
                 }
                 auto entry = progress.combine(calibrated_device_profile_entry(std::move(result), catalog, env));
                 reused += entry.profile.routes.size() - measured;
-                profile = layer_device_route_profiles(entry.profile, profile);
+                // Resolve retained widths against the built-in, never against a
+                // previous local winner that this sweep failed to confirm.
+                calibration::apply_decisions(profile, entry.profile, options.defaults);
                 try {
                     upsert_device_route_profile_atomic(path, entry, env);
                     progress.finish();

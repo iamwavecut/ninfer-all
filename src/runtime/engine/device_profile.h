@@ -57,7 +57,7 @@ serialize_device_route_profiles(const std::vector<DeviceProfileEntry>& entries);
                                                                  const calibration::RouteEnvironment& env);
 
 // `upper` over `lower`, per route key: a key only one names keeps its bands; for a key both name,
-// `upper`'s bands answer up to their last width and `lower`'s past it. The hardware class, SM
+// `lower` answers in inherited gaps and past the last override. The hardware class, SM
 // count and bus width are `upper`'s.
 [[nodiscard]] ops::DeviceRouteProfile
 layer_device_route_profiles(const ops::DeviceRouteProfile& upper,

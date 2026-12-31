@@ -65,7 +65,7 @@ bool prompt_for_report() {
         "usage: %s [--config FILE] [--device N] [--out PATH] [--print|--print-report] [--report|--no-report] [--repeat N]\n"
         "          [--margin F] [--no-ternary] [--no-groupwise] [--no-nvfp4] [--no-attention]\n"
         "          [--no-linear-attention] [--only PREFIX] [--detail] [--quiet]\n"
-        "  Times every route a device profile can steer on this GPU and stores the profile\n"
+        "  Times candidates against the built-in profile and saves only confirmed overrides\n"
         "  at PATH (default: $NINFER_DEVICE_PROFILES, else the user cache), stamped with\n"
         "  this build's route catalog. --only limits it to the route keys starting with\n"
         "  PREFIX (the stored entry keeps the other keys it measured before); --detail logs\n"
@@ -75,7 +75,7 @@ bool prompt_for_report() {
         "  --report and --print-report always start fresh. Reports exclude restored groups.\n"
         "  --repeat sets samples per block (default 11, minimum 3). Close comparisons\n"
         "  use three times as many samples per confirmation block. --margin sets the\n"
-        "  required fractional gain over the compiled route (default 0.03).\n"
+        "  required gain in both passes (default 0.03). Ties keep the built-in route.\n"
         "  --report sends after the local save. --no-report skips the question and upload.\n"
         "  --print-report writes this run's contribution JSON to stdout without asking or sending.\n"
         "  Do not combine it with --print or --report.\n"
@@ -128,6 +128,9 @@ Arguments parse_arguments(const std::vector<std::string>& arguments,
             out.options.repeat = std::max(3, std::atoi(value()));
         } else if (arg == "--margin") {
             out.options.margin = std::atof(value());
+            if (!(out.options.margin >= 0 && out.options.margin < 1)) {
+                throw std::invalid_argument("--margin must be in [0, 1)");
+            }
         } else if (arg == "--only") {
             out.options.only = value();
         } else {
@@ -173,9 +176,11 @@ int main(int argc, char** argv) {
         if (!arguments.quiet) {
             options.log = [](const std::string& line) { std::fprintf(stderr, "%s\n", line.c_str()); };
         }
+        ninfer::ops::DeviceRouteProfile references;
         ninfer::calibration::Confirmations confirmations;
         if (arguments.print_report || arguments.report.value_or(true)) {
             options.confirmations = &confirmations;
+            options.report_references = &references;
         }
         ninfer::calibration::CalibrationMonitor monitor(device, options.log, options.detail);
         monitor.begin();
@@ -189,6 +194,9 @@ int main(int argc, char** argv) {
             properties.name, properties.major, properties.minor);
         const auto catalog = ninfer::calibration::calibration_route_catalog_digest(
             tier, properties.major * 10 + properties.minor);
+        const auto defaults = ninfer::runtime::compiled_device_route_profile(
+            hardware, properties.multiProcessorCount, properties.memoryBusWidth);
+        options.defaults = defaults ? &*defaults : nullptr;
         ninfer::runtime::CalibrationCheckpoint progress;
         progress.prepare(path, env, catalog, hardware, properties.multiProcessorCount,
                          properties.memoryBusWidth, options,
@@ -208,7 +216,7 @@ int main(int argc, char** argv) {
         progress.finish();
         std::fprintf(
             stderr,
-            "stored %zu measured keys for %s (%d SMs, %d-bit memory bus, route catalog %s) in "
+            "local profile: %zu override keys for %s (%d SMs, %d-bit memory bus, route catalog %s) in "
             "%s\n",
             stored.profile.routes.size(), stored.profile.hardware_class.c_str(),
             stored.profile.multiprocessors, stored.profile.memory_bus_bits,

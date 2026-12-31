@@ -42,7 +42,7 @@ struct Trial {
 // compare near neighbours against the same reference. Preserve catalog order.
 inline void shortlist(std::vector<Trial>& trials, const Times& base, double margin, bool startup) {
     std::erase_if(trials, [&](const Trial& trial) {
-        return !replaces_compiled(base, trial.screen, startup ? margin : margin / 2);
+        return !beats_reference(base, trial.screen, startup ? margin : margin / 2);
     });
     if (trials.empty()) { return; }
     const auto best = std::min_element(trials.begin(), trials.end(), [](const Trial& a, const Trial& b) {
@@ -60,7 +60,7 @@ inline void shortlist(std::vector<Trial>& trials, const Times& base, double marg
 // Spend extra samples only on ambiguous offline decisions. The startup path has a deadline.
 inline bool refine(const std::vector<Trial>& trials, const Times& base, double margin) {
     return trials.size() > 1 ||
-           (!trials.empty() && !replaces_compiled(base, trials.front().screen, margin + 0.02));
+           (!trials.empty() && !beats_reference(base, trials.front().screen, margin + 0.02));
 }
 
 struct Comparison {
@@ -73,7 +73,7 @@ struct Comparison {
 // Compare the same products across both passes. A single slow product can veto a win.
 inline Comparison confirm(const Times& first, const Times& second, Trial& trial, double margin) {
     const auto passes = [&](const Times& x, const Times& y) {
-        return replaces_compiled(x, y, margin);
+        return beats_reference(x, y, margin);
     };
     const bool split = passes(first, trial.first) != passes(second, trial.second);
     const auto gain = [](double ratio) {
@@ -89,7 +89,7 @@ inline Comparison confirm(const Times& first, const Times& second, Trial& trial,
         base[i] += second[i];
         candidate[i] += trial.second[i];
     }
-    const bool accepted = passes(base, candidate);
+    const bool accepted = !split && passes(first, trial.first) && passes(base, candidate);
     trial.confirmed = accepted ? total_us(candidate) : 0;
     return {accepted, split, gain(total_us(candidate) / total_us(base)), spread};
 }

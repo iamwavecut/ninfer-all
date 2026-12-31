@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace ninfer {
@@ -11,6 +12,10 @@ class DeviceArena;
 }
 
 namespace ninfer::ops::detail::bf16_lt {
+
+// Resolve the exact width before the generic plan, for the loaded Lt version.
+[[nodiscard]] std::string_view projection_schedule(int m, int n, int k, int ld, cudaDataType_t out,
+                                                    bool scaled, bool allow_split);
 
 // Eager calibration only. Return unique, checked, version-qualified zero-workspace plans.
 [[nodiscard]] std::vector<std::string> projection_candidates(int m, int n, int k, cudaDataType_t out);
