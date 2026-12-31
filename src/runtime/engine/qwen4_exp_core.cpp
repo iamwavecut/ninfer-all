@@ -1636,16 +1636,10 @@ struct Qwen4ExpCore::Impl {
                 device);
             const std::uint64_t budget =
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
-            // Pinned now rather than while the request that displaces them waits. Without the
-            // memory, the store pins its pages as it needs them.
-            const std::uint64_t reserve =
-                pin_images_ahead
-                    ? Store::start_reserve(budget, i.executor->image_bytes(max_context))
-                    : 0;
             const std::string profile = profile_name(options);
             auto* executor            = i.executor.get();
             store.configure(
-                context_image_store_options(cache, budget, reserve, profile, device, diagnostics,
+                context_image_store_options(cache, budget, 0, profile, device, diagnostics,
                                             [executor](std::uint32_t position) {
                                                 return executor->image_stable_bytes(position);
                                             }),
@@ -1848,12 +1842,6 @@ struct Qwen4ExpCore::Impl {
                 const auto ready = [&] {
                     return stopping || !pending.empty() || any_active() || session.tasks.pending();
                 };
-                if (!ready() && pin_images_ahead && store.pins_ahead() &&
-                    !queue_cv.wait_for(lock, Store::kPinAheadGrace, ready)) {
-                    lock.unlock();
-                    store.pin_ahead();
-                    continue;
-                }
                 if (IdleProfile::bound && !ready()) { IdleProfile::bound->park(true); }
                 queue_cv.wait(lock, ready);
                 if (IdleProfile::bound) { IdleProfile::bound->park(false); }
@@ -1879,13 +1867,16 @@ struct Qwen4ExpCore::Impl {
                 // An admitted prompt shows as running while its first step computes, which
                 // can take as long as the whole prompt.
                 if (admit()) {
-                    if (pin_images_ahead && reuse_prefixes && slots.size() > 1) {
-                        store.grow_for(std::ranges::count_if(slots,
-                                                             [](const Slot& slot) {
-                                                                 return slot.request &&
-                                                                        slot.request->reusable;
-                                                             }),
-                                       instance.executor->image_bytes(max_context));
+                    if (pin_images_ahead && reuse_prefixes) {
+                        std::uint64_t images = 0;
+                        for (const Slot& slot : slots) {
+                            if (slot.request && slot.request->reusable) {
+                                const auto tokens = static_cast<std::uint32_t>(
+                                    slot.request->prompt_tokens.size());
+                                images += Store::page_rounded(instance.executor->image_bytes(tokens));
+                            }
+                        }
+                        store.grow_for(images);
                     }
                     publish_stats();
                 }

@@ -111,6 +111,7 @@ bool HybridPrefixCache::ensure_host_slabs(std::uint32_t end) noexcept {
     std::unique_lock lock(growth_->mutex);
     growth_->wake.wait(lock, [&] { return growth_->stopped || growth_->ready.load() >= end; });
     if (growth_->ready.load() >= end) { return true; }
+    host_allocation_failed_ = true;
     ++counters_.host_copies_refused;
     return false;
 }

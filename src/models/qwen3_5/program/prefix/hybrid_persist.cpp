@@ -166,6 +166,10 @@ HybridPersistResult HybridPrefixCache::save(const std::filesystem::path& path,
         out.message = "the hybrid prefix cache has no Host tier to save";
         return out;
     }
+    if (host_allocation_failed_) {
+        out.message = "could not pin prefix cache memory, leaving the previous file intact";
+        return out;
+    }
     if (!pending_.empty() || restore_.open || !landing_.empty()) {
         throw std::logic_error("hybrid prefix cache save requires idle transfers");
     }
@@ -367,6 +371,12 @@ HybridPersistResult HybridPrefixCache::load(const std::filesystem::path& path,
         const std::uint64_t planned = reader.read() + plan.slabs * slab_bytes + kFooterBytes;
         phase.emplace(observer, StartupPhase::PrefixCacheLoad, StartupProgressUnit::Bytes, planned);
         phase->progress(reader.read(), planned);
+
+        // Pruning to the configured budget is intentional. Failure to allocate even
+        // the selected pages must not turn a partial import into a successful load.
+        if (plan.slabs != 0 && !ensure_host_slabs(static_cast<std::uint32_t>(plan.slabs))) {
+            throw std::runtime_error("could not pin host memory for the saved prefix cache");
+        }
 
         // Restored index ids of the file's blocks; absent when a block was not chosen or did not
         // restore, so its descendants and the snapshots on it are skipped too.

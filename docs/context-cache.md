@@ -14,6 +14,9 @@ The tree pins host memory in chunks as requests need it. It keeps allocated chun
 within the budget. The tree normally copies KV pages when device space runs low. A request
 can wait for a transfer if it needs more pages than the cache prepared. With
 `--prefix-cache-file`, the tree also copies completed paths for the shutdown file.
+If the driver cannot pin pages needed for a copy, the server keeps the previous file.
+A failed allocation during import cancels the import. The server can still use the GPU
+and the pages that it pinned before the failure.
 
 The host limits (`--host-state-slots`, `--host-kv-mib`) and history limits
 (`--max-private-continuations`, `--max-shared-prefixes`) keep the selected cache.

@@ -376,6 +376,8 @@ private:
     std::vector<std::unique_ptr<HostPages>> host_chunks_;
     struct Growth;
     std::unique_ptr<Growth> growth_;
+    // A demanded slab could not be pinned. Keep the previous shutdown file intact.
+    bool host_allocation_failed_ = false;
     std::uint32_t slabs_per_chunk_ = 0;
     cudaStream_t restore_stream_   = nullptr;
     std::vector<std::optional<HybridBlockPages>> blocks_;
