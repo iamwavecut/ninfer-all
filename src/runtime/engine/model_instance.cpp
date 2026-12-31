@@ -191,6 +191,15 @@ prefix_cache::CacheCostModel hybrid_cache_cost(const ContextMachineCostModel& mo
         cost.attention_pair_seconds =
             static_cast<double>(model.prefill.attention_pair_ns_q32) / kQ32 * kSecondsPerNs;
     }
+    const ContextTransferCost& d2h =
+        model.transfer[static_cast<std::size_t>(ContextTransferDirection::DeviceToHost)];
+    if (d2h.ns_per_byte_q32 != 0) {
+        cost.d2h_bytes_per_second =
+            1.0 / (static_cast<double>(d2h.ns_per_byte_q32) / kQ32 * kSecondsPerNs);
+    }
+    if (d2h.batch_ns != 0) {
+        cost.write_batch_seconds = static_cast<double>(d2h.batch_ns) * kSecondsPerNs;
+    }
     const ContextTransferCost& h2d =
         model.transfer[static_cast<std::size_t>(ContextTransferDirection::HostToDevice)];
     if (h2d.ns_per_byte_q32 != 0) {
@@ -473,6 +482,28 @@ EngineOptions normalize_engine_options(EngineOptions options) {
                                     std::to_string(kMinimumProgressAnchorTokens) + " tokens");
     }
 
+    if (cache.enabled) {
+        if (cache.mode != ContextCacheMode::Legacy && !cache.host_limits &&
+            !cache.host_cache_budget_bytes && !cache.host_cache_auto &&
+            (cache.host_state_slots != kDefaultHostStateSlots ||
+             cache.host_kv_capacity_bytes != kDefaultHostKvCapacityBytes)) {
+            cache.host_limits = ContextCacheOptions::HostLimits{
+                cache.host_state_slots != kDefaultHostStateSlots
+                    ? std::optional{cache.host_state_slots} : std::nullopt,
+                cache.host_kv_capacity_bytes};
+        }
+        if (auto& limits = cache.host_limits) {
+            if (cache.host_cache_auto || cache.host_cache_budget_bytes) {
+                throw std::invalid_argument("separate Host limits conflict with a shared budget");
+            }
+            limits->pinned_bytes.reset();
+            cache.host_kv_capacity_bytes = limits->kv_bytes;
+            if (cache.mode != ContextCacheMode::Images) {
+                limits->images = limits->images.value_or(kDefaultHostStateSlots);
+                cache.host_state_slots = *limits->images;
+            }
+        }
+    }
     // Resolve shared history controls without allocating a catalog. In the
     // image stores an omitted limit lets each image pay for its own pages.
     if (cache.enabled && cache.mode != ContextCacheMode::Legacy) {
@@ -492,11 +523,12 @@ EngineOptions normalize_engine_options(EngineOptions options) {
         // One pinned Host slab pool serves blocks and snapshots alike; its size is the only
         // capacity a deployment has to choose (docs/maintainer/hybrid-prefix-cache-spec.md §5.4).
         // An automatic budget is sized once the weights are loaded, and holds a Host tier.
-        if (!cache.host_cache_auto) {
+        if (!cache.host_cache_auto && !cache.host_limits) {
             cache.host_cache_budget_bytes =
                 cache.host_cache_budget_bytes.value_or(kDefaultHybridHostCacheBytes);
         }
-        const bool host_tier = cache.host_cache_auto || *cache.host_cache_budget_bytes != 0;
+        const bool host_tier = cache.host_limits ? cache.host_limits->images != 0
+            : cache.host_cache_auto || *cache.host_cache_budget_bytes != 0;
         HybridPrefixCacheOptions& hybrid = cache.hybrid;
         // One resident snapshot per request lane, up to kDefaultCheckpointImages lanes, keeps
         // every live conversation's latest endpoint restorable without PCIe traffic; one more slot
@@ -555,7 +587,7 @@ EngineOptions normalize_engine_options(EngineOptions options) {
             (cache.max_shared_prefixes && *cache.max_shared_prefixes != 0) ||
             (cache.max_long_anchors_per_continuation &&
              *cache.max_long_anchors_per_continuation != 0) ||
-            cache.host_cache_budget_bytes || cache.host_cache_auto) {
+            cache.host_limits || cache.host_cache_budget_bytes || cache.host_cache_auto) {
             throw std::invalid_argument("disabled context cache accepts only root-only capacities");
         }
         cache.device_state_slots                = 0;
@@ -1356,7 +1388,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
                 available = std::min(*available, *pinnable);
             }
             std::uint64_t taken = artifact::kPinnedHeadroomBytes +
-                                  options.context_cache.host_cache_budget_bytes.value_or(0) +
+                                  shape.cache_bytes +
                                   (options.enable_vision ? std::uint64_t(options.media_cache_bytes) +
                                                                options.media_live_bytes
                                                          : 0U);

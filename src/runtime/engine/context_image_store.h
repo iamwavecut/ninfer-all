@@ -208,6 +208,7 @@ struct PositionOnlyImageHeader {
 enum class ImageAdmission { BestEffort, Required };
 
 struct ContextImageStoreOptions {
+    std::optional<std::uint32_t> image_limit;
     bool rolling_retention = false;
     bool recency_eviction = false;
     bool value_aware_demote = false;
@@ -278,6 +279,7 @@ context_image_store_options(const ContextCacheOptions& cache, std::uint64_t host
                             const DeviceContext& device, const DiagnosticObserver& diagnostics,
                             std::function<std::uint64_t(std::uint32_t)> stable_bytes) {
     ContextImageStoreOptions out;
+    if (cache.host_limits) { out.image_limit = cache.host_limits->images; }
     out.rolling_retention = cache.rolling_retention;
     out.recency_eviction = cache.recency_eviction;
     out.value_aware_demote = cache.value_aware_demote;
@@ -506,7 +508,8 @@ public:
         progress_ = options.progress_tokens;
         message_spacing_ = options.message_spacing;
         history_limit_ = options.history_limit;
-        host_budget_  = options.host_budget / kPageBytes * kPageBytes;
+        image_limit_ = options.image_limit;
+        host_budget_ = image_limit_ == 0U ? 0U : options.host_budget / kPageBytes * kPageBytes;
         host_reserve_ = std::min(options.host_reserve / kPageBytes * kPageBytes, host_budget_);
         pinnable_     = options.pinnable;
         profile_      = std::move(profile);
@@ -1420,7 +1423,7 @@ public:
             const std::uint64_t rounded = page_rounded(image.bytes) - shared_bytes;
             const auto known = index(image.tokens, image.media, identity_of(image.header));
             if ((known && !images_[*known].pages.empty()) || held.size() != record.shared_pages ||
-                host_used_ + rounded > host_budget_) {
+                !image_room() || host_used_ + rounded > host_budget_) {
                 in.seekg(std::streamoff(image.bytes - shared_bytes), std::ios::cur);
                 continue;
             }
@@ -1829,6 +1832,11 @@ private:
         return recent(a) < recent(b);
     }
 
+    [[nodiscard]] bool image_room() const {
+        return !image_limit_ || std::count_if(images_.begin(), images_.end(),
+            [](const Image& image) { return !image.pages.empty(); }) < *image_limit_;
+    }
+
     // Makes room for `bytes` more in host memory; false when the images that may go do not free
     // enough.
     bool make_room(std::uint64_t bytes, ImageAdmission admission = ImageAdmission::Required,
@@ -1849,7 +1857,8 @@ private:
     victims(std::uint64_t bytes, ImageAdmission admission, std::uint32_t credit = 0) const {
         if (bytes > host_budget_) { return std::nullopt; }
         std::vector<std::size_t> order;
-        if (host_used_ + bytes <= host_budget_) { return order; }
+        const bool full = !image_room();
+        if (host_used_ + bytes <= host_budget_ && !full) { return order; }
         for (std::size_t i = 0; i < images_.size(); ++i) {
             const auto& image = images_[i];
             if (image.pages.empty() || image.anchor.use_count() > 1) { continue; }
@@ -1865,7 +1874,7 @@ private:
         std::unordered_map<const std::byte*, long> owners;
         std::uint64_t available = host_budget_ - host_used_;
         std::size_t count = 0;
-        while (available < bytes) {
+        while (available < bytes || (full && count == 0)) {
             if (count == order.size()) { return std::nullopt; }
             for (const Page& page : images_[order[count++]].pages) {
                 if (page.use_count() == 1 || ++owners[page.get()] == page.use_count()) {
@@ -2361,6 +2370,7 @@ private:
         return added;
     }
 
+    std::optional<std::uint32_t> image_limit_;
     std::uint64_t host_budget_ = 0, host_reserve_ = 0, host_used_ = 0;
     std::uint64_t disk_budget_ = 0, disk_used_ = 0;
     bool disk_restore_      = false;

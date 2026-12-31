@@ -84,6 +84,13 @@ struct BranchRecord {
             record.points.push_back({view.frontier, view.kind, view.hits, view.branch_point, view.periodic});
             if (view.host == CopyState::Resident) {
                 slabs.insert(slabs.end(), view.host_slabs.begin(), view.host_slabs.end());
+                if (view.tail_len && !index.config().host_blocks) {
+                    if (view.tail_device_copy != CopyState::Resident) {
+                        throw RequestError(RequestErrorKind::Overloaded, "session tail is in flight");
+                    }
+                    device.push_back({slabs.size(), {}, view.tail_device});
+                    slabs.push_back(kNoId);
+                }
                 continue;
             }
             if (view.device_slot == kNoId ||

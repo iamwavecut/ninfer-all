@@ -1503,23 +1503,22 @@ int main() {
     failures += check(limited.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
                           limited.context_cache.max_long_anchors_per_continuation == 2,
                       "private history limits must keep the selected cache");
-    // Options that require the checkpoint catalog select it even without a named mode.
-    for (const std::vector<std::string>& catalog_selector :
-         std::vector<std::vector<std::string>>{{"--device-state-slots", "2"},
-                                               {"--host-kv-mib", "64"}}) {
-        std::vector<std::string> arguments{"ninfer-serve", "model.ninfer"};
-        arguments.insert(arguments.end(), catalog_selector.begin(), catalog_selector.end());
-        const ServeOptions selected = parse(std::move(arguments));
-        const std::string message =
-            catalog_selector.front() + " did not select the checkpoint catalog";
-        failures += check(selected.context_cache.mode == ninfer::ContextCacheMode::Legacy &&
-                              selected.kv_capacity.mode == ninfer::KvCapacityMode::Explicit,
-                          message.c_str());
+    for (const auto* mode : {"--use-alt-prefix-caching", "--auto-prefix-grid"}) {
+        const auto split = parse({"ninfer-serve", "model.ninfer", mode,
+                                  "--host-state-slots", "0", "--host-kv-mib", "5"});
+        failures += check(split.context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
+                              split.context_cache.host_limits &&
+                              split.context_cache.host_limits->images == 0 &&
+                              split.context_cache.host_limits->kv_bytes == (5U << 20) &&
+                              split.kv_capacity.mode == ninfer::KvCapacityMode::Automatic,
+                          "separate host limits must keep the tree and honor zero");
     }
+    const auto device_only = parse({"ninfer-serve", "model.ninfer", "--device-state-slots", "2"});
+    failures += check(device_only.context_cache.mode == ninfer::ContextCacheMode::Legacy &&
+                          device_only.kv_capacity.mode == ninfer::KvCapacityMode::Explicit,
+                      "catalog device capacity did not select the catalog");
     for (const std::vector<std::string>& legacy_flag :
          std::vector<std::vector<std::string>>{{"--device-state-slots", "2"},
-                                               {"--host-state-slots", "2"},
-                                               {"--host-kv-mib", "64"},
                                                {"--max-private-continuations", "4"},
                                                {"--max-shared-prefixes", "4"}}) {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer",
@@ -1585,7 +1584,7 @@ int main() {
         const bool file_alone = hybrid_flag.size() == 2 && hybrid_flag[0] == "--prefix-cache-file";
         for (const std::vector<std::string>& catalog_selector :
              std::vector<std::vector<std::string>>{{"--use-original-prefix-caching"},
-                                                   {"--host-kv-mib", "64"}}) {
+                                                   {"--device-state-slots", "2"}}) {
             std::vector<std::string> mixed = arguments;
             mixed.insert(mixed.end(), catalog_selector.begin(), catalog_selector.end());
             if (file_alone) {

@@ -385,6 +385,18 @@ struct ContextCacheOptions {
     // Host StateImages and Host KV bytes are independently configured pinned-memory capacities.
     std::uint32_t host_state_slots     = kDefaultHostStateSlots;
     std::size_t host_kv_capacity_bytes = kDefaultHostKvCapacityBytes;
+    // Separate limits select the existing pool of the chosen cache. A whole image combines
+    // state and KV, so only an explicit count limits the number of images in that pool.
+    struct HostLimits {
+        std::optional<std::uint32_t> images;
+        std::size_t kv_bytes = kDefaultHostKvCapacityBytes;
+        // Set by planning once the physical image size is known.
+        std::optional<std::size_t> pinned_bytes;
+    };
+    std::optional<HostLimits> host_limits;
+    [[nodiscard]] std::optional<std::size_t> host_budget() const noexcept {
+        return host_limits ? host_limits->pinned_bytes : host_cache_budget_bytes;
+    }
     // Single host RAM ceiling for the whole retention tier. In Hybrid mode it is the pinned Host
     // slab pool that KV blocks and state snapshots share (default kDefaultHybridHostCacheBytes, 0
     // disables the Host tier). In Legacy mode, when engaged it is authoritative:

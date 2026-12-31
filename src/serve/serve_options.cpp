@@ -458,14 +458,13 @@ std::string serve_usage_text(const char* argv0) {
            "\n"
            "CONTEXT CACHE\n"
            "  The hybrid prefix cache is the default on one or more devices.\n"
-           "  Catalog options (state slots, host KV, catalogs, anchors, prefix grid,\n"
-           "  session keys and cache policies) select the\n"
-           "  checkpoint catalog.\n"
+           "  Device state slots and private or shared catalog sizes select the\n"
+           "  checkpoint catalog. Separate host limits keep the selected cache.\n"
            "  --no-prefix-reuse             disable compatible-prefix caching (on by\n"
            "                                default); excludes the options below\n"
            "  --device-state-slots N        checkpoint states on the device beyond the\n"
            "                                active lanes (default min(max-concurrency,8))\n"
-           "  --host-state-slots N          pinned host checkpoint states (default 8)\n"
+           "  --host-state-slots N          host checkpoint limit (tree split default 8)\n"
            "  --host-kv-mib N               pinned host KV in MiB (default 8192)\n"
            "  --host-cache-mib N            one pinned host RAM ceiling instead of the two\n"
            "                                above: host states for every checkpoint the\n"
@@ -1290,7 +1289,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--host-state-slots") {
-            legacy_cache_flag                      = "--host-state-slots";
             options.context_cache.host_state_slots = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--host-state-slots"), "host-state-slots"));
             context_capacity_explicit = true;
@@ -1298,7 +1296,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--host-kv-mib") {
-            legacy_cache_flag       = "--host-kv-mib";
             const std::uint64_t mib = parse_u64(require_value("--host-kv-mib"), "host-kv-mib");
             if (mib > std::numeric_limits<std::size_t>::max() / (1ULL << 20)) {
                 throw std::invalid_argument("--host-kv-mib is out of range");
@@ -2250,6 +2247,12 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         hybrid_cache_selected || (!original_cache_selected && legacy_cache_flag == nullptr)
             ? ContextCacheMode::Hybrid
             : ContextCacheMode::Legacy;
+    if (host_state_slots_explicit || host_kv_mib_explicit) {
+        auto& cache = options.context_cache;
+        cache.host_limits = ContextCacheOptions::HostLimits{
+            host_state_slots_explicit ? std::optional{cache.host_state_slots} : std::nullopt,
+            cache.host_kv_capacity_bytes};
+    }
     options.context_cache.hybrid.session_files =
         !options.slot_save_path.empty() && options.context_cache.mode == ContextCacheMode::Hybrid;
     if (!kv_capacity_explicit) {

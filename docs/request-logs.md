@@ -146,6 +146,9 @@ cache `mode` (`legacy` for the checkpoint catalog, `hybrid` for the prefix tree
 or `images` for the whole-image executors), the
 `host_cache_budget_bytes`, and with the hybrid prefix cache a `hybrid` object with the resolved
 snapshot slots, taps per request, tap ladder and minimum gap and whether the Host tier persists.
+With separate host limits, `host_state_slots` reports the image count limit and
+`host_kv_capacity_bytes` reports the requested byte limit. A null count lets the
+whole-image store use all available pages. The tree includes state padding in its total.
 A null `max_long_anchors_per_continuation` lets the cache choose its history budget.
 A null `long_anchor_min_spacing_tokens` leaves message placement automatic.
 

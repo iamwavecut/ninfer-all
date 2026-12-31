@@ -1453,7 +1453,7 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
     out.kv_recall_index_bytes        = kv_recall ? kv_recall->index_bytes() : 0;
     out.host_state_image_bytes       = state_images->host_layout().image_bytes;
     out.host_kv_page_group_bytes     = text_host_kv_page_stride;
-    out.host_cache_budget_bytes      = context_cache.host_cache_budget_bytes.value_or(0);
+    out.host_cache_budget_bytes      = context_cache.host_budget().value_or(0);
     if (host_state_images) {
         out.host_state_capacity_slots = host_state_images->capacity();
         out.host_state_occupied_slots = host_state_images->occupied();

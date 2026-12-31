@@ -18,6 +18,13 @@ struct CacheCostModel {
     double attention_pair_seconds = 0.0;
     double h2d_bytes_per_second   = 50.0e9;
     double transfer_batch_seconds = 20.0e-6;
+    double d2h_bytes_per_second   = 50.0e9;
+    double write_batch_seconds    = 20.0e-6;
+
+    [[nodiscard]] double write_seconds(std::uint64_t bytes) const noexcept {
+        if (bytes == 0) { return 0.0; }
+        return write_batch_seconds + static_cast<double>(bytes) / d2h_bytes_per_second;
+    }
 
     // Prefill of `tokens` tokens appended after `base` reused tokens.
     [[nodiscard]] double prefill_seconds(std::uint32_t base, std::uint32_t tokens) const noexcept {

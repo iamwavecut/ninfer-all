@@ -33,16 +33,16 @@ Coexistence rules:
 
 - The mode is fixed at Engine construction. `ninfer-serve` selects Hybrid unless
   `--use-original-prefix-caching` is given or an option only the catalog serves selects the
-  catalog: its capacities (`--device-state-slots`, `--host-state-slots`, `--host-kv-mib`,
+  catalog (`--device-state-slots`,
   `--max-private-continuations`, `--max-shared-prefixes`).
   Explicit saves serialize the retained path and its surviving taps.
-  Import pins the existing path. With a Host tier it backs Device-only ancestors and
-  attaches missing Host slabs. Without that tier it reserves Device slots and transfers
+  Import pins the existing path. With room for both blocks and states it backs Device-only ancestors and
+  attaches missing Host slabs. With either capacity zero it reserves Device slots and transfers
   missing blocks and state images to the GPU, one at a time.
   It restores hit counts and branch and periodic markers for new checkpoints. An explicit `--use-alt-prefix-caching`
   rejects catalog options. The catalog rejects Hybrid-only options. `--host-cache-mib` applies to both modes (in Hybrid mode
   it sizes the Host slab pool). Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2,
-  Mistral 5 Nano, Muse Glimmer and Qwen3.8-Flash-Next run context caches of their own, and their Engine reports the Legacy mode.
+  Mistral 5 Nano, Muse Glimmer and Qwen3.8-Flash-Next run context caches of their own, and their Engine reports Images mode.
 - A direct graft reserves a state image and a prefix slot outside the snapshot budget.
   Its payload digest contributes to the adapter key. On a miss, the request forks the pinned
   prefix and runs only the suffix. A deeper snapshot of that graft can resume the same request.
@@ -66,16 +66,15 @@ Coexistence rules:
 | State checkpoint capture | prefill chunk split at the frontier + copy | a copy of the committed state at a chunk boundary; only exact taps (client breakpoints, generation opener, structural boundaries) split a chunk (§7.1) |
 | Admission | bounded heuristic search over complete targets; up to 250 ms planning allowance per admission boundary | O(prompt blocks) lookup + arithmetic capacity check, no search |
 | Pressure | monotone degradation graph, joint post-state projection, ordered stage peaks, one global transaction | independent eviction per tier: device LRU and host GDSF (GreedyDual-Size-Frequency) |
-| Host tier | variable-extent arena with allocator geometry and a separate StateImage slot count | one pinned slab pool; KV blocks and snapshots share it with no fixed split between them |
-| Device ↔ host | demote on pressure (copy before release) | asynchronous write-through when a lane releases its blocks; device eviction never copies |
+| Host tier | variable-extent arena with allocator geometry and a separate StateImage slot count | one pinned slab pool shared by default, with separate limits on request |
+| Device ↔ host | demote on pressure (copy before release) | asynchronous write-through by default. With separate host limits a device eviction can wait for a state transfer |
 | Code | ≈25 k lines in `runtime/engine/context_cache`, `program/{planning,transactions,storage}`, host arena, resource contracts | ≈6.1 k lines in `runtime/prefix_cache`, `program/prefix` and the Engine's `HybridResourceManager`, plus ≈1.8 k lines of integration |
 
 What the design changes for users:
 
 - **More reuse.** Every committed full block of every request becomes reusable, including
   cancelled and partially prefilled requests. Snapshots are deduplicated by content, so one
-  snapshot serves every session that shares its prefix. Tap density is limited only by host memory,
-  not by per-continuation anchor counts or catalog slots.
+  snapshot serves every session that shares its prefix. The tap budget and any explicit history limit bound optional captures.
 - **Lower TTFT.** No planning search. Host restores never hold an admission: they overlap the
   restored request's first prefill pass layer by layer while other lanes keep decoding (§6.5).
   Only exact taps split a prefill chunk, and the template's rewrite frontiers no longer do.
@@ -143,7 +142,12 @@ NInfer-specific additions in the design:
 
 1. The **in-pass tap**: the prefill pass runs each GDN layer's convolution and recurrence up to an
    exact tap into the snapshot slot and continues from it, so the tap costs no extra pass (§7.2).
-2. One pinned **slab pool** for both KV and state.
+2. One pinned **slab pool** for both KV and state. With separate limits, reserve
+   `host_state_slots * image_slabs` slabs for states. Each whole or partial KV block costs
+   one of the remaining slabs. Charge a write when it starts and release the charge on abort.
+   Before import, check both limits. At restart, select complete paths that fit both limits.
+   Shared pages count once. With zero KV slabs a state can still use its device tail.
+   The slot writer reads that tail from the device.
 3. **Dead-KV** accounting: KV that no snapshot can reach has zero reuse value.
 
 ---

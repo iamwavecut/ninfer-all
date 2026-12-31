@@ -206,9 +206,13 @@ struct LoadOptions {
 // the families with a core of their own take what is left.
 [[nodiscard]] inline ExpertPinning expert_pinning(const EngineOptions& options) {
     const ContextCacheOptions& cache = options.context_cache;
-    const std::uint64_t context      = cache.enabled && !cache.host_cache_auto
-                                           ? cache.host_cache_budget_bytes.value_or(0)
-                                           : 0;
+    // State padding is known only after planning. Reserve at least the requested KV
+    // bytes before allocating the host experts.
+    const std::uint64_t split = cache.host_limits &&
+        !(cache.mode == ContextCacheMode::Images && cache.host_limits->images == 0U)
+        ? cache.host_limits->kv_bytes : 0;
+    const std::uint64_t context = cache.enabled && !cache.host_cache_auto
+        ? cache.host_budget().value_or(split) : 0;
     const std::uint64_t kv = options.kv_host_tier.automatic ? 0 : options.kv_host_tier.bytes;
     return {.profile          = options.hybrid_experts.routing_profile,
             .cache_bytes      = options.expert_cache_bytes,

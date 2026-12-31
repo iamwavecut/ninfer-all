@@ -33,6 +33,7 @@ struct HybridHostLayout {
 // least one complete snapshot (image and tail) and one block, or it is rejected: a smaller tier
 // could never back a snapshot.
 [[nodiscard]] std::uint32_t hybrid_host_slabs(const HybridHostLayout& layout,
-                                              std::uint64_t budget_bytes);
+                                              std::uint64_t budget_bytes,
+                                              std::optional<std::uint32_t> images = {});
 
 } // namespace ninfer::models::qwen3_5::detail

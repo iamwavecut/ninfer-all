@@ -133,6 +133,9 @@ public:
     [[nodiscard]] const HybridCacheCounters& counters() const noexcept { return counters_; }
 
     [[nodiscard]] bool host_tier() const noexcept { return !host_chunks_.empty(); }
+    [[nodiscard]] bool host_import() const noexcept {
+        return host_tier() && config_.host_blocks && config_.host_image_limit != 0U;
+    }
 
     [[nodiscard]] const HybridHostLayout& host_layout() const noexcept { return host_layout_; }
     [[nodiscard]] std::byte* slab(std::uint32_t id) const noexcept;
@@ -165,6 +168,8 @@ public:
     [[nodiscard]] StateImageHandle image(runtime::prefix_cache::SnapshotRef snapshot) const;
 
     // ---- Host write-through (§9.3) --------------------------------------------------------------
+    [[nodiscard]] std::optional<std::uint32_t>
+    acquire_slot(RankStreams producers, cudaStream_t transfer, double claim);
     // Copies a Device-resident snapshot (image and tail) to Host slabs, evicting nothing worth
     // more than it and never `keep` (the lane's newest superseded tap, §9.3). Returns false when
     // there is no Host tier, no slabs could be freed or the driver refused the copy

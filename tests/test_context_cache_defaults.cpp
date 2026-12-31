@@ -388,6 +388,30 @@ int main() {
         failures += check(rejected, "hybrid normalization accepted an invalid capacity");
     }
 
+    {
+        EngineOptions options;
+        auto& cache = options.context_cache;
+        cache.mode = ninfer::ContextCacheMode::Hybrid;
+        cache.host_state_slots = 0;
+        cache.host_kv_capacity_bytes = 16U << 20;
+        const auto out = normalize_engine_options(options).context_cache;
+        failures += check(out.host_limits && out.host_limits->images == 0 &&
+                              out.host_limits->kv_bytes == (16U << 20) &&
+                              out.hybrid.max_new_taps == 2 && !out.host_cache_budget_bytes,
+                          "separate Host limits must not allocate a default pool");
+        cache.host_limits = ninfer::ContextCacheOptions::HostLimits{3, 0};
+        cache.mode = ninfer::ContextCacheMode::Legacy;
+        const auto catalog = normalize_engine_options(options).context_cache;
+        failures += check(catalog.host_state_slots == 3 && !catalog.host_kv_capacity_bytes,
+                          "the catalog ignored explicit component limits");
+        cache.mode = ninfer::ContextCacheMode::Hybrid;
+        cache.host_cache_budget_bytes = 0;
+        bool rejected = false;
+        try { (void)normalize_engine_options(options); }
+        catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "explicit split and combined Host budgets must conflict");
+    }
+
     // The hybrid Host budget buys whole slabs; it must hold one snapshot (image slabs + tail slab)
     // plus one block. A 2 MiB slab and a 7-slab image need 9 slabs = 18 MiB; 0 disables the tier.
     {
@@ -395,6 +419,18 @@ int main() {
         layout.slab_bytes  = 2ULL << 20;
         layout.image_slabs = 7;
         using ninfer::models::qwen3_5::detail::hybrid_host_slabs;
+        failures += check(hybrid_host_slabs(layout, 0, 3) == 21 &&
+                              hybrid_host_slabs(layout, (5U << 20), 0) == 2 &&
+                              hybrid_host_slabs(layout, (5U << 20), 3) == 23,
+                          "separate Host counts include whole KV slabs and padded states");
+        bool empty = false;
+        try { (void)hybrid_host_slabs({}, 0, 1); }
+        catch (const std::logic_error&) { empty = true; }
+        failures += check(empty, "a separate state limit requires a physical slab layout");
+        bool too_many = false;
+        try { (void)hybrid_host_slabs(layout, 0, UINT32_MAX); }
+        catch (const std::overflow_error&) { too_many = true; }
+        failures += check(too_many, "unrepresentable state count must fail before allocation");
         failures += check(hybrid_host_slabs(layout, 0) == 0, "a zero Host budget must disable");
         failures += check(hybrid_host_slabs(layout, 18ULL << 20) == 9U,
                           "the minimum Host budget did not buy exactly one snapshot and a block");

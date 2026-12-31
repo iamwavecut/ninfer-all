@@ -183,9 +183,11 @@ void ProgramImpl::spill_branch(pc::SnapshotRef ref) noexcept {
         }
         if (snapshot.tail_len) {
             id = extend_key(id, snapshot.tail, 0);
-            if (!bundle(snapshot.host, snapshot.host_slabs.empty() ? pc::kNoId
-                                                                   : snapshot.host_slabs.back(),
-                        snapshot.tail_device)) { return; }
+            const bool backed = snapshot.host_slabs.size() > layout.image_slabs;
+            if (!bundle(backed ? snapshot.host : pc::CopyState::Absent,
+                        backed ? snapshot.host_slabs.back() : pc::kNoId, snapshot.tail_device)) {
+                return;
+            }
         }
         if (disk_kv->contains(id, DiskKVKind::StateImage)) { return; }
         auto image = disk_state_staging_pool->writable_view(*disk_state_staging);
@@ -247,8 +249,10 @@ bool ProgramImpl::load_disk_branch(const PreparedPromptData& prompt,
             };
             if ((tail && !present(id)) ||
                 !std::all_of(keys.begin() + 1, keys.begin() + 1 + blocks, present)) { continue; }
-            if (hybrid_->host_tier() && blocks + layout.image_slabs + (tail != 0) >
-                hybrid_host_slabs(layout, context_cache.host_cache_budget_bytes.value_or(0))) {
+            const auto& pool = hybrid_->index().config();
+            if (hybrid_->host_import() &&
+                (blocks + (tail != 0) > pool.kv_limit() ||
+                 blocks + layout.image_slabs + (tail != 0) > pool.host_slabs)) {
                 continue;
             }
             pc::BranchRecord record;

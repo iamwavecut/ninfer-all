@@ -250,6 +250,8 @@ public:
         std::size_t planes     = 0;
         // What a page takes on the device wherever its planes lie: its --kv-recall records.
         std::size_t device_page_bytes = 0;
+        // Already spoken for, including any alignment of separately limited images.
+        std::size_t cache_bytes = 0;
     };
     [[nodiscard]] HostTierShape host_tier_shape() const;
 
