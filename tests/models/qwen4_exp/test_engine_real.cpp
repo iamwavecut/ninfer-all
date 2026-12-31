@@ -1628,6 +1628,55 @@ bool same_logprobs(const ninfer::GenerationResult& a, const ninfer::GenerationRe
     return true;
 }
 
+// Two sequences that share one context store over several devices (--kv-page-budget), divided by KV
+// heads or by layers, give the tokens and log probabilities of a context each: two prompts at once,
+// of which the store holds both, and two that wait for each other's pages.
+void shared_context_devices_test(const char* artifact) {
+    auto base = options(artifact);
+    if (base.devices.size() < 2) { return; }
+    base.max_context     = 4096;
+    base.max_concurrency = 2;
+    base.kv_capacity     = ninfer::KvCapacityPolicy::explicit_capacity(2 * 4096);
+    base.kv_cache        = ninfer::KvCacheStorage::Int8Group64;
+    auto r               = request(24);
+    r.execution.logprobs = true;
+    for (const bool divided : {true, false}) {
+        base.tensor_parallel = divided;
+        std::vector<ninfer::GenerationResult> own;
+        // One context of INT8 rows takes 45 to 55 MiB.
+        for (const std::uint32_t budget : {0U, 64U}) {
+            auto o               = base;
+            o.kv_page_budget_mib = budget;
+            std::vector<ninfer::GenerationResult> results;
+            try {
+                ninfer::Engine engine(o);
+                check(budget == 0 || engine.memory_summary().kv_capacity < 2 * 4096,
+                      "the budget holds fewer positions than two contexts");
+                for (const std::size_t length : {std::size_t(1500), std::size_t(3000)}) {
+                    auto first  = engine.submit(engine.prepare_tokens(tokens(length, 31)), r);
+                    auto second = engine.submit(engine.prepare_tokens(tokens(length + 200, 32)), r);
+                    results.push_back(first.wait());
+                    results.push_back(second.wait());
+                }
+            } catch (const std::invalid_argument& error) {
+                check(divided && budget == 0,
+                      std::string("a shared context over several devices: ") + error.what());
+                break;
+            }
+            if (budget == 0) {
+                own = std::move(results);
+                continue;
+            }
+            for (std::size_t i = 0; i < own.size(); ++i) {
+                check(same_logprobs(results[i], own[i]),
+                      std::string(divided ? "tensor-parallel" : "staged") +
+                          " sequences that share a context answer as with their own, prompt " +
+                          std::to_string(i));
+            }
+        }
+    }
+}
+
 // Pipeline stages run prompt chunks overlapped: the first stage takes the next chunk while the
 // later stages still run the ones before it, with or without the MTP block's catch-up, whose token
 // embeddings cross from the first device to the last. Over two stages and over every listed device
@@ -2256,6 +2305,7 @@ int run_test() {
     if (const char* parallel_only = std::getenv("NINFER_FLASH_NEXT_TENSOR_PARALLEL_ONLY");
         parallel_only && std::string_view(parallel_only) == "1") {
         tensor_parallel_test(artifact);
+        shared_context_devices_test(artifact);
         return failures ? 1 : 0;
     }
     if (const char* admission_only = std::getenv("NINFER_FLASH_NEXT_ADMISSION_ONLY");
@@ -2407,6 +2457,7 @@ int run_test() {
     warm_prefix_test(artifact);
     shared_prefix_test(artifact);
     tensor_parallel_test(artifact);
+    shared_context_devices_test(artifact);
     admission_failure_test(artifact);
     std::cout << "ENGINE_QUALIFICATION target_differences=" << target_differences
               << " batch_differences=" << batch_differences << " failures=" << failures << '\n';

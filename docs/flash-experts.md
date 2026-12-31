@@ -359,7 +359,7 @@ the same pages, and all the mappings share one WDDM budget, the smallest a GPU r
 subtracts what every GPU has mapped already, divides the rest by the number of physical GPUs in the
 group, then reserves 4 GiB and the sizes `--host-cache-mib N` and `--kv-host-mib N` ask for.
 Where a KV cache that streams from RAM (`--kv-resident`) needs more than 3.5 GiB, the reserve is
-its size and 512 MiB instead of 4 GiB. Requests that may share one context on one GPU count as one.
+its size and 512 MiB instead of 4 GiB. Requests that may share one context count as one.
 Repeated ranks on one card count once. This allowance can move more experts to ordinary RAM or
 files, which can increase transfer time. The engine checks the allowance again after uploading
 device weights. Required blocks such as streamed Vision weights take priority.
