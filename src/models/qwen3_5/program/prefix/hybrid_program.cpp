@@ -134,9 +134,7 @@ void ProgramImpl::create_hybrid_prefix_cache() {
     }
     // Start with the normal state allowance and their partial tails. Full
     // KV pages only earn space when a device allocation needs them displaced.
-    config.file_backing = !options.persistent_file.empty() || disk_kv_write || disk_kv_restore ||
-                          options.session_files;
-    if (!limits && !config.file_backing) {
+    if (!limits && options.persistent_file.empty() && !options.session_files) {
         config.backup_slabs = static_cast<std::uint32_t>(std::min<std::uint64_t>(
             slabs, std::uint64_t{kDefaultHostStateSlots} * (std::uint64_t{host.image_slabs} + 1U)));
     }
@@ -1754,7 +1752,8 @@ pc::SnapshotRef ProgramImpl::hybrid_publish_pending(SequenceState& sequence, boo
             index.inherit_heat(published.snapshot, lane.lineage_heat);
             if (!context_cache.rolling_retention) { lane.lineage_heat = {}; }
         }
-        if (tap.image.valid() && (index.eager_backup() || index.config().file_backing)) {
+        if (tap.image.valid() && (index.eager_backup() || !hybrid_file_.empty() ||
+                                  context_cache.hybrid.session_files)) {
             (void)hybrid_->start_snapshot_host_write(published.snapshot, lane.superseded_tap,
                                                      compute_streams, device.transfer_stream);
         }
@@ -2165,8 +2164,9 @@ void ProgramImpl::hybrid_release_lane(std::uint32_t lane, AbortResult* aborted) 
             state.active = false;
             hybrid_trim_owners();
             try {
-                if (index.config().file_backing) {
-                    // Files also need the paths that remain resident on the device.
+                if (!hybrid_file_.empty()) {
+                    // Only the shutdown file exports the whole host tier. Slot saves
+                    // and disk eviction can read resident pages directly.
                     hybrid_->start_block_host_writes(state.path, state.superseded_tap,
                                                      index.retained_priority(state.published),
                                                      compute_streams, device.transfer_stream);
@@ -2306,7 +2306,8 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                         // Superseded first, so the Host write below can take its slabs.
                         hybrid_supersede_resume(lane_state, lane_state.deepest_snapshot,
                                                 pc::Supersession::Endpoint);
-                        if (index.eager_backup() || index.config().file_backing) {
+                        if (index.eager_backup() || !hybrid_file_.empty() ||
+                            context_cache.hybrid.session_files) {
                             (void)hybrid_->start_snapshot_host_write(
                                 published.snapshot, lane_state.superseded_tap, compute_streams,
                                 device.transfer_stream);

@@ -88,7 +88,6 @@ struct PrefixIndexConfig {
     // Initial target for ordinary device backups. Imports and explicit tier
     // limits always use the physical budget. Zero disables demand sizing.
     std::uint32_t backup_slabs = 0;
-    bool file_backing = false;
     // Slabs per snapshot image; a snapshot with a tail needs one more slab for the tail bundle.
     std::uint32_t image_slabs           = 0;
     std::uint32_t device_snapshot_slots = 0;

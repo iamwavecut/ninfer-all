@@ -549,7 +549,8 @@ anchors on are committed tree nodes:
 Publication creates a `Snapshot{Tap}` with `device_slot` set to the staging slot.
 In an ordinary shared host pool the cache backs up images and their partial tails up to the
 default host state count. After that it can save an image when it needs the device slot.
-File-backed caches also save the paths that remain resident on the device.
+The shutdown file needs a host copy of resident paths. A slot save or a disk eviction
+can read resident pages directly.
 The index increments `live_snapshots_below++` along the path.
 Once write-through completes, the slot becomes an **evictable device snapshot** (§9.2). A finishing
 lane publishes its remaining pending taps from its own last page, or drops them.
