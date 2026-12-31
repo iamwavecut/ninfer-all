@@ -325,6 +325,9 @@ int main() {
         failures += check(normalize_engine_options(options).context_cache.progress_anchor_tokens == 16384U,
                           "the catalog lost its default progress interval");
         options.context_cache.mode = ninfer::ContextCacheMode::Hybrid;
+        options.context_cache.release_diverged_checkpoints = true;
+        failures += check(normalize_engine_options(options).context_cache.release_diverged_checkpoints,
+                          "the tree lost the release policy");
         options.context_cache.thorough_admission_search = true;
         const auto thorough = normalize_engine_options(options).context_cache;
         failures += check(thorough.mode == ninfer::ContextCacheMode::Hybrid && thorough.thorough_admission_search,

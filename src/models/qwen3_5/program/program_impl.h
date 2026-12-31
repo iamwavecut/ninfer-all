@@ -388,6 +388,7 @@ struct HybridPendingTap {
 struct HybridLaneState {
     std::string session_key;
     runtime::prefix_cache::SnapshotRef matched_tap;
+    std::uint32_t session_prompt_tokens = 0;
     std::uint64_t publication_order = 0;
     bool save_retry = false;
     std::uint32_t graft_blocks = 0;

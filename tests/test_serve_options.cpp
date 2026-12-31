@@ -1345,7 +1345,9 @@ int main() {
                                   "default"})
                                .context_cache.rolling_retention,
                       "the rolling retention policy did not reach serving options");
-    failures += check(!defaults.context_cache.release_diverged_checkpoints &&
+    failures += check(parse({"ninfer-serve", "model.ninfer", "--release-diverged-checkpoints"})
+                              .context_cache.mode == ninfer::ContextCacheMode::Hybrid &&
+                          !defaults.context_cache.release_diverged_checkpoints &&
                           parse({"ninfer-serve", "model.ninfer", "--release-diverged-checkpoints"})
                               .context_cache.release_diverged_checkpoints,
                       "--release-diverged-checkpoints did not reach serving options");
@@ -1520,7 +1522,6 @@ int main() {
                                                {"--max-long-anchors-per-continuation", "2"},
                                                {"--long-anchor-spacing", "0"},
                                                {"--no-endpoint-anchors"},
-                                               {"--release-diverged-checkpoints"},
                                                {"--value-aware-demote"}}) {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer",
                                            "--use-alt-prefix-caching"};

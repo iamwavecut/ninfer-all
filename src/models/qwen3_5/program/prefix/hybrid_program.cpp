@@ -50,15 +50,6 @@ constexpr std::uint32_t kPrefetchBatchBlocks = 256;
 // filled the memory rarely goes sooner, and each refusal waits for the restore stream.
 constexpr std::chrono::seconds kRefusedRestorePause{30};
 
-std::uint64_t all_vision_key(std::span<const VisionTokenRange> ranges,
-                             std::uint64_t seed) noexcept {
-    std::uint64_t cumulative = seed;
-    for (const VisionTokenRange& range : ranges) {
-        cumulative = accumulate_vision(cumulative, range.key);
-    }
-    return cumulative;
-}
-
 // What a prompt is matched by. A branched read may resume at its whole prompt, since its branches
 // follow the frontier: its lookup reads one branch token past the prompt.
 class PromptLookup {
@@ -139,6 +130,7 @@ void ProgramImpl::create_hybrid_prefix_cache(const StartupObserver& observer) {
     config.host_blocks           = slabs != 0;
     config.cost                  = hybrid_cost_;
     config.recency_eviction      = context_cache.recency_eviction;
+    config.release_diverged_checkpoints = context_cache.release_diverged_checkpoints;
     config.cost.chunk_tokens     = prefill_chunk;
     const pc::TapPlannerConfig taps{
         .max_new_taps   = *options.max_new_taps,
@@ -1292,7 +1284,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
         }
         const std::uint64_t path_hash =
             transaction.path.empty() ? pc::kRootLookupHash : transaction.hashes[full - 1U];
-        const std::uint64_t trailing = all_vision_key(ranges, prompt_extra_seed(prompt));
+        const std::uint64_t trailing = prompt.trailing_extra;
 
         RequestControl::Prefill prefill{
             .prompt             = std::move(prompt),
@@ -1374,6 +1366,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
         hybrid_sessions_[lane]      = {};
         lane_state                  = HybridLaneState{};
         lane_state.session_key = std::move(session_key);
+        lane_state.session_prompt_tokens = n;
         lane_state.publication_order = quote.publication_order;
         lane_state.save_retry = save_retry;
         lane_state.taps.swap(taps);
@@ -2084,7 +2077,8 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
             auto& index = hybrid_->index();
             const auto target = index.valid(retained) ? retained : lane_state.matched_tap;
             index.publish_session(lane_state.session_key, lane_state.publication_order,
-                                  target, lane_state.published);
+                                  target, lane_state.published, lane_state.path,
+                                  sequence.ledger, lane_state.session_prompt_tokens);
         } catch (const std::bad_alloc&) {
             // Session metadata is optional. The content remains reusable.
         }

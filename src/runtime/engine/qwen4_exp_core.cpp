@@ -3104,8 +3104,11 @@ struct Qwen4ExpCore::Impl {
         held.request = nullptr;
         if (reuse_prefixes && reason != FinishReason::Cancelled && !r.session_key.empty()) {
             // With fixed chunks only the last complete chunk can be restored.
-            const bool retained = stable_chunk ? !held.anchor.empty() : !held.fed.empty();
-            store.publish_session(r.session_key, r.id, held.session, retained);
+            const auto& kept = stable_chunk ? held.anchor : held.fed;
+            const auto& prepared = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
+            store.publish_session(r.session_key, r.id, held.session, !kept.empty(), kept,
+                                  prepared.block_hashes, static_cast<std::uint32_t>(r.prompt_tokens.size()),
+                                  prepared.trailing_extra);
         }
         // The session the sequence keeps, which /slots lists under this slot.
         if (!held.fed.empty()) {

@@ -32,7 +32,6 @@ struct VisionTokenRange {
 // The block hashes of every full block of the prompt's tokens, and one extra key per block: the
 // adapter key's seed accumulated over the Vision items up to the block's end (empty for a
 // text-only prompt without adapter scales).
-void prompt_block_keys(const PreparedPromptData& prompt, std::vector<std::uint64_t>& hashes,
-                       std::vector<std::uint64_t>& extras);
+void prompt_block_keys(PreparedPromptData& prompt);
 
 } // namespace ninfer::models::qwen3_5::detail

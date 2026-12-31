@@ -78,6 +78,13 @@ while retention policy lives in the Program's index.
   with a minimum of eight and a maximum of 256. A new completion moves only its own vote.
   Multiple owners on one snapshot count once. Metadata holds no state or KV pages.
   It stays in memory and does not enter slot files or the disk cache.
+- With `--release-diverged-checkpoints`, a newer completion compares the prompt at
+  the previous session checkpoint. A different prefix gives that private checkpoint
+  the lowest retention priority under pressure. An exact hit cancels the demotion.
+  The comparison uses the prepared block index and the last partial block. Generated
+  blocks carry the adapter key and all previous media. A hash collision can keep an
+  old priority. Admission still checks content. A shorter prompt, an expired binding
+  or a checkpoint held by another live owner cannot trigger this change.
 - The other generation cores use the same session table. They prefer an idle slot without
   a live owner when reuse lengths match. In the image store a live owner breaks ties after
   branch counts and actual hits. The window uses the lane count for slots and the number

@@ -94,6 +94,7 @@ struct PrefixIndexConfig {
     CacheCostModel cost;
     // Replace demand ranking with the last hit or publication in each tier.
     bool recency_eviction = false;
+    bool release_diverged_checkpoints = false;
 };
 
 // Physical resources the index references but does not own.
@@ -265,7 +266,9 @@ public:
                         std::string_view advancing = {}, std::uint64_t order = 0);
     void admitted() noexcept { sessions_.admitted(); }
     void publish_session(std::string_view key, std::uint64_t order, SnapshotRef endpoint,
-                         std::span<const SnapshotRef> taps);
+                         std::span<const SnapshotRef> taps,
+                         std::span<const NodeRef> path = {}, std::span<const TokenId> ledger = {},
+                         std::uint32_t prompt_tokens = 0);
     // When two captures are pending, the earlier one can still be unpublished
     // at the time of the second capture. Transfer its credit on publication.
     void inherit_heat(SnapshotRef successor, ReuseHeat carried);
