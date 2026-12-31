@@ -252,11 +252,25 @@ DeviceRates install_startup_profile(int device, std::string_view mode,
             if (measured || !options.resumed.empty()) {
                 if (!manual) {
                     GpuReading loaded{};
-                    const auto after = probe_device_rates(false, std::chrono::milliseconds(3), &loaded);
+                    auto after = probe_device_rates(false, std::chrono::milliseconds(3), &loaded);
                     stable = calibration::compatible_trial(rates, limit, after, loaded);
                     if (!stable) {
-                        measured = 0;
-                        throw std::runtime_error("GPU conditions changed during startup trials");
+                        // Between the trials and this check the card can leave its operating
+                        // point, and 3 ms is far too little to bring it back: on an RTX 3090 at
+                        // the stock 280 W limit that burst measures lower clocks than the ones
+                        // stamped in env, so the abort discarded every measurement of the run
+                        // and marked the card unstable, which also disabled the background
+                        // worker. Re-check under a load long enough to reach the operating point,
+                        // as the calibration monitor does, and abort only if that still agrees
+                        // with nothing.
+                        GpuReading warm{};
+                        after = probe_device_rates(false, std::chrono::milliseconds(300), &warm);
+                        stable = calibration::compatible_trial(rates, limit, after, warm);
+                        if (!stable) {
+                            measured = 0;
+                            throw std::runtime_error("GPU conditions changed during startup trials");
+                        }
+                        if (log) { log(false, "device profile: startup trials verified under load"); }
                     }
                     catalog = calibration::calibration_route_catalog_digest(tier, p.major * 10 + p.minor);
                 }

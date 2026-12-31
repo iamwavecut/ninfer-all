@@ -138,7 +138,13 @@ CalibrationMonitor::CalibrationMonitor(Sample sample, Log log, bool detail)
 
 ProbeWindow CalibrationMonitor::measure(std::string_view stage, bool warm) {
     const auto start = Clock::now();
-    const auto deadline = start + (warm ? 10s : 2s);
+    // The warmup is the only measurement that can abort a calibration before it has measured
+    // one route. A card that hits a power cap needs much more than a short burst to settle: on
+    // an RTX 3090 at the stock 280 W limit, started warm (1800 MHz, 204 W, 60 C) the warmup took
+    // 8.5 s of a 10 s budget, and the run would have died on "insufficient stable readings"
+    // with nothing saved. A cold card settles in under 3 s, so the extra time only costs a
+    // genuinely unstable card, and it still reports the failure after the deadline.
+    const auto deadline = start + (warm ? 30s : 2s);
     const auto load = warm ? 100ms : 10ms;
     const std::string prefix = "GPU " + std::string(stage) + " ";
     std::deque<ProbeWindow> samples;
@@ -148,7 +154,9 @@ ProbeWindow CalibrationMonitor::measure(std::string_view stage, bool warm) {
     bool started_hot = false;
     bool warned = false;
     ProbeWindow last{};
-    for (int i = 0; i < (warm ? 100 : 16) && Clock::now() < deadline; ++i) {
+    // With 100 ms of load each window, the deadline is what bounds the warmup; keep the
+    // iteration cap above it so a slow card is rejected for not settling, not for the cap.
+    for (int i = 0; i < (warm ? 400 : 16) && Clock::now() < deadline; ++i) {
         last = sample_(load);
         ++quality.windows;
         const auto& g = last.gpu;
@@ -231,7 +239,6 @@ bool CalibrationMonitor::check(std::string_view stage, bool retry) {
     }
     if (!problem.empty()) {
         const std::string failure = "GPU check after " + std::string(stage) + " failed. " + problem;
-        if (retry) { throw std::runtime_error(failure + ". No profile saved."); }
         if (log_) { log_(failure + ". Checking again under load."); }
         current = measure(std::string(stage) + " recovery", true);
         problem = difference(current);
@@ -239,8 +246,16 @@ bool CalibrationMonitor::check(std::string_view stage, bool retry) {
             throw std::runtime_error("GPU check after " + std::string(stage) + " failed again. " +
                                      problem + ". No profile saved.");
         }
-        if (log_) { log_("GPU recovered. Repeating " + std::string(stage) + "."); }
-        return false;
+        if (!retry) {
+            if (log_) { log_("GPU recovered. Repeating " + std::string(stage) + "."); }
+            return false;
+        }
+        // A heavy group throttles the card on every pass, so repeating it cannot clear a
+        // transient the group itself causes: the check after the repeat reads the same
+        // throttled rate and aborts a run that a recovered card would have kept. The recovery
+        // reading matches the baseline, so the environment did not change. A card that is
+        // genuinely unstable fails the recovery above and still aborts here.
+        if (log_) { log_("GPU recovered after the repeat. Keeping " + std::string(stage) + "."); }
     }
     const double drift = rate_distance(current.rates, baseline);
     quality.drift_bp = std::max(quality.drift_bp, int(std::lround(10000 * drift)));

@@ -158,6 +158,24 @@ int main() {
     sample.rates = hot;
     sample.gpu.clock_events = 0x40;
     if (!recovery.check("limited", true)) { return 1; }
+    // A heavy group throttles the card on every pass, so the check that follows it reads the
+    // throttled rate even though the card recovered in between. The verdict has to come from the
+    // recovered reading: aborting on the transient the group itself causes loses the whole run.
+    // Only the short check (10 ms of load) sees the throttle; the warm one (100 ms) does not.
+    CalibrationMonitor throttled([&](std::chrono::milliseconds load) {
+        return ProbeWindow{load >= 100ms ? hot : cold, {}};
+    });
+    throttled.begin();
+    ops::DeviceRouteProfile heavy;
+    calibration::CalibrationOptions heavy_settings;
+    heavy_settings.monitor = &throttled;
+    int heavy_runs = 0;
+    calibration::measure_group(heavy, heavy_settings, "moe", [&](auto& pending, const auto&) {
+        pending.routes["moe"] = {{1, "kept"}};
+        ++heavy_runs;
+    });
+    if (heavy_runs != 2 || heavy.routes.size() != 1 ||
+        heavy.routes.at("moe")[0].schedule != "kept") { return 1; }
     CalibrationMonitor unstable([&](auto) { return ProbeWindow{++passes % 2 ? cold : hot, {}}; });
     if (!fails([&] { unstable.begin(); }, "INT8")) { return 1; }
     // A restart can restore only validated groups from the same environment.
