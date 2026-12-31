@@ -34,8 +34,8 @@ host less than 1 GiB of available memory, and works within what it holds until t
 
 The growing part is host memory that the NVIDIA driver allocates, because the driver can add it
 without holding up the GPU's work. The kernel does not count it in a container's memory use.
-Drivers 550, 580 and 610 have it, driver 535 does not. Without it the caches pin the whole budget at
-startup. On Windows and WSL2 the Qwen3.5 family does so too
+Drivers 550, 580, 595, 610 and 620 have it, driver 535 does not. Without it the caches pin the whole
+budget at startup. On Windows and WSL2 the Qwen3.5 family does so too
 ([Windows](https://iamwavecut.github.io/ninfer-all/docs/build-windows.html#build)).
 
 On an RTX 4090 with an EPYC 7742 and the default 8 GiB budget, Qwen3.8-27B was ready in 4.8 s
