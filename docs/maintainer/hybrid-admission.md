@@ -512,6 +512,12 @@ item per pass. If a second item would enter the chunk, the chunk ends before
 that item, at a whole piece boundary where possible. Checkpoints inside an
 excluded media span remain ineligible.
 
+When the generation opener and the end of a media prompt share a private
+page, the cache can also save the final state and hidden vector. This uses
+one more checkpoint within the tap limit. A retry can sample directly from
+that state. It avoids running the opener again in a separate pass. The
+earlier checkpoint still serves a turn with a different opener.
+
 - Before the chunk, each tap reserves a staging snapshot slot (as a chunk-boundary tap does, §7.4);
   a tap without a free slot, inside an exclusion or at most at the lane's last capture ends the
   chunk at it instead.

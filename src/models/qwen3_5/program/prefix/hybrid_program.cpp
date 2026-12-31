@@ -1353,11 +1353,18 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
         if (publish && request.publish_continuation && !disposable && !quote.prompt_logprobs) {
             session_key = prompt.context_cache.live_session();
         }
-        // Save a retry only when its new columns stay in the private tail.
+        // For media, keep the prompt's final state when the generation opener
+        // is on the same private page. Otherwise a retry replays the opener in
+        // a separate pass and can change the state used by the following turn.
         const bool save_retry =
-            publish && cached && pc::private_retry_tail(reuse, n) && !disposable &&
-            !quote.branches && !quote.prompt_logprobs && quote.drafting &&
-            taps.size() < hybrid_->taps().max_new_taps;
+            publish && reuse < n && !disposable && !quote.branches && !quote.prompt_logprobs &&
+            quote.drafting && taps.size() < hybrid_->taps().max_new_taps &&
+            ((cached && pc::private_retry_tail(reuse, n)) ||
+             (prompt.has_media() &&
+              std::ranges::any_of(prompt.tap_hints.hints, [n](const pc::TapHint& hint) {
+                  return hint.kind == pc::TapHintKind::GenerationOpener &&
+                         pc::private_retry_tail(hint.position, n);
+              })));
         if (reuse == n && transaction.restore_ticket) {
             // Sampling skips the layer loop that normally waits on these copies.
             hybrid_->order_after_restore(transaction.restore_ticket, compute_streams);

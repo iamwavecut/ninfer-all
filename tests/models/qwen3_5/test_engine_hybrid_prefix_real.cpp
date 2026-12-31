@@ -1333,7 +1333,8 @@ int exercise_vision(const char* artifact, ninfer::SpeculativeBackend backend) {
               << first.timings.prefill_seconds * 1000 << ' ' << same.timings.prefill_seconds * 1000
               << ' ' << other.timings.prefill_seconds * 1000 << '\n';
     int failures = 0;
-    if (same.reused_prompt_tokens + 64U < first.prompt.prompt_tokens) {
+    if (same.reused_prompt_tokens + 64U < first.prompt.prompt_tokens ||
+        same.generated_token_ids != first.generated_token_ids) {
         std::cerr << "vision: the same image and text reused " << same.reused_prompt_tokens
                   << " of " << first.prompt.prompt_tokens << " tokens\n";
         ++failures;
