@@ -624,6 +624,33 @@ void check_retention(const std::filesystem::path& root) {
     }
 }
 
+void check_feeder() {
+    // Blocks arrive in the order asked, zeroed and pinned; a refusal forgets those asked after it.
+    ninfer::HostPageFeeder feeder([] {
+        if (cudaSetDevice(0) != cudaSuccess) { throw std::runtime_error("cudaSetDevice"); }
+    });
+    for (const std::size_t pages : {1, 3, 2}) { feeder.ask(pages * kPage); }
+    auto blocks = feeder.take(4 * kPage);
+    check(blocks.size() >= 2 && blocks[0]->size() == kPage && blocks[1]->size() == 3 * kPage,
+          "the feeder waits for the bytes the owner needs");
+    for (auto& block : feeder.take(feeder.outstanding())) { blocks.push_back(std::move(block)); }
+    check(blocks.size() == 3 && blocks[2]->size() == 2 * kPage && feeder.outstanding() == 0,
+          "every block arrives once, in order");
+    unsigned flags = 0;
+    check(cudaHostGetFlags(&flags, blocks[2]->data()) == cudaSuccess &&
+              blocks[2]->data()[2 * kPage - 1] == std::byte{0},
+          "a block is pinned and zeroed");
+    feeder.ask(std::size_t{1} << 60);
+    feeder.ask(kPage);
+    check(feeder.take(kPage).empty() && feeder.refused() && !feeder.refused() &&
+              feeder.outstanding() == 0,
+          "a refused block ends the wait and forgets the blocks after it");
+    feeder.ask(kPage);
+    feeder.cancel();
+    (void)feeder.take();
+    check(feeder.outstanding() == 0, "a cancelled block leaves nothing outstanding");
+}
+
 void check_pin_behind() {
     // An image takes the reserve (4 pages); pin_behind()'s thread pins it back within a 10-page
     // budget, and the next image takes those pages.
@@ -2182,6 +2209,7 @@ int main() {
         check_session_pressure();
         check_host_budget();
         check_retention(root);
+        check_feeder();
         check_pin_behind();
         check_pinnable_room();
         check_refused_queue();
