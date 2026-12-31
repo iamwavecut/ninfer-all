@@ -92,6 +92,8 @@ ninfer::EngineOptions engine_options(const char* artifact) {
     if (variable("NINFER_STOP_CONTEXT_CACHE") == "hybrid") {
         options.context_cache.mode                    = ninfer::ContextCacheMode::Hybrid;
         options.context_cache.host_cache_budget_bytes = 1ULL << 30;
+    } else {
+        options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
     }
     if (const auto kv = variable("NINFER_STOP_KV"); kv == "int8") {
         options.kv_cache = ninfer::KvCacheStorage::Int8Group64;

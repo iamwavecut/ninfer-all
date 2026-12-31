@@ -66,9 +66,8 @@ ninfer::EngineOptions engine_options(const char* artifact, const Configuration& 
         options.speculative.backend      = ninfer::SpeculativeBackend::Mtp;
         options.speculative.draft_tokens = 3;
     }
-    if (configuration.hybrid_cache) {
-        options.context_cache.mode = ninfer::ContextCacheMode::Hybrid;
-    }
+    options.context_cache.mode = configuration.hybrid_cache ? ninfer::ContextCacheMode::Hybrid
+                                                            : ninfer::ContextCacheMode::Legacy;
     options.devices = stage_devices(configuration.devices);
     return options;
 }

@@ -33,6 +33,7 @@ constexpr std::uint64_t kMiB        = 1ULL << 20;
 ninfer::ContextCacheOptions budgeted(std::size_t budget_mib, std::uint32_t private_capacity,
                                      std::uint32_t shared_capacity, std::uint32_t configured) {
     ninfer::ContextCacheOptions cache;
+    cache.mode = ninfer::ContextCacheMode::Legacy;
     cache.host_cache_budget_bytes           = static_cast<std::size_t>(budget_mib * kMiB);
     cache.max_private_continuations         = private_capacity;
     cache.max_shared_prefixes               = shared_capacity;
@@ -76,6 +77,7 @@ int main() {
     // cache hits to its own prior turns as soon as the catalog fills.
     for (const std::uint32_t concurrency : {1U, 2U, 8U}) {
         EngineOptions options;
+        options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
         options.max_concurrency = concurrency;
         const EngineOptions normalized = normalize_engine_options(options);
         const std::uint32_t default_shared_prefixes = *normalized.context_cache.max_shared_prefixes;
@@ -90,6 +92,7 @@ int main() {
     // An explicit override is still respected verbatim, including a deliberately small value.
     {
         EngineOptions options;
+        options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
         options.max_concurrency               = 1;
         options.context_cache.max_shared_prefixes = 1;
         const EngineOptions normalized = normalize_engine_options(options);
@@ -131,6 +134,7 @@ int main() {
     // The catalog uses long-anchor capacity. The tree keeps an existing endpoint in place.
     {
         EngineOptions options;
+        options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
         options.max_concurrency = 1;
         failures += check(normalize_engine_options(options).context_cache.endpoint_anchors,
                           "the default catalog did not keep endpoint anchors");
@@ -150,6 +154,7 @@ int main() {
     // A zero budget turns off both Host pools without taking Device anchors away.
     for (const auto count : {0U, 2U, ninfer::ContextCacheOptions::kDefaultLongAnchors}) {
         EngineOptions options;
+        options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
         options.context_cache.host_cache_budget_bytes = 0;
         if (count != ninfer::ContextCacheOptions::kDefaultLongAnchors) {
             options.context_cache.max_long_anchors_per_continuation = count;
@@ -166,6 +171,7 @@ int main() {
     // state images per owner and leave at least half the budget for KV.
     for (std::uint32_t n = 0; n <= 4; ++n) {
         EngineOptions options;
+        options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
         options.max_concurrency = 1;
         const auto mib = 2 * (11 + n * 2) + 1;
         options.context_cache.host_cache_budget_bytes = mib * kMiB;
@@ -252,6 +258,7 @@ int main() {
     // and Host KV gets 52000 * 2^20 - that = 27,296,221,184 B.
     {
         ninfer::ContextCacheOptions cache;
+        cache.mode = ninfer::ContextCacheMode::Legacy;
         cache.host_cache_budget_bytes           = static_cast<std::size_t>(52000ULL * kMiB);
         cache.max_private_continuations         = 4;
         cache.max_shared_prefixes               = 7;
@@ -274,11 +281,11 @@ int main() {
         EngineOptions options;
         options.max_concurrency                = 2;
         options.prefill_chunk                  = 2048;
-        options.context_cache.mode             = ninfer::ContextCacheMode::Hybrid;
         const EngineOptions normalized         = normalize_engine_options(options);
         const ninfer::ContextCacheOptions& out = normalized.context_cache;
         failures +=
-            check(out.host_cache_budget_bytes == ninfer::kDefaultHybridHostCacheBytes &&
+            check(out.mode == ninfer::ContextCacheMode::Hybrid &&
+                      out.host_cache_budget_bytes == ninfer::kDefaultHybridHostCacheBytes &&
                       out.hybrid.device_snapshot_slots == 4U && out.device_state_slots == 4U &&
                       out.hybrid.fit_device_snapshot_slots && out.progress_anchor_tokens == 0U &&
                       out.hybrid.max_new_taps == 8U && out.hybrid.tap_ladder_tokens == 4096U &&
@@ -324,6 +331,7 @@ int main() {
 
     {
         EngineOptions options;
+        options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
         failures += check(normalize_engine_options(options).context_cache.progress_anchor_tokens == 16384U,
                           "the catalog lost its default progress interval");
         options.context_cache.mode = ninfer::ContextCacheMode::Hybrid;

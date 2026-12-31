@@ -79,7 +79,6 @@ ninfer::EngineOptions hybrid_options(const char* artifact, ninfer::SpeculativeBa
     } else if (backend == ninfer::SpeculativeBackend::DFlash2) {
         options.speculative.draft_tokens = 7;
     }
-    options.context_cache.mode                         = ninfer::ContextCacheMode::Hybrid;
     options.context_cache.host_cache_budget_bytes      = host_bytes;
     options.context_cache.hybrid.device_snapshot_slots = device_slots;
     return options;

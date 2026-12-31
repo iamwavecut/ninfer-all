@@ -278,7 +278,7 @@ enum class ContextCacheMode : std::uint8_t {
 // Hybrid-mode tuning. Every field is optional: Engine construction derives the unset ones from
 // max_concurrency, prefill_chunk and whether a Host tier exists (host_cache_budget_bytes, default
 // kDefaultHybridHostCacheBytes, 0 disables it), and Engine::options() reports the effective
-// values. Legacy-only fields of ContextCacheOptions are rejected in Hybrid mode.
+// values. Owner limits apply independently of the physical pool sizes.
 // Abandons the Host tier save of a stopping Engine (HybridPrefixCacheOptions::persistent_file)
 // from any thread, also while the Engine is being destroyed. Copies share one state: the product
 // keeps a copy from the options it passes, beyond the Engine's lifetime.
@@ -371,11 +371,10 @@ struct SlotAutoSaveOptions {
 struct ContextCacheOptions {
     static constexpr std::uint32_t kDefaultLongAnchors = 4;
 
-    // Engine resolves every optional once at construction. With C=max_concurrency, the enabled
-    // defaults are H=min(C,8) (kDefaultCheckpointImages), R=8, Host KV=8 GiB, P=2C, S=max(C,7)
-    // and L=4; Engine::options() returns those effective values.
+    // Generation uses the prefix tree or the model family's image store.
+    // Select Legacy to reopen catalog slots and disk files. Scoring disables the cache.
     bool enabled = true;
-    ContextCacheMode mode = ContextCacheMode::Legacy;
+    ContextCacheMode mode = ContextCacheMode::Hybrid;
     HybridPrefixCacheOptions hybrid;
     // Extra Device checkpoint StateImage slots H. Total Device StateImage capacity is C + H.
     // In Hybrid mode set this or hybrid.device_snapshot_slots, never both.

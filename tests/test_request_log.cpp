@@ -99,6 +99,7 @@ int main() {
     options.effective_arguments = {"--api-key", "<redacted>", "--max-context", "8192"};
 
     ninfer::EngineOptions engine_options;
+    engine_options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
     engine_options.artifact_path                                   = options.artifact_path;
     engine_options.device                                          = options.device;
     engine_options.max_context                                     = options.max_context;

@@ -33,8 +33,16 @@ void set_anchor_spacing(CacheOptions& cache, std::uint32_t spacing) {
     }
 }
 
-ninfer::EngineOptions engine_options(const char* artifact) {
+// These cases exercise catalog-specific contracts, including cell
+// replacement and the previous disk format. The tree has its own suite.
+ninfer::EngineOptions catalog_options() {
     ninfer::EngineOptions options;
+    options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
+    return options;
+}
+
+ninfer::EngineOptions engine_options(const char* artifact) {
+    auto options = catalog_options();
     options.artifact_path                    = artifact;
     options.max_context                      = 4096;
     options.kv_capacity                      = ninfer::KvCapacityPolicy::explicit_capacity(4096);
@@ -57,7 +65,7 @@ ninfer::EngineOptions vision_engine_options(const char* artifact) {
 }
 
 ninfer::EngineOptions host_restore_engine_options(const char* artifact) {
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path                        = artifact;
     options.max_context                          = 512;
     options.kv_capacity                          = ninfer::KvCapacityPolicy::explicit_capacity(512);
@@ -79,7 +87,7 @@ ninfer::EngineOptions host_restore_engine_options(const char* artifact) {
 }
 
 ninfer::EngineOptions shared_replacement_engine_options(const char* artifact) {
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path                        = artifact;
     options.max_context                          = 512;
     options.kv_capacity                          = ninfer::KvCapacityPolicy::explicit_capacity(512);
@@ -99,7 +107,7 @@ ninfer::EngineOptions shared_replacement_engine_options(const char* artifact) {
 }
 
 ninfer::EngineOptions anthropic_prefix_regression_engine_options(const char* artifact) {
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path                    = artifact;
     options.max_context                      = 2048;
     options.kv_capacity                      = ninfer::KvCapacityPolicy::explicit_capacity(2048);
@@ -118,7 +126,7 @@ ninfer::EngineOptions anthropic_prefix_regression_engine_options(const char* art
 }
 
 ninfer::EngineOptions shared_rewrite_materialization_engine_options(const char* artifact) {
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path                    = artifact;
     options.max_context                      = 100000;
     options.kv_capacity                      = ninfer::KvCapacityPolicy::explicit_capacity(100000);
@@ -139,7 +147,7 @@ ninfer::EngineOptions shared_rewrite_materialization_engine_options(const char* 
 }
 
 ninfer::EngineOptions private_long_anchor_engine_options(const char* artifact) {
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path                        = artifact;
     options.max_context                          = 512;
     options.kv_capacity                          = ninfer::KvCapacityPolicy::explicit_capacity(512);
@@ -171,7 +179,7 @@ ninfer::EngineOptions automatic_long_anchor_engine_options(const char* artifact)
 }
 
 ninfer::EngineOptions salvage_mid_prefill_engine_options(const char* artifact) {
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path = artifact;
     options.max_context   = 8192;
     options.kv_capacity   = ninfer::KvCapacityPolicy::explicit_capacity(8192);
@@ -191,7 +199,7 @@ ninfer::EngineOptions salvage_mid_prefill_engine_options(const char* artifact) {
 }
 
 ninfer::EngineOptions last_alias_engine_options(const char* artifact) {
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path                        = artifact;
     options.max_context                          = 512;
     options.kv_capacity                          = ninfer::KvCapacityPolicy::explicit_capacity(512);
@@ -211,7 +219,7 @@ ninfer::EngineOptions last_alias_engine_options(const char* artifact) {
 }
 
 ninfer::EngineOptions concurrent_engine_options(const char* artifact) {
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path                    = artifact;
     options.max_context                      = 512;
     options.kv_capacity                      = ninfer::KvCapacityPolicy::explicit_capacity(4096);
@@ -231,7 +239,7 @@ ninfer::EngineOptions concurrent_engine_options(const char* artifact) {
 }
 
 ninfer::EngineOptions pressure_resume_engine_options(const char* artifact) {
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path                    = artifact;
     options.max_context                      = 8192;
     options.kv_capacity                      = ninfer::KvCapacityPolicy::explicit_capacity(8192);
@@ -250,7 +258,7 @@ ninfer::EngineOptions pressure_resume_engine_options(const char* artifact) {
 }
 
 ninfer::EngineOptions private_checkpoint_pressure_engine_options(const char* artifact) {
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path                    = artifact;
     options.max_context                      = 8192;
     options.kv_capacity                      = ninfer::KvCapacityPolicy::explicit_capacity(16384);
@@ -271,7 +279,7 @@ ninfer::EngineOptions private_checkpoint_pressure_engine_options(const char* art
 // Small device KV capacity so a handful of retained private prefixes overflow the cache and
 // force pressure eviction. No host fallback: retained prefixes must be evicted, not spilled.
 ninfer::EngineOptions recency_retention_engine_options(const char* artifact) {
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path = artifact;
     options.max_context   = 4096;
     // KV-capacity pressure (not the conversation cap) is what the retention order governs. A safe,
@@ -352,7 +360,7 @@ std::optional<RegisteredFrontendGoldens> registered_frontend_goldens(
 ninfer::EngineOptions agent_engine_options(const char* artifact, std::uint32_t shared_prefixes,
                                            std::uint32_t private_continuations,
                                            std::uint32_t device_slots, std::uint32_t kv_capacity) {
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path             = artifact;
     options.max_context               = 4096;
     options.kv_capacity               = ninfer::KvCapacityPolicy::explicit_capacity(kv_capacity);
@@ -799,7 +807,7 @@ int exercise_disk_kv_shutdown_restore(const char* artifact) {
         return 1;
     }
     auto options = [&](bool restore) {
-        ninfer::EngineOptions value;
+        auto value = catalog_options();
         value.artifact_path                    = artifact;
         value.max_context                      = 512;
         value.kv_capacity                      = ninfer::KvCapacityPolicy::explicit_capacity(512);
@@ -1419,7 +1427,7 @@ int exercise_shared_rewrite_materialization(const char* artifact) {
 // Counting the shared anchor made start_request's actual-vs-expected invariant throw (or the
 // state reservation raise bad_alloc) and latched the Engine within a few turns.
 int exercise_shared_anchor_entitlement(const char* artifact) {
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path                        = artifact;
     options.max_context                          = 1024;
     options.kv_capacity                          = ninfer::KvCapacityPolicy::explicit_capacity(1024);
@@ -1506,7 +1514,7 @@ ninfer::EngineOptions automatic_anchor_engine_options(const char* artifact,
                                                       std::uint32_t host_state_slots,
                                                       std::uint32_t shared_prefixes,
                                                       std::uint32_t capacity) {
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path                        = artifact;
     options.max_context                          = 1024;
     options.kv_capacity                          = ninfer::KvCapacityPolicy::explicit_capacity(1024);
@@ -1632,7 +1640,7 @@ int exercise_automatic_private_anchors(const char* artifact) {
 ninfer::EngineOptions slot_engine_options(const char* artifact, bool auto_save,
                                            std::vector<ninfer::SlotAutoSaveEvent>* events,
                                            std::mutex* events_mutex) {
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path                        = artifact;
     options.max_context                          = 1024;
     options.kv_capacity                          = ninfer::KvCapacityPolicy::explicit_capacity(1024);
@@ -1851,7 +1859,7 @@ constexpr std::array<std::pair<std::uint8_t, std::uint8_t>, 16> kRecordedSchedul
 // sends the replies this artifact actually generated in place of the recorded ones, which another
 // artifact or route set would not reproduce token for token, so its prompt extends the endpoint.
 int exercise_endpoint_adopts_unaliased_anchor(const char* artifact) {
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path                    = artifact;
     options.max_context                      = 2048;
     options.kv_capacity                      = ninfer::KvCapacityPolicy::explicit_capacity(2048);
@@ -2116,7 +2124,7 @@ int exercise_slot_restore_pressure(const char* artifact) {
     std::filesystem::remove_all(directory);
     std::filesystem::create_directories(directory);
 
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path                        = artifact;
     options.max_context                          = 512;
     options.kv_capacity                          = ninfer::KvCapacityPolicy::explicit_capacity(512);
@@ -2169,7 +2177,7 @@ int exercise_slot_restore_pressure(const char* artifact) {
 // With NINFER_TEST_GRAFT set, the startup-pinned graft the recovery also releases must be
 // reinstalled: a grafted request after the failures starts from the graft, as before them.
 int exercise_worker_failure_recovery(const char* artifact) {
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path                        = artifact;
     options.max_context                          = 1024;
     options.kv_capacity                          = ninfer::KvCapacityPolicy::explicit_capacity(1024);
@@ -2564,7 +2572,7 @@ int exercise_engine_automatic_long_anchor_capture(const char* artifact) {
 ninfer::EngineOptions endpoint_anchor_engine_options(const char* artifact,
                                                      std::uint32_t device_state_slots,
                                                      bool endpoint_anchors, bool mtp) {
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path = artifact;
     options.max_context   = 4096;
     options.kv_capacity   = ninfer::KvCapacityPolicy::explicit_capacity(4096);
@@ -4588,7 +4596,7 @@ int exercise_review_publication_recency(const char* artifact) {
 // same system+tools must still reuse the shared prefix, and no shared owner may have been evicted.
 int exercise_review_shared_survives_ladder(const char* artifact) {
     std::cout << "review-shared-survives-ladder: private pressure keeps the shared prefix\n";
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path                    = artifact;
     options.max_context                      = 4096;
     options.kv_capacity                      = ninfer::KvCapacityPolicy::explicit_capacity(4096);
@@ -4787,7 +4795,7 @@ struct AnchorArmOutcome {
 };
 
 AnchorArmOutcome run_anchor_arm(const char* artifact, std::uint32_t spacing) {
-    ninfer::EngineOptions options;
+    auto options = catalog_options();
     options.artifact_path                    = artifact;
     options.max_context                      = 8192;
     options.kv_capacity                      = ninfer::KvCapacityPolicy::explicit_capacity(8192);

@@ -67,6 +67,8 @@ ninfer::EngineOptions engine_options(const char* artifact) {
                                                                           options.max_concurrency);
         options.context_cache.mode                    = ninfer::ContextCacheMode::Hybrid;
         options.context_cache.host_cache_budget_bytes = 1ULL << 30;
+    } else {
+        options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
     }
     if (const char* spec = std::getenv("NINFER_LOGPROBS_SPECULATIVE"); spec && *spec) {
         using ninfer::SpeculativeBackend;

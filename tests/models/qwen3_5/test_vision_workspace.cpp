@@ -59,6 +59,8 @@ int run() {
             options.speculative.proposal_head        = ninfer::ProposalHead::Optimized;
             options.enable_vision                    = true;
             options.cuda_graph_mode                  = ninfer::CudaGraphMode::Off;
+            // This planner fixture bypasses Engine normalization.
+            options.context_cache.mode               = ninfer::ContextCacheMode::Legacy;
             options.context_cache.device_state_slots = 1;
             auto planner     = qwen::make_sequence_planner(parameters, device, options);
             const auto pages = planner.capacity_curve().minimum_main_page_groups;

@@ -1,12 +1,12 @@
 # Hybrid prefix cache
 
-The hybrid prefix cache (HPC) is the default prefix-cache mode of `ninfer-serve`
+The hybrid prefix cache (HPC) is the default for Qwen3.5-core generation in the Engine and `ninfer-serve`
 (`ContextCacheOptions::mode = ContextCacheMode::Hybrid`; `--use-alt-prefix-caching` names it). It
 reuses prompt prefixes through content-addressed 64-token KV blocks and sparse recurrent-state
 snapshots, kept on the Device and in one pinned Host tier. The checkpoint catalog
 ([Resource scheduling and context cache](https://iamwavecut.github.io/ninfer-all/docs/maintainer/resource-scheduling-and-context-cache.html),
-`ContextCacheMode::Legacy`) is the Engine's default and serves what the hybrid cache does not;
-`--use-original-prefix-caching` selects it in the server. The two modes coexist. Ian Ranson designed and built the
+`ContextCacheMode::Legacy`) remains available for earlier slot files and disk caches.
+`--use-original-prefix-caching` selects it in the server. Ian Ranson designed and built the
 mode in [Wallawalla47/ninfer-custom](https://github.com/Wallawalla47/ninfer-custom).
 
 | Reference | Use this page to |
