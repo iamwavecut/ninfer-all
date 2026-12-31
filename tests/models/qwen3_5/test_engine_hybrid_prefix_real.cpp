@@ -208,6 +208,11 @@ int exercise_persist(const char* artifact) {
             std::cerr << "persist: a running generation was not ended as Unavailable by stop()\n";
             ++failures;
         }
+        // The worker has answered the request and a concurrent server watch can now poll it.
+        if (saver.is_available() || saver.has_failed()) {
+            std::cerr << "persist: a stopped Engine must be unavailable without a failure\n";
+            ++failures;
+        }
         // The answer comes before the Host tier is saved (seconds for a large one), so the file
         // is not in place yet.
         if (std::filesystem::exists(file)) {
