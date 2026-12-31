@@ -1248,10 +1248,16 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
             // A branched read's prompt frontier is a tap position: its branches follow it, and its
             // explicit boundary is what the next read of the same state resumes from.
             const std::uint32_t tap_tokens = quote.branches != nullptr ? n + 1U : n;
+            // The extra history image is speculative. When every slot is
+            // occupied, leave eviction and transfer waits to the regular plan.
+            auto planner = hybrid_->taps();
+            if (planner.chunk_tokens && !index.stats().free_device_slots) {
+                planner.chunk_tokens = 0;
+            }
             taps = pc::plan_taps(tap_tokens, reuse, hints,
                                  reuse != 0 ? std::span<const std::uint32_t>(existing)
                                             : std::span<const std::uint32_t>(),
-                                 exclusions, hybrid_->taps());
+                                 exclusions, planner);
             if (prompt.tap_hints.disposable) {
                 // No request continues a disposable one: past the last boundary its client named,
                 // the prompt is its own (a decision read's question), so no snapshot there serves
