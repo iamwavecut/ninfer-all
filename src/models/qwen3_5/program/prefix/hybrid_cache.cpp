@@ -51,7 +51,7 @@ RankStreams on_every_rank(cudaStream_t stream) {
 
 } // namespace
 
-// Only the worker fills chunk slots, once each, in increasing order. A release store
+// The worker owns allocation and unpinning in chunk order. A release store
 // publishes the initialized address before the index can use any slab in the chunk.
 // A refused allocation leaves the entire previously pinned prefix available.
 struct HybridPrefixCache::Growth {
@@ -67,17 +67,30 @@ struct HybridPrefixCache::Growth {
               try {
                   device.bind_to_current_thread();
                   std::unique_lock lock(mutex);
+                  std::uint32_t allocated = 0;
                   while (true) {
-                      wake.wait(lock, [&] { return stopped || wanted > ready.load(); });
+                      wake.wait(lock, [&] {
+                          return stopped || allocated > ready.load() || wanted > ready.load();
+                      });
                       if (stopped) { return; }
                       const auto first = ready.load();
+                      if (allocated > first) {
+                          // The engine has unpublished every slab in this chunk.
+                          const auto last = (allocated - 1U) / pool.slabs_per_chunk_;
+                          lock.unlock();
+                          pool.host_chunks_[last].reset();
+                          lock.lock();
+                          allocated = last * pool.slabs_per_chunk_;
+                          continue;
+                      }
                       const auto count = std::min(pool.slabs_per_chunk_, pool.config_.host_slabs - first);
                       lock.unlock();
                       auto chunk = std::make_unique<HostPages>(count * pool.host_layout_.slab_bytes);
                       chunk->pin();
                       pool.host_chunks_[first / pool.slabs_per_chunk_] = std::move(chunk);
                       lock.lock();
-                      ready.store(first + count);
+                      allocated = first + count;
+                      ready.store(allocated);
                       wake.notify_all();
                   }
               } catch (...) {
@@ -621,6 +634,21 @@ void HybridPrefixCache::poll() {
         CUDA_CHECK(status);
         finish_landing(landing_.front());
         landing_.pop_front();
+    }
+    // Never unpublish a partially occupied chunk, including a pending copy.
+    // Only the engine lowers ready. An outstanding growth request takes precedence.
+    if (growth_ && index_ && config_.backup_slabs) {
+        const auto keep = std::max(index_->backup_target(), index_->host_extent());
+        const auto chunks = 1U + (keep - 1U) / slabs_per_chunk_;
+        const auto end = std::uint64_t{chunks} * slabs_per_chunk_;
+        if (end < growth_->ready.load()) {
+            std::lock_guard lock(growth_->mutex);
+            if (growth_->wanted <= growth_->ready.load()) {
+                growth_->wanted = static_cast<std::uint32_t>(end);
+                growth_->ready.store(growth_->wanted);
+                growth_->wake.notify_all();
+            }
+        }
     }
 }
 

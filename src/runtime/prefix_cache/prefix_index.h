@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ninfer/base.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/cost.h"
 #include "runtime/prefix_cache/retention.h"
@@ -87,6 +88,7 @@ struct PrefixIndexConfig {
     // Initial target for ordinary device backups. Imports and explicit tier
     // limits always use the physical budget. Zero disables demand sizing.
     std::uint32_t backup_slabs = 0;
+    bool file_backing = false;
     // Slabs per snapshot image; a snapshot with a tail needs one more slab for the tail bundle.
     std::uint32_t image_slabs           = 0;
     std::uint32_t device_snapshot_slots = 0;
@@ -357,6 +359,12 @@ public:
     // Count each device-originated copy once, independently for image and KV tail.
     // Imported slabs have no corresponding write on this server.
     [[nodiscard]] std::uint32_t backup_target() const noexcept { return backup_target_; }
+    // A real shortfall can require KV in addition to the state working set.
+    // These pages and first reads earn temporary space for the next reuse window.
+    void reserve_displaced(std::uint32_t count) noexcept {
+        backup_target_ += std::min(count, config_.host_slabs - backup_target_);
+    }
+    [[nodiscard]] std::uint32_t host_extent() const noexcept { return host_extent_; }
     bool first_read(std::uint32_t slab, std::uint32_t count = 1U) noexcept {
         if (!unread_[slab]) { return false; }
         unread_[slab] = false;
@@ -381,7 +389,8 @@ public:
     // new states on the device until a real eviction needs their slots.
     [[nodiscard]] bool eager_backup() const noexcept {
         if (config_.host_image_limit) { return host_images_ < *config_.host_image_limit; }
-        return config_.host_slabs && free_slots_ <= 1U;
+        return config_.host_slabs && (config_.backup_slabs ? host_images_ < kDefaultHostStateSlots
+                                                           : free_slots_ <= 1U);
     }
     [[nodiscard]] SnapshotRef spill_candidate(double claim) const;
     // Idle lanes can lend their images to completed turns at a low explicit limit.
@@ -657,7 +666,12 @@ private:
     std::vector<std::uint32_t> free_slabs_;
     std::vector<std::uint32_t> staged_;
     std::vector<bool> unread_;
+    std::vector<bool> allocated_;
+    std::uint32_t host_extent_ = 0;
     std::uint32_t backup_target_ = 0;
+    std::uint32_t backup_floor_ = 0;
+    std::uint64_t next_decay_ = 0;
+    void advance_clock(std::uint32_t work) noexcept;
     std::uint32_t host_images_ = 0;
     std::vector<SlotState> slot_state_;
     std::vector<std::uint32_t> slot_owner_;

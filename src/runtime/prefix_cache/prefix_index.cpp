@@ -53,7 +53,9 @@ PrefixCacheIndex::PrefixCacheIndex(const PrefixIndexConfig& config, PrefixIndexB
     backup_target_ = config.backup_slabs && !config.host_image_limit
                          ? std::min(config.backup_slabs, config.host_slabs)
                          : config.host_slabs;
+    backup_floor_ = backup_target_;
     unread_.resize(config.host_slabs);
+    allocated_.resize(config.host_slabs);
     free_slabs_.resize(config.host_slabs);
     for (std::uint32_t i = 0; i < config.host_slabs; ++i) { free_slabs_[i] = i; }
     slot_state_.assign(config.device_snapshot_slots, SlotState::Free);
@@ -61,6 +63,17 @@ PrefixCacheIndex::PrefixCacheIndex(const PrefixIndexConfig& config, PrefixIndexB
     slot_owner_.assign(config.device_snapshot_slots, kNoId);
     children_.reserve(config.max_nodes);
     hit_window_ = std::max<std::uint64_t>((config.max_nodes - 1U) / 3U, 1U);
+    next_decay_ = hit_window_;
+}
+
+// Use the same unit of work as retention heat. Cold insertions must age
+// the reserve even when the server never reads another backup.
+void PrefixCacheIndex::advance_clock(std::uint32_t work) noexcept {
+    clock_ += work;
+    if (clock_ >= next_decay_) {
+        backup_target_ = backup_floor_ + (backup_target_ - backup_floor_) / 2U;
+        next_decay_ = clock_ + hit_window_;
+    }
 }
 
 void PrefixCacheIndex::set_cost(const CacheCostModel& cost) {
@@ -703,7 +716,7 @@ InsertResult PrefixCacheIndex::insert_block(NodeRef parent, std::uint64_t lookup
     }
     children_.emplace(child_key(parent_index, lookup_hash), index);
     ++node_count_;
-    ++clock_;
+    advance_clock(1);
     refresh_node(index);
     return InsertResult{ref_of_node(index), true, true};
 }
@@ -845,6 +858,8 @@ std::uint32_t PrefixCacheIndex::evict_device_entries(std::uint32_t blocks, bool 
 // ---- host residency ---------------------------------------------------------------------------
 
 void PrefixCacheIndex::free_slab(std::uint32_t slab) {
+    allocated_[slab] = false;
+    while (host_extent_ && !allocated_[host_extent_ - 1U]) { --host_extent_; }
     unread_[slab] = false;
     free_slabs_.push_back(slab);
     std::push_heap(free_slabs_.begin(), free_slabs_.end(), std::greater<>{});
@@ -1476,7 +1491,7 @@ PublishResult PrefixCacheIndex::publish_snapshot(NodeRef anchor, std::uint32_t f
     free_snapshots_.pop_back();
     // With a separate state budget a checkpoint consumes one slot.
     // Charge its size in KV slabs only when it competes with KV.
-    clock_ += (config_.host_image_limit || !config_.host_slabs) ? 1U : config_.image_slabs;
+    advance_clock(config_.host_image_limit || !config_.host_slabs ? 1U : config_.image_slabs);
     Snapshot& snapshot = snapshots_[index];
     snapshot.occupied  = true;
     snapshot.anchor    = anchor_index;
@@ -1910,6 +1925,8 @@ bool PrefixCacheIndex::take_free_slabs(std::uint32_t count, std::vector<std::uin
     out.reserve(count);
     for (std::uint32_t taken = 0; taken < count; ++taken) {
         std::pop_heap(free_slabs_.begin(), free_slabs_.end(), std::greater<>{});
+        allocated_[free_slabs_.back()] = true;
+        host_extent_ = std::max(host_extent_, free_slabs_.back() + 1U);
         out.push_back(free_slabs_.back());
         free_slabs_.pop_back();
     }

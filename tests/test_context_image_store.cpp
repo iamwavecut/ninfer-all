@@ -846,7 +846,7 @@ void check_pinnable_room() {
               "the budget keeps what shared GPU memory has room for");
         check(store.host_pinned() == 4 * kPage, "startup pins only the requested reserve");
         check(store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1)) &&
-                  loads(store, a, 100, 1),
+                  store.index(a, {}).has_value() && store.host_pinned() == 4 * kPage,
               "the first image fits in the initial four pages");
         // Neither image can share a page with the other. Together they would need
         // eight, so the second reuses all four pages of the evicted first image.
@@ -855,6 +855,10 @@ void check_pinnable_room() {
                   !store.index(a, {}).has_value() && loads(store, b, 200, 2) &&
                   store.host_pinned() == 4 * kPage && store.host_budget() == 6 * kPage,
               "replacing an image consumed extra pinned memory");
+        // Loading b gave it a hit. A speculative save must leave its pages intact.
+        check(!store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1)) &&
+                  loads(store, b, 200, 2) && store.host_pinned() == 4 * kPage,
+              "a speculative save displaced the state that a reader used");
     }
     {
         // Room for three pages: the reserve pins three, and a four-page image does not fit.

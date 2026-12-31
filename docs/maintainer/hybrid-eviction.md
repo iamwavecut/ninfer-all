@@ -134,10 +134,17 @@ its partial page on the device. If no state survives, the index releases that pa
 - On release, nodes are appended in reverse block order.
 - Allocation pops from the LRU head:
   - **Host-backed** entries (host `Resident`): drop the device copy. Free.
-  - **Unbacked** entries normally stay on the device. At lane release, the transfer stream
-    prepares enough live pages to cover a prefill chunk after free pages and existing host
-    copies. A larger allocation can request the remaining shortfall. Active paths stay pinned.
+  - **Unbacked** entries stay on the device until an allocation needs pages. Only the live
+    pages in the shortfall need a transfer. Free pages and existing backups count first.
+    File-backed caches also save resident paths at release. Active paths stay pinned.
     If no copy fits, losing the last copy removes its subtree (§9.4).
+
+The shared host budget starts with space for the default number of state images and their
+tails. Displaced live pages and each first read of a backup increase that target up to the
+configured limit. Each reuse window of new blocks and states halves the extra allowance.
+New allocations recycle entries to meet the target. A worker releases unused whole chunks
+above both the target and the highest occupied slab. An active copy keeps its slabs.
+Separate budgets and file-backed caches retain their configured limits.
 
 Two lists are kept, *backed* and *unbacked*, and backed entries are always consumed first.
 

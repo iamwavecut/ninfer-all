@@ -144,10 +144,10 @@ struct Snapshot {
   next 4 KiB boundary; `slab_bytes` is that record rounded up to 4 KiB. A snapshot image uses
   `image_slabs = ceil(image_bytes / slab_bytes)` slabs, not necessarily contiguous (the image's
   packed byte `o` lives in slab `o / slab_bytes`), and a snapshot with a tail one slab more. The
-  free list is an index stack, O(1). There is no fragmentation and no geometry check: capacity is
+  free list is a min-heap. It returns low addresses first. There is no fragmentation and no geometry check: capacity is
   `free_slabs`. A nonzero budget smaller than one snapshot plus one block is rejected at startup.
-  The pool is pinned in chunks of at most 4 GiB of whole slabs (one very large pinned allocation can
-  fail or stall under WDDM); a slab never crosses chunks. A strided copy run joins consecutive
+  A worker pins whole slabs in chunks of up to 128 MiB, or one slab if larger. A slab
+  never crosses chunks. A strided copy run joins consecutive
   pages only while their slab records share a chunk and advance by one pitch no larger than the
   device's maximum copy pitch. Any two records form a candidate run, so records in different
   chunks, or gigabytes apart in one, must be split explicitly. A 52 GB Host tier otherwise produced
@@ -547,8 +547,9 @@ anchors on are committed tree nodes:
   cache-owned tail page, so every cache entry keeps an exclusive page (§6.3).
 
 Publication creates a `Snapshot{Tap}` with `device_slot` set to the staging slot.
-In a shared host pool, spare device slots let the cache postpone the state transfer.
-It backs up the image and tail near capacity or when the shutdown file needs a copy.
+In an ordinary shared host pool the cache backs up images and their partial tails up to the
+default host state count. After that it can save an image when it needs the device slot.
+File-backed caches also save the paths that remain resident on the device.
 The index increments `live_snapshots_below++` along the path.
 Once write-through completes, the slot becomes an **evictable device snapshot** (§9.2). A finishing
 lane publishes its remaining pending taps from its own last page, or drops them.

@@ -215,6 +215,7 @@ void test_deferred_backups() {
     require(index.used_host_slabs() == 1 && index.snapshot(s).host == CopyState::Absent,
             "refused state leaked storage or became visible");
     index.check_invariants();
+    require(index.host_extent() == 1, "failed pin left an occupied chunk");
     backend.pin_limit = 32;
     backup_snapshot(index, s);
     const auto state = index.snapshot(s);
@@ -277,7 +278,17 @@ void test_deferred_interior_state() {
     require(index.backup_target() == 8 && index.first_read(slab, config.image_slabs) &&
                 !index.first_read(slab, config.image_slabs) && index.backup_target() == 12,
             "a readback must extend the working set only once per copy");
-    index.check_invariants();
+    index.reserve_displaced(2);
+    require(index.backup_target() == 14, "displaced pages consumed the state reserve");
+    const auto window = (config.max_nodes - 1U) / 3U;
+    for (unsigned round = 0; round < 4; ++round) {
+        const auto other = insert_sequence(index, backend, make_tokens(window * kBlockTokens, round));
+        index.release_path(other);
+        require(index.evict_device_blocks(window) >= window, "cannot rotate the working set");
+        require(index.backup_target() == 8U + (6U >> (round + 1U)),
+                "cold work must age host demand down to its original target");
+        index.check_invariants();
+    }
 }
 
 void test_history_limits() {

@@ -132,14 +132,13 @@ void ProgramImpl::create_hybrid_prefix_cache() {
         !options.fit_device_snapshot_slots) {
         config.device_snapshot_slots += max_concurrency;
     }
-    // One device working set can move out while another runs. Grow beyond
-    // that as the server actually reads backups. File and split pools keep
-    // their explicit capacity and retention policies.
-    if (!limits && options.persistent_file.empty() && !disk_kv_write && !disk_kv_restore &&
-        !options.session_files) {
+    // Start with the normal state allowance and their partial tails. Full
+    // KV pages only earn space when a device allocation needs them displaced.
+    config.file_backing = !options.persistent_file.empty() || disk_kv_write || disk_kv_restore ||
+                          options.session_files;
+    if (!limits && !config.file_backing) {
         config.backup_slabs = static_cast<std::uint32_t>(std::min<std::uint64_t>(
-            slabs, text_pool.capacity_pages() +
-                       std::uint64_t{config.device_snapshot_slots} * host.image_slabs));
+            slabs, std::uint64_t{kDefaultHostStateSlots} * (std::uint64_t{host.image_slabs} + 1U)));
     }
     config.block_bytes           = host.block_payload();
     config.image_bytes           = host.image_payload;
@@ -893,10 +892,10 @@ bool ProgramImpl::hybrid_make_room(std::uint32_t text_pages, std::uint32_t backe
                         backend_pool ? missing(backend_pages, backend_pool->available_pages()) : 0U);
     };
     if (const auto need = deficit(); need && index.config().host_blocks) {
-        // A large admission can exceed the background reserve. Protect only the
-        // shortfall. The incoming path is already pinned and cannot be selected.
+        // The incoming path is pinned. Save only live pages needed for this allocation.
         const auto writes = index.pending_evictions(need);
         if (!writes.empty()) {
+            index.reserve_displaced(static_cast<std::uint32_t>(writes.size()));
             hybrid_->start_block_host_writes(writes, {}, 0.0, compute_streams, device.transfer_stream);
         }
     }
@@ -992,18 +991,15 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
         transaction.backend_pages = backend_kv_pages->physical_pool().reserve(backend_need);
         if (!transaction.backend_pages) { return false; }
     }
-    // Pin ahead during prefill. A full pass can publish an interior image
-    // and an endpoint. Only anticipate KV when the next similar prompt
-    // would exhaust the remaining device pages.
+    // Prepare at most one interior state and the endpoint during prefill.
+    // Pinning space does not copy any pages.
     if (hybrid_->host_tier() && index.config().host_image_limit != 0U && n > reuse) {
-        const auto used = index.used_host_slabs();
         const auto chunks = 1U + (n - reuse - 1U) / prefill_chunk;
-        const auto images = std::min(chunks, 1U + hybrid_->taps().max_new_taps);
-        const auto pages = 1U + (n - reuse - 1U) / kBlock;
-        const auto free = text_kv_pages->physical_pool().available_pages();
-        const auto next = index.config().host_blocks && pages > free ? pages - free : 0U;
-        hybrid_->anticipate_host_writes(static_cast<std::uint32_t>(std::min<std::uint64_t>(
-            index.backup_target(), used + std::uint64_t{images} * index.config().image_slabs + next)));
+        const auto images = std::min({chunks, 2U, 1U + hybrid_->taps().max_new_taps});
+        const auto end = index.used_host_slabs() +
+                         std::uint64_t{images} * (std::uint64_t{index.config().image_slabs} + 1U);
+        hybrid_->anticipate_host_writes(static_cast<std::uint32_t>(
+            std::min<std::uint64_t>(index.backup_target(), end)));
     }
     transaction.state = state_store->reserve_destination();
     if (!transaction.state &&
@@ -1758,7 +1754,7 @@ pc::SnapshotRef ProgramImpl::hybrid_publish_pending(SequenceState& sequence, boo
             index.inherit_heat(published.snapshot, lane.lineage_heat);
             if (!context_cache.rolling_retention) { lane.lineage_heat = {}; }
         }
-        if (tap.image.valid() && (index.eager_backup() || !hybrid_file_.empty())) {
+        if (tap.image.valid() && (index.eager_backup() || index.config().file_backing)) {
             (void)hybrid_->start_snapshot_host_write(published.snapshot, lane.superseded_tap,
                                                      compute_streams, device.transfer_stream);
         }
@@ -2169,24 +2165,11 @@ void ProgramImpl::hybrid_release_lane(std::uint32_t lane, AbortResult* aborted) 
             state.active = false;
             hybrid_trim_owners();
             try {
-                if (!hybrid_file_.empty()) {
-                    // A shutdown file exports the host tier, including still-resident paths.
+                if (index.config().file_backing) {
+                    // Files also need the paths that remain resident on the device.
                     hybrid_->start_block_host_writes(state.path, state.superseded_tap,
                                                      index.retained_priority(state.published),
                                                      compute_streams, device.transfer_stream);
-                } else if (index.config().host_blocks) {
-                    // Cover one more prefill chunk in the tighter pool, not the entire
-                    // completed conversation. The transfer stream owns each page until landing.
-                    auto available = text_kv_pages->physical_pool().available_pages();
-                    if (backend_kv_pages) {
-                        available = std::min(available, backend_kv_pages->physical_pool().available_pages());
-                    }
-                    const auto chunk = 1U + (prefill_chunk - 1U) / kBlock;
-                    if (chunk > available) {
-                        const auto writes = index.pending_evictions(chunk - available);
-                        hybrid_->start_block_host_writes(writes, state.superseded_tap, 0.0,
-                                                         compute_streams, device.transfer_stream);
-                    }
                 }
             } catch (...) {}
             // Host write-through can evict a tap. Check after it settles the
@@ -2323,7 +2306,7 @@ bool ProgramImpl::hybrid_finish_lane(SequenceState& sequence, RequestControl& re
                         // Superseded first, so the Host write below can take its slabs.
                         hybrid_supersede_resume(lane_state, lane_state.deepest_snapshot,
                                                 pc::Supersession::Endpoint);
-                        if (index.eager_backup() || !hybrid_file_.empty()) {
+                        if (index.eager_backup() || index.config().file_backing) {
                             (void)hybrid_->start_snapshot_host_write(
                                 published.snapshot, lane_state.superseded_tap, compute_streams,
                                 device.transfer_stream);
