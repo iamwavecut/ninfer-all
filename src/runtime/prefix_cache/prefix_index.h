@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cstddef>
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <optional>
@@ -83,6 +84,9 @@ struct PrefixIndexConfig {
     std::uint32_t max_nodes     = 0;
     std::uint32_t max_snapshots = 0;
     std::uint32_t host_slabs    = 0;
+    // Initial target for ordinary device backups. Imports and explicit tier
+    // limits always use the physical budget. Zero disables demand sizing.
+    std::uint32_t backup_slabs = 0;
     // Slabs per snapshot image; a snapshot with a tail needs one more slab for the tail bundle.
     std::uint32_t image_slabs           = 0;
     std::uint32_t device_snapshot_slots = 0;
@@ -352,9 +356,11 @@ public:
     void complete_host_fill(NodeRef node);
     // Count each device-originated copy once, independently for image and KV tail.
     // Imported slabs have no corresponding write on this server.
-    bool first_read(std::uint32_t slab) noexcept {
+    [[nodiscard]] std::uint32_t backup_target() const noexcept { return backup_target_; }
+    bool first_read(std::uint32_t slab, std::uint32_t count = 1U) noexcept {
         if (!unread_[slab]) { return false; }
         unread_[slab] = false;
+        backup_target_ += std::min(count, config_.host_slabs - backup_target_);
         return true;
     }
     void abort_host_fill(NodeRef node);
@@ -651,6 +657,7 @@ private:
     std::vector<std::uint32_t> free_slabs_;
     std::vector<std::uint32_t> staged_;
     std::vector<bool> unread_;
+    std::uint32_t backup_target_ = 0;
     std::uint32_t host_images_ = 0;
     std::vector<SlotState> slot_state_;
     std::vector<std::uint32_t> slot_owner_;

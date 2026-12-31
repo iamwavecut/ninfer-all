@@ -794,7 +794,8 @@ void HybridPrefixCache::submit_restore() {
     if (restore_.tail && index_->first_read(index_->snapshot(*restore_.tail).host_slabs.back())) {
         counters_.first_kv_read_bytes += host_layout_.block_payload();
     }
-    if (restore_.image && index_->first_read(index_->snapshot(*restore_.image).host_slabs.front())) {
+    if (restore_.image &&
+        index_->first_read(index_->snapshot(*restore_.image).host_slabs.front(), config_.image_slabs)) {
         counters_.first_state_read_bytes += host_layout_.image_payload;
     }
     counters_.host_block_restores += restore_.nodes.size();

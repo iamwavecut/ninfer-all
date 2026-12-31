@@ -132,6 +132,15 @@ void ProgramImpl::create_hybrid_prefix_cache() {
         !options.fit_device_snapshot_slots) {
         config.device_snapshot_slots += max_concurrency;
     }
+    // One device working set can move out while another runs. Grow beyond
+    // that as the server actually reads backups. File and split pools keep
+    // their explicit capacity and retention policies.
+    if (!limits && options.persistent_file.empty() && !disk_kv_write && !disk_kv_restore &&
+        !options.session_files) {
+        config.backup_slabs = static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            slabs, text_pool.capacity_pages() +
+                       std::uint64_t{config.device_snapshot_slots} * host.image_slabs));
+    }
     config.block_bytes           = host.block_payload();
     config.image_bytes           = host.image_payload;
     if (limits) { config.host_image_limit = limits->images; }
@@ -983,12 +992,18 @@ bool ProgramImpl::hybrid_stage(HybridMaterializationTransaction& transaction,
         transaction.backend_pages = backend_kv_pages->physical_pool().reserve(backend_need);
         if (!transaction.backend_pages) { return false; }
     }
-    // Prepare the next state while the lane computes. The configured slab count
-    // remains an upper bound, including speculative growth.
-    if (hybrid_->host_tier() && index.config().host_image_limit != 0U) {
+    // Pin ahead during prefill. A full pass can publish an interior image
+    // and an endpoint. Only anticipate KV when the next similar prompt
+    // would exhaust the remaining device pages.
+    if (hybrid_->host_tier() && index.config().host_image_limit != 0U && n > reuse) {
         const auto used = index.used_host_slabs();
-        hybrid_->anticipate_host_writes(used + std::min(index.config().image_slabs,
-                                                       index.config().host_slabs - used));
+        const auto chunks = 1U + (n - reuse - 1U) / prefill_chunk;
+        const auto images = std::min(chunks, 1U + hybrid_->taps().max_new_taps);
+        const auto pages = 1U + (n - reuse - 1U) / kBlock;
+        const auto free = text_kv_pages->physical_pool().available_pages();
+        const auto next = index.config().host_blocks && pages > free ? pages - free : 0U;
+        hybrid_->anticipate_host_writes(static_cast<std::uint32_t>(std::min<std::uint64_t>(
+            index.backup_target(), used + std::uint64_t{images} * index.config().image_slabs + next)));
     }
     transaction.state = state_store->reserve_destination();
     if (!transaction.state &&

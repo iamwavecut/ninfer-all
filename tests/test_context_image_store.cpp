@@ -845,12 +845,16 @@ void check_pinnable_room() {
         check(cut == 15 * kPage && store.host_budget() == 6 * kPage,
               "the budget keeps what shared GPU memory has room for");
         check(store.host_pinned() == 4 * kPage, "startup pins only the requested reserve");
-        (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+        check(store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1)) &&
+                  loads(store, a, 100, 1),
+              "the first image fits in the initial four pages");
+        // Neither image can share a page with the other. Together they would need
+        // eight, so the second reuses all four pages of the evicted first image.
         check(store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(),
                         save(200, 2)).has_value() &&
                   !store.index(a, {}).has_value() && loads(store, b, 200, 2) &&
-                  store.host_pinned() == 6 * kPage,
-              "images share the pages that pinned");
+                  store.host_pinned() == 4 * kPage && store.host_budget() == 6 * kPage,
+              "replacing an image consumed extra pinned memory");
     }
     {
         // Room for three pages: the reserve pins three, and a four-page image does not fit.

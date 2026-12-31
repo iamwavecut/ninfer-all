@@ -11,7 +11,11 @@ It can reuse matching prompt blocks and recurrent snapshots. Use `--host-cache-m
 A value of zero keeps that cache on the GPU.
 
 The tree pins host memory in chunks as requests need it. It keeps allocated chunks for reuse
-within the budget. The tree normally copies KV pages when device space runs low. A request
+within the budget. For a shared memory pool without file storage, the initial target covers one device
+pool of KV pages and states. Each first read of a backup raises the target by the
+size of that copy, up to the configured limit. The cache recycles obsolete copies
+first. It can keep additional state images within the budget.
+The tree normally copies KV pages when device space runs low. A request
 can wait for a transfer if it needs more pages than the cache prepared. With
 `--prefix-cache-file`, the tree also copies completed paths for the shutdown file.
 If the driver cannot pin pages needed for a copy, the server keeps the previous file.

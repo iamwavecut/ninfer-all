@@ -231,6 +231,32 @@ void test_deferred_backups() {
     index.check_invariants();
 }
 
+void test_deferred_interior_state() {
+    RecordingBackend backend;
+    auto config = small_config(32, 2);
+    config.backup_slabs = 8;
+    PrefixCacheIndex index(config, backend);
+    const auto tokens = make_tokens(256, 91);
+    const auto path = insert_sequence(index, backend, tokens);
+    const auto early = publish_at(index, backend, path, tokens, 64, SnapshotKind::Tap);
+    const auto late = publish_at(index, backend, path, tokens, 192, SnapshotKind::Tap);
+    (void)index.supersede(early, Supersession::NextTap);
+    index.release_path(path);
+    require(index.spill_candidate(1.0) == early, "a later tap hid an unbacked edit point");
+    backup_snapshot(index, early);
+    const auto slot = index.acquire_device_slot(1.0);
+    require(slot && index.valid(early) && index.valid(late) &&
+                index.snapshot(early).device_slot == kNoId &&
+                index.snapshot(early).host == CopyState::Resident,
+            "taking a slot destroyed the earlier checkpoint");
+    index.release_device_slot(*slot);
+    auto slab = index.snapshot(early).host_slabs.front();
+    require(index.backup_target() == 8 && index.first_read(slab, config.image_slabs) &&
+                !index.first_read(slab, config.image_slabs) && index.backup_target() == 12,
+            "a readback must extend the working set only once per copy");
+    index.check_invariants();
+}
+
 void test_history_limits() {
     RecordingBackend backend;
     auto config = small_config(32, 12);
@@ -3074,6 +3100,7 @@ int main() {
         test_disk_replay_cost();
         test_staged_read();
         test_deferred_backups();
+        test_deferred_interior_state();
         test_history_limits();
         test_idle_image_handoff();
         test_idle_restore_under_pressure();

@@ -50,6 +50,9 @@ PrefixCacheIndex::PrefixCacheIndex(const PrefixIndexConfig& config, PrefixIndexB
     lru_links_.resize(static_cast<std::size_t>(config.max_nodes) + config.max_snapshots);
     // A min-heap: allocation always takes the lowest free slab, so a batch of single-slab
     // allocations comes out ascending and mostly consecutive and its copies coalesce into runs.
+    backup_target_ = config.backup_slabs && !config.host_image_limit
+                         ? std::min(config.backup_slabs, config.host_slabs)
+                         : config.host_slabs;
     unread_.resize(config.host_slabs);
     free_slabs_.resize(config.host_slabs);
     for (std::uint32_t i = 0; i < config.host_slabs; ++i) { free_slabs_[i] = i; }
@@ -879,7 +882,11 @@ bool PrefixCacheIndex::make_host_room(std::uint32_t count, std::uint32_t images,
     if (count > config_.host_slabs) { return false; }
     if (config_.host_image_limit && (images > *config_.host_image_limit ||
         count - images * config_.image_slabs > config_.kv_limit())) { return false; }
-    while (!host_fits(count, images)) {
+    // Recycle cold backups before pinning another chunk. A useful read
+    // increases the target. An irreplaceable image can exceed the target,
+    // but an opportunistic page write must not displace a live owner.
+    while (used_host_slabs() + count > backup_target_ || !host_fits(count, images)) {
+        const bool room = host_fits(count, images);
         const bool need_kv = config_.host_image_limit &&
             config_.host_slabs - free_slabs_.size() + count >
             config_.kv_limit() + std::uint64_t{host_images_ + images} * config_.image_slabs;
@@ -895,6 +902,9 @@ bool PrefixCacheIndex::make_host_room(std::uint32_t count, std::uint32_t images,
             continue;
         }
         const std::uint32_t victim = pick_victim(true, protect_snapshot, keep_snapshot, need_kv);
+        if (room && (victim == kNoId || !snapshots_[victim].superseded)) {
+            return images != 0 || claim > 0;
+        }
         if (victim == kNoId) { return false; }
         Snapshot& chosen = snapshots_[victim];
         if (chosen.superseded) {
@@ -1279,7 +1289,19 @@ void PrefixCacheIndex::release_idle_image(SnapshotRef ref) {
 SnapshotRef PrefixCacheIndex::spill_candidate(double claim) const {
     if (free_slots_ || !config_.host_slabs || config_.host_image_limit == 0U) { return {}; }
     const auto [superseded, backed, unbacked] = slot_victims(false);
-    if (superseded != kNoId || backed != kNoId || unbacked == kNoId) { return {}; }
+    if (superseded != kNoId) {
+        // A later tap on this prompt moved the frontier. An edit between
+        // the two still needs the old state. Save it before reusing its slot.
+        const auto owner = slot_owner_[superseded];
+        const auto& state = snapshots_[owner];
+        const auto count = config_.image_slabs + (config_.host_blocks && state.tail_len ? 1U : 0U);
+        if (state.superseded_by_next_tap && state.host == CopyState::Absent &&
+            host_fits(count, 1U) && used_host_slabs() + count <= backup_target_) {
+            return ref_of_snapshot(owner);
+        }
+        return {};
+    }
+    if (backed != kNoId || unbacked == kNoId) { return {}; }
     const auto owner = slot_owner_[unbacked];
     const auto& state = snapshots_[owner];
     const double value = priority(state);
