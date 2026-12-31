@@ -93,7 +93,7 @@ struct CalibrationOptions {
         before += compiled[i];
         after += candidate[i];
     }
-    return std::isfinite(after) && after < before * (1.0 - margin);
+    return std::isfinite(before) && std::isfinite(after) && after < before * (1.0 - margin);
 }
 
 [[nodiscard]] ops::DeviceRouteProfile calibrate_device_routes(const CalibrationOptions& options);

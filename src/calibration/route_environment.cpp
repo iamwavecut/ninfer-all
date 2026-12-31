@@ -114,6 +114,9 @@ RouteStamp RouteEnvironment::stamp(std::string_view key) const {
     result.revision = (revisions.contains("") ? revisions.at("") : "") + "/" +
                       std::to_string(family->revision) + "/" + std::string(family->sources) +
                       "/" + candidates;
+    // A previous sweep used a single finalist and a different timing statistic.
+    // Idle comparisons use their own revision and do not participate in this sweep.
+    if (key.find("/idle/") == std::string_view::npos) { result.revision += "/sweep2"; }
     if (mask & Lt) { result.revision += "/" + std::to_string(lt); }
     result.dependencies = mask & (Memory | Scalar | Half | Mixed | Integer | Fp8);
     auto& values = result.rates;
