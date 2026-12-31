@@ -209,7 +209,7 @@ void ProgramImpl::spill_branch(pc::SnapshotRef ref) noexcept {
 
 bool ProgramImpl::load_disk_branch(const PreparedPromptData& prompt,
                                    std::uint32_t resident) noexcept {
-    if (!disk_kv_restore || !disk_kv || !hybrid_ || !hybrid_->host_tier() ||
+    if (!disk_kv_restore || !disk_kv || !hybrid_ ||
         has_context_transaction() || hybrid_->restore_open() || prompt.has_media() ||
         prompt.graft_frontier || prompt.token_ids.size() <= resident + 1U) {
         return false;
@@ -224,7 +224,6 @@ bool ProgramImpl::load_disk_branch(const PreparedPromptData& prompt,
         std::sort(frontiers.begin(), frontiers.end(), std::greater<>());
         const auto ids = std::span<const TokenId>(prompt.token_ids);
         const auto& layout = hybrid_->host_layout();
-        auto& index = hybrid_->index();
         const auto extra = [&](std::size_t i) {
             return prompt.block_extras.empty() ? std::uint64_t{0} : prompt.block_extras.at(i);
         };
@@ -248,7 +247,7 @@ bool ProgramImpl::load_disk_branch(const PreparedPromptData& prompt,
             };
             if ((tail && !present(id)) ||
                 !std::all_of(keys.begin() + 1, keys.begin() + 1 + blocks, present)) { continue; }
-            if (blocks + layout.image_slabs + (tail != 0) >
+            if (hybrid_->host_tier() && blocks + layout.image_slabs + (tail != 0) >
                 hybrid_host_slabs(layout, context_cache.host_cache_budget_bytes.value_or(0))) {
                 continue;
             }
@@ -261,11 +260,10 @@ bool ProgramImpl::load_disk_branch(const PreparedPromptData& prompt,
                 bool& flag;
                 ~Pause() { flag = false; }
             } pause{hybrid_disk_paused_};
-            const auto load = [&](std::uint32_t slab, std::size_t offset) {
+            const auto load = [&](std::byte* dest, std::size_t offset) {
                 // Capacity eviction can use the staging image until this point. Once
                 // adoption starts, a failed read must never spill its partial image.
                 hybrid_disk_paused_ = true;
-                auto* dest = hybrid_->slab(slab);
                 if (offset == blocks &&
                     !disk_kv->restore_pages(std::span(&id, 1), DiskKVKind::StateImage,
                                              {image.data, layout.image_bytes})) {
@@ -286,9 +284,7 @@ bool ProgramImpl::load_disk_branch(const PreparedPromptData& prompt,
                     throw std::runtime_error("incomplete disk branch");
                 }
             };
-            (void)record.adopt(index, layout.image_slabs,
-                               [&](const auto& path, const auto& refs) { back_session(path, refs); },
-                               load);
+            (void)import_branch(record, load);
             return true;
         }
     } catch (...) {}

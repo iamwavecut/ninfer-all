@@ -427,8 +427,8 @@ namespace pc = runtime::prefix_cache;
 constexpr char kBranchMagic[] = "NINFBRS1";
 
 void ProgramImpl::require_branch_files(std::uint32_t lane) const {
-    if (!hybrid_ || !hybrid_->host_tier() || lane >= max_concurrency) {
-        throw std::invalid_argument("branch files require a valid slot and a host tier");
+    if (!hybrid_ || lane >= max_concurrency) {
+        throw std::invalid_argument("branch files require a valid slot");
     }
     if (is_masked_draft_backend(speculative_backend)) {
         throw std::invalid_argument("session persistence does not support block drafters");
@@ -550,6 +550,134 @@ SessionSnapshot ProgramImpl::resident_branch(std::uint32_t lane, std::string_vie
     return out;
 }
 
+// Slot files and disk branches have the same layout. A device-only cache stages
+// one page or state at a time, never a second copy of the full path.
+pc::Session ProgramImpl::import_branch(
+    const pc::BranchRecord& record,
+    const std::function<void(std::byte*, std::size_t)>& load) {
+    auto& cache = *hybrid_;
+    auto& index = cache.index();
+    const auto& layout = cache.host_layout();
+    if (cache.host_tier()) {
+        return record.adopt(index, layout.image_slabs,
+            [&](const auto& path, const auto& refs) { back_session(path, refs); },
+            [&](std::uint32_t slab, std::size_t offset) { load(cache.slab(slab), offset); });
+    }
+
+    return record.adopt_path(index, layout.image_slabs,
+        [&](auto& path, const auto& hashes, auto& refs, const auto&, auto missing, auto tails) {
+        const auto refuse = [] {
+            return RequestError(RequestErrorKind::Overloaded, "session exceeds device cache");
+        };
+        const auto blocks = static_cast<std::uint32_t>(record.extras.size() - path.size());
+        const auto needed = blocks + tails;
+        if (record.points.size() > context_cache.hybrid.device_snapshot_slots.value_or(0) ||
+            needed > text_kv_pages->physical_pool().capacity_pages() ||
+            (backend_kv_pages && needed > backend_kv_pages->physical_pool().capacity_pages())) {
+            throw refuse();
+        }
+        // The shared matcher holds pins on the existing path and images. Reserve
+        // every slot before reading so one imported checkpoint cannot evict another.
+        struct Reservation {
+            pc::PrefixCacheIndex& index;
+            std::vector<pc::NodeRef>& path;
+            std::vector<std::uint32_t> slots;
+            ~Reservation() {
+                for (auto slot : slots) { index.release_device_slot(slot); }
+                index.release_path(path);
+            }
+        } reserved{index, path, {}};
+        index.acquire_path(path);
+        reserved.slots.reserve(missing);
+        while (reserved.slots.size() < missing) {
+            const auto slot = index.acquire_device_slot();
+            if (!slot) { throw refuse(); }
+            reserved.slots.push_back(*slot);
+        }
+        if (!hybrid_make_room(needed, needed, true)) { throw refuse(); }
+        const RankStreams streams = compute_streams;
+        std::vector<std::byte> stage;
+        const auto read_page = [&](std::size_t offset, std::uint32_t columns) {
+            stage.resize(layout.slab_bytes);
+            load(stage.data(), offset);
+            auto text = text_kv_pages->physical_pool().reserve(1U);
+            std::optional<DeviceKVPageReservation> backend;
+            if (backend_kv_pages) { backend = backend_kv_pages->physical_pool().reserve(1U); }
+            if (!text || (backend_kv_pages && !backend)) { throw refuse(); }
+            HybridBlockPages pages{.text = text_kv_pages->materialize_transfer_destination(
+                *text, columns)};
+            try {
+                const auto copy = [&](LogicalKVPageStore& store, LogicalKVPageHandle page,
+                                      const HostKVPageLayout& format, std::size_t start) {
+                    const auto physical = store.physical(page);
+                    store.physical_pool().copy_from_host(stage.data() + start, format,
+                                                         std::span(&physical, 1), streams);
+                };
+                copy(*text_kv_pages, pages.text, layout.text, 0);
+                if (backend) {
+                    pages.backend = backend_kv_pages->materialize_transfer_destination(*backend, columns);
+                    copy(*backend_kv_pages, *pages.backend, *layout.backend, layout.backend_offset);
+                }
+                synchronize_streams(streams);
+            } catch (...) {
+                try { synchronize_streams(streams); } catch (...) {}
+                text_kv_pages->abort_transfer_destination(pages.text, *text);
+                if (pages.backend) {
+                    backend_kv_pages->abort_transfer_destination(*pages.backend, *backend);
+                }
+                throw;
+            }
+            return cache.register_tail_copy(pages, columns);
+        };
+        const auto ids = std::span<const TokenId>(record.tokens);
+        for (auto n = path.size(); n < record.extras.size(); ++n) {
+            const auto parent = path.empty() ? pc::NodeRef{} : path.back();
+            const auto page = read_page(n, pc::kBlockTokens);
+            const auto added = index.insert_block(parent, hashes[n],
+                ids.subspan(n * pc::kBlockTokens, pc::kBlockTokens), record.extras[n], page);
+            path.push_back(added.node);
+        }
+        std::size_t cursor = record.extras.size();
+        for (std::size_t i = 0; i < refs.size(); ++i) {
+            const auto& point = record.points[i];
+            const auto full = point.frontier / pc::kBlockTokens;
+            const auto tail = point.frontier % pc::kBlockTokens;
+            if (refs[i].valid()) {
+                cursor += layout.image_slabs + (tail != 0);
+                continue;
+            }
+            stage.resize(layout.slab_bytes * layout.image_slabs);
+            for (std::size_t j = 0; j < layout.image_slabs; ++j) {
+                load(stage.data() + j * layout.slab_bytes, cursor++);
+            }
+            auto image = state_store->reserve_reset(streams);
+            if (!image) { throw refuse(); }
+            try {
+                const qwen3_5::HostStateImageConstView view{stage.data(), &state_images->host_layout()};
+                state_images->copy_from_host(view, state_store->physical_slot(*image), streams);
+                synchronize_streams(streams);
+                state_store->freeze(*image);
+                std::optional<std::uint32_t> page;
+                if (tail) { page = read_page(cursor++, tail); }
+                const auto result = index.publish_snapshot(
+                    full ? path[full - 1] : pc::NodeRef{}, point.frontier,
+                    ids.subspan(full * pc::kBlockTokens, tail), page, reserved.slots.back(), point.kind);
+                reserved.slots.pop_back();
+                if (!result.created) { throw refuse(); }
+                cache.attach_image(result.snapshot, *image);
+                image.reset();
+                index.restore_metadata(result.snapshot, point.hits, point.branch_point, point.periodic);
+                refs[i] = result.snapshot;
+            } catch (...) {
+                try { synchronize_streams(streams); } catch (...) {}
+                if (image) { (void)state_store->release(*image); }
+                throw;
+            }
+        }
+        return cursor;
+    });
+}
+
 SlotState ProgramImpl::restore_branch(std::uint32_t lane, std::span<const std::uint8_t> bytes,
                                      std::string_view binding) {
     require_branch_files(lane);
@@ -584,11 +712,9 @@ SlotState ProgramImpl::restore_branch(std::uint32_t lane, std::span<const std::u
     const auto* payload = reader.payload(reader.remaining());
     hybrid_->drain();
     auto& index = hybrid_->index();
-    auto restored = record.adopt(index, layout.image_slabs,
-        [&](const auto& path, const auto& refs) { back_session(path, refs); },
-        [&](std::uint32_t id, std::size_t offset) noexcept {
-            std::memcpy(hybrid_->slab(id), payload + offset * layout.slab_bytes, layout.slab_bytes);
-        });
+    auto restored = import_branch(record, [&](std::byte* dest, std::size_t offset) {
+        std::memcpy(dest, payload + offset * layout.slab_bytes, layout.slab_bytes);
+    });
     if (branch_handoff_) { branch_handoff_(lane, {}); }
     hybrid_sessions_[lane] = std::move(restored);
     advance_resource_revision();

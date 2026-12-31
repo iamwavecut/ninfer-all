@@ -35,9 +35,10 @@ Coexistence rules:
   `--use-original-prefix-caching` is given or an option only the catalog serves selects the
   catalog: its capacities (`--device-state-slots`, `--host-state-slots`, `--host-kv-mib`,
   `--max-private-continuations`, `--max-shared-prefixes`, `--max-long-anchors-per-continuation`),
-  anchors and policies, the disk tier or slot files with the Host tier
-  disabled. With a Host tier, explicit saves serialize the retained path and its surviving taps.
-  Import pins the existing path, backs Device-only ancestors and attaches missing Host slabs.
+  anchors and policies. Explicit saves serialize the retained path and its surviving taps.
+  Import pins the existing path. With a Host tier it backs Device-only ancestors and
+  attaches missing Host slabs. Without that tier it reserves Device slots and transfers
+  missing blocks and state images to the GPU, one at a time.
   It restores hit counts and branch and periodic markers for new checkpoints. An explicit `--use-alt-prefix-caching`
   rejects catalog options. The catalog rejects Hybrid-only options. `--host-cache-mib` applies to both modes (in Hybrid mode
   it sizes the Host slab pool). Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2,

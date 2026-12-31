@@ -108,6 +108,69 @@ struct BranchRecord {
     template <class Back, class Load>
     [[nodiscard]] Session adopt(PrefixCacheIndex& index, std::uint32_t image_slabs, Back back,
                                 Load load) const {
+        return adopt_path(index, image_slabs, [&](auto& path, const auto& hashes, auto& refs,
+                                              const auto& retained, auto missing, auto tails) {
+            const auto ids = std::span<const TokenId>(tokens);
+            auto parent = path.empty() ? NodeRef{} : path.back();
+            back(path, retained);
+            for (const auto node : path) {
+                if (index.node(node).host != CopyState::Resident) {
+                    throw RequestError(RequestErrorKind::Overloaded, "session path exceeds host cache");
+                }
+            }
+            for (const auto ref : retained) {
+                if (index.snapshot(ref).host != CopyState::Resident) {
+                    throw RequestError(RequestErrorKind::Overloaded, "session image exceeds host cache");
+                }
+            }
+            if (!index.reserve_import(static_cast<std::uint32_t>(extras.size() - path.size()),
+                                      missing, tails)) {
+                throw RequestError(RequestErrorKind::Overloaded, "session does not fit the free host cache");
+            }
+            for (std::size_t n = path.size(); n < extras.size(); ++n) {
+                const auto block = index.restore_host_block(
+                    parent, hashes[n], ids.subspan(n * kBlockTokens, kBlockTokens), extras[n]);
+                if (!block) { throw std::logic_error("reserved session block was unavailable"); }
+                try {
+                    load(block->slab, n);
+                } catch (...) {
+                    // A failed read must never leave a searchable, partially filled page.
+                    index.abort_import_block(block->node);
+                    throw;
+                }
+                path.push_back(block->node);
+                parent = block->node;
+            }
+            std::size_t cursor = extras.size();
+            for (std::size_t i = 0; i < points.size(); ++i) {
+                const auto at = points[i].frontier;
+                const auto full = at / kBlockTokens;
+                const auto tail = at % kBlockTokens;
+                if (refs[i].valid()) {
+                    cursor += image_slabs + (tail != 0);
+                    continue;
+                }
+                const auto ref = index.restore_host_snapshot(
+                    full ? path[full - 1] : NodeRef{}, at, ids.subspan(full * kBlockTokens, tail),
+                    points[i].kind, points[i].hits, points[i].branch_point, points[i].periodic);
+                if (!ref) { throw std::logic_error("reserved session image was unavailable"); }
+                refs[i] = *ref;
+                try {
+                    for (const auto id : index.snapshot(*ref).host_slabs) { load(id, cursor++); }
+                } catch (...) {
+                    index.erase_snapshot(*ref);
+                    throw;
+                }
+            }
+            return cursor;
+        });
+    }
+
+    // Keep all matched readers pinned while the destination reserves the missing
+    // pages and images. Both tiers import only the suffix absent from this tree.
+    template <class Fill>
+    [[nodiscard]] Session adopt_path(PrefixCacheIndex& index, std::uint32_t image_slabs,
+                                     Fill fill) const {
         const auto payload = validate(image_slabs);
         const auto ids = std::span<const TokenId>(tokens);
         const auto hashes = block_lookup_hashes(ids.first(extras.size() * kBlockTokens), extras);
@@ -152,56 +215,7 @@ struct BranchRecord {
                 tails += at % kBlockTokens != 0;
             }
         }
-        back(path, pins.snapshots);
-        for (const auto node : path) {
-            if (index.node(node).host != CopyState::Resident) {
-                throw RequestError(RequestErrorKind::Overloaded, "session path exceeds host cache");
-            }
-        }
-        for (const auto ref : pins.snapshots) {
-            if (index.snapshot(ref).host != CopyState::Resident) {
-                throw RequestError(RequestErrorKind::Overloaded, "session image exceeds host cache");
-            }
-        }
-        if (!index.reserve_import(static_cast<std::uint32_t>(extras.size() - path.size()),
-                                  missing, tails)) {
-            throw RequestError(RequestErrorKind::Overloaded, "session does not fit the free host cache");
-        }
-        for (std::size_t n = path.size(); n < extras.size(); ++n) {
-            const auto block = index.restore_host_block(
-                parent, hashes[n], ids.subspan(n * kBlockTokens, kBlockTokens), extras[n]);
-            if (!block) { throw std::logic_error("reserved session block was unavailable"); }
-            try {
-                load(block->slab, n);
-            } catch (...) {
-                // A failed read must never leave a searchable, partially filled page.
-                index.abort_import_block(block->node);
-                throw;
-            }
-            path.push_back(block->node);
-            parent = block->node;
-        }
-        std::size_t cursor = extras.size();
-        for (std::size_t i = 0; i < points.size(); ++i) {
-            const auto at = points[i].frontier;
-            const auto full = at / kBlockTokens;
-            const auto tail = at % kBlockTokens;
-            if (refs[i].valid()) {
-                cursor += image_slabs + (tail != 0);
-                continue;
-            }
-            const auto ref = index.restore_host_snapshot(
-                full ? path[full - 1] : NodeRef{}, at, ids.subspan(full * kBlockTokens, tail),
-                points[i].kind, points[i].hits, points[i].branch_point, points[i].periodic);
-            if (!ref) { throw std::logic_error("reserved session image was unavailable"); }
-            refs[i] = *ref;
-            try {
-                for (const auto id : index.snapshot(*ref).host_slabs) { load(id, cursor++); }
-            } catch (...) {
-                index.erase_snapshot(*ref);
-                throw;
-            }
-        }
+        const auto cursor = fill(path, hashes, refs, pins.snapshots, missing, tails);
         if (cursor != payload) { throw std::logic_error("session payload length mismatch"); }
         Session session;
         session.capture(index, refs.back(), refs, tokens);

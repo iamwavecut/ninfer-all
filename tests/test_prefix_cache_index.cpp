@@ -573,7 +573,19 @@ void test_session_view() {
     const auto state = session.state(index);
     std::vector<std::uint32_t> slabs;
     std::vector<BranchRecord::DevicePart> parts;
+    index.restore_metadata(tap, 3, true, true);
     const auto record = BranchRecord::collect(index, session, slabs, 4, parts);
+    require(record.points.front().hits == 3 && record.points.front().branch_point &&
+                record.points.front().periodic, "device import lost checkpoint demand");
+    const auto duplicate = record.adopt_path(index, 4,
+        [&](const auto& shared, const auto&, const auto&, const auto& retained,
+            auto missing, auto tails) {
+            require(shared.size() == 2 && retained.size() == 2 && !missing && !tails &&
+                        !index.acquire_device_slot(),
+                    "a device-only import must protect every matched checkpoint");
+            return slabs.size();
+        });
+    require(duplicate.endpoint() == end, "duplicate device import lost its endpoint");
     require(record.tokens == tokens && parts.size() == 5 && slabs.size() == 11 &&
                 parts[2].image == tap && parts[2].offset == 2 &&
                 parts[3].image == end && parts[3].offset == 6 &&

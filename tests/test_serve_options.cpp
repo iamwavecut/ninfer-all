@@ -1389,8 +1389,11 @@ int main() {
                       "slot files and automatic eviction saves selected the wrong caches");
     failures += check(parse({"ninfer-serve", "model.ninfer", "--slot-save-path", "sessions",
                              "--host-cache-mib", "0"}).context_cache.mode ==
-                          ninfer::ContextCacheMode::Legacy,
-                      "device-only session files require the catalog");
+                          ninfer::ContextCacheMode::Hybrid &&
+                      parse({"ninfer-serve", "model.ninfer", "--disk-kv-path", "cache",
+                             "--host-cache-mib", "0"}).context_cache.mode ==
+                          ninfer::ContextCacheMode::Hybrid,
+                      "device-only session and disk files must retain branching");
     failures += check(serve_usage_text("ninfer-serve").find("--slot-save-path") !=
                           std::string::npos,
                       "serve help omits --slot-save-path");

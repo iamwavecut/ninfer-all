@@ -15,7 +15,8 @@ Options specific to the catalog, including `--host-kv-mib` and `--max-shared-pre
 The hybrid cache is the default for pipeline stages and tensor parallelism too. It shares the
 immutable part of a direct graft and keeps the last partial page private. Use `--prefix-cache-file`
 to save the host tier at shutdown. Use `--slot-save-path DIR` to save a single branch.
-With no host tier, this option selects the catalog. Each cache reads its own file format.
+Each cache reads its own file format. Select the catalog to open earlier catalog files,
+including those saved with a zero host budget.
 With several devices, `--kv-capacity auto` can use more VRAM than a single context window.
 Set `--kv-capacity` to a token count to limit the pool.
 For other model families, see [whole-sequence reuse](#context-cache-of-the-other-families).
@@ -23,16 +24,15 @@ Check [cache flags](https://iamwavecut.github.io/ninfer-all/docs/server-options.
 
 ## Disk tier
 
-`--disk-kv-path DIR` adds a disk tier under the Host tier. With a Host tier, the hybrid
+`--disk-kv-path DIR` adds a disk tier. The hybrid
 cache writes evicted checkpoints and those still resident at shutdown. Each checkpoint
 references a chain of full blocks, its own partial block if present, and its state image.
-A restore reads the missing blocks into the Host tier and then uses normal admission.
-The checkpoint must fit there. Missing or corrupt pages cause a cache miss. Media and
+A restore loads missing blocks into the host cache, or directly into device pages
+when the host budget is zero. The checkpoint must fit in the selected tier. Missing or corrupt pages cause a cache miss. Media and
 direct graft requests use in-memory reuse. Keep the same artifact path, modification
 time, adapters, resolved rotation scaling, tensor layout and build when restarting. The hybrid files have a separate namespace.
 
-With `--host-cache-mib 0`, a disk path selects the catalog. Use
-`--use-original-prefix-caching` to reuse its existing disk files. When a private continuation is evicted,
+Use `--use-original-prefix-caching` to reuse its existing disk files. When a private continuation is evicted,
 by pressure or by the catalog limit, it is written there before its memory is released: its KV pages
 as a prefix chain, the StateImage at its endpoint, and the tail page and StateImage of its rewrite
 seam and of its three earliest long anchors. The continuations still resident at shutdown are

@@ -559,7 +559,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                builds with NINFER_DIRECTSTORAGE)\n"
            "  --slot-save-path DIR          enable POST /slots/{id}?action=save|restore|erase,\n"
            "                                which writes a retained session to a file in DIR\n"
-           "                                or restores one from it (hybrid uses the Host tier)\n"
+           "                                or restores one from it\n"
            "  --auto-save-evicted           write a retained session back to the slot file it\n"
            "                                was last saved to or restored from before an\n"
            "                                involuntary eviction destroys it (needs\n"
@@ -2269,10 +2269,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         throw std::invalid_argument(
             "--use-original-prefix-caching and --use-alt-prefix-caching select different prefix "
             "caching systems");
-    }
-    if (options.context_cache.host_cache_budget_bytes == 0 && !options.context_cache.host_cache_auto) {
-        if (!options.slot_save_path.empty()) { legacy_cache_flag = "--slot-save-path with --host-cache-mib 0"; }
-        if (!options.context_cache.disk_kv_path.empty()) { legacy_cache_flag = "--disk-kv-path with --host-cache-mib 0"; }
     }
     options.context_cache.mode =
         hybrid_cache_selected || (!original_cache_selected && legacy_cache_flag == nullptr)

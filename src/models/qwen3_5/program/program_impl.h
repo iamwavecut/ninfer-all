@@ -2,7 +2,7 @@
 #include "runtime/contract/grammar_masks.h"
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/contract/mtp_adaptive.h"
-#include "runtime/prefix_cache/session.h"
+#include "runtime/prefix_cache/branch_record.h"
 #include "models/qwen3_5/program/internal.h"
 
 #include "core/arena.h"
@@ -935,6 +935,9 @@ public:
     void set_branch_handoff(BranchHandoff observer);
     [[nodiscard]] SessionSnapshot resident_branch(std::uint32_t lane, std::string_view binding);
     [[nodiscard]] SlotState hybrid_slot_state(std::uint32_t lane) const;
+    [[nodiscard]] runtime::prefix_cache::Session import_branch(
+        const runtime::prefix_cache::BranchRecord& record,
+        const std::function<void(std::byte*, std::size_t)>& load);
     void back_session(std::span<const runtime::prefix_cache::NodeRef> path,
                       std::span<const runtime::prefix_cache::SnapshotRef> refs);
     void require_branch_files(std::uint32_t lane) const;
