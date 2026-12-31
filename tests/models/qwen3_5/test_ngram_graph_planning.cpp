@@ -170,6 +170,8 @@ void verify_real_plan(const char* artifact) {
                     options.speculative.draft_tokens         = neural;
                     options.speculative.ngram_draft_tokens   = ngram;
                     options.speculative.proposal_head        = ninfer::ProposalHead::Optimized;
+                    // This planner fixture bypasses Engine normalization.
+                    options.context_cache.mode               = ninfer::ContextCacheMode::Legacy;
                     options.context_cache.device_state_slots = 1;
                     options.cuda_graph_mode =
                         graphs != 0 ? ninfer::CudaGraphMode::On : ninfer::CudaGraphMode::Off;

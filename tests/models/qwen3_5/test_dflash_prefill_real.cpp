@@ -134,6 +134,9 @@ void run(const char* artifact, SpeculativeBackend backend) {
     options.speculative.backend                             = backend;
     options.speculative.draft_tokens                        = 3;
     options.speculative.proposal_head                       = ProposalHead::Full;
+    // This fixture constructs a Program directly, without Engine normalization,
+    // and allocates its own addresses in the catalog's cell pool.
+    options.context_cache.mode = ninfer::ContextCacheMode::Legacy;
     auto planner = qwen::make_sequence_planner(parameters, device, options);
     auto plan    = std::move(planner).finalize(2 * pages);
     qwen::detail::ProgramImpl program(parameters, *plan.impl_, device, {}, {}, nullptr);

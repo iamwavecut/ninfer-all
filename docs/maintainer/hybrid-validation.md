@@ -246,7 +246,7 @@ struct HybridPrefixCacheOptions {                           // used only when mo
 };
 
 struct ContextCacheOptions {                  // existing struct, extended
-    ContextCacheMode mode = ContextCacheMode::Legacy; // the Engine's default; ninfer-serve selects Hybrid
+    ContextCacheMode mode = ContextCacheMode::Hybrid;
     HybridPrefixCacheOptions hybrid;
     // Hybrid mode: host_cache_budget_bytes (--host-cache-mib) sizes the one slab pool.
     // ... existing Legacy fields unchanged ...
