@@ -713,8 +713,8 @@ void check_feeder() {
 }
 
 void check_pin_behind() {
-    // An image takes the reserve (4 pages); pin_behind()'s thread pins it back within a 10-page
-    // budget, and the next image takes those pages.
+    // An image takes the reserve (4 pages); in the next pause pin_behind()'s thread pins as much
+    // within a 10-page budget, and the next image takes those pages.
     const auto a = prompt(100), b = prompt(200), c = prompt(300);
     const auto bind = [] {
         if (cudaSetDevice(0) != cudaSuccess) { throw std::runtime_error("cudaSetDevice"); }
@@ -723,11 +723,19 @@ void check_pin_behind() {
         Store store;
         configure(store, 10, {}, false);
         store.pin_behind(bind);
+        check(!store.wants_restock(), "a store without images has its reserve");
         (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+        store.settle_pins();
+        check(store.host_pinned() == 4 * kPage && store.wants_restock(),
+              "nothing is pinned beside a request that has its pages");
+        store.restock();
+        check(store.host_held() == 8 * kPage && !store.wants_restock(),
+              "a pause brings the reserve back");
         store.settle_pins();
         check(store.host_used() == 4 * kPage && store.host_pinned() == 8 * kPage,
               "the store's thread pins the reserve back");
         (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
+        store.restock();
         store.settle_pins();
         check(store.host_used() == 8 * kPage && store.host_pinned() == 10 * kPage,
               "the store's thread pins no further than the budget");
@@ -745,13 +753,13 @@ void check_pin_behind() {
         store.pin_behind(bind);
         store.prepare_pages(7 * kPage);
         store.settle_pins();
-        check(store.host_pinned() == 7 * kPage, "a busier engine has more free pages");
+        check(store.host_pinned() == 7 * kPage, "the pages asked for come beside the free ones");
         store.prepare_pages(12 * kPage);
         store.settle_pins();
         check(store.host_pinned() == 10 * kPage, "the pages asked for stay within the host budget");
     }
     {
-        // The images take the pages asked for them, and the reserve is left.
+        // The images take the pages asked for them.
         Store store;
         configure(store, 21, {}, false);
         store.pin_behind(bind);
@@ -759,7 +767,7 @@ void check_pin_behind() {
         (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
         (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
         store.settle_pins();
-        check(store.host_used() == 8 * kPage && store.host_pinned() == 12 * kPage,
+        check(store.host_used() == 8 * kPage && store.host_pinned() == 8 * kPage,
               "pages asked for two images are not asked for again");
     }
     {
@@ -771,6 +779,7 @@ void check_pin_behind() {
             (void)store.put(*tokens, {}, PrefixReusePath::PrivateEndpoint,
                             static_cast<std::uint32_t>(tokens->size()), own(),
                             save(static_cast<std::uint32_t>(tokens->size()), value));
+            store.restock();
             store.settle_pins();
         }
         check(store.enabled() && store.host_used() == 4 * kPage &&
@@ -786,14 +795,16 @@ void check_pin_behind() {
         store.pin_behind(bind);
         (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
         (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
+        store.restock();
         store.settle_pins();
-        check(store.host_used() == 8 * kPage && store.host_pinned() == 12 * kPage,
-              "the store holds its images' pages and the reserve");
+        check(store.host_used() == 8 * kPage && store.host_pinned() == 13 * kPage,
+              "the store holds its images' pages and a quarter of its budget, less than they took");
         store.drop_if([](const auto&) { return true; });
         (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
         (void)store.put(b, {}, PrefixReusePath::PrivateEndpoint, 200, own(), save(200, 2));
+        store.restock();
         store.settle_pins();
-        check(store.host_pinned() == 12 * kPage && loads(store, b, 200, 2),
+        check(store.host_pinned() == 13 * kPage && loads(store, b, 200, 2),
               "later images take the pages of those the store let go");
     }
     {
@@ -802,6 +813,7 @@ void check_pin_behind() {
         configure(store, 10, {}, false);
         store.pin_behind(bind);
         (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+        store.restock();
     }
     {
         // Shared GPU memory loses its room after startup: the thread is asked for nothing, and
@@ -820,6 +832,7 @@ void check_pin_behind() {
         store.pin_behind(bind);
         segment = kKept + 4 * kPage;
         (void)store.put(a, {}, PrefixReusePath::PrivateEndpoint, 100, own(), save(100, 1));
+        store.restock();
         store.settle_pins();
         check(store.host_pinned() == 4 * kPage && store.host_budget() == 4 * kPage &&
                   loads(store, a, 100, 1),

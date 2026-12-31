@@ -543,7 +543,7 @@ struct SequenceCore<Instance>::Impl {
             cache_save     = cache.hybrid.persistent_save;
             restore_prefix_cache(store, cache_file, cache_identity, diagnostics);
             stats.host_kv_occupied_bytes = store.host_used();
-            stats.host_cache_pinned_bytes = store.host_pinned();
+            stats.host_cache_pinned_bytes = store.host_held();
         }
         const std::size_t rows = slots.size();
         // A sampling call's columns per row: one, or a verification's drafts and bonus.
@@ -883,6 +883,13 @@ struct SequenceCore<Instance>::Impl {
                 const auto ready = [&] {
                     return stopping || !pending.empty() || any_active() || session.tasks.pending();
                 };
+                if (!ready() && store.wants_restock() &&
+                    !queue_cv.wait_for(lock, Store::kRestockGrace, ready)) {
+                    lock.unlock();
+                    store.restock();
+                    publish_stats();
+                    continue;
+                }
                 if (IdleProfile::bound && !ready()) { IdleProfile::bound->park(true); }
                 queue_cv.wait(lock, ready);
                 if (IdleProfile::bound) { IdleProfile::bound->park(false); }
@@ -971,7 +978,7 @@ struct SequenceCore<Instance>::Impl {
         });
         std::lock_guard lock(stats_mutex);
         stats.host_kv_occupied_bytes = store.host_used();
-        stats.host_cache_pinned_bytes = store.host_pinned();
+        stats.host_cache_pinned_bytes = store.host_held();
     }
 
     void persist() noexcept {
@@ -1232,7 +1239,7 @@ struct SequenceCore<Instance>::Impl {
         stats.state_d2h_count += 1;
         stats.state_d2h_bytes += *bytes;
         stats.host_kv_occupied_bytes = store.host_used();
-        stats.host_cache_pinned_bytes = store.host_pinned();
+        stats.host_cache_pinned_bytes = store.host_held();
     }
 
     // Keeps what sequence `s` holds before its state goes: the prefix its last prompt's turn
@@ -1273,7 +1280,7 @@ struct SequenceCore<Instance>::Impl {
         stats.state_h2d_count += 1;
         stats.state_h2d_bytes += copied.value_or(*bytes);
         stats.host_kv_occupied_bytes = store.host_used();
-        stats.host_cache_pinned_bytes = store.host_pinned();
+        stats.host_cache_pinned_bytes = store.host_held();
         return true;
     }
 

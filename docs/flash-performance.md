@@ -461,7 +461,7 @@ pinned more pages while the request waited; run before the media conversation, i
 in all three (one start each). The store pinned pages only until it held its budget (8 GiB by
 default) and reused them after; `d6a658b8a` stored no media images. No request left the Engine the
 50 ms of idle time after which these builds pinned free pages back on native Linux. Later builds pin
-in the background as images take pages, and the store holds what its images need
+in the background, and the store holds what its images need
 ([context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html)). Windows and WSL2
 pin pages on demand to leave shared GPU memory available for inference.
 

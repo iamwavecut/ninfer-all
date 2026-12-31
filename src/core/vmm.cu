@@ -74,7 +74,7 @@ std::size_t align_up(std::size_t value, std::size_t alignment) {
 using Clock = std::chrono::steady_clock;
 
 // The driver changes address maps one call at a time, so a change of a device's map waits while
-// another thread makes host memory: up to 61 ms beside 64 MiB pieces (RTX 4090, EPYC 7742). Host
+// another thread makes host memory: up to 71 ms beside 64 MiB pieces (RTX 4090, EPYC 7742). Host
 // blocks therefore come in small pieces, each once the devices' changes have been over for a while.
 std::atomic<int> device_changes{0};
 std::atomic<Clock::rep> last_device_change{0};

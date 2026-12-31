@@ -360,9 +360,10 @@ of its positions, its recurrent state, and the MTP block's, about 114 MB plus 26
 BF16 KV; a conversation's images keep the pages of its earlier tokens once
 ([Shared pages](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#shared-pages)).
 The store reuses pinned 8 MiB pages. On native Linux it pins a reserve at startup: two images of a
-whole context, within a quarter of the budget. A thread pins the reserve back as images take it, up
-to 64 MiB at a time, and when a request starts, the pages of the images it can store. So the store
-holds the largest total its images have reached and what the next ones need, within the budget. A
+whole context, within a quarter of the budget. When a request starts, a thread pins what the images
+it can store need beyond the free pages. After 50 ms without work the thread adds what the images
+took since the last pause: at least the reserve, at most a quarter of the budget. So the store holds
+the largest total its images have reached and what the next requests need, within the budget. A
 request waits for pages only if the free ones run out. [Concurrent prefix
 reuse](#concurrent-prefix-reuse) measured pages prepared for each running request.
 `ninfer:context_occupancy{pool="host_pinned_bytes"}` shows what the store holds. A driver without

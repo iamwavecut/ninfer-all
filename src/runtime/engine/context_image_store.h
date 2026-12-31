@@ -885,6 +885,10 @@ public:
     [[nodiscard]] std::uint64_t host_pinned() const noexcept {
         return std::uint64_t(free_pages_.size()) * kPageBytes + host_used_;
     }
+    // With the pages asked of pin_behind()'s thread.
+    [[nodiscard]] std::uint64_t host_held() const {
+        return host_pinned() + (behind_ ? behind_->outstanding() : 0);
+    }
     [[nodiscard]] std::uint64_t disk_used() const noexcept { return disk_used_; }
     [[nodiscard]] const std::string& profile() const noexcept { return profile_; }
     [[nodiscard]] const std::vector<Image>& images() const noexcept { return images_; }
@@ -932,24 +936,42 @@ public:
         prepare_pages(bytes);
     }
 
-    // Pins pages back to the reserve as images take them, on a thread of the store's own (`bind`
-    // makes the engine's device current there), so that an image stored while requests run takes
-    // pinned pages instead of pinning its own while its request waits, and the store holds no more
-    // than its images' largest total so far and the reserve. The thread pins up to 64 MiB at a
-    // time, 10 to 16 ms on an RTX 4090 with an EPYC 7742 (HostPages::allocate_pinned). After a
+    // Has pages pinned on a thread of the store's own (`bind` makes the engine's device current
+    // there), so that an image stored while requests run takes pinned pages instead of pinning its
+    // own while its request waits (HostPages::allocate_pinned): those that running requests need
+    // beyond the free ones (prepare_pages) and, between requests, a reserve (restock). After a
     // refused part the images share the pages the store has.
     void pin_behind(std::function<void()> bind) {
         if (behind_ || pinning_stopped_ || host_reserve_ == 0) { return; }
         behind_ = std::make_unique<HostPageFeeder>(std::move(bind));
-        refill_behind();
+        ask_behind(host_reserve_);
     }
 
-    // Has the thread bring the free pages to `bytes` where that is more than the reserve, without
-    // making the engine wait for them. The next images take them, and the reserve is left.
+    // Has the thread bring the free pages to `bytes`, without making the engine wait for them. The
+    // next images take them.
     void prepare_pages(std::uint64_t bytes) {
         if (!behind_ || pinning_stopped_) { return; }
         host_ahead_ = std::min(page_rounded(bytes), host_budget_);
-        refill_behind();
+        ask_behind(host_ahead_);
+    }
+
+    // How long the worker is without work before it restocks: a request that follows at once runs
+    // first.
+    static constexpr auto kRestockGrace = std::chrono::milliseconds(50);
+
+    // Whether images took pages since the last restock().
+    [[nodiscard]] bool wants_restock() const noexcept {
+        return behind_ && !pinning_stopped_ && host_taken_ != 0;
+    }
+
+    // Between requests: has the thread bring the free pages to what images took since the last
+    // time, the reserve at least and a quarter of the budget at most, so that requests like the
+    // last ones find their pages. The store thus holds little more than its images have taken.
+    void restock() {
+        if (!wants_restock()) { return; }
+        host_ahead_ = 0;
+        ask_behind(std::max(host_reserve_,
+                            std::min(std::exchange(host_taken_, 0), host_budget_ / 4)));
     }
 
     // Waits for the pages asked of pin_behind()'s thread and takes them.
@@ -1424,6 +1446,8 @@ public:
             ++kept;
         }
         clock_ = std::max<std::uint64_t>(clock_, head.images);
+        // Requests take less at a time than a whole file: only the reserve comes back for it.
+        host_taken_ = std::min(host_taken_, host_reserve_);
         return kept;
     }
 
@@ -1523,19 +1547,18 @@ private:
         adopt_behind();
     }
 
-    // Asks pin_behind()'s thread for the pages that bring the free ones back to the reserve,
-    // within the budget and what pinnable_pages allows; with less room than that, the budget
-    // shrinks as in pin_within_room.
-    void refill_behind() {
+    // Asks pin_behind()'s thread for the pages that bring the free ones to `bytes`, within the
+    // budget and what pinnable_pages allows; with less room than that, the budget shrinks as in
+    // pin_within_room.
+    void ask_behind(std::uint64_t bytes) {
         if (!behind_ || pinning_stopped_) { return; }
         const std::size_t asked   = behind_->outstanding() / kPageBytes;
         const std::size_t free    = free_pages_.size() + asked;
         const std::size_t pinned  = static_cast<std::size_t>(host_pinned() / kPageBytes) + asked;
-        const auto reserve        = static_cast<std::size_t>(std::max(host_reserve_, host_ahead_) /
-                                                      kPageBytes);
+        const auto target         = static_cast<std::size_t>(bytes / kPageBytes);
         const auto budget         = static_cast<std::size_t>(host_budget_ / kPageBytes);
-        if (free >= reserve || pinned >= budget) { return; }
-        const std::size_t count   = std::min(reserve - free, budget - pinned);
+        if (free >= target || pinned >= budget) { return; }
+        const std::size_t count   = std::min(target - free, budget - pinned);
         const std::size_t allowed = pinnable_pages(count);
         if (allowed < count) {
             host_budget_     = std::uint64_t(pinned + allowed) * kPageBytes;
@@ -1575,8 +1598,7 @@ private:
         adopt_behind();
         if (behind_ && free_pages_.size() < more) {
             // The thread pins what is missing, sooner than the engine would beside it.
-            host_ahead_ = std::max<std::uint64_t>(host_ahead_, more * kPageBytes);
-            refill_behind();
+            ask_behind(more * kPageBytes);
             adopt_behind((more - free_pages_.size()) * kPageBytes);
         }
         if (free_pages_.size() < more && !pin_within_room(more - free_pages_.size())) {
@@ -1592,8 +1614,9 @@ private:
                 free_pages_.push_back(returned);
             });
         }
+        host_taken_ += more * kPageBytes;
         host_ahead_ -= std::min<std::uint64_t>(host_ahead_, more * kPageBytes);
-        refill_behind();
+        ask_behind(host_ahead_);
         return pages;
     }
 
@@ -2298,6 +2321,7 @@ private:
     std::optional<std::uint32_t> image_limit_;
     std::uint64_t host_budget_ = 0, host_reserve_ = 0, host_used_ = 0;
     std::uint64_t host_ahead_ = 0; // prepare_pages(): what the images to come still take
+    std::uint64_t host_taken_ = 0; // by images since the last restock()
     std::uint64_t disk_budget_ = 0, disk_used_ = 0;
     bool disk_restore_      = false;
     bool disk_write_           = false; // set with a disk tier
@@ -2323,7 +2347,7 @@ private:
     std::function<void(std::uint64_t)> copy_refused_;
     std::uint64_t copies_refused_ = 0;
     std::function<std::optional<std::uint64_t>()> pinnable_;
-    std::unique_ptr<HostPageFeeder> behind_; // pin_behind(): pins the reserve back
+    std::unique_ptr<HostPageFeeder> behind_; // pin_behind(): pins the pages to come
     std::vector<std::unique_ptr<HostPages>> chunks_;
     std::vector<std::byte*> free_pages_;
     // Last, since their pages go back to the free ones: the pages of records not yet written

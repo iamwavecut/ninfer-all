@@ -149,7 +149,9 @@ struct Snapshot {
   The pool is pinned in chunks of whole slabs; a slab never crosses chunks. On native Linux a chunk
   is 64 MiB. Startup pins 512 MiB, and a thread (`HostPageFeeder`) pins the chunks after it, from
   `cuMemCreate` where the driver gives the CPU such memory: it holds no launch up, where
-  `cudaHostRegister` held them for 8 to 28 ms a chunk (`HostPages::allocate_pinned`). The
+  `cudaHostRegister` held them for 8 to 28 ms a chunk (`HostPages::allocate_pinned`). Changes of the
+  devices' memory maps do wait for it (71 ms beside 64 MiB allocations), so each chunk comes in 8 MiB
+  pieces that let them pass first (2 ms at most). The
   pool asks for them ahead of the copies: at admission for the blocks, taps and endpoint that the
   active lanes can write, and at each `poll()` for 512 MiB beyond the slabs in use. Allocation takes
   the lowest free slab, so the slabs in use and the next ones lie in the pinned part. A copy that
