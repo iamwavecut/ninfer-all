@@ -44,7 +44,7 @@ class UniversalPackageTest(unittest.TestCase):
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_text(value)
             self.hashes(root)
-        self.destination = self.root / f'ninfer-linux-x64-cuda12.9-13.4-{REVISION[:12]}'
+        self.destination = self.root / f'ninfer-linux-x64-cuda12.9-13.5-{REVISION[:12]}'
 
     def hashes(self, root):
         paths = sorted(p for p in root.rglob('*') if p.is_file() and p.name != 'SHA256SUMS.txt')
@@ -53,14 +53,14 @@ class UniversalPackageTest(unittest.TestCase):
 
     def test_both_backends_and_dependency_union_survive_archive(self):
         PACKAGE.assemble(self.roots, self.destination, 'linux-x64', REVISION)
-        self.assertEqual((self.destination / 'ninfer').read_text(), 'launcher 13.4')
+        self.assertEqual((self.destination / 'ninfer').read_text(), 'launcher 13.5')
         for cuda in (12, 13):
             self.assertTrue((self.destination / f'backends/cuda{cuda}/libninfer-runtime.so').is_file())
         self.assertEqual((self.destination / 'packages/multi.txt').read_text(),
                          'fixture-cuda12\nfixture-cuda13\nlibc6\n')
         self.assertFalse((self.destination / 'Dockerfile').exists())
         info = json.loads((self.destination / 'BUILD-INFO.json').read_text())
-        self.assertEqual(set(info['backends']), {'12.9', '13.4'})
+        self.assertEqual(set(info['backends']), {'12.9', '13.5'})
         PACKAGE.archive(self.destination, 'linux-x64')
         archive = self.destination.with_name(self.destination.name + '.tar.zst')
         with tarfile.open(fileobj=io.BytesIO(subprocess.check_output(['zstd', '-dc', archive]))) as tar:
@@ -90,7 +90,7 @@ class UniversalPackageTest(unittest.TestCase):
         self.assertFalse(self.destination.exists())
 
     def test_different_media_libraries_are_rejected_before_assembly(self):
-        for cuda, version in (('12.9', '9.0.1'), ('13.4', '9.0.2')):
+        for cuda, version in (('12.9', '9.0.1'), ('13.5', '9.0.2')):
             path = self.roots[cuda] / 'BUILD-INFO.json'
             info = json.loads(path.read_text())
             info['media_libraries'] = {'ffmpeg': {'version': version}}

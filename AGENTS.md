@@ -202,7 +202,7 @@ This line builds for **`sm_86`** (the RTX 30 series; that build also runs the RT
 of the kernels past its 64 KiB of shared memory, `docs/maintainer/build-system.md`), with `sm_80`
 (A100 class), `sm_70` (Tesla V100, CUDA 12.x only, its own small-T,
 attention and prompt routes over emulated Ampere warp primitives) and `sm_60`/`sm_61` (Pascal: GTX 10 series, TITAN X/Xp, Quadro P-series, Tesla P40/P100; CUDA 12.x only, <=48 KiB FP32 SIMT small-T linear, causal attention and GGUF FlashAttention routes; `sm_61` measured on GTX 1080 Ti and 2x Tesla P40, `sm_60` compile-verified). The Docker pipeline packages
-the native Debian 13 archives as `cuda12.9` (`60;61;70;75;80;86;89`) and `cuda13.4`
+the native Debian 13 archives as `cuda12.9` (`60;61;70;75;80;86;89`) and `cuda13.5`
 (`75;80;86;89;120a`), with all targets in each shared backend. Portable native packages also combine both CUDA backends
 behind Toolkit-independent launchers, selecting one backend per process. It was tuned on the **NVIDIA
 GeForce RTX 3090** (24 GB) first, and each card's kernel routes now come from its measured device

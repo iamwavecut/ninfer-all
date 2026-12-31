@@ -14,7 +14,7 @@ SPEC = importlib.util.spec_from_file_location("native_image", ROOT / ".github/sc
 IMAGE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(IMAGE)
 REVISION = "a" * 40
-NAME = "ninfer-linux-x64-cuda13.4-sm75-80-86-89-120a-" + REVISION[:12]
+NAME = "ninfer-linux-x64-cuda13.5-sm75-80-86-89-120a-" + REVISION[:12]
 
 
 class NativeImageTest(unittest.TestCase):
@@ -25,9 +25,9 @@ class NativeImageTest(unittest.TestCase):
         self.source = self.root / "artifact"
         self.source.mkdir()
 
-    def artifact(self, revision=REVISION, cuda="13.4", metadata=None):
+    def artifact(self, revision=REVISION, cuda="13.5", metadata=None):
         architectures = {"12.9": ["60", "61", "70", "75", "80", "86", "89"],
-                         "13.4": ["75", "80", "86", "89", "120a"]}[cuda]
+                         "13.5": ["75", "80", "86", "89", "120a"]}[cuda]
         archive_name = f"ninfer-linux-x64-cuda{cuda}-sm{'-'.join(architectures)}-{REVISION[:12]}"
         info = dict(source_revision=revision, modified_sources=False, cuda=cuda,
                     platform="linux-x64", architectures=architectures, layout="shared-runtime-v1")
@@ -72,12 +72,12 @@ class NativeImageTest(unittest.TestCase):
         archive.write_bytes(data)
         (self.source / f"SHA256SUMS-{NAME}.txt").write_text(
             f"{hashlib.sha256(data).hexdigest()}  {archive.name}\n")
-        context = IMAGE.extract(self.source, self.root / "context", REVISION, "13.4")
+        context = IMAGE.extract(self.source, self.root / "context", REVISION, "13.5")
         self.assertEqual((context / "ninfer").read_bytes(), b"fixture binary")
 
     def test_split_archive_becomes_context_without_recompilation(self):
         self.artifact()
-        context = IMAGE.extract(self.source, self.root / "context", REVISION, "13.4")
+        context = IMAGE.extract(self.source, self.root / "context", REVISION, "13.5")
         self.assertEqual((context / "ninfer").read_bytes(), b"fixture binary")
         self.assertTrue((context / "Dockerfile").is_file())
 
@@ -85,13 +85,13 @@ class NativeImageTest(unittest.TestCase):
         self.artifact()
         (self.source / f"{NAME}.tar.zst.001").write_bytes(b"corrupt")
         with self.assertRaisesRegex(ValueError, "Checksum mismatch"):
-            IMAGE.extract(self.source, self.root / "context", REVISION, "13.4")
+            IMAGE.extract(self.source, self.root / "context", REVISION, "13.5")
         self.assertFalse((self.root / "context").exists())
 
     def test_source_mismatch_is_rejected(self):
         self.artifact(revision="b" * 40)
         with self.assertRaisesRegex(ValueError, "metadata"):
-            IMAGE.extract(self.source, self.root / "context", REVISION, "13.4")
+            IMAGE.extract(self.source, self.root / "context", REVISION, "13.5")
 
     def test_cuda12_context_includes_pascal_and_volta(self):
         self.artifact(cuda="12.9")
@@ -103,14 +103,14 @@ class NativeImageTest(unittest.TestCase):
     def test_wrong_cuda_metadata_is_rejected(self):
         self.artifact(metadata={"cuda": "12.9"})
         with self.assertRaisesRegex(ValueError, "metadata"):
-            IMAGE.extract(self.source, self.root / "context", REVISION, "13.4")
+            IMAGE.extract(self.source, self.root / "context", REVISION, "13.5")
 
     def test_incomplete_architecture_set_is_rejected(self):
         self.artifact(metadata={"architectures": ["75", "86", "120a"]})
         with self.assertRaisesRegex(ValueError, "metadata"):
-            IMAGE.extract(self.source, self.root / "context", REVISION, "13.4")
+            IMAGE.extract(self.source, self.root / "context", REVISION, "13.5")
 
     def test_wrong_variant_archive_is_rejected(self):
         self.artifact(cuda="12.9")
         with self.assertRaises(FileNotFoundError):
-            IMAGE.extract(self.source, self.root / "context", REVISION, "13.4")
+            IMAGE.extract(self.source, self.root / "context", REVISION, "13.5")

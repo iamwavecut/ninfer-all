@@ -15,7 +15,7 @@ REM   scripts\build-native.bat build
 REM   scripts\build-native.bat target ninfer-serve [more targets]
 if not defined NINFER_VCVARS set "NINFER_VCVARS=C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\vcvars64.bat"
 if not defined NINFER_GENERATOR set "NINFER_GENERATOR=Visual Studio 18 2026"
-if not defined NINFER_CUDA_PATH set "NINFER_CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
+if not defined NINFER_CUDA_PATH set "NINFER_CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5"
 if not defined NINFER_VCPKG_ROOT set "NINFER_VCPKG_ROOT=C:\vcpkg"
 if not defined NINFER_VCPKG_TRIPLET set "NINFER_VCPKG_TRIPLET=x64-windows"
 if not defined NINFER_CUDA_ARCH set "NINFER_CUDA_ARCH=120a"

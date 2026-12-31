@@ -3,7 +3,7 @@
 [Download a release](https://github.com/iamwavecut/ninfer-all/releases/latest) · [Supported GPUs](https://iamwavecut.github.io/ninfer-all/docs/gpus.html) · [Troubleshooting](https://iamwavecut.github.io/ninfer-all/docs/troubleshooting.html)
 
 This archive contains prebuilt x64 binaries. Single-CUDA names record the Toolkit, GPU architectures and source commit.
-Universal names use `cuda12.9-13.4-<commit12>` and contain both backends. `BUILD-INFO.json` records the version (the release
+Universal names use `cuda12.9-13.5-<commit12>` and contain both backends. `BUILD-INFO.json` records the version (the release
 tag), complete revision, compiler, build system and runtime requirements.
 
 ## Extract and verify
@@ -12,7 +12,7 @@ Install `zstd` and GNU tar. Download the archive (all numbered volumes for a spl
 replace `<commit12>` below with the commit in the downloaded filenames:
 
 ```bash
-name='ninfer-linux-x64-cuda12.9-13.4-<commit12>'
+name='ninfer-linux-x64-cuda12.9-13.5-<commit12>'
 sha256sum -c "SHA256SUMS-$name.txt"
 if [ -f "$name.tar.zst" ]; then
     tar --zstd -xf "$name.tar.zst"
@@ -24,7 +24,7 @@ sha256sum -c SHA256SUMS.txt
 ```
 
 CUDA 12.9 packages contain `sm_60`, `sm_61`, `sm_70`, `sm_75`, `sm_80`, `sm_86` and `sm_89`.
-CUDA 13.4 packages contain `sm_75`, `sm_80`, `sm_86`, `sm_89` and `sm_120a`.
+CUDA 13.5 packages contain `sm_75`, `sm_80`, `sm_86`, `sm_89` and `sm_120a`.
 The universal package selects CUDA 12 for Pascal and Volta, and CUDA 13 for consumer Blackwell. On overlapping
 targets it prefers CUDA 13 if the driver supports it, otherwise CUDA 12. Use `--cuda-backend 12`
 or `--cuda-backend 13` to require one backend. Every GPU in `--devices` must fit that backend.
@@ -92,8 +92,8 @@ docker run --rm --gpus all -p 8080:8080 -v ninfer-models:/models ninfer:local
 The included Dockerfile installs runtime packages and copies these binaries, the licences and
 `sources/`. It does not build NInfer again. The host needs NVIDIA Container Toolkit for GPU access. This image uses the same
 entrypoint commands, `run.sh` launcher and model profiles as the source tree. The Container image
-workflow packages both Native release archives as `cuda12.9` and `cuda13.4`, with matching
-`cuda12.9-<commit12>` and `cuda13.4-<commit12>` tags, without recompilation.
+workflow packages both Native release archives as `cuda12.9` and `cuda13.5`, with matching
+`cuda12.9-<commit12>` and `cuda13.5-<commit12>` tags, without recompilation.
 
 ## Start a model
 

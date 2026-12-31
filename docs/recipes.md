@@ -41,7 +41,7 @@ makes a file's `models/` paths reach the mounted `/models`:
 ```bash
 docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
   -v "$PWD/models:/models" -v ninfer-cache:/cache \
-  ghcr.io/iamwavecut/ninfer-all:cuda13.4 serve --config /opt/ninfer/configs/bonsai2.5-27b-mtp.ini
+  ghcr.io/iamwavecut/ninfer-all:cuda13.5 serve --config /opt/ninfer/configs/bonsai2.5-27b-mtp.ini
 ```
 
 A build listens on 127.0.0.1:8080 unless `--host` and `--port` (or `host` and `port` in a file) say
@@ -250,7 +250,7 @@ ninfer-serve --config configs/qwen3.8-flash-next-disk.ini
 # The container, experts in host memory.
 docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
   -v "$PWD/models:/models" -v ninfer-cache:/cache \
-  ghcr.io/iamwavecut/ninfer-all:cuda13.4 serve --config /opt/ninfer/configs/qwen3.8-flash-next-host.ini
+  ghcr.io/iamwavecut/ninfer-all:cuda13.5 serve --config /opt/ninfer/configs/qwen3.8-flash-next-host.ini
 ```
 
 - **Other releases.** IQ3_S, the Coder IQ1_M build and Gyro Coder take the same files with their own artifact on

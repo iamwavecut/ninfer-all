@@ -561,7 +561,7 @@ def main():
             baseline = read_baseline(args.exclude_baseline) if args.exclude_baseline else None
             save(api, args.directory, args.family, ref, args.verify_upload, baseline, args.completed_head)
         elif args.action == 'promote-ci':
-            for cuda in ('12.9.2', '13.4.3'):
+            for cuda in ('12.9.2', '13.5.1'):
                 promote_ci(api, f'ci-linux-cuda-{cuda}-v1', f'refs/heads/{args.branch}', args.head)
         elif args.action == 'restore':
             over = read_baseline(args.over_baseline) if args.over_baseline else None

@@ -1841,10 +1841,10 @@ void exerciseDownloads(const fs::path& dir, const string& base) {
     fs::create_directories(stage);
 #ifdef _WIN32
     const string target = "windows-x64";
-    const string file = "ninfer-windows-x64-cuda12.9-13.4-0123456789ab.7z";
+    const string file = "ninfer-windows-x64-cuda12.9-13.5-0123456789ab.7z";
 #else
     const string target = "linux-x64";
-    const string file = "ninfer-linux-x64-cuda12.9-13.4-0123456789ab.tar.zst";
+    const string file = "ninfer-linux-x64-cuda12.9-13.5-0123456789ab.tar.zst";
 #endif
     const auto a = digestText("abc"), b = digestText("def");
     const auto first  = root / (".ninfer-" + a + ".part"),
@@ -1883,16 +1883,28 @@ void exerciseDownloads(const fs::path& dir, const string& base) {
             "Inspecting a new destination created it");
     auto both         = release;
     auto windows      = volume("", a, "/file");
-    windows["name"]   = "ninfer-windows-x64-cuda12.9-13.4-0123456789ab.7z";
+    windows["name"]   = "ninfer-windows-x64-cuda12.9-13.5-0123456789ab.7z";
     auto linuxPart    = volume("", a, "/file");
-    linuxPart["name"] = "ninfer-linux-x64-cuda12.9-13.4-0123456789ab.tar.zst";
+    linuxPart["name"] = "ninfer-linux-x64-cuda12.9-13.5-0123456789ab.tar.zst";
     linuxPart["size"] = 5;
     both["assets"]    = Json::array({windows, linuxPart});
     const auto win    = ServerPackage::select(both, "windows-x64");
     const auto debian = ServerPackage::select(both, "linux-x64");
     require(win.bytes == 3 && win.filename.ends_with(".7z") && debian.bytes == 5 &&
-                debian.filename.ends_with(".tar.zst"),
+                debian.filename.ends_with(".tar.zst") && win.cuda == "CUDA 12.9 / 13.5" &&
+                debian.cuda == win.cuda,
             "Wrong package size or platform");
+    auto other = linuxPart;
+    other["name"] = "ninfer-linux-x64-cuda12.9-13.4-0123456789ab.tar.zst";
+    auto singleCuda = linuxPart;
+    singleCuda["name"] = "ninfer-linux-x64-cuda13.5-sm75-80-86-89-120a-0123456789ab.tar.zst";
+    auto offer = both;
+    offer["assets"] = Json::array({singleCuda, other});
+    const auto package = ServerPackage::select(offer, "linux-x64");
+    require(package.cuda == "CUDA 12.9 / 13.4" && package.filename == other["name"].get<string>(),
+            "The server release determines CUDA versions independently of Desktop");
+    offer["assets"].push_back(linuxPart);
+    expectFailure(TransferError::Metadata, [&] { ServerPackage::select(offer, "linux-x64"); });
     for (auto os : {"windows-x64", "linux-x64"}) {
         auto split = both;
         for (auto& asset : split["assets"]) asset["name"] = asset["name"].get<string>() + ".001";
@@ -7874,7 +7886,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                 rejects([&] { app.start(); });
                 require(!app.server.active(), "Incomplete bundle launched");
                 app.nav(3);
-                const string assetName = "ninfer-linux-x64-cuda12.9-13.4-0123456789ab.tar.zst";
+                const string assetName = "ninfer-linux-x64-cuda12.9-13.5-0123456789ab.tar.zst";
                 const string digest    = digestText("archive");
                 const uint64_t assetSize =
                     std::min<uint64_t>(1342177280, fs::space(dir).available / 5);
@@ -8038,7 +8050,7 @@ void exercise(const fs::path& dir, const fs::path& self, const string& shots,
                     Metadata missing;
                     missing.server = pkg;
                     (*missing.server)["assets"][0]["name"] =
-                        "ninfer-windows-x64-cuda12.9-13.4-0123456789ab.7z";
+                        "ninfer-windows-x64-cuda12.9-13.5-0123456789ab.7z";
                     app.useMetadata(std::move(missing), true);
                     key(SDLK_RETURN);
                     require(!app.release && !app.task.valid() && !app.modal.empty(),

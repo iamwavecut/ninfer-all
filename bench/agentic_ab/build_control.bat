@@ -15,7 +15,7 @@ call "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Auxiliary\Build\v
 if errorlevel 1 exit /b 1
 set "VCPKG_ROOT=C:\vcpkg"
 set "VCPKG_TARGET_TRIPLET=x64-windows"
-set "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.4"
+set "CUDA_PATH=C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5"
 if "%AB_CONTROL_SRC%"=="" set "AB_CONTROL_SRC=%~dp0control\src"
 if "%AB_CONTROL_BUILD%"=="" set "AB_CONTROL_BUILD=%~dp0control\build"
 if "%~1"=="configure" (

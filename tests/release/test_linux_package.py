@@ -191,7 +191,7 @@ class LinuxPackageTest(unittest.TestCase):
         if args[0] == 'getconf':
             return 'glibc 2.41'
         if args[0].endswith('/nvcc'):
-            return 'Cuda compilation tools, release 13.4, V13.4.92'
+            return 'Cuda compilation tools, release 13.5, V13.5.79'
         if args[0].endswith('/cuobjdump'):
             return self.images
         if args[-1] in ('--help', '--version'):

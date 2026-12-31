@@ -15,7 +15,7 @@ build and of an `86` build with Visual Studio 2022 (MSVC 14.44) and CUDA 12.8, t
 TITAN RTX (TCC, and WDDM for the virtual-memory tests) and an RTX 3060 (WDDM), run by a contributor.
 This repository has no Windows test host. CI compiles the host code of the translation units that a
 change reaches with MSVC 14.44 for `60;61;70;75;80;86;89` (CUDA 12.9) and `75;80;86;89;120a`
-(CUDA 13.4) (`scripts/check-host-compile.py`), but that host check builds no device code.
+(CUDA 13.5) (`scripts/check-host-compile.py`), but that host check builds no device code.
 The separate `Native release` workflow compiles
 and links the release products for two CUDA versions, checks their device images and tests `--help`
 without the Toolkit on `PATH`. It has no GPU and does not qualify inference or performance.
@@ -256,7 +256,7 @@ The `Native release` workflow builds two single-CUDA x64 packages with VS 2022 a
 | Toolkit | Device images available to each executable |
 |---|---|
 | CUDA 12.9.2 | `60;61;70;75;80;86;89` (Pascal through Ada) |
-| CUDA 13.4.3 | `75;80;86;89;120a` (Turing through consumer Blackwell) |
+| CUDA 13.5.1 | `75;80;86;89;120a` (Turing through consumer Blackwell) |
 
 One job per Toolkit compiles what the compiler cache lacks, links the executables and verifies the
 package. When that takes longer than a quarter of an hour, up to eight object jobs per Toolkit
@@ -297,12 +297,12 @@ Download all volumes to one folder and open `.7z.001` with 7-Zip. Keep the backe
 
 `BUILD-INFO.json` records the version, source revision, source modifications, CUDA version and device
 images. Archive names use the platform, CUDA version, GPU architectures and 12-character source commit,
-for example `ninfer-windows-x64-cuda13.4-sm75-80-86-89-120a-0123456789ab.7z`.
+for example `ninfer-windows-x64-cuda13.5-sm75-80-86-89-120a-0123456789ab.7z`.
 
 The packager reads each device module's `SizeOfImage` and rejects one above
 `0x77000000`. Archive splitting only addresses GitHub's asset limit.
 
-The universal name is `ninfer-windows-x64-cuda12.9-13.4-<commit12>`. Each small EXE chooses one backend
+The universal name is `ninfer-windows-x64-cuda12.9-13.5-<commit12>`. Each small EXE chooses one backend
 from `backends/cuda12/` and `backends/cuda13/`. Use `--cuda-backend auto|12|13` to override selection.
 `--help` and `--version` need no driver. See the [release process](https://iamwavecut.github.io/ninfer-all/docs/maintainer/release-process.html)
 for selection, cache and verification details. A successful startup check does not establish GPU

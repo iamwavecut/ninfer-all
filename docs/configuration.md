@@ -77,7 +77,7 @@ The container image keeps the files in `/opt/ninfer/configs`. Its working direct
 ```bash
 docker run --rm --gpus all -p 8080:8080 --ulimit memlock=-1 -w / \
   -v "$PWD/models:/models" -v ninfer-cache:/cache \
-  ghcr.io/iamwavecut/ninfer-all:cuda13.4 serve --config /opt/ninfer/configs/bonsai2-27b-dflash2.ini
+  ghcr.io/iamwavecut/ninfer-all:cuda13.5 serve --config /opt/ninfer/configs/bonsai2-27b-dflash2.ini
 ```
 
 The container's address (`NINFER_HOST`, `NINFER_PORT`) is the first layer, so a file's or the command

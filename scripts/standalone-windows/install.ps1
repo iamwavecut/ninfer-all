@@ -16,7 +16,7 @@
     Install root. Defaults to the folder that contains this script.
 
 .PARAMETER Flavor
-    dual (CUDA 12.9 + 13.4), cuda12 (CUDA 12.9) or cuda13 (CUDA 13.4). Changes the saved flavor.
+    dual (CUDA 12.9 + 13.5), cuda12 (CUDA 12.9) or cuda13 (CUDA 13.5). Changes the saved flavor.
 
 .PARAMETER Version
     Install this release tag instead of the latest release.
@@ -71,7 +71,7 @@ $StateFileName = 'ninfer-install.json'
 
 $Flavors = [ordered]@{
     dual   = @{
-        Label   = 'Dual CUDA 12.9 + 13.4'
+        Label   = 'Dual CUDA 12.9 + 13.5'
         Hint    = 'Default. Both backends; picks CUDA 12 or 13 for the GPU and driver.'
         Pattern = '^ninfer-windows-x64-cuda12\.\d+-13\.\d+-[0-9a-f]{7,40}\.7z(?:\.\d{3})?$'
     }
@@ -81,7 +81,7 @@ $Flavors = [ordered]@{
         Pattern = '^ninfer-windows-x64-cuda12\.\d+-sm\d+a?(?:-\d+a?)*-[0-9a-f]{7,40}\.7z(?:\.\d{3})?$'
     }
     cuda13 = @{
-        Label   = 'CUDA 13.4'
+        Label   = 'CUDA 13.5'
         Hint    = 'Smaller. Blackwell/RTX 50, or a CUDA 13 driver on Turing to Ada.'
         Pattern = '^ninfer-windows-x64-cuda13\.\d+-sm\d+a?(?:-\d+a?)*-[0-9a-f]{7,40}\.7z(?:\.\d{3})?$'
     }

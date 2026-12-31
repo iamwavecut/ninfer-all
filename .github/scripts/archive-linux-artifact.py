@@ -44,7 +44,7 @@ def retire_older(api, kind):
 
 def archive(api, manifest, revision, run_id, ref):
     name = manifest.name.removeprefix("SHA256SUMS-").removesuffix(".txt")
-    match = re.fullmatch(r"(ninfer-linux-x64-cuda(?:[0-9.]+-sm[0-9a-]+|12\.9-13\.4))-[0-9a-f]{12}", name)
+    match = re.fullmatch(r"(ninfer-linux-x64-cuda(?:[0-9.]+-sm[0-9a-]+|12\.9-13\.5))-[0-9a-f]{12}", name)
     if not match:
         raise ValueError("Unexpected Linux artifact name")
     metadata = manifest.parent / name / "BUILD-INFO.json"
