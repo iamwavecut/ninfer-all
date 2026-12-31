@@ -107,7 +107,7 @@ SnapshotRef publish_tap(PrefixCacheIndex& index, NodeRef anchor) {
 // a block takes its tail from that block's tokens.
 SnapshotRef publish_at(PrefixCacheIndex& index, RecordingBackend& backend,
                        const std::vector<NodeRef>& path, const std::vector<TokenId>& tokens,
-                       std::uint32_t frontier, SnapshotKind kind) {
+                       std::uint32_t frontier, SnapshotKind kind, bool final_hidden = false) {
     const std::uint32_t full = frontier / kBlockTokens;
     const std::uint32_t tail = frontier % kBlockTokens;
     const auto slot          = index.acquire_device_slot();
@@ -118,7 +118,7 @@ SnapshotRef publish_at(PrefixCacheIndex& index, RecordingBackend& backend,
         full == 0 ? NodeRef{} : path[full - 1], frontier,
         std::span<const TokenId>(tokens.data() + static_cast<std::size_t>(full) * kBlockTokens,
                                  tail),
-        tail_id, *slot, kind);
+        tail_id, *slot, kind, {}, final_hidden);
     require(result.created, "snapshot not created");
     index.check_invariants();
     return result.snapshot;
@@ -1040,6 +1040,27 @@ void test_unshared_boundary() {
 
 // A short pause retains evidence. Sustained turnover must eventually displace
 // both a one-time burst (#222) and a periodically reused document (#248).
+void test_exact_retry() {
+    for (const auto count : {64U, 65U, 127U, 128U}) {
+        RecordingBackend backend;
+        PrefixCacheIndex index(small_config(0, 1), backend);
+        auto tokens = make_tokens(count, 67);
+        const auto hashes = block_lookup_hashes(tokens, {});
+        const auto path = insert_sequence(index, backend, tokens);
+        const auto hit = [&](bool exact) {
+            return !index.match(tokens, hashes, {}, count, exact).candidates.empty();
+        };
+        (void)publish_at(index, backend, path, tokens, count, SnapshotKind::Tap, true);
+        require(hit(true) && !hit(false), "sampling needs an exact-capable lookup");
+        ++tokens.back();
+        require(!hit(true), "an edited last token cannot reuse the hidden state");
+        --tokens.back();
+        (void)publish_at(index, backend, path, tokens, count, SnapshotKind::Tap);
+        require(!hit(true), "a recycled snapshot cannot inherit sampling eligibility");
+        index.release_path(path);
+    }
+}
+
 void test_branch_history() {
     BranchHistory history;
     const auto tokens = make_tokens(15674, 145);
@@ -2264,6 +2285,7 @@ int main() {
         test_endpoint_tails();
         test_shared_endpoint();
         test_unshared_boundary();
+        test_exact_retry();
         test_branch_history();
         test_divergence();
         test_hits_expire();

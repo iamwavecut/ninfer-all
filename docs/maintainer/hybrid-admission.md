@@ -201,13 +201,14 @@ directory, or `--host-cache-mib 0`, so an unusable location fails before any cac
 
 `PrefixCache::match(prompt)` runs on the worker:
 
-1. Walk from the root. For block `b < floor((n-1)/64)`, find the child by `block_hashes[b]`,
+1. Walk from the root. For block `b < floor(n/64)`, find the child by `block_hashes[b]`,
    then compare tokens and extra exactly. Stop at the first miss. This gives the matched path
    `N_0..N_{k-1}`, `k` full blocks.
 2. Collect candidate snapshots: every snapshot anchored on the matched path (walk each node's
-   list) whose tail tokens equal `prompt[64·(anchor.depth+1) .. F)`, with **`F ≤ n − 1`**. At
-   least one prompt token is always prefilled, so logits, continuation hidden and MTP/DFlash
-   bridges come from the normal path. No full-hit path exists.
+   list) whose tail tokens equal `prompt[64·(anchor.depth+1) .. F)`, with `F < n`. For
+   ordinary generation, also accept `F = n` if a completed prefill saved the final hidden
+   state. Wait for all restore streams before sampling from that state. MTP bridges from
+   the final prompt position. Imported images and interior taps cannot certify this hit.
 3. Frontiers inside a media item's token span are not valid resume points, and neither are
    frontiers past the item inside the block it begins in (`media_exclusion`). A block's key
    carries every item that begins before the block's end, while a snapshot's tail is compared as
@@ -418,6 +419,12 @@ to any snapshot or page. The vote halves after 128 eligible admissions. A match 
 planning alone cannot renew it. The next traversal can capture a state that was
 too expensive or impossible to retain on the first pass. The restore path still
 compares tokens and execution identity.
+
+When an ordinary prompt resumes with less than one block left to process, a spare
+tap can save the final state after sampling. This costs one state image and, for
+an unaligned end, a private tail. It adds no chunk boundary. A repeat can then
+use the entire prompt and sample again with the current request's settings.
+Disposable prompts, branch reads and prompt scoring cannot create this tap.
 
 With a host pool and a spare tap, the planner can add a checkpoint at a chunk
 end inside a long first gap. It keeps the other checkpoints in place. This costs

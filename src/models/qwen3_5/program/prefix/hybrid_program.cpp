@@ -80,7 +80,8 @@ public:
     }
 
     [[nodiscard]] pc::MatchResult match(const pc::PrefixCacheIndex& index) const {
-        return index.match(tokens_, prompt_.block_hashes, prompt_.block_extras, tokens());
+        return index.match(tokens_, prompt_.block_hashes, prompt_.block_extras, tokens(),
+                           branched_.empty());
     }
 
 private:
@@ -1096,7 +1097,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
                 is_masked_draft_backend(speculative_backend) ? reuse : 0U;
         }
         sequence.endpoint_valid    = false;
-        sequence.tail_hidden_valid = false;
+        sequence.tail_hidden_valid = cached && reuse == n && !quote.branches;
         sequence.ledger.assign(prompt.token_ids.begin(), prompt.token_ids.end());
         sequence.prefix_identity.assign(prompt);
         sequence.prefix_digests.assign(prompt);
@@ -1275,6 +1276,16 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
             drafter_frontier = taps.empty() ? reuse : std::max(reuse, taps.back().position);
         }
         const bool disposable = prompt.tap_hints.disposable;
+        // A prompt that ends within one block of a reused tap can repeat
+        // without replaying this suffix. This adds no prefill boundary.
+        const bool save_retry =
+            publish && cached && reuse < n && n - reuse < kBlock && !disposable &&
+            !quote.branches && !quote.prompt_logprobs && quote.drafting &&
+            taps.size() < hybrid_->taps().max_new_taps;
+        if (reuse == n && transaction.restore_ticket) {
+            // Sampling skips the layer loop that normally waits on these copies.
+            hybrid_->order_after_restore(transaction.restore_ticket, compute_streams);
+        }
         const std::uint64_t path_hash =
             transaction.path.empty() ? pc::kRootLookupHash : transaction.hashes[full - 1U];
         const std::uint64_t trailing = all_vision_key(ranges, prompt_extra_seed(prompt));
@@ -1293,7 +1304,9 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
             .prepare_mtp        = prepare_mtp,
             .reuse              = quote.summary.prefix_reuse_path,
             .mtp_bridge =
-                prepare_mtp && reuse != 0 ? MtpBridgeMode::BeforeSuffix : MtpBridgeMode::None,
+                !prepare_mtp || reuse == 0 ? MtpBridgeMode::None
+                : reuse == n && !quote.branches ? MtpBridgeMode::AfterExactHit
+                                                : MtpBridgeMode::BeforeSuffix,
         };
         request.prefill.emplace(std::move(prefill));
         if (request.prefill->vision_plan) {
@@ -1356,6 +1369,7 @@ StartResult ProgramImpl::hybrid_activate(HybridMaterializationTransaction& trans
         }
         hybrid_sessions_[lane]      = {};
         lane_state                  = HybridLaneState{};
+        lane_state.save_retry = save_retry;
         lane_state.taps.swap(taps);
         lane_state.exclusions.swap(exclusions);
         lane_state.prompt_extras.swap(transaction.extras);
@@ -1533,7 +1547,7 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
             tap.endpoint   ? pc::SnapshotKind::Endpoint
             : tap.boundary ? pc::SnapshotKind::Boundary
                            : pc::SnapshotKind::Tap,
-            lane.lineage_heat);
+            lane.lineage_heat, tap.final_hidden);
         if (published.created) { lane.lineage_heat = {}; }
         if (!published.created) {
             (void)state_store->release(tap.image);
@@ -1565,7 +1579,7 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
 }
 
 void ProgramImpl::hybrid_capture_tap(SequenceState& sequence, std::uint32_t frontier,
-                                     bool boundary) {
+                                     bool boundary, bool final_hidden) {
     HybridLaneState& lane         = hybrid_lanes_[sequence.lane];
     pc::PrefixCacheIndex& index   = hybrid_->index();
     HybridCacheCounters& counters = hybrid_->counters();
@@ -1592,7 +1606,8 @@ void ProgramImpl::hybrid_capture_tap(SequenceState& sequence, std::uint32_t fron
                                 state_store->physical_slot(*image), compute_streams);
         state_store->publish_copied_checkpoint(*image);
         lane.pending.push_back(HybridPendingTap{
-            .frontier = frontier, .image = *image, .slot = *slot, .boundary = boundary});
+            .frontier = frontier, .image = *image, .slot = *slot, .boundary = boundary,
+            .final_hidden = final_hidden});
     } catch (...) {
         (void)state_store->release(*image);
         index.release_device_slot(*slot);

@@ -142,13 +142,13 @@ bool PrefixCacheIndex::tail_matches(const Snapshot& snapshot,
 MatchResult PrefixCacheIndex::match(std::span<const TokenId> tokens,
                                     std::span<const std::uint64_t> block_hashes,
                                     std::span<const std::uint64_t> block_extras,
-                                    std::uint32_t prompt_tokens) const {
+                                    std::uint32_t prompt_tokens, bool allow_exact) const {
     if (tokens.size() < prompt_tokens) {
         throw std::invalid_argument("prefix cache match prompt exceeds its tokens");
     }
     MatchResult result;
     if (prompt_tokens < 2) { return result; }
-    const std::uint32_t max_frontier = prompt_tokens - 1U;
+    const std::uint32_t max_frontier = allow_exact ? prompt_tokens : prompt_tokens - 1U;
     const std::uint32_t max_blocks   = max_frontier / kBlockTokens;
 
     std::vector<std::uint32_t> host_only;
@@ -194,7 +194,9 @@ MatchResult PrefixCacheIndex::match(std::span<const TokenId> tokens,
 
     auto consider = [&](std::uint32_t snapshot_index, std::uint32_t path_blocks) {
         const Snapshot& snapshot = snapshots_[snapshot_index];
-        if (snapshot.frontier > max_frontier || !snapshot_valid(snapshot) ||
+        if (snapshot.frontier > max_frontier ||
+            (snapshot.frontier == prompt_tokens && !snapshot.final_hidden) ||
+            !snapshot_valid(snapshot) ||
             !tail_matches(snapshot, tokens)) {
             return;
         }
@@ -1101,7 +1103,7 @@ PublishResult PrefixCacheIndex::publish_snapshot(NodeRef anchor, std::uint32_t f
                                                  std::span<const TokenId> tail,
                                                  std::optional<std::uint32_t> tail_device_id,
                                                  std::uint32_t device_slot, SnapshotKind kind,
-                                                 ReuseHeat heat) {
+                                                 ReuseHeat heat, bool final_hidden) {
     if (device_slot >= slot_state_.size() || slot_state_[device_slot] != SlotState::Staging) {
         invariant("prefix cache snapshot image is not in a staging slot");
     }
@@ -1157,6 +1159,7 @@ PublishResult PrefixCacheIndex::publish_snapshot(NodeRef anchor, std::uint32_t f
     snapshot.host                   = CopyState::Absent;
     snapshot.pins                   = 0;
     snapshot.kind                   = kind;
+    snapshot.final_hidden           = final_hidden;
     snapshot.heat                   = heat.weight ? heat : ReuseHeat{0, clock_};
     snapshot.last_hit_tick          = ++tick_;
     snapshot.priority_base          = inflation_;
@@ -1650,6 +1653,7 @@ PrefixCacheIndex::restore_host_snapshot(NodeRef anchor, std::uint32_t frontier,
     snapshot.host                   = CopyState::Resident;
     snapshot.pins                   = 0;
     snapshot.kind                   = kind;
+    snapshot.final_hidden           = false; // Files do not attest the last hidden column.
     snapshot.heat                   = {double(hits), clock_};
     snapshot.last_hit_tick          = ++tick_;
     snapshot.priority_base          = inflation_;

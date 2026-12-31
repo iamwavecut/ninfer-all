@@ -257,7 +257,7 @@ Ownership against AGENTS.md boundaries:
 3. Every node on an active sequence's mapped path has `active_refs > 0` and a device-resident
    copy until the sequence releases it.
 4. A snapshot exists only while it is valid (§5.3). Match returns only valid snapshots, and only
-   with `F ≤ n − 1`.
+   with `F < n` unless the snapshot holds the final hidden state for the full prompt (`F = n`).
 5. Exact identity: a match implies exact equality of tokens and extra keys for every block and
    tail token. Hashes never decide equality.
 6. A Filling destination is never mapped into a block table, and its readers wait on its event.
