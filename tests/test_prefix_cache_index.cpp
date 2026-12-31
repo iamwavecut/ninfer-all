@@ -141,6 +141,47 @@ void backup_snapshot(PrefixCacheIndex& index, SnapshotRef snapshot) {
     index.check_invariants();
 }
 
+void test_history_limits() {
+    RecordingBackend backend;
+    auto config = small_config(32, 12);
+    config.private_limit = 2;
+    config.shared_limit = 1;
+    PrefixCacheIndex index(config, backend);
+    const auto left = make_tokens(321, 71);
+    auto right = left;
+    right[196] += 1;
+    const auto a = insert_sequence(index, backend, left);
+    const auto b = insert_sequence(index, backend, right);
+    const auto common = publish_at(index, backend, a, left, 129, SnapshotKind::Tap);
+    const auto shared = publish_at(index, backend, b, right, 191, SnapshotKind::Boundary);
+    const auto old = publish_at(index, backend, a, left, 210, SnapshotKind::Tap);
+    const auto end = publish_at(index, backend, a, left, 321, SnapshotKind::Endpoint);
+    const auto branch = publish_at(index, backend, b, right, 321, SnapshotKind::Endpoint);
+    require(index.trim_owners({}) && index.valid(common) && index.valid(old) &&
+                index.valid(end) && index.valid(branch),
+            "intermediate checkpoints must not consume extra private owners");
+    require(index.trim_owners(std::array{end, branch}) && index.valid(old),
+            "a continuation counted twice when its request became active");
+    index.pin_snapshot(old);
+    require(!index.trim_owners(std::array{branch, SnapshotRef{}}) &&
+                index.valid(old) && index.valid(end), "a reader lost part of its branch");
+    index.unpin_snapshot(old);
+    require(index.trim_owners(std::array{branch, SnapshotRef{}}) &&
+                !index.valid(old) && !index.valid(end) && index.valid(common) &&
+                index.valid(shared) && index.valid(branch),
+            "cold admission did not release exactly one private history");
+    const auto other = publish_at(index, backend, b, right, 255, SnapshotKind::Boundary);
+    index.pin_snapshot(shared);
+    require(index.trim_owners(std::array{branch, branch}) && index.valid(shared) &&
+                !index.valid(other) && index.valid(branch),
+            "a shared limit evicted a pinned boundary or a private history");
+    index.unpin_snapshot(shared);
+    require(index.trim_owners(std::array{SnapshotRef{}, SnapshotRef{}}) &&
+                index.valid(shared) && !index.valid(common) && !index.valid(branch),
+            "cold lanes must leave only the separately budgeted shared boundary");
+    index.check_invariants();
+}
+
 void test_idle_image_handoff() {
     RecordingBackend backend;
     auto config = small_config(4, 1);
@@ -2867,6 +2908,7 @@ void test_restore_plan() {
 
 int main() {
     try {
+        test_history_limits();
         test_idle_image_handoff();
         test_split_pressure();
         test_separate_host_capacities();

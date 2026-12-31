@@ -266,8 +266,9 @@ prefill_chunk` and a Host tier present when the budget is nonzero:
 | `tap_min_gap_tokens` | `max(1024, chunk)` | the same |
 | KV capacity (`ninfer-serve`) | `--kv-capacity auto` unless given | free VRAM becomes Device block cache |
 
-Legacy capacity options (`device_state_slots`, catalogs, anchors) are rejected, and the Legacy
-Host pools (`host_state_slots`, `host_kv_capacity_bytes`) are zero in Hybrid mode.
+The tree accepts device, host, history and shared boundary limits. It uses its own pinned
+slabs. The catalog host pools stay empty. The `owner-limits` scenario exercises separate
+sessions on one lane, pressure, restore, erase and two children of the same endpoint.
 
 ---
 

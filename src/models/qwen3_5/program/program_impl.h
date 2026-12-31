@@ -947,6 +947,9 @@ public:
     [[nodiscard]] runtime::prefix_cache::Session import_branch(
         const runtime::prefix_cache::BranchRecord& record,
         const std::function<void(std::byte*, std::size_t)>& load);
+    [[nodiscard]] runtime::prefix_cache::Session load_branch(
+        const runtime::prefix_cache::BranchRecord& record,
+        const std::function<void(std::byte*, std::size_t)>& load);
     void back_session(std::span<const runtime::prefix_cache::NodeRef> path,
                       std::span<const runtime::prefix_cache::SnapshotRef> refs);
     void require_branch_files(std::uint32_t lane) const;
@@ -1563,7 +1566,9 @@ private:
     std::unique_ptr<HybridPrefixCache> hybrid_;
     std::array<HybridLaneState, kMaximumConcurrency> hybrid_lanes_;
     BranchHandoff branch_handoff_;
-    std::array<runtime::prefix_cache::Session, kMaximumConcurrency> hybrid_sessions_;
+    std::vector<runtime::prefix_cache::Session> hybrid_sessions_;
+    std::vector<std::uint32_t> hybrid_sources_;
+    std::array<std::uint32_t, kMaximumConcurrency> hybrid_lane_slots_{};
     runtime::prefix_cache::CacheCostModel hybrid_cost_;
     double hybrid_coalesce_wait_seconds_ = 0.0;
     // The driver had no memory for a restore from the Host tier (HostCopyRefused): until then,
@@ -1641,6 +1646,7 @@ private:
                                           std::uint32_t lane, bool endpoint,
                                           AbortResult* aborted = nullptr) noexcept;
     // Drops the lane's index pins. Safe on any lane state.
+    bool hybrid_trim_owners();
     void hybrid_release_lane(std::uint32_t lane, AbortResult* aborted = nullptr) noexcept;
     // Supersedes the snapshot the sequence resumed from once it snapshots past it at
     // `frontier`, before the new snapshot takes a slot or slabs (spec §9.2, §9.3), and keeps the

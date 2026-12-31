@@ -76,11 +76,6 @@ ORIGINAL_CACHE_FLAG = "--use-original-prefix-caching"
 # The alt arm runs the treatment build on the hybrid prefix cache.
 ALT_CACHE_FLAG = "--use-alt-prefix-caching"
 ALT_EXTRA_FLAGS = os.environ.get("AB_ALT_EXTRA_FLAGS", ALT_CACHE_FLAG).split()
-# Flags of the checkpoint catalog, which the hybrid cache rejects; the alt arm drops them.
-CATALOG_ONLY_FLAGS = {
-    ORIGINAL_CACHE_FLAG,
-    "--max-private-continuations", "--max-shared-prefixes",
-}
 HOST = os.environ.get("AB_HOST", "127.0.0.1")
 PORT = int(os.environ.get("AB_PORT", "8080"))
 OUT_ROOT = os.environ.get("AB_OUT", os.path.join(REPO, "profiles", "bench", "agentic_ab"))
@@ -797,7 +792,7 @@ def main():
         if extra not in dict(treat_flags):
             treat_flags.append((extra, None))
     alt_flags = [f for f in treat_flags
-                 if not (ALT_CACHE_FLAG in ALT_EXTRA_FLAGS and f[0] in CATALOG_ONLY_FLAGS)]
+                 if not (ALT_CACHE_FLAG in ALT_EXTRA_FLAGS and f[0] == ORIGINAL_CACHE_FLAG)]
     for extra in ALT_EXTRA_FLAGS:
         if extra not in dict(alt_flags):
             alt_flags.append((extra, None))

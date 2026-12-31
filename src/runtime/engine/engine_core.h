@@ -85,7 +85,7 @@ public:
     using AdmissionGrant     = typename Scheduling::AdmissionGrant;
     using ResourceManagement = Manager;
     using ResourceInspection = typename ResourceManagement::Inspection;
-    // Only the catalog assigns private cells independently of the active lanes.
+    // The catalog owns physical continuation cells. Tree slots are session references.
     static constexpr bool kLegacyContextCache =
         std::is_same_v<Manager, ResourceManager<ModelContract>>;
     using Clock              = std::chrono::steady_clock;
@@ -108,6 +108,7 @@ public:
                ContextMachineCostModel context_cost)
         : instance_(instance), device_(device), max_context_(options.max_context),
           structured_output_(options.structured_output), max_concurrency_(options.max_concurrency),
+          branch_slots_(options.context_cache.hybrid.private_limit.value_or(options.max_concurrency)),
           thorough_admission_search_(options.context_cache.thorough_admission_search),
           endpoint_anchors_(options.context_cache.enabled && options.context_cache.endpoint_anchors),
           recover_invariant_failures_(options.recover_invariant_failures),
@@ -755,7 +756,7 @@ public:
         if constexpr (kLegacyContextCache) {
             states.resize(resources_.catalog_capacity());
         } else if (context_cache_enabled_) {
-            states.resize(max_concurrency_);
+            states.resize(branch_slots_);
         }
         return states;
     }
@@ -769,8 +770,8 @@ public:
         eviction_model_binding_ = std::move(model_binding);
         eviction_sink_          = std::move(sink);
         if constexpr (!kLegacyContextCache) {
-            slot_session_paths_.resize(max_concurrency_);
-            bound_depth_.resize(max_concurrency_);
+            slot_session_paths_.resize(branch_slots_);
+            bound_depth_.resize(branch_slots_);
             instance_.program->set_branch_handoff(
                 [this](std::uint32_t lane, std::span<const std::uint32_t> sources) noexcept {
                     handoff_branch(lane, sources);
@@ -1077,15 +1078,17 @@ private:
         if constexpr (kLegacyContextCache) {
             slot_snapshot = collect_slot_states();
         } else if (context_cache_enabled_) {
-            slot_snapshot.resize(max_concurrency_);
+            slot_snapshot.resize(branch_slots_);
+            for (std::uint32_t slot = 0; slot < branch_slots_; ++slot) {
+                slot_snapshot[slot] = instance_.program->hybrid_slot_state(slot);
+            }
             for (std::uint32_t lane = 0; lane < max_concurrency_; ++lane) {
-                SlotState& state = slot_snapshot[lane];
                 if (const auto& request = slots_[lane]) {
+                    auto& state = slot_snapshot[instance_.program->hybrid_lane_slot(lane)];
+                    state = {};
                     state.processing    = true;
                     state.prompt_tokens = request->prompt_summary.prompt_tokens;
                     state.cached_tokens = request->begin ? request->begin->reused_prompt_tokens : 0U;
-                } else {
-                    state = instance_.program->hybrid_slot_state(lane);
                 }
             }
         }
@@ -1103,10 +1106,15 @@ private:
     std::uint32_t settle_branch(std::uint32_t lane, std::string_view expected) {
         device_.bind_to_current_thread();
         ensure_resident_locked();
-        if (!context_cache_enabled_ || lane >= max_concurrency_) {
+        if (!context_cache_enabled_ || lane >= branch_slots_) {
             throw std::invalid_argument("invalid session slot");
         }
-        if (slots_[lane] || instance_.program->has_context_transaction() ||
+        for (std::uint32_t active = 0; active < max_concurrency_; ++active) {
+            if (slots_[active] && instance_.program->hybrid_lane_slot(active) == lane) {
+                throw RequestError(RequestErrorKind::Overloaded, "session slot is busy");
+            }
+        }
+        if (instance_.program->has_context_transaction() ||
             resources_.context_transaction_kind()) {
             throw RequestError(RequestErrorKind::Overloaded, "session slot is busy");
         }
@@ -1953,9 +1961,10 @@ private:
                     }
                 }
             } else if (context_cache_enabled_) {
-                auto state = instance_.program->hybrid_slot_state(lane);
+                const auto slot = instance_.program->hybrid_lane_slot(lane);
+                auto state = instance_.program->hybrid_slot_state(slot);
                 if (state.retained) {
-                    request->retained_slot = static_cast<std::int32_t>(lane);
+                    request->retained_slot = static_cast<std::int32_t>(slot);
                     request->retained_session_digest = std::move(state.session_digest);
                 }
             }
@@ -4233,6 +4242,7 @@ private:
     const std::uint32_t max_context_;
     const bool structured_output_;
     const std::uint32_t max_concurrency_;
+    const std::uint32_t branch_slots_;
     const bool thorough_admission_search_;
     const bool endpoint_anchors_;
     const bool recover_invariant_failures_;

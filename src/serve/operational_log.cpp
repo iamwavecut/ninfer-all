@@ -726,6 +726,16 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                           product::format_pretty_bytes(memory.host_cache_refused_bytes),
                           product::format_pretty_bytes(memory.host_kv_capacity_bytes));
         }
+    } else if (cache.enabled && cache.mode == ninfer::ContextCacheMode::Hybrid) {
+        const auto limit = [](std::optional<std::uint32_t> count) {
+            return count ? std::to_string(*count) : std::string("auto");
+        };
+        logger_->info("context cache | tree | {} active + {} cached device states | host budget {} | "
+                      "private {} | shared {} | anchors {}",
+                      engine.max_concurrency, cache.hybrid.device_snapshot_slots.value_or(0),
+                      product::format_pretty_bytes(memory.host_cache_budget_bytes),
+                      limit(cache.hybrid.private_limit), limit(cache.hybrid.shared_limit),
+                      limit(cache.max_long_anchors_per_continuation));
     } else if (cache.enabled) {
         // Report what was actually pinned, not what was requested: on Windows the host KV cache
         // is clamped against free VRAM at startup (program_impl.h), and can land at zero while

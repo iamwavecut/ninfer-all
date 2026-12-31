@@ -146,6 +146,10 @@ cache `mode` (`legacy` for the checkpoint catalog, `hybrid` for the prefix tree
 or `images` for the whole-image executors), the
 `host_cache_budget_bytes`, and with the hybrid prefix cache a `hybrid` object with the resolved
 snapshot slots, taps per request, tap ladder and minimum gap and whether the Host tier persists.
+In tree mode `max_private_continuations` reports the number of public session slots,
+which defaults to the lane count. Without an explicit limit the tree can retain other
+histories for prefix matching. A null `max_shared_prefixes` means that storage alone
+limits the shared checkpoints. Zero disables them.
 With separate host limits, `host_state_slots` reports the image count limit and
 `host_kv_capacity_bytes` reports the requested byte limit. A null count lets the
 whole-image store use all available pages. The tree includes state padding in its total.

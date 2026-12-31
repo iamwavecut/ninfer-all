@@ -39,6 +39,10 @@ PrefixCacheIndex::PrefixCacheIndex(const PrefixIndexConfig& config, PrefixIndexB
         free_nodes_[i] = config.max_nodes - 1U - i;
     }
     snapshots_.resize(config.max_snapshots);
+    if (config.private_limit || config.shared_limit) {
+        owners_.resize(config.max_snapshots);
+        occupied_.reserve(config.max_snapshots);
+    }
     free_snapshots_.resize(config.max_snapshots);
     for (std::uint32_t i = 0; i < config.max_snapshots; ++i) {
         free_snapshots_[i] = config.max_snapshots - 1U - i;
@@ -942,6 +946,96 @@ void PrefixCacheIndex::abort_import_block(NodeRef block) {
     remove_subtree(block.index);
 }
 
+void PrefixCacheIndex::add_owner(std::uint32_t index) {
+    if (snapshots_[index].kind == SnapshotKind::Boundary) { ++boundaries_; }
+    owners_[index].position = static_cast<std::uint32_t>(occupied_.size());
+    occupied_.push_back(index);
+}
+
+void PrefixCacheIndex::drop_owner(std::uint32_t index) {
+    if (snapshots_[index].kind == SnapshotKind::Boundary) { --boundaries_; }
+    const auto at = owners_[index].position;
+    occupied_[at] = occupied_.back();
+    owners_[occupied_[at]].position = at;
+    occupied_.pop_back();
+}
+
+bool PrefixCacheIndex::trim_owners(std::span<const SnapshotRef> active) {
+    if (!config_.private_limit && !config_.shared_limit) { return true; }
+    const auto shared = [&](std::uint32_t i) {
+        return snapshots_[i].kind == SnapshotKind::Boundary;
+    };
+    const auto closest = [&](std::uint32_t i) {
+        while (i != kNoId && shared(i)) { i = snapshots_[i].ancestor; }
+        return i;
+    };
+    const auto colder = [&](std::uint32_t i, std::uint32_t best) {
+        if (best == kNoId) { return true; }
+        const auto& a = snapshots_[i];
+        const auto& b = snapshots_[best];
+        if (a.superseded != b.superseded) { return a.superseded; }
+        if (a.superseded) { return a.superseded_tick < b.superseded_tick; }
+        const auto pa = priority(a), pb = priority(b);
+        return pa < pb || (pa == pb && a.last_hit_tick < b.last_hit_tick);
+    };
+    if (config_.shared_limit) {
+        while (boundaries_ > *config_.shared_limit) {
+            std::uint32_t victim = kNoId;
+            for (const auto i : occupied_) {
+                if (!shared(i)) { continue; }
+                if (!snapshots_[i].pins && colder(i, victim)) { victim = i; }
+            }
+            if (victim == kNoId) { return false; }
+            remove_snapshot(victim);
+        }
+    }
+    if (!config_.private_limit) { return true; }
+    const auto limit = *config_.private_limit;
+    if (active.size() > limit) { invariant("active requests exceed the private owner limit"); }
+    if (snapshot_count_ - boundaries_ <= limit - active.size()) { return true; }
+
+    // Project the exact snapshot ancestry onto private histories. The same
+    // endpoint can serve several active children. Each adds one reference.
+    for (const auto i : occupied_) { owners_[i].children = 0; }
+    for (const auto i : occupied_) {
+        if (shared(i)) { continue; }
+        const auto parent = closest(snapshots_[i].ancestor);
+        if (parent != kNoId) { ++owners_[parent].children; }
+    }
+    for (const auto ref : active) {
+        if (!valid(ref)) { continue; }
+        const auto parent = closest(ref.index);
+        if (parent != kNoId) { ++owners_[parent].children; }
+    }
+    for (;;) {
+        auto count = active.size();
+        std::uint32_t victim = kNoId;
+        for (const auto i : occupied_) {
+            if (shared(i) || owners_[i].children) { continue; }
+            ++count;
+            if (!colder(i, victim)) { continue; }
+            // Evict a whole branch or leave it untouched. Removing only its
+            // last endpoint would turn its preceding tap into another owner.
+            auto at = i;
+            while (!snapshots_[at].pins) {
+                at = closest(snapshots_[at].ancestor);
+                if (at == kNoId || owners_[at].children > 1) {
+                    victim = i;
+                    break;
+                }
+            }
+        }
+        if (count <= limit) { return true; }
+        if (victim == kNoId) { return false; }
+        while (victim != kNoId) {
+            const auto parent = closest(snapshots_[victim].ancestor);
+            remove_snapshot(victim);
+            if (parent == kNoId || --owners_[parent].children != 0) { break; }
+            victim = parent;
+        }
+    }
+}
+
 void PrefixCacheIndex::erase_snapshot(SnapshotRef ref) {
     if (require(ref).pins != 0) { invariant("erasing a pinned session snapshot"); }
     remove_snapshot(ref.index);
@@ -1341,6 +1435,7 @@ PublishResult PrefixCacheIndex::publish_snapshot(NodeRef anchor, std::uint32_t f
     slot_owner_[device_slot] = index;
     anchored.push_back(index);
     ++snapshot_count_;
+    if (!owners_.empty()) { add_owner(index); }
     if (anchor.valid()) {
         adjust_live(anchor_index, +1);
         adjust_retained(anchor_index, +1);
@@ -1592,6 +1687,7 @@ void PrefixCacheIndex::remove_snapshot(std::uint32_t index) {
     ++snapshot.generation;
     free_snapshots_.push_back(index);
     --snapshot_count_;
+    if (!owners_.empty()) { drop_owner(index); }
     if (anchor != kNoId) { adjust_live(anchor, -1); }
     if (release_tail) { backend_->release_device_block(tail_device); }
     for (const std::uint32_t other : dependents) { update_priority(other); }
@@ -1853,6 +1949,7 @@ PrefixCacheIndex::restore_host_snapshot(NodeRef anchor, std::uint32_t frontier,
     snapshot.periodic               = periodic;
     anchored.push_back(index);
     ++snapshot_count_;
+    if (!owners_.empty()) { add_owner(index); }
     if (anchor.valid()) {
         adjust_live(anchor_index, +1);
         adjust_retained(anchor_index, +1);
@@ -2089,6 +2186,18 @@ void PrefixCacheIndex::check_invariants() const {
         }
     }
     if (occupied_snapshots != snapshot_count_) { invariant("snapshot count mismatch"); }
+    if (!owners_.empty()) {
+        if (occupied_.size() != snapshot_count_) { invariant("owner count mismatch"); }
+        std::uint32_t boundaries = 0;
+        for (std::size_t n = 0; n < occupied_.size(); ++n) {
+            const auto i = occupied_[n];
+            if (!snapshots_[i].occupied || owners_[i].position != n) {
+                invariant("invalid owner position");
+            }
+            if (snapshots_[i].kind == SnapshotKind::Boundary) { ++boundaries; }
+        }
+        if (boundaries_ != boundaries) { invariant("shared owner count mismatch"); }
+    }
     if (top_level != top_snapshots_.size()) {
         invariant("top-level snapshot list is inconsistent");
     }

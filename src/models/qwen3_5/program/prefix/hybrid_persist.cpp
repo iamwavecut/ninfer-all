@@ -415,6 +415,10 @@ HybridPersistResult HybridPrefixCache::load(const std::filesystem::path& path,
             reader.value<std::uint32_t>() != snapshot_count) {
             throw std::runtime_error("prefix cache file footer is damaged");
         }
+        if (!index_->trim_owners({})) {
+            throw std::logic_error("restored tree still has a pinned owner");
+        }
+        out.snapshots = index_->stats().snapshots;
         phase->complete(reader.read());
     } catch (const std::exception& error) {
         if (phase) { phase->complete(reader.read()); }

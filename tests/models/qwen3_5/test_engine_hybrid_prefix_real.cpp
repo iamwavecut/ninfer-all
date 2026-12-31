@@ -110,6 +110,90 @@ struct Observed {
     ninfer::RuntimeStats stats;
 };
 
+// One compute lane can serve several independent public sessions. The
+// third unrelated request must evict a complete history despite spare
+// physical images. Restoring to a non-lane slot must protect its endpoint.
+int exercise_owner_limits(const char* artifact) {
+    auto options = hybrid_options(artifact, ninfer::SpeculativeBackend::None, 16384, 0, 8);
+    options.context_cache.max_private_continuations = 2;
+    options.context_cache.recency_eviction = true;
+    options.context_cache.max_shared_prefixes = 0;
+    options.context_cache.hybrid.max_new_taps = 0;
+    options.context_cache.hybrid.session_files = true;
+    ninfer::Engine engine(std::move(options));
+    const auto turn = [&](unsigned seed) {
+        return engine.generate(engine.prepare_tokens(synthetic_tokens(191, seed)), greedy(8));
+    };
+    const auto a = turn(1);
+    const auto b = turn(2);
+    const auto slots = engine.slot_states();
+    if (a.slot != 0 || b.slot != 1 || slots.size() != 2 || !slots[0].retained ||
+        !slots[1].retained || slots[0].session_digest != a.session_digest ||
+        slots[1].session_digest != b.session_digest) {
+        throw std::runtime_error("two conversations behind one lane lost a slot");
+    }
+    const auto file = std::filesystem::temp_directory_path() /
+        ("ninfer-owner-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) +
+         ".bin");
+    const auto saved = engine.save_slot(1, file.string(), b.session_digest);
+    auto ids = synthetic_tokens(191, 1);
+    ids.insert(ids.end(), a.generated_token_ids.begin(), a.generated_token_ids.end());
+    ids.push_back(1024);
+    const auto next = engine.generate(engine.prepare_tokens(ids), greedy(8));
+    if (next.slot != a.slot || next.reused_prompt_tokens != 198 ||
+        engine.slot_states()[1].session_digest != b.session_digest) {
+        throw std::runtime_error("resuming a branch consumed a second owner");
+    }
+    const auto c = turn(3);
+    auto again = synthetic_tokens(191, 2);
+    again.insert(again.end(), b.generated_token_ids.begin(), b.generated_token_ids.end());
+    again.push_back(1024);
+    const auto cold = engine.generate(engine.prepare_tokens(again), greedy(8));
+    if (c.slot != b.slot || cold.reused_prompt_tokens != 0) {
+        throw std::runtime_error("owner pressure failed to remove the cold history");
+    }
+    const auto restored = engine.restore_slot(1, file.string());
+    std::filesystem::remove(file);
+    if (restored.tokens != saved.tokens || restored.session_digest != b.session_digest ||
+        engine.slot_states()[1].session_digest != b.session_digest) {
+        throw std::runtime_error("owner pressure discarded the imported slot");
+    }
+    const auto warm = engine.generate(engine.prepare_tokens(again), greedy(8));
+    if (warm.reused_prompt_tokens != 198 || warm.slot != 1 ||
+        engine.erase_slot(1, warm.session_digest) == 0 || engine.slot_states()[1].retained) {
+        throw std::runtime_error("independent continuation did not resume and erase");
+    }
+    return 0;
+}
+
+int exercise_owner_forks(const char* artifact) {
+    auto options = hybrid_options(artifact, ninfer::SpeculativeBackend::None, 16384, 1ULL << 30, 8);
+    options.max_concurrency = options.max_pending_requests = 2;
+    options.context_cache.max_private_continuations = 2;
+    options.context_cache.max_shared_prefixes = 1;
+    options.context_cache.hybrid.max_new_taps = 0;
+    options.context_cache.hybrid.session_files = true;
+    ninfer::Engine engine(std::move(options));
+    auto left = synthetic_tokens(191, 6);
+    const auto first = engine.generate(engine.prepare_tokens(left), greedy(8));
+    left.insert(left.end(), first.generated_token_ids.begin(), first.generated_token_ids.end());
+    auto right = left;
+    left.push_back(1024);
+    right.push_back(2048);
+    auto a = engine.submit(engine.prepare_tokens(left), greedy(16));
+    auto b = engine.submit(engine.prepare_tokens(right), greedy(16));
+    const auto x = a.wait();
+    const auto y = b.wait();
+    const auto slots = engine.slot_states();
+    if (x.reused_prompt_tokens != 198 || y.reused_prompt_tokens != 198 ||
+        x.slot < 0 || y.slot < 0 || x.slot == y.slot || slots.size() != 2 ||
+        slots.at(x.slot).session_digest != x.session_digest ||
+        slots.at(y.slot).session_digest != y.session_digest) {
+        throw std::runtime_error("parallel children did not retain two independent sessions");
+    }
+    return 0;
+}
+
 // An idle lane is the only possible home for this endpoint. Resume it
 // without a second image, then reclaim it for an unrelated request.
 int exercise_idle_lane(const char* artifact) {
@@ -560,6 +644,33 @@ ninfer::PromptInput conversation(std::vector<ninfer::ChatMessage> messages) {
         });
     }
     return input;
+}
+
+// A short answer can end close to a shared generation opener. Evicting
+// that opener must not discard a private turn when both turns fit.
+int exercise_short_owners(const char* artifact) {
+    auto options = hybrid_options(artifact, ninfer::SpeculativeBackend::None, 8192, 0, 4);
+    options.max_concurrency = options.max_pending_requests = 2;
+    options.context_cache.max_private_continuations = 2;
+    options.context_cache.max_shared_prefixes = 1;
+    ninfer::Engine engine(std::move(options));
+    const auto turn = [&](std::string text) {
+        for (int i = 0; i < 80; ++i) { text += " Read this line carefully."; }
+        auto prompt = engine.prepare(conversation({text_message(ninfer::ChatRole::User, text)}));
+        std::vector<ninfer::TokenId> ids(prompt.token_ids().begin(), prompt.token_ids().end());
+        const auto result = engine.generate(std::move(prompt), greedy(8));
+        ids.insert(ids.end(), result.generated_token_ids.begin(), result.generated_token_ids.end());
+        return ids;
+    };
+    const auto left = turn("First document.");
+    const auto right = turn("Second document.");
+    for (const auto* ids : {&left, &right}) {
+        const auto resumed = engine.generate(engine.prepare_tokens(*ids), greedy(2));
+        if (resumed.reused_prompt_tokens + 1U != ids->size()) {
+            throw std::runtime_error("shared boundary eviction lost a short private turn");
+        }
+    }
+    return 0;
 }
 
 // Exact semantic taps: the next turn of a conversation resumes at the previous turn's generation
@@ -1338,7 +1449,8 @@ int main() {
     }
     const char* selected            = std::getenv("NINFER_HYBRID_REAL_SCENARIO");
     const std::string_view scenario = selected != nullptr && *selected != '\0' ? selected : "all";
-    constexpr std::array<std::string_view, 22> kScenarios{"all",
+    constexpr std::array<std::string_view, 23> kScenarios{"all",
+                                                          "owner-limits",
                                                           "idle-stop",
                                                           "idle-stop-mtp",
                                                           "idle-lane",
@@ -1367,6 +1479,11 @@ int main() {
     int failures = 0;
     try {
         const bool all = scenario == "all";
+        if (all || scenario == "owner-limits") {
+            failures += exercise_owner_limits(artifact);
+            failures += exercise_owner_forks(artifact);
+            failures += exercise_short_owners(artifact);
+        }
         if (all || scenario == "idle-lane") { failures += exercise_idle_lane(artifact); }
         if (all || scenario == "restore-exact") {
             failures += exercise_restore_exact(artifact, ninfer::SpeculativeBackend::None);

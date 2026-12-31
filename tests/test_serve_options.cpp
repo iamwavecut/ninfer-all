@@ -1529,17 +1529,14 @@ int main() {
                      "--device-snapshot-slots", "1"});
     } catch (const std::invalid_argument&) { duplicate_capacity = true; }
     failures += check(duplicate_capacity, "two device capacity controls must conflict");
-    for (const std::vector<std::string>& legacy_flag :
-         std::vector<std::vector<std::string>>{{"--max-private-continuations", "4"},
-                                               {"--max-shared-prefixes", "4"}}) {
+    for (bool select_tree : {false, true}) {
         std::vector<std::string> arguments{"ninfer-serve", "model.ninfer",
-                                           "--use-alt-prefix-caching"};
-        arguments.insert(arguments.end(), legacy_flag.begin(), legacy_flag.end());
-        bool rejected = false;
-        try {
-            (void)parse(std::move(arguments));
-        } catch (const std::invalid_argument&) { rejected = true; }
-        failures += check(rejected, "hybrid prefix cache accepted a Legacy capacity flag");
+            "--max-private-continuations", "4", "--max-shared-prefixes", "0"};
+        if (select_tree) { arguments.emplace_back("--use-alt-prefix-caching"); }
+        const auto cache = parse(std::move(arguments)).context_cache;
+        failures += check(cache.mode == ninfer::ContextCacheMode::Hybrid &&
+                              cache.max_private_continuations == 4 && cache.max_shared_prefixes == 0,
+                          "owner limits must preserve the selected tree");
     }
     // The cache file resolves to an absolute path at launch, so the shutdown save writes where
     // startup read. A path with backslashes and a drive, as a Windows shell passes a quoted
@@ -1594,8 +1591,7 @@ int main() {
         // the server's refusal in the other families.
         const bool file_alone = hybrid_flag.size() == 2 && hybrid_flag[0] == "--prefix-cache-file";
         for (const std::vector<std::string>& catalog_selector :
-             std::vector<std::vector<std::string>>{{"--use-original-prefix-caching"},
-                                                   {"--max-shared-prefixes", "2"}}) {
+             std::vector<std::vector<std::string>>{{"--use-original-prefix-caching"}}) {
             std::vector<std::string> mixed = arguments;
             mixed.insert(mixed.end(), catalog_selector.begin(), catalog_selector.end());
             if (file_alone) {

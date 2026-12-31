@@ -286,9 +286,12 @@ counts, the last of each with its duration and the bytes it moved (`state_bytes`
 
 ### Slots
 
-A slot is one private context-cache cell: the place a finished conversation is retained so its next
-turn reuses the cached prefix. There are `--max-private-continuations` slots. `GET /slots` lists them
-like llama.cpp's endpoint and reads only published state, so it never waits on the GPU:
+A slot identifies a conversation. In the prefix tree the slot refers to its checkpoints
+without copying KV. There is one public slot per lane by default. With an explicit
+`--max-private-continuations` limit the tree can keep more slots than active lanes.
+A continued conversation can reuse its slot. A new one takes an empty slot or replaces
+an inactive session. In the checkpoint catalog each private cell has a slot.
+`GET /slots` reads only published state and does not wait on the GPU.
 
 ```json
 [{"id": 0, "is_processing": false, "retained": true, "session_digest": "8c3f1e0a7b2d4c19",
