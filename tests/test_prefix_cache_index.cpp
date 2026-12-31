@@ -1072,6 +1072,13 @@ void test_persistence_roundtrip() {
             "only Host-backed snapshots and their paths are persistable");
 
     PrefixCacheIndex restored(config, backend);
+    const auto root = source.block_identity(nodes.front());
+    backend.pin_limit = 0;
+    require(!restored.restore_host_block({}, root.lookup_hash, root.tokens, root.extra) &&
+                !restored.used_host_slabs() && !restored.stats().nodes,
+            "a rejected import left a partial block");
+    restored.check_invariants();
+    backend.pin_limit = config.host_slabs;
     std::vector<std::pair<NodeRef, NodeRef>> mapping;
     const auto mapped = [&](NodeRef ref) {
         for (const auto& [from, to] : mapping) {
@@ -1084,14 +1091,27 @@ void test_persistence_roundtrip() {
         const auto block             = restored.restore_host_block(
             mapped(identity.parent), identity.lookup_hash, identity.tokens, identity.extra);
         require(block.has_value(), "a persisted block did not restore");
+        require(!restored.first_read(block->slab), "an import was counted as a device backup");
         mapping.emplace_back(node, block->node);
     }
     for (const SnapshotRef snapshot : snapshots) {
         const SnapshotView view = source.snapshot(snapshot);
-        const auto copy         = restored.restore_host_snapshot(
+        const auto used = restored.used_host_slabs();
+        backend.pin_limit = used;
+        require(!restored.restore_host_snapshot(mapped(view.anchor), view.frontier, view.tail,
+                                                 view.kind, view.hits, view.branch_point,
+                                                 view.periodic) &&
+                    restored.used_host_slabs() == used,
+                "a refused snapshot import did not roll back its slabs");
+        restored.check_invariants();
+        backend.pin_limit = config.host_slabs;
+        const auto copy = restored.restore_host_snapshot(
             mapped(view.anchor), view.frontier, view.tail, view.kind, view.hits, view.branch_point,
             view.periodic);
         require(copy.has_value(), "a persisted snapshot did not restore");
+        for (auto slab : restored.snapshot(*copy).host_slabs) {
+            require(!restored.first_read(slab), "a file restore counted as a device write");
+        }
         require(restored.snapshot(*copy).branch_point == (snapshot == backed),
                 "a restored snapshot must keep its branch point flag");
         restored.supersede(*copy, Supersession::Resumed);

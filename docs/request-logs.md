@@ -217,8 +217,9 @@ than the Qwen3.5-core models (0 there, where pages count it).
 With the hybrid prefix cache, `context_cache.hybrid` is present once the cache has inserted a
 block or holds a snapshot. `device_blocks` (Device-resident 64-token KV blocks), `evictable_blocks`
 (those Device eviction may drop now), `tree_blocks` (blocks on the Device or Host), `snapshots`,
-`host_capacity_bytes` and `host_used_bytes` are end-of-interval gauges; the rest are interval
-deltas. The host byte gauges include both state images and KV. In the occupancy
+`host_capacity_bytes`, `host_pinned_bytes` and `host_used_bytes` are end-of-interval gauges.
+These byte gauges give the limit, the memory pinned so far and the occupied space for
+state images and KV together. Other fields give interval deltas. In the occupancy
 fields, `host_kv_bytes` counts only blocks and tails. `host_state_slots` counts images.
 `snapshot_hits` counts admissions that resumed from a snapshot and `reused_tokens` the
 prompt tokens they reused. `blocks_inserted` counts new tree blocks, `blocks_reattached` blocks whose
@@ -226,8 +227,12 @@ existing tree entry took a request's Device pages, and `blocks_duplicate` commit
 already held on the Device, whose pages were released. `taps_created` and `taps_skipped` count
 planned prefill snapshots published and dropped, and `endpoints_created` end-of-answer snapshots.
 `host_image_writes`, `host_block_writes`, `host_image_restores`, `host_block_restores`,
-`host_write_bytes` and `host_restore_bytes` count Host-tier write-through and restores, and
-`host_copies_refused` the writes and restores left undone because the driver had no memory for the
+`host_write_bytes` and `host_restore_bytes` count transfers to and from host memory.
+`first_kv_read_bytes` and `first_state_read_bytes` count the first readback of a copy
+made from the GPU, including prefetches. Reading a copy from a previous server run
+or reading the same copy again adds no bytes to these two counters.
+The field
+`host_copies_refused` counts the writes and restores left undone because the driver had no memory for the
 copy (Windows and WSL2 with a full GPU).
 `evicted_blocks` counts Device block evictions, `host_snapshot_evictions` snapshots evicted from the
 Host tier, `host_dead_reclaims` Host slabs reclaimed from KV that no snapshot can reach, and
